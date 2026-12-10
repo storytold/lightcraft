@@ -267,6 +267,25 @@ fn a_crop_shot_uses_its_35mm_equivalent() {
     assert_ne!(read(None), read(Some(75.0)), "a 1.5x crop of the frame reads the profile for it");
 }
 
+/// lensfun often lists a lens twice for one mount: a name picks the entry the automatic lookup would (one with a known
+/// calibration crop, the one nearest the camera's), not whichever comes first.
+#[test]
+fn a_name_listed_twice_picks_the_entry_with_the_cameras_crop() {
+    let lens = |crop: &str, k1: &str| {
+        format!(
+            r#"<lens><maker>Testcam</maker><model>Testcam 35mm f/2</model><mount>T</mount>{crop}
+              <calibration><distortion model="poly3" focal="35" k1="{k1}" /></calibration></lens>"#
+        )
+    };
+    let camera = r#"<camera><maker>Testcam</maker><model>TC-1</model><mount>T</mount><cropfactor>1.5</cropfactor></camera>"#;
+    let db = |lenses: &[String]| lightcraft_lensdb::LensDb::parse(&format!("<lensdatabase>{camera}{}</lensdatabase>", lenses.concat())).unwrap();
+    let (unknown, full_frame, own) = (lens("", "0.05"), lens("<cropfactor>1</cropfactor>", "0.03"), lens("<cropfactor>1.5</cropfactor>", "-0.01"));
+    let read = |db: &lightcraft_lensdb::LensDb| chosen(db, "Testcam 35mm f/2", &shot(("Testcam", "Testcam TC-1"), Some(35.0), None)).unwrap();
+    let wanted = read(&db(std::slice::from_ref(&own)));
+    assert_eq!(read(&db(&[unknown.clone(), own.clone()])), wanted, "a known crop over an unknown one listed first");
+    assert_eq!(read(&db(&[unknown, full_frame, own])), wanted, "the crop nearest the camera's");
+}
+
 /// The command takes the 35 mm equivalent from the file read it already makes (the probe), not from a second read of
 /// the whole raw: a crop shot on a full-frame body gets the profile read for that crop.
 #[test]

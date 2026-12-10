@@ -363,12 +363,20 @@ pub fn chosen(db: &LensDb, name: &str, shot: &ChosenFor<'_>) -> Result<EmbeddedL
     // the profile [`choices`] listed under this name: the one for the camera's own mount, else for a mount that fits
     // it (in lensfun's order), else any
     let named = |l: &&lightcraft_lensdb::Profile| display_name(l).as_deref() == Some(name);
+    // lensfun often lists a lens more than once: as the automatic lookup does (`LensDb::best_lens`), one with a known
+    // calibration crop is taken over one without, here the one nearest the camera's crop
+    let camera_crop = cam.and_then(|c| c.crop_factor);
+    let off = |l: &lightcraft_lensdb::Profile| match (l.crop_factor, camera_crop) {
+        (Some(lens), Some(camera)) => (lens - camera).abs(),
+        _ => 0.0,
+    };
+    let best = |mount: Option<&str>| {
+        let mut on = db.lenses.iter().filter(named).filter(|l| mount.is_none_or(|m| made_for(l, m))).peekable();
+        let first = *on.peek()?;
+        on.filter(|l| l.crop_factor.is_some()).min_by(|a, b| off(a).total_cmp(&off(b))).or(Some(first))
+    };
     let mounts = mounts_of(db, make, camera).unwrap_or_default();
-    let lens = mounts
-        .iter()
-        .find_map(|m| db.lenses.iter().filter(named).find(|l| made_for(l, m)))
-        .or_else(|| db.lenses.iter().find(named))
-        .ok_or_else(|| format!("no lens profile named {name}"))?;
+    let lens = mounts.iter().find_map(|m| best(Some(m))).or_else(|| best(None)).ok_or_else(|| format!("no lens profile named {name}"))?;
     let focal = match focal.filter(|f| f.is_finite() && *f > 0.0) {
         Some(f) => f,
         None => {
