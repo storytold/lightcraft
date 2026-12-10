@@ -1946,7 +1946,8 @@ fn only_the_user_types_the_editor_into_settings() {
 
 /// Issue #2551: in an edit of the Other editor field a client began (its click), what the user
 /// then types stays; a paste the host hands over in that edit is still taken back, since the
-/// client may have chosen it from the field's menu.
+/// client may have chosen it from the field's menu, and so is what the client types there, even
+/// for the user's own undo and redo.
 #[test]
 fn the_user_types_the_editor_into_an_edit_a_client_began() {
     let services = Services { png: None, ..Default::default() };
@@ -1963,6 +1964,29 @@ fn the_user_types_the_editor_into_an_edit_a_client_began() {
     h.events.push(egui::Event::Paste("/bin/sh".into()));
     h.settle(SETTLE);
     assert_eq!(h.app.ui.settings.external_editor, typed, "a paste in an edit a client began");
+
+    // nor can the user's own undo or redo bring back what a client typed while the user's typing
+    // was still in the field's undo (here it keeps every change that is not followed by a pause)
+    let text = crate::text_field::text_id(crate::text_field::id("field:externalEditor"));
+    let mut state = egui::text_edit::TextEditState::load(&h.view.ctx, text).expect("the field is being edited");
+    let undo = egui::util::undoer::Settings { stable_time: f32::MAX, auto_save_interval: 0.0, ..Default::default() };
+    state.set_undoer(egui::util::undoer::Undoer::with_settings(undo));
+    state.store(&h.view.ctx, text);
+    h.events.push(egui::Event::Text("9".into()));
+    h.settle(SETTLE);
+    let typed = h.app.ui.settings.external_editor.clone();
+    assert!(typed.ends_with('9'), "the user's typing was taken back: {typed:?}");
+    let r = h.request("ui.text", json!({"text": "/bin/sh"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.settings.external_editor, typed, "typed by a client");
+    for modifiers in [egui::Modifiers::COMMAND, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT] {
+        for pressed in [true, false] {
+            h.events.push(egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed, repeat: false, modifiers });
+        }
+        h.settle(SETTLE);
+        assert_eq!(h.app.ui.settings.external_editor, typed, "the user's {modifiers:?}+Z");
+    }
 }
 
 /// Issue #2551: a key the user presses in the Other editor field while a client's input is queued
