@@ -661,4 +661,58 @@ fn picture_package_and_custom_package_pages_can_print_cut_guide() {
         scroll(&mut h, 600.0);
     }
 }
+
+/// The mean brightness (0–765) of the photo as the print page paints it: the pixels inside the
+/// image the page draws from the photo's thumbnail.
+fn page_photo_brightness(h: &Headless, id: lightcraft_catalog::PhotoId) -> f32 {
+    let page = rect(h, "print:page");
+    let tex = h.app.renderer.thumb(id).expect("the photo has a thumbnail").id();
+    let shown = h
+        .view
+        .painted_shapes()
+        .iter()
+        .find_map(|s| match s {
+            egui::epaint::Shape::Mesh(m) if m.texture_id == tex && page.contains_rect(m.calc_bounds()) => Some(m.calc_bounds()),
+            _ => None,
+        })
+        .expect("the page draws the photo's thumbnail")
+        .shrink(2.0);
+    let img = h.paint();
+    let w = img.size[0];
+    let (mut sum, mut n) = (0.0f32, 0.0f32);
+    for y in shown.top() as usize..shown.bottom() as usize {
+        for x in shown.left() as usize..shown.right() as usize {
+            let c = img.pixels[y * w + x];
+            sum += f32::from(c.r()) + f32::from(c.g()) + f32::from(c.b());
+            n += 1.0;
+        }
+    }
+    assert!(n > 100.0, "the photo covers part of the page: {shown:?}");
+    sum / n
+}
+
+/// A photo edited where no grid or filmstrip shows it (Detail with the filmstrip hidden) has a
+/// thumbnail from before the edit. The print page shows the photo as it is now (#4849).
+#[test]
+fn the_print_page_shows_an_edit_made_after_the_thumbnail() {
+    let mut h = demo(Services::default());
+    let id = h.app.session.visible_cloned()[0];
+    cmd(&mut h, "library.select", json!({"ids": [id.0]}));
+    let before = h.app.renderer.textures.get(&crate::render::Slot::Thumb(id)).map(|t| t.key).expect("the grid drew the photo's thumbnail");
+    open_print(&mut h);
+    h.settle(T);
+    let unedited = page_photo_brightness(&h, id);
+    h.app.ui.dialog = None;
+    h.settle(T);
+    assert_eq!(h.request("ui.set", json!({"view": "detail"}), T)["ok"], true);
+    h.app.ui.filmstrip = false;
+    h.settle(T);
+    cmd(&mut h, "develop.set", json!({"control": "light.exposure", "value": 2.0}));
+    let stale = h.app.renderer.textures.get(&crate::render::Slot::Thumb(id)).map(|t| t.key);
+    assert_eq!(stale, Some(before), "nothing on screen asked for the edited thumbnail yet");
+    open_print(&mut h);
+    h.settle(T);
+    let edited = page_photo_brightness(&h, id);
+    assert!(edited > unedited * 1.2, "the print page shows the photo 2 EV brighter, not as it was before the edit ({edited} vs {unedited})");
+}
 use crate::dialogs::print_view::SaveFolder;
