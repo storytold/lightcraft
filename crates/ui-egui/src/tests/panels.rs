@@ -2090,6 +2090,29 @@ fn show_in_folders_takes_a_photo_a_held_view_still_shows() {
     assert!(h.app.ui.toast.is_none(), "no refusal is said");
 }
 
+/// A photo under the top of a collapsed stack that the filter bar keeps but a view's own narrowing (the Map view's
+/// location filter) leaves out: Show in Folders refuses before it opens the stack, so the stack stays collapsed and
+/// no stack step is added to the undo history.
+#[test]
+fn show_in_folders_leaves_the_stack_shut_when_the_views_narrowing_hides_its_member() {
+    let mut h = folders_app(&["/pics/trip/a.jpg", "/pics/trip/b.jpg", "/pics/home/c.jpg"]);
+    let (a, b) = (id_at(&h, "/pics/trip/a.jpg"), id_at(&h, "/pics/trip/b.jpg"));
+    h.app.run("library.select", json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    h.app.run("stack.group", json!({"ids": [a.0, b.0], "top": a.0, "collapsed": true})).unwrap();
+    h.step();
+    // the Map view's Tagged location filter, set as it is while that view is shown (stepping a frame outside the
+    // Map view drops it): none of these photos has a position
+    h.app.session.narrow = Some(lightcraft_catalog::RuleSet {
+        mode: lightcraft_catalog::Match::All,
+        rules: vec![lightcraft_catalog::Rule::Field { field: "hasGps".into(), op: "is".into(), value: json!(true) }],
+    });
+    assert!(!h.app.session.visible().contains(&a), "the narrowing leaves the stack out");
+    let steps = h.app.session.undo.len();
+    assert!(h.app.run("app.showInFolders", json!({"id": b.0})).is_err());
+    assert!(h.app.session.catalog.stack_of(b).is_some_and(|st| st.collapsed), "the stack stays collapsed");
+    assert_eq!(h.app.session.undo.len(), steps, "no stack step in the history");
+}
+
 /// From the grid's photo menu, a photo the filter bar leaves out of its folder is refused in the window, not only in
 /// the command's result: the folder changes and the photo is nowhere to be seen, so a toast says why and what to do
 /// (review of #3463). A held view keeps the photo's cell after it stopped matching the filter, as it does after a
