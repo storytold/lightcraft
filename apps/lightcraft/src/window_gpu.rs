@@ -331,7 +331,7 @@ pub fn relaunch_after_failure(files: &Files, before_spawn: impl FnOnce()) -> boo
     // this copy shows its error), and a lock still held here would hide it from that one
     files.release_for_relaunch();
     log::warn!("window: the renderer failed to start; starting again with the next one");
-    respawn(std::env::args_os().skip(1).collect(), None, before_spawn)
+    respawn(std::env::args_os().skip(1).collect(), &[], before_spawn)
 }
 
 /// The window stopped on a lost GPU device (issue #1337): start the app again with `args`, which
@@ -341,12 +341,19 @@ pub fn relaunch_after_failure(files: &Files, before_spawn: impl FnOnce()) -> boo
 /// could not be recorded in the settings folder.
 pub fn relaunch_after_gpu_lost(args: Vec<std::ffi::OsString>, cpu_only: bool, before_spawn: impl FnOnce()) -> bool {
     log::warn!("window: the GPU device was lost; starting again");
-    respawn(args, cpu_only.then_some(("LIGHTCRAFT_GPU", "0")), before_spawn)
+    let mut env = vec![(GPU_LOST_VAR, "1")];
+    if cpu_only {
+        env.push(("LIGHTCRAFT_GPU", "0"));
+    }
+    respawn(args, &env, before_spawn)
 }
 
-/// This start was made by one of the relaunches above.
-pub fn relaunched() -> bool {
-    retries() > 0
+/// Set on the process [`relaunch_after_gpu_lost`] starts, so it can say why it restarted.
+const GPU_LOST_VAR: &str = "LIGHTCRAFT_GPU_LOST_RESTART";
+
+/// This start was made by [`relaunch_after_gpu_lost`].
+pub fn relaunched_after_gpu_lost() -> bool {
+    std::env::var(GPU_LOST_VAR).is_ok_and(|v| v == "1")
 }
 
 fn retries() -> u32 {
@@ -356,7 +363,7 @@ fn retries() -> u32 {
 /// Start this program again with `args`, counting the relaunch. `before_spawn` runs once the
 /// decision is made and before the new process exists, so a resource the new process must own (the
 /// Nightly session lease) is released first.
-fn respawn(args: Vec<std::ffi::OsString>, env: Option<(&str, &str)>, before_spawn: impl FnOnce()) -> bool {
+fn respawn(args: Vec<std::ffi::OsString>, env: &[(&str, &str)], before_spawn: impl FnOnce()) -> bool {
     let tries = retries();
     if tries >= MAX_RETRIES {
         log::error!("window: relaunched {tries} times already; not again");
@@ -366,7 +373,7 @@ fn respawn(args: Vec<std::ffi::OsString>, env: Option<(&str, &str)>, before_spaw
     before_spawn();
     let mut command = std::process::Command::new(exe);
     command.args(args).env(RETRY_VAR, (tries + 1).to_string());
-    if let Some((k, v)) = env {
+    for (k, v) in env {
         command.env(k, v);
     }
     command.spawn().map_err(|e| log::error!("window: could not start again: {e}")).is_ok()

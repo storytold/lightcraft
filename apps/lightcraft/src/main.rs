@@ -66,8 +66,8 @@ mod profile_root;
 mod session;
 
 use gpu_crash::{
-    gpu_crash_check, gpu_lost_check_at, gpu_lost_marker_path, gpu_lost_reason, gpu_lost_restart_check, lost_device_panic, record_gpu_lost,
-    restart_after_gpu_lost, window_files,
+    gpu_crash_check, gpu_lost_check_at, gpu_lost_marker_path, gpu_lost_reason, gpu_lost_restart_check, lost_again_too_soon, lost_device_panic,
+    record_gpu_lost, restart_after_gpu_lost, window_files,
 };
 #[cfg(test)]
 use gpu_crash::{gpu_crash_check_at, gpu_crash_notice, restart_args, window_wgpu_options};
@@ -240,6 +240,7 @@ impl eframe::App for App {
         egui::Color32::from_rgb(12, 12, 12).to_normalized_gamma_f32()
     }
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        note_for_restart(&self.0);
         self.0.drain_ui_completions(ctx);
         #[cfg(target_os = "macos")]
         if let Some(m) = self.4.as_mut()
@@ -491,6 +492,7 @@ fn app_command(args: &[String], nightly: bool) -> Result<AppCommand, String> {
 }
 
 fn main() -> eframe::Result {
+    let started_at = std::time::Instant::now();
     let Some(args) = prepare_launch() else { return Ok(()) };
     // Windows: the update helper is a copy of this program started with `--finish-update`.
     #[cfg(windows)]
@@ -568,6 +570,9 @@ fn main() -> eframe::Result {
     let (library_dir, opened_by_argument) = launch_library_choice(library_dir, env_library.as_ref(), launch_library);
     // the library a GPU-loss restart opens again (the environment's passes on by itself)
     let restart_library = library_dir.clone();
+    if let Ok(mut l) = RESTART_LIBRARY.lock() {
+        *l = restart_library.clone();
+    }
     let (prefs, prefs_warning, keep_prefs_file) = load_prefs(in_memory);
     // the saved language from the start, so a failed start is reported in it too
     if let Some(ui) = &prefs {
@@ -587,7 +592,7 @@ fn main() -> eframe::Result {
     let gpu_crash = gpu_crash_check(in_memory);
     let gpu_lost = if gpu_crash.is_none() { gpu_lost_check_at(gpu_lost_marker_path().as_deref(), in_memory) } else { None };
     // started again after the window's GPU device was lost
-    let restart_notice = gpu_lost_restart_check(gpu_lost.is_some());
+    let restart_notice = gpu_lost_restart_check();
     let gpu_crash = gpu_crash.or(gpu_lost);
     let gpu_on = prefs.as_ref().is_none_or(|u| u.settings.gpu) && gpu_crash.is_none();
     lightcraft_engine::gpu::set_enabled(gpu_on);
@@ -807,7 +812,13 @@ fn main() -> eframe::Result {
             // choosing a library afterwards would import nothing. Without a marker on disk
             // (`LIGHTCRAFT_NO_PREFS`, a failed write) the restart is told to use the CPU itself.
             let files_held = LAUNCH_FILES_HELD.load(std::sync::atomic::Ordering::Relaxed);
-            if window_lost.is_some() && !in_memory && !files_held && restart_after_gpu_lost(restart_library.as_deref(), !recorded, finish) {
+            let too_soon = lost_again_too_soon(window_gpu::relaunched_after_gpu_lost(), started_at.elapsed());
+            if window_lost.is_some() && too_soon {
+                log::warn!("window: the GPU was lost again right after a restart; not restarting");
+            }
+            // the library open now, else the launch's choice
+            let library = RESTART_LIBRARY.lock().map_or_else(|_| restart_library.clone(), |l| l.clone());
+            if window_lost.is_some() && !in_memory && !files_held && !too_soon && restart_after_gpu_lost(library.as_deref(), !recorded, finish) {
                 return Ok(());
             }
             // (not "app creation error: …": the app had been created)
@@ -840,6 +851,26 @@ fn main() -> eframe::Result {
 
 /// Launch files are held for the library chooser (`pending_import`), not yet imported.
 static LAUNCH_FILES_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The library a GPU-loss restart opens: the launch's choice until a library is open on disk,
+/// then that one.
+static RESTART_LIBRARY: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// Keep [`LAUNCH_FILES_HELD`] and [`RESTART_LIBRARY`] current, for a restart after the window's
+/// GPU device is lost (it is decided after the app is gone). While the chooser or a library
+/// problem is up, the library stays as it was.
+fn note_for_restart(app: &LightcraftApp) {
+    let held = app.library_problem.as_ref().is_some_and(|p| !p.pending_import.is_empty());
+    LAUNCH_FILES_HELD.store(held, std::sync::atomic::Ordering::Relaxed);
+    if app.library_problem.is_none() {
+        let open = app.session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.as_path());
+        if let Ok(mut l) = RESTART_LIBRARY.lock()
+            && l.as_deref() != open
+        {
+            *l = open.map(Into::into);
+        }
+    }
+}
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

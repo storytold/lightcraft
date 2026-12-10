@@ -678,6 +678,38 @@ fn a_gpu_loss_restart_keeps_the_options_and_the_library_not_the_files() {
     assert_eq!(restart_args(os(&["x.arw"]), None), os(&[]), "no library chosen: the remembered one opens");
 }
 
+/// Issue #1337: a Nightly Launcher start's profile header survives the restart, with its values,
+/// and the child's own parser accepts it; the files after the Launcher's `--` do not.
+#[test]
+fn a_gpu_loss_restart_keeps_the_nightly_header_and_parses_again() {
+    let root = if cfg!(windows) { r"C:\NightlyData\profiles\lightcraft" } else { "/nightly-data/profiles/lightcraft" };
+    let library = std::path::Path::new(if cfg!(windows) { r"D:\Lib" } else { "/lib" });
+    let argv: Vec<std::ffi::OsString> =
+        ["--launch-profile", craft_nightly::NIGHTLY_V1_CONTRACT, "--profile-root", root, "--", "a.jpg"].iter().map(Into::into).collect();
+    let restarted = restart_args(argv, Some(library));
+    let launch = craft_nightly::parse_startup(
+        craft_nightly::BuildFlavor::NightlyV1,
+        &crate::profile_root::app_profile_spec(),
+        restarted,
+        &craft_nightly::StartupOptions::new(),
+    )
+    .unwrap();
+    assert!(launch.profile.is_nightly());
+    let rest = launch.passthrough_args_with_launcher_separator();
+    let at = rest.iter().position(|a| a == "--library").unwrap();
+    assert_eq!(rest.get(at + 1).map(std::path::PathBuf::from).as_deref(), Some(library));
+    assert!(!rest.iter().any(|a| a == "a.jpg"));
+}
+
+/// Issue #1337: a GPU loss soon after a GPU-loss restart is not restarted again.
+#[test]
+fn a_gpu_loss_right_after_a_restart_is_not_restarted_again() {
+    use crate::gpu_crash::{RAPID_REPEAT, lost_again_too_soon};
+    assert!(lost_again_too_soon(true, RAPID_REPEAT / 2));
+    assert!(!lost_again_too_soon(true, RAPID_REPEAT * 2));
+    assert!(!lost_again_too_soon(false, RAPID_REPEAT / 2));
+}
+
 /// Issue #136: a GPU init marker left by a crashed launch is reported once and removed.
 #[test]
 fn gpu_crash_marker_is_reported_once() {

@@ -112,12 +112,33 @@ pub(crate) fn lost_device_panic(payload: &(dyn std::any::Any + Send)) -> Option<
 }
 
 /// The arguments for the restart: the options, without the files named at launch (they were
-/// imported already and are not imported again). The library the launch chose (`--library` or a
-/// `catalog.snap` / folder argument, resolved by [`crate::launch::launch_library_choice`]) is
-/// passed as `--library`, so the restart opens the same one.
+/// imported already and are not imported again). The library open when the device was lost (the
+/// launch's choice until a library is open on disk, see `RESTART_LIBRARY` in `main.rs`) is passed
+/// as `--library`, so the restart opens the same one. A Nightly Launcher start's leading
+/// `--launch-profile` / `--profile-root` header, with its values, is kept as it was: the child
+/// parses it again, and without the values it would refuse to start.
 pub(crate) fn restart_args(args: impl IntoIterator<Item = std::ffi::OsString>, library: Option<&std::path::Path>) -> Vec<std::ffi::OsString> {
     let mut kept = Vec::new();
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().peekable();
+    // the Nightly header, verbatim
+    let mut header = false;
+    while let Some(a) = args.peek() {
+        let Some(t) = a.to_str() else { break };
+        if t == "--launch-profile" || t == "--profile-root" {
+            header = true;
+            kept.extend(args.next());
+            kept.extend(args.next());
+        } else if t.starts_with("--launch-profile=") || t.starts_with("--profile-root=") {
+            header = true;
+            kept.extend(args.next());
+        } else {
+            break;
+        }
+    }
+    // after the header's `--` everything is a file
+    if header && args.peek().is_some_and(|a| a.to_str() == Some("--")) {
+        args.by_ref().for_each(drop);
+    }
     while let Some(a) = args.next() {
         match a.to_str() {
             // everything after it is a file
@@ -149,10 +170,20 @@ fn gpu_lost_restart_notice() -> String {
     .to_string()
 }
 
-/// The restarted start: the notice to show. `lost`: the last start left a GPU-lost record, which
-/// together with [`window_gpu::relaunched`] says this start is [`restart_after_gpu_lost`]'s.
-pub(crate) fn gpu_lost_restart_check(lost: bool) -> Option<String> {
-    (lost && window_gpu::relaunched()).then(gpu_lost_restart_notice)
+/// The restarted start: the notice to show. [`restart_after_gpu_lost`] marks its child in the
+/// environment, so the notice does not depend on the GPU-lost record having been written.
+pub(crate) fn gpu_lost_restart_check() -> Option<String> {
+    window_gpu::relaunched_after_gpu_lost().then(gpu_lost_restart_notice)
+}
+
+/// A GPU loss this soon after a GPU-loss restart is not restarted again: the device dies as fast
+/// as it comes up, and the dialog is the better ending.
+pub(crate) const RAPID_REPEAT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The window lost its GPU again right after a restart that was itself made for a lost GPU.
+/// `running_for`: how long this process has run.
+pub(crate) fn lost_again_too_soon(restarted_after_loss: bool, running_for: std::time::Duration) -> bool {
+    restarted_after_loss && running_for < RAPID_REPEAT
 }
 
 /// Start LightCraft again after the window stopped on a lost GPU device, through the same
