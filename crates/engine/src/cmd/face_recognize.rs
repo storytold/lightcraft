@@ -128,7 +128,8 @@ fn rect_param(p: &Value, c: &str) -> Result<lightcraft_geom::Rect> {
 
 /// `faces.add {id?, rect, name?}`: draw one face region by hand, as one undo step. `rect` is `[x, y, w, h]` (or
 /// `{x0, y0, x1, y1}`), normalized 0..1 in the photo's upright frame, and must lie wholly inside it with each side
-/// longer than [`MIN_FACE_SIDE`]: a box outside the photo or too small is refused, never clamped. A box that is the
+/// longer than [`MIN_FACE_SIDE`] (by more than [`BOX_TOLERANCE`], so a side at the floor is refused whatever the float
+/// rounding of its corners): a box outside the photo or too small is refused, never clamped. A box that is the
 /// same (see [`same_box`]) as an existing face's is refused too. `name` is optional (see [`name_param`]); a drawn
 /// face carries no detected marker.
 fn add_face(s: &mut Session, p: &Value) -> Result<Value> {
@@ -138,7 +139,7 @@ fn add_face(s: &mut Session, p: &Value) -> Result<Value> {
     if rect.x0 < 0.0 || rect.y0 < 0.0 || rect.x1 > 1.0 || rect.y1 > 1.0 {
         return Err(bad(C, "`rect` must lie wholly inside the photo (0..1)"));
     }
-    if rect.x1 - rect.x0 <= MIN_FACE_SIDE || rect.y1 - rect.y0 <= MIN_FACE_SIDE {
+    if rect.x1 - rect.x0 <= MIN_FACE_SIDE + BOX_TOLERANCE || rect.y1 - rect.y0 <= MIN_FACE_SIDE + BOX_TOLERANCE {
         return Err(bad(C, format!("`rect` must be wider and taller than {MIN_FACE_SIDE} of the photo")));
     }
     let name = name_param(p, C)?;
