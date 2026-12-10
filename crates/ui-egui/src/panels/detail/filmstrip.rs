@@ -68,11 +68,12 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
     register(ui, "filmstripResize", edge);
     let tallest = crate::state::film_height(crate::state::FILM_HEIGHT_MAX, view_h);
     describe_height_grip(ui, &grip, r.height(), tallest);
-    if grip.hovered() || grip.dragged() {
+    // only the primary button resizes, as only it drags a photo from the strip
+    let resizing = grip.dragged_by(egui::PointerButton::Primary);
+    if grip.hovered() || resizing {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
-    // only the primary button resizes, as only it drags a photo from the strip
-    if grip.dragged_by(egui::PointerButton::Primary) {
+    if resizing {
         app.ui.film_height = crate::state::film_height(r.height() - grip.drag_delta().y, view_h);
     }
     if grip.double_clicked() {
