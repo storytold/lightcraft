@@ -820,14 +820,17 @@ fn a_refused_face_name_confirmation_is_shown() {
 fn a_confirm_button_hands_its_focus_to_the_label() {
     let t = Duration::from_secs(10);
     let (mut h, id) = loupe_with_a_guess([1400.0, 900.0], lightcraft_geom::Rect { x0: 0.3, y0: 0.3, x1: 0.5, y1: 0.6 }, "Ann");
-    // (a press on the ✓ gives it the focus, as a Tab to it would)
-    let r = h.request("ui.clickWidget", json!({"id": "regionConfirm:0"}), t);
-    assert_eq!(r["ok"], true, "{r}");
+    // the keyboard focus is on the ✓ (as a Tab to it would leave it), and Enter presses it
+    let (check, label) = (egui::Id::unique("regionConfirm:0"), egui::Id::unique("regionLabel:0"));
+    craft::ui::runtime::focus::request(&h.view.ctx, craft::ui::runtime::focus::FocusTarget::Id(check));
     h.step();
+    h.step();
+    assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(check), "the ✓ has the focus before it is pressed");
+    h.request("ui.key", json!({"key": "Enter"}), t);
     h.step();
     h.step();
     assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions[0].name.as_deref(), Some("Ann"));
-    assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(egui::Id::unique("regionLabel:0")), "the label has the focus");
+    assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(label), "the label has the focus");
 }
 
 /// A guessed name wider than the loupe is cut short so its ✓ stays in view, and the ✓ still gives the whole name.

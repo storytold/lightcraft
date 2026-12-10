@@ -438,10 +438,12 @@ pub(super) fn region_overlay(
         }
         p.galley(label.min + pad, galley, color);
         let check = confirm.as_ref().map(|_| confirm_button(label, pad));
+        let mut label_stop = None;
         if is_face && live.is_none() {
             // a click on the label opens the name box, filled with the name or the guess (the ✓ is its own button)
             let text_part = check.map_or(label, |c| Rect::from_min_max(label.min, pos2(c.left() - 2.0, label.bottom())));
             let resp = Hit::new(&format!("regionLabel:{index}"), crate::i18n::tr("Click to name this face")).show_at(ui, text_part);
+            label_stop = Some(resp.id);
             if resp.on_hover_text(crate::i18n::tr("Click to name this face")).clicked() {
                 let start = r.name.clone().or_else(|| hint.and_then(|h| h.suggestion.as_ref().map(|(n, _)| n.clone()))).unwrap_or_default();
                 *editing = Some(crate::state::NameEdit { photo: photo.id.0, index, text: start, fresh: true });
@@ -463,9 +465,8 @@ pub(super) fn region_overlay(
             if resp.on_hover_text(says).clicked() {
                 // the ✓ goes with the guess it confirms: a keyboard user's focus moves to the face's label, which now
                 // carries the name, instead of being lost
-                if had_focus {
-                    let label_id = egui::Id::unique(format!("regionLabel:{index}"));
-                    ui.memory_mut(|m| m.request_focus(label_id));
+                if let (true, Some(stop)) = (had_focus, label_stop) {
+                    craft::ui::runtime::focus::request(ui.ctx(), craft::ui::runtime::focus::FocusTarget::Id(stop));
                 }
                 edit = Some(RegionEdit::Name(index, who));
             }
