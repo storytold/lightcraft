@@ -67,7 +67,22 @@ clean control registers all three frames.
 reference. Auto Align: features on exposure-normalised luminance, RANSAC translation / similarity /
 homography (the simplest model that explains ≥ 97 % of the matches). Frames are resampled with Lanczos-3, held to
 the range of their 4 × 4 neighbours so edges don't ring (`lightcraft_raster::sample`); bilinear lost a third of the
-finest detail. Exposure ratios are measured
+finest detail. JPEG and other display-referred brackets (integer-coded files no brighter than white; an HDR AVIF,
+PQ or HLG, decodes above 1.0 and is not one) carry the camera's tone curve, which the codecs don't undo: when every
+frame has an exposure time and they are not all within 0.1 EV of the first, the curve is recovered from the bracket
+itself (Debevec & Malik 1997, `response.rs`: thousands of flat sample pixels, their radiances eliminated from the
+normal equations, one curve per channel) and undone before anything below, through a 4,096-point table per channel.
+The fit runs on the frames box-filtered to at most 1,024 px, the size the dialog's preview runs at, so the preview
+and the final merge decide alike. All three channels are scaled at the middle level, which keeps the value the sRGB
+curve gives it: the top level carries no data, and scaling each channel by its own gave neutral greys a cast. The
+mid-tones keep the brightness the linear assumption gave them; the rest of the range moves with the curve. The
+curve is used only when there are at least 1,000 samples, they cover at least a quarter of the 256 levels in each
+channel, and it leaves less than half the squared residual the linear assumption does (a ratio below 0.5). Both
+residuals are taken with each frame's exposure moved by up to a third of a stop to fit that curve best, so nominal
+EXIF values (1/60 s for 1/64 s) don't count against the linear assumption alone. A bracket that fails any of these
+tests, or one without exposure times, is taken as linear, as before; the merge's info says which (`responseCurve`)
+and why (`linearReason`), and the dialog says so under the preview. An HDR panorama's brackets get one curve fitted
+from all of them, or all stay linear, so neighbouring positions don't differ in tone. Exposure ratios are measured
 (median log ratio of well-exposed pixels between brightness neighbours), EXIF is the fallback.
 Radiance is a weighted mean in linear light, weight `k · (1 − smoothstep(0.8·clip, 0.96·clip, max
 channel within 1 px))`: a pixel next to clipped photosites was demosaiced from them and reads low in the clipped
@@ -120,7 +135,12 @@ RGB space.
   360° wrap-around; flat (translating-camera) scans are fitted with the rotation model. Panoramas and HDR
   panoramas carry no lens corrections, nor does an HDR whose frames don't share an orientation (they are turned
   before merging).
-- No camera response calibration for JPEG brackets (sRGB decoding is taken as linear light).
+- JPEG brackets without EXIF exposure times, and those whose curve can't be recovered (exposures all within 0.1 EV,
+  fewer than 1,000 samples, too few distinct levels as in a bracket of flat patches, or a fit that leaves half or
+  more of the linear assumption's residual, even when that is better than linear), are taken as linear light once
+  the file's transfer function is undone; the recovered curve is one per channel for the whole bracket (for the
+  whole set in an HDR panorama). Exposure times are corrected by up to a third of a stop only for the gain test: the
+  fit itself takes them as EXIF gives them, so their errors can still bend the curve slightly.
 - AI Denoise doesn't run on merged DNGs (they are linear RGB; the denoiser takes Bayer raws), unlike Lightroom's.
 - Boundary Warp is a separable stretch, not a content-preserving mesh warp; Fill Edges is diffusion,
   not patch synthesis.

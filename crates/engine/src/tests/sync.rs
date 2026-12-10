@@ -252,6 +252,21 @@ fn library(dir: &Scratch) -> Session {
     s
 }
 
+#[test]
+fn scan_reports_an_original_replaced_at_its_path() {
+    let dir = Scratch::new("replaced-original");
+    let mut s = library(&dir);
+    let folder = dir.path("trip");
+    let file = dir.path("trip/a.png");
+    assert!(paths(&scan(&mut s, &folder), "changed").is_empty());
+    let image = lightcraft_raster::Rgba8::new(64, 48);
+    let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&image), &Default::default()).unwrap();
+    std::fs::write(&file, bytes).unwrap();
+    let changes = scan(&mut s, &folder);
+    assert_eq!(paths(&changes, "changed"), [file]);
+    assert!(paths(&changes, "new").is_empty() && paths(&changes, "missing").is_empty());
+}
+
 fn paths(v: &Value, key: &str) -> Vec<String> {
     let mut out: Vec<String> = v[key].as_array().unwrap().iter().map(|c| c["path"].as_str().unwrap().to_string()).collect();
     out.sort();
