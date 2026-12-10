@@ -81,8 +81,7 @@ pub(super) fn collect_pairs(sensor: &Rgb32f, reference: &Rgb32f, min_chroma: f32
         if (0.015..=1.0).contains(&y) {
             bright.push((input.map(f64::from), output.map(f64::from)));
         }
-        let floors = if dark { DARK_FLOOR } else { (0.015, 0.004) };
-        if !colour_pair_above(*input, *output, floors) {
+        if !colour_pair_for(*input, *output, dark) {
             continue;
         }
         let min = output.iter().copied().fold(f32::INFINITY, f32::min);
@@ -96,6 +95,12 @@ pub(super) fn collect_pairs(sensor: &Rgb32f, reference: &Rgb32f, min_chroma: f32
 /// The original colour-pair eligibility, also used to preserve its held-out split in tone fitting.
 pub(super) fn colour_pair(input: [f32; 3], output: [f32; 3]) -> bool {
     colour_pair_above(input, output, (0.015, 0.004))
+}
+
+/// Colour-pair eligibility matching [`collect_pairs`]: uses [`DARK_FLOOR`] when `dark` is set
+/// (DNG tone fits) and [`colour_pair`] otherwise.
+fn colour_pair_for(input: [f32; 3], output: [f32; 3], dark: bool) -> bool {
+    if dark { colour_pair_above(input, output, DARK_FLOOR) } else { colour_pair(input, output) }
 }
 
 /// [`colour_pair`] with its lowest preview luminance and channel value given (`floors`: the usual 0.015 and 0.004, or
@@ -116,6 +121,7 @@ pub(super) fn fit_tone_with_shadows(
     sensor: &Rgb32f,
     reference: &Rgb32f,
     edge_limit: Option<f32>,
+    dark_pairs: bool,
     colour: impl Fn([f64; 3]) -> [f64; 3],
 ) -> Option<CameraTone> {
     let luminances = |x: [f64; 3], y: [f64; 3]| (luma(colour(x).map(|v| v.max(0.0))), luma(y));
@@ -134,9 +140,10 @@ pub(super) fn fit_tone_with_shadows(
         {
             continue;
         }
-        // A colour holdout must never enter tone training just because the wider sample set
-        // changes its index. Split the extra samples separately, keeping every colour index.
-        let index = if colour_pair(*input, *output) { &mut colour_index } else { &mut extra_index };
+        // Keep the split of `pairs` intact (whether collected with the usual floor or `DARK_FLOOR`
+        // for DNGs): a pixel held out of `original` must never enter tone training, and a pixel
+        // that trained `original` must never enter the dark holdout.
+        let index = if colour_pair_for(*input, *output, dark_pairs) { &mut colour_index } else { &mut extra_index };
         let held = *index % 3 == 0;
         *index += 1;
         let (x, y) = luminances(input.map(f64::from), output.map(f64::from));
@@ -348,7 +355,7 @@ fn fit_pairs_on(
             let p = matrix.apply(x);
             correction.as_ref().map_or(p, |c| c.apply(p.map(|v| v as f32)).map(f64::from))
         };
-        let Some(curve) = fit_tone_with_shadows(tone_fit, &pairs, sensor, reference, edge_limit, colour) else { continue };
+        let Some(curve) = fit_tone_with_shadows(tone_fit, &pairs, sensor, reference, edge_limit, dark, colour) else { continue };
         let mut look = CameraLook { matrix, tone: curve, hue_sat: hue_sat.clone() };
         if let Some(tone) = fit_chroma(&bright, &look) {
             look.tone = tone;
@@ -493,7 +500,7 @@ fn fit_partial_on(sensor: &Rgb32f, reference: &Rgb32f, edge_limit: Option<f32>, 
         })),
         None => Mat3::IDENTITY,
     };
-    let tone = fit_tone_with_shadows(ToneFit::Quantile, &pairs, sensor, reference, edge_limit, |x| matrix.apply(x))?;
+    let tone = fit_tone_with_shadows(ToneFit::Quantile, &pairs, sensor, reference, edge_limit, false, |x| matrix.apply(x))?;
     let mut look = CameraLook { matrix, tone, hue_sat: None };
     if let Some(tone) = fit_chroma(&bright, &look) {
         look.tone = tone;

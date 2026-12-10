@@ -201,7 +201,7 @@ fn fit_tone_only_pairs(
             raw
         }
     } else {
-        fit_tone_with_shadows(ToneFit::Quantile, pairs, sensor, reference, edge_limit, coloured)?
+        fit_tone_with_shadows(ToneFit::Quantile, pairs, sensor, reference, edge_limit, false, coloured)?
     };
     let look = CameraLook { matrix, tone, hue_sat: hue_sat.clone() };
     if !highlights_hold(&look.tone, highlights, coloured) {

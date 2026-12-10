@@ -103,10 +103,10 @@ use tone::{HighlightCheck, ToneFit, extend_toe, fit_tone, fit_tone_conditional, 
 /// 30: the bundled NIKON D780, D750 and D90 profiles.
 /// 31: the conditional-median tone fallback is refused when its pooling holds more than half a stop of the scene at
 /// one level (`tone::MAX_POOLED_STOPS`).
-/// 33: continue convex shadow toes below `knot[0]` (`extend_toe`), include dark shadow samples in
-/// `assets/camera-tone/sony-dro-off.json`, and prepend lower DRO-off toe knots in `dro_off`.
 /// 32: a look fitted to the camera JPEG is fitted and rendered at unit gain, without the file's baseline exposure on
 /// it (a Fujifilm RAF's `RawExposureBias`, +0.72 EV on an X-T50), so the fit keeps the brightest unclipped pixels.
+/// 33: continue convex shadow toes below `knot[0]` (`extend_toe`), include dark shadow samples in
+/// `assets/camera-tone/sony-dro-off.json`, and prepend lower DRO-off toe knots in `dro_off`.
 pub const LOOK_VERSION: u32 = 33;
 
 #[derive(Clone, Debug)]

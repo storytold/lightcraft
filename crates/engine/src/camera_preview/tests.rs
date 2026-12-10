@@ -102,7 +102,7 @@ fn colour_holdouts_stay_out_of_the_wider_tone_training() {
     let (sensor, reference) = steep_toe_scene();
     let fit = |reference: &Rgb32f| {
         let (pairs, _) = collect_pairs(&sensor, reference, 0.005, None, false).unwrap();
-        fit_tone_with_shadows(ToneFit::Quantile, &pairs, &sensor, reference, None, |x| x).unwrap()
+        fit_tone_with_shadows(ToneFit::Quantile, &pairs, &sensor, reference, None, false, |x| x).unwrap()
     };
     let expected = fit(&reference);
     let mut changed = reference.clone();
@@ -181,7 +181,7 @@ fn camera_toe_requires_lower_independent_dark_error() {
             held.iter().map(|(x, y)| (f64::from(tone.apply(luma(*x) as f32)).powf(1.0 / 2.2) - luma(*y).powf(1.0 / 2.2)).powi(2)).sum::<f64>()
         };
         assert_ne!(candidate, original);
-        let selected = fit_tone_with_shadows(ToneFit::Quantile, &pairs, &sensor, &reference, None, |x| x).unwrap();
+        let selected = fit_tone_with_shadows(ToneFit::Quantile, &pairs, &sensor, &reference, None, false, |x| x).unwrap();
         if holdout_matches_original {
             assert!(error(&candidate) > error(&original) + 0.1);
             assert_eq!(selected, original, "a correlated but misleading training set must keep the original curve");
@@ -4709,7 +4709,7 @@ fn toe_extrapolation_keeps_the_unextended_fit_when_held_out_shadows_disagree() {
         }
     }
     let (pairs, _) = collect_pairs(&sensor, &reference, f32::NEG_INFINITY, None, false).unwrap();
-    let selected = fit_tone_with_shadows(ToneFit::Quantile, &pairs, &sensor, &reference, None, |x| x).unwrap();
+    let selected = fit_tone_with_shadows(ToneFit::Quantile, &pairs, &sensor, &reference, None, false, |x| x).unwrap();
     let extended = extend_toe(&selected);
     assert_ne!(extended, selected, "unconstrained extend_toe would bend the curve below knot[0]");
     assert!(
@@ -4815,5 +4815,46 @@ fn profile_tone_toe_extension_follows_independent_dark_samples() {
         (fallback.apply(0.008) - target_008).abs() < (raw_chord_at_008 - target_008).abs() * 0.5,
         "fallback extension must move closer to the convex toe at 0.008: got {} vs target {target_008}",
         fallback.apply(0.008)
+    );
+}
+
+#[test]
+fn dng_dark_pairs_keep_their_independent_holdout_split_for_toe_extension() {
+    // Repeat [C, D0, C, D1, C, D2] blocks where C passes `colour_pair` (>= 0.015) and D passes
+    // only `DARK_FLOOR` (0.004..0.015). With `dark_pairs = true`, D0 (index 6k+1) and D2 (6k+5)
+    // train `original`, while D1 (6k+3) is held out. D0/D2 are convex while the true held-out D1
+    // pixels are linear: the holdout check must use D1 (keeping the unextended fit), not D0.
+    let mut sensor = Rgb32f::new(96, 96);
+    let mut reference = sensor.clone();
+    let mut c_index = 0usize;
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        if i < 288 && i % 2 == 1 {
+            let block = i / 6;
+            let pos = i % 6;
+            let x = 0.008 + (block as f32 / 47.0) * 0.006;
+            let y = if pos == 3 { x } else { 0.016 * (x / 0.016).powf(1.8) };
+            *src = [x; 3];
+            *dst = [y; 3];
+            assert!(!colour_pair(*src, *dst));
+        } else {
+            let t = ((c_index * 7919) % 9072) as f32 / 9071.0;
+            c_index += 1;
+            let x = 0.016 + t * 0.40;
+            let y = (0.016 * (x / 0.016).powf(1.8)).min(0.84);
+            *src = [x; 3];
+            *dst = [y; 3];
+            assert!(colour_pair(*src, *dst));
+        }
+    }
+    let (pairs, _) = collect_pairs(&sensor, &reference, f32::NEG_INFINITY, None, true).unwrap();
+    assert_eq!(pairs.len(), sensor.data.len());
+    let selected = fit_tone_with_shadows(ToneFit::Quantile, &pairs, &sensor, &reference, None, true, |x| x).unwrap();
+    let extended = extend_toe(&selected);
+    assert_ne!(extended, selected, "unconstrained extend_toe would bend the curve below knot[0]");
+    assert!(
+        (selected.apply(0.010) - 0.010).abs() < (extended.apply(0.010) - 0.010).abs() * 0.5,
+        "true held-out D1 pixels (y = x) must reject convex toe extension at 0.010: selected {} vs extended {}",
+        selected.apply(0.010),
+        extended.apply(0.010)
     );
 }
