@@ -2368,11 +2368,31 @@ fn a_long_name_alone_does_not_make_the_sidebar_scroll() {
 #[test]
 fn the_selection_bar_spans_the_row() {
     let deep = "/a/b/c/d/e/f/g/h/i/j/k/l/m";
-    // (tall enough for the whole chain: Recently Deleted is above it now)
-    let mut h = folders_app_sized(&[&format!("{deep}/x/1.jpg"), &format!("{deep}/y/2.jpg")], [1400.0, 1000.0]);
-    click(&mut h, "source:libfolder:/a/b/c/d/e/f/g/h/i/j/k/l");
+    // Keep host-discovered Local places from changing how much of the deep row is on screen.
+    let services = Services { png: None, local_places: Some(Vec::new()), ..Default::default() };
+    let mut h = folders_app_with_services(&[&format!("{deep}/x/1.jpg"), &format!("{deep}/y/2.jpg")], [1400.0, 1000.0], services);
+    let chosen = "/a/b/c/d/e/f/g/h/i/j/k/l";
+    // Reveal the row before measuring selection width; fonts can place it at the viewport edge.
+    h.app.ui.reveal_folder = Some(chosen.to_owned());
+    h.step();
+    h.step();
     let panel = widget(&h, "panel:left_panel");
-    let bar = widget(&h, "highlight:libfolder:/a/b/c/d/e/f/g/h/i/j/k/l");
+    let row = widget(&h, &format!("source:libfolder:{chosen}"));
+    let toggle = widget(&h, &format!("libraryFolderToggle:{chosen}"));
+    assert!(row.height() + 0.5 >= toggle.height(), "revealed row {row:?}, disclosure {toggle:?}");
+    let (clip, pinned) = h.view.ctx.data(|d| {
+        (
+            d.get_temp::<egui::Rect>(egui::Id::unique("left-scroll-test-clip")),
+            d.get_temp::<Option<egui::Rect>>(egui::Id::unique("left-pinned-rect")).flatten(),
+        )
+    });
+    let clip = clip.expect("the sidebar scroll viewport was drawn");
+    let visible_top = pinned.map_or(clip.top(), |header| clip.top().max(header.bottom()));
+    assert!(row.top() >= visible_top - 0.5 && row.bottom() <= clip.bottom() + 0.5, "row {row:?}, viewport {clip:?}, pinned header {pinned:?}");
+    assert!(panel.contains(row.center()) && !toggle.contains(row.center()), "row {row:?}, panel {panel:?}, disclosure {toggle:?}");
+    click(&mut h, &format!("source:libfolder:{chosen}"));
+    assert_eq!(h.app.session.library_folder.as_deref(), Some(chosen), "click must select the folder (row {row:?}, disclosure {toggle:?})");
+    let bar = widget(&h, &format!("highlight:libfolder:{chosen}"));
     let all = widget(&h, "source:all");
     assert!(bar.left() >= panel.left() - 0.5, "the bar {bar:?} starts at the panel {panel:?}");
     assert!((bar.width() - all.width()).abs() < 1.0, "the bar {bar:?} is as wide as the other rows {all:?}");
@@ -2840,6 +2860,154 @@ fn deleting_a_photo_asks_first_from_the_key_the_menu_and_the_right_click_menu() 
     assert!(deleted(&h));
 }
 
+/// In Recently Deleted, the Delete key deletes the selected photos permanently, as the menus' Delete
+/// Permanently does there, with "Confirm before moving photos to Recently Deleted" on or off. It used
+/// to ask to move them to Recently Deleted, where they already were, and then do nothing (#4425).
+/// One Undo brings them back. A selection that holds a photo of the library too, with Recently Deleted
+/// or another view on screen, is moved as anywhere else: nothing of it is deleted permanently.
+#[test]
+fn the_delete_key_in_recently_deleted_deletes_permanently() {
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
+    let all = h.app.session.visible_cloned();
+    let (photos, live) = (all[..3].to_vec(), all[3]);
+    let ids: Vec<u64> = photos.iter().map(|p| p.0).collect();
+    exec(&mut h, "photo.delete", json!({"ids": ids}));
+    exec(&mut h, "library.source", json!({"kind": "recentlyDeleted"}));
+    h.settle(SETTLE);
+    let in_trash = |h: &Headless, i: usize| h.app.session.catalog.photo(photos[i]).is_some_and(|p| p.deleted);
+
+    // (the setting, the photos selected, the one left alone)
+    for (confirm, pair, other) in [(true, [0, 1], 2), (false, [1, 2], 0)] {
+        h.app.ui.settings.confirm_delete = confirm;
+        exec(&mut h, "library.select", json!({"ids": pair.map(|i| ids[i])}));
+        h.request("ui.key", json!({"key": "delete"}), T);
+        h.settle(SETTLE);
+        assert_eq!(h.app.ui.dialog, None, "nothing to confirm (confirm {confirm})");
+        assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains('2')), "a toast says how many (confirm {confirm})");
+        assert!(pair.iter().all(|&i| h.app.session.catalog.photo(photos[i]).is_none()), "deleted permanently (confirm {confirm})");
+        assert!(in_trash(&h, other), "only the selection (confirm {confirm})");
+        assert_eq!(h.app.session.source, lightcraft_engine::LibrarySource::RecentlyDeleted);
+        exec(&mut h, "edit.undo", json!({}));
+        assert!(pair.iter().all(|&i| in_trash(&h, i)), "one Undo brings them back to Recently Deleted (confirm {confirm})");
+    }
+
+    // a photo of the library in the selection, with Recently Deleted or All Photos on screen: Delete
+    // asks to move photos to Recently Deleted as anywhere else, and deletes nothing permanently
+    h.app.ui.settings.confirm_delete = true;
+    for kind in ["recentlyDeleted", "all"] {
+        exec(&mut h, "library.source", json!({"kind": kind}));
+        exec(&mut h, "library.select", json!({"ids": [ids[0], live.0]}));
+        assert_eq!(h.app.session.selected(), vec![photos[0], live], "a mixed selection in {kind}");
+        h.request("ui.key", json!({"key": "delete"}), T);
+        h.settle(SETTLE);
+        assert_eq!(h.app.ui.dialog, Some(crate::state::Dialog::ConfirmDelete { count: 1 }), "the dialog counts only the photo that moves ({kind})");
+        h.request("ui.dialog.cancel", json!({}), T);
+        assert!(in_trash(&h, 0), "the deleted photo stays in Recently Deleted ({kind})");
+        assert!(h.app.session.catalog.photo(live).is_some_and(|p| !p.deleted), "the photo of the library stays ({kind})");
+    }
+}
+
+/// The existing painted HUD toast exposes its text without moving focus or changing the
+/// live node every animation frame, including the count used by Delete Permanently.
+#[test]
+fn toast_has_a_polite_live_region_without_taking_focus() {
+    use egui::accesskit::{Live, Role};
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
+    let ctx = h.view.ctx.clone();
+    ctx.enable_accesskit();
+    h.step();
+    let focus = h.view.accesskit.as_ref().expect("accessibility tree").focus;
+    let message = "Deleted 2 photos permanently";
+    h.app.toast(&ctx, message);
+    let node = |h: &Headless| {
+        let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+        let (id, n) = tree.nodes.iter().find(|(_, n)| n.value() == Some(message)).expect("toast node");
+        assert_eq!(n.role(), Role::Label);
+        assert_eq!(n.live(), Some(Live::Polite));
+        assert_eq!(tree.focus, focus, "the toast does not take keyboard focus");
+        *id
+    };
+    h.step();
+    let first = node(&h);
+    h.step();
+    assert_eq!(node(&h), first, "repainting a toast retains its accessible identity");
+    h.app.toast(&ctx, message);
+    h.step();
+    assert_ne!(node(&h), first, "a second identical message is a new live region");
+}
+
+/// The menus show Delete's key on Delete Permanently only where pressing it would do that: every
+/// selected photo is in Recently Deleted and no tool on screen takes the key (#4425).
+#[test]
+fn delete_permanently_shows_the_key_only_when_it_would_do_that() {
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
+    let all = h.app.session.visible_cloned();
+    let (trashed, live) = (all[0], all[1]);
+    exec(&mut h, "photo.delete", json!({"ids": [trashed.0]}));
+    exec(&mut h, "library.source", json!({"kind": "recentlyDeleted"}));
+    h.settle(SETTLE);
+    let hint = |h: &Headless| -> Option<String> {
+        let bar = crate::menubar::menu_bar(&h.app);
+        let photo = &bar.iter().find(|(t, _)| t == "Photo").expect("Photo menu").1;
+        photo
+            .iter()
+            .find_map(|n| match n {
+                crate::menubar::MenuNode::Item { id, shortcut, .. } if id == "photo.deletePermanently" => Some(shortcut.clone()),
+                _ => None,
+            })
+            .expect("Delete Permanently")
+    };
+
+    exec(&mut h, "library.select", json!({"ids": [trashed.0]}));
+    assert_eq!(hint(&h).as_deref(), Some("Delete"));
+    // a key of the row's own stays on it, also with Delete's unbound
+    let keymap = h.app.ui.settings.keymap.clone();
+    crate::shortcuts::assign(&mut h.app.ui.settings.keymap, "photo.delete", None).unwrap();
+    crate::shortcuts::assign(&mut h.app.ui.settings.keymap, "photo.deletePermanently", Some("Cmd+Shift+Delete")).unwrap();
+    let own = crate::shortcuts::shortcut_of(&h.app.ui.settings.keymap, "photo.deletePermanently").map(str::to_string);
+    assert!(own.is_some());
+    assert_eq!(hint(&h), own);
+    h.app.ui.settings.keymap = keymap;
+    exec(&mut h, "library.select", json!({"ids": [trashed.0, live.0]}));
+    assert_eq!(hint(&h), None, "a photo of the library is selected too");
+
+    exec(&mut h, "library.select", json!({"ids": [trashed.0]}));
+    let r = h.request("ui.set", json!({"view": "detail", "right": "masking"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(hint(&h), None, "Masking takes the key");
+}
+
+/// Outside Recently Deleted, the Delete key leaves photos that are in it already alone: it used to
+/// ask "Move 2 photos to Recently Deleted?" for a selection of only deleted photos, and OK then did
+/// nothing (with the confirmation off it silently did nothing). The Photo menu hides Delete Photo for
+/// them; the key now says where to restore or delete them instead.
+#[test]
+fn the_delete_key_leaves_already_deleted_photos_alone_outside_recently_deleted() {
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
+    let all = h.app.session.visible_cloned();
+    let photos = all[..2].to_vec();
+    let ids: Vec<u64> = photos.iter().map(|p| p.0).collect();
+    exec(&mut h, "photo.delete", json!({"ids": ids}));
+    exec(&mut h, "library.source", json!({"kind": "all"}));
+    h.settle(SETTLE);
+
+    for confirm in [true, false] {
+        h.app.ui.settings.confirm_delete = confirm;
+        h.app.ui.toast = None;
+        exec(&mut h, "library.select", json!({"ids": ids}));
+        assert_eq!(h.app.session.selected(), photos, "the deleted photos are selected (confirm {confirm})");
+        h.request("ui.key", json!({"key": "delete"}), T);
+        h.settle(SETTLE);
+        assert_eq!(h.app.ui.dialog, None, "no move is offered (confirm {confirm})");
+        assert!(h.app.ui.toast.is_some(), "a toast says what to do instead (confirm {confirm})");
+        assert!(
+            photos.iter().all(|p| h.app.session.catalog.photo(*p).is_some_and(|p| p.deleted)),
+            "the photos are still in Recently Deleted (confirm {confirm})"
+        );
+    }
+}
+
 /// New Album's "Include selected photos" (as in Lightroom): on by default; unticked, the new album
 /// starts empty; with nothing selected the option isn't shown, and a folder never has it.
 #[test]
@@ -2955,4 +3123,21 @@ fn the_histogram_clipping_buttons_stay_clear_of_the_hovered_scroll_bar() {
     assert!(high.right() <= bar_left, "the highlight clipping button {high:?} is under the scroll bar (from x = {bar_left})");
     // and the shadow one keeps the same inset from its edge
     assert!(((low.left() - hist.left()) - (hist.right() - high.right())).abs() < 0.5, "{low:?} {high:?} in {hist:?}");
+}
+
+#[test]
+fn kde_recovery_hint_fits_the_visible_sidebar() {
+    let mut h = folders_app(&["/run/user/1000/kio-fuse-test/smb/nas/missing.jpg"]);
+    click(&mut h, "source:missing");
+    h.settle(SETTLE);
+    let (text, clip) = h
+        .view
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) if t.galley.job.text.contains("temporary KDE mount") => Some((t, s.clip_rect)),
+            _ => None,
+        })
+        .expect("missing KDE photo shows recovery guidance");
+    assert!(text.visual_bounding_rect().right() <= clip.right(), "the full hint fits without scrolling sideways");
 }

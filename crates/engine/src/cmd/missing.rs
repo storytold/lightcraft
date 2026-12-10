@@ -128,11 +128,23 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     // the file may differ from the one imported (another export, a raw that decodes now or not):
     // its size, dimensions and preview-only state follow it
     let mut ops = vec![relink_op(id, &abs)];
-    if s.media.file_probe.is_some()
-        && let (Some(Ok(info)), Some(ph)) = (crate::import::probe_paths(s, std::slice::from_ref(&abs)).pop(), s.catalog.photo(id))
-    {
-        ops.extend(crate::cmd::convert::content_op(id, ph, info));
+    let probed = if s.media.file_probe.is_some() { crate::import::probe_paths(s, std::slice::from_ref(&abs)).pop() } else { None };
+    let (content, confirmed) = match (probed, s.catalog.photo(id)) {
+        (Some(Ok(info)), Some(ph)) => {
+            let same = info.content_hash.is_some() && !crate::cmd::convert::file_changed(ph, &info);
+            (crate::cmd::convert::content_op(id, ph, info), same)
+        }
+        _ => (None, false),
+    };
+    // a lens lookup remembered against the old file ([`lightcraft_catalog::Photo::lens_checked`]) says
+    // nothing about the replacement: a later sweep reads it. Only a successful probe that finds the same
+    // content hash (the usual moved-file relink) keeps the stamp; a replacement that could not be read, or
+    // whose content is unknown, has not been shown to match, so its stamp goes too. The photos that refer to
+    // the same file (the original and its copies) were looked up against it as one, so theirs go with it.
+    if !confirmed {
+        ops.extend(crate::cmd::convert::clear_lens_stamps(&s.catalog, [id]));
     }
+    ops.extend(content);
     let op = match <[Op; 1]>::try_from(ops) {
         Ok([op]) => op,
         Err(ops) => Op::Batch { ops },
@@ -273,6 +285,9 @@ pub struct FoundFile {
     pub from: String,
     pub to: String,
     pub by: MatchBy,
+    /// The file's content hash was read and is the one the library recorded. Without it (same name and size
+    /// only) the file is not known to be the same, and relinking it drops the photo's remembered lens miss.
+    pub verified: bool,
 }
 
 /// A missing photo with several look-alike files (same name and size, no hash to tell them
@@ -294,10 +309,11 @@ pub struct FindPlan {
 }
 
 impl FindPlan {
-    /// `{found: [{id, from, to, by}], missing, ambiguous: [{id, from, candidates}]}` — the
+    /// `{found: [{id, from, to, by, verified}], missing, ambiguous: [{id, from, candidates}]}` — the
     /// command's result, and what `library.findMissing {found, …}` takes back.
     pub fn to_json(&self) -> Value {
-        let found: Vec<Value> = self.found.iter().map(|f| json!({"id": f.id.0, "from": f.from, "to": f.to, "by": f.by.as_str()})).collect();
+        let found: Vec<Value> =
+            self.found.iter().map(|f| json!({"id": f.id.0, "from": f.from, "to": f.to, "by": f.by.as_str(), "verified": f.verified})).collect();
         let ambiguous: Vec<Value> = self.ambiguous.iter().map(|a| json!({"id": a.id.0, "from": a.from, "candidates": a.candidates})).collect();
         json!({"found": found, "missing": self.missing, "ambiguous": ambiguous})
     }
@@ -314,6 +330,8 @@ impl FindPlan {
                     from: str_param(f, "from")?.to_string(),
                     to: str_param(f, "to")?.to_string(),
                     by,
+                    // (not said: not known to be the same file)
+                    verified: f.get("verified").and_then(Value::as_bool).unwrap_or(false),
                 })
             })
             .collect();
@@ -393,6 +411,8 @@ pub fn plan_find_missing(candidates: &[FindCandidate], folder: &str) -> std::res
         // 1. same name and size, confirmed by the content hash
         let mut hit: Option<(String, MatchBy)> =
             hash.and_then(|h| named.iter().find(|f| hash_of(f).as_deref() == Some(h))).map(|f| (f.to_string(), MatchBy::Name));
+        // (1 and 2 read the file's content and found the library's)
+        let mut verified = hit.is_some();
         // 2. renamed: same content, and same size when one is on record
         if hit.is_none()
             && let Some(h) = hash
@@ -414,6 +434,7 @@ pub fn plan_find_missing(candidates: &[FindCandidate], folder: &str) -> std::res
             } else {
                 hit = files.iter().find(|f| !used.contains(*f) && hash_of(f).as_deref() == Some(h)).map(|f| (f.clone(), MatchBy::Content));
             }
+            verified = hit.is_some();
         }
         // 3. same name and size only (no hash, or the file was edited in place): one candidate
         //    is taken, several are ambiguous and skipped rather than guessed
@@ -429,7 +450,7 @@ pub fn plan_find_missing(candidates: &[FindCandidate], folder: &str) -> std::res
         }
         let Some((path, by)) = hit else { continue };
         used.insert(path.clone());
-        plan.found.push(FoundFile { id: c.id, from: c.path.clone(), to: path, by });
+        plan.found.push(FoundFile { id: c.id, from: c.path.clone(), to: path, by, verified });
     }
     plan.missing = lost.len() - plan.found.len();
     Ok(plan)
@@ -462,7 +483,11 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
     // ambiguous photos relinked meanwhile aren't missing any more
     missing = missing.saturating_sub(planned - ambiguous.len());
     if !found.is_empty() {
-        s.commit("Find Missing Photos", Op::Batch { ops: found.iter().map(|f| relink_op(f.id, &f.to)).collect() })?;
+        let mut ops: Vec<Op> = found.iter().map(|f| relink_op(f.id, &f.to)).collect();
+        // a file found by name and size alone is not known to be the one a lens lookup remembered finding nothing
+        // in ([`lightcraft_catalog::Photo::lens_checked`]): the photos that refer to it are looked up again
+        ops.extend(crate::cmd::convert::clear_lens_stamps(&s.catalog, found.iter().filter(|f| !f.verified).map(|f| f.id)));
+        s.commit("Find Missing Photos", Op::Batch { ops })?;
         for f in &found {
             s.media.forget(f.id);
         }
@@ -502,7 +527,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Missing Photos",
             [],
             None,
-            "{folder} — relink every missing photo whose file is somewhere in the folder: same name and size (and content, when the library knows its hash), or — renamed — same size and content; or {found, missing, ambiguous} — relink what a search already found (the app searches on a worker thread; photos relinked meanwhile and files now in use are skipped) → {found: [{id, from, to, by: name|content}], missing, ambiguous: [{id, from, candidates}] (several same-name candidates and no hash to tell them apart: skipped)}",
+            "{folder} — relink every missing photo whose file is somewhere in the folder: same name and size (and content, when the library knows its hash), or — renamed — same size and content; or {found, missing, ambiguous} — relink what a search already found (the app searches on a worker thread; photos relinked meanwhile and files now in use are skipped) → {found: [{id, from, to, by: name|content, verified: the content hash matched}], missing, ambiguous: [{id, from, candidates}] (several same-name candidates and no hash to tell them apart: skipped)}",
             always,
             find_missing
         ),
