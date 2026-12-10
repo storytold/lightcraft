@@ -50,7 +50,36 @@ pub struct RenderJob {
     pub ai_defringe: Option<crate::aidefringe::ForRender>,
     /// A bounded diagnostic at a Tone Curve input, never a cached photo render.
     pub curve_input: Option<lightcraft_pipeline::curve_input::CurveInput>,
+    /// Set for a grid thumbnail: when this says the job's original is online only ([`crate::cloud_files`]), only a
+    /// picture already kept (the thumbnail cache) may answer the job and the original is never read, since reading it
+    /// makes the cloud client download it ([`crate::Session::thumb_job`]). It is asked on the worker, and only
+    /// when no picture is kept, so the grid's thread never looks at a file.
+    pub cache_only: Option<CacheOnly>,
 }
+
+/// Whether the file at a path is online only ([`crate::cloud_files::path_is_placeholder`]).
+pub type OnlineOnlyCheck = fn(&std::path::Path) -> bool;
+
+/// What a grid thumbnail job needs to leave an online-only original unread ([`RenderJob::cache_only`]).
+#[derive(Clone, Copy)]
+pub struct CacheOnly {
+    /// Whether the original is online only.
+    pub check: OnlineOnlyCheck,
+    /// The job's key in the thumbnail cache at the largest size, which Build Previews keeps: shrunk, it answers a
+    /// job for a smaller size whose own picture is not kept.
+    pub larger: Option<Hash128>,
+}
+
+impl CacheOnly {
+    /// The picture kept at the larger size, shrunk to `edge`.
+    pub fn kept_larger(&self, cache: &PreviewCache, edge: usize) -> Option<Rgba8> {
+        let img = cache.get(self.larger?)?;
+        fit_cached(&img, edge, edge)
+    }
+}
+
+/// Why a [`RenderJob::cache_only`] job without a kept picture has none.
+pub const ONLINE_ONLY: &str = "the original is online only; it isn't downloaded for a thumbnail";
 
 /// `img` shrunk to fit `max_w × max_h` with a Lanczos filter (see [`RenderJob::display_fit`]).
 pub fn fit_for_display(img: &Rgba8, max_w: usize, max_h: usize) -> Rgba8 {
@@ -343,6 +372,17 @@ impl RenderJob {
                 frame: None,
                 slide_photo: None,
             };
+        }
+        if let (Some(only), lightcraft_catalog::Source::File { path }) = (self.cache_only, &self.origin)
+            && (only.check)(std::path::Path::new(path))
+        {
+            if let Some((cache, _)) = &self.cache
+                && let Some(image) = only.kept_larger(cache, self.request.max_w.max(self.request.max_h))
+            {
+                let histogram = Histogram::of_srgb8(&image);
+                return RenderResult { rendered: Ok(Rendered { image, histogram, deep: None }), ..self.failed(String::new()) };
+            }
+            return self.failed(ONLINE_ONLY.to_string());
         }
         // a face tile of an unedited raw: cut from the camera's embedded preview when it is big enough
         // (the sensor data is never read for it), else rendered from `source` below

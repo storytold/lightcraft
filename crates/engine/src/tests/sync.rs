@@ -13,6 +13,9 @@
 //! * Synchronizing imports the new files; it removes missing photos (to Recently Deleted) and
 //!   reads metadata updates only when asked. Whatever it does is one undo step.
 //! * Only a folder of the library can be synchronized, never the whole startup disk.
+//! * Given a library made inside a folder of photos (its catalog beside the photo folders), files
+//!   added to those folders are new like anywhere else; the library's own data folders (its
+//!   thumbnail cache, the photos copied into it) are never taken for new photos.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -136,6 +139,109 @@ fn resizing_a_user_region_refreshes_the_saved_scan() {
     sync_after_region_edit_matches_a_fresh_scan(false);
 }
 
+/// A photo whose sidecar holds a named face and a box the detector made, both read at import, with the sidecar newer than
+/// the library's last word on the photo. Returns the session, the photo's id and the folder.
+fn detector_region_library(dir: &Scratch) -> (Session, lightcraft_catalog::PhotoId, String) {
+    write_png(&dir.path("portraits/a.png"), 1);
+    let text = format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/" xmlns:stArea="http://ns.adobe.com/xmp/sType/Area#">
+ <mwg-rs:Regions><rdf:Description><mwg-rs:RegionList><rdf:Bag>
+  <rdf:li><rdf:Description mwg-rs:Name="Ann" mwg-rs:Type="Face">
+   <mwg-rs:Area stArea:x="0.5" stArea:y="0.5" stArea:w="0.3" stArea:h="0.4" stArea:unit="normalized"/>
+  </rdf:Description></rdf:li>
+  <rdf:li><rdf:Description mwg-rs:Type="Face">
+   <mwg-rs:Description>{}test detector</mwg-rs:Description>
+   <mwg-rs:Area stArea:x="0.2" stArea:y="0.2" stArea:w="0.2" stArea:h="0.2" stArea:unit="normalized"/>
+  </rdf:Description></rdf:li>
+ </rdf:Bag></mwg-rs:RegionList></rdf:Description></mwg-rs:Regions>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#,
+        crate::cmd::face_detect::MARK
+    );
+    let xmp = dir.path("portraits/a.xmp");
+    std::fs::write(&xmp, text).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": false})).unwrap();
+    s.execute("library.import", &json!({"paths": [dir.path("portraits")]})).unwrap();
+    // (a minute ahead, so it is newer than the import whatever the clock's resolution)
+    std::fs::File::options().write(true).open(&xmp).unwrap().set_modified(SystemTime::now() + Duration::from_secs(60)).unwrap();
+    let id = s.active().unwrap();
+    let regions = &s.catalog.photo(id).unwrap().meta.regions;
+    assert_eq!(regions.len(), 2, "the sidecar's two regions are read");
+    assert!(!crate::cmd::face_detect::detector_made(&regions[0]) && crate::cmd::face_detect::detector_made(&regions[1]), "{regions:?}");
+    (s, id, dir.path("portraits"))
+}
+
+/// Synchronizing from the saved scan reads what a fresh scan would find.
+fn assert_saved_scan_agrees_with_a_fresh_one(s: &mut Session, folder: &str, news: bool) {
+    let fresh = crate::sync::scan(s, folder, false).unwrap();
+    assert_eq!(!fresh.metadata.is_empty(), news, "the sidecar's regions are news exactly when the catalog's differ");
+    let synced = s.execute("folder.synchronize", &json!({"path": folder, "readMetadata": true})).unwrap();
+    assert_eq!(synced["read"].as_u64(), Some(fresh.metadata.len() as u64), "{synced}");
+}
+
+#[test]
+fn removing_a_detected_region_refreshes_the_saved_scan() {
+    let dir = Scratch::new("detector-remove");
+    let (mut s, id, folder) = detector_region_library(&dir);
+    assert!(paths(&scan(&mut s, &folder), "metadata").is_empty(), "matching regions are not news");
+    s.execute("photo.removeRegion", &json!({"id": id.0, "index": 1})).unwrap();
+    assert_saved_scan_agrees_with_a_fresh_one(&mut s, &folder, true);
+}
+
+#[test]
+fn resizing_a_detected_region_refreshes_the_saved_scan() {
+    let dir = Scratch::new("detector-resize");
+    let (mut s, id, folder) = detector_region_library(&dir);
+    assert!(paths(&scan(&mut s, &folder), "metadata").is_empty(), "matching regions are not news");
+    s.execute("photo.setRegion", &json!({"id": id.0, "index": 1, "rect": {"x0": 0.1, "y0": 0.1, "x1": 0.4, "y1": 0.4}})).unwrap();
+    assert_saved_scan_agrees_with_a_fresh_one(&mut s, &folder, true);
+}
+
+#[test]
+fn undoing_a_detected_region_edit_refreshes_the_saved_scan() {
+    let dir = Scratch::new("detector-undo");
+    let (mut s, id, folder) = detector_region_library(&dir);
+    s.execute("photo.removeRegion", &json!({"id": id.0, "index": 1})).unwrap();
+    assert!(!paths(&scan(&mut s, &folder), "metadata").is_empty(), "the removed box is news to the library");
+    s.undo_step().unwrap();
+    assert_saved_scan_agrees_with_a_fresh_one(&mut s, &folder, false);
+}
+
+#[test]
+fn detected_region_edits_only_invalidate_the_scanned_photos() {
+    let dir = Scratch::new("detector-scope");
+    let (mut s, id, folder) = detector_region_library(&dir);
+    // a second folder, whose photo carries the same kind of boxes
+    let other = dir.path("others");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::copy(dir.path("portraits/a.xmp"), format!("{other}/b.xmp")).unwrap();
+    write_png(&format!("{other}/b.png"), 2);
+    s.execute("library.import", &json!({"paths": [other]})).unwrap();
+    let other_id = s.active().unwrap();
+    assert_ne!(other_id, id);
+    assert!(s.catalog.photo(other_id).unwrap().meta.regions.iter().any(crate::cmd::face_detect::detector_made));
+    scan(&mut s, &folder);
+    s.execute("photo.removeRegion", &json!({"id": other_id.0, "index": 1})).unwrap();
+    assert!(s.take_folder_changes(&folder).is_some(), "an edit in an unrelated folder keeps the scan valid");
+    scan(&mut s, &folder);
+    s.execute("photo.removeRegion", &json!({"id": id.0, "index": 1})).unwrap();
+    assert!(s.take_folder_changes(&folder).is_none(), "an edit to a scanned photo invalidates the scan");
+}
+
+#[test]
+fn opening_another_library_forgets_detected_region_edits_and_the_saved_scan() {
+    let dir = Scratch::new("detector-switch");
+    let (mut s, id, folder) = detector_region_library(&dir);
+    scan(&mut s, &folder);
+    assert!(s.folder_changes.is_some(), "the scan is saved");
+    s.execute("photo.removeRegion", &json!({"id": id.0, "index": 1})).unwrap();
+    assert!(s.detector_region_edits.contains_key(&id), "the edit to the detected box is counted");
+    s.open_library(dir.path("other-library"), false).unwrap();
+    assert!(s.detector_region_edits.is_empty(), "photo ids are per library, so no count carries over: {:?}", s.detector_region_edits);
+    assert!(s.folder_changes.is_none(), "nor does the last library's scan");
+}
+
 /// A library holding `trip/a.png` and `trip/day1/b.png`, the session clock at a fixed past time.
 fn library(dir: &Scratch) -> Session {
     write_png(&dir.path("trip/a.png"), 1);
@@ -161,6 +267,37 @@ fn holdings(s: &Session) -> Vec<(String, bool, u8)> {
 
 fn scan(s: &mut Session, path: &str) -> Value {
     s.execute("folder.scanChanges", &json!({"path": path})).unwrap()
+}
+
+/// A library made in a folder of photos (`TAKEN/` holds the catalog and `TAKEN/misc/`): a photo
+/// added to `misc/` is new, whether `misc/` or the library's whole folder is scanned, and
+/// synchronizing imports it. The thumbnail cache and the copied originals beside it are not new
+/// photos. Before, the scan never looked inside the library's folder and said it was up to date.
+#[test]
+fn a_photo_folder_inside_the_library_folder_finds_new_files() {
+    let dir = Scratch::new("in-library");
+    let library = dir.path("TAKEN");
+    let mut s = Session::new().with_fs();
+    s.open_library(&library, false).unwrap();
+    write_png(&dir.path("TAKEN/misc/a.png"), 1);
+    // (the file named on its own, as Import Photos does with files: no folder is walked)
+    s.execute("library.import", &json!({"paths": [dir.path("TAKEN/misc/a.png")]})).unwrap();
+    assert_eq!(s.catalog.len(), 1);
+
+    write_png(&dir.path("TAKEN/misc/b.png"), 2);
+    write_png(&dir.path("TAKEN/thumbs/cached.png"), 3);
+    write_png(&dir.path("TAKEN/Originals/copied.png"), 4);
+    let new = vec![dir.path("TAKEN/misc/b.png")];
+    let r = scan(&mut s, &dir.path("TAKEN/misc"));
+    assert_eq!(paths(&r, "new"), new, "{r}");
+    let r = scan(&mut s, &library);
+    assert_eq!(paths(&r, "new"), new, "{r}");
+
+    s.execute("folder.synchronize", &json!({"path": dir.path("TAKEN/misc")})).unwrap();
+    let mut files: Vec<String> = s.catalog.photos().map(|p| p.file_name.clone()).collect();
+    files.sort();
+    assert_eq!(files, ["a.png", "b.png"]);
+    assert!(paths(&scan(&mut s, &dir.path("TAKEN/misc")), "new").is_empty());
 }
 
 #[test]

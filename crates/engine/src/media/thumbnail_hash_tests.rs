@@ -331,6 +331,7 @@ fn a_render_that_panics_fails_instead_of_never_answering() {
         embedded_on_disk: false,
         minimum_embedded_edge: None,
         small: None,
+        cache_only: None,
     };
     let r = quick.run();
     assert_eq!((r.request_id, r.key), (7, 9));
@@ -433,6 +434,7 @@ fn a_camera_jpeg_decoded_across_a_cache_clear_is_not_kept() {
             embedded_on_disk: on_disk,
             minimum_embedded_edge: None,
             small: None,
+            cache_only: None,
         };
         // the user discards the cache while the job is on its way
         cache.clear();
@@ -449,8 +451,133 @@ fn a_camera_jpeg_decoded_across_a_cache_clear_is_not_kept() {
             embedded_on_disk: on_disk,
             minimum_embedded_edge: None,
             small: None,
+            cache_only: None,
         };
         assert!(quick.run().rendered.is_ok());
         assert!(cache.get_memory(key).is_some(), "on disk {on_disk}: kept when made after the clear");
     }
+}
+
+/// A grid thumbnail never reads an online-only original: reading it makes the cloud client download the file, and a
+/// grid scrolled through a synced library would download it photo by photo. Such a photo shows the thumbnail kept
+/// for it (a Lightroom preview, an earlier render) or none, while a file on this computer is read as before, and a
+/// preview build asked for still renders the online-only one.
+#[test]
+fn a_grid_thumbnail_never_reads_an_online_only_original() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut s = crate::Session::new();
+    let r = reads.clone();
+    s.media.file_loader = Some(Arc::new(move |_, _, _| {
+        r.fetch_add(1, SeqCst);
+        Ok((Rgb32f::new(8, 8), SourceInfo::default()))
+    }));
+    let r = reads.clone();
+    s.media.preview_loader = Some(Arc::new(move |_: &str, edge: usize| {
+        r.fetch_add(1, SeqCst);
+        Some(Rgba8 { width: edge.min(64), height: 2, data: vec![[9, 8, 7, 255]; edge.min(64) * 2] })
+    }));
+    s.media.online_only = |p| p.starts_with("cloud");
+    for (id, path) in [(1, "cloud/a.cr3"), (2, "local/b.cr3")] {
+        let mut raw = Photo::new(PhotoId(id), Source::File { path: path.into() }, "a.cr3", "CR3", 6000, 4000, "2026-01-01");
+        raw.kind = MediaKind::Raw;
+        raw.develop = Arc::new(raw.camera_defaults());
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    }
+    // the online-only photo: neither its camera preview nor its raw is read
+    let job = s.thumb_job(PhotoId(1), 256).unwrap();
+    let quick = s.quick_thumb_job(&job).unwrap();
+    assert!(quick.run().rendered.is_err());
+    assert!(job.clone().run().rendered.is_err());
+    assert_eq!(reads.load(SeqCst), 0, "the file is never opened");
+    // …but the thumbnail kept for it is shown
+    let (cache, key) = job.cache.clone().unwrap();
+    cache.put(key, Arc::new(Rgba8 { width: 4, height: 2, data: vec![[1, 2, 3, 255]; 8] }));
+    assert!(s.quick_thumb_job(&job).unwrap().run().rendered.is_ok());
+    assert!(s.thumb_job(PhotoId(1), 256).unwrap().run().rendered.is_ok());
+    assert_eq!(reads.load(SeqCst), 0);
+    // the file on this computer is read as before
+    let local = s.thumb_job(PhotoId(2), 256).unwrap();
+    assert!(s.quick_thumb_job(&local).unwrap().run().rendered.is_ok());
+    assert!(reads.load(SeqCst) > 0);
+    // a build asked for renders the online-only photo
+    assert!(crate::cmd::previews::jobs_for(&mut s, PhotoId(1), Some(256)).iter().all(|j| j.cache_only.is_none()));
+}
+
+/// Whether an original is online only decides what a thumbnail job reads, not which source it was built with: an
+/// original that became online-only while its decoded source stayed in the media cache is still not read (its
+/// camera preview neither) when no thumbnail is kept.
+#[test]
+fn a_grid_thumbnail_of_an_online_only_original_with_a_decoded_source_reads_nothing() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut s = crate::Session::new();
+    let r = reads.clone();
+    s.media.preview_loader = Some(Arc::new(move |_: &str, _| {
+        r.fetch_add(1, SeqCst);
+        None
+    }));
+    s.media.online_only = |p| p.starts_with("cloud");
+    let mut raw = Photo::new(PhotoId(1), Source::File { path: "cloud/a.cr3".into() }, "a.cr3", "CR3", 6000, 4000, "2026-01-01");
+    raw.kind = MediaKind::Raw;
+    raw.develop = Arc::new(raw.camera_defaults());
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    let mut job = s.thumb_job(PhotoId(1), 256).unwrap();
+    job.source = super::source::SourceRef::Loaded(Box::new(DecodedSource::new(Arc::new(Rgb32f::new(8, 8)), None)));
+    let quick = s.quick_thumb_job(&job).unwrap();
+    assert!(quick.run().rendered.is_err());
+    assert_eq!(job.run().rendered.err().as_deref(), Some(super::ONLINE_ONLY));
+    assert_eq!(reads.load(SeqCst), 0, "nothing is read");
+}
+
+/// Build Previews keeps the largest thumbnail size: a grid job for a smaller size of an online-only original shows it
+/// shrunk, rather than the cloud, and still reads nothing.
+#[test]
+fn a_smaller_grid_thumbnail_of_an_online_only_original_shows_the_larger_one_kept() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut s = crate::Session::new();
+    let r = reads.clone();
+    s.media.preview_loader = Some(Arc::new(move |_: &str, _| {
+        r.fetch_add(1, SeqCst);
+        None
+    }));
+    s.media.online_only = |p| p.starts_with("cloud");
+    let mut raw = Photo::new(PhotoId(1), Source::File { path: "cloud/a.cr3".into() }, "a.cr3", "CR3", 6000, 4000, "2026-01-01");
+    raw.kind = MediaKind::Raw;
+    raw.develop = Arc::new(raw.camera_defaults());
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    let job = s.thumb_job(PhotoId(1), 256).unwrap();
+    let largest = s.thumb_job(PhotoId(1), 512).unwrap();
+    assert!(largest.cache_only.is_some_and(|c| c.larger.is_none()), "nothing larger than the largest");
+    let (cache, _) = job.cache.clone().unwrap();
+    let (_, kept) = largest.cache.clone().unwrap();
+    cache.put(kept, Arc::new(Rgba8 { width: 512, height: 340, data: vec![[1, 2, 3, 255]; 512 * 340] }));
+    for image in [s.quick_thumb_job(&job).unwrap().run().rendered.unwrap().image, job.clone().run().rendered.unwrap().image] {
+        assert!(image.width.max(image.height) <= 256, "shrunk to the size asked for");
+    }
+    assert_eq!(reads.load(SeqCst), 0, "nothing is read");
+}
+
+/// The quick thumbnail asks whether the original is online only only when no kept picture answers: a kept camera
+/// preview is shown without looking at the file.
+#[test]
+fn a_kept_embedded_thumbnail_is_shown_without_asking_whether_the_original_is_online_only() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    let mut s = crate::Session::new();
+    s.media.preview_loader = Some(Arc::new(|_: &str, _| None));
+    s.media.online_only = |_| {
+        ASKED.fetch_add(1, SeqCst);
+        true
+    };
+    let mut raw = Photo::new(PhotoId(1), Source::File { path: "cloud/a.cr3".into() }, "a.cr3", "CR3", 6000, 4000, "2026-01-01");
+    raw.kind = MediaKind::Raw;
+    raw.develop = Arc::new(raw.camera_defaults());
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    let job = s.thumb_job(PhotoId(1), 256).unwrap();
+    let (cache, key) = job.cache.clone().unwrap();
+    cache.put(super::quick::embedded_thumb_key(key), Arc::new(Rgba8 { width: 4, height: 2, data: vec![[1, 2, 3, 255]; 8] }));
+    assert!(s.quick_thumb_job(&job).unwrap().run().rendered.is_ok());
+    assert_eq!(ASKED.load(SeqCst), 0, "the file was not looked at");
 }

@@ -223,7 +223,7 @@ impl Server {
                 let (name, args) = resolve_alias(name, &args).map_err(|e| (INVALID_PARAMS, e))?;
                 check_args(name, &args).map_err(|e| (INVALID_PARAMS, e))?;
                 let long = matches!(name, "export" | "cmd_app_export") || (name == "command_run" && args["id"] == "app.export");
-                let hook = if long && !self.backend.has_ui() { self.progress_hook() } else { None };
+                let hook = if long && self.backend.runs_exports_here() { self.progress_hook() } else { None };
                 let result = self.guarded(|b| {
                     b.set_progress(hook);
                     call_tool(b, name, &args)
