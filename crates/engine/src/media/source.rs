@@ -428,6 +428,9 @@ pub struct ProbeInfo {
     /// metadata would otherwise all land under "Unknown Date").
     pub file_modified: Option<String>,
     pub meta: lightcraft_catalog::Meta,
+    /// The 35 mm equivalent focal length the file's Exif records (the library doesn't keep it): a full-frame body
+    /// shooting a crop says so this way. A lens profile chosen by hand is read for that crop (issue #1049).
+    pub focal_length_35mm: Option<f64>,
     pub as_shot_wb: Option<(f64, f64)>,
     /// Hash of the file's bytes (hex), for duplicate detection. When it is a 32-digit
     /// [`lightcraft_preview::hash_bytes`] of the whole file (as the native probe computes it),

@@ -122,7 +122,7 @@ fn choosing_gives_the_photo_and_its_copies_the_profile_in_one_undo_step() {
     for p in [raw(1, ""), copy] {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     }
-    let ops = crate::cmd::lens_choice::ops_for(&s, PhotoId(1), &db(), "Testcam 18-55mm f/3.5-5.6", &file(Some(18.0)), None).unwrap();
+    let ops = crate::cmd::lens_choice::ops_for(&s, PhotoId(1), &db(), "Testcam 18-55mm f/3.5-5.6", &file(Some(18.0))).unwrap();
     s.commit("Choose Lens Profile", Op::Batch { ops }).unwrap();
     for id in [1, 2] {
         let p = s.catalog.photo(PhotoId(id)).unwrap();
@@ -137,7 +137,7 @@ fn choosing_gives_the_photo_and_its_copies_the_profile_in_one_undo_step() {
     let mut jpeg = raw(3, "");
     jpeg.kind = MediaKind::Image;
     s.catalog.apply(Op::AddPhoto { photo: Box::new(jpeg) }).unwrap();
-    assert!(crate::cmd::lens_choice::ops_for(&s, PhotoId(3), &db(), "Testcam 50mm f/1.8", &file(None), None).is_err());
+    assert!(crate::cmd::lens_choice::ops_for(&s, PhotoId(3), &db(), "Testcam 50mm f/1.8", &file(None)).is_err());
 }
 
 fn chosen_lens() -> EmbeddedLens {
@@ -265,6 +265,21 @@ fn a_crop_shot_uses_its_35mm_equivalent() {
     let read = |f35: Option<f64>| chosen(&db, "Testcam 50mm f/1.8", &shot(cam, Some(50.0), f35)).unwrap();
     assert_eq!(read(None), read(Some(50.0)), "full frame either way");
     assert_ne!(read(None), read(Some(75.0)), "a 1.5x crop of the frame reads the profile for it");
+}
+
+/// The command takes the 35 mm equivalent from the file read it already makes (the probe), not from a second read of
+/// the whole raw: a crop shot on a full-frame body gets the profile read for that crop.
+#[test]
+fn choosing_reads_the_35mm_equivalent_from_the_files_header() {
+    let db = db();
+    let lens_after = |f35: Option<f64>| {
+        let mut s = session_with_files(Some(50.0));
+        s.media.file_probe = Some(Arc::new(move |_: &str| Ok(crate::media::ProbeInfo { focal_length_35mm: f35, ..file(Some(50.0)) })));
+        crate::cmd::lens_choice::choose_from(&mut s, &db, "Testcam 50mm f/1.8", &[PhotoId(2)]).unwrap();
+        s.catalog.photo(PhotoId(2)).unwrap().embedded_lens.as_deref().copied().expect("chosen")
+    };
+    assert_eq!(lens_after(None), lens_after(Some(50.0)), "full frame either way");
+    assert_ne!(lens_after(None), lens_after(Some(75.0)), "a 1.5x crop of the frame");
 }
 
 /// A call that names its photo works with nothing selected and no active photo (an agent, a script); a photo the

@@ -41,7 +41,6 @@ pub(crate) fn ops_for(
     db: &lightcraft_lensdb::LensDb,
     name: &str,
     info: &crate::media::ProbeInfo,
-    focal_35mm: Option<f64>,
 ) -> std::result::Result<Vec<Op>, String> {
     let ph = s.catalog.photo(id).ok_or("no such photo")?;
     if !ph.develops_raw() {
@@ -54,7 +53,7 @@ pub(crate) fn ops_for(
     let shot = crate::lens_profiles::ChosenFor {
         camera: (&ph.meta.make, &ph.meta.camera),
         focal,
-        focal_35mm,
+        focal_35mm: info.focal_length_35mm.filter(|f| f.is_finite() && *f > 0.0),
         aperture,
         size: (f64::from(w.max(1)), f64::from(h.max(1))),
         orientation: o,
@@ -76,19 +75,6 @@ pub(crate) fn ops_for(
         }
     }
     Ok(ops)
-}
-
-/// The 35 mm equivalent focal length the file at `path` records in its Exif (the library doesn't keep it): a
-/// full-frame body shooting a crop says so this way.
-fn focal_35mm(s: &Session, path: &str) -> Option<f64> {
-    let bytes = match &s.media.file_bytes {
-        Some(read) => read(path).ok()?,
-        #[cfg(not(target_arch = "wasm32"))]
-        None => std::fs::read(path).ok()?,
-        #[cfg(target_arch = "wasm32")]
-        None => return None,
-    };
-    lightcraft_meta::extract(&bytes).focal_length_35mm.filter(|f| f.is_finite() && *f > 0.0)
 }
 
 /// `photo.chooseLensProfile`: every target raw gets the profile named `lens`, read for its own size, orientation and
@@ -142,7 +128,7 @@ pub(crate) fn choose_from(s: &mut Session, db: &lightcraft_lensdb::LensDb, name:
             None => continue,
         };
         let got = match crate::import::probe_with(&probe, std::slice::from_ref(&path)).pop() {
-            Some(Ok(info)) => ops_for(s, id, db, name, &info, focal_35mm(s, &path)),
+            Some(Ok(info)) => ops_for(s, id, db, name, &info),
             Some(Err(e)) => Err(e),
             None => continue,
         };
