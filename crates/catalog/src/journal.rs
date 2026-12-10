@@ -69,6 +69,7 @@
 //! | 13 | Lens Blur | `DevelopSettings.lens_blur`, `Mask.adjust.lens_blur` |
 //! | 14 | bursts arranged by hand in Assisted Culling | `Analysis.rank` |
 //! | 15 | per-photo denoiser selection | `DevelopSettings.enhance.denoise_model` |
+//! | 16 | a lens lookup that found nothing isn't repeated at every start (#3767) | `Op::SetLensChecked`, `Photo.lens_checked` |
 //! | 17 | lens profiles chosen by hand (#1049) | `EmbeddedLens.source = chosen` |
 //!
 //! Rules:

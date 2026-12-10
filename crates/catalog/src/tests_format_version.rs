@@ -615,13 +615,14 @@ fn op_variants_are_versioned() {
             Op::SetFolderRecord { .. } => 6,
             Op::SetAsShotWb { .. } => 7,
             Op::SetHistoryCursor { .. } => 8,
+            Op::SetLensChecked { .. } => 16,
         }
     }
-    /// v17: `EmbeddedLens.source = chosen` (v15: `Enhance.denoise_model`; v14: `Analysis.rank`; v13: Lens Blur; v12:
-    /// `Catalog.grids` and `SegMask.grid`; v11: `EmbeddedLens.source`; v10: `Mask.on_photo`; v9: `Photo.preview_checked`
-    /// and `Op::SetContent.preview_checked`).
+    /// v17: `EmbeddedLens.source = chosen` (v16: `Photo.lens_checked`; v15: `Enhance.denoise_model`; v14: `Analysis.rank`;
+    /// v13: Lens Blur; v12: `Catalog.grids` and `SegMask.grid`; v11: `EmbeddedLens.source`; v10: `Mask.on_photo`; v9:
+    /// `Photo.preview_checked` and `Op::SetContent.preview_checked`).
     const NEWEST_FIELDS: u32 = 17;
-    let newest = since(&Op::SetHistoryCursor { id: PhotoId(1), cursor: None });
+    let newest = since(&Op::SetLensChecked { id: PhotoId(1), checked: String::new() });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
 
@@ -1213,21 +1214,24 @@ fn the_report_says_whether_the_store_keeps_files() {
 
 /// A lens profile chosen by hand (#1049) is a value of `EmbeddedLens.source` that builds before format 17 can't read:
 /// a library from one is upgraded (its files kept, so the older build refuses the new one as newer instead of
-/// misreading it), and the chosen profile is there when the library is opened again. Format 16 is main's (#3767), not
-/// this branch's: it is tested here too when main is merged.
+/// misreading it), and the chosen profile is there when the library is opened again.
 #[test]
 fn a_library_before_chosen_lens_profiles_is_upgraded() {
     use lightcraft_develop::{EmbeddedLens, LensSource};
-    let older = 15;
-    let (base, _, _) = legacy_parts();
-    let m = MemStore::new();
-    m.set(SNAPSHOT, format!("{{\"format\":\"lightcraft-catalog\",\"version\":{older},\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes());
-    let (mut j, c, r) = Journal::open(Box::new(m.clone())).unwrap();
-    assert_eq!(r.upgraded_from, Some(older), "v{older}");
-    assert!(!r.kept.is_empty(), "v{older}: the files it was are kept");
-    let id = c.photos().next().unwrap().id;
-    j.append(&[Op::SetEmbeddedLens { id, lens: Some(Box::new(EmbeddedLens { source: LensSource::Chosen, ..Default::default() })) }]).unwrap();
-    drop(j);
-    let (_, c, _) = Journal::open(Box::new(m)).unwrap();
-    assert_eq!(c.photo(id).unwrap().embedded_lens.as_ref().map(|l| l.source), Some(LensSource::Chosen), "v{older}");
+    for older in [15, 16] {
+        let (base, _, _) = legacy_parts();
+        let m = MemStore::new();
+        m.set(
+            SNAPSHOT,
+            format!("{{\"format\":\"lightcraft-catalog\",\"version\":{older},\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes(),
+        );
+        let (mut j, c, r) = Journal::open(Box::new(m.clone())).unwrap();
+        assert_eq!(r.upgraded_from, Some(older), "v{older}");
+        assert!(!r.kept.is_empty(), "v{older}: the files it was are kept");
+        let id = c.photos().next().unwrap().id;
+        j.append(&[Op::SetEmbeddedLens { id, lens: Some(Box::new(EmbeddedLens { source: LensSource::Chosen, ..Default::default() })) }]).unwrap();
+        drop(j);
+        let (_, c, _) = Journal::open(Box::new(m)).unwrap();
+        assert_eq!(c.photo(id).unwrap().embedded_lens.as_ref().map(|l| l.source), Some(LensSource::Chosen), "v{older}");
+    }
 }

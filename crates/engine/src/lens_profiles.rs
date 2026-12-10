@@ -156,6 +156,17 @@ pub fn profile_name(db: &LensDb, camera: &str, lens: &str) -> Option<String> {
     Some(if model.to_lowercase().starts_with(&p.maker.to_lowercase()) || p.maker.is_empty() { model.clone() } else { format!("{} {model}", p.maker) })
 }
 
+/// Bump when [`lookup`] (or the readers that feed it) would find a profile for a file it found none for before, so
+/// photos remembered as "nothing found" ([`stamp`]) are read again once. A different database does that by itself.
+const LOOKUP_RULES: u32 = 1;
+
+/// What a photo whose file a lookup read against `db` and found no profile for is stamped with
+/// ([`lightcraft_catalog::Photo::lens_checked`]): the hash of the database's contents ([`cache_key_for`]) and
+/// [`LOOKUP_RULES`].
+pub fn stamp(db: &LensDb) -> String {
+    format!("{LOOKUP_RULES}:{:016x}", cache_key_for(Some(db)))
+}
+
 /// Identity of exactly the database this process uses, not files that may have changed since it
 /// was loaded. The loader bounds file count/size and sorts paths; vector order is significant
 /// because equally good matches use the first profile. No directory path or timestamps enter it.
