@@ -9,6 +9,11 @@
 
 ## Unreleased
 
+### The tool strip's buttons no longer overlap in a short window
+- In a short window or at a large interface zoom, Keywords and Info on the right-hand tool strip were drawn over More
+  and History & Activity, and More could disappear under the Keywords icon. When there isn't room for both groups,
+  Keywords and Info now follow More and the strip scrolls, so every button stays whole and clickable (issue #4711).
+
 ### Synchronize Folder after resizing or removing a face box
 - Resizing or removing a face box the detector found, or undoing that, no longer lets Synchronize Folder act on an
   older scan of the folder: what it does now matches what a fresh scan shows (issue #5160). A manual Detect Faces on
