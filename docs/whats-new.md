@@ -11,7 +11,7 @@
 
 ### Exports wait their turn
 - Starting an export while another is still running no longer fails with "an export is already running": the new
-  one waits under Activity (the bell at the top) as "Waiting to export" and starts as soon as the one before it ends.
+  one waits as a "Waiting to export" row in the activity stack and starts as soon as the one before it ends.
   One that adds to Apple Photos also waits while another import holds Photos. ✕ on a waiting export drops it. Each
   export uses the photos as they were when you asked for it (issue #2965).
 

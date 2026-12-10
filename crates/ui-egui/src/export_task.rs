@@ -93,7 +93,7 @@ pub(crate) fn export_busy(app: &LightcraftApp) -> Option<&'static str> {
     if app.export.is_some() {
         Some("an export is already running")
     } else if waiting(app) > 0 {
-        Some("an export is waiting its turn (see Activity)")
+        Some("an export is waiting its turn (see the activity stack)")
     } else {
         None
     }
