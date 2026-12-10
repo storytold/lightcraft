@@ -1997,22 +1997,6 @@ fn show_in_folders_makes_the_photo_right_clicked_the_active_one() {
     assert_eq!(sel, vec![a, b], "the selected photos of this folder stay selected");
 }
 
-/// A photo the filter bar leaves out of its folder isn't made active without a cell: Show in
-/// Folders says so and keeps the filter.
-#[test]
-fn show_in_folders_says_when_the_filter_hides_the_photo() {
-    let mut h = folders_app(&["/pics/trip/a.jpg", "/pics/trip/b.jpg"]);
-    let (a, b) = (id_at(&h, "/pics/trip/a.jpg"), id_at(&h, "/pics/trip/b.jpg"));
-    h.app.run("library.select", json!({"ids": [a.0], "active": a.0})).unwrap();
-    h.app.run("photo.rate", json!({"rating": 3, "ids": [a.0]})).unwrap();
-    h.app.run("library.filter", json!({"rating": 3})).unwrap();
-    h.step();
-    let e = h.app.run("app.showInFolders", json!({"id": b.0})).unwrap_err();
-    assert!(e.contains("filter"), "{e}");
-    assert_ne!(h.app.session.active(), Some(b), "no active photo without a cell");
-    assert_eq!(h.app.session.filter.rating, 3, "the filter stays");
-}
-
 /// A photo under the top of a collapsed stack has no cell until the stack opens: Show in Folders
 /// opens it, and the photo is shown and active (#3457).
 #[test]
@@ -2033,6 +2017,7 @@ fn show_in_folders_opens_the_collapsed_stack_a_photo_is_hidden_in() {
 
 /// A photo under the top of a collapsed stack that the filter bar leaves out: Show in Folders refuses before it
 /// opens the stack, so the stack stays collapsed and no stack step is added to the undo history (review of #3463).
+/// The photo isn't made active without a cell, and the filter is left as it is.
 #[test]
 fn show_in_folders_leaves_the_stack_shut_when_the_filter_hides_its_member() {
     let mut h = folders_app(&["/pics/trip/a.jpg", "/pics/trip/b.jpg", "/pics/home/c.jpg"]);
@@ -2047,6 +2032,8 @@ fn show_in_folders_leaves_the_stack_shut_when_the_filter_hides_its_member() {
     assert!(e.contains("filter"), "{e}");
     assert!(h.app.session.catalog.stack_of(b).is_some_and(|st| st.collapsed), "the stack stays collapsed");
     assert_eq!(h.app.session.undo.len(), steps, "no stack step in the history");
+    assert_ne!(h.app.session.active(), Some(b), "no active photo without a cell");
+    assert_eq!(h.app.session.filter.rating, 3, "the filter stays");
 }
 
 /// A collapsed stack shows its first member the view has: when the filter bar leaves the top out, the member under
@@ -2092,13 +2079,16 @@ fn show_in_folders_takes_a_photo_a_held_view_still_shows() {
 
 /// A photo under the top of a collapsed stack that the filter bar keeps but a view's own narrowing (the Map view's
 /// location filter) leaves out: Show in Folders refuses before it opens the stack, so the stack stays collapsed and
-/// no stack step is added to the undo history.
+/// no stack step is added to the undo history. The toast names the Location Filter, not the filter bar the photo
+/// matches: clearing that filter would not bring the photo back.
 #[test]
 fn show_in_folders_leaves_the_stack_shut_when_the_views_narrowing_hides_its_member() {
     let mut h = folders_app(&["/pics/trip/a.jpg", "/pics/trip/b.jpg", "/pics/home/c.jpg"]);
     let (a, b) = (id_at(&h, "/pics/trip/a.jpg"), id_at(&h, "/pics/trip/b.jpg"));
     h.app.run("library.select", json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
     h.app.run("stack.group", json!({"ids": [a.0, b.0], "top": a.0, "collapsed": true})).unwrap();
+    h.app.run("photo.rate", json!({"rating": 3, "ids": [a.0, b.0]})).unwrap();
+    h.app.run("library.filter", json!({"rating": 3})).unwrap();
     h.step();
     // the Map view's Tagged location filter, set as it is while that view is shown (stepping a frame outside the
     // Map view drops it): none of these photos has a position
@@ -2108,7 +2098,11 @@ fn show_in_folders_leaves_the_stack_shut_when_the_views_narrowing_hides_its_memb
     });
     assert!(!h.app.session.visible().contains(&a), "the narrowing leaves the stack out");
     let steps = h.app.session.undo.len();
-    assert!(h.app.run("app.showInFolders", json!({"id": b.0})).is_err());
+    let e = h.app.run("app.showInFolders", json!({"id": b.0})).unwrap_err();
+    assert!(e.contains("Location Filter"), "{e}");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("Location Filter") && toast.contains("None"), "the narrowing and what to do are said: {toast:?}");
+    assert!(!toast.contains("Clear or change the filter"), "the filter bar keeps the photo: {toast:?}");
     assert!(h.app.session.catalog.stack_of(b).is_some_and(|st| st.collapsed), "the stack stays collapsed");
     assert_eq!(h.app.session.undo.len(), steps, "no stack step in the history");
 }

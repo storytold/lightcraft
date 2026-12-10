@@ -17,7 +17,8 @@
   (issue #3456).
 - A photo hidden under the top of a collapsed stack is shown: its stack opens (issue #3457).
 - When the filter bar hides the photo in its folder, Show in Folders says so and asks you to clear or change the
-  filter, instead of showing the folder without a word.
+  filter, instead of showing the folder without a word. In the Map view, when its Location Filter hides the photo,
+  the message says so and asks you to set it to None.
 
 ### The tool strip's buttons no longer overlap in a short window
 - In a short window or at a large interface zoom, Keywords and Info on the right-hand tool strip were drawn over More

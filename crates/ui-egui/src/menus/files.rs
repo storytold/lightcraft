@@ -174,16 +174,10 @@ pub fn show_in_folders_enabled(app: &LightcraftApp, id: Option<lightcraft_catalo
     app.caches.folder_tree_if_fresh(&app.session.catalog).is_none_or(|tree| crate::panels::left::folder_row_of(&tree, &dir).is_some())
 }
 
-/// Photo ▸ Show in Folders (Lightroom's Go to Folder in Library): show the folder of photo `id`
-/// (the active one when `None`; the grid's menu passes the photo right-clicked) as a click on its
-/// row in the sidebar's Folders section does, and bring the row into view: the sidebar, the
-/// section and the folders above it open, and it scrolls there (`reveal_folder`). The photo is the
-/// active one there and the grid and filmstrip come back to it, also when its folder was already
-/// shown; a collapsed stack it is hidden under opens (#3455, #3456, #3457). A photo that has a cell
-/// there is taken as it is, also one a held view keeps after it stopped matching the filter. One the
-/// folder's view leaves out (the filter bar, or a view's narrowing) is refused with an error, after the
-/// folder is shown and before any stack opens. The refusal is also a toast, raised here so every caller
-/// (the menus, the grid's menu and scripts) shows it the same way.
+/// Photo ▸ Show in Folders (Lightroom's Go to Folder in Library): show the folder of photo `id` (the active one
+/// when `None`; the grid's menu passes the photo right-clicked) as a click on its row in Folders does and bring the
+/// row into view, then make the photo active, open a collapsed stack it is hidden in and bring the grid back to it
+/// (#3455, #3456, #3457). A photo the folder's view leaves out is refused with a toast before any stack opens.
 pub(super) fn show_in_folders(app: &mut LightcraftApp, ctx: &egui::Context, id: Option<lightcraft_catalog::PhotoId>) -> Result<Value, String> {
     let dir = photo_folder(app, id).ok_or("this photo is not in a folder of the library")?;
     let tree = app.caches.folder_tree(&app.session.catalog);
@@ -202,7 +196,7 @@ pub(super) fn show_in_folders(app: &mut LightcraftApp, ctx: &egui::Context, id: 
             // out: it isn't made an active photo without a cell, and the filter is the person's to change. Asked
             // before a collapsed stack it is in is opened, so a refusal changes no stack and adds no undo step.
             if !app.session.view_matches(photo) {
-                return Err(filter_hides(app, ctx));
+                return Err(refuse_hidden(app, ctx, photo));
             }
             // a collapsed stack shows its first member the view has, which isn't always its top: only a photo
             // without a cell of its own opens the stack
@@ -210,8 +204,10 @@ pub(super) fn show_in_folders(app: &mut LightcraftApp, ctx: &egui::Context, id: 
                 app.run("stack.toggle", json!({"ids": [photo.0], "collapsed": false}))?;
                 shown = app.session.visible_cloned().into_iter().collect();
             }
+            // not reached while view_matches agrees with what the view shows: should they ever differ, the photo is
+            // still refused rather than made active without a cell
             if !shown.contains(&photo) {
-                return Err(filter_hides(app, ctx));
+                return Err(refuse_hidden(app, ctx, photo));
             }
         }
         // the photos of the selection this folder shows stay selected, with this one active
@@ -225,18 +221,28 @@ pub(super) fn show_in_folders(app: &mut LightcraftApp, ctx: &egui::Context, id: 
 
 /// Show in Folders' refusal of a photo its folder's view leaves out: said in the window too, whichever way it was
 /// asked for (the grid's menu, Photo ▸ Show in Folders), since the folder has changed by then and the photo is
-/// nowhere to be seen. Only a filter bar that asks something is named as the reason. The command's own error stays
-/// the untranslated English text.
-fn filter_hides(app: &mut LightcraftApp, ctx: &egui::Context) -> String {
-    let filtered = app.session.filter != lightcraft_catalog::Filter::default();
-    let said = if filtered {
-        crate::i18n::tr("The filter hides this photo in its folder. Clear or change the filter to see it.")
+/// nowhere to be seen. The reason named is the part of the view that leaves the photo out: the filter bar, or the
+/// Map view's Location Filter. The command's own error stays the untranslated English text.
+fn refuse_hidden(app: &mut LightcraftApp, ctx: &egui::Context, photo: lightcraft_catalog::PhotoId) -> String {
+    let in_filter = app.session.filter_matches(photo);
+    let filtered = !in_filter && app.session.filter != lightcraft_catalog::Filter::default();
+    let narrowed = in_filter && !app.session.view_matches(photo);
+    let (said, error) = if filtered {
+        (
+            crate::i18n::tr("The filter hides this photo in its folder. Clear or change the filter to see it."),
+            "the filter hides this photo in its folder",
+        )
+    } else if narrowed {
+        (
+            crate::i18n::tr("The Map view's Location Filter hides this photo. Set it to None to see it."),
+            "the Map view's Location Filter hides this photo",
+        )
     } else {
-        crate::i18n::tr("This photo isn't shown in its folder.")
+        (crate::i18n::tr("This photo isn't shown in its folder."), "this photo isn't shown in its folder")
     };
     // a reason and what to do about it: kept up long enough to read
     app.toast_error(ctx, said);
-    if filtered { "the filter hides this photo in its folder" } else { "this photo isn't shown in its folder" }.into()
+    error.into()
 }
 
 /// Photo ▸ Edit In: render a copy of each selected photo with its edits (stacked on its original)
