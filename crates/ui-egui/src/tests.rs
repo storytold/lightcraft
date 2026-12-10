@@ -23,6 +23,7 @@ mod crop_aspects;
 mod crop_blackout;
 mod crop_layout;
 mod crop_lr;
+mod crop_mask;
 mod crop_rotate;
 mod crop_tool;
 mod curve;
