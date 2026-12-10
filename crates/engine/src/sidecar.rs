@@ -254,7 +254,11 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
             out.rating = Some(r.clamp(0, 5) as u8);
         }
     }
-    if let Some(f) = lc("flag").and_then(|f| Flag::parse(&f)) {
+    // LightCraft never writes `-1` beside an `lc:flag` other than `reject`: a `-1` there is a reject another app made
+    // after LightCraft's last save (keeping the `lc:` properties it doesn't know), which the older flag doesn't undo
+    if let Some(f) = lc("flag").and_then(|f| Flag::parse(&f))
+        && out.flag != Some(Flag::Reject)
+    {
         out.flag = Some(f);
     }
     if let Some(l) = &m.label {
@@ -2076,6 +2080,23 @@ mod tests {
         assert_eq!((over.artist.as_deref(), over.copyright.as_deref()), (Some("Studio X"), None));
         let plain = artist(&sidecar_packet(&p, &cat));
         assert_eq!((plain.artist.as_deref(), plain.copyright.as_deref()), (Some("Ann Lee"), Some("© 2026 Me")));
+    }
+
+    /// Another app rejects a photo in a sidecar LightCraft wrote (Bridge writes `xmp:Rating="-1"` and keeps the
+    /// `lc:` properties it doesn't know): the reject is read, not undone by the `lc:flag` LightCraft wrote before.
+    #[test]
+    fn a_reject_another_app_wrote_wins_over_an_older_lc_flag() {
+        let cat = lightcraft_catalog::Catalog::new();
+        for flag in [Flag::None, Flag::Pick] {
+            let mut p = photo();
+            p.flag = flag;
+            let ours = sidecar_packet(&p, &cat);
+            let rating = "<xmp:Rating>4</xmp:Rating>";
+            assert!(ours.contains(rating), "{ours}");
+            let theirs = ours.replace(rating, "<xmp:Rating>-1</xmp:Rating>");
+            let sc = parse_sidecar(&theirs, crate::crs::Target::RawAbsolute).unwrap();
+            assert_eq!((sc.rating, sc.flag), (Some(0), Some(Flag::Reject)), "lc:flag {flag:?}");
+        }
     }
 
     #[test]
