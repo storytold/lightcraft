@@ -21,12 +21,14 @@ pub use view::{
 };
 
 /// A scope the Edit panel can show under its histogram ([`crate::panels::scopes`]). One is shown at
-/// a time; a waveform and an RGB parade are meant to join the vectorscope here.
+/// a time; an RGB parade is meant to join the vectorscope and the waveform here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Scope {
     /// Chroma on the BT.709 Cb/Cr plane, with the skin tone range.
     Vectorscope,
+    /// Luma against position across the photo.
+    Waveform,
 }
 
 /// How the vectorscope draws (its settings menu, `view.vectorscope`).
@@ -70,6 +72,36 @@ impl Default for VectorscopeSettings {
             extents: false,
             brightness: TraceBrightness::Normal,
         }
+    }
+}
+
+/// How the waveform draws (its settings menu, `view.waveform`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WaveformSettings {
+    /// The points in the colours of their pixels; off, in the theme's text colour.
+    pub color: bool,
+    /// Lines at 0, 25, 50, 75 and 100 %, labelled 0, 50 and 100.
+    pub graticule: bool,
+    /// Marks above the columns that hold pure white and below those that hold pure black.
+    pub clipping: bool,
+    /// How brightly the points are drawn ([`WaveformSettings::GAINS`]); the photo is unchanged.
+    pub gain: f32,
+}
+
+impl WaveformSettings {
+    /// The gains on offer: a quarter, half, 1, 2 and 4 times.
+    pub const GAINS: [f32; 5] = [0.25, 0.5, 1.0, 2.0, 4.0];
+
+    /// The gain, 1 for a value that is none of [`Self::GAINS`] (a hand-edited settings file).
+    pub fn gain_factor(&self) -> f32 {
+        if Self::GAINS.contains(&self.gain) { self.gain } else { 1.0 }
+    }
+}
+
+impl Default for WaveformSettings {
+    fn default() -> Self {
+        WaveformSettings { color: true, graticule: true, clipping: true, gain: 1.0 }
     }
 }
 
@@ -219,6 +251,7 @@ pub struct UiState {
     /// The scope shown under the histogram in the Edit panel, if any (Window ▸ Vectorscope).
     pub scope: Option<Scope>,
     pub vectorscope: VectorscopeSettings,
+    pub waveform: WaveformSettings,
     /// The strip under the histogram with the values of the pixel under the pointer (Window ▸
     /// Pixel Values), and how it writes them.
     pub pixel_values: bool,
@@ -710,6 +743,7 @@ impl Default for UiState {
             histogram: true,
             scope: None,
             vectorscope: VectorscopeSettings::default(),
+            waveform: WaveformSettings::default(),
             pixel_values: true,
             pixel_format: PixelFormat::default(),
             soft_proof: false,

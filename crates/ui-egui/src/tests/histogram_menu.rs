@@ -120,6 +120,20 @@ fn the_row_toggles_the_scope_and_the_window_menu_agrees() {
     }
 }
 
+/// The menu offers a Waveform row too, which shows the waveform in place of the vectorscope.
+#[test]
+fn the_menu_offers_the_waveform() {
+    let mut h = edit_panel();
+    let at = center(&h, "histogram");
+    click(&mut h, at, PointerButton::Secondary);
+    let row = center(&h, "histogramMenu:waveform");
+    click(&mut h, row, PointerButton::Primary);
+    assert_eq!(h.app.ui.scope, Some(crate::state::Scope::Waveform));
+    assert_eq!(crate::panels::scopes::command_checked(&h.app.ui, "view.waveform"), Some(true));
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("Waveform"), "the choice is announced: {toast:?}");
+}
+
 /// From the keyboard: Shift+F10 on the focused histogram opens the menu; Escape closes it and the focus is back.
 #[test]
 fn shift_f10_opens_the_menu_and_escape_returns_the_focus() {

@@ -282,6 +282,82 @@ fn the_keyword_repair_writes_the_sidecar_with_auto_write_on() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// Edit Capture Time is written to the sidecar with auto-write on, like every other change the
+/// sidecar carries: another app sees the corrected time, and so does a library rebuilt from the
+/// sidecars for a file with no capture time of its own (a time embedded in the file is kept over
+/// the sidecar's: [`crate::sidecar::merge_into`]).
+#[test]
+fn edit_capture_time_writes_the_sidecar_with_auto_write_on() {
+    let src = temp_dir("capture-time-autowrite");
+    write_png(&src.join("scan.png"), 7);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let id = only(&s);
+    let r = s.execute("photo.setCaptureTime", &json!({"ids": [id.0], "time": "1987-06-05T04:03:02"})).unwrap();
+    assert_eq!(r["changed"], 1, "{r}");
+    let xmp = std::fs::read_to_string(src.join("scan.xmp")).expect("the sidecar is written");
+    assert!(xmp.contains("1987-06-05T04:03:02"), "{xmp}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Undoing Edit Capture Time on a photo that had no capture time takes the date out of the sidecar
+/// again (the capture time is LightCraft's once edited, as an edited position is), so Read
+/// Metadata from File doesn't bring the undone time back.
+#[test]
+fn undoing_edit_capture_time_takes_it_out_of_the_sidecar_with_auto_write_on() {
+    let src = temp_dir("capture-time-undo");
+    write_png(&src.join("scan.png"), 7);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let id = only(&s);
+    // a photo with no capture time (one from a Lightroom catalog, say: an import dates a file by
+    // its modification time)
+    s.catalog.apply(lightcraft_catalog::Op::SetCaptured { id, captured: None }).unwrap();
+    s.execute("photo.setCaptureTime", &json!({"ids": [id.0], "time": "1987-06-05T04:03:02"})).unwrap();
+    let sidecar = src.join("scan.xmp");
+    assert!(std::fs::read_to_string(&sidecar).unwrap().contains("1987-06-05"));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().captured, None);
+    let xmp = std::fs::read_to_string(&sidecar).unwrap();
+    assert!(!xmp.contains("1987-06-05"), "the undone time left the sidecar: {xmp}");
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    let captured = s.catalog.photo(id).unwrap().captured.clone();
+    assert!(!captured.as_deref().is_some_and(|c| c.starts_with("1987-06-05")), "not brought back by a re-read: {captured:?}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// With automatic writing off, an Edit Capture Time saved to the sidecar and then undone still
+/// leaves the sidecar when it is saved after the library was closed and opened again: which photos'
+/// capture time is LightCraft's is kept with the library (`prefs.json` `capturedOwned`).
+#[test]
+fn an_undone_capture_time_leaves_the_sidecar_after_a_reopen() {
+    let src = temp_dir("capture-time-reopen");
+    let lib = temp_dir("capture-time-reopen-lib");
+    write_png(&src.join("scan.png"), 7);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    s.catalog.apply(lightcraft_catalog::Op::SetCaptured { id, captured: None }).unwrap();
+    let sidecar = src.join("scan.xmp");
+    s.execute("photo.setCaptureTime", &json!({"ids": [id.0], "time": "1987-06-05T04:03:02"})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert!(std::fs::read_to_string(&sidecar).unwrap().contains("1987-06-05"));
+    s.execute("edit.undo", &json!({})).unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(s.captured_edited.contains(&id), "kept with the library");
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    let xmp = std::fs::read_to_string(&sidecar).unwrap();
+    assert!(!xmp.contains("1987-06-05"), "the undone time left the sidecar: {xmp}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// Issue #934, the round trip the write-back broke: after a read with auto-write on, another app
 /// changes `crs:Exposure2012` from 0.5 to 1.2 (keeping the rest of the file), and the next read
 /// takes 1.2.
