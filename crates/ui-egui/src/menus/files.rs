@@ -179,7 +179,11 @@ pub fn show_in_folders_enabled(app: &LightcraftApp, id: Option<lightcraft_catalo
 /// row in the sidebar's Folders section does, and bring the row into view: the sidebar, the
 /// section and the folders above it open, and it scrolls there (`reveal_folder`). The photo is the
 /// active one there and the grid and filmstrip come back to it, also when its folder was already
-/// shown; a collapsed stack it is hidden under opens (#3455, #3456, #3457).
+/// shown; a collapsed stack it is hidden under opens (#3455, #3456, #3457). A photo that has a cell
+/// there is taken as it is, also one a held view keeps after it stopped matching the filter. One the
+/// folder's view leaves out (the filter bar, or a view's narrowing) is refused with an error, after the
+/// folder is shown and before any stack opens. The refusal is also a toast, raised here so every caller
+/// (the menus, the grid's menu and scripts) shows it the same way.
 pub(super) fn show_in_folders(app: &mut LightcraftApp, ctx: &egui::Context, id: Option<lightcraft_catalog::PhotoId>) -> Result<Value, String> {
     let dir = photo_folder(app, id).ok_or("this photo is not in a folder of the library")?;
     let tree = app.caches.folder_tree(&app.session.catalog);
