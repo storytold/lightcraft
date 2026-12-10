@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use egui::{Key, Modifiers, PointerButton, Pos2};
+use egui::{Modifiers, PointerButton, Pos2};
 use serde_json::json;
 
 use crate::headless::Headless;
@@ -46,11 +46,10 @@ fn click(h: &mut Headless, at: Pos2, button: PointerButton) {
     }
 }
 
-fn key(h: &mut Headless, key: Key, modifiers: Modifiers) {
-    for pressed in [true, false] {
-        h.events.push(egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers });
-    }
-    h.step();
+/// A key pressed through the automation interface (`ui.key`), as a script or an agent sends it.
+fn key(h: &mut Headless, name: &str, shift: bool) {
+    let r = h.request("ui.key", json!({"key": name, "shift": shift}), T);
+    assert_eq!(r["ok"], true, "{r}");
     for _ in 0..3 {
         h.step();
     }
@@ -71,13 +70,17 @@ fn menu_open(h: &Headless) -> bool {
 /// Tab until the histogram has the keyboard focus.
 fn focus_histogram(h: &mut Headless) {
     let id = histogram_id(h);
+    let mut seen = Vec::new();
     for _ in 0..80 {
         if focused(h) == Some(id) {
             return;
         }
-        key(h, Key::Tab, Modifiers::NONE);
+        key(h, "Tab", false);
+        if let Some(f) = focused(h) {
+            seen.push(h.app.widget_hits.iter().find(|(_, hit)| hit.id == f).map_or_else(|| format!("{f:?}"), |(name, _)| name.clone()));
+        }
     }
-    panic!("Tab never reached the histogram");
+    panic!("Tab never reached the histogram; it visited {seen:?}");
 }
 
 /// A right click opens the menu and leaves the clipping warnings alone; a left click still flips them.
@@ -90,7 +93,7 @@ fn a_right_click_opens_the_menu_and_a_left_click_still_toggles_clipping() {
     click(&mut h, at, PointerButton::Secondary);
     assert!(menu_open(&h), "the scope menu is open");
     assert_eq!(h.app.ui.show_clipping, before, "a right click is not a click");
-    key(&mut h, Key::Escape, Modifiers::NONE);
+    key(&mut h, "Escape", false);
     assert!(!menu_open(&h));
     let at = center(&h, "histogram");
     click(&mut h, at, PointerButton::Primary);
@@ -121,9 +124,9 @@ fn shift_f10_opens_the_menu_and_escape_returns_the_focus() {
     let mut h = edit_panel();
     focus_histogram(&mut h);
     let id = histogram_id(&h);
-    key(&mut h, Key::F10, Modifiers::SHIFT);
+    key(&mut h, "F10", true);
     assert!(menu_open(&h), "Shift+F10 opens the scope menu");
-    key(&mut h, Key::Escape, Modifiers::NONE);
+    key(&mut h, "Escape", false);
     assert!(!menu_open(&h));
     assert_eq!(focused(&h), Some(id), "the focus is back on the histogram");
 }
