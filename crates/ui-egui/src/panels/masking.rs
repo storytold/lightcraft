@@ -445,6 +445,24 @@ fn note_focused_slider(ctx: &egui::Context, slider: egui::Id) {
     }
 }
 
+/// The height of [`mask_local_scalar`]'s row at `ui`'s width: the same framework field, measured inside the row's
+/// inset, without allocating or registering anything.
+fn mask_local_row_height(ui: &egui::Ui, spec: &ControlSpec, current: f64) -> f32 {
+    use craft::behavior::Proposal;
+    use craft::ui::contract::{Bind, Props as _, Show as _};
+    use craft::ui::form::SliderField;
+
+    let mut field = SliderField::new(crate::i18n::tr(spec.label).to_owned(), Bind::given(current).reset(spec.default), spec.min..=spec.max)
+        .id(ui.scope_id().with(("mask-local-measure", spec.id)))
+        .step(spec.step)
+        .fill(false);
+    if let Some(face) = mask_local_track::face(spec.track) {
+        field = field.track_face(face);
+    }
+    // (the row's inset: 24 left, 22 right)
+    field.measure_in(ui, Proposal::Width((ui.available_width() - 46.0).max(1.0))).y
+}
+
 /// Only the selected mask's seventeen local adjustments, Amount and Refine use this binding.
 /// Scalar keys belong to the SDK's real composite row; no app key handler or hover proxy routes them.
 fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, target: (PhotoId, u32), spec: &ControlSpec, current: f64) {
@@ -469,7 +487,9 @@ fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, target: (PhotoI
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
     // A structural action earlier in this parent may have retired its cloned mask. Never bind it to a replacement.
     if !real || app.session.active() != Some(target.0) || app.session.active_mask != Some(target.1) {
-        ui.allocate_space(vec2(ui.available_width(), Tokens::get(ui.ctx()).slider_row_h));
+        // the room the real row takes: a measuring pass that saw the panel shorter held its scroll above the end (#5391)
+        let height = mask_local_row_height(ui, spec, current);
+        ui.allocate_space(vec2(ui.available_width(), height));
         return;
     }
     let owner = (app.session.library_generation(), target.0, target.1);
