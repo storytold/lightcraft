@@ -237,6 +237,30 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(file_hash("/dev/zero"), None, "a device never ends");
     }
+
+    /// Issue #5329: a camera's file counter wraps, so an old photo with no size or hash on record and a
+    /// newer one with both can share a file name. The newer photo's file is found by its content; the
+    /// old photo, earlier in the catalog, must not take that file by its name alone first.
+    #[test]
+    fn a_content_match_takes_its_file_before_a_name_only_match() {
+        let dir = Scratch(std::env::temp_dir().join(format!("lc-find-verified-first-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(dir.0.join("moved")).unwrap();
+        let bytes = b"the newer photo's pixels";
+        std::fs::write(dir.0.join("moved").join("DSC09354.png"), bytes).unwrap();
+        let at = |sub: &str| dir.0.join(sub).join("DSC09354.png").to_string_lossy().into_owned();
+        let old = FindCandidate { id: PhotoId(1), path: at("2025"), size: 0, hash: None };
+        let new = FindCandidate {
+            id: PhotoId(2),
+            path: at("2026"),
+            size: bytes.len() as u64,
+            hash: Some(lightcraft_preview::hash_bytes(bytes).to_string()),
+        };
+        let plan = plan_find_missing(&[old, new], dir.0.join("moved").to_str().unwrap()).unwrap();
+        let found: Vec<(PhotoId, bool)> = plan.found.iter().map(|f| (f.id, f.verified)).collect();
+        assert_eq!(found, vec![(PhotoId(2), true)], "{plan:?}");
+        assert_eq!(plan.missing, 1, "the old photo stays missing: {plan:?}");
+    }
 }
 
 /// An in-scope photo ([`Photo::library_file`]) as Find Missing Photos sees it: its file, the size and
