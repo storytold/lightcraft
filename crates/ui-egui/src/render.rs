@@ -311,9 +311,17 @@ pub(crate) fn stage_trim_order(sizes: &[(Slot, usize)], budget: usize) -> Vec<Sl
 /// engine's own caches do not count.
 const STAGE_BUDGET_SHARE: usize = 4;
 
-/// How many bytes of finished import review thumbnails scrolled out of view are kept: about a hundred
-/// of the largest (1024 pixels), thousands of the smallest.
-pub const IMPORT_KEPT_BYTES: usize = 256 << 20;
+/// The share of the memory budget that finished import review thumbnails scrolled out of view may
+/// hold, as [`STAGE_BUDGET_SHARE`] is the stage caches': an eighth, so 192 MiB (about fifty of the
+/// largest, 1024 pixels, thousands of the smallest) at the default budget's 1.5 GiB cap, and 8 MiB
+/// at the smallest budget (64 MiB).
+const IMPORT_KEPT_SHARE: usize = 8;
+
+/// Bytes of finished import review thumbnails scrolled out of view kept under a memory budget of
+/// `budget` bytes ([`IMPORT_KEPT_SHARE`]).
+pub fn import_kept_bytes(budget: usize) -> usize {
+    budget / IMPORT_KEPT_SHARE
+}
 
 /// Variant thumbnails kept as textures (LRU), when nothing asks for more.
 pub const VARIANT_TEXTURES: usize = 96;
@@ -425,7 +433,7 @@ pub struct Renderer {
     /// A budget other than the memory budget's share (tests).
     #[cfg(test)]
     pub(crate) stage_budget_override: Option<usize>,
-    /// Bytes of scrolled-away import thumbnails kept other than [`IMPORT_KEPT_BYTES`] (tests).
+    /// Bytes of scrolled-away import thumbnails kept other than [`import_kept_bytes`] (tests).
     #[cfg(test)]
     pub(crate) import_kept_override: Option<usize>,
     /// The monitor profile textures are made for (`app.displayProfile`; `None`: sRGB).
@@ -1941,14 +1949,14 @@ impl Renderer {
     }
 
     /// Keep the work for the import tiles near the viewport only, and the finished thumbnails of
-    /// the tiles scrolled away while they fit [`IMPORT_KEPT_BYTES`], nearest first: scrolling back
+    /// the tiles scrolled away while they fit [`import_kept_bytes`], nearest first: scrolling back
     /// shows them again instead of reading every file again, and a whole card's large thumbnails
     /// still don't accumulate.
     pub fn retain_imports(&mut self, keep: &std::collections::HashSet<u32>) {
         #[cfg(test)]
-        let kept = self.import_kept_override.unwrap_or(IMPORT_KEPT_BYTES);
+        let kept = self.import_kept_override.unwrap_or_else(|| import_kept_bytes(lightcraft_engine::memory::budget()));
         #[cfg(not(test))]
-        let kept = IMPORT_KEPT_BYTES;
+        let kept = import_kept_bytes(lightcraft_engine::memory::budget());
         self.retain_import_tiles(keep, kept);
     }
 
@@ -1960,7 +1968,10 @@ impl Renderer {
         self.requests.retain(|s, _| retained(s));
         self.quick_tried.retain(|s, _| retained(s));
         self.failed.retain(|s, _| retained(s));
-        // the tiles in view are a contiguous run of the grid, so a tile's distance is how far it is from that run
+        // the tiles in view are a contiguous run of the grid (body.rs adds the tiles near the view as
+        // one run of indices), so a tile's distance is how far it is from that run; were they ever
+        // two runs, the tiles between them would count as in view (distance 0) and go last. Tiles at
+        // the same distance on either side of the run go in no particular order (`sort_unstable`).
         let (first, last) = (keep.iter().min().copied(), keep.iter().max().copied());
         let distance = |i: u32| match (first, last) {
             (Some(first), _) if i < first => first - i,
@@ -2259,6 +2270,17 @@ mod stage_budget_tests {
     #[test]
     fn empty_caches_are_left_alone() {
         assert_eq!(stage_trim_order(&[(Slot::Hover, 0), (Slot::Second, 900 * MB)], 100 * MB), vec![Slot::Second]);
+    }
+
+    /// The scrolled-away import thumbnails kept are a share of the memory budget, as the stage
+    /// caches' are: a small budget (down to `memory::set_budget`'s 64 MiB, or WASM's) keeps few.
+    #[test]
+    fn import_thumbnails_kept_follow_the_memory_budget() {
+        for budget in [64usize << 20, 256 << 20, 3 << 29] {
+            let kept = import_kept_bytes(budget);
+            assert!(kept <= budget / 8, "{kept} bytes kept under a budget of {budget}");
+            assert!(kept >= budget / 16, "{kept} bytes kept under a budget of {budget}");
+        }
     }
 
     // Given real stage caches over the budget, the renderer clears them (the open photo's last)
