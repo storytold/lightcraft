@@ -322,8 +322,10 @@ pub fn check_pipeline(device: &wgpu::Device, build: impl FnOnce(&wgpu::Device)) 
 /// which then tries the next renderer. `false`: not relaunched (it came up, nothing written to
 /// disk, or the retries are used up). `before_spawn` runs once the decision to retry is made and
 /// before the new process exists, so a resource the new process must own (the Nightly session
-/// lease) is released first.
-pub fn relaunch_after_failure(files: &Files, before_spawn: impl FnOnce()) -> bool {
+/// lease) is released first. `cpu_only` sets `LIGHTCRAFT_GPU=0` for the new process: this start
+/// turned GPU compute off for a crash or loss marker it removed, and the switched-off preference is
+/// saved only once the app is created, which a failed start never reached.
+pub fn relaunch_after_failure(files: &Files, cpu_only: bool, before_spawn: impl FnOnce()) -> bool {
     if !files.armed() {
         return false;
     }
@@ -331,7 +333,8 @@ pub fn relaunch_after_failure(files: &Files, before_spawn: impl FnOnce()) -> boo
     // this copy shows its error), and a lock still held here would hide it from that one
     files.release_for_relaunch();
     log::warn!("window: the renderer failed to start; starting again with the next one");
-    respawn(std::env::args_os().skip(1).collect(), &[], before_spawn)
+    let env: &[(&str, &str)] = if cpu_only { &[("LIGHTCRAFT_GPU", "0")] } else { &[] };
+    respawn(std::env::args_os().skip(1).collect(), env, before_spawn)
 }
 
 /// The window stopped on a lost GPU device (issue #1337): start the app again with `args`, which
@@ -437,7 +440,7 @@ mod tests {
         // nothing written without a settings folder
         let none = Files::new(None);
         none.arm(dx);
-        assert!(!none.armed() && !relaunch_after_failure(&none, || {}));
+        assert!(!none.armed() && !relaunch_after_failure(&none, false, || {}));
         let _ = std::fs::remove_dir_all(&d);
     }
 
