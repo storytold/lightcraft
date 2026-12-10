@@ -155,12 +155,11 @@ impl Held {
         egui::Id::unique("keyword-list-held")
     }
 
-    /// What the last pass kept, while it still holds: the focus where it was.
+    /// What the last pass kept. The focused row is built once more even when the focus has moved
+    /// on: Tab from a row to its own arrow moves the focus before the list is laid out, and the
+    /// arrow has to be built to keep it. A row that no longer has the focus is not kept after that.
     fn get(ctx: &egui::Context) -> Held {
-        let mut held: Held = ctx.data(|d| d.get_temp(Self::key())).unwrap_or_default();
-        let focused = craft::ui::runtime::focus::focused_rec(ctx).map(|rec| rec.stop.id);
-        held.focus = held.focus.filter(|(id, _)| Some(*id) == focused);
-        held
+        ctx.data(|d| d.get_temp(Self::key())).unwrap_or_default()
     }
 
     fn put(self, ctx: &egui::Context) {

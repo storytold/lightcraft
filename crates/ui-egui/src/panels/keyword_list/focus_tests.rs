@@ -244,3 +244,32 @@ fn a_focused_row_keeps_focus_while_scrolled_away_and_back() {
     key(&mut h, "Tab", false);
     assert_eq!(focused_widget(&h).as_deref(), Some("keywordShow:Seam long 00"));
 }
+
+/// Given a focused row scrolled out of view, when Tab moves the focus on to the row's arrow, then the
+/// arrow has it and is scrolled into view: the row stays built while focus passes between its controls.
+#[test]
+fn tab_from_a_row_scrolled_away_moves_to_its_arrow() {
+    let mut h = long_list();
+    click(&mut h, FILTER);
+    // (Create, then the first row: Delete is off with no keyword picked)
+    for _ in 0..2 {
+        key(&mut h, "Tab", false);
+    }
+    assert_eq!(focused_widget(&h).as_deref(), Some("keywordRow:Seam long 00"));
+    ask(&mut h, "ui.hoverWidget", json!({"id": "keywordRow:Seam long 05"}));
+    ask(&mut h, "ui.scroll", json!({"dx": 0, "dy": -1200}));
+    // (the wheel glides over a few frames)
+    for _ in 0..60 {
+        h.step();
+    }
+    let hit = |h: &Headless| h.app.widget_hits.iter().rev().find(|(name, _)| name == "keywordShow:Seam long 00").map(|(_, hit)| hit.interact_rect);
+    assert!(hit(&h).is_some_and(|r| !r.is_positive()), "the row is out of view: {:?}", hit(&h));
+    key(&mut h, "Tab", false);
+    assert_eq!(focused_widget(&h).as_deref(), Some("keywordShow:Seam long 00"));
+    // (the scroll glides over a few frames)
+    for _ in 0..60 {
+        h.step();
+    }
+    assert_eq!(focused_widget(&h).as_deref(), Some("keywordShow:Seam long 00"), "and keeps it");
+    assert!(hit(&h).is_some_and(|r| r.is_positive()), "the arrow is scrolled into view: {:?}", hit(&h));
+}
