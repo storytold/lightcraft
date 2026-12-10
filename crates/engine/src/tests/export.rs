@@ -281,6 +281,147 @@ fn a_subfolder_never_leaves_the_destination_folder() {
 }
 
 #[test]
+fn clean_album_name_sanitizes_reserved_names_and_illegal_chars() {
+    use crate::export::clean_album_name;
+
+    assert_eq!(clean_album_name("Summer 2026"), "Summer 2026");
+    assert_eq!(clean_album_name("Trip: Tokyo / Kyoto * 2026?"), "Trip_ Tokyo _ Kyoto _ 2026_");
+    assert_eq!(clean_album_name("..hidden.."), "hidden");
+    assert_eq!(clean_album_name("..."), "");
+    assert_eq!(clean_album_name("   "), "");
+    // Windows reserved device names (bare and with extension, ASCII and superscript)
+    assert_eq!(clean_album_name("CON"), "CON_");
+    assert_eq!(clean_album_name("con"), "con_");
+    assert_eq!(clean_album_name("con.txt"), "con_.txt");
+    assert_eq!(clean_album_name("PRN"), "PRN_");
+    assert_eq!(clean_album_name("AUX"), "AUX_");
+    assert_eq!(clean_album_name("NUL"), "NUL_");
+    assert_eq!(clean_album_name("COM1"), "COM1_");
+    assert_eq!(clean_album_name("com9"), "com9_");
+    assert_eq!(clean_album_name("LPT1"), "LPT1_");
+    assert_eq!(clean_album_name("lpt9"), "lpt9_");
+    assert_eq!(clean_album_name("NUL.tar.gz"), "NUL_.tar.gz");
+    assert_eq!(clean_album_name("COM¹"), "COM¹_");
+    assert_eq!(clean_album_name("com²"), "com²_");
+    assert_eq!(clean_album_name("lpt³"), "lpt³_");
+    assert_eq!(clean_album_name("com¹.backup"), "com¹_.backup");
+}
+
+/// `{date}` and `{hour}` are the person's local date and time (the host's zone), not UTC's: an evening export west
+/// of UTC, or a morning one east of it, goes to that day's folder.
+#[test]
+fn subfolder_date_and_hour_are_local_time() {
+    use crate::export::expand_subfolder;
+    let secs = i64::try_from(web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap().as_secs()).unwrap();
+    let local = crate::import::local_civil(secs);
+    let expected = format!("{}/{}", local.get(..10).unwrap().replace('-', ""), local.get(11..16).unwrap().replace(':', ""));
+    let got = expand_subfolder("{date}/{hour}", None, None);
+    // (a minute may turn between the two readings)
+    let next = crate::import::local_civil(secs + 60);
+    let later = format!("{}/{}", next.get(..10).unwrap().replace('-', ""), next.get(11..16).unwrap().replace(':', ""));
+    assert!(got == expected || got == later, "{got} is not the local {expected}");
+}
+
+#[test]
+fn expand_subfolder_variables_and_ordering() {
+    use crate::export::expand_subfolder;
+
+    let fixed_time = chrono::NaiveDate::from_ymd_opt(2026, 11, 5).unwrap().and_hms_opt(14, 30, 0);
+    assert_eq!(expand_subfolder("{album}", Some("Vacation"), fixed_time), "Vacation");
+    assert_eq!(expand_subfolder("{album}", None, fixed_time), "");
+    assert_eq!(expand_subfolder("{date}", None, fixed_time), "20261105");
+    assert_eq!(expand_subfolder("{hour}", None, fixed_time), "1430");
+    assert_eq!(expand_subfolder("{album}/{date}_{hour}", Some("Portraits / 2026"), fixed_time), "Portraits _ 2026/20261105_1430");
+    assert_eq!(expand_subfolder("Exports/{album}/{date}", None, fixed_time), "Exports/20261105");
+
+    // Token replacement order: album named literally {date} or {hour} is not double-expanded
+    assert_eq!(expand_subfolder("{album}", Some("{date}"), fixed_time), "{date}");
+    assert_eq!(expand_subfolder("{album}/{date}", Some("{date}"), fixed_time), "{date}/20261105");
+    assert_eq!(expand_subfolder("{album}/{hour}", Some("{hour}"), fixed_time), "{hour}/1430");
+}
+
+#[test]
+fn export_presets_persist_subfolder_variables() {
+    let mut s = Session::with_demo();
+    s.execute(
+        "export.savePreset",
+        &json!({
+            "name": "Date & Album",
+            "params": {
+                "format": "jpeg",
+                "subfolder": "{album}/{date}_{hour}"
+            }
+        }),
+    )
+    .unwrap();
+    let loaded = s.export_params(&json!({"preset": "Date & Album"})).unwrap();
+    assert_eq!(loaded["subfolder"], "{album}/{date}_{hour}");
+    let opts = ExportOptions::from_json(&loaded);
+    assert_eq!(opts.subfolder, "{album}/{date}_{hour}");
+}
+
+#[test]
+fn export_batch_subfolder_expansion_in_and_outside_album_view() {
+    use crate::export::{Destination, export_batch};
+
+    let mut s = Session::with_demo();
+    let opts = ExportOptions::from_json(&json!({
+        "format": "jpeg",
+        "subfolder": "{album}/{date}_{hour}"
+    }));
+
+    // Export batch with active album view
+    let id = s.active().unwrap();
+    let album_id = s.execute("album.create", &json!({"name": "Holiday: Spain", "addSelected": true})).unwrap()["id"].as_u64().unwrap();
+    s.source = crate::LibrarySource::Album(lightcraft_catalog::AlbumId(album_id));
+
+    let to = Destination { dir: "out".into(), exact: None };
+    let mut written = Vec::new();
+    let mut write = |p: &str, _: &[u8]| {
+        written.push(p.to_string());
+        Ok(())
+    };
+    export_batch(&mut s, &[id], &opts, &to, &mut write, &|_| false).unwrap();
+    assert_eq!(written.len(), 1);
+    assert!(written[0].starts_with("out/Holiday_ Spain/"), "actual: {}", written[0]);
+    assert!(!written[0].contains("{date}"), "date not expanded: {}", written[0]);
+    assert!(!written[0].contains("{hour}"), "hour not expanded: {}", written[0]);
+
+    // Multi-photo batch: verify both photos resolve date and hour, use the exact same batch timestamp
+    // and do not cross minute boundaries
+    let mut written_multi = Vec::new();
+    let mut write_multi = |p: &str, _: &[u8]| {
+        written_multi.push(p.to_string());
+        Ok(())
+    };
+    export_batch(&mut s, &[id, id], &opts, &to, &mut write_multi, &|_| false).unwrap();
+    assert_eq!(written_multi.len(), 2);
+    // Both items must have identical subfolder paths
+    let sub0 = written_multi[0].strip_prefix("out/Holiday_ Spain/").unwrap_or("");
+    let sub1 = written_multi[1].strip_prefix("out/Holiday_ Spain/").unwrap_or("");
+    let dir0 = sub0.split('/').next().unwrap_or("");
+    let dir1 = sub1.split('/').next().unwrap_or("");
+    assert_eq!(dir0, dir1, "batch items must share the exact same timestamp subfolder");
+    let (d, h) = dir0.split_once('_').unwrap_or(("", ""));
+    assert_eq!(d.len(), 8, "date segment must be YYYYMMDD (8 digits): {d}");
+    assert_eq!(h.len(), 4, "hour segment must be HHMM (4 digits): {h}");
+    assert!(d.chars().all(|c| c.is_ascii_digit()), "date must be digits: {d}");
+    assert!(h.chars().all(|c| c.is_ascii_digit()), "hour must be digits: {h}");
+
+    // Outside album view: {album} expands to empty string, not an arbitrary first album
+    s.source = crate::LibrarySource::All;
+    let mut written_outside = Vec::new();
+    let mut write_outside = |p: &str, _: &[u8]| {
+        written_outside.push(p.to_string());
+        Ok(())
+    };
+    export_batch(&mut s, &[id], &opts, &to, &mut write_outside, &|_| false).unwrap();
+    assert_eq!(written_outside.len(), 1);
+    assert!(!written_outside[0].contains("Holiday"), "outside album view should not use album name: {}", written_outside[0]);
+    assert!(!written_outside[0].contains("//"), "clean_subfolder prevents double slashes: {}", written_outside[0]);
+}
+
+#[test]
 fn prepared_exports_run_on_another_thread() {
     fn send<T: Send>(_: &T) {}
     let mut s = Session::with_demo();
@@ -731,6 +872,23 @@ fn hdr_avif_export_hlg() {
     assert!(!hdr.bytes.windows(4).any(|w| w == b"clli"));
 }
 
+/// An exported AVIF's metadata reads back (issue #693: HEIF-family files had no metadata reader).
+/// avif-serialize writes the EXIF as an `Exif` item in two extents, its offset field and the TIFF.
+#[test]
+fn exported_avif_metadata_reads_back() {
+    use lightcraft_catalog::{Catalog, Photo, PhotoId, Source};
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+    p.meta.camera = "Synthetic X2".into();
+    p.captured = Some("2026-10-12T12:34:56".into());
+    let m = crate::export::export_metadata(&p, &Catalog::new(), &ExportOptions::default()).unwrap();
+    let img = lightcraft_raster::Rgba8::new(48, 32);
+    let avif = crate::export::encode_with_metadata(&img, &ExportOptions::from_json(&json!({"format": "avif", "quality": 60})), Some(&m)).unwrap();
+    assert_eq!(lightcraft_codecs::sniff(&avif), Some(lightcraft_codecs::Format::Avif));
+    let back = lightcraft_meta::extract(&avif);
+    assert_eq!(back.model.as_deref(), Some("Synthetic X2"));
+    assert_eq!(back.capture_time.map(|d| d.to_iso()).as_deref(), Some("2026-10-12T12:34:56"));
+}
+
 /// "Remove location info" holds for the file-copying formats too: the sidecar and the DNG's
 /// packet carry no location, and an original that embeds GPS is refused rather than copied.
 #[test]
@@ -774,6 +932,7 @@ fn remove_location_holds_for_original_and_dng_exports() {
     assert!(lightcraft_meta::extract(&e.bytes).gps.is_some());
     let err = export_photo(&mut s, jid, &opts("original", true), 1).err().unwrap();
     assert!(err.contains("can't remove the location") && err.contains("export as JPEG"), "{err}");
+    assert!(!err.contains("DNG"), "a JPEG can't be exported as DNG: {err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -987,6 +1146,55 @@ fn export_writes_camera_make_and_lens_make_to_exif() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Review of #5085: Metadata None governs what a rendered file embeds, not the XMP of an Original
+/// or DNG export. With `metadata: none`, `rights` still reaches an Original's sidecar (the copied file
+/// unchanged) and a DNG's own XMP, while a rendered export is refused as one where `rights` does
+/// nothing, and a rendered file holding both (a preset read without checks) embeds neither.
+#[test]
+fn rights_with_metadata_none_reach_original_and_dng_but_no_rendered_file() {
+    let dir = temp_dir("export-rights-none");
+    let src = dir.join("Shot.dng");
+    let own = lightcraft_meta::Metadata { artist: Some("Catalogue Person".into()), copyright: Some("(c) Catalogue".into()), ..Default::default() };
+    let source = synthetic_dng_with(None, own);
+    std::fs::write(&src, &source).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let rights = json!({"creator": "Studio X", "copyright": ""});
+    let rights_of = |xmp: &str| {
+        let m = lightcraft_meta::parse_xmp(xmp).unwrap().metadata;
+        (m.artist, m.copyright)
+    };
+    let sidecar = |e: &crate::export::Exported| rights_of(std::str::from_utf8(&e.sidecars[0].1).unwrap());
+    let plain = sidecar(&export_photo(&mut s, id, &ExportOptions::from_json(&json!({"format": "original"})), 1).unwrap());
+    assert_eq!(plain.0.as_deref(), Some("Catalogue Person"), "the fixture's creator is the catalogue's: {plain:?}");
+
+    let o = ExportOptions::from_params(&json!({"format": "original", "metadata": "none", "rights": rights}))
+        .expect("an Original export takes `rights` under metadata none");
+    let e = export_photo(&mut s, id, &o, 1).unwrap();
+    assert_eq!(e.bytes, source, "the original is copied as it is");
+    let over = sidecar(&e);
+    assert_eq!(over, (Some("Studio X".into()), None), "the override is in the sidecar");
+    assert_ne!(over, plain);
+
+    let o = ExportOptions::from_params(&json!({"format": "dng", "metadata": "none", "rights": rights}))
+        .expect("a DNG export takes `rights` under metadata none");
+    let e = export_photo(&mut s, id, &o, 1).unwrap();
+    let xmp = lightcraft_meta::embedded(&e.bytes).xmp.expect("the DNG embeds its XMP");
+    assert_eq!(rights_of(&xmp), (Some("Studio X".into()), None), "the override is in the DNG");
+
+    for format in ["jpeg", "tiff", "rendereddng"] {
+        let err = ExportOptions::from_params(&json!({"format": format, "metadata": "none", "rights": rights})).unwrap_err().to_string();
+        assert!(err.contains("no effect"), "{format}: {err}");
+    }
+    let unchecked = ExportOptions::from_json(&json!({"format": "jpeg", "longEdge": 64, "metadata": "none", "rights": rights}));
+    assert!(unchecked.rights.is_some());
+    let back = lightcraft_meta::extract(&export_photo(&mut s, id, &unchecked, 1).unwrap().bytes);
+    assert!(back.artist.is_none() && back.copyright.is_none() && back.model.is_none(), "metadata none embeds nothing: {back:?}");
+    assert_eq!(s.catalog.photo(id).unwrap().meta.creator, "Catalogue Person", "the catalogue is not changed");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An original raw whose own metadata holds GPS is refused under "Remove location info".
 #[test]
 fn remove_location_refuses_a_raw_that_embeds_gps() {
@@ -1000,7 +1208,147 @@ fn remove_location_refuses_a_raw_that_embeds_gps() {
     s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
     let id = s.catalog.photos().next().unwrap().id;
     let err = export_photo(&mut s, id, &ExportOptions::from_json(&json!({"format": "original", "removeLocation": true})), 1).err().unwrap();
-    assert!(err.contains("can't remove the location"), "{err}");
+    assert!(err.contains("can't remove the location") && err.contains("DNG"), "a raw can go out as DNG: {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A HEIC whose only GPS is in its thumbnail's EXIF (the pictures have no data: an original's
+/// export never decodes it). Item 1 is the photo, 2 its thumbnail, 3 the thumbnail's EXIF, kept in
+/// the `meta` box's `idat`.
+fn heic_with_gps_in_its_thumbnail() -> Vec<u8> {
+    let gps = lightcraft_meta::Gps { latitude: 48.85, longitude: 2.35, altitude: None };
+    let exif = [&[0u8, 0, 0, 0][..], &lightcraft_meta::write_exif(&lightcraft_meta::Metadata { gps: Some(gps), ..Default::default() })].concat();
+    heic_with_metadata_in_its_thumbnail(b"Exif", &exif)
+}
+
+fn heic_with_metadata_in_its_thumbnail(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let bx = |kind: &[u8], body: &[u8]| [&((body.len() + 8) as u32).to_be_bytes()[..], kind, body].concat();
+    let full = |kind: &[u8], body: &[u8]| bx(kind, &[&[0u8, 0, 0, 0][..], body].concat());
+    let infe = |id: u8, kind: &[u8]| {
+        let fields = if kind == b"mime" { b"\0application/rdf+xml\0".as_slice() } else { b"\0" };
+        bx(b"infe", &[&[2, 0, 0, 0, 0, id, 0, 0][..], kind, fields].concat())
+    };
+    let iinf = full(b"iinf", &[&[0, 3][..], &infe(1, b"hvc1"), &infe(2, b"hvc1"), &infe(3, kind)].concat());
+    let iref = full(b"iref", &[bx(b"thmb", &[0, 2, 0, 1, 0, 1]), bx(b"cdsc", &[0, 3, 0, 1, 0, 2])].concat());
+    // `iloc` version 1, 4-byte offsets and lengths: item 3 from `idat` (construction method 1)
+    let mut iloc = vec![1, 0, 0, 0, 0x44, 0, 0, 1, 0, 3, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0];
+    iloc.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    let meta = full(b"meta", &[full(b"pitm", &[0, 1]), iinf, iref, bx(b"iloc", &iloc), bx(b"idat", payload)].concat());
+    [bx(b"ftyp", b"heic\0\0\0\0mif1heic"), meta].concat()
+}
+
+/// "Remove location info" refuses an original that embeds GPS anywhere it can be read, here only
+/// in a HEIC's thumbnail (#693 review), and doesn't offer DNG for a photo that isn't a raw.
+#[test]
+fn remove_location_refuses_a_heic_whose_thumbnail_has_gps() {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let dir = temp_dir("export-noloc-heic");
+    let path = dir.join("IMG_0003.HEIC");
+    std::fs::write(&path, heic_with_gps_in_its_thumbnail()).unwrap();
+    let mut s = Session::new().with_fs();
+    let id = s.catalog.alloc_photo_id();
+    let p = Photo::new(id, Source::File { path: path.to_string_lossy().into() }, "IMG_0003.HEIC", "HEIC", 32, 32, "2026-10-12T00:00:00");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let opts = |remove: bool| ExportOptions::from_json(&json!({"format": "original", "removeLocation": remove}));
+    assert!(export_photo(&mut s, id, &opts(false), 1).is_ok(), "copied as is when the location may stay");
+    let err = export_photo(&mut s, id, &opts(true), 1).err().expect("refused: the thumbnail's EXIF has GPS");
+    assert!(err.contains("can't remove the location") && err.contains("export as JPEG or TIFF"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A listed metadata item with an unreadable placement is not proof that an original has no GPS.
+/// Exercise the real file-copy path; these damaged containers do not need a working decoder.
+#[test]
+fn remove_location_refuses_heic_with_unresolved_iloc() {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let dir = temp_dir("export-noloc-heic-iloc");
+    let path = dir.join("Placement.HEIC");
+    let mut s = Session::new().with_fs();
+    let id = s.catalog.alloc_photo_id();
+    let p = Photo::new(id, Source::File { path: path.to_string_lossy().into() }, "Placement.HEIC", "HEIC", 32, 32, "2026-10-12T00:00:00");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let opts = |remove: bool| ExportOptions::from_json(&json!({"format": "original", "removeLocation": remove}));
+
+    let original = heic_with_gps_in_its_thumbnail();
+    assert!(lightcraft_meta::embeds_location(&original), "the intact fixture has GPS");
+    let kind_at = original.windows(4).position(|w| w == b"iloc").unwrap();
+    let body = kind_at + 4;
+    for damage in ["none", "missing", "version", "field size", "truncated entry"] {
+        let mut bytes = original.clone();
+        match damage {
+            "missing" => bytes[kind_at..body].copy_from_slice(b"free"),
+            "version" => bytes[body] = 3,
+            "field size" => bytes[body + 4] = 0x24,
+            "truncated entry" => bytes[body + 15] = 2, // two extents declared, only one present
+            _ => {}
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(export_photo(&mut s, id, &opts(false), 1).unwrap().bytes, bytes, "location may stay: {damage}");
+        let err = export_photo(&mut s, id, &opts(true), 1).err().expect("unresolved GPS must not be copied");
+        assert!(err.contains("can't remove the location") && err.contains("export as JPEG or TIFF"), "{damage}: {err}");
+    }
+
+    // Ordinary files without GPS still export, with and without an EXIF item.
+    for exif in [None, Some(lightcraft_meta::write_exif(&lightcraft_meta::Metadata { model: Some("Synthetic".into()), ..Default::default() }))] {
+        let mut spec = craft_heif::testdata::Spec::new(32, 32, &|_, _| [0, 0, 0]);
+        spec.exif = exif;
+        let bytes = craft_heif::testdata::build(&spec);
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(export_photo(&mut s, id, &opts(true), 1).unwrap().bytes, bytes);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A damaged item catalog cannot authorize copying the GPS bytes that `iloc` still references.
+#[test]
+fn remove_location_refuses_heic_with_incomplete_exif_catalog() {
+    let original = heic_with_gps_in_its_thumbnail();
+    let idat = original.windows(4).position(|w| w == b"idat").unwrap();
+    assert!(lightcraft_meta::try_read_exif(&original[idat + 8..]).unwrap().gps.is_some(), "real EXIF payload");
+    assert_incomplete_catalog_refused(&original, "exif");
+}
+
+#[test]
+fn remove_location_refuses_heic_with_incomplete_xmp_catalog() {
+    let gps =
+        lightcraft_meta::Metadata { gps: Some(lightcraft_meta::Gps { latitude: 48.85, longitude: 2.35, altitude: None }), ..Default::default() };
+    let xmp = lightcraft_meta::write_xmp(&gps, None);
+    assert!(lightcraft_meta::parse_xmp(&xmp).unwrap().metadata.gps.is_some(), "real XMP payload");
+    assert_incomplete_catalog_refused(&heic_with_metadata_in_its_thumbnail(b"mime", xmp.as_bytes()), "xmp");
+}
+
+fn assert_incomplete_catalog_refused(original: &[u8], label: &str) {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let dir = temp_dir(&format!("export-noloc-heic-catalog-{label}"));
+    let path = dir.join("Catalog.HEIC");
+    let mut s = Session::new().with_fs();
+    let id = s.catalog.alloc_photo_id();
+    let p = Photo::new(id, Source::File { path: path.to_string_lossy().into() }, "Catalog.HEIC", "HEIC", 32, 32, "2026-10-12T00:00:00");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let opts = |remove: bool| ExportOptions::from_json(&json!({"format": "original", "removeLocation": remove}));
+    let iinf = original.windows(4).position(|w| w == b"iinf").unwrap();
+    let infe = original.windows(4).rposition(|w| w == b"infe").unwrap();
+    let idat = original.windows(4).position(|w| w == b"idat").unwrap();
+    assert!(lightcraft_meta::embeds_location(original), "intact GPS container");
+    for damage in ["truncated type", "missing catalog", "unsupported table", "unsupported entry", "unknown entry", "truncated catalog"] {
+        let mut bytes = original.to_vec();
+        match damage {
+            "truncated type" => bytes[infe - 4..infe].copy_from_slice(&18u32.to_be_bytes()),
+            "missing catalog" => bytes[iinf..iinf + 4].copy_from_slice(b"free"),
+            "unsupported table" => bytes[iinf + 4] = 2,
+            "unsupported entry" => bytes[infe + 4] = 4,
+            "unknown entry" => bytes[infe..infe + 4].copy_from_slice(b"free"),
+            "truncated catalog" => bytes[iinf - 4..iinf].copy_from_slice(&u32::MAX.to_be_bytes()),
+            other => panic!("unknown damage {other}"),
+        }
+        assert_eq!(&bytes[idat..], &original[idat..], "GPS bytes retained");
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(export_photo(&mut s, id, &opts(false), 1).unwrap().bytes, bytes, "location may stay: {damage}");
+        let result = export_photo(&mut s, id, &opts(true), 1);
+        assert!(result.is_err(), "Remove location copied the original with {damage}");
+        let err = result.err().unwrap();
+        assert!(err.contains("can't remove the location") && err.contains("export as JPEG or TIFF"), "{damage}: {err}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1593,4 +1941,73 @@ fn a_user_preset_naming_a_built_in_is_renamed_when_the_library_opens() {
     let b = s.export_params(&json!({"preset": "Web / Portfolio"})).unwrap();
     assert_eq!((b["format"].as_str(), b["longEdge"].as_u64()), (Some("jpeg"), Some(2048)), "{b}");
     let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// With no album showing, a template that is only `{album}` sends files to the export folder; one with other parts
+/// keeps them in a subfolder, and the warning must not claim otherwise.
+#[test]
+fn album_warning_wording_differs_when_other_subfolder_parts_remain() {
+    use crate::export::subfolder_album_warning;
+    let s = Session::with_demo();
+    let warn = |subfolder: &str| subfolder_album_warning(&s, &ExportOptions { subfolder: subfolder.into(), ..Default::default() }, None, 1);
+    assert_eq!(warn(""), None);
+    assert_eq!(warn("deliveries"), None);
+    let only = warn("{album}").unwrap();
+    let mixed = warn("deliveries/{album}").unwrap();
+    assert_ne!(only, mixed);
+    assert!(only.contains("export folder"));
+    assert!(!mixed.contains("export folder"));
+    assert_eq!(warn("{album}/2024").unwrap(), mixed);
+}
+
+/// One photo to an exact file path ignores the subfolder, so the `{album}` warning would be noise; a folder export
+/// or several photos still use it.
+#[test]
+fn album_warning_skipped_when_an_exact_path_overrides_the_subfolder() {
+    use crate::export::{Destination, subfolder_album_warning};
+    let s = Session::with_demo();
+    let o = ExportOptions { subfolder: "deliveries/{album}".into(), ..Default::default() };
+    let exact = Destination { dir: String::new(), exact: Some("/tmp/chosen.png".into()) };
+    let folder = Destination { dir: "/tmp/out".into(), exact: None };
+    assert_eq!(subfolder_album_warning(&s, &o, Some(&exact), 1), None);
+    assert!(subfolder_album_warning(&s, &o, Some(&exact), 2).is_some());
+    assert!(subfolder_album_warning(&s, &o, Some(&folder), 1).is_some());
+}
+
+/// `{album}` is cleaned before it names a folder: an album whose name has nothing usable left (only dots) is
+/// dropped from the path just like no album at all, and the warning must say so then too, with its own reason.
+#[test]
+fn album_warning_follows_the_cleaned_album_name_the_export_uses() {
+    use crate::export::{prepare_batch, subfolder_album_warning};
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned()[0];
+    let o = ExportOptions { subfolder: "{album}".into(), ..Default::default() };
+    let outside = subfolder_album_warning(&s, &o, None, 1).expect("no album shown");
+    let album = s.execute("album.create", &json!({"name": " ... "})).unwrap()["id"].as_u64().unwrap();
+    s.execute("album.addPhotos", &json!({"id": album, "ids": [id.0]})).unwrap();
+    s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+    let subfolder = |s: &mut Session| prepare_batch(s, &[id], &o).unwrap()[0].subfolder.clone();
+    assert!(subfolder(&mut s).is_empty(), "a name of only dots names no folder");
+    let unusable = subfolder_album_warning(&s, &o, None, 1).expect("{album} is dropped, so the export warns");
+    assert_ne!(unusable, outside, "an album is shown: the reason differs");
+    s.execute("album.rename", &json!({"id": album, "name": "Trip"})).unwrap();
+    assert!(!subfolder(&mut s).is_empty());
+    assert_eq!(subfolder_album_warning(&s, &o, None, 1), None);
+}
+
+/// With Same folder as original photo an empty subfolder leaves each file in its original's folder, not in an
+/// export folder; a subfolder with other parts still applies in either mode.
+#[test]
+fn album_warning_names_the_destination_the_mode_writes_to() {
+    use crate::export::{DestinationMode, subfolder_album_warning};
+    let s = Session::with_demo();
+    let warn = |subfolder: &str, mode| {
+        let o = ExportOptions { subfolder: subfolder.into(), destination_mode: mode, ..Default::default() };
+        subfolder_album_warning(&s, &o, None, 2).unwrap()
+    };
+    let chosen = warn("{album}", DestinationMode::SpecificFolder);
+    let own = warn("{album}", DestinationMode::SameAsOriginal);
+    assert!(chosen.contains("export folder"), "{chosen}");
+    assert!(!own.contains("export folder") && own.contains("original"), "{own}");
+    assert_eq!(warn("deliveries/{album}", DestinationMode::SpecificFolder), warn("deliveries/{album}", DestinationMode::SameAsOriginal));
 }

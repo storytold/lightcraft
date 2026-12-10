@@ -2,12 +2,16 @@ use serde_json::{Value, json};
 
 use crate::{Selection, Session, command_specs};
 
+#[cfg(feature = "denoise")]
+mod aidefringe;
 mod album_loops;
 mod album_missing;
 mod album_order;
 mod album_remove;
 mod albums_local;
 mod autosync_wb;
+mod batch_sidebar;
+mod bursts;
 mod color;
 mod constrain_crop;
 mod crop_angle;
@@ -36,6 +40,9 @@ mod lens_refresh;
 mod libops;
 mod library;
 mod lightroom_folder;
+mod lightroom_history;
+mod location;
+mod map;
 mod mask_effects;
 mod mask_geometry;
 mod merge;
@@ -45,11 +52,14 @@ mod opened_folder;
 mod organize;
 mod persist;
 mod prefs;
+mod preset_ids;
 mod presets_scale;
 mod preview_prep;
 mod print;
 mod process;
 mod recheck;
+mod relocate;
+mod saved_locations;
 mod segment;
 mod settings_files;
 mod shelved_folder;
@@ -59,7 +69,11 @@ mod slideshow_export;
 mod slow_drive;
 mod spots;
 mod sync;
+mod task_queue;
+mod tracklog;
+mod vectorscope;
 mod view_follow;
+mod waveform;
 pub(super) mod xmp;
 
 fn demo() -> Session {
@@ -503,6 +517,24 @@ fn connected_brush_strokes_start_where_the_last_one_ended() {
     assert_eq!(strokes(&s).len(), 2);
 }
 
+/// A stroke sent again as it grows (its effect shows while painting) replaces itself; earlier strokes stay.
+#[test]
+fn a_stroke_sent_again_as_it_grows_replaces_itself() {
+    let mut s = demo();
+    s.execute("mask.add", &json!({"kind": "brush"})).unwrap();
+    s.execute("mask.brushStroke", &json!({"points": [[0.1, 0.1]]})).unwrap();
+    s.execute("mask.brushStroke", &json!({"points": [[0.2, 0.2], [0.3, 0.2]]})).unwrap();
+    for n in [3, 4] {
+        let pts: Vec<[f64; 2]> = (0..n).map(|i| [0.2 + 0.1 * i as f64, 0.2]).collect();
+        s.execute("mask.brushStroke", &json!({"points": pts, "continue": true})).unwrap();
+    }
+    let dev = active_dev(&s);
+    let Some(lightcraft_develop::MaskShape::Brush { strokes }) = dev.masks.first().and_then(|m| m.components.first()).map(|c| &c.shape) else {
+        panic!("a brush mask")
+    };
+    assert_eq!(strokes.iter().map(|s| s.points.len()).collect::<Vec<_>>(), vec![1, 4], "the earlier stroke stays, the live one is replaced");
+}
+
 #[test]
 fn a_mask_id_at_the_limit_does_not_overflow_the_next_masks() {
     let mut s = demo();
@@ -612,6 +644,41 @@ fn auto_skips_a_selected_photo_it_cannot_read() {
     assert!(s.execute("develop.auto", &json!({"ids": [good.0, 999_999]})).is_err(), "a wrong id is refused, not skipped");
 }
 
+/// A call that names its photos (`ids`, or `id`) is not held back by the selection, as `develop.updateProcess`'s is
+/// not: an agent's `develop.auto {ids}` works with nothing selected (#1752). A list that names none is refused, as
+/// `develop.updateProcess` refuses it, not a success that set nothing.
+#[test]
+fn auto_on_named_photos_needs_no_selection() {
+    use lightcraft_catalog::PhotoId;
+    let mut s = demo();
+    let ids: Vec<u64> = s.catalog.photos().take(4).map(|p| p.id.0).collect();
+    let (ids, single, bystander) = (ids[..2].to_vec(), ids[2], ids[3]);
+    let dev = |s: &Session, id: u64| s.develop_of(PhotoId(id)).map(|d| (*d).clone()).unwrap_or_default();
+    s.selection = Default::default();
+    // Shift+A from the UI sends no `ids`: with nothing selected it still gets the selection gate's message
+    let e = s.execute("develop.auto", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("no photos selected"), "nothing named and nothing selected: {e}");
+    assert!(s.execute("develop.auto", &json!({"ids": [999_999]})).is_err(), "a wrong id is still refused");
+    assert!(s.execute("develop.auto", &json!({"ids": [ids[0], 999_999]})).is_err(), "a wrong id refuses the whole call");
+    assert!(s.execute("develop.auto", &json!({"ids": []})).is_err(), "an empty list names no photos");
+    for id in &ids {
+        assert!(dev(&s, *id).is_unedited(), "photo {id} is untouched by the refused calls");
+    }
+    // named photos need no selection
+    s.execute("develop.auto", &json!({"ids": ids.clone()})).unwrap();
+    for id in &ids {
+        assert_eq!(dev(&s, *id).color.vibrance, 30.0, "photo {id} got Auto with nothing selected");
+    }
+    // and a selected photo is not a target when the call names its photos
+    s.selection.active = Some(PhotoId(bystander));
+    let untouched = dev(&s, bystander);
+    s.execute("develop.auto", &json!({"ids": ids.clone()})).unwrap();
+    assert_eq!(dev(&s, bystander), untouched, "the selected photo is not a target of a call that names its photos");
+    s.execute("develop.auto", &json!({"id": single})).unwrap();
+    assert_eq!(dev(&s, single).color.vibrance, 30.0, "the photo named by `id` got Auto");
+    assert_eq!(dev(&s, bystander), untouched, "nor of a call that names one photo by `id`");
+}
+
 #[test]
 fn versions_history_and_reset() {
     let mut s = demo();
@@ -644,6 +711,9 @@ fn op_log_replay_reproduces_catalog() {
 #[test]
 fn command_sweep() {
     let mut s = demo();
+    // `aiDefringe.models.remove` would delete the model installed in the real defringe models folder
+    let models = std::env::temp_dir().join(format!("lc-sweep-defringe-models-{}", std::process::id()));
+    s.set_aidefringe_models_dir(Some(models.clone()));
     let mut ids = std::collections::HashSet::new();
     for c in command_specs() {
         assert!(ids.insert(c.id), "duplicate {}", c.id);
@@ -657,6 +727,7 @@ fn command_sweep() {
     // empty params must never start a download from the internet
     assert!(!s.place_names.download_started(), "the sweep started a place names download");
     assert!(s.commands().len() >= 70, "{}", s.commands().len());
+    let _ = std::fs::remove_dir_all(&models);
 }
 
 #[test]
@@ -1554,6 +1625,128 @@ fn find_similar_of_a_flat_photo_shows_an_empty_view_and_counts_zero() {
     assert_eq!(s.visible_cloned().len(), s.catalog.len());
 }
 
+/// Issue #3417: "exactly" or "at most" no stars in the filter bar shows the unrated photos, as in
+/// Lightroom, instead of switching the rating rule off; "at least" no stars still shows all.
+#[test]
+fn rating_exactly_or_at_most_zero_shows_the_unrated_photos() {
+    let mut s = demo();
+    let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+    assert!(ids.len() >= 3);
+    s.execute("photo.rate", &json!({"rating": 0, "ids": ids})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 2, "ids": [ids[0]]})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 5, "ids": [ids[1]]})).unwrap();
+    let unrated = ids.len() - 2;
+    for op in ["exactly", "atMost"] {
+        s.execute("library.filter", &json!({"rating": 0, "ratingOp": op})).unwrap();
+        let shown = s.visible_cloned();
+        assert_eq!(shown.len(), unrated, "{op} 0");
+        assert!(shown.iter().all(|id| s.catalog.photo(*id).unwrap().rating == 0), "{op} 0 shows only unrated photos");
+        assert_eq!(s.catalog.count(&s.filter), unrated);
+        let chips = crate::filter_chips(&s.filter, &s.catalog);
+        assert_eq!(chips.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["Unrated"], "{op}");
+        s.execute("library.filter", &chips[0].clear).unwrap();
+        assert_eq!(s.filter, Default::default(), "the chip clears the rule and its operator");
+        assert_eq!(s.visible_cloned().len(), ids.len());
+    }
+    s.execute("library.filter", &json!({"rating": 0, "ratingOp": "atLeast"})).unwrap();
+    assert_eq!(s.visible_cloned().len(), ids.len(), "at least no stars is every photo");
+    assert!(crate::filter_chips(&s.filter, &s.catalog).is_empty());
+
+    // A saved zero-star view must not widen an album that already excludes unrated photos.
+    for (name, rating, album_op, bar_op, expected) in [
+        ("Rated", 1, "atLeast", "exactly", 0),
+        ("Existing high scalar", 7, "exactly", "atMost", 0),
+        ("Includes unrated", 3, "atMost", "exactly", unrated),
+    ] {
+        let r = s.execute("album.createSmart", &json!({"name": name, "rules": {"rating": rating, "ratingOp": album_op}})).unwrap();
+        s.execute("library.source", &json!({"kind": "album", "id": r["id"]})).unwrap();
+        s.execute("library.filter", &json!({"rating": 0, "ratingOp": bar_op})).unwrap();
+        let expected_ids = s.visible_cloned();
+        assert_eq!(expected_ids.len(), expected, "{name}: active view");
+        let saved = s.execute("album.createSmart", &json!({"name": format!("Saved {name}")})).unwrap();
+        assert_eq!(saved["count"], json!(expected), "{name}: save from filter");
+        s.execute("library.clearFilter", &json!({})).unwrap();
+        s.execute("library.source", &json!({"kind": "album", "id": saved["id"]})).unwrap();
+        assert_eq!(s.visible_cloned(), expected_ids, "{name}: reopen saved view");
+    }
+}
+
+/// The filter bar's Originals / Virtual copies choice shows the photos of one side only, combines with the other rules,
+/// and its chip names it and clears it (#5029).
+#[test]
+fn originals_or_virtual_copies_filter_shows_one_side() {
+    let mut s = demo();
+    let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+    assert!(ids.len() >= 3);
+    let made = s.execute("photo.virtualCopy", &json!({"ids": [ids[0], ids[1]]})).unwrap();
+    let copies: Vec<u64> = made["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+    assert_eq!(copies.len(), 2);
+    let total = s.catalog.len();
+    let is_copy = |s: &crate::Session, id: u64| s.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().copy_of.is_some();
+
+    s.execute("library.filter", &json!({"virtualCopy": true})).unwrap();
+    assert_eq!(s.catalog.count(&s.filter), copies.len(), "only the virtual copies");
+    assert!(copies.iter().all(|id| s.filter.matches(s.catalog.photo(lightcraft_catalog::PhotoId(*id)).unwrap(), &s.catalog)));
+    assert_eq!(crate::filter_chips(&s.filter, &s.catalog).iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["Virtual copies"]);
+
+    s.execute("library.filter", &json!({"virtualCopy": false})).unwrap();
+    assert_eq!(s.catalog.count(&s.filter), total - copies.len(), "only the originals");
+    assert!(ids.iter().all(|id| !is_copy(&s, *id)));
+    let chips = crate::filter_chips(&s.filter, &s.catalog);
+    assert_eq!(chips.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["Originals"]);
+
+    // it narrows together with the other rules: a copy rated 5 and the copies are one photo
+    s.execute("photo.rate", &json!({"rating": 5, "ids": [copies[0]]})).unwrap();
+    s.execute("library.filter", &json!({"virtualCopy": true, "rating": 5, "ratingOp": "exactly"})).unwrap();
+    assert_eq!(s.catalog.count(&s.filter), 1);
+
+    // the chip clears it
+    s.execute("library.filter", &json!({"rating": 0, "ratingOp": "atLeast"})).unwrap();
+    s.execute("library.filter", &chips[0].clear).unwrap();
+    assert_eq!(s.filter, Default::default());
+    assert_eq!(s.catalog.count(&s.filter), total);
+}
+
+/// The filter bar's No label choice shows the photos without a colour label, alone or as one more choice next to the
+/// colours, and its chip names it and clears it (#5028).
+#[test]
+fn no_label_shows_the_photos_without_a_colour_label() {
+    let mut s = demo();
+    let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+    assert!(ids.len() >= 3);
+    s.execute("photo.label", &json!({"label": null, "ids": ids})).unwrap();
+    s.execute("photo.label", &json!({"label": "red", "ids": [ids[0]]})).unwrap();
+    s.execute("photo.label", &json!({"label": "blue", "ids": [ids[1]]})).unwrap();
+    let unlabeled = ids.len() - 2;
+    let label = |s: &crate::Session, id: lightcraft_catalog::PhotoId| s.catalog.photo(id).unwrap().label;
+
+    s.execute("library.filter", &json!({"unlabeled": true})).unwrap();
+    let shown = s.visible_cloned();
+    assert_eq!(shown.len(), unlabeled);
+    assert!(shown.iter().all(|id| label(&s, *id).is_none()), "only the photos without a label");
+    assert_eq!(s.catalog.count(&s.filter), unlabeled);
+    let chips = crate::filter_chips(&s.filter, &s.catalog);
+    assert_eq!(chips.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["Label: No label"]);
+
+    // with a colour, either passes
+    s.execute("library.filter", &json!({"labels": ["red"]})).unwrap();
+    let shown = s.visible_cloned();
+    assert_eq!(shown.len(), unlabeled + 1);
+    assert!(shown.contains(&lightcraft_catalog::PhotoId(ids[0])) && !shown.contains(&lightcraft_catalog::PhotoId(ids[1])));
+    let chips = crate::filter_chips(&s.filter, &s.catalog);
+    assert_eq!(chips[0].label, "Label: Red or No label");
+
+    // the chip clears both
+    s.execute("library.filter", &chips[0].clear).unwrap();
+    assert_eq!(s.filter, Default::default());
+    assert_eq!(s.visible_cloned().len(), ids.len());
+
+    // one colour (`label`) and No label exclude each other: nothing passes, and the chip says why
+    s.execute("library.filter", &json!({"label": "red", "unlabeled": true})).unwrap();
+    assert!(s.visible_cloned().is_empty());
+    assert_eq!(crate::filter_chips(&s.filter, &s.catalog)[0].label, "Label: Red and No label");
+}
+
 #[test]
 fn find_similar_values_stay_within_zero_and_one() {
     let mut s = demo();
@@ -2186,4 +2379,235 @@ fn auto_sync_hdr_enabled_preserves_per_photo_tuning() {
         assert_eq!(s.selection, selection, "selection and active photo must survive enabled={enabled}");
         assert!(s.auto_sync, "Auto Sync must remain enabled");
     }
+}
+
+/// Interaction snapshots own the complete before-image used by cancel and committed inverses.
+/// These use real engine commands and catalog records, without a UI timestamp repair.
+mod interaction_edit_metadata {
+    use super::{Session, demo, json};
+    use lightcraft_catalog::{Op, PhotoId};
+    use serde_json::Value;
+
+    const PRIOR: &str = "2001-02-03T04:05:06";
+    const CURRENT: &str = "2026-11-21T06:00:00";
+
+    fn records(s: &Session, ids: [PhotoId; 2]) -> [Value; 2] {
+        ids.map(|id| serde_json::to_value(s.catalog.photo(id).unwrap()).unwrap())
+    }
+
+    fn fixture(prior: Option<&str>) -> (Session, [PhotoId; 2]) {
+        let mut s = demo();
+        let visible = s.visible_cloned();
+        let ids = [visible[0], visible[1]];
+        s.execute("library.select", &json!({"ids":[ids[0].0,ids[1].0],"active":ids[0].0})).unwrap();
+        s.execute("develop.autoSync", &json!({"on":false})).unwrap();
+        s.clock = Box::new(|| CURRENT.to_owned());
+        // Initial catalog data, not a production workaround: Some and None are independent inputs.
+        let settings = s.develop_of(ids[0]).unwrap();
+        s.catalog.apply(Op::SetDevelop { id: ids[0], settings, label: "Fixture timestamp".into(), edited: prior.map(str::to_owned) }).unwrap();
+        (s, ids)
+    }
+
+    fn set(s: &mut Session, value: f64) {
+        s.execute("develop.set", &json!({"control":"light.exposure","value":value})).unwrap();
+    }
+
+    fn release_undo_redo(prior: Option<&str>) {
+        let (mut s, ids) = fixture(prior);
+        let before = records(&s, ids);
+        let original = s.develop_of(ids[0]).unwrap().light.exposure;
+        let undo = s.undo.len();
+        s.execute("develop.beginInteraction", &json!({"label":"Exposure"})).unwrap();
+        assert_eq!(records(&s, ids), before, "Begin preserves the exact prior optional timestamp and both complete photos");
+        set(&mut s, original + 0.25);
+        assert_eq!(s.catalog.photo(ids[0]).unwrap().edited.as_deref(), Some(CURRENT));
+        assert_eq!(s.undo.len(), undo, "first live update is not an Undo entry");
+        assert_eq!(records(&s, ids)[1], before[1], "first live update never edits the neighbor");
+        set(&mut s, original + 0.5);
+        assert_eq!(s.undo.len(), undo, "later live updates remain one interaction");
+        s.execute("develop.endInteraction", &json!({})).unwrap();
+        let committed = records(&s, ids);
+        assert_eq!(s.develop_of(ids[0]).unwrap().light.exposure, original + 0.5);
+        assert_eq!(s.catalog.photo(ids[0]).unwrap().edited.as_deref(), Some(CURRENT));
+        assert_eq!(committed[1], before[1], "release never edits the complete neighbor");
+        assert_eq!(s.undo.len(), undo + 1, "release commits exactly one Undo entry");
+        assert!(s.interaction.is_none());
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(records(&s, ids), before, "Undo restores the complete original photos, exact optional timestamp, value and history");
+        assert_eq!(s.undo.len(), undo);
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(records(&s, ids), committed, "Redo restores the complete committed photos and committed timestamp/value pair");
+        assert_eq!(s.undo.len(), undo + 1);
+    }
+
+    fn cancel(prior: Option<&str>) {
+        let (mut s, ids) = fixture(prior);
+        let before = records(&s, ids);
+        let original = s.develop_of(ids[0]).unwrap().light.exposure;
+        let (undo, redo) = (s.undo.len(), s.redo.len());
+        s.execute("develop.beginInteraction", &json!({"label":"Exposure"})).unwrap();
+        assert_eq!(records(&s, ids), before);
+        set(&mut s, original + 0.75);
+        assert_eq!(s.catalog.photo(ids[0]).unwrap().edited.as_deref(), Some(CURRENT));
+        assert_eq!(records(&s, ids)[1], before[1]);
+        s.execute("develop.cancelInteraction", &json!({})).unwrap();
+        assert_eq!(records(&s, ids), before, "Cancel restores the entire prior target and optional timestamp, leaving its neighbor unchanged");
+        assert_eq!((s.undo.len(), s.redo.len()), (undo, redo), "Cancel adds neither Undo nor Redo entries");
+        assert!(s.interaction.is_none());
+    }
+
+    fn return_to_original(prior: Option<&str>) {
+        let (mut s, ids) = fixture(prior);
+        let before = records(&s, ids);
+        let original = s.develop_of(ids[0]).unwrap().light.exposure;
+        let (undo, redo) = (s.undo.len(), s.redo.len());
+        let revision = s.catalog.revision;
+        s.execute("develop.beginInteraction", &json!({"label":"Exposure"})).unwrap();
+        s.execute("develop.endInteraction", &json!({})).unwrap();
+        assert_eq!(s.catalog.revision, revision, "an untouched Begin/End does not manufacture a catalog mutation");
+        assert_eq!(records(&s, ids), before);
+        s.execute("develop.beginInteraction", &json!({"label":"Exposure"})).unwrap();
+        set(&mut s, original + 0.5);
+        set(&mut s, original);
+        assert_eq!(s.catalog.photo(ids[0]).unwrap().edited.as_deref(), Some(CURRENT), "the preview still carries the new timestamp before release");
+        s.execute("develop.endInteraction", &json!({})).unwrap();
+        assert_eq!(records(&s, ids), before, "return-to-start is a complete no-op, including the optional timestamp and neighbor");
+        assert_eq!((s.undo.len(), s.redo.len()), (undo, redo));
+        assert!(s.interaction.is_none());
+    }
+
+    fn attachment(prior: Option<&str>) {
+        let (mut s, ids) = fixture(prior);
+        s.execute("mask.add", &json!({"kind":"linear"})).unwrap();
+        let mut old = (*s.develop_of(ids[0]).unwrap()).clone();
+        old.masks[0].on_photo = false;
+        s.catalog
+            .apply(Op::SetDevelop {
+                id: ids[0],
+                settings: std::sync::Arc::new(old.clone()),
+                label: "Legacy fixture".into(),
+                edited: prior.map(str::to_owned),
+            })
+            .unwrap();
+        let before = records(&s, ids);
+        let mut attached = old.clone();
+        s.attach_masks(ids[0], &old, &mut attached);
+        assert!(attached.masks.iter().all(|mask| mask.on_photo), "fixture actually exercises legacy attachment");
+        let mut canonical = before.clone();
+        canonical[0]["develop"] = serde_json::to_value(&attached).unwrap();
+        let undo = s.undo.len();
+        s.execute("develop.beginInteraction", &json!({"label":"Exposure"})).unwrap();
+        assert_eq!(records(&s, ids), canonical, "Begin performs only existing attachment, retaining the exact optional timestamp and neighbor");
+        assert_eq!(&*s.interaction.as_ref().unwrap().original, &attached, "the interaction still snapshots canonical on-photo settings");
+        set(&mut s, attached.light.exposure + 0.25);
+        s.execute("develop.cancelInteraction", &json!({})).unwrap();
+        assert_eq!(records(&s, ids), canonical, "Cancel keeps existing attachment semantics while restoring the original timestamp");
+        assert_eq!(s.undo.len(), undo);
+    }
+
+    /// An edit committed while a drag is open (Reset Edits, say) is newer than the drag's snapshot,
+    /// and the drag keeps previewing on top of it: cancelling gives that preview up and comes back
+    /// to what the edit left, not to the settings from before the drag (CodeRabbit #4750).
+    #[test]
+    fn cancel_after_a_committed_edit_drops_a_later_preview() {
+        let (mut s, ids) = fixture(None);
+        // a committed edit the drag starts from, so the reset below is a third, distinct state
+        set(&mut s, 1.75);
+        let before = records(&s, ids);
+        let (undo, redo) = (s.undo.len(), s.redo.len());
+        s.execute("develop.beginInteraction", &json!({"label":"Exposure"})).unwrap();
+        set(&mut s, 0.25);
+        assert_eq!(s.undo.len(), undo, "live updates are not Undo entries");
+        s.execute("develop.reset", &json!({})).unwrap();
+        let reset = records(&s, ids);
+        assert_ne!(reset[0]["develop"], before[0]["develop"], "the committed edit actually replaced the settings");
+        assert_eq!(s.undo.len(), undo + 1, "Reset is one committed step");
+        // the drag goes on: its preview is not the photo's state, and no command saw it
+        set(&mut s, 0.5);
+        assert_ne!(records(&s, ids)[0]["develop"], reset[0]["develop"], "the drag previewed on top of the reset");
+        assert_eq!(s.undo.len(), undo + 1, "a live preview adds no step");
+        s.execute("develop.cancelInteraction", &json!({})).unwrap();
+        assert_eq!(records(&s, ids), reset, "Cancel drops the later preview and keeps what the committed edit left");
+        assert_eq!((s.undo.len(), s.redo.len()), (undo + 1, redo), "Cancel adds neither Undo nor Redo entries");
+        assert!(s.interaction.is_none());
+    }
+
+    /// Releasing a drag that an edit was committed during commits the drag's own change as a step
+    /// from that edit, so Undo goes back to it rather than over it (CodeRabbit #4750).
+    #[test]
+    fn release_after_a_committed_edit_steps_back_to_it() {
+        let (mut s, ids) = fixture(None);
+        set(&mut s, 1.75);
+        let undo = s.undo.len();
+        s.execute("develop.beginInteraction", &json!({"label":"Exposure"})).unwrap();
+        set(&mut s, 0.25);
+        s.execute("develop.reset", &json!({})).unwrap();
+        let reset = records(&s, ids);
+        let reset_develop = (*s.develop_of(ids[0]).unwrap()).clone();
+        set(&mut s, 0.5);
+        let preview = (*s.develop_of(ids[0]).unwrap()).clone();
+        assert_ne!(preview, reset_develop, "the drag previewed on top of the reset");
+        s.execute("develop.endInteraction", &json!({})).unwrap();
+        assert_eq!(*s.develop_of(ids[0]).unwrap(), preview, "release keeps the drag's own change");
+        assert_eq!(s.undo.len(), undo + 2, "the committed edit and the drag are two steps");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(records(&s, ids), reset, "Undo goes back to what the committed edit left, not before the drag");
+        assert!(s.interaction.is_none());
+    }
+
+    #[test]
+    fn release_undo_redo_restore_prior_some_timestamp_and_complete_photos() {
+        release_undo_redo(Some(PRIOR));
+    }
+    #[test]
+    fn release_undo_redo_restore_prior_none_timestamp_and_complete_photos() {
+        release_undo_redo(None);
+    }
+    #[test]
+    fn cancel_restores_prior_some_timestamp_and_untouched_neighbor() {
+        cancel(Some(PRIOR));
+    }
+    #[test]
+    fn cancel_restores_prior_none_timestamp_and_untouched_neighbor() {
+        cancel(None);
+    }
+    #[test]
+    fn no_op_release_preserves_prior_some_timestamp_without_history() {
+        return_to_original(Some(PRIOR));
+    }
+    #[test]
+    fn no_op_release_preserves_prior_none_timestamp_without_history() {
+        return_to_original(None);
+    }
+    #[test]
+    fn legacy_attachment_preserves_prior_some_timestamp_before_snapshot() {
+        attachment(Some(PRIOR));
+    }
+    #[test]
+    fn legacy_attachment_preserves_prior_none_timestamp_before_snapshot() {
+        attachment(None);
+    }
+}
+
+/// Upright that finds nothing to correct says why instead of silently doing nothing.
+#[test]
+fn upright_says_why_it_found_nothing_to_correct() {
+    let mut s = demo();
+    let mut noted = 0;
+    for id in s.visible().iter().copied().take(4).collect::<Vec<_>>() {
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        let r = s.execute("geometry.upright", &json!({"mode": "vertical"})).unwrap();
+        let identity = r["transform"] == serde_json::to_value(lightcraft_geom::Homography::IDENTITY).unwrap();
+        match r["note"].as_str() {
+            Some(note) => {
+                noted += 1;
+                assert!(identity || note.contains(" instead."), "a correction was applied but the note doesn't say which: {r}");
+                assert!(note.starts_with("No vertical correction: "), "{note}");
+            }
+            None => assert!(!identity, "a vertical correction was found: {r}"),
+        }
+    }
+    assert!(noted > 0, "the demo's natural scenes have no verticals to correct");
+    let r = s.execute("geometry.upright", &json!({"mode": "off"})).unwrap();
+    assert!(r["note"].is_null());
 }

@@ -361,6 +361,65 @@ fn color_label_actions_show_feedback_only_after_success() {
     assert!(h.app.ui.toast.is_none(), "failed actions must not announce success");
 }
 
+/// A second press of a colour label key takes the label off, as in Lightroom and as the Info panel's
+/// colour circles do (#3081), and so does Photo ▸ Set Color Label's item for the colour the photo has.
+/// The active photo decides, and the selection follows it. Shift+6-9 (label and go on) still sets.
+#[test]
+fn a_second_press_of_a_label_key_takes_the_label_off() {
+    use lightcraft_catalog::{ColorLabel, PhotoId};
+    let label = |h: &crate::headless::Headless, id: u64| h.app.session.catalog.photo(PhotoId(id)).unwrap().label;
+    let mut h = library();
+    key(&mut h, "6", false);
+    assert_eq!(label(&h, 1), Some(ColorLabel::Red));
+    key(&mut h, "6", false);
+    assert_eq!(label(&h, 1), None, "the second press takes it off");
+    assert_eq!(h.app.ui.toast.as_ref().map(|t| t.0.as_str()), Some("Color label cleared"));
+    key(&mut h, "6", false);
+    key(&mut h, "7", false);
+    assert_eq!(label(&h, 1), Some(ColorLabel::Yellow), "another colour replaces it");
+
+    // several photos: the active photo's label decides for all of them
+    h.app.session.execute("photo.label", &json!({"ids": [1], "label": "red"})).unwrap();
+    h.app.session.execute("photo.label", &json!({"ids": [2], "label": "blue"})).unwrap();
+    h.app.session.execute("library.select", &json!({"ids": [1, 2], "active": 2})).unwrap();
+    key(&mut h, "6", false);
+    assert_eq!((label(&h, 1), label(&h, 2)), (Some(ColorLabel::Red), Some(ColorLabel::Red)), "the active photo wasn't red: both are");
+    key(&mut h, "6", false);
+    assert_eq!((label(&h, 1), label(&h, 2)), (None, None), "the active photo was red: both lose it");
+
+    // the menu's Red item, as a click or (on macOS) the 6 key runs it
+    h.app.session.execute("library.select", &json!({"ids": [1]})).unwrap();
+    fn red(h: &crate::headless::Headless) -> serde_json::Value {
+        let bar = crate::menubar::menu_bar(&h.app);
+        let mut stack: Vec<crate::menubar::MenuNode> = bar.into_iter().flat_map(|(_, v)| v).collect();
+        while let Some(n) = stack.pop() {
+            match n {
+                crate::menubar::MenuNode::Item { id, params, shortcut, .. } if id == "photo.label" && shortcut.as_deref() == Some("6") => {
+                    return params;
+                }
+                crate::menubar::MenuNode::Submenu { children, .. } => stack.extend(children),
+                _ => {}
+            }
+        }
+        panic!("Photo ▸ Set Color Label ▸ Red")
+    }
+    let params = red(&h);
+    crate::menubar::run_item(&mut h.app, "photo.label", params).unwrap();
+    assert_eq!(label(&h, 1), Some(ColorLabel::Red));
+    let params = red(&h);
+    crate::menubar::run_item(&mut h.app, "photo.label", params).unwrap();
+    assert_eq!(label(&h, 1), None, "the menu's Red takes red off");
+    // the command itself still sets, whatever the photo has
+    h.app.run("photo.label", json!({"label": "red"})).unwrap();
+    h.app.run("photo.label", json!({"label": "red"})).unwrap();
+    assert_eq!(label(&h, 1), Some(ColorLabel::Red));
+
+    // Shift+6 labels and goes on, without taking the label off
+    key(&mut h, "6", true);
+    assert_eq!(label(&h, 1), Some(ColorLabel::Red));
+    assert_eq!(h.app.session.active(), Some(PhotoId(2)));
+}
+
 #[test]
 fn shifted_number_punctuation_rates_and_advances() {
     use lightcraft_catalog::PhotoId;
@@ -408,6 +467,110 @@ fn delete_means_the_backspace_key() {
     assert_eq!(parse("Delete"), Some((Modifiers::NONE, Key::Backspace)));
     assert_eq!(parse("Cmd+Delete"), Some((Modifiers::COMMAND, Key::Backspace)));
 }
+
+/// A library of four photos with the first selected, shown in `view` with `right` as the saved right panel.
+fn library_in(view: crate::state::ViewMode, right: crate::state::RightPanel) -> crate::headless::Headless {
+    let mut h = library();
+    h.app.ui.view = view;
+    h.app.ui.right = right;
+    h.step();
+    h
+}
+
+fn press(h: &mut crate::headless::Headless, key: egui::Key) {
+    h.app.synthetic.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+}
+
+/// `ui.right` is saved and stays after the view that showed it is left: with no tool on screen, Delete (and ⌫)
+/// is still the photo's, in the grids, in a comparison and in the full-screen preview.
+#[test]
+fn delete_asks_to_delete_the_photo_when_no_tool_is_on_screen() {
+    use crate::state::{Dialog, RightPanel as R, ViewMode as V};
+    for view in [V::PhotoGrid, V::SquareGrid, V::Compare, V::Survey] {
+        for right in [R::Edit, R::Masking, R::Remove, R::RedEye, R::Crop] {
+            for key in [egui::Key::Delete, egui::Key::Backspace] {
+                let mut h = library_in(view, right);
+                press(&mut h, key);
+                assert_eq!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1 }), "{view:?} with {right:?}, {key:?}");
+            }
+        }
+    }
+    let mut h = library_in(V::Detail, R::Masking);
+    h.app.ui.fullscreen = true;
+    press(&mut h, egui::Key::Delete);
+    assert_eq!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1 }), "the full-screen preview shows no tool");
+}
+
+/// With the tool on screen Delete still belongs to it: no mask, spot or guide is selected, so nothing happens.
+#[test]
+fn delete_stays_with_the_tool_in_the_single_photo_view() {
+    use crate::state::{RightPanel as R, ViewMode as V};
+    for right in [R::Masking, R::Remove, R::RedEye] {
+        let mut h = library_in(V::Detail, right);
+        press(&mut h, egui::Key::Delete);
+        assert_eq!(h.app.ui.dialog, None, "{right:?}");
+        assert!(!h.app.session.catalog.photo(lightcraft_catalog::PhotoId(1)).unwrap().deleted, "{right:?}");
+    }
+}
+
+#[test]
+fn delete_deletes_at_once_when_the_question_is_off() {
+    let mut h = library_in(crate::state::ViewMode::PhotoGrid, crate::state::RightPanel::Masking);
+    h.app.ui.settings.confirm_delete = false;
+    press(&mut h, egui::Key::Delete);
+    assert_eq!(h.app.ui.dialog, None);
+    assert!(h.app.session.catalog.photo(lightcraft_catalog::PhotoId(1)).unwrap().deleted);
+}
+
+/// X rejects in the grid even though the saved panel is Crop (where it swaps the crop's aspect).
+#[test]
+fn x_rejects_in_the_grid_whatever_the_saved_right_panel() {
+    let mut h = library_in(crate::state::ViewMode::PhotoGrid, crate::state::RightPanel::Crop);
+    press(&mut h, egui::Key::X);
+    assert_eq!(h.app.session.catalog.photo(lightcraft_catalog::PhotoId(1)).unwrap().flag, lightcraft_catalog::Flag::Reject);
+}
+
+/// Minimizing the Tools panel or hiding its tab does not let Delete delete the photo while a canvas
+/// tool is active: the tool on the canvas still owns the key.
+#[test]
+fn delete_stays_with_the_canvas_tool_even_when_tools_panel_is_not_exposed() {
+    use crate::docking::Panel;
+    use crate::state::{RightPanel as R, ViewMode as V};
+    for right in [R::Masking, R::Remove, R::RedEye] {
+        let mut h = library_in(V::Detail, right);
+        h.app.run("ui.dock", json!({"operation": "float", "panel": "tools", "rect": [400, 100, 320, 500]})).unwrap();
+        h.app.run("ui.dock", json!({"action": {"SetMinimized": {"panel": "tools", "minimized": true}}})).unwrap();
+        h.step();
+        assert!(!crate::docking::exposed(&h.app, Panel::Tools));
+        press(&mut h, egui::Key::Delete);
+        assert_eq!(h.app.ui.dialog, None, "{right:?}");
+        assert!(!h.app.session.catalog.photo(lightcraft_catalog::PhotoId(1)).unwrap().deleted, "{right:?}");
+    }
+}
+
+/// Outside the single-photo view no crop tool is on screen, so A is Visualize Spots whatever the saved
+/// panel, and never toggles the hidden crop's aspect lock.
+#[test]
+fn a_is_visualize_spots_and_leaves_the_crop_lock_outside_single_photo_view() {
+    use crate::state::{RightPanel as R, ViewMode as V};
+    for view in [V::PhotoGrid, V::SquareGrid, V::Compare, V::Survey] {
+        for right in [R::Crop, R::Edit, R::None, R::Masking] {
+            let mut h = library_in(view, right);
+            let aspect_before = h.app.crop_tool_aspect();
+            press(&mut h, egui::Key::A);
+            assert_eq!(h.app.ui.right, R::Remove, "view {view:?}, right {right:?}");
+            assert!(h.app.ui.visualize_spots, "view {view:?}, right {right:?}");
+            assert_eq!(h.app.crop_tool_aspect(), aspect_before, "view {view:?}, right {right:?}");
+        }
+    }
+    let mut h = library_in(V::Detail, R::Crop);
+    h.app.ui.fullscreen = true;
+    let aspect_before = h.app.crop_tool_aspect();
+    press(&mut h, egui::Key::A);
+    assert_eq!(h.app.crop_tool_aspect(), aspect_before, "the full-screen preview shows no crop tool");
+}
+
 use super::*;
 
 #[test]
@@ -416,6 +579,8 @@ fn parses_shortcuts() {
     assert!(m.command && m.shift && !m.alt);
     assert_eq!(k, Key::Z);
     assert_eq!(parse("Right").unwrap().1, Key::ArrowRight);
+    assert_eq!(parse("Page Up"), Some((Modifiers::NONE, Key::PageUp)));
+    assert_eq!(parse("Page Down"), Some((Modifiers::NONE, Key::PageDown)));
     assert_eq!(parse("\\").unwrap().1, Key::Backslash);
     // every declared shortcut parses
     for (id, _, sc, _) in crate::menus::ui_commands() {
@@ -676,7 +841,7 @@ mod issue1771 {
             let mut h = grid(view);
             assert_eq!(h.request("ui.clickWidget", json!({"id":"menu:File"}), std::time::Duration::from_secs(20))["ok"], true);
             h.step();
-            assert!(egui::Popup::is_any_open(&h.view.ctx), "File menu open before Enter");
+            assert!(craft::ui::menu::bar::is_open(&h.view.ctx), "File menu open before Enter");
             key(&mut h, "Enter", false);
             assert_eq!(h.app.ui.view, view);
             assert_eq!(h.app.session.active(), Some(PhotoId(2)));
@@ -698,5 +863,55 @@ mod issue1771 {
         h.step();
         assert_eq!(h.app.ui.view, ViewMode::Detail);
         assert_eq!(h.app.session.selection.ids.len(), 3);
+    }
+}
+
+/// Space in the library grid opens the active photo in Detail, as in Lightroom Classic (issue #4417).
+mod issue4417 {
+    use super::*;
+    use crate::state::{ViewMode, Zoom};
+    use lightcraft_catalog::PhotoId;
+
+    fn grid(view: ViewMode) -> crate::headless::Headless {
+        let mut h = library();
+        h.app.ui.view = view;
+        h.app.session.execute("library.select", &json!({"ids": [1, 2, 3], "active": 2})).unwrap();
+        for _ in 0..3 {
+            h.step();
+        }
+        h
+    }
+
+    /// Given a grid with a multi-selection and the zoom left at 200 %, when Space is pressed, then the active photo
+    /// opens in Detail at Fit with the selection kept; a second Space there toggles the zoom, as before, and stays in
+    /// Detail.
+    #[test]
+    fn space_in_the_grid_opens_the_active_photo_then_toggles_the_zoom() {
+        for view in [ViewMode::PhotoGrid, ViewMode::SquareGrid] {
+            let mut h = grid(view);
+            // left zoomed in from an earlier visit to Detail
+            h.app.ui.zoom = Zoom::Percent(200.0);
+            key(&mut h, "Space", false);
+            assert_eq!(h.app.ui.view, ViewMode::Detail, "Space from {view:?}");
+            assert_eq!(h.app.session.active(), Some(PhotoId(2)));
+            assert_eq!(h.app.session.selection.ids, vec![PhotoId(1), PhotoId(2), PhotoId(3)]);
+            assert_eq!(h.app.ui.zoom, Zoom::Fit, "opens fitted to the window");
+            key(&mut h, "Space", false);
+            assert_eq!(h.app.ui.view, ViewMode::Detail, "second Space stays in Detail");
+            assert_ne!(h.app.ui.zoom, Zoom::Fit, "and toggles the zoom");
+        }
+    }
+
+    /// Given a grid with nothing selected, when Space is pressed, then the grid stays and the zoom is unchanged.
+    #[test]
+    fn space_in_the_grid_without_a_photo_does_nothing() {
+        for view in [ViewMode::PhotoGrid, ViewMode::SquareGrid] {
+            let mut h = grid(view);
+            h.app.session.selection = Default::default();
+            let zoom = h.app.ui.zoom;
+            key(&mut h, "Space", false);
+            assert_eq!(h.app.ui.view, view);
+            assert_eq!(h.app.ui.zoom, zoom, "the zoom a photo opens at later is left alone");
+        }
     }
 }
