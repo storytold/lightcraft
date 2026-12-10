@@ -56,7 +56,7 @@ pub use craft_raw::{
     embedded_preview_from_range, ljpeg, probe, semantic_masks, stretched_height,
 };
 pub use demosaic::{Method, demosaic};
-pub use dngwrite::{DngCompression, DngWriteOptions, write_dng, write_rendered_dng};
+pub use dngwrite::{DngCompression, DngWriteOptions, write_dng, write_dng_with_size, write_rendered_dng};
 pub use hotpixel::HOT_PIXEL_MAX_SHARE;
 pub use lens_metadata::LensMetadata;
 pub use lightcraft_color::Mat3;
