@@ -207,7 +207,7 @@ mod tests {
     fn non_finite_float_samples_bin_to_finite_pixels() {
         let img = Rgb32f::filled(16, 16, [0.3, 0.3, 0.3]);
         let mut raw = raw_from(&mosaic_from_rgb(&img, &Cfa::bayer("RGGB").unwrap()), 0.0, 1000.0);
-        let RawData::U16(d) = &raw.data else { unreachable!() };
+        let RawData::U16(d) = &raw.data else { panic!("u16 mosaic") };
         let mut f: Vec<f32> = d.iter().map(|&v| v as f32).collect();
         (f[0], f[5 * 16 + 9]) = (f32::NAN, f32::INFINITY);
         raw.data = RawData::F32(f);
