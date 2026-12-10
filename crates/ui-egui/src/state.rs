@@ -189,8 +189,9 @@ pub struct UiState {
     /// preview ([`lightcraft_pipeline::Overlay::for_control`]).
     #[serde(skip)]
     pub alt_held: bool,
-    /// The crop as it stood when the Straighten slider drag began, so every step of that drag is
-    /// measured against the drawn crop rather than the previous step's shrunken one (issue #1794).
+    /// The crop as it stood when a Straighten slider or Angle field drag began, so every step of
+    /// that drag is measured against the drawn crop rather than the previous step's shrunken one
+    /// (issue #1794).
     #[serde(skip)]
     pub crop_angle_from: Option<lightcraft_geom::CropGeometry>,
     pub search: String,

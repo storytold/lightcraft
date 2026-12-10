@@ -114,23 +114,31 @@ impl CropGeometry {
 
     /// This crop turned to `angle_deg` on a `w × h` image: kept as it is when it still fits inside
     /// the rotated image, else shrunk about its own centre, keeping its aspect, until it fits
-    /// (Lightroom's "Constrain to image"). Every way of setting the angle goes through here (the
-    /// rotate handle, the Straighten slider and Angle field, `crop.straighten`, `develop.set` on
-    /// `crop.angle`), so they all give the same crop (issue #742). A crop that is the largest of its
-    /// aspect at its own angle (the full photo, or one an earlier turn shrank to fit) stays the
-    /// largest at the new angle, so it grows back as the angle returns towards 0° (issue #1388).
+    /// (Lightroom's "Constrain to image"). The generic paths go through here (`develop.set` on
+    /// `crop.angle`, `crop.straighten` without `from`, `crop.set {angle}`), so they all give the
+    /// same crop (issue #742). The rotate handle, the Straighten slider and the Angle field send
+    /// `from` and so reach [`with_angle_from`](Self::with_angle_from) directly: after their first
+    /// step they measure against the crop the drag began with, not the previous step's. A crop that
+    /// is the largest of its aspect at its own angle (the full photo, or one an earlier turn shrank
+    /// to fit) stays the largest at the new angle, so it grows back as the angle returns towards 0°
+    /// (issue #1388).
     /// Any other crop never grows: a crop dragged in from a corner still touches two edges of the
     /// photo, and turning it used to swap it for the largest crop of its aspect (issue #1794).
     pub fn with_angle(&self, angle_deg: f64, w: f64, h: f64) -> CropGeometry {
         self.with_angle_from(self.rect, self.angle, angle_deg, w, h)
     }
 
-    /// [`with_angle`](Self::with_angle), but shrinking `from` rather than the current rectangle.
+    /// [`with_angle`](Self::with_angle), but measured against `from` rather than the current
+    /// rectangle.
     ///
     /// A rotate drag calls this on every pointer move, so by the second step `self.rect` is
-    /// already the shrunken crop, which is by definition the largest of its aspect that fits and
-    /// so grows back on the next step (issue #1794). Passing the rectangle the drag started from
-    /// keeps every step measured against the crop the user drew, which only ever shrinks.
+    /// already the previous step's crop, which is by definition the largest of its aspect that fits
+    /// and so grows back on the next step (issue #1794). Passing the rectangle the drag started
+    /// from keeps every step measured against the crop the user drew. A drawn crop that is not the
+    /// largest of its aspect is kept when it still fits, else shrunk about its own centre (which
+    /// is not in general the largest crop of its aspect that fits); it never grows past what was
+    /// drawn. A `from` that was the largest of its aspect is the fitted crop at each step, which
+    /// grows past the drawn one as the angle returns towards 0°.
     ///
     /// `from_angle` is the angle `from` was drawn at. Whether `from` was the largest crop of its
     /// aspect is a property of the crop the user drew, not of where the drag has got to, so it is

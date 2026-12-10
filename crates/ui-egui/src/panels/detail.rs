@@ -84,7 +84,11 @@ pub enum Gesture {
     },
     CropRotate {
         start_angle: f64,
-        a0: f32,
+        /// Pointer angle about `pivot` at the last frame (egui `Vec2::angle`, radians in (-π, π]).
+        last: f32,
+        /// Radians the pointer has turned about `pivot` since the press, summed frame by frame so a
+        /// sweep past the opposite side of the box carries on instead of folding back.
+        turn: f32,
         /// On-screen centre of the crop overlay when the drag began. Not `map.screen(rect.center())`:
         /// that treats the straightened-frame rect as oriented-image coords, so an off-centre box
         /// still turns about the photo.
@@ -1344,10 +1348,10 @@ mod tests {
     fn shortest_turn_crosses_the_left_without_a_full_spin() {
         use std::f32::consts::PI;
         let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
-        // top-left (~-3π/4) down to just past the left axis (~π): a short clockwise step, not +7π/4
+        // top-left (~-3π/4) down to just past the left axis (~π): a short counter-clockwise step, not +7π/4
         assert!(near(super::shortest_turn(-3.0 * PI / 4.0, -PI + 0.05), -PI / 4.0 + 0.05));
         assert!(near(super::shortest_turn(-3.0 * PI / 4.0, PI - 0.05), -PI / 4.0 - 0.05));
-        // bottom-left (~+3π/4) up past the left axis: a short counter-clockwise step
+        // bottom-left (~+3π/4) up past the left axis: a short clockwise step
         assert!(near(super::shortest_turn(3.0 * PI / 4.0, PI - 0.05), PI / 4.0 - 0.05));
         assert!(near(super::shortest_turn(3.0 * PI / 4.0, -PI + 0.05), PI / 4.0 + 0.05));
         assert!(near(super::shortest_turn(0.2, 0.3), 0.1));

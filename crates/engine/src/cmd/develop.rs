@@ -236,6 +236,24 @@ fn edit_version(s: &mut Session, p: &Value, c: &str, label: &str, f: impl FnOnce
     ok()
 }
 
+/// `r` grown, about its centre and kept inside the unit square, until each side is at least the
+/// smallest crop (`MIN_CROP_FRACTION` of the shorter side of the `w × h` photo). Left alone when it
+/// already is.
+fn at_least_min_crop(r: Rect, w: f64, h: f64) -> Rect {
+    let min_side = MIN_CROP_FRACTION * w.min(h) * (1.0 - 1e-9);
+    let grow = |lo: f64, hi: f64, dim: f64| {
+        let want = (min_side / dim).min(1.0);
+        if (hi - lo) >= want {
+            return (lo, hi);
+        }
+        let lo = (f64::midpoint(lo, hi) - want / 2.0).clamp(0.0, 1.0 - want);
+        (lo, lo + want)
+    };
+    let (x0, x1) = grow(r.x0, r.x1, w);
+    let (y0, y1) = grow(r.y0, r.y1, h);
+    Rect::new(x0, y0, x1, y1)
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -697,7 +715,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Straighten",
             [],
             None,
-            "{angle: degrees -45..45, from: {rect: [x0 y0 x1 y1], angle} optional} — keeps the crop if it still fits, else shrinks it about its centre (the largest crop of its aspect stays the largest)",
+            "{angle: degrees -45..45, from?: {rect: [x0,y0,x1,y1] normalized in the straightened frame, angle: degrees}} — keeps the crop if it still fits, else shrinks it about its centre (the largest crop of its aspect stays the largest). `from` is the crop a drag began with, measured instead of the current one; a malformed `from` is an error, a `from.rect` below the smallest crop is grown to it",
             has_active,
             |s, p| {
                 let id = active(s, "crop.straighten")?;
@@ -708,17 +726,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 // the last step's crop loses the drawn one (issue #1794). The angle comes with it
                 // because whether that crop was the largest of its aspect is a property of the crop
                 // the user drew, not of the step being applied (PR #1876 review)
-                let from = opt_crop(p, "from");
-                // a drag's starting crop is still a crop: the smallest the tool can draw applies
-                if let Some(c) = from.as_ref() {
-                    let min_side = MIN_CROP_FRACTION * w.min(h) * (1.0 - 1e-9);
-                    if c.rect.width() * w < min_side || c.rect.height() * h < min_side {
-                        return Err(bad(
-                            "crop.straighten",
-                            format!("from.rect is smaller than the smallest crop ({} % of the shorter side)", MIN_CROP_FRACTION * 100.0),
-                        ));
-                    }
-                }
+                let from = opt_crop(p, "from").map_err(|e| bad("crop.straighten", e))?;
+                // a drag's starting crop is still a crop: one under the smallest the tool can draw
+                // (an import or `develop.merge` can store one) is grown to it, about its centre and
+                // inside the photo, so the drag still turns it and never persists a sliver
+                let from = from.map(|c| CropGeometry { rect: at_least_min_crop(c.rect, w, h), angle: c.angle });
                 edit(s, "crop.straighten", "Straighten", |d| {
                     d.crop.geometry = match from {
                         Some(c) => d.crop.geometry.with_angle_from(c.rect, c.angle, angle, w, h),

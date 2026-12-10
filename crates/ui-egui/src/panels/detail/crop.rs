@@ -146,7 +146,13 @@ pub(super) fn crop_overlay(
             None if inside(q) => Gesture::CropHandle { handle: 8, start: d.crop.geometry.rect, angle: d.crop.geometry.angle },
             None => {
                 let c = crop_overlay_centre(&pts);
-                Gesture::CropRotate { start_angle: d.crop.geometry.angle, a0: (q - c).angle(), pivot: c, start_rect: d.crop.geometry.rect }
+                Gesture::CropRotate {
+                    start_angle: d.crop.geometry.angle,
+                    last: (q - c).angle(),
+                    turn: 0.0,
+                    pivot: c,
+                    start_rect: d.crop.geometry.rect,
+                }
             }
         });
     }
@@ -166,13 +172,18 @@ pub(super) fn crop_overlay(
                     json!({"handle": handle, "from": [orig.x, orig.y], "to": [n.x, n.y], "start": [start.x0, start.y0, start.x1, start.y1], "keepRatio": keep_ratio}),
                 );
             }
-            Some(Gesture::CropRotate { start_angle, a0, pivot, start_rect }) => {
+            Some(Gesture::CropRotate { start_angle, last, turn, pivot, start_rect }) => {
                 let a = (q - pivot).angle();
                 // The straighten angle is the correction, opposite the visual turn, and a
                 // single-axis flip mirrors that turn on screen (PR #1876 review).
-                // `a`/`a0` are atan2 in (-π, π]: dragging down the left of the box crosses ±π, so
-                // the raw subtraction jumps by ~2π and the ±45° clamp snaps the crop to the stop.
-                let delta = shortest_turn(a0, a).to_degrees() as f64;
+                // `a` is atan2 in (-π, π]: dragging down the left of the box crosses ±π, so a
+                // difference from the press angle jumps by ~2π and the ±45° clamp snaps the crop to
+                // the stop. Each frame's step is the shortest turn from the last frame's angle
+                // (always under a half turn between frames), and the steps are summed, so neither
+                // the cut on the left nor a sweep past the point opposite the press flips the sign.
+                let turn = turn + shortest_turn(last, a);
+                app.gesture = Some(Gesture::CropRotate { start_angle, last: a, turn, pivot, start_rect });
+                let delta = turn.to_degrees() as f64;
                 let delta = if frame.flip_h ^ frame.flip_v { -delta } else { delta };
                 let ang = (start_angle - delta).clamp(-45.0, 45.0);
                 shown_angle = (ang * 100.0).round() / 100.0;

@@ -86,8 +86,10 @@ fn a_rotate_drag_keeps_the_crop_it_started_from() {
     let want = drawn.scale(w, h);
     assert!((got.width() - want.width()).abs() < 1e-6, "the drawn crop must come home whole: {} -> {}", want.width(), got.width());
 
-    // a malformed `from` is ignored, not trusted: a bare rect (the shape before the press angle
-    // came with it), a rect without its angle, a rect of the wrong length, a non-numeric angle
+    // a malformed `from` is refused, not half-trusted and not dropped: a bare rect (the shape before
+    // the press angle came with it), an inverted rect, a rect of the wrong length, a rect without its
+    // angle, a non-numeric angle. The caller is told, and the crop stays as it was
+    let before = geometry(&s);
     for bad in [
         json!([0.1, 0.1, 0.9, 0.9]),
         json!({"rect": [0.9, 0.9, 0.1, 0.1], "angle": 0.0}),
@@ -96,7 +98,9 @@ fn a_rotate_drag_keeps_the_crop_it_started_from() {
         json!({"rect": [0.1, 0.1, 0.9, 0.9]}),
         json!({"rect": [0.1, 0.1, 0.9, 0.9], "angle": "x"}),
     ] {
-        s.execute("crop.straighten", &json!({"angle": 0.0, "from": bad})).unwrap();
+        let err = s.execute("crop.straighten", &json!({"angle": 12.0, "from": bad})).unwrap_err();
+        assert!(err.to_string().contains("from"), "{bad}: {err}");
+        assert!(close(geometry(&s), before), "{bad}: a refused call changes nothing, got {:?}", geometry(&s));
     }
 }
 
@@ -219,17 +223,35 @@ fn turning_a_crop_dragged_in_from_a_corner_keeps_that_crop() {
 }
 
 /// `from` is the crop a drag started from, not a way around the smallest crop `crop.set` enforces
-/// (PR #1876 review). A hostile or buggy caller must not persist a sliver through it.
+/// (PR #1876 review). An undersized one (an XMP import or `develop.merge` can store one) is not
+/// used as it stands: it is grown to that minimum, so the drag still turns the photo's crop and no
+/// call persists a sliver.
 #[test]
 fn a_from_rect_below_the_smallest_crop_is_rejected() {
     let mut s = Session::with_demo();
-    let before = geometry(&s);
-    let err = s.execute("crop.straighten", &json!({"angle": 5.0, "from": {"rect": [0.5, 0.5, 0.505, 0.505], "angle": 0.0}})).unwrap_err();
-    assert!(err.to_string().contains("smallest crop"), "{err}");
-    assert!(close(geometry(&s), before), "a rejected drag changes nothing");
+    let (w, h) = dims(&s);
+    let min = lightcraft_geom::MIN_CROP_FRACTION * w.min(h);
+    // a sliver in the document, as `develop.merge` stores it
+    s.execute(
+        "develop.merge",
+        &json!({"settings": {"crop": {"geometry": {"rect": {"x0": 0.5, "y0": 0.5, "x1": 0.505, "y1": 0.505}, "angle": 0.0}}}}),
+    )
+    .unwrap();
+    let sliver = geometry(&s);
+    assert!(sliver.rect.width() * w < min, "the document holds a sliver: {sliver:?}");
+    let from = json!({"rect": [sliver.rect.x0, sliver.rect.y0, sliver.rect.x1, sliver.rect.y1], "angle": 0.0});
+    for from_rect in [from, json!({"rect": [0.0, 0.0, 0.001, 0.001], "angle": 0.0}), json!({"rect": [0.999, 0.999, 1.0, 1.0], "angle": 0.0})] {
+        s.execute("crop.straighten", &json!({"angle": 5.0, "from": from_rect})).unwrap();
+        let g = geometry(&s);
+        let px = g.rect.scale(w, h);
+        assert_eq!(g.angle, 5.0, "{from_rect}: the drag turned the crop");
+        assert!(px.width() >= min * (1.0 - 1e-6) && px.height() >= min * (1.0 - 1e-6), "{from_rect}: no sliver persists, got {px:?}");
+        assert!(g.is_within_image(w, h), "{from_rect}: {g:?}");
+    }
 
+    // a crop that is not undersized is used as it is
     let r = geometry(&s).rect;
-    s.execute("crop.straighten", &json!({"angle": 5.0, "from": {"rect": [r.x0, r.y0, r.x1, r.y1], "angle": 0.0}})).unwrap();
+    s.execute("crop.straighten", &json!({"angle": 5.0, "from": {"rect": [r.x0, r.y0, r.x1, r.y1], "angle": 5.0}})).unwrap();
 }
 
 #[test]
