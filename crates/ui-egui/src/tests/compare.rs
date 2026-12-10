@@ -6,6 +6,7 @@ use serde_json::json;
 
 use crate::headless::Headless;
 use crate::state::Zoom;
+use crate::tests_fixtures::SyntheticLibrary;
 use crate::{LightcraftApp, Services};
 
 const T: Duration = Duration::from_secs(20);
@@ -164,14 +165,26 @@ fn modified_filmstrip_clicks_in_compare_change_the_selection_not_the_pair() {
 /// says "Rendering…" once it has lasted a moment, and stops when the render lands.
 #[test]
 fn a_compare_pane_says_rendering_while_its_edit_renders() {
+    use crate::render::Slot;
     use std::{cell::Cell, rc::Rc};
+
     let pill = |h: &Headless| h.app.widgets.iter().any(|(w, _)| w.starts_with("compare:rendering:"));
-    let mut h = demo();
+    // Real decoded photos, but the pill only depends on the render's lifecycle, not its size.
+    let fixture = SyntheticLibrary::with_photos("compare-rendering-pill", 2);
+    let mut h = Headless::new(fixture.app(), [1400.0, 900.0], 1.0);
     let vis: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
     h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [vis[0], vis[1]], "active": vis[0]}}), T);
     let r = h.request("engine.execute", json!({"command": "view.compare"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    let pair = h.app.ui.compare.expect("a pair to compare");
+    let ready = |h: &Headless| {
+        let renderer = &h.app.renderer;
+        [(Slot::Compare(0), pair.0), (Slot::Compare(1), pair.1)].into_iter().all(|(slot, id)| {
+            renderer.textures.get(&slot).is_some_and(|texture| texture.photo.0 == id && Some(texture.key) == renderer.wanted(slot))
+                && !renderer.is_pending(slot)
+        })
+    };
+    assert!(h.step_until(SETTLE, ready), "the two Compare pane renders arrive: {:?}", h.app.renderer.pending_slots());
     assert!(!pill(&h), "finished renders");
     let open = Rc::new(Cell::new(false));
     h.app.renderer.set_offload(Box::new(crate::headless::RenderGate::new(open.clone())));
@@ -184,8 +197,13 @@ fn a_compare_pane_says_rendering_while_its_edit_renders() {
         h.step();
     }
     assert!(pill(&h), "the edited pane's render is on its way");
+    let edited = Slot::Compare(1);
+    let renderer = &h.app.renderer;
+    assert!(renderer.is_pending(edited), "the candidate's edit is still held");
+    let edited_key = renderer.wanted(edited).expect("the held edit has a render key");
+    assert_ne!(renderer.textures[&edited].key, edited_key, "the pane still shows the pre-edit render");
     open.set(true);
-    assert!(h.step_until(SETTLE, |h| !pill(h)), "gone once the render lands");
+    assert!(h.step_until(SETTLE, |h| ready(h) && h.app.renderer.textures[&edited].key == edited_key && !pill(h)), "gone once the render lands");
 }
 
 /// A pane whose render fails behind its thumbnail says so, as the loupe does, instead of showing
@@ -292,13 +310,15 @@ fn deleting_the_pinned_reference_stops_drawing_it_and_reentry_uses_a_live_photo(
 #[test]
 fn compare_zoom_window_tracks_the_zoomed_pane() {
     use crate::render::Slot;
-    let mut h = demo();
+    // At 1:1 this exceeds 1.25× the whole-frame cap (2560 px), so Compare requests a real region.
+    let library = SyntheticLibrary::with_dimensions("compare-zoom-window", 2, [3600, 2400]);
+    let mut h = Headless::new(library.app(), [1400.0, 900.0], 1.0);
     let vis: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
     h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [vis[0], vis[1]], "active": vis[0]}}), T);
     let r = h.request("engine.execute", json!({"command": "view.compare"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.app.ui.zoom = Zoom::Percent(100.0);
-    h.settle(SETTLE);
+    h.settle(super::ui_settle_timeout());
     let candidate = vis[1];
     let photo = h.app.session.catalog.photo(lightcraft_catalog::PhotoId(candidate)).cloned().expect("photo");
     let frame = lightcraft_pipeline::geometry::Frame::with_lens(
@@ -306,7 +326,7 @@ fn compare_zoom_window_tracks_the_zoomed_pane() {
         photo.height.max(1) as usize,
         &photo.develop,
         true,
-        photo.embedded_lens.as_ref(),
+        photo.embedded_lens.as_deref(),
     );
     let aspect = frame.aspect() as f32;
     let native = crate::panels::detail::output_px(&frame);
@@ -632,4 +652,88 @@ fn survey_command_click_on_the_active_photo_activates_the_last_one() {
     click_tile(&mut h, a, egui::Modifiers::COMMAND);
     let sel: Vec<u64> = h.app.session.selection.ids.iter().map(|p| p.0).collect();
     assert_eq!((sel, h.app.session.selection.active.map(|p| p.0)), (vec![b, c], Some(c)));
+}
+
+/// Issue #3640: ↑ / ↓ in Survey step through its photos like → / ←; they used to run the grid's
+/// Photo Below / Above, which selected one photo and left the other two out of the survey.
+#[test]
+fn survey_up_and_down_step_through_its_photos() {
+    let mut h = demo();
+    let [a, b, c] = survey_of_three(&mut h);
+    let sel = |h: &Headless| h.app.session.selection.ids.iter().map(|p| p.0).collect::<Vec<u64>>();
+    for (key, want) in [("down", c), ("down", c), ("up", b), ("up", a), ("right", b), ("left", a)] {
+        let r = h.request("ui.key", json!({"key": key}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        assert_eq!((sel(&h), h.app.session.selection.active.map(|p| p.0)), (vec![a, b, c], Some(want)), "after {key}");
+    }
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::Survey);
+}
+
+/// The same keys in Compare: ↓ / ↑ change the candidate as → / ← do, and the select stays (#3640).
+#[test]
+fn compare_up_and_down_step_the_candidate() {
+    let mut h = demo();
+    let vis: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [vis[0], vis[1]], "active": vis[0]}}), T);
+    let r = h.request("engine.execute", json!({"command": "view.compare"}), T);
+    let (sel, cand) = (r["result"]["select"].as_u64().unwrap(), r["result"]["candidate"].as_u64().unwrap());
+    h.settle(SETTLE);
+    let press = |h: &mut Headless, key: &str| {
+        let r = h.request("ui.key", json!({"key": key}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        h.app.ui.compare
+    };
+    let after_right = press(&mut h, "right");
+    assert!(after_right.is_some_and(|(s, c)| s == sel && c != cand), "{after_right:?}");
+    assert_eq!(press(&mut h, "left"), Some((sel, cand)));
+    assert_eq!(press(&mut h, "down"), after_right, "↓ steps like →");
+    assert_eq!(press(&mut h, "up"), Some((sel, cand)), "↑ steps like ←");
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::Compare);
+}
+
+/// Outside Survey and Compare, ↑ / ↓ keep the grid's Photo Below / Above (#3640 only changed the
+/// culling views): from two selected photos in the grid, ↓ selects the one photo it moves to (the
+/// Survey path would have kept both selected), and ↑ comes back.
+#[test]
+fn grid_up_and_down_still_move_to_one_photo() {
+    let mut h = demo();
+    let vis: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    let r = h.request("ui.set", json!({"view": "photoGrid"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [vis[0], vis[1]], "active": vis[0]}}), T);
+    h.settle(SETTLE);
+    let key = |h: &mut Headless, k: &str| {
+        let r = h.request("ui.key", json!({"key": k}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+    };
+    key(&mut h, "down");
+    let below = h.app.session.selection.active.map(|p| p.0).expect("an active photo");
+    assert_ne!(below, vis[0], "↓ moved");
+    assert_eq!(h.app.session.selection.ids.iter().map(|p| p.0).collect::<Vec<_>>(), vec![below], "one photo selected, as Photo Below does");
+    key(&mut h, "up");
+    assert_eq!(h.app.session.selection.active.map(|p| p.0), Some(vis[0]), "↑ comes back");
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::PhotoGrid);
+}
+
+/// With the pointer over a slider, ↑ / ↓ nudge the slider in Survey and Compare too, and don't step to another
+/// photo first: the nudge would then edit a photo the user didn't pick (review of #3648).
+#[test]
+fn up_and_down_over_a_slider_stay_on_the_photo_in_survey() {
+    let mut h = demo();
+    let [_, b, _] = survey_of_three(&mut h);
+    let active = |h: &Headless| h.app.session.selection.active.map(|p| p.0);
+    assert_eq!(active(&h), Some(b));
+    let slider = h.app.widgets.iter().find(|(id, _)| id.starts_with("slider:")).map(|(id, r)| (id.clone(), r.center()));
+    let Some((id, at)) = slider else { panic!("a slider in Survey: {:?}", h.app.widgets.iter().map(|(w, _)| w).collect::<Vec<_>>()) };
+    h.app.synthetic.push(egui::Event::PointerMoved(at));
+    h.settle(SETTLE);
+    for key in ["down", "up"] {
+        let r = h.request("ui.key", json!({"key": key}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        assert_eq!(active(&h), Some(b), "{key} over {id} stays on the photo");
+    }
 }
