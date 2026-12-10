@@ -1990,8 +1990,16 @@ fn a_renamed_export_folder_prompts_for_a_replacement() {
     let first = visible[0];
     app.run("library.select", json!({"ids": [first.0]})).unwrap();
 
-    app.run("app.exportPrevious", json!({})).unwrap();
+    let started = app.run("app.exportPrevious", json!({})).unwrap();
+    assert_eq!(started["background"], true);
     app.run("library.select", json!({"ids": [visible[1].0]})).unwrap();
+
+    let ctx = egui::Context::default();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.ui.dialog.is_none() && Instant::now() < deadline {
+        crate::tasks::poll(&mut app, &ctx);
+        std::thread::sleep(Duration::from_millis(1));
+    }
     assert!(!wrote.load(Ordering::Relaxed), "no files go to the old folder");
     assert!(matches!(&app.ui.dialog, Some(Dialog::Export { opts, dir, photos: Some((library, ids)), .. })
             if dir.is_empty() && opts.format == lightcraft_engine::export::ExportFormat::Png
