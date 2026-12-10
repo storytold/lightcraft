@@ -123,6 +123,28 @@ fn resizing_a_scrolled_filmstrip_keeps_the_active_photo_in_view() {
     assert!(in_view(&h), "after a double click the active photo is still in the strip");
 }
 
+/// With the active photo scrolled out of view, resizing keeps the photo in the middle of the strip where it was.
+#[test]
+fn resizing_a_strip_scrolled_away_from_the_active_photo_keeps_its_middle() {
+    let mut h = loupe();
+    let ids = h.app.session.visible_cloned();
+    let strip = widget(&h, "filmstrip");
+    h.request("ui.move", json!({"x": strip.center().x, "y": strip.center().y}), T);
+    for _ in 0..3 {
+        h.request("ui.scroll", json!({"dy": -200.0}), T);
+    }
+    h.settle(SETTLE);
+    let middle = |h: &Headless| {
+        let c = widget(h, "filmstrip").center();
+        ids.iter().find(|id| h.app.widgets.iter().rev().find(|(w, _)| *w == format!("film:{}", id.0)).is_some_and(|(_, r)| r.x_range().contains(c.x)))
+    };
+    let first = widget(&h, &format!("film:{}", ids[0].0));
+    assert!(!first.intersects(widget(&h, "filmstrip")), "scrolled away from the active (first) photo");
+    let was = middle(&h).copied().expect("a photo in the middle");
+    drag_edge(&mut h, -100.0);
+    assert_eq!(middle(&h).copied(), Some(was), "the same photo in the middle");
+}
+
 /// Only the primary button resizes the strip: a right or middle button drag on its top edge leaves the height alone.
 #[test]
 fn only_the_primary_button_drags_the_filmstrips_top_edge() {
@@ -251,13 +273,18 @@ fn the_filmstrips_top_edge_resizes_it_from_the_keyboard() {
     assert!((widget(&h, "filmstrip").height() - strip0).abs() < 0.5);
     assert_eq!(h.app.session.active(), photo);
     // chords with Alt, and Shift with Home or End, are other shortcuts': the edge leaves them alone
+    key(&mut h, "up", false);
+    let raised = h.app.ui.film_height;
+    assert!(raised > FILM_HEIGHT_MIN);
     for (name, mods) in [("up", json!({"alt": true})), ("down", json!({"alt": true, "shift": true})), ("End", json!({"shift": true}))] {
         let mut req = json!({"key": name});
         req.as_object_mut().unwrap().extend(mods.as_object().unwrap().clone());
         let r = h.request("ui.key", req, T);
         assert_eq!(r["ok"], true, "{r}");
         h.settle(SETTLE);
-        assert_eq!(h.app.ui.film_height, FILM_HEIGHT_MIN, "{name} {mods} left the height alone");
+        assert_eq!(h.app.ui.film_height, raised, "{name} {mods} left the height alone");
+        assert_eq!(h.app.session.active(), photo, "{name} {mods} left the photo alone");
+        assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(grip), "{name} {mods} left the focus on the edge");
     }
     // a screen reader's increment and decrement actions step it too
     for (action, taller) in [(egui::accesskit::Action::Increment, true), (egui::accesskit::Action::Decrement, false)] {
