@@ -200,13 +200,10 @@ fn back_up(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(lib) = s.library.as_mut() {
         lib.flush_journal().map_err(|e| crate::EngineError::Other(e.to_string()))?;
     }
-    let name = free_name(&dest, &(s.clock)());
-    let job = Arc::new(BackupJob { library, dest, ..Default::default() });
     let started = (s.clock)();
     let name = free_name(&dest, &started);
     let own = backup_folder(s).is_some_and(|(folder, _)| folder == dest);
     let job = Arc::new(BackupJob { library, dest, started, own, ..Default::default() });
->>>>>>> 36ac22307b (Catalog: a library is backed up by itself while it is open, and when LightCraft quits)
     s.backup = Some(job.clone());
     let task = s.activity.start("backup", "Backing up the library", Cancel::Flag(job.cancel.clone()));
     task.set_unit(Unit::Bytes);

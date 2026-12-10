@@ -550,7 +550,6 @@ impl LightcraftApp {
         }
         // (an idle window still looks: a library left open for days is backed up)
         ctx.request_repaint_after(std::time::Duration::from_secs(60));
->>>>>>> 36ac22307b (Catalog: a library is backed up by itself while it is open, and when LightCraft quits)
     }
 
     /// Announce the end of a library backup: where it went, or why there is none.

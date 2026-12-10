@@ -294,7 +294,6 @@ enum Choice {
     Settings,
     BackUp,
     Skip,
->>>>>>> 36ac22307b (Catalog: a library is backed up by itself while it is open, and when LightCraft quits)
 }
 
 /// The framework dialog id of the prompt (quit or settings notice) that owns input this frame, if any.
