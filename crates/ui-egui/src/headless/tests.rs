@@ -1986,15 +1986,28 @@ fn a_renamed_export_folder_prompts_for_a_replacement() {
     };
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
     app.session.last_export = Some(json!({"dir": previous.to_str().unwrap(), "format": "png", "width": 32}));
+    let visible = app.session.visible_cloned();
+    let first = visible[0];
+    app.run("library.select", json!({"ids": [first.0]})).unwrap();
 
     app.run("app.exportPrevious", json!({})).unwrap();
+    app.run("library.select", json!({"ids": [visible[1].0]})).unwrap();
     assert!(!wrote.load(Ordering::Relaxed), "no files go to the old folder");
-    assert!(
-        matches!(&app.ui.dialog, Some(Dialog::Export { opts, dir, .. }) if dir.is_empty() && opts.format == lightcraft_engine::export::ExportFormat::Png)
-    );
-    app.ui.dialog = None;
+    assert!(matches!(&app.ui.dialog, Some(Dialog::Export { opts, dir, photos: Some((library, ids)), .. })
+            if dir.is_empty() && opts.format == lightcraft_engine::export::ExportFormat::Png
+                && *library == app.session.library_generation() && ids.as_slice() == [first]));
+    let mut draft = app.ui.dialog.take().unwrap();
+    let replacement = base.path().join("renamed");
+    let Dialog::Export { dir, .. } = &mut draft else { panic!("expected the replacement Export dialog") };
+    *dir = replacement.to_string_lossy().into_owned();
+    let original = std::path::Path::new(&app.session.catalog.photo(first).unwrap().file_name).file_stem().unwrap().to_string_lossy().into_owned();
+    let result = crate::dialogs::confirm_dialog(&mut app, &draft).unwrap();
+    let files = result["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(files[0]["path"].as_str().is_some_and(|path| path.ends_with(&format!("{original}.png"))), "{files:?}");
+    assert!(wrote.load(Ordering::Relaxed));
     app.run("dialog.export", json!({})).unwrap();
-    assert!(matches!(&app.ui.dialog, Some(Dialog::Export { dir, .. }) if dir.is_empty()));
+    assert!(matches!(&app.ui.dialog, Some(Dialog::Export { dir, photos: None, .. }) if std::path::Path::new(dir) == replacement));
 }
 
 /// The Export dialog hands its batch to a worker thread: the UI keeps drawing frames, shows

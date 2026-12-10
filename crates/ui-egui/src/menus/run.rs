@@ -1604,7 +1604,7 @@ mod export_folder_tests {
     }
 }
 
-fn open_export_dialog(app: &mut LightcraftApp, prev: &Value, dir: String) {
+fn open_export_dialog(app: &mut LightcraftApp, prev: &Value, dir: String, photos: Option<(u64, Vec<lightcraft_catalog::PhotoId>)>) {
     // Stored settings: a depth the format lacks (saved before #1952) opens at the format's own.
     let mut opts = lightcraft_engine::export::ExportOptions::from_json(&lightcraft_engine::export::ExportOptions::known_keys_only(prev));
     // The dialog has no rights field, so a previous automation override must stay out of it.
@@ -1613,7 +1613,7 @@ fn open_export_dialog(app: &mut LightcraftApp, prev: &Value, dir: String) {
     let full_size = opts.resize.is_none() && lightcraft_engine::export::ExportOptions::has_size_param(prev);
     let resize = opts.resize.unwrap_or_default();
     let limit_kb = prev.get("limitKb").and_then(Value::as_u64).unwrap_or(0) as u32;
-    app.ui.dialog = Some(Dialog::Export { opts, full_size, resize, preset_name: String::new(), limit_kb, dir });
+    app.ui.dialog = Some(Dialog::Export { opts, full_size, resize, preset_name: String::new(), limit_kb, dir, photos });
 }
 
 /// Part 10 of 12 of the UI commands; `None` means the id is not one of this part's.
@@ -1622,7 +1622,7 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
         "dialog.export" => {
             let prev = app.session.last_export.clone().unwrap_or_default();
             let dir = prev.get("dir").and_then(Value::as_str).map(str::to_string).unwrap_or_else(crate::control::default_export_dir);
-            open_export_dialog(app, &prev, dir);
+            open_export_dialog(app, &prev, dir, None);
             Ok(Value::Null)
         }
         "merge.hdrLast" => crate::merge::start_last(app, "merge.hdr"),
@@ -1889,17 +1889,16 @@ fn ui_commands_12(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
 }
 
 fn export_previous(app: &mut LightcraftApp, ctx: &egui::Context, previous: Value) -> Result<Value, String> {
-    let mut params = lightcraft_engine::export::ExportOptions::known_keys_only(&previous);
+    let params = lightcraft_engine::export::ExportOptions::known_keys_only(&previous);
     let Some(dir) = previous_export_folder(&previous).map(str::to_owned) else { return export_and_warn(app, ctx, &params) };
+    let library = app.session.library_generation();
+    let photos = crate::control::export_selection(app);
     if app.headless_host {
-        return finish_export_previous(app, ctx, &previous, &params, check_export_folder(&dir)?);
+        return finish_export_previous(app, ctx, &previous, params, check_export_folder(&dir)?, Some((library, photos)));
     }
 
     const TASK: &str = "Checking previous export folder";
     if !app.tasks.is_running(TASK) {
-        let library = app.session.library_generation();
-        let ids: Vec<_> = crate::control::export_selection(app).into_iter().map(|id| id.0).collect();
-        params["ids"] = json!(ids);
         crate::tasks::spawn(
             app,
             TASK,
@@ -1909,7 +1908,7 @@ fn export_previous(app: &mut LightcraftApp, ctx: &egui::Context, previous: Value
                 if app.session.library_generation() != library || app.session.last_export.as_ref() != Some(&previous) {
                     return;
                 }
-                if let Err(err) = checked.and_then(|missing| finish_export_previous(app, ctx, &previous, &params, missing)) {
+                if let Err(err) = checked.and_then(|missing| finish_export_previous(app, ctx, &previous, params, missing, Some((library, photos)))) {
                     app.toast_error(ctx, err);
                 }
             },
@@ -1918,15 +1917,25 @@ fn export_previous(app: &mut LightcraftApp, ctx: &egui::Context, previous: Value
     Ok(json!({"background": true}))
 }
 
-fn finish_export_previous(app: &mut LightcraftApp, ctx: &egui::Context, previous: &Value, params: &Value, missing: bool) -> Result<Value, String> {
+fn finish_export_previous(
+    app: &mut LightcraftApp,
+    ctx: &egui::Context,
+    previous: &Value,
+    mut params: Value,
+    missing: bool,
+    photos: Option<(u64, Vec<lightcraft_catalog::PhotoId>)>,
+) -> Result<Value, String> {
     if missing {
         if app.headless_host || app.ui.dialog.is_none() {
-            open_export_dialog(app, previous, String::new());
+            open_export_dialog(app, previous, String::new(), photos);
         }
         app.toast_error(ctx, crate::i18n::tr("The previous export folder is no longer available. Choose another folder."));
         return Ok(json!({"dialog": "export"}));
     }
-    export_and_warn(app, ctx, params)
+    if let Some((_, photos)) = photos {
+        params["ids"] = json!(photos.iter().map(|id| id.0).collect::<Vec<_>>());
+    }
+    export_and_warn(app, ctx, &params)
 }
 
 /// `app.export` ([`crate::control::export_active`]). An export that ran to the end here (not in the background,
