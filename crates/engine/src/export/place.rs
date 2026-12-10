@@ -227,22 +227,25 @@ impl<'a> Placer<'a> {
             None => {
                 let path = join_path(dir, &e.file_name);
                 let taken = &self.taken;
-                let busy = |main: &str| group(main).iter().any(|p| taken.contains(p) || exists(p));
-                if !busy(&path) {
-                    Ok(path)
+                let in_batch = |main: &str| group(main).iter().any(|p| taken.contains(p));
+                let on_disk = |main: &str| group(main).iter().any(|p| exists(p));
+                // a name an earlier photo of this batch took gets a number whatever the policy
+                // (a raw and the JPEG beside it, both named `{name}`): Overwrite and Skip are
+                // about files that were on disk before, never about the batch's own files
+                let clash = |main: &str| in_batch(main) || (o.conflict == Conflict::Unique && on_disk(main));
+                let free = if !clash(&path) {
+                    Ok(path.clone())
                 } else {
-                    match o.conflict {
-                        Conflict::Overwrite => Ok(path),
-                        Conflict::Skip => {
-                            self.out.push(json!({"skipped": path}));
-                            return Ok(());
-                        }
-                        Conflict::Unique => {
-                            let (stem, ext) = e.file_name.rsplit_once('.').map_or((e.file_name.as_str(), None), |(a, b)| (a, Some(b)));
-                            let name = |n: usize| join_path(dir, &ext.map_or(format!("{stem}-{n}"), |x| format!("{stem}-{n}.{x}")));
-                            (2..1_000_000).map(name).find(|p| !busy(p)).ok_or_else(|| format!("{path}: no free file name"))
-                        }
+                    let (stem, ext) = e.file_name.rsplit_once('.').map_or((e.file_name.as_str(), None), |(a, b)| (a, Some(b)));
+                    let name = |n: usize| join_path(dir, &ext.map_or(format!("{stem}-{n}"), |x| format!("{stem}-{n}.{x}")));
+                    (2..1_000_000).map(name).find(|p| !clash(p)).ok_or_else(|| format!("{path}: no free file name"))
+                };
+                match free {
+                    Ok(p) if o.conflict == Conflict::Skip && on_disk(&p) => {
+                        self.out.push(json!({"skipped": p}));
+                        return Ok(());
                     }
+                    free => free,
                 }
             }
         };
