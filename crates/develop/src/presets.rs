@@ -788,6 +788,40 @@ mod tests {
         assert_eq!(out.effects.clarity, 30.0, "a group the preset doesn't name is untouched");
     }
 
+    /// A merge now starts from [`DevelopSettings::to_json_for_merge`] (for the channel mixer, issue #2158), which
+    /// also states Remove Hot Pixels (#2207), AI Denoise and AI Defringe. Pasting, presets and merges still treat
+    /// those as before: a paste that carries them sets them either way, and one that doesn't name them leaves the
+    /// photo's own, on or off.
+    #[test]
+    fn merging_from_the_stated_base_keeps_hot_pixels_denoise_and_defringe() {
+        let mut on = DevelopSettings::for_raw(5500.0, 10.0);
+        on.enhance.denoise_on = Some(true);
+        on.optics.ai_defringe = 40.0;
+        let mut off = on.clone();
+        off.detail.nr_outliers = false;
+        off.enhance.denoise_on = Some(false);
+        off.optics.ai_defringe = 0.0;
+        off.optics.ai_defringe_on = Some(false);
+        let marks = |s: &DevelopSettings| (s.detail.nr_outliers, s.enhance.denoise_on, s.optics.ai_defringe, s.optics.ai_defringe_on);
+        let detail = |s: &DevelopSettings| extract_groups(s, &[SettingsGroup::Detail, SettingsGroup::Optics]);
+        // a paste that carries them sets them, either way
+        assert_eq!(marks(&apply_partial(&on, &detail(&off), 1.0)), marks(&off));
+        assert_eq!(marks(&apply_partial(&off, &detail(&on), 1.0)), marks(&on));
+        // one that doesn't name them, or names only a neighbour, leaves the photo's own
+        let unnamed =
+            [json!({}), json!({"light": {"exposure": 0.5}}), json!({"detail": {"sharpen_amount": 20.0}}), json!({"enhance": {"denoise": 30.0}})];
+        for photo in [&on, &off] {
+            for partial in &unnamed {
+                assert_eq!(marks(&photo.merged(partial).unwrap()), marks(photo), "merging {partial}");
+                assert_eq!(marks(&apply_partial(photo, partial, 1.0)), marks(photo), "pasting {partial}");
+                let p = Preset { id: "p".into(), name: "P".into(), group: "G".into(), settings: partial.clone(), favorite: false, builtin: false };
+                for amount in [0.5, 1.0] {
+                    assert_eq!(marks(&p.apply_on(photo, photo, amount)), marks(photo), "{partial} at {amount}");
+                }
+            }
+        }
+    }
+
     /// A partial preset that names one colour of the mixer leaves the other colours, and the
     /// unnamed settings of the colour it names, as the photo has them.
     #[test]
