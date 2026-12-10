@@ -213,11 +213,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let split_view = matches!(app.ui.before_after, BeforeAfter::Split | BeforeAfter::SplitTopBottom);
     let areas = view_areas(app.ui.before_after, area);
     let main_area = *areas.last().unwrap_or(&area);
-    let visible_texture_aspect = visible_texture_aspect(app, id, &d, crop_tool);
+    let visible_texture_aspect = visible_texture_aspect(app, id, &d, crop_tool, aspect);
     // Follow the texture only where it really differs (an unsupported raw's embedded JPEG with
     // another crop): a texture's whole-pixel size is a little off the exact aspect, and the crop
     // tool's overlays need the frame's own geometry.
-    let display_aspect = visible_texture_aspect.filter(|a| !crop_tool && (a / aspect - 1.0).abs() > 0.02).unwrap_or(aspect);
+    let display_aspect = visible_texture_aspect.filter(|_| !crop_tool).unwrap_or(aspect);
     let resp = ui.interact(canvas, egui::Id::unique("loupe"), Sense::click_and_drag());
     announce_photo(app, &resp, &photo);
     let mut target_rect = fit_rect(main_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan);
@@ -341,7 +341,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let camera_full = request_camera_full(app, &photo, single && !windows.is_empty(), native_long.min(texture_side));
     let p = ui.painter_at(canvas);
     let turn = transformed.then_some((crop_pan, crop_angle));
-    let draw = |slot: Slot, r: Rect, clip: Rect| draw_slot(app, &p, id, ppp, &SlotDraw { slot, r, clip, turn });
+    let draw = |slot: Slot, r: Rect, clip: Rect| draw_slot(app, &p, id, ppp, &SlotDraw { slot, r, clip, turn, aspect });
     // soft proofing: a paper-white surround and the proof's name, as Lightroom shows it
     if app.ui.soft_proof && !fullscreen {
         proof_surround(app, &p, &t, canvas);
@@ -370,7 +370,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     {
         draw(Slot::Hover, img_rect, canvas);
         let g = p.layout_no_wrap(label.to_string(), t.font(12.0), Color32::WHITE);
-        let bg = label_badge_rect(fit_texture_rect(img_rect, tex.size), canvas, g.size(), badge_top_inset);
+        let bg = label_badge_rect(fit_frame_texture_rect(img_rect, tex.size, aspect), canvas, g.size(), badge_top_inset);
         paint_badge(&p, bg, g);
         shown = "hover";
     } else {
@@ -385,7 +385,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let main_turn = drawn_turn(app, id, Slot::Main, turn);
     let wipe_img = wipe_rect(img_rect, canvas, main_turn);
     let line = crate::region::wipe_line(wipe_img, canvas);
-    let wipe_agrees = draw_wipe_before(app, &p, id, ppp, [img_rect, canvas, wipe_img], turn);
+    let wipe_agrees = draw_wipe_before(app, &p, id, ppp, [img_rect, canvas, wipe_img], turn, aspect);
     let camera_full_drawn = camera_full && draw_camera_full(app, &p, id, img_rect, display_aspect, window_cover(&windows));
     // …and the window renders go over the whole-frame ones, all of them, where they belong in the
     // frame (clipped to their pane, or their side of the line).
@@ -576,6 +576,7 @@ fn draw_wipe_before(
     ppp: f32,
     [img_rect, canvas, wipe_img]: [Rect; 3],
     turn: Option<(egui::Vec2, f64)>,
+    aspect: f32,
 ) -> bool {
     let before_turn = drawn_turn(app, id, Slot::Before, turn);
     if before_turn != drawn_turn(app, id, Slot::Main, turn) {
@@ -585,7 +586,7 @@ fn draw_wipe_before(
         && app.renderer.textures.get(&Slot::Before).is_some_and(|t| t.photo == id)
     {
         let clip = crate::region::window_clip(app.ui.before_after, true, canvas, canvas, wipe_img);
-        draw_slot(app, p, id, ppp, &SlotDraw { slot: Slot::Before, r: img_rect, clip, turn: before_turn });
+        draw_slot(app, p, id, ppp, &SlotDraw { slot: Slot::Before, r: img_rect, clip, turn: before_turn, aspect });
     }
     true
 }
@@ -811,7 +812,7 @@ fn request_windows(app: &mut LightcraftApp, ctx: &WindowCtx, views: Vec<WindowVi
 }
 
 /// The aspect of the texture on screen for this photo and geometry, if one is.
-fn visible_texture_aspect(app: &LightcraftApp, id: PhotoId, d: &DevelopSettings, crop_tool: bool) -> Option<f32> {
+fn visible_texture_aspect(app: &LightcraftApp, id: PhotoId, d: &DevelopSettings, crop_tool: bool, aspect: f32) -> Option<f32> {
     // A previous crop/rotation can stay visible while its replacement renders. Its pixels
     // must not override the current frame geometry, even when it is the same photo.
     let current_texture = |t: &&crate::render::Tex| t.photo == id && t.look == Some((crate::render::geometry_look(d), !crop_tool));
@@ -821,7 +822,7 @@ fn visible_texture_aspect(app: &LightcraftApp, id: PhotoId, d: &DevelopSettings,
         .filter(current_texture)
         .or_else(|| app.renderer.textures.get(&Slot::Preview).filter(current_texture))
         .or_else(|| app.renderer.thumb(id).filter(current_texture))
-        .map(|tex| tex.size[0].max(1) as f32 / tex.size[1].max(1) as f32)
+        .map(|tex| crate::region::texture_aspect(tex.size, aspect))
 }
 
 /// Whether the GPU draws the view (by the GPU's own rule, `handles`; `ready` first: `available`
@@ -927,9 +928,9 @@ fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Res
 
 /// The loupe's render plan, without a window for a view the GPU already refused one for.
 fn loupe_plan(app: &LightcraftApp, id: PhotoId, look: u64, sizes: crate::region::ViewSizes) -> crate::region::LoupePlan {
-    let plan = crate::region::plan(&app.ui.settings, sizes);
+    let plan = crate::region::plan_for_zoom(&app.ui.settings, sizes, app.ui.zoom);
     if plan.window_edge.is_some_and(|edge| app.window_refused == Some((id, look, edge))) {
-        return crate::region::plan(&app.ui.settings, crate::region::ViewSizes { windows: false, ..sizes });
+        return crate::region::plan_for_zoom(&app.ui.settings, crate::region::ViewSizes { windows: false, ..sizes }, app.ui.zoom);
     }
     plan
 }
@@ -938,8 +939,8 @@ fn whole_frame_edge(app: &LightcraftApp, interacting: bool, plan: &crate::region
     if interacting || plan.window_edge.is_some() {
         plan.main_edge
     } else {
-        // (a user's explicit Preview size below the preview level still caps it)
-        let limit = if app.ui.settings.preview_limit == 0 { usize::MAX } else { app.ui.settings.preview_limit as usize };
+        // Both user caps apply to the settled sharpness floor as well as the draft plan.
+        let limit = app.ui.settings.preview_edge_limit(native_long);
         let floor = lightcraft_engine::SourceLevel::Preview.max_edge().min(limit).min(native_long);
         plan.main_edge.max(floor).min(texture_side.max(crate::state::MIN_TEXTURE_SIDE))
     }
@@ -1168,13 +1169,14 @@ struct SlotDraw {
     slot: Slot,
     r: Rect,
     clip: Rect,
+    aspect: f32,
     turn: Option<(egui::Vec2, f64)>,
 }
 
 /// What a view slot shows, else the stand-ins. Returns what it drew.
 fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, v: &SlotDraw) -> &'static str {
     let Some((tex, what)) = slot_texture(app, id, v.slot) else { return "none" };
-    let image_rect = snap_fit_rect(fit_texture_rect(v.r, tex.size), tex.size, ppp);
+    let image_rect = snap_fit_rect(fit_frame_texture_rect(v.r, tex.size, v.aspect), tex.size, ppp);
     let painter = p.with_clip_rect(v.clip);
     match v.turn.filter(|_| turns_texture(what, tex.look)) {
         // the image turns with the crop angle; the frame around it stays put
@@ -1268,6 +1270,13 @@ fn clip_to_rect(poly: &[Pos2], r: Rect) -> Vec<Pos2> {
 /// The box around the photo as it is seen ([`turned_corners`]). `r` itself when it is not turned.
 fn turned_bounds(r: Rect, turn: Option<(egui::Vec2, f64)>) -> Rect {
     if turn.is_none() { r } else { Rect::from_points(&turned_corners(r, turn)) }
+}
+
+/// Tiny previews keep the frame's geometry; truly cropped embedded previews keep their own.
+fn fit_frame_texture_rect(area: Rect, size: [usize; 2], aspect: f32) -> Rect {
+    let aspect = crate::region::texture_aspect(size, aspect);
+    let height = area.height().min(area.width() / aspect);
+    Rect::from_center_size(area.center(), vec2(height * aspect, height))
 }
 
 /// A label on a dark pill.
