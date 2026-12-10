@@ -61,6 +61,14 @@ of the line, `activity.cancel {all: true}` empties it, and opening another libra
 belong to the old one. At most `MAX_WAITING` (100) tasks wait. Without `queue` a call is refused while its lane is
 busy, as before. A waiting task whose start fails (there is no smart previews folder any more, say) is logged and the next in line goes on.
 
+Image exports wait their turn their own way (`crates/ui-egui/src/export_task.rs`, issue #2965), not in a lane. An
+export prepares its photos when it is asked for and keeps them while it waits, so it exports them as they were then,
+and it keeps waiting when another library is opened (it still protects the originals of the library it was asked in).
+A lane keeps only the request and plans the work when it starts, and drops it on a library switch. A waiting export is
+an ordinary row (`kind: "export"`, label "Waiting to export", `waiting: false`) that the activity stack draws with its
+✕; `export.queued` in `ui.inspect` counts them. At most `MAX_WAITING` exports wait; one more is refused. Print to PDF
+and contact sheets are refused while an export runs or waits.
+
 ## Examples in the code
 
 | Job | Where | Shows how to |

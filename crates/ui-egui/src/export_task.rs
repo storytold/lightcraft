@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
-use lightcraft_engine::activity::{Cancel, TaskGuard};
+use lightcraft_engine::activity::{Cancel, MAX_WAITING, TaskGuard};
 use lightcraft_engine::export::{AfterExport, Destination, ExportOptions, PreparedExport, run_batch};
 use serde_json::{Value, json};
 
@@ -73,6 +73,10 @@ pub fn start(
         app.services.write_shared.as_ref().ok_or("no background writer")?;
         // ✕ pressed on waiting exports since the last frame: they no longer count
         app.export_queue.retain(|q| !q.cancel.load(Ordering::Relaxed));
+        // each waiting export holds its prepared photos: as many as the activity line takes, no more
+        if app.export_queue.len() >= MAX_WAITING {
+            return Err(format!("{MAX_WAITING} exports are waiting already"));
+        }
         let total = items.len();
         let cancel = Arc::new(AtomicBool::new(false));
         // English, like every row's label (the panel translates it); the count is its progress, "0 of n"
@@ -82,6 +86,17 @@ pub fn start(
         return Ok(json!({"background": true, "total": total, "queued": app.export_queue.len()}));
     }
     start_now(app, items, opts, to, after, warning)
+}
+
+/// Why Print to PDF or a contact sheet can't start now: an export runs, or one waits its turn (it would jump it).
+pub(crate) fn export_busy(app: &LightcraftApp) -> Option<&'static str> {
+    if app.export.is_some() {
+        Some("an export is already running")
+    } else if waiting(app) > 0 {
+        Some("an export is waiting its turn (see Activity)")
+    } else {
+        None
+    }
 }
 
 /// An export runs, or one waits its turn (also while nothing runs: the front one may be waiting for Apple Photos).
@@ -110,22 +125,37 @@ fn photos_busy(app: &LightcraftApp) -> bool {
 /// The next queued export that hasn't been dropped, started now. One that adds to Apple Photos waits while
 /// another import holds Photos (its row says so; [`poll`] tries again). The library may have grown while it
 /// waited, so what it writes is checked against the originals as they are now, and still against those of the
-/// library it was asked for in (another may be open by now). One that can't start says why,
-/// on screen for longer, and the one after it is tried.
+/// library it was asked for in (another may be open by now). One that can't start says why in `export.last`
+/// (`error`) and in a toast that stays longer, one for all that failed in this pass, and the one after it is tried.
 fn start_next(app: &mut LightcraftApp, ctx: &egui::Context) {
     app.export_queue.retain(|q| !q.cancel.load(Ordering::Relaxed));
+    let mut failed: Vec<String> = Vec::new();
     while let Some(q) = app.export_queue.front() {
         if q.opts.add_to_photos && photos_busy(app) {
             q.row.detail(crate::i18n::tr("waiting for Apple Photos"));
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
-            return;
+            break;
         }
-        let Some(Queued { mut items, opts, to, warning, .. }) = app.export_queue.pop_front() else { return };
+        let Some(Queued { mut items, opts, to, warning, .. }) = app.export_queue.pop_front() else { break };
+        let total = items.len();
         lightcraft_engine::export::refresh_guards(&mut items, app.session.original_guard());
-        match start_now(app, items, opts, to, None, warning) {
-            Ok(_) => return,
-            Err(e) => app.toast_for(ctx, crate::i18n::tr_format!("A waiting export could not start: {e}", e = e), 15.0),
+        match start_now(app, items, opts, to, None, warning.clone()) {
+            Ok(_) => break,
+            Err(e) => {
+                // automation was told `queued` for it: `export.last` says it never ran
+                let mut last = json!({"files": [], "total": total, "cancelled": false, "error": e});
+                if let Some(w) = warning {
+                    last["warning"] = json!(w);
+                }
+                app.last_export_result = Some(last);
+                failed.push(e);
+            }
         }
+    }
+    match failed.as_slice() {
+        [] => {}
+        [e] => app.toast_for(ctx, crate::i18n::tr_format!("A waiting export could not start: {e}", e = e), 15.0),
+        [first, ..] => app.toast_for(ctx, crate::i18n::tr_format!("{n} waiting exports could not start: {e}", n = failed.len(), e = first), 15.0),
     }
 }
 
@@ -187,8 +217,8 @@ fn start_now(
 /// Export a single paginated PDF with the same activity row and cancellation as image exports.
 pub fn start_contact_sheet(app: &mut LightcraftApp, params: &Value) -> Result<Value, String> {
     // also while an image export waits its turn (for Apple Photos): the PDF would jump the queue
-    if exports_waiting_or_running(app) {
-        return Err("an export is already running".into());
+    if let Some(why) = export_busy(app) {
+        return Err(why.into());
     }
     let path = params.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or("missing path")?.to_string();
     app.session.check_write_target(&path)?;
@@ -237,8 +267,8 @@ pub fn start_contact_sheet(app: &mut LightcraftApp, params: &Value) -> Result<Va
 pub fn start_print(app: &mut LightcraftApp, params: &Value) -> Result<Value, String> {
     use lightcraft_engine::print::{compose, output};
     // also while an image export waits its turn (for Apple Photos): the PDF would jump the queue
-    if exports_waiting_or_running(app) {
-        return Err("an export is already running".into());
+    if let Some(why) = export_busy(app) {
+        return Err(why.into());
     }
     let path = params.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or("missing path")?.to_string();
     app.session.check_write_target(&path)?;

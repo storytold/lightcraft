@@ -2235,11 +2235,8 @@ fn a_second_export_waits_for_the_first() {
     let last = rows.iter().rev().find(|r| r["label"].as_str().is_some_and(|l| l.starts_with("Waiting to export"))).expect("a waiting row");
     h.app.run("activity.cancel", json!({"id": last["id"]})).unwrap();
     gate.store(true, std::sync::atomic::Ordering::SeqCst);
-    let t0 = Instant::now();
-    while (h.app.export.is_some() || !h.app.export_queue.is_empty()) && t0.elapsed() < Duration::from_secs(90) {
-        h.step();
-    }
-    assert!(h.app.export.is_none() && h.app.export_queue.is_empty(), "all done");
+    h.step_until(Duration::from_secs(90), |h| !h.exporting());
+    assert!(!h.exporting(), "all done");
     let w = written.lock().unwrap().clone();
     let (a, b, c) = (
         w.iter().filter(|p| p.starts_with("/lc-queue-a/")).count(),
@@ -2288,10 +2285,7 @@ fn a_waiting_export_that_cannot_reach_apple_photos_is_refused_when_asked_for() {
     assert!(why.contains(lightcraft_engine::apple_photos::unavailable()), "{why}");
     assert!(h.app.export_queue.is_empty(), "nothing waits");
     gate.store(true, std::sync::atomic::Ordering::SeqCst);
-    let t0 = Instant::now();
-    while (h.app.export.is_some() || !h.app.export_queue.is_empty()) && t0.elapsed() < Duration::from_secs(60) {
-        h.step();
-    }
+    h.step_until(Duration::from_secs(60), |h| !h.exporting());
     let w = written.lock().unwrap().clone();
     assert!(w.iter().any(|p| p.starts_with("/lc-refuse-a/")) && !w.iter().any(|p| p.starts_with("/lc-refuse-b/")), "{w:?}");
 }
@@ -2307,9 +2301,9 @@ fn a_dropped_waiting_export_is_not_counted_as_queued() {
     export(&mut h, "/lc-count-a").unwrap();
     assert_eq!(export(&mut h, "/lc-count-b").unwrap()["queued"], 1);
     let rows = h.app.session.activity.list();
-    let waiting = rows.iter().find(|r| r.label.starts_with("Waiting to export")).expect("a waiting row");
-    // a fixed English label, as activity.list promises and the panel translates; the count is its progress
-    assert_eq!((waiting.label.as_str(), waiting.done, waiting.total), ("Waiting to export", 0, 1), "{waiting:?}");
+    // the newer export row (oldest first: the running one comes before it); none of its photos started yet
+    let waiting = rows.iter().filter(|r| r.kind == "export").nth(1).expect("a waiting row");
+    assert!(waiting.done < waiting.total, "{waiting:?}");
     h.app.run("activity.cancel", json!({"id": waiting.id})).unwrap();
     assert_eq!(crate::export_task::waiting(&h.app), 0, "the dropped export doesn't wait");
     // and ui.inspect says so before a frame has taken it out of the queue
@@ -2317,10 +2311,7 @@ fn a_dropped_waiting_export_is_not_counted_as_queued() {
     assert_eq!(inspect["export"]["queued"], 0, "{}", inspect["export"]);
     assert_eq!(export(&mut h, "/lc-count-c").unwrap()["queued"], 1, "only this one waits");
     gate.store(true, std::sync::atomic::Ordering::SeqCst);
-    let t0 = Instant::now();
-    while (h.app.export.is_some() || !h.app.export_queue.is_empty()) && t0.elapsed() < Duration::from_secs(60) {
-        h.step();
-    }
+    h.step_until(Duration::from_secs(60), |h| !h.exporting());
 }
 
 /// Issue #2965: a waiting export that adds to Apple Photos waits while another import holds Photos (its row
@@ -2369,11 +2360,8 @@ fn a_waiting_export_waits_for_apple_photos() {
     assert!(!written.lock().unwrap().iter().any(|p| p.starts_with("/lc-photos-c/") || p.starts_with("/lc-photos-d/")), "nothing written yet");
     // Photos free again: they start and run, in the order asked for
     drop(held);
-    let t0 = Instant::now();
-    while (h.app.export.is_some() || !h.app.export_queue.is_empty()) && t0.elapsed() < Duration::from_secs(60) {
-        h.step();
-    }
-    assert!(h.app.export.is_none() && h.app.export_queue.is_empty());
+    h.step_until(Duration::from_secs(60), |h| !h.exporting());
+    assert!(!h.exporting());
     let w = written.lock().unwrap().clone();
     assert_eq!(w.iter().filter(|p| p.starts_with("/lc-photos-b/")).count(), 1, "{w:?}");
     let at = |dir: &str| w.iter().position(|p| p.starts_with(dir)).unwrap_or_else(|| panic!("{dir} written: {w:?}"));
@@ -2438,7 +2426,7 @@ fn print_and_contact_sheet_do_not_jump_an_export_waiting_for_apple_photos() {
     for cmd in ["app.print", "app.contactSheet"] {
         assert!(!crate::menus::ui_enabled(&h.app, cmd), "{cmd} is off while an export waits");
         let r = h.app.run(cmd, json!({"ids": [ids[0]], "path": "/lc-pdf-c/out.pdf"}));
-        assert!(r.is_err(), "{cmd}: {r:?}");
+        assert!(r.as_ref().is_err_and(|e| e.contains("waiting")), "{cmd} says an export waits, not that one runs: {r:?}");
         assert!(h.app.export.is_none(), "{cmd} did not start");
     }
     drop(held);
@@ -2513,11 +2501,8 @@ fn a_waiting_export_keeps_its_library_s_originals_after_a_library_switch() {
     h.app.run("app.openLibrary", json!({"path": dir.join("other").to_string_lossy()})).unwrap();
     assert_eq!(h.app.export_queue.len(), 1, "the waiting export outlives the switch");
     gate.store(true, std::sync::atomic::Ordering::SeqCst);
-    let t0 = Instant::now();
-    while (h.app.export.is_some() || !h.app.export_queue.is_empty()) && t0.elapsed() < Duration::from_secs(60) {
-        h.step();
-    }
-    assert!(h.app.export.is_none() && h.app.export_queue.is_empty(), "both ended");
+    h.step_until(Duration::from_secs(60), |h| !h.exporting());
+    assert!(!h.exporting(), "both ended");
     let w = written.lock().unwrap().clone();
     let target = original.to_string_lossy().to_string();
     assert!(w.iter().any(|p| p.starts_with("/lc-switch-a/")), "the first export wrote: {w:?}");
@@ -2526,6 +2511,51 @@ fn a_waiting_export_keeps_its_library_s_originals_after_a_library_switch() {
     assert!(last.to_string().contains("original"), "the waiting export says why it wrote nothing: {last}");
     assert_eq!(std::fs::read(&original).unwrap(), bytes, "the original is untouched");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #2965: waiting exports that can't start when their turn comes say so where automation looks. It was told
+/// `queued` for each, so `export.last` carries the error, and one toast stays on screen for all that failed together.
+#[test]
+fn waiting_exports_that_cannot_start_say_why_in_export_last() {
+    let mut h = demo([1200.0, 900.0]);
+    let (written, gate) = gated_writer(&mut h, "/lc-nostart-a/");
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(1).map(|p| p.0).collect();
+    let export = |h: &mut Headless, dir: &str| h.app.run("app.export", json!({"ids": ids, "dir": dir, "background": true, "longEdge": 64}));
+    export(&mut h, "/lc-nostart-a").unwrap();
+    assert_eq!(export(&mut h, "/lc-nostart-b").unwrap()["queued"], 1);
+    assert_eq!(export(&mut h, "/lc-nostart-c").unwrap()["queued"], 2);
+    // the writer goes away while they wait (the running export keeps its own): neither can start
+    h.app.services.write_shared = None;
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(h.step_until(Duration::from_secs(60), |h| !h.exporting()), "the first ended and the queue emptied");
+    let w = written.lock().unwrap().clone();
+    assert!(w.iter().all(|p| p.starts_with("/lc-nostart-a/")), "only the first wrote: {w:?}");
+    let inspect = crate::control::inspect(&h.app, &egui::Context::default());
+    let last = &inspect["export"]["last"];
+    assert!(last["error"].as_str().is_some_and(|e| !e.is_empty()), "export.last says the waiting export failed: {last}");
+    assert_eq!(last["files"], json!([]), "{last}");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains('2'), "one toast counts both failures: {toast}");
+}
+
+/// Issue #2965: waiting exports each hold their prepared photos, so no more of them wait than the activity line
+/// takes; one more is refused and says why.
+#[test]
+fn no_more_exports_wait_than_the_activity_line_takes() {
+    let mut h = demo([1200.0, 900.0]);
+    let (_, gate) = gated_writer(&mut h, "/lc-cap-a/");
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(1).map(|p| p.0).collect();
+    let export = |h: &mut Headless, dir: &str| h.app.run("app.export", json!({"ids": ids, "dir": dir, "background": true, "longEdge": 16}));
+    export(&mut h, "/lc-cap-a").unwrap();
+    for n in 1..=lightcraft_engine::activity::MAX_WAITING {
+        assert_eq!(export(&mut h, "/lc-cap-b").unwrap()["queued"], n);
+    }
+    let refused = export(&mut h, "/lc-cap-c");
+    assert!(refused.as_ref().is_err_and(|e| e.contains("waiting")), "{refused:?}");
+    assert_eq!(crate::export_task::waiting(&h.app), lightcraft_engine::activity::MAX_WAITING, "the refused one doesn't wait");
+    h.app.run("activity.cancel", json!({"all": true})).unwrap();
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(h.step_until(Duration::from_secs(60), |h| !h.exporting()));
 }
 
 /// Issue #236: the Export dialog's Add to Apple Photos is there on macOS only; there the
