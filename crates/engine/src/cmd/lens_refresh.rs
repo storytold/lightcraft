@@ -188,13 +188,58 @@ pub fn apply(s: &mut Session, results: Vec<(Missing, std::result::Result<ProbeIn
     Ok(found)
 }
 
-/// Why a photo has no lens profile, in words for the Optics panel: `None` when it has one.
-pub fn no_profile_reason(p: &Photo) -> Option<String> {
+/// Why a photo has no lens profile ([`no_profile_reason`]). The Optics panel words each case (and translates it);
+/// [`NoProfile::message`] is the English.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoProfile {
+    /// A rendered image (a JPEG or HEIF the camera made, a PNG, a TIFF): it never takes one, whatever its lens. Any
+    /// correction the camera applied is already in its pixels, so "no profile found" would send the reader looking
+    /// for a profile that could not be used.
+    RenderedImage,
+    /// A raw shown from its embedded preview (a coding not decoded yet): there is no raw development to correct.
+    PreviewOnly,
+    /// A video.
+    Video,
+    /// A raw whose file names no lens.
+    NoLens,
+    /// A raw whose lens the database has no profile for (the lens, trimmed).
+    NotFound(String),
+}
+
+impl NoProfile {
+    pub fn message(&self) -> String {
+        match self {
+            NoProfile::RenderedImage => "Lens profiles apply to raw files only. Any correction the camera made is already in this image.".into(),
+            NoProfile::PreviewOnly => "Lens profiles apply to raws LightCraft develops. This one is shown from its embedded preview.".into(),
+            NoProfile::Video => "Lens profiles apply to photos only.".into(),
+            NoProfile::NoLens => "This file names no lens.".into(),
+            NoProfile::NotFound(lens) => format!("No lens profile found for {lens}."),
+        }
+    }
+}
+
+/// The formats of rendered images, as the catalog names them (the file's extension, upper case). Decided by format,
+/// not by [`Photo::kind`] alone: `kind` defaults to `Image`, so a raw whose kind was never probed (an offline SRW or
+/// 3FR from a Lightroom catalog, which marks only a fixed list of raw formats) would otherwise be called rendered.
+const RENDERED_FORMATS: &[&str] = &["JPG", "JPEG", "PNG", "TIF", "TIFF", "WEBP", "HEIC", "HEIF", "HIF", "AVIF", "JXL", "GIF", "BMP", "PSD", "PSB"];
+
+/// Why a photo has no lens profile, for the Optics panel: `None` when it has one.
+pub fn no_profile_reason(p: &Photo) -> Option<NoProfile> {
+    use lightcraft_catalog::MediaKind;
     if p.embedded_lens.is_some() {
         return None;
     }
+    if p.kind == MediaKind::Video {
+        return Some(NoProfile::Video);
+    }
+    if p.kind == MediaKind::Raw && p.preview_only.is_some() {
+        return Some(NoProfile::PreviewOnly);
+    }
+    if p.kind == MediaKind::Image && RENDERED_FORMATS.contains(&p.format.to_ascii_uppercase().as_str()) {
+        return Some(NoProfile::RenderedImage);
+    }
     let lens = p.meta.lens.trim();
-    Some(if lens.is_empty() { "This file names no lens.".to_string() } else { format!("No lens profile found for {lens}.") })
+    Some(if lens.is_empty() { NoProfile::NoLens } else { NoProfile::NotFound(lens.to_string()) })
 }
 
 fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
