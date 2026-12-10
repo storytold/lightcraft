@@ -38,12 +38,15 @@ fn photo_center(h: &Headless) -> egui::Pos2 {
     h.app.canvas_rect.expect("the photo is on screen").center()
 }
 
+/// A press (`pressed`) or release of mouse button `button` at `pos`, with no modifier keys.
+fn button(button: egui::PointerButton, pos: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() }
+}
+
 /// Press and release one mouse button over the photo, with real egui pointer events.
-fn press(h: &mut Headless, button: egui::PointerButton) {
+fn press(h: &mut Headless, b: egui::PointerButton) {
     let pos = photo_center(h);
-    h.app.synthetic.push(egui::Event::PointerMoved(pos));
-    h.app.synthetic.push(egui::Event::PointerButton { pos, button, pressed: true, modifiers: Default::default() });
-    h.app.synthetic.push(egui::Event::PointerButton { pos, button, pressed: false, modifiers: Default::default() });
+    h.app.synthetic.extend([egui::Event::PointerMoved(pos), button(b, pos, true), button(b, pos, false)]);
     h.settle(SETTLE);
 }
 
@@ -147,10 +150,8 @@ fn presses_in_one_frame_step_once_each_in_order() {
     // presses over several frames)
     let one_frame = |h: &mut Headless, buttons: &[egui::PointerButton]| {
         h.events.push(egui::Event::PointerMoved(pos));
-        for button in buttons {
-            for pressed in [true, false] {
-                h.events.push(egui::Event::PointerButton { pos, button: *button, pressed, modifiers: Default::default() });
-            }
+        for b in buttons {
+            h.events.extend([button(*b, pos, true), button(*b, pos, false)]);
         }
         h.step();
         h.settle(SETTLE);
@@ -183,16 +184,13 @@ fn forward_over_a_slider_changes_no_develop_setting() {
     // well right of the slider's middle (0 EV): a drag the slider took would set about +3 EV
     let at = egui::pos2(track.left() + track.width() * 0.8, track.center().y);
     let (before_first, before_second) = (develop(&h, first), develop(&h, second));
-    for (button, shown) in [(egui::PointerButton::Extra2, second), (egui::PointerButton::Extra1, first)] {
+    for (b, shown) in [(egui::PointerButton::Extra2, second), (egui::PointerButton::Extra1, first)] {
         let moved = at + egui::vec2(12.0, 0.0);
-        h.app.synthetic.push(egui::Event::PointerMoved(at));
-        h.app.synthetic.push(egui::Event::PointerButton { pos: at, button, pressed: true, modifiers: Default::default() });
-        h.app.synthetic.push(egui::Event::PointerMoved(moved));
-        h.app.synthetic.push(egui::Event::PointerButton { pos: moved, button, pressed: false, modifiers: Default::default() });
+        h.app.synthetic.extend([egui::Event::PointerMoved(at), button(b, at, true), egui::Event::PointerMoved(moved), button(b, moved, false)]);
         h.settle(SETTLE);
-        assert_eq!(h.app.session.active(), Some(shown), "{button:?} shows the photo next to it");
-        assert_eq!(develop(&h, first), before_first, "{button:?}: the first photo keeps its settings");
-        assert_eq!(develop(&h, second), before_second, "{button:?}: the second photo keeps its settings");
+        assert_eq!(h.app.session.active(), Some(shown), "{b:?} shows the photo next to it");
+        assert_eq!(develop(&h, first), before_first, "{b:?}: the first photo keeps its settings");
+        assert_eq!(develop(&h, second), before_second, "{b:?}: the second photo keeps its settings");
     }
 }
 
@@ -203,7 +201,6 @@ fn the_buttons_do_nothing_during_a_slider_drag() {
     let (mut h, ids) = detail_on_third([1200.0, 800.0], json!({}));
     let (first, second) = (ids[2], ids[3]);
     let at = h.app.widgets.iter().find(|(id, _)| id == "slider:light.exposure").map(|(_, r)| r.center()).expect("the Exposure slider");
-    let button = |button, pos, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
     // the drag: pressed on the slider and moving
     h.app.synthetic.extend([egui::Event::PointerMoved(at), button(egui::PointerButton::Primary, at, true)]);
     h.settle(SETTLE);
@@ -245,7 +242,6 @@ fn press_in_the_frame_the_drag_ends(leave: bool) {
     let (mut h, ids) = detail_on_third([1200.0, 800.0], json!({}));
     let (first, second) = (ids[2], ids[3]);
     let at = h.app.widgets.iter().find(|(id, _)| id == "slider:light.exposure").map(|(_, r)| r.center()).expect("the Exposure slider");
-    let button = |button, pos, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
     h.app.synthetic.extend([egui::Event::PointerMoved(at), button(egui::PointerButton::Primary, at, true)]);
     h.settle(SETTLE);
     let to = at + egui::vec2(30.0, 0.0);
@@ -275,7 +271,6 @@ fn the_buttons_do_nothing_during_a_middle_button_drag() {
     let (mut h, ids) = detail_on_third([1200.0, 800.0], json!({}));
     let (first, second) = (ids[2], ids[3]);
     let at = photo_center(&h);
-    let button = |button, pos, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
     h.app.synthetic.extend([egui::Event::PointerMoved(at), button(egui::PointerButton::Middle, at, true)]);
     h.settle(SETTLE);
     assert!(h.view.ctx.input(|i| i.pointer.middle_down()), "the middle button is held");
@@ -305,7 +300,6 @@ fn a_press_after_the_middle_release_in_the_same_frame_steps() {
     let (mut h, ids) = detail_on_third([1200.0, 800.0], json!({}));
     let second = ids[3];
     let at = photo_center(&h);
-    let button = |button, pos, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
     h.app.synthetic.extend([egui::Event::PointerMoved(at), button(egui::PointerButton::Middle, at, true)]);
     h.settle(SETTLE);
     assert!(h.view.ctx.input(|i| i.pointer.middle_down()), "the middle button is held");
@@ -333,9 +327,7 @@ fn the_buttons_do_nothing_while_a_context_menu_is_open() {
     // right-click the photo in the loupe
     let at = photo_center(&h);
     h.app.synthetic.push(egui::Event::PointerMoved(at));
-    for pressed in [true, false] {
-        h.app.synthetic.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
-    }
+    h.app.synthetic.extend([button(egui::PointerButton::Secondary, at, true), button(egui::PointerButton::Secondary, at, false)]);
     h.settle(SETTLE);
     assert!(menu_open(&h), "the photo's context menu is open");
     assert_eq!(h.app.session.active(), Some(first));
@@ -369,9 +361,7 @@ fn a_press_in_a_hidden_tick_does_not_step_later() {
     assert_eq!(h.app.session.active(), Some(first));
     let at = photo_center(&h);
     // the host's hidden tick: its input goes through the hook and `logic`, no UI pass follows
-    let events = [true, false]
-        .map(|pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Extra2, pressed, modifiers: Default::default() })
-        .to_vec();
+    let events = vec![button(egui::PointerButton::Extra2, at, true), button(egui::PointerButton::Extra2, at, false)];
     let mut raw = crate::headless::HeadlessView::raw_input(egui::vec2(1200.0, 800.0), 1.0, h.time(), events);
     raw.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(true);
     let ctx = h.view.ctx.clone();
@@ -394,12 +384,7 @@ fn the_buttons_do_nothing_while_photos_are_carried() {
     let (first, second) = (ids[2], ids[3]);
     h.app.ui.dragging_photos = Some(vec![first.0]);
     let at = photo_center(&h);
-    h.events.extend([true, false].map(|pressed| egui::Event::PointerButton {
-        pos: at,
-        button: egui::PointerButton::Extra2,
-        pressed,
-        modifiers: Default::default(),
-    }));
+    h.events.extend([button(egui::PointerButton::Extra2, at, true), button(egui::PointerButton::Extra2, at, false)]);
     h.step();
     assert_eq!(h.app.session.active(), Some(first), "Forward while photos are carried keeps the photo");
     h.app.ui.dragging_photos = None;
