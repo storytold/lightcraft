@@ -57,8 +57,9 @@ pub(super) fn show(ui: &mut Ui, key: u64, chosen: Option<&str>, names: impl FnOn
     // no choice yet: a value none of the lenses has, shown as the placeholder
     let current = chosen.unwrap_or_default().to_owned();
     let entries = entries(ui, key, &current, names);
+    let owner = ui.make_persistent_id("lensProfile");
     let mut select = Select::new(label.to_owned(), Bind::given(current.clone()), entries.as_slice())
-        .id_salt("lensProfile")
+        .id(owner)
         .searchable()
         .search_label(crate::i18n::tr("Search lenses"))
         .no_matches(crate::i18n::tr("No lens matches"))
@@ -74,6 +75,24 @@ pub(super) fn show(ui: &mut Ui, key: u64, chosen: Option<&str>, names: impl FnOn
         return None;
     }
     crate::widgets::register_response("combo:lensProfile", rect, &shown.response);
+    // The search box has the keyboard while the list is open. When a key closes it (Esc, Enter), the keyboard goes
+    // back to the field instead of to nowhere, so the next Tab or Enter starts from the Lens Profile row.
+    let open = craft::ui::runtime::overlay::entry(ui.ctx(), craft::ui::runtime::memory::sub(owner, ("popup", "list"))).is_some_and(|e| !e.exiting);
+    let held = owner.with("listFocus");
+    let focused = ui.memory(|m| m.focused());
+    if open {
+        if let Some(inside) = focused.filter(|f| *f != shown.response.id) {
+            ui.data_mut(|d| d.insert_temp(held, inside));
+        }
+    } else if let Some(inside) = ui.data(|d| d.get_temp::<egui::Id>(held)) {
+        let pointer = ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
+        if !pointer && focused.is_none_or(|f| f == inside) {
+            shown.response.request_focus();
+        }
+        if pointer || focused.is_some_and(|f| f != inside) || focused.is_none() {
+            ui.data_mut(|d| d.remove::<egui::Id>(held));
+        }
+    }
     shown.events.committed().filter(|name| ui.is_enabled() && !name.is_empty() && **name != current).cloned()
 }
 

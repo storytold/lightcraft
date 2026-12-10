@@ -1,6 +1,6 @@
 //! The Lens Profile picker (issue #1049) on the framework's searchable dropdown, driven by raw pointer and keyboard
-//! events: typing narrows the lenses and the keys pick one, Esc picks nothing, the arrow keys on the closed field pick
-//! nothing, and the lenses are asked for once, not on every frame.
+//! events: typing narrows the lenses and the keys pick one, Esc picks nothing and keeps the keyboard on the field,
+//! the arrow keys on the closed field pick nothing, and the lenses are asked for once, not on every frame.
 use std::sync::Arc;
 
 use egui::accesskit::Role;
@@ -76,10 +76,11 @@ impl Frames {
         self.settle();
     }
 
+    /// A press and a release, each in a pass of its own, as a host delivers them.
     fn key(&mut self, key: Key) {
-        self.frame(
-            [true, false].map(|pressed| Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::NONE }).to_vec(),
-        );
+        for pressed in [true, false] {
+            self.frame(vec![Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::NONE }]);
+        }
         self.settle();
     }
 
@@ -133,7 +134,7 @@ fn typing_narrows_the_lenses_and_the_keys_pick_one() {
     assert_eq!(f.combo().value(), Some("Testcam 50mm f/1.8"));
 }
 
-/// Esc closes the list and picks nothing.
+/// Esc closes the list, picks nothing and leaves the keyboard on the dropdown.
 #[test]
 fn escape_closes_without_a_pick() {
     let mut f = Frames::new();
@@ -143,6 +144,15 @@ fn escape_closes_without_a_pick() {
     f.key(Key::Escape);
     assert!(!f.open(), "closed");
     assert!(f.picked.is_empty());
+    // by the keyboard alone: Tab to the field, Enter opens it, Esc closes it and the field keeps the keyboard
+    let mut f = Frames::new();
+    f.key(Key::Tab);
+    let field = f.ctx.memory(|m| m.focused()).expect("Tab reaches the dropdown");
+    f.key(Key::Enter);
+    assert!(f.open());
+    f.key(Key::Escape);
+    assert!(!f.open() && f.picked.is_empty());
+    assert_eq!(f.ctx.memory(|m| m.focused()), Some(field), "the keyboard is back on the dropdown");
 }
 
 /// The arrow keys, Home and End on the closed field change no profile: each step would read the photo's file and change

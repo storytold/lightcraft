@@ -132,8 +132,8 @@ of them gives it to all.
 
 The camera look (the tone and colour fitted to the camera's JPEG) is fitted with the chosen profile, as with one the
 database found, so its vignetting isn't counted twice. A file with its own correction keeps that one for the fit, as it
-is what the camera's JPEG shows. Photo Merge still lines its frames up for its colour fit with the profile found
-automatically.
+is what the camera's JPEG shows. The colour written into a DNG (Photo Merge, Export as DNG, Convert or Copy as DNG)
+and a camera profile made from raws still line the raw up with its JPEG by the profile found automatically.
 
 Only Undo takes a choice back: there is no entry yet that returns the photo to automatic matching or to its file's own
 correction, and the lens name the file recorded is replaced by the profile's (Reload from Disk doesn't restore it).
