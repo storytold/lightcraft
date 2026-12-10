@@ -88,29 +88,44 @@ pub struct ScopeFrame {
     pub image: Arc<lightcraft_raster::Rgba8>,
 }
 
-/// What the scopes made of a [`ScopeFrame`]: its vectorscope at each zoom of
-/// [`crate::state::VectorscopeSettings::ZOOMS`]. Measured off the UI thread (several milliseconds
-/// a zoom), so it lags the frame while a newer one is measured and the plot keeps the last one.
+/// What the scopes made of a [`ScopeFrame`]: the shown scope's measurement, its vectorscope at each
+/// zoom of [`crate::state::VectorscopeSettings::ZOOMS`], or its waveform. Measured off the UI thread
+/// (several milliseconds a zoom), so it lags the frame while a newer one is measured and the plot
+/// keeps the last one.
 pub struct ScopeMeasurement {
     pub photo: PhotoId,
     /// The key of the frame it was measured on.
     pub key: u64,
+    /// The scope it was measured for: only that one's measurement is filled in.
+    pub scope: crate::state::Scope,
     vectorscopes: Vec<(u8, Arc<lightcraft_raster::scope::Vectorscope>)>,
+    waveform: Option<Arc<lightcraft_raster::scope::Waveform>>,
 }
 
 impl ScopeMeasurement {
-    fn of(photo: PhotoId, key: u64, image: &lightcraft_raster::Rgba8) -> Self {
-        use lightcraft_raster::scope::Vectorscope;
-        let vectorscopes = crate::state::VectorscopeSettings::ZOOMS
-            .iter()
-            .map(|&z| (z, Arc::new(if z <= 1 { Vectorscope::of_srgb8(image) } else { Vectorscope::zoomed(image, f32::from(z)) })))
-            .collect();
-        Self { photo, key, vectorscopes }
+    fn of(photo: PhotoId, key: u64, scope: crate::state::Scope, image: &lightcraft_raster::Rgba8) -> Self {
+        use lightcraft_raster::scope::{Vectorscope, Waveform};
+        let (mut vectorscopes, mut waveform) = (Vec::new(), None);
+        match scope {
+            crate::state::Scope::Vectorscope => {
+                vectorscopes = crate::state::VectorscopeSettings::ZOOMS
+                    .iter()
+                    .map(|&z| (z, Arc::new(if z <= 1 { Vectorscope::of_srgb8(image) } else { Vectorscope::zoomed(image, f32::from(z)) })))
+                    .collect();
+            }
+            crate::state::Scope::Waveform => waveform = Some(Arc::new(Waveform::of_srgb8(image))),
+        }
+        Self { photo, key, scope, vectorscopes, waveform }
     }
 
     /// The vectorscope at `zoom`; unmagnified for a zoom it was not measured at.
     pub fn vectorscope(&self, zoom: u8) -> Option<&Arc<lightcraft_raster::scope::Vectorscope>> {
         self.vectorscopes.iter().find(|(z, _)| *z == zoom).or_else(|| self.vectorscopes.first()).map(|(_, v)| v)
+    }
+
+    /// The waveform, when the measurement was made for it.
+    pub fn waveform(&self) -> Option<&Arc<lightcraft_raster::scope::Waveform>> {
+        self.waveform.as_ref()
     }
 }
 
@@ -411,12 +426,12 @@ pub struct Renderer {
     /// The last measurement of a scope frame, and the one being made on a worker thread
     /// ([`Renderer::advance_scope_measurement`]).
     pub scope_measurement: Option<Arc<ScopeMeasurement>>,
-    scope_measuring: Option<(u64, std::sync::mpsc::Receiver<Result<ScopeMeasurement, String>>)>,
-    /// The frame whose measurement failed (not tried again).
-    scope_measure_failed: Option<u64>,
-    /// Whether the vectorscope is shown, so its frames are worth measuring (the pixel readout
-    /// alone reads only the frame's pixels); set every frame.
-    pub measure_vectorscope: bool,
+    scope_measuring: Option<(u64, crate::state::Scope, std::sync::mpsc::Receiver<Result<ScopeMeasurement, String>>)>,
+    /// The frame, and the scope, whose measurement failed (not tried again for that scope).
+    scope_measure_failed: Option<(u64, crate::state::Scope)>,
+    /// The scope that is shown, so its frames are worth measuring (the pixel readout alone reads
+    /// only the frame's pixels); set every frame.
+    pub measure_scope: Option<crate::state::Scope>,
     /// Last diagnostic job, so idle frames do not clone and hash the full edit again.
     curve_input_request: Option<(u64, lightcraft_engine::pipeline::curve_input::CurveInput, RenderJob)>,
     pub last_main_ms: f64,
@@ -587,7 +602,7 @@ impl Renderer {
             scope_measurement: None,
             scope_measuring: None,
             scope_measure_failed: None,
-            measure_vectorscope: false,
+            measure_scope: None,
             curve_input_request: None,
             last_main_ms: 0.0,
             completed: 0,
@@ -1566,18 +1581,18 @@ impl Renderer {
         self.scope_measuring.is_some()
     }
 
-    /// Whether measuring the newest scope frame failed.
+    /// Whether measuring the newest scope frame for the scope shown failed.
     pub fn scope_measure_failed(&self) -> bool {
-        self.scope_frame.as_ref().is_some_and(|f| self.scope_measure_failed == Some(f.key))
+        self.scope_frame.as_ref().zip(self.measure_scope).is_some_and(|(f, scope)| self.scope_measure_failed == Some((f.key, scope)))
     }
 
     /// Take a finished scope measurement, and start measuring the newest scope frame when the
-    /// vectorscope is shown, the frame has no measurement yet and nothing else is being measured: one worker at a time, which skips the frames
+    /// a scope is shown, the frame has no measurement for it yet and nothing else is being measured: one worker at a time, which skips the frames
     /// that came while it worked. Whether a measurement arrived.
     fn advance_scope_measurement(&mut self, ctx: &egui::Context) -> bool {
         let mut arrived = false;
-        if let Some((measuring, done)) = &self.scope_measuring {
-            let measuring = *measuring;
+        if let Some((measuring, scope, done)) = &self.scope_measuring {
+            let measuring = (*measuring, *scope);
             match done.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => return false,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.scope_measuring = None,
@@ -1596,13 +1611,15 @@ impl Renderer {
                 }
             }
         }
-        let Some(frame) = self.scope_frame.as_ref().filter(|_| self.measure_vectorscope) else { return arrived };
-        let measured = self.scope_measurement.as_ref().is_some_and(|m| m.photo == frame.photo && m.key == frame.key);
-        if measured || self.scope_measure_failed == Some(frame.key) {
+        let Some(scope) = self.measure_scope else { return arrived };
+        let Some(frame) = self.scope_frame.as_ref() else { return arrived };
+        // (a measurement made for another scope than the one shown now counts as none)
+        let measured = self.scope_measurement.as_ref().is_some_and(|m| m.photo == frame.photo && m.key == frame.key && m.scope == scope);
+        if measured || self.scope_measure_failed == Some((frame.key, scope)) {
             return arrived;
         }
         let (photo, key, image) = (frame.photo, frame.key, frame.image.clone());
-        let measure = move || lightcraft_engine::guard::catch("Measuring the scopes", || ScopeMeasurement::of(photo, key, &image));
+        let measure = move || lightcraft_engine::guard::catch("Measuring the scopes", || ScopeMeasurement::of(photo, key, scope, &image));
         #[cfg(not(target_arch = "wasm32"))]
         {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -1614,7 +1631,7 @@ impl Renderer {
             });
             match spawned {
                 Ok(_) => {
-                    self.scope_measuring = Some((key, rx));
+                    self.scope_measuring = Some((key, scope, rx));
                     return arrived;
                 }
                 Err(e) => log::warn!("scopes: can't start a thread ({e}); measuring here"),
@@ -1624,7 +1641,7 @@ impl Renderer {
         let _ = ctx;
         match measure() {
             Ok(m) => self.scope_measurement = Some(Arc::new(m)),
-            Err(_) => self.scope_measure_failed = Some(key),
+            Err(_) => self.scope_measure_failed = Some((key, scope)),
         }
         true
     }
