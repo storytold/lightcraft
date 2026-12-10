@@ -70,13 +70,18 @@ pub(crate) fn gpu_lost_reason() -> Option<String> {
 }
 
 /// Record that LightCraft stopped after the GPU was lost, for the next launch.
-pub(crate) fn record_gpu_lost(marker: Option<&std::path::Path>, reason: &str) {
-    let Some(m) = marker else { return };
+/// `false`: nothing was written (no marker path, or the write failed).
+pub(crate) fn record_gpu_lost(marker: Option<&std::path::Path>, reason: &str) -> bool {
+    let Some(m) = marker else { return false };
     if let Some(d) = m.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    if let Err(e) = std::fs::write(m, format!("{reason}\n")) {
-        log::warn!("could not write {}: {e}", m.display());
+    match std::fs::write(m, format!("{reason}\n")) {
+        Ok(()) => true,
+        Err(e) => {
+            log::warn!("could not write {}: {e}", m.display());
+            false
+        }
     }
 }
 
@@ -138,8 +143,8 @@ pub(crate) fn restart_args(args: impl IntoIterator<Item = std::ffi::OsString>, l
 /// What the restarted window says.
 fn gpu_lost_restart_notice() -> String {
     lightcraft_ui_egui::i18n::tr(
-        "LightCraft restarted because the graphics driver reset the GPU. Your library was saved; an import or export that was still running \
-         when it happened has to be started again.",
+        "LightCraft restarted because the graphics driver reset the GPU. Your library was reopened; check that your latest changes are \
+         there. An import or export that was still running when it happened has to be started again.",
     )
     .to_string()
 }
@@ -152,7 +157,8 @@ pub(crate) fn gpu_lost_restart_check(lost: bool) -> Option<String> {
 
 /// Start LightCraft again after the window stopped on a lost GPU device, through the same
 /// bounded relaunch as a failed start ([`window_gpu::relaunch_after_gpu_lost`]). `false`: not
-/// restarted (too many restarts in a row, or the program could not be started).
-pub(crate) fn restart_after_gpu_lost(library: Option<&std::path::Path>, before_spawn: impl FnOnce()) -> bool {
-    window_gpu::relaunch_after_gpu_lost(restart_args(std::env::args_os().skip(1), library), before_spawn)
+/// restarted (too many restarts in a row, or the program could not be started). `cpu_only`: the
+/// loss could not be recorded for the next start, so the restart is told to keep the GPU off.
+pub(crate) fn restart_after_gpu_lost(library: Option<&std::path::Path>, cpu_only: bool, before_spawn: impl FnOnce()) -> bool {
+    window_gpu::relaunch_after_gpu_lost(restart_args(std::env::args_os().skip(1), library), cpu_only, before_spawn)
 }

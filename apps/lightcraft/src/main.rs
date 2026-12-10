@@ -745,6 +745,7 @@ fn main() -> eframe::Result {
                 }
                 if let Some(mut p) = problem {
                     // imported once the user has chosen where (into the library, or the temporary session)
+                    LAUNCH_FILES_HELD.store(!files.is_empty(), std::sync::atomic::Ordering::Relaxed);
                     p.pending_import = files;
                     app.library_problem = Some(p);
                 } else if !files.is_empty() {
@@ -792,16 +793,21 @@ fn main() -> eframe::Result {
         if let Err(e) = &stopped {
             let lost = gpu_lost_reason().or(window_lost.clone());
             // recorded first: the next start (the restart below, or the user's) renders on the CPU
+            let mut recorded = false;
             if let Some(reason) = &lost
                 && !in_memory
             {
-                record_gpu_lost(gpu_lost_marker_path().as_deref(), reason);
+                recorded = record_gpu_lost(gpu_lost_marker_path().as_deref(), reason);
             }
             // the window is gone but the library is saved: start again rather than stop
             // (the Nightly record is finished first, so the new process owns its own session
             // instead of joining this one's doomed record as a secondary)
             let finish = || nightly_session::finish_once(&session_state, notice_shown.load(std::sync::atomic::Ordering::Relaxed));
-            if window_lost.is_some() && !in_memory && restart_after_gpu_lost(restart_library.as_deref(), finish) {
+            // Not while launch files wait for the library chooser: the restart would drop them, and
+            // choosing a library afterwards would import nothing. Without a marker on disk
+            // (`LIGHTCRAFT_NO_PREFS`, a failed write) the restart is told to use the CPU itself.
+            let files_held = LAUNCH_FILES_HELD.load(std::sync::atomic::Ordering::Relaxed);
+            if window_lost.is_some() && !in_memory && !files_held && restart_after_gpu_lost(restart_library.as_deref(), !recorded, finish) {
                 return Ok(());
             }
             // (not "app creation error: …": the app had been created)
@@ -831,6 +837,9 @@ fn main() -> eframe::Result {
     nightly_session::finish_once(&session_state, notice_shown.load(std::sync::atomic::Ordering::Relaxed));
     started
 }
+
+/// Launch files are held for the library chooser (`pending_import`), not yet imported.
+static LAUNCH_FILES_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
