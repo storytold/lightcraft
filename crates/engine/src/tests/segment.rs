@@ -273,44 +273,74 @@ fn background_object_clicks_over_the_cap_are_refused_before_queueing() {
 #[cfg(feature = "sam")]
 #[test]
 fn a_running_model_download_shows_in_activity_and_cancels() {
-    use std::io::{BufRead, BufReader, Write};
-    // a local mirror that sends its files slowly, so the download is still running when it is cancelled
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}/sam3", l.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for mut c in l.incoming().flatten() {
-            let mut r = BufReader::new(c.try_clone().unwrap());
-            let mut line = String::new();
-            while r.read_line(&mut line).unwrap_or(0) > 2 {
-                line.clear();
-            }
-            let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n");
-            for _ in 0..250 {
-                if c.write_all(&[b' '; 4000]).is_err() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-    });
+    use std::io::{BufRead, BufReader, ErrorKind, Write};
+
+    let timeout = Duration::from_secs(10);
+    // The test owns the mirror sockets, so they close even if an assertion fails.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}/sam3", listener.local_addr().unwrap());
     let dir = tmp("download-activity");
     let mirrors = dir.with_extension("activity-mirrors.txt");
     std::fs::write(&mirrors, format!("# test mirror\n{base}\n")).unwrap();
     let mut s = Session::with_demo();
     s.segmenter.dir = Some(dir.clone());
     s.segmenter.mirrors_file = Some(mirrors.clone());
+    assert!(s.segmenter.mirrors().as_slice() == [base], "the test mirror must be the only mirror; unset LIGHTCRAFT_SAM3_MIRRORS");
     assert_eq!(s.execute("segment.model.download", &json!({"acknowledged": true})).unwrap()["started"], true);
     let rows = s.activity.list();
-    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.len(), 1, "{:?}", s.segmenter.download_status());
     assert_eq!((rows[0].kind, rows[0].label.as_str(), rows[0].detail.as_str()), ("download", "Downloading model", "SAM 3"));
     assert_eq!(rows[0].unit, crate::activity::Unit::Bytes);
     assert!(rows[0].cancellable);
+
+    let t = Instant::now();
+    let peer = loop {
+        match listener.accept() {
+            Ok((peer, _)) => break peer,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                let st = s.segmenter.download_status();
+                assert!(st.running && t.elapsed() < timeout, "the download never connected: {st:?}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("could not accept the download connection: {e}"),
+        }
+    };
+    peer.set_nonblocking(false).unwrap();
+    peer.set_read_timeout(Some(timeout)).unwrap();
+    peer.set_write_timeout(Some(timeout)).unwrap();
+    let mut peer = BufReader::new(peer);
+    let first = lightcraft_segment::fetch::SAM3_FILES.first().unwrap();
+    let mut line = String::new();
+    peer.read_line(&mut line).unwrap();
+    assert!(line.starts_with(&format!("GET /sam3/{} ", first.name)), "unexpected first download request");
+    loop {
+        line.clear();
+        assert_ne!(peer.read_line(&mut line).unwrap(), 0, "the download closed before sending its request");
+        if line == "\r\n" {
+            break;
+        }
+    }
+    // Send a valid header and one body byte. Hold the rest until the downloader has cancelled.
+    write!(peer.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n ", first.size.unwrap()).unwrap();
+    let t = Instant::now();
+    loop {
+        let st = s.segmenter.download_status();
+        assert!(st.running, "the download stopped before cancellation: {st:?}");
+        if st.done > 0 {
+            break;
+        }
+        assert!(t.elapsed() < timeout, "the download never received the body: {st:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
     s.execute("activity.cancel", &json!({"id": rows[0].id})).unwrap();
     let t = Instant::now();
     while s.segmenter.download_status().running || !s.activity.list().is_empty() {
-        assert!(t.elapsed() < Duration::from_secs(10), "the download never stopped");
+        assert!(t.elapsed() < timeout, "the download never stopped");
         std::thread::sleep(Duration::from_millis(10));
     }
+    drop(peer);
     let st = s.segmenter.download_status();
     assert!(st.cancelled, "the app tells a cancel by the flag (#1046): {st:?}");
     let e = st.error.unwrap_or_default();

@@ -10,6 +10,7 @@ use serde_json::json;
 
 use crate::headless::Headless;
 use crate::state::{Dialog, RightPanel, ViewMode};
+use crate::tests_fixtures::SyntheticLibrary;
 use crate::{LightcraftApp, Services};
 
 const T: Duration = Duration::from_secs(20);
@@ -17,7 +18,10 @@ const SETTLE: Duration = Duration::from_secs(120);
 
 fn demo() -> Headless {
     let services = Services { png: None, ..Default::default() };
-    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    detail(LightcraftApp::new(lightcraft_engine::Session::with_demo(), services))
+}
+
+fn detail(app: LightcraftApp) -> Headless {
     let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
     let r = h.request("ui.set", json!({"view": "detail"}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -249,8 +253,9 @@ fn cmd_alt_shift_c_and_v_copy_and_paste_metadata() {
 fn opening_numeric_release_keeps_keys_in_the_editor() {
     use egui::{Event, Key, Modifiers, PointerButton};
 
+    let library = SyntheticLibrary::new("keymap-numeric-release");
     for terminal in [Key::Enter, Key::Escape] {
-        let mut h = demo();
+        let mut h = detail(library.app());
         h.app.run("photo.rate", json!({"rating": 0})).unwrap();
         h.app.run("develop.set", json!({"values": {"light.exposure": 0.7}})).unwrap();
         h.app.run("app.setShortcut", json!({"id": "photo.increaseRating", "shortcut": "Enter"})).unwrap();
@@ -297,8 +302,10 @@ fn opening_numeric_release_keeps_keys_in_the_editor() {
             assert_eq!(h.app.session.selection.ids, selection);
             assert_eq!((h.app.ui.view, h.app.ui.right, &h.app.ui.tool), (view, right, &tool));
             assert!(h.app.ui.dialog.is_none());
-            assert!(!h.view.ctx.egui_wants_keyboard_input());
             if next_frame {
+                // The key came in the pass that opened the editor, before the editor had the keyboard; the editor gives it
+                // back on the next pass (no hand presses another key within that frame).
+                assert!(!h.view.ctx.egui_wants_keyboard_input());
                 assert!(h.app.widgets.iter().all(|(id, _)| id != "sliderField:light.exposure"), "the editor is gone");
                 assert!(h.app.widgets.iter().any(|(id, _)| id == "sliderValue:light.exposure"));
             }
