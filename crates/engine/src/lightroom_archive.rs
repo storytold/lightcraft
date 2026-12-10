@@ -531,7 +531,7 @@ impl Serialize for PhotoRef<'_> {
         let p = self.0;
         let skip = (!self.1).then_some("text");
         let captioned = !p.caption.is_empty();
-        let mut out = serializer.serialize_struct("CatalogPhotoArchive", 8 + usize::from(captioned))?;
+        let mut out = serializer.serialize_struct("CatalogPhotoArchive", 9 + usize::from(captioned))?;
         out.serialize_field("source_id", &p.source_id)?;
         out.serialize_field("uuid", &p.uuid)?;
         out.serialize_field("path", &p.path)?;

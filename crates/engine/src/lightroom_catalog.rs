@@ -570,8 +570,10 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     // the caption each image has in Lightroom's own IPTC table (the cached XMP below may not restate it)
     let mut captions: HashMap<_, _> = optional_table("AgLibraryIPTC", &mut warnings)?
         .into_iter()
-        .filter(|r| !text(r, "caption").trim().is_empty())
-        .map(|r| (number(&r, "image"), text(&r, "caption").to_string()))
+        .filter_map(|r| {
+            let caption = text(&r, "caption");
+            (!caption.trim().is_empty()).then(|| (number(&r, "image"), caption.to_string()))
+        })
         .collect();
     let develops: HashMap<_, _> = optional_table("Adobe_imageDevelopSettings", &mut warnings)?
         .into_iter()

@@ -2124,6 +2124,10 @@ fn a_catalog_caption_comes_from_lightrooms_iptc_table() {
             tables.push(("AgLibraryIPTC", "id_local INTEGER PRIMARY KEY, caption, copyright, image", row));
         }
         std::fs::write(&path, native_catalog(&tables)).unwrap();
+        // reading counts every table, the IPTC one included, and leaves one unit for the job's validation stage
+        let (total, done) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
+        read_source(&path, None, &std::sync::atomic::AtomicBool::new(false), &total, &done).unwrap();
+        assert_eq!(done.into_inner() + 1, total.into_inner(), "the progress bar fills once validation completes");
         let mut s = crate::Session::new();
         let imported = s.execute("library.importLightroom", &json!({"path": path})).unwrap();
         let id = PhotoId(imported["mapping"]["1"].as_u64().unwrap());
