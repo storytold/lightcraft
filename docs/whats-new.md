@@ -20,6 +20,13 @@
   filter, instead of showing the folder without a word. In the Map view, when its Location Filter hides the photo,
   the message says so and asks you to set it to None.
 
+### Untouched raws keep their camera's preview
+- A raw you haven't edited that was imported before its camera's white balance moved to Kelvin shows the camera's
+  preview again, as its thumbnail and as the loupe's first picture, instead of a render of the whole raw
+  (issue #4259).
+- A raw whose as-shot white balance LightCraft hasn't read from its file yet no longer counts as edited, and Reset
+  Edits gives it a raw's sharpening, colour noise reduction and Remove Hot Pixels.
+
 ### The tool strip's buttons no longer overlap in a short window
 - In a short window or at a large interface zoom, Keywords and Info on the right-hand tool strip were drawn over More
   and History & Activity, and More could disappear under the Keywords icon. When there isn't room for both groups,
@@ -428,6 +435,13 @@
   curve already reaches white at the sensor's white renders as before. This is rendering
   process 5: new photos (and Reset) get it, photos you already edited keep their look until you choose Photo ▸ Update
   to Current Process. See [process versions](process-versions.md).
+
+### No point added on top of another on the point curve
+- Clicking the point curve's graph level with a point, but away from it, added a second point at the same spot in the
+  input range, and the curve fell off a cliff between the two. A drag already kept a point at least 1 % of the graph
+  from its neighbours (neighbours less than 2 % apart, as in a curve stored before this change or read from a file,
+  leave no room: the dragged point stays midway between them); adding a point now keeps the same distance from every
+  point, so a click or a drag that begins that close to a point adds nothing.
 
 ### The targeted-adjustment button is a plain ring with a dot
 - The Tone Curve's targeted-adjustment button (and the label before the Color Mixer's Hue / Saturation / Luminance

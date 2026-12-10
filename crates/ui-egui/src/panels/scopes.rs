@@ -1,8 +1,8 @@
-//! The scopes under the Edit panel's histogram (Window ▸ Vectorscope).
+//! The scopes under the Edit panel's histogram (Window ▸ Vectorscope, Waveform).
 //!
 //! Every scope measures one small sRGB render of the photo ([`Slot::Scopes`], kept as
 //! [`crate::render::ScopeFrame`]), requested only while a scope is shown. Each kind draws itself
-//! in its own module; a waveform or an RGB parade joins as a [`Scope`] variant, a module here and
+//! in its own module; an RGB parade joins as a [`Scope`] variant, a module here and
 //! the measurement in `lightcraft_raster::scope`, reading the same frame.
 //!
 //! Hovering the photo marks the colour under the pointer on the scope, and the pixel readout under
@@ -17,6 +17,51 @@ use crate::render::{ScopeFrame, ScopeMeasurement, Slot};
 use crate::state::{BeforeAfter, Scope};
 
 mod vectorscope;
+mod waveform;
+
+/// One scope the user can show: the table [`SCOPES`] drives the Window menu's check marks and the histogram's
+/// right-click menu, so the two cannot drift. An RGB parade (#5359) adds one row here.
+pub(crate) struct ScopeRow {
+    pub scope: Scope,
+    /// The toggling command (it takes no params to toggle).
+    pub command: &'static str,
+    /// The English label, also the key of its translation.
+    pub label: &'static str,
+    /// The automation id of its row in the histogram's menu.
+    pub widget: &'static str,
+    /// What the menu announces after the scope is shown, and after it is hidden.
+    pub shown_message: &'static str,
+    pub hidden_message: &'static str,
+}
+
+pub(crate) const SCOPES: [ScopeRow; 2] = [
+    ScopeRow {
+        scope: Scope::Vectorscope,
+        command: "view.vectorscope",
+        label: "Vectorscope",
+        widget: "histogramMenu:vectorscope",
+        shown_message: "Vectorscope shown",
+        hidden_message: "Vectorscope hidden",
+    },
+    ScopeRow {
+        scope: Scope::Waveform,
+        command: "view.waveform",
+        label: "Waveform",
+        widget: "histogramMenu:waveform",
+        shown_message: "Waveform shown",
+        hidden_message: "Waveform hidden",
+    },
+];
+
+/// Whether `scope` is the one shown under the histogram.
+pub(crate) fn shown(ui: &crate::state::UiState, scope: Scope) -> bool {
+    ui.scope == Some(scope)
+}
+
+/// Whether the toggling command `command` of a scope has its scope shown, `None` for any other command.
+pub(crate) fn command_checked(ui: &crate::state::UiState, command: &str) -> Option<bool> {
+    SCOPES.iter().find(|row| row.command == command).map(|row| shown(ui, row.scope))
+}
 
 /// The long edge of the render the scopes measure, in pixels: enough for a smooth plot and a
 /// point under the pointer that follows the photo's detail, small enough to keep up with a drag.
@@ -40,6 +85,7 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let Some(scope) = app.ui.scope else { return };
     match scope {
         Scope::Vectorscope => vectorscope::show(app, ui, id),
+        Scope::Waveform => waveform::show(app, ui, id),
     }
 }
 
@@ -66,7 +112,8 @@ enum State<'a> {
 }
 
 fn state(app: &LightcraftApp, id: PhotoId) -> State<'_> {
-    if let Some(m) = app.renderer.scope_measurement.as_deref().filter(|m| m.photo == id) {
+    // (a measurement that lacks the scope shown is none for it)
+    if let Some(m) = app.renderer.scope_measurement.as_deref().filter(|m| m.photo == id && app.ui.scope.is_some_and(|s| m.has(s))) {
         return State::Measured(m);
     }
     match frame(app, id) {
