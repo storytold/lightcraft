@@ -53,7 +53,8 @@ fn dragging_the_filmstrips_top_edge_makes_it_and_its_thumbnails_bigger() {
     // up by 100 points: the strip grows by that much, the photo's canvas shrinks by it, the cells grow
     drag_edge(&mut h, -100.0);
     let (strip1, cell1, canvas1) = (widget(&h, "filmstrip"), widget(&h, &cell), h.app.canvas_rect.expect("the canvas"));
-    assert!((h.app.ui.film_height - (FILM_HEIGHT_MIN + 100.0)).abs() < 1.0, "{}", h.app.ui.film_height);
+    let raised = h.app.ui.film_height;
+    assert!((raised - (FILM_HEIGHT_MIN + 100.0)).abs() < 1.0, "{raised}");
     assert!((strip1.height() - strip0.height() - 100.0).abs() < 1.0, "{strip0:?} → {strip1:?}");
     assert!((canvas0.height() - canvas1.height() - 100.0).abs() < 1.0, "{canvas0:?} → {canvas1:?}");
     assert!(cell1.width() > cell0.width() * 1.5 && cell1.height() > cell0.height() * 1.5, "bigger thumbnails: {cell0:?} → {cell1:?}");
@@ -61,11 +62,12 @@ fn dragging_the_filmstrips_top_edge_makes_it_and_its_thumbnails_bigger() {
     let stars = |h: &Headless| widget(h, &format!("film:badge:stars:{first}"));
     let stars1 = stars(&h);
     assert!(stars1.height() > stars0.height() * 1.5 && stars1.width() > stars0.width() * 1.5, "bigger stars: {stars0:?} → {stars1:?}");
-    // far up: it stops growing at no more than 40 % of the view, and the photo keeps the larger share
+    // far up: it grows on to the tallest this view allows, and the photo keeps the larger share
     drag_edge(&mut h, -500.0);
     let top = h.app.ui.film_height;
     let full = canvas0.height() + FILM_HEIGHT_MIN;
-    assert!(top > FILM_HEIGHT_MIN + 100.0 && top <= full * 0.4 + 0.5, "{top} in a view {full} tall");
+    let tallest = crate::state::film_height(FILM_HEIGHT_MAX, full);
+    assert!(top > raised && (top - tallest).abs() < 1.0, "{top} in a view {full} tall, whose tallest is {tallest}");
     assert!(h.app.canvas_rect.expect("the canvas").height() > widget(&h, "filmstrip").height(), "the photo keeps the larger share");
     drag_edge(&mut h, -100.0);
     assert_eq!(h.app.ui.film_height, top, "it stopped growing");
@@ -87,10 +89,14 @@ fn dragging_the_filmstrips_top_edge_makes_it_and_its_thumbnails_bigger() {
 #[test]
 fn the_filmstrips_whole_top_edge_resizes_it() {
     let mut h = loupe();
+    let selection = (h.app.session.selection.ids.clone(), h.app.session.selection.active);
     let r = h.request("ui.dragWidget", json!({"id": "filmstripResize", "fy": 0.9, "dx": 0.0, "dy": -100.0, "steps": 10}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert!(h.app.ui.film_height > FILM_HEIGHT_MIN, "the strip grew: {}", h.app.ui.film_height);
+    // a photo dragged from the cell underneath would have replaced the selection with itself
+    assert_eq!((h.app.session.selection.ids.clone(), h.app.session.selection.active), selection, "no photo was dragged or selected");
+    assert_eq!(h.app.ui.dragging_photos, None, "no photo is being carried");
 }
 
 /// Resizing a scrolled strip keeps the active photo where it was: the cells grow, so the same scroll offset would show
@@ -129,9 +135,11 @@ fn resizing_a_strip_scrolled_away_from_the_active_photo_keeps_its_middle() {
     let mut h = loupe();
     let ids = h.app.session.visible_cloned();
     let strip = widget(&h, "filmstrip");
-    h.request("ui.move", json!({"x": strip.center().x, "y": strip.center().y}), T);
+    let r = h.request("ui.move", json!({"x": strip.center().x, "y": strip.center().y}), T);
+    assert_eq!(r["ok"], true, "{r}");
     for _ in 0..3 {
-        h.request("ui.scroll", json!({"dy": -200.0}), T);
+        let r = h.request("ui.scroll", json!({"dy": -200.0}), T);
+        assert_eq!(r["ok"], true, "{r}");
     }
     h.settle(SETTLE);
     let middle = |h: &Headless| {
@@ -191,11 +199,15 @@ fn a_stored_filmstrip_height_is_kept_in_range() {
     let inside = (FILM_HEIGHT_MIN + FILM_HEIGHT_MAX) / 2.0;
     assert_eq!(with(inside), inside, "a height in range is kept");
     assert_eq!(with(f32::NAN), FILM_HEIGHT_MIN, "not a number: the usual height");
-    // a window caps it to 40 % of the view, but never below the usual height
+    // a window caps it so the photo keeps the larger share, but never below the usual height, and a taller view
+    // never lowers the cap
+    let mut last = FILM_HEIGHT_MIN;
     for view in [200.0, 500.0, 800.0, 2000.0] {
         let h = crate::state::film_height(FILM_HEIGHT_MAX, view);
         assert!((FILM_HEIGHT_MIN..=FILM_HEIGHT_MAX).contains(&h), "{view}: {h}");
-        assert!(h <= view * 0.4 || h == FILM_HEIGHT_MIN, "{view}: {h} leaves the photo the larger share");
+        assert!(view - h > h || h == FILM_HEIGHT_MIN, "{view}: {h} leaves the photo the larger share");
+        assert!(h >= last, "{view}: {h} is below the cap of a shorter view, {last}");
+        last = h;
     }
 }
 
