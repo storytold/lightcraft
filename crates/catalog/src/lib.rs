@@ -31,6 +31,7 @@ pub mod opened_folder;
 pub mod query;
 pub mod rules;
 pub mod safe_file;
+pub mod segments;
 pub mod shared;
 pub mod stacks;
 pub mod store;
@@ -1772,6 +1773,8 @@ mod tests_rule_order;
 mod tests_scale;
 #[cfg(test)]
 mod tests_search_text;
+#[cfg(test)]
+mod tests_segments;
 #[cfg(test)]
 mod tests_shared;
 #[cfg(test)]
