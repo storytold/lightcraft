@@ -107,21 +107,24 @@ pub(super) fn show_in_folders(app: &mut LightcraftApp, ctx: &egui::Context, id: 
     app.ui.left_panel = true;
     app.ui.reveal_folder = Some(path.clone());
     if let Some(photo) = photo {
-        // the folder is shown, but the filter bar's other rules leave the photo out: it isn't made
-        // an active photo without a cell, and the filter is the person's to change. Asked before a
-        // collapsed stack it is in is opened, so a refusal changes no stack and adds no undo step.
-        if !app.session.view_matches(photo) {
-            return Err(filter_hides(app, ctx));
-        }
+        // a photo with a cell is shown as it is, also one a held view keeps after it stopped matching the filter
         let mut shown: std::collections::HashSet<_> = app.session.visible_cloned().into_iter().collect();
-        // a collapsed stack shows its first member the view has, which isn't always its top: only a photo without
-        // a cell of its own opens the stack
-        if !shown.contains(&photo) && app.session.catalog.stack_of(photo).is_some_and(|st| st.collapsed) {
-            app.run("stack.toggle", json!({"ids": [photo.0], "collapsed": false}))?;
-            shown = app.session.visible_cloned().into_iter().collect();
-        }
         if !shown.contains(&photo) {
-            return Err(filter_hides(app, ctx));
+            // the folder is shown, but the filter bar's other rules (or a view's own narrowing) leave the photo
+            // out: it isn't made an active photo without a cell, and the filter is the person's to change. Asked
+            // before a collapsed stack it is in is opened, so a refusal changes no stack and adds no undo step.
+            if !app.session.view_matches(photo) {
+                return Err(filter_hides(app, ctx));
+            }
+            // a collapsed stack shows its first member the view has, which isn't always its top: only a photo
+            // without a cell of its own opens the stack
+            if app.session.catalog.stack_of(photo).is_some_and(|st| st.collapsed) {
+                app.run("stack.toggle", json!({"ids": [photo.0], "collapsed": false}))?;
+                shown = app.session.visible_cloned().into_iter().collect();
+            }
+            if !shown.contains(&photo) {
+                return Err(filter_hides(app, ctx));
+            }
         }
         // the photos of the selection this folder shows stay selected, with this one active
         let mut ids: Vec<u64> = selected.iter().filter(|p| **p != photo && shown.contains(p)).map(|p| p.0).collect();

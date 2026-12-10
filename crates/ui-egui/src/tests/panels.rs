@@ -2070,6 +2070,26 @@ fn show_in_folders_keeps_the_stack_shut_when_the_photo_already_is_its_cell() {
     assert_eq!(h.app.session.undo.len(), steps, "no stack step in the history");
 }
 
+/// A held view (Library ▸ Hold View) keeps a photo's cell after it stopped matching the filter bar. With its folder
+/// already shown, Show in Folders makes that photo active as it is on screen, and nothing is refused.
+#[test]
+fn show_in_folders_takes_a_photo_a_held_view_still_shows() {
+    let mut h = folders_app(&["/pics/trip/a.jpg", "/pics/trip/b.jpg", "/pics/home/c.jpg"]);
+    let (a, b) = (id_at(&h, "/pics/trip/a.jpg"), id_at(&h, "/pics/trip/b.jpg"));
+    h.app.session.hold_view = true;
+    h.app.run("library.source", json!({"kind": "libraryFolder", "path": "/pics/trip"})).unwrap();
+    h.app.run("photo.rate", json!({"rating": 3, "ids": [a.0, b.0]})).unwrap();
+    h.app.run("library.filter", json!({"rating": 3})).unwrap();
+    h.app.run("library.select", json!({"ids": [a.0], "active": a.0})).unwrap();
+    h.app.run("photo.rate", json!({"rating": 0, "ids": [b.0]})).unwrap();
+    h.step();
+    assert!(!h.app.session.view_matches(b) && h.app.session.visible().contains(&b), "held in the view, out of the filter");
+    h.app.run("app.showInFolders", json!({"id": b.0})).unwrap();
+    h.step();
+    assert_eq!(h.app.session.active(), Some(b), "the photo on screen is made active");
+    assert!(h.app.ui.toast.is_none(), "no refusal is said");
+}
+
 /// From the grid's photo menu, a photo the filter bar leaves out of its folder is refused in the window, not only in
 /// the command's result: the folder changes and the photo is nowhere to be seen, so a toast says why and what to do
 /// (review of #3463). A held view keeps the photo's cell after it stopped matching the filter, as it does after a
