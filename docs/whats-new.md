@@ -11,7 +11,7 @@
 
 ### Captions from a Lightroom catalog
 - A Lightroom catalog import now also reads captions from Lightroom's own IPTC table, so a photo whose cached XMP
-  lacks the caption Lightroom shows keeps it. Before, captions came only from the XMP Lightroom caches inside the
+  lacks the caption Lightroom shows gets it. Before, captions came only from the XMP Lightroom caches inside the
   catalog, which often doesn't have them (issue #4043).
 
 ### The tool strip's buttons no longer overlap in a short window

@@ -811,6 +811,7 @@ Latin stays upright. Advanced Japanese composition remains open. Regression cove
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-09 | patch | LRC-LIB-CATALOG-IMPORT: captions are read from Lightroom's `AgLibraryIPTC` table over the cached XMP; the recovery archive keeps them (#4043); status unchanged |
 | 2026-12-09 | minor | LR-LIB-PEOPLE: a regionFrame setting reads face boxes without mwg-rs:Rotation as drawn on the stored photo (#4935); status unchanged |
 | 2026-12-08 | patch | KEY-DELETE, LR-LIB-DELETE: in Recently Deleted the Delete key deletes the selected photos permanently (`photo.deletePermanently`) and a toast says how many; the menus show the key on Delete Permanently there when every selected photo is in it and no tool takes the key; status unchanged |
 | 2026-12-08 | minor | LR-VIEW-SCOPES (new row, ✅): Window ▸ Pixel Values and Window ▸ Vectorscope under the histogram, with the skin tone range and the colour under the pointer; `photo.vectorscope` for scripts |
@@ -822,7 +823,6 @@ Latin stays upright. Advanced Japanese composition remains open. Regression cove
 | 2026-11-27 | minor | LR-IMP-ADD-DIALOG / LR-IMP-MOVE: an optional backup folder (Backup to, `library.import` `backup`) gets a verified copy of each copied or moved file under the same folders and names as the destination; a move keeps the original of a photo whose backup failed; counts unchanged |
 | 2026-12-02 | minor | LR-MASK-BRUSH: a stroke's edge is feathered as one dab's is (process V16); status unchanged |
 | 2026-11-24 | minor | LR-MASK-BRUSH: process V15 makes Flow coverage per brush radius travelled, as Lightroom Classic's strokes measure on a grey card, live and committed, CPU and GPU (`masks::travel_flow`; `flow_is_coverage_per_radius_travelled_as_in_lightroom`); a stroke no longer builds up more when painted slowly; status unchanged (🟡: no A/B brushes) |
-| 2026-12-09 | patch | LRC-LIB-CATALOG-IMPORT: captions are read from Lightroom's `AgLibraryIPTC` table over the cached XMP; the recovery archive keeps them (#4043); status unchanged |
 | 2026-12-05 | minor | LRC-LIB-CATALOG-IMPORT: online-only originals in a cloud folder are not read (so not downloaded) by a catalog import, the background preview build or the grid's thumbnails, though the loupe's neighbour preparation still can (#4549); status unchanged |
 | 2026-11-19 | minor | LR-EDIT-OPTICS-DEFRINGE: AI Defringe (beyond Lightroom), a user-installed defringe network with a cached per-photo correction; no model ships; status unchanged |
 | 2026-10-31 | patch | LR-FILT-RATING: = or ≤ no stars in the filter bar shows the unrated photos instead of every photo (#3417); status unchanged |
