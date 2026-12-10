@@ -2415,3 +2415,86 @@ fn a_build_waiting_to_retry_asks_for_a_frame_at_its_time() {
     let _ = ctx.run_logic(&hidden, |ctx| app.logic(ctx));
     assert!(!delays.lock().unwrap().iter().any(|d| *d > std::time::Duration::from_secs(6) && *d <= wait), "none without a retry waiting");
 }
+
+/// A library opened while the app runs waits for its denoise index before its view is prepared
+/// (#5145): with no input after the photos stepped through, the window still wakes for the denoise
+/// pump and then for the pass that looks at the view. That view was prepared before, so nothing is
+/// built again, and once it was looked at nothing more is asked for. The passes run what
+/// `logic_background` runs for it, in its order, without the app's other timers.
+#[test]
+fn a_view_waiting_for_the_denoise_index_is_looked_at_without_further_input() {
+    use lightcraft_engine::prep::Mode;
+    let photos = SyntheticLibrary::with_photos("prep-index-wake", 5);
+    let lib = std::env::temp_dir().join(format!("lc-prep-index-wake-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&lib);
+    let paths: Vec<String> = photos.paths().iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    // the view prepared in an earlier session, and remembered
+    let mut s = lightcraft_engine::Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &serde_json::json!({"paths": paths})).unwrap();
+    s.execute("denoise.pump", &serde_json::json!({"pace": "pause"})).unwrap();
+    let ids: Vec<_> = s.visible().to_vec();
+    assert!(ids.len() >= 3);
+    for id in &ids[..3] {
+        s.prep_tick(Mode::Library, Some(*id), false);
+    }
+    let build = s.preview_build.clone().expect("the view is prepared");
+    for _ in 0..1500 {
+        if !build.running() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!build.running(), "built");
+    s.prep_tick(Mode::Library, Some(ids[2]), false);
+    let kept = s.prep.prepared.first().copied().expect("remembered");
+    s.close_library().unwrap();
+    drop(s);
+
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new().with_fs(), Services { png: None, ..Default::default() });
+    let ctx = egui::Context::default();
+    let delays = Arc::new(Mutex::new(Vec::new()));
+    let seen = delays.clone();
+    // (every request, also one later than a frame already asked for)
+    ctx.set_repaint_observer(move |info| seen.lock().unwrap().push(info.delay));
+    let hidden = viewport_raw(egui::vec2(800.0, 600.0), false);
+    let pass = |app: &mut LightcraftApp, now: f64| {
+        app.set_simulated_clock(Some(now));
+        delays.lock().unwrap().clear();
+        let _ = ctx.run_logic(&hidden, |ctx| {
+            app.background_prep(ctx);
+            crate::panels::denoise::pump_background(app, ctx, now);
+            app.prep_index_wake(ctx, now);
+        });
+        delays.lock().unwrap().iter().copied().min()
+    };
+    // the app runs (its denoise pump has run) when the library is opened again
+    let mut now = 100.0;
+    pass(&mut app, now);
+    app.session.open_library(&lib, false).unwrap();
+    app.ui.view = crate::state::ViewMode::Detail;
+    // three photos stepped through in the loupe, a frame each, then no more input
+    let mut next = None;
+    for id in &ids[..3] {
+        now += 0.05;
+        app.session.selection = lightcraft_engine::Selection::single(*id);
+        next = pass(&mut app, now);
+    }
+    assert!(app.session.prep_waits_for_denoise_index(), "the view waits for the index");
+    // only the frames asked for (bounded: a wake that never ends fails here)
+    let mut wakes = 0;
+    while let Some(wait) = next {
+        assert!(wait <= Duration::from_secs(1), "a wake within the pump's pace: {wait:?}");
+        assert!(wakes < 5, "the window keeps waking: {wait:?}");
+        wakes += 1;
+        now += wait.as_secs_f64();
+        next = pass(&mut app, now);
+    }
+    assert!(wakes > 0, "the window woke with no input");
+    assert!(!app.session.prep_waits_for_denoise_index(), "the view was looked at once the index was made");
+    assert!(app.session.preview_build.is_none(), "a prepared view isn't built again");
+    assert_eq!(app.session.prep.prepared, [kept], "and stays the one remembered");
+    app.session.close_library().unwrap();
+    drop(app);
+    let _ = std::fs::remove_dir_all(&lib);
+}
