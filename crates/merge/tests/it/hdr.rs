@@ -383,7 +383,7 @@ fn an_hdr_avif_is_not_taken_for_a_display_encoding() {
     let ramp: Vec<f32> = (0..w * h).flat_map(|i| [(i % w) as f32 / 8.0; 3]).collect();
     for transfer in [lightcraft_codecs::HdrTransfer::Pq, lightcraft_codecs::HdrTransfer::Hlg] {
         let hdr = lightcraft_codecs::encode_avif_hdr(w, h, &ramp, 95, 10, &Default::default(), transfer).unwrap();
-        let f = lightcraft_merge::load_frame(&hdr, None, false).unwrap();
+        let f = lightcraft_merge::load_frame(&hdr, None, false, false).unwrap();
         assert!(f.image.data.iter().any(|p| p[0] > 1.0), "the {transfer:?} decode keeps its highlights");
         assert!(!f.display_referred, "{transfer:?} is not a display encoding");
     }
@@ -391,7 +391,7 @@ fn an_hdr_avif_is_not_taken_for_a_display_encoding() {
     let sdr =
         lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::new(w, h, 3, lightcraft_codecs::Samples::U8(&bytes)), &Default::default())
             .unwrap();
-    assert!(lightcraft_merge::load_frame(&sdr, None, false).unwrap().display_referred, "an 8-bit PNG is");
+    assert!(lightcraft_merge::load_frame(&sdr, None, false, false).unwrap().display_referred, "an 8-bit PNG is");
 }
 
 /// Each channel's curve was scaled so that its top level is 1.0, but no sample weighs the top level: it is extrapolated,
