@@ -1342,11 +1342,18 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         }),
         s if s.starts_with("tool.") => {
             let tool = &s["tool.".len()..];
-            // a gradient picked for drawing: a bad `op` is refused before anything changes (a held stroke included)
-            let draw = matches!(tool, "linear" | "radial") && p.get("draw").and_then(Value::as_bool) == Some(true);
+            // a gradient picked for drawing: a bad `draw` or `op` is refused before anything changes (a held stroke
+            // included), and so is an `op` without `draw`, which would place a new mask instead of a component
+            let gradient = matches!(tool, "linear" | "radial");
+            let draw = match bool_param(s, p, "draw") {
+                Ok(draw) => gradient && draw == Some(true),
+                Err(e) if gradient => return Some(Err(e)),
+                Err(_) => false,
+            };
             let draw_op = match p.get("op") {
-                _ if !draw => None,
+                _ if !gradient => None,
                 None | Some(Value::Null) => None,
+                Some(_) if !draw => return Some(Err(format!("{s}: `op` needs `draw: true` (mask.addComponent places a component at once)"))),
                 Some(Value::String(op)) if matches!(op.as_str(), "add" | "subtract" | "intersect") => Some(op.as_str()),
                 Some(other) => return Some(Err(format!("{s}: unknown op {other} (add|subtract|intersect)"))),
             };

@@ -2739,6 +2739,14 @@ fn gradient_shortcuts_and_components_wait_for_a_drag() {
             assert_eq!(r["ok"], false, "{op}: {r}");
             assert_eq!(h.app.ui.tool, picked, "{op}: a bad op changes no tool");
         }
+        // a `draw` that isn't true or false, and an `op` without `draw: true`, are refused too: neither places a gradient
+        let masks = develop(&h).masks;
+        for params in [json!({"draw": "yes"}), json!({"draw": 1}), json!({"op": "add"}), json!({"op": "add", "draw": false})] {
+            let r = h.request("engine.execute", json!({"command": "tool.radial", "params": params}), T);
+            assert_eq!(r["ok"], false, "{params}: {r}");
+            assert_eq!(h.app.ui.tool, picked, "{params}: changes no tool");
+            assert_eq!(develop(&h).masks, masks, "{params}: places nothing");
+        }
     }
 }
 
