@@ -39,8 +39,14 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     // PQ or HLG (an HDR PNG, LightCraft's own HDR export among them): decoded to linear light as
     // the shared decoders do for AVIF (1.0 = BT.2408's 203 cd/m² white, highlights above it), its
     // `cICP` then naming linear light on its primaries. An `iCCP` beside it described the encoded
-    // samples, not linear light: it is dropped (PNG's own rule: `cICP` wins over `iCCP`).
+    // samples, not linear light: it is dropped (PNG's own rule: `cICP` wins over `iCCP`). Gray is
+    // made neutral RGB first, which is what the shared conversion takes.
+    let file_gray = img.layout().is_gray();
     if let Some(c) = img.cicp.filter(|c| c.is_hdr()) {
+        if file_gray {
+            let rgb = if img.layout().has_alpha() { craft_image_codecs::ChannelLayout::Rgba } else { craft_image_codecs::ChannelLayout::Rgb };
+            img = img.convert(rgb, img.sample_type());
+        }
         img = craft_image_codecs::cicp::linearize(img, c).map_err(err)?;
         img.icc = None;
     }
@@ -60,8 +66,9 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     };
     let raw = Raw { width: w as usize, height: h as usize, model, alpha, premultiplied: false, buf, bit_depth };
     let mut decoded = finish(F, raw, meta, (w, h), opts)?;
-    // PNG samples are integer, also when HDR decoding made them float
+    // PNG samples are integer, also when HDR decoding made them float (and gray, when it made them RGB)
     decoded.float = false;
+    decoded.grayscale = file_gray;
     Ok(decoded)
 }
 
@@ -211,6 +218,38 @@ mod tests {
             let px = d.image.row(0)[0];
             assert!(px.iter().all(|&v| (v - 1.0).abs() < 0.03), "{bits}-bit: {px:?}");
             assert_eq!((d.bit_depth, d.float), (bits, false), "{bits}-bit: the file's sample format");
+        }
+    }
+
+    /// A grayscale (and gray + alpha) PQ or HLG PNG decodes to the same linear light as an RGB
+    /// one: a neutral grey on Rec. 2020 primaries, alpha kept, reported as the file's grayscale.
+    #[test]
+    fn gray_pq_and_hlg_pngs_decode_to_linear_rec2020() {
+        use crate::space::{NamedSpace, Trc};
+        use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, cicp::Cicp};
+        // BT.2408's 203 cd/m² reference white, decoded as 1.0: PQ 0.5807, HLG 0.75
+        for (transfer, white) in [(Cicp::TRANSFER_PQ, 0.5807f32), (Cicp::TRANSFER_HLG, 0.75)] {
+            let cicp = Cicp { primaries: 9, transfer, matrix: 0, full_range: true };
+            for layout in [ChannelLayout::Gray, ChannelLayout::GrayA] {
+                let n = 2 * layout.channels();
+                let samples = |v: u16, max: u16| (0..n).map(|i| if layout.has_alpha() && i % 2 == 1 { max } else { v }).collect::<Vec<_>>();
+                let images = [
+                    (Image::from_u16(2, 1, layout, &samples((white * 65535.0).round() as u16, 65535)).unwrap(), 16),
+                    (Image::from_u8(2, 1, layout, samples((white * 255.0).round() as u16, 255).iter().map(|&v| v as u8).collect()).unwrap(), 8),
+                ];
+                for (mut img, bits) in images {
+                    img.cicp = Some(cicp);
+                    let png = craft_image_codecs::encode(&img, Format::Png, &EncodeOptions::default()).unwrap();
+                    assert!(png.windows(4).any(|w| w == b"cICP"), "fixture carries cICP");
+                    let d = crate::decode(&png, DecodeOptions::default()).unwrap();
+                    let what = format!("{bits}-bit {layout:?}, transfer {transfer}");
+                    assert_eq!(d.space.named, Some(NamedSpace::Rec2020), "{what}: {:?}", d.space);
+                    assert_eq!(d.space.trc, Some([Trc::Linear, Trc::Linear, Trc::Linear]), "{what}: {:?}", d.space);
+                    let px = d.image.row(0)[0];
+                    assert!(px.iter().all(|&v| (v - 1.0).abs() < 0.03), "{what}: {px:?}");
+                    assert_eq!((d.bit_depth, d.float, d.grayscale, d.has_alpha), (bits, false, true, layout.has_alpha()), "{what}");
+                }
+            }
         }
     }
 
