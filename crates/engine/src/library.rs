@@ -976,10 +976,7 @@ impl Session {
             folder,
             lock: lock.take(),
         });
-        // a file has one record: untouched Local records of library photos' files go (journaled at once)
-        if self.forget_doubled_local(false, &[]) > 0 {
-            self.compact_soon();
-        }
+        self.forget_doubled_local_on_open();
         // forget untouched Local records of folders not browsed for a while (journaled at once)
         if self.forget_local_days > 0 {
             let plan = self.forget_local(false, None);
@@ -1481,6 +1478,14 @@ impl Session {
             self.media.set_disk_cache_bytes(&dir, self.cache_bytes(), gate);
         }
         self.save_prefs()
+    }
+
+    /// A file has one record: the untouched Local records of library photos' files go as the library opens,
+    /// journaled at once, and the catalog is compacted when any went.
+    fn forget_doubled_local_on_open(&mut self) {
+        if self.forget_doubled_local(false, &[]) > 0 {
+            self.compact_soon();
+        }
     }
 
     /// Save, then start compacting in the background (natively; synchronously elsewhere): after
