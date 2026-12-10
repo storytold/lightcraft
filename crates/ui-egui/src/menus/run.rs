@@ -1563,14 +1563,17 @@ fn ui_commands_9(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
     Some(r)
 }
 
-fn previous_export_folder_is_missing(prev: &Value) -> Result<bool, String> {
+fn previous_export_folder(prev: &Value) -> Option<&str> {
     use lightcraft_engine::export::{DestinationMode, ExportOptions};
 
     // Only a native export to a specific folder needs the saved path to still exist.
     if cfg!(target_arch = "wasm32") || ExportOptions::from_json(prev).destination_mode != DestinationMode::SpecificFolder {
-        return Ok(false);
+        return None;
     }
-    let Some(dir) = prev.get("dir").and_then(Value::as_str).map(str::trim).filter(|dir| !dir.is_empty()) else { return Ok(false) };
+    prev.get("dir").and_then(Value::as_str).map(str::trim).filter(|dir| !dir.is_empty())
+}
+
+fn check_export_folder(dir: &str) -> Result<bool, String> {
     export_folder_is_missing(std::fs::metadata(dir).map(|metadata| metadata.is_dir())).map_err(|err| format!("{dir}: {err}"))
 }
 
@@ -1877,20 +1880,53 @@ fn ui_commands_12(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             crate::links::open(app, url)
         }
         "app.exportPrevious" => match app.session.last_export.clone() {
-            Some(prev) => match previous_export_folder_is_missing(&prev) {
-                Ok(true) => {
-                    open_export_dialog(app, &prev, String::new());
-                    app.toast_error(ctx, crate::i18n::tr("The previous export folder is no longer available. Choose another folder."));
-                    Ok(json!({"dialog": "export"}))
-                }
-                Ok(false) => export_and_warn(app, ctx, &lightcraft_engine::export::ExportOptions::known_keys_only(&prev)),
-                Err(err) => Err(err),
-            },
+            Some(prev) => export_previous(app, ctx, prev),
             None => Err("nothing exported yet — use Export…".into()),
         },
         _ => return None,
     };
     Some(r)
+}
+
+fn export_previous(app: &mut LightcraftApp, ctx: &egui::Context, previous: Value) -> Result<Value, String> {
+    let mut params = lightcraft_engine::export::ExportOptions::known_keys_only(&previous);
+    let Some(dir) = previous_export_folder(&previous).map(str::to_owned) else { return export_and_warn(app, ctx, &params) };
+    if app.headless_host {
+        return finish_export_previous(app, ctx, &previous, &params, check_export_folder(&dir)?);
+    }
+
+    const TASK: &str = "Checking previous export folder";
+    if !app.tasks.is_running(TASK) {
+        let library = app.session.library_generation();
+        let ids: Vec<_> = crate::control::export_selection(app).into_iter().map(|id| id.0).collect();
+        params["ids"] = json!(ids);
+        crate::tasks::spawn(
+            app,
+            TASK,
+            None,
+            move || check_export_folder(&dir),
+            move |app, ctx, checked| {
+                if app.session.library_generation() != library || app.session.last_export.as_ref() != Some(&previous) {
+                    return;
+                }
+                if let Err(err) = checked.and_then(|missing| finish_export_previous(app, ctx, &previous, &params, missing)) {
+                    app.toast_error(ctx, err);
+                }
+            },
+        )?;
+    }
+    Ok(json!({"background": true}))
+}
+
+fn finish_export_previous(app: &mut LightcraftApp, ctx: &egui::Context, previous: &Value, params: &Value, missing: bool) -> Result<Value, String> {
+    if missing {
+        if app.headless_host || app.ui.dialog.is_none() {
+            open_export_dialog(app, previous, String::new());
+        }
+        app.toast_error(ctx, crate::i18n::tr("The previous export folder is no longer available. Choose another folder."));
+        return Ok(json!({"dialog": "export"}));
+    }
+    export_and_warn(app, ctx, params)
 }
 
 /// `app.export` ([`crate::control::export_active`]). An export that ran to the end here (not in the background,

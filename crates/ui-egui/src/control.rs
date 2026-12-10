@@ -588,6 +588,19 @@ pub fn default_export_dir() -> String {
         .unwrap_or_default()
 }
 
+/// The selection in export order, used for both immediate and deferred exports.
+pub(crate) fn export_selection(app: &mut LightcraftApp) -> Vec<lightcraft_catalog::PhotoId> {
+    if app.session.selection.ids.is_empty() {
+        return app.session.active().into_iter().collect();
+    }
+    // Batch order (and `{seq}`) follows the grid order.
+    let sel: std::collections::HashSet<_> = app.session.selection.ids.iter().copied().collect();
+    let mut ids: Vec<_> = app.session.visible().iter().copied().filter(|id| sel.contains(id)).collect();
+    let shown: std::collections::HashSet<_> = ids.iter().copied().collect();
+    ids.extend(app.session.selection.ids.iter().filter(|id| !shown.contains(id)));
+    ids
+}
+
 /// Export the selected photos (UI command `app.export`). Params: see
 /// [`lightcraft_engine::export::ExportOptions::from_json`], plus `dir` (output folder) or `path`
 /// (exact output file, single photo), `ids` (default: the selection, else the active photo).
@@ -604,15 +617,7 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
             .iter()
             .map(|v| v.as_u64().map(lightcraft_catalog::PhotoId).ok_or("app.export: `ids` must be photo ids (whole numbers)"))
             .collect::<Result<_, _>>()?,
-        None if !app.session.selection.ids.is_empty() => {
-            // Batch order (and `{seq}`) follows the grid order.
-            let sel: std::collections::HashSet<_> = app.session.selection.ids.iter().copied().collect();
-            let mut v: Vec<_> = app.session.visible().iter().copied().filter(|id| sel.contains(id)).collect();
-            let shown: std::collections::HashSet<_> = v.iter().copied().collect();
-            v.extend(app.session.selection.ids.iter().filter(|id| !shown.contains(id)));
-            v
-        }
-        None => app.session.active().into_iter().collect(),
+        None => export_selection(app),
     };
     if ids.is_empty() {
         return Err("no photo selected".into());
