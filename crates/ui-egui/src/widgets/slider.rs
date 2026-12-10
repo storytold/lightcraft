@@ -373,7 +373,9 @@ fn publish(
         // The recorded element is the actual framework owner, also for an arena child with no egui response of its
         // own: the alias names it, it is no second widget.
         let hit = match ctx.read_response(element.id) {
-            Some(response) => super::WidgetHit { id: response.id, layer_id: response.layer_id, interact_rect: response.interact_rect, enabled: response.enabled() },
+            Some(response) => {
+                super::WidgetHit { id: response.id, layer_id: response.layer_id, interact_rect: response.interact_rect, enabled: response.enabled() }
+            }
             None => {
                 let Some(layer_id) = ctx.data(|data| data.get_temp::<egui::LayerId>(id.with("layer"))) else { continue };
                 super::WidgetHit { id: element.id, layer_id, interact_rect: rect.intersect(ui.clip_rect()), enabled: row.enabled && ui.is_enabled() }
