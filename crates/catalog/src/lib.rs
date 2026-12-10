@@ -1501,6 +1501,16 @@ impl Catalog {
         let mut dangling = 0usize;
         let mut done = ResolvedGrids::new();
         for p in self.photos.values_mut() {
+            // (only a photo holding a grid reference is copied: resolving is what changes it,
+            // and a copy is a different photo to the journal's segment baseline)
+            let referenced = p.settings_holders().any(|s| {
+                let mut found = false;
+                s.visit_seg_masks(&mut |m| found |= m.grid.is_some());
+                found
+            });
+            if !referenced {
+                continue;
+            }
             let photo = Arc::make_mut(p);
             for settings in photo.settings_holders_mut() {
                 dangling = resolve_grids(settings, &grids, dangling, &mut done);
