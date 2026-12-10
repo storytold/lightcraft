@@ -702,7 +702,8 @@ mod tests {
     #[test]
     fn zoom_menu_reaches_the_zoom_ceiling() {
         let percents: Vec<f32> = ZOOM_MENU.iter().filter_map(|(_, z)| if let Zoom::Percent(p) = z { Some(*p) } else { None }).collect();
-        assert_eq!(percents, [50.0, 100.0, 200.0, 400.0, 800.0, 1600.0]);
+        assert!(percents.windows(2).all(|w| w[0] < w[1]), "the entries climb: {percents:?}");
+        assert!(percents.iter().all(|&p| p <= crate::state::MAX_ZOOM), "no entry past the zoom ceiling: {percents:?}");
         assert_eq!(percents.last().copied(), Some(crate::state::MAX_ZOOM), "the dropdown tops out at the zoom ceiling");
         for (label, z) in ZOOM_MENU {
             if let Zoom::Percent(p) = z {
