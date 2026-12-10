@@ -1001,6 +1001,17 @@ fn a_jpeg_xl_is_planned_from_its_headers_and_an_unplanned_preview_decodes_one_at
     assert!(planned.is_empty() && !load.parallel, "unplanned: one at a time");
 }
 
+/// An AVIF the catalog has no size for is sized from its boxes before the merge decodes it (its
+/// header reader decodes no picture), so it is planned like any photo.
+#[test]
+fn an_avif_is_planned_from_its_headers() {
+    use lightcraft_codecs::{EncodeImage, EncodeMeta, encode_avif};
+    let img = lightcraft_raster::Rgba8::from_fn(96, 64, |x, y| [(x * 2) as u8, (y * 3) as u8, 90, 255]);
+    let avif = encode_avif(&EncodeImage::rgba8(&img), 70, 10, &EncodeMeta::default()).unwrap();
+    let size = crate::merge::PhotoSize::from_header(&avif).expect("sized from its headers");
+    assert_eq!((size.width, size.height, size.bytes), (96, 64, avif.len() as u64));
+}
+
 /// A panorama whose decode is just over its memory is decoded only as much smaller as it must be:
 /// ten 24 MP photos peak at ~3.77 GB, so with 3.7 GB they are made smaller, but not halved (the
 /// plan used to keep all frames under the blend's memory, 3.7 GB / 68 bytes = 54 MP: ~2850 px).

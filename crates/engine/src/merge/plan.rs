@@ -92,7 +92,16 @@ impl PhotoSize {
             return Some(PhotoSize { samples: size.samples.max(sensor), active: size.active.max(active), whole: true, ..size });
         }
         match lightcraft_codecs::sniff(bytes)? {
-            Format::Jpeg | Format::Png | Format::Tiff | Format::WebP | Format::Psd | Format::Heif | Format::Gif | Format::Bmp | Format::Jxl => {}
+            Format::Jpeg
+            | Format::Png
+            | Format::Tiff
+            | Format::WebP
+            | Format::Psd
+            | Format::Heif
+            | Format::Gif
+            | Format::Bmp
+            | Format::Jxl
+            | Format::Avif => {}
             _ => return None,
         }
         let (w, h) = lightcraft_codecs::read_size(bytes).ok()?;
