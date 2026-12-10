@@ -339,6 +339,22 @@ pub fn choices(db: &LensDb, make: &str, camera: &str) -> Vec<String> {
     names
 }
 
+/// Whether the lens name `model` states a focal range ("18-55mm", "70 - 200 mm"), not one focal length: an aperture
+/// range ("f/3.5-5.6") is not one.
+fn names_a_zoom(model: &str) -> bool {
+    /// The number `s` ends with (spaces after it aside) and what comes before it.
+    fn number_before(s: &str) -> Option<(f64, &str)> {
+        let s = s.trim_end();
+        let start = s.rfind(|c: char| !(c.is_ascii_digit() || c == '.')).map_or(0, |i| i + 1);
+        s[start..].parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0).map(|v| (v, &s[..start]))
+    }
+    let lower = model.to_ascii_lowercase();
+    lower.match_indices("mm").any(|(at, _)| {
+        number_before(&lower[..at])
+            .is_some_and(|(long, rest)| rest.trim_end().strip_suffix('-').and_then(number_before).is_some_and(|(short, _)| short < long))
+    })
+}
+
 /// A photo as [`chosen`] reads a profile for it.
 #[derive(Clone, Copy, Debug)]
 pub struct ChosenFor<'a> {
@@ -383,7 +399,8 @@ pub fn chosen(db: &LensDb, name: &str, shot: &ChosenFor<'_>) -> Result<EmbeddedL
             let mut focals =
                 lens.distortion.iter().map(|(f, _)| *f).chain(lens.tca.iter().map(|(f, _)| *f)).chain(lens.vignetting.iter().map(|v| v.focal));
             let first = focals.next().ok_or_else(|| format!("{name} has no calibration"))?;
-            if focals.any(|f| (f - first).abs() > 1e-6) {
+            // a zoom calibrated at one focal length only is still a zoom: its name says so ("18-55mm")
+            if focals.any(|f| (f - first).abs() > 1e-6) || lens.models.iter().any(|m| names_a_zoom(m)) {
                 return Err("the photo records no focal length, and this lens is a zoom".into());
             }
             first

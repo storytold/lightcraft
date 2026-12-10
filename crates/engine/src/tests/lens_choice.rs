@@ -267,6 +267,26 @@ fn a_crop_shot_uses_its_35mm_equivalent() {
     assert_ne!(read(None), read(Some(75.0)), "a 1.5x crop of the frame reads the profile for it");
 }
 
+/// A zoom that lensfun calibrated at one focal length only (a partial entry) is still a zoom: a photo that records no
+/// focal length can't take it, as the docs say. A prime whose name gives an aperture range still can.
+#[test]
+fn a_zoom_calibrated_at_one_focal_length_needs_the_photos() {
+    let lens = |model: &str| {
+        format!(
+            r#"<lens><maker>Testcam</maker><model>{model}</model><mount>T</mount><cropfactor>1</cropfactor>
+              <calibration><distortion model="poly3" focal="18" k1="-0.02" /></calibration></lens>"#
+        )
+    };
+    let camera = r#"<camera><maker>Testcam</maker><model>TC-1</model><mount>T</mount><cropfactor>1</cropfactor></camera>"#;
+    let xml = format!("<lensdatabase>{camera}{}{}</lensdatabase>", lens("Testcam 18-135mm f/3.5-5.6"), lens("Testcam 18mm f/2.8-22"));
+    let db = lightcraft_lensdb::LensDb::parse(&xml).unwrap();
+    let cam = ("Testcam", "Testcam TC-1");
+    let zoom = chosen(&db, "Testcam 18-135mm f/3.5-5.6", &shot(cam, None, None));
+    assert!(zoom.unwrap_err().contains("no focal length"), "a zoom by its name");
+    assert!(chosen(&db, "Testcam 18-135mm f/3.5-5.6", &shot(cam, Some(18.0), None)).is_ok(), "read at the photo's focal length");
+    assert!(chosen(&db, "Testcam 18mm f/2.8-22", &shot(cam, None, None)).is_ok(), "an aperture range doesn't make a zoom");
+}
+
 /// lensfun often lists a lens twice for one mount: a name picks the entry the automatic lookup would (one with a known
 /// calibration crop, the one nearest the camera's), not whichever comes first.
 #[test]
