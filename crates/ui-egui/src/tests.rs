@@ -144,6 +144,7 @@ mod thumb;
 mod titlebar;
 mod tool_overlay;
 mod unsaved;
+mod vectorscope;
 mod view_cost;
 mod wb_selector;
 mod welcome;

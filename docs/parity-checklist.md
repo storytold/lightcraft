@@ -33,7 +33,7 @@ every PR would edit and conflict on. A row marked ✅ that is wrong or incomplet
 |---|---:|---:|---:|---:|---:|---:|
 | A. Import (IMP) | 13 | 3 | 1 | 1 | 4/6 (67%) | 5/5 (100%) |
 | B. Library management (LIB) | 22 | 2 | 1 | 2 | 9/9 (100%) | 9/9 (100%) |
-| C. Views & navigation (VIEW) | 16 | 1 | 1 | 0 | 9/9 (100%) | 4/4 (100%) |
+| C. Views & navigation (VIEW) | 17 | 1 | 1 | 0 | 9/9 (100%) | 4/4 (100%) |
 | D. Search & filter (FILT) | 11 | 1 | 1 | 0 | 4/4 (100%) | 4/4 (100%) |
 | E. Metadata (META) | 5 | 1 | 0 | 0 | 2/2 (100%) | 2/2 (100%) |
 | F. Edit panel — global adjustments (EDIT) | 41 | 7 | 2 | 1 | 25/28 (89%) | 13/15 (87%) |
@@ -55,12 +55,12 @@ every PR would edit and conflict on. A row marked ✅ that is wrong or incomplet
 | V. Preferences (PREF) | 6 | 2 | 2 | 2 | 1/1 (100%) | 4/5 (80%) |
 | W. Cloud & AI infrastructure (CLOUD / AI) | 1 | 0 | 1 | 2 | — | — |
 | X. Cross-cutting behaviours (BEHAV) | 22 | 8 | 1 | 1 | 7/8 (88%) | 7/10 (70%) |
-| Y. Menus | 86 | 1 | 4 | 8 | 47/47 (100%) | 23/23 (100%) |
+| Y. Menus | 87 | 1 | 3 | 8 | 47/47 (100%) | 23/23 (100%) |
 | Z. Keyboard shortcuts (desktop) | 77 | 5 | 2 | 1 | 49/52 (94%) | 24/26 (92%) |
 | Lightroom Classic extras | 45 | 26 | 17 | 8 | — | 24/27 (89%) |
-| **Total** | 423 | 75 | 51 | 35 | 192/203 (95%) | 147/163 (90%) |
+| **Total** | 425 | 75 | 50 | 35 | 192/203 (95%) | 147/163 (90%) |
 
-Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **83.9%** of 549 in-scope rows — P0 97.3% of 203 · P1 94.2% of 163 · P2 59.6% of 182.
+Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **84.1%** of 550 in-scope rows — P0 97.3% of 203 · P1 94.2% of 163 · P2 60.4% of 183.
 <!-- /parity:summary -->
 
 ## Top gaps and shortcut notes
@@ -146,6 +146,7 @@ differences and missing bindings are in [ui-parity.md](ui-parity.md#shortcuts).
 | LR-VIEW-SECONDWINDOW | Second display window [Classic] | P2 | ✅ | `cmd:view.secondWindow`, `crates/ui-egui/src/panels/second.rs` | Window ▸ Second Window (⌘F11): the active photo fitted in its own native window with its own render (a floating panel where there are no native windows); loupe view only (no grid / compare / survey there) |
 | LR-VIEW-CLIPPING | Clipping indicators | P0 | ✅ | `cmd:view.clipping` | |
 | LR-VIEW-HISTOGRAM | Histogram | P0 | ✅ | `cmd:view.histogram`, `crates/ui-egui/src/panels/edit/histogram.rs`, `crates/ui-egui/src/panels/right.rs`, `crates/pipeline/src/lib.rs` (`hdr_histogram`) | stays at the top of the Edit panel while its sliders scroll under it (issue #2679, `the_histogram_stays_in_view_while_the_sliders_scroll`); HDR edits: SDR on the left half, the HDR range (0 to 5 stops above SDR white, a fixed scale) on the right with the headroom limit marked; colour bar (white, or Visualize HDR range's colours when that is on) and SDR / HDR labels; the plot's five tonal zones also drag to adjust their Basic control (LRC-DEV-HISTOGRAM-DRAG); it follows slider drags of an HDR edit live (a small render beside the drafts, `Slot::HdrHistogram`) and never drops to the SDR layout mid-drag; an edit with HDR switched off keeps its SDR histogram while it is dragged (#2819); turning HDR on or off flows between the layouts (`crates/ui-egui/src/panels/edit/hdr_flow.rs`: the SDR curve squeezes into the HDR layout's SDR section as the HDR section and legend open, and stretches back); the shadow and highlight clipping buttons at its top corners are the theme's raised fill with a chevron that stands 3:1 on it in every theme and state |
+| LR-VIEW-SCOPES | Vectorscope and pixel values under the histogram | P2 | ✅ | `cmd:view.vectorscope`, `cmd:view.pixelValues`, `cmd:photo.vectorscope`, `crates/ui-egui/src/panels/scopes.rs`, `crates/ui-egui/src/panels/scopes/vectorscope.rs`, `crates/ui-egui/src/panels/pixel_values.rs`, `crates/raster/src/scope.rs` | Window ▸ Pixel Values (on): a strip under the histogram with the colour under the pointer as RGB, RGB %, HSL, HSB or CIE Lab, chosen from its menu, with a swatch. Window ▸ Vectorscope (off by default): the photo's colours on the BT.709 Cb/Cr plane inside a hue rim with dots for the primaries and secondaries, and a ring on the colour under the pointer. Its settings menu (`view.vectorscope`): points in their own colours or neutral, an extents outline, the skin tone line with a person badge (tooltip; on), dashed saturation rings (off), the 75 % colour targets (tooltips; on), 1×/2×/4× zoom and dim/normal/bright points. Both read one small sRGB render, made only while a scope is shown or the pointer is over the photo. `photo.vectorscope` gives the numbers without the GUI (`at` reads a point in every format, `skinShare` the share of colourful pixels that are skin). Not yet: a waveform and an RGB parade (the scope kind is an enum ready for them), scoping to a mask's area |
 | LR-VIEW-HDR-DISPLAY | HDR display output | P2 | ⬜ | |, `apps/lightcraft/src/hdr_display.rs` (`choose`, `preferred_hdr_format`) | SDR/HDR decision (platform, surface format, OS headroom, `LIGHTCRAFT_HDR_DISPLAY=0`) is unit-tested and logged at start; always SDR today because eframe configures an 8-bit surface; no OS headroom query yet;  |
 
 ## D. Search & filter (FILT)
@@ -812,6 +813,7 @@ Latin stays upright. Advanced Japanese composition remains open. Regression cove
 |---|---|---|
 | 2026-12-09 | minor | LR-LIB-PEOPLE: a regionFrame setting reads face boxes without mwg-rs:Rotation as drawn on the stored photo (#4935); status unchanged |
 | 2026-12-08 | patch | KEY-DELETE, LR-LIB-DELETE: in Recently Deleted the Delete key deletes the selected photos permanently (`photo.deletePermanently`) and a toast says how many; the menus show the key on Delete Permanently there when every selected photo is in it and no tool takes the key; status unchanged |
+| 2026-12-08 | minor | LR-VIEW-SCOPES (new row, ✅): Window ▸ Pixel Values and Window ▸ Vectorscope under the histogram, with the skin tone range and the colour under the pointer; `photo.vectorscope` for scripts |
 | 2026-12-04 | patch | LR-EXP-METADATA: `app.export` `rights` writes a supplied creator, copyright notice and status, usage terms and copyright URL into the exported files only (#5067); status unchanged |
 | 2026-11-09 | patch | LR-MASK-BRUSH: a Density slider (`ui.brushDensity`, 1–100) caps what a stroke covers, live and committed; effect presets carry it (`tests/masking` `brush_density_caps_the_stroke`); status unchanged (🟡: no A/B brushes) |
 | 2026-12-03 | patch | LR-FILT-TYPE: an Originals / Virtual copies choice in the filter bar (`library.filter` `virtualCopy`, #5029); status unchanged |
