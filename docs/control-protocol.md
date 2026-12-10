@@ -52,7 +52,8 @@ that hit an error reply should reconnect. The `--control` port has no authentica
 above has. The MCP server's connect
 mode ([mcp.md](mcp.md)) is a thin layer over this channel. A client can't choose a program for LightCraft to start:
 `photo.editInExternal`, `photo.editInPhotoCraft` and `photo.openOriginalInExternal` take an `app` only when it names the
-editor set in Settings ▸ External Editing again, or PhotoCraft, and neither `ui.set` nor typing or pasting there
+editor set in Settings ▸ External Editing again, or PhotoCraft (by name or by the location set there, and it
+then starts the PhotoCraft Settings names), and neither `ui.set` nor typing or pasting there
 (`ui.text`, `ui.key`, `ui.clipboard`) changes which editors those are. Implementation:
 `crates/ui-egui/src/control.rs` (methods) and `apps/lightcraft/src/control_server.rs` (transport).
 
