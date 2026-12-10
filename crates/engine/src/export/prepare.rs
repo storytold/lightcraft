@@ -1,6 +1,6 @@
 use super::batch::run_batch;
 use super::encoding::{encode_gain_map_jpeg, encode_rendered, export_metadata, removes_location};
-use super::options::ExportFormat;
+use super::options::{DestinationMode, ExportFormat};
 use super::params::apple_photos_unsupported;
 use super::{ExportOptions, Metadata, OutputDepth};
 
@@ -82,6 +82,82 @@ enum Work {
     },
 }
 
+/// What the Export Subfolder template's `{album}` expands to: the name of the album the library
+/// is showing, or `None` when it isn't showing one. [`super::place::expand_subfolder`] cleans it
+/// ([`super::place::clean_album_name`]) before use.
+fn export_album_name(session: &crate::Session) -> Option<String> {
+    match session.source {
+        crate::LibrarySource::Album(aid) => session.catalog.album(aid).map(|a| a.name.clone()),
+        _ => None,
+    }
+}
+
+/// The library isn't showing an album, and the subfolder expands to nothing without `{album}` (`{album}`,
+/// `../{album}`, `{album}/{album}`), exported to a chosen folder.
+/// Each of these warnings is also the UI's translation key.
+pub const SUBFOLDER_NO_ALBUM_TO_FOLDER: &str = "The library isn't showing an album, so {album} in the subfolder is left empty: the files go straight into the export folder. Open the album, then export.";
+/// The library isn't showing an album, and the subfolder expands to nothing without `{album}`, exported next to each
+/// original.
+pub const SUBFOLDER_NO_ALBUM_TO_ORIGINALS: &str = "The library isn't showing an album, so {album} in the subfolder is left empty: each file goes straight into its original photo's folder. Open the album, then export.";
+/// The library isn't showing an album, and other parts of the subfolder remain without `{album}`
+/// (`deliveries/{album}`).
+pub const SUBFOLDER_NO_ALBUM_PART: &str = "The library isn't showing an album, so {album} in the subfolder is left empty: the rest of the subfolder still applies. Open the album, then export.";
+/// The shown album's name has nothing usable in a folder name, and the subfolder expands to nothing without `{album}`,
+/// exported to a chosen folder.
+pub const SUBFOLDER_ALBUM_NAME_EMPTY_TO_FOLDER: &str = "The album's name has nothing that can be used in a folder name, so {album} in the subfolder is left empty: the files go straight into the export folder. Rename the album, then export.";
+/// The shown album's name has nothing usable in a folder name, and the subfolder expands to nothing without `{album}`,
+/// exported next to each original.
+pub const SUBFOLDER_ALBUM_NAME_EMPTY_TO_ORIGINALS: &str = "The album's name has nothing that can be used in a folder name, so {album} in the subfolder is left empty: each file goes straight into its original photo's folder. Rename the album, then export.";
+/// The shown album's name has nothing usable in a folder name, and other parts of the subfolder remain.
+pub const SUBFOLDER_ALBUM_NAME_EMPTY_PART: &str = "The album's name has nothing that can be used in a folder name, so {album} in the subfolder is left empty: the rest of the subfolder still applies. Rename the album, then export.";
+/// Every warning [`subfolder_album_warning`] can give: the UI's translation keys, and what the Export dialog sizes
+/// the warning's row for.
+pub const SUBFOLDER_ALBUM_WARNINGS: &[&str] = &[
+    SUBFOLDER_NO_ALBUM_TO_FOLDER,
+    SUBFOLDER_NO_ALBUM_TO_ORIGINALS,
+    SUBFOLDER_NO_ALBUM_PART,
+    SUBFOLDER_ALBUM_NAME_EMPTY_TO_FOLDER,
+    SUBFOLDER_ALBUM_NAME_EMPTY_TO_ORIGINALS,
+    SUBFOLDER_ALBUM_NAME_EMPTY_PART,
+];
+
+/// Why `{album}` in `o.subfolder` expands to nothing, and where the files go then; `None` when the template has no
+/// `{album}` or it expands to a name.
+///
+/// `{album}` is empty when the library isn't showing an album, or when the shown album's name is cleaned
+/// ([`super::place::clean_album_name`], as the export does) to nothing, such as a name of only dots. The warning
+/// says whether the whole subfolder is then empty, so the files go straight into the export folder (or, with
+/// [`DestinationMode::SameAsOriginal`], each into its original's folder), or other parts of it remain.
+///
+/// `to` and `photos` (how many photos are exported) say where it goes: one photo to an exact file path ignores the
+/// subfolder, so there is nothing to warn about. `None` for `to` means a folder export (the dialog).
+pub fn subfolder_album_warning(session: &crate::Session, o: &ExportOptions, to: Option<&Destination>, photos: usize) -> Option<String> {
+    if !o.subfolder.contains("{album}") {
+        return None;
+    }
+    let album = export_album_name(session);
+    // the same cleaning `expand_subfolder` gives the name
+    if album.as_deref().is_some_and(|a| !super::place::clean_album_name(a).is_empty()) {
+        return None;
+    }
+    // the same condition under which `Placer::place` skips the subfolder
+    if photos == 1 && to.is_some_and(|d| d.exact.is_some()) {
+        return None;
+    }
+    // the template as the export will expand it with `{album}` empty: empty means the destination folder itself
+    let goes_to_root = super::place::expand_subfolder(&o.subfolder, None, None).is_empty();
+    let own_folders = o.destination_mode == DestinationMode::SameAsOriginal;
+    let w = match (album.is_some(), goes_to_root, own_folders) {
+        (false, true, false) => SUBFOLDER_NO_ALBUM_TO_FOLDER,
+        (false, true, true) => SUBFOLDER_NO_ALBUM_TO_ORIGINALS,
+        (false, false, _) => SUBFOLDER_NO_ALBUM_PART,
+        (true, true, false) => SUBFOLDER_ALBUM_NAME_EMPTY_TO_FOLDER,
+        (true, true, true) => SUBFOLDER_ALBUM_NAME_EMPTY_TO_ORIGINALS,
+        (true, false, _) => SUBFOLDER_ALBUM_NAME_EMPTY_PART,
+    };
+    Some(w.to_string())
+}
+
 /// Set up the export of photo `id` at 1-based position `seq` of a batch. (For a whole batch use
 /// [`prepare_batch`]: it looks at the library's originals once.)
 pub fn prepare_export(
@@ -91,10 +167,7 @@ pub fn prepare_export(
     seq: usize,
 ) -> Result<PreparedExport, String> {
     let guard = std::sync::Arc::new(session.original_guard());
-    let album_name = match session.source {
-        crate::LibrarySource::Album(aid) => session.catalog.album(aid).map(|a| a.name.clone()),
-        _ => None,
-    };
+    let album_name = export_album_name(session);
     prepare_guarded(session, id, o, seq, guard, None, album_name.as_deref())
 }
 
@@ -103,10 +176,7 @@ pub fn prepare_batch(session: &mut crate::Session, ids: &[lightcraft_catalog::Ph
     let guard = std::sync::Arc::new(session.original_guard());
     // the whole batch goes to one dated folder: the time is read once
     let now = super::place::local_now();
-    let album_name = match session.source {
-        crate::LibrarySource::Album(aid) => session.catalog.album(aid).map(|a| a.name.clone()),
-        _ => None,
-    };
+    let album_name = export_album_name(session);
     ids.iter().enumerate().map(|(i, id)| prepare_guarded(session, *id, o, i + 1, guard.clone(), now, album_name.as_deref())).collect()
 }
 
@@ -174,7 +244,7 @@ fn prepare_guarded(
         let work = Work::File {
             path: path.clone(),
             read: session.media.file_bytes.clone(),
-            packet: crate::sidecar::sidecar_packet_with(p, &session.catalog, removes_location(p, &session.catalog, o)),
+            packet: crate::sidecar::sidecar_packet_with(p, &session.catalog, removes_location(p, &session.catalog, o), o.rights.as_deref()),
             dng,
             quality: o.quality,
             lossy_edge: o.resize.is_some().then(|| {
@@ -304,9 +374,12 @@ impl PreparedExport {
                         lightcraft_raw::DngCompression::LossyJpeg { tile: 256, quality: quality.clamp(1, 100), long_edge: lossy_edge }
                     }
                 };
-                let dng = lightcraft_raw::write_dng(&raw, &lightcraft_raw::DngWriteOptions { xmp: Some(packet), compression, ..Default::default() })
-                    .map_err(|e| e.to_string())?;
-                Ok(Exported { file_name, bytes: dng, width: raw.width, height: raw.height, sidecars: Vec::new(), gpu_fallback: None })
+                let (bytes, (width, height)) = lightcraft_raw::write_dng_with_size(
+                    &raw,
+                    &lightcraft_raw::DngWriteOptions { xmp: Some(packet), compression, ..Default::default() },
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(Exported { file_name, bytes, width, height, sidecars: Vec::new(), gpu_fallback: None })
             }
         }
     }
