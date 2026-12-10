@@ -21,6 +21,7 @@ struct Frames {
     asked: usize,
     measure: bool,
     rects: Vec<(String, Rect)>,
+    hits: Vec<(String, crate::widgets::WidgetHit)>,
     nodes: Vec<egui::accesskit::Node>,
 }
 
@@ -33,8 +34,18 @@ impl Frames {
         let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::default(), Arc::new(craft::window::system::NoWindows));
         craft::ui::install(&ctx, spec).unwrap();
         let names = ["Testcam 18-55mm f/3.5-5.6", "Testcam 50mm f/1.8", "Othercam 35mm f/2"].map(str::to_owned).to_vec();
-        let mut f =
-            Self { ctx, time: 0.0, names, current: "Choose…".into(), picked: vec![], asked: 0, measure: false, rects: vec![], nodes: vec![] };
+        let mut f = Self {
+            ctx,
+            time: 0.0,
+            names,
+            current: "Choose…".into(),
+            picked: vec![],
+            asked: 0,
+            measure: false,
+            rects: vec![],
+            hits: vec![],
+            nodes: vec![],
+        };
         f.settle();
         f
     }
@@ -72,7 +83,7 @@ impl Frames {
         if let Some(update) = out.platform_output.accesskit_update {
             self.nodes = update.nodes.into_iter().map(|(_, node)| node).collect();
         }
-        self.rects = take_registries(&ctx).0;
+        (self.rects, self.hits) = take_registries(&ctx);
     }
 
     fn settle(&mut self) {
@@ -136,7 +147,7 @@ fn typing_narrows_the_lenses_and_a_click_picks_one() {
     assert_eq!(f.rows(), 3);
 }
 
-/// Esc closes the list and picks nothing.
+/// Esc closes the list, picks nothing and gives the keyboard back to the dropdown.
 #[test]
 fn escape_closes_without_a_pick() {
     let mut f = Frames::new();
@@ -145,6 +156,8 @@ fn escape_closes_without_a_pick() {
     f.key(Key::Escape);
     assert!(!f.has(SEARCH) && f.rows() == 0, "closed: {:?}", f.rects);
     assert!(f.picked.is_empty());
+    let face = f.hits.iter().find(|(id, _)| id == FACE).expect("the dropdown").1.id;
+    assert_eq!(f.ctx.memory(|m| m.focused()), Some(face), "the keyboard is back on the dropdown");
 }
 
 /// A framework measuring run of the row neither opens nor picks, asks for no lenses and registers nothing, while the
@@ -173,4 +186,16 @@ fn a_cut_lens_list_counts_the_lenses_left_out() {
     assert_eq!(more, 8, "Lens 242mm to Lens 249mm");
     let (shown, more) = super::matching(&names, "ZOOM 18", 200);
     assert_eq!((shown.len(), more), (1, 0), "every word, any case");
+}
+
+/// The keyboard alone picks a lens: Tab from the search box to the first lens, Enter picks it.
+#[test]
+fn tab_and_enter_pick_a_lens() {
+    let mut f = Frames::new();
+    f.click(FACE);
+    assert!(crate::text_field::focused(&f.ctx, SEARCH));
+    f.key(Key::Tab);
+    f.key(Key::Enter);
+    assert_eq!(f.picked, ["Testcam 18-55mm f/3.5-5.6"]);
+    assert!(!f.has(SEARCH), "picking closes it");
 }
