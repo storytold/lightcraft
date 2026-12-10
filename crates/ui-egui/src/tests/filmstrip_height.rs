@@ -180,6 +180,15 @@ fn the_filmstrips_top_edge_resizes_it_from_the_keyboard() {
     assert_eq!(h.app.ui.film_height, FILM_HEIGHT_MIN);
     assert!((widget(&h, "filmstrip").height() - strip0).abs() < 0.5);
     assert_eq!(h.app.session.active(), photo);
+    // chords with Alt, and Shift with Home or End, are other shortcuts': the edge leaves them alone
+    for (name, mods) in [("up", json!({"alt": true})), ("down", json!({"alt": true, "shift": true})), ("End", json!({"shift": true}))] {
+        let mut req = json!({"key": name});
+        req.as_object_mut().unwrap().extend(mods.as_object().unwrap().clone());
+        let r = h.request("ui.key", req, T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        assert_eq!(h.app.ui.film_height, FILM_HEIGHT_MIN, "{name} {mods} left the height alone");
+    }
     // a screen reader's increment and decrement actions step it too
     for (action, taller) in [(egui::accesskit::Action::Increment, true), (egui::accesskit::Action::Decrement, false)] {
         let was = h.app.ui.film_height;

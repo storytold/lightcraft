@@ -281,16 +281,24 @@ fn height_keys(ui: &egui::Ui, grip: &egui::Response) -> Option<HeightKey> {
     if grip.has_focus() {
         ui.memory_mut(|m| m.set_focus_lock_filter(grip.id, egui::EventFilter { vertical_arrows: true, ..Default::default() }));
         ui.input_mut(|i| {
-            // Shift first: a plain arrow's match would take Shift+arrow too
-            for (m, n) in [(Modifiers::SHIFT, 4.0), (Modifiers::NONE, 1.0)] {
-                steps += n * (i.count_and_consume_key(m, Key::ArrowUp) as f32 - i.count_and_consume_key(m, Key::ArrowDown) as f32);
-            }
-            if i.consume_key(Modifiers::NONE, Key::Home) {
-                jump = Some(HeightKey::Usual);
-            }
-            if i.consume_key(Modifiers::NONE, Key::End) {
-                jump = Some(HeightKey::Tallest);
-            }
+            // only the plain keys and Shift+arrows: egui's match on no modifiers would also take Alt and Shift
+            // chords, which belong to other shortcuts
+            i.events.retain(|e| {
+                let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { return true };
+                let shift = match *modifiers {
+                    Modifiers::NONE => false,
+                    Modifiers::SHIFT => true,
+                    _ => return true,
+                };
+                match (key, shift) {
+                    (Key::ArrowUp, _) => steps += if shift { 4.0 } else { 1.0 },
+                    (Key::ArrowDown, _) => steps -= if shift { 4.0 } else { 1.0 },
+                    (Key::Home, false) => jump = Some(HeightKey::Usual),
+                    (Key::End, false) => jump = Some(HeightKey::Tallest),
+                    _ => return true,
+                }
+                false
+            });
         });
     }
     jump.or((steps != 0.0).then_some(HeightKey::Steps(steps)))
