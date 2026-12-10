@@ -5,9 +5,11 @@ use super::prepare::{Destination, Exported, PreparedExport};
 /// Run prepared exports in order: pick each one's path, and hand the bytes (and sidecars) to
 /// `write`. `exists` tells whether a path is taken. The conflict policy applies to a file and its
 /// sidecars as one: with Unique both get the same free name, with Skip the photo is skipped when
-/// either is taken. A path that is a catalogued original (or its sidecar) is refused whatever the
-/// policy. `progress(done, next file)` is called before each photo; returning false cancels the
-/// rest. Returns one JSON object per photo: `{path, width, height, bytes, sidecars}`,
+/// either is taken. Two photos of the batch with the same name both get written, the later one
+/// numbered, whatever the policy: Overwrite and Skip are for files that were already there. A
+/// path that is a catalogued original (or its sidecar) is refused whatever the policy.
+/// `progress(done, next file)` is called before each photo; returning false cancels the rest.
+/// Returns one JSON object per photo: `{path, width, height, bytes, sidecars}`,
 /// `{skipped: path}` or (unless `stop_on_error`) `{photo, file, error}`.
 ///
 /// Several photos render side by side ([`export_parallelism`], within the memory of
