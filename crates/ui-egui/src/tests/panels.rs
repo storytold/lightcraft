@@ -2883,6 +2883,7 @@ fn the_delete_key_in_recently_deleted_deletes_permanently() {
         h.request("ui.key", json!({"key": "delete"}), T);
         h.settle(SETTLE);
         assert_eq!(h.app.ui.dialog, None, "nothing to confirm (confirm {confirm})");
+        assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains('2')), "a toast says how many (confirm {confirm})");
         assert!(pair.iter().all(|&i| h.app.session.catalog.photo(photos[i]).is_none()), "deleted permanently (confirm {confirm})");
         assert!(in_trash(&h, other), "only the selection (confirm {confirm})");
         assert_eq!(h.app.session.source, lightcraft_engine::LibrarySource::RecentlyDeleted);
@@ -2899,10 +2900,111 @@ fn the_delete_key_in_recently_deleted_deletes_permanently() {
         assert_eq!(h.app.session.selected(), vec![photos[0], live], "a mixed selection in {kind}");
         h.request("ui.key", json!({"key": "delete"}), T);
         h.settle(SETTLE);
-        assert_eq!(h.app.ui.dialog, Some(crate::state::Dialog::ConfirmDelete { count: 2 }), "the move asks ({kind})");
+        assert_eq!(h.app.ui.dialog, Some(crate::state::Dialog::ConfirmDelete { count: 1 }), "the dialog counts only the photo that moves ({kind})");
         h.request("ui.dialog.cancel", json!({}), T);
         assert!(in_trash(&h, 0), "the deleted photo stays in Recently Deleted ({kind})");
         assert!(h.app.session.catalog.photo(live).is_some_and(|p| !p.deleted), "the photo of the library stays ({kind})");
+    }
+}
+
+/// The existing painted HUD toast exposes its text without moving focus or changing the
+/// live node every animation frame, including the count used by Delete Permanently.
+#[test]
+fn toast_has_a_polite_live_region_without_taking_focus() {
+    use egui::accesskit::{Live, Role};
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
+    let ctx = h.view.ctx.clone();
+    ctx.enable_accesskit();
+    h.step();
+    let focus = h.view.accesskit.as_ref().expect("accessibility tree").focus;
+    let message = "Deleted 2 photos permanently";
+    h.app.toast(&ctx, message);
+    let node = |h: &Headless| {
+        let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+        let (id, n) = tree.nodes.iter().find(|(_, n)| n.value() == Some(message)).expect("toast node");
+        assert_eq!(n.role(), Role::Label);
+        assert_eq!(n.live(), Some(Live::Polite));
+        assert_eq!(tree.focus, focus, "the toast does not take keyboard focus");
+        *id
+    };
+    h.step();
+    let first = node(&h);
+    h.step();
+    assert_eq!(node(&h), first, "repainting a toast retains its accessible identity");
+    h.app.toast(&ctx, message);
+    h.step();
+    assert_ne!(node(&h), first, "a second identical message is a new live region");
+}
+
+/// The menus show Delete's key on Delete Permanently only where pressing it would do that: every
+/// selected photo is in Recently Deleted and no tool on screen takes the key (#4425).
+#[test]
+fn delete_permanently_shows_the_key_only_when_it_would_do_that() {
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
+    let all = h.app.session.visible_cloned();
+    let (trashed, live) = (all[0], all[1]);
+    exec(&mut h, "photo.delete", json!({"ids": [trashed.0]}));
+    exec(&mut h, "library.source", json!({"kind": "recentlyDeleted"}));
+    h.settle(SETTLE);
+    let hint = |h: &Headless| -> Option<String> {
+        let bar = crate::menubar::menu_bar(&h.app);
+        let photo = &bar.iter().find(|(t, _)| t == "Photo").expect("Photo menu").1;
+        photo
+            .iter()
+            .find_map(|n| match n {
+                crate::menubar::MenuNode::Item { id, shortcut, .. } if id == "photo.deletePermanently" => Some(shortcut.clone()),
+                _ => None,
+            })
+            .expect("Delete Permanently")
+    };
+
+    exec(&mut h, "library.select", json!({"ids": [trashed.0]}));
+    assert_eq!(hint(&h).as_deref(), Some("Delete"));
+    // a key of the row's own stays on it, also with Delete's unbound
+    let keymap = h.app.ui.settings.keymap.clone();
+    crate::shortcuts::assign(&mut h.app.ui.settings.keymap, "photo.delete", None).unwrap();
+    crate::shortcuts::assign(&mut h.app.ui.settings.keymap, "photo.deletePermanently", Some("Cmd+Shift+Delete")).unwrap();
+    let own = crate::shortcuts::shortcut_of(&h.app.ui.settings.keymap, "photo.deletePermanently").map(str::to_string);
+    assert!(own.is_some());
+    assert_eq!(hint(&h), own);
+    h.app.ui.settings.keymap = keymap;
+    exec(&mut h, "library.select", json!({"ids": [trashed.0, live.0]}));
+    assert_eq!(hint(&h), None, "a photo of the library is selected too");
+
+    exec(&mut h, "library.select", json!({"ids": [trashed.0]}));
+    let r = h.request("ui.set", json!({"view": "detail", "right": "masking"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(hint(&h), None, "Masking takes the key");
+}
+
+/// Outside Recently Deleted, the Delete key leaves photos that are in it already alone: it used to
+/// ask "Move 2 photos to Recently Deleted?" for a selection of only deleted photos, and OK then did
+/// nothing (with the confirmation off it silently did nothing). The Photo menu hides Delete Photo for
+/// them; the key now says where to restore or delete them instead.
+#[test]
+fn the_delete_key_leaves_already_deleted_photos_alone_outside_recently_deleted() {
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
+    let all = h.app.session.visible_cloned();
+    let photos = all[..2].to_vec();
+    let ids: Vec<u64> = photos.iter().map(|p| p.0).collect();
+    exec(&mut h, "photo.delete", json!({"ids": ids}));
+    exec(&mut h, "library.source", json!({"kind": "all"}));
+    h.settle(SETTLE);
+
+    for confirm in [true, false] {
+        h.app.ui.settings.confirm_delete = confirm;
+        h.app.ui.toast = None;
+        exec(&mut h, "library.select", json!({"ids": ids}));
+        assert_eq!(h.app.session.selected(), photos, "the deleted photos are selected (confirm {confirm})");
+        h.request("ui.key", json!({"key": "delete"}), T);
+        h.settle(SETTLE);
+        assert_eq!(h.app.ui.dialog, None, "no move is offered (confirm {confirm})");
+        assert!(h.app.ui.toast.is_some(), "a toast says what to do instead (confirm {confirm})");
+        assert!(
+            photos.iter().all(|p| h.app.session.catalog.photo(*p).is_some_and(|p| p.deleted)),
+            "the photos are still in Recently Deleted (confirm {confirm})"
+        );
     }
 }
 

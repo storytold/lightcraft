@@ -301,6 +301,16 @@ fn lenient_prep<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<O
     Ok(serde_json::from_value(value).ok())
 }
 
+/// [`PrefsFile`]'s `preparedPreviews`, read leniently: a value that isn't a list of markers (one a
+/// different build wrote, a hand edit) is an empty list, and the rest of the file is kept.
+fn lenient_prepared<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<crate::prep::Prepared>, D::Error> {
+    use serde::Deserialize;
+    let value = serde_json::Value::deserialize(d)?;
+    let mut list: Vec<crate::prep::Prepared> = serde_json::from_value(value).unwrap_or_default();
+    list.truncate(crate::prep::MAX_PREPARED);
+    Ok(list)
+}
+
 /// [`PrefsFile`]'s `mapSource`, or `None` (OpenStreetMap) when it isn't a tile source, with a log line.
 fn lenient_tile_source<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<crate::map::TileSource>, D::Error> {
     use serde::Deserialize;
@@ -358,6 +368,10 @@ struct PrefsFile {
     /// the file is kept.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_prep")]
     prep: Option<crate::prep::PrepSettings>,
+    /// The views the background preparation finished on, and the size of their previews (see
+    /// `PrepState::prepared`). Read leniently, like `prep`.
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_prepared")]
+    prepared_previews: Vec<crate::prep::Prepared>,
     /// Folder for smart previews (default: `Smart Previews` in the library).
     smart_previews_dir: Option<String>,
     /// Days after which untouched Local records of unbrowsed folders are forgotten (missing =
@@ -388,6 +402,10 @@ struct PrefsFile {
     /// that isn't a photo id is skipped, never taking the other preferences with it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     gps_owned: Vec<serde_json::Value>,
+    /// Photos whose capture time was edited in LightCraft ([`Session::captured_edited`]), as
+    /// `gps_owned` is for the position. Read leniently, too.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    captured_owned: Vec<serde_json::Value>,
 }
 
 fn presets_json(s: &Session) -> String {
@@ -796,6 +814,12 @@ impl Session {
     /// folder they write to, when they write to one: the thumbnail cache asks it too.
     fn open_stores(&mut self, stores: LibraryStores, seed_demo: bool, lock: &mut Option<LibraryLock>, folder: Option<OpenedFolder>) -> Result<()> {
         let LibraryStores { dir, catalog, mut files, on_disk } = stores;
+        // changes the log couldn't take yet are cleared with the library below: written first, or it stays open
+        if !self.pending_log.is_empty()
+            && let Err(e) = self.persist()
+        {
+            return Err(EngineError::NotSaved(format!("the open library's changes aren't on disk yet, so it stays open: {e}")));
+        }
         // the current library may be these same files: let its background snapshot land first, and
         // what its log's thread was handed reach the file before the new journal reads it. When
         // that can't be written, the open fails and the current library stays open with what its
@@ -847,6 +871,13 @@ impl Session {
         // photo ids are per library: positions set in the last one say nothing about this one's
         self.gps_edited.clear();
         self.gps_unconfirmed.clear();
+        self.captured_edited.clear();
+        self.captured_unconfirmed.clear();
+        // nor do counts of edits to the last one's detector-made regions
+        self.detector_region_edits.clear();
+        // a saved scan recorded its counts against those edits (and names the last library's
+        // photos), so it can't be reused
+        self.folder_changes = None;
         self.interaction = None;
         self.pending_log.clear();
         self.selection = Selection::default();
@@ -886,6 +917,7 @@ impl Session {
         self.import_defaults = prefs.import;
         self.cache_mb = prefs.cache_mb;
         self.prep.library = prefs.prep.map(crate::prep::PrepSettings::sanitized);
+        self.prep.prepared = prefs.prepared_previews;
         self.slideshow = prefs.slideshow.sanitized();
         self.slide_layout = prefs.slide_layout.sanitized();
         self.slide_overlays = prefs.slide_overlays.sanitized();
@@ -894,13 +926,11 @@ impl Session {
         self.hold_view = prefs.hold_view;
         self.load_locations(files.as_mut(), &mut settings, prefs.saved_locations);
         // (only ids of this library's photos: the file may be older than the catalog)
-        self.gps_edited = prefs
-            .gps_owned
-            .iter()
-            .filter_map(serde_json::Value::as_u64)
-            .map(lightcraft_catalog::PhotoId)
-            .filter(|id| self.catalog.photo(*id).is_some())
-            .collect();
+        let owned = |ids: &[serde_json::Value]| {
+            ids.iter().filter_map(serde_json::Value::as_u64).map(lightcraft_catalog::PhotoId).filter(|id| self.catalog.photo(*id).is_some()).collect()
+        };
+        self.gps_edited = owned(&prefs.gps_owned);
+        self.captured_edited = owned(&prefs.captured_owned);
         if let Some(notice) = self.map.load_source(prefs.map_source) {
             settings.warnings.push(notice);
         }
@@ -1178,7 +1208,8 @@ impl Session {
         let backing_off = self.library.as_ref().and_then(|l| l.retry_at).is_some_and(|t| web_time::Instant::now() < t);
         let presets_unsaved =
             self.library.as_ref().is_some_and(|l| l.presets_error.is_some() || l.prefs_error.is_some() || l.locations_error.is_some())
-                || !self.gps_unconfirmed.is_empty();
+                || !self.gps_unconfirmed.is_empty()
+                || !self.captured_unconfirmed.is_empty();
         // records the log's thread can't write: a snapshot (a fresh file holding everything) is due
         let log_held = self.library.as_ref().is_some_and(|l| l.log_held.is_some());
         if self.library.is_some() && (!self.pending_log.is_empty() || presets_unsaved || log_held) && !backing_off {
@@ -1274,8 +1305,9 @@ impl Session {
         };
         // ownership not confirmed yet: the closing snapshot holds its changes now, so it is written
         // (or the close fails below with what's left unsaved)
-        if result.is_ok() && !self.gps_unconfirmed.is_empty() {
+        if result.is_ok() && !(self.gps_unconfirmed.is_empty() && self.captured_unconfirmed.is_empty()) {
             self.gps_unconfirmed.clear();
+            self.captured_unconfirmed.clear();
             if let Err(e) = self.save_prefs() {
                 log::error!("library: {e}");
             }
@@ -1348,10 +1380,22 @@ impl Session {
         }
     }
 
-    /// Ownership of GPS changes now in the log: confirmed when nothing is queued and the log is on
-    /// disk. Returns whether some was (prefs.json is due).
+    /// After Edit Capture Time changed the capture time of `ids` (once its commit landed): they
+    /// become LightCraft's for their sidecar capture time ([`Session::captured_edited`]), confirmed
+    /// as [`Session::own_gps`]'s are.
+    pub(crate) fn own_captured(&mut self, ids: impl IntoIterator<Item = lightcraft_catalog::PhotoId>) {
+        let open = self.library.is_some();
+        for id in ids {
+            if self.captured_edited.insert(id) && open {
+                self.captured_unconfirmed.insert(id);
+            }
+        }
+    }
+
+    /// Ownership of GPS and capture-time changes now in the log: confirmed when nothing is queued
+    /// and the log is on disk. Returns whether some was (prefs.json is due).
     fn confirm_gps_ownership(&mut self) -> bool {
-        if self.gps_unconfirmed.is_empty() || !self.pending_log.is_empty() {
+        if (self.gps_unconfirmed.is_empty() && self.captured_unconfirmed.is_empty()) || !self.pending_log.is_empty() {
             return false;
         }
         if let Err(e) = self.flush_log() {
@@ -1362,6 +1406,7 @@ impl Session {
             return false;
         }
         self.gps_unconfirmed.clear();
+        self.captured_unconfirmed.clear();
         true
     }
 
@@ -1426,6 +1471,7 @@ impl Session {
             import: self.import_defaults.clone(),
             cache_mb: self.cache_mb,
             prep: self.prep.library,
+            prepared_previews: self.prep.prepared.clone(),
             smart_previews_dir: self.smart_previews_dir.as_ref().map(|d| d.to_string_lossy().to_string()),
             forget_local_days: Some(self.forget_local_days),
             slideshow: self.slideshow.clone(),
@@ -1441,6 +1487,17 @@ impl Session {
                     .gps_edited
                     .iter()
                     .filter(|id| self.catalog.photo(**id).is_some() && !self.gps_unconfirmed.contains(id))
+                    .map(|id| id.0)
+                    .collect();
+                ids.sort_unstable();
+                ids.into_iter().map(serde_json::Value::from).collect()
+            },
+            captured_owned: {
+                // as gps_owned: only confirmed ownership
+                let mut ids: Vec<u64> = self
+                    .captured_edited
+                    .iter()
+                    .filter(|id| self.catalog.photo(**id).is_some() && !self.captured_unconfirmed.contains(id))
                     .map(|id| id.0)
                     .collect();
                 ids.sort_unstable();
