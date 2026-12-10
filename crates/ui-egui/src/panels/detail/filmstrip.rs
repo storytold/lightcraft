@@ -73,8 +73,20 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
     if grip.hovered() || resizing {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
-    if resizing {
-        app.ui.film_height = crate::state::film_height(r.height() - grip.drag_delta().y, view_h);
+    // the edge follows the pointer from where it was pressed, so after a drag past a limit it turns back only once the
+    // pointer reaches it again; until the pointer moves nothing changes, so a press held still keeps a height a short
+    // window caps
+    let drag_from = egui::Id::unique("filmstripResizeFrom");
+    if grip.drag_started_by(egui::PointerButton::Primary) {
+        ui.ctx().data_mut(|d| d.insert_temp(drag_from, (r.height(), false)));
+    }
+    if resizing
+        && let Some((from, moved)) = ui.ctx().data(|d| d.get_temp::<(f32, bool)>(drag_from))
+        && let (Some(origin), Some(at)) = (ui.input(|i| i.pointer.press_origin()), grip.interact_pointer_pos())
+        && (moved || at != origin)
+    {
+        ui.ctx().data_mut(|d| d.insert_temp(drag_from, (from, true)));
+        app.ui.film_height = crate::state::film_height(from + origin.y - at.y, view_h);
     }
     if grip.double_clicked() {
         app.ui.film_height = crate::state::FILM_HEIGHT_MIN;

@@ -332,3 +332,75 @@ fn a_taller_filmstrip_keeps_its_stack_badges_size() {
     assert!(cell1.height() > cell0.height() * 1.5, "the strip grew: {cell0:?} → {cell1:?}");
     assert!((badge1.width() - badge0.width()).abs() < 0.5 && (badge1.height() - badge0.height()).abs() < 0.5, "{badge0:?} → {badge1:?}");
 }
+
+/// Press the primary button at `from`, move through `path` a frame at a time, and leave the button down.
+fn press_and_move(h: &mut Headless, from: egui::Pos2, path: &[egui::Pos2]) {
+    let m = egui::Modifiers::NONE;
+    h.app.synthetic.push(egui::Event::PointerMoved(from));
+    h.app.synthetic.push(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: m });
+    h.step();
+    for p in path {
+        h.app.synthetic.push(egui::Event::PointerMoved(*p));
+        h.step();
+    }
+}
+
+fn release(h: &mut Headless, at: egui::Pos2) {
+    let m = egui::Modifiers::NONE;
+    h.app.synthetic.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: m });
+    h.settle(SETTLE);
+}
+
+/// The points from `a` to `b` in `n` even steps, `b` included.
+fn steps(a: egui::Pos2, b: egui::Pos2, n: u32) -> Vec<egui::Pos2> {
+    (1..=n).map(|i| a + (b - a) * (i as f32 / n as f32)).collect()
+}
+
+/// The edge follows the pointer: dragged past the tallest (or the usual height) and back part of the way, the strip
+/// stays at that limit while the pointer is still beyond it, as a panel's edge does, instead of turning at once.
+#[test]
+fn a_drag_past_the_filmstrips_limits_and_back_keeps_the_edge_with_the_pointer() {
+    let mut h = loupe();
+    let edge = widget(&h, "filmstripResize").center();
+    let view = h.app.canvas_rect.expect("the canvas").height() + widget(&h, "filmstrip").height();
+    let tallest = crate::state::film_height(FILM_HEIGHT_MAX, view);
+    let room = tallest - FILM_HEIGHT_MIN;
+    assert!(room > 50.0, "the view lets the strip grow: {room}");
+    // up past the tallest by more than the way back
+    let beyond = edge - egui::vec2(0.0, room + 200.0);
+    let back = beyond + egui::vec2(0.0, 100.0);
+    let mut path = steps(edge, beyond, 10);
+    path.extend(steps(beyond, back, 5));
+    press_and_move(&mut h, edge, &path);
+    let held = h.app.ui.film_height;
+    release(&mut h, back);
+    assert!(held >= tallest - 0.5, "the pointer is still above the tallest, so the strip is too: {held}, tallest {tallest}");
+    // down past the usual height by more than the way back
+    let edge = widget(&h, "filmstripResize").center();
+    let below = edge + egui::vec2(0.0, room + 200.0);
+    let back = below - egui::vec2(0.0, 100.0);
+    let mut path = steps(edge, below, 10);
+    path.extend(steps(below, back, 5));
+    press_and_move(&mut h, edge, &path);
+    let held = h.app.ui.film_height;
+    release(&mut h, back);
+    assert!(held <= FILM_HEIGHT_MIN + 0.5, "the pointer is still below the usual height, so the strip is too: {held}");
+}
+
+/// A press held on the edge without moving changes nothing: a height a short window caps comes back in full once
+/// the window has room for it again.
+#[test]
+fn holding_the_filmstrips_edge_still_keeps_the_height_a_short_window_caps() {
+    let mut h = loupe_in([1200.0, 500.0]);
+    let chosen = FILM_HEIGHT_MAX;
+    h.app.ui.film_height = chosen;
+    h.settle(SETTLE);
+    let drawn = widget(&h, "filmstrip").height();
+    assert!(drawn + 1.0 < chosen, "the short window caps the strip: {drawn}");
+    let edge = widget(&h, "filmstripResize").center();
+    // two seconds held still: long past a click
+    let still = vec![edge; 120];
+    press_and_move(&mut h, edge, &still);
+    release(&mut h, edge);
+    assert_eq!(h.app.ui.film_height, chosen, "the chosen height is kept");
+}
