@@ -73,6 +73,45 @@ pub enum Slot {
     HdrHistogram,
     /// Input of the selected Tone Curve. Strict request identity, no displayed texture.
     CurveHistogram,
+    /// A small sRGB render of the loupe's photo that the scopes under the histogram measure
+    /// ([`Renderer::scope_frame`]); no texture. Never converted for the display profile: the
+    /// scopes read the photo's sRGB values.
+    Scopes,
+}
+
+/// The image the scopes measure ([`Slot::Scopes`]).
+pub struct ScopeFrame {
+    pub photo: PhotoId,
+    /// The render job's key: a new frame replaces the scopes' textures.
+    pub key: u64,
+    /// The photo, sRGB, small (its long edge about [`crate::panels::scopes::EDGE`]).
+    pub image: Arc<lightcraft_raster::Rgba8>,
+}
+
+/// What the scopes made of a [`ScopeFrame`]: its vectorscope at each zoom of
+/// [`crate::state::VectorscopeSettings::ZOOMS`]. Measured off the UI thread (several milliseconds
+/// a zoom), so it lags the frame while a newer one is measured and the plot keeps the last one.
+pub struct ScopeMeasurement {
+    pub photo: PhotoId,
+    /// The key of the frame it was measured on.
+    pub key: u64,
+    vectorscopes: Vec<(u8, Arc<lightcraft_raster::scope::Vectorscope>)>,
+}
+
+impl ScopeMeasurement {
+    fn of(photo: PhotoId, key: u64, image: &lightcraft_raster::Rgba8) -> Self {
+        use lightcraft_raster::scope::Vectorscope;
+        let vectorscopes = crate::state::VectorscopeSettings::ZOOMS
+            .iter()
+            .map(|&z| (z, Arc::new(if z <= 1 { Vectorscope::of_srgb8(image) } else { Vectorscope::zoomed(image, f32::from(z)) })))
+            .collect();
+        Self { photo, key, vectorscopes }
+    }
+
+    /// The vectorscope at `zoom`; unmagnified for a zoom it was not measured at.
+    pub fn vectorscope(&self, zoom: u8) -> Option<&Arc<lightcraft_raster::scope::Vectorscope>> {
+        self.vectorscopes.iter().find(|(z, _)| *z == zoom).or_else(|| self.vectorscopes.first()).map(|(_, v)| v)
+    }
 }
 
 /// Settings that can change the rendered frame. Colour-only edits, including temporarily
@@ -367,6 +406,17 @@ pub struct Renderer {
     pub live_hdr_histogram: Option<(PhotoId, u64, Histogram)>,
     /// Current curve diagnostic: photo, request key and unquantized input histogram.
     pub curve_histogram: Option<(PhotoId, u64, Histogram)>,
+    /// The last [`Slot::Scopes`] result.
+    pub scope_frame: Option<ScopeFrame>,
+    /// The last measurement of a scope frame, and the one being made on a worker thread
+    /// ([`Renderer::advance_scope_measurement`]).
+    pub scope_measurement: Option<Arc<ScopeMeasurement>>,
+    scope_measuring: Option<(u64, std::sync::mpsc::Receiver<Result<ScopeMeasurement, String>>)>,
+    /// The frame whose measurement failed (not tried again).
+    scope_measure_failed: Option<u64>,
+    /// Whether the vectorscope is shown, so its frames are worth measuring (the pixel readout
+    /// alone reads only the frame's pixels); set every frame.
+    pub measure_vectorscope: bool,
     /// Last diagnostic job, so idle frames do not clone and hash the full edit again.
     curve_input_request: Option<(u64, lightcraft_engine::pipeline::curve_input::CurveInput, RenderJob)>,
     pub last_main_ms: f64,
@@ -474,7 +524,7 @@ impl Slot {
     /// An interactive view of the open photo: slider drags redo only the stages they feed, and a
     /// draft that finishes late still replaces older pixels.
     pub fn is_view(self) -> bool {
-        matches!(self, Slot::Main | Slot::Region | Slot::RegionBefore | Slot::Before | Slot::Hover | Slot::HdrHistogram)
+        matches!(self, Slot::Main | Slot::Region | Slot::RegionBefore | Slot::Before | Slot::Hover | Slot::HdrHistogram | Slot::Scopes)
     }
 }
 
@@ -533,6 +583,11 @@ impl Renderer {
             texture_zoom: HashMap::new(),
             live_hdr_histogram: None,
             curve_histogram: None,
+            scope_frame: None,
+            scope_measurement: None,
+            scope_measuring: None,
+            scope_measure_failed: None,
+            measure_vectorscope: false,
             curve_input_request: None,
             last_main_ms: 0.0,
             completed: 0,
@@ -832,6 +887,7 @@ impl Renderer {
             return k != key || (p != priority && self.is_queued(slot));
         }
         !((slot == Slot::CurveHistogram && self.curve_histogram.as_ref().is_some_and(|h| h.1 == key))
+            || (slot == Slot::Scopes && self.scope_frame.as_ref().is_some_and(|f| f.key == key))
             || self.textures.get(&slot).is_some_and(|t| t.key == key)
             || self.failed.get(&slot).is_some_and(|f| f.0 == key && f.2 == self.catalog_rev))
     }
@@ -901,7 +957,8 @@ impl Renderer {
         }
         let key = job.key;
         let background = matches!(slot, Slot::Thumb(_) | Slot::ThumbQuick(_) | Slot::Prefetch(_));
-        let display = self.display.clone();
+        // (the scopes measure sRGB: their render is never converted to the display's values)
+        let display = if slot == Slot::Scopes { None } else { self.display.clone() };
         self.pool.submit(
             slot,
             key,
@@ -1157,6 +1214,9 @@ impl Renderer {
         self.embedded_thumbs.clear();
         self.textures.clear();
         self.curve_histogram = None;
+        self.scope_frame = None;
+        self.scope_measurement = None;
+        self.scope_measuring = None;
         self.curve_input_request = None;
         self.stages.clear();
         self.quick_tried.clear();
@@ -1434,7 +1494,7 @@ impl Renderer {
         };
         #[cfg(not(target_arch = "wasm32"))]
         let inline_ms = 0.0;
-        let changed = self.collect(ctx, session, inline_ms);
+        let changed = self.collect(ctx, session, inline_ms) | self.advance_scope_measurement(ctx);
         self.evict_variants();
         #[cfg(not(target_arch = "wasm32"))]
         self.trim_when_idle(ctx);
@@ -1489,6 +1549,86 @@ impl Renderer {
         finished
     }
 
+    /// Keep the result of a slot that measures the photo instead of showing it
+    /// ([`Slot::CurveHistogram`], [`Slot::HdrHistogram`], [`Slot::Scopes`]); whether it changed
+    /// anything.
+    fn keep_measurement(&mut self, slot: Slot, photo: PhotoId, key: u64, rendered: lightcraft_pipeline::Rendered) -> bool {
+        if slot != Slot::Scopes {
+            return self.keep_histogram(slot, photo, key, rendered.histogram);
+        }
+        // (measured off the UI thread: [`Self::advance_scope_measurement`])
+        self.scope_frame = Some(ScopeFrame { photo, key, image: Arc::new(rendered.image) });
+        true
+    }
+
+    /// Whether a scope frame is being measured on a worker thread.
+    pub fn measuring_scopes(&self) -> bool {
+        self.scope_measuring.is_some()
+    }
+
+    /// Whether measuring the newest scope frame failed.
+    pub fn scope_measure_failed(&self) -> bool {
+        self.scope_frame.as_ref().is_some_and(|f| self.scope_measure_failed == Some(f.key))
+    }
+
+    /// Take a finished scope measurement, and start measuring the newest scope frame when the
+    /// vectorscope is shown, the frame has no measurement yet and nothing else is being measured: one worker at a time, which skips the frames
+    /// that came while it worked. Whether a measurement arrived.
+    fn advance_scope_measurement(&mut self, ctx: &egui::Context) -> bool {
+        let mut arrived = false;
+        if let Some((measuring, done)) = &self.scope_measuring {
+            let measuring = *measuring;
+            match done.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.scope_measuring = None,
+                Ok(result) => {
+                    self.scope_measuring = None;
+                    match result {
+                        Ok(m) => {
+                            self.scope_measurement = Some(Arc::new(m));
+                            arrived = true;
+                        }
+                        Err(e) => {
+                            self.scope_measure_failed = Some(measuring);
+                            log::warn!("scopes: {e}");
+                        }
+                    }
+                }
+            }
+        }
+        let Some(frame) = self.scope_frame.as_ref().filter(|_| self.measure_vectorscope) else { return arrived };
+        let measured = self.scope_measurement.as_ref().is_some_and(|m| m.photo == frame.photo && m.key == frame.key);
+        if measured || self.scope_measure_failed == Some(frame.key) {
+            return arrived;
+        }
+        let (photo, key, image) = (frame.photo, frame.key, frame.image.clone());
+        let measure = move || lightcraft_engine::guard::catch("Measuring the scopes", || ScopeMeasurement::of(photo, key, &image));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = ctx.clone();
+            let measure = measure.clone();
+            let spawned = std::thread::Builder::new().name("lc-scopes".into()).spawn(move || {
+                let _ = tx.send(measure());
+                ctx.request_repaint();
+            });
+            match spawned {
+                Ok(_) => {
+                    self.scope_measuring = Some((key, rx));
+                    return arrived;
+                }
+                Err(e) => log::warn!("scopes: can't start a thread ({e}); measuring here"),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = ctx;
+        match measure() {
+            Ok(m) => self.scope_measurement = Some(Arc::new(m)),
+            Err(_) => self.scope_measure_failed = Some(key),
+        }
+        true
+    }
+
     /// Keep the result of a histogram-only slot ([`Slot::CurveHistogram`], [`Slot::HdrHistogram`]);
     /// whether it changed anything.
     fn keep_histogram(&mut self, slot: Slot, photo: PhotoId, key: u64, histogram: Histogram) -> bool {
@@ -1535,9 +1675,10 @@ impl Renderer {
             && r.rendered.is_ok()
     }
 
-    /// Convert `r` to the display profile in use; whether that changed it.
-    fn convert_for_display(&self, r: &mut RenderResult) -> bool {
-        let Some(d) = &self.display else { return false };
+    /// Convert `slot`'s result `r` to the display profile in use; whether that changed it. The
+    /// scopes' render stays sRGB: they measure the photo's values, not the display's.
+    fn convert_for_display(&self, slot: Slot, r: &mut RenderResult) -> bool {
+        let Some(d) = self.display.as_ref().filter(|_| slot != Slot::Scopes) else { return false };
         let before = r.display;
         lightcraft_engine::display::present(r, d);
         r.display != before
@@ -1649,7 +1790,7 @@ impl Renderer {
                 self.shown_ids.insert(slot, r.request_id);
             }
             // (results from an offload, which doesn't know the display profile: converted here)
-            if self.convert_for_display(&mut r) {
+            if self.convert_for_display(slot, &mut r) {
                 color = None; // converted after the worker made its texture pixels
             }
             if self.pending.get(&slot).is_some_and(|p| p.0 == r.key) {
@@ -1711,8 +1852,8 @@ impl Renderer {
             if matches!(slot, Slot::Prefetch(_)) {
                 continue;
             }
-            if matches!(slot, Slot::CurveHistogram | Slot::HdrHistogram) {
-                changed |= self.keep_histogram(slot, r.photo, r.key, rendered.histogram);
+            if matches!(slot, Slot::CurveHistogram | Slot::HdrHistogram | Slot::Scopes) {
+                changed |= self.keep_measurement(slot, r.photo, r.key, rendered);
                 continue;
             }
             if let Slot::ThumbQuick(id) = slot {

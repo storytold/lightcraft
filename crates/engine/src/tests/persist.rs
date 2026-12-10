@@ -657,6 +657,25 @@ fn opening_another_library_over_unsaved_settings_fails_and_keeps_this_one() {
     assert!(String::from_utf8_lossy(&prefs).contains(&id.0.to_string()), "written before the switch");
 }
 
+/// Opening another library while this one's changes are still queued (the catalog log couldn't
+/// take them) fails, and this library stays open with them queued; once the log can, they land.
+#[test]
+fn opening_another_library_over_queued_changes_fails_and_keeps_them() {
+    let store = Flaky::default();
+    let mut s = open(&store, true);
+    let id = s.selection.active.unwrap();
+    store.set_failing(true);
+    assert!(s.execute("photo.setGps", &json!({"lat": 1.0, "lon": 2.0})).is_err(), "the change isn't on disk");
+    let other = || LibraryStores { dir: "other".into(), catalog: Box::new(MemStore::new()), files: Box::new(MemStore::new()), on_disk: false };
+    let e = s.open_library_in(other(), false).unwrap_err();
+    assert!(matches!(e, EngineError::NotSaved(_)), "{e:?}");
+    assert!(s.catalog.photo(id).is_some_and(|p| p.meta.gps.is_some()), "this library stays open");
+    assert!(!s.pending_log.is_empty() && s.gps_edited.contains(&id), "its change and ownership are still held");
+    store.set_failing(false);
+    s.open_library_in(other(), false).unwrap();
+    assert!(open(&store.crash_copy(), false).catalog.photo(id).is_some_and(|p| p.meta.gps.is_some()), "written before the switch");
+}
+
 /// GPS ownership is written only once the GPS change itself is on disk: with the catalog log
 /// failing, a crash leaves no ownership for a position the catalog doesn't have.
 #[test]
