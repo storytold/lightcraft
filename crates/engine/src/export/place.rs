@@ -40,14 +40,18 @@ pub struct Disk<'a> {
 }
 
 impl Disk<'static> {
-    /// The file system the native writers write to (app, CLI, MCP): [`std::path::Path::exists`]
-    /// and [`lightcraft_catalog::safe_file::same_file`] (the file's identity on disk).
+    /// The file system the native writers write to (app, CLI, MCP): [`std::path::Path::exists`],
+    /// and the files' identity on disk ([`lightcraft_catalog::safe_file::same_file_identity`]).
+    /// Where that can't be read (a volume without file indexes), resolved paths are compared
+    /// ([`lightcraft_catalog::safe_file::same_file`]).
     pub fn native() -> Disk<'static> {
         fn exists(path: &str) -> bool {
             std::path::Path::new(path).exists()
         }
         fn same_file(a: &str, b: &str) -> bool {
-            lightcraft_catalog::safe_file::same_file(std::path::Path::new(a), std::path::Path::new(b))
+            use lightcraft_catalog::safe_file::{same_file, same_file_identity};
+            let (a, b) = (std::path::Path::new(a), std::path::Path::new(b));
+            same_file_identity(a, b).unwrap_or_else(|| same_file(a, b))
         }
         Disk { exists: &exists, same_file: &same_file }
     }
