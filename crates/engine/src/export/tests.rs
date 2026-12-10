@@ -1990,10 +1990,17 @@ fn on_a_case_sensitive_disk_names_that_differ_only_in_case_stay_two_files() {
 }
 
 /// The same on the disk the tests run on, whichever kind it is (APFS on macOS doesn't tell case apart, most Linux
-/// file systems do): two exports of `Sunset.jpg` and `sunset.jpg` with Overwrite keep both photos, in two files.
+/// file systems do): two exports of `Sunset.jpg` and `sunset.jpg` (or Greek `Φως.jpg` and `ΦΩΣ.jpg`, whose lower
+/// case differs in the final sigma) with Overwrite keep both photos, in two files.
 #[test]
 fn names_that_differ_only_in_case_keep_both_photos_on_the_real_disk() {
-    let dir = std::env::temp_dir().join(format!("lc-export-case-{}", std::process::id()));
+    for (tag, first, second) in [("latin", "Sunset.jpg", "sunset.jpg"), ("greek", "Φως.jpg", "ΦΩΣ.jpg")] {
+        names_keep_both_photos_on_the_real_disk(tag, first, second);
+    }
+}
+
+fn names_keep_both_photos_on_the_real_disk(tag: &str, first: &str, second: &str) {
+    let dir = std::env::temp_dir().join(format!("lc-export-case-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let guard = crate::originals::OriginalGuard::default();
@@ -2002,7 +2009,7 @@ fn names_that_differ_only_in_case_keep_both_photos_on_the_real_disk() {
     for round in 0..2 {
         let mut write = crate::export::write_file;
         let mut placer = Placer::new(&o, &to, &mut write, Disk::native(), false);
-        for (i, (name, bytes)) in [("Sunset.jpg", b"one"), ("sunset.jpg", b"two")].into_iter().enumerate() {
+        for (i, (name, bytes)) in [(first, b"one"), (second, b"two")].into_iter().enumerate() {
             let e = Exported { file_name: name.into(), bytes: bytes.to_vec(), width: 1, height: 1, sidecars: Vec::new(), gpu_fallback: None };
             placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.into(), None, None, &guard, Ok(e)).unwrap();
         }
@@ -2010,7 +2017,7 @@ fn names_that_differ_only_in_case_keep_both_photos_on_the_real_disk() {
         drop(placer);
         let mut on_disk: Vec<Vec<u8>> = std::fs::read_dir(&dir).unwrap().map(|f| std::fs::read(f.unwrap().path()).unwrap()).collect();
         on_disk.sort();
-        assert_eq!(on_disk, vec![b"one".to_vec(), b"two".to_vec()], "round {round}: both photos, in two files");
+        assert_eq!(on_disk, vec![b"one".to_vec(), b"two".to_vec()], "{first} and {second}, round {round}: both photos, in two files");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

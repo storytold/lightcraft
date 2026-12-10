@@ -88,12 +88,19 @@ pub(super) struct Placer<'a> {
     to: &'a Destination,
     pub(super) single: bool,
     taken: std::collections::HashSet<String>,
-    /// [`Placer::taken`] by its lower-case path: the batch's files a name in another case may be.
+    /// [`Placer::taken`] by [`case_key`]: the batch's files a name in another case may be.
     taken_folded: std::collections::HashMap<String, Vec<String>>,
     pub(super) out: Vec<serde_json::Value>,
     write: &'a mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
     disk: Disk<'a>,
     stop_on_error: bool,
+}
+
+/// `path` in one case, so names that differ only in letter case share it (`Sunset.jpg`,
+/// `sunset.jpg`). Upper case: lower case tells the Greek final sigma apart (`Φως`, `ΦΩΣ` → `φως`,
+/// `φωσ`). Wider than a disk's own folding, which only costs a [`Disk::same_file`] question.
+fn case_key(path: &str) -> String {
+    path.to_uppercase()
 }
 
 fn join_path(a: &str, b: &str) -> String {
@@ -271,9 +278,7 @@ impl<'a> Placer<'a> {
                 // a name in another case is the batch's own file where the disk says it is that file
                 // (a disk that doesn't tell letter case apart); elsewhere it is another file
                 let in_batch = |main: &str| {
-                    group(main)
-                        .iter()
-                        .any(|p| taken.contains(p) || folded.get(&p.to_lowercase()).is_some_and(|ours| ours.iter().any(|f| same_file(f, p))))
+                    group(main).iter().any(|p| taken.contains(p) || folded.get(&case_key(p)).is_some_and(|ours| ours.iter().any(|f| same_file(f, p))))
                 };
                 let on_disk = |main: &str| group(main).iter().any(|p| exists(p));
                 // a name an earlier photo of this batch took gets a number whatever the policy
@@ -315,7 +320,7 @@ impl<'a> Placer<'a> {
         match written {
             Ok((path, files, sidecars)) => {
                 for f in &files {
-                    self.taken_folded.entry(f.to_lowercase()).or_default().push(f.clone());
+                    self.taken_folded.entry(case_key(f)).or_default().push(f.clone());
                 }
                 self.taken.extend(files);
                 let mut entry = json!({"path": path, "width": e.width, "height": e.height, "bytes": e.bytes.len(), "sidecars": sidecars});
