@@ -90,6 +90,36 @@ fn the_filmstrips_whole_top_edge_resizes_it() {
     assert!(h.app.ui.film_height > FILM_HEIGHT_MIN, "the strip grew: {}", h.app.ui.film_height);
 }
 
+/// Resizing a scrolled strip keeps the active photo where it was: the cells grow, so the same scroll offset would show
+/// other photos and leave the active one off screen.
+#[test]
+fn resizing_a_scrolled_filmstrip_keeps_the_active_photo_in_view() {
+    let mut h = loupe();
+    let ids = h.app.session.visible_cloned();
+    assert!(ids.len() >= 20, "a strip two screens wide: {} photos", ids.len());
+    let far = ids[ids.len() - 6];
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [far.0]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let cell = format!("film:{}", far.0);
+    let in_view = |h: &Headless| {
+        let strip = widget(h, "filmstrip");
+        h.app.widgets.iter().rev().find(|(w, _)| *w == cell).is_some_and(|(_, r)| strip.intersects(*r))
+    };
+    assert!(in_view(&h), "the strip followed the active photo");
+    let x0 = widget(&h, &cell).center().x;
+    for dy in [-100.0, 60.0, -150.0] {
+        drag_edge(&mut h, dy);
+        assert!(in_view(&h), "after a {dy} drag the active photo is still in the strip");
+        let x = widget(&h, &cell).center().x;
+        assert!((x - x0).abs() < 1.0, "the active photo stayed put: {x0} → {x}");
+    }
+    let r = h.request("ui.clickWidget", json!({"id": "filmstripResize", "count": 2}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(in_view(&h), "after a double click the active photo is still in the strip");
+}
+
 /// Only the primary button resizes the strip: a right or middle button drag on its top edge leaves the height alone.
 #[test]
 fn only_the_primary_button_drags_the_filmstrips_top_edge() {
