@@ -552,7 +552,7 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "view.frameRate" => Some(u.frame_rate),
         "view.histogram" => Some(u.histogram),
         "view.pixelValues" => Some(u.pixel_values),
-        "view.vectorscope" => Some(u.scope == Some(crate::state::Scope::Vectorscope)),
+        c if crate::panels::scopes::command_checked(u, c).is_some() => crate::panels::scopes::command_checked(u, c),
         "view.clipping" => Some(u.show_clipping),
         "view.visualizeHdr" => Some(u.hdr_visualize),
         "view.softProof" => Some(u.soft_proof),

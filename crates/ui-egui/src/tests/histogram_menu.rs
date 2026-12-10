@@ -1,0 +1,140 @@
+//! The histogram's scope menu: a right click, the Menu key or Shift+F10 opens it, its rows show and hide the scopes
+//! (what Window ▸ Vectorscope does), and a right click does not toggle the clipping warnings.
+
+use std::time::Duration;
+
+use egui::{Key, Modifiers, PointerButton, Pos2};
+use serde_json::json;
+
+use crate::headless::Headless;
+use crate::{LightcraftApp, Services};
+
+const T: Duration = Duration::from_secs(20);
+const SETTLE: Duration = Duration::from_secs(120);
+const ROW: &str = "histogramMenu:vectorscope";
+
+/// The demo library in Detail with the Edit panel (the histogram sits first) on a selected photo.
+fn edit_panel() -> Headless {
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1400.0, 1000.0], 1.0);
+    let id = h.app.session.visible_cloned()[0].0;
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    h
+}
+
+fn widget(h: &Headless, id: &str) -> Option<egui::Rect> {
+    h.app.widgets.iter().rev().find(|(w, _)| w == id).map(|(_, r)| *r)
+}
+
+fn center(h: &Headless, id: &str) -> Pos2 {
+    widget(h, id).unwrap_or_else(|| panic!("no widget {id} on screen")).center()
+}
+
+fn click(h: &mut Headless, at: Pos2, button: PointerButton) {
+    h.app.synthetic.push(egui::Event::PointerMoved(at));
+    h.step();
+    for pressed in [true, false] {
+        h.app.synthetic.push(egui::Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    for _ in 0..3 {
+        h.step();
+    }
+}
+
+fn key(h: &mut Headless, key: Key, modifiers: Modifiers) {
+    for pressed in [true, false] {
+        h.events.push(egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers });
+    }
+    h.step();
+    for _ in 0..3 {
+        h.step();
+    }
+}
+
+fn histogram_id(h: &Headless) -> egui::Id {
+    h.app.widget_hits.iter().find(|(name, _)| name == "histogram").map(|(_, hit)| hit.id).expect("the histogram's hit")
+}
+
+fn focused(h: &Headless) -> Option<egui::Id> {
+    h.view.ctx.memory(|m| m.focused())
+}
+
+fn menu_open(h: &Headless) -> bool {
+    widget(h, ROW).is_some()
+}
+
+/// Tab until the histogram has the keyboard focus.
+fn focus_histogram(h: &mut Headless) {
+    let id = histogram_id(h);
+    for _ in 0..80 {
+        if focused(h) == Some(id) {
+            return;
+        }
+        key(h, Key::Tab, Modifiers::NONE);
+    }
+    panic!("Tab never reached the histogram");
+}
+
+/// A right click opens the menu and leaves the clipping warnings alone; a left click still flips them.
+#[test]
+fn a_right_click_opens_the_menu_and_a_left_click_still_toggles_clipping() {
+    let mut h = edit_panel();
+    let before = h.app.ui.show_clipping;
+    assert!(!menu_open(&h));
+    let at = center(&h, "histogram");
+    click(&mut h, at, PointerButton::Secondary);
+    assert!(menu_open(&h), "the scope menu is open");
+    assert_eq!(h.app.ui.show_clipping, before, "a right click is not a click");
+    key(&mut h, Key::Escape, Modifiers::NONE);
+    assert!(!menu_open(&h));
+    let at = center(&h, "histogram");
+    click(&mut h, at, PointerButton::Primary);
+    assert_ne!(h.app.ui.show_clipping, before, "a left click still toggles it");
+}
+
+/// The row shows the scope, agrees with the Window menu's check, says so, and hides it again.
+#[test]
+fn the_row_toggles_the_scope_and_the_window_menu_agrees() {
+    let mut h = edit_panel();
+    for expect in [true, false] {
+        let at = center(&h, "histogram");
+        click(&mut h, at, PointerButton::Secondary);
+        let row = center(&h, ROW);
+        click(&mut h, row, PointerButton::Primary);
+        assert_eq!(h.app.ui.scope.is_some(), expect);
+        assert_eq!(crate::panels::scopes::command_checked(&h.app.ui, "view.vectorscope"), Some(expect), "the Window menu agrees");
+        let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.contains("Vectorscope"), "the choice is announced: {toast:?}");
+        h.settle(SETTLE);
+        assert_eq!(widget(&h, "vectorscope").is_some(), expect);
+    }
+}
+
+/// From the keyboard: Shift+F10 on the focused histogram opens the menu; Escape closes it and the focus is back.
+#[test]
+fn shift_f10_opens_the_menu_and_escape_returns_the_focus() {
+    let mut h = edit_panel();
+    focus_histogram(&mut h);
+    let id = histogram_id(&h);
+    key(&mut h, Key::F10, Modifiers::SHIFT);
+    assert!(menu_open(&h), "Shift+F10 opens the scope menu");
+    key(&mut h, Key::Escape, Modifiers::NONE);
+    assert!(!menu_open(&h));
+    assert_eq!(focused(&h), Some(id), "the focus is back on the histogram");
+}
+
+/// The scope shows whether or not the histogram itself is hidden.
+#[test]
+fn the_scope_shows_with_the_histogram_hidden() {
+    let mut h = edit_panel();
+    h.app.ui.histogram = false;
+    let r = h.request("engine.execute", json!({"command": "view.vectorscope", "params": {"show": true}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(widget(&h, "vectorscope").is_some());
+}
