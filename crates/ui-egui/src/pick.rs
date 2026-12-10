@@ -74,6 +74,9 @@ pub struct Pending {
     key: &'static str,
     kind: PickKind,
     rx: Receiver<Vec<String>>,
+    /// The library open when the dialog was asked for ([`lightcraft_engine::Session::library_generation`]): photo
+    /// ids in `params` are numbered per library, so in another one they name other photos.
+    library: u64,
 }
 
 /// How a command's request for a path was answered.
@@ -105,7 +108,8 @@ pub fn ask(
         let kind = request.kind;
         match start(request) {
             Ok(rx) => {
-                app.pending_picks.push(Pending { command: command.to_string(), params: params.clone(), key, kind, rx });
+                let library = app.session.library_generation();
+                app.pending_picks.push(Pending { command: command.to_string(), params: params.clone(), key, kind, rx, library });
                 return Picked::Later;
             }
             Err(e) => log::warn!("{command}: no background file dialog ({e}); asking on the UI thread"),
@@ -151,6 +155,11 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     app.pending_picks = waiting;
     for (p, paths) in answered {
+        // photos named by id when the dialog opened: in a library opened since, those numbers are other photos
+        if p.params.get("ids").is_some() && p.library != app.session.library_generation() {
+            app.toast_error(ctx, crate::i18n::tr("Another library was opened while the dialog was up: nothing was done").to_string());
+            continue;
+        }
         let params = with_answer(&p.params, p.key, p.kind, &paths);
         match app.run(&p.command, params) {
             Ok(r) => {
