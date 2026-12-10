@@ -118,6 +118,13 @@ impl Headless {
         if cancelled {
             return Err("cancelled".into());
         }
+        // a batch where every photo failed is no success, however many photos it reports (issue #5413)
+        if files.len() > 1 && files.iter().all(|f| f.get("error").is_some()) {
+            let (file, error) = (files[0]["file"].as_str().unwrap_or_default(), files[0]["error"].as_str().unwrap_or_default());
+            // (most errors already start with the file)
+            let first = if error.contains(file) { error.to_string() } else { format!("{file}: {error}") };
+            return Err(format!("every photo of the export failed ({}); the first: {first}", files.len()));
+        }
         // Keep top-level fields for successful exports (back-compat), but don't promote a per-file error.
         let mut out = files.first().filter(|file| file.get("error").is_none()).cloned().unwrap_or_else(|| json!({}));
         if let Some(photos) = after.run(&files, false) {
