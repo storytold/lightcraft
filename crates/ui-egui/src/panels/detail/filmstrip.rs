@@ -71,7 +71,8 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
     if grip.hovered() || grip.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
-    if grip.dragged() {
+    // only the primary button resizes, as only it drags a photo from the strip
+    if grip.dragged_by(egui::PointerButton::Primary) {
         app.ui.film_height = crate::state::film_height(r.height() - grip.drag_delta().y, view_h);
     }
     if grip.double_clicked() {

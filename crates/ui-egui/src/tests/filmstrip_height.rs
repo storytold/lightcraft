@@ -79,6 +79,27 @@ fn dragging_the_filmstrips_top_edge_makes_it_and_its_thumbnails_bigger() {
     assert!((widget(&h, "filmstrip").height() - strip0.height()).abs() < 0.5);
 }
 
+/// Only the primary button resizes the strip: a right or middle button drag on its top edge leaves the height alone.
+#[test]
+fn only_the_primary_button_drags_the_filmstrips_top_edge() {
+    let mut h = loupe();
+    let edge = widget(&h, "filmstripResize");
+    for button in [egui::PointerButton::Secondary, egui::PointerButton::Middle] {
+        let (a, b) = (edge.center(), edge.center() - egui::vec2(0.0, 100.0));
+        let m = egui::Modifiers::NONE;
+        h.app.synthetic.push(egui::Event::PointerMoved(a));
+        h.app.synthetic.push(egui::Event::PointerButton { pos: a, button, pressed: true, modifiers: m });
+        for i in 1..=10 {
+            h.app.synthetic.push(egui::Event::PointerMoved(a + (b - a) * (i as f32 / 10.0)));
+        }
+        h.app.synthetic.push(egui::Event::PointerButton { pos: b, button, pressed: false, modifiers: m });
+        h.settle(SETTLE);
+        assert_eq!(h.app.ui.film_height, FILM_HEIGHT_MIN, "a {button:?} drag left the height alone");
+    }
+    drag_edge(&mut h, -100.0);
+    assert!(h.app.ui.film_height > FILM_HEIGHT_MIN, "the primary button drags it");
+}
+
 /// A taller filmstrip's thumbnails are drawn bigger, so it asks for bigger pictures of them: they stay sharp
 /// instead of the usual-size picture stretched.
 #[test]
