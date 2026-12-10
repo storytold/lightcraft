@@ -9,6 +9,70 @@
 
 ## Unreleased
 
+### The tool strip's buttons no longer overlap in a short window
+- In a short window or at a large interface zoom, Keywords and Info on the right-hand tool strip were drawn over More
+  and History & Activity, and More could disappear under the Keywords icon. When there isn't room for both groups,
+  Keywords and Info now follow More and the strip scrolls, so every button stays whole and clickable (issue #4711).
+
+### Synchronize Folder after resizing or removing a face box
+- Resizing or removing a face box the detector found, or undoing that, no longer lets Synchronize Folder act on an
+  older scan of the folder: what it does now matches what a fresh scan shows (issue #5160). A manual Detect Faces on
+  a photo of the folder also makes the saved scan out of date, so Synchronize Folder scans the folder again; faces
+  found in the background still leave it current.
+
+### Show in File Manager selects the photos on Linux
+- On Linux, **Show in File Manager** now selects the photo, or every selected photo, in a file manager that offers
+  the freedesktop `FileManager1` service, instead of opening only its folder. Without that service the active photo's
+  folder opens, as before; when the selected photos are in several folders, a message says how many of them that
+  folder doesn't show.
+- The window no longer freezes while the file manager starts or stays open: Show in File Manager, Help ▸ Open Log
+  Folder and **Show in File Manager** on a sidebar folder now run in the background. A sidebar folder now opens itself,
+  not the folder above it. When the folder opener fails within a moment of starting, an error says so; a failure
+  after that is not reported (issue #4652, #4658).
+
+### Setting for how face regions in files are drawn
+- Settings ▸ Import has a new "Face regions in files are drawn on" choice. Some applications draw their face boxes on
+  the photo as stored, before its orientation turns it, but don't say so in a way LightCraft can tell from the box
+  size, so the faces landed beside the people on rotated photos. Choose "The photo as stored, before it is turned"
+  to turn those boxes by the file's orientation; the default still tells from the region size. It applies to photos
+  imported or read again with Read Metadata from File afterwards (`library.xmpPreferences` `regionFrame`, issue #4935).
+
+### Export warns when {album} has no album
+- A Subfolder with `{album}` is left empty while the library isn't showing an album, or when the album's name has
+  nothing usable in a folder name. When `{album}` is all there is, the files go straight into the export folder (with
+  Same folder as original photo, into each original's folder); with other parts (`deliveries/{album}`) the rest of the
+  subfolder still applies. The Export dialog now says so under the field, Export with Previous and Export with Preset
+  say so when the export ends, and `app.export` returns a `warning` (issue #5182).
+
+### Apple ProRAW no longer opens far too dark
+- Apple ProRAW photos you add now start with Profile ▸ Camera local tone mapping on, so they open looking as the
+  iPhone shows them. Apple's tone curve in these files is made to work together with the camera's local tone map;
+  with the map off, the curve alone closed the shadows and midtones, and recent iPhones' ProRAW (JPEG XL compressed)
+  opened about 1.5 stops too dark. Lightroom's default look for ProRAW applies the map as well. Photos already in
+  your library keep their settings: turn the option on in the Profile panel.
+
+### Rights metadata per export
+- Exports from the command line, automation and saved presets can set the creator, copyright notice and status, usage
+  terms and copyright URL written into the files, for a client delivery or a publication's credit, without changing the
+  library (issue #5067). An Original export leaves the copied file's embedded metadata as it is and writes the
+  override only to its XMP sidecar. The creator also feeds the `{creator}` file-name token, and a TIFF
+  carries the override in its XMP only, not in the Artist and Copyright tags.
+
+### A second 6, 7, 8 or 9 takes the colour label off
+- Pressing a colour label key again takes the label off, as in Lightroom: 6 on a red photo clears its label. Photo
+  ▸ Set Color Label does the same for the colour the photo has. With several photos selected, the active photo
+  decides, as the Info panel's colour circles do. Shift+6 to Shift+9 still set the label and go on (issue #3081).
+
+### Delete in Recently Deleted deletes permanently
+- In Recently Deleted, the Delete key deletes the selected photos permanently, as Photo ▸ Delete Permanently does.
+  It used to ask to move them to Recently Deleted, where they already were, and then do nothing. The files stay on
+  disk, and Undo brings the photos back (issue #4425).
+
+### Albums sort by capture date again
+- An album sorted by Capture Date, with no filter on, listed its photos in the order they were added to the album, and
+  descending only reversed that. It now lists them by capture date, as All Photos, folders and smart albums do
+  (issues #4411 and #5143).
+
 ### AI agents in the open window
 - While the open LightCraft window accepts agents, an AI app's plain `lightcraft-cli mcp` works in it by itself: no
   port, token or flag to configure. A window started with `--control PORT` keeps that port open for the whole run,
@@ -31,6 +95,29 @@
   other photos whose camera JPEG can't be followed do: a partial look when it fits, else the camera's measured colour,
   or a neutral starting colour for a camera without one. The ILCE-7M3 frames that showed it now render smooth, though
   darker and cooler than their camera JPEG. Thumbnails and smart previews of affected raws are redrawn.
+
+### Lens profiles are no longer looked up again at every start
+- Opening a library ran "Looking up lens profiles" over the same raws every time, reading every file again (minutes
+  on a large library on a network share), for photos it had already looked up (issue #3767). The quick check that
+  picks the photos only asks whether the lens database knows the lens by name, while the lookup itself is stricter:
+  a Nikon DSLR raw names only its lens's range ("50.0 mm f/1.8"), which matches some maker's profile by name, but its
+  file gets only a profile named exactly by that range. Such a photo found nothing and was picked again at the next
+  start. A lookup that found nothing is now remembered with the database it used, so the photo is read again only
+  when the database changes (a download or update), when Enable Lens Corrections is ticked on it, when an agent asks
+  for every photo (`library.refreshLensProfiles` with `all`), or when its file changed or was replaced (Reload from
+  Disk, relinking, Find Missing Photos, Locate Folder, Convert to DNG).
+- The catalog format is now version 16 (`Photo.lens_checked`, `Op::SetLensChecked`). Once this version has opened a
+  library, older versions refuse it, as with every format change.
+
+### Renaming one photo of a pair no longer gives it the other's metadata
+- When two photos in the library share a name apart from the extension (a raw and its JPEG, or `IMG_0001.jpg` and
+  `IMG_0001.tif`), Rename Photos and Move to Folder now move the shared `IMG_0001.xmp` only with the photo it belongs
+  to. A photo whose same-named sibling is not in the library still copies the shared sidecar, leaving the sibling's. Renaming or
+  moving the other photo used to put a copy of that sidecar under its new name, and renaming the owner left a copy
+  behind; either way one photo later read the other's rating, metadata and edits. Undo and redo do the same
+  (issue #4713). Renaming a photo to a name whose shared sidecar another photo in the library comes first for (a raw
+  of that name, or else the file whose name sorts first) keeps its edits under its own `<file>.xmp` name rather than
+  in that photo's sidecar.
 
 ### Skip the update check at startup
 - In Stable, turn off **Check for updates at start** under Settings ▸ General ▸ Startup. Use
@@ -65,13 +152,35 @@
   three quarters, where it used to cover 90 % and more, and a slow stroke covers the same as a fast one (issue #4045).
   New photos (and Reset) get it; photos you already edited keep their brushes until Photo ▸ Update to Current Process.
 
+### The White Balance Selector picks the spot you click on a corrected photo
+- With lens or perspective correction on, the White Balance Selector read the photo's colour at another spot than the
+  one under the pointer: the correction moves pixels, and the click wasn't moved back with them. Near the edges of a
+  strongly corrected photo that was often the colour next to the one you clicked. It now samples the pixel you click.
+
 ## 2026-12-01
+
+### LUT profiles move with their library
+- A library moved or restored to another folder lost its imported LUT profiles without a word: they were still listed
+  and set on their photos, but every render came out as if no profile were set. They are now found in the moved
+  library's Profiles folder, as camera profiles already were. A LUT profile whose file is gone stays in the list, and
+  choosing it says the file is missing instead of quietly rendering with no profile (#4902).
 
 ### A new preset no longer takes another preset's place
 - Create Preset could give a new preset the id of one already in the list once a preset had been deleted. The two
   then acted as one, and the second was lost when the library was opened again. A new preset now always gets an id
   of its own, and a library whose preset file already holds two presets with one id keeps both when it opens, the
   second under a new id (#4903).
+
+### Importing a LUT profile again keeps the one there is
+- Importing a `.cube` profile that was already imported added it a second time, with a second copy in the library's
+  Profiles folder and a second entry of the same name in the profile browser. The same LUT (same profile name, group
+  and table) now returns the profile already there, as camera profiles do; a changed table under the same name is
+  still imported as a new profile (#4901).
+
+### Print shows the photo with its latest edits
+- The Print dialog's page could show a photo as it was before its latest edits, for example still in colour after
+  switching it to black and white in Develop, when no grid or filmstrip had shown the photo since. The page now
+  updates each photo to its current edits, as the grid does; the printed PDF was already right (#4849).
 
 ## 2026-10-31
 
