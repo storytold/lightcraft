@@ -207,22 +207,28 @@ fn edit_list(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, can: bo
     for (i, a) in custom.iter().enumerate() {
         ui.horizontal(|ui| {
             ui.label(&a.name);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let run = |app: &mut LightcraftApp, ui: &egui::Ui, command: &str, params: serde_json::Value| {
-                    if can && let Err(e) = app.run(command, params) {
-                        app.toast_error(ui.ctx(), e);
-                    }
-                };
-                if text_button(ui, &format!("cropAspectDelete-{i}"), "Delete", false).clicked() {
-                    run(app, ui, "crop.customAspect.delete", json!({"name": a.name}));
+            let run = |app: &mut LightcraftApp, ui: &egui::Ui, command: &str, params: serde_json::Value| {
+                if can && let Err(e) = app.run(command, params) {
+                    app.toast_error(ui.ctx(), e);
                 }
-                if i < last && text_button(ui, &format!("cropAspectDown-{i}"), "↓", false).clicked() {
-                    run(app, ui, "crop.customAspect.move", json!({"name": a.name, "to": i + 1}));
-                }
-                if i > 0 && text_button(ui, &format!("cropAspectUp-{i}"), "↑", false).clicked() {
-                    run(app, ui, "crop.customAspect.move", json!({"name": a.name, "to": i - 1}));
-                }
-            });
+            };
+            // at the row's right end, but added left to right so Tab reaches them in the order they are read
+            let buttons: Vec<&str> = [(i > 0).then_some("↑"), (i < last).then_some("↓"), Some("Delete")].into_iter().flatten().collect();
+            let gap = ui.spacing().item_spacing.x;
+            let width: f32 = buttons.iter().map(|b| crate::widgets::text_button_size(ui, b) + gap).sum::<f32>() - gap;
+            let room = ui.available_width() - width;
+            if room.is_finite() && room > 0.0 {
+                ui.add_space(room);
+            }
+            if i > 0 && text_button(ui, &format!("cropAspectUp-{i}"), "↑", false).clicked() {
+                run(app, ui, "crop.customAspect.move", json!({"name": a.name, "to": i - 1}));
+            }
+            if i < last && text_button(ui, &format!("cropAspectDown-{i}"), "↓", false).clicked() {
+                run(app, ui, "crop.customAspect.move", json!({"name": a.name, "to": i + 1}));
+            }
+            if text_button(ui, &format!("cropAspectDelete-{i}"), "Delete", false).clicked() {
+                run(app, ui, "crop.customAspect.delete", json!({"name": a.name}));
+            }
         });
     }
 }

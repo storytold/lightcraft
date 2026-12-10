@@ -584,3 +584,29 @@ fn crop_aspect_keyboard_saves_a_named_ratio_and_edits_the_list() {
     assert!(saved(&f).is_empty(), "deleted from the keyboard");
     assert!(f.menu_open(), "editing the list keeps the menu open");
 }
+
+/// Issue #1854: an Edit List row's ↑, ↓ and Delete stay at the row's right end and are reached by Tab in the order they
+/// are read, left to right, one row after another.
+#[test]
+fn crop_aspect_edit_list_tabs_in_reading_order() {
+    let mut f = Fixture::new(Presentation::AspectLeaf);
+    for name in ["Portrait", "Story"] {
+        f.app.run("crop.customAspect.save", json!({"name": name, "aspect": [4, 5]})).unwrap();
+    }
+    f.frame(vec![]);
+    f.tab_to(OPEN);
+    f.key(Key::Enter);
+    f.tab_to("button:cropAspectEdit");
+    f.key(Key::Enter);
+    let focused = |f: &Fixture, id: &str| craft::ui::runtime::focus::focused_rec(&f.ctx).is_some_and(|r| r.stop.id == f.hit(id).id);
+    f.tab_to("button:cropAspectDown-0");
+    for next in ["button:cropAspectDelete-0", "button:cropAspectUp-1", "button:cropAspectDelete-1"] {
+        f.key(Key::Tab);
+        assert!(focused(&f, next), "Tab after the previous button reaches {next}");
+    }
+    let rect = |f: &Fixture, id: &str| f.hit(id).interact_rect;
+    assert!(rect(&f, "button:cropAspectDown-0").right() <= rect(&f, "button:cropAspectDelete-0").left());
+    assert!(rect(&f, "button:cropAspectUp-1").right() <= rect(&f, "button:cropAspectDelete-1").left());
+    assert_eq!(rect(&f, "button:cropAspectDelete-0").right(), rect(&f, "button:cropAspectDelete-1").right(), "Delete ends each row");
+    assert_eq!(rect(&f, "button:cropAspectDown-0").right(), rect(&f, "button:cropAspectUp-1").right(), "beside Delete in each row");
+}
