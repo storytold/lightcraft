@@ -750,6 +750,7 @@ pub fn glow_field(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<Arc<g
         let bottom = w.y.saturating_add(w.h).saturating_add(halo).min(*fh);
         PixelWindow { x, y, w: right.saturating_sub(x), h: bottom.saturating_sub(y) }
     };
+    let whole = PixelWindow { x: 0, y: 0, w: *fw, h: *fh };
     let mut tiles = Vec::new();
     for y in (0..*fh).step_by(GLOW_TILE) {
         for x in (0..*fw).step_by(GLOW_TILE) {
@@ -757,13 +758,11 @@ pub fn glow_field(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<Arc<g
             // grown back through the stages, last first: lens blur and colour NR, luminance NR,
             // what spots read, defringe
             let after_lin = grown(reads_after_lin(s, *fw, *fh, p.px_per_long, p.detail_scale, t), lum_halo);
-            // (a spot whose source is too far for a window reads the whole frame)
-            let spot_reads =
-                spots::window_for_reads_checked(s, full, *fw, *fh, p.px_per_long, after_lin).unwrap_or(PixelWindow { x: 0, y: 0, w: *fw, h: *fh });
-            let reads = grown(spot_reads, defringe_halo);
-            tiles.push((t, reads));
+            tiles.push(spots::window_for_reads_checked(s, full, *fw, *fh, p.px_per_long, after_lin).map(|r| (t, grown(r, defringe_halo))));
         }
     }
+    // a spot whose source is too far for a tile: the whole frame, once, as one tile
+    let tiles: Vec<(PixelWindow, PixelWindow)> = tiles.into_iter().collect::<Option<_>>().unwrap_or_else(|| vec![(whole, whole)]);
     for batch in tiles.chunks(GLOW_TILE_BATCH) {
         let grown: Vec<PixelWindow> = batch.iter().map(|(_, g)| *g).collect();
         let sampled = full.sample_windows(src, *fw, *fh, &grown);
