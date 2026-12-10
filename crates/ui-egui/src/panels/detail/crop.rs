@@ -81,8 +81,9 @@ pub(super) fn crop_overlay(
     // darken outside the crop: around the rotated box in Photoshop; in Lightroom around the
     // axis-aligned one, over the turned photo only (not the empty canvas past its edges)
     let quad = flipped_corners(&pts, frame.flip_h, frame.flip_v);
-    if pts.len() == 4 {
-        let color = Color32::from_black_alpha(150);
+    if pts.len() == 4 && app.ui.crop_mask_opacity > 0 {
+        let alpha = ((u16::from(app.ui.crop_mask_opacity) * 255 + 50) / 100) as u8;
+        let color = Color32::from_black_alpha(alpha);
         if lr {
             let c = map.rect.center();
             let xf = Affine::rotate_about(display_angle(angle, frame.flip_h, frame.flip_v).to_radians(), Point::new(f64::from(c.x), f64::from(c.y)));
