@@ -16,6 +16,7 @@
 use lightcraft_develop::{DevelopSettings, Process, Spot, SpotMode};
 use lightcraft_geom::Point;
 use lightcraft_raster::Rgb32f;
+use std::sync::Mutex;
 
 use crate::geometry::Frame;
 
@@ -164,7 +165,38 @@ pub fn pick_source(
     spot: &Spot,
     avoid: Option<Point>,
 ) -> Option<Point> {
+    pick_in_frame(src, &crate::frame_for(src, info, s, true), spot, avoid)
+}
+
+/// Whether a render picks `spot`'s source itself: its source is automatic (`None`) and its mode
+/// reads one (Fill rebuilds the spot from its surroundings and ignores the offset).
+pub fn picks_source(spot: &Spot) -> bool {
+    spot.source_offset.is_none() && spot.mode != SpotMode::Fill
+}
+
+/// [`pick_source`] without `avoid`, remembered for recent (source, framing, spot) triples. A
+/// zoomed view renders a window, which takes every automatic source from the whole frame, and it
+/// renders again several times a second while a brush paints or a slider moves.
+pub fn pick_source_cached(src: &Rgb32f, info: &crate::SourceInfo, s: &lightcraft_develop::DevelopSettings, spot: &Spot) -> Option<Point> {
+    static CACHE: Mutex<Vec<(u64, Option<Point>)>> = Mutex::new(Vec::new());
     let frame = crate::frame_for(src, info, s, true);
+    let key = crate::hash_of((crate::optics::fingerprint(src), format!("{frame:?}"), format!("{spot:?}")));
+    if let Ok(c) = CACHE.lock()
+        && let Some((_, v)) = c.iter().find(|(k, _)| *k == key)
+    {
+        return *v;
+    }
+    let v = pick_in_frame(src, &frame, spot, None);
+    if let Ok(mut c) = CACHE.lock() {
+        c.push((key, v));
+        if c.len() > 256 {
+            c.remove(0);
+        }
+    }
+    v
+}
+
+fn pick_in_frame(src: &Rgb32f, frame: &Frame, spot: &Spot, avoid: Option<Point>) -> Option<Point> {
     let (w, h) = frame.fit(512, 512);
     if w == 0 || h == 0 {
         return None;
