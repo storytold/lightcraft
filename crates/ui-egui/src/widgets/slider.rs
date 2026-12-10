@@ -79,7 +79,7 @@ pub(crate) fn slider_short(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled:
     if !real(ui) {
         return SliderOut::default();
     }
-    summarize(&shown.out.events, value)
+    summarize(&shown.events, value)
 }
 
 /// [`slider`], its state kept apart per `salt` (the photo it edits).

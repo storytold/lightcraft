@@ -20,14 +20,17 @@ fn mixer_row(id: &str, short: &str) -> (Vec<String>, Vec<(egui::accesskit::Role,
         });
         out.textures_delta.clear();
         let _ = super::take_registry(&ctx);
-        painted = out
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
-                _ => None,
-            })
-            .collect();
+        // (a settled row is replayed: its shapes come in a PaintChunk)
+        fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+                egui::Shape::PaintChunk(chunk) => chunk.iter().for_each(|clipped| texts(&clipped.shape, out)),
+                _ => {}
+            }
+        }
+        painted.clear();
+        out.shapes.iter().for_each(|s| texts(&s.shape, &mut painted));
         if let Some(update) = out.platform_output.accesskit_update.take() {
             names = update.nodes.iter().filter_map(|(_, n)| n.label().map(|l| (n.role(), l.to_string()))).collect();
         }
