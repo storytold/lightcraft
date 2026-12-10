@@ -104,8 +104,11 @@ fn a_loaded_track_is_drawn_and_the_map_fits_it_and_the_menu_picks_a_track() {
     assert!(widget(&h, "map:tracklog:info").is_some(), "the menu shows the time range");
     assert!(widget(&h, "map:tracklog:track:1").is_some());
     click(&mut h, "map:tracklog:track:1");
-    let t = state(&mut h)["trackLog"].clone();
-    assert_eq!(t["active"], 1, "{t}");
+    let s = state(&mut h);
+    assert_eq!(s["trackLog"]["active"], 1, "{s}");
+    // and the map fits Ride (47–47.1, 8–8.1), not the whole log it showed before
+    let (lat, lon) = (s["lat"].as_f64().unwrap(), s["lon"].as_f64().unwrap());
+    assert!((46.95..47.15).contains(&lat) && (7.95..8.15).contains(&lon), "{lat} {lon}");
     // Clear from the menu
     click(&mut h, "map:tracklog");
     click(&mut h, "map:tracklog:clear");
