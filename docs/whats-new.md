@@ -11,8 +11,9 @@
 
 ### Exports wait their turn
 - Starting an export while another is still running no longer fails with "an export is already running": the new
-  one waits in the activity list (the bell) as "Waiting to export…" and starts as soon as the one before it ends.
-  ✕ on a waiting export drops it. Each export uses the photos as they were when you asked for it (issue #2965).
+  one waits under Activity (the bell at the top) as "Waiting to export" and starts as soon as the one before it ends.
+  One that adds to Apple Photos also waits while another import holds Photos. ✕ on a waiting export drops it. Each
+  export uses the photos as they were when you asked for it (issue #2965).
 
 ### The tool strip's buttons no longer overlap in a short window
 - In a short window or at a large interface zoom, Keywords and Info on the right-hand tool strip were drawn over More
