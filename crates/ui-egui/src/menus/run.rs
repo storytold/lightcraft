@@ -115,8 +115,29 @@ fn add_face_box(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     let (w, h) = (f64::from(photo.width.max(1)), f64::from(photo.height.max(1)));
     let side = w.min(h) / 5.0;
     let (bw, bh) = (side / w, side / h);
+    // in the middle, or, when a face box is already there (one added and not yet moved), stepped down and to the
+    // right, round within the photo, to the first spot no face box has: `faces.add` refuses a second face with the
+    // same box
+    let taken = |x: f64, y: f64| {
+        let near = |a: f64, b: f64| (a - b).abs() <= 1e-6;
+        photo.meta.regions.iter().any(|r| {
+            r.kind == lightcraft_meta::RegionKind::Face
+                && near(r.rect.x0, x)
+                && near(r.rect.y0, y)
+                && near(r.rect.x1, x + bw)
+                && near(r.rect.y1, y + bh)
+        })
+    };
+    let (x0, y0) = (0.5 - bw / 2.0, 0.5 - bh / 2.0);
+    let (x, y) = (0..64u32)
+        .map(|k| {
+            let k = f64::from(k);
+            ((x0 + k * bw / 4.0).rem_euclid((1.0 - bw).max(f64::EPSILON)), (y0 + k * bh / 4.0).rem_euclid((1.0 - bh).max(f64::EPSILON)))
+        })
+        .find(|&(x, y)| !taken(x, y))
+        .unwrap_or((x0, y0));
     // add first: a refused box leaves the selection as it was
-    let r = app.session.execute("faces.add", &json!({"id": id.0, "rect": [0.5 - bw / 2.0, 0.5 - bh / 2.0, bw, bh]})).map_err(|e| e.to_string())?;
+    let r = app.session.execute("faces.add", &json!({"id": id.0, "rect": [x, y, bw, bh]})).map_err(|e| e.to_string())?;
     let index = r.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()).ok_or_else(|| format!("{C}: no index"))?;
     if app.session.active() != Some(id)
         && let Err(e) = app.run("library.select", json!({"ids": [id.0], "active": id.0}))

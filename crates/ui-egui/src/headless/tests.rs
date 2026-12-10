@@ -740,6 +740,27 @@ fn loupe_without_face_boxes() -> (Headless, lightcraft_catalog::PhotoId) {
     (h, id)
 }
 
+/// Add Face Box again before the last box is moved: each new box goes where no face box is, since `faces.add`
+/// refuses a face whose box another face has, and the newest one is the one waiting to be placed.
+#[test]
+fn adding_face_boxes_in_a_row_puts_each_in_a_spot_of_its_own() {
+    let (mut h, id) = loupe_without_face_boxes();
+    let t = Duration::from_secs(10);
+    for n in 1..=3 {
+        let r = h.request("engine.execute", json!({"command": "photo.addFaceBox", "params": {}}), t);
+        assert_eq!(r["ok"], true, "box {n}: {r}");
+        assert_eq!(h.app.ui.placing_face.map(|p| p.index), Some(n - 1));
+    }
+    let boxes: Vec<_> = h.app.session.catalog.photo(id).unwrap().meta.regions.iter().map(|r| r.rect).collect();
+    assert_eq!(boxes.len(), 3);
+    for (i, a) in boxes.iter().enumerate() {
+        assert!(0.0 <= a.x0 && a.x0 < a.x1 && a.x1 <= 1.0 && 0.0 <= a.y0 && a.y0 < a.y1 && a.y1 <= 1.0, "{a:?}");
+        for b in &boxes[i + 1..] {
+            assert!((a.x0 - b.x0).abs() > 1e-6 || (a.y0 - b.y0).abs() > 1e-6, "{a:?} and {b:?} are the same box");
+        }
+    }
+}
+
 /// A face the detector missed: Add Face Box puts a box inside the photo, shown with the face boxes on, and no name
 /// box opens until the box has been put on a face.
 #[test]
