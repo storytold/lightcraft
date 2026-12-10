@@ -391,3 +391,33 @@ fn a_name_picked_on_one_photo_stays_after_another_photo_is_cropped() {
     assert!(!shows(&h, crate::i18n::tr("Original")));
     assert!(!shows(&h, "Client A"));
 }
+
+/// A photo cropped again to a remembered ratio chosen without a name loses the name picked on it earlier: after
+/// picking Client B on one photo, applying the same shape unnamed on another photo, then resetting the first photo's
+/// crop and cropping it to the remembered ratio, its button shows that ratio's own label.
+#[test]
+fn a_photo_cropped_to_an_unnamed_remembered_ratio_drops_its_old_name() {
+    let mut h = crop_panel();
+    let first = h.app.session.active().expect("a photo");
+    let shape = |h: &Headless, id: lightcraft_catalog::PhotoId| h.app.session.catalog.photo(id).map(|p| (p.width, p.height)).unwrap();
+    let (w, hh) = shape(&h, first);
+    let second = h.app.session.catalog.photos().map(|p| p.id).find(|&id| id != first).expect("a second photo");
+    exec(&mut h, "crop.customAspect.save", json!({"name": "Client A", "aspect": [w, hh]}));
+    exec(&mut h, "crop.customAspect.save", json!({"name": "Client B", "aspect": [w, hh]}));
+    let shows = |h: &Headless, text: &str| h.view.shapes.iter().any(|c| matches!(&c.shape, egui::epaint::Shape::Text(t) if t.galley.text() == text));
+    open_menu(&mut h);
+    click(&mut h, "button:cropAspectSaved-1");
+    h.settle(SETTLE);
+    assert!(shows(&h, "Client B"));
+    exec(&mut h, "library.select", json!({"ids": [second.0]}));
+    h.settle(SETTLE);
+    let r = h.app.run("crop.aspect", json!({"aspect": [w, hh]}));
+    assert!(r.is_ok(), "{r:?}");
+    exec(&mut h, "library.select", json!({"ids": [first.0]}));
+    exec(&mut h, "crop.reset", json!({}));
+    h.settle(SETTLE);
+    h.app.apply_crop_preview();
+    h.settle(SETTLE);
+    assert!(h.app.session.develop_of(first).is_some_and(|d| d.crop != lightcraft_develop::Crop::default()), "the remembered ratio was applied");
+    assert!(!shows(&h, "Client B"), "nobody picked Client B for this crop");
+}

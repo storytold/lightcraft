@@ -476,12 +476,13 @@ impl LightcraftApp {
     }
 
     /// The remembered ratio was just applied to the active photo: the saved ratio picked with it by name names that
-    /// photo's crop too. The photos it was picked on keep it.
+    /// photo's crop too, and with no name a name picked there earlier goes. The photos it was picked on keep it.
     fn picked_aspect_follows_to_active(&mut self) {
-        if let Some(active) = self.session.active()
-            && let Some(name) = self.ui.crop_aspect_picked_last.clone()
-        {
-            self.ui.crop_aspect_picked.insert(active, name);
+        if let Some(active) = self.session.active() {
+            match self.ui.crop_aspect_picked_last.clone() {
+                Some(name) => self.ui.crop_aspect_picked.insert(active, name),
+                None => self.ui.crop_aspect_picked.remove(&active),
+            };
         }
     }
 
