@@ -926,10 +926,10 @@ fn a_guessed_memory_never_refuses_a_merge() {
 }
 
 /// A raw with a default crop much smaller than its active area (an in-camera aspect or crop mode)
-/// demosaics the whole active area, then crops it, unless it is a Bayer mosaic without an
-/// `OpcodeList3` (`lightcraft_raw::RawImage::develop`): its decode is counted at least the
-/// demosaiced active area (12 bytes a pixel) beside its frame, not just its picture. A preview's
-/// (bilinear) decode always demosaics the whole area.
+/// demosaics the whole active area, then crops it (`lightcraft_raw::RawImage::develop`, a Bayer
+/// mosaic too): its decode is counted at least the demosaiced active area (12 bytes a pixel)
+/// beside its frame, not just its picture. A preview's (bilinear) decode always demosaics the
+/// whole area.
 #[test]
 fn a_small_crop_of_a_large_sensor_is_counted_with_its_whole_demosaic() {
     use crate::merge::{PhotoSize, holds};
@@ -939,7 +939,7 @@ fn a_small_crop_of_a_large_sensor_is_counted_with_its_whole_demosaic() {
     let windowed = PhotoSize { whole: false, ..whole };
     let (frame, demosaic) = (6e6 * 12.0, sensor as f64 * 12.0);
     assert!(whole.decoding(None, false) >= demosaic + frame, "{}", whole.decoding(None, false));
-    assert_eq!(whole.decoding(None, false) - windowed.decoding(None, false), demosaic, "a Bayer AHD decode demosaics just its crop");
+    assert_eq!(whole.decoding(None, false) - windowed.decoding(None, false), demosaic, "a decode of just its crop holds less");
     assert!(windowed.decoding(Some(1024), true) >= demosaic + frame, "a preview demosaics all of it");
     // two of them: planned from the catalog they fit in 600 MB; with the header read before the
     // decode the whole demosaic (288 MB a photo, ~654 MB at the second decode) doesn't
@@ -951,6 +951,9 @@ fn a_small_crop_of_a_large_sensor_is_counted_with_its_whole_demosaic() {
     let header = PhotoSize::from_header(&dng).unwrap();
     assert_eq!((header.width, header.height, header.active, header.whole), (480, 320, 480 * 320, true), "{header:?}");
     assert_eq!(header.decoding(None, false), PhotoSize { whole: false, ..header }.decoding(None, false));
+    // a Bayer mosaic without an `OpcodeList3` demosaics its whole active area too
+    let bayer = PhotoSize::from_header(&crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    assert!(bayer.whole, "{bayer:?}");
 }
 
 /// A JPEG XL the catalog has no size for is sized from its headers before the merge decodes it

@@ -57,9 +57,8 @@ pub struct PhotoSize {
     /// demosaic all of them, however small its default crop ([`PhotoSize::whole`]). Its pixels for
     /// anything else, and until the header is read for a raw the catalog has.
     pub active: u64,
-    /// A full-size decode demosaics the whole active area, then crops it (an `OpcodeList3` beyond
-    /// lens corrections, or a mosaic that isn't Bayer or several samples a pixel): only a Bayer
-    /// mosaic without one demosaics just its default crop. A preview's decode always does.
+    /// A full-size decode demosaics the whole active area, then crops it: every raw's does
+    /// (`lightcraft_raw::RawImage::develop`). A preview's decode always does.
     pub whole: bool,
 }
 
@@ -81,11 +80,9 @@ impl PhotoSize {
             let size = PhotoSize::new(u32::try_from(w).ok()?, u32::try_from(h).ok()?, file)?;
             let sensor = (info.width as u64).saturating_mul(info.height as u64).saturating_mul(info.cpp.max(1) as u64);
             let active = (info.active_area.width as u64).saturating_mul(info.active_area.height as u64);
-            // as `lightcraft_raw::RawImage::develop` decides (the merge drops lens corrections first)
-            let windowed = info.cpp == 1
-                && info.cfa.as_ref().is_some_and(lightcraft_raw::Cfa::is_bayer)
-                && info.opcodes.list3.iter().all(lightcraft_raw::opcodes::Opcode::is_lens_correction);
-            return Some(PhotoSize { samples: size.samples.max(sensor), active: size.active.max(active), whole: !windowed, ..size });
+            // `lightcraft_raw::RawImage::develop` demosaics the whole active area of every raw, then
+            // crops it (no Bayer AHD window of the default crop alone since it moved to craft-develop)
+            return Some(PhotoSize { samples: size.samples.max(sensor), active: size.active.max(active), whole: true, ..size });
         }
         match lightcraft_codecs::sniff(bytes)? {
             Format::Jpeg | Format::Png | Format::Tiff | Format::WebP | Format::Psd | Format::Heif | Format::Gif | Format::Bmp | Format::Jxl => {}
