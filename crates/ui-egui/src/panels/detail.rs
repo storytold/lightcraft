@@ -469,7 +469,9 @@ fn face_boxes(
         }
         Some(RegionEdit::Name(index, name)) => {
             app.ui.name_edit = None;
-            let _ = app.run("faces.setName", json!({"id": id.0, "index": index, "name": name}));
+            if let Err(e) = app.run("faces.setName", json!({"id": id.0, "index": index, "name": name})) {
+                app.toast_error(ui.ctx(), e);
+            }
         }
         Some(RegionEdit::Resize(index, r)) => {
             let _ = app.run("photo.setRegion", json!({"id": id.0, "index": index, "rect": {"x0": r.x0, "y0": r.y0, "x1": r.x1, "y1": r.y1}}));

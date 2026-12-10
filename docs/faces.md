@@ -242,8 +242,9 @@ turned on before one is, and turns itself off when the last recogniser is remove
 the background, what each face in your library looks like to the model, and uses the faces you have already named to
 suggest names for the ones you have not:
 
-- An unnamed face with a good match gets a dim label such as **Jane Doe?** in the loupe. Click it and the name box opens
-  with the guess filled in; Enter confirms. Any other unnamed face shows **Add name** when you point at it. Clicking a name
+- An unnamed face with a good match gets a dim label such as **Jane Doe?** in the loupe. Click the ✓ beside it to name the
+  face with the guess in one step (one undo step); click the label itself and the name box opens with the guess filled
+  in, to change it before Enter confirms. Any other unnamed face shows **Add name** when you point at it. Clicking a name
   lets you change it, and clearing the box removes it. Typing completes from the people you have already named.
 - **Nothing is ever named for you.** A suggestion is only a label until you confirm it, and a suggestion appears only when
   the match is strong *and* clearly ahead of the next person: it is better to leave a face unnamed than to name it wrongly.
