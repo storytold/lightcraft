@@ -1594,54 +1594,54 @@ mod region_drag_tests {
         crate::theme::install_fonts(&ctx);
         crate::theme::apply(&ctx);
         let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0));
-        // a small box, and a taller one over its label whose own invitation would go where the small one's is
-        let boxes: Vec<(lightcraft_geom::Rect, Rect)> =
-            [Rect::from_min_max(pos2(100.0, 200.0), pos2(124.0, 224.0)), Rect::from_min_max(pos2(90.0, 180.0), pos2(134.0, 230.0))]
-                .into_iter()
+        // the labels of these screen boxes, with the pointer where it is (nameless faces on a 100 × 100 photo)
+        let labels_of = |screen: &[Rect], pointer: Option<Pos2>| -> Vec<Rect> {
+            let boxes: Vec<(lightcraft_geom::Rect, Rect)> = screen
+                .iter()
                 .map(|s| {
                     let n = |v: f32| f64::from(v) / 400.0;
-                    (lightcraft_geom::Rect { x0: n(s.left()), y0: n(s.top()), x1: n(s.right()), y1: n(s.bottom()) }, s)
+                    (lightcraft_geom::Rect { x0: n(s.left()), y0: n(s.top()), x1: n(s.right()), y1: n(s.bottom()) }, *s)
                 })
                 .collect();
-        let mut photo = lightcraft_catalog::Photo::new(
-            lightcraft_catalog::PhotoId(1),
-            lightcraft_catalog::Source::Demo { scene: 0 },
-            "a.jpg",
-            "JPEG",
-            100,
-            100,
-            "2026-10-01T00:00:00",
-        );
-        photo.meta.regions = boxes
-            .iter()
-            .map(|(rect, _)| lightcraft_meta::Region { rect: *rect, kind: lightcraft_meta::RegionKind::Face, name: None, description: None })
-            .collect();
-        let mut shown = Vec::new();
-        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(canvas), ..Default::default() }, |ui| {
-            let regions = RegionContext {
-                photo: &photo,
-                orient: lightcraft_geom::Orientation::Normal,
-                hints: None,
-                people: &[],
-                setup: crate::panels::faces::Setup::Running,
-                movable: true,
-            };
-            // the pointer on the first box's label, which lies inside the second box
-            let probe = layout_labels(&ui.painter_at(canvas), &regions, &boxes, (false, None), canvas, (vec2(14.0, 7.0), 5.0));
-            let pointer = probe[0].as_ref().map(|l| pos2(l.rect.center().x, l.rect.bottom() - 3.0));
-            let labels = layout_labels(&ui.painter_at(canvas), &regions, &boxes, (false, pointer), canvas, (vec2(14.0, 7.0), 5.0));
-            shown = labels
-                .iter()
-                .zip(&boxes)
-                .filter_map(|(l, (_, b))| l.as_ref().filter(|l| invitation_shown(*b, l.rect, pointer)).map(|l| l.rect))
-                .collect();
-            assert!(
-                pointer.is_some_and(|h| boxes[1].1.contains(h) && !boxes[0].1.expand(3.0).contains(h)),
-                "the pointer is on the first label, in the second box"
+            let mut photo = lightcraft_catalog::Photo::new(
+                lightcraft_catalog::PhotoId(1),
+                lightcraft_catalog::Source::Demo { scene: 0 },
+                "a.jpg",
+                "JPEG",
+                100,
+                100,
+                "2026-10-01T00:00:00",
             );
-        });
-        output.textures_delta.clear();
-        assert_eq!(shown.len(), 2, "both invitations show");
+            photo.meta.regions = boxes
+                .iter()
+                .map(|(rect, _)| lightcraft_meta::Region { rect: *rect, kind: lightcraft_meta::RegionKind::Face, name: None, description: None })
+                .collect();
+            let mut rects = Vec::new();
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(canvas), ..Default::default() }, |ui| {
+                let regions = RegionContext {
+                    photo: &photo,
+                    orient: lightcraft_geom::Orientation::Normal,
+                    hints: None,
+                    people: &[],
+                    setup: crate::panels::faces::Setup::Running,
+                    movable: true,
+                };
+                let labels = layout_labels(&ui.painter_at(canvas), &regions, &boxes, (false, pointer), canvas, (vec2(14.0, 7.0), 5.0));
+                rects = labels.iter().filter_map(|l| l.as_ref().map(|l| l.rect)).collect();
+            });
+            output.textures_delta.clear();
+            rects
+        };
+        // a small box A, and where its invitation goes
+        let a = Rect::from_min_max(pos2(100.0, 200.0), pos2(124.0, 224.0));
+        let label_a = labels_of(&[a], None)[0];
+        // a large box B that starts just above A's label's bottom edge, so the pointer on the foot of A's label is in
+        // B (and not near A), and whose own invitation, above it, would lie over A's label
+        let b = Rect::from_min_max(pos2(a.center().x - 50.0, label_a.bottom() - 6.0), pos2(a.center().x + 50.0, label_a.bottom() + 64.0));
+        let pointer = pos2(label_a.center().x, label_a.bottom() - 2.0);
+        assert!(b.contains(pointer) && !a.expand(3.0).contains(pointer), "the pointer is on A's label, in B and not near A");
+        let shown = labels_of(&[a, b], Some(pointer));
+        assert_eq!(shown[0], label_a, "A's invitation is where it was");
         assert!(!shown[0].intersects(shown[1]), "{shown:?}");
     }
 
