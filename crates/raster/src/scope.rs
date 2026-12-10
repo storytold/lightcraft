@@ -18,7 +18,7 @@ pub fn luma(rgb: [u8; 3]) -> f32 {
 
 /// BT.709 Cb and Cr of an sRGB-encoded colour (0..=255 per channel), each in about -0.6..0.6.
 pub fn chroma(rgb: [u8; 3]) -> [f32; 2] {
-    let [r, g, b] = rgb.map(|c| f32::from(c) / 255.0);
+    let [r, _, b] = rgb.map(|c| f32::from(c) / 255.0);
     let y = luma(rgb);
     [(b - y) / 1.8556, (r - y) / 1.5748]
 }
