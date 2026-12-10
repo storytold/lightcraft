@@ -13,7 +13,9 @@
 //! failed, as `ci`'s test step does (`--no-fail-fast`). `--doc` runs the doctests after them. With `LIGHTCRAFT_NEXTEST=1` (and
 //! cargo-nextest installed) the binaries run under `cargo nextest run` instead, as in `ci`.
 //!
-//! `ci --quick` runs the changed packages' tests through the same functions ([`selected`]).
+//! `ci --quick` runs the changed packages' tests through the same functions ([`selected`]), and
+//! `ci --shard` and `shard-map` build and start test binaries through [`build`] and
+//! [`binary_command`] too.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -102,6 +104,9 @@ pub fn packages(metadata: &serde_json::Value, only: &BTreeSet<String>) -> Result
 /// A test binary cargo built: its package, the package's manifest and the executable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Binary {
+    /// `<package>/<kind>/<target>`, e.g. `lightcraft-ui-egui/lib/lightcraft_ui_egui`: the shard
+    /// map's key (shard.rs)
+    pub key: String,
     pub package: String,
     pub manifest: String,
     pub exe: String,
@@ -124,8 +129,10 @@ pub fn binaries(stdout: &str, packages: &BTreeMap<String, Package>) -> Vec<Binar
         .filter(|msg| msg["reason"] == "compiler-artifact" && msg["profile"]["test"] == true)
         .filter_map(|msg| {
             let (exe, manifest) = (msg["executable"].as_str()?, msg["manifest_path"].as_str()?);
-            let package = packages.get(manifest)?;
-            Some(Binary { package: package.name.clone(), manifest: manifest.to_owned(), exe: exe.to_owned() })
+            let package = &packages.get(manifest)?.name;
+            let kind = msg["target"]["kind"][0].as_str().unwrap_or("?");
+            let target = msg["target"]["name"].as_str().unwrap_or("?");
+            Some(Binary { key: format!("{package}/{kind}/{target}"), package: package.clone(), manifest: manifest.to_owned(), exe: exe.to_owned() })
         })
         .collect();
     found.sort_by(|a, b| (&a.package, &a.exe).cmp(&(&b.package, &b.exe)));
@@ -133,13 +140,15 @@ pub fn binaries(stdout: &str, packages: &BTreeMap<String, Package>) -> Vec<Binar
     found
 }
 
-/// Build every workspace test target once and return the test binaries of `packages`. Building
-/// with `-p` instead would resolve features per selection: different artifacts from `ci`'s
-/// workspace build, so it would recompile ~130 crates.
-pub fn build(packages: &BTreeMap<String, Package>, whole_workspace: bool) -> Result<Vec<Binary>, String> {
+/// Build every workspace test target once and return the test binaries of `packages`, the log
+/// line saying what runs `then`. Building with `-p` instead would resolve features per selection:
+/// different artifacts from `ci`'s workspace build, so it would recompile ~130 crates.
+pub fn build(packages: &BTreeMap<String, Package>, then: Option<&str>) -> Result<Vec<Binary>, String> {
     let what = "cargo test --workspace --no-run --lib --bins --tests";
-    let then = if whole_workspace { "every test binary".to_owned() } else { format!("the test binaries of {}", names(packages.values())) };
-    eprintln!("$ {what} (then {then})");
+    match then {
+        Some(then) => eprintln!("$ {what} (then {then})"),
+        None => eprintln!("$ {what}"),
+    }
     let out = super::cargo()
         .args(crate::ci::with_test_targets(&["test", "--workspace", "--no-run", "--message-format=json-render-diagnostics"]))
         .stderr(std::process::Stdio::inherit())
@@ -161,18 +170,19 @@ pub enum Caps {
     /// `cargo xtask test`: all of CI's caps ([`super::apply_ci_caps`]), so `RUST_TEST_THREADS` is
     /// the RAM-aware `min(build jobs by available RAM, 4)` that `ci`'s cargo runs get.
     Ci,
-    /// `ci --quick`: only `RUST_TEST_THREADS = min(CPUs, 4)`, its default before `test` existed.
+    /// `ci --quick`, `ci --shard` and `shard-map`: only `RUST_TEST_THREADS = min(CPUs, 4)`, their
+    /// default before `test` existed.
     QuickCi,
 }
 
-/// Run one test binary as `cargo test` would (from its package's directory, with its
-/// `CARGO_MANIFEST_DIR` and `CARGO_PKG_NAME`) under `caps`, with `args`; skips the tests record
-/// go to `skip_log`. The one place `test` and `ci --quick` start a test binary and wait for it.
-/// The error says how it ended: its exit status, the signal that killed it, or why it didn't start.
-pub fn run_binary(root: &Path, binary: &Binary, args: &[&str], skip_log: Option<&Path>, caps: Caps) -> Result<(), String> {
+/// The command that runs a test binary as `cargo test` would (from its package's directory, with
+/// its `CARGO_MANIFEST_DIR` and `CARGO_PKG_NAME`) under `caps`; skips the tests record go to
+/// `skip_log`. Every test binary xtask starts itself (`test`, `ci --quick`, `ci --shard`,
+/// `shard-map`) starts from it.
+pub fn binary_command(root: &Path, binary: &Binary, skip_log: Option<&Path>, caps: Caps) -> Command {
     let dir = Path::new(&binary.manifest).parent().unwrap_or(root);
     let mut c = Command::new(&binary.exe);
-    c.current_dir(dir).env("CARGO_MANIFEST_DIR", dir).env("CARGO_PKG_NAME", &binary.package).args(args);
+    c.current_dir(dir).env("CARGO_MANIFEST_DIR", dir).env("CARGO_PKG_NAME", &binary.package);
     if let Some(log) = skip_log {
         c.env(crate::ci_report::SKIP_LOG_ENV, log);
     }
@@ -185,6 +195,15 @@ pub fn run_binary(root: &Path, binary: &Binary, args: &[&str], skip_log: Option<
             }
         }
     }
+    c
+}
+
+/// Run one test binary ([`binary_command`]) with `args` and wait for it. The one place `test` and
+/// `ci --quick` run a test binary. The error says how it ended: its exit status, the signal that
+/// killed it, or why it didn't start.
+pub fn run_binary(root: &Path, binary: &Binary, args: &[&str], skip_log: Option<&Path>, caps: Caps) -> Result<(), String> {
+    let mut c = binary_command(root, binary, skip_log, caps);
+    c.args(args);
     let shown = std::iter::once(binary.label()).chain(args.iter().map(|a| (*a).to_owned())).collect::<Vec<_>>().join(" ");
     eprintln!("$ {shown}");
     let status = c.status().map_err(|e| format!("failed to start: {e}"))?;
@@ -235,7 +254,7 @@ pub fn run_all(binaries: &[Binary], keep_going: bool, mut run_one: impl FnMut(&B
 /// Doctests are left to the full `ci`.
 pub fn selected(root: &Path, packages: &BTreeSet<String>, skip_log: &Path) -> Result<(), String> {
     let packages = self::packages(&super::metadata()?, packages)?;
-    let binaries = build(&packages, false)?;
+    let binaries = build(&packages, Some(&format!("the test binaries of {}", names(packages.values()))))?;
     if binaries.is_empty() {
         println!("no test binaries in {}", names(packages.values()));
         return Ok(());
@@ -351,7 +370,9 @@ pub fn run(raw: &[&str]) -> Result<(), String> {
             failed.push(("cargo nextest run".to_owned(), e));
         }
     } else {
-        let binaries = build(&packages, args.packages.is_empty())?;
+        let then =
+            if args.packages.is_empty() { "every test binary".to_owned() } else { format!("the test binaries of {}", names(packages.values())) };
+        let binaries = build(&packages, Some(&then))?;
         if binaries.is_empty() {
             println!("no test binaries in {}", names(packages.values()));
         }
@@ -449,21 +470,30 @@ mod tests {
     fn finds_the_test_binaries_of_the_selected_packages() {
         let sel = packages(&metadata(), &["a".to_owned()].into()).unwrap();
         let stdout = [
-            r#"{"reason":"compiler-artifact","profile":{"test":true},"manifest_path":"/w/a/Cargo.toml","executable":"/t/debug/deps/it-2"}"#,
+            r#"{"reason":"compiler-artifact","profile":{"test":true},"manifest_path":"/w/a/Cargo.toml","executable":"/t/debug/deps/it-2","target":{"kind":["test"],"name":"it"}}"#,
             r#"{"reason":"compiler-artifact","profile":{"test":false},"manifest_path":"/w/a/Cargo.toml","executable":null}"#,
             r#"{"reason":"compiler-artifact","profile":{"test":true},"manifest_path":"/w/b/Cargo.toml","executable":"/t/debug/deps/b-1"}"#,
             r#"{"reason":"build-finished","success":true}"#,
             "not json",
-            r#"{"reason":"compiler-artifact","profile":{"test":true},"manifest_path":"/w/a/Cargo.toml","executable":"/t/debug/deps/a-1"}"#,
+            r#"{"reason":"compiler-artifact","profile":{"test":true},"manifest_path":"/w/a/Cargo.toml","executable":"/t/debug/deps/a-1","target":{"kind":["lib"],"name":"a"}}"#,
         ]
         .join("\n");
         let found = binaries(&stdout, &sel);
         assert_eq!(found.iter().map(Binary::label).collect::<Vec<_>>(), ["a (a-1)", "a (it-2)"]);
+        assert_eq!(found.iter().map(|b| b.key.as_str()).collect::<Vec<_>>(), ["a/lib/a", "a/test/it"], "the shard map's keys");
         assert_eq!(found.first().map(|b| b.manifest.as_str()), Some("/w/a/Cargo.toml"));
     }
 
     fn bins(names: &[&str]) -> Vec<Binary> {
-        names.iter().map(|n| Binary { package: (*n).to_owned(), manifest: format!("/w/{n}/Cargo.toml"), exe: format!("/t/{n}-0") }).collect()
+        names
+            .iter()
+            .map(|n| Binary {
+                key: format!("{n}/test/{n}"),
+                package: (*n).to_owned(),
+                manifest: format!("/w/{n}/Cargo.toml"),
+                exe: format!("/t/{n}-0"),
+            })
+            .collect()
     }
 
     #[test]
@@ -547,7 +577,12 @@ mod tests {
 
     #[test]
     fn a_binary_that_cannot_start_reports_why() {
-        let missing = Binary { package: "a".into(), manifest: "/nonexistent/a/Cargo.toml".into(), exe: "/nonexistent/a/target/a-0".into() };
+        let missing = Binary {
+            key: "a/test/a".into(),
+            package: "a".into(),
+            manifest: "/nonexistent/a/Cargo.toml".into(),
+            exe: "/nonexistent/a/target/a-0".into(),
+        };
         let err = run_binary(Path::new("/nonexistent"), &missing, &[], None, Caps::QuickCi).unwrap_err();
         assert!(err.starts_with("failed to start:"), "{err}");
     }
@@ -555,7 +590,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_failing_binary_reports_its_exit_status() {
-        let binary = Binary { package: "sh".into(), manifest: "/Cargo.toml".into(), exe: "/bin/sh".into() };
+        let binary = Binary { key: "sh/bin/sh".into(), package: "sh".into(), manifest: "/Cargo.toml".into(), exe: "/bin/sh".into() };
         let err = run_binary(Path::new("/"), &binary, &["-c", "exit 3"], None, Caps::QuickCi).unwrap_err();
         assert_eq!(err, "exit status: 3");
         let err = run_binary(Path::new("/"), &binary, &["-c", "kill -9 $$"], None, Caps::QuickCi).unwrap_err();
