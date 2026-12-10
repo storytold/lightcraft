@@ -153,8 +153,9 @@ pub fn field(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, m: &mut M
             m.search_error = None;
             m.search_pin = None;
         }
-        // the focus went elsewhere, not to the list: the list closes
-        Some(Ending::Away) if !ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| list.contains(p)) => {
+        // a click elsewhere closes the list; Tab keeps it, so keyboard focus can reach its results (the
+        // same Away ending)
+        Some(Ending::Away) if !ui.input(|i| i.key_pressed(egui::Key::Tab) || i.pointer.interact_pos().is_some_and(|p| list.contains(p))) => {
             m.search_hits.clear();
             m.search_error = None;
         }

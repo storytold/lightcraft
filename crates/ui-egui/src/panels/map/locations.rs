@@ -192,13 +192,45 @@ fn radius_text(metres: f64, unit: &str) -> String {
 /// Points of indent per folder level.
 const INDENT: f32 = 14.0;
 
+/// The folders whose photos are all selected, found from the locations' ids in one pass (no id list is
+/// kept per folder). A folder holds a photo when any location in it (at any depth) does.
+fn folders_all_selected(
+    locations: &[SavedLocation],
+    folders: &[LocationFolder],
+    held: &HashMap<u64, Vec<u64>>,
+    selected: &HashSet<u64>,
+) -> HashSet<u64> {
+    let parent: HashMap<u64, Option<u64>> = folders.iter().map(|f| (f.id, f.parent)).collect();
+    // per folder: holds a photo, holds one not selected
+    let mut seen: HashMap<u64, (bool, bool)> = HashMap::new();
+    for l in locations {
+        let ids = held.get(&l.id).map_or(&[][..], Vec::as_slice);
+        if ids.is_empty() {
+            continue;
+        }
+        let unselected = ids.iter().any(|id| !selected.contains(id));
+        let mut at = l.folder;
+        // (a loop, or a folder that is missing, ends the walk)
+        for _ in 0..=folders.len() {
+            let Some(f) = at else { break };
+            let e = seen.entry(f).or_default();
+            e.0 = true;
+            e.1 |= unselected;
+            at = parent.get(&f).copied().flatten();
+        }
+    }
+    seen.into_iter().filter(|(_, (any, unselected))| *any && !*unselected).map(|(f, _)| f).collect()
+}
+
 /// What the list draws from: the saved locations and folders, and the photos in view inside each.
 struct Tree<'a> {
     locations: &'a [SavedLocation],
     folders: &'a [LocationFolder],
-    /// photos in view inside each location, and inside each folder (every location in it), by id
+    /// photos in view inside each location, by id; and how many each folder holds
     held: &'a HashMap<u64, Vec<u64>>,
-    held_folders: &'a HashMap<u64, Vec<u64>>,
+    held_folders: &'a HashMap<u64, usize>,
+    /// the folders whose photos are all selected (see [`folders_all_selected`])
+    folder_all: &'a HashSet<u64>,
     selected: &'a HashSet<u64>,
     t: &'a Tokens,
     /// Photos are carried from the filmstrip: a location row takes them (its centre becomes theirs).
@@ -312,9 +344,8 @@ impl Tree<'_> {
 
     /// The checkbox selecting `inside` (ticked when all of it is selected), named after the row's
     /// `name` for screen readers: `Some(ticked)` when clicked.
-    fn checkbox(&self, ui: &mut egui::Ui, widget: String, name: &str, inside: &[u64]) -> Option<bool> {
-        let mut all = !inside.is_empty() && inside.iter().all(|id| self.selected.contains(id));
-        let cb = ui.add_enabled(!inside.is_empty(), egui::Checkbox::without_text(&mut all));
+    fn checkbox(&self, ui: &mut egui::Ui, widget: String, name: &str, enabled: bool, mut all: bool) -> Option<bool> {
+        let cb = ui.add_enabled(enabled, egui::Checkbox::without_text(&mut all));
         cb.widget_info(|| {
             egui::WidgetInfo::selected(egui::Role::CheckBox, cb.enabled(), all, crate::i18n::tr_format!("Select the photos in “{name}”", name = name))
         });
@@ -330,7 +361,8 @@ impl Tree<'_> {
     }
 
     fn folder_row(&self, ui: &mut egui::Ui, m: &mut MapUi, f: &LocationFolder, depth: usize, ask: &mut Option<Ask>) {
-        let inside: &[u64] = self.held_folders.get(&f.id).map_or(&[], Vec::as_slice);
+        let count = self.held_folders.get(&f.id).copied().unwrap_or(0);
+        let all = self.folder_all.contains(&f.id);
         let row = ui.horizontal(|ui| {
             ui.add_space(6.0 + INDENT * depth as f32);
             let toggle = crate::widgets::icon_button(
@@ -345,7 +377,7 @@ impl Tree<'_> {
             if toggle.clicked() {
                 *ask = Some(Ask::Folder(f.id, "open", json!(!f.open)));
             }
-            if let Some(all) = self.checkbox(ui, format!("map:folder:check:{}", f.id), &f.name, inside) {
+            if let Some(all) = self.checkbox(ui, format!("map:folder:check:{}", f.id), &f.name, count > 0, all) {
                 *ask = Some(Ask::Folder(f.id, if all { "select" } else { "deselect" }, Value::Null));
             }
             let (icon, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
@@ -379,7 +411,7 @@ impl Tree<'_> {
                     ui.close();
                 }
             });
-            self.count(ui, inside.len());
+            self.count(ui, count);
         });
         // a row dropped on a folder goes into it (a folder into itself: the model refuses)
         if let Some(p) = row.response.dnd_release_payload::<Moving>() {
@@ -410,7 +442,13 @@ impl Tree<'_> {
         ui.horizontal(|ui| {
             // (past a folder's disclosure button, so the checkboxes of a level line up)
             ui.add_space(6.0 + INDENT * depth as f32 + 16.0 + ui.spacing().item_spacing.x);
-            if let Some(all) = self.checkbox(ui, format!("map:location:check:{}", l.id), &l.name, inside) {
+            if let Some(all) = self.checkbox(
+                ui,
+                format!("map:location:check:{}", l.id),
+                &l.name,
+                !inside.is_empty(),
+                !inside.is_empty() && inside.iter().all(|id| self.selected.contains(id)),
+            ) {
                 *ask = Some(Ask::Location(l.id, if all { "select" } else { "deselect" }, Value::Null));
             }
             if let Some((id, text)) = m.renaming.as_mut()
@@ -528,7 +566,11 @@ impl Tree<'_> {
                 }
             });
             match done {
-                Some(true) => *ask = Some(Ask::Location(l.id, "setRadius", json!(text))),
+                // kept as the draft: a refused value stays in the editor to correct (a success closes it)
+                Some(true) => {
+                    m.editing_radius = Some((id, text.clone()));
+                    *ask = Some(Ask::Location(l.id, "setRadius", json!(text)));
+                }
                 Some(false) => m.editing_radius = None,
                 None => m.editing_radius = Some((id, text)),
             }
@@ -663,12 +705,12 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
         // overlapping locations hold many ids; keep counts and find the ids on a click if that shows up
         let index = lightcraft_engine::locations::PositionIndex::new(app.map_points.points.iter().map(|p| (p.id, Some((p.pos.lat, p.pos.lon)))));
         let inside: HashMap<u64, Vec<u64>> = saved.list().iter().map(|l| (l.id, index.inside(&l.circle()))).collect();
-        let folders: HashMap<u64, Vec<u64>> = saved
+        let folders: HashMap<u64, usize> = saved
             .folders()
             .iter()
             .map(|f| {
                 let union: HashSet<u64> = saved.locations_in(f.id).iter().filter_map(|l| inside.get(&l.id)).flatten().copied().collect();
-                (f.id, union.into_iter().collect())
+                (f.id, union.len())
             })
             .collect();
         app.map_points.inside = Some((revision, inside));
@@ -677,11 +719,14 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
     let locations = app.session.map.locations.list().to_vec();
     let folders = app.session.map.locations.folders().to_vec();
     let none = HashMap::new();
+    let held = app.map_points.inside.as_ref().map_or(&none, |(_, h)| h);
+    let folder_all = folders_all_selected(&locations, &folders, held, &selected);
     let tree = Tree {
         locations: &locations,
         folders: &folders,
-        held: app.map_points.inside.as_ref().map_or(&none, |(_, h)| h),
+        held,
         held_folders: &app.map_points.folder_inside,
+        folder_all: &folder_all,
         selected: &selected,
         t: &t,
         carrying: app.ui.dragging_photos.is_some(),
@@ -883,7 +928,15 @@ fn act(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, view: (&mut 
                     Ok(Value::Null)
                 }
                 None => Err(crate::i18n::tr("The radius is a number").to_string()),
-                Some(r) => app.run("map.location.update", json!({"id": id, "radius": r * metres_per(unit)})).inspect(|_| m.editing_radius = None),
+                Some(r) => {
+                    let metres = r * metres_per(unit);
+                    // a value too large for the metres overflows to infinity: refused here, not sent as null
+                    if metres.is_finite() {
+                        app.run("map.location.update", json!({"id": id, "radius": metres})).inspect(|_| m.editing_radius = None)
+                    } else {
+                        Err(crate::i18n::tr("The radius is out of range").to_string())
+                    }
+                }
             }
         }
         "private" => app.run("map.location.update", json!({"id": id, "private": v})),
@@ -928,6 +981,30 @@ pub fn state(app: &LightcraftApp) -> Value {
 mod tests {
     use super::*;
 
+    /// A folder's checkbox is ticked only when every photo in it, at any depth, is selected.
+    #[test]
+    fn a_folder_is_all_selected_only_when_every_photo_in_it_is() {
+        let folders = [
+            LocationFolder { id: 1, name: "Trips".into(), parent: None, open: true },
+            LocationFolder { id: 2, name: "Inner".into(), parent: Some(1), open: true },
+        ];
+        let loc = |id: u64, folder: u64| SavedLocation {
+            id,
+            name: format!("L{id}"),
+            lat: 1.0,
+            lon: 1.0,
+            radius: 100.0,
+            private: false,
+            folder: Some(folder),
+        };
+        let locations = [loc(10, 1), loc(11, 2)];
+        let held = HashMap::from([(10, vec![7]), (11, vec![8, 9])]);
+        let all = folders_all_selected(&locations, &folders, &held, &HashSet::from([7, 8, 9]));
+        assert!(all.contains(&1) && all.contains(&2));
+        let some = folders_all_selected(&locations, &folders, &held, &HashSet::from([7, 8]));
+        assert!(!some.contains(&1) && !some.contains(&2));
+    }
+
     /// A screen reader tells the rows' checkboxes apart by the folder or location they select.
     #[test]
     fn row_checkboxes_are_named_after_their_row() {
@@ -935,7 +1012,7 @@ mod tests {
         ctx.enable_accesskit();
         let folders = [LocationFolder { id: 1, name: "Trips".into(), parent: None, open: true }];
         let locations = [SavedLocation { id: 2, name: "Home".into(), lat: 1.0, lon: 1.0, radius: 100.0, private: false, folder: Some(1) }];
-        let (held, held_folders) = (HashMap::from([(2, vec![7])]), HashMap::from([(1, vec![7])]));
+        let (held, held_folders) = (HashMap::from([(2, vec![7])]), HashMap::from([(1, 1usize)]));
         let selected = HashSet::new();
         let t = Tokens::get(&ctx);
         let tree = Tree {
@@ -943,6 +1020,7 @@ mod tests {
             folders: &folders,
             held: &held,
             held_folders: &held_folders,
+            folder_all: &HashSet::new(),
             selected: &selected,
             t: &t,
             carrying: false,

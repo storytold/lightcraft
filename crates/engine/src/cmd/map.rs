@@ -11,7 +11,7 @@ use lightcraft_geom::LatLon;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, f64_req, has_selection};
-use crate::locations::{FolderChange, LocationChange, LocationFolder, PositionIndex, SavedLocation};
+use crate::locations::{FolderChange, LocationChange, LocationFolder, PositionIndex, SavedLocation, SavedLocations};
 use crate::map::{LocationFilter, TileSource, cache};
 use crate::{EngineError, Result, Session};
 
@@ -322,23 +322,31 @@ fn folder_with_counts(s: &Session, f: &LocationFolder, library: &PositionIndex, 
 /// tested once: a folder's photos are its own locations' plus its subfolders', merged deepest first.
 fn folder_counts(s: &Session, idx: &PositionIndex) -> HashMap<u64, usize> {
     let saved = &s.map.locations;
-    let mut sets: HashMap<u64, HashSet<u64>> = HashMap::new();
-    for l in saved.list() {
-        if let Some(f) = l.folder {
-            sets.entry(f).or_default().extend(idx.inside(&l.circle()));
+    let mut kids: HashMap<u64, Vec<u64>> = HashMap::new();
+    for f in saved.folders() {
+        if let Some(p) = f.parent {
+            kids.entry(p).or_default().push(f.id);
         }
     }
-    let mut order: Vec<&LocationFolder> = saved.folders().iter().collect();
-    order.sort_by_key(|f| std::cmp::Reverse(saved.depth(f.id).unwrap_or(0)));
     let mut counts = HashMap::new();
-    for f in order {
-        let set = sets.remove(&f.id).unwrap_or_default();
-        counts.insert(f.id, set.len());
-        if let Some(p) = f.parent {
-            sets.entry(p).or_default().extend(set);
-        }
+    for root in saved.folders().iter().filter(|f| f.parent.is_none()) {
+        folder_set(root.id, saved, idx, &kids, &mut counts);
     }
     counts
+}
+
+/// The photos of folder `id` in its own locations and its subfolders', each once. A subfolder's set
+/// is merged into its parent's and released, so only the folders on the way down are held at once.
+fn folder_set(id: u64, saved: &SavedLocations, idx: &PositionIndex, kids: &HashMap<u64, Vec<u64>>, counts: &mut HashMap<u64, usize>) -> HashSet<u64> {
+    let mut set: HashSet<u64> = HashSet::new();
+    for l in saved.list().iter().filter(|l| l.folder == Some(id)) {
+        set.extend(idx.inside(&l.circle()));
+    }
+    for &kid in kids.get(&id).into_iter().flatten() {
+        set.extend(folder_set(kid, saved, idx, kids, counts));
+    }
+    counts.insert(id, set.len());
+    set
 }
 
 fn locations(s: &mut Session, _: &Value) -> Result<Value> {

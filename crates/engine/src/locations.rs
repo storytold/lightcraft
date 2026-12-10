@@ -175,7 +175,8 @@ pub(crate) struct LocationsFile {
     /// The highest id given out so far (0 in files of older builds).
     #[serde(rename = "lastId")]
     pub last_id: u64,
-    pub folders: Vec<Value>,
+    /// Any JSON; not an array (a damaged file) is one dropped entry, the locations are kept.
+    pub folders: Value,
     /// The highest folder id given out so far (0 in files of older builds).
     #[serde(rename = "lastFolderId")]
     pub last_folder_id: u64,
@@ -437,7 +438,15 @@ impl SavedLocations {
         let mut dropped = 0usize;
         let mut folders: Vec<LocationFolder> = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        for mut v in file.folders {
+        let items = match file.folders {
+            Value::Array(items) => items,
+            Value::Null => Vec::new(),
+            _ => {
+                dropped += 1;
+                Vec::new()
+            }
+        };
+        for mut v in items {
             let bad_link = drop_bad_link(&mut v, "parent");
             let ok = serde_json::from_value::<LocationFolder>(v).ok().and_then(|mut f| {
                 f.name = check_name(&f.name).ok()?;
@@ -846,5 +855,20 @@ mod tests {
         let (s, dropped) = SavedLocations::load(file, 0);
         assert_eq!((s.len(), s.folders().len(), dropped), (1, 0, 0));
         assert_eq!(s.get(1).and_then(|l| l.folder), None);
+    }
+
+    /// A folders value that isn't a list costs only itself: the private location stays, and the file
+    /// is marked incomplete so its exports stay protected.
+    #[test]
+    fn a_damaged_folders_value_keeps_the_locations() {
+        let file: LocationsFile = serde_json::from_value(json!({
+            "version": 1,
+            "locations": [{"id": 1, "name": "Home", "lat": 48.85, "lon": 2.35, "radius": 500.0, "private": true}],
+            "folders": "oops"
+        }))
+        .unwrap();
+        let (s, dropped) = SavedLocations::load(file, 0);
+        assert_eq!(s.len(), 1);
+        assert!(dropped > 0 && s.is_incomplete());
     }
 }

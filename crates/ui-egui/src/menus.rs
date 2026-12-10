@@ -43,7 +43,8 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
             .active()
             .and_then(|id| app.session.catalog.photo(id))
             .is_some_and(|ph| lightcraft_catalog::rules::valid_gps(ph.meta.gps).is_some()),
-        "map.pasteCoordinates" => app.ui.map.copied_gps.is_some() && !app.session.selection.ids.is_empty(),
+        // the selection, or the active photo when nothing is selected (what the command falls back to)
+        "map.pasteCoordinates" => app.ui.map.copied_gps.is_some() && (!app.session.selection.ids.is_empty() || app.session.active().is_some()),
         "panel.map" | "map.navigator" | "map.filterBar" | "map.legend" | "map.lock" => true,
         s if s.starts_with("panel.") || s.starts_with("tool.") || s.starts_with("section.") => app.session.active().is_some() || s == "panel.close",
         "app.export" | "dialog.export" | "dialog.createPreset" | "dialog.rename" | "dialog.captureTime" | "dialog.copySettings" => {

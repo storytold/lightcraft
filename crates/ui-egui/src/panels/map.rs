@@ -84,9 +84,10 @@ pub struct Points {
     /// locations' revision they were found for: found again only when the points (a new
     /// [`Points`]) or the locations change, not every frame.
     inside: Option<(u64, std::collections::HashMap<u64, Vec<u64>>)>,
-    /// Each location folder's photos among [`Points::points`] (every location inside it, at any
-    /// depth, each photo once), found with [`Points::inside`] for the same revision.
-    folder_inside: std::collections::HashMap<u64, Vec<u64>>,
+    /// How many of [`Points::points`] each location folder holds (every location inside it, at any
+    /// depth, each photo once), found with [`Points::inside`] for the same revision. Only the count is
+    /// kept: the list works out a folder's checkbox from its locations.
+    folder_inside: std::collections::HashMap<u64, usize>,
 }
 
 /// The current list's points (recomputed only when the list changed).
@@ -736,18 +737,27 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let pointer = ui.input(|i| i.pointer.hover_pos());
     let focused_ids = focused.as_ref().map(|(ids, _)| ids.clone());
     let focused = focused.filter(|(ids, _)| loupe_shown.is_none_or(|a| !ids.contains(&a)));
-    let pin_card = match (&hovered, focused) {
-        (Some(ids), _) => app.map_drawn.pins.iter().find(|p| &p.ids == ids).map(|p| (ids.clone(), p.at)),
-        // where the focused copy is (the world repeats at low zoom)
-        (None, focused) => focused,
+    // the pointer's pin, then a card held or kept under the pointer, then the keyboard focus's copy
+    // (where it is: the world repeats at low zoom)
+    let (pointer_card, focus_card) = match &hovered {
+        Some(ids) => (app.map_drawn.pins.iter().find(|p| &p.ids == ids).map(|p| (ids.clone(), p.at)), None),
+        None => (None, focused),
     };
     // kept only while its pin is still drawn (pins hidden, or the photos' GPS removed: it closes), where it is now
     let kept = map_ui
         .hover_card
         .as_ref()
         .filter(|c| c.held || pointer.is_some_and(|p| c.keep.contains(p)))
-        .and_then(|c| app.map_drawn.pins.iter().find(|p| p.ids == c.ids).map(|p| (c.ids.clone(), p.at)));
-    map_ui.hover_card = match pin_card.or(kept).filter(|_| !carrying && map_ui.pin_drag.is_none()) {
+        // the copy nearest where the card was (the world repeats at low zoom, and a focused copy may be the one shown)
+        .and_then(|c| {
+            app.map_drawn
+                .pins
+                .iter()
+                .filter(|p| p.ids == c.ids)
+                .map(|p| (c.ids.clone(), p.at))
+                .reduce(|a, b| if (b.1 - c.at).length_sq() < (a.1 - c.at).length_sq() { b } else { a })
+        });
+    map_ui.hover_card = match pointer_card.or(kept).or(focus_card).filter(|_| !carrying && map_ui.pin_drag.is_none()) {
         Some((ids, at)) => {
             let same = map_ui.hover_card.as_ref().filter(|c| c.ids == ids);
             let (index, held) = same.map_or((0, false), |c| (c.index, c.held));
@@ -768,23 +778,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         None => None,
     };
     app.map_drawn.hovered = hovered;
-    // the photo hovered in the filmstrip: its pin (or cluster) pulses, on the copy whose pulse shows
-    // most (the world repeats at low zoom; a toolbar or the legend can cover an on-canvas copy)
-    let mut covered = vec![Rect::from_min_max(pos2(canvas_rect.left(), canvas_rect.bottom() - TOOLBAR_H), canvas_rect.max)];
-    if map_ui.show_filter_bar {
-        covered.push(filter_bar_box(canvas_rect));
-    }
-    if map_ui.legend_open {
-        covered.push(legend_box(canvas_rect));
-    }
-    app.map_drawn.strip_hover = app.film_hover.take().and_then(|id| {
-        app.map_drawn
-            .pins
-            .iter()
-            .filter(|p| p.ids.contains(&id))
-            .map(|p| (id, p.at))
-            .reduce(|a, b| if pulse_shown(b.1, canvas_rect, &covered) > pulse_shown(a.1, canvas_rect, &covered) { b } else { a })
-    });
+    app.map_drawn.strip_hover = strip_pulse(app, &map_ui, canvas_rect);
     if let Some((_, at)) = app.map_drawn.strip_hover {
         let pulse = (ui.input(|i| i.time) * 6.0).sin() as f32;
         painter.circle_stroke(pos2(at.x, at.y - 12.0), 13.0 + 3.0 * pulse, Stroke::new(2.0, t.map_edge_hover));
@@ -1776,6 +1770,25 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
 /// The legend's box: above the tile credit (which sits just above the toolbar and must stay visible).
 fn legend_box(canvas: Rect) -> Rect {
     Rect::from_min_size(pos2(canvas.right() - 210.0, canvas.bottom() - TOOLBAR_H - 30.0 - 124.0), vec2(196.0, 124.0))
+}
+
+/// The photo hovered in the filmstrip, and the pin (or cluster) copy whose pulse shows most: the world
+/// repeats at low zoom, and a toolbar or the legend can cover an on-canvas copy. Takes the hover.
+fn strip_pulse(app: &mut LightcraftApp, map_ui: &crate::state::MapUi, canvas: Rect) -> Option<(u64, Pos2)> {
+    let mut covered = vec![Rect::from_min_max(pos2(canvas.left(), canvas.bottom() - TOOLBAR_H), canvas.max)];
+    if map_ui.show_filter_bar {
+        covered.push(filter_bar_box(canvas));
+    }
+    if map_ui.legend_open {
+        covered.push(legend_box(canvas));
+    }
+    let id = app.film_hover.take()?;
+    app.map_drawn
+        .pins
+        .iter()
+        .filter(|p| p.ids.contains(&id))
+        .map(|p| (id, p.at))
+        .reduce(|a, b| if pulse_shown(b.1, canvas, &covered) > pulse_shown(a.1, canvas, &covered) { b } else { a })
 }
 
 /// The top filter bar's box.

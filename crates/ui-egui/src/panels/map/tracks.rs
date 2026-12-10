@@ -112,8 +112,6 @@ pub fn load(app: &mut LightcraftApp, path: String) -> Result<Value, String> {
 
 /// A track log that loaded goes first in Recent Tracklogs (once; the oldest past the limit drops).
 fn remember(app: &mut LightcraftApp, path: String) {
-    // the cached availability is by position: a new list is checked again
-    app.map_tracks.recent_there = None;
     let recent = &mut app.ui.map.recent_tracks;
     recent.retain(|p| *p != path);
     recent.insert(0, path);
@@ -156,7 +154,8 @@ fn recent_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         for (i, path) in app.ui.map.recent_tracks.iter().enumerate() {
             let name = std::path::Path::new(path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
             let there = !gone.contains(path);
-            let b = ui.add_enabled(there, egui::Button::new(name)).on_hover_text(path.as_str());
+            // a greyed entry still shows its path (the pinned egui shows no hover text on a disabled widget)
+            let b = ui.add_enabled(there, egui::Button::new(name)).on_hover_text(path.as_str()).on_disabled_hover_text(path.as_str());
             register(ui, format!("map:tracklog:recent:{i}"), b.rect);
             if b.clicked() {
                 load = Some(path.clone());
@@ -369,10 +368,16 @@ pub fn button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     };
     let b = b.on_hover_text(hover);
     // the menu's contents only while it is open
-    egui::Popup::menu(&b).show(|ui| {
-        let r = report(app);
-        menu(app, ui, &r);
-    });
+    let open = egui::Popup::menu(&b)
+        .show(|ui| {
+            let r = report(app);
+            menu(app, ui, &r);
+        })
+        .is_some();
+    // the submenu's check runs again the next time it opens, even with the pointer still over it
+    if !open {
+        app.map_tracks.recent_open = false;
+    }
 }
 
 fn report(app: &LightcraftApp) -> Value {
