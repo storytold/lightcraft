@@ -116,6 +116,8 @@ pub struct FolderChanges {
     pub unreadable: Vec<ImportCandidate>,
     /// Photos whose file is gone.
     pub missing: Vec<FolderPhoto>,
+    /// Originals present at their catalog path with a different byte length.
+    pub changed: Vec<FolderPhoto>,
     /// Photos whose sidecar has news.
     pub metadata: Vec<FolderPhoto>,
     /// Photos whose file was renamed or moved within the folder (found by its content).
@@ -246,11 +248,9 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
         Some(&mut |dir, names, complete, _| {
             use std::sync::atomic::Ordering::Relaxed;
             progress.folders_listed.fetch_add(1, Relaxed);
-            let files = names.iter().filter(|(_, kind)| *kind == crate::walk::EntryKind::File).count();
+            let files = names.iter().filter(|(_, kind)| matches!(kind, crate::walk::EntryKind::File(_))).count();
             progress.files_listed.fetch_add(files, Relaxed);
-            listing.note(dir, names, complete);
-            // ✕ stops the walk too (a cancelled scan's result is not used)
-            !progress.files.cancel.load(Relaxed)
+            listing.note(dir, names, complete, || progress.files.cancel.load(Relaxed))
         }),
     );
     progress.listed.store(true, std::sync::atomic::Ordering::Release);
@@ -278,9 +278,12 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
         listing.asked.load(std::sync::atomic::Ordering::Relaxed)
     );
     let mut changes = FolderChanges { path: folder, seen, detector_edits, ..Default::default() };
-    for ((p, _), check) in photos.iter().zip(checks) {
+    for ((p, _), (check, replaced)) in photos.iter().zip(checks) {
         let Some(file) = p.library_file() else { continue };
         let found = FolderPhoto { id: p.id.0, path: file.to_string() };
+        if replaced {
+            changes.changed.push(found.clone());
+        }
         match check {
             Check::Missing => changes.missing.push(found),
             Check::News => changes.metadata.push(found),
@@ -460,15 +463,34 @@ pub(crate) fn plain_name(name: &str) -> bool {
 
 impl Listing {
     /// Take the listing of `folder` from the walk ([`crate::walk::files_in_noting`]).
-    pub(crate) fn note(&mut self, folder: &Path, entries: Vec<(std::ffi::OsString, crate::walk::EntryKind)>, complete: bool) {
+    /// Return false on cancellation so the walk stops before the next folder.
+    fn note(
+        &mut self,
+        folder: &Path,
+        entries: Vec<(std::ffi::OsString, crate::walk::EntryKind)>,
+        complete: bool,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> bool {
         let mut sure = complete;
         let mut names = HashMap::with_capacity(entries.len());
         let mut lower = std::collections::HashSet::new();
         for (name, kind) in entries {
+            if cancelled() {
+                return false;
+            }
             match name.into_string() {
                 Ok(name) => {
                     sure &= name.is_ascii();
                     lower.insert(name.to_ascii_lowercase());
+                    // Linux directory entries have no length. Capture it while this folder is still online,
+                    // and reuse any size the walk already read for the platform's hidden-file check.
+                    let kind = match kind {
+                        crate::walk::EntryKind::File(None) if crate::import::is_supported(Path::new(&name)) && !asks_the_disk(&name) => {
+                            let size = std::fs::symlink_metadata(folder.join(&name)).ok().filter(|m| m.is_file()).map(|m| m.len());
+                            crate::walk::EntryKind::File(size)
+                        }
+                        kind => kind,
+                    };
                     names.insert(name, kind);
                 }
                 // (a name that is no text is not one a photo's path can be compared with)
@@ -479,6 +501,7 @@ impl Listing {
             lower.clear();
         }
         self.folders.insert(folder.to_path_buf(), Listed { names, lower, sure });
+        !cancelled()
     }
 
     /// What the listing of `path`'s folder says of it: its kind when it is listed under exactly
@@ -512,9 +535,19 @@ impl Listing {
     pub(crate) fn is_file(&self, path: &Path) -> Option<bool> {
         match self.kind(path)? {
             Some(crate::walk::EntryKind::Other) => None,
-            Some(kind) => Some(kind == crate::walk::EntryKind::File),
+            Some(kind) => Some(matches!(kind, crate::walk::EntryKind::File(_))),
             None => Some(false),
         }
+    }
+
+    fn size_changed(&self, path: &Path, recorded: u64) -> bool {
+        use crate::walk::EntryKind;
+        let known = match self.kind(path) {
+            Some(Some(EntryKind::File(Some(size)))) => Some(size != recorded),
+            Some(None | Some(EntryKind::Folder)) => Some(false),
+            _ => None,
+        };
+        self.or_ask(known, || std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() != recorded))
     }
 
     /// The listing's answer, or the disk's where it has none.
@@ -540,24 +573,28 @@ fn check_photo(p: &Photo, naming: SidecarLookup, labels: &Catalog, listing: &Lis
 
 /// [`check_photo`] for each photo, in order, on several threads (each file is a wait on the
 /// disk, not work for the CPU). Photos not reached before a cancel count as nothing found.
-fn check_photos(photos: &[(Arc<Photo>, SidecarLookup)], labels: &Catalog, listing: &Listing, progress: &SyncProgress) -> Vec<Check> {
+fn check_photos(photos: &[(Arc<Photo>, SidecarLookup)], labels: &Catalog, listing: &Listing, progress: &SyncProgress) -> Vec<(Check, bool)> {
     use std::sync::atomic::Ordering::Relaxed;
     progress.to_check.store(photos.len(), Relaxed);
     let cancel = &progress.files.cancel;
     let check = |p: &Photo, naming: SidecarLookup| {
         let c = check_photo(p, naming, labels, listing);
+        let replaced = c != Check::Missing
+            && p.copy_of.is_none()
+            && p.file_size > 0
+            && p.library_file().is_some_and(|path| listing.size_changed(Path::new(path), p.file_size));
         progress.checked.fetch_add(1, Relaxed);
-        c
+        (c, replaced)
     };
     if cfg!(target_arch = "wasm32") {
-        return vec![Check::Nothing; photos.len()];
+        return vec![(Check::Nothing, false); photos.len()];
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         let n = crate::import::workers(photos.len());
         if n > 1 {
             let next = std::sync::atomic::AtomicUsize::new(0);
-            let found = std::sync::Mutex::new(vec![Check::Nothing; photos.len()]);
+            let found = std::sync::Mutex::new(vec![(Check::Nothing, false); photos.len()]);
             std::thread::scope(|sc| {
                 for _ in 0..n {
                     sc.spawn(|| {
@@ -575,7 +612,7 @@ fn check_photos(photos: &[(Arc<Photo>, SidecarLookup)], labels: &Catalog, listin
             return found.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
-    photos.iter().map(|(p, naming)| if cancel.load(Relaxed) { Check::Nothing } else { check(p, *naming) }).collect()
+    photos.iter().map(|(p, naming)| if cancel.load(Relaxed) { (Check::Nothing, false) } else { check(p, *naming) }).collect()
 }
 
 /// [`scan_with`] on the calling thread.
