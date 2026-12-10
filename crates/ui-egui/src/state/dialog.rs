@@ -410,6 +410,11 @@ pub struct SyncCounts {
     #[serde(default)]
     pub offline: bool,
     pub new: usize,
+    #[serde(default)]
+    pub changed: usize,
+    /// Snapshot of the paths behind this count, shared by cloned dialog frames.
+    #[serde(default)]
+    pub changed_paths: std::sync::Arc<[String]>,
     pub duplicates: usize,
     pub unreadable: usize,
     pub missing: usize,

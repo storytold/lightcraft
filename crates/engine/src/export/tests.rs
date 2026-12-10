@@ -1862,3 +1862,60 @@ fn a_graphic_past_the_pixel_cap_is_refused_before_it_is_decoded() {
     assert!(e.contains("too large") || e.contains("10000"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Two photos of one batch that get the same export name (a raw and the JPEG beside it, naming
+/// `{name}`) both reach the folder whatever the conflict policy: Overwrite and Skip are about files
+/// already on disk, not about a name an earlier photo of the same batch took.
+#[test]
+fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
+    let guard = crate::originals::OriginalGuard::default();
+    let exported = |bytes: &[u8]| Exported {
+        file_name: "IMG_0001.jpg".into(),
+        bytes: bytes.to_vec(),
+        width: 1,
+        height: 1,
+        sidecars: vec![("xmp", bytes.to_vec())],
+        gpu_fallback: None,
+    };
+    for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
+        let o = ExportOptions { conflict, ..Default::default() };
+        let to = Destination { dir: "out".into(), exact: None };
+        let mut written = Vec::new();
+        let mut write = |p: &str, b: &[u8]| {
+            written.push((p.to_string(), b.to_vec()));
+            Ok(())
+        };
+        let mut placer = Placer::new(&o, &to, &mut write, &|_| false, false);
+        for (i, bytes) in [b"raw", b"jpg"].into_iter().enumerate() {
+            placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), "IMG_0001.jpg".into(), None, None, &guard, Ok(exported(bytes))).unwrap();
+        }
+        let out = std::mem::take(&mut placer.out);
+        drop(placer);
+        assert!(out.iter().all(|f| f.get("skipped").is_none() && f.get("error").is_none()), "{conflict:?}: {out:?}");
+        let paths: std::collections::HashSet<_> = written.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths.len(), written.len(), "{conflict:?}: a file of the batch was written over: {written:?}");
+        assert_eq!(written.len(), 4, "{conflict:?}: both photos and both sidecars: {written:?}");
+    }
+}
+
+/// With Overwrite, a name already on disk is still written over, and with Skip it is still
+/// skipped: the batch's own names don't change the policy for files that were there before.
+#[test]
+fn the_conflict_policy_still_applies_to_files_already_on_disk() {
+    let guard = crate::originals::OriginalGuard::default();
+    let exported = || Exported { file_name: "a.jpg".into(), bytes: b"new".to_vec(), width: 1, height: 1, sidecars: Vec::new(), gpu_fallback: None };
+    for (conflict, want) in [(Conflict::Overwrite, Some("out/a.jpg")), (Conflict::Skip, None), (Conflict::Unique, Some("out/a-2.jpg"))] {
+        let o = ExportOptions { conflict, ..Default::default() };
+        let to = Destination { dir: "out".into(), exact: None };
+        let mut written = Vec::new();
+        let mut write = |p: &str, _: &[u8]| {
+            written.push(p.to_string());
+            Ok(())
+        };
+        let exists = |p: &str| p == "out/a.jpg";
+        let mut placer = Placer::new(&o, &to, &mut write, &exists, false);
+        placer.place(lightcraft_catalog::PhotoId(1), "a.jpg".into(), None, None, &guard, Ok(exported())).unwrap();
+        drop(placer);
+        assert_eq!(written.first().map(String::as_str), want, "{conflict:?}");
+    }
+}
