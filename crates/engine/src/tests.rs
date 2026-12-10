@@ -71,6 +71,7 @@ mod spots;
 mod sync;
 mod task_queue;
 mod tracklog;
+mod vectorscope;
 mod view_follow;
 pub(super) mod xmp;
 

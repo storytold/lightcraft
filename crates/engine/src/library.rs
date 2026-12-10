@@ -301,6 +301,16 @@ fn lenient_prep<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<O
     Ok(serde_json::from_value(value).ok())
 }
 
+/// [`PrefsFile`]'s `preparedPreviews`, read leniently: a value that isn't a list of markers (one a
+/// different build wrote, a hand edit) is an empty list, and the rest of the file is kept.
+fn lenient_prepared<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<crate::prep::Prepared>, D::Error> {
+    use serde::Deserialize;
+    let value = serde_json::Value::deserialize(d)?;
+    let mut list: Vec<crate::prep::Prepared> = serde_json::from_value(value).unwrap_or_default();
+    list.truncate(crate::prep::MAX_PREPARED);
+    Ok(list)
+}
+
 /// [`PrefsFile`]'s `mapSource`, or `None` (OpenStreetMap) when it isn't a tile source, with a log line.
 fn lenient_tile_source<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<crate::map::TileSource>, D::Error> {
     use serde::Deserialize;
@@ -358,6 +368,10 @@ struct PrefsFile {
     /// the file is kept.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_prep")]
     prep: Option<crate::prep::PrepSettings>,
+    /// The views the background preparation finished on, and the size of their previews (see
+    /// `PrepState::prepared`). Read leniently, like `prep`.
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_prepared")]
+    prepared_previews: Vec<crate::prep::Prepared>,
     /// Folder for smart previews (default: `Smart Previews` in the library).
     smart_previews_dir: Option<String>,
     /// Days after which untouched Local records of unbrowsed folders are forgotten (missing =
@@ -796,6 +810,12 @@ impl Session {
     /// folder they write to, when they write to one: the thumbnail cache asks it too.
     fn open_stores(&mut self, stores: LibraryStores, seed_demo: bool, lock: &mut Option<LibraryLock>, folder: Option<OpenedFolder>) -> Result<()> {
         let LibraryStores { dir, catalog, mut files, on_disk } = stores;
+        // changes the log couldn't take yet are cleared with the library below: written first, or it stays open
+        if !self.pending_log.is_empty()
+            && let Err(e) = self.persist()
+        {
+            return Err(EngineError::NotSaved(format!("the open library's changes aren't on disk yet, so it stays open: {e}")));
+        }
         // the current library may be these same files: let its background snapshot land first, and
         // what its log's thread was handed reach the file before the new journal reads it. When
         // that can't be written, the open fails and the current library stays open with what its
@@ -847,6 +867,11 @@ impl Session {
         // photo ids are per library: positions set in the last one say nothing about this one's
         self.gps_edited.clear();
         self.gps_unconfirmed.clear();
+        // nor do counts of edits to the last one's detector-made regions
+        self.detector_region_edits.clear();
+        // a saved scan recorded its counts against those edits (and names the last library's
+        // photos), so it can't be reused
+        self.folder_changes = None;
         self.interaction = None;
         self.pending_log.clear();
         self.selection = Selection::default();
@@ -875,16 +900,18 @@ impl Session {
         self.mask_effects = prefs.mask_effects;
         self.mask_tool_effects = prefs.mask_tool_effects;
         self.label_sets = prefs.label_sets;
+        let profiles = on_disk.then(|| dir.join("Profiles"));
         self.lut_profiles = prefs.lut_profiles;
-        crate::cmd::lut_profiles::register_all(self);
+        crate::cmd::lut_profiles::register_all(self, profiles.as_deref());
         self.dcp_profiles = prefs.dcp_profiles;
-        crate::cmd::dcp_profiles::register_all(self, on_disk.then(|| dir.join("Profiles")).as_deref());
+        crate::cmd::dcp_profiles::register_all(self, profiles.as_deref());
         self.keyword_sets = prefs.keyword_sets;
         self.keyword_set = prefs.keyword_set;
         self.recent_keywords = prefs.recent_keywords;
         self.import_defaults = prefs.import;
         self.cache_mb = prefs.cache_mb;
         self.prep.library = prefs.prep.map(crate::prep::PrepSettings::sanitized);
+        self.prep.prepared = prefs.prepared_previews;
         self.slideshow = prefs.slideshow.sanitized();
         self.slide_layout = prefs.slide_layout.sanitized();
         self.slide_overlays = prefs.slide_overlays.sanitized();
@@ -1425,6 +1452,7 @@ impl Session {
             import: self.import_defaults.clone(),
             cache_mb: self.cache_mb,
             prep: self.prep.library,
+            prepared_previews: self.prep.prepared.clone(),
             smart_previews_dir: self.smart_previews_dir.as_ref().map(|d| d.to_string_lossy().to_string()),
             forget_local_days: Some(self.forget_local_days),
             slideshow: self.slideshow.clone(),
