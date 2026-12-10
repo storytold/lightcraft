@@ -354,6 +354,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Issue #5413: a batch where every photo fails writes nothing, and the request is an error (an `isError` tool
+    /// result, `ok: false` in the CLI), not a success whose files are all errors.
+    #[test]
+    fn a_headless_batch_export_where_every_photo_fails_is_an_error() {
+        let base = std::env::temp_dir().join(format!("lc-mcp-all-failed-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (source, output) = (base.join("source"), base.join("output"));
+        std::fs::create_dir_all(&source).unwrap();
+        let mut h = Headless::demo();
+        let mut ids = Vec::new();
+        for (i, name) in ["one.png", "two.png"].into_iter().enumerate() {
+            let img = lightcraft_raster::Rgba8 { width: 8, height: 8, data: vec![[20 + i as u8, 3, 9, 255]; 64] };
+            let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+            let path = source.join(name);
+            std::fs::write(&path, &png).unwrap();
+            let r = crate::call_tool(&mut h, "import", &json!({"paths": [path.to_string_lossy()]}));
+            assert!(!r.is_error, "{r:?}");
+            ids.push(h.session.catalog.photos().find(|p| p.file_name == name).unwrap().id.0);
+            std::fs::remove_file(&path).unwrap();
+        }
+
+        let r = h.call("app.export", json!({"ids": ids, "dir": output.to_string_lossy(), "longEdge": 32, "format": "png"}));
+        let e = r.expect_err("every photo failed");
+        assert!(e.contains("failed (2)") && e.contains("one.png"), "{e}");
+        assert!(!output.join("one.png").exists() && !output.join("two.png").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// `{album}` in the subfolder is empty outside an album view: the result says so, and files go
     /// straight into the folder; inside an album they go into its subfolder.
     #[test]
