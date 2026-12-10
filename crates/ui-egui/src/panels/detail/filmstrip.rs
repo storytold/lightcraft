@@ -129,7 +129,9 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
             let end = ((padded.right() / cell_w) as usize).saturating_add(1).min(ids.len());
             for (i, id) in ids.iter().enumerate().take(end).skip(start) {
                 let cr = cell(i);
-                let resp = ui.interact(cr, egui::Id::unique(("film", id.0)), Sense::click_and_drag());
+                // the cells begin under the grip's lowest points, which stay the grip's
+                let hit = Rect::from_min_max(pos2(cr.left(), cr.top().max(edge.bottom())), cr.max);
+                let resp = ui.interact(hit, egui::Id::unique(("film", id.0)), Sense::click_and_drag());
                 let failure = app.renderer.thumb(*id).is_none().then(|| app.renderer.thumb_failure(*id)).flatten();
                 let name = app.session.catalog.photo(*id).map_or("", |p| p.file_name.as_str());
                 let spoken = match failure {

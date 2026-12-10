@@ -79,6 +79,17 @@ fn dragging_the_filmstrips_top_edge_makes_it_and_its_thumbnails_bigger() {
     assert!((widget(&h, "filmstrip").height() - strip0.height()).abs() < 0.5);
 }
 
+/// The whole grip resizes: a drag from its lowest point, where the thumbnails begin underneath, moves the edge and
+/// drags no photo.
+#[test]
+fn the_filmstrips_whole_top_edge_resizes_it() {
+    let mut h = loupe();
+    let r = h.request("ui.dragWidget", json!({"id": "filmstripResize", "fy": 0.9, "dx": 0.0, "dy": -100.0, "steps": 10}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(h.app.ui.film_height > FILM_HEIGHT_MIN, "the strip grew: {}", h.app.ui.film_height);
+}
+
 /// Only the primary button resizes the strip: a right or middle button drag on its top edge leaves the height alone.
 #[test]
 fn only_the_primary_button_drags_the_filmstrips_top_edge() {
