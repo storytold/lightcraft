@@ -128,6 +128,27 @@ fn the_headless_host_has_a_clipboard() {
     assert!(!view.owed.iter().any(|e| matches!(e, egui::Event::Paste(_))), "{:?}", view.owed);
 }
 
+/// Waiting on a render gives it the CPU: `settle` and `step_until` draw a frame each time a render
+/// finishes or [`BUSY_PAUSE`] passes, not one frame after another (#3981).
+#[test]
+fn waits_pace_their_frames_while_a_render_is_out() {
+    let app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [800.0, 600.0], 1.0);
+    // a render that never finishes
+    h.app.renderer.force_in_flight_for_test(1);
+    let limit = Duration::from_millis(300);
+    for wait in ["settle", "step_until"] {
+        assert!(h.busy(), "{wait}: the render is still out");
+        let (frames, t0) = (h.frames(), Instant::now());
+        let done = if wait == "settle" { h.settle(limit) } else { h.step_until(limit, |_| false) };
+        let (ran, took) = (h.frames() - frames, t0.elapsed());
+        assert!(!done, "{wait}: nothing finished");
+        // one frame per pause at most, and one more for the frame that found the limit passed
+        let paced = (took.as_millis() / BUSY_PAUSE.as_millis()) as u64 + 2;
+        assert!(ran <= paced, "{wait}: {ran} frames in {took:?}, at most {paced} paced ones");
+    }
+}
+
 #[test]
 fn screenshot_dimensions_are_checked_before_layout() {
     assert_eq!(viewport_pixels([1600.0, 1000.0], 2.0).unwrap(), [3200, 2000]);
@@ -2084,6 +2105,95 @@ fn export_dialog_drops_a_depth_the_format_lacks() {
     assert_eq!(opened(&mut h, json!({"format": "tiff", "bitDepth": 32})).bit_depth, Some(32));
 }
 
+/// Review of #5085: a rights override given to an automation export does not prefill the Export
+/// dialog, which has no field to show or clear it; Export with Previous still repeats it.
+#[test]
+fn an_automation_rights_override_does_not_prefill_the_export_dialog() {
+    let mut h = demo([1600.0, 1000.0]);
+    let t = Duration::from_secs(20);
+    let written = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let sink = written.clone();
+    h.app.services.write = Some(Box::new(move |_: &str, b: &[u8]| {
+        sink.lock().map_err(|e| e.to_string())?.push(b.to_vec());
+        Ok(())
+    }));
+    let p = json!({"dir": "/lc-rights-out", "longEdge": 48, "quality": 77, "rights": {"creator": "Studio X"}});
+    let r = h.request("engine.execute", json!({"command": "app.export", "params": p}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    let creator = |bytes: &[u8]| lightcraft_meta::extract(bytes).artist;
+    let first = written.lock().unwrap().pop().expect("the export wrote a file");
+    assert_eq!(creator(&first).as_deref(), Some("Studio X"));
+
+    let r = h.request("engine.execute", json!({"command": "dialog.export", "params": {}}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    let Some(crate::state::Dialog::Export { opts, .. }) = &h.app.ui.dialog else { panic!("no Export dialog") };
+    assert_eq!(opts.quality, 77, "the dialog opens with the previous export's settings");
+    assert_eq!(opts.rights, None, "but not with its hidden rights override");
+    assert!(opts.to_json().get("rights").is_none());
+    h.app.ui.dialog = None;
+
+    let r = h.request("engine.execute", json!({"command": "app.exportPrevious", "params": {}}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    let again = written.lock().unwrap().pop().expect("Export with Previous wrote a file");
+    assert_eq!(creator(&again), creator(&first), "Export with Previous repeats the override");
+}
+
+/// Review of #5085: rights a preset brought into the Export dialog don't make it fail under
+/// Metadata None. A rendered file then embeds no metadata; an Original export still writes the
+/// override to its sidecar, as it does whatever the metadata policy.
+#[test]
+fn export_dialog_rights_under_metadata_none() {
+    use lightcraft_engine::export::{ExportFormat, MetadataPolicy, RightsOverride};
+    let dir = std::env::temp_dir().join(format!("lc-ui-rights-none-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = lightcraft_raster::Rgba8 { width: 32, height: 24, data: vec![[90, 120, 150, 255]; 32 * 24] };
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(dir.join("a.png"), png).unwrap();
+    let services = crate::Services { png: None, ..Default::default() };
+    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo().with_fs(), services), [1600.0, 1000.0], 1.0);
+    let t = Duration::from_secs(20);
+    let written = Arc::new(std::sync::Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+    let sink = written.clone();
+    h.app.services.write_shared = Some(Arc::new(move |p: &str, b: &[u8]| {
+        sink.lock().map_err(|e| e.to_string())?.push((p.to_string(), b.to_vec()));
+        Ok(())
+    }));
+    let r = h.request("engine.execute", json!({"command": "library.import", "params": {"paths": [dir.join("a.png").to_string_lossy()]}}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    let id = h.app.session.catalog.photos().find(|p| p.file_name == "a.png").expect("imported").id;
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0]}}), t);
+    let export = |h: &mut Headless, format: ExportFormat| -> Vec<(String, Vec<u8>)> {
+        written.lock().unwrap().clear();
+        h.request("engine.execute", json!({"command": "dialog.export", "params": {}}), t);
+        let Some(crate::state::Dialog::Export { opts, full_size, dir, .. }) = &mut h.app.ui.dialog else { panic!("no Export dialog") };
+        // as a preset with rights loads them; the dialog has no rights field
+        opts.format = format;
+        opts.metadata = MetadataPolicy::None;
+        opts.rights = Some(Box::new(RightsOverride { creator: Some("Studio X".into()), ..Default::default() }));
+        *full_size = true;
+        *dir = "/lc-rights-none".into();
+        let r = h.request("ui.dialog.confirm", json!({}), t);
+        assert_eq!(r["ok"], true, "{format:?}: {r}");
+        let t0 = Instant::now();
+        while h.app.export.is_some() && t0.elapsed() < Duration::from_secs(60) {
+            h.step();
+        }
+        let last = h.app.last_export_result.clone().unwrap_or_default();
+        assert_eq!(last["files"].as_array().map(Vec::len), Some(1), "{format:?}: {last}");
+        written.lock().unwrap().clone()
+    };
+    let jpeg = export(&mut h, ExportFormat::Jpeg);
+    let (_, bytes) = jpeg.iter().find(|(p, _)| p.ends_with(".jpg")).expect("a JPEG");
+    let back = lightcraft_meta::extract(bytes);
+    assert!(back.artist.is_none(), "Metadata None embeds no creator: {back:?}");
+    let original = export(&mut h, ExportFormat::Original);
+    let (_, xmp) = original.iter().find(|(p, _)| p.ends_with(".xmp")).expect("the original's sidecar");
+    let packet = lightcraft_meta::parse_xmp(std::str::from_utf8(xmp).unwrap()).unwrap().metadata;
+    assert_eq!(packet.artist.as_deref(), Some("Studio X"), "the Original's sidecar carries the override");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Review of #1966: a `path` whose extension names no format exports JPEG here, so its
 /// `bitDepth` is checked against JPEG's, not let through to an 8-bit file.
 #[test]
@@ -3470,6 +3580,7 @@ fn add_folder_opens_the_import_review() {
         match shape {
             egui::epaint::Shape::Text(shape) => out.push(shape.galley.job.text.clone()),
             egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+            egui::epaint::Shape::PaintChunk(chunk) => chunk.iter().for_each(|clipped| texts(&clipped.shape, out)),
             _ => {}
         }
     }
@@ -3575,7 +3686,9 @@ fn browsing_the_same_folder_again_does_not_restart() {
     let (g, n) = (gate.clone(), started.clone());
     h.app.session.media.file_probe = Some(std::sync::Arc::new(move |_: &str| {
         n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        while !g.load(std::sync::atomic::Ordering::Relaxed) {
+        // bounded, so a test that fails before opening the gate doesn't leave the scan spinning
+        let end = std::time::Instant::now() + Duration::from_secs(60);
+        while !g.load(std::sync::atomic::Ordering::Relaxed) && std::time::Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
         Ok(lightcraft_engine::media::ProbeInfo { format: "PNG".into(), ..Default::default() })
@@ -3703,7 +3816,9 @@ fn folder_scan_cancel_and_busy() {
     let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let g = gate.clone();
     h.app.session.media.file_probe = Some(std::sync::Arc::new(move |_: &str| {
-        while !g.load(std::sync::atomic::Ordering::Relaxed) {
+        // bounded, so a test that fails before opening the gate doesn't leave the scan spinning
+        let end = std::time::Instant::now() + Duration::from_secs(60);
+        while !g.load(std::sync::atomic::Ordering::Relaxed) && std::time::Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
         Ok(lightcraft_engine::media::ProbeInfo { format: "PNG".into(), ..Default::default() })
@@ -5641,4 +5756,78 @@ fn export_sizes_keep_the_pixels_typed() {
     type_value(&mut h, "sliderValue:export.sizeW", "1080");
     type_value(&mut h, "sliderValue:export.sizeH", "1350");
     assert_eq!((resize(&h).value, resize(&h).height), (1080.0, 1350));
+}
+
+/// Bengali: no craft-fonts face covers it, so drawing it makes an installed OS fallback ask for a face.
+#[cfg(not(target_arch = "wasm32"))]
+const BENGALI: &str = "নমস্কার পৃথিবী";
+
+/// Stands in for the system's fonts: offers no files and records which scripts the OS fallback asked
+/// for, so the routing tests behave the same on every host, whatever fonts it has installed.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct AskedScripts(std::sync::Mutex<Vec<String>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl AskedScripts {
+    fn asked(&self, script: &str) -> bool {
+        self.0.lock().is_ok_and(|asked| asked.iter().any(|s| s == script))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl craft::ui::fonts::FontCandidates for AskedScripts {
+    fn files(&self, script: &str, _han: Option<craft::i18n::Han>) -> Vec<std::path::PathBuf> {
+        if let Ok(mut asked) = self.0.lock() {
+            asked.push(script.to_owned());
+        }
+        vec![]
+    }
+    fn covers(&self, _data: &[u8], _c: char) -> Option<u32> {
+        None
+    }
+}
+
+/// A host whose app draws Bengali in the search field, with the OS fallback's candidates replaced by a
+/// recorder. `None` when craft-fonts covers Bengali, so the fallback would never be asked.
+#[cfg(not(target_arch = "wasm32"))]
+fn bengali_search(headless_host: bool) -> Option<(Headless, std::sync::Arc<AskedScripts>)> {
+    if lightcraft_engine::CRAFT_FONTS.iter().any(|f| f.covers("Beng")) {
+        lightcraft_testkit::skip!(Fonts, "craft-fonts covers Bengali, so no OS fallback face is asked for");
+        return None;
+    }
+    let mut h = demo([1200.0, 760.0]);
+    assert!(h.app.headless_host);
+    h.app.headless_host = headless_host;
+    let asked = std::sync::Arc::new(AskedScripts::default());
+    h.app.os_font_candidates = asked.clone();
+    h.app.ui.search = BENGALI.into();
+    Some((h, asked))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn headless_host_does_not_register_os_fallback_fonts() {
+    use craft::ui::fonts::on_demand_registered;
+    let Some((mut h, asked)) = bengali_search(true) else { return };
+    for _ in 0..6 {
+        h.step();
+    }
+    assert!(h.painted_text().iter().any(|t| t.contains("নমস্কার")), "Bengali search text was painted");
+    assert!(!asked.asked("Beng"), "headless hosts must not ask the OS for fallback fonts");
+    assert!(on_demand_registered(&h.view.ctx).is_empty(), "headless hosts must not load OS fallback fonts");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn desktop_host_asks_the_os_fallback_for_bengali() {
+    let Some((mut h, asked)) = bengali_search(false) else { return };
+    for _ in 0..10 {
+        h.step();
+        if asked.asked("Beng") {
+            break;
+        }
+    }
+    assert!(h.painted_text().iter().any(|t| t.contains("নমস্কার")), "Bengali search text was painted");
+    assert!(asked.asked("Beng"), "desktop host asked the OS fallback for a Bengali face");
 }

@@ -350,6 +350,52 @@ fn metadata_policies() {
 }
 
 #[test]
+fn rights_override_replaces_rights_in_the_file_only() {
+    use lightcraft_catalog::{Catalog, CopyrightStatus, Photo, PhotoId, Source};
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+    p.meta.creator = "Ann Lee".into();
+    p.meta.copyright = "(c) Me".into();
+    p.meta.copyright_status = CopyrightStatus::Copyrighted;
+    p.meta.usage_terms = "Editorial use only".into();
+    p.meta.copyright_url = "https://example.com/rights".into();
+    let before = p.meta.clone();
+    let rights = RightsOverride {
+        creator: Some("Studio X".into()),
+        copyright_url: Some(String::new()),
+        copyright_status: Some(CopyrightStatus::PublicDomain),
+        ..Default::default()
+    };
+    for policy in [MetadataPolicy::Copyright, MetadataPolicy::All] {
+        let o = ExportOptions { metadata: policy, rights: Some(Box::new(rights.clone())), ..Default::default() };
+        let m = export_metadata(&p, &Catalog::new(), &o).unwrap();
+        let jpg = encode_with_metadata(&test_image(), &o, Some(&m)).unwrap();
+        let back = lightcraft_meta::extract(&jpg);
+        assert_eq!(back.artist.as_deref(), Some("Studio X"));
+        assert_eq!(back.copyright_url, None);
+        assert_eq!(back.copyright_marked, Some(false));
+        // fields the override leaves out keep the catalogue's values
+        assert_eq!((back.copyright.as_deref(), back.usage_terms.as_deref()), (Some("(c) Me"), Some("Editorial use only")));
+    }
+    assert_eq!(p.meta, before, "the catalogue record is not changed");
+    // no `metadata` to embed: nothing to override
+    let none = ExportOptions { metadata: MetadataPolicy::None, rights: Some(Box::new(rights)), ..Default::default() };
+    assert!(export_metadata(&p, &Catalog::new(), &none).is_none());
+}
+
+#[test]
+fn rights_params_are_checked_and_round_trip() {
+    let err = |v: serde_json::Value| ExportOptions::from_params(&v).unwrap_err().to_string();
+    assert!(err(json!({"rights": {"creater": "x"}})).contains("creater"));
+    assert!(err(json!({"rights": {"copyrightStatus": "maybe"}})).contains("copyrightStatus"));
+    assert!(err(json!({"metadata": "none", "rights": {"creator": "x"}})).contains("no effect"));
+    let o = ExportOptions::from_params(&json!({"rights": {"creator": "x", "copyrightStatus": "publicDomain"}})).unwrap();
+    assert_eq!(o.rights.as_ref().and_then(|r| r.creator.as_deref()), Some("x"));
+    // saved presets go through `to_json` / `from_json`
+    assert_eq!(ExportOptions::from_json(&o.to_json()).rights, o.rights);
+    assert_eq!(ExportOptions::from_json(&ExportOptions::default().to_json()).rights, None);
+}
+
+#[test]
 fn watermark_draws_in_the_anchored_corner_only() {
     let mut img = Rgba8::new(400, 300);
     for p in img.data.iter_mut() {
@@ -1010,6 +1056,36 @@ fn sixteen_bit_zip_tiff_is_never_larger_than_uncompressed() {
         );
         assert!(zip <= none, "noise {noise}: 16-bit ZIP {zip} B is larger than uncompressed {none} B");
     }
+}
+
+/// Issue #5068: PNG Best is smaller than Fast and decodes to the same pixels, at 8 and 16 bit.
+#[test]
+fn png_best_compression_is_smaller_with_identical_pixels() {
+    assert_eq!(ExportOptions::default().png_compression, PngCompression::Fast, "Fast is the default");
+    let pixels = |bytes: &[u8]| {
+        let d = lightcraft_codecs::decode(bytes, Default::default()).expect("decodes");
+        let v: Vec<u32> = (0..d.image.height)
+            .flat_map(|y| (0..d.image.width).map(move |x| (x, y)))
+            .flat_map(|(x, y)| d.image.get(x, y).iter().map(|c| c.to_bits()).collect::<Vec<_>>())
+            .collect();
+        (d.bit_depth, v)
+    };
+    let r = noisy_render(0.01);
+    let opts = |bit_depth, png_compression| ExportOptions { format: ExportFormat::Png, bit_depth, png_compression, ..Default::default() };
+    let eight = |c| encode_image(&r.image, &opts(Some(8), c)).unwrap();
+    let sixteen = |c| {
+        assert!(matches!(r.deep.as_ref().unwrap().samples, DeepSamples::U16(_)));
+        encode_rendered(&r, &opts(Some(16), c), None).unwrap()
+    };
+    for (name, fast, best) in [
+        ("8-bit", eight(PngCompression::Fast), eight(PngCompression::Best)),
+        ("16-bit", sixteen(PngCompression::Fast), sixteen(PngCompression::Best)),
+    ] {
+        assert!(best.len() < fast.len(), "{name}: Best {} B is not smaller than Fast {} B", best.len(), fast.len());
+        assert_eq!(pixels(&best), pixels(&fast), "{name}: compression must not change pixels");
+    }
+    let o = opts(None, PngCompression::Best);
+    assert_eq!(ExportOptions::from_json(&o.to_json()).png_compression, PngCompression::Best, "presets keep the PNG compression");
 }
 
 #[test]
@@ -1696,6 +1772,63 @@ fn file_name_fallback_and_extension_are_one_path_component() {
     assert_eq!(empty(ExportFormat::Jpeg).file_name_for(&named("IMG_1.jpg"), 1), "IMG_1.jpg");
 }
 
+/// A creator override also feeds the `{creator}` file-name token.
+#[test]
+fn rights_creator_override_feeds_the_creator_file_name_token() {
+    let mut p = named("IMG_1.jpg");
+    p.meta.creator = "Catalogue Person".into();
+    let plain = ExportOptions { naming: "{creator}-{name}".into(), ..Default::default() };
+    let over = ExportOptions { rights: Some(Box::new(RightsOverride { creator: Some("Studio X".into()), ..Default::default() })), ..plain.clone() };
+    let (a, b) = (plain.file_name_for(&p, 1), over.file_name_for(&p, 1));
+    assert!(b.starts_with("Studio X"), "{b}");
+    assert_ne!(a, b);
+}
+
+/// A creator override holding characters Windows cannot put in a file name still gives a creatable name.
+#[test]
+fn creator_override_with_reserved_characters_gives_a_creatable_file_name() {
+    let p = named("IMG_1.jpg");
+    let o = ExportOptions {
+        naming: "{creator}-{name}".into(),
+        rights: Some(Box::new(RightsOverride { creator: Some("Studio|X?".into()), ..Default::default() })),
+        ..Default::default()
+    };
+    let name = o.file_name_for(&p, 1);
+    assert!(name.contains("Studio"), "{name}");
+    assert!(!name.chars().any(|c| "<>:\"/\\|?*".contains(c) || c.is_control()), "{name}");
+}
+
+/// A creator override keeps its dots, like the catalogue creator does: "Dr." names the file the same either way.
+#[test]
+fn creator_override_keeps_its_dots_in_the_file_name() {
+    let mut cat = named("IMG_1.jpg");
+    cat.meta.creator = "Dr.".into();
+    let plain = ExportOptions { naming: "{creator}-{name}".into(), ..Default::default() };
+    let over = ExportOptions {
+        naming: "{creator}-{name}".into(),
+        rights: Some(Box::new(RightsOverride { creator: Some("Dr.".into()), ..Default::default() })),
+        ..Default::default()
+    };
+    assert_eq!(over.file_name_for(&named("IMG_1.jpg"), 1), plain.file_name_for(&cat, 1));
+}
+
+/// A name made only of dots (a creator of `.` or `..` under `{creator}`) never becomes a hidden file: the original stem is used.
+#[test]
+fn a_dots_only_creator_does_not_make_a_hidden_file_name() {
+    for format in [ExportFormat::Jpeg, ExportFormat::Original] {
+        for dots in [".", "..", " . "] {
+            let o = ExportOptions {
+                format,
+                naming: "{creator}".into(),
+                rights: Some(Box::new(RightsOverride { creator: Some(dots.into()), ..Default::default() })),
+                ..Default::default()
+            };
+            let name = o.file_name_for(&named("IMG_1.cr2"), 1);
+            assert!(name.starts_with("IMG_1"), "{dots:?} gave {name}");
+        }
+    }
+}
+
 /// A graphic is read within 8192 x 8192 pixels: a PNG header declaring more is refused before any pixel is allocated.
 #[test]
 fn a_graphic_past_the_pixel_cap_is_refused_before_it_is_decoded() {
@@ -1728,4 +1861,61 @@ fn a_graphic_past_the_pixel_cap_is_refused_before_it_is_decoded() {
     let e = read_graphic(&path.to_string_lossy()).unwrap_err();
     assert!(e.contains("too large") || e.contains("10000"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two photos of one batch that get the same export name (a raw and the JPEG beside it, naming
+/// `{name}`) both reach the folder whatever the conflict policy: Overwrite and Skip are about files
+/// already on disk, not about a name an earlier photo of the same batch took.
+#[test]
+fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
+    let guard = crate::originals::OriginalGuard::default();
+    let exported = |bytes: &[u8]| Exported {
+        file_name: "IMG_0001.jpg".into(),
+        bytes: bytes.to_vec(),
+        width: 1,
+        height: 1,
+        sidecars: vec![("xmp", bytes.to_vec())],
+        gpu_fallback: None,
+    };
+    for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
+        let o = ExportOptions { conflict, ..Default::default() };
+        let to = Destination { dir: "out".into(), exact: None };
+        let mut written = Vec::new();
+        let mut write = |p: &str, b: &[u8]| {
+            written.push((p.to_string(), b.to_vec()));
+            Ok(())
+        };
+        let mut placer = Placer::new(&o, &to, &mut write, &|_| false, false);
+        for (i, bytes) in [b"raw", b"jpg"].into_iter().enumerate() {
+            placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), "IMG_0001.jpg".into(), None, None, &guard, Ok(exported(bytes))).unwrap();
+        }
+        let out = std::mem::take(&mut placer.out);
+        drop(placer);
+        assert!(out.iter().all(|f| f.get("skipped").is_none() && f.get("error").is_none()), "{conflict:?}: {out:?}");
+        let paths: std::collections::HashSet<_> = written.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths.len(), written.len(), "{conflict:?}: a file of the batch was written over: {written:?}");
+        assert_eq!(written.len(), 4, "{conflict:?}: both photos and both sidecars: {written:?}");
+    }
+}
+
+/// With Overwrite, a name already on disk is still written over, and with Skip it is still
+/// skipped: the batch's own names don't change the policy for files that were there before.
+#[test]
+fn the_conflict_policy_still_applies_to_files_already_on_disk() {
+    let guard = crate::originals::OriginalGuard::default();
+    let exported = || Exported { file_name: "a.jpg".into(), bytes: b"new".to_vec(), width: 1, height: 1, sidecars: Vec::new(), gpu_fallback: None };
+    for (conflict, want) in [(Conflict::Overwrite, Some("out/a.jpg")), (Conflict::Skip, None), (Conflict::Unique, Some("out/a-2.jpg"))] {
+        let o = ExportOptions { conflict, ..Default::default() };
+        let to = Destination { dir: "out".into(), exact: None };
+        let mut written = Vec::new();
+        let mut write = |p: &str, _: &[u8]| {
+            written.push(p.to_string());
+            Ok(())
+        };
+        let exists = |p: &str| p == "out/a.jpg";
+        let mut placer = Placer::new(&o, &to, &mut write, &exists, false);
+        placer.place(lightcraft_catalog::PhotoId(1), "a.jpg".into(), None, None, &guard, Ok(exported())).unwrap();
+        drop(placer);
+        assert_eq!(written.first().map(String::as_str), want, "{conflict:?}");
+    }
 }

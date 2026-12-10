@@ -28,7 +28,7 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         },
         keep_orientation: true,
     };
-    let img = craft_image_codecs::decode_as_with(craft_image_codecs::Format::Png, bytes, &ic_opts).map_err(|e| match e {
+    let mut img = craft_image_codecs::decode_as_with(craft_image_codecs::Format::Png, bytes, &ic_opts).map_err(|e| match e {
         craft_image_codecs::CodecError::LimitExceeded(_) => Error::TooLarge(0, 0),
         other => err(other),
     })?;
@@ -36,17 +36,17 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     check_size(F, w as u64, h as u64, opts)?;
     let model = if img.layout().is_gray() { Model::Gray } else { Model::Rgb };
     let alpha = img.layout().has_alpha();
-    let (samples, depth) = match img.sample_type() {
-        craft_image_codecs::SampleType::U16 => (Buf::U16(img.to_u16_samples().ok_or_else(|| err("expected 16-bit samples"))?), 16),
-        _ => (Buf::U8(img.as_u8().ok_or_else(|| err("expected 8-bit samples"))?.to_vec()), 8),
-    };
-    let raw = Raw { width: w as usize, height: h as usize, model, alpha, premultiplied: false, buf: samples, bit_depth: depth };
-
     let cicp_hint = img.cicp.as_ref().and_then(|c| SourceSpace::from_cicp(c.primaries, c.transfer));
     let hint = cicp_hint.or_else(|| container_hint_from_chunks(bytes));
-    let xmp = img.meta.xmp.filter(|x| x.len() <= MAX_TEXT_CHUNK);
-    let exif = img.meta.exif.map(|e| if e.starts_with(b"Exif\0\0") { e[6..].to_vec() } else { e });
-    let meta = Meta { icc: img.icc, exif, xmp, hint, ..Default::default() };
+    let xmp = img.meta.xmp.take().filter(|x| x.len() <= MAX_TEXT_CHUNK);
+    let exif = img.meta.exif.take().map(|e| if e.starts_with(b"Exif\0\0") { e[6..].to_vec() } else { e });
+    let meta = Meta { icc: img.icc.take(), exif, xmp, hint, ..Default::default() };
+    let (buf, bit_depth) = match img.sample_type() {
+        craft_image_codecs::SampleType::U8 => (Buf::U8(img.into_data()), 8),
+        craft_image_codecs::SampleType::U16 => (Buf::U16(img.to_u16_samples().ok_or_else(|| err("expected 16-bit samples"))?), 16),
+        _ => return Err(err("expected 8-bit samples")),
+    };
+    let raw = Raw { width: w as usize, height: h as usize, model, alpha, premultiplied: false, buf, bit_depth };
     finish(F, raw, meta, (w, h), opts)
 }
 
