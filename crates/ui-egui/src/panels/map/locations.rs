@@ -10,7 +10,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
-use egui::{Align2, FontId, Painter, Pos2, Rect, Stroke, pos2, vec2};
+use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, pos2, vec2};
 use lightcraft_catalog::rules::{EARTH_RADIUS_M, distance_m};
 use lightcraft_engine::locations::{LocationFolder, MAX_DEPTH, SavedLocation};
 use lightcraft_engine::map::Viewport;
@@ -353,6 +353,22 @@ impl Tree<'_> {
         cb.changed().then_some(all)
     }
 
+    /// A row's name, cut short with … to leave room for its count of `n` photos, so a long name never
+    /// runs past the panel; a name cut short shows in full on hover and to screen readers.
+    fn name(&self, ui: &mut egui::Ui, selected: bool, name: &str, n: usize) -> egui::Response {
+        let count =
+            crate::widgets::one_line(ui.painter(), &n.to_string(), egui::TextStyle::Small.resolve(ui.style()), Color32::PLACEHOLDER, f32::INFINITY);
+        let room = ui.available_width() - count.size().x - 8.0 - 2.0 * ui.spacing().item_spacing.x - 2.0 * ui.spacing().button_padding.x;
+        let galley = crate::widgets::one_line(ui.painter(), name, egui::TextStyle::Button.resolve(ui.style()), Color32::PLACEHOLDER, room);
+        let elided = galley.elided;
+        let resp = ui.add(egui::Button::selectable(selected, galley)).interact(egui::Sense::click_and_drag());
+        if !elided {
+            return resp;
+        }
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, name));
+        resp.on_hover_text(name)
+    }
+
     fn count(&self, ui: &mut egui::Ui, n: usize) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(8.0);
@@ -390,7 +406,7 @@ impl Tree<'_> {
                 }
                 return;
             }
-            let resp = ui.selectable_label(m.active_folder == Some(f.id), &f.name).interact(egui::Sense::click_and_drag());
+            let resp = self.name(ui, m.active_folder == Some(f.id), &f.name, count);
             crate::widgets::register_response(format!("map:folder:{}", f.id), resp.rect, &resp);
             resp.dnd_set_drag_payload(Moving::Folder(f.id));
             self.nav_row(ui, &resp, Moving::Folder(f.id), f.parent, f.open);
@@ -421,7 +437,7 @@ impl Tree<'_> {
         }
         // Delete… asks first
         if m.confirm_delete_folder == Some(f.id) {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add_space(24.0 + INDENT * depth as f32);
                 let q = crate::i18n::tr_format!("Delete “{name}”? What it holds moves up.", name = f.name);
                 ui.label(egui::RichText::new(q).small().color(self.t.text));
@@ -460,7 +476,7 @@ impl Tree<'_> {
                 return;
             }
             let label = if l.private { format!("🔒 {}", l.name) } else { l.name.clone() };
-            let resp = ui.selectable_label(m.active_location == Some(l.id), label).interact(egui::Sense::click_and_drag());
+            let resp = self.name(ui, m.active_location == Some(l.id), &label, inside.len());
             crate::widgets::register_response(format!("map:location:{}", l.id), resp.rect, &resp);
             resp.dnd_set_drag_payload(Moving::Location(l.id));
             self.nav_row(ui, &resp, Moving::Location(l.id), l.folder, false);
@@ -512,7 +528,7 @@ impl Tree<'_> {
         });
         // Delete… asks first
         if m.confirm_delete == Some(l.id) {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add_space(24.0 + INDENT * depth as f32);
                 ui.label(egui::RichText::new(crate::i18n::tr_format!("Delete “{name}”?", name = l.name)).small().color(self.t.text));
                 let d = ui.small_button(crate::i18n::tr("Delete"));

@@ -532,6 +532,7 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         | "map.locationFilter"
         | "map.showPins"
         | "map.showLocations"
+        | "map.navigatorWidth"
         | "map.showAlbums"
         | "map.hoverCard"
         | "map.toolbar"

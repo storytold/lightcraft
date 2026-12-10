@@ -46,9 +46,17 @@ use crate::theme::Tokens;
 
 /// Height of the map's bottom toolbar (Map Style, zoom, Lock Markers, credit).
 const TOOLBAR_H: f32 = 36.0;
-/// The navigator panel's width, and the least the map keeps beside it (narrower: the panel isn't drawn).
-const NAVIGATOR_W: f32 = 220.0;
+/// The navigator panel's width (its edge drags it, `map.navigatorWidth`), and the least the map keeps
+/// beside it (no room for the panel's least width: the panel isn't drawn).
+pub(crate) const NAVIGATOR_WIDTH: crate::state::PanelWidth = crate::state::PanelWidth { min: 180.0, default: 220.0, max: 420.0 };
 const MIN_MAP_W: f32 = 240.0;
+
+/// The navigator panel's width for a map view `room` wide: the one asked for, within the limits and
+/// leaving the map [`MIN_MAP_W`]; `None` when even its least width leaves too little.
+fn navigator_width(asked: f32, room: f32) -> Option<f32> {
+    let w = NAVIGATOR_WIDTH.clamp(asked).min(room - MIN_MAP_W);
+    (w >= NAVIGATOR_WIDTH.min).then_some(w)
+}
 
 /// Height of the location filter bar over the top of the map, with its margin.
 const FILTER_BAR_H: f32 = 50.0;
@@ -293,6 +301,7 @@ pub fn state(app: &LightcraftApp) -> Value {
         "lockMarkers": app.ui.map.locked,
         "showPins": app.ui.map.show_pins,
         "showLocations": app.ui.map.navigator_open,
+        "navigatorWidth": app.ui.map.navigator_width,
         "movingPin": d.moving.map(|(id, at)| json!({"id": id, "x": at.x, "y": at.y})),
         "hovered": d.hovered,
         "stripHover": d.strip_hover.map(|(id, at)| json!({"id": id, "x": at.x, "y": at.y})),
@@ -462,6 +471,14 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
             };
             app.ui.map.navigator_open = on;
             Ok(json!({"on": on}))
+        }
+        // {width}: the navigator panel's width (dragging its edge), kept within its limits
+        "map.navigatorWidth" => {
+            let Some(w) = p.get("width").and_then(Value::as_f64).filter(|w| w.is_finite()) else {
+                return Some(Err("map.navigatorWidth: `width` is a number".into()));
+            };
+            app.ui.map.navigator_width = NAVIGATOR_WIDTH.clamp(w as f32);
+            Ok(json!({"width": app.ui.map.navigator_width}))
         }
         // {on?}: the Albums section under the saved locations (opens and closes it without `on`)
         // {photo?, step?, close?}: open the hover card on the pin holding `photo` (it stays open
@@ -639,8 +656,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let max_zoom = f64::from(source.max_zoom());
     // the navigator panel only when the map keeps a usable width beside it (the setting stays: it
     // comes back when the window is wide enough)
-    let shows_navigator = app.ui.map.navigator_open && rect.width() >= NAVIGATOR_W + MIN_MAP_W;
-    let (left_w, navigator_h) = if shows_navigator { (NAVIGATOR_W, 160.0_f32) } else { (0.0, 0.0) };
+    let navigator_w = navigator_width(app.ui.map.navigator_width, rect.width()).filter(|_| app.ui.map.navigator_open);
+    let shows_navigator = navigator_w.is_some();
+    let (left_w, navigator_h) = navigator_w.map_or((0.0, 0.0), |w| (w, 160.0_f32));
     let canvas_rect = Rect::from_min_max(pos2(rect.left() + left_w, rect.top()), rect.max);
     app.ui.map.last_canvas = Some(canvas_rect);
     refresh_points(app);
@@ -1684,6 +1702,11 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
     bar_ui.horizontal_centered(|ui| {
         // first, so it stays reachable when the bar is wider than the map: what the bar shows
         ui.add_space(6.0);
+        // the navigator panel folds and unfolds as the Library's side panel does (its sidebar button)
+        let nav = "Show/hide the Navigator and Saved Locations panel (O)";
+        if crate::widgets::icon_button(ui, "map:navigator:toggle", Icon::Sidebar, vec2(24.0, 24.0), map_ui.navigator_open, true, nav).clicked() {
+            map_ui.navigator_open = !map_ui.navigator_open;
+        }
         let menu = crate::widgets::icon_button(ui, "map:toolbar", Icon::ChevronDown, vec2(20.0, 20.0), false, true, "Choose what the toolbar shows");
         egui::Popup::menu(&menu).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             for (key, label) in TOOLBAR_ITEMS {
@@ -1912,10 +1935,33 @@ fn render_left_navigator(
     let left_rect = Rect::from_min_size(rect.min, vec2(left_w, rect.height()));
 
     ui.painter().rect_filled(left_rect, 0.0, t.chrome);
-    ui.painter()
-        .line_segment([pos2(left_rect.right(), left_rect.top()), pos2(left_rect.right(), left_rect.bottom())], Stroke::new(1.0, t.button_border));
+    // its edge resizes it: a drag, or Left / Right with the edge focused (Tab)
+    let edge = Rect::from_x_y_ranges(left_rect.right() - 3.0..=left_rect.right() + 3.0, left_rect.y_range());
+    let handle = ui.interact(edge, egui::Id::unique("map:navigator:resize"), Sense::click_and_drag());
+    crate::widgets::register_response("map:navigator:resize", edge, &handle);
+    handle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Splitter, true, crate::i18n::tr("Navigator panel width")));
+    let mut step = handle.drag_delta().x;
+    if handle.has_focus() {
+        ui.memory_mut(|m| m.set_focus_lock_filter(handle.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+        step += ui.input_mut(|i| {
+            16.0 * (f32::from(i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
+                - f32::from(i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)))
+        });
+    }
+    if step != 0.0 {
+        // within the limits and leaving the map its least width, as the next frame lays it out
+        map_ui.navigator_width = navigator_width(left_w + step, rect.width()).unwrap_or(left_w);
+    }
+    let edge_hot = handle.hovered() || handle.dragged() || handle.has_focus();
+    if handle.hovered() || handle.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    let edge_stroke = if edge_hot { Stroke::new(2.0, t.accent) } else { Stroke::new(1.0, t.button_border) };
+    ui.painter().line_segment([pos2(left_rect.right(), left_rect.top()), pos2(left_rect.right(), left_rect.bottom())], edge_stroke);
 
     let mut panel_ui = ui.new_child(egui::UiBuilder::new().max_rect(left_rect));
+    // nothing in the panel (a long location name) is drawn over the map
+    panel_ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
     panel_ui.vertical(|ui| {
         // Navigator mini-map header
         ui.add_space(8.0);
@@ -2045,6 +2091,20 @@ mod tests {
         assert!((across.lon + 170.0).abs() < 1e-6, "{across:?}");
         let north = moved_by(at(80.0, 0.0), vec2(0.0, -10_000.0), 2.0);
         assert!(north.lat > 85.0 && north.lat <= 85.06, "{north:?}");
+    }
+
+    /// The navigator panel's width stays within its limits and always leaves the map its least
+    /// width; a view with no room for its least width leaves it out.
+    #[test]
+    fn the_navigator_width_is_clamped_and_leaves_the_map_room() {
+        for asked in [0.0, 300.0, 10_000.0, f32::NAN, f32::NEG_INFINITY] {
+            for room in [500.0, 900.0, 3000.0] {
+                let w = navigator_width(asked, room).expect("room for the panel");
+                assert!((NAVIGATOR_WIDTH.min..=NAVIGATOR_WIDTH.max).contains(&w), "{asked} in {room}: {w}");
+                assert!(room - w >= MIN_MAP_W, "{asked} in {room}: the map keeps its least width beside {w}");
+            }
+        }
+        assert!(navigator_width(300.0, NAVIGATOR_WIDTH.min + MIN_MAP_W - 1.0).is_none(), "too narrow: no panel");
     }
 
     /// Rating a photo rebuilds the list of points, but the photos are where they were: the photos

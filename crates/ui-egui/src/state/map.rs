@@ -20,6 +20,9 @@ pub struct MapUi {
     pub tracklog_visible: bool,
     pub legend_open: bool,
     pub navigator_open: bool,
+    /// The navigator panel's width (dragging its edge, `map.navigatorWidth`; saved), within
+    /// [`crate::panels::map::NAVIGATOR_WIDTH`].
+    pub navigator_width: f32,
     /// The photo pins are shown (H in the Map view, `map.showPins`); hidden pins can't be clicked,
     /// hovered or dragged, and saved locations and track logs stay.
     pub show_pins: bool,
@@ -155,6 +158,7 @@ impl Default for MapUi {
             tracklog_visible: true,
             legend_open: true,
             navigator_open: true,
+            navigator_width: crate::panels::map::NAVIGATOR_WIDTH.default,
             show_pins: true,
             recent_tracks: Vec::new(),
             radius_unit: "km".into(),

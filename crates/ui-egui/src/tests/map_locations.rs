@@ -655,3 +655,51 @@ fn photos_let_go_over_a_scrolled_out_location_row_are_not_placed() {
     drag(&mut h, from, hidden.center());
     assert_eq!(gps(&h), Some((10.0, 5.0)), "a hidden row takes nothing");
 }
+
+/// A long location or folder name is cut short inside the navigator panel (never over the map),
+/// with the full name on hover; dragging the panel's edge widens it and the map gives way, and the
+/// arrows do the same with the edge focused.
+#[test]
+fn long_names_stay_in_the_navigator_panel_and_its_edge_resizes_it() {
+    let (mut h, _) = demo([1300.0, 1000.0]);
+    let long = "A very long saved location name that would run far past the navigator panel onto the map";
+    let id = h.app.run("map.location.new", json!({"name": long})).unwrap()["id"].as_u64().unwrap();
+    let folder = h.app.session.execute("map.folder.add", &json!({"name": long})).unwrap()["id"].as_u64().unwrap();
+    frames(&mut h, 3);
+    let canvas = widget(&h, "map:canvas").expect("the map");
+    for row in [format!("map:location:{id}"), format!("map:folder:{folder}")] {
+        let r = widget(&h, &row).unwrap_or_else(|| panic!("{row} drawn"));
+        assert!(r.right() <= canvas.left(), "{row} stays left of the map: {r:?} {canvas:?}");
+    }
+    // cut short in the row, in full on hover
+    // (the glyphs drawn starting in the panel: an elided galley keeps the whole text in its job, and
+    // the map labels the location's circle with its name)
+    let whole = |h: &Headless| {
+        h.view.painted_shapes().into_iter().any(|shape| match shape {
+            egui::epaint::Shape::Text(t) if t.pos.x < canvas.left() => {
+                let drawn: String = t.galley.rows.iter().flat_map(|r| r.glyphs.iter().map(|g| g.chr)).filter(|c| !c.is_whitespace()).collect();
+                drawn.contains(&long.replace(' ', ""))
+            }
+            _ => false,
+        })
+    };
+    assert!(!whole(&h), "the rows show the name cut short");
+    let t = std::time::Duration::from_secs(20);
+    assert_eq!(h.request("ui.hoverWidget", json!({"id": format!("map:location:{id}")}), t)["ok"], true);
+    assert!(h.step_until(t, whole), "the hover shows the whole name");
+
+    // the edge: a drag to the right widens the panel, the map narrows
+    let edge = widget(&h, "map:navigator:resize").expect("the panel's edge").center();
+    let before = state(&mut h)["navigatorWidth"].as_f64().unwrap();
+    drag(&mut h, edge, edge + egui::vec2(80.0, 0.0));
+    let wider = state(&mut h)["navigatorWidth"].as_f64().unwrap();
+    assert!(wider > before, "{before} → {wider}");
+    assert!(widget(&h, "map:canvas").unwrap().left() > canvas.left(), "the map gives way");
+    // focused, Left narrows it again
+    let handle = egui::Id::unique("map:navigator:resize");
+    h.view.ctx.memory_mut(|m| m.request_focus(handle));
+    frames(&mut h, 1);
+    h.request("ui.key", json!({"key": "ArrowLeft"}), std::time::Duration::from_secs(20));
+    frames(&mut h, 2);
+    assert!(state(&mut h)["navigatorWidth"].as_f64().unwrap() < wider, "Left narrows it");
+}
