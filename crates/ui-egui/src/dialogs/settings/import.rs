@@ -179,6 +179,34 @@ pub(super) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
             let _ = app.run("library.xmpPreferences", json!({"naming": naming}));
         }
     });
+    row(ui, t, crate::i18n::tr("Face regions in files are drawn on"), |ui| {
+        use craft::ui::contract::Entry;
+        use lightcraft_meta::RegionFrame as F;
+        let entries = [
+            Entry::new(F::Detect, crate::i18n::tr("Detect from the region size").to_owned()),
+            Entry::new(F::Stored, crate::i18n::tr("The photo as stored, before it is turned").to_owned()),
+        ];
+        let pick = crate::widgets::select(
+            ui,
+            "combo:settingsRegionFrame",
+            crate::i18n::tr("Face regions in files are drawn on"),
+            xmp.region_frame,
+            &entries,
+            None,
+            Some(300.0),
+        );
+        if let Some(frame) = pick {
+            let frame = if frame == F::Stored { "stored" } else { "detect" };
+            let _ = app.run("library.xmpPreferences", json!({"regionFrame": frame}));
+        }
+    });
+    hint(
+        ui,
+        t,
+        crate::i18n::tr(
+            "Applies to photos imported or read from file afterwards. To fix photos already in the library that have an XMP sidecar, or are raw or JPEG files, select them and use Read Metadata from File.",
+        ),
+    );
     if !cfg!(target_arch = "wasm32") {
         heading(ui, t, "Dropped Files");
         check(ui, "settings.importDropped", &mut app.ui.settings.import_dropped_directly, "Import dropped files without review");

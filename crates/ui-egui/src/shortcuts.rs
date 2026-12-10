@@ -266,6 +266,8 @@ pub fn parse(s: &str) -> Option<(Modifiers, Key)> {
                 key = Some(
                     Key::from_name(k)
                         .or(match k {
+                            "Page Up" => Some(Key::PageUp),
+                            "Page Down" => Some(Key::PageDown),
                             "Right" => Some(Key::ArrowRight),
                             "Left" => Some(Key::ArrowLeft),
                             "Up" => Some(Key::ArrowUp),
@@ -731,10 +733,20 @@ fn fixed_photo_keys(i: &egui::InputState, native: &dyn Fn(&str) -> bool, taken: 
     if !grid_navigation {
         return;
     }
-    // Home / End: the first / last photo of the view
     for (key, id) in [(Key::Home, "grid:first"), (Key::End, "grid:last")] {
         if matches(i, Modifiers::NONE, key) && !taken.contains(&(Modifiers::NONE, key)) {
             fire.push(id.to_string());
+        }
+    }
+    for event in &i.events {
+        let egui::Event::Key { key, pressed: true, modifiers, .. } = event else { continue };
+        if *modifiers != Modifiers::NONE || taken.contains(&(*modifiers, *key)) {
+            continue;
+        }
+        match key {
+            Key::PageUp => fire.push("grid:pageUp".into()),
+            Key::PageDown => fire.push("grid:pageDown".into()),
+            _ => {}
         }
     }
     // Shift+← / Shift+→: the previous / next photo of the view joins the selection
@@ -890,6 +902,9 @@ fn fire_grid_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) -> bool 
     } else if f == "view.softProof" && library_grid(app) {
         // S in a grid: expand / collapse the stack (Lightroom's Library binding)
         let _ = app.run("stack.toggle", json!({}));
+    } else if matches!(f, "grid:pageUp" | "grid:pageDown") {
+        let step = if f == "grid:pageUp" { -1.0_f32 } else { 1.0 };
+        ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<f32>>(egui::Id::unique("grid-page-scroll")).push(step));
     } else if f == "grid:first" || f == "grid:last" {
         // Home / End in a grid: make the first / last photo of the view the active, selected one
         let vis = app.session.visible_cloned();
@@ -960,37 +975,61 @@ fn tool_panel(app: &LightcraftApp) -> crate::state::RightPanel {
     if app.ui.view == crate::state::ViewMode::Detail && !app.ui.fullscreen { app.ui.right } else { crate::state::RightPanel::None }
 }
 
+/// Whether the tool on screen takes the Delete key, so it never reaches the photo.
+fn tool_takes_delete(app: &LightcraftApp) -> bool {
+    use crate::state::RightPanel as R;
+    match tool_panel(app) {
+        R::Masking | R::Remove | R::RedEye => true,
+        R::Crop => app.ui.tool == "guidedUpright",
+        _ => false,
+    }
+}
+
+/// Whether pressing Delete now would delete the selected photos permanently: the menus show the key
+/// on Delete Permanently only then.
+pub(crate) fn delete_key_deletes_permanently(app: &LightcraftApp) -> bool {
+    !tool_takes_delete(app) && trashed_selection(app).is_some()
+}
+
 /// Delete acts on what's being edited: the active mask in the Masking panel; never the photo while retouching (spots
 /// are removed from their own panel). Whether the key was used up. Only a tool that is on screen ([`tool_panel`])
 /// takes it: otherwise Delete is the photo's, in the grids and the full-screen preview too.
 fn delete_key(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
     use crate::state::RightPanel as R;
-    match tool_panel(app) {
-        R::Masking => {
-            if app.session.active_mask.is_some() {
-                crate::panels::masking::delete_mask(app, None);
+    if tool_takes_delete(app) {
+        match tool_panel(app) {
+            R::Masking => {
+                if app.session.active_mask.is_some() {
+                    crate::panels::masking::delete_mask(app, None);
+                }
             }
-            return true;
-        }
-        R::Remove => {
-            if app.session.active_spot.is_some() {
-                let _ = app.run("spot.delete", json!({}));
+            R::Remove => {
+                if app.session.active_spot.is_some() {
+                    let _ = app.run("spot.delete", json!({}));
+                }
             }
-            return true;
+            R::Crop => delete_selected_guide(app),
+            _ => {}
         }
-        R::Crop if app.ui.tool == "guidedUpright" => {
-            delete_selected_guide(app);
-            return true;
-        }
-        R::RedEye => return true,
-        _ => {}
+        return true;
     }
     // photos in Recently Deleted are there already: Delete removes them for good, as the menus'
-    // Delete Permanently does in their place (issue #4425)
+    // Delete Permanently does in their place, and a toast says how many (issue #4425)
     if let Some(ids) = trashed_selection(app) {
-        if let Err(e) = crate::menubar::run_item(app, "photo.deletePermanently", json!({"ids": ids})) {
-            app.toast(ctx, e);
+        match crate::menubar::run_item(app, "photo.deletePermanently", json!({"ids": ids})) {
+            Ok(r) => {
+                let n = r["deleted"].as_u64().unwrap_or(0);
+                let what = crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n);
+                app.toast(ctx, crate::i18n::tr_format!("Deleted {what} permanently", what = what));
+            }
+            Err(e) => app.toast(ctx, e),
         }
+        return true;
+    }
+    // photos of Recently Deleted selected elsewhere: there is nothing to move, and the menus hide Delete
+    // Photo for them, so say where they can be restored or deleted instead of asking to move them
+    if deleted_selection(app).is_some() {
+        app.toast(ctx, crate::i18n::tr("These photos are already in Recently Deleted: use Photo → Restore or Delete Permanently"));
         return true;
     }
     // in an album, Delete takes the photos out of the album only, as in Lightroom: they
@@ -998,17 +1037,20 @@ fn delete_key(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
     crate::menus::delete_in_album(app, ctx) || crate::menus::confirm_delete(app)
 }
 
+/// The selected photos, when there are some and every one of them is in Recently Deleted.
+fn deleted_selection(app: &LightcraftApp) -> Option<Vec<u64>> {
+    let s = &app.session;
+    let ids = s.selected();
+    let deleted = !ids.is_empty() && ids.iter().all(|id| s.catalog.photo(*id).is_some_and(|p| p.deleted));
+    deleted.then(|| ids.iter().map(|id| id.0).collect())
+}
+
 /// The selected photos, when Recently Deleted is on screen and every one of them is in it. A
 /// selection kept from another view, or one that adds a photo of the library to the deleted ones,
 /// gives `None`: Delete then moves photos to Recently Deleted as anywhere else, and never deletes
 /// a photo that is not there permanently.
 fn trashed_selection(app: &LightcraftApp) -> Option<Vec<u64>> {
-    let s = &app.session;
-    let ids = s.selected();
-    let trashed = s.source == lightcraft_engine::LibrarySource::RecentlyDeleted
-        && !ids.is_empty()
-        && ids.iter().all(|id| s.catalog.photo(*id).is_some_and(|p| p.deleted));
-    trashed.then(|| ids.iter().map(|id| id.0).collect())
+    deleted_selection(app).filter(|_| app.session.source == lightcraft_engine::LibrarySource::RecentlyDeleted)
 }
 
 /// Delete removes the selected guide alone; with none selected it removes nothing (the photo itself is never deleted
