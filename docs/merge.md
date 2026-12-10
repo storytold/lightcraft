@@ -195,6 +195,9 @@ RGB space.
   1024 px on the long side (the preview's frames): the result says `limit: "memory"` (or `"asked"`, when a
   smaller `maxMegapixels` holds it below what memory allows), and `nativeMegapixels` is still the photos' own
   resolution. On a guessed memory a panorama the stitch would refuse is made at its floor, as
-  before merges were planned. An HDR panorama holds all its brackets' photos before merging them, one bracket at a
-  time; with the bracket left to EXIF, every size it could be is planned for.
+  before merges were planned. An HDR panorama holds all its brackets' photos and aligns every bracket before it
+  merges any (each aligned frame keeps which of its pixels are valid until its bracket is merged); it then merges
+  them one bracket at a time, each beside the photos not merged yet and the brackets merged before it (with
+  deghosting, each keeps its full-size overlay until the last is merged). With the bracket left to EXIF, every size
+  it could be is planned for.
 - The browser build has no file access for merges yet.

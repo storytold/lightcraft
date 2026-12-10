@@ -4,10 +4,11 @@
 //! The plan works from each photo's size and file size ([`PhotoSize`]: the catalog's, else the
 //! file's header) and follows the merge's phases in the order they run, with the bytes a pixel
 //! each holds (see the constants): the decode (photos one at a time, each beside the frames
-//! decoded before it; a preview's several at once when they fit), an HDR's merge (each bracket's,
-//! for an HDR panorama) and the stitch ([`super::fit_with_floor`], which also sizes the panorama
-//! after decoding, from the real frames and canvas). Just before each photo is decoded its header
-//! is read again and the plan checked with it ([`holds`]).
+//! decoded before it; a preview's several at once when they fit), an HDR's merge (for an HDR
+//! panorama, every bracket aligned, then each merged beside the others) and the stitch
+//! ([`super::fit_with_floor`], which also sizes the panorama after decoding, from the real
+//! frames and canvas). Just before each photo is decoded its header is read
+//! again and the plan checked with it ([`holds`]).
 
 use super::{
     MIN_PREVIEW_MEGAPIXELS, MergeKind, PANO_BLEND_BYTES, PANO_TILE_BYTES, PREVIEW_EDGE, fit_with_floor, mb, merge_budget, panorama_floor,
@@ -34,6 +35,9 @@ const HDR_FRAME_BYTES: f64 = 17.0;
 /// While an HDR merge measures how near saturation each frame is (every frame at once), each holds
 /// two maps of 4 bytes a pixel beside its frame (`lightcraft_merge::hdr::saturation`).
 const SATURATION_BYTES: f64 = 8.0;
+/// Which of an aligned frame's pixels are valid (a `bool` a pixel), kept from its alignment until
+/// its bracket is merged.
+const VALID_BYTES: f64 = 1.0;
 /// Deghosting holds each frame at most this long edge, in RGB with a weight (16 bytes) and a map (4).
 const DEGHOST_EDGE: f64 = 2048.0;
 const DEGHOST_BYTES: f64 = 20.0;
@@ -146,11 +150,8 @@ fn decode_peak(sizes: &[PhotoSize], edge: Option<usize>) -> f64 {
 fn hdr_extra(px: &[f64], deghost: bool) -> f64 {
     let frames: f64 = px.iter().sum();
     let largest = px.iter().copied().fold(0.0, f64::max);
-    let ghost = if deghost {
-        px.iter().map(|&p| p.min(DEGHOST_EDGE * DEGHOST_EDGE)).sum::<f64>() * DEGHOST_BYTES + largest * GHOST_BYTES
-    } else {
-        0.0
-    };
+    let ghost =
+        if deghost { px.iter().map(|&p| p.min(DEGHOST_EDGE * DEGHOST_EDGE)).sum::<f64>() * DEGHOST_BYTES + largest * GHOST_BYTES } else { 0.0 };
     let merging = frames * (HDR_FRAME_BYTES - FRAME_BYTES) + largest * FRAME_BYTES + ghost;
     merging.max(frames * SATURATION_BYTES)
 }
@@ -190,16 +191,38 @@ fn need_after(kind: &MergeKind, sizes: &[PhotoSize], edge: Option<usize>, decode
         }
         MergeKind::Panorama { .. } => (decode, Some(px.iter().sum())),
         MergeKind::HdrPanorama { hdr, bracket, .. } => {
+            // `lightcraft_merge::merge_hdr_brackets` aligns every bracket before it merges any, then
+            // merges them in order, keeping each result until the last is merged
+            let deghost = hdr.deghost != lightcraft_merge::Deghost::None;
+            // a merged bracket's radiance and, deghosted, its full-size overlay, per pixel
+            let result = FRAME_BYTES + if deghost { GHOST_BYTES } else { 0.0 };
+            let largest = |set: &[f64]| set.iter().copied().fold(0.0, f64::max);
+            // aligned, every frame of a bracket (all of one size) but its reference is warped, and
+            // keeps which of its pixels are valid
+            let valid = |set: &[f64]| if hdr.align { largest(set) * set.len().saturating_sub(1) as f64 * VALID_BYTES } else { 0.0 };
+            let frames = px.iter().sum::<f64>() * FRAME_BYTES;
             let (mut peak, mut stitched) = (decode, 0.0f64);
             for b in brackets(*bracket, px.len()) {
-                // each bracket is merged beside the photos not merged yet and the merges before it
-                let (mut held, mut merged) = (px.iter().sum::<f64>() * FRAME_BYTES, 0.0);
+                // 1. aligning: every photo's frame and the valid pixels of the frames warped before;
+                // a bracket's last warp holds its copy beside the frame it replaces
+                let mut masks = 0.0f64;
                 for set in px.chunks(b) {
-                    peak = peak.max(held + merged + hdr_extra(set, hdr.deghost != lightcraft_merge::Deghost::None));
-                    held -= set.iter().sum::<f64>() * FRAME_BYTES;
-                    merged += set.iter().copied().fold(0.0, f64::max) * FRAME_BYTES;
+                    if valid(set) > 0.0 {
+                        peak = peak.max(frames + masks + valid(set) + largest(set) * FRAME_BYTES);
+                    }
+                    masks += valid(set);
                 }
-                stitched = stitched.max(merged / FRAME_BYTES);
+                // 2. merging, a bracket at a time: the frames not merged yet and their valid pixels,
+                // the brackets merged before it, and its own merge (which counts its valid pixels)
+                let (mut held, mut merged, mut stitch) = (frames, 0.0f64, 0.0f64);
+                for set in px.chunks(b) {
+                    peak = peak.max(held + masks - valid(set) + merged + hdr_extra(set, deghost));
+                    held -= set.iter().sum::<f64>() * FRAME_BYTES;
+                    masks -= valid(set);
+                    merged += largest(set) * result;
+                    stitch += largest(set);
+                }
+                stitched = stitched.max(stitch);
             }
             (peak, Some(stitched))
         }

@@ -585,7 +585,7 @@ fn an_hdr_is_planned_before_its_photos_are_decoded_and_never_made_smaller() {
 }
 
 /// An HDR panorama holds every bracket's photos before it merges them: twelve 24 MP photos peak at
-/// ~4.1 GB merging the first bracket of three beside the others' photos. With 4.0 GB they are
+/// ~4.25 GB merging the first bracket of three beside the others' aligned photos. With 4.0 GB they are
 /// decoded smaller (each bracket's merge is a stitch frame, and the four keep enough pixels for
 /// the stitch to reach its 40 MP floor); with 2.0 GB the floor doesn't fit and the merge is
 /// refused. A bracket left to EXIF is planned as every size it could be (2, 3, 4 or 6 here): in
@@ -603,13 +603,31 @@ fn an_hdr_panorama_is_planned_before_its_photos_are_decoded() {
             "{bracket}: {e}"
         );
     }
-    assert_eq!(plan_memory(&hdr_panorama(3), &photos, 4.2e9), Ok(None));
+    assert_eq!(plan_memory(&hdr_panorama(3), &photos, 4.3e9), Ok(None));
     // pairs make more stitch frames than threes: the frames are made no larger
     let pairs = plan_memory(&hdr_panorama(2), &photos, 4.0e9).unwrap().expect("made smaller");
     let threes = plan_memory(&hdr_panorama(3), &photos, 4.0e9).unwrap().expect("made smaller");
     assert!((1024..6000).contains(&threes) && pairs <= threes, "{pairs} {threes}");
     let e = plan_memory(&hdr_panorama(0), &photos, 4.0e9).unwrap_err();
     assert!(e.contains("even with the panorama 40 MP, the smallest it is made,"), "{e}");
+}
+
+/// An HDR panorama aligns every bracket before it merges any (`lightcraft_merge::merge_hdr_brackets`),
+/// so the valid pixels of each aligned frame are held while the brackets before it merge: aligned,
+/// it needs more memory than the same photos unaligned, deghosted or not.
+#[test]
+fn an_hdr_panorama_is_planned_with_every_bracket_aligned_before_any_is_merged() {
+    use lightcraft_merge::{Deghost, HdrOptions, PanoOptions};
+    let photos = photos_24mp(12);
+    let need = |align: bool, deghost: Deghost| {
+        let kind = crate::merge::MergeKind::HdrPanorama { hdr: HdrOptions { align, deghost }, pano: PanoOptions::default(), bracket: 3 };
+        let e = crate::merge::holds(&kind, &photos, 1e6, None, None).unwrap_err();
+        let mb = e.split("needs about ").nth(1).and_then(|r| r.split(' ').next()).and_then(|n| n.parse::<u64>().ok());
+        mb.unwrap_or_else(|| panic!("{e}"))
+    };
+    for deghost in [Deghost::None, Deghost::High] {
+        assert!(need(true, deghost) > need(false, deghost), "{deghost:?}");
+    }
 }
 
 /// A preview's photos are decoded at full size before they are made small: several at once when
