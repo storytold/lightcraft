@@ -734,13 +734,25 @@ pub fn glow_field(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<Arc<g
     let mut extraction = glow::Extraction::new(s, (*fw, *fh))?;
     let eyes = redeye::resolve(src, &s.red_eye, s.orientation, full, *fw, *fh, p.px_per_long);
     let noise = colour_noise(src, info, p);
+    // luminance NR (a guided filter: two chained blurs) and defringe (min/max filters) read
+    // neighbours too; reads_after_lin leaves them out for every window, the light field must not
+    let lum_halo = local::nr_params(s, p.detail_scale).0.map_or(0, |nr| (6.0 * nr.sigma).ceil() as usize + 4);
+    let defringe_halo = optics::defringe_params(s, p.px_per_long / optics::DEFRINGE_REF_LONG).map_or(0, |d| d.radius);
+    let grown = |w: PixelWindow, halo: usize| {
+        let (x, y) = (w.x.saturating_sub(halo), w.y.saturating_sub(halo));
+        let right = w.x.saturating_add(w.w).saturating_add(halo).min(*fw);
+        let bottom = w.y.saturating_add(w.h).saturating_add(halo).min(*fh);
+        PixelWindow { x, y, w: right.saturating_sub(x), h: bottom.saturating_sub(y) }
+    };
     let mut tiles = Vec::new();
     for y in (0..*fh).step_by(GLOW_TILE) {
         for x in (0..*fw).step_by(GLOW_TILE) {
             let t = PixelWindow { x, y, w: GLOW_TILE.min(*fw - x), h: GLOW_TILE.min(*fh - y) };
-            // (grown by what spots read, then by the later stages)
-            let reads = spots::window_for_reads(s, full, *fw, *fh, p.px_per_long, t);
-            tiles.push((t, reads_after_lin(s, *fw, *fh, p.px_per_long, p.detail_scale, reads)));
+            // grown back through the stages, last first: lens blur and colour NR, luminance NR,
+            // what spots read, defringe
+            let after_lin = grown(reads_after_lin(s, *fw, *fh, p.px_per_long, p.detail_scale, t), lum_halo);
+            let reads = grown(spots::window_for_reads(s, full, *fw, *fh, p.px_per_long, after_lin), defringe_halo);
+            tiles.push((t, reads));
         }
     }
     for batch in tiles.chunks(GLOW_TILE_BATCH) {
