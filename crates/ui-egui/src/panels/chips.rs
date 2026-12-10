@@ -2,6 +2,9 @@
 //! date, keyword…), "+N more" for what does not fit, and "Clear all". The count next to them says
 //! how many of the source's photos match, so an empty grid never looks like an empty folder.
 
+use craft::ui::buttons::IconButton;
+use craft::ui::contract::{Props as _, Show as _};
+use craft::ui::primitives::{Glyph, IconSpec};
 use egui::{Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lightcraft_engine::FilterChip;
 use serde_json::json;
@@ -29,6 +32,35 @@ fn chip_width(ui: &egui::Ui, label: &str, font: egui::FontId) -> f32 {
     ui.painter().layout_no_wrap(label.to_string(), font, egui::Color32::WHITE).size().x + 12.0 + 22.0
 }
 
+/// The colour labels a label chip names, in words ("Red or Blue").
+fn label_names(filter: &lightcraft_catalog::Filter, catalog: &lightcraft_catalog::Catalog) -> String {
+    use crate::i18n::tr;
+    let shown = filter.labels_shown().unwrap_or_default();
+    let name = |label: &lightcraft_catalog::ColorLabel| crate::i18n::color_label(catalog, *label);
+    // the colours, then "No label" when the photos without one pass too
+    let or = |labels: &[lightcraft_catalog::ColorLabel], none: bool| {
+        labels.iter().map(name).chain(none.then(|| tr("No label").to_string())).collect::<Vec<_>>().join(&format!(" {} ", tr("or")))
+    };
+    if !shown.is_empty() || filter.unlabeled_shown() {
+        return or(&shown, filter.unlabeled_shown());
+    }
+    let n = filter.labels.len() + usize::from(filter.unlabeled);
+    let plural = if n > 1 { format!("({})", or(&filter.labels, filter.unlabeled)) } else { or(&filter.labels, filter.unlabeled) };
+    format!("{} {} {plural}", filter.label.as_ref().map(name).unwrap_or_default(), tr("and"))
+}
+
+/// The value of a `prefix: value` chip, localised.
+fn prefixed_value(prefix: &str, value: &str, filter: &lightcraft_catalog::Filter) -> String {
+    use crate::i18n::{date_group_label, tr};
+    let date = match prefix {
+        "Type" => return tr(value).to_string(),
+        "Date" => &filter.date,
+        "Imported" => &filter.imported,
+        _ => return value.to_string(),
+    };
+    date.as_ref().map_or_else(|| value.to_string(), |date| date_group_label(date, false))
+}
+
 /// Localise generated chip labels without rewriting search text or metadata values.
 pub(crate) fn display_label(chip: &FilterChip, filter: &lightcraft_catalog::Filter, catalog: &lightcraft_catalog::Catalog) -> String {
     use crate::i18n::{date_group_label, rules_label, tr};
@@ -41,16 +73,19 @@ pub(crate) fn display_label(chip: &FilterChip, filter: &lightcraft_catalog::Filt
         return format!("{}: {}", tr("Rules"), rules_label(rules, catalog));
     }
     if chip.clear.get("label").is_some() {
-        let shown = filter.labels_shown().unwrap_or_default();
-        let name = |label: &lightcraft_catalog::ColorLabel| crate::i18n::color_label(catalog, *label);
-        let or = |labels: &[lightcraft_catalog::ColorLabel]| labels.iter().map(name).collect::<Vec<_>>().join(&format!(" {} ", tr("or")));
+        return format!("{}: {}", tr("Label"), label_names(filter, catalog));
+    }
+    if chip.clear.get("flags").is_some() {
+        let shown = filter.flags_shown().unwrap_or_default();
+        let name = |flag: &lightcraft_catalog::Flag| tr(&format!("{flag:?}").to_lowercase()).to_string();
+        let or = |flags: &[lightcraft_catalog::Flag]| flags.iter().map(name).collect::<Vec<_>>().join(&format!(" {} ", tr("or")));
         let names = if shown.is_empty() {
-            let plural = if filter.labels.len() > 1 { format!("({})", or(&filter.labels)) } else { or(&filter.labels) };
-            format!("{} {} {plural}", filter.label.as_ref().map(name).unwrap_or_default(), tr("and"))
+            let plural = if filter.flags.len() > 1 { format!("({})", or(&filter.flags)) } else { or(&filter.flags) };
+            format!("{} {} {plural}", filter.flag.as_ref().map(name).unwrap_or_default(), tr("and"))
         } else {
             or(&shown)
         };
-        return format!("{}: {names}", tr("Label"));
+        return format!("{}: {names}", tr("Flag"));
     }
     if chip.clear.get("dateFrom").is_some() || chip.clear.get("dateTo").is_some() {
         return match (&filter.date_from, &filter.date_to) {
@@ -64,21 +99,24 @@ pub(crate) fn display_label(chip: &FilterChip, filter: &lightcraft_catalog::Filt
         return format!("{} {}", tr("Only"), crate::i18n::tr_format!("{n} photos", n = if filter.only_none { 0 } else { filter.only.len() }));
     }
     if let Some((prefix, value)) = chip.label.split_once(": ") {
-        let value = if matches!(prefix, "Flag" | "Type") {
-            tr(value).to_string()
-        } else if prefix == "Date" {
-            filter.date.as_ref().map_or_else(|| value.to_string(), |date| date_group_label(date, false))
-        } else if prefix == "Imported" {
-            filter.imported.as_ref().map_or_else(|| value.to_string(), |date| date_group_label(date, false))
-        } else {
-            value.to_string()
-        };
-        return format!("{}: {value}", tr(prefix));
+        return format!("{}: {}", tr(prefix), prefixed_value(prefix, value, filter));
     }
     if let Some(value) = chip.label.strip_prefix("Rating ") {
         return format!("{} {value}", tr("Rating"));
     }
     tr(&chip.label).to_string()
+}
+
+/// The existing seven-point cross, painted by the public SDK icon-button lifecycle.
+#[derive(craft::ui::contract::MemoProps)]
+struct ChipClose;
+
+impl Glyph for ChipClose {
+    fn paint(&self, painter: &egui::Painter, _: &craft::ui::style::UiTokens, rect: Rect, color: egui::Color32, _: bool) {
+        let (a, b) = (rect.center() - vec2(3.5, 3.5), rect.center() + vec2(3.5, 3.5));
+        painter.line_segment([a, b], Stroke::new(1.3, color));
+        painter.line_segment([pos2(a.x, b.y), pos2(b.x, a.y)], Stroke::new(1.3, color));
+    }
 }
 
 /// Draws the strip; does nothing without chips.
@@ -107,15 +145,16 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, chips: &[FilterChip]) {
         let text_r = Rect::from_min_max(r.min, pos2(r.right() - 22.0, r.max.y));
         ui.painter().with_clip_rect(text_r).text(pos2(r.left() + 10.0, r.center().y), egui::Align2::LEFT_CENTER, &label, font.clone(), t.text);
         let xr = Rect::from_center_size(pos2(r.right() - 12.0, r.center().y), vec2(18.0, 18.0));
-        let resp = ui.interact(xr, egui::Id::unique(("filter-chip-x", i)), Sense::click()).on_hover_text(crate::i18n::tr("Remove this filter"));
-        crate::widgets::announce(&resp, format!("{}: {label}", crate::i18n::tr("Remove this filter")));
-        register(ui, format!("chip:{i}"), xr);
-        let col = if resp.hovered() { t.text } else { t.text_dim };
-        let m = 3.5;
-        let (a, b) = (xr.center() - vec2(m, m), xr.center() + vec2(m, m));
-        ui.painter().line_segment([a, b], Stroke::new(1.3, col));
-        ui.painter().line_segment([pos2(a.x, b.y), pos2(b.x, a.y)], Stroke::new(1.3, col));
-        if resp.clicked() {
+        let remove = IconButton::new(IconSpec::glyph(&ChipClose))
+            .id(egui::Id::unique(("filter-chip-x", i)))
+            .label(format!("{}: {label}", crate::i18n::tr("Remove this filter")))
+            .tooltip(crate::i18n::tr("Remove this filter"))
+            .show_at(ui, xr);
+        let measuring = ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx());
+        if !measuring {
+            crate::widgets::register_response(format!("chip:{i}"), xr, &remove.response);
+        }
+        if !measuring && remove.clicked() {
             let _ = app.run("library.filter", c.clear.clone());
             if c.clear.get("text").is_some() {
                 app.ui.search.clear();
@@ -132,27 +171,38 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, chips: &[FilterChip]) {
     child.spacing_mut().item_spacing.x = 8.0;
     let hidden = &chips[shown..];
     if !hidden.is_empty() {
-        let more = crate::widgets::text_button(&mut child, "chipsMore", &crate::i18n::tr_format!("+{} more", hidden.len()), false);
-        egui::Popup::menu(&more).show(|ui| {
-            for c in hidden {
-                if ui
-                    .button(format!("{}  ✕", display_label(c, &app.session.filter, &app.session.catalog)))
-                    .on_hover_text(crate::i18n::tr("Remove this filter"))
-                    .clicked()
-                {
-                    let _ = app.run("library.filter", c.clear.clone());
-                    if c.clear.get("text").is_some() {
-                        app.ui.search.clear();
+        let more_label = crate::i18n::tr_format!("+{} more", hidden.len());
+        let more = crate::widgets::text_button(&mut child, "chipsMore", &more_label, false);
+        // The framework menu the button opens by its own activation (pointer, long press, keyboard); a pick closes it.
+        if !child.is_sizing_pass() && !craft::ui::runtime::measure::active(child.ctx()) {
+            use craft::ui::contract::{ShowContainer as _, Trigger};
+            use craft::ui::menu::{Menu, MenuItem};
+            Menu::new(more_label.clone()).id_salt("lc-chips-more").opened_by(&more.response, Trigger::Click).show(&mut child, |ui, _| {
+                for (i, c) in hidden.iter().enumerate() {
+                    let label = display_label(c, &app.session.filter, &app.session.catalog).replace('&', "&&");
+                    let item = MenuItem::new(format!("{label}  ✕"))
+                        .id_salt(("lc-chips-more-item", i))
+                        .tooltip(crate::i18n::tr("Remove this filter").to_owned())
+                        .show(ui);
+                    if item.ran {
+                        let _ = app.run("library.filter", c.clear.clone());
+                        if c.clear.get("text").is_some() {
+                            app.ui.search.clear();
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
     }
     if crate::widgets::text_button(&mut child, "chipsClearAll", crate::i18n::tr("Clear all"), false).clicked() {
         app.ui.search.clear();
         let _ = app.run("library.clearFilter", json!({}));
     }
 }
+
+#[cfg(test)]
+#[path = "filter_chip_removal_port_tests.rs"]
+mod filter_chip_removal_port_tests;
 
 #[cfg(test)]
 mod tests {
