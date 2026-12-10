@@ -132,6 +132,7 @@ impl LightcraftApp {
             last_time: 0.0,
             canvas_rect: None,
             image_rect: None,
+            after_pane: None,
             grid_scroll: None,
             film_scroll: None,
             map_drawn: Default::default(),
