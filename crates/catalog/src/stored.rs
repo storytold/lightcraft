@@ -54,12 +54,22 @@ type Stated = fn(&DevelopSettings) -> Value;
 /// is: [`base`] states them all the same. A test holds that these are all of them, but for the
 /// rendering process: a record without one is on the first process in every build (a missing
 /// process never means "the default one"), so there is no default of it to state.
-pub(crate) const UNWRITTEN: [(&[&str], Stated); 5] = [
+pub(crate) const UNWRITTEN: [(&[&str], Stated); 15] = [
     (&["wb", "scale"], |s| serde_json::to_value(s.wb.scale).unwrap_or(Value::Null)),
     (&["hdr"], |s| serde_json::to_value(s.hdr).unwrap_or(Value::Null)),
     (&["profile", "camera_local_tone"], |s| Value::Bool(s.profile.camera_local_tone)),
     (&["enhance", "denoise_on"], |s| serde_json::to_value(s.enhance.denoise_on).unwrap_or(Value::Null)),
     (&["detail", "nr_outliers"], |s| Value::Bool(s.detail.nr_outliers)),
+    (&["enhance", "denoise_model"], |s| serde_json::to_value(s.enhance.denoise_model.clone()).unwrap_or(Value::Null)),
+    (&["lens_blur", "area"], |s| serde_json::to_value(s.lens_blur.area).unwrap_or(Value::Null)),
+    (&["lens_blur", "blur_strokes"], |s| serde_json::to_value(s.lens_blur.blur_strokes.clone()).unwrap_or(Value::Null)),
+    (&["lens_blur", "boost"], |s| serde_json::to_value(s.lens_blur.boost).unwrap_or(Value::Null)),
+    (&["lens_blur", "focus_mask"], |s| serde_json::to_value(s.lens_blur.focus_mask).unwrap_or(Value::Null)),
+    (&["lens_blur", "focus_strokes"], |s| serde_json::to_value(s.lens_blur.focus_strokes.clone()).unwrap_or(Value::Null)),
+    (&["lens_blur", "shape"], |s| serde_json::to_value(s.lens_blur.shape).unwrap_or(Value::Null)),
+    (&["lens_blur", "transition"], |s| serde_json::to_value(s.lens_blur.transition).unwrap_or(Value::Null)),
+    (&["optics", "ai_defringe"], |s| serde_json::to_value(s.optics.ai_defringe).unwrap_or(Value::Null)),
+    (&["optics", "ai_defringe_on"], |s| serde_json::to_value(s.optics.ai_defringe_on).unwrap_or(Value::Null)),
 ];
 
 /// Put `value` at `path` of `v` (through objects that are there).

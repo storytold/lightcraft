@@ -158,6 +158,8 @@
     "nr_outliers": false
   },
   "optics": {
+    "ai_defringe": 0.0,
+    "ai_defringe_on": null,
     "remove_ca": false,
     "lens_profile": false,
     "profile_distortion": 100.0,
@@ -206,13 +208,21 @@
   "spots": [],
   "red_eye": [],
   "lens_blur": {
+    "area": null,
+    "blur_strokes": [],
+    "boost": 0.0,
     "enabled": false,
     "amount": 0.0,
     "focal_distance": 0.0,
-    "focal_range": 0.0
+    "focal_range": 0.0,
+    "focus_mask": null,
+    "focus_strokes": [],
+    "shape": "auto",
+    "transition": 50.0
   },
   "enhance": {
     "denoise": 0.0,
+    "denoise_model": null,
     "raw_details": false,
     "super_resolution": false,
     "denoise_on": null
