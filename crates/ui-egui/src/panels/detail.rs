@@ -475,9 +475,15 @@ fn face_boxes(
             super::faces::take_step(app, ui.ctx(), setup);
         }
         Some(RegionEdit::Remove(index)) => {
-            // removing a box shifts the ones after it, so a box being placed is let go
-            app.ui.placing_face = None;
-            let _ = app.run("photo.removeRegion", json!({"id": id.0, "index": index}));
+            let removed = app.run("photo.removeRegion", json!({"id": id.0, "index": index})).is_ok();
+            // removing a box shifts the ones after it: the box being placed goes with it, or moves up one place
+            if removed && let Some((photo, placing)) = app.ui.placing_face.filter(|&(photo, _)| photo == id.0) {
+                app.ui.placing_face = match placing.cmp(&index) {
+                    std::cmp::Ordering::Less => Some((photo, placing)),
+                    std::cmp::Ordering::Equal => None,
+                    std::cmp::Ordering::Greater => Some((photo, placing - 1)),
+                };
+            }
         }
         Some(RegionEdit::Name(index, name)) => {
             app.ui.name_edit = None;
