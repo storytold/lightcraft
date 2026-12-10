@@ -110,6 +110,9 @@ impl Limits<'_> {
 const TICK: Duration = Duration::from_millis(250);
 /// Longest status line + headers accepted.
 const MAX_HEAD: usize = 64 * 1024;
+/// Most interim (1xx) responses read before the final one. A server sends one or two (100 Continue, 103 Early
+/// Hints); one that keeps sending them would otherwise hold the request in its heads.
+const MAX_INTERIM: usize = 16;
 
 enum Stream {
     Plain(TcpStream),
@@ -503,6 +506,7 @@ pub fn get(url: &Url, headers: &[(&str, String)], limits: &Limits) -> Result<Res
     let mut stream = Stream::connect(url, limits)?;
     stream.write_all(req.as_bytes(), limits)?;
     let mut conn = Conn { stream, buf: Vec::new(), pos: 0 };
+    let mut interim = 0;
     let (status, headers) = loop {
         let status_line = conn.line(MAX_HEAD, limits)?;
         let mut parts = status_line.split_whitespace();
@@ -527,6 +531,10 @@ pub fn get(url: &Url, headers: &[(&str, String)], limits: &Limits) -> Result<Res
             }
         }
         if (100..200).contains(&status) && status != 101 {
+            interim += 1;
+            if interim > MAX_INTERIM {
+                return Err(HttpError::Protocol(format!("more than {MAX_INTERIM} interim (1xx) responses")));
+            }
             continue;
         }
         break (status, headers);
