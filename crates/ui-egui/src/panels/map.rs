@@ -499,7 +499,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let film_h = if show_film { want_h } else { 0.0 };
     let rect = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - film_h));
     if show_film {
-        crate::panels::detail::filmstrip(app, ui, Rect::from_min_max(pos2(full.left(), rect.bottom()), full.max));
+        crate::panels::detail::filmstrip(app, ui, Rect::from_min_max(pos2(full.left(), rect.bottom()), full.max), full.height());
     }
     app.map_drawn.filmstrip = show_film;
 

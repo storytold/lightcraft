@@ -55,8 +55,9 @@ pub(super) fn film_label(name: &str) -> String {
 /// film names are on, badges when film badges are on, and stack counts, following the active
 /// photo and scrolling sideways with the wheel. Clicks select: Command toggles and Shift extends
 /// the range; in Compare they adjust the pair's selection, and a plain click replaces the active
-/// side.
-pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
+/// side. `view_h` is the height of the view the strip shares with the photo, which caps how tall it goes
+/// ([`crate::state::film_height`]): the caller's, so the drag, End and the splitter's range use the cap it laid out with.
+pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, view_h: f32) {
     let t = Tokens::get(ui.ctx());
     ui.painter().rect_filled(r, 0.0, t.canvas);
     ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width(), 4.0)), 0.0, Color32::from_gray(0x20));
@@ -65,7 +66,6 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
     let edge = Rect::from_min_size(r.min, vec2(r.width(), 6.0));
     let grip = ui.interact(edge, egui::Id::unique("filmstripResize"), Sense::click_and_drag());
     register(ui, "filmstripResize", edge);
-    let view_h = ui.max_rect().height();
     let tallest = crate::state::film_height(crate::state::FILM_HEIGHT_MAX, view_h);
     describe_height_grip(ui, &grip, r.height(), tallest);
     if grip.hovered() || grip.dragged() {
