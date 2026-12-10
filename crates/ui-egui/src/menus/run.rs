@@ -1414,7 +1414,6 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     // {draw: true, op?: add | subtract | intersect}: nothing is made yet; the next drag on the
                     // photo draws a new mask (or, with `op`, a component of the selected one), as in Lightroom
                     // (#2311)
-                    let op = draw_op;
                     // a handle drag still held (automation: the pointer is busy) ends where it is, its own undo
                     // step: the gradient tool takes the photo's drags from now on and never sees its release
                     if matches!(app.gesture, Some(crate::panels::detail::Gesture::MaskHandle { .. })) {
@@ -1423,12 +1422,16 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     }
                     app.ui.right = RightPanel::Masking;
                     app.ui.view = ViewMode::Detail;
-                    app.ui.tool = op.map_or_else(|| format!("draw:{tool}"), |op| format!("draw:{tool}:{op}"));
+                    app.ui.tool = draw_op.map_or_else(|| format!("draw:{tool}"), |op| format!("draw:{tool}:{op}"));
                     ctx.data_mut(|d| d.remove::<egui::Pos2>(crate::panels::detail::gradient_press()));
                     // a press already down (a gradient's key in the middle of a Brush stroke) draws nothing:
-                    // the drag that draws starts with a press after the pick
+                    // the drag that draws starts with a press after the pick (and a wait left from an earlier pick
+                    // that was put down before its press ended is forgotten)
+                    let wait = crate::panels::detail::gradient_wait_release();
                     if ctx.input(|i| i.pointer.any_down()) {
-                        ctx.data_mut(|d| d.insert_temp(crate::panels::detail::gradient_wait_release(), true));
+                        ctx.data_mut(|d| d.insert_temp(wait, true));
+                    } else {
+                        ctx.data_mut(|d| d.remove::<bool>(wait));
                     }
                     app.toast(ctx, crate::i18n::tr("Drag on the photo to draw the gradient · Esc cancels"));
                 }

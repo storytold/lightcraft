@@ -217,8 +217,9 @@ within that brush component; it is distinct from subtracting the component from 
 `tool.linear` and `tool.radial` place a gradient at once and reply with `mask.add`'s result (`activeMask`), as
 before. With `{"draw": true}` they instead pick the gradient for drawing, as a click on its tile in Create New
 Mask does: nothing is made until a drag on the photo draws it (from the press to the release), and `{"draw": true,
-"op": "add" | "subtract" | "intersect"}` draws a component of the selected mask (refused when none is selected).
-Esc puts the picked gradient down. `mask.add` and `mask.addComponent` with a `kind` of `linear` or `radial` place one without a drag.
+"op": "add" | "subtract" | "intersect"}` draws a component of the selected mask (refused when none is selected;
+selecting another mask puts it down). Esc puts the picked gradient down. `mask.add` and `mask.addComponent` with
+a `kind` of `linear` or `radial` place one without a drag.
 
 ### When the library can't be saved
 

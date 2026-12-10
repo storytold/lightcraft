@@ -3483,6 +3483,30 @@ fn a_component_gradient_needs_a_selected_mask() {
     assert!(develop(&h).masks.is_empty());
 }
 
+/// A gradient picked from one mask's + / − menu goes into that mask: selecting another mask before the drag puts the
+/// tool down, and the drag then adds nothing to either. Selecting the same mask again keeps it.
+#[test]
+fn a_component_gradient_is_put_down_when_another_mask_is_selected() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "luminanceRange"}));
+    let first = h.app.session.active_mask.expect("a selected mask");
+    exec(&mut h, "mask.add", json!({"kind": "luminanceRange"}));
+    let second = h.app.session.active_mask.expect("a selected mask");
+    exec(&mut h, "mask.select", json!({"id": first}));
+    exec(&mut h, "tool.linear", json!({"draw": true, "op": "subtract"}));
+    exec(&mut h, "mask.select", json!({"id": first}));
+    assert_eq!(h.app.ui.tool, "draw:linear:subtract", "the same mask keeps it");
+    exec(&mut h, "mask.select", json!({"id": second}));
+    assert!(h.app.ui.tool.is_empty(), "another mask puts it down: {}", h.app.ui.tool);
+    pointer(&mut h, json!([{"kind": "down", "x": 0.3, "y": 0.3}, {"kind": "drag", "x": 0.5, "y": 0.5}, {"kind": "up", "x": 0.5, "y": 0.5}]));
+    let d = develop(&h);
+    assert!(d.masks.iter().all(|m| m.components.len() == 1), "no component drawn: {:?}", d.masks);
+    // a new mask's gradient doesn't belong to one: it stays picked
+    exec(&mut h, "tool.radial", json!({"draw": true}));
+    exec(&mut h, "mask.select", json!({"id": first}));
+    assert_eq!(h.app.ui.tool, "draw:radial");
+}
+
 /// A gradient picked for drawing while a mask's handle is being dragged (by automation: the pointer is busy) ends
 /// that drag where it is, as one undo step of its own, before the next drag draws the gradient as another.
 #[test]
