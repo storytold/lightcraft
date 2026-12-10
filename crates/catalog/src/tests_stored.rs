@@ -674,12 +674,12 @@ fn stored_record(id: u64, develop: Value) -> Value {
     r
 }
 
-/// Given a library in the newest format before compact records (12, what #2948 writes) that states this build's defaults and whose
-/// upgrade can't be written, when it is opened, then it is refused and left as it was: a compact record appended under its format 12
+/// Given a library in the newest format before compact records (16, what #2948 writes) that states this build's defaults and whose
+/// upgrade can't be written, when it is opened, then it is refused and left as it was: a compact record appended under its format 16
 /// header would be read by builds of that format as their own defaults. It opens, upgraded, once the disk takes the write.
 #[test]
 fn a_library_before_compact_records_that_states_defaults_is_refused_when_it_cannot_be_upgraded() {
-    const BEFORE: u32 = 12;
+    const BEFORE: u32 = 16;
     let snap = String::from_utf8(snapshot_stating(&stored::base().1, serde_json::json!({}))).unwrap();
     let snap = snap.replace(&format!("\"version\":{VERSION}"), &format!("\"version\":{BEFORE}")).into_bytes();
     let m = MemStore::new();

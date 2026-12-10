@@ -92,7 +92,7 @@
 //! - **A library that can't be upgraded is not opened**, where appending to it as it is would
 //!   not be safe: one in a format before 17, or one that states other defaults than this build's
 //!   ([`crate::stored`]). A record written by this build leaves out what equals this build's
-//!   defaults, which a build of a format before 14 reads as its own. It is left as it was, and the
+//!   defaults, which a build of a format before 17 reads as its own. It is left as it was, and the
 //!   error says why. (A library in format 17 or later, which writes records so and states its
 //!   defaults, may go on as it is when it can't be upgraded now: a later snapshot, compaction or
 //!   closing, upgrades it, first keeps the files as they were at open (the snapshot, and the log
@@ -212,7 +212,7 @@ impl Upgrade {
     /// What a library in format `from` needs at open, when this open hasn't upgraded it already. One in a format that writes
     /// compact records and states its defaults may go on as it is when it can't be upgraded now (the next open tries again):
     /// what is appended to it reads the same in every build that reads it. One before that (a build of those formats reads a
-    /// missing value as its own default, and a library of format 12 that states defaults is still read so by builds that don't
+    /// missing value as its own default, and a library of format 16 that states defaults is still read so by builds that don't
     /// know the statement), or one that states other defaults, must not be appended to as it is: a record written from here on
     /// leaves out what equals this build's defaults. (One that only lacks a setting this build has may: its records are
     /// written whole until it is restated, `header_incomplete`.)
@@ -613,7 +613,7 @@ fn snapshot_head(seq: u64) -> String {
 struct SnapHeader {
     format: String,
     version: u32,
-    /// What a record's missing develop settings read as (from format 14 on).
+    /// What a record's missing develop settings read as (from format 16 on).
     #[serde(default)]
     defaults: Option<serde_json::Value>,
 }
@@ -798,7 +798,7 @@ impl Journal {
         // (dropped once the snapshot and the log are read: their records are read over the
         // library's own defaults where those are not this build's)
         let mut reading = None;
-        // (the snapshot says what its records' missing develop settings read as: from format 14)
+        // (the snapshot says what its records' missing develop settings read as: from format 16)
         let mut states_defaults = false;
         let (mut catalog, snapshot_seq, snapshot_version) = match &snap {
             Some(bytes) => {

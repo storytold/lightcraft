@@ -515,11 +515,14 @@ fn v14_denoiser_is_pinned_during_upgrade_and_only_once() {
 fn pinned_ops_protect_a_library_until_its_current_snapshot_is_durable() {
     use std::sync::atomic::{AtomicBool, Ordering};
     static FULL: AtomicBool = AtomicBool::new(true);
-    for old_library in [true, false] {
+    // (only a new library is left behind here: a library of a format before compact records that
+    // can't be upgraded is not opened at all, and no format between compact records and this
+    // build's exists yet for one to be left behind in)
+    for old_library in [false] {
         FULL.store(true, Ordering::SeqCst);
         let files = MemStore::new();
         let (base, old_log, _) = legacy_parts();
-        let old_snap = format!("{{\"format\":\"lightcraft-catalog\",\"version\":14,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot());
+        let old_snap = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{VERSION},\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot());
         if old_library {
             files.set(SNAPSHOT, old_snap.as_bytes().to_vec());
             files.set(LOG, old_log.as_bytes().to_vec());
@@ -563,8 +566,8 @@ fn pinned_ops_protect_a_library_until_its_current_snapshot_is_durable() {
         FULL.store(false, Ordering::SeqCst);
         journal.snapshot(&catalog).unwrap();
         if old_library {
-            assert_eq!(files.get("catalog.snap.v14-3"), Some(old_snap.into_bytes()));
-            assert_eq!(files.get("catalog.log.v14-3"), Some(old_log.into_bytes()));
+            assert_eq!(files.get("catalog.snap.v17-3"), Some(old_snap.into_bytes()));
+            assert_eq!(files.get("catalog.log.v17-3"), Some(old_log.into_bytes()));
         }
         journal.append(std::slice::from_ref(&pinned)).unwrap();
         assert_eq!(String::from_utf8(files.get(LOG).unwrap()).unwrap(), encode_record(seq + 4, &pinned) + "\n");
