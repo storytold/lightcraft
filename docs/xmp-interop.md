@@ -17,7 +17,7 @@ What we write (standard namespaces, so other tools can read the metadata):
 
 | Field | XMP property |
 |---|---|
-| Rating 0–5 | `xmp:Rating` |
+| Rating 0–5 | `xmp:Rating` (`-1` for a reject with no stars, the XMP convention other apps read) |
 | Colour label | `xmp:Label` (`Red`, `Yellow`, `Green`, `Blue`, `Purple`) |
 | Title / caption / copyright / creator | `dc:title` / `dc:description` / `dc:rights` / `dc:creator` |
 | Copyright status | `xmpRights:Marked` (`True` copyrighted, `False` public domain, absent = unknown) |
