@@ -124,8 +124,9 @@ impl Selection {
             return;
         };
         let (lo, hi) = (a.min(b), a.max(b));
+        let mut selected: std::collections::HashSet<_> = self.ids.iter().copied().collect();
         for x in &order[lo..=hi] {
-            if !self.ids.contains(x) {
+            if selected.insert(*x) {
                 self.ids.push(*x);
             }
         }
