@@ -688,6 +688,26 @@ mod integration_tests {
         assert_ne!(key(2000), key(6000));
     }
 
+    /// A setting that changes the pixels before Glow without moving a slider must not reuse the field.
+    #[test]
+    fn the_light_field_key_follows_the_process_and_turned_off_sections() {
+        let (w, h) = (2000, 1400);
+        let src = Arc::new(Rgb32f::from_fn(w, h, |x, _| [0.02 + 0.00002 * x as f32; 3]));
+        let info = SourceInfo::default();
+        let mut req = RenderRequest::fit(w, h);
+        req.window = Some(PixelWindow { x: 560, y: 380, w: 300, h: 260 });
+        let mut s = DevelopSettings::default();
+        s.effects.glow.amount = 80.0;
+        s.optics.defringe_purple_amount = 5.0;
+        let key = |s: &DevelopSettings| crate::plan(&src, &info, s, &req).glow_key;
+        let mut off = s.clone();
+        off.disabled_sections.push("optics".into());
+        assert_ne!(key(&s), key(&off), "turning Optics off must rebuild the field");
+        let mut old = s.clone();
+        old.process = lightcraft_develop::Process::V2.version();
+        assert_ne!(key(&s), key(&old), "the process changes white balance and healing");
+    }
+
     /// A window of a frame too large to render whole takes its light from a whole-frame field that
     /// every window of the view shares, and matches the same crop of the full render closely.
     #[test]

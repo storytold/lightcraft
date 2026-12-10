@@ -646,7 +646,9 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
             (full.1, full.2),
             [wb_t, wb_tint, info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
             format!("{:?}", (&s.spots, &s.red_eye, &s.optics)),
-            (!s.spots.is_empty()).then(|| spots::HealMethod::of(s)),
+            // the process picks the white balance and how spots heal; a section turned off
+            // (Optics) keeps its sliders
+            format!("{:?}", (&s.process, &s.disabled_sections)),
             local_tone::enabled(info, s),
             src_long,
             // the field's noise reduction runs at the detail scale of the photo's native size
@@ -736,7 +738,11 @@ pub fn glow_field(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<Arc<g
     let noise = colour_noise(src, info, p);
     // luminance NR (a guided filter: two chained blurs) and defringe (min/max filters) read
     // neighbours too; reads_after_lin leaves them out for every window, the light field must not
-    let lum_halo = local::nr_params(s, p.detail_scale).0.map_or(0, |nr| (6.0 * nr.sigma).ceil() as usize + 4);
+    let halo = |sigma: f32| (6.0 * sigma).ceil() as usize + 4;
+    let (lum, colour) = local::nr_params(s, p.detail_scale);
+    // (the joint colour NR's halo is already in reads_after_lin; the legacy chroma blur's is not)
+    let legacy_colour = if local::joint_colour_nr(s) { None } else { colour };
+    let lum_halo = lum.map_or(0, |nr| halo(nr.sigma)) + legacy_colour.map_or(0, |nr| halo(nr.sigma));
     let defringe_halo = optics::defringe_params(s, p.px_per_long / optics::DEFRINGE_REF_LONG).map_or(0, |d| d.radius);
     let grown = |w: PixelWindow, halo: usize| {
         let (x, y) = (w.x.saturating_sub(halo), w.y.saturating_sub(halo));
@@ -751,7 +757,10 @@ pub fn glow_field(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<Arc<g
             // grown back through the stages, last first: lens blur and colour NR, luminance NR,
             // what spots read, defringe
             let after_lin = grown(reads_after_lin(s, *fw, *fh, p.px_per_long, p.detail_scale, t), lum_halo);
-            let reads = grown(spots::window_for_reads(s, full, *fw, *fh, p.px_per_long, after_lin), defringe_halo);
+            // (a spot whose source is too far for a window reads the whole frame)
+            let spot_reads =
+                spots::window_for_reads_checked(s, full, *fw, *fh, p.px_per_long, after_lin).unwrap_or(PixelWindow { x: 0, y: 0, w: *fw, h: *fh });
+            let reads = grown(spot_reads, defringe_halo);
             tiles.push((t, reads));
         }
     }
