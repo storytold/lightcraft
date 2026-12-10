@@ -165,14 +165,26 @@ fn modified_filmstrip_clicks_in_compare_change_the_selection_not_the_pair() {
 /// says "Rendering…" once it has lasted a moment, and stops when the render lands.
 #[test]
 fn a_compare_pane_says_rendering_while_its_edit_renders() {
+    use crate::render::Slot;
     use std::{cell::Cell, rc::Rc};
+
     let pill = |h: &Headless| h.app.widgets.iter().any(|(w, _)| w.starts_with("compare:rendering:"));
-    let mut h = demo();
+    // Real decoded photos, but the pill only depends on the render's lifecycle, not its size.
+    let fixture = SyntheticLibrary::with_photos("compare-rendering-pill", 2);
+    let mut h = Headless::new(fixture.app(), [1400.0, 900.0], 1.0);
     let vis: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
     h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [vis[0], vis[1]], "active": vis[0]}}), T);
     let r = h.request("engine.execute", json!({"command": "view.compare"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    let pair = h.app.ui.compare.expect("a pair to compare");
+    let ready = |h: &Headless| {
+        let renderer = &h.app.renderer;
+        [(Slot::Compare(0), pair.0), (Slot::Compare(1), pair.1)].into_iter().all(|(slot, id)| {
+            renderer.textures.get(&slot).is_some_and(|texture| texture.photo.0 == id && Some(texture.key) == renderer.wanted(slot))
+                && !renderer.is_pending(slot)
+        })
+    };
+    assert!(h.step_until(SETTLE, ready), "the two Compare pane renders arrive: {:?}", h.app.renderer.pending_slots());
     assert!(!pill(&h), "finished renders");
     let open = Rc::new(Cell::new(false));
     h.app.renderer.set_offload(Box::new(crate::headless::RenderGate::new(open.clone())));
@@ -185,8 +197,13 @@ fn a_compare_pane_says_rendering_while_its_edit_renders() {
         h.step();
     }
     assert!(pill(&h), "the edited pane's render is on its way");
+    let edited = Slot::Compare(1);
+    let renderer = &h.app.renderer;
+    assert!(renderer.is_pending(edited), "the candidate's edit is still held");
+    let edited_key = renderer.wanted(edited).expect("the held edit has a render key");
+    assert_ne!(renderer.textures[&edited].key, edited_key, "the pane still shows the pre-edit render");
     open.set(true);
-    assert!(h.step_until(SETTLE, |h| !pill(h)), "gone once the render lands");
+    assert!(h.step_until(SETTLE, |h| ready(h) && h.app.renderer.textures[&edited].key == edited_key && !pill(h)), "gone once the render lands");
 }
 
 /// A pane whose render fails behind its thumbnail says so, as the loupe does, instead of showing

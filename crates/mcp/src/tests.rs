@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use crate::{Backend, Headless, PROTOCOL_VERSION, Server, call_tool, command_tool_name};
+use crate::{Backend, Headless, PROTOCOL_VERSION, Server, call_tool, command_tool_name, tool_definitions};
 
 /// An undated file takes its own date (#1216): give the fixture the date its folder template expects (noon UTC,
 /// the same day in every time zone the tests run in).
@@ -46,9 +46,24 @@ fn errors() {
     // Unknown tools and failing commands are tool errors, not protocol errors.
     let r = rpc(&mut s, 3, "tools/call", json!({"name": "nope", "arguments": {}}));
     assert_eq!(r["result"]["isError"], true);
-    let r = rpc(&mut s, 4, "tools/call", json!({"name": "run_command", "arguments": {"command": "no.such"}}));
+    let r = rpc(&mut s, 4, "tools/call", json!({"name": "command_run", "arguments": {"id": "no.such"}}));
     assert_eq!(r["result"]["isError"], true);
     assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("unknown command"));
+}
+
+/// The older helper names are not listed but still work, with their old argument names.
+#[test]
+fn unlisted_aliases_stay_callable() {
+    let mut s = server();
+    let call = |s: &mut Server, id: u64, name: &str, args: Value| rpc(s, id, "tools/call", json!({"name": name, "arguments": args}));
+    let r = call(&mut s, 1, "run_command", json!({"command": "catalog.stats"}));
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let r = call(&mut s, 2, "list_commands", json!({"enabled_only": true}));
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let r = call(&mut s, 3, "run_command", json!({"command": "catalog.stats", "bogus": 1}));
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    let r = call(&mut s, 4, "run_command", json!({"command": "catalog.stats", "id": "catalog.stats"}));
+    assert_eq!(r["error"]["code"], -32602, "{r}");
 }
 
 #[test]
@@ -57,8 +72,12 @@ fn tools_list_has_helpers_and_every_command() {
     let r = rpc(&mut s, 1, "tools/list", json!({}));
     let tools = r["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    for n in ["list_commands", "run_command", "import", "set_develop", "render_photo", "export"] {
+    for n in ["command_list", "command_run", "import", "set_develop", "render_photo", "export"] {
         assert!(names.contains(&n), "{n}");
+    }
+    // The older names stay callable but are not listed.
+    for n in ["list_commands", "run_command", "inspect_ui"] {
+        assert!(!names.contains(&n), "{n}");
     }
     // Headless: no UI tools.
     assert!(!names.contains(&"screenshot"));
@@ -77,6 +96,57 @@ fn tools_list_has_helpers_and_every_command() {
     let mut s = Server::new(Box::new(Headless::demo())).with_command_tools(false);
     let r = rpc(&mut s, 1, "tools/list", json!({}));
     assert!(r["result"]["tools"].as_array().unwrap().iter().all(|t| !t["name"].as_str().unwrap().starts_with("cmd_")));
+}
+
+/// A backend whose first `engine.commands` call fails, as a `--connect` server does before the app runs.
+struct LateApp {
+    inner: Headless,
+    failed_once: bool,
+}
+
+impl Backend for LateApp {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        if method == "engine.commands" && !self.failed_once {
+            self.failed_once = true;
+            return Err("not reachable".into());
+        }
+        self.inner.call(method, params)
+    }
+    fn has_ui(&self) -> bool {
+        self.inner.has_ui()
+    }
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+}
+
+/// #5041: a client that listed tools before the app was up is told when the command tools appear.
+#[test]
+fn command_tools_are_announced_once_the_app_is_reachable() {
+    let lines = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": PROTOCOL_VERSION}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "doc_inspect", "arguments": {}}}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}),
+    ];
+    let input = lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n";
+    let mut out = Vec::new();
+    let mut s = Server::new(Box::new(LateApp { inner: Headless::demo(), failed_once: false }));
+    s.serve(std::io::Cursor::new(input.into_bytes()), &mut out).unwrap();
+    let out: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let at = |pred: &dyn Fn(&Value) -> bool| out.iter().position(pred);
+    let reply = |id: u64| at(&|m| m["id"] == id).unwrap();
+    let changed: Vec<usize> = (0..out.len()).filter(|&i| out[i]["method"] == "notifications/tools/list_changed").collect();
+    let cmd_count =
+        |id: u64| out[reply(id)]["result"]["tools"].as_array().unwrap().iter().filter(|t| t["name"].as_str().unwrap().starts_with("cmd_")).count();
+
+    assert_eq!(out[reply(1)]["result"]["capabilities"]["tools"]["listChanged"], true);
+    assert_eq!(cmd_count(2), 0);
+    assert_eq!(changed.len(), 1);
+    assert!(reply(3) < changed[0] && changed[0] < reply(4));
+    assert!(cmd_count(4) > cmd_count(2));
+    assert!(out[reply(4)]["result"]["tools"].as_array().unwrap().len() > out[reply(2)]["result"]["tools"].as_array().unwrap().len());
 }
 
 /// The `import` helper passes the copy options through: a folder template files the copy.
@@ -330,6 +400,18 @@ fn command_tools_run_commands() {
 }
 
 #[test]
+fn command_tool_hints_follow_read_only() {
+    let mut b = Headless::demo();
+    let (tools, _) = tool_definitions(&mut b, true);
+    let hints = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("missing {name}"))["annotations"].clone();
+    let read = hints(&command_tool_name("catalog.query"));
+    assert_eq!((&read["readOnlyHint"], &read["destructiveHint"]), (&json!(true), &json!(false)));
+    // not journaled, but it changes state: still an edit
+    let write = hints(&command_tool_name("print.template.delete"));
+    assert_eq!((&write["readOnlyHint"], &write["destructiveHint"]), (&json!(false), &json!(true)));
+}
+
+#[test]
 fn set_develop_values_and_settings() {
     let mut b = Headless::demo();
     let first = b.session.visible_cloned()[0];
@@ -407,9 +489,11 @@ fn core_tools_have_hints_and_reject_unknown_keys() {
         let mut s = server().with_command_tools(!compact);
         let list = rpc(&mut s, 1, "tools/list", json!({}));
         let tools = list["result"]["tools"].as_array().unwrap();
-        for name in ["command_list", "command_run", "command_batch", "doc_inspect", "render_preview", "list_commands", "run_command", "render_photo"]
-        {
+        for name in ["command_list", "command_run", "command_batch", "doc_inspect", "render_preview", "render_photo"] {
             assert!(tools.iter().any(|t| t["name"] == name), "missing {name}");
+        }
+        for name in ["list_commands", "run_command", "inspect_ui"] {
+            assert!(!tools.iter().any(|t| t["name"] == name), "{name} is listed");
         }
         for t in tools {
             assert!(!t["title"].as_str().unwrap().is_empty());
@@ -417,7 +501,7 @@ fn core_tools_have_hints_and_reject_unknown_keys() {
                 assert!(t["annotations"][hint].is_boolean(), "{t}");
             }
         }
-        for name in ["command_list", "command_run", "command_batch", "doc_inspect", "render_preview", "query_photos", "run_command"] {
+        for name in ["command_list", "command_run", "command_batch", "doc_inspect", "render_preview", "query_photos"] {
             let r = rpc(&mut s, 2, "tools/call", json!({"name":name,"arguments":{"misspelled":true}}));
             assert_eq!(r["error"]["code"], -32602, "{r}");
             assert!(r["error"]["message"].as_str().unwrap().contains("misspelled"), "{r}");
@@ -487,7 +571,7 @@ fn escaped_tool_panic_is_an_error_and_session_survives() {
         }
     }
     let mut s = Server::new(Box::new(Faulty { inner: Headless::demo(), fail: true }));
-    let params = json!({"name":"run_command","arguments":{"command":"catalog.stats"}});
+    let params = json!({"name":"command_run","arguments":{"id":"catalog.stats"}});
     let r = rpc(&mut s, 1, "tools/call", params.clone());
     assert_eq!(r["result"]["isError"], true, "{r}");
     assert!(r.to_string().contains("synthetic backend panic"));
@@ -605,6 +689,66 @@ fn render_and_screenshot_pngs_go_through_a_private_folder() {
     }
 }
 
+/// A relative save `path` is made absolute in this process before the desktop checks it, so the check
+/// and the write name the same file whatever the two processes' working directories are (#4157, #5189).
+#[test]
+fn a_relative_save_path_is_checked_and_written_as_the_same_absolute_path() {
+    struct Rec(Vec<(String, Value)>);
+    impl Backend for Rec {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+            self.0.push((method.into(), params.clone()));
+            match method {
+                "engine.execute" => Ok(json!({})),
+                "ui.render" | "ui.screenshot" => {
+                    let path = std::path::PathBuf::from(params["path"].as_str().ok_or("no path")?);
+                    crate::write_image(&path, &lightcraft_raster::Rgba8::new(1, 1), 92)?;
+                    Ok(json!({"width": 1, "height": 1}))
+                }
+                _ => Err(format!("unexpected {method}")),
+            }
+        }
+        fn has_ui(&self) -> bool {
+            true
+        }
+        fn describe(&self) -> String {
+            "rec".into()
+        }
+    }
+    /// Removes the folder the test made in the working directory, even when an assertion fails.
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    for (tool, id) in [("render_photo", Some(1)), ("screenshot", None)] {
+        let dir = format!("lightcraft-mcp-save-test-{}-{tool}", std::process::id());
+        std::fs::create_dir_all(&dir).unwrap();
+        let _cleanup = Cleanup(dir.clone().into());
+        let rel = format!("{dir}/x.png");
+        let mut args = json!({"path": rel});
+        if let Some(id) = id {
+            args["id"] = json!(id);
+        }
+        let mut b = Rec(Vec::new());
+        let r = call_tool(&mut b, tool, &args);
+        assert!(!r.is_error, "{tool}: {r:?}");
+        let checked =
+            b.0.iter()
+                .find(|(m, p)| m == "engine.execute" && p["command"] == "export.checkTarget")
+                .unwrap_or_else(|| panic!("{tool}: the target was checked"));
+        let checked = checked.1["params"]["path"].as_str().unwrap();
+        assert!(std::path::Path::new(checked).is_absolute(), "{tool}: {checked}");
+        assert_eq!(r.structured.as_ref().and_then(|s| s["path"].as_str()), Some(checked), "{tool}: {r:?}");
+        assert!(std::path::Path::new(checked).is_file(), "{tool}: nothing written at {checked}");
+        assert_eq!(
+            std::path::Path::new(checked),
+            std::path::absolute(&rel).unwrap(),
+            "{tool}: not resolved against this process's working directory"
+        );
+    }
+}
+
 /// Issue #4496: the Gemini API takes only string `enum`s in a tool's parameters and refuses the whole tool list
 /// (400) for one integer enum, so no helper tool declares one.
 #[test]
@@ -686,4 +830,181 @@ fn every_required_helper_argument_is_declared() {
             assert!(schema["properties"].get(k).is_some(), "{}: required `{k}` is not a property", t["name"]);
         }
     }
+}
+
+/// Both templates are listed, and a photo that is not the active one reads by id without the
+/// selection moving; unknown and malformed ids are not found.
+#[test]
+fn resource_templates_read_any_photo_without_changing_the_selection() {
+    let mut hl = Headless::demo();
+    let ids: Vec<u64> = hl.session.visible_cloned().iter().map(|p| p.0).collect();
+    let mut s = Server::new(Box::new(hl));
+    let r = rpc(&mut s, 1, "resources/templates/list", json!({}));
+    let templates = r["result"]["resourceTemplates"].as_array().unwrap();
+    for prefix in ["lightcraft://photo/", "lightcraft://develop/"] {
+        let t = templates.iter().find(|t| t["uriTemplate"].as_str().is_some_and(|u| u.starts_with(prefix) && u.contains("{id}"))).unwrap();
+        for key in ["name", "title", "description"] {
+            assert!(!t[key].as_str().unwrap().is_empty(), "{t}");
+        }
+        assert_eq!(t["mimeType"], "application/json");
+    }
+    let select = rpc(&mut s, 2, "tools/call", json!({"name": "select_photos", "arguments": {"ids": [ids[0]]}}));
+    assert_eq!(select["result"]["isError"], false, "{select}");
+    let before = rpc(&mut s, 3, "resources/read", json!({"uri": "lightcraft://library"}));
+    let other = ids[1];
+    let read = |s: &mut Server, uri: &str| rpc(s, 4, "resources/read", json!({"uri": uri}));
+    let photo_uri = format!("lightcraft://photo/{other}");
+    let r = read(&mut s, &photo_uri);
+    assert_eq!(r["result"]["contents"][0]["uri"], photo_uri.as_str(), "{r}");
+    let photo: Value = serde_json::from_str(r["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(photo["id"], other);
+    assert_ne!(photo["id"], ids[0]);
+    let develop_uri = format!("lightcraft://develop/{other}");
+    let r = read(&mut s, &develop_uri);
+    assert_eq!(r["result"]["contents"][0]["uri"], develop_uri.as_str(), "{r}");
+    let develop: Value = serde_json::from_str(r["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(develop.is_object());
+    assert_eq!(before["result"], read(&mut s, "lightcraft://library")["result"], "reading by id leaves the selection alone");
+    // the literal URIs still read the active photo
+    let active: Value = serde_json::from_str(read(&mut s, "lightcraft://photo/active")["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(active["id"], ids[0]);
+    for uri in [
+        "lightcraft://photo/999999999",
+        "lightcraft://develop/999999999",
+        "lightcraft://photo/abc",
+        "lightcraft://photo/",
+        "lightcraft://photo/+1",
+        "lightcraft://photo/1/2",
+        "lightcraft://develop/-1",
+    ] {
+        assert_eq!(read(&mut s, uri)["error"]["code"], -32002, "{uri}");
+    }
+}
+
+/// Check the subset used by our output schemas: type (including unions), properties, required,
+/// and items. Extra keys are allowed, and a node without a type can hold any JSON value.
+fn conforms(schema: &Value, value: &Value) -> Result<(), String> {
+    fn matches_type(ty: &str, value: &Value) -> bool {
+        match ty {
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" => value.is_string(),
+            "boolean" => value.is_boolean(),
+            "integer" => value.is_i64() || value.is_u64(),
+            "number" => value.is_number(),
+            "null" => value.is_null(),
+            other => panic!("unchecked output schema type {other}"),
+        }
+    }
+
+    fn check(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
+        if let Some(ty) = schema.get("type") {
+            let matches = match ty {
+                Value::String(ty) => matches_type(ty, value),
+                Value::Array(types) => types.iter().any(|ty| matches_type(ty.as_str().expect("type union member is a string"), value)),
+                _ => panic!("invalid output schema type at {path}: {ty}"),
+            };
+            if !matches {
+                return Err(format!("{path}: expected {ty}, got {value}"));
+            }
+        }
+        if let Some(obj) = value.as_object() {
+            if let Some(required) = schema["required"].as_array() {
+                for key in required {
+                    let key = key.as_str().expect("required key is a string");
+                    if !obj.contains_key(key) {
+                        return Err(format!("{path}.{key}: missing required key"));
+                    }
+                }
+            }
+            if let Some(properties) = schema["properties"].as_object() {
+                for (key, prop) in properties {
+                    if let Some(value) = obj.get(key) {
+                        check(prop, value, &format!("{path}.{key}"))?;
+                    }
+                }
+            }
+        }
+        if let (Some(items), Some(values)) = (schema.get("items"), value.as_array()) {
+            for (i, value) in values.iter().enumerate() {
+                check(items, value, &format!("{path}[{i}]"))?;
+            }
+        }
+        Ok(())
+    }
+
+    if !value.is_object() {
+        return Err("structuredContent is not an object".into());
+    }
+    check(schema, value, "structuredContent")
+}
+
+/// The `set_develop` output contract checks each control, not just the array that contains them.
+#[test]
+fn set_develop_output_schema_checks_each_control() {
+    let mut s = server();
+    let list = rpc(&mut s, 1, "tools/list", json!({}));
+    let tool = list["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "set_develop").unwrap();
+    let schema = tool.get("outputSchema").expect("set_develop advertises an output schema");
+    let valid = json!({"ok": true, "controls": [{"id": "light.exposure", "value": 0.5}, {"id": "light.exposure", "value": null, "extra": true}]});
+    assert_eq!(conforms(schema, &valid), Ok(()));
+    for (control, field) in [
+        (json!({"id": 7, "value": 0.5}), "id"),
+        (json!({"id": "light.exposure", "value": "bad"}), "value"),
+        (json!({"id": "light.exposure"}), "value"),
+    ] {
+        let invalid = json!({"ok": true, "controls": [valid["controls"][0].clone(), control]});
+        let error = conforms(schema, &invalid).expect_err("an invalid nested control passes the output contract check");
+        assert!(error.starts_with(&format!("structuredContent.controls[1].{field}:")), "{error}");
+    }
+}
+
+/// A tool that declares `outputSchema` returns `structuredContent` that conforms to it.
+#[test]
+fn tools_with_an_output_schema_return_conforming_structured_content() {
+    let base = std::env::temp_dir().join(format!("lc-mcp-output-schema-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let img = lightcraft_raster::Rgba8 { width: 8, height: 8, data: vec![[20, 3, 9, 255]; 64] };
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(base.join("a.png"), png).unwrap();
+    let mut s = server();
+    let list = rpc(&mut s, 1, "tools/list", json!({}));
+    let mut checked = Vec::new();
+    for t in list["result"]["tools"].as_array().unwrap() {
+        let name = t["name"].as_str().unwrap();
+        let Some(schema) = t.get("outputSchema") else { continue };
+        assert_eq!(schema["type"], "object", "{name}");
+        // (the screenshot tools need the desktop app, so they are not listed here)
+        let args = match name {
+            "render_preview" => json!({"max_side": 64}),
+            "render_photo" => json!({"size": 64}),
+            "set_develop" => json!({"values": {"light.exposure": 0.5}}),
+            "command_batch" => json!({"steps": [{"id": "catalog.stats"}]}),
+            "import" => json!({"paths": [base.join("a.png").to_string_lossy()]}),
+            other => panic!("{other} declares outputSchema: add a sample call"),
+        };
+        let r = rpc(&mut s, 2, "tools/call", json!({"name": name, "arguments": args}));
+        assert_eq!(r["result"]["isError"], false, "{name}: {r}");
+        conforms(schema, &r["result"]["structuredContent"]).unwrap_or_else(|e| panic!("{name}: {e}: {r}"));
+        checked.push(name.to_string());
+    }
+    assert!(checked.len() >= 4, "{checked:?}");
+    // a batch with failing steps is an error result that still conforms
+    let schema = list["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "command_batch").unwrap()["outputSchema"].clone();
+    let r = rpc(&mut s, 3, "tools/call", json!({"name": "command_batch", "arguments": {"steps": [{"id": "no.such"}]}}));
+    assert_eq!(r["result"]["isError"], true);
+    conforms(&schema, &r["result"]["structuredContent"]).unwrap();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Image tools carry their metadata as `structuredContent` next to the image.
+#[test]
+fn render_preview_returns_structured_size() {
+    let mut s = server();
+    let r = rpc(&mut s, 1, "tools/call", json!({"name": "render_preview", "arguments": {"max_side": 64}}));
+    let sc = &r["result"]["structuredContent"];
+    let (w, h) = (sc["width"].as_u64().unwrap(), sc["height"].as_u64().unwrap());
+    assert!(w > 0 && h > 0 && w.max(h) <= 64, "{sc}");
+    assert!(r["result"]["content"].as_array().unwrap().iter().any(|c| c["type"] == "image"));
 }
