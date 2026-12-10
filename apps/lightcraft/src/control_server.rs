@@ -38,8 +38,8 @@ pub fn start(port: u16, ctx: egui::Context) -> Receiver<ControlRequest> {
 }
 
 /// The connections `incoming` accepts, calling `wait` after each failed accept.
-fn accepted<T>(incoming: impl Iterator<Item = std::io::Result<T>>, _wait: impl FnMut()) -> impl Iterator<Item = T> {
-    incoming.flatten()
+fn accepted<T>(incoming: impl Iterator<Item = std::io::Result<T>>, mut wait: impl FnMut()) -> impl Iterator<Item = T> {
+    incoming.filter_map(move |conn| conn.map_err(|_| wait()).ok())
 }
 
 fn accept_loop(listener: TcpListener, tx: Sender<ControlRequest>, ctx: egui::Context) {
