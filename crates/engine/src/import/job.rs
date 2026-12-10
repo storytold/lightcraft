@@ -51,6 +51,8 @@ pub struct ImportJob {
     /// Probes from a preceding scan (not read again).
     pub(super) cache: HashMap<String, ProbeInfo>,
     pub(super) naming: crate::sidecar::SidecarNaming,
+    /// How face regions that don't say how the photo was turned are read ([`crate::sidecar::XmpPrefs::region_frame`]).
+    pub(super) region_frame: lightcraft_meta::RegionFrame,
     /// The `.xmp` names in the folders [`ImportJob::expand`] listed.
     pub(super) listed: ListedFolders,
     now: String,
@@ -156,7 +158,14 @@ impl Prepared {
                     existing: Some(existing),
                     reason: if existing_path.is_some() { "path" } else { "content" },
                     hash: info.content_hash,
-                    file: Some(Box::new(FileFacts { meta: info.meta, captured: info.captured, orientation: info.orientation, sidecar })),
+                    file: Some(Box::new(FileFacts {
+                        meta: info.meta,
+                        captured: info.captured,
+                        orientation: info.orientation,
+                        stated_orientation: info.stated_orientation,
+                        sidecar,
+                        proraw_local_tone: info.proraw_local_tone,
+                    })),
                 });
             } else {
                 items.push(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup })));
@@ -250,6 +259,7 @@ impl ImportJob {
             file_bytes: s.media.file_bytes.clone(),
             cache: std::mem::take(&mut s.import_probes),
             naming: s.xmp.naming,
+            region_frame: s.xmp.region_frame,
             listed: ListedFolders::default(),
             now: (s.clock)(),
             total: Default::default(),
@@ -277,7 +287,7 @@ impl ImportJob {
         self
     }
 
-    /// Expand `paths` (folders recursively, the library's own folder skipped) into the files an
+    /// Expand `paths` (folders recursively, the library's data folders skipped) into the files an
     /// import would handle; counted in [`ImportJob::total`].
     pub fn expand(&mut self, paths: &[String]) -> Vec<String> {
         self.expand_report(paths).files
@@ -500,10 +510,12 @@ impl ImportJob {
             let has_embedded_xmp = raw || matches!(info.format.to_ascii_uppercase().as_str(), "JPEG" | "JPG" | "TIFF" | "TIF" | "PNG" | "WEBP");
             let skip_sidecar = duplicate_of.is_some() && info.captured.is_some() && !opts.read_duplicates;
             let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
+            let frame = self.region_frame;
+            info.reframe_regions(frame);
             let mut embedded_sidecar = if skip_sidecar {
                 None
             } else {
-                info.xmp.as_deref().filter(|_| has_embedded_xmp).and_then(|x| match crate::sidecar::parse_sidecar(x, target) {
+                info.xmp.as_deref().filter(|_| has_embedded_xmp).and_then(|x| match crate::sidecar::parse_sidecar_with(x, target, frame) {
                     Ok(sc) => Some(sc),
                     Err(e) => {
                         log::warn!("import {path}: embedded XMP: {e}");
@@ -520,11 +532,13 @@ impl ImportJob {
             let external_sidecar = if skip_sidecar {
                 None
             } else {
-                found_sidecar.and_then(|f| std::fs::read_to_string(f).ok()).and_then(|x| match crate::sidecar::parse_sidecar(&x, target) {
-                    Ok(sc) => Some(sc),
-                    Err(e) => {
-                        log::warn!("import {path}: XMP: {e}");
-                        None
+                found_sidecar.and_then(|f| std::fs::read_to_string(f).ok()).and_then(|x| {
+                    match crate::sidecar::parse_sidecar_with(&x, target, frame) {
+                        Ok(sc) => Some(sc),
+                        Err(e) => {
+                            log::warn!("import {path}: XMP: {e}");
+                            None
+                        }
                     }
                 })
             };
@@ -551,7 +565,14 @@ impl ImportJob {
                     existing,
                     reason: "content",
                     hash: Some(hash),
-                    file: Some(Box::new(FileFacts { meta: info.meta, captured: info.captured, orientation: info.orientation, sidecar })),
+                    file: Some(Box::new(FileFacts {
+                        meta: info.meta,
+                        captured: info.captured,
+                        orientation: info.orientation,
+                        stated_orientation: info.stated_orientation,
+                        sidecar,
+                        proraw_local_tone: info.proraw_local_tone,
+                    })),
                 }));
                 continue;
             }
@@ -677,6 +698,7 @@ impl Session {
         if let Some(info) = self.import_probes.get(&c.path) {
             p.as_shot_wb = info.as_shot_wb;
             p.embedded_lens = info.embedded_lens.map(Box::new);
+            p.proraw_local_tone = info.proraw_local_tone;
             p.preview_only = info.preview_only.clone();
         }
         p.develop = std::sync::Arc::new(p.import_defaults());
@@ -709,6 +731,7 @@ impl Session {
             display_fit: None,
             ai_defringe: None,
             curve_input: None,
+            cache_only: None,
         };
         let embedded = match (&self.media.preview_loader, c.kind) {
             (Some(l), MediaKind::Raw) => Some((c.path.clone(), l.clone(), edge)),
@@ -725,6 +748,7 @@ impl Session {
             embedded_on_disk: false,
             minimum_embedded_edge,
             small: Some(Box::new(small)),
+            cache_only: None,
         })
     }
 

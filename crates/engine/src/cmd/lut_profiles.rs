@@ -25,9 +25,28 @@ fn profiles_dir(s: &Session) -> Option<PathBuf> {
     s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join("Profiles"))
 }
 
-/// Register every imported profile's LUT with the pipeline (missing files are skipped).
-pub fn register_all(s: &Session) {
+/// Register every imported profile's LUT with the pipeline (missing or damaged files are skipped: the profile is not
+/// accepted by `develop.profile` until its file is back; the entry is kept).
+///
+/// A library's own copies are found in `profiles`, the `Profiles/` folder of the library being opened (`None`: not on
+/// disk), wherever the saved path points: a library moved or restored elsewhere keeps its LUTs (the saved path is
+/// updated), as camera profiles do.
+pub fn register_all(s: &mut Session, profiles: Option<&Path>) {
+    if let Some(dir) = profiles {
+        for p in &mut s.lut_profiles {
+            if let Some(here) = super::dcp_profiles::library_copy(dir, &p.file) {
+                p.file = here.to_string_lossy().to_string();
+            }
+        }
+    }
     for p in &s.lut_profiles {
+        // an entry without a file (imported with no library on disk) has only its registration
+        if p.file.is_empty() {
+            continue;
+        }
+        // the registry outlives a library: a LUT loaded under this id before (this library opened earlier in the
+        // session, or another one) goes first, so a file that can't be read leaves the profile unloaded
+        lightcraft_pipeline::lut::unregister(&p.id);
         if let Some(l) = std::fs::read_to_string(&p.file).ok().and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok()) {
             lightcraft_pipeline::lut::register(&p.id, l);
         }
@@ -102,7 +121,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         std::fs::create_dir_all(d).map_err(|e| bad(C, format!("{}: {e}", d.display())))?;
     }
     let (files, mut failed) = cube_files(&paths);
-    let mut imported = Vec::new();
+    let mut imported: Vec<Value> = Vec::new();
     // the ids taken and the next suffix per slug: a bundle of same-titled LUTs doesn't probe the
     // whole list from 2 for each one
     let mut taken: std::collections::HashSet<String> = s.lut_profiles.iter().map(|x| x.id.clone()).collect();
@@ -117,6 +136,30 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let display = lut.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| name.clone());
         let group = super::super::preset_import::group_from_dir(&group.unwrap_or_default()).unwrap_or_else(|| "Imported".into());
+        // the same LUT imported again (name, group and table): keep the one there is. The name already
+        // stands for the title, so a file without a TITLE line, named like it, is the same LUT. With a
+        // library on disk the copy in Profiles/ counts (a deleted one is imported again), else the registry
+        let same_table = |l: &lightcraft_pipeline::lut::Lut3d| {
+            l.size == lut.size && l.data == lut.data && l.domain_min == lut.domain_min && l.domain_max == lut.domain_max
+        };
+        let same_copy = |p: &LutProfile| {
+            if dir.is_some() {
+                std::fs::read_to_string(&p.file)
+                    .ok()
+                    .and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok())
+                    .is_some_and(|l| same_table(&l))
+            } else {
+                lightcraft_pipeline::lut::get(&p.id).is_some_and(|l| same_table(&l))
+            }
+        };
+        let same = s.lut_profiles.iter().find(|p| p.name == display && p.group == group && same_copy(p));
+        if let Some(p) = same {
+            // twice in one batch (a folder and its zip): one entry
+            if !imported.iter().any(|i| i["id"] == p.id.as_str()) {
+                imported.push(json!({"id": p.id, "name": p.name, "group": p.group, "existing": true}));
+            }
+            continue;
+        }
         let slug = crate::presets::slug(&format!("{group}-{display}"));
         let mut id = format!("lut:{slug}");
         let n = next_suffix.entry(slug.clone()).or_insert(2);
@@ -158,7 +201,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Profiles",
             [],
             None,
-            "{paths: [.cube / .dcp file, folder or .zip]} — 3D LUTs become creative profiles (Amount 0–200 %; rendered on the CPU) in the profile browser's groups (folder / zip name, else Imported); DNG camera profiles (.dcp, the user's own) become camera profiles (dcp: ids, group Camera Profiles) that replace a raw file's colour model when it is decoded → {imported: [{id, name, group | cameraModel}], failed}",
+            "{paths: [.cube / .dcp file, folder or .zip]} — 3D LUTs become creative profiles (Amount 0–200 %; rendered on the CPU) in the profile browser's groups (folder / zip name, else Imported); DNG camera profiles (.dcp, the user's own) become camera profiles (dcp: ids, group Camera Profiles) that replace a raw file's colour model when it is decoded → {imported: [{id, name, group | cameraModel, existing?}], failed} (existing: true when that profile was already imported and nothing was added)",
             always,
             import
         ),
