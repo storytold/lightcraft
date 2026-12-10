@@ -391,3 +391,33 @@ fn the_buttons_do_nothing_while_photos_are_carried() {
     press(&mut h, egui::PointerButton::Extra2);
     assert_eq!(h.app.session.active(), Some(second), "with nothing carried Forward steps again");
 }
+
+/// In the Map view Back / Forward step the active photo as ← and → do there (review of #3324). A
+/// focused pin, which takes the arrow keys, keeps the buttons too: the shortcut pass yields to it as
+/// to any control with the keyboard.
+#[test]
+fn in_the_map_view_the_buttons_step_as_the_arrow_keys_do() {
+    let (mut h, ids) = detail_on_third([1200.0, 800.0], json!({}));
+    h.app.run("view.map", json!({})).unwrap();
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.view, ViewMode::Map);
+    let at = egui::pos2(600.0, 400.0);
+    let click = |h: &mut Headless, b: egui::PointerButton| {
+        h.app.synthetic.extend([egui::Event::PointerMoved(at), button(b, at, true), button(b, at, false)]);
+        h.settle(SETTLE);
+    };
+    let key = |h: &mut Headless, k: &str| {
+        let r = h.request("ui.key", json!({"key": k}), T);
+        assert_eq!(r["ok"], true, "{k}: {r}");
+        h.settle(SETTLE);
+    };
+    key(&mut h, "ArrowRight");
+    assert_eq!(h.app.session.active(), Some(ids[3]), "→ shows the next photo in the map");
+    click(&mut h, egui::PointerButton::Extra2);
+    assert_eq!(h.app.session.active(), Some(ids[4]), "so does Forward");
+    click(&mut h, egui::PointerButton::Extra1);
+    assert_eq!(h.app.session.active(), Some(ids[3]), "Back shows the previous one");
+    key(&mut h, "ArrowLeft");
+    assert_eq!(h.app.session.active(), Some(ids[2]), "as ← does");
+    assert_eq!(h.app.ui.view, ViewMode::Map, "the map stays open");
+}

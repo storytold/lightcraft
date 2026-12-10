@@ -10,12 +10,12 @@
 ## Unreleased
 
 ### The mouse's Back and Forward buttons go to the previous and next photo
-- The side buttons of a mouse now run Previous Photo and Next Photo, the commands ← and → run by default: Back
-  shows the previous photo and Forward the next one, in Loupe and Develop as in the grids and slideshows. Before,
-  LightCraft ignored them. They keep these commands when the arrow keys are reassigned. Like the arrow keys, they
-  do nothing while a dialog or a text field has the keyboard, and they also do nothing while a menu is open or a
-  drag is under way. Pressed over a slider or another control, they only change the photo: the control under the
-  pointer is left as it was.
+- The side buttons of a mouse now run Previous Photo and Next Photo, the commands ← and → run by default: Back shows
+  the previous photo and Forward the next one, in Loupe and Develop as in the grids, slideshows and the map. Before,
+  LightCraft ignored them. They keep these commands when the arrow keys are reassigned. Like the arrow keys, they do
+  nothing while a dialog or a text field has the keyboard, and they also do nothing while a menu is open or a drag is
+  under way. Pressed over a slider or another control, they only change the photo: the control under the pointer is
+  left as it was.
 
 ### The tool strip's buttons no longer overlap in a short window
 - In a short window or at a large interface zoom, Keywords and Info on the right-hand tool strip were drawn over More
