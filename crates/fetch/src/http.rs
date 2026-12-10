@@ -585,6 +585,39 @@ mod tests_connect {
         drop(server);
     }
 
+    /// A server that answers with interim (1xx) heads one after another is refused after a few, rather than kept
+    /// reading heads for as long as it sends them (issue #5372); a couple of Early Hints are still followed.
+    #[test]
+    fn endless_interim_responses_are_refused() {
+        use std::io::{BufRead, Write};
+        let serve = |interim: usize| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut request = std::io::BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                while request.read_line(&mut line).unwrap_or(0) > 0 && !line.trim().is_empty() {
+                    line.clear();
+                }
+                for _ in 0..interim {
+                    if s.write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n").is_err() {
+                        return;
+                    }
+                }
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            });
+            let cancel = AtomicBool::new(false);
+            let url = Url::parse(&format!("http://127.0.0.1:{port}/t")).unwrap();
+            let r = get(&url, &[], &limits(&cancel)).map(|r| r.status);
+            let _ = server.join();
+            r
+        };
+        assert_eq!(serve(2).unwrap(), 200, "a couple of Early Hints, then the response");
+        let r = serve(10_000);
+        assert!(matches!(&r, Err(HttpError::Protocol(m)) if m.contains("interim")), "{r:?}");
+    }
+
     /// A name lookup that hangs is given up on at the connect timeout, and Cancel stops it at once (issue #1532).
     #[test]
     fn a_hung_name_lookup_times_out_and_can_be_cancelled() {
