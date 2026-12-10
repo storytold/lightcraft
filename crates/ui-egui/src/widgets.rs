@@ -260,18 +260,18 @@ pub(crate) fn register_with_tooltip(ui: &egui::Ui, id: impl Into<String>, rect: 
 /// geometry, and remains a valid automation target when disabled (`ui.clickWidget` on a disabled
 /// control is a successful no-op, which is the documented automation semantics).
 pub fn register_response(id: impl Into<String>, rect: Rect, response: &egui::Response) {
-    register_response_enabled(id, rect, response, response.enabled());
+    let hit = WidgetHit { id: response.id, layer_id: response.layer_id, interact_rect: response.interact_rect, enabled: response.enabled() };
+    register_hit(&response.ctx, id, rect, hit);
 }
 
-/// [`register_response`] with an explicit enabled state, for a response that is only a stand-in for a part
-/// whose real state the caller knows.
-pub(crate) fn register_response_enabled(id: impl Into<String>, rect: Rect, response: &egui::Response, enabled: bool) {
+/// [`register_response`] from a recorded [`WidgetHit`] and the context to publish in, for a caller that holds no
+/// `egui::Response` (a stored one would keep its `Context` alive from the context's own memory).
+pub(crate) fn register_hit(ctx: &egui::Context, id: impl Into<String>, rect: Rect, hit: WidgetHit) {
     let id = id.into();
-    let ctx = response.ctx.clone();
     ctx.data_mut(|d| {
         let registry = d.get_temp_mut_or_default::<Registry>(egui::Id::unique("lc-registry"));
         registry.rects.push((id.clone(), rect));
-        registry.hits.push((id, WidgetHit { id: response.id, layer_id: response.layer_id, interact_rect: response.interact_rect, enabled }));
+        registry.hits.push((id, hit));
     });
 }
 
