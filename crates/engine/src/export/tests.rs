@@ -1919,3 +1919,35 @@ fn the_conflict_policy_still_applies_to_files_already_on_disk() {
         assert_eq!(written.first().map(String::as_str), want, "{conflict:?}");
     }
 }
+
+/// Add Number with many photos of one name (naming `{date}` for a day's shoot), exported again
+/// into the folder that holds the earlier export, asks the disk about each name about once, not
+/// about every taken number again for each photo (quadratic: minutes on a network share for a
+/// thousand photos).
+#[test]
+fn numbering_many_photos_of_one_name_asks_the_disk_a_few_times_per_photo() {
+    let guard = crate::originals::OriginalGuard::default();
+    let o = ExportOptions { conflict: Conflict::Unique, ..Default::default() };
+    let to = Destination { dir: "out".into(), exact: None };
+    let mut write = |_: &str, _: &[u8]| Ok(());
+    // the folder holds an earlier export of the same photos: `2026-12-09.jpg`, `-2` … `-300`
+    let n = 300;
+    let earlier = |p: &str| {
+        let stem = p.strip_prefix("out/2026-12-09").and_then(|r| r.strip_suffix(".jpg"));
+        stem.is_some_and(|r| r.is_empty() || r.strip_prefix('-').and_then(|k| k.parse::<usize>().ok()).is_some_and(|k| k <= n))
+    };
+    let asked = std::cell::Cell::new(0usize);
+    let exists = |p: &str| {
+        asked.set(asked.get() + 1);
+        earlier(p)
+    };
+    let mut placer = Placer::new(&o, &to, &mut write, &exists, false);
+    for i in 0..n {
+        let e = Exported { file_name: "2026-12-09.jpg".into(), bytes: vec![1], width: 1, height: 1, sidecars: Vec::new(), gpu_fallback: None };
+        placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), "x.jpg".into(), None, None, &guard, Ok(e)).unwrap();
+    }
+    let paths: std::collections::HashSet<_> = placer.out.iter().filter_map(|f| f["path"].as_str().map(str::to_string)).collect();
+    assert_eq!(paths.len(), n, "every photo got a name of its own");
+    assert!(paths.iter().all(|p| !earlier(p)), "none over the earlier export");
+    assert!(asked.get() <= 4 * n, "{} disk lookups for {n} photos", asked.get());
+}

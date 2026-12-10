@@ -50,6 +50,10 @@ pub(super) struct Placer<'a> {
     to: &'a Destination,
     pub(super) single: bool,
     taken: std::collections::HashSet<String>,
+    /// Per name a photo asked for, the number the next photo asking for it starts from: every
+    /// number below it is taken, so a batch of photos with one name doesn't ask the disk about
+    /// every earlier number for each photo (quadratic, minutes on a network share).
+    numbered: std::collections::HashMap<String, usize>,
     pub(super) out: Vec<serde_json::Value>,
     write: &'a mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
     exists: &'a dyn Fn(&str) -> bool,
@@ -171,7 +175,7 @@ impl<'a> Placer<'a> {
         exists: &'a dyn Fn(&str) -> bool,
         stop_on_error: bool,
     ) -> Placer<'a> {
-        Placer { o, to, single: false, taken: Default::default(), out: Vec::new(), write, exists, stop_on_error }
+        Placer { o, to, single: false, taken: Default::default(), numbered: Default::default(), out: Vec::new(), write, exists, stop_on_error }
     }
 
     /// The folder photo `name` (its original in `source_dir`) is written to: the batch's folder or
@@ -233,19 +237,26 @@ impl<'a> Placer<'a> {
                 // (a raw and the JPEG beside it, both named `{name}`): Overwrite and Skip are
                 // about files that were on disk before, never about the batch's own files
                 let clash = |main: &str| in_batch(main) || (o.conflict == Conflict::Unique && on_disk(main));
-                let free = if !clash(&path) {
-                    Ok(path.clone())
+                let (free, number) = if !clash(&path) {
+                    (Ok(path.clone()), None)
                 } else {
                     let (stem, ext) = e.file_name.rsplit_once('.').map_or((e.file_name.as_str(), None), |(a, b)| (a, Some(b)));
                     let name = |n: usize| join_path(dir, &ext.map_or(format!("{stem}-{n}"), |x| format!("{stem}-{n}.{x}")));
-                    (2..1_000_000).map(name).find(|p| !clash(p)).ok_or_else(|| format!("{path}: no free file name"))
+                    let from = self.numbered.get(&path).copied().unwrap_or(2);
+                    let n = (from..1_000_000).find(|n| !clash(&name(*n)));
+                    (n.map(name).ok_or_else(|| format!("{path}: no free file name")), n)
                 };
                 match free {
                     Ok(p) if o.conflict == Conflict::Skip && on_disk(&p) => {
                         self.out.push(json!({"skipped": p}));
                         return Ok(());
                     }
-                    free => free,
+                    free => {
+                        if let Some(n) = number {
+                            self.numbered.insert(path, n + 1);
+                        }
+                        free
+                    }
                 }
             }
         };
