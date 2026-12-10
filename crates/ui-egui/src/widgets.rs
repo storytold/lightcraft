@@ -277,6 +277,11 @@ pub(crate) fn register_hit(ctx: &egui::Context, id: impl Into<String>, rect: Rec
 /// was activated (a menu row): the framework marks a pointer click `CLICKED` and every other activation
 /// `FAKE_PRIMARY_CLICKED`. egui's `clicked_by` also wants egui's own click, which a press held longer than egui's
 /// click duration is not.
+///
+/// The same test as the framework's own crate-private `pointer_clicked` (craft `ui-contract`,
+/// `runtime/egui/response.rs`). It goes once craft's `MenuItemOutput` carries the row's activation, as a framework
+/// component's `cx.activation()` does; `tests::masking::a_slow_pointer_pick_still_waits_for_a_drag` and
+/// `tests::canvas_keys::gradients_are_placed_by_keyboard` fail if the flag rule changes before then.
 pub(crate) fn pointer_clicked(response: &egui::Response) -> bool {
     response.flags.contains(egui::response::Flags::CLICKED)
 }
