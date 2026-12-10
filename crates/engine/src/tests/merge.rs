@@ -360,3 +360,34 @@ fn a_photo_named_twice_is_merged_once() {
     assert_eq!(job.sources.iter().map(|(p, _)| p.0).collect::<Vec<_>>(), vec![a, b]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A cancelled merge stops reading photos: a preview dropped by a slider drag must not decode every photo first.
+#[test]
+fn a_cancelled_merge_reads_no_photos() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = temp_dir("cancel-reads");
+    let mut paths = Vec::new();
+    for (i, v) in lightcraft_merge::synth::pano_views(120, 90, 100.0, &[-20.0, 0.0, 20.0]).unwrap().into_iter().enumerate() {
+        let img = v.to_srgb8();
+        let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        let p = dir.join(format!("C_{i}.png"));
+        std::fs::write(&p, png).unwrap();
+        paths.push(p.to_string_lossy().to_string());
+    }
+    let mut s = Session::new().with_fs();
+    let ids = import(&mut s, paths);
+    let (kind, finish) = crate::merge::parse("merge.panorama", &json!({})).unwrap();
+    let ids: Vec<_> = ids.into_iter().map(lightcraft_catalog::PhotoId).collect();
+    let mut job = s.plan_merge(kind, finish, &ids, true).unwrap();
+    let reads = std::sync::Arc::new(AtomicUsize::new(0));
+    let (inner, counter) = (job.read.clone(), reads.clone());
+    job.read = std::sync::Arc::new(move |path: &str| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        inner(path)
+    });
+    let calls = AtomicUsize::new(0);
+    let r = job.run(&|_, _| calls.fetch_add(1, Ordering::Relaxed) == 0);
+    assert_eq!(r.err().as_deref(), Some("cancelled"));
+    assert_eq!(reads.load(Ordering::Relaxed), 0, "nothing is read once cancelled");
+    let _ = std::fs::remove_dir_all(&dir);
+}

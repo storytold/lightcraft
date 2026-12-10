@@ -646,9 +646,12 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
     } else {
         Some(app.session.after_export(&opts)?)
     };
-    let out = if background {
+    // `{album}` in the subfolder that comes out empty: in the result, and in what the background export says when
+    // it ends (the Export dialog, Export with Previous, Export with Preset)
+    let warning = lightcraft_engine::export::subfolder_album_warning(&app.session, &opts, Some(&to), ids.len());
+    let mut out = if background {
         let items = lightcraft_engine::export::prepare_batch(&mut app.session, &ids, &opts)?;
-        crate::export_task::start(app, items, opts, to, after)?
+        crate::export_task::start(app, items, opts, to, after, warning.clone())?
     } else {
         let after = match after {
             Some(after) => after,
@@ -665,6 +668,9 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
         }
         out
     };
+    if let Some(w) = warning {
+        out["warning"] = json!(w);
+    }
     // remember for Export with Previous (and to prefill the dialog)
     let mut last = p.clone();
     if let Some(o) = last.as_object_mut() {
