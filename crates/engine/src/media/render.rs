@@ -426,6 +426,11 @@ impl RenderJob {
                     },
                     None => None,
                 };
+                // The corrected picture is made per render and only weakly memoised, so the view's stage cache keeps
+                // it (else every render re-corrects and misses the stages); a render without one lets the kept one go.
+                if let Some(st) = &self.stages {
+                    st.keep_source(corrected.clone());
+                }
                 let src = corrected.as_ref().unwrap_or(src);
                 let info = source.info_or(self.info);
                 if let Some(input) = self.curve_input {

@@ -30,7 +30,7 @@ const CAPACITY: usize = 2;
 
 #[derive(Clone)]
 struct Entry {
-    /// Identifies the source without keeping it alive (a source its owner evicted is freed, and its entries go at the next put).
+    /// Identifies the source without keeping it alive (a source its owner evicted is freed, and its entries go the next time the cache is looked at).
     src: Weak<Rgb32f>,
     geo: u64,
     sampled: Arc<Buf>,
@@ -60,7 +60,7 @@ impl GpuStages {
 
     fn put(&self, e: Entry) {
         let mut v = self.lock();
-        v.retain(|o| o.src.strong_count() > 0 && !(o.geo == e.geo && std::ptr::eq(o.src.as_ptr(), e.src.as_ptr())));
+        v.retain(|o| !(o.geo == e.geo && std::ptr::eq(o.src.as_ptr(), e.src.as_ptr())));
         v.push(e);
         while v.len() > CAPACITY {
             v.remove(0);
@@ -81,7 +81,14 @@ impl GpuStages {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Entry>> {
-        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+        let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|e| e.src.strong_count() > 0); // entries of a freed source can never hit
+        let mut s = self.source.lock().unwrap_or_else(|e| e.into_inner());
+        if s.as_ref().is_some_and(|(w, _)| w.strong_count() == 0) {
+            *s = None; // free the dead source's device upload
+        }
+        drop(s);
+        g
     }
 
     /// Number of cached output sizes.
