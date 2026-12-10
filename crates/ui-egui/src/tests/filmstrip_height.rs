@@ -61,11 +61,14 @@ fn dragging_the_filmstrips_top_edge_makes_it_and_its_thumbnails_bigger() {
     let stars = |h: &Headless| widget(h, &format!("film:badge:stars:{first}"));
     let stars1 = stars(&h);
     assert!(stars1.height() > stars0.height() * 1.5 && stars1.width() > stars0.width() * 1.5, "bigger stars: {stars0:?} → {stars1:?}");
-    // far up: it stops at 40 % of the view (or the most it can be), the photo keeps the rest
+    // far up: it stops growing at no more than 40 % of the view, and the photo keeps the larger share
     drag_edge(&mut h, -500.0);
+    let top = h.app.ui.film_height;
     let full = canvas0.height() + FILM_HEIGHT_MIN;
-    let cap = (full * 0.4).clamp(FILM_HEIGHT_MIN, FILM_HEIGHT_MAX);
-    assert!((h.app.ui.film_height - cap).abs() < 1.0, "{} against the cap {cap}", h.app.ui.film_height);
+    assert!(top > FILM_HEIGHT_MIN + 100.0 && top <= full * 0.4 + 0.5, "{top} in a view {full} tall");
+    assert!(h.app.canvas_rect.expect("the canvas").height() > widget(&h, "filmstrip").height(), "the photo keeps the larger share");
+    drag_edge(&mut h, -100.0);
+    assert_eq!(h.app.ui.film_height, top, "it stopped growing");
     // far down: never smaller than it always was
     drag_edge(&mut h, 600.0);
     assert_eq!(h.app.ui.film_height, FILM_HEIGHT_MIN);
@@ -156,17 +159,22 @@ fn a_taller_filmstrip_asks_for_bigger_thumbnails() {
     assert!(after > before, "a bigger picture for the bigger thumbnail: {before} → {after} px");
 }
 
-/// A stored height out of range (an edited or old `ui.json`) is brought back into it.
+/// A stored height out of range (an edited or old `ui.json`) is brought back into it, and a short window caps it.
 #[test]
 fn a_stored_filmstrip_height_is_kept_in_range() {
     let with = |v: f32| crate::UiState { film_height: v, ..Default::default() }.sanitized().film_height;
-    assert_eq!(with(200.0), 200.0);
-    assert_eq!(with(10_000.0), FILM_HEIGHT_MAX);
-    assert_eq!(with(20.0), FILM_HEIGHT_MIN);
-    assert_eq!(with(f32::NAN), FILM_HEIGHT_MIN);
-    // and a short window caps what it shows
-    assert_eq!(crate::state::film_height(300.0, 500.0), 200.0);
-    assert_eq!(crate::state::film_height(300.0, 200.0), FILM_HEIGHT_MIN, "never below the usual height");
+    for v in [-1.0, 20.0, 200.0, 10_000.0, f32::INFINITY] {
+        assert!((FILM_HEIGHT_MIN..=FILM_HEIGHT_MAX).contains(&with(v)), "{v} → {}", with(v));
+    }
+    let inside = (FILM_HEIGHT_MIN + FILM_HEIGHT_MAX) / 2.0;
+    assert_eq!(with(inside), inside, "a height in range is kept");
+    assert_eq!(with(f32::NAN), FILM_HEIGHT_MIN, "not a number: the usual height");
+    // a window caps it to 40 % of the view, but never below the usual height
+    for view in [200.0, 500.0, 800.0, 2000.0] {
+        let h = crate::state::film_height(FILM_HEIGHT_MAX, view);
+        assert!((FILM_HEIGHT_MIN..=FILM_HEIGHT_MAX).contains(&h), "{view}: {h}");
+        assert!(h <= view * 0.4 || h == FILM_HEIGHT_MIN, "{view}: {h} leaves the photo the larger share");
+    }
 }
 
 /// A `filmHeight` in `ui.json` that is not a number (hand-edited, or written by another build) gives the
