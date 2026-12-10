@@ -69,3 +69,15 @@ fn create_album_actual_parent_publishes_sdk_name_and_checkbox_owners() {
     assert_eq!(app.renderer.live_workers(), 0);
     assert_eq!(app.renderer.in_flight(), 0);
 }
+
+/// `ids` names the photos a new album takes: a malformed entry is refused before the dialog opens,
+/// and an explicit empty list stays explicit rather than falling back to the selection.
+#[test]
+fn new_album_ids_are_checked_and_an_empty_list_stays_explicit() {
+    let mut app = LightcraftApp::new(Session::with_demo(), Services::default());
+    app.ui.settings.gpu = false;
+    assert!(app.run("dialog.newAlbum", json!({"ids": ["3"]})).is_err());
+    assert!(app.ui.dialog.is_none());
+    app.run("dialog.newAlbum", json!({"ids": []})).unwrap();
+    assert!(matches!(&app.ui.dialog, Some(crate::state::Dialog::NewAlbum { ids: Some(v), .. }) if v.is_empty()));
+}

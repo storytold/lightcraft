@@ -1390,18 +1390,26 @@ fn ui_commands_8(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
                 folder: true,
                 parent: parent_param(p),
                 include_selected: false,
-                ids: Vec::new(),
+                ids: None,
             });
             Ok(Value::Null)
         }
         "dialog.newAlbum" => {
             // {name?, parent?, includeSelected? (true), ids? (instead of the selection)}
+            let ids = match p.get("ids") {
+                None | Some(Value::Null) => None,
+                Some(Value::Array(a)) => match a.iter().map(Value::as_u64).collect::<Option<Vec<u64>>>() {
+                    Some(ids) => Some(ids),
+                    None => return Some(Err("`ids` must be photo ids (whole numbers)".into())),
+                },
+                Some(_) => return Some(Err("`ids` must be a list of photo ids".into())),
+            };
             app.ui.dialog = Some(Dialog::NewAlbum {
                 name: p.get("name").and_then(Value::as_str).unwrap_or("").into(),
                 folder: false,
                 parent: parent_param(p),
                 include_selected: p.get("includeSelected").and_then(Value::as_bool).unwrap_or(true),
-                ids: p.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default(),
+                ids,
             });
             Ok(Value::Null)
         }

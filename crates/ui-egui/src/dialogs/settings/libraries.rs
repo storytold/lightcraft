@@ -106,6 +106,10 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     app.ui.mask_hover_prev = None;
     // a keyword picked in the Keyword List belongs to the library being left
     app.ui.keyword_list_selected = None;
+    // a pin's Create Collection… draft holds photo IDs of the library being left
+    if matches!(app.ui.dialog.as_ref(), Some(crate::state::Dialog::NewAlbum { ids: Some(_), .. })) {
+        app.ui.dialog = None;
+    }
     // the Map view's saved-location and pin state, and Show Map approvals, are for the library being
     // left (ids are per library)
     app.ui.map.library_changed();

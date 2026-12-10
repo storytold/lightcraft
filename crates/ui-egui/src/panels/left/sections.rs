@@ -397,8 +397,7 @@ pub(super) fn sections_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, on: Opti
 /// The menu of Albums' +: Create Album, Smart Album, Folder…
 fn new_album_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if entry("new-album", crate::i18n::tr("Create Album…")).show(ui) {
-        app.ui.dialog =
-            Some(crate::state::Dialog::NewAlbum { name: String::new(), folder: false, parent: None, include_selected: true, ids: Vec::new() });
+        app.ui.dialog = Some(crate::state::Dialog::NewAlbum { name: String::new(), folder: false, parent: None, include_selected: true, ids: None });
     }
     if entry("new-album", crate::i18n::tr("Create Smart Album…")).show(ui) {
         app.ui.dialog = Some(crate::state::Dialog::smart_rules(
@@ -412,8 +411,7 @@ fn new_album_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         app.ui.dialog = Some(crate::state::Dialog::NewSmartAlbum { name: String::new(), parent: None });
     }
     if entry("new-album", crate::i18n::tr("Create Folder…")).show(ui) {
-        app.ui.dialog =
-            Some(crate::state::Dialog::NewAlbum { name: String::new(), folder: true, parent: None, include_selected: false, ids: Vec::new() });
+        app.ui.dialog = Some(crate::state::Dialog::NewAlbum { name: String::new(), folder: true, parent: None, include_selected: false, ids: None });
     }
     // only once the albums were put in an order by hand
     if app.session.catalog.album_children_are_ordered(None) {

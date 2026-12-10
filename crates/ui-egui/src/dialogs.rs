@@ -1841,13 +1841,14 @@ fn new_album_body(app: &mut LightcraftApp, ui: &mut egui::Ui, confirm: &mut bool
     use craft::ui::contract::{Bind, Props as _, Show as _};
     // Respect an explicit native presentation scope without changing the
     // installed generic dialog's supported-SDK default.
-    let Dialog::NewAlbum { name, folder, include_selected, .. } = dlg else {
+    let Dialog::NewAlbum { name, folder, include_selected, ids, .. } = dlg else {
         return;
     };
     if new_album_name_field(ui, name) {
         *confirm = true;
     }
-    if !*folder && !app.session.selected().is_empty() {
+    // a pin's photos replace the selection, so the checkbox would do nothing
+    if !*folder && ids.is_none() && !app.session.selected().is_empty() {
         ui.add_space(6.0);
         let mut candidate_include = *include_selected;
         let shown = Checkbox::new(Bind::bound(&mut candidate_include))

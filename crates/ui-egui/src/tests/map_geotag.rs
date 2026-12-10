@@ -284,7 +284,7 @@ fn the_maps_menu_adds_copies_and_pastes_coordinates_and_makes_an_album() {
     before_sorted.sort_unstable();
     assert_eq!(sel, before_sorted, "cancelling must not lose the selection");
     let Some(crate::state::Dialog::NewAlbum { folder: false, ids: album_ids, .. }) = &h.app.ui.dialog else { panic!("Create Album open") };
-    let mut album_ids = album_ids.clone();
+    let mut album_ids = album_ids.clone().expect("a pin's photos");
     album_ids.sort_unstable();
     assert_eq!(album_ids, pin_ids);
     // cancelling: the selection is what it was

@@ -780,9 +780,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     app.map_drawn.hovered = hovered;
     app.map_drawn.strip_hover = strip_pulse(app, &map_ui, canvas_rect);
     if let Some((_, at)) = app.map_drawn.strip_hover {
-        let pulse = (ui.input(|i| i.time) * 6.0).sin() as f32;
-        painter.circle_stroke(pos2(at.x, at.y - 12.0), 13.0 + 3.0 * pulse, Stroke::new(2.0, t.map_edge_hover));
-        ui.ctx().request_repaint();
+        strip_hover_ring(ui, &painter, at, t.map_edge_hover);
     }
     if let Some(h) = &map_ui.search_pin {
         let at = screen(vp.to_screen(LatLon { lat: h.lat, lon: h.lon }));
@@ -1383,7 +1381,13 @@ fn zoomed_to_box(vp: Viewport, (a, b): (Point, Point), top: f64, max_zoom: f64) 
 /// map's menu place only those); `None` when markers aren't locked, so every selected photo is set.
 fn gps_targets(app: &LightcraftApp, locked: bool) -> Option<Vec<u64>> {
     locked.then(|| {
-        app.session.selection.ids.iter().filter(|id| app.session.catalog.photo(**id).is_some_and(|p| p.meta.gps.is_none())).map(|id| id.0).collect()
+        app.session
+            .selection
+            .ids
+            .iter()
+            .filter(|id| app.session.catalog.photo(**id).is_some_and(|p| lightcraft_catalog::rules::valid_gps(p.meta.gps).is_none()))
+            .map(|id| id.0)
+            .collect()
     })
 }
 
@@ -1770,6 +1774,17 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
 /// The legend's box: above the tile credit (which sits just above the toolbar and must stay visible).
 fn legend_box(canvas: Rect) -> Rect {
     Rect::from_min_size(pos2(canvas.right() - 210.0, canvas.bottom() - TOOLBAR_H - 30.0 - 124.0), vec2(196.0, 124.0))
+}
+
+/// The pulsing ring over the pin of the photo hovered in the filmstrip; under Reduce motion a fixed
+/// ring, drawn once.
+fn strip_hover_ring(ui: &egui::Ui, painter: &Painter, at: Pos2, colour: Color32) {
+    let still = crate::motion::reduced(ui.ctx());
+    let pulse = if still { 0.0 } else { (ui.input(|i| i.time) * 6.0).sin() as f32 };
+    painter.circle_stroke(pos2(at.x, at.y - 12.0), 13.0 + 3.0 * pulse, Stroke::new(2.0, colour));
+    if !still {
+        ui.ctx().request_repaint();
+    }
 }
 
 /// The photo hovered in the filmstrip, and the pin (or cluster) copy whose pulse shows most: the world
