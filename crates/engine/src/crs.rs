@@ -485,7 +485,8 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     // Lightroom's deferred sentinel) must not replace an existing crop, even with HasCrop=True.
     let crop = CROP.map(|k| props.get(k).and_then(|v| v.first()).and_then(|s| parse_num(s)));
     let valid_crop = CROP.iter().zip(crop).all(|(k, v)| !props.contains_key(*k) || v.is_some());
-    match boolean(props, "crs:HasCrop").or_else(|| crop.iter().any(Option::is_some).then_some(true)) {
+    let stated = boolean(props, "crs:HasCrop");
+    match stated.or_else(|| crop.iter().any(Option::is_some).then_some(true)) {
         Some(true) if valid_crop => {
             let [l, t, r, b, angle] = crop;
             let (l, t, r, b) = (
@@ -498,7 +499,11 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
                 for k in CROP {
                     note(k);
                 }
-                put(o, "crop.geometry", json!({"rect": {"x0": l, "y0": t, "x1": r, "y1": b}, "angle": angle.unwrap_or(0.0).clamp(-45.0, 45.0)}));
+                let angle = angle.unwrap_or(0.0).clamp(-45.0, 45.0);
+                // without HasCrop, the full frame at angle zero states no crop: merged into a photo, it keeps that photo's crop
+                if stated.is_some() || (l, t, r, b, angle) != (0.0, 0.0, 1.0, 1.0, 0.0) {
+                    put(o, "crop.geometry", json!({"rect": {"x0": l, "y0": t, "x1": r, "y1": b}, "angle": angle}));
+                }
             }
         }
         Some(false) => put(o, "crop.geometry", json!({"rect": {"x0": 0.0, "y0": 0.0, "x1": 1.0, "y1": 1.0}, "angle": 0.0})),

@@ -73,6 +73,10 @@ fn identity_crop_without_has_crop_is_read() {
     assert!(skipped.is_empty(), "{skipped:?}");
     let s = apply_partial(&DevelopSettings::default(), &partial, 1.0);
     assert_eq!(s.crop.geometry, lightcraft_geom::CropGeometry::default());
+    // merged over a photo that has a crop, it states none, so the photo keeps its crop
+    let cropped = apply_partial(&DevelopSettings::default(), &to_partial(&props(SIDECAR), Target::RawAbsolute), 1.0);
+    assert_ne!(cropped.crop.geometry, lightcraft_geom::CropGeometry::default());
+    assert_eq!(apply_partial(&cropped, &partial, 1.0).crop.geometry, cropped.crop.geometry);
 }
 
 #[test]
