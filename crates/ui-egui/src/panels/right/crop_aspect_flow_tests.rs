@@ -571,7 +571,7 @@ fn crop_aspect_keyboard_saves_a_named_ratio_and_edits_the_list() {
     f.key(Key::Enter);
     assert_eq!(saved(&f), ["Portrait"]);
     assert_eq!(f.aspect(), Some((400, 500)), "and the crop is locked to it");
-    assert_eq!(f.app.ui.crop_aspect_picked.as_deref(), Some("Portrait"));
+    assert_eq!(f.app.ui.crop_aspect_picked.as_ref().map(|(_, name)| name.as_str()), Some("Portrait"));
     f.assert_menu_closed();
     f.tab_to(OPEN);
     f.key(Key::Space);

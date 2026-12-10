@@ -153,10 +153,11 @@ pub struct UiState {
     /// Last explicitly chosen aspect, retained across photos and app launches; `None` (nothing
     /// chosen yet) crops locked to the photo's own shape, as Lightroom starts (#991).
     pub crop_default_aspect: Option<serde_json::Value>,
-    /// The saved aspect ratio picked last by its name in the aspect menu: two saved ratios can be the same shape (or the
-    /// photo's own), and the menu shows the one picked while the crop is locked to its shape (review of #3762).
+    /// The saved aspect ratio picked last by its name in the aspect menu, with the photo it was picked on: two saved
+    /// ratios can be the same shape (or the photo's own), and the menu shows the one picked while that photo's crop is
+    /// locked to its shape (review of #3762). Another photo's crop of the same shape is not named by it.
     #[serde(skip)]
-    pub crop_aspect_picked: Option<String>,
+    pub crop_aspect_picked: Option<(lightcraft_catalog::PhotoId, String)>,
     pub show_filenames: bool,
     /// What the square grid's caption shows: `filename`, `exposure` (shutter · aperture · ISO ·
     /// focal length) or `date`.

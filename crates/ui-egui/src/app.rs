@@ -467,9 +467,21 @@ impl LightcraftApp {
     pub(crate) fn apply_crop_preview(&mut self) {
         if self.crop_tool_preview().is_some()
             && let Some(aspect) = self.ui.crop_default_aspect.clone()
-            && let Err(e) = self.session.execute("crop.aspect", &serde_json::json!({"aspect": aspect, "orientation": "crop"}))
         {
-            self.ui.status = e.to_string();
+            match self.session.execute("crop.aspect", &serde_json::json!({"aspect": aspect, "orientation": "crop"})) {
+                Ok(_) => self.picked_aspect_follows_to_active(),
+                Err(e) => self.ui.status = e.to_string(),
+            }
+        }
+    }
+
+    /// The remembered ratio was just applied to the active photo: the saved ratio picked with it by name is now that
+    /// photo's too.
+    fn picked_aspect_follows_to_active(&mut self) {
+        if let Some(active) = self.session.active()
+            && let Some((photo, _)) = self.ui.crop_aspect_picked.as_mut()
+        {
+            *photo = active;
         }
     }
 
@@ -480,13 +492,17 @@ impl LightcraftApp {
         if self.session.interaction.is_some()
             && self.session.active().and_then(|id| self.session.develop_of(id)).is_some_and(|d| d.crop == lightcraft_develop::Crop::default())
             && aspect != serde_json::json!("free")
-            // the remembered ratio, turned like the new photo's crop (as a named ratio is)
-            && let Err(e) = self.session.execute("crop.aspect", &serde_json::json!({"aspect": aspect, "orientation": "crop"}))
         {
-            // A remembered value the command refuses (a hand-edited settings file) would refuse
-            // every crop drag on an untouched photo: forget it and let this drag go ahead.
-            self.ui.crop_default_aspect = None;
-            self.ui.status = e.to_string();
+            // the remembered ratio, turned like the new photo's crop (as a named ratio is)
+            match self.session.execute("crop.aspect", &serde_json::json!({"aspect": aspect, "orientation": "crop"})) {
+                Ok(_) => self.picked_aspect_follows_to_active(),
+                Err(e) => {
+                    // A remembered value the command refuses (a hand-edited settings file) would refuse
+                    // every crop drag on an untouched photo: forget it and let this drag go ahead.
+                    self.ui.crop_default_aspect = None;
+                    self.ui.status = e.to_string();
+                }
+            }
         }
         Ok(())
     }

@@ -224,7 +224,7 @@ fn saving_a_ratio_of_the_picked_shape_shows_the_new_name() {
     type_into(&mut h, "field:cropCustomName", "Free");
     click(&mut h, "button:cropCustomSave");
     assert_eq!(custom_names(&h), ["Client A"]);
-    assert_eq!(h.app.ui.crop_aspect_picked.as_deref(), Some("Client A"), "a refused Save picks nothing");
+    assert_eq!(h.app.ui.crop_aspect_picked.as_ref().map(|(_, name)| name.as_str()), Some("Client A"), "a refused Save picks nothing");
     type_into(&mut h, "field:cropCustomName", "Client B");
     click(&mut h, "button:cropCustomSave");
     h.settle(SETTLE);
@@ -270,5 +270,79 @@ fn a_ratio_applied_outside_the_menu_drops_the_picked_name() {
     exec(&mut h, "crop.aspect", json!({"aspect": "original"}));
     h.settle(SETTLE);
     assert!(shows(&h, crate::i18n::tr("Original")), "the ratio chosen last is on the button");
+    assert!(!shows(&h, "Client A"));
+}
+
+/// A saved ratio picked on one photo names that photo's crop only: another photo locked to Original of the same shape
+/// still shows Original when it is opened, since nobody picked the saved ratio there.
+#[test]
+fn a_ratio_picked_on_one_photo_does_not_name_another_photos_crop() {
+    let mut h = crop_panel();
+    let first = h.app.session.active().expect("a photo");
+    let shape = |h: &Headless, id: lightcraft_catalog::PhotoId| h.app.session.catalog.photo(id).map(|p| (p.width, p.height)).unwrap();
+    let (w, hh) = shape(&h, first);
+    let second = h
+        .app
+        .session
+        .catalog
+        .photos()
+        .map(|p| p.id)
+        .find(|&id| {
+            id != first && {
+                let (a, b) = shape(&h, id);
+                u64::from(a) * u64::from(hh) == u64::from(b) * u64::from(w)
+            }
+        })
+        .expect("a second photo of the same shape");
+    exec(&mut h, "library.select", json!({"ids": [second.0]}));
+    exec(&mut h, "crop.aspect", json!({"aspect": "original"}));
+    exec(&mut h, "library.select", json!({"ids": [first.0]}));
+    h.settle(SETTLE);
+    exec(&mut h, "crop.customAspect.save", json!({"name": "Client A", "aspect": [w, hh]}));
+    let shows = |h: &Headless, text: &str| h.view.shapes.iter().any(|c| matches!(&c.shape, egui::epaint::Shape::Text(t) if t.galley.text() == text));
+    open_menu(&mut h);
+    click(&mut h, "button:cropAspectSaved-0");
+    h.settle(SETTLE);
+    assert!(shows(&h, "Client A"), "the picked ratio is on the first photo's button");
+    exec(&mut h, "library.select", json!({"ids": [second.0]}));
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.active(), Some(second));
+    assert!(shows(&h, crate::i18n::tr("Original")), "the second photo's own lock is on its button");
+    assert!(!shows(&h, "Client A"));
+}
+
+/// The ratio picked by name is also the remembered one, so an untouched photo, which shows that remembered ratio,
+/// still shows the name picked, not another saved ratio of the same shape or Original.
+#[test]
+fn an_untouched_photo_shows_the_ratio_picked_by_name() {
+    let mut h = crop_panel();
+    let first = h.app.session.active().expect("a photo");
+    let shape = |h: &Headless, id: lightcraft_catalog::PhotoId| h.app.session.catalog.photo(id).map(|p| (p.width, p.height)).unwrap();
+    let (w, hh) = shape(&h, first);
+    let untouched = |h: &Headless, id| h.app.session.develop_of(id).is_some_and(|d| d.crop == lightcraft_develop::Crop::default());
+    let second = h
+        .app
+        .session
+        .catalog
+        .photos()
+        .map(|p| p.id)
+        .find(|&id| {
+            id != first && untouched(&h, id) && {
+                let (a, b) = shape(&h, id);
+                u64::from(a) * u64::from(hh) == u64::from(b) * u64::from(w)
+            }
+        })
+        .expect("an untouched second photo of the same shape");
+    exec(&mut h, "crop.customAspect.save", json!({"name": "Client A", "aspect": [w, hh]}));
+    exec(&mut h, "crop.customAspect.save", json!({"name": "Client B", "aspect": [w, hh]}));
+    let shows = |h: &Headless, text: &str| h.view.shapes.iter().any(|c| matches!(&c.shape, egui::epaint::Shape::Text(t) if t.galley.text() == text));
+    open_menu(&mut h);
+    click(&mut h, "button:cropAspectSaved-1");
+    h.settle(SETTLE);
+    assert!(shows(&h, "Client B"));
+    exec(&mut h, "library.select", json!({"ids": [second.0]}));
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.active(), Some(second));
+    assert!(shows(&h, "Client B"), "the remembered ratio keeps the name it was picked by");
     assert!(!shows(&h, "Client A"));
 }

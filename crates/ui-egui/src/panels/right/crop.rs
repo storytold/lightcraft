@@ -20,15 +20,27 @@ fn crop_checkbox(ui: &mut egui::Ui, id: &str, label: &str, value: &mut bool) -> 
     shown.value().is_some() && *value != before
 }
 
-/// The saved aspect ratio picked last by name ([`crate::state::UiState::crop_aspect_picked`]), while it is still saved and
-/// the crop is locked to its shape (in either orientation): the name the menu shows, before any other of that shape.
-fn picked_label(app: &LightcraftApp) -> Option<String> {
-    let name = app.ui.crop_aspect_picked.as_deref()?;
-    let (w, h) = app.crop_tool_aspect()?;
-    let a = app.session.crop_aspects.custom.iter().find(|a| a.name == name)?;
+/// Whether the saved ratio `a` is the lock `(w, h)` (width × 100, height × 100, as `crop.aspect` stores it) once
+/// rounded to hundredths, in either orientation.
+fn rounds_to(a: &CustomAspect, (w, h): (u32, u32)) -> bool {
     let hundredths = |v: f64| (v * 100.0).round();
     let (x, y) = (hundredths(a.aspect[0]), hundredths(a.aspect[1]));
-    ((x, y) == (f64::from(w), f64::from(h)) || (x, y) == (f64::from(h), f64::from(w))).then(|| a.name.clone())
+    (x, y) == (f64::from(w), f64::from(h)) || (x, y) == (f64::from(h), f64::from(w))
+}
+
+/// The saved aspect ratio picked last by name ([`crate::state::UiState::crop_aspect_picked`]), while it is still saved and
+/// the crop is locked to its shape (in either orientation): the name the menu shows, before any other of that shape.
+/// Only on the photo it was picked on, or on an untouched photo, which shows the remembered ratio picked with it.
+fn picked_label(app: &LightcraftApp) -> Option<String> {
+    let (photo, name) = app.ui.crop_aspect_picked.as_ref()?;
+    let active = app.session.active()?;
+    let untouched = app.session.develop_of(active).is_some_and(|d| d.crop == lightcraft_develop::Crop::default());
+    if *photo != active && !untouched {
+        return None;
+    }
+    let lock = app.crop_tool_aspect()?;
+    let a = app.session.crop_aspects.custom.iter().find(|a| a.name == *name)?;
+    rounds_to(a, lock).then(|| a.name.clone())
 }
 
 /// What the aspect button says for the stored lock (`aspect` = width × 100, height × 100):
@@ -47,11 +59,7 @@ pub(crate) fn aspect_label(aspect: Option<(u32, u32)>, original: Option<f64>, cu
     }
     // the lock is the rounded pair (`crop.aspect` stores hundredths): a saved ratio that rounds to it, in either
     // orientation, before one that is only close
-    let hundredths = |v: f64| (v * 100.0).round();
-    let exact = custom.iter().find(|a| {
-        let (x, y) = (hundredths(a.aspect[0]), hundredths(a.aspect[1]));
-        (x, y) == (f64::from(w), f64::from(h)) || (x, y) == (f64::from(h), f64::from(w))
-    });
+    let exact = custom.iter().find(|a| rounds_to(a, (w, h)));
     if let Some(a) = exact.or_else(|| custom.iter().find(|a| is(a.aspect[0] / a.aspect[1]))) {
         return a.name.clone();
     }
@@ -156,7 +164,7 @@ fn custom_save(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, can: 
                 match saved {
                     Ok(_) => {
                         // the ratio just saved is the one picked, not an earlier saved ratio of the same shape
-                        app.ui.crop_aspect_picked = Some(trimmed);
+                        app.ui.crop_aspect_picked = Some((owner, trimmed));
                         name.clear();
                         done = true;
                     }
@@ -355,7 +363,7 @@ fn aspect_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, ori
         && app.run("crop.aspect", payload).is_ok()
         && let Some(name) = picked_name
     {
-        app.ui.crop_aspect_picked = name;
+        app.ui.crop_aspect_picked = name.map(|name| (owner, name));
     }
 }
 
