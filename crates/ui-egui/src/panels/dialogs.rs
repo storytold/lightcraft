@@ -1952,9 +1952,13 @@ fn export_dialog_params(
     resize: &lightcraft_engine::export::Resize,
     limit_kb: u32,
 ) -> serde_json::Value {
+    // The Metadata choice is only shown for rendered formats; Original and raw-data DNG exports must not be
+    // governed by a value remembered from an earlier export of another format.
+    let metadata = if opts.format.is_rendered() { opts.metadata } else { lightcraft_engine::export::MetadataPolicy::All };
     let o = lightcraft_engine::export::ExportOptions {
         resize: (!full_size).then_some(*resize),
         limit_kb: (limit_kb > 0).then_some(limit_kb),
+        metadata,
         ..opts.clone()
     };
     o.to_json()
@@ -2281,6 +2285,19 @@ mod watermark_position_tests {
         assert_eq!(WM_POSITIONS.len(), anchors.len());
         for anchor in anchors {
             assert_eq!(WM_POSITIONS.iter().filter(|(position, _)| *position == anchor).count(), 1);
+        }
+    }
+
+    #[test]
+    fn metadata_setting_hidden_for_original_and_dng_is_not_sent() {
+        use super::export_dialog_params;
+        use lightcraft_engine::export::{ExportFormat, ExportOptions, MetadataPolicy, Resize};
+        for (format, sent) in
+            [(ExportFormat::Original, "all"), (ExportFormat::Dng, "all"), (ExportFormat::Jpeg, "none"), (ExportFormat::RenderedDng, "none")]
+        {
+            let opts = ExportOptions { format, metadata: MetadataPolicy::None, ..Default::default() };
+            let params = export_dialog_params(&opts, true, &Resize::default(), 0);
+            assert_eq!(params["metadata"], sent, "{format:?}");
         }
     }
 }
