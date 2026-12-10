@@ -308,7 +308,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
                 Some(p) if !p.workspace_wide => test::selected(&root, &p.packages, &ci_report::skip_log(&root, "test"), limit),
                 // shard 1 also runs the doctests, as the probe and the translation gaps below
                 _ => match shard {
-                    Some(s) => shard::run_shard(&root, s, &ci_report::skip_log(&root, "test"))
+                    Some(s) => shard::run_shard(&root, s, &ci_report::skip_log(&root, "test"), limit)
                         .and_then(|()| if s.k == 1 { test(doctests(), "test") } else { Ok(()) }),
                     None => test(tests(&with_test_targets(&["--workspace"])), "test").and_then(|()| test(doctests(), "test")),
                 },

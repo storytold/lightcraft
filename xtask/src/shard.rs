@@ -14,7 +14,7 @@
 //! lean: copied in texturecraft's xtask; move both to craft-libs if a third app shards its gate.
 
 use super::test::{self, Binary};
-use super::{Command, Path, root, run};
+use super::{Command, Path, deadline, root};
 use std::collections::BTreeMap;
 
 /// The shard map, from the workspace root.
@@ -147,10 +147,11 @@ fn list(root: &Path, binary: &Binary, args: &[String], skip_log: &Path) -> Resul
     Ok(String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.strip_suffix(": test")).map(str::to_owned).collect())
 }
 
-/// Run shard `shard`'s tests, checking first that the map was made for this many shards. Prints how
-/// many tests it listed in each test binary (`#[ignore]` ones included), so the shards of one commit
-/// can be added up.
-pub(crate) fn run_shard(root: &Path, shard: Shard, skip_log: &Path) -> Result<(), String> {
+/// Run shard `shard`'s tests, checking first that the map was made for this many shards. Each test
+/// binary may run for `limit` ([`deadline::run_test_binary`], as `ci --quick`'s do). Prints how many
+/// tests it listed in each test binary (`#[ignore]` ones included), so the shards of one commit can
+/// be added up.
+pub(crate) fn run_shard(root: &Path, shard: Shard, skip_log: &Path, limit: Option<std::time::Duration>) -> Result<(), String> {
     let map = load_map(root)?;
     if map.shards != shard.n {
         return Err(format!("{MAP_FILE} is for {} shards, not {}: run `cargo xtask shard-map --shards {}`", map.shards, shard.n, shard.n));
@@ -176,7 +177,9 @@ pub(crate) fn run_shard(root: &Path, shard: Shard, skip_log: &Path) -> Result<()
         }
         let mut c = test_command(root, binary, skip_log);
         c.args(&args);
-        if run(c, &format!("{} {}", binary.key, args.join(" "))).is_err() {
+        eprintln!("$ {} {}", binary.key, args.join(" "));
+        if let Err(e) = deadline::run_test_binary(c, &binary.key, limit) {
+            eprintln!("{}: {e}", binary.key);
             failed.push(binary.key.as_str());
         }
     }

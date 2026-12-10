@@ -66,9 +66,9 @@ commands:
                   break: clippy, the changed packages' tests, and heif / parity / wasm when they apply.
                   One ci runs at a time per machine; others wait (LIGHTCRAFT_CI_SLOTS=N for N at once,
                   LIGHTCRAFT_CI_LOCK=off to skip the lock) for up to LIGHTCRAFT_CI_LOCK_WAIT minutes
-                  (default 240; 0: no limit). Each test binary may run LIGHTCRAFT_TEST_BINARY_TIMEOUT
-                  minutes (default 30; 0: no limit); one that runs longer is killed with the processes
-                  it started and reported with the tests still running
+                  (default 240; 0: no limit). Each test binary (a --shard's too) may run
+                  LIGHTCRAFT_TEST_BINARY_TIMEOUT minutes (default 30; 0: no limit); one that runs longer
+                  is killed with the processes it started and reported with the tests still running
   ci --lint       the gate's lint leg: skips the workspace tests and doctests but keeps the feature-enabled
                   HEIF tests (fmt, clippy, heif, parity, layers, assets, roots, wasm)
   ci --shard K/N  the gate's test shard K of N: the test modules xtask/shard-map.json gives shard K (shard N

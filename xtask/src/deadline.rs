@@ -6,8 +6,8 @@
 //! starts the tests bounds them: each test binary gets [`TEST_BINARY_TIMEOUT_ENV`] minutes
 //! ([`DEFAULT_TEST_BINARY_TIMEOUT_MIN`] by default; `0` or `off` for no limit).
 //!
-//! - A test binary xtask starts itself ([`run_test_binary`]: `cargo xtask test`, `ci --quick`) is
-//!   timed from its start.
+//! - A test binary xtask starts itself ([`run_test_binary`]: `cargo xtask test`, `ci --quick`,
+//!   each binary of a `ci --shard`) is timed from its start.
 //! - A `cargo test` run ([`run_cargo_tests`]: the full `ci`'s test and heif steps, doctests) is timed
 //!   per test binary, from the `Running` (or `Doc-tests`) line cargo prints as it starts each one,
 //!   and again from the binary's own first `running N tests` line (later ones are a test's own
