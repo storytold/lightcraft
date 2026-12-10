@@ -102,8 +102,15 @@ pub fn rescale(net: &Net, peaks: &[f32]) -> Result<(Net, f32), NetError> {
     let mut scale = vec![1.0f32];
     let mut ops = Vec::with_capacity(net.ops().len());
     for (i, op) in net.ops().iter().enumerate() {
-        // the peak is the value before the activation, so the scale does not depend on the activation's slope
-        let peak = peaks.get(i + 1).copied().unwrap_or(0.0);
+        // the peak is the value before the activation; a slope above 1 in magnitude can make the activated value larger
+        // than that (Net accepts any finite slope), so the peak is bounded by the larger of the two
+        let amplify = match op {
+            Op::Conv(c) => c.leaky,
+            Op::ConvT2(c) => c.leaky,
+            _ => None,
+        }
+        .map_or(1.0, |a| a.abs().max(1.0));
+        let peak = peaks.get(i + 1).copied().unwrap_or(0.0) * amplify;
         let of = |t: TensorId| scale.get(t).copied().ok_or_else(|| NetError::Invalid("a layer reads a tensor that does not exist yet".into()));
         let (scaled, s) = match op {
             Op::Conv(c) => {
@@ -853,6 +860,25 @@ mod tests {
         assert_eq!(first_layer_scale(Some(0.0)), want);
     }
 
+    /// Test: a slope above 1 amplifies the activation, so the scale accounts for the activated value, not only the one
+    /// before it.
+    #[test]
+    fn a_slope_that_amplifies_the_activation_is_scaled_for_the_activated_value() {
+        let conv = |leaky: Option<f32>| {
+            Net::new(1, vec![Op::Conv(Conv { src: 0, src2: None, cin: 1, cout: 1, k: 1, weight: vec![-4096.0], bias: vec![0.0], leaky })]).unwrap()
+        };
+        // before the activation the value is 1000 in magnitude; slope 32 takes it to 32000, past the target
+        let peaks = [1.0, 1000.0];
+        let (scaled, _) = rescale(&conv(Some(32.0)), &peaks).unwrap();
+        let Op::Conv(c) = &scaled.ops()[0] else { panic!("a convolution") };
+        assert_eq!(c.weight[0], -4096.0 * safe_scale(32_000.0));
+        assert!(32_000.0 * safe_scale(32_000.0) <= TARGET_PEAK);
+        // a slope of 1 or less leaves the peak as it is
+        let (scaled, _) = rescale(&conv(Some(0.5)), &peaks).unwrap();
+        let Op::Conv(c) = &scaled.ops()[0] else { panic!("a convolution") };
+        assert_eq!(c.weight[0], -4096.0 * safe_scale(1000.0));
+    }
+
     /// Test: a rescaled weight beyond the 16-bit range is counted and refuses the build, not written as infinity.
     #[test]
     fn a_rescaled_weight_beyond_the_16_bit_range_refuses_the_build() {
@@ -972,6 +998,7 @@ mod core_ml_tests {
         let want = runner.run(&input).unwrap();
         assert_eq!(got.data.len(), want.len());
         let top = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-12);
+        assert!(got.data.iter().all(|v| v.is_finite()), "numbers that are not finite");
         let worst = got.data.iter().zip(&want).fold(0f32, |m, (g, w)| m.max((g / built.output_scale - w).abs())) / top;
         assert!(worst < 2e-2, "the sum is off by {worst:e} of the largest value");
         let _ = std::fs::remove_dir_all(dir);

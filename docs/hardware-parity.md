@@ -50,6 +50,7 @@ NVIDIA, Intel and Windows DX12 still rely on user reports.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-10 | minor | Correction to the 2026-10-30 entry: the Core ML rescale is exact in real arithmetic (powers of two); the 16-bit rounding is not exact and is counted (`fp16_report`: a few weights round to zero) |
 | 2026-11-05 | minor | Score: AI denoise on the Neural Engine is no longer listed as missing; SAM 3 and faces remain |
 | 2026-10-30 | minor | AI Denoise runs on the Apple Neural Engine through Core ML (`crates/coreml`, the model rewritten in pure Rust with an exact fp16 rescale); AI row updated, remaining hours revised |
 | 2026-10-20 | minor | Monitor profile: Windows reads the window's monitor profile from Windows Color System (`crates/wincolor`), sRGB while Windows colour-manages the desktop; verified on Windows 11 by setting and clearing a Display P3 profile while the app ran. Remaining monitor-profile work 4–8 h → 2–4 h |
