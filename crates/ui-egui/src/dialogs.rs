@@ -29,7 +29,6 @@ use frame::{
     only_shows, return_confirms,
 };
 use rename::{person_rename_plan, rename_body, rename_keyword_body, rename_person_body};
-pub(crate) use rename::rename_preview;
 use restore_backup::{choose_backup_folder, refresh_backups, restore_backup_body};
 pub(crate) use sam_model::show_model_folder;
 use sam_model::{sam_by_hand, sam_model_body};
@@ -695,6 +694,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
             ok_at,
             confirm,
             close,
+            choose_folder,
             raw_blocked,
             blocked,
             window: window_rect,
@@ -714,6 +714,7 @@ struct Closing<'a> {
     ok_at: Option<usize>,
     confirm: bool,
     close: bool,
+    choose_folder: bool,
     raw_blocked: bool,
     blocked: bool,
     window: egui::Rect,
@@ -729,7 +730,7 @@ struct Closing<'a> {
 fn settle_dialog(app: &mut LightcraftApp, ctx: &egui::Context, mut dlg: Dialog, closing: Closing<'_>) {
     use craft::ui::runtime::overlay::CloseReason;
 
-    let Closing { at_start, informational, ok_at, mut confirm, mut close, raw_blocked, blocked, window, title_bar, popup_was_open, closed, picked } =
+    let Closing { at_start, informational, ok_at, mut confirm, mut close, choose_folder, raw_blocked, blocked, window, title_bar, popup_was_open, closed, picked } =
         closing;
     let import = matches!(dlg, Dialog::Import { .. });
     // The startup dialog is recorded once it was presented, not when the logic tick picked it: a host that runs
