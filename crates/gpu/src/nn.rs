@@ -148,6 +148,12 @@ struct ConvParams {
     alpha: f32,
     /// Always 0: the kernel steps its output stores by `1 + zero`, so FXC cannot merge them (`nn_conv.wgsl`).
     zero: u32,
+    /// The first row block (workgroup `x`) this dispatch covers: a big layer is split along its output rows into several
+    /// dispatches, each in its own submission (see [`WORK_PER_SUBMIT`]).
+    m_block: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 #[repr(C)]
@@ -182,6 +188,54 @@ struct Step {
     /// Index into the per-layer GPU data (weights, bias), for the convolutions.
     layer: Option<usize>,
     params: Vec<u8>,
+    /// Multiply-adds this dispatch does (a pool: its output values), to decide where one submission ends.
+    work: u64,
+}
+
+/// The most multiply-adds recorded into one queue submission. A driver that cannot finish a submission in time loses
+/// the device (the Windows watchdog, TDR, allows about 2 s); about 1 G multiply-adds stays far below that on a low-end
+/// card. `render.rs` splits its work for the same reason.
+const WORK_PER_SUBMIT: u64 = 1 << 30;
+
+/// Cut a convolution of `m` output rows (`bm` per row block, `npad` columns, `k` multiply-adds each) into runs of whole
+/// row blocks, each of at most `cap` multiply-adds but at least one block: `(first block, blocks, work)`.
+fn conv_pieces(m: usize, bm: u32, npad: usize, k: usize, cap: u64) -> Vec<(u32, u32, u64)> {
+    let bm = bm as usize;
+    let total = m.div_ceil(bm);
+    let per_row = (npad as u64).saturating_mul(k as u64);
+    let per_block = per_row.saturating_mul(bm as u64).max(1);
+    let per_piece = usize::try_from(cap / per_block).unwrap_or(usize::MAX).max(1);
+    let mut pieces = Vec::new();
+    let mut first = 0usize;
+    while first < total {
+        let count = per_piece.min(total - first);
+        let rows = ((first + count) * bm).min(m) - first * bm;
+        pieces.push((first as u32, count as u32, per_row.saturating_mul(rows as u64)));
+        first += count;
+    }
+    pieces
+}
+
+/// The queue submissions of one tile, as ranges of its dispatches (`work` is each one's multiply-adds): consecutive,
+/// in order, covering every dispatch once. A new submission starts before a dispatch that would take the current one
+/// past `cap`; one bigger than `cap` goes alone. One range per submission, because a submission that runs too long
+/// loses the device to the driver's watchdog (see [`WORK_PER_SUBMIT`]).
+fn submissions(work: &[u64], cap: u64) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    let mut queued = 0u64;
+    for (i, w) in work.iter().enumerate() {
+        if i > start && queued.saturating_add(*w) > cap {
+            ranges.push(start..i);
+            start = i;
+            queued = 0;
+        }
+        queued = queued.saturating_add(*w);
+    }
+    if start < work.len() {
+        ranges.push(start..work.len());
+    }
+    ranges
 }
 
 struct Layout {
@@ -240,7 +294,7 @@ fn validate_plan(net: &Net, tile: usize, ops: &[Op]) -> Result<(), String> {
 }
 
 /// Work out the steps, the buffers and the arranged weights for `net` on `tile × tile` input cells.
-fn plan(net: &Net, tile: usize, max_binding: u64) -> Result<(Layout, Vec<Layer>), String> {
+fn plan(net: &Net, tile: usize, max_binding: u64, work_cap: u64) -> Result<(Layout, Vec<Layer>), String> {
     let ops = net.ops();
     validate_plan(net, tile, ops)?;
     let side = |t: usize| -> usize {
@@ -340,6 +394,10 @@ fn plan(net: &Net, tile: usize, max_binding: u64) -> Result<(Layout, Vec<Layer>)
                     leaky: u32::from(c.leaky.is_some()),
                     alpha: c.leaky.unwrap_or(0.0),
                     zero: 0,
+                    m_block: 0,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
                 };
                 let src = get(&place, c.src)?;
                 let src2 = c.src2.map(|t| get(&place, t)).transpose()?;
@@ -353,15 +411,20 @@ fn plan(net: &Net, tile: usize, max_binding: u64) -> Result<(Layout, Vec<Layer>)
                     *p = Some(dst);
                 }
                 layers.push(Layer { weight, bias });
-                steps.push(Step {
-                    kernel: Kernel::Conv { bm, bn, bk },
-                    groups: [m.div_ceil(bm as usize) as u32, (npad as u32) / bn, 1],
-                    src,
-                    src2,
-                    dst,
-                    layer: Some(layers.len() - 1),
-                    params: bytemuck::bytes_of(&params).to_vec(),
-                });
+                let k_total = c.k * c.k * (chan(c.src) + c.src2.map_or(0, chan));
+                for (first, count, work) in conv_pieces(m, bm, npad, k_total, work_cap) {
+                    let piece = ConvParams { m_block: first, ..params };
+                    steps.push(Step {
+                        kernel: Kernel::Conv { bm, bn, bk },
+                        groups: [count, (npad as u32) / bn, 1],
+                        src,
+                        src2,
+                        dst,
+                        layer: Some(layers.len() - 1),
+                        params: bytemuck::bytes_of(&piece).to_vec(),
+                        work,
+                    });
+                }
             }
             Op::ConvT2(c) => {
                 if !c.cin.is_multiple_of(4) || !c.cout.is_multiple_of(4) {
@@ -407,6 +470,10 @@ fn plan(net: &Net, tile: usize, max_binding: u64) -> Result<(Layout, Vec<Layer>)
                     leaky: u32::from(c.leaky.is_some()),
                     alpha: c.leaky.unwrap_or(0.0),
                     zero: 0,
+                    m_block: 0,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
                 };
                 let src = get(&place, c.src)?;
                 let slot = alloc((4 * m * c.cout * 4) as u64, &mut slots, &mut free);
@@ -414,15 +481,19 @@ fn plan(net: &Net, tile: usize, max_binding: u64) -> Result<(Layout, Vec<Layer>)
                     *p = Some(Slot(slot));
                 }
                 layers.push(Layer { weight, bias });
-                steps.push(Step {
-                    kernel: Kernel::Conv { bm, bn, bk },
-                    groups: [m.div_ceil(bm as usize) as u32, (npad as u32) / bn, 1],
-                    src,
-                    src2: None,
-                    dst: Slot(slot),
-                    layer: Some(layers.len() - 1),
-                    params: bytemuck::bytes_of(&params).to_vec(),
-                });
+                for (first, count, work) in conv_pieces(m, bm, npad, c.cin, work_cap) {
+                    let piece = ConvParams { m_block: first, ..params };
+                    steps.push(Step {
+                        kernel: Kernel::Conv { bm, bn, bk },
+                        groups: [count, (npad as u32) / bn, 1],
+                        src,
+                        src2: None,
+                        dst: Slot(slot),
+                        layer: Some(layers.len() - 1),
+                        params: bytemuck::bytes_of(&piece).to_vec(),
+                        work,
+                    });
+                }
             }
             Op::MaxPool2 { src } => {
                 let (s, c) = (side(*src), chan(*src));
@@ -445,6 +516,7 @@ fn plan(net: &Net, tile: usize, max_binding: u64) -> Result<(Layout, Vec<Layer>)
                     dst: Slot(slot),
                     layer: None,
                     params: bytemuck::bytes_of(&params).to_vec(),
+                    work: total as u64,
                 });
             }
             // run as part of the 1 × 1 convolution before it
@@ -563,7 +635,7 @@ struct Workspace {
     input: wgpu::Buffer,
     output: wgpu::Buffer,
     staging: wgpu::Buffer,
-    bound: Vec<(Kernel, [u32; 3], wgpu::BindGroup)>,
+    bound: Vec<(Kernel, [u32; 3], wgpu::BindGroup, u64)>,
     _slots: Vec<wgpu::Buffer>,
 }
 
@@ -574,6 +646,8 @@ struct Shared {
     weights: Vec<(wgpu::Buffer, wgpu::Buffer)>,
     uniforms: Vec<wgpu::Buffer>,
     dummy: wgpu::Buffer,
+    /// The most work one submission of a tile holds; the plan was split to fit it.
+    work_cap: u64,
 }
 
 pub(crate) fn storage(d: &Dev, label: &str, bytes: u64, extra: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -633,7 +707,7 @@ impl Shared {
                     ],
                 }),
             };
-            bound.push((s.kernel, s.groups, bg));
+            bound.push((s.kernel, s.groups, bg, s.work));
         }
         Workspace { input, output, staging, bound, _slots: slots }
     }
@@ -710,10 +784,15 @@ pub struct NetRunner {
 /// Put `net` on the GPU for `tile × tile` input cells, or say why it cannot be (no GPU, a layer or a size the kernels
 /// do not do, the device refusing the buffers). Creates the device on first use and compiles the kernels.
 pub fn runner(net: &Net, tile: usize) -> Result<NetRunner, String> {
+    runner_with_cap(net, tile, WORK_PER_SUBMIT)
+}
+
+/// [`runner`] with a chosen limit on the work in one submission (a test makes it tiny to get many submissions).
+fn runner_with_cap(net: &Net, tile: usize, work_cap: u64) -> Result<NetRunner, String> {
     let _work = crate::exit::enter().ok_or(CLOSING)?;
     let d = dev()?;
     let max_binding = d.limits.max_storage_buffer_binding_size.min(d.limits.max_buffer_size).min(MAX_BUFFER);
-    let (layout, layers) = plan(net, tile, max_binding)?;
+    let (layout, layers) = plan(net, tile, max_binding, work_cap)?;
     let scope = [
         d.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory),
         d.device.push_error_scope(wgpu::ErrorFilter::Validation),
@@ -747,7 +826,7 @@ pub fn runner(net: &Net, tile: usize) -> Result<NetRunner, String> {
         .collect();
     let dummy = storage(d, "dummy", 16, wgpu::BufferUsages::empty());
     let bytes: u64 = layout.slots.iter().sum::<u64>() + ((layout.in_floats + layout.out_floats) * 8) as u64;
-    let shared = Shared { dev: d, layout, pipes, weights, uniforms, dummy };
+    let shared = Shared { dev: d, layout, pipes, weights, uniforms, dummy, work_cap };
     let first = shared.workspace();
     let [oom, validation, internal] = scope;
     let errors = [pollster::block_on(internal.pop()), pollster::block_on(validation.pop()), pollster::block_on(oom.pop())];
@@ -814,13 +893,13 @@ impl NetRunner {
             }
         }
         let mut calls = Vec::with_capacity(w.bound.len());
-        for (kernel, groups, bg) in &w.bound {
+        for (kernel, groups, bg, work) in &w.bound {
             let pipe = match kernel {
                 Kernel::Conv { bm, bn, bk } => self.shared.pipes.conv.get(&(*bm, *bn, *bk)),
                 Kernel::Pool => Some(&self.shared.pipes.pool),
             };
             let Some(pipe) = pipe else { return Err(Error::Runtime("a kernel is missing".into())) };
-            calls.push((pipe, groups, bg));
+            calls.push((pipe, groups, bg, *work));
         }
         let scopes = [
             d.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory),
@@ -828,18 +907,31 @@ impl NetRunner {
             d.device.push_error_scope(wgpu::ErrorFilter::Internal),
         ];
         d.queue.write_buffer(&w.input, 0, bytemuck::cast_slice(&nhwc));
-        let mut enc = d.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("denoise tile"), timestamp_writes: None });
-            for (pipe, groups, bg) in calls {
-                pass.set_pipeline(pipe);
-                pass.set_bind_group(0, bg, &[]);
-                pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
-            }
-        }
+        // Several submissions per tile, none waited for (the results stay on the device): one that runs too long loses
+        // the device to the driver's watchdog, so a new one starts before the work in this one would pass the cap.
         let bytes = (self.shared.layout.out_floats * 4) as u64;
-        enc.copy_buffer_to_buffer(&w.output, 0, &w.staging, 0, bytes);
-        d.queue.submit([enc.finish()]);
+        let work: Vec<u64> = calls.iter().map(|c| c.3).collect();
+        let mut ranges = submissions(&work, self.shared.work_cap);
+        if ranges.is_empty() {
+            // no dispatches: the copy is still submitted
+            ranges.push(0..0);
+        }
+        let last = ranges.len().saturating_sub(1);
+        for (i, range) in ranges.into_iter().enumerate() {
+            let mut enc = d.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("denoise tile"), timestamp_writes: None });
+                for (pipe, groups, bg, _) in calls.get(range).unwrap_or_default() {
+                    pass.set_pipeline(pipe);
+                    pass.set_bind_group(0, *bg, &[]);
+                    pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
+                }
+            }
+            if i == last {
+                enc.copy_buffer_to_buffer(&w.output, 0, &w.staging, 0, bytes);
+            }
+            d.queue.submit([enc.finish()]);
+        }
         let slice = w.staging.slice(..bytes);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
@@ -955,10 +1047,15 @@ mod tests {
 
     /// The runner, or `None` (with a note) on a machine with no usable GPU.
     fn gpu(net: &Net, tile: usize) -> Option<NetRunner> {
+        gpu_with_cap(net, tile, WORK_PER_SUBMIT)
+    }
+
+    /// [`gpu`] with a chosen limit on the work in one submission.
+    fn gpu_with_cap(net: &Net, tile: usize, cap: u64) -> Option<NetRunner> {
         // creating the device and building the kernels arms the crash sentinel: take turns with
         // the tests that set its path (`backend::tests`)
         let _serial = crate::DEVICE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        match runner(net, tile) {
+        match runner_with_cap(net, tile, cap) {
             Ok(r) => Some(r),
             Err(e) => {
                 lightcraft_testkit::skip!(Gpu, "no GPU runner here ({e})");
@@ -1028,6 +1125,82 @@ mod tests {
             let e = worst(&got, &want);
             eprintln!("{}: tile {tile}, {ch} channels, depth {depth}: off by {e:e} of the output's size", g.adapter());
             assert!(e < 2e-4, "tile {tile}, {ch} channels, depth {depth}: the GPU is off by {e:e} of the output's size");
+        }
+    }
+
+    /// A tile is recorded into several queue submissions: a new one starts before the dispatch that would pass the cap.
+    #[test]
+    fn a_tile_submits_whenever_the_next_dispatch_would_pass_the_cap() {
+        assert_eq!(submissions(&[4, 6, 3], 10), vec![0..2, 2..3], "dispatches that exactly fill the cap share a submission");
+        assert_eq!(submissions(&[4, 4, 4], 10), vec![0..2, 2..3], "a dispatch that would overflow starts the next submission");
+        assert_eq!(submissions(&[3, 50, 3], 10), vec![0..1, 1..2, 2..3], "a dispatch over the cap goes alone");
+        assert_eq!(submissions(&[50, 3, 3], 10), vec![0..1, 1..3], "a dispatch over the cap pulls no neighbour in");
+        assert!(submissions(&[], 10).is_empty(), "no dispatches, so no submissions");
+        let n = net(1024, 64, 2, 21);
+        let (layout, _) = plan(&n, 1024, u64::MAX, WORK_PER_SUBMIT).unwrap();
+        let work: Vec<u64> = layout.steps.iter().map(|s| s.work).collect();
+        let ranges = submissions(&work, WORK_PER_SUBMIT);
+        assert!(ranges.len() > 1, "a big tile fits one submission");
+        let mut next = 0;
+        for r in &ranges {
+            assert_eq!(r.start, next, "the submissions skip or repeat a dispatch");
+            assert!(r.end > r.start, "a submission is empty");
+            let total: u64 = work.get(r.clone()).unwrap_or_default().iter().sum();
+            assert!(total <= WORK_PER_SUBMIT, "a submission holds more work than the cap");
+            next = r.end;
+        }
+        assert_eq!(next, work.len(), "the submissions do not cover every dispatch");
+    }
+
+    /// Issue #4551: one submission per tile, with one dispatch the size of a whole layer, can outlast the driver's
+    /// watchdog on a slow card. A 1024 tile of a wide network is cut into dispatches that fit the budget, and the pieces
+    /// of a layer cover its row blocks once each, in order.
+    #[test]
+    fn a_big_tile_is_planned_in_pieces_that_fit_one_submission() {
+        let n = net(1024, 64, 2, 21);
+        let (layout, _) = plan(&n, 1024, u64::MAX, WORK_PER_SUBMIT).unwrap();
+        assert!(layout.steps.iter().all(|s| s.work <= WORK_PER_SUBMIT), "a dispatch is more work than a submission may hold");
+        let mut split = 0;
+        let mut by_layer: Vec<(usize, Vec<&Step>)> = Vec::new();
+        for s in &layout.steps {
+            let Some(l) = s.layer else { continue };
+            match by_layer.last_mut() {
+                Some((last, pieces)) if *last == l => pieces.push(s),
+                _ => by_layer.push((l, vec![s])),
+            }
+        }
+        for (_, pieces) in &by_layer {
+            let Some(first) = pieces.first() else { continue };
+            let Kernel::Conv { bm, .. } = first.kernel else { panic!("a layer step that is not a convolution") };
+            let head: ConvParams = bytemuck::pod_read_unaligned(&first.params);
+            let rows = (head.h * head.w) as usize;
+            let mut next = 0u32;
+            for s in pieces {
+                let p: ConvParams = bytemuck::pod_read_unaligned(&s.params);
+                assert_eq!(p.m_block, next, "the pieces of a layer leave a gap or overlap");
+                next += s.groups[0];
+            }
+            assert_eq!(next as usize, rows.div_ceil(bm as usize), "the pieces of a layer miss row blocks");
+            if pieces.len() > 1 {
+                split += 1;
+            }
+        }
+        assert!(split > 0, "no layer of a 1024 tile was split");
+    }
+
+    /// The same network answers the same when a tile takes many submissions: a cap this small cuts every layer into
+    /// single-row-block dispatches, each in a submission of its own.
+    #[test]
+    fn a_tile_in_many_submissions_gives_what_the_reference_gives() {
+        for (tile, ch, depth, seed) in [(20u64, 12u64, 2usize, 2u64), (48, 12, 2, 4)] {
+            let n = net(tile, ch, depth, seed);
+            let Some(g) = gpu_with_cap(&n, tile as usize, 1 << 10) else { return };
+            let (whole, _) = plan(&n, tile as usize, u64::MAX, u64::MAX).unwrap();
+            assert!(g.shared.layout.steps.len() > whole.steps.len(), "the layers were not split");
+            let x = picture(4 * (tile * tile) as usize, seed);
+            let want = reference::run(&n, tile as usize, &x).unwrap();
+            let e = worst(&g.run(&x).unwrap(), &want);
+            assert!(e < 2e-4, "tile {tile}, split into many submissions: the GPU is off by {e:e} of the output's size");
         }
     }
 
@@ -1166,9 +1339,9 @@ mod tests {
     fn networks_the_kernels_cannot_run_are_refused() {
         let n = net(16, 4, 1, 11);
         // a tile the network does not fit
-        assert!(plan(&n, 15, u64::MAX).is_err());
+        assert!(plan(&n, 15, u64::MAX, WORK_PER_SUBMIT).is_err());
         // a buffer limit smaller than the activations
-        assert!(plan(&n, 16, 64).is_err());
+        assert!(plan(&n, 16, 64, WORK_PER_SUBMIT).is_err());
     }
 
     /// Issue #2577: a tile failing between a caller finding every workspace in use and that caller waiting still wakes

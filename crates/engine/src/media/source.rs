@@ -401,14 +401,43 @@ pub struct ProbeInfo {
     pub content_hash: Option<String>,
     /// Lens corrections embedded in the file (DNG opcodes).
     pub embedded_lens: Option<lightcraft_develop::EmbeddedLens>,
+    /// An Apple ProRAW carrying its local tone map (`ProfileGainTableMap`): its import turns Camera
+    /// local tone mapping on.
+    pub proraw_local_tone: bool,
     /// The file's embedded XMP packet (raw/DNG files), for develop settings stored inside the file.
     pub xmp: Option<String>,
     /// The file's Exif orientation, when it states one: how its stored pixels turn upright (`width` and `height` are
     /// the upright size).
     pub orientation: Option<lightcraft_geom::Orientation>,
+    /// The part of [`ProbeInfo::orientation`] the photo is shown by: the file's Exif orientation (a raw's decoder),
+    /// without one only the file's XMP states. Face boxes read as drawn on the stored photo
+    /// ([`lightcraft_meta::RegionFrame::Stored`]) turn by this alone.
+    pub stated_orientation: Option<lightcraft_geom::Orientation>,
     /// A raw variant that can't be decoded yet: why. The file is described (and will be shown and
     /// edited) from its embedded preview; see [`lightcraft_catalog::Photo::preview_only`].
     pub preview_only: Option<String>,
+}
+
+impl ProbeInfo {
+    /// Read the face regions again in the frame `frame` says ([`crate::sidecar::XmpPrefs::region_frame`]). A probe
+    /// reads them as [`lightcraft_meta::RegionFrame::Detect`] does, from the file alone; the library's setting is the session's, so
+    /// it is applied to what the probe found: the packet's boxes as written are turned once, by the file's
+    /// orientation the file states (not one only its XMP does), replacing the probe's. Nothing changes under `Detect`, with no regions, or when the packet's
+    /// regions say how the photo was turned (`mwg-rs:Rotation`).
+    pub fn reframe_regions(&mut self, frame: lightcraft_meta::RegionFrame) {
+        if frame == lightcraft_meta::RegionFrame::Detect || self.meta.regions.is_empty() {
+            return;
+        }
+        let Some(orientation) = self.stated_orientation else { return };
+        let Some(xmp) = self.xmp.as_deref().and_then(|x| lightcraft_meta::parse_xmp(x).ok()) else { return };
+        let Some(drawn_on) = xmp.region_frame_hint() else { return };
+        if xmp.metadata.regions.is_empty() {
+            return;
+        }
+        let stored = if orientation.swaps_axes() { (self.height, self.width) } else { (self.width, self.height) };
+        self.meta.regions = xmp.metadata.regions;
+        lightcraft_meta::upright_regions(&mut self.meta.regions, frame, drawn_on, orientation, Some(stored));
+    }
 }
 
 pub type FileProbe = Arc<dyn Fn(&str) -> Result<ProbeInfo, String> + Send + Sync>;
