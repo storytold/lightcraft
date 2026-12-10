@@ -2089,14 +2089,11 @@ fn show_in_folders_leaves_the_stack_shut_when_the_views_narrowing_hides_its_memb
     h.app.run("stack.group", json!({"ids": [a.0, b.0], "top": a.0, "collapsed": true})).unwrap();
     h.app.run("photo.rate", json!({"rating": 3, "ids": [a.0, b.0]})).unwrap();
     h.app.run("library.filter", json!({"rating": 3})).unwrap();
+    // the Map view with its Location Filter on Tagged: none of these photos has a position
+    h.app.run("view.map", json!({})).unwrap();
+    h.app.run("map.locationFilter", json!({"mode": "tagged"})).unwrap();
     h.step();
-    // the Map view's Tagged location filter, set as it is while that view is shown (stepping a frame outside the
-    // Map view drops it): none of these photos has a position
-    h.app.session.narrow = Some(lightcraft_catalog::RuleSet {
-        mode: lightcraft_catalog::Match::All,
-        rules: vec![lightcraft_catalog::Rule::Field { field: "hasGps".into(), op: "is".into(), value: json!(true) }],
-    });
-    assert!(!h.app.session.visible().contains(&a), "the narrowing leaves the stack out");
+    assert!(h.app.session.narrow.is_some() && !h.app.session.visible().contains(&a), "the narrowing leaves the stack out");
     let steps = h.app.session.undo.len();
     let e = h.app.run("app.showInFolders", json!({"id": b.0})).unwrap_err();
     assert!(e.contains("Location Filter"), "{e}");
@@ -2105,6 +2102,9 @@ fn show_in_folders_leaves_the_stack_shut_when_the_views_narrowing_hides_its_memb
     assert!(!toast.contains("Clear or change the filter"), "the filter bar keeps the photo: {toast:?}");
     assert!(h.app.session.catalog.stack_of(b).is_some_and(|st| st.collapsed), "the stack stays collapsed");
     assert_eq!(h.app.session.undo.len(), steps, "no stack step in the history");
+    h.step();
+    assert!(h.app.ui.view == crate::state::ViewMode::Map && h.app.session.narrow.is_some(), "the Map view and its filter stay, as the toast says");
+    assert!(!h.app.session.visible().contains(&b), "and the photo is still left out");
 }
 
 /// From the grid's photo menu, a photo the filter bar leaves out of its folder is refused in the window, not only in
