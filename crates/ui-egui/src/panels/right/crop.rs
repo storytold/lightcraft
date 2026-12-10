@@ -30,14 +30,12 @@ fn rounds_to(a: &CustomAspect, (w, h): (u32, u32)) -> bool {
 
 /// The saved aspect ratio picked last by name ([`crate::state::UiState::crop_aspect_picked`]), while it is still saved and
 /// the crop is locked to its shape (in either orientation): the name the menu shows, before any other of that shape.
-/// Only on the photo it was picked on, or on an untouched photo, which shows the remembered ratio picked with it.
+/// Only on a photo it was picked on (or cropped to it as the remembered ratio), or on an untouched photo, which shows
+/// the remembered ratio picked with it.
 fn picked_label(app: &LightcraftApp) -> Option<String> {
-    let (photo, name) = app.ui.crop_aspect_picked.as_ref()?;
     let active = app.session.active()?;
     let untouched = app.session.develop_of(active).is_some_and(|d| d.crop == lightcraft_develop::Crop::default());
-    if *photo != active && !untouched {
-        return None;
-    }
+    let name = if untouched { app.ui.crop_aspect_picked_last.as_ref() } else { app.ui.crop_aspect_picked.get(&active) }?;
     let lock = app.crop_tool_aspect()?;
     let a = app.session.crop_aspects.custom.iter().find(|a| a.name == *name)?;
     rounds_to(a, lock).then(|| a.name.clone())
@@ -165,7 +163,7 @@ fn custom_save(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, can: 
                 match saved {
                     Ok(_) => {
                         // the ratio just saved is the one picked, not an earlier saved ratio of the same shape
-                        app.ui.crop_aspect_picked = Some((owner, trimmed));
+                        app.set_picked_aspect(Some(trimmed));
                         name.clear();
                         done = true;
                     }
@@ -370,7 +368,7 @@ fn aspect_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, ori
         && app.run("crop.aspect", payload).is_ok()
         && let Some(name) = picked_name
     {
-        app.ui.crop_aspect_picked = name.map(|name| (owner, name));
+        app.set_picked_aspect(name);
     }
 }
 

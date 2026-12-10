@@ -331,7 +331,7 @@ impl LightcraftApp {
         let r = self.session.execute(id, &params).map_err(CommandError::from);
         if r.is_ok() && id == "crop.aspect" && !matches!(params.get("aspect").and_then(Value::as_str), Some("toggle" | "current")) {
             // a ratio chosen anywhere is no longer the saved one picked by name; the menu names it again after this
-            self.ui.crop_aspect_picked = None;
+            self.set_picked_aspect(None);
         }
         if r.is_ok() && matches!(id, "crop.aspect" | "crop.rotateAspect") {
             self.ui.crop_default_aspect = if id == "crop.aspect" && params.get("aspect").and_then(Value::as_str) == Some("original") {
@@ -475,14 +475,26 @@ impl LightcraftApp {
         }
     }
 
-    /// The remembered ratio was just applied to the active photo: the saved ratio picked with it by name is now that
-    /// photo's too.
+    /// The remembered ratio was just applied to the active photo: the saved ratio picked with it by name names that
+    /// photo's crop too. The photos it was picked on keep it.
     fn picked_aspect_follows_to_active(&mut self) {
         if let Some(active) = self.session.active()
-            && let Some((photo, _)) = self.ui.crop_aspect_picked.as_mut()
+            && let Some(name) = self.ui.crop_aspect_picked_last.clone()
         {
-            *photo = active;
+            self.ui.crop_aspect_picked.insert(active, name);
         }
+    }
+
+    /// The saved ratio picked by `name` on the active photo, or none (a built-in, Custom or a ratio chosen outside the
+    /// menu): it names that photo's crop and goes with the remembered ratio.
+    pub(crate) fn set_picked_aspect(&mut self, name: Option<String>) {
+        if let Some(active) = self.session.active() {
+            match &name {
+                Some(name) => self.ui.crop_aspect_picked.insert(active, name.clone()),
+                None => self.ui.crop_aspect_picked.remove(&active),
+            };
+        }
+        self.ui.crop_aspect_picked_last = name;
     }
 
     /// Called only after a crop gesture begins, inside its undo transaction.
