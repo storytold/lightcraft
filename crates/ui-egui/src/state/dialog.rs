@@ -24,6 +24,16 @@ impl Dialog {
     }
 }
 
+/// A face box just added by hand and not yet moved: its name box opens once it has been moved or resized onto a
+/// face. It is known by its box as well as its place in the list, so a change to the list (a removal by any
+/// command) finds it again, or lets it go when it is gone or can't be told apart.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlacingFace {
+    pub photo: u64,
+    pub index: usize,
+    pub rect: lightcraft_geom::Rect,
+}
+
 /// A face's name being typed in the loupe: which face, and what has been typed so far.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NameEdit {

@@ -459,9 +459,21 @@ fn face_boxes(
     if app.ui.name_edit.as_ref().is_some_and(|e| e.photo != id.0) {
         app.ui.name_edit = None;
     }
-    // a box being placed on another photo, or one that is gone or already named, is placed
-    if app.ui.placing_face.is_some_and(|(p, i)| p != id.0 || photo.meta.regions.get(i).is_none_or(|r| r.name.is_some())) {
-        app.ui.placing_face = None;
+    // the box being placed is found by its box, unnamed, wherever a change to the list (by any command) put it; one
+    // on another photo, gone, named, moved, or not the only such box is let go
+    if let Some(pf) = app.ui.placing_face {
+        let waiting = |r: &lightcraft_meta::Region| r.kind == lightcraft_meta::RegionKind::Face && r.name.is_none() && r.rect == pf.rect;
+        app.ui.placing_face = if pf.photo != id.0 {
+            None
+        } else if photo.meta.regions.get(pf.index).is_some_and(waiting) {
+            Some(pf)
+        } else {
+            let mut found = photo.meta.regions.iter().enumerate().filter(|(_, r)| waiting(r)).map(|(i, _)| i);
+            match (found.next(), found.next()) {
+                (Some(index), None) => Some(crate::state::PlacingFace { index, ..pf }),
+                _ => None,
+            }
+        };
     }
     let hints = super::faces::hints_for(app, id.0);
     let people = if app.ui.name_edit.is_some() { app.caches.person_names(&app.session.catalog) } else { Default::default() };
@@ -475,15 +487,8 @@ fn face_boxes(
             super::faces::take_step(app, ui.ctx(), setup);
         }
         Some(RegionEdit::Remove(index)) => {
-            let removed = app.run("photo.removeRegion", json!({"id": id.0, "index": index})).is_ok();
-            // removing a box shifts the ones after it: the box being placed goes with it, or moves up one place
-            if removed && let Some((photo, placing)) = app.ui.placing_face.filter(|&(photo, _)| photo == id.0) {
-                app.ui.placing_face = match placing.cmp(&index) {
-                    std::cmp::Ordering::Less => Some((photo, placing)),
-                    std::cmp::Ordering::Equal => None,
-                    std::cmp::Ordering::Greater => Some((photo, placing - 1)),
-                };
-            }
+            // (the box being placed is found again by its box on the next frame)
+            let _ = app.run("photo.removeRegion", json!({"id": id.0, "index": index}));
         }
         Some(RegionEdit::Name(index, name)) => {
             app.ui.name_edit = None;
@@ -492,7 +497,7 @@ fn face_boxes(
         Some(RegionEdit::Resize(index, r)) => {
             let moved = app.run("photo.setRegion", json!({"id": id.0, "index": index, "rect": {"x0": r.x0, "y0": r.y0, "x1": r.x1, "y1": r.y1}}));
             // a box added by hand asks for its name once it has been put on a face
-            if moved.is_ok() && app.ui.placing_face == Some((id.0, index)) {
+            if moved.is_ok() && app.ui.placing_face.is_some_and(|pf| pf.photo == id.0 && pf.index == index) {
                 app.ui.placing_face = None;
                 app.ui.name_edit = Some(crate::state::NameEdit { photo: id.0, index, text: String::new(), fresh: true });
             }
