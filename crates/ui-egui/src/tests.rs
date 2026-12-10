@@ -148,6 +148,7 @@ mod tool_overlay;
 mod unsaved;
 mod vectorscope;
 mod view_cost;
+mod waveform;
 mod wb_selector;
 mod welcome;
 mod zoom;

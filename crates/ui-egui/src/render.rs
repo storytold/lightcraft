@@ -88,29 +88,67 @@ pub struct ScopeFrame {
     pub image: Arc<lightcraft_raster::Rgba8>,
 }
 
-/// What the scopes made of a [`ScopeFrame`]: its vectorscope at each zoom of
-/// [`crate::state::VectorscopeSettings::ZOOMS`]. Measured off the UI thread (several milliseconds
-/// a zoom), so it lags the frame while a newer one is measured and the plot keeps the last one.
+/// What the scopes made of a [`ScopeFrame`]: the shown scope's measurement, its vectorscope at each
+/// zoom of [`crate::state::VectorscopeSettings::ZOOMS`], or its waveform. Measured off the UI thread
+/// (several milliseconds a zoom), so it lags the frame while a newer one is measured and the plot
+/// keeps the last one.
 pub struct ScopeMeasurement {
     pub photo: PhotoId,
     /// The key of the frame it was measured on.
     pub key: u64,
+    /// The scope it was last measured for. Its measurement is filled in, and so is that of the other scope
+    /// when that was measured on the same frame earlier ([`Self::has`] says which are).
+    pub scope: crate::state::Scope,
     vectorscopes: Vec<(u8, Arc<lightcraft_raster::scope::Vectorscope>)>,
+    waveform: Option<Arc<lightcraft_raster::scope::Waveform>>,
 }
 
 impl ScopeMeasurement {
-    fn of(photo: PhotoId, key: u64, image: &lightcraft_raster::Rgba8) -> Self {
-        use lightcraft_raster::scope::Vectorscope;
-        let vectorscopes = crate::state::VectorscopeSettings::ZOOMS
-            .iter()
-            .map(|&z| (z, Arc::new(if z <= 1 { Vectorscope::of_srgb8(image) } else { Vectorscope::zoomed(image, f32::from(z)) })))
-            .collect();
-        Self { photo, key, vectorscopes }
+    fn of(photo: PhotoId, key: u64, scope: crate::state::Scope, image: &lightcraft_raster::Rgba8) -> Self {
+        use lightcraft_raster::scope::{Vectorscope, Waveform};
+        let (mut vectorscopes, mut waveform) = (Vec::new(), None);
+        match scope {
+            crate::state::Scope::Vectorscope => {
+                vectorscopes = crate::state::VectorscopeSettings::ZOOMS
+                    .iter()
+                    .map(|&z| (z, Arc::new(if z <= 1 { Vectorscope::of_srgb8(image) } else { Vectorscope::zoomed(image, f32::from(z)) })))
+                    .collect();
+            }
+            crate::state::Scope::Waveform => waveform = Some(Arc::new(Waveform::of_srgb8(image))),
+        }
+        Self { photo, key, scope, vectorscopes, waveform }
+    }
+
+    /// Whether `scope` has been measured here.
+    pub fn has(&self, scope: crate::state::Scope) -> bool {
+        match scope {
+            crate::state::Scope::Vectorscope => !self.vectorscopes.is_empty(),
+            crate::state::Scope::Waveform => self.waveform.is_some(),
+        }
+    }
+
+    /// This measurement with what `old` measured on the same frame and this one lacks, so that switching
+    /// between the scopes on an unchanged frame does not measure again.
+    fn merged_with(mut self, old: Option<&ScopeMeasurement>) -> Self {
+        if let Some(old) = old.filter(|o| o.photo == self.photo && o.key == self.key) {
+            if self.vectorscopes.is_empty() {
+                self.vectorscopes = old.vectorscopes.clone();
+            }
+            if self.waveform.is_none() {
+                self.waveform = old.waveform.clone();
+            }
+        }
+        self
     }
 
     /// The vectorscope at `zoom`; unmagnified for a zoom it was not measured at.
     pub fn vectorscope(&self, zoom: u8) -> Option<&Arc<lightcraft_raster::scope::Vectorscope>> {
         self.vectorscopes.iter().find(|(z, _)| *z == zoom).or_else(|| self.vectorscopes.first()).map(|(_, v)| v)
+    }
+
+    /// The waveform, when the measurement was made for it.
+    pub fn waveform(&self) -> Option<&Arc<lightcraft_raster::scope::Waveform>> {
+        self.waveform.as_ref()
     }
 }
 
@@ -350,6 +388,18 @@ pub(crate) fn stage_trim_order(sizes: &[(Slot, usize)], budget: usize) -> Vec<Sl
 /// engine's own caches do not count.
 const STAGE_BUDGET_SHARE: usize = 4;
 
+/// The share of the memory budget that finished import review thumbnails scrolled out of view may
+/// hold, as [`STAGE_BUDGET_SHARE`] is the stage caches': an eighth, so 192 MiB (about fifty of the
+/// largest, 1024 pixels, thousands of the smallest) at the default budget's 1.5 GiB cap, and 8 MiB
+/// at the smallest budget (64 MiB).
+const IMPORT_KEPT_SHARE: usize = 8;
+
+/// Bytes of finished import review thumbnails scrolled out of view kept under a memory budget of
+/// `budget` bytes ([`IMPORT_KEPT_SHARE`]).
+pub fn import_kept_bytes(budget: usize) -> usize {
+    budget / IMPORT_KEPT_SHARE
+}
+
 /// Variant thumbnails kept as textures (LRU), when nothing asks for more.
 pub const VARIANT_TEXTURES: usize = 96;
 /// The most a view can raise that to ([`Renderer::want_variants`]): a screenful of small faces is a few hundred pictures of
@@ -411,12 +461,12 @@ pub struct Renderer {
     /// The last measurement of a scope frame, and the one being made on a worker thread
     /// ([`Renderer::advance_scope_measurement`]).
     pub scope_measurement: Option<Arc<ScopeMeasurement>>,
-    scope_measuring: Option<(u64, std::sync::mpsc::Receiver<Result<ScopeMeasurement, String>>)>,
-    /// The frame whose measurement failed (not tried again).
-    scope_measure_failed: Option<u64>,
-    /// Whether the vectorscope is shown, so its frames are worth measuring (the pixel readout
-    /// alone reads only the frame's pixels); set every frame.
-    pub measure_vectorscope: bool,
+    scope_measuring: Option<(u64, crate::state::Scope, std::sync::mpsc::Receiver<Result<ScopeMeasurement, String>>)>,
+    /// The frame, and the scope, whose measurement failed (not tried again for that scope).
+    scope_measure_failed: Option<(u64, crate::state::Scope)>,
+    /// The scope that is shown, so its frames are worth measuring (the pixel readout alone reads
+    /// only the frame's pixels); set every frame.
+    pub measure_scope: Option<crate::state::Scope>,
     /// Last diagnostic job, so idle frames do not clone and hash the full edit again.
     curve_input_request: Option<(u64, lightcraft_engine::pipeline::curve_input::CurveInput, RenderJob)>,
     pub last_main_ms: f64,
@@ -471,6 +521,9 @@ pub struct Renderer {
     /// A budget other than the memory budget's share (tests).
     #[cfg(test)]
     pub(crate) stage_budget_override: Option<usize>,
+    /// Bytes of scrolled-away import thumbnails kept other than [`import_kept_bytes`] (tests).
+    #[cfg(test)]
+    pub(crate) import_kept_override: Option<usize>,
     /// The monitor profile textures are made for (`app.displayProfile`; `None`: sRGB).
     display: Option<Arc<lightcraft_engine::display::Display>>,
     /// Since when nothing has been pending, and whether the GPU pool was trimmed since.
@@ -587,7 +640,7 @@ impl Renderer {
             scope_measurement: None,
             scope_measuring: None,
             scope_measure_failed: None,
-            measure_vectorscope: false,
+            measure_scope: None,
             curve_input_request: None,
             last_main_ms: 0.0,
             completed: 0,
@@ -610,6 +663,8 @@ impl Renderer {
             stages_trimmed: 0,
             #[cfg(test)]
             stage_budget_override: None,
+            #[cfg(test)]
+            import_kept_override: None,
             display: None,
             #[cfg(not(target_arch = "wasm32"))]
             idle: None,
@@ -982,7 +1037,9 @@ impl Renderer {
             return;
         }
         let key = lightcraft_engine::import::candidate_thumb_key(candidate, edge);
-        if self.quick_tried.get(&slot) == Some(&key) {
+        // (a source smaller than the bucket gives a smaller texture: it is still the one this bucket makes,
+        // also once its memo went with the tile scrolled away)
+        if self.quick_tried.get(&slot) == Some(&key) || self.textures.get(&slot).is_some_and(|tex| tex.key == key) {
             return;
         }
         #[cfg(test)]
@@ -1566,18 +1623,18 @@ impl Renderer {
         self.scope_measuring.is_some()
     }
 
-    /// Whether measuring the newest scope frame failed.
+    /// Whether measuring the newest scope frame for the scope shown failed.
     pub fn scope_measure_failed(&self) -> bool {
-        self.scope_frame.as_ref().is_some_and(|f| self.scope_measure_failed == Some(f.key))
+        self.scope_frame.as_ref().zip(self.measure_scope).is_some_and(|(f, scope)| self.scope_measure_failed == Some((f.key, scope)))
     }
 
     /// Take a finished scope measurement, and start measuring the newest scope frame when the
-    /// vectorscope is shown, the frame has no measurement yet and nothing else is being measured: one worker at a time, which skips the frames
+    /// a scope is shown, the frame has no measurement for it yet and nothing else is being measured: one worker at a time, which skips the frames
     /// that came while it worked. Whether a measurement arrived.
     fn advance_scope_measurement(&mut self, ctx: &egui::Context) -> bool {
         let mut arrived = false;
-        if let Some((measuring, done)) = &self.scope_measuring {
-            let measuring = *measuring;
+        if let Some((measuring, scope, done)) = &self.scope_measuring {
+            let measuring = (*measuring, *scope);
             match done.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => return false,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.scope_measuring = None,
@@ -1585,7 +1642,7 @@ impl Renderer {
                     self.scope_measuring = None;
                     match result {
                         Ok(m) => {
-                            self.scope_measurement = Some(Arc::new(m));
+                            self.scope_measurement = Some(Arc::new(m.merged_with(self.scope_measurement.as_deref())));
                             arrived = true;
                         }
                         Err(e) => {
@@ -1596,13 +1653,15 @@ impl Renderer {
                 }
             }
         }
-        let Some(frame) = self.scope_frame.as_ref().filter(|_| self.measure_vectorscope) else { return arrived };
-        let measured = self.scope_measurement.as_ref().is_some_and(|m| m.photo == frame.photo && m.key == frame.key);
-        if measured || self.scope_measure_failed == Some(frame.key) {
+        let Some(scope) = self.measure_scope else { return arrived };
+        let Some(frame) = self.scope_frame.as_ref() else { return arrived };
+        // (a measurement that lacks the scope shown now counts as none)
+        let measured = self.scope_measurement.as_ref().is_some_and(|m| m.photo == frame.photo && m.key == frame.key && m.has(scope));
+        if measured || self.scope_measure_failed == Some((frame.key, scope)) {
             return arrived;
         }
         let (photo, key, image) = (frame.photo, frame.key, frame.image.clone());
-        let measure = move || lightcraft_engine::guard::catch("Measuring the scopes", || ScopeMeasurement::of(photo, key, &image));
+        let measure = move || lightcraft_engine::guard::catch("Measuring the scopes", || ScopeMeasurement::of(photo, key, scope, &image));
         #[cfg(not(target_arch = "wasm32"))]
         {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -1614,7 +1673,7 @@ impl Renderer {
             });
             match spawned {
                 Ok(_) => {
-                    self.scope_measuring = Some((key, rx));
+                    self.scope_measuring = Some((key, scope, rx));
                     return arrived;
                 }
                 Err(e) => log::warn!("scopes: can't start a thread ({e}); measuring here"),
@@ -1623,8 +1682,8 @@ impl Renderer {
         #[cfg(target_arch = "wasm32")]
         let _ = ctx;
         match measure() {
-            Ok(m) => self.scope_measurement = Some(Arc::new(m)),
-            Err(_) => self.scope_measure_failed = Some(key),
+            Ok(m) => self.scope_measurement = Some(Arc::new(m.merged_with(self.scope_measurement.as_deref()))),
+            Err(_) => self.scope_measure_failed = Some((key, scope)),
         }
         true
     }
@@ -2067,20 +2126,60 @@ impl Renderer {
 
     /// Drop the import review thumbnails (a new review, or the dialog closed).
     pub fn forget_imports(&mut self) {
-        self.retain_imports(&Default::default());
+        self.retain_import_tiles(&Default::default(), 0);
     }
 
-    /// Keep only the import tiles near the viewport, including queued work. Large thumbnails
-    /// must not accumulate for every candidate while scrolling through a whole card.
+    /// Keep the work for the import tiles near the viewport only, and the finished thumbnails of
+    /// the tiles scrolled away while they fit [`import_kept_bytes`], nearest first: scrolling back
+    /// shows them again instead of reading every file again, and a whole card's large thumbnails
+    /// still don't accumulate.
     pub fn retain_imports(&mut self, keep: &std::collections::HashSet<u32>) {
+        #[cfg(test)]
+        let kept = self.import_kept_override.unwrap_or_else(|| import_kept_bytes(lightcraft_engine::memory::budget()));
+        #[cfg(not(test))]
+        let kept = import_kept_bytes(lightcraft_engine::memory::budget());
+        self.retain_import_tiles(keep, kept);
+    }
+
+    fn retain_import_tiles(&mut self, keep: &std::collections::HashSet<u32>, kept: usize) {
         let retained = |s: &Slot| !matches!(s, Slot::Import(i) if !keep.contains(i));
         self.pool.reprioritize(|s, p| retained(s).then_some(p));
         self.queue.retain(|q| retained(&q.slot));
         self.pending.retain(|s, _| retained(s));
         self.requests.retain(|s, _| retained(s));
-        self.textures.retain(|s, _| retained(s));
         self.quick_tried.retain(|s, _| retained(s));
         self.failed.retain(|s, _| retained(s));
+        // the tiles in view are a contiguous run of the grid (body.rs adds the tiles near the view as
+        // one run of indices), so a tile's distance is how far it is from that run; were they ever
+        // two runs, the tiles between them would count as in view (distance 0) and go last. Tiles at
+        // the same distance on either side of the run go in no particular order (`sort_unstable`).
+        let (first, last) = (keep.iter().min().copied(), keep.iter().max().copied());
+        let distance = |i: u32| match (first, last) {
+            (Some(first), _) if i < first => first - i,
+            (_, Some(last)) if i > last => i - last,
+            (Some(_), _) => 0,
+            _ => u32::MAX,
+        };
+        let bytes = |t: &Tex| t.size[0].saturating_mul(t.size[1]).saturating_mul(4);
+        let mut away: Vec<(u32, Slot, usize)> = self
+            .textures
+            .iter()
+            .filter_map(|(s, t)| match s {
+                Slot::Import(i) if !keep.contains(i) => Some((distance(*i), *s, bytes(t))),
+                _ => None,
+            })
+            .collect();
+        if away.iter().map(|a| a.2).fold(0usize, usize::saturating_add) <= kept {
+            return;
+        }
+        away.sort_unstable_by_key(|a| a.0);
+        let mut held = 0usize;
+        for (_, slot, size) in away {
+            held = held.saturating_add(size);
+            if held > kept {
+                self.textures.remove(&slot);
+            }
+        }
     }
 
     /// Drop thumbnails that aren't in `keep` (bounded memory for huge libraries), and queued
@@ -2352,6 +2451,17 @@ mod stage_budget_tests {
     #[test]
     fn empty_caches_are_left_alone() {
         assert_eq!(stage_trim_order(&[(Slot::Hover, 0), (Slot::Second, 900 * MB)], 100 * MB), vec![Slot::Second]);
+    }
+
+    /// The scrolled-away import thumbnails kept are a share of the memory budget, as the stage
+    /// caches' are: a small budget (down to `memory::set_budget`'s 64 MiB, or WASM's) keeps few.
+    #[test]
+    fn import_thumbnails_kept_follow_the_memory_budget() {
+        for budget in [64usize << 20, 256 << 20, 3 << 29] {
+            let kept = import_kept_bytes(budget);
+            assert!(kept <= budget / 8, "{kept} bytes kept under a budget of {budget}");
+            assert!(kept >= budget / 16, "{kept} bytes kept under a budget of {budget}");
+        }
     }
 
     // Given real stage caches over the budget, the renderer clears them (the open photo's last)

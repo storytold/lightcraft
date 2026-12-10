@@ -73,6 +73,7 @@ mod task_queue;
 mod tracklog;
 mod vectorscope;
 mod view_follow;
+mod waveform;
 pub(super) mod xmp;
 
 fn demo() -> Session {

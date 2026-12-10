@@ -254,7 +254,11 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
             out.rating = Some(r.clamp(0, 5) as u8);
         }
     }
-    if let Some(f) = lc("flag").and_then(|f| Flag::parse(&f)) {
+    // LightCraft never writes `-1` beside an `lc:flag` other than `reject`: a `-1` there is a reject another app made
+    // after LightCraft's last save (keeping the `lc:` properties it doesn't know), which the older flag doesn't undo
+    if let Some(f) = lc("flag").and_then(|f| Flag::parse(&f))
+        && out.flag != Some(Flag::Reject)
+    {
         out.flag = Some(f);
     }
     if let Some(l) = &m.label {
@@ -818,7 +822,9 @@ pub fn sidecar_packet_with(
         artist: nz(&p.meta.creator),
         keywords: keywords.flat,
         hierarchical_keywords: keywords.hierarchical,
-        rating: Some(p.rating.min(5) as i8),
+        // a reject with no stars is `xmp:Rating="-1"`, the XMP convention other apps read (and the
+        // one a reject was read from); a rated reject keeps its stars, the reject in `lc:flag`
+        rating: Some(if p.flag == Flag::Reject && p.rating == 0 { -1 } else { p.rating.min(5) as i8 }),
         label: p.label.map(|l| cat.label_name(l)),
         capture_time: p.captured.as_deref().and_then(lightcraft_meta::DateTime::parse_iso),
         gps: p.meta.gps.map(|(latitude, longitude)| lightcraft_meta::Gps { latitude, longitude, altitude: None }),
@@ -2076,6 +2082,23 @@ mod tests {
         assert_eq!((plain.artist.as_deref(), plain.copyright.as_deref()), (Some("Ann Lee"), Some("© 2026 Me")));
     }
 
+    /// Another app rejects a photo in a sidecar LightCraft wrote (Bridge writes `xmp:Rating="-1"` and keeps the
+    /// `lc:` properties it doesn't know): the reject is read, not undone by the `lc:flag` LightCraft wrote before.
+    #[test]
+    fn a_reject_another_app_wrote_wins_over_an_older_lc_flag() {
+        let cat = lightcraft_catalog::Catalog::new();
+        for flag in [Flag::None, Flag::Pick] {
+            let mut p = photo();
+            p.flag = flag;
+            let ours = sidecar_packet(&p, &cat);
+            let rating = "<xmp:Rating>4</xmp:Rating>";
+            assert!(ours.contains(rating), "{ours}");
+            let theirs = ours.replace(rating, "<xmp:Rating>-1</xmp:Rating>");
+            let sc = parse_sidecar(&theirs, crate::crs::Target::RawAbsolute).unwrap();
+            assert_eq!((sc.rating, sc.flag), (Some(0), Some(Flag::Reject)), "lc:flag {flag:?}");
+        }
+    }
+
     #[test]
     fn foreign_sidecar_rating_reject_label_and_crs() {
         let x = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
@@ -2090,6 +2113,21 @@ mod tests {
         assert_eq!(p.develop.color.vibrance, 12.0);
         assert_eq!(p.develop.effects.clarity, before.effects.clarity, "crs partial keeps unrelated settings");
         assert_eq!(p.meta.title, "Dune & sky", "fields the sidecar doesn't state are kept");
+    }
+
+    /// A reject read from another app's `xmp:Rating="-1"` is written back as -1, so the photo is
+    /// still rejected in that app after LightCraft saves the sidecar; a rated reject keeps its stars.
+    #[test]
+    fn a_reject_is_written_as_rating_minus_one() {
+        let mut p = photo();
+        (p.rating, p.flag) = (0, Flag::Reject);
+        let x = sidecar_packet(&p, &lightcraft_catalog::Catalog::new());
+        assert_eq!(lightcraft_meta::parse_xmp(&x).unwrap().metadata.rating, Some(-1), "{x}");
+        let sc = parse_sidecar(&x, crate::crs::Target::Rendered).unwrap();
+        assert_eq!((sc.rating, sc.flag), (Some(0), Some(Flag::Reject)));
+        p.rating = 3;
+        let x = sidecar_packet(&p, &lightcraft_catalog::Catalog::new());
+        assert_eq!(lightcraft_meta::parse_xmp(&x).unwrap().metadata.rating, Some(3), "{x}");
     }
 
     #[test]
