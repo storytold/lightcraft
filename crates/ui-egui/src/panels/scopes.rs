@@ -18,6 +18,40 @@ use crate::state::{BeforeAfter, Scope};
 
 mod vectorscope;
 
+/// One scope the user can show: the table [`SCOPES`] drives the Window menu's check marks and the histogram's
+/// right-click menu, so the two cannot drift. A waveform (#5358) and an RGB parade (#5359) each add one row here.
+pub(crate) struct ScopeRow {
+    pub scope: Scope,
+    /// The toggling command (it takes no params to toggle).
+    pub command: &'static str,
+    /// The English label, also the key of its translation.
+    pub label: &'static str,
+    /// The automation id of its row in the histogram's menu.
+    pub widget: &'static str,
+    /// What the menu announces after the scope is shown, and after it is hidden.
+    pub shown_message: &'static str,
+    pub hidden_message: &'static str,
+}
+
+pub(crate) const SCOPES: [ScopeRow; 1] = [ScopeRow {
+    scope: Scope::Vectorscope,
+    command: "view.vectorscope",
+    label: "Vectorscope",
+    widget: "histogramMenu:vectorscope",
+    shown_message: "Vectorscope shown",
+    hidden_message: "Vectorscope hidden",
+}];
+
+/// Whether `scope` is the one shown under the histogram.
+pub(crate) fn shown(ui: &crate::state::UiState, scope: Scope) -> bool {
+    ui.scope == Some(scope)
+}
+
+/// Whether the toggling command `command` of a scope has its scope shown, `None` for any other command.
+pub(crate) fn command_checked(ui: &crate::state::UiState, command: &str) -> Option<bool> {
+    SCOPES.iter().find(|row| row.command == command).map(|row| shown(ui, row.scope))
+}
+
 /// The long edge of the render the scopes measure, in pixels: enough for a smooth plot and a
 /// point under the pointer that follows the photo's detail, small enough to keep up with a drag.
 pub const EDGE: usize = 512;
