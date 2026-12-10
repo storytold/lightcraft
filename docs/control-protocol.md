@@ -441,6 +441,11 @@ or initializes that name, edited through `field:importAlbumName`. Choosing an ex
 the pending name. `ui.dialog.confirm` starts the same import into the selected album ID; engine
 `library.import` parameters `album` and `albumName` are unchanged.
 
+## Crop mask opacity
+
+While cropping, the photo's Crop Mask menu sets the darkness outside the crop. The same preference is
+available as `view.cropMaskOpacity {opacity: 0|20|50|60|80|100}`. It defaults to 60%.
+
 ## Panel docking
 
 Library, Tools, and Presets panels can be regrouped, split, floated within the app window, closed, and reopened. Tools keeps the current Edit/Crop/Masking mode; the photo view and filmstrip stay together. The document/session view is protected. Layouts, active tabs, panel visibility, and floating rectangles are saved with the app's existing UI preferences as a craft-ui docking workspace (`docking`: `version`, `layout`, `hidden`, `saved`, `locked`); settings written before workspaces had a `version` load as version 1. These operations do not edit document contents.

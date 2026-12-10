@@ -151,6 +151,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // A while the Crop panel is open: the aspect lock as a first-class row. Visualize Spots keeps
     // the key outside the panel; the two are a contextual pair in shortcuts::handle
     ("crop.lockAspect", "Lock Aspect Ratio", Some("A"), ""),
+    ("view.cropMaskOpacity", "Crop Mask Opacity", None, ""),
     ("view.cropOverlay", "Cycle Crop Overlay", Some("Shift+O"), "View>Crop Overlay"),
     ("view.cropOverlayOrientation", "Cycle Crop Overlay Orientation", None, "View>Crop Overlay"),
     ("view.back", "Back to Grid", Some("Escape"), ""),
