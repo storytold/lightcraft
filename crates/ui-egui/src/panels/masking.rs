@@ -155,7 +155,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                         }
                         // picked with the pointer, a drag on the photo draws it (#2311); by keyboard
                         // or a screen reader, it is placed at once and its handles move with the arrows
-                        "linear" | "radial" if resp.clicked_by(egui::PointerButton::Primary) => {
+                        "linear" | "radial" if !resp.by_key() => {
                             let _ = app.run(&format!("tool.{kind}"), json!({"draw": true}));
                         }
                         "linear" | "radial" => {
@@ -1696,7 +1696,7 @@ fn component_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, op: &str, scope: i
         if crate::widgets::on_live_layer(&shown.response) {
             crate::widgets::register_response(format!("maskComp:{op}:{kind}"), shown.response.rect, &shown.response);
         }
-        (enabled && shown.ran, shown.response.clicked_by(egui::PointerButton::Primary))
+        (enabled && shown.ran, crate::widgets::pointer_clicked(&shown.response))
     };
     let item = |ui: &mut egui::Ui, kind: &str, label: &str| run(ui, kind, label).0;
     if lightcraft_engine::segment::Segmenter::AVAILABLE && item(ui, "object", crate::i18n::tr("Object")) {

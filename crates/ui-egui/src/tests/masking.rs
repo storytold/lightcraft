@@ -3534,3 +3534,37 @@ fn a_refused_gradient_leaves_a_held_brush_stroke_alone() {
     pointer(&mut h, json!([{"kind": "up", "x": 0.25, "y": 0.7}]));
     h.settle(SETTLE);
 }
+
+/// A press held on the Linear tile or a menu's Linear Gradient row, longer than egui's own click allows, is still a
+/// pointer pick: the framework runs the control on its release, and the gradient waits for a drag instead of being
+/// placed at once as a keyboard pick is.
+#[test]
+fn a_slow_pointer_pick_still_waits_for_a_drag() {
+    let held_click = |h: &mut Headless, id: &str| {
+        h.step();
+        let at = h.app.widgets.iter().rev().find(|(w, _)| w == id).map(|(_, r)| r.center()).expect(id);
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        h.events.push(egui::Event::PointerMoved(at));
+        h.step();
+        h.events.push(press(true));
+        // a second and a half
+        for _ in 0..90 {
+            h.step();
+        }
+        h.events.push(press(false));
+        h.step();
+        h.step();
+    };
+    let mut h = detail("panel.masking");
+    held_click(&mut h, "maskNew:linear");
+    assert_eq!(h.app.ui.tool, "draw:linear", "the tile picks the tool");
+    assert!(develop(&h).masks.is_empty(), "and places nothing");
+
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "luminanceRange"}));
+    let mid = h.app.session.active_mask.expect("a selected mask");
+    click(&mut h, &format!("button:maskPlus:{mid}"));
+    held_click(&mut h, "maskComp:add:linear");
+    assert_eq!(h.app.ui.tool, "draw:linear:add", "the menu row picks the tool");
+    assert_eq!(develop(&h).masks[0].components.len(), 1, "and adds nothing yet");
+}
