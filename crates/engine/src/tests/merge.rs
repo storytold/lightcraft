@@ -341,11 +341,15 @@ fn panorama_size_is_held_to_memory() {
 /// needs and has, rather than made quietly far below it.
 #[test]
 fn a_panorama_is_made_no_smaller_than_its_floor() {
-    use crate::merge::{MIN_PANORAMA_MEGAPIXELS, fit_in_memory, panorama_floor, size_limit};
+    use crate::merge::{MIN_PANORAMA_MEGAPIXELS, check_floor, fit_in_memory, panorama_floor, size_limit};
     assert_eq!(MIN_PANORAMA_MEGAPIXELS, 40.0);
     let full = lightcraft_merge::PanoOptions::default();
     let photos = 5.0 * 12e6; // five 12 MP photos: the blend (68 B/px) decides
-    let fit = |pano: &lightcraft_merge::PanoOptions, photos: f64, room: f64| fit_in_memory(pano, photos, room).map(|o| o.max_megapixels);
+    // photos that don't overlap: the panorama's own pixels are theirs
+    let fit = |pano: &lightcraft_merge::PanoOptions, photos: f64, room: f64| {
+        let o = fit_in_memory(pano, photos, room)?;
+        check_floor(pano, photos, room, photos / 1e6).map(|()| o.max_megapixels)
+    };
     let mp = |room: f64| fit(&full, photos, room);
     // the floor and a little more fit: the size memory allows, between the floor and the full size
     assert_eq!(mp(40e6 * 68.0), Ok(40.0));
@@ -376,6 +380,14 @@ fn a_panorama_is_made_no_smaller_than_its_floor() {
     assert!(mp(room).unwrap_err().contains("at 40 MP"), "the full size: refused");
     assert_eq!(panorama_floor(f64::NAN, 1e9), 40.0, "a NaN size asked for is ignored");
     assert_eq!(panorama_floor(0.01, 1e9), 0.1, "a size asked for under the stitch's least cap is held to it");
+    // overlapping photos make a canvas under their pixel sum, and that is the floor: three 12 MP
+    // photos with a 26 MP canvas fit 2 GiB (31.6 MP of blend) though their 36 MP sum doesn't
+    let photos = 3.0 * 12e6;
+    let room = 2.0 * (1u64 << 30) as f64; // a 4 GB computer: 3 GiB less 1 GiB of caches
+    assert!(fit(&full, photos, room).is_err(), "no overlap: a 36 MP floor over the 31.6 MP that fit");
+    assert_eq!(fit_in_memory(&full, photos, room).map(|o| o.max_megapixels.floor()), Ok(31.0));
+    assert_eq!(check_floor(&full, photos, room, 26.0), Ok(()), "the canvas is 26 MP: it fits");
+    assert!(check_floor(&full, photos, room, 33.0).unwrap_err().contains("at 33 MP"), "a canvas over what fits is refused");
     for room in [0.0, -1.0, f64::NAN] {
         let e = mp(room).unwrap_err();
         assert!(e.contains("budget is 0 MB") && e.ends_with("; merge fewer or smaller photos"), "{room}: {e}");
@@ -394,9 +406,10 @@ fn a_panorama_of_photos_under_the_least_cap_is_floored_at_their_size() {
     assert_eq!(panorama_floor(0.1, photos), 0.05, "a 0.1 MP cap too");
     // 5 MB holds a 0.07 MP blend (68 B/px) but not 0.1 MP: made at what fits, not refused
     let fit = fit_in_memory(&full, photos, 5e6).map(|o| o.max_megapixels);
+    assert_eq!(crate::merge::check_floor(&full, photos, 5e6, photos / 1e6), Ok(()));
     assert!(fit.as_ref().is_ok_and(|mp| (*mp - 5e6 / 68.0 / 1e6).abs() < 1e-9), "{fit:?}");
     // 3 MB holds less than the photos: refused, naming their size as the smallest it is made
-    let e = fit_in_memory(&full, photos, 3e6).unwrap_err();
+    let e = crate::merge::check_floor(&full, photos, 3e6, photos / 1e6).unwrap_err();
     assert!(e.contains("at 0.05 MP, the smallest it is made") && e.contains("needs about 4 MB"), "{e}");
 }
 
