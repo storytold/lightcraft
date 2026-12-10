@@ -122,6 +122,8 @@ impl LightcraftApp {
                 && self.sync.is_none()
                 && self.sync_run.is_none()
                 && self.lightroom.is_none()
+                // the other import path commits through the engine: do not overlap undo windows
+                && self.session.immich_import.as_ref().is_none_or(|j| j.finished.is_some())
                 && !self.tasks.is_running(LABEL)
             {
                 self.ui.auto_import_at = now;
@@ -153,9 +155,14 @@ impl LightcraftApp {
                         }
                     };
                     // an import, a scan (a finished Local browse replaces `app.import`), a Synchronize Folder (its scan
-                    // or its run) or a Lightroom migration that started while the folder was listed: scanning now would
-                    // mark the new files as tried without importing them; the next listing picks them up
-                    if import::running(app) || app.sync.is_some() || app.sync_run.is_some() || app.lightroom.is_some() {
+                    // or its run), a Lightroom migration or an Immich import that started while the folder was listed:
+                    // scanning now would mark the new files as tried without importing them; the next listing picks them up
+                    if import::running(app)
+                        || app.sync.is_some()
+                        || app.sync_run.is_some()
+                        || app.lightroom.is_some()
+                        || app.session.immich_import.as_ref().is_some_and(|j| j.finished.is_none())
+                    {
                         return;
                     }
                     let p = serde_json::json!({"listing": listing, "start": false});

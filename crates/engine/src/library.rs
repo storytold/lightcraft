@@ -1482,31 +1482,33 @@ impl Session {
     /// cataloged is that import's photo and must survive.
     #[cfg(not(target_arch = "wasm32"))]
     fn poll_retired_immich(&mut self) {
-        if self.retired_immich.is_empty() {
-            return;
-        }
-        let retired = std::mem::take(&mut self.retired_immich);
-        let mut keep = Vec::with_capacity(retired.len());
-        for r in retired {
-            match r.rx.try_recv() {
-                Ok(crate::cmd::immich::CommitMsg::Prepared { batch, .. }) => {
-                    if r.library == self.library_generation() {
+        if !self.retired_immich.is_empty() {
+            let retired = std::mem::take(&mut self.retired_immich);
+            let mut keep = Vec::with_capacity(retired.len());
+            for r in retired {
+                match r.rx.try_recv() {
+                    Ok(crate::cmd::immich::CommitMsg::Prepared { batch, .. }) => {
+                        // The batch carries the library it was prepared in. If the session has
+                        // switched away, discard queues those files and cleans them when that
+                        // library is open again rather than checking them against the new one.
+                        let _ = &r.library;
                         batch.discard_uncommitted(self);
+                        let _ = std::fs::remove_dir_all(&r.staging);
                     }
-                    // After a library switch the old catalog is unavailable: leave its files
-                    // rather than risk unlinking one another import cataloged.
-                    let _ = std::fs::remove_dir_all(&r.staging);
-                }
-                Ok(crate::cmd::immich::CommitMsg::Failed(_)) => {
-                    let _ = std::fs::remove_dir_all(&r.staging);
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => keep.push(r),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    let _ = std::fs::remove_dir_all(&r.staging);
+                    Ok(crate::cmd::immich::CommitMsg::Failed(_)) => {
+                        let _ = std::fs::remove_dir_all(&r.staging);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => keep.push(r),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let _ = std::fs::remove_dir_all(&r.staging);
+                    }
                 }
             }
+            self.retired_immich = keep;
         }
-        self.retired_immich = keep;
+        // A cleanup blocked by a competing prepared import becomes possible when that batch is
+        // dropped or committed. Retry on this thread, where the live catalog can be consulted.
+        self.import_claims.retry_pending(self);
     }
 
     /// Take in what the background Immich import's workers brought back: the engine's worker
@@ -1553,9 +1555,9 @@ impl Session {
                 // The worker prepared against the library the run started in. A library opened
                 // meanwhile must not receive its photos (photo ids and album ids are per library).
                 if job.library() != self.library_generation() {
-                    // The old library's catalog is no longer available to check: leave its files
-                    // rather than risk unlinking one another import cataloged there.
-                    let _ = std::mem::take(batch);
+                    // The old library's catalog is not the live one: defer the files until that
+                    // library is open again rather than checking them against this catalog.
+                    batch.discard_uncommitted(self);
                     let _ = std::fs::remove_dir_all(job.staging());
                     job.finish(serde_json::json!({
                         "failed": job.failed.clone(),
@@ -1566,7 +1568,7 @@ impl Session {
                 // probes the worker read that this import didn't use stay for a later one
                 self.import_probes.extend(std::mem::take(cache));
                 // the message's drop is a no-op once the batch is out; `commit_prepared` owns it
-                std::mem::take(batch)
+                std::mem::take(&mut **batch)
             }
             crate::cmd::immich::CommitMsg::Failed(e) => {
                 let _ = std::fs::remove_dir_all(job.staging());

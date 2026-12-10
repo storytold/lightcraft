@@ -25,7 +25,7 @@
 pub mod api;
 pub mod error;
 
-pub use api::{Album, Asset, Client, Limits, Paged, SearchQuery, ServerVersion};
+pub use api::{Album, Asset, Client, ExifInfo, Limits, Paged, SearchQuery, ServerVersion, validate_base_url};
 pub use error::Error;
 
 #[cfg(test)]

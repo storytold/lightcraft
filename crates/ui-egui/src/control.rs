@@ -191,8 +191,7 @@ pub fn memory(app: &LightcraftApp) -> Value {
 /// The Immich dialog's workers (`ui.inspect` → `immich`); the browser build talks to no server.
 #[cfg(not(target_arch = "wasm32"))]
 fn immich_status(app: &LightcraftApp) -> Option<Value> {
-    let importing = app.session.immich_import.as_ref().is_some_and(|j| j.finished.is_none());
-    app.immich_task.as_ref().map(|t| t.status(importing))
+    app.immich_task.as_ref().map(|t| t.status_for(&app.session))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -362,6 +361,61 @@ pub(crate) fn widget_target_visible(ctx: &egui::Context, hit: Option<crate::widg
     top_modal == at_layer && !above_modal
 }
 
+/// `ui.set`: merge a script's view state, with the checks a settings file would not need.
+fn set_ui(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value) -> Outcome {
+    // an arrangement of the sidebar is checked, not made whole as a settings file's is
+    let sidebar = match p.get("sidebar").map(crate::sidebar::SidebarLayout::parse).transpose() {
+        Ok(s) => s,
+        Err(e) => return err(e),
+    };
+    let mut v = serde_json::to_value(&app.ui).unwrap_or_default();
+    lightcraft_develop::presets::deep_merge(&mut v, p);
+    match serde_json::from_value::<crate::UiState>(v) {
+        Ok(mut u) => {
+            if let Err(error) = crate::docking::set_widths(&mut u, p) {
+                return err(error);
+            }
+            if let Some(sidebar) = sidebar {
+                u.sidebar = sidebar;
+            }
+            // `collapsedSidebar`, as scripts from before `sidebar` set it: the folded sections
+            if let Some(ids) = p.get("collapsedSidebar").and_then(Value::as_array) {
+                use crate::sidebar::SidebarSection;
+                if p.get("sidebar").is_some() {
+                    return err("ui.set: give `sidebar` or the older `collapsedSidebar`, not both".to_string());
+                }
+                if let Some(unknown) = ids.iter().find(|id| id.as_str().and_then(SidebarSection::from_id).is_none()) {
+                    return err(format!("ui.set: `collapsedSidebar`: unknown section {unknown} ({})", SidebarSection::ids()));
+                }
+                for section in SidebarSection::ALL {
+                    u.sidebar.set_collapsed(section, ids.iter().any(|id| id.as_str() == Some(section.id())));
+                }
+            }
+            u.collapsed_sidebar.clear();
+            u.toast = app.ui.toast.clone();
+            // the panel a tool panel took the place of, to put back when it closes, survives a ui.set
+            u.tool_return = app.ui.tool_return;
+            u.right_seen = app.ui.right_seen;
+            // (and what a panel toggle replaced, so pressing its key again still puts that back)
+            u.toggle_return = app.ui.toggle_return.clone();
+            u.right_shown_by_f8 = app.ui.right_shown_by_f8;
+            u.dialog = app.ui.dialog.clone();
+            u.status = app.ui.status.clone();
+            let right_changed = u.right != app.ui.right;
+            crate::docking::cancel_replaced_gesture(app, u.docking.as_deref());
+            app.ui = u;
+            if right_changed {
+                // noted now, as a command does: the next request may open a tool before a frame is drawn
+                app.ui.note_right();
+            }
+            crate::i18n::set_language(app.ui.language);
+            ctx.request_repaint();
+            ok(serde_json::to_value(&app.ui).unwrap_or_default())
+        }
+        Err(e) => err(e),
+    }
+}
+
 /// Dispatch one control request: run engine commands, list menus/widgets, inspect state, queue
 /// file drops and synthetic input, capture screenshots, or return an error for an unknown or
 /// invalid request. Requests that need fresh widget geometry are queued as `Outcome` values.
@@ -425,61 +479,9 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             Outcome::Gesture { method: req.method.clone(), params: req.params.clone() }
         }
         "ui.zoom" => Outcome::Gesture { method: req.method.clone(), params: req.params.clone() },
-        "ui.set" => {
-            // an arrangement of the sidebar is checked, not made whole as a settings file's is
-            let sidebar = match p.get("sidebar").map(crate::sidebar::SidebarLayout::parse).transpose() {
-                Ok(s) => s,
-                Err(e) => return err(e),
-            };
-            let mut v = serde_json::to_value(&app.ui).unwrap_or_default();
-            lightcraft_develop::presets::deep_merge(&mut v, p);
-            match serde_json::from_value::<crate::UiState>(v) {
-                Ok(mut u) => {
-                    if let Err(error) = crate::docking::set_widths(&mut u, p) {
-                        return err(error);
-                    }
-                    if let Some(sidebar) = sidebar {
-                        u.sidebar = sidebar;
-                    }
-                    // `collapsedSidebar`, as scripts from before `sidebar` set it: the folded sections
-                    if let Some(ids) = p.get("collapsedSidebar").and_then(Value::as_array) {
-                        use crate::sidebar::SidebarSection;
-                        if p.get("sidebar").is_some() {
-                            return err("ui.set: give `sidebar` or the older `collapsedSidebar`, not both".to_string());
-                        }
-                        if let Some(unknown) = ids.iter().find(|id| id.as_str().and_then(SidebarSection::from_id).is_none()) {
-                            return err(format!("ui.set: `collapsedSidebar`: unknown section {unknown} ({})", SidebarSection::ids()));
-                        }
-                        for section in SidebarSection::ALL {
-                            u.sidebar.set_collapsed(section, ids.iter().any(|id| id.as_str() == Some(section.id())));
-                        }
-                    }
-                    u.collapsed_sidebar.clear();
-                    u.toast = app.ui.toast.clone();
-                    // the panel a tool panel took the place of, to put back when it closes, survives a ui.set
-                    u.tool_return = app.ui.tool_return;
-                    u.right_seen = app.ui.right_seen;
-                    // (and what a panel toggle replaced, so pressing its key again still puts that back)
-                    u.toggle_return = app.ui.toggle_return.clone();
-                    u.right_shown_by_f8 = app.ui.right_shown_by_f8;
-                    u.dialog = app.ui.dialog.clone();
-                    u.status = app.ui.status.clone();
-                    let right_changed = u.right != app.ui.right;
-                    crate::docking::cancel_replaced_gesture(app, u.docking.as_deref());
-                    app.ui = u;
-                    if right_changed {
-                        // noted now, as a command does: the next request may open a tool before a frame is drawn
-                        app.ui.note_right();
-                    }
-                    crate::i18n::set_language(app.ui.language);
-                    ctx.request_repaint();
-                    ok(serde_json::to_value(&app.ui).unwrap_or_default())
-                }
-                Err(e) => err(e),
-            }
-        }
+        "ui.set" => set_ui(app, ctx, p),
         "ui.dialog.confirm" => match app.ui.dialog.take() {
-            Some(d) => {
+            Some(mut d) => {
                 let r = crate::panels::dialogs::confirm_dialog(app, &d);
                 // a refused one-line prompt says why on screen, as with its button; a folder made says where
                 match (&r, &d) {
@@ -514,6 +516,14 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                         | crate::state::Dialog::TextPrompt { .. }
                 );
                 if (r.is_err() && (err_keep || crate::lightroom_destination::keeps_open_on_error(app, &d))) || keep {
+                    // `start_import` clears the error through `app.ui.dialog`, but this handler
+                    // holds the dialog it is confirming: a successful retry clears it here.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if r.is_ok()
+                        && let crate::state::Dialog::Immich { opts } = &mut d
+                    {
+                        opts.error = None;
+                    }
                     app.ui.dialog = Some(d);
                 }
                 wrap(r)
@@ -521,14 +531,25 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             None => err("no dialog open"),
         },
         "ui.dialog.cancel" => {
-            // closing the Immich dialog stops a running import first
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut keep_immich = false;
+            // closing the Immich dialog stops a running import first; an active one instead
+            // takes the same cancellation path as its Cancel button, keeping completed downloads
             #[cfg(not(target_arch = "wasm32"))]
             if matches!(app.ui.dialog, Some(crate::state::Dialog::Immich { .. })) {
-                crate::immich::close(app);
+                keep_immich = crate::dialogs::cancel_immich_import(app);
+                if !keep_immich {
+                    crate::immich::close(app);
+                }
             }
             if matches!(app.ui.dialog, Some(crate::state::Dialog::Import { .. })) {
                 app.renderer.forget_imports();
                 app.review_listed = None;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if keep_immich {
+                ctx.request_repaint();
+                return ok(Value::Null);
             }
             app.ui.dialog = None;
             ok(Value::Null)

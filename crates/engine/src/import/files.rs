@@ -665,6 +665,7 @@ mod prepared_tests {
             copied: false,
             backup: None,
             created_backups: Vec::new(),
+            restores: None,
         };
         let mut prepared = Prepared {
             scanned: 2,
@@ -700,6 +701,7 @@ mod prepared_tests {
                 copied: true,
                 backup: Some(Ok(backup.to_string_lossy().into())),
                 created_backups: Vec::new(),
+                restores: None,
             }))],
             ..Default::default()
         };
@@ -731,6 +733,7 @@ mod prepared_tests {
                 copied: true,
                 backup: None,
                 created_backups: Vec::new(),
+                restores: None,
             }))],
             ..Default::default()
         };
@@ -762,6 +765,7 @@ mod prepared_tests {
                 copied: false,
                 backup: None,
                 created_backups: Vec::new(),
+                restores: None,
             }))],
             ..Default::default()
         };
@@ -801,6 +805,7 @@ mod prepared_tests {
                 copied: false,
                 backup: None,
                 created_backups: Vec::new(),
+                restores: None,
             }))],
             ..Default::default()
         };
@@ -849,6 +854,7 @@ mod prepared_tests {
                 copied: false,
                 backup: Some(Ok(backup.to_string_lossy().into())),
                 created_backups: vec![backup.to_string_lossy().into()],
+                restores: None,
             }))],
             ..Default::default()
         };
@@ -883,6 +889,7 @@ mod prepared_tests {
                 copied: true,
                 backup: Some(Ok(backup.to_string_lossy().into())),
                 created_backups: vec![backup.to_string_lossy().into()],
+                restores: None,
             }))],
             ..Default::default()
         };

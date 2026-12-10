@@ -5919,10 +5919,13 @@ version = "0.22.0"
 dependencies = [
  "craft-http-url",
  "log",
+ "p256",
+ "rand_core 0.6.4",
  "rustls",
  "rustls-rustcrypto",
  "sha2",
  "webpki-roots",
+ "x509-cert",
 ]
 
 [[package]]
@@ -5976,6 +5979,7 @@ name = "lightcraft-immich"
 version = "0.22.0"
 dependencies = [
  "lightcraft-fetch",
+ "lightcraft-testkit",
  "log",
  "serde",
  "serde_json",

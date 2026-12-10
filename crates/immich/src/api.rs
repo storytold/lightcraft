@@ -65,9 +65,18 @@ impl std::fmt::Display for ServerVersion {
     }
 }
 
+/// The part of an asset's EXIF record the import sizes its progress with. The record is optional
+/// on older servers, and `fileSizeInByte` is nullable.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ExifInfo {
+    #[serde(alias = "file_size_in_byte")]
+    pub file_size_in_byte: Option<u64>,
+}
+
 /// An asset, as far as browsing and importing care. Immich's JSON is camelCase; the snake_case
 /// aliases are for servers and proxies that spell it the other way. Fields other servers omit are
-/// `None`; fields we do not use (EXIF dumps, people, thumbnails, stacked siblings) are ignored.
+/// `None`; fields we do not use (people, thumbnails, stacked siblings) are ignored.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Asset {
@@ -85,6 +94,24 @@ pub struct Asset {
     pub visibility: Option<String>,
     #[serde(alias = "library_id")]
     pub library_id: Option<String>,
+    /// `IMAGE`, `VIDEO`, `AUDIO` or `OTHER`; `None` on servers that omit it.
+    #[serde(rename = "type", alias = "asset_type")]
+    pub asset_type: Option<String>,
+    #[serde(alias = "exif_info")]
+    pub exif_info: Option<ExifInfo>,
+}
+
+impl Asset {
+    /// Whether the import may take this asset: an explicit `IMAGE`, or a server too old to say.
+    /// An explicit `VIDEO`/`AUDIO`/`OTHER` is not a photo.
+    pub fn is_image(&self) -> bool {
+        self.asset_type.as_deref().is_none_or(|t| t == "IMAGE")
+    }
+
+    /// The size the whole-run byte total uses, when the server's EXIF record has one.
+    pub fn file_size_in_byte(&self) -> Option<u64> {
+        self.exif_info.as_ref()?.file_size_in_byte
+    }
 }
 
 /// An album, as far as choosing a publish target cares.
@@ -107,7 +134,7 @@ pub struct SearchQuery {
     /// 1–5 (the server deprecates the filter in 3.2 but still honours it).
     pub rating: Option<u32>,
     pub checksum: Option<String>,
-    /// ISO 8601 file-creation range, for browsing by date.
+    /// ISO 8601 file-creation range, for browsing by the date the photo was taken.
     pub created_after: Option<String>,
     pub created_before: Option<String>,
     /// ISO 8601, for incremental imports.
@@ -140,11 +167,13 @@ impl SearchQuery {
         if let Some(c) = &self.checksum {
             q.insert("checksum".into(), serde_json::json!(c));
         }
+        // Immich's `createdAfter`/`createdBefore` filter the upload timestamp (`createdAt`); the
+        // photo-date filter the UI labels "From"/"To" is `takenAfter`/`takenBefore` (fileCreatedAt).
         if let Some(d) = &self.created_after {
-            q.insert("createdAfter".into(), serde_json::json!(d));
+            q.insert("takenAfter".into(), serde_json::json!(d));
         }
         if let Some(d) = &self.created_before {
-            q.insert("createdBefore".into(), serde_json::json!(d));
+            q.insert("takenBefore".into(), serde_json::json!(d));
         }
         if let Some(d) = &self.updated_after {
             q.insert("updatedAfter".into(), serde_json::json!(d));
@@ -153,7 +182,8 @@ impl SearchQuery {
             q.insert("type".into(), serde_json::json!(t));
         }
         q.insert("withStacked".into(), serde_json::json!(true));
-        q.insert("withExif".into(), serde_json::json!(false));
+        // The import sizes its whole-run byte progress from `exifInfo.fileSizeInByte`.
+        q.insert("withExif".into(), serde_json::json!(true));
         q.insert("page".into(), serde_json::json!(page));
         q.insert("size".into(), serde_json::json!(size));
         serde_json::Value::Object(q)
@@ -233,16 +263,27 @@ impl std::fmt::Debug for Client {
     }
 }
 
+/// Parse and validate the address a user configured, without making a request. `Client::new`
+/// uses this same check, so a settings command never saves an address the client will reject.
+pub fn validate_base_url(base_url: &str) -> Result<(), Error> {
+    parse_base_url(base_url).map(|_| ())
+}
+
+fn parse_base_url(base_url: &str) -> Result<Url, Error> {
+    let base = Url::parse(base_url).map_err(|e| Error::Transport(e.to_string()))?;
+    if base.path.contains('?') {
+        // every endpoint path is built on this base, so a query would land mid-path
+        // (`/api?source=desktop/api/…`); the user means the address alone
+        return Err(Error::Transport("the server address must not include a query — enter just the address, and any path prefix".into()));
+    }
+    Ok(base)
+}
+
 impl Client {
     /// `base_url` is what the user typed (with or without a trailing `/api`), `api_key` a key from
     /// Immich's Settings > API keys.
     pub fn new(base_url: &str, api_key: &str, limits: Limits) -> Result<Client, Error> {
-        let base = Url::parse(base_url).map_err(|e| Error::Transport(e.to_string()))?;
-        if base.path.contains('?') {
-            // every endpoint path is built on this base, so a query would land mid-path
-            // (`/api?source=desktop/api/…`); the user means the address alone
-            return Err(Error::Transport("the server address must not include a query — enter just the address, and any path prefix".into()));
-        }
+        let base = parse_base_url(base_url)?;
         if api_key.is_empty() || api_key.len() > 200 || api_key.chars().any(|c| c.is_control()) {
             return Err(Error::Unauthorized);
         }
@@ -446,6 +487,7 @@ impl Client {
             .saturating_add(optional(&asset.file_created_at))
             .saturating_add(optional(&asset.visibility))
             .saturating_add(optional(&asset.library_id))
+            .saturating_add(optional(&asset.asset_type))
     }
 
     /// What one page adds to the listing and to the repeated-page index. `ids` is cloned from the

@@ -290,6 +290,9 @@ impl Stream {
                 let mut rest = data;
                 while !rest.is_empty() {
                     let n = conn.writer().write(rest).map_err(|e| HttpError::Tls(e.to_string()))?;
+                    if n == 0 {
+                        return Err(HttpError::Io("TLS connection accepted no request bytes".into()));
+                    }
                     while conn.wants_write() {
                         Self::retry(limits, || conn.write_tls(sock))?;
                     }
@@ -645,6 +648,94 @@ pub fn read_all(resp: &mut Response, max: u64, limits: &Limits) -> Result<Vec<u8
 #[cfg(test)]
 mod tests_connect {
     use super::*;
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    use std::str::FromStr;
+
+    use p256::ecdsa::{DerSignature, SigningKey};
+    use p256::elliptic_curve::rand_core::OsRng;
+    use p256::pkcs8::EncodePrivateKey;
+    use x509_cert::builder::{Builder, CertificateBuilder, Profile};
+    use x509_cert::der::Encode;
+    use x509_cert::der::asn1::Ia5String;
+    use x509_cert::der::oid::ObjectIdentifier;
+    use x509_cert::ext::pkix::name::GeneralName;
+    use x509_cert::ext::pkix::{ExtendedKeyUsage, SubjectAltName};
+    use x509_cert::name::Name;
+    use x509_cert::serial_number::SerialNumber;
+    use x509_cert::spki::SubjectPublicKeyInfoOwned;
+    use x509_cert::time::{Time, Validity};
+
+    struct TestPki {
+        ca: rustls::pki_types::CertificateDer<'static>,
+        server: rustls::pki_types::CertificateDer<'static>,
+        key: rustls::pki_types::PrivatePkcs8KeyDer<'static>,
+    }
+
+    fn test_pki() -> TestPki {
+        let now = std::time::SystemTime::now();
+        let validity = Validity {
+            not_before: Time::try_from(now - Duration::from_secs(60)).unwrap(),
+            not_after: Time::try_from(now + Duration::from_secs(3600)).unwrap(),
+        };
+        let ca_secret = p256::SecretKey::random(&mut OsRng);
+        let ca_key = SigningKey::from(ca_secret);
+        let ca_name = Name::from_str("CN=LightCraft local test CA").unwrap();
+        let ca_spki = SubjectPublicKeyInfoOwned::from_key(*ca_key.verifying_key()).unwrap();
+        let ca = CertificateBuilder::new(Profile::Root, SerialNumber::from(1u32), validity, ca_name.clone(), ca_spki, &ca_key)
+            .unwrap()
+            .build::<DerSignature>()
+            .unwrap();
+
+        let server_secret = p256::SecretKey::random(&mut OsRng);
+        let server_key = SigningKey::from(server_secret.clone());
+        let server_spki = SubjectPublicKeyInfoOwned::from_key(*server_key.verifying_key()).unwrap();
+        let mut server_builder = CertificateBuilder::new(
+            Profile::Leaf { issuer: ca_name, enable_key_agreement: false, enable_key_encipherment: false },
+            SerialNumber::from(2u32),
+            validity,
+            Name::from_str("CN=localhost").unwrap(),
+            server_spki,
+            &ca_key,
+        )
+        .unwrap();
+        server_builder.add_extension(&SubjectAltName(vec![GeneralName::DnsName(Ia5String::new("localhost").unwrap())])).unwrap();
+        server_builder.add_extension(&ExtendedKeyUsage(vec![ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.1")])).unwrap();
+        let server = server_builder.build::<DerSignature>().unwrap();
+
+        TestPki {
+            ca: ca.to_der().unwrap().into(),
+            server: server.to_der().unwrap().into(),
+            key: server_secret.to_pkcs8_der().unwrap().as_bytes().to_vec().into(),
+        }
+    }
+
+    fn test_client_config(ca: rustls::pki_types::CertificateDer<'static>) -> Arc<rustls::ClientConfig> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca).unwrap();
+        Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        )
+    }
+
+    fn test_server_config(
+        cert: rustls::pki_types::CertificateDer<'static>,
+        key: rustls::pki_types::PrivatePkcs8KeyDer<'static>,
+    ) -> Arc<rustls::ServerConfig> {
+        Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key.into())
+                .unwrap(),
+        )
+    }
 
     #[test]
     fn certificate_failures_are_distinct_from_protocol_failures() {
@@ -781,6 +872,109 @@ mod tests_connect {
             assert!(matches!(&r, Err(HttpError::BadUrl(_))), "{name}: {:?}", r.err());
             assert!(matches!(listener.accept(), Err(ref e) if e.kind() == ErrorKind::WouldBlock), "{name}: a connection was attempted");
         }
+    }
+
+    /// A request body larger than rustls's output buffer is sent in full: after every partial
+    /// plaintext write, `write_all` drains the TLS records to the socket.
+    #[test]
+    fn a_tls_request_body_larger_than_the_rustls_buffer_is_sent_in_full() {
+        const BODY_LEN: usize = 256 * 1024;
+        let body: Vec<u8> = (0..BODY_LEN).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        let pki = test_pki();
+        let server_config = test_server_config(pki.server, pki.key);
+        let client_config = test_client_config(pki.ca);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (received_tx, received_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut conn = rustls::ServerConnection::new(server_config).unwrap();
+            while conn.is_handshaking() {
+                conn.complete_io(&mut sock).unwrap();
+            }
+            sock.set_read_timeout(Some(TICK)).unwrap();
+            while conn.wants_write() {
+                conn.write_tls(&mut sock).unwrap();
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut received = Vec::with_capacity(BODY_LEN);
+            let mut buf = [0u8; 16 * 1024];
+            while received.len() < BODY_LEN && Instant::now() < deadline {
+                while conn.wants_write() {
+                    conn.write_tls(&mut sock).unwrap();
+                }
+                match conn.reader().read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        received.extend_from_slice(&buf[..n]);
+                        continue;
+                    }
+                    Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(e) => panic!("TLS server plaintext read: {e}"),
+                }
+                match conn.read_tls(&mut sock) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        conn.process_new_packets().unwrap();
+                    }
+                    Err(e) if is_timeout(&e) => {}
+                    Err(e) => panic!("TLS server socket read: {e}"),
+                }
+            }
+            received_tx.send(received).unwrap();
+        });
+
+        let (result_tx, result_rx) = mpsc::channel();
+        let client_body = body.clone();
+        let client = std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            let limits = Limits { connect: Duration::from_secs(5), stall: Duration::from_secs(5), cancel: &cancel, deadline: None };
+            let name = rustls::pki_types::ServerName::try_from("localhost".to_string()).unwrap();
+            let mut conn = rustls::ClientConnection::new(client_config, name).unwrap();
+            // Make the regression independent of rustls's current default buffer size.
+            conn.set_buffer_limit(Some(16 * 1024));
+            let sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            sock.set_read_timeout(Some(TICK)).unwrap();
+            sock.set_write_timeout(Some(TICK)).unwrap();
+            let mut stream = Stream::Tls(Box::new(conn), sock);
+            stream.handshake(&limits).unwrap();
+            let result = stream.write_all(&client_body, &limits);
+            result_tx.send(result).unwrap();
+        });
+
+        let result = result_rx.recv_timeout(Duration::from_secs(10));
+        let received = received_rx.recv_timeout(Duration::from_secs(10));
+        server.join().unwrap();
+        client.join().unwrap();
+        result.expect("the TLS client did not finish").unwrap();
+        let received = received.expect("the TLS server did not finish");
+        assert_eq!(received.len(), BODY_LEN, "the server received only part of the request body");
+        assert!(received == body, "the server received different request-body bytes");
+    }
+
+    /// A HEAD answer has no body even when it announces a length: reading it must not consume the
+    /// bytes a server sends after the headers.
+    #[test]
+    fn a_head_response_never_reads_a_body() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+        });
+        let cancel = AtomicBool::new(false);
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/f")).unwrap();
+        let mut resp = request("HEAD", &url, &[], None, &limits(&cancel)).unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.header("content-length"), Some("5"), "the metadata is still visible");
+        assert_eq!(read_all(&mut resp, 16, &limits(&cancel)).unwrap(), b"");
+        server.join().unwrap();
     }
 
     /// Ordinary caller headers still go out as given, and the builder adds the framing once.

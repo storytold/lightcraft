@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
-use crate::api::{Client, Limits, SearchQuery};
+use crate::api::{Client, Limits, SearchQuery, validate_base_url};
 use crate::error::Error;
 use lightcraft_fetch::http::HttpError;
 
@@ -305,6 +305,10 @@ fn a_base_url_with_a_query_is_refused_before_anything_is_sent() {
     // a query on the base would land mid-path on every endpoint (`/api?source=desktop/api/…`)
     let e = Client::new("http://127.0.0.1:8080/api?source=desktop", "k", Limits::default()).unwrap_err();
     assert!(e.to_string().contains("must not include a query"), "{e}");
+    // the settings command shares this validation, so it cannot save an address Client rejects
+    let e = validate_base_url("http://127.0.0.1:8080/api?source=desktop").unwrap_err();
+    assert!(e.to_string().contains("must not include a query"), "{e}");
+    assert!(validate_base_url("http://127.0.0.1:8080/immich").is_ok(), "a reverse-proxied path prefix is a valid address");
 }
 
 #[test]
@@ -754,9 +758,13 @@ fn the_extra_filters_travel_in_the_search_body() {
     let sent: serde_json::Value = serde_json::from_slice(&got.first().unwrap().body).unwrap();
     assert_eq!(sent["rating"], 4);
     assert_eq!(sent["checksum"], "abcd");
-    assert_eq!(sent["createdAfter"], "2026-01-01T00:00:00.000Z");
-    assert_eq!(sent["createdBefore"], "2026-02-01T00:00:00.000Z");
+    // the photo-date range maps to fileCreatedAt, not the upload timestamp
+    assert_eq!(sent["takenAfter"], "2026-01-01T00:00:00.000Z");
+    assert_eq!(sent["takenBefore"], "2026-02-01T00:00:00.000Z");
+    assert!(sent.get("createdAfter").is_none() && sent.get("createdBefore").is_none(), "{sent}");
     assert_eq!(sent["type"], "IMAGE");
+    // the import sizes its byte progress from EXIF, so the search must ask for it
+    assert_eq!(sent["withExif"], true, "{sent}");
 }
 
 #[test]
@@ -813,7 +821,7 @@ fn a_dot_or_dotdot_id_is_refused_without_a_request() {
 #[test]
 fn a_real_server_round_trip_when_one_is_configured() {
     let (Ok(url), Ok(key)) = (std::env::var("IMMICH_TEST_URL"), std::env::var("IMMICH_TEST_KEY")) else {
-        eprintln!("IMMICH_TEST_URL/IMMICH_TEST_KEY not set: skipping the live round trip");
+        lightcraft_testkit::skip!(Input, "IMMICH_TEST_URL/IMMICH_TEST_KEY not set: the live round trip");
         return;
     };
     let client = Client::new(&url, &key, Limits::default()).unwrap();

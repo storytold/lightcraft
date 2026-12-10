@@ -722,6 +722,14 @@ struct Closing<'a> {
     picked: Option<usize>,
 }
 
+/// Stop the Immich dialog's own active import without closing it: no new transfers start, and
+/// the downloads that already finished still join the library. `false` when the dialog does not
+/// own an active import (an automation run is not its to stop).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn cancel_immich_import(app: &mut LightcraftApp) -> bool {
+    crate::immich::cancel_owned_import(app)
+}
+
 /// Applies a pass's input to the open dialog — a backdrop click, Esc, Return or the footer — and
 /// leaves `app.ui.dialog` as it ends: closed, or the draft the body wrote. A dialog opened from
 /// inside this one keeps its place.
@@ -770,6 +778,13 @@ fn settle_dialog(app: &mut LightcraftApp, ctx: &egui::Context, mut dlg: Dialog, 
     }
     if confirm {
         close |= confirmed(app, ctx, &mut dlg);
+    }
+    // The Immich footer's Cancel (like Esc or the backdrop) must not throw away downloads that
+    // are still joining the library: stop the run and keep the dialog until it finishes.
+    #[cfg(not(target_arch = "wasm32"))]
+    if close && matches!(dlg, Dialog::Immich { .. }) && cancel_immich_import(app) {
+        close = false;
+        ctx.request_repaint();
     }
     // a dialog opened from inside this one (a button in Settings that shows a licence) takes its place
     if app.ui.dialog.as_ref().is_some_and(|now| *now != *at_start) {
@@ -846,7 +861,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::Rename { .. } => "Rename Photos",
         Dialog::Import { .. } => "Import Photos",
         #[cfg(not(target_arch = "wasm32"))]
-        Dialog::Immich { .. } => "Import from Immich",
+        Dialog::Immich { .. } => "Import from Photo Server",
         Dialog::LightroomResult { .. } => "Lightroom Catalog Import",
         Dialog::LabelNames { .. } => "Edit Color Label Names",
         Dialog::CaptureTime { .. } => "Edit Capture Time",

@@ -87,11 +87,14 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let mut rows: Vec<(&'static Bindable, Option<String>)> = shortcuts::bindable()
         .iter()
         .map(|b| (b, shortcuts::binding(&app.ui.settings.keymap, b.id, b.default).map(str::to_string)))
-        .filter(|(b, sc)| show_all || sc.is_some() || app.recording_shortcut.as_deref() == Some(b.id))
+        // A search is for finding a command, bound or not; the checkbox only limits the
+        // unfiltered list. Without this an exact search misses every unbound command.
+        .filter(|(b, sc)| !needle.is_empty() || show_all || sc.is_some() || app.recording_shortcut.as_deref() == Some(b.id))
         .filter(|(b, sc)| {
             needle.is_empty()
                 || crate::i18n::tr(b.label).to_lowercase().contains(&needle)
                 || b.id.to_lowercase().contains(&needle)
+                || shortcuts::search_aliases(b.id).iter().any(|alias| alias.to_lowercase().contains(&needle))
                 || sc.as_deref().is_some_and(|sc| sc.to_lowercase().contains(&needle) || menu_text(sc, mac).to_lowercase().contains(&needle))
         })
         .collect();

@@ -125,27 +125,41 @@ fn unsaved_message(n: usize, e: &str) -> String {
 /// can be cancelled (an import, an export…) are asked about first; then changes that couldn't be
 /// written are retried — the log, then a snapshot of everything in memory.
 pub fn may_close(app: &mut LightcraftApp) -> bool {
+    // Once Quit Anyway accepted the task warning it stays accepted until the prompt is cancelled:
+    // the host keeps reporting the close request for a few frames while the window goes away.
+    may_close_with(app, !app.quit_tasks_confirmed)
+}
+
+/// The task warning was accepted with Quit Anyway: do not ask about those tasks again, but still
+/// check what could not be written to disk.
+fn may_close_after_tasks(app: &mut LightcraftApp) -> bool {
+    may_close_with(app, false)
+}
+
+fn may_close_with(app: &mut LightcraftApp, check_tasks: bool) -> bool {
     if app.quit_confirmed {
         return true;
     }
-    // before the library is touched: a Cancel here keeps working with it
-    let running = app.session.activity.running_cancellable();
-    let mut names = running.iter().map(|t| crate::i18n::tr(&t.label)).collect::<Vec<_>>();
-    // an import handed its files this tick (files that waited for a library, #2779) is listed only
-    // from its first tick on, and files still waiting will be imported too
-    let unlisted = app.import.as_ref().is_some_and(|t| !t.listed()) || !app.waiting_import.files.is_empty();
-    if unlisted && !running.iter().any(|t| t.kind == "import") {
-        names.push(crate::i18n::tr("Importing"));
-    }
-    // A cancelled Immich run is off the activity list before its last poll sets `finished`; the
-    // downloads it already finished still have to join the library, so quitting waits for it.
-    #[cfg(not(target_arch = "wasm32"))]
-    if names.is_empty() && app.session.immich_import.as_ref().is_some_and(|j| j.finished.is_none()) {
-        names.push(crate::i18n::tr("Importing from Immich"));
-    }
-    if !names.is_empty() {
-        app.quit_prompt = Some(QuitPrompt::Tasks(tasks_message(names.len(), &names.join(", "))));
-        return false;
+    if check_tasks {
+        // before the library is touched: a Cancel here keeps working with it
+        let running = app.session.activity.running_cancellable();
+        let mut names = running.iter().map(|t| crate::i18n::tr(&t.label)).collect::<Vec<_>>();
+        // an import handed its files this tick (files that waited for a library, #2779) is listed only
+        // from its first tick on, and files still waiting will be imported too
+        let unlisted = app.import.as_ref().is_some_and(|t| !t.listed()) || !app.waiting_import.files.is_empty();
+        if unlisted && !running.iter().any(|t| t.kind == "import") {
+            names.push(crate::i18n::tr("Importing"));
+        }
+        // A cancelled Immich run is off the activity list before its last poll sets `finished`; the
+        // downloads it already finished still have to join the library, so quitting waits for it.
+        #[cfg(not(target_arch = "wasm32"))]
+        if names.is_empty() && app.session.immich_import.as_ref().is_some_and(|j| j.finished.is_none()) {
+            names.push(crate::i18n::tr("Importing from Photo Server"));
+        }
+        if !names.is_empty() {
+            app.quit_prompt = Some(QuitPrompt::Tasks(tasks_message(names.len(), &names.join(", "))));
+            return false;
+        }
     }
     // what the catalog log's thread was handed is written first, and what it holds read now: a
     // change it accepted but hasn't written yet must not pass for saved (review of #3557)
@@ -632,6 +646,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         };
         app.quit_prompt = None;
         if buttons.get(i).is_some_and(|(_, _, choice)| *choice == Choice::QuitAnyway) {
+            app.quit_tasks_confirmed = true;
             app.session.activity.cancel_all();
             // files waiting for an import, and one handed its files but not started, are given up
             // too, or `may_close` would ask about them again
@@ -639,10 +654,12 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             if app.import.as_ref().is_some_and(|t| !t.listed()) {
                 app.import = None;
             }
-            // unsaved changes still get their own question
-            if may_close(app) {
+            // unsaved changes still get their own question; the task warning was just accepted
+            if may_close_after_tasks(app) {
                 app.ui.quit = true;
             }
+        } else {
+            app.quit_tasks_confirmed = false;
         }
         return;
     }
@@ -664,7 +681,9 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 // focus to the safe Cancel/OK choice.
                 app.notice_input.reset_to(None);
                 clear_prompt_focus(ctx);
-                if may_close(app) {
+                // a task warning accepted earlier in this quit sequence stays accepted
+                let accepted = app.quit_tasks_confirmed;
+                if may_close_with(app, !accepted) {
                     app.ui.quit = true;
                 }
             }
@@ -673,7 +692,10 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 app.quit_confirmed = true;
                 app.ui.quit = true;
             }
-            Some(Choice::Cancel | Choice::Ok | Choice::Settings) | None => app.quit_prompt = None,
+            Some(Choice::Cancel | Choice::Ok | Choice::Settings) | None => {
+                app.quit_tasks_confirmed = false;
+                app.quit_prompt = None;
+            }
         }
         return;
     }
@@ -704,6 +726,36 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::{PromptKey, gpu_notice, prepare_ui_pass, prompt_allows_event, prompt_key};
+
+    /// A cancelled Immich run stays unfinished until its last poll. Quit Anyway must not meet the
+    /// same warning again on the close-request frames that follow the accepted task warning.
+    #[test]
+    fn quit_anyway_does_not_ask_twice_about_a_cancelled_immich_import() {
+        let lib = std::env::temp_dir().join(format!("lightcraft-notices-quit-immich-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&lib);
+        std::fs::create_dir_all(&lib).unwrap();
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        session.immich_store = Some(lib.join("immich.json"));
+        session.open_library(&lib, false).unwrap();
+        session.execute("immich.servers", &serde_json::json!({"add": {"url": "http://127.0.0.1:1", "apiKey": "k", "name": "Home"}})).unwrap();
+        session.execute("immich.import", &serde_json::json!({"server": "Home", "ids": ["a1"], "background": true})).unwrap();
+        session.cancel_immich_import();
+        assert!(session.immich_import.as_ref().is_some_and(|j| j.finished.is_none()));
+        let mut app = crate::LightcraftApp::new(session, crate::Services::default());
+        let ctx = egui::Context::default();
+        app.install_framework(&ctx);
+        assert!(!super::may_close(&mut app));
+        assert!(matches!(app.quit_prompt, Some(crate::QuitPrompt::Tasks(_))));
+        // the prompt's first button: Quit Anyway
+        app.notice_input.activate = Some(0);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| super::show(&mut app, ui.ctx()));
+        out.textures_delta.clear();
+        assert!(app.quit_tasks_confirmed);
+        assert!(app.ui.quit, "the accepted task warning reaches the unsaved-data check and quits");
+        assert!(super::may_close(&mut app), "a following close-request frame keeps the accepted warning");
+        assert!(app.quit_prompt.is_none());
+        let _ = std::fs::remove_dir_all(&lib);
+    }
 
     /// A library switch between `logic` and drawing leaves the previous library's low-disk notice queued for
     /// that frame: it is not drawn, nor answered (CodeRabbit on #3577).

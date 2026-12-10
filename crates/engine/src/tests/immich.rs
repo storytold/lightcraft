@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -31,34 +32,115 @@ struct Captured {
     body: Vec<u8>,
 }
 
-/// Serve `replies`, one per connection, capturing each request. The thread exits after that many
-/// connections, so the join at the end of a test cannot hang.
-fn start(replies: Vec<Reply>) -> (String, Arc<Mutex<Vec<Captured>>>, std::thread::JoinHandle<()>) {
+struct MockServer {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MockServer {
+    fn join(mut self) -> std::thread::Result<()> {
+        self.stop.store(true, Ordering::Relaxed);
+        self.handle.take().unwrap().join()
+    }
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Serve `replies`, one per connection, capturing each request. Joining or dropping the server
+/// stops it; if any expected requests never arrived, the join reports the missing count.
+fn start(replies: Vec<Reply>) -> (String, Arc<Mutex<Vec<Captured>>>, MockServer) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{listener_addr}", listener_addr = listener.local_addr().unwrap());
     let total = replies.len();
     let queue = Arc::new(Mutex::new(VecDeque::from(replies)));
     let seen: Arc<Mutex<Vec<Captured>>> = Arc::new(Mutex::new(Vec::new()));
-    let (q, s) = (queue.clone(), seen.clone());
+    let stop = Arc::new(AtomicBool::new(false));
+    let (q, s, done_stop) = (queue.clone(), seen.clone(), stop.clone());
     let handle = std::thread::spawn(move || {
         let mut done = 0;
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { break };
-            if let Some(c) = read_request(&mut stream) {
-                // captured before the reply is written: the client cannot finish the call
-                // before the capture is visible to the test (a large body may block the write)
-                s.lock().unwrap_or_else(|e| e.into_inner()).push(c);
-                if let Some(r) = q.lock().unwrap_or_else(|e| e.into_inner()).pop_front() {
-                    write_reply(&mut stream, &r);
-                }
-            }
-            done += 1;
-            if done >= total {
+        while done < total {
+            if done_stop.load(Ordering::Relaxed) {
                 break;
+            }
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    // macOS accepts the listener's O_NONBLOCK mode onto the connection. Restore
+                    // blocking I/O for the request, with finite timeouts so a stalled client
+                    // cannot hang the mock or its drop.
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+                    stream.set_write_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+                    if let Some(c) = read_request(&mut stream) {
+                        // captured before the reply is written: the client cannot finish the call
+                        // before the capture is visible to the test (a large body may block the write)
+                        s.lock().unwrap_or_else(|e| e.into_inner()).push(c);
+                        if let Some(r) = q.lock().unwrap_or_else(|e| e.into_inner()).pop_front() {
+                            write_reply(&mut stream, &r);
+                        }
+                    }
+                    done += 1;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(_) => break,
+            }
+        }
+        assert_eq!(done, total, "expected {total} requests, observed {done}");
+    });
+    (base, seen, MockServer { stop, handle: Some(handle) })
+}
+
+/// Serve replies by request path, in whatever order the client asks, for at most `max`
+/// connections. For flows whose request order is not the contract (the import preflight may
+/// look up every asset before downloading any). `join`/drop stops it early; the test asserts
+/// which requests arrived.
+fn start_routes(max: usize, route: impl Fn(&str) -> Option<Reply> + Send + Sync + 'static) -> (String, Arc<Mutex<Vec<Captured>>>, MockServer) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let seen: Arc<Mutex<Vec<Captured>>> = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (s, done_stop) = (seen.clone(), stop.clone());
+    let handle = std::thread::spawn(move || {
+        let mut done = 0;
+        while done < max {
+            if done_stop.load(Ordering::Relaxed) {
+                break;
+            }
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    // macOS accepts the listener's O_NONBLOCK mode onto the connection. Restore
+                    // blocking I/O for the request, with finite timeouts so a stalled client
+                    // cannot hang the mock or its drop.
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+                    stream.set_write_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+                    if let Some(c) = read_request(&mut stream) {
+                        let path = c.path.clone();
+                        s.lock().unwrap_or_else(|e| e.into_inner()).push(c);
+                        if let Some(r) = route(&path) {
+                            write_reply(&mut stream, &r);
+                        }
+                    }
+                    done += 1;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(_) => break,
             }
         }
     });
-    (base, seen, handle)
+    (base, seen, MockServer { stop, handle: Some(handle) })
 }
 
 fn read_request(stream: &mut TcpStream) -> Option<Captured> {
@@ -143,6 +225,14 @@ fn the_mock_captures_a_request_before_a_slow_response_can_block() {
     assert_eq!(seen.lock().unwrap_or_else(|e| e.into_inner()).len(), 1, "the request was captured before the reply");
     drop(stream);
     h.join().unwrap();
+}
+
+#[test]
+fn the_mock_reports_a_missing_request_instead_of_waiting_for_it() {
+    let (_base, _seen, server) = start(vec![reply_json(200, "{}"), reply_json(200, "{}")]);
+    let panic = server.join().expect_err("a missing request must fail the join");
+    let message = panic.downcast_ref::<String>().map(String::as_str).or_else(|| panic.downcast_ref::<&str>().copied()).unwrap_or_default();
+    assert!(message.contains("expected 2 requests, observed 0"), "{message}");
 }
 
 #[test]
@@ -326,8 +416,8 @@ fn import_downloads_then_runs_the_library_import_pipeline() {
     let lib = temp_dir("imp");
     let (base, seen, h) = start(vec![
         reply_json(200, r#"{"id":"a1","checksum":"c1","originalFileName":"IMG_1.JPG"}"#),
-        reply_bytes(200, "image/png", png(1)),
         reply_json(200, r#"{"id":"a2","checksum":"c2","originalFileName":"sub/IMG 2.JPG"}"#),
+        reply_bytes(200, "image/png", png(1)),
         reply_bytes(200, "image/png", png(2)),
     ]);
     let mut s = Session::new().with_fs();
@@ -361,9 +451,9 @@ fn import_downloads_then_runs_the_library_import_pipeline() {
     // one undo step for the whole import, like any other import
     s.execute("edit.undo", &Value::Null).unwrap();
     assert_eq!(s.catalog.len(), 0);
-    // every id was looked up and downloaded, by its own path
+    // every id's metadata is read before any original downloads, by its own path
     let paths: Vec<&str> = got.iter().map(|c| c.path.as_str()).collect();
-    assert_eq!(paths, vec!["/api/assets/a1", "/api/assets/a1/original", "/api/assets/a2", "/api/assets/a2/original"]);
+    assert_eq!(paths, vec!["/api/assets/a1", "/api/assets/a2", "/api/assets/a1/original", "/api/assets/a2/original"]);
     let _ = std::fs::remove_dir_all(&lib);
 }
 
@@ -380,10 +470,14 @@ fn a_background_import_registers_an_activity_row_and_releases_it() {
     add_server(&mut s, &base);
     let r = s.execute("immich.import", &json!({"server": "Home", "ids": ["a1"], "background": true})).unwrap();
     assert_eq!(r["importing"], 1, "{r}");
+    let job_id = r["jobId"].as_u64().unwrap_or_else(|| panic!("the background response names its job: {r}"));
+    assert_eq!(s.immich_import.as_ref().map(|j| j.id), Some(job_id), "the id is the job's stable identity");
     let rows: Vec<_> = s.activity.list().into_iter().filter(|t| t.kind == "import").collect();
     assert_eq!(rows.len(), 1, "one activity row while the import runs: {:?}", s.activity.list());
-    assert_eq!(rows[0].label, "Importing from Immich");
-    assert_eq!(rows[0].total, 1);
+    assert_eq!(rows[0].label, "Importing from Photo Server");
+    assert_eq!(rows[0].unit, crate::activity::Unit::Bytes);
+    // this fixture's server omits EXIF, so the whole-run total is indeterminate
+    assert_eq!(rows[0].total, 0);
     assert!(rows[0].cancellable, "the row can be cancelled (its ✕ sets the client's flag)");
     // poll the run to completion, then the row must be gone
     for _ in 0..1000 {
@@ -394,8 +488,187 @@ fn a_background_import_registers_an_activity_row_and_releases_it() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert!(s.immich_import.as_ref().is_some_and(|j| j.finished.is_some()), "the import finished");
+    assert_eq!(s.immich_import.as_ref().map(|j| j.id), Some(job_id), "finish drops the activity row, not the job's identity");
     assert!(!s.activity.list().iter().any(|t| t.kind == "import"), "the row is released at the end: {:?}", s.activity.list());
     assert_eq!(s.catalog.len(), 1);
+    h.join().unwrap();
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+#[test]
+fn an_import_rejects_non_images_before_any_download() {
+    let lib = temp_dir("imgonly");
+    let image = png(11);
+    let movie = b"not really a movie".to_vec();
+    let (base, seen, h) = start_routes(8, {
+        let image = image.clone();
+        let movie = movie.clone();
+        move |path| match path {
+            "/api/assets/a1" => Some(reply_json(
+                200,
+                r#"{"id":"a1","checksum":"c1","originalFileName":"IMG_1.JPG","type":"IMAGE","exifInfo":{"fileSizeInByte":123}}"#,
+            )),
+            "/api/assets/v1" => {
+                Some(reply_json(200, r#"{"id":"v1","checksum":"c2","originalFileName":"MOV.MP4","type":"VIDEO","exifInfo":{"fileSizeInByte":18}}"#))
+            }
+            "/api/assets/a1/original" => Some(reply_bytes(200, "image/png", image.clone())),
+            "/api/assets/v1/original" => Some(reply_bytes(200, "video/mp4", movie.clone())),
+            _ => None,
+        }
+    });
+    let mut s = Session::new().with_fs();
+    s.immich_store = Some(lib.join("immich.json"));
+    s.open_library(&lib, false).unwrap();
+    add_server(&mut s, &base);
+    let r = s.execute("immich.import", &json!({"server": "Home", "ids": ["a1", "v1"]})).unwrap();
+    let got = take(&seen);
+    h.join().unwrap();
+    assert_eq!(r["report"]["imported"].as_array().map(Vec::len), Some(1), "{r}");
+    let failed = r["failed"].as_array().cloned().unwrap_or_default();
+    assert_eq!(failed.len(), 1, "{r}");
+    assert_eq!(failed[0]["id"], "v1", "{r}");
+    assert!(failed[0]["error"].as_str().is_some_and(|e| e.contains("image")), "{r}");
+    let paths: Vec<&str> = got.iter().map(|c| c.path.as_str()).collect();
+    assert!(paths.contains(&"/api/assets/v1"), "the movie's metadata is checked: {paths:?}");
+    assert!(!paths.contains(&"/api/assets/v1/original"), "a non-image is never downloaded: {paths:?}");
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+#[test]
+fn browse_admits_only_images() {
+    let (base, seen, h) = start(vec![reply_json(
+        200,
+        r#"{"assets":{"total":2,"count":2,"items":[{"id":"a1","checksum":"c1","originalFileName":"IMG.JPG","type":"IMAGE"},{"id":"v1","checksum":"c2","originalFileName":"MOV.MP4","type":"VIDEO"}],"nextPage":null}}"#,
+    )]);
+    let mut s = Session::new().with_fs();
+    s.immich_store = Some(temp_dir("browseimg").join("immich.json"));
+    add_server(&mut s, &base);
+    let r = s.execute("immich.browse", &json!({"server": "Home"})).unwrap();
+    let got = take(&seen);
+    h.join().unwrap();
+    let ids: Vec<&str> = r["assets"].as_array().into_iter().flatten().filter_map(|a| a["id"].as_str()).collect();
+    assert_eq!(ids, vec!["a1"], "{r}");
+    let sent: Value = serde_json::from_slice(&got[0].body).unwrap();
+    assert_eq!(sent["type"], "IMAGE", "{sent}");
+    assert_eq!(sent["withExif"], true, "{sent}");
+}
+
+#[test]
+fn a_background_import_reports_whole_run_bytes() {
+    use std::time::Duration;
+    let lib = temp_dir("impbytes");
+    let payload = png(3);
+    let size = payload.len() as u64;
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let route_release = release_rx.clone();
+    let (base, _seen, h) = start_routes(8, {
+        let payload = payload.clone();
+        move |path| match path {
+            "/api/assets/a1" => Some(reply_json(
+                200,
+                &format!(r#"{{"id":"a1","checksum":"c1","originalFileName":"IMG_1.JPG","type":"IMAGE","exifInfo":{{"fileSizeInByte":{size}}}}}"#),
+            )),
+            "/api/assets/a1/original" => {
+                let _ = route_release.lock().unwrap_or_else(|e| e.into_inner()).recv_timeout(Duration::from_secs(20));
+                Some(reply_bytes(200, "image/png", payload.clone()))
+            }
+            _ => None,
+        }
+    });
+    let mut s = Session::new().with_fs();
+    s.immich_store = Some(lib.join("immich.json"));
+    s.open_library(&lib, false).unwrap();
+    add_server(&mut s, &base);
+    let r = s.execute("immich.import", &json!({"server": "Home", "ids": ["a1"], "background": true})).unwrap();
+    assert_eq!(r["importing"], 1, "{r}");
+    let mut planned = false;
+    for _ in 0..200 {
+        s.poll_immich_import();
+        if let Some(row) = s.activity.list().into_iter().find(|t| t.kind == "import")
+            && row.unit == crate::activity::Unit::Bytes
+            && row.total == size
+        {
+            planned = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = release_tx.send(());
+    assert!(planned, "the row plans the whole run in bytes: {:?}", s.activity.list());
+    for _ in 0..1000 {
+        s.poll_immich_import();
+        if s.immich_import.as_ref().is_some_and(|j| j.finished.is_some()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(s.immich_import.as_ref().is_some_and(|j| j.finished.is_some()), "the import finished");
+    h.join().unwrap();
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+#[test]
+fn a_background_import_with_an_unknown_size_keeps_the_byte_total_indeterminate() {
+    use std::time::Duration;
+    let lib = temp_dir("impbytesunknown");
+    let payload = png(4);
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let route_release = release_rx.clone();
+    let (base, seen, h) = start_routes(8, {
+        let payload = payload.clone();
+        move |path| match path {
+            "/api/assets/a1" => Some(reply_json(
+                200,
+                &format!(
+                    r#"{{"id":"a1","checksum":"c1","originalFileName":"IMG_1.JPG","type":"IMAGE","exifInfo":{{"fileSizeInByte":{}}}}}"#,
+                    payload.len()
+                ),
+            )),
+            // an older server (or one with no EXIF) does not say how big the file is
+            "/api/assets/a2" => Some(reply_json(200, r#"{"id":"a2","checksum":"c2","originalFileName":"IMG_2.JPG","type":"IMAGE"}"#)),
+            "/api/assets/a1/original" | "/api/assets/a2/original" => {
+                let _ = route_release.lock().unwrap_or_else(|e| e.into_inner()).recv_timeout(Duration::from_secs(20));
+                Some(reply_bytes(200, "image/png", payload.clone()))
+            }
+            _ => None,
+        }
+    });
+    let mut s = Session::new().with_fs();
+    s.immich_store = Some(lib.join("immich.json"));
+    s.open_library(&lib, false).unwrap();
+    add_server(&mut s, &base);
+    let r = s.execute("immich.import", &json!({"server": "Home", "ids": ["a1", "a2"], "background": true})).unwrap();
+    assert_eq!(r["importing"], 2, "{r}");
+    let mut downloading = false;
+    for _ in 0..200 {
+        s.poll_immich_import();
+        let started = {
+            let paths = seen.lock().unwrap_or_else(|e| e.into_inner());
+            paths.iter().any(|c| c.path == "/api/assets/a1/original")
+        };
+        if started {
+            downloading = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(downloading, "the first original was requested");
+    s.poll_immich_import();
+    let row = s.activity.list().into_iter().find(|t| t.kind == "import").expect("the import's activity row");
+    let _ = release_tx.send(());
+    let _ = release_tx.send(());
+    assert_eq!(row.unit, crate::activity::Unit::Bytes, "the row is byte-based: {row:?}");
+    assert_eq!(row.total, 0, "one unknown size makes the whole-run total indeterminate: {row:?}");
+    for _ in 0..1000 {
+        s.poll_immich_import();
+        if s.immich_import.as_ref().is_some_and(|j| j.finished.is_some()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(s.immich_import.as_ref().is_some_and(|j| j.finished.is_some()), "the import finished");
     h.join().unwrap();
     let _ = std::fs::remove_dir_all(&lib);
 }
@@ -449,6 +722,143 @@ fn a_cancelled_run_still_imports_what_was_downloaded() {
     assert_eq!(s.immich_import.as_ref().and_then(|j| j.finished.as_ref()).and_then(|f| f.get("error")), None, "{finished}");
     h.join().unwrap();
     let _ = std::fs::remove_dir_all(&lib);
+}
+
+#[test]
+fn restoring_a_trashed_immich_photo_keeps_a_library_copy_when_its_original_is_gone() {
+    // The download is staged in temp, so restoring a trashed content match must not relink the
+    // photo to that path: both import paths remove staging as soon as the import ends.
+    for background in [false, true] {
+        let lib = temp_dir(if background { "imprestore-bg" } else { "imprestore-sync" });
+        let src = temp_dir(if background { "imprestore-bg-src" } else { "imprestore-sync-src" });
+        let bytes = png(31);
+        let original = src.join("IMG_RESTORE.png");
+        std::fs::write(&original, &bytes).unwrap();
+        let mut s = Session::new().with_fs();
+        s.immich_store = Some(lib.join("immich.json"));
+        s.open_library(&lib, false).unwrap();
+        let imported = s.execute("library.import", &json!({"paths": [original.to_string_lossy()]})).unwrap();
+        let id = imported["imported"][0].as_u64().unwrap();
+        s.execute("photo.delete", &json!({"ids": [id]})).unwrap();
+        std::fs::remove_file(&original).unwrap();
+        assert!(!original.exists(), "the trashed photo's original is gone");
+
+        let (base, _seen, h) = start(vec![
+            reply_json(200, r#"{"id":"a1","checksum":"c1","originalFileName":"IMG_RESTORE.png"}"#),
+            reply_bytes(200, "image/png", bytes.clone()),
+        ]);
+        add_server(&mut s, &base);
+        let r = s.execute("immich.import", &json!({"server": "Home", "ids": ["a1"], "background": background})).unwrap();
+        let report = if background {
+            assert_eq!(r["importing"], 1, "{r}");
+            wait_for_import(&mut s)["report"].clone()
+        } else {
+            r["report"].clone()
+        };
+        assert_eq!(report["restored"], json!([id]), "{report}");
+        let photo = s.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap();
+        assert!(!photo.deleted, "the photo is restored");
+        let lightcraft_catalog::Source::File { path } = &photo.source else {
+            panic!("restored photo has no file: {photo:?}");
+        };
+        let path = std::path::PathBuf::from(path);
+        assert!(path.starts_with(lib.join("Originals")), "relinked outside the library: {}", path.display());
+        assert!(path.is_file(), "the relinked library copy exists: {}", path.display());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "the durable copy holds the downloaded bytes");
+        h.join().unwrap();
+        let _ = std::fs::remove_dir_all(&lib);
+        let _ = std::fs::remove_dir_all(&src);
+    }
+}
+
+#[test]
+fn restoring_a_missing_original_from_two_identical_assets_restores_once_to_a_library_copy() {
+    // Both downloads have the same bytes. The first makes the durable copy; the second must stay
+    // a duplicate instead of relinking the record to its staging path.
+    for background in [false, true] {
+        let lib = temp_dir(if background { "imprestore-twice-bg" } else { "imprestore-twice-sync" });
+        let src = temp_dir(if background { "imprestore-twice-bg-src" } else { "imprestore-twice-sync-src" });
+        let bytes = png(32);
+        let original = src.join("IMG_TWICE.png");
+        std::fs::write(&original, &bytes).unwrap();
+        let mut s = Session::new().with_fs();
+        s.immich_store = Some(lib.join("immich.json"));
+        s.open_library(&lib, false).unwrap();
+        let imported = s.execute("library.import", &json!({"paths": [original.to_string_lossy()]})).unwrap();
+        let id = imported["imported"][0].as_u64().unwrap();
+        s.execute("photo.delete", &json!({"ids": [id]})).unwrap();
+        std::fs::remove_file(&original).unwrap();
+
+        let (base, _seen, h) = start(vec![
+            reply_json(200, r#"{"id":"a1","checksum":"c1","originalFileName":"IMG_TWICE.png"}"#),
+            reply_json(200, r#"{"id":"a2","checksum":"c2","originalFileName":"IMG_TWICE_COPY.png"}"#),
+            reply_bytes(200, "image/png", bytes.clone()),
+            reply_bytes(200, "image/png", bytes.clone()),
+        ]);
+        add_server(&mut s, &base);
+        let r = s.execute("immich.import", &json!({"server": "Home", "ids": ["a1", "a2"], "background": background})).unwrap();
+        let staging = background.then(|| s.immich_import.as_ref().unwrap().staging().to_path_buf());
+        let report = if background { wait_for_import(&mut s)["report"].clone() } else { r["report"].clone() };
+        h.join().unwrap();
+
+        assert_eq!(report["restored"], json!([id]), "{report}");
+        assert_eq!(report["imported"], json!([]), "{report}");
+        let photo = s.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap();
+        assert!(!photo.deleted);
+        let lightcraft_catalog::Source::File { path } = &photo.source else { panic!("not a file") };
+        let path = std::path::PathBuf::from(path);
+        assert!(path.starts_with(lib.join("Originals")), "relinked outside the library: {}", path.display());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        if let Some(staging) = staging {
+            assert!(!staging.exists(), "staging was not removed: {}", staging.display());
+        }
+        let _ = std::fs::remove_dir_all(&lib);
+        let _ = std::fs::remove_dir_all(&src);
+    }
+}
+
+#[test]
+fn a_failed_restore_copy_does_not_restore_to_the_staging_path() {
+    // A destination that cannot be created fails the durable copies. Neither download may then
+    // restore the record to its staging file, which the import removes on the way out.
+    for background in [false, true] {
+        let lib = temp_dir(if background { "imprestore-copyfail-bg" } else { "imprestore-copyfail-sync" });
+        let src = temp_dir(if background { "imprestore-copyfail-bg-src" } else { "imprestore-copyfail-sync-src" });
+        let bytes = png(33);
+        let original = src.join("IMG_COPYFAIL.png");
+        std::fs::write(&original, &bytes).unwrap();
+        let mut s = Session::new().with_fs();
+        s.immich_store = Some(lib.join("immich.json"));
+        s.open_library(&lib, false).unwrap();
+        let imported = s.execute("library.import", &json!({"paths": [original.to_string_lossy()]})).unwrap();
+        let id = imported["imported"][0].as_u64().unwrap();
+        s.execute("photo.delete", &json!({"ids": [id]})).unwrap();
+        std::fs::remove_file(&original).unwrap();
+        let _ = std::fs::remove_dir_all(lib.join("Originals"));
+        std::fs::write(lib.join("Originals"), b"not a folder").unwrap();
+
+        let (base, _seen, h) = start(vec![
+            reply_json(200, r#"{"id":"a1","checksum":"c1","originalFileName":"IMG_COPYFAIL.png"}"#),
+            reply_json(200, r#"{"id":"a2","checksum":"c2","originalFileName":"IMG_COPYFAIL_COPY.png"}"#),
+            reply_bytes(200, "image/png", bytes.clone()),
+            reply_bytes(200, "image/png", bytes.clone()),
+        ]);
+        add_server(&mut s, &base);
+        let r = s.execute("immich.import", &json!({"server": "Home", "ids": ["a1", "a2"], "background": background})).unwrap();
+        let staging = background.then(|| s.immich_import.as_ref().unwrap().staging().to_path_buf());
+        let report = if background { wait_for_import(&mut s)["report"].clone() } else { r["report"].clone() };
+        h.join().unwrap();
+
+        assert!(report["restored"].as_array().is_none_or(Vec::is_empty), "no restore may point at staging: {report}");
+        assert_eq!(report["failed"].as_array().map(Vec::len), Some(2), "both durable copies were attempted: {report}");
+        let photo = s.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap();
+        assert!(photo.deleted, "a failed copy must leave the photo in Recently Deleted");
+        if let Some(staging) = staging {
+            assert!(!staging.exists(), "staging was not removed: {}", staging.display());
+        }
+        let _ = std::fs::remove_dir_all(&lib);
+        let _ = std::fs::remove_dir_all(&src);
+    }
 }
 
 /// Poll a background import until it lands, then hand back its `finished` value.
@@ -509,6 +919,211 @@ fn a_background_import_joins_the_album_it_was_started_with() {
     assert_eq!(finished["report"]["imported"].as_array().map(Vec::len), Some(1), "{finished}");
     h.join().unwrap();
     let _ = std::fs::remove_dir_all(&lib);
+}
+
+#[test]
+fn an_import_targets_the_regular_album_that_is_current_when_it_starts() {
+    for background in [false, true] {
+        let lib = temp_dir(if background { "impcurrentalbum-bg" } else { "impcurrentalbum-sync" });
+        let (base, _seen, h) = start(vec![
+            reply_json(200, r#"{"id":"a1","checksum":"c1","originalFileName":"CURRENT_ALBUM.png"}"#),
+            reply_bytes(200, "image/png", png(10)),
+        ]);
+        let mut s = Session::new().with_fs();
+        s.immich_store = Some(lib.join("immich.json"));
+        s.open_library(&lib, false).unwrap();
+        add_server(&mut s, &base);
+        let album = s.execute("album.create", &json!({"name": "Trip"})).unwrap()["id"].as_u64().unwrap();
+        s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+
+        let r = s.execute("immich.import", &json!({"server": "Home", "ids": ["a1"], "background": background})).unwrap();
+        if background {
+            // the target belongs to the run, not to whichever view is open when it lands
+            s.execute("library.source", &json!({"kind": "all"})).unwrap();
+        }
+        let report = if background { wait_for_import(&mut s)["report"].clone() } else { r["report"].clone() };
+        h.join().unwrap();
+
+        assert_eq!(report["album"].as_u64(), Some(album), "{report}");
+        let photo = report["imported"][0].as_u64().expect("the photo was imported");
+        assert!(s.catalog.album(lightcraft_catalog::AlbumId(album)).unwrap().photos.contains(&lightcraft_catalog::PhotoId(photo)), "{report}");
+        let _ = std::fs::remove_dir_all(&lib);
+    }
+}
+
+#[test]
+fn an_import_targets_the_browsed_folder_it_started_in() {
+    for background in [false, true] {
+        let lib = temp_dir(if background { "impcurrentfolder-bg-lib" } else { "impcurrentfolder-sync-lib" });
+        let folder = temp_dir(if background { "impcurrentfolder-bg-src" } else { "impcurrentfolder-sync-src" });
+        std::fs::create_dir_all(&folder).unwrap();
+        let (base, _seen, h) = start(vec![
+            reply_json(200, r#"{"id":"a1","checksum":"c1","originalFileName":"CURRENT_FOLDER.png"}"#),
+            reply_bytes(200, "image/png", png(11)),
+        ]);
+        let mut s = Session::new().with_fs();
+        s.immich_store = Some(lib.join("immich.json"));
+        s.open_library(&lib, false).unwrap();
+        add_server(&mut s, &base);
+        s.execute("library.browse", &json!({"path": folder.to_string_lossy()})).unwrap();
+
+        let r = s.execute("immich.import", &json!({"server": "Home", "ids": ["a1"], "background": background})).unwrap();
+        if background {
+            s.execute("library.source", &json!({"kind": "all"})).unwrap();
+        }
+        let report = if background { wait_for_import(&mut s)["report"].clone() } else { r["report"].clone() };
+        h.join().unwrap();
+
+        let photo = report["imported"][0].as_u64().expect("the photo was imported");
+        match &s.catalog.photo(lightcraft_catalog::PhotoId(photo)).unwrap().source {
+            lightcraft_catalog::Source::File { path } => {
+                assert_eq!(std::path::Path::new(path), folder.join("CURRENT_FOLDER.png"), "{report}")
+            }
+            other => panic!("unexpected source: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&lib);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+}
+
+#[test]
+fn an_import_targets_the_library_folder_it_started_in() {
+    for background in [false, true] {
+        let lib = temp_dir(if background { "implibfolder-bg-lib" } else { "implibfolder-sync-lib" });
+        let folder = temp_dir(if background { "implibfolder-bg-dest" } else { "implibfolder-sync-dest" });
+        let src = temp_dir(if background { "implibfolder-bg-src" } else { "implibfolder-sync-src" });
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("SEED.png"), png(3)).unwrap();
+        let (base, _seen, h) = start(vec![
+            reply_json(200, r#"{"id":"a1","checksum":"c1","originalFileName":"LIBRARY_FOLDER.png"}"#),
+            reply_bytes(200, "image/png", png(12)),
+        ]);
+        let mut s = Session::new().with_fs();
+        s.immich_store = Some(lib.join("immich.json"));
+        s.open_library(&lib, false).unwrap();
+        add_server(&mut s, &base);
+        s.execute(
+            "library.import",
+            &json!({"paths": [src.join("SEED.png").to_string_lossy()], "mode": "copy", "destination": folder.to_string_lossy(), "organize": "flat"}),
+        )
+        .unwrap();
+        s.execute("library.source", &json!({"kind": "libraryFolder", "path": folder.to_string_lossy()})).unwrap();
+
+        let r = s.execute("immich.import", &json!({"server": "Home", "ids": ["a1"], "background": background})).unwrap();
+        if background {
+            s.execute("library.source", &json!({"kind": "all"})).unwrap();
+        }
+        let report = if background { wait_for_import(&mut s)["report"].clone() } else { r["report"].clone() };
+        h.join().unwrap();
+
+        let photo = report["imported"][0].as_u64().expect("the photo was imported");
+        match &s.catalog.photo(lightcraft_catalog::PhotoId(photo)).unwrap().source {
+            lightcraft_catalog::Source::File { path } => {
+                let path = std::path::Path::new(path);
+                assert!(path.starts_with(&folder), "the copy stayed in the library folder: {path:?}");
+                assert!(!path.starts_with(lib.join("Originals")), "not the default destination: {path:?}");
+            }
+            other => panic!("unexpected source: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&lib);
+        let _ = std::fs::remove_dir_all(&folder);
+        let _ = std::fs::remove_dir_all(&src);
+    }
+}
+
+#[test]
+fn an_explicit_destination_imports_without_an_open_library() {
+    for background in [false, true] {
+        let root = temp_dir(if background { "impnolib-bg" } else { "impnolib-sync" });
+        let dest = root.join("destination");
+        std::fs::create_dir_all(&dest).unwrap();
+        let name = format!("NO_LIBRARY_{}.png", background as u8);
+        let (base, _seen, h) = start(vec![
+            reply_json(200, &format!(r#"{{"id":"a1","checksum":"c1","originalFileName":"{name}","type":"IMAGE"}}"#)),
+            reply_bytes(200, "image/png", png(21)),
+        ]);
+        let mut s = Session::new().with_fs();
+        s.immich_store = Some(root.join("immich.json"));
+        add_server(&mut s, &base);
+
+        let response = s.execute(
+            "immich.import",
+            &json!({"server": "Home", "ids": ["a1"], "background": background, "destination": dest.to_string_lossy(), "organize": "flat"}),
+        );
+        assert!(response.is_ok(), "an explicit destination must not require an open library: {response:?}");
+        let response = response.unwrap();
+        let report = if background {
+            assert_eq!(response["importing"], 1, "{response}");
+            let finished = wait_for_import(&mut s);
+            assert!(finished.get("error").is_none(), "{finished}");
+            finished["report"].clone()
+        } else {
+            response["report"].clone()
+        };
+
+        assert_eq!(report["imported"].as_array().map(Vec::len), Some(1), "{report}");
+        let photo = lightcraft_catalog::PhotoId(report["imported"][0].as_u64().expect("the imported id"));
+        match &s.catalog.photo(photo).expect("the catalog record").source {
+            lightcraft_catalog::Source::File { path } => {
+                assert_eq!(std::path::Path::new(path), dest.join(&name), "{report}");
+                assert!(std::path::Path::new(path).is_file(), "the imported file exists: {path}");
+            }
+            other => panic!("unexpected source: {other:?}"),
+        }
+        h.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
+fn an_import_destination_that_contains_temp_does_not_delete_the_imported_file() {
+    for background in [false, true] {
+        let lib = temp_dir(if background { "impdesttemp-bg-lib" } else { "impdesttemp-sync-lib" });
+        let destination = std::env::temp_dir();
+        let name = format!("LC_IMMICH_DEST_{}_{}.png", std::process::id(), background as u8);
+        let expected = destination.join(&name);
+        let _ = std::fs::remove_file(&expected);
+        let (base, _seen, h) = start(vec![
+            reply_json(200, &format!(r#"{{"id":"a1","checksum":"c1","originalFileName":"{name}","type":"IMAGE"}}"#)),
+            reply_bytes(200, "image/png", png(22)),
+        ]);
+        let mut s = Session::new().with_fs();
+        s.immich_store = Some(lib.join("immich.json"));
+        s.open_library(&lib, false).unwrap();
+        add_server(&mut s, &base);
+
+        let response = s.execute(
+            "immich.import",
+            &json!({"server": "Home", "ids": ["a1"], "background": background, "destination": destination.to_string_lossy(), "organize": "flat"}),
+        );
+        assert!(response.is_ok(), "the import starts: {response:?}");
+        let response = response.unwrap();
+        let staging = if background {
+            assert_eq!(response["importing"], 1, "{response}");
+            Some(s.immich_import.as_ref().expect("the background job").staging().to_path_buf())
+        } else {
+            None
+        };
+        let finished = if background { wait_for_import(&mut s) } else { Value::Null };
+        let report = if background { finished["report"].clone() } else { response["report"].clone() };
+        h.join().unwrap();
+
+        if let Some(staging) = staging {
+            let (staging_key, destination_key) = (crate::import_move::compare_key(&staging), crate::import_move::compare_key(&destination));
+            assert!(!staging_key.starts_with(&destination_key), "staging {staging:?} is outside the destination {destination:?}");
+        }
+        assert_eq!(report["imported"].as_array().map(Vec::len), Some(1), "{report}");
+        let photo = lightcraft_catalog::PhotoId(report["imported"][0].as_u64().expect("the imported id"));
+        match &s.catalog.photo(photo).expect("the catalog record").source {
+            lightcraft_catalog::Source::File { path } => {
+                assert_eq!(std::path::Path::new(path), expected, "the catalog keeps the durable destination, not staging: {report}");
+                assert!(std::path::Path::new(path).is_file(), "the catalog path survives staging cleanup: {path}");
+            }
+            other => panic!("unexpected source: {other:?}"),
+        }
+        let _ = std::fs::remove_file(&expected);
+        let _ = std::fs::remove_dir_all(&lib);
+    }
 }
 
 #[test]
@@ -613,21 +1228,16 @@ fn import_is_always_a_copy_and_rejects_add() {
     let e = s.execute("immich.import", &json!({"server": "Home", "ids": ["a1"], "mode": "add"})).unwrap_err().to_string();
     assert!(e.contains("copy"), "add is refused: {e}");
     assert_eq!(s.catalog.len(), 0, "the refused import changed nothing");
-    // a copy import lands in the library, and the import's own staging folder is gone afterwards
-    let r = s.execute("immich.import", &json!({"server": "Home", "ids": ["a1"]})).unwrap();
+    // a copy import lands in the library, and this run's staging folder is gone afterwards
+    let r = s.execute("immich.import", &json!({"server": "Home", "ids": ["a1"], "background": true})).unwrap();
+    assert_eq!(r["importing"], 1, "{r}");
+    let staging = s.immich_import.as_ref().unwrap().staging().to_path_buf();
+    assert!(staging.is_dir(), "the background run created {}", staging.display());
+    let finished = wait_for_import(&mut s);
     h.join().unwrap();
-    assert_eq!(r["report"]["imported"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(finished["report"]["imported"].as_array().map(Vec::len), Some(1), "{finished}");
     assert_eq!(s.catalog.len(), 1);
-    let marker = "STAGE_ME_42.JPG";
-    let leftover = std::env::temp_dir()
-        .read_dir()
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.is_dir() && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("lightcraft-immich-")))
-        .any(|p| p.join(marker).is_file());
-    assert!(!leftover, "no staging folder still holds the imported file");
+    assert!(!staging.exists(), "this run's staging folder was removed: {}", staging.display());
     let _ = std::fs::remove_dir_all(&lib);
 }
 

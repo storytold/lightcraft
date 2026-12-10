@@ -54,6 +54,7 @@ pub struct TextField<'a> {
     label: Option<String>,
     width: Option<f32>,
     select_on_focus: bool,
+    masked: bool,
     begin_edit: bool,
     rows: Option<usize>,
 }
@@ -185,7 +186,18 @@ fn edit_menu_open(_ctx: &egui::Context, record: Option<&craft::ui::runtime::insp
 impl<'a> TextField<'a> {
     /// A one-line field (Return ends the edit) registered as `widget`.
     pub fn singleline(widget: &'a str, text: &'a mut String) -> Self {
-        TextField { widget, text, multiline: false, hint: None, label: None, width: None, select_on_focus: false, begin_edit: false, rows: None }
+        TextField {
+            widget,
+            text,
+            multiline: false,
+            hint: None,
+            label: None,
+            width: None,
+            select_on_focus: false,
+            masked: false,
+            begin_edit: false,
+            rows: None,
+        }
     }
 
     /// A multi-line field: Return starts a new line; leaving the field ends the edit.
@@ -224,6 +236,12 @@ impl<'a> TextField<'a> {
         self
     }
 
+    /// With `on`, show characters as dots and expose no value to assistive technology.
+    pub fn masked(mut self, on: bool) -> Self {
+        self.masked = on;
+        self
+    }
+
     /// Give a newly revealed value editor the focus before its first input is processed.
     pub(crate) fn begin_edit(mut self, on: bool) -> Self {
         self.begin_edit = on;
@@ -253,6 +271,9 @@ impl<'a> TextField<'a> {
             }
             if self.select_on_focus {
                 field = field.select_on_focus();
+            }
+            if self.masked {
+                field = field.masked();
             }
             // while photos are carried a right-click opens no edit menu: that is not what the person is doing
             if crate::widgets::carrying(ui.ctx()) {

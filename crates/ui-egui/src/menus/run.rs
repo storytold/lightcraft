@@ -1639,7 +1639,7 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
         #[cfg(not(target_arch = "wasm32"))]
         "file.importImmich" => crate::immich::open(app, p),
         #[cfg(target_arch = "wasm32")]
-        "file.importImmich" => Err("Import from Immich is not available in the browser build".into()),
+        "file.importImmich" => Err("Import from Photo Server is not available in the browser build".into()),
         _ => return None,
     };
     Some(r)

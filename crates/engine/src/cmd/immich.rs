@@ -48,34 +48,123 @@ fn store_path(s: &Session) -> Option<std::path::PathBuf> {
     s.immich_store.clone().or_else(|| crate::config::config_dir().map(|d| d.join("immich.json")))
 }
 
-/// The configured servers. A missing file is an empty list; an unreadable or corrupt one is
-/// reported and starts empty — the next save replaces it, and no command panics on it.
+/// Read the store for a writer. Only a missing file is an empty store: an unreadable or corrupt
+/// one must not be replaced by the next edit, because that would silently discard its servers and
+/// their keys.
+fn load_store(path: &std::path::Path) -> Result<Vec<ImmichServer>> {
+    let unreadable = |e: std::io::Error| {
+        EngineError::Other(format!("immich: could not read the settings file {}: {e}; fix or move it aside before changing servers", path.display()))
+    };
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice::<ImmichPrefs>(&bytes).map(|v| v.servers).map_err(|e| {
+            EngineError::Other(format!(
+                "immich: could not read the settings file {}: {e}; fix or move it aside before changing servers",
+                path.display()
+            ))
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(unreadable(e)),
+    }
+}
+
+/// The configured servers for the session's startup snapshot. Writers do not use this: they read
+/// the current file while holding the store lock, so a stale session cannot overwrite a newer one.
 pub fn load(s: &Session) -> Vec<ImmichServer> {
     let Some(p) = store_path(s) else {
         return Vec::new();
     };
-    match std::fs::read_to_string(&p) {
-        Ok(text) => match serde_json::from_str::<ImmichPrefs>(&text) {
-            Ok(v) => v.servers,
-            Err(e) => {
-                log::warn!("immich: the settings file {} could not be read ({e}); starting empty", p.display());
-                Vec::new()
-            }
-        },
-        Err(_) => Vec::new(),
+    match load_store(&p) {
+        Ok(servers) => servers,
+        Err(e) => {
+            log::warn!("{e}; starting this session empty");
+            Vec::new()
+        }
     }
 }
 
-/// Persist the configured servers. On Unix the file is created `0600` at birth — the temp file
-/// and the renamed result alike — so a key never exists in a mode the owner did not choose.
+/// Persist the session's configured servers. The command writers use [`update_servers`] instead;
+/// this remains for callers that only need to save an already-current session.
 pub fn save(s: &Session) -> Result<()> {
     let p = store_path(s).ok_or_else(|| EngineError::Other("immich: no per-user settings folder is available on this platform".to_string()))?;
-    if let Some(parent) = p.parent() {
+    write_servers(&p, &s.immich_servers)
+}
+
+/// Serialize the read-edit-replace of the settings file across app and CLI/MCP processes.
+fn write_servers(path: &std::path::Path, servers: &[ImmichServer]) -> Result<()> {
+    if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| EngineError::Other(format!("immich: could not create the settings folder: {e}")))?;
     }
-    let v = serde_json::to_vec_pretty(&ImmichPrefs { servers: s.immich_servers.clone() })
+    let v = serde_json::to_vec_pretty(&ImmichPrefs { servers: servers.to_vec() })
         .map_err(|e| EngineError::Other(format!("immich: could not encode the settings: {e}")))?;
-    write_private(&p, &v)
+    write_private(path, &v)
+}
+
+/// An exclusive operating-system lock on `<store filename>.lock`, held across the fresh read and
+/// the atomic replace. The lock file stays in place (unlinking it would let another process lock a
+/// different inode); the OS releases the lock when the file closes or the process ends.
+#[cfg(not(target_arch = "wasm32"))]
+struct StoreLock {
+    file: std::fs::File,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl StoreLock {
+    fn take(store: &std::path::Path) -> Result<Self> {
+        if let Some(parent) = store.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| EngineError::Other(format!("immich: could not create the settings folder: {e}")))?;
+        }
+        let name = store.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "immich.json".to_string());
+        let path = store.with_file_name(format!("{name}.lock"));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| EngineError::Other(format!("immich: could not open the settings lock {}: {e}", path.display())))?;
+        match file.try_lock() {
+            Ok(()) => Ok(StoreLock { file }),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                Err(EngineError::Other("immich: the settings are being changed by another LightCraft window; try again".to_string()))
+            }
+            Err(std::fs::TryLockError::Error(e)) => Err(EngineError::Other(format!("immich: could not lock {}: {e}", path.display()))),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn with_store_lock<T>(store: &std::path::Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let _lock = StoreLock::take(store)?;
+    f()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn with_store_lock<T>(_store: &std::path::Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    // Browser storage has no native file locks; the web host serializes its own writes.
+    f()
+}
+
+/// Apply one settings edit to the current file, not the session's possibly stale snapshot, then
+/// make that current state the session's. A failed edit or save leaves the session untouched.
+fn update_servers(s: &mut Session, edit: impl FnOnce(&mut Vec<ImmichServer>) -> Result<()>) -> Result<()> {
+    let path = store_path(s).ok_or_else(|| EngineError::Other("immich: no per-user settings folder is available on this platform".to_string()))?;
+    with_store_lock(&path, || {
+        let mut next = load_store(&path)?;
+        edit(&mut next)?;
+        let before = std::mem::replace(&mut s.immich_servers, next);
+        if let Err(e) = write_servers(&path, &s.immich_servers) {
+            s.immich_servers = before;
+            return Err(e);
+        }
+        Ok(())
+    })
 }
 
 /// Write `data` to `path` atomically (temp file in the same folder, then rename), with the file
@@ -124,6 +213,9 @@ fn write_private(path: &std::path::Path, data: &[u8]) -> Result<()> {
 /// the public fields every frame; the CLI and MCP never see this, they wait on the command.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct ImmichImportJob {
+    /// Stable identity for this run: the activity row's id, kept after [`ImmichImportJob::finish`]
+    /// drops that row so a caller can still tell which run a finished job is.
+    pub id: u64,
     /// The ids being imported.
     pub total: usize,
     /// Files whose download ended (successfully or not).
@@ -133,6 +225,13 @@ pub struct ImmichImportJob {
     /// How much of the current file has arrived, and the announced total (0 when the server did not say).
     pub file_done: u64,
     pub file_total: u64,
+    /// The whole run's byte progress. `bytes_total == 0` means the server did not size every
+    /// image, so the total is indeterminate (the activity row is still byte-based).
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    /// Bytes of files that finished downloading (the current file's partial bytes live in
+    /// `file_done`). Kept apart so the activity row can advance without double counting.
+    completed_bytes: u64,
     /// One `{id, error}` per asset the server would not give (read while running and at the end).
     pub failed: Vec<Value>,
     /// `None` while it runs; at the end, `{report, failed}` (or `{failed, error}`).
@@ -146,6 +245,10 @@ pub struct ImmichImportJob {
     /// when the run starts so a bad id fails before anything downloads).
     album: Option<u64>,
     album_name: Option<String>,
+    /// Where the copies go, and their folders inside it: taken from the source on screen (or the
+    /// explicit parameters) when the run starts, so a later source switch cannot redirect it.
+    destination: Option<String>,
+    organize: Option<String>,
     /// The library generation when the run started: photo ids are per library, so the completion
     /// refuses to join a library opened after it.
     library: u64,
@@ -166,9 +269,6 @@ struct CommitPhase {
     /// the commit runs with, kept here because the `ImportJob` they came from moves to the worker.
     opts: crate::import::ImportOptions,
     now: String,
-    /// Files the worker has found and handled so far, for the activity row while it prepares.
-    total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Stops preparation when the run is abandoned (the dialog closed); the worker's batch then
     /// never reaches the session, and the session removes what it already copied.
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -179,7 +279,7 @@ struct CommitPhase {
 /// crash).
 #[cfg(not(target_arch = "wasm32"))]
 pub enum CommitMsg {
-    Prepared { batch: crate::import::Prepared, cache: std::collections::HashMap<String, crate::media::ProbeInfo> },
+    Prepared { batch: Box<crate::import::Prepared>, cache: std::collections::HashMap<String, crate::media::ProbeInfo> },
     Failed(String),
 }
 
@@ -197,12 +297,19 @@ pub(crate) struct RetiredImmich {
 
 #[cfg(not(target_arch = "wasm32"))]
 enum ImportMsg {
-    /// A new file starts downloading: its staged name.
-    Start { name: String },
+    /// The metadata preflight is done: the whole run's byte total (0 = indeterminate).
+    Plan { total: u64 },
+    /// A new file starts downloading: its staged name and the size the server announced for it
+    /// (0 when it did not say).
+    Start { name: String, total: u64 },
     /// Progress of the current file (bytes arrived, announced total).
     Progress { done: u64, total: u64 },
-    /// The run is over: the staged files that should join the library, and the fetch failures.
-    Done { paths: Vec<String>, failed: Vec<Value> },
+    /// The current file ended: the bytes that actually reached the staging folder (0 for a
+    /// failed or empty download, whose partial file is removed).
+    FileDone { bytes: u64 },
+    /// The run is over: the staged files that should join the library, the fetch failures, and
+    /// the bytes that actually arrived.
+    Done { paths: Vec<String>, failed: Vec<Value>, bytes: u64 },
     /// The worker panicked before it could finish: the run cannot continue.
     WorkerFailed { error: String, failed: Vec<Value> },
 }
@@ -300,22 +407,32 @@ impl ImmichImportJob {
                 match rx.try_recv() {
                     Ok(msg) => match msg {
                         // the worker downloads one file at a time: a new start means the last one ended
-                        ImportMsg::Start { name } => {
+                        ImportMsg::Plan { total } => {
+                            self.bytes_total = total;
+                        }
+                        ImportMsg::Start { name, total } => {
                             if !self.current_file.is_empty() {
                                 self.done += 1;
                             }
                             self.current_file = name;
                             self.file_done = 0;
-                            self.file_total = 0;
+                            self.file_total = total;
                         }
                         ImportMsg::Progress { done, total } => {
                             self.file_done = done;
                             if total > 0 {
                                 self.file_total = total;
                             }
+                            self.bytes_done = self.completed_bytes.saturating_add(done);
                         }
-                        ImportMsg::Done { paths, failed: f } => {
+                        ImportMsg::FileDone { bytes } => {
+                            self.completed_bytes = self.completed_bytes.saturating_add(bytes);
+                            self.bytes_done = self.completed_bytes;
+                            self.file_done = bytes;
+                        }
+                        ImportMsg::Done { paths, failed: f, bytes } => {
                             self.failed = f;
+                            self.bytes_done = bytes;
                             done = Some(paths);
                         }
                         ImportMsg::WorkerFailed { error, failed: f } => {
@@ -341,22 +458,18 @@ impl ImmichImportJob {
             self.fail("the Immich download worker stopped unexpectedly".into());
             return None;
         }
-        // the activity row mirrors the run: files as progress, the current file (with its byte
-        // progress) as detail — while the commit readies them, the files it has handled
+        // the activity row mirrors the run in bytes for its whole life: the whole-run total comes
+        // from the metadata preflight (0 = indeterminate), and the current file's byte progress is
+        // the detail line. The commit half does not switch the row back to file counts.
         if let Some(row) = self.activity.as_ref() {
-            if let Some(phase) = self.commit.as_ref() {
-                row.progress(
-                    phase.done.load(std::sync::atomic::Ordering::Relaxed) as u64,
-                    phase.total.load(std::sync::atomic::Ordering::Relaxed) as u64,
-                );
-            } else {
-                row.progress(self.done as u64, self.total as u64);
-                if !self.current_file.is_empty() {
-                    if self.file_total > 0 {
-                        row.detail(&format!("{} · {}", self.current_file, bytes_of(self.file_done, self.file_total)));
-                    } else {
-                        row.detail(&self.current_file);
-                    }
+            row.progress(self.bytes_done, self.bytes_total);
+            if self.commit.is_some() {
+                row.detail("");
+            } else if !self.current_file.is_empty() {
+                if self.file_total > 0 || self.file_done > 0 {
+                    row.detail(&format!("{} · {}", self.current_file, bytes_of(self.file_done, self.file_total)));
+                } else {
+                    row.detail(&self.current_file);
                 }
             }
         }
@@ -365,6 +478,7 @@ impl ImmichImportJob {
             self.current_file.clear();
             self.done = self.total;
             if let Some(row) = self.activity.as_ref() {
+                row.progress(self.bytes_done, self.bytes_total);
                 row.detail("");
             }
             // the row stays: the commit half is still to run — `finish` lets it go
@@ -377,15 +491,19 @@ impl ImmichImportJob {
     /// own importer uses the same split, so no frame waits on a disk); the session commits the
     /// batch that comes back as one `library.import` undo step.
     pub fn start_commit(&mut self, s: &mut Session, paths: Vec<String>) {
-        let job = match crate::import::ImportJob::new(s, crate::import::ImportOptions { mode: crate::import::ImportMode::Copy, ..Default::default() })
-        {
+        let opts = crate::import::ImportOptions {
+            mode: crate::import::ImportMode::Copy,
+            destination: self.destination.clone(),
+            organize: self.organize.as_deref().and_then(crate::import::Organize::parse).unwrap_or_default(),
+            ..Default::default()
+        };
+        let job = match crate::import::ImportJob::new(s, opts) {
             Ok(job) => job,
             Err(e) => {
                 self.fail(e.to_string());
                 return;
             }
         };
-        let (total, done) = (job.total.clone(), job.done.clone());
         let (opts, now) = (job.opts.clone(), job.now().to_string());
         // a fresh flag, not the client's cancel one: a Cancel must stop the transfers, and the
         // files that already finished must still join ("the finished downloads still join" is the
@@ -396,15 +514,64 @@ impl ImmichImportJob {
             .map_err(|e| format!("immich.import: could not start the commit worker: {e}"));
         match worker {
             // a dead worker simply never answers; the catch in `run_commit_worker` always does
-            Ok(()) => self.commit = Some(CommitPhase { rx, opts, now, total, done, cancel }),
+            Ok(()) => self.commit = Some(CommitPhase { rx, opts, now, cancel }),
             Err(e) => self.fail(e),
         }
     }
 }
 
+/// What the preflight learned about one requested asset: the name its download lands under,
+/// whether it is an image, and the size the whole-run byte total can use.
+#[cfg(not(target_arch = "wasm32"))]
+struct PlannedAsset {
+    id: String,
+    name: String,
+    kind: Option<String>,
+    size: Option<u64>,
+    image: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PlannedAsset {
+    fn rejection(&self) -> Value {
+        let kind = self.kind.as_deref().unwrap_or("this asset");
+        json!({ "id": self.id, "error": format!("{kind} is not an image — only images are imported") })
+    }
+}
+
+/// The metadata lookup each download needs anyway, done once: its safe file name, its type and
+/// its EXIF size. A lookup that fails keeps the old fallback name and is treated as an image of
+/// unknown size (the download may still work); an explicit non-image is rejected before any
+/// bytes are fetched.
+#[cfg(not(target_arch = "wasm32"))]
+fn preflight(c: &lightcraft_immich::Client, id: &str) -> PlannedAsset {
+    match c.asset(id) {
+        Ok(a) => {
+            let size = a.file_size_in_byte();
+            let image = a.is_image();
+            PlannedAsset { id: id.to_string(), name: safe_file_name(&a.original_file_name, id), kind: a.asset_type, size, image }
+        }
+        Err(_) => PlannedAsset { id: id.to_string(), name: safe_file_name("", id), kind: None, size: None, image: true },
+    }
+}
+
+/// The whole-run total: every image's announced size, or 0 (indeterminate) when any is unknown
+/// or the sum cannot be represented. Non-images are left out by the caller.
+#[cfg(not(target_arch = "wasm32"))]
+fn planned_total(plans: &[PlannedAsset]) -> u64 {
+    let mut total = 0u64;
+    for plan in plans {
+        let Some(next) = plan.size.and_then(|size| total.checked_add(size)) else {
+            return 0;
+        };
+        total = next;
+    }
+    total
+}
+
 /// Download `id`'s original into `staging` under the given name, reporting progress. Returns the
-/// staged file, or the failure (as `immich.import` reports it). A partial file left by a failure
-/// is removed — nothing half-downloaded ever stays staged.
+/// staged file and the bytes written, or the failure (as `immich.import` reports it). A partial
+/// file left by a failure is removed — nothing half-downloaded ever stays staged.
 #[cfg(not(target_arch = "wasm32"))]
 fn download_one(
     c: &lightcraft_immich::Client,
@@ -412,7 +579,7 @@ fn download_one(
     id: &str,
     name: &str,
     progress: impl FnMut(u64, u64),
-) -> std::result::Result<std::path::PathBuf, Value> {
+) -> std::result::Result<(std::path::PathBuf, u64), Value> {
     let dest = staged_path(staging, name);
     match std::fs::File::create(&dest) {
         Ok(mut f) => match c.download_original(id, &mut f, progress) {
@@ -420,7 +587,7 @@ fn download_one(
                 let _ = std::fs::remove_file(&dest);
                 Err(json!({ "id": id, "error": "the server sent an empty file" }))
             }
-            Ok(_) => Ok(dest),
+            Ok(bytes) => Ok((dest, bytes)),
             Err(e) => {
                 let _ = std::fs::remove_file(&dest);
                 Err(json!({ "id": id, "error": e.to_string() }))
@@ -430,19 +597,29 @@ fn download_one(
     }
 }
 
-/// The name a download lands under: the server's file name when it is usable, else the id — cut
-/// at a char boundary (agent-supplied text is not).
-#[cfg(not(target_arch = "wasm32"))]
-fn name_of(c: &lightcraft_immich::Client, id: &str) -> String {
-    let given = c.asset(id).map(|a| a.original_file_name).unwrap_or_default();
-    safe_file_name(&given, id)
-}
-
+#[cfg(target_arch = "wasm32")]
 fn valid_url(url: &str) -> bool {
     url.len() <= 2000
         && (url.starts_with("http://") || url.starts_with("https://"))
         && url.chars().all(|c| !c.is_control() && !c.is_whitespace())
         && url.find("//").is_some_and(|i| !url[i + 2..].starts_with('/'))
+}
+
+/// The settings command and `Client::new` must accept exactly the same addresses: otherwise Add
+/// succeeds and the first Test fails before a request is made. The browser build has no client, so
+/// it keeps the local shape check.
+fn valid_server_url(url: &str) -> bool {
+    if url.len() > 2000 {
+        return false;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        lightcraft_immich::validate_base_url(url).is_ok()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        valid_url(url) && !url.contains('?')
+    }
 }
 
 /// `http://host:2283/prefix` → `host:2283` — the display name when the user did not pick one.
@@ -457,8 +634,17 @@ impl ImmichServer {
     fn normalise(url: &str) -> String {
         url.trim().trim_end_matches('/').to_string()
     }
+    fn matches_name(&self, name: &str) -> bool {
+        !name.is_empty() && self.name.eq_ignore_ascii_case(name)
+    }
+    fn matches_url(&self, url: &str) -> bool {
+        !url.is_empty() && Self::normalise(&self.url) == Self::normalise(url)
+    }
+    /// A caller that only has a free-form `server` selector gets either kind. Callers that know
+    /// whether they hold a name or a URL use the typed methods, so a name that spells another
+    /// server's URL cannot select that other server.
     fn matches(&self, sel: &str) -> bool {
-        !sel.is_empty() && (self.name.eq_ignore_ascii_case(sel) || Self::normalise(&self.url) == Self::normalise(sel))
+        self.matches_name(sel) || self.matches_url(sel)
     }
     /// What commands may show: everything except the key.
     fn public(&self) -> Value {
@@ -476,69 +662,93 @@ fn current(s: &Session) -> Value {
     json!({ "servers": s.immich_servers.iter().map(ImmichServer::public).collect::<Vec<_>>() })
 }
 
+/// Resolve a combined name-or-URL selector. A name that equals another entry's URL can match two
+/// entries, and silently choosing the first would authenticate or remove the wrong server.
+fn server_index(servers: &[ImmichServer], sel: &str, cid: &'static str) -> Result<usize> {
+    let mut found = None;
+    for (i, server) in servers.iter().enumerate() {
+        if server.matches(sel) {
+            if found.is_some() {
+                return Err(bad(cid, format!("Immich server `{sel}` is ambiguous — use a unique name or URL")));
+            }
+            found = Some(i);
+        }
+    }
+    found.ok_or_else(|| {
+        let names: Vec<&str> = servers.iter().map(|x| x.name.as_str()).collect();
+        bad(cid, format!("unknown Immich server `{sel}` (configured: {})", names.join(", ")))
+    })
+}
+
 /// Read, add and remove servers. The key goes in and never comes back out.
 fn servers(s: &mut Session, p: &Value) -> Result<Value> {
     const CID: &str = "immich.servers";
-    // Both operations are applied to a copy and saved together: a failure in either leaves the
-    // session and the file exactly as they were.
     if p.get("add").is_none() && p.get("remove").is_none() {
         return Ok(current(s));
     }
-    let before = s.immich_servers.clone();
-    let mut next = before.clone();
-    if let Some(a) = p.get("add") {
-        let url = str_param(a, "url").unwrap_or_default().trim().to_string();
-        if !valid_url(&url) {
-            return Err(bad(CID, "`url` must be the http:// or https:// address of your Immich server (e.g. https://photos.lan:2283)"));
-        }
-        let key = str_param(a, "apiKey").unwrap_or_default().trim().to_string();
-        if key.is_empty() || key.len() > 200 || key.chars().any(char::is_control) {
-            return Err(bad(CID, "`apiKey` is required — create one in Immich under Settings ▸ API keys"));
-        }
-        let name = match str_param(a, "name").map(str::trim).filter(|n| !n.is_empty()) {
-            Some(n) if n.chars().count() <= 100 && !n.chars().any(char::is_control) => n.to_string(),
-            Some(_) => return Err(bad(CID, "`name` is too long")),
-            None => host_of(&url),
-        };
-        // a fresh entry is unverified — File ▸ Import from Immich unlocks only after a Test
-        let entry = ImmichServer { name, url, api_key: key, verified: false };
-        let names = |skip: usize| next.iter().enumerate().any(|(j, x)| j != skip && x.name.eq_ignore_ascii_case(&entry.name));
-        match next.iter().position(|x| ImmichServer::normalise(&x.url) == ImmichServer::normalise(&entry.url)) {
-            // an existing server with this address is replaced — but the name must not collide
-            // with a *different* server's (a reversed proxy prefix means one host can be several)
-            Some(i) => {
-                if names(i) {
-                    return Err(bad(CID, format!("a server named `{}` already exists — remove it first", entry.name)));
-                }
-                next[i] = entry;
+    // The edit lands on the file as it is now, under the store lock: another window or a headless
+    // session may have added a server since this session loaded its snapshot. Validation and both
+    // operations share one read and one save, so a failure leaves the file and session untouched.
+    update_servers(s, |next| {
+        if let Some(a) = p.get("add") {
+            let url = str_param(a, "url").unwrap_or_default().trim().to_string();
+            if !valid_server_url(&url) {
+                return Err(bad(
+                    CID,
+                    "`url` must be the http:// or https:// address of your Immich server, without a query (e.g. https://photos.lan:2283)",
+                ));
             }
-            None => {
-                if next.len() >= MAX_SERVERS {
-                    return Err(bad(CID, "too many servers configured (32)"));
+            let key = str_param(a, "apiKey").unwrap_or_default().trim().to_string();
+            if key.is_empty() || key.len() > 200 || key.chars().any(char::is_control) {
+                return Err(bad(CID, "`apiKey` is required — create one in Immich under Settings ▸ API keys"));
+            }
+            let name = match str_param(a, "name").map(str::trim).filter(|n| !n.is_empty()) {
+                Some(n) if n.chars().count() <= 100 && !n.chars().any(char::is_control) => n.to_string(),
+                Some(_) => return Err(bad(CID, "`name` is too long")),
+                None => host_of(&url),
+            };
+            // a fresh entry is unverified — File ▸ Import from Immich unlocks only after a Test
+            let entry = ImmichServer { name, url, api_key: key, verified: false };
+            let names = |skip: usize| next.iter().enumerate().any(|(j, x)| j != skip && x.name.eq_ignore_ascii_case(&entry.name));
+            match next.iter().position(|x| x.matches_url(&entry.url)) {
+                // an existing server with this address is replaced — but the name must not collide
+                // with a *different* server's (a reversed proxy prefix means one host can be several)
+                Some(i) => {
+                    if names(i) {
+                        return Err(bad(CID, format!("a server named `{}` already exists — remove it first", entry.name)));
+                    }
+                    next[i] = entry;
                 }
-                if names(usize::MAX) {
-                    return Err(bad(CID, format!("a server named `{}` already exists — remove it first", entry.name)));
+                None => {
+                    if next.len() >= MAX_SERVERS {
+                        return Err(bad(CID, "too many servers configured (32)"));
+                    }
+                    if names(usize::MAX) {
+                        return Err(bad(CID, format!("a server named `{}` already exists — remove it first", entry.name)));
+                    }
+                    next.push(entry);
                 }
-                next.push(entry);
             }
         }
-    }
-    if let Some(rm) = p.get("remove") {
-        let sel = [str_param(rm, "name"), str_param(rm, "url")].into_iter().flatten().next().unwrap_or_default().to_string();
-        if sel.trim().is_empty() {
-            return Err(bad(CID, "`remove` needs a `name` or `url`"));
+        if let Some(rm) = p.get("remove") {
+            let name = str_param(rm, "name").map(str::trim).filter(|n| !n.is_empty());
+            let url = str_param(rm, "url").map(str::trim).filter(|u| !u.is_empty());
+            // A name that spells another server's URL must not remove both: the caller knows which
+            // kind of selector it holds.
+            let (sel, by_name) = match (name, url) {
+                (Some(_), Some(_)) => return Err(bad(CID, "`remove` takes `name` or `url`, not both")),
+                (Some(n), None) => (n, true),
+                (None, Some(u)) => (u, false),
+                (None, None) => return Err(bad(CID, "`remove` needs a `name` or `url`")),
+            };
+            let had = next.len();
+            next.retain(|x| if by_name { !x.matches_name(sel) } else { !x.matches_url(sel) });
+            if next.len() == had {
+                return Err(bad(CID, format!("no Immich server `{sel}`")));
+            }
         }
-        let had = next.len();
-        next.retain(|x| !x.matches(sel.trim()));
-        if next.len() == had {
-            return Err(bad(CID, format!("no Immich server `{sel}`")));
-        }
-    }
-    s.immich_servers = next;
-    if let Err(e) = s.save_immich() {
-        s.immich_servers = before;
-        return Err(e);
-    }
+        Ok(())
+    })?;
     Ok(current(s))
 }
 
@@ -556,10 +766,8 @@ fn server_of<'a>(s: &'a Session, p: &Value, cid: &'static str) -> Result<&'a Imm
     if sel.is_empty() {
         return s.immich_servers.first().ok_or_else(|| bad(cid, "no server"));
     }
-    s.immich_servers.iter().find(|x| x.matches(&sel)).ok_or_else(|| {
-        let names: Vec<&str> = s.immich_servers.iter().map(|x| x.name.as_str()).collect();
-        bad(cid, format!("unknown Immich server `{sel}` (configured: {})", names.join(", ")))
-    })
+    let i = server_index(&s.immich_servers, &sel, cid)?;
+    Ok(&s.immich_servers[i])
 }
 
 /// An ISO-8601-ish date parameter: present, bounded, and free of control characters.
@@ -596,13 +804,24 @@ fn test(s: &mut Session, p: &Value) -> Result<Value> {
     let pong = c.ping().map_err(net(CID))?;
     let version = c.version().map_err(net(CID))?;
     let _albums = c.albums().map_err(net(CID))?; // authenticated: proves the key is accepted
-    let before = s.immich_servers.clone();
-    mark_verified(s, &url);
-    if let Err(e) = s.save_immich() {
-        s.immich_servers = before;
-        return Err(e);
-    }
+    // The network test ran without the store lock. Mark the fresh file only if the entry it
+    // tested is still the entry on disk: another window may have replaced the URL or key
+    // meanwhile, and a result for the old configuration must not verify the new one.
+    update_servers(s, |next| mark_test_passed(next, &url, &key, CID))?;
     Ok(json!({ "ok": true, "pong": pong, "version": version.to_string() }))
+}
+
+/// Record a passed authenticated test against the entry it actually tested. The URL and API key
+/// must both still match: an entry replaced under the same name (or URL) is a different server
+/// configuration and needs its own test.
+fn mark_test_passed(servers: &mut [ImmichServer], url: &str, key: &str, cid: &'static str) -> Result<()> {
+    match servers.iter_mut().find(|x| x.matches_url(url) && x.api_key == key) {
+        Some(server) => {
+            server.verified = true;
+            Ok(())
+        }
+        None => Err(bad(cid, "the server's URL or API key changed while it was being tested — test it again")),
+    }
 }
 
 /// Record that `server` passed a test. The UI runs its tests on a worker thread (the UI thread
@@ -614,26 +833,24 @@ fn verify(s: &mut Session, p: &Value) -> Result<Value> {
     if sel.is_empty() {
         return Err(bad(CID, "`server` is the name or URL of a configured Immich server"));
     }
-    let url = s.immich_servers.iter().find(|x| x.matches(&sel)).map(|x| x.url.clone()).ok_or_else(|| {
-        let names: Vec<&str> = s.immich_servers.iter().map(|x| x.name.as_str()).collect();
-        bad(CID, format!("unknown Immich server `{sel}` (configured: {})", names.join(", ")))
-    })?;
-    let before = s.immich_servers.clone();
-    mark_verified(s, &url);
-    if let Err(e) = s.save_immich() {
-        s.immich_servers = before;
-        return Err(e);
-    }
-    Ok(current(s))
-}
-
-/// Flag every entry with this URL as verified (there is at most one — `add` replaces by URL).
-fn mark_verified(s: &mut Session, url: &str) {
-    for x in &mut s.immich_servers {
-        if ImmichServer::normalise(&x.url) == ImmichServer::normalise(url) {
-            x.verified = true;
+    // The UI tests on a worker and then calls this with the name it tested. The session's entry is
+    // the tested configuration; only mark the fresh file when that same URL and key are still
+    // there. A name that equals another entry's URL is ambiguous, not a match.
+    let tested = {
+        let i = server_index(&s.immich_servers, &sel, CID)?;
+        let server = &s.immich_servers[i];
+        (server.url.clone(), server.api_key.clone())
+    };
+    update_servers(s, |next| {
+        let i = server_index(next, &sel, CID)?;
+        let server = &mut next[i];
+        if (server.url.clone(), server.api_key.clone()) != tested {
+            return Err(bad(CID, "the server's URL or API key changed since it was tested — test it again"));
         }
-    }
+        server.verified = true;
+        Ok(())
+    })?;
+    Ok(current(s))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -672,9 +889,10 @@ fn browse(s: &mut Session, p: &Value) -> Result<Value> {
         created_before: date_param(p, "createdBefore", CID)?,
         updated_after: date_param(p, "updatedAfter", CID)?,
         asset_type: match p.get("type") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(t)) if t == "IMAGE" || t == "VIDEO" => Some(t.clone()),
-            Some(_) => return Err(bad(CID, "`type` is \"IMAGE\" or \"VIDEO\"")),
+            None | Some(Value::Null) => Some("IMAGE".to_string()),
+            Some(Value::String(t)) if t == "IMAGE" => Some(t.clone()),
+            Some(Value::String(t)) if t == "VIDEO" => return Err(bad(CID, "only images can be browsed")),
+            Some(_) => return Err(bad(CID, "`type` is \"IMAGE\" (this app imports images only)")),
         },
         page: p.get("page").and_then(Value::as_u64).unwrap_or(1).clamp(1, 100_000) as u32,
         page_size: p.get("pageSize").and_then(Value::as_u64).unwrap_or(60).clamp(1, 1000) as u32,
@@ -691,7 +909,7 @@ fn browse(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({
         "page": page.page,
         "maybeMore": page.maybe_more,
-        "assets": page.items.iter().map(|a| json!({
+        "assets": page.items.iter().filter(|a| a.is_image()).map(|a| json!({
             "id": a.id,
             "checksum": a.checksum,
             "fileName": a.original_file_name,
@@ -762,36 +980,50 @@ fn path_within(path: &std::path::Path, dir: &std::path::Path) -> bool {
     crate::import_move::compare_key(path).starts_with(crate::import_move::compare_key(dir))
 }
 
+/// `immich.import` only copies. The same destination prerequisite [`crate::import::ImportJob::new`]
+/// enforces, checked before a download starts so a run that cannot import never spends bandwidth
+/// or staging space. An explicit destination is enough without a library.
+#[cfg(not(target_arch = "wasm32"))]
+fn ensure_copy_destination(s: &Session, destination: Option<&str>) -> Result<()> {
+    match s.library.as_ref() {
+        Some(lib) if lib.on_disk => Ok(()),
+        Some(_) => {
+            Err(EngineError::Other("copying or moving needs a library stored on disk, not one that keeps photos only in its own storage".into()))
+        }
+        None if destination.is_some() => Ok(()),
+        None => Err(EngineError::Other("copying or moving needs a destination folder or an open library".into())),
+    }
+}
+
 /// One fresh staging folder per import: a per-process sequence plus the clock make the name
 /// unpredictable (a pid alone is guessable), and on Unix the folder is created `0700`, so a
 /// neighbour on the same box cannot list it or plant a file in it before the import pipeline
 /// reads it. It is removed again when the import ends.
-/// Not inside the library — the pipeline never copies a file that already sits inside the
-/// library folder (import.rs treats it as added-in-place), and `copy` is the point here.
+/// Not inside the library or the copy destination — the pipeline never copies a file that
+/// already sits inside either (import.rs treats it as added-in-place), and `copy` is the point.
 #[cfg(not(target_arch = "wasm32"))]
-fn staging_dir_for(library: Option<&std::path::Path>) -> Result<std::path::PathBuf> {
+fn staging_dir_for(library: Option<&std::path::Path>, destination: Option<&std::path::Path>) -> Result<std::path::PathBuf> {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
     static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
     let temp = std::env::temp_dir();
-    let root = match library {
-        // A library can be the temp folder itself, or one of its ancestors: staging there would
-        // make every download an added-in-place file. Prefer the per-user cache, and fall back to
-        // a sibling of the temp folder when the library holds that too.
-        Some(library) if path_within(&temp, library) => {
-            let outside = |p: &std::path::Path| !path_within(p, library);
-            match crate::config::cache_dir().filter(|p| outside(p)) {
-                Some(cache) => cache,
-                None => {
-                    let parent = temp.parent().unwrap_or(&temp).to_path_buf();
-                    if !outside(&parent) {
-                        return Err(EngineError::Other("immich.import: no staging folder is available outside the library".into()));
-                    }
-                    parent
+    let avoid = [library, destination];
+    let outside = |p: &std::path::Path| avoid.iter().flatten().all(|dir| !path_within(p, dir));
+    let root = if outside(&temp) {
+        temp
+    } else {
+        // The temp folder is inside the library or the destination: prefer the per-user cache,
+        // then a sibling of the temp folder when both are held by either.
+        match crate::config::cache_dir().filter(|p| outside(p)) {
+            Some(cache) => cache,
+            None => {
+                let parent = temp.parent().unwrap_or(&temp).to_path_buf();
+                if !outside(&parent) {
+                    return Err(EngineError::Other("immich.import: no staging folder is available outside the library and destination".into()));
                 }
+                parent
             }
         }
-        _ => temp,
     };
     std::fs::create_dir_all(&root).map_err(|e| EngineError::Other(format!("immich.import: could not create the staging folder: {e}")))?;
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -859,13 +1091,42 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     // the album the run joins at the end, checked up front so a bad id fails before anything
     // downloads (`library.import` checks it too, but the background completion would only find
     // out after the whole run)
-    let album = p.get("album").and_then(Value::as_u64);
-    if let Some(a) = album
+    let requested_album = p.get("album").and_then(Value::as_u64);
+    if let Some(a) = requested_album
         && s.catalog.album(lightcraft_catalog::AlbumId(a)).is_none_or(|al| al.folder || al.is_smart())
     {
         return Err(bad(CID, "album must be a regular album"));
     }
     let album_name = str_param(p, "albumName").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
+    // With no explicit album choice, an import belongs to the regular album on screen when it
+    // starts — not to whichever album (or other source) the session shows when it lands.
+    let album = requested_album.or_else(|| {
+        if album_name.is_some() {
+            return None;
+        }
+        match s.source {
+            crate::LibrarySource::Album(a) if s.catalog.album(a).is_some_and(|al| !al.folder && !al.is_smart()) => Some(a.0),
+            _ => None,
+        }
+    });
+    // The folder on screen is the destination too: a Local browse takes the files straight into
+    // that folder; a library folder keeps the normal date organization inside it. Explicit
+    // options win. Everything is settled now, before a background run can outlive the view.
+    let explicit_organize = str_param(p, "organize");
+    if let Some(o) = explicit_organize
+        && crate::import::Organize::parse(o).is_none()
+    {
+        return Err(bad(CID, format!("unknown organize `{o}` (date|month|flat, or a folder template)")));
+    }
+    let (source_destination, source_organize) = match s.source {
+        crate::LibrarySource::Folder => (s.browse.as_ref().map(|b| b.path.clone()), Some("flat".to_string())),
+        crate::LibrarySource::LibraryFolder => (s.library_folder.clone(), None),
+        _ => (None, None),
+    };
+    let destination = str_param(p, "destination").map(str::trim).filter(|d| !d.is_empty()).map(str::to_string).or(source_destination);
+    let organize = explicit_organize.map(str::to_string).or(source_organize);
+    // No staging and no transfer until the import has somewhere durable to put the photos.
+    ensure_copy_destination(s, destination.as_deref())?;
     if background {
         if s.immich_import.as_ref().is_some_and(|job| job.finished.is_none()) {
             return Err(EngineError::Other("immich.import: an import is already running".to_string()));
@@ -873,9 +1134,11 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         // one activity-stack row for the whole run (docs/background-tasks.md): the row's ✕,
         // `activity.cancel` and the dialog's Cancel all set the client's cancel flag, which the
         // workers check between files and mid-transfer
-        let activity = s.activity.start("import", "Importing from Immich", crate::activity::Cancel::Flag(client.cancel_flag()));
-        activity.progress(0, ids.len() as u64);
-        let staging = staging_dir_for(s.library.as_ref().map(|l| l.dir.as_path()))?;
+        let activity = s.activity.start("import", "Importing from Photo Server", crate::activity::Cancel::Flag(client.cancel_flag()));
+        activity.set_unit(crate::activity::Unit::Bytes);
+        activity.progress(0, 0);
+        let job_id = activity.id();
+        let staging = staging_dir_for(s.library.as_ref().map(|l| l.dir.as_path()), destination.as_deref().map(std::path::Path::new))?;
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = std::thread::Builder::new()
             .name("lc-immich-import".into())
@@ -887,11 +1150,15 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .map_err(|e| EngineError::Other(format!("{CID}: could not start the import worker: {e}")))?;
         s.immich_import = Some(ImmichImportJob {
+            id: job_id,
             total: ids.len(),
             done: 0,
             current_file: String::new(),
             file_done: 0,
             file_total: 0,
+            bytes_done: 0,
+            bytes_total: 0,
+            completed_bytes: 0,
             failed: Vec::new(),
             finished: None,
             cancelled: false,
@@ -900,20 +1167,32 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             staging,
             album,
             album_name,
+            destination,
+            organize,
             library: s.library_generation(),
             commit: None,
             activity: Some(activity),
         });
         let _ = worker; // the job polls the channel; a worker that dies is caught there (and by the guard)
-        return Ok(json!({ "importing": ids.len() }));
+        return Ok(json!({ "importing": ids.len(), "jobId": job_id }));
     }
-    let staging = staging_dir_for(s.library.as_ref().map(|l| l.dir.as_path()))?;
+    let staging = staging_dir_for(s.library.as_ref().map(|l| l.dir.as_path()), destination.as_deref().map(std::path::Path::new))?;
     let mut paths: Vec<String> = Vec::new();
     let mut failed: Vec<Value> = Vec::new();
+    // Same order as the background worker: every id's metadata is known before any original
+    // downloads, and an explicit non-image is rejected without fetching its bytes.
+    let mut plans: Vec<PlannedAsset> = Vec::new();
     for id in &ids {
-        let name = name_of(client.as_ref(), id);
-        match download_one(client.as_ref(), &staging, id, &name, |_, _| {}) {
-            Ok(dest) => paths.push(dest.to_string_lossy().into_owned()),
+        let plan = preflight(client.as_ref(), id);
+        if plan.image {
+            plans.push(plan)
+        } else {
+            failed.push(plan.rejection())
+        };
+    }
+    for plan in &plans {
+        match download_one(client.as_ref(), &staging, &plan.id, &plan.name, |_, _| {}) {
+            Ok((dest, _)) => paths.push(dest.to_string_lossy().into_owned()),
             Err(f) => failed.push(f),
         }
     }
@@ -922,10 +1201,17 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Other(format!("{CID}: nothing could be downloaded — {failed:?}")));
     }
     let mut params = json!({ "paths": paths, "mode": "copy" });
-    for key in ["album", "albumName"] {
-        if let Some(v) = p.get(key) {
-            params[key] = v.clone();
-        }
+    if let Some(a) = album {
+        params["album"] = json!(a);
+    }
+    if let Some(name) = &album_name {
+        params["albumName"] = json!(name);
+    }
+    if let Some(dest) = &destination {
+        params["destination"] = json!(dest);
+    }
+    if let Some(org) = &organize {
+        params["organize"] = json!(org);
     }
     let report = match s.execute("library.import", &params) {
         Ok(r) => r,
@@ -960,31 +1246,53 @@ fn run_download_worker(
 ) {
     let mut paths: Vec<String> = Vec::new();
     let mut failed: Vec<Value> = Vec::new();
+    let mut downloaded: u64 = 0;
     // A panic must still produce an outcome: `poll` sees a disconnect too, but the guard can say
     // what happened instead of leaving the session with a generic dead worker.
     let outcome = crate::guard::catch("immich download", || {
+        // Preflight every id first: the activity row needs one whole-run byte total before the
+        // first download starts, and an explicit non-image is rejected without fetching it.
+        let mut plans: Vec<PlannedAsset> = Vec::new();
         for id in &ids {
             if client.cancelled() {
                 break;
             }
-            let name = name_of(client.as_ref(), id);
-            let _ = tx.send(ImportMsg::Start { name: name.clone() });
-            // one channel message per megabyte is plenty for a progress bar
+            let plan = preflight(client.as_ref(), id);
+            if plan.image {
+                plans.push(plan)
+            } else {
+                failed.push(plan.rejection())
+            };
+        }
+        let _ = tx.send(ImportMsg::Plan { total: planned_total(&plans) });
+        for plan in &plans {
+            if client.cancelled() {
+                break;
+            }
+            let _ = tx.send(ImportMsg::Start { name: plan.name.clone(), total: plan.size.unwrap_or(0) });
+            // one channel message per megabyte is plenty for a progress bar; FileDone carries the
+            // exact final count, so a throttled callback cannot lose the end of the file
             let mut last_mb: u64 = u64::MAX;
-            match download_one(client.as_ref(), &staging, id, &name, |done, total| {
+            let mut file_bytes = 0;
+            match download_one(client.as_ref(), &staging, &plan.id, &plan.name, |done, total| {
                 let mb = done / (1024 * 1024);
                 if mb != last_mb {
                     last_mb = mb;
                     let _ = tx.send(ImportMsg::Progress { done, total });
                 }
             }) {
-                Ok(dest) => paths.push(dest.to_string_lossy().into_owned()),
+                Ok((dest, bytes)) => {
+                    paths.push(dest.to_string_lossy().into_owned());
+                    file_bytes = bytes;
+                }
                 Err(f) => failed.push(f),
             }
+            downloaded = downloaded.saturating_add(file_bytes);
+            let _ = tx.send(ImportMsg::FileDone { bytes: file_bytes });
         }
     });
     let sent = match outcome {
-        Ok(()) => tx.send(ImportMsg::Done { paths, failed }),
+        Ok(()) => tx.send(ImportMsg::Done { paths, failed, bytes: downloaded }),
         Err(error) => tx.send(ImportMsg::WorkerFailed { error, failed }),
     };
     if sent.is_err() {
@@ -1042,7 +1350,7 @@ fn run_commit_worker(
     });
     match r {
         Ok((batch, cache)) => {
-            if tx.send(CommitMsg::Prepared { batch, cache }).is_err() {
+            if tx.send(CommitMsg::Prepared { batch: Box::new(batch), cache }).is_err() {
                 // The session is gone, so its catalog cannot be consulted. Leave the copies:
                 // another import may already have cataloged one, and unlinking it would delete
                 // that import's photo. The staging folder is ours either way.
@@ -1058,18 +1366,18 @@ fn run_commit_worker(
 }
 
 /// "50 of 100 KB" / "12.3 of 45.6 MB" — the current file's byte progress, for the activity row's
-/// detail line.
+/// detail line; with no announced total, just the bytes that arrived.
 #[cfg(not(target_arch = "wasm32"))]
 fn bytes_of(done: u64, total: u64) -> String {
     let one = |n: u64| -> String { if n >= 1024 * 1024 { format!("{:.1} MB", n as f64 / (1024.0 * 1024.0)) } else { format!("{} KB", n / 1024) } };
-    format!("{} of {}", one(done), one(total))
+    if total == 0 { one(done) } else { format!("{} of {}", one(done), one(total)) }
 }
 
 pub fn specs() -> Vec<CommandSpec> {
     let mut v = vec![
         cmd!(
             query "immich.servers",
-            "Immich Servers",
+            "Photo Servers",
             [],
             None,
             "{add?: {url, apiKey, name?}, remove?: {name|url}} — the self-hosted Immich servers this user talks to; keys live in the per-user settings file (config folder, 0600) — never in a library — unencrypted, and are never echoed. A new or re-added server starts unverified → {servers: [{name, url, insecure, key, verified}]}",
@@ -1078,7 +1386,7 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!(
             query "immich.verify",
-            "Verify Immich Server",
+            "Verify Photo Server",
             [],
             None,
             "{server} — record that the server passed a test (the UI tests on a worker thread and calls this with the answer; immich.test marks it itself). No network: the claim is only as good as the test behind it → {servers}",
@@ -1090,7 +1398,7 @@ pub fn specs() -> Vec<CommandSpec> {
     {
         v.push(cmd!(
             query "immich.test",
-            "Test Immich Server",
+            "Test Photo Server",
             [],
             None,
             "{server?} — is it Immich, and what version → {ok, pong, version}",
@@ -1098,8 +1406,8 @@ pub fn specs() -> Vec<CommandSpec> {
             test
         ));
         v.push(cmd!(
-            query "immich.albums",
-            "Immich Albums",
+            read "immich.albums",
+            "Photo Server Albums",
             [],
             None,
             "{server?} — the server's albums → {albums: [{id, name, assetCount}]}",
@@ -1107,20 +1415,20 @@ pub fn specs() -> Vec<CommandSpec> {
             albums
         ));
         v.push(cmd!(
-            query "immich.browse",
-            "Browse Immich",
+            read "immich.browse",
+            "Browse Photo Server",
             [],
             None,
-            "{server?, album? (name or id), isFavorite?, rating? (1-5), createdAfter?/createdBefore? (ISO date), updatedAfter?, type? (IMAGE|VIDEO), page? (1-based), pageSize? (1-1000, default 60)} — one page of assets on the server → {page, maybeMore, assets: [{id, checksum, fileName, createdAt, isFavorite, rating}]}",
+            "{server?, album? (name or id), isFavorite?, rating? (1-5), createdAfter?/createdBefore? (ISO date, photo-taken day), updatedAfter?, type? (IMAGE|VIDEO; LightCraft imports IMAGE only), page? (1-based), pageSize? (1-1000, default 60)} — one page of image assets on the server → {page, maybeMore, assets: [{id, checksum, fileName, createdAt, isFavorite, rating}]}",
             always,
             browse
         ));
         v.push(cmd!(
             "immich.import",
-            "Import from Immich",
+            "Import from Photo Server",
             [],
             None,
-            "{server?, ids: [assetId...], album?|albumName? (a regular album's id — checked when the run starts; the photos join it), background? (true = run on the engine's worker and return at once, for the UI; poll Session::immich_import, then it is {report, failed}; the run joins the library it started in — a library switched under it ends it with {failed, error})} — download the assets and run the ordinary import over them (dedupe, undo); the downloads are staged in the system temp folder and always copied into the library, so there is no \"add\" mode → {report, failed: [{id, error}]} (synchronous: {importing} once started in background mode)",
+            "{server?, ids: [assetId...], album?|albumName? (a regular album's id — checked when the run starts; the photos join it), background? (true = run on the engine's worker and return at once, for the UI; poll Session::immich_import, then it is {report, failed}; the run joins the library it started in — a library switched under it ends it with {failed, error})} — download the assets and run the ordinary import over them (dedupe, undo); the downloads are staged in the system temp folder and always copied into the library, so there is no \"add\" mode → {report, failed: [{id, error}]} (background: {importing, jobId}; synchronous: {importing})",
             always,
             import
         ));
@@ -1148,11 +1456,15 @@ mod tests {
         let client = std::sync::Arc::new(lightcraft_immich::Client::new("http://127.0.0.1:1", "k", Default::default()).unwrap());
         let guard = activity.start("import", "test import", crate::activity::Cancel::Flag(client.cancel_flag()));
         let job = ImmichImportJob {
+            id: guard.id(),
             total: 1,
             done: 0,
             current_file: String::new(),
             file_done: 0,
             file_total: 0,
+            bytes_done: 0,
+            bytes_total: 0,
+            completed_bytes: 0,
             failed: Vec::new(),
             finished: None,
             cancelled: false,
@@ -1161,6 +1473,8 @@ mod tests {
             staging,
             album: None,
             album_name: None,
+            destination: None,
+            organize: None,
             library,
             commit: None,
             activity: Some(guard),
@@ -1181,7 +1495,7 @@ mod tests {
         let below = temp.join(format!("lc-immich-library-below-{}", std::process::id()));
         std::fs::create_dir_all(&below).unwrap();
         for library in [temp, below.clone()] {
-            let staging = staging_dir_for(Some(&library)).unwrap();
+            let staging = staging_dir_for(Some(&library), None).unwrap();
             let (staging_key, library_key) = (crate::import_move::compare_key(&staging), crate::import_move::compare_key(&library));
             assert!(!staging_key.starts_with(&library_key), "staging {staging:?} must be outside the library {library:?}");
             let _ = std::fs::remove_dir_all(&staging);
@@ -1252,13 +1566,12 @@ mod tests {
         let cache = std::mem::take(&mut preparing.cache);
         let opts = preparing.opts.clone();
         let now = preparing.now().to_string();
-        let (total, done) = (preparing.total.clone(), preparing.done.clone());
-
+        drop(preparing);
         let activity = crate::activity::Activity::default();
         let (mut job, tx) = test_job(&activity, staging, started_in);
         let (ctx, crx) = std::sync::mpsc::channel();
-        ctx.send(CommitMsg::Prepared { batch, cache }).unwrap();
-        job.commit = Some(CommitPhase { rx: crx, opts, now, total, done, cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) });
+        ctx.send(CommitMsg::Prepared { batch: Box::new(batch), cache }).unwrap();
+        job.commit = Some(CommitPhase { rx: crx, opts, now, cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) });
         session.immich_import = Some(job);
 
         session.open_library(&lib_b, false).unwrap();
@@ -1292,7 +1605,6 @@ mod tests {
         let cache = std::mem::take(&mut preparing.cache);
         let opts = preparing.opts.clone();
         let now = preparing.now().to_string();
-        let (total, done) = (preparing.total.clone(), preparing.done.clone());
         let mut after_prepare = Vec::new();
         files_under(&lib, &mut after_prepare);
         let prepared_copies: Vec<_> = after_prepare.iter().filter(|p| !before.contains(p)).cloned().collect();
@@ -1306,8 +1618,8 @@ mod tests {
         let activity = crate::activity::Activity::default();
         let (mut job, _tx) = test_job(&activity, staging, started_in);
         let (ctx, crx) = std::sync::mpsc::channel();
-        ctx.send(CommitMsg::Prepared { batch, cache }).unwrap();
-        job.commit = Some(CommitPhase { rx: crx, opts, now, total, done, cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) });
+        ctx.send(CommitMsg::Prepared { batch: Box::new(batch), cache }).unwrap();
+        job.commit = Some(CommitPhase { rx: crx, opts, now, cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) });
         session.immich_import = Some(job);
         session.poll_immich_import();
 
@@ -1338,7 +1650,6 @@ mod tests {
         let cache = std::mem::take(&mut preparing.cache);
         let opts = preparing.opts.clone();
         let now = preparing.now().to_string();
-        let (total, done) = (preparing.total.clone(), preparing.done.clone());
         let mut after = Vec::new();
         files_under(&lib, &mut after);
         let copied: Vec<_> = after.iter().filter(|p| !before.contains(p)).cloned().collect();
@@ -1348,8 +1659,8 @@ mod tests {
         let (mut job, _tx) = test_job(&activity, staging.clone(), started_in);
         job.album = Some(album);
         let (ctx, crx) = std::sync::mpsc::channel();
-        ctx.send(CommitMsg::Prepared { batch, cache }).unwrap();
-        job.commit = Some(CommitPhase { rx: crx, opts, now, total, done, cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) });
+        ctx.send(CommitMsg::Prepared { batch: Box::new(batch), cache }).unwrap();
+        job.commit = Some(CommitPhase { rx: crx, opts, now, cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) });
         session.immich_import = Some(job);
 
         session.execute("album.delete", &json!({"id": album})).unwrap();
@@ -1380,6 +1691,130 @@ mod tests {
         assert_eq!(finished["error"], "immich download failed unexpectedly: boom");
         assert_eq!(finished["failed"][0]["id"], "a1");
         assert!(!staging.exists());
+    }
+
+    #[test]
+    fn server_edits_apply_to_the_current_file_not_a_stale_snapshot() {
+        let dir = scratch("servers-fresh");
+        let store = dir.join("immich.json");
+        let mut first = Session::new().with_fs();
+        first.immich_store = Some(store.clone());
+        first.execute("immich.servers", &json!({"add": {"url": "http://127.0.0.1:2101", "apiKey": "k1", "name": "Home"}})).unwrap();
+
+        // A second window loads the same file and adds its own server.
+        let mut second = Session::new().with_fs();
+        second.immich_store = Some(store.clone());
+        second.load_immich();
+        second.execute("immich.servers", &json!({"add": {"url": "http://127.0.0.1:2102", "apiKey": "k2", "name": "Work"}})).unwrap();
+
+        // The first window has not seen Work, but its add must extend the file, not replace it.
+        first.execute("immich.servers", &json!({"add": {"url": "http://127.0.0.1:2103", "apiKey": "k3", "name": "Cabin"}})).unwrap();
+        let on_disk: ImmichPrefs = serde_json::from_slice(&std::fs::read(&store).unwrap()).unwrap();
+        let names: Vec<&str> = on_disk.servers.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["Home", "Work", "Cabin"], "the second window's server survived");
+        assert_eq!(first.immich_servers.len(), 3, "the session now holds the current file");
+
+        // Removal also starts from the fresh file, so a stale snapshot cannot resurrect Work.
+        first.execute("immich.servers", &json!({"remove": {"name": "Work"}})).unwrap();
+        let on_disk: ImmichPrefs = serde_json::from_slice(&std::fs::read(&store).unwrap()).unwrap();
+        let names: Vec<&str> = on_disk.servers.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["Home", "Cabin"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_corrupt_store_is_reported_and_never_replaced() {
+        let dir = scratch("servers-corrupt");
+        let store = dir.join("immich.json");
+        std::fs::write(&store, b"{\"servers\": [not json").unwrap();
+        let before = std::fs::read(&store).unwrap();
+        let mut s = Session::new().with_fs();
+        s.immich_store = Some(store.clone());
+        let e =
+            s.execute("immich.servers", &json!({"add": {"url": "http://127.0.0.1:2101", "apiKey": "k", "name": "Home"}})).unwrap_err().to_string();
+        assert!(e.contains("could not read the settings file"), "{e}");
+        assert_eq!(std::fs::read(&store).unwrap(), before, "the damaged file is untouched");
+        assert!(s.immich_servers.is_empty(), "the session did not pretend the add succeeded");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_name_that_spells_another_servers_url_does_not_select_it() {
+        let dir = scratch("servers-typed");
+        let mut s = Session::new().with_fs();
+        s.immich_store = Some(dir.join("immich.json"));
+        let url_a = "http://127.0.0.1:2101";
+        s.execute("immich.servers", &json!({"add": {"url": url_a, "apiKey": "k1", "name": "Home"}})).unwrap();
+        s.execute("immich.servers", &json!({"add": {"url": "http://127.0.0.1:2102", "apiKey": "k2", "name": url_a}})).unwrap();
+        // The combined selector matches one entry's URL and another's name: refuse to guess.
+        let e = s.execute("immich.verify", &json!({"server": url_a})).unwrap_err().to_string();
+        assert!(e.contains("ambiguous"), "{e}");
+        // Typed removal knows the caller means the name, so it removes only that entry.
+        let r = s.execute("immich.servers", &json!({"remove": {"name": url_a}})).unwrap();
+        let names: Vec<&str> = r["servers"].as_array().unwrap().iter().map(|v| v["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["Home"]);
+        s.execute("immich.servers", &json!({"add": {"url": "http://127.0.0.1:2102", "apiKey": "k2", "name": url_a}})).unwrap();
+        let r = s.execute("immich.servers", &json!({"remove": {"url": url_a}})).unwrap();
+        let names: Vec<&str> = r["servers"].as_array().unwrap().iter().map(|v| v["name"].as_str().unwrap()).collect();
+        assert_eq!(names, [url_a], "the URL selector removed only the URL match");
+        let e = s.execute("immich.servers", &json!({"remove": {"name": "Home", "url": url_a}})).unwrap_err().to_string();
+        assert!(e.contains("not both"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_refuses_a_configuration_replaced_since_the_test() {
+        let dir = scratch("verify-stale");
+        let store = dir.join("immich.json");
+        let mut first = Session::new().with_fs();
+        first.immich_store = Some(store.clone());
+        first.execute("immich.servers", &json!({"add": {"url": "http://127.0.0.1:2101", "apiKey": "old", "name": "Home"}})).unwrap();
+        let mut second = Session::new().with_fs();
+        second.immich_store = Some(store.clone());
+        second.load_immich();
+        second.execute("immich.servers", &json!({"add": {"url": "http://127.0.0.1:2101", "apiKey": "new", "name": "Home"}})).unwrap();
+        let e = first.execute("immich.verify", &json!({"server": "Home"})).unwrap_err().to_string();
+        assert!(e.contains("changed since it was tested"), "{e}");
+        assert!(!first.immich_servers[0].verified, "the stale session was not marked");
+        let on_disk: ImmichPrefs = serde_json::from_slice(&std::fs::read(&store).unwrap()).unwrap();
+        assert!(!on_disk.servers[0].verified, "the replacement was not verified by the old test");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_passed_test_marks_only_the_url_and_key_it_tested() {
+        let mut servers = vec![ImmichServer { name: "Home".into(), url: "http://photos.lan:2283".into(), api_key: "old".into(), verified: false }];
+        let e = mark_test_passed(&mut servers, "http://photos.lan:2283", "new", "immich.test").unwrap_err().to_string();
+        assert!(e.contains("changed"), "{e}");
+        assert!(!servers[0].verified);
+        mark_test_passed(&mut servers, "http://photos.lan:2283", "old", "immich.test").unwrap();
+        assert!(servers[0].verified);
+    }
+
+    #[test]
+    fn an_import_without_a_disk_library_is_refused_before_staging() {
+        let dir = scratch("import-precheck");
+        let mut s = Session::new().with_fs();
+        s.immich_store = Some(dir.join("immich.json"));
+        s.execute("immich.servers", &json!({"add": {"url": "http://127.0.0.1:2101", "apiKey": "k", "name": "Home"}})).unwrap();
+        for background in [false, true] {
+            let e = s.execute("immich.import", &json!({"ids": ["a1"], "background": background})).unwrap_err().to_string();
+            assert!(e.contains("open library") || e.contains("destination"), "{e}");
+            assert!(s.immich_import.is_none(), "no worker or staging was started");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn browsing_commands_are_read_only_and_test_is_not() {
+        let specs = specs();
+        let flag = |id: &str| specs.iter().find(|c| c.id == id).unwrap_or_else(|| panic!("{id}")).read_only;
+        assert!(flag("immich.albums"));
+        assert!(flag("immich.browse"));
+        assert!(!flag("immich.test"), "a passing test persists the verified flag");
+        assert!(!flag("immich.servers"));
+        assert!(!flag("immich.verify"));
+        assert!(!flag("immich.import"));
     }
 
     fn files_under(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -1419,18 +1854,11 @@ mod tests {
         let (mut job, _tx) = test_job(&activity, staging.clone(), session.library_generation());
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        job.commit = Some(CommitPhase {
-            rx,
-            opts: crate::import::ImportOptions::default(),
-            now: String::new(),
-            total: Default::default(),
-            done: Default::default(),
-            cancel: cancel.clone(),
-        });
+        job.commit = Some(CommitPhase { rx, opts: crate::import::ImportOptions::default(), now: String::new(), cancel: cancel.clone() });
         job.abandon(&mut session);
         assert!(cancel.load(std::sync::atomic::Ordering::Relaxed), "the commit worker is told to stop");
         assert!(staging.exists(), "staging is removed only after the worker's batch is handled");
-        tx.send(CommitMsg::Prepared { batch, cache }).unwrap();
+        tx.send(CommitMsg::Prepared { batch: Box::new(batch), cache }).unwrap();
         drop(tx);
         session.poll_immich_import();
         assert!(!staging.exists(), "the session poll removed staging");
@@ -1463,16 +1891,9 @@ mod tests {
         let (mut job, _tx) = test_job(&activity, staging.clone(), session.library_generation());
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        job.commit = Some(CommitPhase {
-            rx,
-            opts: crate::import::ImportOptions::default(),
-            now: String::new(),
-            total: Default::default(),
-            done: Default::default(),
-            cancel: cancel.clone(),
-        });
+        job.commit = Some(CommitPhase { rx, opts: crate::import::ImportOptions::default(), now: String::new(), cancel: cancel.clone() });
         // the worker finished and queued its batch just before the dialog went away
-        tx.send(CommitMsg::Prepared { batch, cache }).unwrap();
+        tx.send(CommitMsg::Prepared { batch: Box::new(batch), cache }).unwrap();
         drop(tx);
         job.abandon(&mut session);
 
@@ -1516,11 +1937,9 @@ mod tests {
             rx,
             opts: crate::import::ImportOptions::default(),
             now: String::new(),
-            total: Default::default(),
-            done: Default::default(),
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
-        tx.send(CommitMsg::Prepared { batch, cache }).unwrap();
+        tx.send(CommitMsg::Prepared { batch: Box::new(batch), cache }).unwrap();
         drop(tx);
         job.abandon(&mut session);
 
@@ -1533,6 +1952,54 @@ mod tests {
         assert!(
             session.catalog.photos().any(|p| matches!(&p.source, lightcraft_catalog::Source::File { path } if path == &copied[0].to_string_lossy()))
         );
+        let _ = std::fs::remove_dir_all(&lib_a);
+        let _ = std::fs::remove_dir_all(&lib_b);
+    }
+
+    #[test]
+    fn an_unreferenced_copy_is_cleaned_when_its_original_library_reopens() {
+        let lib_a = scratch("abandon-reopen-a");
+        let lib_b = scratch("abandon-reopen-b");
+        let staging = scratch("abandon-reopen-staging");
+        let source = staging.join("ORPHAN.png");
+        std::fs::write(&source, png(38)).unwrap();
+        let mut session = Session::new().with_fs();
+        session.open_library(&lib_a, false).unwrap();
+        let started_in = session.library_generation();
+        let mut before = Vec::new();
+        files_under(&lib_a, &mut before);
+
+        let mut preparing =
+            crate::import::ImportJob::new(&mut session, crate::import::ImportOptions { mode: crate::import::ImportMode::Copy, ..Default::default() })
+                .unwrap();
+        let batch = preparing.prepare(&[source.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+        let cache = std::mem::take(&mut preparing.cache);
+        let mut after = Vec::new();
+        files_under(&lib_a, &mut after);
+        let copied: Vec<_> = after.iter().filter(|p| !before.contains(p)).cloned().collect();
+        assert_eq!(copied.len(), 1, "the commit worker's copy is in library A: {after:?}");
+
+        let activity = crate::activity::Activity::default();
+        let (mut job, _tx) = test_job(&activity, staging.clone(), started_in);
+        let (tx, rx) = std::sync::mpsc::channel();
+        job.commit = Some(CommitPhase {
+            rx,
+            opts: crate::import::ImportOptions::default(),
+            now: String::new(),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        tx.send(CommitMsg::Prepared { batch: Box::new(batch), cache }).unwrap();
+        drop(tx);
+        job.abandon(&mut session);
+
+        session.open_library(&lib_b, false).unwrap();
+        session.poll_immich_import();
+        assert!(copied[0].is_file(), "library B cannot prove an unreferenced copy in A is safe to remove");
+
+        session.open_library(&lib_a, false).unwrap();
+        session.poll_immich_import();
+        assert!(!staging.exists(), "the abandoned run's staging folder is removed");
+        assert!(!copied[0].exists(), "reopening A retries the deferred cleanup of its unreferenced copy");
         let _ = std::fs::remove_dir_all(&lib_a);
         let _ = std::fs::remove_dir_all(&lib_b);
     }
@@ -1569,12 +2036,10 @@ mod tests {
             rx,
             opts: crate::import::ImportOptions::default(),
             now: String::new(),
-            total: Default::default(),
-            done: Default::default(),
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
         job.abandon(&mut session);
-        tx.send(CommitMsg::Prepared { batch, cache }).unwrap();
+        tx.send(CommitMsg::Prepared { batch: Box::new(batch), cache }).unwrap();
         drop(tx);
         session.poll_immich_import();
         assert!(!staging.exists(), "the abandoned run's staging folder is removed");
@@ -1624,12 +2089,10 @@ mod tests {
             rx,
             opts: crate::import::ImportOptions::default(),
             now: String::new(),
-            total: Default::default(),
-            done: Default::default(),
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
         job.abandon(&mut session);
-        tx.send(CommitMsg::Prepared { batch, cache }).unwrap();
+        tx.send(CommitMsg::Prepared { batch: Box::new(batch), cache }).unwrap();
         drop(tx);
         session.poll_immich_import();
 
@@ -1642,6 +2105,64 @@ mod tests {
             session.catalog.photos().any(|p| matches!(&p.source, lightcraft_catalog::Source::File { path } if path == &copied[0].to_string_lossy())),
             "the Add batch committed the path it prepared"
         );
+        let _ = std::fs::remove_dir_all(&lib);
+    }
+
+    #[test]
+    fn an_abandoned_batch_retries_cleanup_after_a_competing_claim_is_dropped() {
+        let lib = scratch("abandon-dropped-claim-lib");
+        let staging = scratch("abandon-dropped-claim-staging");
+        let source = staging.join("PENDING.png");
+        let bytes = png(37);
+        std::fs::write(&source, &bytes).unwrap();
+        let mut session = Session::new().with_fs();
+        session.open_library(&lib, false).unwrap();
+        let mut before = Vec::new();
+        files_under(&lib, &mut before);
+
+        let mut immich =
+            crate::import::ImportJob::new(&mut session, crate::import::ImportOptions { mode: crate::import::ImportMode::Copy, ..Default::default() })
+                .unwrap();
+        let batch = immich.prepare(&[source.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+        let cache = std::mem::take(&mut immich.cache);
+        let mut after = Vec::new();
+        files_under(&lib, &mut after);
+        let copied: Vec<_> = after.iter().filter(|p| !before.contains(p)).cloned().collect();
+        assert_eq!(copied.len(), 1, "the Immich copy is in the library: {after:?}");
+
+        // Another import catalogs the same bytes elsewhere. The Add batch below therefore finds
+        // a content duplicate, but it still claims the Immich copy for as long as it is alive.
+        let other = staging.join("OTHER.png");
+        std::fs::write(&other, &bytes).unwrap();
+        let imported = session.execute("library.import", &json!({"paths": [other.to_string_lossy()], "mode": "copy"})).unwrap();
+        assert_eq!(imported["imported"].as_array().map(Vec::len), Some(1), "{imported}");
+        let mut add =
+            crate::import::ImportJob::new(&mut session, crate::import::ImportOptions { mode: crate::import::ImportMode::Add, ..Default::default() })
+                .unwrap();
+        let add_batch = add.prepare(&[copied[0].to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+        assert!(!add_batch.is_empty(), "the Add batch examined the Immich copy");
+
+        let activity = crate::activity::Activity::default();
+        let (mut job, _tx) = test_job(&activity, staging.clone(), session.library_generation());
+        let (tx, rx) = std::sync::mpsc::channel();
+        job.commit = Some(CommitPhase {
+            rx,
+            opts: crate::import::ImportOptions::default(),
+            now: String::new(),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        job.abandon(&mut session);
+        tx.send(CommitMsg::Prepared { batch: Box::new(batch), cache }).unwrap();
+        drop(tx);
+        session.poll_immich_import();
+        assert!(copied[0].is_file(), "the live Add claim keeps the copy during cleanup");
+
+        drop(add_batch);
+        session.poll_immich_import();
+
+        assert!(!staging.exists(), "the abandoned run's staging folder is removed");
+        assert!(!copied[0].exists(), "the last competing claim ended without cataloging the copy, so cleanup retries");
+        assert!(session.catalog.photos().any(|p| p.content_hash.is_some()), "the other import's cataloged copy survives");
         let _ = std::fs::remove_dir_all(&lib);
     }
 
@@ -1759,7 +2280,7 @@ mod tests {
     #[test]
     fn staging_dir_is_fresh_private_and_called_beyond_the_pid() {
         // a fresh 0700 folder per import, named beyond the bare pid so a neighbour cannot guess it
-        let staging = staging_dir_for(None).unwrap();
+        let staging = staging_dir_for(None, None).unwrap();
         let name = staging.file_name().unwrap().to_string_lossy().into_owned();
         assert!(name.starts_with(&format!("lightcraft-immich-{}", std::process::id())), "{name}");
         assert!(name.len() > format!("lightcraft-immich-{}", std::process::id()).len(), "the name carries more than the pid: {name}");
@@ -1772,19 +2293,24 @@ mod tests {
     }
 
     #[test]
-    fn poll_counts_finished_files_and_shares_the_current_files_bytes() {
-        // the activity row has to move while the run goes: one finished file per Start (the
-        // worker downloads one file at a time), and the current file's bytes in the detail
+    fn poll_shares_whole_run_bytes_and_the_current_files_detail() {
+        // the activity row has to move while the run goes: the whole-run byte total and the
+        // current file's exact bytes (including a final count the throttled callback can miss)
         let (tx, rx) = std::sync::mpsc::channel();
         let client = std::sync::Arc::new(lightcraft_immich::Client::new("http://127.0.0.1:1", "k", Default::default()).unwrap());
         let activity = crate::activity::Activity::default();
-        let guard = activity.start("import", "Importing from Immich", crate::activity::Cancel::Flag(client.cancel_flag()));
+        let guard = activity.start("import", "Importing from Photo Server", crate::activity::Cancel::Flag(client.cancel_flag()));
+        guard.set_unit(crate::activity::Unit::Bytes);
         let mut job = ImmichImportJob {
+            id: guard.id(),
             total: 2,
             done: 0,
             current_file: String::new(),
             file_done: 0,
             file_total: 0,
+            bytes_done: 0,
+            bytes_total: 0,
+            completed_bytes: 0,
             failed: Vec::new(),
             finished: None,
             cancelled: false,
@@ -1793,23 +2319,29 @@ mod tests {
             staging: std::path::PathBuf::from("/nonexistent"),
             album: None,
             album_name: None,
+            destination: None,
+            organize: None,
             library: 0,
             commit: None,
             activity: Some(guard),
         };
-        tx.send(ImportMsg::Start { name: "a.jpg".into() }).unwrap();
+        tx.send(ImportMsg::Plan { total: 200 * 1024 }).unwrap();
+        tx.send(ImportMsg::Start { name: "a.jpg".into(), total: 100 * 1024 }).unwrap();
         tx.send(ImportMsg::Progress { done: 50 * 1024, total: 100 * 1024 }).unwrap();
         assert!(job.poll().is_none());
         let row = &activity.list()[0];
-        assert_eq!((row.done, row.total), (0, 2), "the first file is still in flight");
+        assert_eq!((row.done, row.total, row.unit), (50 * 1024, 200 * 1024, crate::activity::Unit::Bytes), "the row is whole-run bytes");
         assert_eq!(row.detail, "a.jpg · 50 KB of 100 KB", "the row shows the current file and its bytes");
-        tx.send(ImportMsg::Start { name: "b.jpg".into() }).unwrap();
+        tx.send(ImportMsg::FileDone { bytes: 100 * 1024 }).unwrap();
+        tx.send(ImportMsg::Start { name: "b.jpg".into(), total: 100 * 1024 }).unwrap();
         assert!(job.poll().is_none());
         assert_eq!(job.done, 1, "the first file ended when the next one started");
-        assert_eq!(activity.list()[0].done, 1, "the row's count moved");
-        tx.send(ImportMsg::Done { paths: vec!["/x/a.jpg".into(), "/x/b.jpg".into()], failed: vec![] }).unwrap();
+        assert_eq!(activity.list()[0].done, 100 * 1024, "the finished file's exact bytes are kept");
+        tx.send(ImportMsg::Done { paths: vec!["/x/a.jpg".into(), "/x/b.jpg".into()], failed: vec![], bytes: 200 * 1024 }).unwrap();
         assert_eq!(job.poll().expect("the downloads ended"), vec!["/x/a.jpg".to_string(), "/x/b.jpg".to_string()]);
         assert_eq!(job.done, 2, "the run counts every file at the end");
-        assert_eq!(activity.list()[0].detail, "", "no stale file name while the commit readies them");
+        let row = &activity.list()[0];
+        assert_eq!((row.done, row.total), (200 * 1024, 200 * 1024), "the final byte count survives throttling");
+        assert_eq!(row.detail, "", "no stale file name while the commit readies them");
     }
 }

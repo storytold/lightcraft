@@ -39,6 +39,9 @@ pub struct ImportJob {
     /// whether a photo in Recently Deleted is passed over (an import that replaces such photos,
     /// as the options said when the import was set up).
     pub(super) library: Option<(lightcraft_catalog::Catalog, bool)>,
+    /// The library this job prepares into. It can differ from the session's current library by
+    /// the time a worker's batch comes back, so its abandoned-copy cleanup carries this identity.
+    library_identity: ImportLibrary,
     /// path → (photo, a Local browse record?)
     pub(super) by_path: HashMap<String, (PhotoId, bool, Option<String>)>,
     /// path → the size the record of a browsed (Local) file has: a file of another size has been replaced since
@@ -46,6 +49,13 @@ pub struct ImportJob {
     local_sizes: HashMap<String, u64>,
     /// content hash → the photo that has it (`None`: a file earlier in this import)
     pub(super) by_hash: HashMap<String, Option<PhotoId>>,
+    /// Recently Deleted photos whose library file is gone: a copy import that matches one by
+    /// content makes a durable library copy and restores the record onto it.
+    trashed_missing: std::collections::HashSet<PhotoId>,
+    /// Trashed photos this job already has a restore path for: a verified library copy, or an
+    /// item whose own path the ordinary duplicate restore uses. A failed copy is not recorded,
+    /// so a later file with the same bytes can try again.
+    restore_handled: std::collections::HashSet<PhotoId>,
     pub(super) probe: Option<crate::media::FileProbe>,
     file_bytes: Option<crate::merge::ByteReader>,
     /// The session's prepared-import claims, shared with the thread this job moves to.
@@ -76,10 +86,92 @@ pub(crate) struct ImportClaims {
     inner: std::sync::Arc<std::sync::Mutex<ClaimedPaths>>,
 }
 
+/// The library a prepared import belongs to. A disk library is identified by its folder so its
+/// cleanup can resume after reopening it; an in-memory catalog belongs to one session generation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ImportLibrary {
+    pub(crate) dir: Option<PathBuf>,
+    pub(crate) generation: u64,
+}
+
+/// A trashed photo's file is not where the library had it (never on the web, where paths are
+/// storage keys, not files).
+pub(super) fn trashed_file_is_gone(cat: &lightcraft_catalog::Catalog, id: PhotoId) -> bool {
+    !cfg!(target_arch = "wasm32")
+        && match cat.photo(id).map(|p| &p.source) {
+            Some(Source::File { path }) => !Path::new(path).exists(),
+            _ => false,
+        }
+}
+
+impl ImportLibrary {
+    pub(crate) fn current(s: &Session) -> Self {
+        Self { dir: s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone()), generation: s.library_generation() }
+    }
+
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        match (&self.dir, &other.dir) {
+            (Some(a), Some(b)) => crate::import_move::compare_key(a) == crate::import_move::compare_key(b),
+            (None, None) => self.generation == other.generation,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingCleanup {
+    library: ImportLibrary,
+    path: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoveOutcome {
+    Removed,
+    /// No file was there (or the catalog already owns it): nothing to retry.
+    Gone,
+    /// Another live prepared import owns the path. Retry when its claim ends.
+    Blocked,
+}
+
 #[derive(Debug, Default)]
 struct ClaimedPaths {
     by_owner: HashMap<u64, Vec<PathBuf>>,
     by_path: HashMap<PathBuf, std::collections::HashSet<u64>>,
+    /// Removals that had to wait for a competing prepared import. The session retries them on
+    /// its own thread, against the catalog of the library the files were prepared in.
+    pending: Vec<PendingCleanup>,
+}
+
+/// One cleanup pass's view of the catalog's file paths. The first membership check resolves every
+/// catalog path once; all removals in the same pass reuse that set. It is never kept across public
+/// calls, so a later pass sees the catalog as it is then.
+pub(super) struct CatalogPathSet<'a> {
+    session: &'a Session,
+    paths: std::cell::OnceCell<std::collections::HashSet<PathBuf>>,
+}
+
+impl<'a> CatalogPathSet<'a> {
+    pub(super) fn new(session: &'a Session) -> Self {
+        Self { session, paths: std::cell::OnceCell::new() }
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        let wanted = crate::import_move::compare_key(path);
+        self.paths
+            .get_or_init(|| {
+                #[cfg(test)]
+                CATALOG_PATH_SCANS.with(|n| n.set(n.get() + 1));
+                self.session
+                    .catalog
+                    .photos()
+                    .filter_map(|p| match &p.source {
+                        Source::File { path } => Some(crate::import_move::compare_key(Path::new(path))),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .contains(&wanted)
+    }
 }
 
 #[cfg(test)]
@@ -91,6 +183,17 @@ thread_local! {
     /// its check and unlink, or the final check and unlink must be one atomic step.
     static CLEANUP_PAUSE: std::cell::RefCell<Option<Box<CleanupHook>>> = const { std::cell::RefCell::new(None) };
     static BEFORE_UNLINK: std::cell::RefCell<Option<Box<CleanupHook>>> = const { std::cell::RefCell::new(None) };
+    static CATALOG_PATH_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_catalog_path_scans() {
+    CATALOG_PATH_SCANS.with(|n| n.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn catalog_path_scans() -> usize {
+    CATALOG_PATH_SCANS.with(|n| n.get())
 }
 
 /// Pause the calling thread's next cleanup removal before its final claim check.
@@ -140,18 +243,67 @@ impl ImportClaims {
         claimed.by_path.entry(key).or_default().insert(owner);
     }
 
+    fn defer_locked(claimed: &mut ClaimedPaths, library: &ImportLibrary, path: &Path) {
+        let key = crate::import_move::compare_key(path);
+        if !claimed.pending.iter().any(|p| p.library.same_as(library) && crate::import_move::compare_key(&p.path) == key) {
+            claimed.pending.push(PendingCleanup { library: library.clone(), path: path.to_path_buf() });
+        }
+    }
+
     /// Remove `path` unless another live prepared import owns it. The claim check and the unlink
     /// are one step under the claims lock: a preparation cannot register its claim in between and
-    /// be left pointing at a file this cleanup just removed.
-    fn remove_unclaimed(&self, path: &Path, owner: Option<u64>) -> bool {
+    /// be left pointing at a file this cleanup just removed. A blocked removal stays pending for
+    /// [`ImportClaims::retry_pending`] once the competing claim ends.
+    fn remove_unclaimed(&self, library: &ImportLibrary, path: &Path, owner: Option<u64>, cataloged: impl FnOnce() -> bool) -> RemoveOutcome {
         let key = crate::import_move::compare_key(path);
-        let claimed = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut claimed = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if claimed.by_path.get(&key).is_some_and(|owners| owners.iter().any(|o| Some(*o) != owner)) {
-            return false;
+            Self::defer_locked(&mut claimed, library, path);
+            return RemoveOutcome::Blocked;
+        }
+        if cataloged() {
+            return RemoveOutcome::Gone;
         }
         #[cfg(test)]
         before_unlink(path);
-        std::fs::remove_file(path).is_ok()
+        match std::fs::remove_file(path) {
+            Ok(()) => RemoveOutcome::Removed,
+            Err(_) => RemoveOutcome::Gone,
+        }
+    }
+
+    fn defer(&self, library: &ImportLibrary, path: &Path) {
+        let mut claimed = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::defer_locked(&mut claimed, library, path);
+    }
+
+    /// Retry removals that a competing prepared import blocked. Called on the session thread:
+    /// the catalog check, claim check and unlink are all under the claims lock, and only against
+    /// the catalog of the library the copy was made in (possibly reopened since).
+    pub(crate) fn retry_pending(&self, s: &Session) {
+        let current = ImportLibrary::current(s);
+        let catalog = CatalogPathSet::new(s);
+        let mut claimed = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pending = std::mem::take(&mut claimed.pending);
+        let mut keep = Vec::with_capacity(pending.len());
+        for p in pending {
+            if !p.library.same_as(&current) {
+                keep.push(p);
+                continue;
+            }
+            let key = crate::import_move::compare_key(&p.path);
+            if claimed.by_path.get(&key).is_some_and(|owners| !owners.is_empty()) {
+                keep.push(p);
+                continue;
+            }
+            if catalog.contains(&p.path) {
+                continue;
+            }
+            #[cfg(test)]
+            before_unlink(&p.path);
+            let _ = std::fs::remove_file(&p.path);
+        }
+        claimed.pending = keep;
     }
 
     fn release(&self, owner: u64) {
@@ -199,6 +351,14 @@ impl Drop for ImportClaim {
     }
 }
 
+/// What a batch needs to run the file-system half again for an item whose reason for being
+/// skipped disappeared before commit (a duplicate permanently deleted after preparation).
+#[derive(Debug, Clone)]
+pub(super) struct Reprepare {
+    opts: ImportOptions,
+    now: String,
+}
+
 /// The outcome of [`ImportJob::prepare`] for one batch, in file order.
 #[derive(Debug, Default)]
 pub struct Prepared {
@@ -208,6 +368,10 @@ pub struct Prepared {
     pub(super) items: Vec<PreparedItem>,
     /// Paths this batch references, held until it commits or is dropped.
     pub(super) claims: Option<ImportClaim>,
+    /// The library the batch was prepared in; its cleanup is only valid against that catalog.
+    pub(super) library: Option<ImportLibrary>,
+    /// The options and clock to prepare a vanished duplicate again at commit.
+    pub(super) reprepare: Option<Reprepare>,
 }
 
 #[derive(Debug)]
@@ -243,6 +407,9 @@ pub(super) struct ReadyFile {
     /// Backup files this batch created. An identical file already at the backup's place is not
     /// listed: an abandoned import must not remove it.
     pub(super) created_backups: Vec<String>,
+    /// The Recently Deleted photo this copy was made to restore: its own file is gone, so the
+    /// record is relinked to `stored` (a durable library copy) instead of the import's source.
+    pub(super) restores: Option<PhotoId>,
 }
 
 impl Prepared {
@@ -270,14 +437,18 @@ impl Prepared {
         }
     }
 
+    fn library_for(&self, s: &Session) -> ImportLibrary {
+        self.library.clone().unwrap_or_else(|| ImportLibrary::current(s))
+    }
+
     /// Remove `path` if no catalog record points at it and no other live prepared import owns it.
-    fn cleanup_remove(&self, s: &Session, path: &Path) {
+    /// The catalog check is inside the claims lock, with the unlink: a concurrent catalog commit
+    /// cannot make the path referenced between the check and removal.
+    fn cleanup_remove(&self, s: &Session, catalog: &CatalogPathSet<'_>, path: &Path) {
         #[cfg(test)]
         cleanup_pause(path);
-        if catalog_points_at(s, &path.to_string_lossy()) {
-            return;
-        }
-        s.import_claims.remove_unclaimed(path, self.owner());
+        let library = self.library_for(s);
+        s.import_claims.remove_unclaimed(&library, path, self.owner(), || catalog.contains(path));
     }
 
     /// Undo what the batch did on disk that only a commit would make permanent: files placed by a
@@ -298,12 +469,33 @@ impl Prepared {
     fn remove_unclaimed(&self, path: &Path) {
         #[cfg(test)]
         cleanup_pause(path);
+        let library = self.library.clone().unwrap_or_default();
         match &self.claims {
             Some(claim) => {
-                claim.claims.remove_unclaimed(path, Some(claim.owner));
+                claim.claims.remove_unclaimed(&library, path, Some(claim.owner), || false);
             }
             None => {
                 let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    /// Queue the files of a batch prepared in another library: only that library's catalog can
+    /// say whether another import has since referenced one of them.
+    fn defer_to_origin(&self, s: &Session, library: &ImportLibrary) {
+        for item in &self.items {
+            let PreparedItem::Ready(r) = item else { continue };
+            if let Some(pl) = &r.placed {
+                for sc in pl.sidecars.iter().filter(|sc| sc.created) {
+                    s.import_claims.defer(library, &sc.dst);
+                }
+                s.import_claims.defer(library, &pl.dst);
+            }
+            if r.copied {
+                s.import_claims.defer(library, Path::new(&r.stored));
+            }
+            for backup in &r.created_backups {
+                s.import_claims.defer(library, Path::new(backup));
             }
         }
     }
@@ -312,18 +504,25 @@ impl Prepared {
     /// destinations and their sidecars, copies made into the library, and backup copies this batch
     /// made. Files that were already there (an added photo, an identical backup) are left alone.
     /// A path another import has already cataloged or prepared is left alone too: it is that
-    /// import's photo now, or will be when its batch commits.
+    /// import's photo now, or will be when its batch commits. If the library has been switched,
+    /// the removals wait until the original library is open again.
     pub(crate) fn discard_uncommitted(&self, s: &Session) {
+        let library = self.library_for(s);
+        if !library.same_as(&ImportLibrary::current(s)) {
+            self.defer_to_origin(s, &library);
+            return;
+        }
+        let catalog = CatalogPathSet::new(s);
         for item in &self.items {
             let PreparedItem::Ready(r) = item else { continue };
             if let Some(pl) = &r.placed {
-                rollback_unless_cataloged(s, pl, self.owner());
+                rollback_unless_cataloged(s, &catalog, pl, self.owner(), &library);
             }
             if r.copied {
-                self.cleanup_remove(s, Path::new(&r.stored));
+                self.cleanup_remove(s, &catalog, Path::new(&r.stored));
             }
             for backup in &r.created_backups {
-                self.cleanup_remove(s, Path::new(backup));
+                self.cleanup_remove(s, &catalog, Path::new(backup));
             }
         }
     }
@@ -347,13 +546,70 @@ impl Prepared {
     /// copies made for entries that have become duplicates. An import prepared on a worker may
     /// have copied a photo into the library while another import added the same bytes.
     pub(crate) fn revalidate_for_commit(&mut self, s: &Session) {
+        self.reprepare_vanished_duplicates(s);
         self.revalidate_against(s, true);
     }
 
+    /// A duplicate can be permanently deleted between preparation and commit. Its staged file
+    /// was never copied into the library, so keeping the stale `Duplicate` would report an id
+    /// that no longer exists and then delete the only downloaded bytes. Prepare those files
+    /// again against the catalog as it is now; the batch carries the original options because
+    /// the `ImportJob` may have stayed on a worker thread.
+    fn reprepare_vanished_duplicates(&mut self, s: &Session) {
+        let Some(context) = self.reprepare.clone() else { return };
+        let mut slots = Vec::new();
+        let mut paths = Vec::new();
+        for (index, item) in self.items.iter().enumerate() {
+            if let PreparedItem::Duplicate { path, existing: Some(id), .. } = item
+                && s.catalog.photo(*id).is_none()
+            {
+                slots.push(index);
+                paths.push(path.clone());
+            }
+        }
+        if paths.is_empty() {
+            return;
+        }
+        let mut job = match ImportJob::snapshot(s, context.opts) {
+            Ok(job) => job,
+            Err(e) => {
+                log::warn!("import: preparing a vanished duplicate again: {e}");
+                return;
+            }
+        };
+        job.now = context.now;
+        let mut fresh = job.prepare_files(paths, &std::sync::atomic::AtomicBool::new(false));
+        fresh.library = self.library.clone();
+        if slots.len() != fresh.items.len() {
+            // One input gives one outcome; if that ever changes, keep the original duplicate
+            // rather than attaching an outcome to the wrong staged file.
+            fresh.discard_uncommitted(s);
+            log::warn!("import: preparing {} vanished duplicates returned {} items", slots.len(), fresh.items.len());
+            return;
+        }
+        // Keep the new copies claimed by this batch after the fresh batch's own claim drops.
+        if self.claims.is_some() {
+            for item in &fresh.items {
+                self.claim_item(item);
+            }
+        } else {
+            self.claims = fresh.claims.take();
+        }
+        for (index, item) in slots.into_iter().zip(fresh.items) {
+            self.items[index] = item;
+        }
+    }
+
     fn revalidate_against(&mut self, s: &Session, discard_created: bool) {
+        // Preparation passes over Recently Deleted for `on_deleted: fresh`; revalidation must
+        // not turn the resulting Ready item back into a duplicate of the trashed record.
+        let fresh = self.reprepare.as_ref().is_some_and(|r| r.opts.on_deleted == OnDeleted::Fresh);
         let mut paths = HashMap::new();
         let mut hashes = HashMap::new();
         for photo in s.catalog.photos() {
+            if photo.deleted && fresh {
+                continue;
+            }
             if let Source::File { path } = &photo.source {
                 paths.insert(normalize_import_path(path), photo.id);
             }
@@ -366,26 +622,69 @@ impl Prepared {
             }
         }
         let owner = self.owner();
+        let library = self.library_for(s);
+        let catalog = CatalogPathSet::new(s);
         let mut items = Vec::with_capacity(self.items.len());
         for item in std::mem::take(&mut self.items) {
             let PreparedItem::Ready(ready) = item else {
                 items.push(item);
                 continue;
             };
-            let ReadyFile { path, stored, info, sidecar, placed, copied, backup, created_backups } = *ready;
+            let ReadyFile { path, stored, info, sidecar, placed, copied, backup, created_backups, restores } = *ready;
+            if let Some(target) = restores {
+                let photo = s.catalog.photo(target);
+                if photo.is_some_and(|p| p.deleted) && trashed_file_is_gone(&s.catalog, target) {
+                    // The record still needs the durable copy this batch made for it.
+                    items.push(PreparedItem::Ready(Box::new(ReadyFile {
+                        path,
+                        stored,
+                        info,
+                        sidecar,
+                        placed,
+                        copied,
+                        backup,
+                        created_backups,
+                        restores,
+                    })));
+                    continue;
+                }
+                if photo.is_some() {
+                    // Its original is back, or another import restored it: the copy is not
+                    // needed, and the ordinary restore/duplicate path reports the outcome.
+                    if let Some(placed) = &placed {
+                        rollback_unless_cataloged(s, &catalog, placed, owner, &library);
+                    } else if discard_created && copied {
+                        self.cleanup_remove(s, &catalog, Path::new(&stored));
+                    }
+                    if discard_created {
+                        for backup in &created_backups {
+                            self.cleanup_remove(s, &catalog, Path::new(backup));
+                        }
+                    }
+                    items.push(PreparedItem::Duplicate {
+                        path,
+                        existing: Some(target),
+                        reason: "content",
+                        hash: info.content_hash,
+                        file: Some(Box::new(FileFacts { meta: info.meta, captured: info.captured, orientation: info.orientation, sidecar })),
+                    });
+                    continue;
+                }
+                // The trashed record is gone: the copy becomes an ordinary new photo.
+            }
             let existing_path = paths.get(&normalize_import_path(&stored)).copied().or_else(|| paths.get(&normalize_import_path(&path)).copied());
             let existing_hash = info.content_hash.as_ref().and_then(|hash| hashes.get(hash).copied());
             if let Some(existing) = existing_path.or(existing_hash) {
                 if let Some(placed) = &placed {
-                    rollback_unless_cataloged(s, placed, owner);
+                    rollback_unless_cataloged(s, &catalog, placed, owner, &library);
                 } else if discard_created && copied {
                     // only a copy this batch made, and only when no catalog record or other
                     // prepared import points at it
-                    self.cleanup_remove(s, Path::new(&stored));
+                    self.cleanup_remove(s, &catalog, Path::new(&stored));
                 }
                 if discard_created {
                     for backup in &created_backups {
-                        self.cleanup_remove(s, Path::new(backup));
+                        self.cleanup_remove(s, &catalog, Path::new(backup));
                     }
                 }
                 items.push(PreparedItem::Duplicate {
@@ -396,7 +695,17 @@ impl Prepared {
                     file: Some(Box::new(FileFacts { meta: info.meta, captured: info.captured, orientation: info.orientation, sidecar })),
                 });
             } else {
-                items.push(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, copied, backup, created_backups })));
+                items.push(PreparedItem::Ready(Box::new(ReadyFile {
+                    path,
+                    stored,
+                    info,
+                    sidecar,
+                    placed,
+                    copied,
+                    backup,
+                    created_backups,
+                    restores: None,
+                })));
             }
         }
         self.items = items;
@@ -444,40 +753,43 @@ fn normalize_import_path(path: &str) -> String {
 
 /// Undo a Move's placements, except files another import has cataloged or prepared since: those
 /// are its photos now (or will be), not this batch's to unlink.
-fn rollback_unless_cataloged(s: &Session, placed: &crate::import_move::Placed, owner: Option<u64>) {
+fn rollback_unless_cataloged(
+    s: &Session,
+    catalog: &CatalogPathSet<'_>,
+    placed: &crate::import_move::Placed,
+    owner: Option<u64>,
+    library: &ImportLibrary,
+) {
     for sc in placed.sidecars.iter().filter(|sc| sc.created) {
-        remove_unless_cataloged(s, &sc.dst, owner);
+        remove_unless_cataloged(s, catalog, &sc.dst, owner, library);
     }
-    remove_unless_cataloged(s, &placed.dst, owner);
+    remove_unless_cataloged(s, catalog, &placed.dst, owner, library);
 }
 
-fn remove_unless_cataloged(s: &Session, path: &Path, owner: Option<u64>) {
+fn remove_unless_cataloged(s: &Session, catalog: &CatalogPathSet<'_>, path: &Path, owner: Option<u64>, library: &ImportLibrary) {
     #[cfg(test)]
     cleanup_pause(path);
-    if catalog_points_at(s, &path.to_string_lossy()) {
-        return;
-    }
-    s.import_claims.remove_unclaimed(path, owner);
+    s.import_claims.remove_unclaimed(library, path, owner, || catalog.contains(path));
 }
 
-/// A failed commit's Moves, for [`super::commit`].
-pub(crate) fn rollback_failed_commit(s: &Session, placed: &crate::import_move::Placed, owner: Option<u64>) {
-    rollback_unless_cataloged(s, placed, owner);
-}
-
-/// Whether any catalog file is `path`, also when a link, `..` or letter case spells it differently.
-fn catalog_points_at(s: &Session, path: &str) -> bool {
-    let wanted = crate::import_move::compare_key(Path::new(path));
-    s.catalog.photos().any(|p| match &p.source {
-        Source::File { path } => crate::import_move::compare_key(Path::new(path)) == wanted,
-        _ => false,
-    })
+/// A failed commit's Moves, for [`super::commit`]. All placements share one catalog-path pass.
+pub(crate) fn rollback_failed_commit(s: &Session, catalog: &CatalogPathSet<'_>, placed: &crate::import_move::Placed, owner: Option<u64>) {
+    let library = ImportLibrary::current(s);
+    rollback_unless_cataloged(s, catalog, placed, owner, &library);
 }
 
 impl ImportJob {
     /// Snapshot what an import with `opts` needs from the session (no file-system calls). Takes
     /// the probes a preceding scan left ([`Session::import_probes`]).
     pub fn new(s: &mut Session, opts: ImportOptions) -> crate::Result<Self> {
+        let mut job = Self::snapshot(s, opts)?;
+        job.cache = std::mem::take(&mut s.import_probes);
+        Ok(job)
+    }
+
+    /// [`ImportJob::new`] without taking the session's probe cache, for a batch that has to
+    /// prepare a file again from a session borrowed immutably at commit.
+    fn snapshot(s: &Session, opts: ImportOptions) -> crate::Result<Self> {
         // a recipe is checked before any file is read or placed, not when the photos are committed
         crate::cmd::check_recipe(&opts.recipe).map_err(|e| crate::cmd::bad("library.import", e))?;
         let mode = opts.mode;
@@ -519,13 +831,16 @@ impl ImportJob {
             copy_root,
             backup_root,
             library: Some((s.catalog.clone(), fresh)),
+            library_identity: ImportLibrary::current(s),
             by_path: HashMap::new(),
             local_sizes: HashMap::new(),
             by_hash: HashMap::new(),
+            trashed_missing: std::collections::HashSet::new(),
+            restore_handled: std::collections::HashSet::new(),
             probe: s.media.file_probe.clone(),
             file_bytes: s.media.file_bytes.clone(),
             claims: s.import_claims.clone(),
-            cache: std::mem::take(&mut s.import_probes),
+            cache: HashMap::new(),
             naming: s.xmp.naming,
             listed: ListedFolders::default(),
             now: (s.clock)(),
@@ -606,6 +921,11 @@ impl ImportJob {
                 if p.local {
                     self.local_sizes.insert(path.clone(), p.file_size);
                 }
+                // A copy import that matches this trashed photo by content has no durable file
+                // to relink to: its source may be a staging folder that goes away after commit.
+                if p.deleted && !fresh && !cfg!(target_arch = "wasm32") && !Path::new(path).exists() {
+                    self.trashed_missing.insert(p.id);
+                }
             }
             // (a copy that was only browsed in Local isn't in the library)
             if !p.local
@@ -668,6 +988,33 @@ impl ImportJob {
         PreparedItem::Promote(id, None)
     }
 
+    /// Whether this import would copy `path` into the library (rather than add it where it is).
+    fn copies_into_library(&self, path: &str) -> bool {
+        self.mode == ImportMode::Copy
+            && self.copy_root.as_deref().is_some_and(|root| !crate::import_move::inside(Path::new(path), root))
+            && !self.lib_dir.as_ref().is_some_and(|l| crate::import_move::inside(Path::new(path), l))
+    }
+
+    /// A copy import that matches a Recently Deleted photo by content needs a durable library
+    /// file when the record's own file is gone: the import's source may be a staging folder that
+    /// is removed after the commit. Plan that copy once per photo, and only when the import will
+    /// restore (not skip or replace) the trashed record. A non-copy match restores through its
+    /// own path, so it needs no copy; a failed copy is retried by a later match.
+    fn restore_target(&mut self, existing: Option<PhotoId>, path: &str) -> Option<PhotoId> {
+        if self.opts.on_deleted != OnDeleted::Restore {
+            return None;
+        }
+        let id = existing?;
+        if !self.trashed_missing.contains(&id) || self.restore_handled.contains(&id) {
+            return None;
+        }
+        if !self.copies_into_library(path) {
+            self.restore_handled.insert(id);
+            return None;
+        }
+        Some(id)
+    }
+
     /// [`ImportJob::prepare`] for files [`ImportJob::expand`] returned.
     pub fn prepare_files(&mut self, files: Vec<String>, cancel: &std::sync::atomic::AtomicBool) -> Prepared {
         use std::sync::atomic::Ordering::Relaxed;
@@ -676,7 +1023,13 @@ impl ImportJob {
         self.listed.new_batch();
         let opts = self.opts.clone();
         let mode = self.mode;
-        let mut out = Prepared { scanned: files.len(), claims: Some(ImportClaim::new(self.claims.clone())), ..Default::default() };
+        let mut out = Prepared {
+            scanned: files.len(),
+            claims: Some(ImportClaim::new(self.claims.clone())),
+            library: Some(self.library_identity.clone()),
+            reprepare: Some(Reprepare { opts: self.opts.clone(), now: self.now.clone() }),
+            ..Default::default()
+        };
         // Claim the inputs before any probing: another import's abandoned-batch cleanup may run
         // while this worker is still reading, and an Add batch's catalog record points at its input.
         if let Some(claim) = &out.claims {
@@ -828,16 +1181,20 @@ impl ImportJob {
             if info.captured.is_none() {
                 info.captured = info.file_modified.clone();
             }
+            let mut restores = None;
             if let Some((hash, existing)) = duplicate_of {
-                self.done.fetch_add(1, Relaxed);
-                plan.slots.push(Slot::Item(PreparedItem::Duplicate {
-                    path,
-                    existing,
-                    reason: "content",
-                    hash: Some(hash),
-                    file: Some(Box::new(FileFacts { meta: info.meta, captured: info.captured, orientation: info.orientation, sidecar })),
-                }));
-                continue;
+                restores = self.restore_target(existing, &path);
+                if restores.is_none() {
+                    self.done.fetch_add(1, Relaxed);
+                    plan.slots.push(Slot::Item(PreparedItem::Duplicate {
+                        path,
+                        existing,
+                        reason: "content",
+                        hash: Some(hash),
+                        file: Some(Box::new(FileFacts { meta: info.meta, captured: info.captured, orientation: info.orientation, sidecar })),
+                    }));
+                    continue;
+                }
             }
             let stored = match (mode, &self.copy_root) {
                 (ImportMode::Copy | ImportMode::Move, Some(root))
@@ -894,7 +1251,7 @@ impl ImportJob {
                     // (transfers of one folder and name family can take each other's names, so they never run together)
                     plan.pending_families.insert(family);
                     plan.pending_hashes.extend(info.content_hash.clone());
-                    plan.transfers.push(Transfer { path, info, sidecar, dir, how, dng, backup });
+                    plan.transfers.push(Transfer { path, info, sidecar, dir, how, dng, backup, restore: restores });
                     continue;
                 }
                 (ImportMode::Move, _) => {
@@ -905,7 +1262,7 @@ impl ImportJob {
                 _ => path.clone(),
             };
             if let Some(h) = &info.content_hash {
-                self.by_hash.insert(h.clone(), None);
+                self.by_hash.insert(h.clone(), restores);
             }
             self.done.fetch_add(1, Relaxed);
             // (a file already inside the destination or the library is added where it is: nothing was copied to back up)
@@ -922,6 +1279,7 @@ impl ImportJob {
                 copied: false,
                 backup,
                 created_backups: Vec::new(),
+                restores,
             }))));
         }
         self.run_plan(&mut plan, &mut out, cancel);
@@ -942,10 +1300,13 @@ impl ImportJob {
                     None => continue,
                 },
             };
-            if let PreparedItem::Ready(r) = &item
-                && let Some(h) = &r.info.content_hash
-            {
-                self.by_hash.insert(h.clone(), None);
+            if let PreparedItem::Ready(r) = &item {
+                if let Some(id) = r.restores {
+                    self.restore_handled.insert(id);
+                }
+                if let Some(h) = &r.info.content_hash {
+                    self.by_hash.insert(h.clone(), r.restores);
+                }
             }
             out.claim_item(&item);
             out.items.push(item);
