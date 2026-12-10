@@ -2312,6 +2312,9 @@ fn a_dropped_waiting_export_is_not_counted_as_queued() {
     assert_eq!((waiting.label.as_str(), waiting.done, waiting.total), ("Waiting to export", 0, 1), "{waiting:?}");
     h.app.run("activity.cancel", json!({"id": waiting.id})).unwrap();
     assert_eq!(crate::export_task::waiting(&h.app), 0, "the dropped export doesn't wait");
+    // and ui.inspect says so before a frame has taken it out of the queue
+    let inspect = crate::control::inspect(&h.app, &egui::Context::default());
+    assert_eq!(inspect["export"]["queued"], 0, "{}", inspect["export"]);
     assert_eq!(export(&mut h, "/lc-count-c").unwrap()["queued"], 1, "only this one waits");
     gate.store(true, std::sync::atomic::Ordering::SeqCst);
     let t0 = Instant::now();
