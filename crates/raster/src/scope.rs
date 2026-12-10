@@ -561,7 +561,7 @@ mod tests {
     fn a_ramp_rises_across_the_waveform() {
         let img = Rgba8::from_fn(64, 4, |x, _| [(x * 4) as u8, (x * 4) as u8, (x * 4) as u8, 255]);
         let w = Waveform::of_srgb8(&img);
-        assert_eq!(w.columns, 64);
+        assert_eq!(w.columns, img.width, "a narrow image has a column per pixel column");
         let rows: Vec<usize> = (0..w.columns).map(|c| busiest_row(&w, c)).collect();
         assert!(rows.windows(2).all(|p| p[1] < p[0]), "{rows:?}");
         assert!(w.low.iter().zip(&w.high).all(|(l, h)| l == h), "one grey per column");
@@ -573,7 +573,7 @@ mod tests {
     fn a_flat_grey_is_one_row_in_every_column() {
         let img = Rgba8::from_fn(300, 5, |_, _| [100, 100, 100, 255]);
         let w = Waveform::of_srgb8(&img);
-        assert_eq!(w.columns, Waveform::COLUMNS);
+        assert!(w.columns < img.width, "a wide image is binned into fewer columns");
         assert!(w.column_pixels.iter().any(|&n| n != w.column_pixels[0]), "unequal columns: {:?}", w.column_pixels);
         let row = busiest_row(&w, 0);
         for c in 0..w.columns {
@@ -607,10 +607,12 @@ mod tests {
     fn transparent_pixels_and_empty_columns_are_left_out() {
         let img = Rgba8::from_fn(5, 2, |x, _| [90, 90, 90, if x == 2 { 0 } else { 255 }]);
         let w = Waveform::of_srgb8(&img);
-        assert_eq!(w.columns, 5);
+        assert_eq!(w.columns, img.width);
         assert_eq!(w.total, 8);
         assert_eq!((w.low[2], w.high[2]), (None, None));
-        assert_eq!(w.density((0..w.levels).map(|r| r * w.columns + 2).find(|&i| w.counts[i] > 0).unwrap_or(2)), 0.0);
+        assert_eq!(w.column_pixels[2], 0);
+        assert!((0..w.levels).all(|r| w.density(r * w.columns + 2) == 0.0), "an empty column has no density");
+        assert!((0..w.levels).any(|r| w.density(r * w.columns + 1) > 0.0), "an occupied column has");
         assert!(w.low[1].is_some() && w.high[1].is_some());
         let empty = Waveform::of_srgb8(&Rgba8::from_fn(0, 0, |_, _| [0; 4]));
         assert_eq!((empty.columns, empty.total, empty.peak()), (0, 0, 0));

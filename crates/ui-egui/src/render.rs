@@ -96,7 +96,8 @@ pub struct ScopeMeasurement {
     pub photo: PhotoId,
     /// The key of the frame it was measured on.
     pub key: u64,
-    /// The scope it was measured for: only that one's measurement is filled in.
+    /// The scope it was last measured for. Its measurement is filled in, and so is that of the other scope
+    /// when that was measured on the same frame earlier ([`Self::has`] says which are).
     pub scope: crate::state::Scope,
     vectorscopes: Vec<(u8, Arc<lightcraft_raster::scope::Vectorscope>)>,
     waveform: Option<Arc<lightcraft_raster::scope::Waveform>>,
@@ -116,6 +117,28 @@ impl ScopeMeasurement {
             crate::state::Scope::Waveform => waveform = Some(Arc::new(Waveform::of_srgb8(image))),
         }
         Self { photo, key, scope, vectorscopes, waveform }
+    }
+
+    /// Whether `scope` has been measured here.
+    pub fn has(&self, scope: crate::state::Scope) -> bool {
+        match scope {
+            crate::state::Scope::Vectorscope => !self.vectorscopes.is_empty(),
+            crate::state::Scope::Waveform => self.waveform.is_some(),
+        }
+    }
+
+    /// This measurement with what `old` measured on the same frame and this one lacks, so that switching
+    /// between the scopes on an unchanged frame does not measure again.
+    fn merged_with(mut self, old: Option<&ScopeMeasurement>) -> Self {
+        if let Some(old) = old.filter(|o| o.photo == self.photo && o.key == self.key) {
+            if self.vectorscopes.is_empty() {
+                self.vectorscopes = old.vectorscopes.clone();
+            }
+            if self.waveform.is_none() {
+                self.waveform = old.waveform.clone();
+            }
+        }
+        self
     }
 
     /// The vectorscope at `zoom`; unmagnified for a zoom it was not measured at.
@@ -1600,7 +1623,7 @@ impl Renderer {
                     self.scope_measuring = None;
                     match result {
                         Ok(m) => {
-                            self.scope_measurement = Some(Arc::new(m));
+                            self.scope_measurement = Some(Arc::new(m.merged_with(self.scope_measurement.as_deref())));
                             arrived = true;
                         }
                         Err(e) => {
@@ -1613,8 +1636,8 @@ impl Renderer {
         }
         let Some(scope) = self.measure_scope else { return arrived };
         let Some(frame) = self.scope_frame.as_ref() else { return arrived };
-        // (a measurement made for another scope than the one shown now counts as none)
-        let measured = self.scope_measurement.as_ref().is_some_and(|m| m.photo == frame.photo && m.key == frame.key && m.scope == scope);
+        // (a measurement that lacks the scope shown now counts as none)
+        let measured = self.scope_measurement.as_ref().is_some_and(|m| m.photo == frame.photo && m.key == frame.key && m.has(scope));
         if measured || self.scope_measure_failed == Some((frame.key, scope)) {
             return arrived;
         }
@@ -1640,7 +1663,7 @@ impl Renderer {
         #[cfg(target_arch = "wasm32")]
         let _ = ctx;
         match measure() {
-            Ok(m) => self.scope_measurement = Some(Arc::new(m)),
+            Ok(m) => self.scope_measurement = Some(Arc::new(m.merged_with(self.scope_measurement.as_deref()))),
             Err(_) => self.scope_measure_failed = Some((key, scope)),
         }
         true

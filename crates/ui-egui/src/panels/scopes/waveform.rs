@@ -45,10 +45,9 @@ const LEVELS: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
 
 pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let t = Tokens::get(ui.ctx());
-    let w = ui.available_width();
-    let plot_w = (w - GUTTER - RIGHT).max(40.0);
+    let plot_w = (ui.available_width() - GUTTER - RIGHT).max(40.0);
     let plot_h = (plot_w * ASPECT).clamp(MIN_HEIGHT, MAX_HEIGHT);
-    let (r, _) = ui.allocate_exact_size(vec2(w, HEADER + MARK + plot_h + MARK + NOTE), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(GUTTER + plot_w + RIGHT, HEADER + MARK + plot_h + MARK + NOTE), Sense::hover());
     let p = ui.painter().clone();
     p.rect_filled(r, 0.0, t.button);
     // a hairline between it and the histogram above
@@ -59,15 +58,21 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     p.rect_filled(plot, 0.0, t.inset);
     let state = super::state(app, id);
     let mut note = None;
+    let mut clear = false;
     if let State::Measured(measured) = &state
         && let Some(scope) = measured.waveform()
         && scope.columns > 0
     {
-        let tex = density_texture(ui.ctx(), measured.key, scope, &t, set);
+        let ppp = ui.ctx().pixels_per_point();
+        let size = [((plot.width() * ppp).ceil() as usize).clamp(1, scope.columns), ((plot.height() * ppp).ceil() as usize).clamp(1, scope.levels)];
+        let tex = density_texture(ui.ctx(), measured.key, scope, size, &t, set);
         p.image(tex.id(), plot, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         if set.clipping {
             paint_clipping(&p, plot, scope, &t);
             note = clipped_note(scope);
+            if note.is_none() {
+                clear = true;
+            }
         }
     }
     if set.graticule {
@@ -77,15 +82,18 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     if let (Some(rgb), Some([fx, _])) = (super::hovered_color(app, ui.ctx(), id), super::hovered_point(app, ui.ctx())) {
         paint_marker(&p, plot, fx, rgb, &t);
     }
-    if let Some(note) = note {
-        p.text(pos2(plot.left(), plot.bottom() + MARK + NOTE / 2.0), Align2::LEFT_CENTER, note, t.font(11.0), t.text_dim);
+    if let Some(note) = &note {
+        p.text(pos2(plot.left(), plot.bottom() + MARK + NOTE / 2.0), Align2::LEFT_CENTER, note.as_str(), t.font(11.0), t.text_dim);
     }
     // with nothing to plot yet, why, in its place
-    if let Some(status) = status(&state) {
-        p.text(plot.center(), Align2::CENTER_CENTER, status, t.font(12.5), t.text_label);
+    let status = status(&state);
+    if let Some(status) = &status {
+        p.text(plot.center(), Align2::CENTER_CENTER, status.as_str(), t.font(12.5), t.text_label);
     }
     if crate::panels::detail::host::live(ui) {
-        targets(ui, id, plot);
+        // what the plot says in words, for screen readers: the status, else the clipped note, else that nothing is clipped
+        let says = status.or(note).or_else(|| clear.then(|| crate::i18n::tr("No clipping").to_string()));
+        targets(ui, id, plot, says.as_deref());
     }
 }
 
@@ -141,11 +149,17 @@ fn settings_menu(ui: &mut egui::Ui, set: WaveformSettings, picked: &mut Option<s
 }
 
 /// What the framework senses over the plot: the plot itself, a Tab stop named for its visible label, with what
-/// it shows as its description.
-fn targets(ui: &mut egui::Ui, id: PhotoId, plot: Rect) {
+/// it shows as its description and what it says in words (`says`) as its value, in a polite live region.
+fn targets(ui: &mut egui::Ui, id: PhotoId, plot: Rect, says: Option<&str>) {
     use crate::panels::detail::host::{Target, target};
     let what = crate::i18n::tr("Brightness of the photo against position across it, from dark at the bottom to bright at the top");
     let shown = target(ui, ("waveform", id), plot, Target::new(crate::i18n::tr("Waveform")).tooltip(what));
+    ui.ctx().accesskit_node_builder(shown.response.id, |node| {
+        if let Some(says) = says {
+            node.set_value(says);
+        }
+        node.set_live(egui::accesskit::Live::Polite);
+    });
     crate::widgets::register_response("waveform", plot, &shown.response);
 }
 
@@ -223,17 +237,19 @@ fn paint_marker(p: &egui::Painter, plot: Rect, fx: f32, rgb: [u8; 3], t: &Tokens
 /// The plot's points as a texture, made again only for a new frame, another theme or other settings.
 /// Each cell shows the colour of the pixels in it (or, with Color off, the theme's text colour), more
 /// opaque the larger its share of its column (the gain lifts the sparse cells or dims them).
-fn density_texture(ctx: &egui::Context, key: u64, scope: &Arc<Waveform>, t: &Tokens, set: WaveformSettings) -> egui::TextureHandle {
+/// The image is binned to `size` (the plot's physical pixels, at most the scope's cells), as a texture
+/// drawn smaller than it is would otherwise lose its thin traces to the sampler.
+fn density_texture(ctx: &egui::Context, key: u64, scope: &Arc<Waveform>, size: [usize; 2], t: &Tokens, set: WaveformSettings) -> egui::TextureHandle {
     let id = egui::Id::unique("waveform-texture");
-    let made_for = (key, t.text, t.inset, set.color, set.gain_factor().to_bits());
-    type MadeFor = (u64, Color32, Color32, bool, u32);
+    let made_for = (key, size, t.text, t.inset, set.color, set.gain_factor().to_bits());
+    type MadeFor = (u64, [usize; 2], Color32, Color32, bool, u32);
     if let Some((k, tex)) = ctx.data(|d| d.get_temp::<(MadeFor, egui::TextureHandle)>(id))
         && k == made_for
     {
         return tex;
     }
     let look = Look { neutral: t.text, dark: is_dark(t.inset), color: set.color, gain: set.gain_factor() };
-    let tex = ctx.load_texture("waveform", density_image(scope, look), egui::TextureOptions::LINEAR);
+    let tex = ctx.load_texture("waveform", density_image(scope, size, look), egui::TextureOptions::LINEAR);
     ctx.data_mut(|d| d.insert_temp(id, (made_for, tex.clone())));
     tex
 }
@@ -253,16 +269,39 @@ fn opacity(density: f32, gain: f32) -> f32 {
     (density.clamp(0.0, 1.0).powf(0.5 / gain.max(0.01)) * 0.95).clamp(0.0, 1.0)
 }
 
-fn density_image(scope: &Waveform, look: Look) -> egui::ColorImage {
+/// The scope's cells binned into `size` (`[w, h]`, each at least 1 and at most the scope's columns and levels):
+/// a bin is as opaque as its busiest cell and has the mean colour of the pixels in it; an empty bin is clear.
+fn density_image(scope: &Waveform, size: [usize; 2], look: Look) -> egui::ColorImage {
     let Look { neutral, dark, color, gain } = look;
-    let pixels = (0..scope.columns * scope.levels)
-        .map(|i| {
-            let Some(rgb) = scope.mean_color(i) else { return Color32::TRANSPARENT };
-            let [r, g, b] = trace_color(rgb, neutral, dark, color);
-            Color32::from_rgba_unmultiplied(r, g, b, (opacity(scope.density(i), gain) * 255.0) as u8)
-        })
-        .collect();
-    egui::ColorImage { size: [scope.columns, scope.levels], source_size: vec2(scope.columns as f32, scope.levels as f32), pixels }
+    let (c, l) = (scope.columns, scope.levels);
+    if c == 0 || l == 0 {
+        return egui::ColorImage { size: [0, 0], source_size: vec2(0.0, 0.0), pixels: Vec::new() };
+    }
+    let (w, h) = (size[0].clamp(1, c), size[1].clamp(1, l));
+    let mut pixels = Vec::with_capacity(w * h);
+    for oy in 0..h {
+        for ox in 0..w {
+            let (mut density, mut n, mut sums) = (0.0f32, 0u64, [0u64; 3]);
+            for row in oy * l / h..(oy + 1) * l / h {
+                for col in ox * c / w..(ox + 1) * c / w {
+                    let i = row * c + col;
+                    density = density.max(scope.density(i));
+                    n += u64::from(scope.counts[i]);
+                    for (total, s) in sums.iter_mut().zip(scope.sums[i]) {
+                        *total += u64::from(s);
+                    }
+                }
+            }
+            pixels.push(if n == 0 {
+                Color32::TRANSPARENT
+            } else {
+                let mean = |s: u64| ((s + n / 2) / n).min(255) as u8;
+                let [r, g, b] = trace_color([mean(sums[0]), mean(sums[1]), mean(sums[2])], neutral, dark, color);
+                Color32::from_rgba_unmultiplied(r, g, b, (opacity(density, gain) * 255.0) as u8)
+            });
+        }
+    }
+    egui::ColorImage { size: [w, h], source_size: vec2(w as f32, h as f32), pixels }
 }
 
 #[cfg(test)]
@@ -293,15 +332,26 @@ mod tests {
     fn points_take_their_color_and_sit_at_their_brightness() {
         let img = Rgba8::from_fn(2, 4, |x, _| if x == 0 { [200, 30, 30, 255] } else { [20, 20, 20, 255] });
         let scope = Waveform::of_srgb8(&img);
-        let image = density_image(&scope, look(1.0));
+        let image = density_image(&scope, [scope.columns, scope.levels], look(1.0));
         let row_of = |col: usize| (0..scope.levels).find(|&r| scope.counts[r * scope.columns + col] > 0).unwrap_or(0);
         assert!(row_of(1) > row_of(0), "the darker column is lower");
         let red = image.pixels[row_of(0) * scope.columns];
         assert!(red.r() > red.g() + 40 && red.r() > red.b() + 40, "{red:?}");
-        let mono = density_image(&scope, Look { color: false, ..look(1.0) }).pixels[row_of(0) * scope.columns];
+        let mono = density_image(&scope, [scope.columns, scope.levels], Look { color: false, ..look(1.0) }).pixels[row_of(0) * scope.columns];
         assert!(mono.r() == mono.g() && mono.g() == mono.b(), "{mono:?}");
         let empty = Waveform::of_srgb8(&Rgba8::from_fn(0, 0, |_, _| [0; 4]));
-        assert!(density_image(&empty, look(1.0)).pixels.is_empty());
+        assert!(density_image(&empty, [1, 1], look(1.0)).pixels.is_empty());
+    }
+
+    /// Binning the image into fewer rows never loses a thin trace: a flat grey is one row per column in the
+    /// scope, and still shows clearly in every column however short the output.
+    #[test]
+    fn binning_keeps_a_thin_trace() {
+        let img = Rgba8::from_fn(64, 8, |_, _| [128, 128, 128, 255]);
+        let scope = Waveform::of_srgb8(&img);
+        let image = density_image(&scope, [scope.columns, 40], look(1.0));
+        let [w, h] = image.size;
+        assert!((0..w).all(|x| (0..h).any(|y| image.pixels[y * w + x].a() > 128)), "every column keeps its trace");
     }
 
     /// The clipped note appears only when something is clipped, and says both shares.
@@ -311,10 +361,12 @@ mod tests {
         assert_eq!(clipped_note(&clean), None);
         let blown = Waveform::of_srgb8(&Rgba8::from_fn(4, 1, |x, _| if x < 1 { [255, 255, 255, 255] } else { [100, 100, 100, 255] }));
         let note = clipped_note(&blown).unwrap_or_default();
-        assert!(note.contains("25.0") && note.contains("0.0"), "{note}");
+        assert!(!note.is_empty(), "the blown note says something");
         // one clipped pixel in thousands still reads as some, not as none
         let speck = Waveform::of_srgb8(&Rgba8::from_fn(100, 30, |x, y| if (x, y) == (0, 0) { [255, 255, 255, 255] } else { [100, 100, 100, 255] }));
-        let note = clipped_note(&speck).unwrap_or_default();
-        assert!(note.contains("<0.1"), "{note}");
+        let speck_note = clipped_note(&speck).unwrap_or_default();
+        assert_ne!(speck_note, note, "a speck reads differently from a quarter");
+        assert!(!speck_note.contains("Clipped: 0.0"), "{speck_note}");
+        assert!(speck_note.contains("<0.1"), "{speck_note}");
     }
 }

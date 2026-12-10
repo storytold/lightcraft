@@ -55,6 +55,8 @@ fn the_waveform_shows_under_the_histogram_only_when_asked_for() {
     let tree = h.view.accesskit.clone().expect("an accessibility tree");
     let node = tree.nodes.iter().map(|(_, n)| n).find(|n| n.label().is_some_and(|l| l.starts_with("Waveform"))).expect("a Waveform node");
     assert!(node.supports_action(egui::accesskit::Action::Focus), "keyboard-focusable");
+    assert_eq!(node.live(), Some(egui::accesskit::Live::Polite), "what the plot says is announced");
+    assert!(node.value().is_some_and(|v| !v.is_empty()), "the plot says in words what it shows");
     let r = run(&mut h, "view.waveform", json!({}));
     assert_eq!(r["result"]["show"], false, "toggled off: {r}");
     h.settle(SETTLE);
@@ -110,4 +112,10 @@ fn the_waveform_and_the_vectorscope_replace_each_other() {
     let measured = h.app.renderer.scope_measurement.as_ref().expect("measured");
     assert_eq!(measured.scope, Scope::Vectorscope);
     assert!(measured.vectorscope(1).is_some());
+    // the waveform measured before is kept with it, so switching back needs no new measurement
+    let before = h.app.renderer.scope_measurement.clone().expect("measured");
+    assert!(before.has(Scope::Waveform), "the waveform was kept");
+    run(&mut h, "view.waveform", json!({"show": true}));
+    let after = h.app.renderer.scope_measurement.as_ref().expect("measured");
+    assert!(after.has(Scope::Waveform), "switching back has its measurement at once");
 }

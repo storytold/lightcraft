@@ -112,8 +112,8 @@ enum State<'a> {
 }
 
 fn state(app: &LightcraftApp, id: PhotoId) -> State<'_> {
-    // (a measurement made for the other scope is none for this one)
-    if let Some(m) = app.renderer.scope_measurement.as_deref().filter(|m| m.photo == id && Some(m.scope) == app.ui.scope) {
+    // (a measurement that lacks the scope shown is none for it)
+    if let Some(m) = app.renderer.scope_measurement.as_deref().filter(|m| m.photo == id && app.ui.scope.is_some_and(|s| m.has(s))) {
         return State::Measured(m);
     }
     match frame(app, id) {
