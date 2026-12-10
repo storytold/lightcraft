@@ -9,6 +9,17 @@
 
 ## Unreleased
 
+### The tool strip's buttons no longer overlap in a short window
+- In a short window or at a large interface zoom, Keywords and Info on the right-hand tool strip were drawn over More
+  and History & Activity, and More could disappear under the Keywords icon. When there isn't room for both groups,
+  Keywords and Info now follow More and the strip scrolls, so every button stays whole and clickable (issue #4711).
+
+### Synchronize Folder after resizing or removing a face box
+- Resizing or removing a face box the detector found, or undoing that, no longer lets Synchronize Folder act on an
+  older scan of the folder: what it does now matches what a fresh scan shows (issue #5160). A manual Detect Faces on
+  a photo of the folder also makes the saved scan out of date, so Synchronize Folder scans the folder again; faces
+  found in the background still leave it current.
+
 ### Show in File Manager selects the photos on Linux
 - On Linux, **Show in File Manager** now selects the photo, or every selected photo, in a file manager that offers
   the freedesktop `FileManager1` service, instead of opening only its folder. Without that service the active photo's
@@ -128,6 +139,12 @@
   (issue #4195, #613). New photos (and Reset) get it; photos you already edited keep their look until
   Photo ▸ Update to Current Process.
 - A source without the curve, including an older offline smart preview, keeps V16 rendering.
+
+### JPEG brackets merge in linear light
+- Photo ▸ Photo Merge ▸ HDR… now works out the tone curve the camera applied to JPEG brackets, from the bracket
+  itself, and undoes it before merging, so the frames agree more closely about each part of the scene. It needs
+  the photos' exposure times and a bracket with a range of tones; when the curve can't be worked out, the bracket
+  merges as before and the dialog says why. An HDR panorama's brackets share one curve (#4853).
 
 ### Brush Feather works on strokes (process 16)
 - A brush stroke's edge now fades over the Feather you set. Overlapping dabs used to pile their soft edges up into an

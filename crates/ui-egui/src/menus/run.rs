@@ -182,6 +182,48 @@ fn bool_param(command: &str, p: &Value, key: &str) -> Result<Option<bool>, Strin
     }
 }
 
+/// `view.vectorscope {show?, skinTones?, rings?, targets?, zoom?: 1 | 2 | 4, color?, extents?, brightness?: low | normal | high}`:
+/// shows or hides the vectorscope under the histogram and sets how it draws. With no params it toggles; a
+/// setting alone leaves it shown or hidden as it is. A bad value changes nothing.
+fn vectorscope_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
+    const COMMAND: &str = "view.vectorscope";
+    let mut set = app.ui.vectorscope;
+    let mut changed = false;
+    for (key, field) in [
+        ("skinTones", &mut set.skin_tones),
+        ("rings", &mut set.rings),
+        ("targets", &mut set.targets),
+        ("color", &mut set.color),
+        ("extents", &mut set.extents),
+    ] {
+        if let Some(on) = bool_param(COMMAND, p, key)? {
+            *field = on;
+            changed = true;
+        }
+    }
+    if let Some(z) = p.get("zoom").filter(|v| !v.is_null()) {
+        set.zoom = z
+            .as_u64()
+            .and_then(|z| u8::try_from(z).ok())
+            .filter(|z| crate::state::VectorscopeSettings::ZOOMS.contains(z))
+            .ok_or_else(|| format!("{COMMAND}: `zoom` must be 1, 2 or 4"))?;
+        changed = true;
+    }
+    if let Some(b) = p.get("brightness").filter(|v| !v.is_null()) {
+        set.brightness = serde_json::from_value(b.clone()).map_err(|_| format!("{COMMAND}: `brightness` must be low, normal or high"))?;
+        changed = true;
+    }
+    let on = app.ui.scope == Some(crate::state::Scope::Vectorscope);
+    let show = bool_param(COMMAND, p, "show")?.unwrap_or(if changed { on } else { !on });
+    app.ui.vectorscope = set;
+    app.ui.scope = show.then_some(crate::state::Scope::Vectorscope);
+    let mut out = serde_json::to_value(set).unwrap_or_default();
+    if let Some(o) = out.as_object_mut() {
+        o.insert("show".into(), json!(show));
+    }
+    Ok(out)
+}
+
 /// What Shift+H says it switched to (the pins themselves may be off screen).
 fn tool_overlay_toast(mode: crate::state::ToolOverlay) -> String {
     use crate::state::ToolOverlay;
@@ -977,6 +1019,26 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.histogram = !app.ui.histogram;
             Ok(Value::Null)
         }
+        "view.pixelValues" => {
+            // {show?, format?: rgb | rgbPercent | hsl | hsb | lab}; no params toggles the strip, a
+            // format alone leaves it shown or hidden; a bad value changes nothing
+            let show = match bool_param("view.pixelValues", p, "show") {
+                Ok(show) => show,
+                Err(e) => return Some(Err(e)),
+            };
+            let format = match p.get("format").filter(|v| !v.is_null()).map(|f| serde_json::from_value(f.clone())) {
+                None => None,
+                Some(Ok(f)) => Some(f),
+                Some(Err(_)) => return Some(Err("view.pixelValues: `format` must be one of rgb, rgbPercent, hsl, hsb, lab".to_string())),
+            };
+            let show = show.unwrap_or(if format.is_none() { !app.ui.pixel_values } else { app.ui.pixel_values });
+            if let Some(f) = format {
+                app.ui.pixel_format = f;
+            }
+            app.ui.pixel_values = show;
+            Ok(json!({"show": show, "format": app.ui.pixel_format}))
+        }
+        "view.vectorscope" => vectorscope_command(app, p),
         "view.maskOverlay" => {
             // O shows or hides what is on screen now: an overlay that showed by itself (a mask
             // without settings yet) is hidden for that mask
