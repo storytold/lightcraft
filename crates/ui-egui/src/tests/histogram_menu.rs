@@ -59,12 +59,14 @@ fn histogram_id(h: &Headless) -> egui::Id {
     h.app.widget_hits.iter().find(|(name, _)| name == "histogram").map(|(_, hit)| hit.id).expect("the histogram's hit")
 }
 
+/// The focused control: egui's focus sits on the framework's arena root, which keeps the focused stop itself.
 fn focused(h: &Headless) -> Option<egui::Id> {
-    h.view.ctx.memory(|m| m.focused())
+    craft::ui::runtime::focus::focused_rec(&h.view.ctx).map(|focus| focus.stop.id)
 }
 
+/// The scope menu is the framework's: a layer of its that takes keys is open.
 fn menu_open(h: &Headless) -> bool {
-    widget(h, ROW).is_some()
+    craft::ui::runtime::overlay::any_open(&h.view.ctx, craft::ui::runtime::overlay::OpenFilter::Keys)
 }
 
 /// Tab until the histogram has the keyboard focus.
