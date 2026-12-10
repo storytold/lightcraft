@@ -699,11 +699,17 @@ impl ExportOptions {
             // `.`), which would write a hidden file: keep the original name
             name = clean(stem);
         }
-        if self.format == ExportFormat::Original {
+        let mut file = if self.format == ExportFormat::Original {
             let base = name.trim_end_matches('.');
             if ext.is_empty() { base.to_string() } else { format!("{base}.{ext}") }
         } else {
             format!("{name}.{}", self.format.extension())
+        };
+        // Windows takes a name for a device (`CON`, `aux`, `LPT¹`) whatever follows its first dot (`CON.notes.jpg`
+        // too), in every folder, and can't create the file: a `_` before that dot makes it a plain name
+        if crate::sync::asks_the_disk(&file) {
+            file.insert(file.find('.').unwrap_or(file.len()), '_');
         }
+        file
     }
 }

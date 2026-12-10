@@ -1845,6 +1845,28 @@ fn a_name_starting_with_a_dot_does_not_make_a_hidden_file() {
     }
 }
 
+/// A name Windows takes for a device (`CON`, `aux`, `LPT¹`, also before a further extension: `CON.notes.jpg` is
+/// `CON` there) gets a `_` after it, as slideshow template names do: Windows can't create that file in any folder.
+/// A title `.CON` came out as the hidden but creatable `.CON.jpg` before the leading dots were dropped.
+#[test]
+fn a_name_windows_takes_for_a_device_gets_an_underscore() {
+    for (format, title, want) in [
+        (ExportFormat::Jpeg, ".CON", "CON_.jpg"),
+        (ExportFormat::Jpeg, "CON", "CON_.jpg"),
+        (ExportFormat::Jpeg, "con.notes", "con_.notes.jpg"),
+        (ExportFormat::Jpeg, "LPT\u{b9}", "LPT\u{b9}_.jpg"),
+        (ExportFormat::Jpeg, "...com7", "com7_.jpg"),
+        (ExportFormat::Original, "aux", "aux_.cr2"),
+        (ExportFormat::Jpeg, "CONSOLE", "CONSOLE.jpg"),
+        (ExportFormat::Jpeg, "COM10", "COM10.jpg"),
+    ] {
+        let o = ExportOptions { format, naming: "{title}".into(), ..Default::default() };
+        let mut p = named("IMG_1.cr2");
+        p.meta.title = title.into();
+        assert_eq!(o.file_name_for(&p, 1), want, "{title:?}");
+    }
+}
+
 /// A name holding a character Windows doesn't allow in a file name (a title `Why?` or `"Hi"` under `{title}`) or a
 /// control character (a line break in a title) is written with `_` there, as `/ \ :` are: Windows refuses the
 /// file, and so do the exFAT and SMB volumes macOS writes to.
