@@ -646,6 +646,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
             (full.1, full.2),
             [wb_t, wb_tint, info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
             format!("{:?}", (&s.spots, &s.red_eye, &s.optics)),
+            (!s.spots.is_empty()).then(|| spots::HealMethod::of(s)),
             local_tone::enabled(info, s),
             src_long,
             // the field's noise reduction runs at the detail scale of the photo's native size
@@ -737,7 +738,9 @@ pub fn glow_field(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<Arc<g
     for y in (0..*fh).step_by(GLOW_TILE) {
         for x in (0..*fw).step_by(GLOW_TILE) {
             let t = PixelWindow { x, y, w: GLOW_TILE.min(*fw - x), h: GLOW_TILE.min(*fh - y) };
-            tiles.push((t, reads_after_lin(s, *fw, *fh, p.px_per_long, p.detail_scale, t)));
+            // (grown by what spots read, then by the later stages)
+            let reads = spots::window_for_reads(s, full, *fw, *fh, p.px_per_long, t);
+            tiles.push((t, reads_after_lin(s, *fw, *fh, p.px_per_long, p.detail_scale, reads)));
         }
     }
     for batch in tiles.chunks(GLOW_TILE_BATCH) {
