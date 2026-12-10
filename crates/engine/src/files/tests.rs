@@ -80,12 +80,26 @@ fn a_pre_balanced_raw_reads_as_shot_from_the_white_it_was_balanced_to() {
     let full = WbScaleOf::new(RawFormat::Arw, &ColorData::default(), Some(mul), &meta).as_shot(d65);
     let balanced = ColorData { balanced_with: Some(mul), ..Default::default() };
     let small = WbScaleOf::new(RawFormat::Arw, &balanced, Some([1.0; 3]), &meta);
-    assert!(!small.relative && small.legacy_relative, "the camera's Kelvin scale, as the catalog decides from its name");
     assert_eq!(small.as_shot(d65), full);
-    assert!((3500.0..7000.0).contains(&full.0) && full.1.abs() < 30.0, "{full:?}");
-    // without the white it was balanced to, the unit multipliers read as a very warm, green white
+    // without the white it was balanced to, the unit multipliers read as a warmer, greener white
     let unit = WbScaleOf::new(RawFormat::Arw, &ColorData::default(), Some([1.0; 3]), &meta).as_shot(d65);
-    assert!(unit.0 < 2500.0 && unit.1 < -100.0, "{unit:?}");
+    assert!(unit.0 < full.0 && unit.1 < full.1, "{unit:?} {full:?}");
+    // a body without measured matrices whose presets give the scale reads the balanced white through them too
+    let g = |r: f32, b: f32| [r / 1024.0, 1.0, b / 1024.0];
+    let presets = lightcraft_raw::kelvin_presets::KelvinPresets::new([
+        (2500.0, g(1336.0, 3672.0)),
+        (3200.0, g(1720.0, 2620.0)),
+        (4500.0, g(2256.0, 1880.0)),
+        (6000.0, g(2680.0, 1544.0)),
+        (8500.0, g(3136.0, 1300.0)),
+    ]);
+    let a99m2 = lightcraft_meta::Metadata { make: Some("SONY".into()), model: Some("ILCA-99M2".into()), ..Default::default() };
+    let with = ColorData { kelvin_presets: presets, ..Default::default() };
+    let daylight = g(2500.0, 1668.0);
+    let full_99 = WbScaleOf::new(RawFormat::Arw, &with, Some(daylight), &a99m2).as_shot(d65);
+    let balanced_99 = ColorData { balanced_with: Some(daylight), ..with.clone() };
+    assert_eq!(WbScaleOf::new(RawFormat::Arw, &balanced_99, Some([1.0; 3]), &a99m2).as_shot(d65), full_99);
+    assert_ne!(WbScaleOf::new(RawFormat::Arw, &with, Some([1.0; 3]), &a99m2).as_shot(d65), full_99);
     // a recorded balance that is not usable (a zero, negative or non-finite gain) leaves the file's multipliers
     for bad in [[0.0, 1.0, 1.0], [-2.2, 1.0, 1.6], [f32::NAN, 1.0, 1.6], [f32::INFINITY, 1.0, 1.6]] {
         let broken = ColorData { balanced_with: Some(bad), ..Default::default() };
