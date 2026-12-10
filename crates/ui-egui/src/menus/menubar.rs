@@ -613,11 +613,15 @@ fn live_label(app: &LightcraftApp, id: &str, label: &str) -> String {
 /// (the engine's standard size, once a loupe has been drawn); before that, in a fresh session, the standard
 /// 2560 px, not the engine's 2048 px minimum, so a typical fit view needn't render again; a chosen limit is used as is.
 pub(crate) fn standard_build_params(settings: &crate::state::AppSettings, loupe_edge: usize) -> Value {
-    match settings.preview_limit {
+    let mut params = match settings.preview_limit {
         0 if loupe_edge == 0 => json!({"size": "standard", "edge": settings.standard_preview_edge()}),
         0 => json!({"size": "standard"}),
         edge => json!({"size": "standard", "edge": edge}),
+    };
+    if settings.preview_percent < 100 {
+        params["percent"] = json!(settings.preview_percent);
     }
+    params
 }
 
 pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>> {

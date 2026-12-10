@@ -441,6 +441,20 @@ or initializes that name, edited through `field:importAlbumName`. Choosing an ex
 the pending name. `ui.dialog.confirm` starts the same import into the selected album ID; engine
 `library.import` parameters `album` and `albumName` are unchanged.
 
+## Preview sizing
+
+Use `engine.execute` with command `app.previewSize` to read the current app settings
+or update either cap. The result contains both `percent` and `pixelLimit`.
+
+- `percent` accepts an integer from 0 to 100. The default is 100.
+- `pixelLimit` accepts a positive integer up to 4294967295 or `-1` for no pixel cap.
+- `library.buildPreviews` accepts the same optional `percent` for standard builds and
+  an explicit `edge` between 8 and 8192 pixels.
+
+Fit previews respect the smaller cap based on the photo's displayed dimensions.
+Sharp zoom detail, grid thumbnails, full-size preview builds, and exports keep
+their independent sizing.
+
 ## Panel docking
 
 Library, Tools, and Presets panels can be regrouped, split, floated within the app window, closed, and reopened. Tools keeps the current Edit/Crop/Masking mode; the photo view and filmstrip stay together. The document/session view is protected. Layouts, active tabs, panel visibility, and floating rectangles are saved with the app's existing UI preferences as a craft-ui docking workspace (`docking`: `version`, `layout`, `hidden`, `saved`, `locked`); settings written before workspaces had a `version` load as version 1. These operations do not edit document contents.

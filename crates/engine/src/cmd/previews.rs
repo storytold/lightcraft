@@ -101,6 +101,36 @@ impl PreviewBuild {
     }
 }
 
+/// Cap a photo's long edge to 0–100%, with an 8 px usable minimum. Division before
+/// multiplication keeps even hostile `usize::MAX` dimensions from overflowing.
+pub fn percentage_edge(native: usize, percent: u32) -> usize {
+    let percent = percent.min(100) as usize;
+    (native / 100 * percent + native % 100 * percent / 100).max(8)
+}
+
+/// Standard previews share the displayed photo's cropped/rotated long edge with
+/// the loupe. A full 1:1 build deliberately ignores these optional preview caps.
+fn sized_jobs(s: &mut Session, id: lightcraft_catalog::PhotoId, edge: Option<usize>, percent: u32) -> Vec<RenderJob> {
+    let edge = if let Some(edge) = edge.filter(|_| percent < 100) {
+        let native = s.catalog.photo(id).map_or(8, |photo| {
+            let frame = lightcraft_pipeline::geometry::Frame::with_lens(
+                photo.width.max(1) as usize,
+                photo.height.max(1) as usize,
+                &photo.develop,
+                true,
+                photo.embedded_lens.as_deref(),
+            );
+            let (w, h) = frame.native_size();
+            let long = w.max(h);
+            if long.is_finite() { long.round().clamp(1.0, 1e9) as usize } else { 8 }
+        });
+        Some(edge.min(percentage_edge(native, percent)))
+    } else {
+        edge
+    };
+    jobs_for(s, id, edge)
+}
+
 /// The jobs that build `id`'s previews: the largest grid thumbnail and the view render at `edge`
 /// (`None` = 1:1, the photo's full size), the larger first.
 pub(crate) fn jobs_for(s: &mut Session, id: lightcraft_catalog::PhotoId, edge: Option<usize>) -> Vec<RenderJob> {
@@ -579,8 +609,12 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
     // tests: this invocation's gate, consumed here so an early error cannot attach it to a later build
     #[cfg(test)]
     let gate = test_gate::take();
+    let percent = match p.get("percent") {
+        None => 100,
+        Some(v) => v.as_u64().filter(|n| *n <= 100).ok_or_else(|| bad(C, "percent must be an integer from 0 to 100"))? as u32,
+    };
     let edge = match str_param(p, "size").unwrap_or("standard") {
-        "standard" => Some(p.get("edge").and_then(Value::as_u64).map_or_else(|| standard_edge(s), |e| e.clamp(256, 8192) as usize)),
+        "standard" => Some(p.get("edge").and_then(Value::as_u64).map_or_else(|| standard_edge(s), |e| e.clamp(8, 8192) as usize)),
         "full" | "1:1" => None,
         other => return Err(bad(C, format!("unknown size `{other}` (standard|full)"))),
     };
@@ -619,7 +653,7 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
     if queue && let Some(queued) = wait_in_line(s, C, p, "", busy, &request_for(C, p, &ids)) {
         return queued;
     }
-    let jobs: Vec<PhotoJobs> = ids.iter().map(|id| (id.0, jobs_for(s, *id, edge))).filter(|j| !j.1.is_empty()).collect();
+    let jobs: Vec<PhotoJobs> = ids.iter().map(|id| (id.0, sized_jobs(s, *id, edge, percent))).filter(|j| !j.1.is_empty()).collect();
     // the background build stays the session's until this one has started (a worker that can't
     // start leaves it running and in place: CodeRabbit on #3544)
     let previous = s.preview_build.clone();
@@ -1119,7 +1153,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Build Previews",
             [],
             None,
-            "{size?: standard (2048 px, or the loupe's size when bigger, or `edge`) | full (1:1), ids?, wait?: bool, force?: bool, from?: id, backward?: bool, background?: bool, row?: bool, queue?: bool} — render the grid thumbnail and loupe view of the selected photos (when more than one is selected; else all in view) into the preview cache (memory and disk), in the background unless `wait`. Photos whose previews are there already (big enough) are skipped unless `force`; the photos nearest `from` go first. `background`: the background preparation's build (two lanes, waits while the photo on screen renders; a build asked for replaces it). `row: false`: no row of its own in the activity stack (the caller's row shows it) → {total, done, failed, skipped, shared, running}. One build runs at a time (this, or Build / Discard Smart Previews in the background; the background preparation gives way to a build asked for): while one runs another is refused, or with queue waits in line for it and starts by itself when the builds ahead of it end → {queued: its activity id, place: 1 = next}. It builds the photos chosen when it was asked; activity.list shows it waiting, activity.cancel takes it out of the line. Not with wait while one runs",
+            "{size?: standard (2048 px, or the loupe's size when bigger, or an explicit edge from 8 to 8192 px) | full (1:1), percent?: integer 0..100 (default 100, standard views only), ids?, wait?: bool, force?: bool, from?: id, backward?: bool, background?: bool, row?: bool, queue?: bool} — render the grid thumbnail and loupe view of the selected photos (when more than one is selected; else all in view) into the preview cache (memory and disk), in the background unless `wait`. Standard views use the smaller pixel or cropped/rotated percentage cap (0% = 8 px minimum); full views and grid thumbnails are independent. Photos whose previews are there already (big enough) are skipped unless `force`; the photos nearest `from` go first. `background`: the background preparation's build (two lanes, waits while the photo on screen renders; a build asked for replaces it). `row: false`: no row of its own in the activity stack (the caller's row shows it) → {total, done, failed, skipped, shared, running}. One build runs at a time (this, or Build / Discard Smart Previews in the background; the background preparation gives way to a build asked for): while one runs another is refused, or with queue waits in line for it and starts by itself when the builds ahead of it end → {queued: its activity id, place: 1 = next}. It builds the photos chosen when it was asked; activity.list shows it waiting, activity.cancel takes it out of the line. Not with wait while one runs",
             always,
             build
         ),
@@ -1202,6 +1236,50 @@ mod tests {
         ph.format = "JPG".into();
         ph.set_preview_only(None);
         assert!(!super::preview_fitted_look(&ph), "a JPEG");
+    }
+
+    /// Standard jobs obey the percentage for each photo and keep the independent grid thumbnail.
+    #[test]
+    fn standard_preview_jobs_obey_each_photos_percentage_and_pixel_cap() {
+        let mut s = Session::with_demo();
+        let ids: Vec<_> = s.catalog.photos().take(3).map(|p| p.id).collect();
+        for id in ids {
+            let photo = s.catalog.photo(id).unwrap();
+            let native = photo.width.max(photo.height) as usize;
+            for (percent, edge) in [(37, 1700), (1, 8192), (0, 2560), (100, 113)] {
+                let jobs = super::sized_jobs(&mut s, id, Some(edge), percent);
+                let view = jobs.iter().find(|j| j.view_cache.is_some()).unwrap();
+                assert_eq!(view.request.max_w, edge.min(super::percentage_edge(native, percent)));
+                assert_eq!(view.request.max_h, view.request.max_w);
+                assert!(jobs.iter().any(|j| j.cache.is_some() && j.request.max_w >= 512));
+                let rendered = view.clone().run().rendered.unwrap().image;
+                assert!(rendered.width.max(rendered.height) <= edge.min(super::percentage_edge(native, percent)));
+            }
+            let jobs = super::sized_jobs(&mut s, id, None, 0);
+            assert_eq!(jobs.iter().find(|j| j.view_cache.is_some()).unwrap().request.max_w, native);
+        }
+    }
+
+    /// A standard build uses the percentage when it creates the cached whole-frame preview.
+    #[test]
+    fn preview_build_applies_percent_to_the_cached_view() {
+        let mut s = Session::with_demo();
+        let id = s.active().unwrap();
+        let key = s.view_key(s.catalog.photo(id).unwrap(), true);
+        let built = s.execute("library.buildPreviews", &json!({"size": "standard", "percent": 0, "ids": [id.0], "wait": true})).unwrap();
+        assert_eq!(built["failed"], 0, "{built}");
+        let (width, height) = s.media.rendered.stored_dims(key).expect("the standard view was cached");
+        assert_eq!(width.max(height), 8);
+    }
+
+    /// Invalid percentages fail before a worker or activity is created.
+    #[test]
+    fn preview_build_refuses_bad_percent_before_starting() {
+        let mut s = Session::with_demo();
+        for percent in [json!(-1), json!(101), json!(0.5), json!(null), json!("25")] {
+            assert!(s.execute("library.buildPreviews", &json!({"percent": percent})).is_err());
+            assert!(s.preview_build.is_none());
+        }
     }
 
     // Given a photo's preview jobs, the grid thumbnail is made from the source the view decoded, not
