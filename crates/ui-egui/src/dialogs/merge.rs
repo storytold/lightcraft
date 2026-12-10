@@ -107,6 +107,9 @@ pub struct MergeTask {
 pub struct MergeState {
     pub preview_task: Option<MergeTask>,
     pub final_task: Option<MergeTask>,
+    /// A cancelled preview whose thread has not ended yet. No new preview starts until it has, so a slider drag never
+    /// has several full-size decodes running at once.
+    pub retiring: Option<MergeTask>,
     /// The latest preview (texture, size, its options, stats) and the latest error.
     pub preview: Option<(egui::TextureHandle, [usize; 2], MergeDialog, Value)>,
     pub preview_pixels: Option<Arc<egui::ColorImage>>,
@@ -130,7 +133,16 @@ pub struct MergeState {
 impl MergeState {
     /// A preview or a merge is running.
     pub fn busy(&self) -> bool {
-        self.preview_task.is_some() || self.final_task.is_some()
+        self.preview_task.is_some() || self.final_task.is_some() || self.retiring.is_some()
+    }
+
+    /// Cancel a preview. It is kept in `retiring` until its thread ends, if that is free; otherwise it is dropped (it
+    /// still stops at its next photo).
+    fn retire(&mut self, t: MergeTask) {
+        t.cancel.store(true, Ordering::Relaxed);
+        if self.retiring.is_none() {
+            self.retiring = Some(t);
+        }
     }
 }
 
@@ -177,7 +189,7 @@ fn set_ids(app: &mut LightcraftApp, ids: Vec<PhotoId>) {
     app.merge.preview_pixels = None;
     app.merge.zoom = None;
     if let Some(t) = app.merge.preview_task.take() {
-        t.cancel.store(true, Ordering::Relaxed);
+        app.merge.retire(t);
     }
 }
 
@@ -201,7 +213,7 @@ pub fn start_final(app: &mut LightcraftApp, opts: &MergeDialog) -> Result<Value,
         return Err("a merge is already running".into());
     }
     if let Some(t) = app.merge.preview_task.take() {
-        t.cancel.store(true, Ordering::Relaxed);
+        app.merge.retire(t);
     }
     let ids = app.merge.ids.clone();
     let mut task = spawn(app, opts, &ids, false)?;
@@ -256,6 +268,13 @@ fn next_in_batch(app: &mut LightcraftApp) -> Result<(), String> {
 
 /// Per frame: keep the preview in sync with the dialog's options, collect finished jobs.
 pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
+    // a cancelled preview is done once its thread has sent its result or gone
+    if let Some(t) = &app.merge.retiring {
+        match t.rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(50)),
+            _ => app.merge.retiring = None,
+        }
+    }
     // preview for the open dialog
     let dialog_opts = match &app.ui.dialog {
         Some(crate::state::Dialog::Merge { opts }) => Some(opts.clone()),
@@ -267,24 +286,27 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
             let stale = current != Some(opts) && !last_failed_matches(app, opts);
             if stale {
                 if let Some(t) = app.merge.preview_task.take() {
-                    t.cancel.store(true, Ordering::Relaxed);
+                    app.merge.retire(t);
                 }
-                let ids = app.merge.ids.clone();
-                match spawn(app, opts, &ids, true) {
-                    Ok(t) => {
-                        app.merge.error = None;
-                        app.merge.preview_task = Some(t);
-                    }
-                    Err(e) => {
-                        app.merge.error = Some(e);
-                        app.merge.failed_options = Some((ids, opts.clone()));
+                // the new preview waits for the old one to end, then uses the options the dialog has by then
+                if app.merge.retiring.is_none() {
+                    let ids = app.merge.ids.clone();
+                    match spawn(app, opts, &ids, true) {
+                        Ok(t) => {
+                            app.merge.error = None;
+                            app.merge.preview_task = Some(t);
+                        }
+                        Err(e) => {
+                            app.merge.error = Some(e);
+                            app.merge.failed_options = Some((ids, opts.clone()));
+                        }
                     }
                 }
             }
         }
         None => {
             if let Some(t) = app.merge.preview_task.take() {
-                t.cancel.store(true, Ordering::Relaxed);
+                app.merge.retire(t);
             }
         }
     }
@@ -534,6 +556,14 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
                     t.font(12.0),
                     t.text,
                 );
+            } else if app.merge.retiring.is_some() {
+                // A real label, so screen readers hear it; `place` leaves the layout below the preview alone.
+                let at = egui::Rect::from_center_size(rect.center_bottom() - egui::vec2(0.0, 14.0), egui::vec2(rect.width(), 20.0));
+                let text = egui::RichText::new(crate::i18n::tr("Updating preview…")).font(t.font(12.0)).color(t.text);
+                let status = ui.place(at, egui::Label::new(text).selectable(false));
+                if target.is_some() {
+                    crate::widgets::announce_live(&status);
+                }
             }
             if let Some(e) = &app.merge.error {
                 ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, e, t.font(13.0), t.text);
