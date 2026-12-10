@@ -26,6 +26,7 @@ mod grading;
 mod hdr_flow;
 mod histogram;
 mod lens_blur;
+mod lens_profile_picker;
 mod light_controls;
 pub(crate) use light_controls::prepare_keys as prepare_light_keys;
 mod mixer;
@@ -524,75 +525,30 @@ fn lens_profile_choice(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, 
         return;
     }
     let chosen = p.embedded_lens.as_ref().is_some_and(|l| l.source == lightcraft_develop::LensSource::Chosen);
-    let t = Tokens::get(ui.ctx());
     let current = if chosen { p.meta.lens.trim().to_string() } else { crate::i18n::tr("Choose…").to_string() };
-    ui.horizontal(|ui| {
-        let label = crate::i18n::tr("Lens Profile");
-        ui.label(egui::RichText::new(label).size(11.5).color(t.text_dim));
-        // a long lens name is cut short: a wider row would widen the panel's content and push the sliders past its edge
-        let max = ui.available_width();
-        let r = crate::widgets::dropdown_within(ui, "lensProfileChoose", &current, t.font(11.5), t.text, max);
-        // screen readers hear the row's label as the dropdown's name and the profile as its value
-        let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&r.response));
-        ui.ctx().accesskit_node_builder(r.response.id, |node| {
-            node.set_role(egui::accesskit::Role::ComboBox);
-            node.set_label(label.to_owned());
-            node.set_value(current.clone());
-            node.set_expanded(open);
-        });
-        egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            let query_id = egui::Id::unique(("lensProfileQuery", id.0));
-            let mut query = ui.data(|d| d.get_temp::<String>(query_id)).unwrap_or_default();
-            let search = crate::i18n::tr("Search lenses");
-            crate::text_field::TextField::singleline("lensProfileSearch", &mut query).hint(search).label(search).width(260.0).show(ui);
-            ui.data_mut(|d| d.insert_temp(query_id, query.clone()));
-            let names: Vec<String> = app
-                .run("lens.profiles", serde_json::json!({"id": id.0}))
-                .ok()
-                .and_then(|v| v["profiles"].as_array().map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect()))
-                .unwrap_or_default();
-            let (shown, more) = lens_names_matching(&names, &query, LENS_PROFILE_ROWS);
-            if shown.is_empty() {
-                ui.label(egui::RichText::new(crate::i18n::tr("No lens matches")).color(t.text_dim));
+    let picked = ui
+        .horizontal(|ui| {
+            lens_profile_picker::show(ui, id.0, &current, || {
+                app.run("lens.profiles", json!({"id": id.0}))
+                    .ok()
+                    .and_then(|v| v["profiles"].as_array().map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect()))
+                    .unwrap_or_default()
+            })
+        })
+        .inner;
+    let Some(name) = picked else { return };
+    // the photo the panel shows, as the other Optics controls: never the rest of the selection
+    match app.run("photo.chooseLensProfile", json!({"ids": [id.0], "lens": name})) {
+        // a photo it couldn't be given to says why (its file isn't there, a zoom needs a focal length…)
+        Ok(r) => {
+            if let Some(first) = r["skipped"].as_array().and_then(|a| a.first()) {
+                let n = r["skipped"].as_array().map_or(0, Vec::len);
+                let why = first["why"].as_str().unwrap_or_default();
+                app.ui.status = crate::i18n::tr_format!("{n} photo(s) not given {name}: {why}", n = n, name = name, why = why);
             }
-            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                for (i, name) in shown.into_iter().enumerate() {
-                    let b = ui.button(name.as_str());
-                    crate::widgets::register(ui, format!("lensProfileOption:{i}"), b.rect);
-                    if b.clicked() {
-                        // the photo the panel shows, as the other Optics controls: never the rest of the selection
-                        match app.run("photo.chooseLensProfile", serde_json::json!({"ids": [id.0], "lens": name})) {
-                            // a photo it couldn't be given to says why (its file isn't there, a zoom needs a focal length…)
-                            Ok(r) => {
-                                if let Some(first) = r["skipped"].as_array().and_then(|a| a.first()) {
-                                    let n = r["skipped"].as_array().map_or(0, Vec::len);
-                                    let why = first["why"].as_str().unwrap_or_default();
-                                    app.ui.status = crate::i18n::tr_format!("{n} photo(s) not given {name}: {why}", n = n, name = name, why = why);
-                                }
-                            }
-                            Err(e) => app.ui.status = e,
-                        }
-                        ui.close();
-                    }
-                }
-                // a cut list says so: the lenses past it are found by typing
-                if more > 0 {
-                    ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} more: type to narrow the list", n = more)).color(t.text_dim));
-                }
-            });
-        });
-    });
-}
-
-/// How many lenses the Lens Profile list shows at most.
-const LENS_PROFILE_ROWS: usize = 200;
-
-/// The first `cap` of `names` that hold every word typed in `query` (any case), and how many more match.
-fn lens_names_matching<'a>(names: &'a [String], query: &str, cap: usize) -> (Vec<&'a String>, usize) {
-    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-    let mut matching = names.iter().filter(|n| words.iter().all(|w| n.to_lowercase().contains(w)));
-    let shown: Vec<&String> = matching.by_ref().take(cap).collect();
-    (shown, matching.count())
+        }
+        Err(e) => app.ui.status = e,
+    }
 }
 
 #[cfg(test)]
@@ -605,19 +561,3 @@ mod vignette_style_flow_tests;
 #[cfg(test)]
 #[path = "edit/camera_local_tone_flow_tests.rs"]
 mod camera_local_tone_flow_tests;
-
-#[cfg(test)]
-mod lens_profile_list_tests {
-    /// The Lens Profile list is cut at its row limit, and says how many matching lenses are past it (issue #1049).
-    #[test]
-    fn a_cut_lens_list_counts_the_lenses_left_out() {
-        let names: Vec<String> = (0..250).map(|i| format!("Lens {i:03}mm")).chain(["Zoom 18-55mm".to_string()]).collect();
-        let (shown, more) = super::lens_names_matching(&names, "", 200);
-        assert_eq!((shown.len(), more), (200, 51));
-        let (shown, more) = super::lens_names_matching(&names, "lens 24", 5);
-        assert_eq!(shown, ["Lens 024mm", "Lens 124mm", "Lens 224mm", "Lens 240mm", "Lens 241mm"]);
-        assert_eq!(more, 8, "Lens 242mm to Lens 249mm");
-        let (shown, more) = super::lens_names_matching(&names, "ZOOM 18", 200);
-        assert_eq!((shown.len(), more), (1, 0), "every word, any case");
-    }
-}
