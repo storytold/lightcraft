@@ -339,8 +339,9 @@ fn compare_files(a: &Path, b: &Path, strict: bool) -> io::Result<bool> {
 /// Whether `a` and `b` are one file by their identity on disk alone: the device and inode, or on
 /// Windows the volume serial number and file index. Unlike [`same_file`], whose Windows fallback
 /// compares resolved paths in lower case, two files a folder that tells letter case apart holds
-/// as `IMG.JPG` and `img.jpg` are never taken for one. `None` when either identity can't be read
-/// (a path that doesn't exist, a file index of 0, a platform without one).
+/// as `IMG.JPG` and `img.jpg` are not taken for one by their names (on ReFS two files can still
+/// share a 64-bit file index). `None` when either identity can't be read (a path that doesn't
+/// exist, a file index of 0, a platform without one).
 pub fn same_file_identity(a: &Path, b: &Path) -> Option<bool> {
     #[cfg(unix)]
     {
