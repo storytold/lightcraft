@@ -9,6 +9,11 @@
 
 ## Unreleased
 
+### The tool strip's buttons no longer overlap in a short window
+- In a short window or at a large interface zoom, Keywords and Info on the right-hand tool strip were drawn over More
+  and History & Activity, and More could disappear under the Keywords icon. When there isn't room for both groups,
+  Keywords and Info now follow More and the strip scrolls, so every button stays whole and clickable (issue #4711).
+
 ### Delete All Masks in the Masks panel
 - Right-click a mask in the Masks panel and choose **Delete All Masks** (right under Delete Mask) to remove every mask
   of the photo at once, for example after trying several AI masks. It is one undo step, so Undo brings all of them
