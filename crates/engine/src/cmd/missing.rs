@@ -395,8 +395,10 @@ fn name_key(path: &str) -> String {
 ///    name and size. Several such files are ambiguous: the photo is skipped and reported in
 ///    `ambiguous`, never guessed (two cameras' `IMG_0001.CR3` of one size are different photos).
 ///
-/// Files that are already some photo's original, or that another photo was just matched with,
-/// are not used.
+/// Rules 1 and 2 run for every photo before rule 3: a file a photo's content confirms is that
+/// photo's, even when another photo with the same name and no size or hash on record comes first
+/// (camera file counters wrap, so an old and a new photo can share a name). Files that are already
+/// some photo's original, or that another photo was just matched with, are not used.
 pub fn plan_find_missing(candidates: &[FindCandidate], folder: &str) -> std::result::Result<FindPlan, String> {
     if !Path::new(folder).is_dir() {
         return Err(format!("{folder}: not a folder"));
@@ -423,24 +425,20 @@ pub fn plan_find_missing(candidates: &[FindCandidate], folder: &str) -> std::res
     let mut hash_of = |f: &str| hashes.entry(f.to_string()).or_insert_with(|| file_hash(f)).clone();
     let size_of = |f: &str| std::fs::metadata(f).map(|m| m.len()).ok();
     let mut used: HashSet<String> = HashSet::new();
-    let mut plan = FindPlan::default();
-    for c in &lost {
-        let name = name_key(&c.path);
+    // 1 and 2 read the file's content and find the library's: they run for every photo before 3, so a
+    // file that one photo's content confirms is never taken first by another photo's name alone (a
+    // camera's file counter wraps, and an older photo of the same name may have no size or hash)
+    let mut confirmed: Vec<Option<(String, MatchBy)>> = vec![None; lost.len()];
+    for (c, slot) in lost.iter().zip(confirmed.iter_mut()) {
+        let Some(h) = c.hash.as_deref() else { continue };
         let size = c.size;
-        let hash = c.hash.as_deref();
-        let named: Vec<&String> = by_name
-            .get(&name)
-            .map(|v| v.iter().filter(|f| !used.contains(*f) && (size == 0 || size_of(f) == Some(size))).collect())
-            .unwrap_or_default();
         // 1. same name and size, confirmed by the content hash
-        let mut hit: Option<(String, MatchBy)> =
-            hash.and_then(|h| named.iter().find(|f| hash_of(f).as_deref() == Some(h))).map(|f| (f.to_string(), MatchBy::Name));
-        // (1 and 2 read the file's content and found the library's)
-        let mut verified = hit.is_some();
+        let mut hit: Option<(String, MatchBy)> = by_name
+            .get(&name_key(&c.path))
+            .and_then(|v| v.iter().find(|f| !used.contains(*f) && (size == 0 || size_of(f) == Some(size)) && hash_of(f).as_deref() == Some(h)))
+            .map(|f| (f.clone(), MatchBy::Name));
         // 2. renamed: same content, and same size when one is on record
-        if hit.is_none()
-            && let Some(h) = hash
-        {
+        if hit.is_none() {
             if size > 0 {
                 let sizes = by_size.get_or_insert_with(|| {
                     let mut m: HashMap<u64, Vec<String>> = HashMap::new();
@@ -458,11 +456,25 @@ pub fn plan_find_missing(candidates: &[FindCandidate], folder: &str) -> std::res
             } else {
                 hit = files.iter().find(|f| !used.contains(*f) && hash_of(f).as_deref() == Some(h)).map(|f| (f.clone(), MatchBy::Content));
             }
-            verified = hit.is_some();
         }
+        if let Some((path, _)) = &hit {
+            used.insert(path.clone());
+        }
+        *slot = hit;
+    }
+    let mut plan = FindPlan::default();
+    for (c, confirmed) in lost.iter().zip(confirmed) {
+        // (1 and 2 read the file's content and found the library's)
+        let verified = confirmed.is_some();
+        let mut hit = confirmed;
         // 3. same name and size only (no hash, or the file was edited in place): one candidate
         //    is taken, several are ambiguous and skipped rather than guessed
         if hit.is_none() {
+            let size = c.size;
+            let named: Vec<&String> = by_name
+                .get(&name_key(&c.path))
+                .map(|v| v.iter().filter(|f| !used.contains(*f) && (size == 0 || size_of(f) == Some(size))).collect())
+                .unwrap_or_default();
             match named.as_slice() {
                 [one] => hit = Some(((*one).clone(), MatchBy::Name)),
                 [] => {}
