@@ -88,7 +88,7 @@ fn recipe_partial(recipe: &[(String, f64)]) -> Option<Value> {
 /// The longest name or group a saved recipe preset may have (characters).
 const MAX_PRESET_TEXT: usize = 100;
 
-fn crop_dims(s: &Session, id: PhotoId) -> (f64, f64) {
+pub(super) fn crop_dims(s: &Session, id: PhotoId) -> (f64, f64) {
     let p = s.catalog.photo(id);
     let (w, h) = p.map(|p| (p.width.max(1) as f64, p.height.max(1) as f64)).unwrap_or((3.0, 2.0));
     let o = p.map(|p| p.develop.orientation).unwrap_or_default();
@@ -120,13 +120,11 @@ fn wb_mode_ignores_its_numbers(mode: WbMode, info: &lightcraft_pipeline::SourceI
 /// numbers, neither, or a mode of its own. [`merge_settings_for_photo`] and `preset.apply` both start here, and
 /// both finish with `normalize_wb` so the photo ends on the scale it is edited on.
 pub(crate) fn prepare_photo_for_wb_partial(d: &DevelopSettings, partial: &Value, info: &lightcraft_pipeline::SourceInfo) -> Option<DevelopSettings> {
-    let mut d = (*d).clone();
-    let wb = partial.get("wb").and_then(Value::as_object);
-    // the partial names one of the two numbers, and not both or neither
-    let one_field = wb.is_some_and(|wb| wb.contains_key("temp") != wb.contains_key("tint"));
-    if !one_field {
+    if !wb_partial_names_one_field(partial) {
         return None;
     }
+    let mut d = (*d).clone();
+    let wb = partial.get("wb").and_then(Value::as_object);
     // a photo whose source is edited in Kelvin is the one with two scales to trip over
     let kelvin_source = info.raw && !info.relative_wb;
     // the scale the partial's numbers are written on: an unmentioned scale means the relative scale, as `merged` reads it
@@ -152,6 +150,12 @@ pub(crate) fn prepare_photo_for_wb_partial(d: &DevelopSettings, partial: &Value,
         }
     }
     Some(d)
+}
+
+/// Whether `partial`'s white balance names one of the two numbers, and not both or neither: the partials
+/// [`prepare_photo_for_wb_partial`] prepares the photo for.
+pub(crate) fn wb_partial_names_one_field(partial: &Value) -> bool {
+    partial.get("wb").and_then(Value::as_object).is_some_and(|wb| wb.contains_key("temp") != wb.contains_key("tint"))
 }
 
 /// Merge a partial settings JSON into a photo's settings (issue #2910). `DevelopSettings::merged` keeps a white
@@ -659,52 +663,58 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"mix": m}))
             }
         ),
-        cmd!("develop.auto", "Auto Settings", ["Photo"], Some("Shift+A"), "{}", has_selection, |s, p| {
-            const C: &str = "develop.auto";
-            let ids = s.targets(p)?;
-            // a wrong id is a bad request, unlike a photo that can't be read just now
-            if let Some(id) = ids.iter().find(|id| s.catalog.photo(**id).is_none()) {
-                return Err(bad(C, format!("no such photo: {}", id.0)));
-            }
-            let mut first: Option<Value> = None;
-            let mut ops: Vec<Op> = Vec::new();
-            let mut failed = None;
-            for id in ids {
-                // a photo that can't be read (offline, no decoder) is left out, not the whole selection
-                let src = match s.source_now(id, SourceLevel::Thumb) {
-                    Ok(src) => src,
-                    Err(e) => {
-                        failed.get_or_insert(e);
-                        continue;
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!("develop.auto", "Auto Settings", ["Photo"], Some("Shift+A"), "{ids?}", has_selection, |s, p| {
+                const C: &str = "develop.auto";
+                let ids = s.targets(p)?;
+                if ids.is_empty() {
+                    return Err(bad(C, "`ids` names no photos"));
+                }
+                // a wrong id is a bad request, unlike a photo that can't be read just now
+                if let Some(id) = ids.iter().find(|id| s.catalog.photo(**id).is_none()) {
+                    return Err(bad(C, format!("no such photo: {}", id.0)));
+                }
+                let mut first: Option<Value> = None;
+                let mut ops: Vec<Op> = Vec::new();
+                let mut failed = None;
+                for id in ids {
+                    // a photo that can't be read (offline, no decoder) is left out, not the whole selection
+                    let src = match s.source_now(id, SourceLevel::Thumb) {
+                        Ok(src) => src,
+                        Err(e) => {
+                            failed.get_or_insert(e);
+                            continue;
+                        }
+                    };
+                    let info = s.source_info(id);
+                    let d = s.develop_of(id).unwrap_or_default();
+                    let a = lightcraft_pipeline::auto::auto_tone(&src, &info, &d);
+                    if first.is_none() {
+                        first = Some(serde_json::to_value(a).unwrap_or_default());
                     }
-                };
-                let info = s.source_info(id);
-                let d = s.develop_of(id).unwrap_or_default();
-                let a = lightcraft_pipeline::auto::auto_tone(&src, &info, &d);
-                if first.is_none() {
-                    first = Some(serde_json::to_value(a).unwrap_or_default());
+                    let mut nd = (*d).clone();
+                    nd.light.exposure = a.exposure;
+                    nd.light.contrast = a.contrast;
+                    nd.light.highlights = a.highlights;
+                    nd.light.shadows = a.shadows;
+                    nd.light.whites = a.whites;
+                    nd.light.blacks = a.blacks;
+                    nd.color.vibrance = a.vibrance;
+                    nd.color.saturation = a.saturation;
+                    if let Some(op) = s.develop_op(id, nd, "Auto") {
+                        ops.push(op);
+                    }
                 }
-                let mut nd = (*d).clone();
-                nd.light.exposure = a.exposure;
-                nd.light.contrast = a.contrast;
-                nd.light.highlights = a.highlights;
-                nd.light.shadows = a.shadows;
-                nd.light.whites = a.whites;
-                nd.light.blacks = a.blacks;
-                nd.color.vibrance = a.vibrance;
-                nd.color.saturation = a.saturation;
-                if let Some(op) = s.develop_op(id, nd, "Auto") {
-                    ops.push(op);
+                if let (None, Some(e)) = (&first, failed) {
+                    return Err(bad(C, e));
                 }
-            }
-            if let (None, Some(e)) = (&first, failed) {
-                return Err(bad(C, e));
-            }
-            if !ops.is_empty() {
-                s.commit("Auto", Op::Batch { ops })?;
-            }
-            Ok(first.unwrap_or_default())
-        }),
+                if !ops.is_empty() {
+                    s.commit("Auto", Op::Batch { ops })?;
+                }
+                Ok(first.unwrap_or_default())
+            })
+        },
         cmd!(
             "develop.wb",
             "White Balance",
@@ -793,6 +803,10 @@ pub fn specs() -> Vec<CommandSpec> {
             // file's own colour without saying so
             if crate::cmd::dcp_profiles::is_dcp_id(&id) && !s.media.camera_profiles.contains_key(&id) {
                 return Err(bad("develop.profile", format!("camera profile `{id}` can't be used: its file is missing or damaged")));
+            }
+            // the same for an imported LUT that couldn't be loaded: the photo would render with no profile
+            if s.lut_profiles.iter().any(|x| x.id == id) && lightcraft_pipeline::lut::get(&id).is_none() {
+                return Err(bad("develop.profile", format!("LUT profile `{id}` can't be used: its file is missing or damaged")));
             }
             edit(s, "develop.profile", "Profile", |d| {
                 d.profile.id = id.clone();
@@ -1065,38 +1079,53 @@ pub fn specs() -> Vec<CommandSpec> {
         // ---- geometry: Upright
         cmd!(
             "geometry.upright",
-            "Upright",
+            "Perspective Correction",
             [],
             None,
-            "{mode: off|auto|guided|level|vertical|full} — analyses the photo (line segments → vanishing points) and stores the correction; run again to update after lens changes",
+            "{mode: off|auto|guided|level|vertical|full} — analyses the photo (line segments → vanishing points) and stores the correction; run again to update after lens changes → {mode, transform, note (why the mode corrects less than it says, and what it did instead, when it does)}",
             has_active,
             |s, p| {
                 let mode: Upright =
                     serde_json::from_value(p.get("mode").cloned().unwrap_or(json!("auto"))).map_err(|e| bad("geometry.upright", e.to_string()))?;
                 let id = active(s, "geometry.upright")?;
                 let d = s.develop_of(id).unwrap_or_default();
-                let transform = match mode {
-                    Upright::Off | Upright::Guided => None,
+                let (transform, note, family, instead) = match mode {
+                    Upright::Off | Upright::Guided => (None, None, "", None),
                     m => {
                         let src = s.source_now(id, SourceLevel::Preview).map_err(|e| bad("geometry.upright", e))?;
                         let info = s.source_info(id);
-                        Some(lightcraft_pipeline::upright::auto_transform(&src, &info, &d, m))
+                        let a = lightcraft_pipeline::upright::analyze_source(&src, &info, &d);
+                        let family = lightcraft_pipeline::upright::guided_hint(m, &a);
+                        let instead = lightcraft_pipeline::upright::fallback(m, &a);
+                        (Some(lightcraft_pipeline::upright::solve(m, &a)), lightcraft_pipeline::upright::shortfall(m, &a), family, instead)
                     }
                 };
-                edit(s, "geometry.upright", "Upright", |d| {
+                edit(s, "geometry.upright", "Perspective Correction", |d| {
                     d.geometry.upright = mode;
                     d.geometry.upright_transform = transform;
                     Ok(())
                 })?;
-                Ok(json!({"mode": mode, "transform": transform}))
+                // say why when the mode can't do what it says, instead of nothing happening
+                let note = note.map(|why| {
+                    let what = match mode {
+                        Upright::Level => "No level correction",
+                        Upright::Vertical => "No vertical correction",
+                        Upright::Full => "No full correction",
+                        _ => "No perspective correction",
+                    };
+                    // (and what it did instead, when it fell back to a lesser correction: "nothing" is only said of none)
+                    let instead = instead.map(|i| format!(" {i}.")).unwrap_or_default();
+                    format!("{what}: {why}.{instead} Try Guided: draw {family}.")
+                });
+                Ok(json!({"mode": mode, "transform": transform, "note": note}))
             }
         ),
         cmd!(
             "geometry.guides",
-            "Guided Upright Guides",
+            "Perspective Guides",
             [],
             None,
-            "{guides: [[x0,y0,x1,y1], …] (≤ 4, normalized coords of the lens-corrected image), add?: bool (append one guide, dropping the oldest beyond 4)} — switches Upright to Guided",
+            "{guides: [[x0,y0,x1,y1], …] (≤ 4, normalized coords of the lens-corrected image), add?: bool (append one guide, dropping the oldest beyond 4)} — switches Perspective Correction to Guided",
             has_active,
             |s, p| {
                 let parse = |v: &Value| -> Option<(Point, Point)> {
@@ -1106,7 +1135,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let guides: Vec<(Point, Point)> =
                     p.get("guides").and_then(Value::as_array).map(|a| a.iter().filter_map(parse).collect()).unwrap_or_default();
                 let add = bool_or(p, "add", false);
-                edit(s, "geometry.guides", "Guided Upright", |d| {
+                edit(s, "geometry.guides", "Guided Perspective", |d| {
                     if add {
                         d.geometry.guides.extend(guides);
                     } else {
@@ -1277,10 +1306,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 // log2 of the light the photo gathered (shutter s × ISO / f-number²)
                 let gathered = |s: &Session, id: PhotoId| -> Option<f64> {
                     let m = &s.catalog.photo(id)?.meta;
-                    let t = match m.shutter.split_once('/') {
-                        Some((a, b)) => a.trim().parse::<f64>().ok()? / b.trim().parse::<f64>().ok()?,
-                        None => m.shutter.trim().trim_end_matches('s').trim().parse::<f64>().ok()?,
-                    };
+                    let t = m.shutter_seconds()?;
                     let (n, iso) = (m.aperture? as f64, m.iso? as f64);
                     (t > 0.0 && n > 0.0 && iso > 0.0).then(|| (t * iso / (n * n)).log2())
                 };
@@ -1326,24 +1352,10 @@ pub fn specs() -> Vec<CommandSpec> {
             let ops = ids
                 .iter()
                 .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
-                .filter_map(|(id, d)| {
-                    // a hand-written preset may name one white balance number only, and then it means the same as
-                    // a partial: bring the photo onto that scale first, with its own as-shot white, and put the
-                    // result back on the scale the photo is edited on (issue #2910) — the merge `develop.merge` uses
-                    let info = s.source_info(id);
-                    let prepared = prepare_photo_for_wb_partial(&d, &preset.settings, &info);
-                    let on_kelvin_scale = prepared.is_some() && info.raw && !info.relative_wb;
-                    let base: &DevelopSettings = prepared.as_ref().unwrap_or(&d);
-                    // Amount is measured from the import look only when the photo has one.
-                    // Otherwise the current settings (on the partial's WB scale) are its baseline.
-                    let imported = s.catalog.photo(id).filter(|p| p.import_look.is_some() && amount != 1.0).map(|p| p.import_defaults());
-                    let prepared_import =
-                        imported.as_ref().map(|d| prepare_photo_for_wb_partial(d, &preset.settings, &info).unwrap_or_else(|| d.clone()));
-                    let original = prepared_import.as_ref().unwrap_or(base);
-                    let mut next = preset.apply_on(base, original, amount);
-                    if on_kelvin_scale {
-                        lightcraft_pipeline::local::normalize_wb(&mut next, &info);
-                    }
+                .filter_map(|(id, _)| {
+                    // the same composition, white balance preparation and final scale as previews and import
+                    // (`Session::preset_applied`, issues #2159 and #2910)
+                    let next = s.preset_applied(id, &preset, amount)?;
                     s.develop_op(id, next, &format!("Preset: {}", preset.name))
                 })
                 .collect::<Vec<_>>();
@@ -1357,7 +1369,10 @@ pub fn specs() -> Vec<CommandSpec> {
             let group = str_param(p, "group").unwrap_or("User Presets");
             let groups = groups_param(p, c)?.unwrap_or_else(SettingsGroup::default_copy);
             let d = s.develop_of(id).unwrap_or_default();
-            let pid = format!("user.{}.{}", s.presets.len(), name.to_lowercase().replace(' ', "-"));
+            // the list's length repeats once a preset is deleted, so the id is checked against the presets there
+            // (#4903): two presets with one id act as one, and the second is lost when the library is opened again
+            let base = format!("user.{}.{}", s.presets.len(), name.to_lowercase().replace(' ', "-"));
+            let pid = crate::presets::free_id(&base, |id| s.presets.iter().any(|q| q.id == id));
             s.presets.push(Preset::from_settings(&pid, name, group, &d, &groups));
             Ok(json!({"id": pid}))
         }),

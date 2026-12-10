@@ -152,7 +152,7 @@
   "{matching} photos": "사진 {matching}장",
   "{mode} spot {} of {}": "{mode} 스팟 {} / {}",
   "{month}": "{month}",
-  "{month} {year}": "{year}년 {month}",
+  "{month} {year}": "{year}년 {month}월",
   "{msg} ({failed} failed)": "{msg} ({failed}건 실패)",
   "{name} Label": "{name} 라벨",
   "{name} Off": "{name} 끄기",

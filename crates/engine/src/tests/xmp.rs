@@ -134,7 +134,7 @@ fn auto_write_and_naming_preference() {
     assert!(!src.join("a.xmp").exists(), "auto-write is off by default");
 
     let v = s.execute("library.xmpPreferences", &json!({"autoWrite": true, "naming": "full"})).unwrap();
-    assert_eq!(v, json!({"autoWrite": true, "naming": "full"}));
+    assert_eq!(v, json!({"autoWrite": true, "naming": "full", "regionFrame": "detect"}));
     s.execute("photo.rate", &json!({"rating": 5})).unwrap();
     let sidecar = src.join("a.png.xmp");
     assert!(sidecar.is_file());
@@ -260,6 +260,25 @@ fn reading_metadata_leaves_the_sidecar_alone_with_auto_write_on() {
         other => panic!("the edit wasn't auto-written: {other:?}\n{after}"),
     }
     assert!(after.contains(r#"crs:Exposure2012="0.5""#), "the other app's settings are kept: {after}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// The open-time keyword repair runs outside a command, so it writes the repaired photos' sidecars itself
+/// when automatic XMP writing is on (CodeRabbit on #2922): another app reading the sidecar sees one keyword a line.
+#[test]
+fn the_keyword_repair_writes_the_sidecar_with_auto_write_on() {
+    let src = temp_dir("split-keywords-autowrite");
+    write_png(&src.join("frame.png"), 6);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let id = only(&s);
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.keywords = vec!["Bride\r\nGroom".into()];
+    s.catalog.apply(lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    assert_eq!(s.split_multiline_keywords(), 1);
+    let xmp = std::fs::read_to_string(src.join("frame.xmp")).expect("the sidecar is written");
+    assert!(xmp.contains(">Bride<") && xmp.contains(">Groom<") && !xmp.contains("Bride\r") && !xmp.contains("Bride\n"), "{xmp}");
     let _ = std::fs::remove_dir_all(&src);
 }
 
@@ -561,9 +580,13 @@ const STORED_FRAME_REGIONS: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
 
 /// A JPEG of 32 × 24 pixels stored sideways (Exif orientation 6, shown 24 × 32), with `packet` embedded when given.
 fn write_turned_jpeg(path: &Path, packet: Option<&str>) {
+    write_oriented_jpeg(path, lightcraft_meta::Orientation::Rotate90, packet);
+}
+
+/// [`write_turned_jpeg`]'s photo turned by Exif orientation `orientation` instead.
+fn write_oriented_jpeg(path: &Path, orientation: lightcraft_meta::Orientation, packet: Option<&str>) {
     let img = lightcraft_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
-    let exif =
-        lightcraft_meta::write_exif(&lightcraft_meta::Metadata { orientation: Some(lightcraft_meta::Orientation::Rotate90), ..Default::default() });
+    let exif = lightcraft_meta::write_exif(&lightcraft_meta::Metadata { orientation: Some(orientation), ..Default::default() });
     let meta = lightcraft_codecs::EncodeMeta { exif: Some(&exif), xmp: packet, ..Default::default() };
     let bytes = lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap();
     std::fs::write(path, bytes).unwrap();
@@ -624,6 +647,155 @@ fn regions_drawn_on_the_photo_as_stored_land_on_the_upright_photo() {
         assert_eq!(read["read"].as_array().map(Vec::len), Some(1), "{what}: {read}");
         assert_on_the_upright_face(&s, id, &format!("{what}, read again"));
     }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Issue #4935: a half turn gives no shape to tell the frame of face boxes by, so the library's setting says it. With
+/// "as stored", import puts the box where the upright photo has the face, and reading the file's metadata again keeps
+/// it there (turned once, not again); with detection it is read as written, and the sidecar path follows the setting.
+#[test]
+fn the_region_frame_setting_decides_a_half_turn_on_import_and_reread() {
+    use lightcraft_meta::Orientation;
+    let src = temp_dir("regions-frame-setting");
+    let file = src.join("half.jpg");
+    write_oriented_jpeg(&file, Orientation::Rotate180, Some(STORED_FRAME_REGIONS));
+    let mut s = Session::new().with_fs();
+    s.execute("library.xmpPreferences", &json!({"regionFrame": "stored"})).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    assert_eq!(r["imported"].as_array().map(Vec::len), Some(1), "{r}");
+    let id = only(&s);
+    let rect = |s: &Session| {
+        let p = s.catalog.photo(id).unwrap();
+        assert_eq!(p.meta.regions.len(), 1);
+        p.meta.regions[0].rect
+    };
+    let read = |s: &mut Session| {
+        let r = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(r["failed"], json!([]), "{r}");
+        assert_eq!(r["read"].as_array().map(Vec::len), Some(1), "{r}");
+    };
+    // the box as the packet has it, and where the upright photo has the face
+    let written = lightcraft_meta::Rect { x0: 0.2, y0: 0.325, x1: 0.3, y1: 0.475 };
+    let upright = Orientation::Rotate180.map_norm_rect(written);
+    let near =
+        |a: lightcraft_meta::Rect, b: lightcraft_meta::Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 1e-9);
+    assert!(!near(written, upright));
+    assert!(near(rect(&s), upright), "imported as stored: {:?}", rect(&s));
+    read(&mut s);
+    assert!(near(rect(&s), upright), "read again as stored, turned once: {:?}", rect(&s));
+    s.execute("library.xmpPreferences", &json!({"regionFrame": "detect"})).unwrap();
+    read(&mut s);
+    assert!(near(rect(&s), written), "read again with detection: {:?}", rect(&s));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Review of the region-frame setting: under "as stored", a half turn only the XMP states (the Exif has none) doesn't
+/// turn boxes, as the photo is shown as stored; at import and when the file's metadata is read again, which agree.
+#[test]
+fn stored_frame_regions_ignore_a_half_turn_only_the_xmp_states() {
+    let src = temp_dir("regions-frame-xmp-half-turn");
+    let file = src.join("p.jpg");
+    let packet = STORED_FRAME_REGIONS.replace(r#"rdf:about="""#, r#"rdf:about="" xmlns:tiff="http://ns.adobe.com/tiff/1.0/" tiff:Orientation="3""#);
+    let img = lightcraft_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
+    let meta = lightcraft_codecs::EncodeMeta { xmp: Some(&packet), ..Default::default() };
+    std::fs::write(&file, lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap())
+        .unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.xmpPreferences", &json!({"regionFrame": "stored"})).unwrap();
+    s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    let boxes = |s: &Session| {
+        let p = s.catalog.photo(id).unwrap();
+        assert_eq!(p.meta.regions.len(), 1);
+        let r = p.meta.regions[0].rect;
+        [r.x0, r.y0, r.x1, r.y1]
+    };
+    let want = [0.2, 0.325, 0.3, 0.475];
+    let close = |got: [f64; 4]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9);
+    assert!(close(boxes(&s)), "imported: {:?}", boxes(&s));
+    let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(read["failed"], json!([]), "{read}");
+    assert!(close(boxes(&s)), "read again: {:?}", boxes(&s));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Under "as stored", a half turn that only the XMP packet in the Exif's tag 700 states (the Exif's own orientation tag
+/// is absent) doesn't turn a sidecar's boxes, on import, on Read Metadata from File and on Synchronize Folder alike. The
+/// JPEG is over a MiB, so reading it again goes through the partial read of its first MiB, not the whole-file one.
+#[test]
+fn stored_frame_regions_ignore_a_half_turn_only_the_exifs_xmp_states_on_every_path() {
+    let src = temp_dir("regions-frame-exif-xmp-half-turn");
+    let file = src.join("p.jpg");
+    let sidecar = src.join("p.xmp");
+    // the Exif: no orientation tag of its own, and a tag 700 packet that says a half turn
+    let half_turn = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:tiff="http://ns.adobe.com/tiff/1.0/" tiff:Orientation="3"/></rdf:RDF></x:xmpmeta>"#;
+    let mut ifd0 = craft_tiff::IfdBuilder::new();
+    ifd0.set(craft_tiff::tags::XMP, craft_tiff::Value::Byte(half_turn.as_bytes().to_vec()));
+    let exif = craft_tiff::TiffWriter::new(craft_tiff::ByteOrder::Little, false).write(&[ifd0]).unwrap();
+    assert_eq!(lightcraft_meta::read_exif(&exif).orientation, Some(lightcraft_meta::Orientation::Rotate180), "the Exif's packet says it");
+    let img = lightcraft_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
+    let meta = lightcraft_codecs::EncodeMeta { exif: Some(&exif), ..Default::default() };
+    let jpeg = lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap();
+    // more than a MiB of comment segments right after the Exif segment
+    let mut at = 2;
+    while jpeg[at + 1] != 0xe1 {
+        at += 2 + usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
+    }
+    at += 2 + usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
+    let mut padded = jpeg[..at].to_vec();
+    for _ in 0..17 {
+        padded.extend_from_slice(&[0xff, 0xfe, 0xff, 0xff]);
+        padded.resize(padded.len() + 0xfffd, b' ');
+    }
+    padded.extend_from_slice(&jpeg[at..]);
+    assert!(padded.len() > 1 << 20);
+    std::fs::write(&file, padded).unwrap();
+    std::fs::write(&sidecar, STORED_FRAME_REGIONS).unwrap();
+
+    let mut s = Session::new().with_fs();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": false, "regionFrame": "stored"})).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    assert_eq!(r["imported"].as_array().map(Vec::len), Some(1), "{r}");
+    let id = only(&s);
+    let boxes = |s: &Session| {
+        let p = s.catalog.photo(id).unwrap();
+        assert_eq!(p.meta.regions.len(), 1);
+        let r = p.meta.regions[0].rect;
+        [r.x0, r.y0, r.x1, r.y1]
+    };
+    let want = [0.2, 0.325, 0.3, 0.475];
+    let close = |got: [f64; 4]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9);
+    assert!(close(boxes(&s)), "imported: {:?}", boxes(&s));
+    let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(read["read"].as_array().map(Vec::len), Some(1), "{read}");
+    assert!(close(boxes(&s)), "read again: {:?}", boxes(&s));
+    // the sidecar changes elsewhere (a rating), so the sync reads it
+    let rated = STORED_FRAME_REGIONS.replace(r#"rdf:about="""#, r#"rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="3""#);
+    std::fs::write(&sidecar, rated).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    std::fs::File::options().write(true).open(&sidecar).unwrap().set_modified(later).unwrap();
+    let synced = s.execute("folder.synchronize", &json!({"path": src.to_string_lossy(), "readMetadata": true})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 3, "the sidecar was read: {synced}");
+    assert!(close(boxes(&s)), "synchronized: {:?}", boxes(&s));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A sidecar that says nothing beside a photo whose file states an orientation isn't one the import counts: the
+/// file's orientation goes to a sidecar that said something, not into an empty one (#2674, #2589).
+#[test]
+fn an_empty_sidecar_beside_a_turned_photo_is_not_counted() {
+    let src = temp_dir("regions-empty-sidecar");
+    let file = src.join("p.jpg");
+    write_turned_jpeg(&file, None);
+    std::fs::write(
+        src.join("p.xmp"),
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about=""/></rdf:RDF></x:xmpmeta>"#,
+    )
+    .unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    assert_eq!(r["imported"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(r["sidecars"], 0, "{r}");
     let _ = std::fs::remove_dir_all(&src);
 }
 
@@ -964,6 +1136,241 @@ fn dng_embedded_crs_settings_are_read_on_import() {
     s2.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
     assert_eq!(s2.catalog.photos().next().unwrap().develop.light.contrast, -10.0);
     let _ = std::fs::remove_dir_all(&src);
+}
+
+fn warm_green_raw_dng(w: usize, h: usize) -> Vec<u8> {
+    use lightcraft_raw::{ColorData, DngCompression, DngWriteOptions, RawFormat, color::has_matrix, decode, write_dng};
+
+    // Original Bayer tiles with distinct red, green, and blue photo-site values, no embedded preview.
+    let samples = (0..w * h)
+        .map(|i| match (i % w % 2, i / w % 2) {
+            (0, 0) => 1_800 + (i % w) as u16 * 80,
+            (1, 1) => 3_000 + (i / w) as u16 * 200,
+            _ => 2_400 + (i % w) as u16 * 95,
+        })
+        .collect();
+    let mut raw = decode(&synthetic_dng_of(w, h, "RGGB", samples, None, Default::default())).unwrap();
+    // Omit the helper's camera matrices so this real DNG goes through Bradford, not camera-space WB.
+    raw.color = ColorData::default();
+    let bytes = write_dng(&raw, &DngWriteOptions { compression: DngCompression::Uncompressed, ..Default::default() }).unwrap();
+    let raw = decode(&bytes).unwrap();
+    assert_eq!(raw.format, RawFormat::Dng);
+    assert!(raw.cpp == 1 && raw.cfa.is_some() && !has_matrix(&raw.color));
+    bytes
+}
+
+/// A catalog keeps a saved V8 raw edit on legacy Bradford white balance after reopening.
+#[test]
+fn saved_v8_warm_green_raw_reopens_with_the_same_cpu_render() {
+    use lightcraft_color::cct::temp_tint_to_xy;
+    use lightcraft_develop::{Process, WbMode};
+    use lightcraft_pipeline::local::{effective_wb, wb_matrix_for};
+    use lightcraft_pipeline::{RenderRequest, render};
+
+    let (w, h) = (32, 24);
+    let dir = temp_dir("saved-v8-warm-green-raw");
+    let path = dir.join("warm-green.dng");
+    let library = dir.join("catalog");
+    std::fs::write(&path, warm_green_raw_dng(w, h)).unwrap();
+    let mut session = Session::new().with_fs();
+    session.open_library(&library, false).unwrap();
+    session.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+    let id = only(&session);
+    assert_eq!(session.catalog.photo(id).unwrap().kind, lightcraft_catalog::MediaKind::Raw);
+    let mut warm = (*session.develop_of(id).unwrap()).clone();
+    warm.process = Process::V8.version();
+    (warm.wb.mode, warm.wb.temp, warm.wb.tint) = (WbMode::Custom, 3_000.0, 100.0);
+    session.set_develop(id, warm, "Warm green white balance").unwrap();
+
+    let request = RenderRequest::fit(w, h);
+    let source = session.source_now(id, crate::SourceLevel::Full).unwrap();
+    let info = session.source_info(id);
+    let saved = session.develop_of(id).unwrap();
+    assert!(info.raw && info.camera_color.is_none() && !info.relative_wb && !info.legacy_relative_wb);
+    assert_eq!(effective_wb(&info, &saved), (3_000.0, 100.0));
+    let mut control = (*saved).clone();
+    control.wb.tint = 0.0;
+    let blue_cone = |tint| lightcraft_color::BRADFORD.apply(temp_tint_to_xy(3_000.0, tint).to_xyz())[2];
+    assert!(blue_cone(control.wb.tint) > 0.0 && blue_cone(saved.wb.tint) < 0.0);
+    let warm_matrix = wb_matrix_for(&info, &saved).unwrap();
+    assert!(warm_matrix.iter().flatten().all(|value| value.is_finite()));
+    let before = render(&source, &info, &saved, &request).image;
+    assert_ne!(before.data, render(&source, &info, &control, &request).image.data, "the warm-green edit affects these raw pixels");
+
+    session.flush_log().unwrap();
+    session.close_library().unwrap();
+    drop(session);
+    let mut reopened = Session::new().with_fs();
+    reopened.open_library(&library, false).unwrap();
+    let persisted_edit = reopened.develop_of(id).unwrap();
+    assert_eq!(persisted_edit.process, Process::V8.version());
+    assert_eq!(persisted_edit.wb, saved.wb);
+    let reopened_source = reopened.source_now(id, crate::SourceLevel::Full).unwrap();
+    let reopened_info = reopened.source_info(id);
+    let reopened_edit = reopened.develop_of(id).unwrap();
+    assert_eq!(reopened_edit.process, persisted_edit.process);
+    assert_eq!(reopened_edit.wb, persisted_edit.wb);
+    assert!(reopened_info.raw && reopened_info.camera_color.is_none() && !reopened_info.relative_wb && !reopened_info.legacy_relative_wb);
+    assert_eq!(effective_wb(&reopened_info, &reopened_edit), (3_000.0, 100.0));
+    assert_eq!(wb_matrix_for(&reopened_info, &reopened_edit), Some(warm_matrix));
+    let after = render(&reopened_source, &reopened_info, &reopened_edit, &request).image;
+    assert_eq!((after.width, after.height), (before.width, before.height));
+    assert_eq!(after.data, before.data, "reopening the saved V8 edit preserves every rendered byte");
+
+    reopened.close_library().unwrap();
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A retained render cache must follow the process through a saved RAW edit's update and history.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn saved_warm_green_raw_gpu_follows_process_update_undo_and_redo() {
+    use std::sync::Arc;
+
+    use lightcraft_develop::{DevelopSettings, Process, ProcessVersion, WbMode};
+    use lightcraft_pipeline::{RenderRequest, SourceInfo, StageCache, render, render_cached};
+    use lightcraft_raster::{Rgb32f, Rgba8};
+
+    // Ordinary CI may lack a physical device. A hardware verification run must not pass by skipping.
+    let require_gpu = match std::env::var("LIGHTCRAFT_PHYSICAL_GPU_REQUIRED").as_deref() {
+        Ok("1") => true,
+        Ok("") | Err(std::env::VarError::NotPresent) => false,
+        other => panic!("LIGHTCRAFT_PHYSICAL_GPU_REQUIRED must be unset, empty, or 1; got {other:?}"),
+    };
+    if std::env::var_os("LIGHTCRAFT_GPU_ALLOW_SOFTWARE").is_some() {
+        assert!(!require_gpu, "software adapters must not be enabled for the hardware test");
+        lightcraft_testkit::skip!(Gpu, "physical adapter required; software adapters enabled");
+        return;
+    }
+    if !lightcraft_gpu::available() {
+        let reason = lightcraft_gpu::unavailable_reason().unwrap_or_default();
+        assert!(!require_gpu && !reason.contains("kernels failed to build"), "physical GPU unavailable: {reason}");
+        lightcraft_testkit::skip!(Gpu, "no physical GPU adapter");
+        return;
+    }
+    let adapter = lightcraft_gpu::adapter_name().expect("physical GPU adapter");
+    // The renderer rejects CPU adapters by default; its public device label does not expose
+    // the device type. The strict run must select a separately verified physical adapter.
+    if require_gpu {
+        let selected = std::env::var("LIGHTCRAFT_GPU_ADAPTER").expect("select the physical adapter for this run");
+        let selected = selected.trim();
+        assert!(!selected.is_empty() && adapter.to_ascii_lowercase().contains(&selected.to_ascii_lowercase()), "requested {selected}, got {adapter}");
+    }
+    eprintln!("saved RAW process parity on {adapter}");
+
+    let (w, h) = (32, 24);
+    let request = RenderRequest::fit(w, h);
+    let capture = |phase: &str,
+                   source: &Arc<Rgb32f>,
+                   info: &SourceInfo,
+                   edit: &DevelopSettings,
+                   caches: Option<(&StageCache, &StageCache)>|
+     -> (Rgba8, Rgba8) {
+        assert!(info.raw && info.camera_color.is_none() && !info.relative_wb && !info.legacy_relative_wb);
+        let cpu = render(source, info, edit, &request).image;
+        let gpu = lightcraft_gpu::try_render(source, info, edit, &request, None).expect("render on the device, not the CPU fallback").image;
+        assert_eq!((cpu.width, cpu.height, cpu.data.len()), (w, h, w * h));
+        assert_eq!((gpu.width, gpu.height, gpu.data.len()), (w, h, w * h));
+        let (mut sum, mut max) = (0u64, 0u8);
+        for (a, b) in cpu.data.iter().zip(&gpu.data) {
+            assert_eq!(a[3], b[3], "{phase}: alpha");
+            for channel in 0..3 {
+                let d = a[channel].abs_diff(b[channel]);
+                sum += u64::from(d);
+                max = max.max(d);
+            }
+        }
+        let mean = sum as f64 / (w * h * 3) as f64;
+        assert!(mean < 0.5 && max <= 3, "{phase}: CPU/GPU mean {mean:.4}, max {max} LSB");
+        if let Some((cpu_cache, gpu_cache)) = caches {
+            let cached_cpu = render_cached(source, info, edit, &request, cpu_cache).image;
+            let cached_gpu = lightcraft_gpu::try_render(source, info, edit, &request, Some(gpu_cache))
+                .expect("cached render on the device, not the CPU fallback")
+                .image;
+            assert_eq!(cached_cpu.data, cpu.data, "{phase}: retained CPU cache");
+            assert_eq!(cached_gpu.data, gpu.data, "{phase}: retained GPU cache");
+        }
+        (cpu, gpu)
+    };
+
+    let dir = temp_dir("saved-warm-green-process-gpu");
+    let path = dir.join("warm-green.dng");
+    std::fs::write(&path, warm_green_raw_dng(w, h)).unwrap();
+    let mut legacy: Option<(Rgba8, Rgba8)> = None;
+    for (original, tag) in [(Process::V8.version(), "v8"), (ProcessVersion(9), "reserved-9")] {
+        let library = dir.join(tag);
+        let mut session = Session::new().with_fs();
+        session.open_library(&library, false).unwrap();
+        session.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+        let id = only(&session);
+        assert_eq!(session.catalog.photo(id).unwrap().kind, lightcraft_catalog::MediaKind::Raw);
+        let mut warm = (*session.develop_of(id).unwrap()).clone();
+        warm.process = original;
+        (warm.wb.mode, warm.wb.temp, warm.wb.tint) = (WbMode::Custom, 3_000.0, 100.0);
+        session.set_develop(id, warm.clone(), "Warm green white balance").unwrap();
+        session.flush_log().unwrap();
+        session.close_library().unwrap();
+        drop(session);
+
+        let mut reopened = Session::new().with_fs();
+        reopened.open_library(&library, false).unwrap();
+        let source = reopened.source_now(id, crate::SourceLevel::Full).unwrap();
+        let info = reopened.source_info(id);
+        let (cpu_cache, gpu_cache) = (StageCache::default(), StageCache::default());
+        let check = |label: &str, session: &Session, version: ProcessVersion| {
+            let edit = session.develop_of(id).unwrap();
+            assert_eq!(edit.process, version, "{label}: stored process");
+            assert_eq!(edit.wb, warm.wb, "{label}: saved white balance");
+            capture(label, &source, &info, &edit, Some((&cpu_cache, &gpu_cache)))
+        };
+
+        let before = check(tag, &reopened, original);
+        let warm_before = check("warm legacy cache", &reopened, original);
+        assert_eq!(warm_before.0.data, before.0.data);
+        assert_eq!(warm_before.1.data, before.1.data);
+        if let Some((cpu, gpu)) = &legacy {
+            assert_eq!(before.0.data, cpu.data, "reserved 9 keeps V8 CPU pixels");
+            assert_eq!(before.1.data, gpu.data, "reserved 9 keeps V8 GPU pixels");
+        } else {
+            legacy = Some((before.0.clone(), before.1.clone()));
+        }
+
+        // This command opts an old edit into the latest process (V10 on the original test base).
+        let latest = ProcessVersion::LATEST;
+        let result = reopened.execute("develop.updateProcess", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(result, json!({"changed": 1, "process": latest.0}));
+        let updated = check("updated process", &reopened, latest);
+        assert_ne!(updated.0.data, before.0.data, "updating changes actual CPU pixels");
+        assert_ne!(updated.1.data, before.1.data, "updating changes actual GPU pixels");
+
+        reopened.execute("edit.undo", &json!({})).unwrap();
+        let undone = check("undo", &reopened, original);
+        assert_eq!(undone.0.data, before.0.data);
+        assert_eq!(undone.1.data, before.1.data);
+        reopened.execute("edit.redo", &json!({})).unwrap();
+        let redone = check("redo", &reopened, latest);
+        assert_eq!(redone.0.data, updated.0.data);
+        assert_eq!(redone.1.data, updated.1.data);
+        reopened.flush_log().unwrap();
+        reopened.close_library().unwrap();
+        drop(reopened);
+
+        let mut final_session = Session::new().with_fs();
+        final_session.open_library(&library, false).unwrap();
+        let source = final_session.source_now(id, crate::SourceLevel::Full).unwrap();
+        let info = final_session.source_info(id);
+        let edit = final_session.develop_of(id).unwrap();
+        assert_eq!(edit.process, latest);
+        assert_eq!(edit.wb, warm.wb);
+        let persisted = capture("reopen after redo", &source, &info, &edit, None);
+        assert_eq!(persisted.0.data, updated.0.data);
+        assert_eq!(persisted.1.data, updated.1.data);
+        final_session.close_library().unwrap();
+        drop(final_session);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    eprintln!("saved RAW process parity executed on {adapter}: V8 and reserved 9 through update, undo, redo, and reopen");
 }
 
 fn jpeg_xmp_packet(rating: i8, title: &str) -> String {
@@ -1336,6 +1743,134 @@ fn external_edit_copy_is_stacked() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Issue #3617: a second Edit In on a photo whose first copy is unchanged renders the same bytes. Import skips
+/// them as a duplicate; the command used to fail with "invalid parameters" and leave the new file behind.
+#[test]
+fn external_edit_again_on_an_unchanged_copy_still_works() {
+    let dir = temp_dir("extedit-again");
+    let src = dir.join("beach.png");
+    write_png(&src, 9);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let orig = s.active().unwrap();
+    let first = s.execute("photo.editExternal", &json!({})).unwrap();
+    let first_path = first["path"].as_str().unwrap().to_string();
+    // the editor was closed without saving: same photo, same settings
+    s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
+    let files = || std::fs::read_dir(&dir).unwrap().count();
+    let before = files();
+    let again = s.execute("photo.editExternal", &json!({})).expect("a second Edit In works");
+    let again_path = again["path"].as_str().unwrap();
+    assert!(std::path::Path::new(again_path).exists(), "{again}");
+    assert_eq!(std::fs::read(again_path).unwrap(), std::fs::read(&first_path).unwrap(), "the same render");
+    let id = lightcraft_catalog::PhotoId(again["id"].as_u64().unwrap());
+    assert!(s.catalog.photo(id).is_some(), "the copy it hands to the editor is in the library: {again}");
+    assert!(files() <= before, "no orphan copy is left on disk ({} files before, {} after)", before, files());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #3617, review of #3628: the unchanged copy was moved to Recently Deleted and its file is gone. Import then
+/// restores that photo by pointing it at the file just rendered, so that file must be kept.
+#[test]
+fn external_edit_again_after_the_copy_was_trashed_keeps_the_file_the_restored_copy_uses() {
+    let dir = temp_dir("extedit-trashed");
+    let src = dir.join("beach.png");
+    write_png(&src, 9);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let orig = s.active().unwrap();
+    let first = s.execute("photo.editExternal", &json!({})).unwrap();
+    let copy = first["id"].as_u64().unwrap();
+    s.execute("photo.delete", &json!({"ids": [copy]})).unwrap();
+    std::fs::remove_file(first["path"].as_str().unwrap()).unwrap();
+    s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
+    let again = s.execute("photo.editExternal", &json!({})).expect("Edit In works after the copy was trashed");
+    let path = again["path"].as_str().unwrap();
+    assert!(std::path::Path::new(path).exists(), "the copy handed to the editor has its file: {again}");
+    let id = lightcraft_catalog::PhotoId(again["id"].as_u64().unwrap());
+    let photo = s.catalog.photo(id).expect("in the library");
+    assert!(!photo.deleted, "restored from Recently Deleted");
+    assert_eq!(photo.source, lightcraft_catalog::Source::File { path: path.to_string() }, "and its file is there");
+    // it left the stack when it was deleted: it is stacked on the original again
+    let st = s.catalog.stack_of(id).expect("restacked");
+    assert_eq!((st.top(), st.photos.contains(&orig)), (id, true));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review of #3628: the unchanged copy is still in the original's stack, but under it and collapsed. As for a new copy,
+/// the copy is put on top and the stack opened, so the editor's file shows in the grid.
+#[test]
+fn external_edit_again_puts_a_hidden_copy_back_on_top_of_its_stack() {
+    let dir = temp_dir("extedit-hidden");
+    let src = dir.join("beach.png");
+    write_png(&src, 9);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let orig = s.active().unwrap();
+    let first = s.execute("photo.editExternal", &json!({})).unwrap();
+    let copy = lightcraft_catalog::PhotoId(first["id"].as_u64().unwrap());
+    // the original on top, the stack collapsed: the copy is hidden under it
+    s.execute("stack.group", &json!({"ids": [orig.0, copy.0], "top": orig.0, "collapsed": true})).unwrap();
+    let hidden = s.catalog.stack_of(copy).expect("stacked");
+    assert_eq!((hidden.top(), hidden.collapsed), (orig, true));
+    s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
+    let again = s.execute("photo.editExternal", &json!({})).unwrap();
+    assert_eq!(again["id"].as_u64(), Some(copy.0), "the same copy");
+    let st = s.catalog.stack_of(copy).expect("still stacked");
+    assert_eq!((st.top(), st.collapsed, st.photos.contains(&orig)), (copy, false, true));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review of #3628: same bytes alone don't make another photo this photo's edit copy. An unrelated photo that holds the
+/// render is not handed to the editor or stacked; the command fails and leaves no stray file.
+#[test]
+fn external_edit_again_does_not_reuse_an_unrelated_photo_with_the_same_bytes() {
+    let dir = temp_dir("extedit-unrelated");
+    let src = dir.join("beach.png");
+    write_png(&src, 9);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let orig = s.active().unwrap();
+    let first = s.execute("photo.editExternal", &json!({})).unwrap();
+    let first_path = first["path"].as_str().unwrap().to_string();
+    // the render's bytes now belong to a photo that is not the original's copy
+    let unrelated = dir.join("holiday.tif");
+    std::fs::copy(&first_path, &unrelated).unwrap();
+    s.execute("photo.deletePermanently", &json!({"ids": [first["id"].as_u64().unwrap()]})).unwrap();
+    let _ = std::fs::remove_file(&first_path);
+    let imported = s.execute("library.import", &json!({"paths": [unrelated.to_string_lossy()]})).unwrap();
+    let other = lightcraft_catalog::PhotoId(imported["imported"][0].as_u64().expect("the unrelated photo is imported"));
+    s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
+    let files = || std::fs::read_dir(&dir).unwrap().count();
+    let before = files();
+    assert!(s.execute("photo.editExternal", &json!({})).is_err(), "not reused");
+    assert!(s.catalog.stack_of(other).is_none(), "the unrelated photo is not stacked on the original");
+    assert!(files() <= before, "no stray file left");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review of #3628: the catalog still has the copy but its file was removed outside the app. The editor is handed a file
+/// that exists (import adds the new render as a copy), never a path to the missing one, and nothing is orphaned.
+#[test]
+fn external_edit_again_hands_over_a_file_that_exists_when_the_copys_file_is_gone() {
+    let dir = temp_dir("extedit-gone");
+    let src = dir.join("beach.png");
+    write_png(&src, 9);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let orig = s.active().unwrap();
+    let first = s.execute("photo.editExternal", &json!({})).unwrap();
+    std::fs::remove_file(first["path"].as_str().unwrap()).unwrap();
+    s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
+    let files = || std::fs::read_dir(&dir).unwrap().count();
+    let before = files();
+    let again = s.execute("photo.editExternal", &json!({})).expect("Edit In works when the copy's file is gone");
+    let path = again["path"].as_str().unwrap();
+    assert!(std::path::Path::new(path).is_file(), "the editor gets a file that exists: {again}");
+    assert_eq!(files(), before + 1, "one new copy, nothing orphaned");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Issue #920: with several photos selected, each gets its own `-Edit` copy stacked on its
 /// original, the copies end up selected and are all reported; `ids` picks photos explicitly.
 #[test]
@@ -1518,6 +2053,116 @@ fn gps_typed_in_is_saved_to_xmp() {
     assert!(s.execute("photo.setMeta", &json!({"gps": "north pole-ish"})).is_err());
     s.execute("photo.setMeta", &json!({"gps": null})).unwrap();
     assert!(s.catalog.photo(id).unwrap().meta.gps.is_none());
+}
+
+/// Geotagging from the map (`photo.setGps`, `photo.removeGps`) writes the position to the sidecar
+/// as EXIF GPS in XMP; removing it, or undoing the geotag, removes it from the sidecar (before,
+/// the old position stayed there: GPS was replaced only by a new value). Ported from PR #810.
+#[test]
+fn map_geotag_writes_gps_to_the_sidecar_and_removing_or_undoing_takes_it_out() {
+    let src = temp_dir("geotag");
+    let lib = temp_dir("geotag-lib");
+    write_png(&src.join("g.png"), 7);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let id = only(&s);
+    let sidecar = src.join("g.xmp");
+    let gps_in = |p: &Path| std::fs::read_to_string(p).ok().and_then(|x| lightcraft_meta::parse_xmp(&x).ok()).and_then(|m| m.metadata.gps);
+    s.execute("photo.setGps", &json!({"ids": [id.0], "lat": -33.8568, "lon": 151.2153})).unwrap();
+    let g = gps_in(&sidecar).expect("GPS written to the sidecar");
+    assert!((g.latitude + 33.8568).abs() < 1e-5 && (g.longitude - 151.2153).abs() < 1e-5, "{g:?}");
+    s.execute("photo.removeGps", &json!({"ids": [id.0]})).unwrap();
+    assert!(sidecar.is_file());
+    assert!(gps_in(&sidecar).is_none(), "removed from the sidecar");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(gps_in(&sidecar).is_some_and(|g| (g.latitude + 33.8568).abs() < 1e-5), "undo writes it back");
+    // undoing the geotag itself takes the position out of the sidecar again
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.photo(id).unwrap().meta.gps.is_none());
+    assert!(gps_in(&sidecar).is_none(), "an undone geotag leaves no GPS in the sidecar");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// A position cleared with automatic writing off still leaves the sidecar when it is saved after
+/// the library was closed and opened again: which photos' GPS is LightCraft's is kept with the
+/// library (`prefs.json` `gpsOwned`), not only for the session.
+#[test]
+fn a_cleared_position_leaves_the_sidecar_after_a_reopen() {
+    let src = temp_dir("geotag-reopen");
+    let lib = temp_dir("geotag-reopen-lib");
+    write_png(&src.join("g.png"), 9);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    let sidecar = src.join("g.xmp");
+    let gps_in = |p: &Path| std::fs::read_to_string(p).ok().and_then(|x| lightcraft_meta::parse_xmp(&x).ok()).and_then(|m| m.metadata.gps);
+    s.execute("photo.setGps", &json!({"ids": [id.0], "lat": 45.0, "lon": 6.0})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert!(gps_in(&sidecar).is_some());
+    // cleared, not written (automatic writing is off), and the library closed
+    s.execute("photo.removeGps", &json!({"ids": [id.0]})).unwrap();
+    assert!(gps_in(&sidecar).is_some(), "not written yet");
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(s.gps_edited.contains(&id), "kept with the library");
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert!(gps_in(&sidecar).is_none(), "the cleared position leaves the sidecar");
+    drop(s);
+    // a damaged entry costs only itself
+    let prefs = lib.join("prefs.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&prefs).unwrap()).unwrap();
+    v["gpsOwned"] = json!(["x", -1, 1e300, id.0, 987_654_321]);
+    std::fs::write(&prefs, serde_json::to_vec(&v).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert_eq!(s.gps_edited.iter().copied().collect::<Vec<_>>(), vec![id], "only this library's photos");
+    assert!(s.take_library_warnings().is_empty());
+    drop(s);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// A photo whose position LightCraft never touched keeps another app's sidecar GPS when its
+/// sidecar is rewritten; and photo ids are per library, so a geotag in one library doesn't make
+/// the same id's photo in the next one claim its sidecar's GPS. Ported from PR #810.
+#[test]
+fn foreign_sidecar_gps_stays_for_photos_never_geotagged_here() {
+    let src_a = temp_dir("geotag-a");
+    let src_b = temp_dir("geotag-b");
+    let (lib_a, lib_b) = (temp_dir("geotag-lib-a"), temp_dir("geotag-lib-b"));
+    write_png(&src_a.join("a.png"), 3);
+    write_png(&src_b.join("b.png"), 4);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib_a, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src_a.to_string_lossy()]})).unwrap();
+    let id_a = only(&s);
+    s.execute("photo.setGps", &json!({"ids": [id_a.0], "lat": 10.0, "lon": 20.0})).unwrap();
+    s.open_library(&lib_b, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src_b.to_string_lossy()]})).unwrap();
+    let id_b = only(&s);
+    assert_eq!(id_a, id_b, "the test needs the same id in both libraries");
+    assert!(s.catalog.photo(id_b).unwrap().meta.gps.is_none());
+    // another app put a position in the new photo's sidecar
+    let foreign = lightcraft_meta::Metadata {
+        gps: Some(lightcraft_meta::Gps { latitude: -33.8568, longitude: 151.2153, altitude: None }),
+        ..Default::default()
+    };
+    let sidecar = src_b.join("b.xmp");
+    std::fs::write(&sidecar, lightcraft_meta::write_xmp(&foreign, None)).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("photo.rate", &json!({"ids": [id_b.0], "rating": 3})).unwrap();
+    let back = lightcraft_meta::parse_xmp(&std::fs::read_to_string(&sidecar).unwrap()).unwrap();
+    assert_eq!(back.metadata.rating, Some(3), "the sidecar was written");
+    let g = back.metadata.gps.expect("the other app's GPS stays");
+    assert!((g.latitude + 33.8568).abs() < 1e-5, "{g:?}");
+    for d in [src_a, src_b, lib_a, lib_b] {
+        let _ = std::fs::remove_dir_all(d);
+    }
 }
 
 /// DNG export compression: lossless, zip and none all decode; none is the biggest.
@@ -1936,18 +2581,19 @@ fn lossy_dng_export_scales_and_shrinks() {
     let id = s.catalog.photos().next().unwrap().id;
     let mut export = |p: serde_json::Value| {
         let o = crate::export::ExportOptions::from_json(&p);
-        let mut out = Vec::new();
-        let mut write = |_: &str, b: &[u8]| {
-            out = b.to_vec();
-            Ok(())
-        };
-        crate::export::export_batch(&mut s, &[id], &o, &crate::export::Destination { dir: "x".into(), exact: None }, &mut write, &|_| false).unwrap();
-        out
+        let result = crate::export::export_photo(&mut s, id, &o, 1).unwrap();
+        let written = lightcraft_raw::decode(&result.bytes).unwrap();
+        assert_eq!((result.width, result.height), (written.width, written.height));
+        result.bytes
     };
     let lossless = export(json!({"format": "dng"}));
-    let lossy = export(json!({"format": "dng", "dngCompression": "lossy", "quality": 80, "longEdge": 32}));
+    let original = lightcraft_raw::decode(&lossless).unwrap();
+    let long_edge = original.width.max(original.height) / 2;
+    let lossy = export(json!({"format": "dng", "dngCompression": "lossy", "quality": 80, "longEdge": long_edge}));
     let raw = lightcraft_raw::decode(&lossy).unwrap();
-    assert_eq!((raw.cpp, raw.cfa.is_none(), raw.width.max(raw.height)), (3, true, 32));
+    assert_eq!((raw.cpp, raw.cfa.is_none()), (3, true));
+    assert_eq!(raw.width.max(raw.height), long_edge);
+    assert_eq!(raw.width * original.height, raw.height * original.width);
     assert_eq!(raw.color.as_shot_neutral, Some([0.5, 1.0, 0.7]));
     assert!(lossy.len() < lossless.len(), "{} vs {}", lossy.len(), lossless.len());
     let _ = std::fs::remove_dir_all(&src);
