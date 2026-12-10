@@ -26,8 +26,6 @@ const STARS: u8 = 5;
 /// How big a star is drawn. Each size matches one of the renderers it replaced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RatingSize {
-    /// 8 px stars, the filmstrip's at its usual height.
-    Small,
     /// 12 px stars, the grid's.
     Medium,
     /// 14 px stars.
@@ -38,7 +36,6 @@ impl RatingSize {
     /// Side of one painted star.
     pub fn icon(self) -> f32 {
         match self {
-            Self::Small => 8.0,
             Self::Medium => 12.0,
             Self::Large => 14.0,
         }

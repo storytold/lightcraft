@@ -30,8 +30,8 @@ pub(crate) enum Surface {
 /// The sizes, in points, of a surface's marks.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Metrics {
-    /// A star's side and the distance between two (at the surface's own size, those of the shared rating drawing:
-    /// the grid's is `RatingSize::Medium`, the filmstrip's `RatingSize::Small`).
+    /// A star's side and the distance between two, at the surface's own size (the grid's are those of
+    /// `RatingSize::Medium`); [`Metrics::marks_scaled`] grows the filmstrip's with its height.
     star: f32,
     star_pitch: f32,
     /// The room a digit takes in a compact rating.
