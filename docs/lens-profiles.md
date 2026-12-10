@@ -118,8 +118,9 @@ match score still wins even when its crop is unknown.
 When the file names no lens, or names it in a way the database doesn't recognise (an old or adapted lens), choose the
 profile yourself: with **Enable Lens Corrections** ticked, Optics ▸ **Lens Profile** lists the database's lenses for the
 camera's mount and for the mounts the database lists as fitting it (EF lenses on an EF-S body, adapted M42 lenses;
-every lens when the database doesn't know the camera); type part of a name to narrow the list, and click the lens
-(issue #1049). Esc closes the list without a choice. `lens.profiles` lists the same names and
+every lens when the database doesn't know the camera); type part of a name to narrow the list, and click the lens or
+reach it with the arrow keys and press Enter (issue #1049). Esc closes the list without a choice. The arrow keys and the
+wheel on the closed field don't step through the lenses: each step would change the photo. `lens.profiles` lists the same names and
 `photo.chooseLensProfile {ids?, lens}` applies one to the selected raws.
 
 The profile is read for each photo's own focal length and aperture (a photo that records no focal length can take a

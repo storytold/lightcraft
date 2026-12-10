@@ -524,11 +524,17 @@ fn lens_profile_choice(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, 
     if !p.develops_raw() || lightcraft_engine::lens_profiles::database().is_none() {
         return;
     }
-    let chosen = p.embedded_lens.as_ref().is_some_and(|l| l.source == lightcraft_develop::LensSource::Chosen);
-    let current = if chosen { p.meta.lens.trim().to_string() } else { crate::i18n::tr("Choose…").to_string() };
+    let chosen = p.embedded_lens.as_ref().is_some_and(|l| l.source == lightcraft_develop::LensSource::Chosen).then(|| p.meta.lens.trim());
+    // the list changes with the photo, its camera and the lens database in use, and is asked for only then
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        (id.0, &p.meta.make, &p.meta.camera, lightcraft_engine::lens_profiles::generation()).hash(&mut h);
+        h.finish()
+    };
     let picked = ui
-        .horizontal(|ui| {
-            lens_profile_picker::show(ui, id.0, &current, || {
+        .vertical(|ui| {
+            lens_profile_picker::show(ui, key, chosen, || {
                 app.run("lens.profiles", json!({"id": id.0}))
                     .ok()
                     .and_then(|v| v["profiles"].as_array().map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect()))
@@ -539,12 +545,11 @@ fn lens_profile_choice(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, 
     let Some(name) = picked else { return };
     // the photo the panel shows, as the other Optics controls: never the rest of the selection
     match app.run("photo.chooseLensProfile", json!({"ids": [id.0], "lens": name})) {
-        // a photo it couldn't be given to says why (its file isn't there, a zoom needs a focal length…)
+        // the photo couldn't be given it: say why (its file isn't there, a zoom needs a focal length…; the engine's
+        // reason is in English)
         Ok(r) => {
-            if let Some(first) = r["skipped"].as_array().and_then(|a| a.first()) {
-                let n = r["skipped"].as_array().map_or(0, Vec::len);
-                let why = first["why"].as_str().unwrap_or_default();
-                app.ui.status = crate::i18n::tr_format!("{n} photo(s) not given {name}: {why}", n = n, name = name, why = why);
+            if let Some(why) = r["skipped"].as_array().and_then(|a| a.first()).and_then(|s| s["why"].as_str()) {
+                app.ui.status = crate::i18n::tr_format!("{name} wasn't applied: {why}", name = name, why = why);
             }
         }
         Err(e) => app.ui.status = e,
