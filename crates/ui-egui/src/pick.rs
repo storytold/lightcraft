@@ -295,6 +295,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Photo ids are numbered per library: a Move to Folder… whose dialog is answered after another library was
+    /// opened would name other photos there. It moves nothing and says why.
+    #[test]
+    fn a_move_answered_after_another_library_opened_moves_nothing() {
+        let dir = std::env::temp_dir().join(format!("lc-pick-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let into = dir.join("into");
+        std::fs::create_dir_all(&into).unwrap();
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        session.open_library(dir.join("lib-a"), false).unwrap();
+        let first = photo_in(&dir.join("a"));
+        session.execute("library.import", &json!({"paths": [first]})).unwrap();
+        let id = session.active().unwrap().0;
+        let mut app = LightcraftApp::new(session, Default::default());
+        let asked: Asked = Default::default();
+        let a = asked.clone();
+        app.services.picker = Some(Box::new(move |req| {
+            let (tx, rx) = channel();
+            a.lock().unwrap().push((req, tx));
+            Ok(rx)
+        }));
+        let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+        h.settle(SETTLE);
+        assert!(matches!(ask(&mut h.app, "photo.moveToFolder", &json!({"ids": [id]}), "folder", PickRequest::folder("Move"), |_| None), Picked::Later));
+        // while the dialog is up, another library opens, with a photo of the same id
+        h.app.session.open_library(dir.join("lib-b"), false).unwrap();
+        let second = photo_in(&dir.join("b"));
+        h.app.session.execute("library.import", &json!({"paths": [second]})).unwrap();
+        assert_eq!(h.app.session.active().map(|p| p.0), Some(id), "the same number names another photo now");
+        asked.lock().unwrap()[0].1.send(vec![into.to_string_lossy().to_string()]).unwrap();
+        h.settle(SETTLE);
+        assert!(h.app.pending_picks.is_empty());
+        assert!(std::path::Path::new(&first).is_file() && std::path::Path::new(&second).is_file(), "nothing moved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn without_a_picker_the_synchronous_dialog_answers_at_once() {
         let dir = std::env::temp_dir().join(format!("lc-pick-sync-{}", std::process::id()));
