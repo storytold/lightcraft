@@ -106,6 +106,7 @@ mod missing_sweep;
 mod mode_dropdowns;
 mod move_folder;
 mod offline;
+mod offline_mark;
 mod open_lightroom;
 mod panel_keys;
 mod panel_restore;

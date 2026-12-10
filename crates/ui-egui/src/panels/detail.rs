@@ -389,7 +389,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // the render failed while a stand-in is up: what is on screen is all there will be (also while
     // a library change retries it)
     let failed = failed_render(app, id, !rendering && (!show_before || split), shown);
-    if rendering || failed.is_some() {
+    if rendering || failed.is_some() || crate::thumb::offline_original(app, &photo).is_some() {
         let over = if crop_tool { canvas } else { img_rect.intersect(if split { main_area } else { canvas }) };
         let over = if over.is_positive() { over } else { canvas };
         status_pill(ui, app, &photo, [canvas, over], nav, failed);
@@ -672,8 +672,16 @@ fn status_pill(
     nav: Option<Rect>,
     failed: Option<&str>,
 ) {
+    // shown from the cache or a smart preview: say that the original is not there (edits may not reach it)
+    let offline = if failed.is_none() { crate::thumb::offline_original(app, photo) } else { None };
     match failed {
         Some(e) => failed_pill(ui, app, photo, canvas, over, nav, "loupe:renderFailed", e),
+        None if offline.is_some() => {
+            let text = crate::thumb::offline_headline(offline == Some(true));
+            let r = loupe_pill(ui, canvas, over, nav, "loupe:offline", text, true);
+            ui.interact(r, egui::Id::unique(("loupe-offline", photo.id.0)), egui::Sense::hover())
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+        }
         None if app.ui.settings.loupe_messages => {
             loupe_pill(ui, canvas, over, nav, "loupe:rendering", crate::i18n::tr("Rendering…"), false);
         }
