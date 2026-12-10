@@ -158,12 +158,24 @@ pub fn inspect(app: &LightcraftApp, ctx: &egui::Context) -> Value {
         "export": {"running": app.export.as_ref().map(crate::export_task::ExportTask::status), "last": app.last_export_result},
         "import": app.import.as_ref().map(crate::import::ImportTask::status),
         "tasks": app.tasks.labels(),
-        // every long-running task in flight, as the activity stack shows them (`activity.list`)
+        // every long-running task in flight and every task waiting in line (`activity.list`); the stack draws the running ones
         "activity": app.session.activity.list(),
         // commands waiting on a native file dialog shown off the UI thread (`pick`)
         "fileDialogs": app.pending_picks.iter().map(|p| p.command.clone()).collect::<Vec<_>>(),
         "memory": memory(app),
+        // the agent link: its port or problem, the suite flag and the launcher's switch (Settings › AI Agents)
+        "agents": agents_json(app),
     })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn agents_json(app: &LightcraftApp) -> Value {
+    app.agents.inspect()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn agents_json(_: &LightcraftApp) -> Value {
+    Value::Null
 }
 
 /// Bytes held by the engine's caches and the renderer's (`ui.inspect` → `memory`).
@@ -266,6 +278,15 @@ pub(crate) fn widget_rect(app: &LightcraftApp, id: &str) -> Option<egui::Rect> {
 /// registration wins, as [`widget_rect`] does).
 pub(crate) fn widget_hit(app: &LightcraftApp, id: &str) -> Option<crate::widgets::WidgetHit> {
     app.widget_hits.iter().rev().find(|(w, _)| w == id).map(|(_, hit)| *hit)
+}
+
+/// The part of the registered rect `rect` that egui's clipped interaction area of its widget still shows, in
+/// screen coordinates: `None` when nothing of it shows (or there is no widget to ask).
+fn visible_part(ctx: &egui::Context, hit: Option<crate::widgets::WidgetHit>, rect: egui::Rect) -> Option<egui::Rect> {
+    let hit = hit?;
+    let interact = ctx.layer_transform_to_global(hit.layer_id).map_or(hit.interact_rect, |to_global| to_global * hit.interact_rect);
+    let seen = rect.intersect(interact);
+    (seen.is_finite() && seen.is_positive()).then_some(seen)
 }
 
 /// Whether the registered automation rectangle still owns egui's pointer hit at `at`.
@@ -422,10 +443,21 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     }
                     u.collapsed_sidebar.clear();
                     u.toast = app.ui.toast.clone();
+                    // the panel a tool panel took the place of, to put back when it closes, survives a ui.set
+                    u.tool_return = app.ui.tool_return;
+                    u.right_seen = app.ui.right_seen;
+                    // (and what a panel toggle replaced, so pressing its key again still puts that back)
+                    u.toggle_return = app.ui.toggle_return.clone();
+                    u.right_shown_by_f8 = app.ui.right_shown_by_f8;
                     u.dialog = app.ui.dialog.clone();
                     u.status = app.ui.status.clone();
-                    crate::docking::cancel_replaced_gesture(app, u.docking.as_ref());
+                    let right_changed = u.right != app.ui.right;
+                    crate::docking::cancel_replaced_gesture(app, u.docking.as_deref());
                     app.ui = u;
+                    if right_changed {
+                        // noted now, as a command does: the next request may open a tool before a frame is drawn
+                        app.ui.note_right();
+                    }
                     crate::i18n::set_language(app.ui.language);
                     ctx.request_repaint();
                     ok(serde_json::to_value(&app.ui).unwrap_or_default())
@@ -466,6 +498,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
         "ui.dialog.cancel" => {
             if matches!(app.ui.dialog, Some(crate::state::Dialog::Import { .. })) {
                 app.renderer.forget_imports();
+                app.review_listed = None;
             }
             app.ui.dialog = None;
             ok(Value::Null)
@@ -606,9 +639,12 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
     // Add to Apple Photos: refused here, before anything is written, when it can't be done
     let after = app.session.after_export(&opts)?;
     let background = p.get("background").and_then(Value::as_bool).unwrap_or(false) && app.services.write_shared.is_some();
-    let out = if background {
+    // `{album}` in the subfolder that comes out empty: in the result, and in what the background export says when
+    // it ends (the Export dialog, Export with Previous, Export with Preset)
+    let warning = lightcraft_engine::export::subfolder_album_warning(&app.session, &opts, Some(&to), ids.len());
+    let mut out = if background {
         let items = lightcraft_engine::export::prepare_batch(&mut app.session, &ids, &opts)?;
-        crate::export_task::start(app, items, opts, to, after)?
+        crate::export_task::start(app, items, opts, to, after, warning.clone())?
     } else {
         let w = app.services.write.as_mut().ok_or("no writer")?;
         let files = export_batch(&mut app.session, &ids, &opts, &to, &mut |path, bytes| w(path, bytes), &|path| std::path::Path::new(path).exists())?;
@@ -621,6 +657,9 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
         }
         out
     };
+    if let Some(w) = warning {
+        out["warning"] = json!(w);
+    }
     // remember for Export with Previous (and to prefill the dialog)
     let mut last = p.clone();
     if let Some(o) = last.as_object_mut() {
@@ -657,6 +696,63 @@ pub(crate) fn check_gesture_numbers(method: &str, p: &Value) -> Result<(), Strin
     check(method, "", p)
 }
 
+/// Owned focus/barrier facts from the request's own body; one clipboard eligibility engine.
+#[derive(Clone, Copy)]
+pub(crate) struct ClipboardFacts {
+    barrier: Option<&'static str>,
+    focused: bool,
+}
+impl ClipboardFacts {
+    pub(crate) fn capture(app: &LightcraftApp, ctx: &egui::Context) -> Self {
+        let barrier = if crate::panels::notices::blocks_input(app) {
+            Some("a modal prompt")
+        } else if crate::panels::library_problem::blocks_dialog_input(app) {
+            Some("the blocking library window")
+        } else {
+            None
+        };
+        Self { barrier, focused: ctx.text_edit_focused() }
+    }
+    fn check(self) -> Result<(), String> {
+        if let Some(barrier) = self.barrier {
+            return Err(format!("ui.clipboard: {barrier} is blocking background input"));
+        }
+        if !self.focused {
+            return Err("ui.clipboard: no text field has the focus (click one first)".into());
+        }
+        Ok(())
+    }
+    pub(crate) fn append_paste(
+        self,
+        output: &mut egui::FullOutput,
+        owner: egui::ViewportId,
+        claim: &std::sync::atomic::AtomicU8,
+        eligible: bool,
+    ) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        // State is an output fact, NOT identity: 0 unclaimed, 1 claimed/no paste, 2 appended.
+        if claim.compare_exchange(0, 1, SeqCst, SeqCst).is_err() {
+            return claim.load(SeqCst) == 2;
+        }
+        if !eligible {
+            return false;
+        }
+        if self.check().is_err() {
+            return false;
+        }
+        let Some(viewport) = output.viewport_output.get_mut(&owner) else { return false };
+        viewport.commands.push(egui::ViewportCommand::RequestPaste);
+        claim.store(2, SeqCst);
+        true
+    }
+}
+#[derive(Clone, Copy)]
+pub(crate) enum PasteDispatch {
+    Context,
+    /// Witness for this exact pending request, never inferred from output kind/count.
+    OwnOutput(bool),
+}
+
 /// Resolve one queued synthetic-input control request against the **current** layout.
 ///
 /// Called by the app only after a completed UI pass newer than admission (plan §4.5). Widget rects
@@ -664,6 +760,18 @@ pub(crate) fn check_gesture_numbers(method: &str, p: &Value) -> Result<(), Strin
 /// has pushed the events onto `app.synthetic`; the app answers the request once the UI consumed
 /// them.
 pub(crate) fn gesture_events(app: &mut LightcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Result<GestureOutcome, String> {
+    let clipboard = ClipboardFacts::capture(app, ctx);
+    gesture_events_at(app, ctx, method, p, clipboard, PasteDispatch::Context)
+}
+
+pub(crate) fn gesture_events_at(
+    app: &mut LightcraftApp,
+    ctx: &egui::Context,
+    method: &str,
+    p: &Value,
+    clipboard: ClipboardFacts,
+    paste: PasteDispatch,
+) -> Result<GestureOutcome, String> {
     check_gesture_numbers(method, p)?;
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     let f = |k: &str| p.get(k).and_then(Value::as_f64);
@@ -673,7 +781,16 @@ pub(crate) fn gesture_events(app: &mut LightcraftApp, ctx: &egui::Context, metho
             let Some(r) = widget_rect(app, id) else { return Err(format!("no widget `{id}` on screen (see ui.widgets)")) };
             let m = modifiers(p);
             let (fx, fy) = (f("fx").unwrap_or(0.5), f("fy").unwrap_or(0.5));
-            let at = egui::pos2(r.left() + r.width() * fx as f32, r.top() + r.height() * fy as f32);
+            let mut at = egui::pos2(r.left() + r.width() * fx as f32, r.top() + r.height() * fy as f32);
+            // With no point asked for, aim at the middle of the part a person can see: a row wider than its
+            // scrolled panel, or a control half under the edge of its pane, still takes a click there.
+            if f("fx").is_none()
+                && f("fy").is_none()
+                && let Some(seen) = visible_part(ctx, widget_hit(app, id), r)
+                && !seen.contains(at)
+            {
+                at = seen.center();
+            }
             if !fx.is_finite() || !fy.is_finite() || !at.is_finite() {
                 return Err(format!("{method}: fx and fy must resolve to a finite point"));
             }
@@ -781,25 +898,20 @@ pub(crate) fn gesture_events(app: &mut LightcraftApp, ctx: &egui::Context, metho
             // later), so a barrier created after the request can drop that later event; the reply
             // below cannot promise dispatch or delivery. With `text`, the synthetic
             // Event::Paste is filtered and canceled like other injected input.
-            let barrier = if crate::panels::notices::blocks_input(app) {
-                Some("a modal prompt")
-            } else if crate::panels::library_problem::blocks_dialog_input(app) {
-                Some("the blocking library window")
-            } else {
-                None
-            };
-            if let Some(barrier) = barrier {
-                return Err(format!("ui.clipboard: {barrier} is blocking background input"));
-            }
-            if !ctx.text_edit_focused() {
-                return Err("ui.clipboard: no text field has the focus (click one first)".into());
+            // The exact request's successful own-output witness already passed this one eligibility engine.
+            if !(matches!(paste, PasteDispatch::OwnOutput(true)) && s("action") == Some("paste") && s("text").is_none()) {
+                clipboard.check()?;
             }
             match s("action") {
                 Some("cut") => app.synthetic.push(egui::Event::Cut),
                 Some("copy") => app.synthetic.push(egui::Event::Copy),
                 Some("paste") => match s("text") {
                     Some(text) => app.synthetic.push(egui::Event::Paste(text.to_string())),
-                    None => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
+                    None => match paste {
+                        PasteDispatch::Context => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
+                        PasteDispatch::OwnOutput(true) => {}
+                        PasteDispatch::OwnOutput(false) => return Err("ui.clipboard: its own paste output is unavailable".into()),
+                    },
                 },
                 _ => return Err("ui.clipboard: `action` is cut, copy or paste".into()),
             }
@@ -910,4 +1022,29 @@ fn preview_cache_json(app: &crate::LightcraftApp) -> serde_json::Value {
         "diskBudget": disk.map(|d| d.budget()),
         "loupeEdge": app.session.loupe_edge,
     })
+}
+
+#[cfg(test)]
+mod completion_clipboard_tests {
+    #[test]
+    fn captured_clipboard_eligibility_and_exact_witness_do_not_revalidate_or_reemit() {
+        let ctx = egui::Context::default();
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        let own = super::ClipboardFacts { barrier: None, focused: true };
+        app.notices.push("newer prompt".into());
+        let params = serde_json::json!({"action": "paste"});
+        assert!(super::gesture_events(&mut app, &ctx, "ui.clipboard", &params).is_err(), "legacy caller uses current barrier");
+        assert!(super::gesture_events_at(&mut app, &ctx, "ui.clipboard", &params, own, super::PasteDispatch::OwnOutput(true)).is_ok());
+        assert!(super::gesture_events_at(&mut app, &ctx, "ui.clipboard", &params, own, super::PasteDispatch::OwnOutput(false)).is_err());
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+        assert!(output.viewport_output.values().all(|v| v.commands.iter().all(|c| !matches!(c, egui::ViewportCommand::RequestPaste))));
+        assert!(app.synthetic.is_empty());
+        let claim = std::sync::atomic::AtomicU8::new(0);
+        assert!(!own.append_paste(&mut output, egui::ViewportId::ROOT, &claim, false));
+        assert!(
+            !own.append_paste(&mut output, egui::ViewportId::ROOT, &claim, true),
+            "a later candidate cannot revive the earlier refused completion"
+        );
+    }
 }

@@ -12,28 +12,15 @@ use serde_json::{Value, json};
 use super::{CommandSpec, always, bad, cmd, str_param};
 use crate::{Result, Session};
 
-/// The file Missing Photos checks for `p`, if it is in scope: a library photo (not in Recently
-/// Deleted, not a Local-only record seen while browsing a folder) whose original is a file.
-///
-/// Local browse records are out of scope on purpose: browsing can leave tens of thousands of
-/// them in the catalog, they never show in library views (Missing Photos included), and a
-/// folder that is gone is simply not browsed again. The sidebar count, the Missing Photos view,
-/// `library.missing` and Find Missing Photos all use this one rule.
-pub fn checked_path(p: &Photo) -> Option<&str> {
-    match &p.source {
-        Source::File { path } if p.in_library() => Some(path),
-        _ => None,
-    }
-}
-
-/// Every in-scope photo's file ([`checked_path`]), without touching the disk.
+/// Every in-scope photo's file ([`Photo::library_file`]: the rule the sidebar count, the Missing
+/// Photos view, `library.missing` and Find Missing Photos all use), without touching the disk.
 pub fn candidates(cat: &Catalog) -> Vec<String> {
-    cat.photos().filter_map(|p| checked_path(p).map(str::to_string)).collect()
+    cat.photos().filter_map(|p| p.library_file().map(str::to_string)).collect()
 }
 
 /// [`missing`] with the existence check supplied (tests count the file-system calls).
 pub fn missing_with(cat: &Catalog, mut exists: impl FnMut(&str) -> bool) -> Vec<(PhotoId, String)> {
-    cat.photos().filter_map(|p| checked_path(p).filter(|f| !exists(f)).map(|f| (p.id, f.to_string()))).collect()
+    cat.photos().filter_map(|p| p.library_file().filter(|f| !exists(f)).map(|f| (p.id, f.to_string()))).collect()
 }
 
 /// Library photos whose original file can't be found: (id, path).
@@ -45,11 +32,11 @@ pub fn missing(s: &Session) -> Vec<(PhotoId, String)> {
     missing_with(&s.catalog, |f| exists(f))
 }
 
-/// Every in-scope photo with its file ([`checked_path`]), without touching the disk: what a
+/// Every in-scope photo with its file ([`Photo::library_file`]), without touching the disk: what a
 /// sweep ([`sweep`]) goes through, so a caller can take the list on its own thread and check
 /// the files on another.
 pub fn checked(cat: &Catalog) -> Vec<(PhotoId, String)> {
-    cat.photos().filter_map(|p| checked_path(p).map(|f| (p.id, f.to_string()))).collect()
+    cat.photos().filter_map(|p| p.library_file().map(|f| (p.id, f.to_string()))).collect()
 }
 
 fn fingerprint_of<'a>(entries: impl Iterator<Item = (PhotoId, &'a str)>) -> u64 {
@@ -66,7 +53,7 @@ fn fingerprint_of<'a>(entries: impl Iterator<Item = (PhotoId, &'a str)>) -> u64 
 /// files on another thread compares it with [`fingerprint_of_checked`] to know whether the photos
 /// changed meanwhile.
 pub fn fingerprint(cat: &Catalog) -> u64 {
-    fingerprint_of(cat.photos().filter_map(|p| checked_path(p).map(|f| (p.id, f))))
+    fingerprint_of(cat.photos().filter_map(|p| p.library_file().map(|f| (p.id, f))))
 }
 
 /// [`fingerprint`] of the list [`checked`] gave.
@@ -78,7 +65,7 @@ pub fn fingerprint_of_checked(files: &[(PhotoId, String)]) -> u64 {
 /// photos still in scope that still point at the file that was not found. A photo removed, moved to
 /// Recently Deleted or relinked since is not reported as missing; one added since was not checked.
 pub fn still_missing(cat: &Catalog, gone: Vec<(PhotoId, String)>) -> Vec<(PhotoId, String)> {
-    gone.into_iter().filter(|(id, file)| cat.photo(*id).and_then(|p| checked_path(p)) == Some(file.as_str())).collect()
+    gone.into_iter().filter(|(id, file)| cat.photo(*id).and_then(|p| p.library_file()) == Some(file.as_str())).collect()
 }
 
 /// How many files [`sweep`] checks between two reports of its progress.
@@ -118,7 +105,7 @@ pub fn missing_json(gone: Vec<(PhotoId, String)>) -> Value {
 /// the photos its query already narrowed to). In the app `avail` answers from its cache (files
 /// not checked yet count as present until the background check finds them gone).
 pub fn is_missing(cat: &Catalog, avail: &crate::availability::Availability, id: PhotoId) -> bool {
-    !cfg!(target_arch = "wasm32") && cat.photo(id).and_then(|p| checked_path(p)).is_some_and(|f| avail.is_offline(f))
+    !cfg!(target_arch = "wasm32") && cat.photo(id).and_then(|p| p.library_file()).is_some_and(|f| avail.is_offline(f))
 }
 
 pub(crate) fn relink_op(id: PhotoId, path: &str) -> Op {
@@ -141,11 +128,23 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     // the file may differ from the one imported (another export, a raw that decodes now or not):
     // its size, dimensions and preview-only state follow it
     let mut ops = vec![relink_op(id, &abs)];
-    if s.media.file_probe.is_some()
-        && let (Some(Ok(info)), Some(ph)) = (crate::import::probe_paths(s, std::slice::from_ref(&abs)).pop(), s.catalog.photo(id))
-    {
-        ops.extend(crate::cmd::convert::content_op(id, ph, info));
+    let probed = if s.media.file_probe.is_some() { crate::import::probe_paths(s, std::slice::from_ref(&abs)).pop() } else { None };
+    let (content, confirmed) = match (probed, s.catalog.photo(id)) {
+        (Some(Ok(info)), Some(ph)) => {
+            let same = info.content_hash.is_some() && !crate::cmd::convert::file_changed(ph, &info);
+            (crate::cmd::convert::content_op(id, ph, info), same)
+        }
+        _ => (None, false),
+    };
+    // a lens lookup remembered against the old file ([`lightcraft_catalog::Photo::lens_checked`]) says
+    // nothing about the replacement: a later sweep reads it. Only a successful probe that finds the same
+    // content hash (the usual moved-file relink) keeps the stamp; a replacement that could not be read, or
+    // whose content is unknown, has not been shown to match, so its stamp goes too. The photos that refer to
+    // the same file (the original and its copies) were looked up against it as one, so theirs go with it.
+    if !confirmed {
+        ops.extend(crate::cmd::convert::clear_lens_stamps(&s.catalog, [id]));
     }
+    ops.extend(content);
     let op = match <[Op; 1]>::try_from(ops) {
         Ok([op]) => op,
         Err(ops) => Op::Batch { ops },
@@ -156,13 +155,13 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The stored content hash of a photo, without the `:dupN` suffix duplicates get.
-fn stored_hash(p: &Photo) -> Option<&str> {
+pub(crate) fn stored_hash(p: &Photo) -> Option<&str> {
     p.content_hash.as_deref().map(|h| h.split(':').next().unwrap_or(h)).filter(|h| !h.is_empty())
 }
 
 /// The content hash of the file at `path` (as import computes it), if it can be read. Read in
 /// pieces: the file is whatever is on the disk, of any size.
-fn file_hash(path: &str) -> Option<String> {
+pub(crate) fn file_hash(path: &str) -> Option<String> {
     use std::io::Read;
     // the opened file must be regular (a FIFO or device would never end), and no more than its size at open is read
     let file = std::fs::File::open(path).ok()?;
@@ -171,7 +170,7 @@ fn file_hash(path: &str) -> Option<String> {
 }
 
 /// The content hash of what `r` gives, read in pieces (the hash import computes of the whole).
-fn hash_reader(mut r: impl std::io::Read) -> Option<String> {
+pub(crate) fn hash_reader(mut r: impl std::io::Read) -> Option<String> {
     let mut hasher = lightcraft_preview::Hasher128::new();
     let mut piece = vec![0u8; 1 << 16];
     loop {
@@ -240,7 +239,7 @@ mod tests {
     }
 }
 
-/// An in-scope photo ([`checked_path`]) as Find Missing Photos sees it: its file, the size and
+/// An in-scope photo ([`Photo::library_file`]) as Find Missing Photos sees it: its file, the size and
 /// content hash the library knows (0 / `None` = unknown).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FindCandidate {
@@ -256,7 +255,7 @@ pub struct FindCandidate {
 pub fn find_candidates(cat: &Catalog) -> Vec<FindCandidate> {
     cat.photos()
         .filter_map(|p| {
-            checked_path(p).map(|f| FindCandidate { id: p.id, path: f.to_string(), size: p.file_size, hash: stored_hash(p).map(str::to_string) })
+            p.library_file().map(|f| FindCandidate { id: p.id, path: f.to_string(), size: p.file_size, hash: stored_hash(p).map(str::to_string) })
         })
         .collect()
 }
@@ -286,6 +285,9 @@ pub struct FoundFile {
     pub from: String,
     pub to: String,
     pub by: MatchBy,
+    /// The file's content hash was read and is the one the library recorded. Without it (same name and size
+    /// only) the file is not known to be the same, and relinking it drops the photo's remembered lens miss.
+    pub verified: bool,
 }
 
 /// A missing photo with several look-alike files (same name and size, no hash to tell them
@@ -307,10 +309,11 @@ pub struct FindPlan {
 }
 
 impl FindPlan {
-    /// `{found: [{id, from, to, by}], missing, ambiguous: [{id, from, candidates}]}` — the
+    /// `{found: [{id, from, to, by, verified}], missing, ambiguous: [{id, from, candidates}]}` — the
     /// command's result, and what `library.findMissing {found, …}` takes back.
     pub fn to_json(&self) -> Value {
-        let found: Vec<Value> = self.found.iter().map(|f| json!({"id": f.id.0, "from": f.from, "to": f.to, "by": f.by.as_str()})).collect();
+        let found: Vec<Value> =
+            self.found.iter().map(|f| json!({"id": f.id.0, "from": f.from, "to": f.to, "by": f.by.as_str(), "verified": f.verified})).collect();
         let ambiguous: Vec<Value> = self.ambiguous.iter().map(|a| json!({"id": a.id.0, "from": a.from, "candidates": a.candidates})).collect();
         json!({"found": found, "missing": self.missing, "ambiguous": ambiguous})
     }
@@ -327,6 +330,8 @@ impl FindPlan {
                     from: str_param(f, "from")?.to_string(),
                     to: str_param(f, "to")?.to_string(),
                     by,
+                    // (not said: not known to be the same file)
+                    verified: f.get("verified").and_then(Value::as_bool).unwrap_or(false),
                 })
             })
             .collect();
@@ -406,6 +411,8 @@ pub fn plan_find_missing(candidates: &[FindCandidate], folder: &str) -> std::res
         // 1. same name and size, confirmed by the content hash
         let mut hit: Option<(String, MatchBy)> =
             hash.and_then(|h| named.iter().find(|f| hash_of(f).as_deref() == Some(h))).map(|f| (f.to_string(), MatchBy::Name));
+        // (1 and 2 read the file's content and found the library's)
+        let mut verified = hit.is_some();
         // 2. renamed: same content, and same size when one is on record
         if hit.is_none()
             && let Some(h) = hash
@@ -427,6 +434,7 @@ pub fn plan_find_missing(candidates: &[FindCandidate], folder: &str) -> std::res
             } else {
                 hit = files.iter().find(|f| !used.contains(*f) && hash_of(f).as_deref() == Some(h)).map(|f| (f.clone(), MatchBy::Content));
             }
+            verified = hit.is_some();
         }
         // 3. same name and size only (no hash, or the file was edited in place): one candidate
         //    is taken, several are ambiguous and skipped rather than guessed
@@ -442,7 +450,7 @@ pub fn plan_find_missing(candidates: &[FindCandidate], folder: &str) -> std::res
         }
         let Some((path, by)) = hit else { continue };
         used.insert(path.clone());
-        plan.found.push(FoundFile { id: c.id, from: c.path.clone(), to: path, by });
+        plan.found.push(FoundFile { id: c.id, from: c.path.clone(), to: path, by, verified });
     }
     plan.missing = lost.len() - plan.found.len();
     Ok(plan)
@@ -455,7 +463,7 @@ pub fn plan_find_missing(candidates: &[FindCandidate], folder: &str) -> std::res
 /// used (that photo stays missing). `missing` is the plan's count, corrected for what changed
 /// among the photos the plan names.
 fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
-    let still_at = |cat: &Catalog, id: PhotoId, from: &str| cat.photo(id).and_then(|p| checked_path(p)) == Some(from);
+    let still_at = |cat: &Catalog, id: PhotoId, from: &str| cat.photo(id).and_then(|p| p.library_file()) == Some(from);
     let mut in_use: HashSet<String> = candidates(&s.catalog).into_iter().collect();
     let mut found = Vec::new();
     let mut missing = plan.missing;
@@ -475,7 +483,11 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
     // ambiguous photos relinked meanwhile aren't missing any more
     missing = missing.saturating_sub(planned - ambiguous.len());
     if !found.is_empty() {
-        s.commit("Find Missing Photos", Op::Batch { ops: found.iter().map(|f| relink_op(f.id, &f.to)).collect() })?;
+        let mut ops: Vec<Op> = found.iter().map(|f| relink_op(f.id, &f.to)).collect();
+        // a file found by name and size alone is not known to be the one a lens lookup remembered finding nothing
+        // in ([`lightcraft_catalog::Photo::lens_checked`]): the photos that refer to it are looked up again
+        ops.extend(crate::cmd::convert::clear_lens_stamps(&s.catalog, found.iter().filter(|f| !f.verified).map(|f| f.id)));
+        s.commit("Find Missing Photos", Op::Batch { ops })?;
         for f in &found {
             s.media.forget(f.id);
         }
@@ -515,7 +527,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Missing Photos",
             [],
             None,
-            "{folder} — relink every missing photo whose file is somewhere in the folder: same name and size (and content, when the library knows its hash), or — renamed — same size and content; or {found, missing, ambiguous} — relink what a search already found (the app searches on a worker thread; photos relinked meanwhile and files now in use are skipped) → {found: [{id, from, to, by: name|content}], missing, ambiguous: [{id, from, candidates}] (several same-name candidates and no hash to tell them apart: skipped)}",
+            "{folder} — relink every missing photo whose file is somewhere in the folder: same name and size (and content, when the library knows its hash), or — renamed — same size and content; or {found, missing, ambiguous} — relink what a search already found (the app searches on a worker thread; photos relinked meanwhile and files now in use are skipped) → {found: [{id, from, to, by: name|content, verified: the content hash matched}], missing, ambiguous: [{id, from, candidates}] (several same-name candidates and no hash to tell them apart: skipped)}",
             always,
             find_missing
         ),
