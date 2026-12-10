@@ -753,7 +753,7 @@ fn face_add_rejects_a_box_that_already_exists() {
     assert!(s.catalog.photo(a).unwrap().meta.regions.is_empty(), "removing the first face removes exactly one");
 }
 
-/// A bad box (missing, the wrong shape, not numbers, empty, outside 0..1), a bad name or an
+/// A bad box (missing, the wrong shape, not numbers, empty or tiny, outside 0..1), a bad name or an
 /// unknown photo is an error that leaves the catalog exactly as it was.
 #[test]
 fn face_add_rejects_bad_boxes_and_unknown_photos() {
@@ -777,6 +777,12 @@ fn face_add_rejects_bad_boxes_and_unknown_photos() {
         // a width or height so small that the endpoint rounds back to the start: an empty box
         json!({"id": a.0, "rect": [1.0, 0.2, 1e-20, 0.3]}),
         json!({"id": a.0, "rect": [0.2, 1.0, 0.3, 1e-20]}),
+        // too small to see or pick: at or under the 0.005 floor on either side
+        json!({"id": a.0, "rect": [0.2, 0.2, 0.004, 0.3]}),
+        json!({"id": a.0, "rect": [0.2, 0.2, 0.3, 0.005]}),
+        json!({"id": a.0, "rect": {"x0": 0.2, "y0": 0.2, "x1": 0.203, "y1": 0.5}}),
+        json!({"id": a.0, "rect": {"x0": 0.2, "y0": 0.2, "x1": 0.1, "y1": 0.5}}),
+        json!({"id": a.0, "rect": {"x0": 0.2, "y0": 0.2, "x1": 0.5}}),
         json!({"id": a.0, "rect": [0.1, 0.1, 0.8, 0.8], "name": "bad\u{7}name"}),
         json!({"id": a.0, "rect": [0.1, 0.1, 0.8, 0.8], "name": "x".repeat(201)}),
         json!({"id": 999_999, "rect": [0.1, 0.1, 0.8, 0.8]}),
@@ -807,8 +813,8 @@ fn face_remove_deletes_a_face_and_undoes() {
     assert_eq!(regions[0].name.as_deref(), Some("Ann"), "undo restores it with its name");
 }
 
-/// Anything but a face region (a missing index, an out-of-range one, a pet, an unknown photo)
-/// is an error that changes nothing.
+/// Anything but a face region (a missing `index`, a missing `rect`, an out-of-range index, a pet, a
+/// different box, an unknown photo) is an error that changes nothing.
 #[test]
 fn face_remove_rejects_anything_but_a_face() {
     let mut s = Session::with_demo();
@@ -820,6 +826,7 @@ fn face_remove_rejects_anything_but_a_face() {
     let undo = s.undo.len();
     for p in [
         json!({"id": a.0, "index": 0}),
+        json!({"id": a.0, "rect": [0.1, 0.2, 0.25, 0.4]}),
         json!({"id": a.0, "index": 9, "rect": [0.1, 0.2, 0.25, 0.4]}),
         json!({"id": a.0, "index": 1, "rect": [0.5, 0.2, 0.25, 0.4]}),
         json!({"id": a.0, "index": 0, "rect": [0.1, 0.2, 0.9, 0.4]}),
@@ -852,4 +859,73 @@ fn face_remove_rejects_a_box_that_moved_to_another_index() {
     let regions = &s.catalog.photo(a).unwrap().meta.regions;
     assert_eq!(regions.len(), 1);
     assert_eq!(regions[0].name.as_deref(), Some("Cid"));
+}
+
+/// Boxes that `faces.remove` would take for one another are refused by `faces.add` too (one matching
+/// rule), while a box that really is different is allowed and a stale removal leaves it alone.
+#[test]
+fn face_add_and_remove_share_one_matching_rule() {
+    let mut s = Session::with_demo();
+    let (a, _) = two_photos(&s);
+    set_regions(&mut s, a, vec![]);
+    s.execute("faces.add", &json!({"id": a.0, "rect": [0.1, 0.2, 0.25, 0.4], "name": "Ann"})).unwrap();
+    let snapshot = s.catalog.to_snapshot();
+    let undo = s.undo.len();
+    // within the removal tolerance of Ann's box: the same box, so refused
+    let err = s.execute("faces.add", &json!({"id": a.0, "rect": [0.1 + 1e-10, 0.2, 0.25, 0.4]})).unwrap_err().to_string();
+    assert!(err.contains("already exists"), "{err}");
+    assert_eq!(s.catalog.to_snapshot(), snapshot, "the near-twin adds nothing");
+    assert_eq!(s.undo.len(), undo);
+    // a visibly different box is fine
+    s.execute("faces.add", &json!({"id": a.0, "rect": [0.1 + 1e-6, 0.2, 0.25, 0.4], "name": "Bob"})).unwrap();
+    // Removing Ann with her box, twice: the repeat finds Bob at index 0, whose box differs, and leaves him alone.
+    let ann = json!({"id": a.0, "index": 0, "rect": [0.1, 0.2, 0.25, 0.4]});
+    s.execute("faces.remove", &ann).unwrap();
+    let after = s.catalog.to_snapshot();
+    let undo = s.undo.len();
+    let err = s.execute("faces.remove", &ann).unwrap_err().to_string();
+    assert!(err.contains("different box"), "{err}");
+    assert_eq!(s.catalog.to_snapshot(), after, "the repeated request changes nothing");
+    assert_eq!(s.undo.len(), undo);
+    let regions = &s.catalog.photo(a).unwrap().meta.regions;
+    assert_eq!((regions.len(), regions[0].name.as_deref()), (1, Some("Bob")));
+}
+
+/// The `{x0, y0, x1, y1}` box the face listings return is accepted by both commands, and means the
+/// same box as the `[x, y, w, h]` form.
+#[test]
+fn face_add_and_remove_accept_the_listed_box_shape() {
+    let mut s = Session::with_demo();
+    let (a, _) = two_photos(&s);
+    set_regions(&mut s, a, vec![]);
+    s.execute("faces.add", &json!({"id": a.0, "rect": {"x0": 0.1, "y0": 0.2, "x1": 0.35, "y1": 0.6}, "name": "Ann"})).unwrap();
+    // the same box in the other shape is a twin
+    assert!(s.execute("faces.add", &json!({"id": a.0, "rect": [0.1, 0.2, 0.25, 0.4]})).is_err());
+    let listed = s.catalog.photo(a).unwrap().meta.regions[0].rect;
+    s.execute("faces.remove", &json!({"id": a.0, "index": 0, "rect": {"x0": listed.x0, "y0": listed.y0, "x1": listed.x1, "y1": listed.y1}})).unwrap();
+    assert!(s.catalog.photo(a).unwrap().meta.regions.is_empty());
+}
+
+/// A recorded index goes stale when an earlier box is removed between listing and deletion: with
+/// `[A, B, C]` and B recorded at index 1, removing A makes index 1 name C, so the request for B
+/// is refused and C stays; B's fresh index removes B.
+#[test]
+fn face_remove_after_an_earlier_removal_leaves_the_later_face_alone() {
+    let mut s = Session::with_demo();
+    let (a, _) = two_photos(&s);
+    set_regions(&mut s, a, vec![]);
+    let boxes = [[0.05, 0.2, 0.2, 0.4], [0.35, 0.2, 0.2, 0.4], [0.65, 0.2, 0.2, 0.4]];
+    for (rect, name) in boxes.iter().zip(["A", "B", "C"]) {
+        s.execute("faces.add", &json!({"id": a.0, "rect": rect, "name": name})).unwrap();
+    }
+    s.execute("faces.remove", &json!({"id": a.0, "index": 0, "rect": boxes[0]})).unwrap();
+    let snapshot = s.catalog.to_snapshot();
+    let undo = s.undo.len();
+    assert!(s.execute("faces.remove", &json!({"id": a.0, "index": 1, "rect": boxes[1]})).is_err());
+    assert_eq!(s.catalog.to_snapshot(), snapshot, "the stale request changes nothing");
+    assert_eq!(s.undo.len(), undo);
+    let names = |s: &Session| s.catalog.photo(a).unwrap().meta.regions.iter().map(|r| r.name.clone().unwrap()).collect::<Vec<_>>();
+    assert_eq!(names(&s), ["B", "C"], "C was not removed in place of B");
+    s.execute("faces.remove", &json!({"id": a.0, "index": 0, "rect": boxes[1]})).unwrap();
+    assert_eq!(names(&s), ["C"]);
 }

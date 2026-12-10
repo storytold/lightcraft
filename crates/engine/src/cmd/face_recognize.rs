@@ -94,33 +94,59 @@ fn set_name(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"id": id.0, "index": index, "name": name}))
 }
 
-/// `faces.add {id?, rect: [x, y, w, h], name?}`: draw one face region by hand, as one undo step. The box is
-/// normalized 0..1 in the photo's upright frame and must lie wholly inside it: a box outside the photo is refused,
-/// never clamped. `name` is optional (see [`name_param`]); a drawn face carries no detected marker.
+/// Two face boxes closer than this on every edge are the same box, for `faces.add` (refuses a twin) and
+/// `faces.remove` (accepts the box at the index). One rule for both, so boxes that are distinct on add can never
+/// match on removal. The slack covers a caller turning a listed `x1 - x0` back into a width, which can land a float
+/// epsilon away from the stored endpoint.
+const BOX_TOLERANCE: f64 = 1e-9;
+
+/// The smallest side (normalized) a hand-drawn face box may have: the same floor detected faces are held to, so a
+/// stray click cannot leave an invisible, un-pickable box.
+const MIN_FACE_SIDE: f64 = 0.005;
+
+/// Whether two boxes are the same box under [`BOX_TOLERANCE`].
+fn same_box(a: &lightcraft_geom::Rect, b: &lightcraft_geom::Rect) -> bool {
+    let same = |a: f64, b: f64| (a - b).abs() <= BOX_TOLERANCE;
+    same(a.x0, b.x0) && same(a.y0, b.y0) && same(a.x1, b.x1) && same(a.y1, b.y1)
+}
+
+/// The `rect` parameter of `faces.add` / `faces.remove`: `[x, y, w, h]`, or the `{x0, y0, x1, y1}` shape the face
+/// listings return. Four finite numbers; the endpoints are computed once, so what is checked is what is stored.
+fn rect_param(p: &Value, c: &str) -> Result<lightcraft_geom::Rect> {
+    const SHAPE: &str = "`rect` must be four finite numbers, `[x, y, w, h]` or `{x0, y0, x1, y1}`";
+    let num = |v: Option<&Value>| v.and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad(c, SHAPE));
+    match p.get("rect") {
+        Some(Value::Array(a)) if a.len() == 4 => {
+            let (x, y, w, h) = (num(a.first())?, num(a.get(1))?, num(a.get(2))?, num(a.get(3))?);
+            // `x + w` can round back to `x` for a width near the float epsilon: an empty box.
+            Ok(lightcraft_geom::Rect::new(x, y, x + w, y + h))
+        }
+        Some(Value::Object(o)) => Ok(lightcraft_geom::Rect::new(num(o.get("x0"))?, num(o.get("y0"))?, num(o.get("x1"))?, num(o.get("y1"))?)),
+        _ => Err(bad(c, SHAPE)),
+    }
+}
+
+/// `faces.add {id?, rect, name?}`: draw one face region by hand, as one undo step. `rect` is `[x, y, w, h]` (or
+/// `{x0, y0, x1, y1}`), normalized 0..1 in the photo's upright frame, and must lie wholly inside it with each side
+/// longer than [`MIN_FACE_SIDE`]: a box outside the photo or too small is refused, never clamped. A box that is the
+/// same (see [`same_box`]) as an existing face's is refused too. `name` is optional (see [`name_param`]); a drawn
+/// face carries no detected marker.
 fn add_face(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "faces.add";
     let id = super::photo_id(p, C)?.or_else(|| s.active()).ok_or_else(|| bad(C, "no photo"))?;
-    let rect = p.get("rect").and_then(Value::as_array).ok_or_else(|| bad(C, "`rect` must be `[x, y, w, h]`"))?;
-    if rect.len() != 4 {
-        return Err(bad(C, "`rect` must be `[x, y, w, h]`"));
+    let rect = rect_param(p, C)?;
+    if rect.x0 < 0.0 || rect.y0 < 0.0 || rect.x1 > 1.0 || rect.y1 > 1.0 {
+        return Err(bad(C, "`rect` must lie wholly inside the photo (0..1)"));
     }
-    let mut xywh = [0.0f64; 4];
-    for (slot, v) in xywh.iter_mut().zip(rect.iter()) {
-        *slot = v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(C, "`rect` must be four finite numbers `[x, y, w, h]`"))?;
-    }
-    let [x, y, w, h] = xywh;
-    // The endpoints the region is stored with, computed once: `x + w` can round back to `x` for a
-    // width near the float epsilon, which would store an empty box and an undo step for it.
-    let (x1, y1) = (x + w, y + h);
-    if w <= 0.0 || h <= 0.0 || x < 0.0 || y < 0.0 || x1 > 1.0 || y1 > 1.0 || x1 <= x || y1 <= y {
-        return Err(bad(C, "`rect` must be a non-empty box wholly inside the photo (0..1)"));
+    if rect.x1 - rect.x0 <= MIN_FACE_SIDE || rect.y1 - rect.y0 <= MIN_FACE_SIDE {
+        return Err(bad(C, format!("`rect` must be wider and taller than {MIN_FACE_SIDE} of the photo")));
     }
     let name = name_param(p, C)?;
     let mut meta = s.catalog.photo(id).ok_or_else(|| bad(C, "no such photo"))?.meta.clone();
-    let rect = lightcraft_geom::Rect::new(x, y, x1, y1);
     // Two faces with the same box cannot be told apart by `faces.remove`'s index + box target:
-    // after the first is removed the second moves into its index and matches too. Keep boxes unique.
-    if meta.regions.iter().any(|region| region.kind == lightcraft_meta::RegionKind::Face && region.rect == rect) {
+    // after the first is removed the second moves into its index and matches too. Keep boxes unique,
+    // under the very rule `faces.remove` matches with.
+    if meta.regions.iter().any(|region| region.kind == lightcraft_meta::RegionKind::Face && same_box(&region.rect, &rect)) {
         return Err(bad(C, "a face with this box already exists in the photo"));
     }
     let index = meta.regions.len();
@@ -130,36 +156,21 @@ fn add_face(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"id": id.0, "index": index, "name": name}))
 }
 
-/// `faces.remove {id?, index, rect}`: delete the face region at `index`, as one undo step. `rect` must name the box
-/// found at that index, so a list that shifted between listing and deletion cannot remove a different face. A photo
-/// without that face (a missing photo, a missing index, a region that is not a face, or a box that no longer
-/// matches) is refused and changes nothing.
+/// `faces.remove {id?, index, rect}`: delete the face region at `index`, as one undo step. `rect` (same shapes as
+/// `faces.add`) must be the box found at that index ([`same_box`]), so a list that shifted between listing and
+/// deletion cannot remove a different face. A photo without that face (a missing photo, a missing index, a region
+/// that is not a face, or a box that no longer matches) is refused and changes nothing. `rect` is required: an
+/// index alone is exactly the stale target this refuses.
 fn remove_face(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "faces.remove";
     let id = super::photo_id(p, C)?.or_else(|| s.active()).ok_or_else(|| bad(C, "no photo"))?;
     let index = p.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(C, "missing or invalid `index`"))?;
-    let rect = p.get("rect").and_then(Value::as_array).ok_or_else(|| bad(C, "`rect` must be `[x, y, w, h]`"))?;
-    if rect.len() != 4 {
-        return Err(bad(C, "`rect` must be `[x, y, w, h]`"));
-    }
-    let mut xywh = [0.0f64; 4];
-    for (slot, v) in xywh.iter_mut().zip(rect.iter()) {
-        *slot = v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(C, "`rect` must be four finite numbers `[x, y, w, h]`"))?;
-    }
-    let [x, y, w, h] = xywh;
-    let expected = lightcraft_geom::Rect::from_xywh(x, y, w, h);
+    let expected = rect_param(p, C)?;
     let mut meta = s.catalog.photo(id).ok_or_else(|| bad(C, "no such photo"))?.meta.clone();
     let Some(region) = meta.regions.get(index).filter(|r| r.kind == lightcraft_meta::RegionKind::Face) else {
         return Err(bad(C, "no such face"));
     };
-    // Compare with a tolerance: a caller turns the listed `x1 - x0` back into a width, which can
-    // land a float epsilon away from the stored endpoint.
-    let same = |a: f64, b: f64| (a - b).abs() <= 1e-9;
-    if !(same(region.rect.x0, expected.x0)
-        && same(region.rect.y0, expected.y0)
-        && same(region.rect.x1, expected.x1)
-        && same(region.rect.y1, expected.y1))
-    {
+    if !same_box(&region.rect, &expected) {
         return Err(bad(C, format!("the face at index {index} has a different box; re-list the faces and retry")));
     }
     meta.regions.remove(index);
@@ -1283,7 +1294,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Face",
             [],
             None,
-            "{id?, rect: [x, y, w, h], name?} → {id, index, name} — draw one face region by hand (normalized 0..1 in the photo's upright frame, wholly inside the photo; a box outside it or equal to an existing face's box is refused, never clamped); undoable; the sidecar is not touched",
+            "{id?, rect: [x, y, w, h] | {x0, y0, x1, y1}, name?} → {id, index, name} — draw one face region by hand (normalized 0..1 in the photo's upright frame, wholly inside the photo, each side over 0.005; a box outside it, too small, or the same as an existing face's box (within 1e-9) is refused, never clamped); undoable; the sidecar is not touched",
             super::always,
             add_face
         ),
@@ -1292,7 +1303,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Face",
             [],
             None,
-            "{id?, index, rect: [x, y, w, h]} → {id, index, removed} — delete the face region at `index` whose box is `rect` (a stale index after an earlier removal is refused); refused when the photo, the index, the region kind or the box is not that face, and then nothing changes; undoable; the sidecar is not touched",
+            "{id?, index, rect: [x, y, w, h] | {x0, y0, x1, y1}} → {id, index, removed} — delete the face region at `index` whose box is `rect` (within 1e-9, the rule faces.add dedupes by); `rect` is required, so a stale index after an earlier removal is refused rather than removing another face; refused when the photo, the index, the region kind or the box is not that face, and then nothing changes; undoable; the sidecar is not touched",
             super::always,
             remove_face
         ),
