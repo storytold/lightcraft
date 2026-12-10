@@ -40,6 +40,7 @@ fn hdr_merge_command_creates_and_imports_a_dng() {
     let r = s.execute("merge.hdr", &json!({"ids": ids, "autoSettings": true, "stack": true})).unwrap();
     let path = r["path"].as_str().unwrap();
     assert!(path.ends_with("IMG_0-HDR.dng"), "{path}");
+    assert_eq!(r["reused"].as_bool(), Some(false));
     let id = lightcraft_catalog::PhotoId(r["id"].as_u64().unwrap());
     let p = s.catalog.photo(id).unwrap().clone();
     assert_eq!((p.width, p.height), (480, 320));
@@ -55,15 +56,25 @@ fn hdr_merge_command_creates_and_imports_a_dng() {
     assert_eq!(st.photos[1..].iter().map(|p| p.0).collect::<Vec<_>>(), ids);
     assert!(st.collapsed);
     assert_eq!(s.visible_cloned(), vec![id]);
-    // the second merge doesn't overwrite the first
-    let r2 = s.execute("merge.hdr", &json!({"ids": ids, "autoSettings": false})).unwrap();
-    assert!(r2["path"].as_str().unwrap().ends_with("IMG_0-HDR-2.dng"));
-    let id2 = lightcraft_catalog::PhotoId(r2["id"].as_u64().unwrap());
-    assert!(s.catalog.stack_of(id2).is_none(), "no stack without the option");
+    // A repeated deterministic merge reuses the existing content instead of publishing an
+    // unimported uniquely named orphan.
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.73})).unwrap();
+    let edited = s.develop_of(id).unwrap().as_ref().clone();
+    let stack_before = s.catalog.stack_of(id).unwrap().clone();
+    let undo_before = s.undo.len();
+    let r2 = s.execute("merge.hdr", &json!({"ids": ids, "autoSettings": true, "stack": true})).unwrap();
+    assert_eq!(r2["id"].as_u64(), Some(id.0));
+    assert_eq!(r2["reused"].as_bool(), Some(true));
+    assert_eq!(r2["path"].as_str(), Some(path));
+    assert!(!dir.join("IMG_0-HDR-2.dng").exists(), "duplicate merge left an orphan");
+    assert_eq!(s.catalog.photos().count(), 4);
+    assert_eq!(s.undo.len(), undo_before, "reusing merge content added an undo step");
+    assert_eq!(s.develop_of(id).unwrap().as_ref(), &edited, "reusing merge content changed edits");
+    assert_eq!(s.catalog.stack_of(id), Some(&stack_before), "reusing merge content changed stack");
     // the type filter finds merge results (and only them)
     s.execute("library.filter", &json!({"merged": "hdr"})).unwrap();
     let found: std::collections::HashSet<_> = s.catalog.query(&s.filter, &Default::default()).into_iter().collect();
-    assert_eq!(found, [id, id2].into_iter().collect());
+    assert_eq!(found, [id].into_iter().collect());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -100,8 +111,8 @@ fn hdr_merge_keeps_the_reference_frames_lens_corrections() {
         let reference = s.catalog.photo(lightcraft_catalog::PhotoId(ids[1])).unwrap().clone();
         let expect = if orientation == Orientation::Normal { (452, 304) } else { (304, 452) };
         assert_eq!(((merged.width, merged.height), (reference.width, reference.height)), (expect, expect));
-        let a = reference.embedded_lens.expect("the source's correction");
-        let b = merged.embedded_lens.expect("the merged DNG carries the reference frame's correction");
+        let a = reference.embedded_lens.as_deref().copied().expect("the source's correction");
+        let b = merged.embedded_lens.as_deref().copied().expect("the merged DNG carries the reference frame's correction");
         let (wa, wb) = (a.warp.unwrap(), b.warp.unwrap());
         let (va, vb) = (a.vignette.unwrap(), b.vignette.unwrap());
         let (w, h) = (expect.0 as f64, expect.1 as f64);
@@ -144,6 +155,55 @@ fn a_merge_of_raws_without_colour_matrices_keeps_their_colour() {
 }
 
 #[test]
+fn hdr_merge_refuses_stale_result_before_writing() {
+    let dir = temp_dir("hdr-stale");
+    let mut paths = Vec::new();
+    for (i, b) in lightcraft_merge::synth::bracket_dngs(240, 160, &[-2.0, 0.0, 2.0]).unwrap().into_iter().enumerate() {
+        let p = dir.join(format!("IMG_{i}.dng"));
+        std::fs::write(&p, b).unwrap();
+        paths.push(p.to_string_lossy().to_string());
+    }
+    let mut s = Session::new().with_fs();
+    let ids = import(&mut s, paths.clone());
+    let first = s.execute("merge.hdr", &json!({"ids": ids, "autoSettings": false})).unwrap();
+    let id = lightcraft_catalog::PhotoId(first["id"].as_u64().unwrap());
+    let path = first["path"].as_str().unwrap().to_string();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.73})).unwrap();
+    let edited = s.develop_of(id).unwrap().as_ref().clone();
+    let stack_before = s.catalog.stack_of(id).cloned();
+
+    std::fs::remove_file(&path).unwrap();
+    let undo_before = s.undo.len();
+    let missing = s.execute("merge.hdr", &json!({"ids": ids, "autoSettings": true}));
+    assert!(missing.as_ref().unwrap_err().to_string().contains("missing or changed"));
+    assert!(!std::path::Path::new(&path).exists());
+    assert!(!dir.join("IMG_0-HDR-2.dng").exists());
+    assert_eq!(s.undo.len(), undo_before);
+    assert_eq!(s.develop_of(id).unwrap().as_ref(), &edited, "repair changed edits");
+    assert_eq!(s.catalog.stack_of(id).cloned(), stack_before);
+
+    std::fs::write(&path, std::fs::read(&paths[0]).unwrap()).unwrap();
+    let changed_bytes = std::fs::read(&path).unwrap();
+    let changed = s.execute("merge.hdr", &json!({"ids": ids, "autoSettings": true}));
+    assert!(changed.as_ref().unwrap_err().to_string().contains("missing or changed"));
+    assert_eq!(std::fs::read(&path).unwrap(), changed_bytes);
+    assert!(!dir.join("IMG_0-HDR-2.dng").exists());
+    assert_eq!(s.undo.len(), undo_before);
+    assert_eq!(s.develop_of(id).unwrap().as_ref(), &edited, "changed-source repair changed edits");
+    assert_eq!(s.catalog.stack_of(id).cloned(), stack_before);
+
+    s.execute("photo.delete", &json!({"ids": [id.0]})).unwrap();
+    let deleted_bytes = std::fs::read(&path).unwrap();
+    let undo_after_delete = s.undo.len();
+    let failed = s.execute("merge.hdr", &json!({"ids": ids, "autoSettings": false}));
+    assert!(failed.as_ref().unwrap_err().to_string().contains("deleted"));
+    assert_eq!(std::fs::read(&path).unwrap(), deleted_bytes);
+    assert!(!dir.join("IMG_0-HDR-3.dng").exists(), "failed import left an orphan");
+    assert_eq!(s.undo.len(), undo_after_delete);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn panorama_command_with_auto_crop() {
     let dir = temp_dir("pano");
     let mut paths = Vec::new();
@@ -175,6 +235,56 @@ fn panorama_command_with_auto_crop() {
     // too few photos
     assert!(s.execute("merge.panorama", &json!({"ids": [ids[0]]})).is_err());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #1765: keep source IDs and order, including every exposure of an HDR position.
+/// The first position has no features. The other two overlap. Check preview and final output.
+#[test]
+fn panorama_reports_omitted_source_photos() {
+    for bracket in [1, 2] {
+        let dir = temp_dir(&format!("1765-{bracket}"));
+        let mut images = vec![lightcraft_raster::Rgb32f::from_fn(400, 300, |_, _| [0.2; 3])];
+        images.extend(lightcraft_merge::synth::pano_views(400, 300, 350.0, &[-15.0, 15.0]).unwrap());
+        let mut paths = Vec::new();
+        for (i, image) in images.iter().enumerate() {
+            for exposure in 0..bracket {
+                let img = image.map(|p| p.map(|v| v * (1.0 + exposure as f32 * 0.1))).to_srgb8();
+                let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &Default::default()).unwrap();
+                let path = dir.join(format!("position-{i}-exposure-{exposure}.png"));
+                std::fs::write(&path, png).unwrap();
+                paths.push(path.to_string_lossy().to_string());
+            }
+        }
+        if let Ok(dump) = std::env::var("LC_MERGE_DUMP") {
+            let dest = std::path::Path::new(&dump).join(format!("1765-{bracket}"));
+            std::fs::create_dir_all(&dest).unwrap();
+            for path in &paths {
+                std::fs::copy(path, dest.join(std::path::Path::new(path).file_name().unwrap())).unwrap();
+            }
+        }
+        let mut s = Session::new().with_fs();
+        let ids = import(&mut s, paths.clone());
+        let cmd = if bracket == 1 { "merge.panorama" } else { "merge.hdrPanorama" };
+        for preview in [true, false] {
+            let r = s.execute(cmd, &json!({"ids": ids, "bracket": bracket, "align": false, "autoSettings": false, "preview": preview})).unwrap();
+            assert_eq!(r["used"], json!(ids[bracket..]), "{r}");
+            let omitted = r["omitted"].as_array().expect("explicit omitted photos");
+            assert_eq!(omitted.len(), bracket);
+            for (i, entry) in omitted.iter().enumerate() {
+                assert_eq!(entry["id"], ids[i]);
+                assert_eq!(entry["path"], paths[i]);
+                assert_eq!(entry["reason"], "notRegistered");
+            }
+            let pairs = r["pairs"].as_array().expect("pair verification diagnostics");
+            assert_eq!(r["pairsTruncated"], false);
+            assert_eq!(pairs.len(), 3);
+            assert_eq!(pairs[0]["a"], json!(ids[..bracket]));
+            assert_eq!(pairs[0]["b"], json!(ids[bracket..2 * bracket]));
+            assert_eq!(pairs[0]["status"], "insufficientMatches");
+            assert_eq!(pairs[2]["status"], "accepted");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// HDR for Each Bracket Set: two stacks of brackets → two merged DNGs, each next to its first photo; photos that form
@@ -248,5 +358,36 @@ fn a_photo_named_twice_is_merged_once() {
     let (kind, finish) = crate::merge::parse("merge.hdr", &json!({})).unwrap();
     let job = s.plan_merge(kind, finish, &[a, b, a, b, a].map(lightcraft_catalog::PhotoId), true).unwrap();
     assert_eq!(job.sources.iter().map(|(p, _)| p.0).collect::<Vec<_>>(), vec![a, b]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cancelled merge stops reading photos: a preview dropped by a slider drag must not decode every photo first.
+#[test]
+fn a_cancelled_merge_reads_no_photos() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = temp_dir("cancel-reads");
+    let mut paths = Vec::new();
+    for (i, v) in lightcraft_merge::synth::pano_views(120, 90, 100.0, &[-20.0, 0.0, 20.0]).unwrap().into_iter().enumerate() {
+        let img = v.to_srgb8();
+        let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        let p = dir.join(format!("C_{i}.png"));
+        std::fs::write(&p, png).unwrap();
+        paths.push(p.to_string_lossy().to_string());
+    }
+    let mut s = Session::new().with_fs();
+    let ids = import(&mut s, paths);
+    let (kind, finish) = crate::merge::parse("merge.panorama", &json!({})).unwrap();
+    let ids: Vec<_> = ids.into_iter().map(lightcraft_catalog::PhotoId).collect();
+    let mut job = s.plan_merge(kind, finish, &ids, true).unwrap();
+    let reads = std::sync::Arc::new(AtomicUsize::new(0));
+    let (inner, counter) = (job.read.clone(), reads.clone());
+    job.read = std::sync::Arc::new(move |path: &str| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        inner(path)
+    });
+    let calls = AtomicUsize::new(0);
+    let r = job.run(&|_, _| calls.fetch_add(1, Ordering::Relaxed) == 0);
+    assert_eq!(r.err().as_deref(), Some("cancelled"));
+    assert_eq!(reads.load(Ordering::Relaxed), 0, "nothing is read once cancelled");
     let _ = std::fs::remove_dir_all(&dir);
 }

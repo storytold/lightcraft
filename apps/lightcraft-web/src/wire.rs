@@ -64,6 +64,8 @@ pub struct WireJob {
     /// Render only this window `[x, y, w, h]` of the output `max_w × max_h` describes (a zoomed view).
     #[serde(default)]
     pub window: Option<[usize; 4]>,
+    #[serde(default)]
+    pub curve_input: Option<lightcraft_engine::pipeline::curve_input::CurveInput>,
 }
 
 impl WireJob {
@@ -102,6 +104,7 @@ impl WireJob {
             stages: job.stages.is_some().then(|| view.to_string()),
             overlay: job.request.overlay.to_parts(),
             window: job.request.window.map(|w| [w.x, w.y, w.w, w.h]),
+            curve_input: job.curve_input,
         }
     }
 
@@ -132,6 +135,7 @@ impl WireJob {
             proof: None,
             window: self.window.map(|[x, y, w, h]| lightcraft_engine::pipeline::PixelWindow { x, y, w, h }),
             display: None,
+            downscale: lightcraft_engine::pipeline::Downscale::Smooth,
         }
     }
 
@@ -210,6 +214,13 @@ impl WorkerCore {
             None => src,
         };
         let info = src.info_or(job.info());
+        if let Some(input) = job.curve_input {
+            let stages = job.stages.as_ref().map(|view| self.stages.entry(view.clone()).or_default().clone());
+            // (checks the brush budget at the diagnostic's own size, so an over-budget mask fails as below)
+            return lightcraft_engine::pipeline::curve_input::render(&src.image, &info, &job.settings, &job.request(), stages.as_deref(), input);
+        }
+        // an over-budget brush mask is an error for the caller, not a preview missing its later strokes
+        lightcraft_engine::pipeline::check_brush_budget(&src.image, &info, &job.settings, &job.request())?;
         let mut rendered = match &job.stages {
             Some(view) => {
                 let st = self.stages.entry(view.clone()).or_default().clone();
@@ -260,7 +271,10 @@ impl ThumbIndex {
         self.entries.drain().map(|(key, _)| key).collect()
     }
     pub fn from_json(bytes: &[u8]) -> ThumbIndex {
-        let mut i: ThumbIndex = serde_json::from_slice(bytes).unwrap_or_default();
+        let mut i: ThumbIndex = serde_json::from_slice(bytes).unwrap_or_else(|e| {
+            log::warn!("thumbnail index is unreadable, starting empty: {e}");
+            ThumbIndex::default()
+        });
         i.total = i.entries.values().map(|e| e.0).sum();
         i
     }
@@ -388,6 +402,28 @@ mod tests {
     use super::*;
     use lightcraft_engine::Session;
 
+    #[test]
+    fn curve_input_survives_the_worker_boundary_and_is_not_replaced_by_hdr_output() {
+        use lightcraft_engine::pipeline::curve_input::CurveInput;
+        let mut s = Session::with_demo();
+        let id = s.active().unwrap();
+        s.execute("develop.curve", &serde_json::json!({"channel":"master", "points":[[0,0],[0.25,0.7],[1,1]]})).unwrap();
+        s.execute("develop.hdr", &serde_json::json!({"enabled":true})).unwrap();
+        let job = s.thumb_job(id, 128).unwrap().with_curve_input(CurveInput::Master);
+        let wire = WireJob::from_job(&job, false, "CurveHistogram");
+        let wire: WireJob = serde_json::from_str(&serde_json::to_string(&wire).unwrap()).unwrap();
+        assert_eq!(wire.curve_input, Some(CurveInput::Master));
+        assert!(wire.thumb.is_none());
+        let native = job.run().rendered.unwrap();
+        let remote = WorkerCore::default().render(&wire, None).unwrap();
+        assert_eq!(native.histogram, remote.histogram);
+        assert_eq!(native.image, remote.image);
+        assert!(remote.histogram.hdr.is_none(), "the backdrop's axes stay 0..1 for the preview rendition");
+        let mut old = serde_json::to_value(&wire).unwrap();
+        old.as_object_mut().unwrap().remove("curve_input");
+        assert!(serde_json::from_value::<WireJob>(old).unwrap().curve_input.is_none());
+    }
+
     // Issue #229: a failed worker attempt must not shift the positions of the workers after it
     #[test]
     fn a_failed_worker_attempt_leaves_no_gap_in_the_slots() {
@@ -440,6 +476,41 @@ mod tests {
         // stays within docs/gpu-pipeline.md's bound (≤ 3 LSB per channel) rather than bit-exact
         let max = a.image.data.iter().zip(&b.image.data).flat_map(|(p, q)| (0..3).map(move |c| p[c].abs_diff(q[c]))).max();
         assert!(max.is_some_and(|m| m <= 3), "max channel difference {max:?}");
+    }
+
+    /// Give `wire` a visible brush mask past its dab budget: ten far-flung strokes.
+    fn add_over_budget_brush(wire: &mut WireJob) {
+        use lightcraft_engine::develop::{BrushStroke, Mask, MaskComponent, MaskShape};
+        let points = serde_json::from_value(serde_json::json!([{"x": -4000.0, "y": 0.5}, {"x": 4000.0, "y": 0.5}])).unwrap();
+        let far = BrushStroke { points, size: 0.05, ..Default::default() };
+        let component = MaskComponent { name: None, op: Default::default(), invert: false, shape: MaskShape::Brush { strokes: vec![far; 10] } };
+        Arc::make_mut(&mut wire.settings).masks.push(Mask { visible: true, components: vec![component], ..Default::default() });
+    }
+
+    // an over-budget brush mask is an error for the caller, as on native
+    #[test]
+    fn an_over_budget_brush_mask_fails_the_render() {
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0];
+        let mut wire = WireJob::from_job(&s.thumb_job(id, 128).unwrap(), false, "Thumb");
+        add_over_budget_brush(&mut wire);
+        let err = WorkerCore::default().render(&wire, None).err().unwrap_or_default();
+        assert!(err.contains("dabs"), "{err}");
+    }
+
+    // Review of #987: the Tone Curve's input sample fails too, at its own 256 px size, rather than
+    // sampling a mask that is missing its later strokes
+    #[test]
+    fn an_over_budget_brush_mask_fails_the_curve_input_render() {
+        use lightcraft_engine::pipeline::curve_input::{CurveInput, EDGE};
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0];
+        let job = s.thumb_job(id, EDGE).unwrap().with_curve_input(CurveInput::Master);
+        let mut wire = WireJob::from_job(&job, false, "CurveHistogram");
+        assert_eq!(wire.curve_input, Some(CurveInput::Master));
+        add_over_budget_brush(&mut wire);
+        let err = WorkerCore::default().render(&wire, None).err().unwrap_or_default();
+        assert!(err.contains("dabs"), "{err}");
     }
 
     // a job from before windows existed has none
@@ -507,6 +578,7 @@ mod tests {
             stages: Some("Main".into()),
             overlay: (0, 0.0),
             window: None,
+            curve_input: None,
         };
         let mut core = WorkerCore::default();
         assert_eq!(core.needs_original(&job).as_deref(), Some(hash.as_str()));
