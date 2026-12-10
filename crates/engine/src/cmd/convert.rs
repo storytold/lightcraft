@@ -86,6 +86,8 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         match write_dng_for(s, path, packet) {
             Ok(out) => {
                 let file_name = Path::new(&out).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                // the DNG's length, not the raw's, is on record: a folder scan compares the file on disk with it
+                let dng_size = std::fs::metadata(&out).map(|m| m.len()).ok();
                 // virtual copies of this photo follow it to the DNG
                 let mut relinked = Vec::new();
                 for c in s.catalog.photos().filter(|c| c.copy_of == Some(id)) {
@@ -96,8 +98,10 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                         source: Source::File { path: out.clone() },
                         format: Some("DNG".into()),
                     });
+                    ops.extend(dng_size.and_then(|n| size_op(c, n)));
                 }
                 ops.push(Op::Relink { id, file_name, source: Source::File { path: out.clone() }, format: Some("DNG".into()) });
+                ops.extend(dng_size.and_then(|n| size_op(&ph, n)));
                 relinked.push(id);
                 // the DNG is another file than the one a lens lookup remembered finding nothing in (the decode the
                 // lookup reads may differ): the photos pointed at it are looked up again
@@ -252,6 +256,20 @@ fn is_edit_copy_name(original_name: &str, dir: &str, copy: &str) -> bool {
 /// Stack an edit copy on top of its original, expanded so both show.
 fn stack_on_top(s: &mut Session, copy: u64, original: u64) {
     let _ = s.execute("stack.group", &json!({"ids": [copy, original], "top": copy, "collapsed": false}));
+}
+
+/// The op that records `file_size` as `ph`'s file's length, everything else about its content kept, or `None` when it
+/// already is.
+fn size_op(ph: &lightcraft_catalog::Photo, file_size: u64) -> Option<Op> {
+    (ph.file_size != file_size).then(|| Op::SetContent {
+        id: ph.id,
+        width: ph.width,
+        height: ph.height,
+        file_size,
+        content_hash: ph.content_hash.clone(),
+        preview_only: ph.preview_only.clone(),
+        preview_checked: ph.preview_checked.clone(),
+    })
 }
 
 /// The op that brings a photo up to date with what its file is now (`info`, a fresh probe), or
