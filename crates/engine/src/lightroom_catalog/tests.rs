@@ -335,7 +335,7 @@ fn a_content_duplicate_of_a_trashed_photo_or_virtual_copy_is_a_new_live_photo() 
         assert!(!new.meta.keywords.iter().any(|k| k == "other-photo"), "{case}");
         assert_eq!(new.local_baseline, None, "{case}");
         assert_eq!((new.meta.camera.as_str(), new.file_size), ("Same Camera", 4096), "{case}: what the bytes determine is kept");
-        assert_eq!(new.content_hash.as_deref(), Some("same-bytes"), "{case}");
+        assert_eq!(new.content_hash.as_deref(), Some(format!("same-bytes:dup{}", new.id.0).as_str()), "{case}");
         assert_eq!(s.catalog.photo(other).unwrap().deleted, case == "trashed", "{case}: the other photo is left as it was");
     }
 }
@@ -476,7 +476,7 @@ fn a_content_duplicate_keeps_the_rights_metadata_and_capture_time_in_its_file() 
     let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
     let r = crate::lightroom_job::commit_prepared(&mut s, prepared).unwrap().report;
     let new = s.catalog.photos().find(|p| p.id != other).unwrap_or_else(|| panic!("no new record: {r}"));
-    assert_eq!(new.content_hash.as_deref(), Some("same-bytes"), "{r}");
+    assert_eq!(new.content_hash.as_deref(), Some(format!("same-bytes:dup{}", new.id.0).as_str()), "{r}");
     assert_eq!(new.rating, 5, "the catalog's own metadata applies: {r}");
     let m = &new.meta;
     assert_eq!(
@@ -510,7 +510,10 @@ fn a_content_duplicate_keeps_what_its_sidecar_says() {
     .unwrap();
     std::fs::write(&source, native_catalog(&photo_tables((dir.to_str().unwrap(), "")))).unwrap();
     let mut s = crate::Session::new();
-    let other = library_photo(&mut s, "/elsewhere/a.ARW", |p| p.meta.caption = "Other photo's caption".into());
+    let other = library_photo(&mut s, "/elsewhere/a.ARW", |p| {
+        p.meta.caption = "Other photo's caption".into();
+        p.content_hash = Some(format!("same-bytes:dup{}", p.id.0));
+    });
     s.media.file_probe = Some(Arc::new(|_| {
         Ok(crate::media::ProbeInfo {
             format: "ARW".into(),
@@ -527,6 +530,8 @@ fn a_content_duplicate_keeps_what_its_sidecar_says() {
     let new = s.catalog.photos().find(|p| p.id != other).unwrap_or_else(|| panic!("no new record: {r}"));
     assert_eq!((new.meta.caption.as_str(), new.meta.copyright.as_str()), ("Harbour at dawn", "© Sidecar Author"), "{r}");
     assert_eq!(new.captured.as_deref(), Some("2024-05-06T07:08:09"), "the file's own capture time: {r}");
+    let own = format!("same-bytes:dup{}", new.id.0);
+    assert_eq!(new.content_hash.as_deref(), Some(own.as_str()), "its own copy key, not the matched photo's: {r}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 /// A file that becomes a content duplicate only after it was prepared (another import added a photo

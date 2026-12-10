@@ -491,7 +491,7 @@ impl Session {
             .catalog
             .photos()
             .filter_map(|p| {
-                if p.content_hash.as_deref() != Some(output_hash.as_str()) {
+                if p.content_hash.as_deref().map(crate::sync::base_hash) != Some(output_hash.as_str()) {
                     return None;
                 }
                 let Source::File { path } = &p.source else { return None };
