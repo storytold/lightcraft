@@ -772,6 +772,26 @@ mod tests {
         assert!(info_of(&second).unwrap().exists());
     }
 
+    /// A name with no extension to keep (no dot, or a dot only at its start or end) takes its number at the
+    /// end, never as an empty stem or an empty extension.
+    #[test]
+    fn a_name_without_an_extension_is_numbered_at_its_end() {
+        let (dir, places) = scratch("no-ext");
+        for name in [".hidden", "name", "name."] {
+            let photo = dir.0.join("photos").join(name);
+            std::fs::write(&photo, "one").unwrap();
+            let first = trash(&photo, &places).unwrap();
+            std::fs::write(&photo, "two").unwrap();
+            let second = trash(&photo, &places).unwrap();
+            let (first, second) = (first.file_name().unwrap().to_string_lossy(), second.file_name().unwrap().to_string_lossy());
+            assert_eq!(first, name);
+            assert_ne!(second, first, "{name}: a name of its own");
+            // the whole name in front, then only `.<number>` (`.hidden.1`, `name.1`, `name..1`)
+            let number = second.strip_prefix(name).and_then(|rest| rest.strip_prefix('.'));
+            assert!(number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())), "{name}: {second}");
+        }
+    }
+
     /// A file that is not there is not trashed, and leaves nothing behind in the Trash.
     #[test]
     fn a_file_that_can_t_be_moved_leaves_no_info_behind() {
