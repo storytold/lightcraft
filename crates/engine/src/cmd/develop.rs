@@ -663,52 +663,58 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"mix": m}))
             }
         ),
-        cmd!("develop.auto", "Auto Settings", ["Photo"], Some("Shift+A"), "{}", has_selection, |s, p| {
-            const C: &str = "develop.auto";
-            let ids = s.targets(p)?;
-            // a wrong id is a bad request, unlike a photo that can't be read just now
-            if let Some(id) = ids.iter().find(|id| s.catalog.photo(**id).is_none()) {
-                return Err(bad(C, format!("no such photo: {}", id.0)));
-            }
-            let mut first: Option<Value> = None;
-            let mut ops: Vec<Op> = Vec::new();
-            let mut failed = None;
-            for id in ids {
-                // a photo that can't be read (offline, no decoder) is left out, not the whole selection
-                let src = match s.source_now(id, SourceLevel::Thumb) {
-                    Ok(src) => src,
-                    Err(e) => {
-                        failed.get_or_insert(e);
-                        continue;
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!("develop.auto", "Auto Settings", ["Photo"], Some("Shift+A"), "{ids?}", has_selection, |s, p| {
+                const C: &str = "develop.auto";
+                let ids = s.targets(p)?;
+                if ids.is_empty() {
+                    return Err(bad(C, "`ids` names no photos"));
+                }
+                // a wrong id is a bad request, unlike a photo that can't be read just now
+                if let Some(id) = ids.iter().find(|id| s.catalog.photo(**id).is_none()) {
+                    return Err(bad(C, format!("no such photo: {}", id.0)));
+                }
+                let mut first: Option<Value> = None;
+                let mut ops: Vec<Op> = Vec::new();
+                let mut failed = None;
+                for id in ids {
+                    // a photo that can't be read (offline, no decoder) is left out, not the whole selection
+                    let src = match s.source_now(id, SourceLevel::Thumb) {
+                        Ok(src) => src,
+                        Err(e) => {
+                            failed.get_or_insert(e);
+                            continue;
+                        }
+                    };
+                    let info = s.source_info(id);
+                    let d = s.develop_of(id).unwrap_or_default();
+                    let a = lightcraft_pipeline::auto::auto_tone(&src, &info, &d);
+                    if first.is_none() {
+                        first = Some(serde_json::to_value(a).unwrap_or_default());
                     }
-                };
-                let info = s.source_info(id);
-                let d = s.develop_of(id).unwrap_or_default();
-                let a = lightcraft_pipeline::auto::auto_tone(&src, &info, &d);
-                if first.is_none() {
-                    first = Some(serde_json::to_value(a).unwrap_or_default());
+                    let mut nd = (*d).clone();
+                    nd.light.exposure = a.exposure;
+                    nd.light.contrast = a.contrast;
+                    nd.light.highlights = a.highlights;
+                    nd.light.shadows = a.shadows;
+                    nd.light.whites = a.whites;
+                    nd.light.blacks = a.blacks;
+                    nd.color.vibrance = a.vibrance;
+                    nd.color.saturation = a.saturation;
+                    if let Some(op) = s.develop_op(id, nd, "Auto") {
+                        ops.push(op);
+                    }
                 }
-                let mut nd = (*d).clone();
-                nd.light.exposure = a.exposure;
-                nd.light.contrast = a.contrast;
-                nd.light.highlights = a.highlights;
-                nd.light.shadows = a.shadows;
-                nd.light.whites = a.whites;
-                nd.light.blacks = a.blacks;
-                nd.color.vibrance = a.vibrance;
-                nd.color.saturation = a.saturation;
-                if let Some(op) = s.develop_op(id, nd, "Auto") {
-                    ops.push(op);
+                if let (None, Some(e)) = (&first, failed) {
+                    return Err(bad(C, e));
                 }
-            }
-            if let (None, Some(e)) = (&first, failed) {
-                return Err(bad(C, e));
-            }
-            if !ops.is_empty() {
-                s.commit("Auto", Op::Batch { ops })?;
-            }
-            Ok(first.unwrap_or_default())
-        }),
+                if !ops.is_empty() {
+                    s.commit("Auto", Op::Batch { ops })?;
+                }
+                Ok(first.unwrap_or_default())
+            })
+        },
         cmd!(
             "develop.wb",
             "White Balance",
@@ -797,6 +803,10 @@ pub fn specs() -> Vec<CommandSpec> {
             // file's own colour without saying so
             if crate::cmd::dcp_profiles::is_dcp_id(&id) && !s.media.camera_profiles.contains_key(&id) {
                 return Err(bad("develop.profile", format!("camera profile `{id}` can't be used: its file is missing or damaged")));
+            }
+            // the same for an imported LUT that couldn't be loaded: the photo would render with no profile
+            if s.lut_profiles.iter().any(|x| x.id == id) && lightcraft_pipeline::lut::get(&id).is_none() {
+                return Err(bad("develop.profile", format!("LUT profile `{id}` can't be used: its file is missing or damaged")));
             }
             edit(s, "develop.profile", "Profile", |d| {
                 d.profile.id = id.clone();
@@ -1209,7 +1219,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter_map(|(id, d)| s.develop_op(id, lightcraft_develop::apply_partial(&d, &partial, 1.0), "Paste from Previous"))
                     .collect::<Vec<_>>();
                 let n = ops.len();
-                s.commit("Paste from Previous", Op::Batch { ops })?;
+                // nothing to change: no empty undo step, which would clear the redo history
+                if n > 0 {
+                    s.commit("Paste from Previous", Op::Batch { ops })?;
+                }
                 Ok(json!({"changed": n, "from": prev.0}))
             }
         ),
@@ -1236,7 +1249,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter_map(|(id, d)| s.develop_op(id, lightcraft_develop::apply_partial(&d, &clip, 1.0), "Paste Settings"))
                     .collect::<Vec<_>>();
                 let n = ops.len();
-                s.commit("Paste Settings", Op::Batch { ops })?;
+                // nothing to change: no empty undo step, which would clear the redo history
+                if n > 0 {
+                    s.commit("Paste Settings", Op::Batch { ops })?;
+                }
                 Ok(json!({"changed": n}))
             }
         ),
@@ -1263,7 +1279,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter_map(|(x, dd)| s.develop_op(x, lightcraft_develop::apply_partial(&dd, &partial, 1.0), "Sync Settings"))
                     .collect::<Vec<_>>();
                 let n = ops.len();
-                s.commit("Sync Settings", Op::Batch { ops })?;
+                // nothing to change: no empty undo step, which would clear the redo history
+                if n > 0 {
+                    s.commit("Sync Settings", Op::Batch { ops })?;
+                }
                 Ok(json!({"changed": n}))
             }
         ),
@@ -1388,7 +1407,10 @@ pub fn specs() -> Vec<CommandSpec> {
             let group = str_param(p, "group").unwrap_or("User Presets");
             let groups = groups_param(p, c)?.unwrap_or_else(SettingsGroup::default_copy);
             let d = s.develop_of(id).unwrap_or_default();
-            let pid = format!("user.{}.{}", s.presets.len(), name.to_lowercase().replace(' ', "-"));
+            // the list's length repeats once a preset is deleted, so the id is checked against the presets there
+            // (#4903): two presets with one id act as one, and the second is lost when the library is opened again
+            let base = format!("user.{}.{}", s.presets.len(), name.to_lowercase().replace(' ', "-"));
+            let pid = crate::presets::free_id(&base, |id| s.presets.iter().any(|q| q.id == id));
             s.presets.push(Preset::from_settings(&pid, name, group, &d, &groups));
             Ok(json!({"id": pid}))
         }),

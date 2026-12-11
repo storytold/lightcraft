@@ -177,37 +177,52 @@ pub fn drag_crop(start: CropGeometry, handle: CropHandle, grab: Point, pointer: 
             };
             let target_w = target_w.min(2.0 * w.max(h * a));
             let slides = matches!(hd, CropHandle::Top | CropHandle::Bottom | CropHandle::Left | CropHandle::Right);
-            let extent = if matches!(hd, CropHandle::Top | CropHandle::Bottom) { w } else { h };
+            let slide_x = matches!(hd, CropHandle::Top | CropHandle::Bottom);
+            let slide_axis = if slide_x { Vec2::new(1.0, 0.0) } else { Vec2::new(0.0, 1.0) };
+            let back = Affine::rotate_about(-base.angle.to_radians(), Point::new(w / 2.0, h / 2.0));
+            let direction = back.apply_vec(slide_axis);
             // Frame of width `n`, centred on the anchored edge if it fits, else slid the least distance.
             let place = |n: f64| -> Option<Rect> {
-                let at = |o: f64| build(n, o);
-                if feasible(at(0.0)) {
-                    return Some(at(0.0));
+                let r = build(n, 0.0);
+                if feasible(r) {
+                    return Some(r);
                 }
                 if !slides {
                     return None;
                 }
-                const STEPS: u32 = 128;
-                let step = extent / STEPS as f64;
-                for k in 1..=STEPS {
-                    for sign in [1.0, -1.0] {
-                        let hi = sign * k as f64 * step;
-                        if feasible(at(hi)) {
-                            // closest feasible offset: bisect between the last infeasible and this one
-                            let (mut bad, mut good) = (sign * (k - 1) as f64 * step, hi);
-                            for _ in 0..40 {
-                                let mid = (bad + good) / 2.0;
-                                if feasible(at(mid)) {
-                                    good = mid;
-                                } else {
-                                    bad = mid;
-                                }
+                if base.angle == 0.0 {
+                    // The two image edges on the slide axis bound the allowed offset.
+                    let (lo, hi) = if slide_x { (-r.x0, w - r.x1) } else { (-r.y0, h - r.y1) };
+                    if lo <= hi {
+                        let o = 0.0_f64.clamp(lo, hi);
+                        let shifted = r.translate(if slide_x { Vec2::new(o, 0.0) } else { Vec2::new(0.0, o) });
+                        return feasible(shifted).then_some(shifted);
+                    }
+                    return None;
+                }
+                // In image coordinates each corner moves along the same line. Intersect
+                // its allowed offset on each axis with the intervals of the other corners.
+                let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+                for corner in r.corners() {
+                    let q = back.apply(corner);
+                    for (pos, step, limit) in [(q.x, direction.x, w), (q.y, direction.y, h)] {
+                        if step == 0.0 {
+                            if !(0.0..=limit).contains(&pos) {
+                                return None;
                             }
-                            return Some(at(good));
+                        } else {
+                            let a = -pos / step;
+                            let b = (limit - pos) / step;
+                            lo = lo.max(a.min(b));
+                            hi = hi.min(a.max(b));
                         }
                     }
                 }
-                None
+                if lo > hi {
+                    return None;
+                }
+                let shifted = r.translate(slide_axis * 0.0_f64.clamp(lo, hi));
+                feasible(shifted).then_some(shifted)
             };
             if place(min_w).is_some() {
                 let n = bisect_range(min_w, target_w.max(min_w), |n| place(n).is_some());

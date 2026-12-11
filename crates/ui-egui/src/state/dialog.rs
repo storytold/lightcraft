@@ -44,6 +44,12 @@ pub enum Dialog {
         details: Vec<String>,
         first: Option<u64>,
     },
+    /// A finished panorama that left photos out: its message and the omitted files' paths, taken from the final
+    /// result (the preview registered smaller copies and can leave out other photos).
+    MergeResult {
+        summary: String,
+        omitted: Vec<String>,
+    },
     /// File ▸ Print…: the Print module. Its state is the session's (`print.*`); the page on show
     /// and the selected cell are [`UiState::print`].
     Print,
@@ -315,6 +321,9 @@ pub enum Dialog {
         dont_ask: bool,
         /// `Session::library_generation` when the window opened.
         generation: u64,
+        /// The other catalogs chosen with this one, imported after it into the same library once the window
+        /// is confirmed (closed without importing, they are dropped with it).
+        then: Vec<String>,
     },
     /// Save the selected mask's sliders as a mask effect preset: which sliders (`FIELDS` names,
     /// the colour as `color_sat`), whether it carries Amount and the brush settings.
@@ -401,6 +410,11 @@ pub struct SyncCounts {
     #[serde(default)]
     pub offline: bool,
     pub new: usize,
+    #[serde(default)]
+    pub changed: usize,
+    /// Snapshot of the paths behind this count, shared by cloned dialog frames.
+    #[serde(default)]
+    pub changed_paths: std::sync::Arc<[String]>,
     pub duplicates: usize,
     pub unreadable: usize,
     pub missing: usize,

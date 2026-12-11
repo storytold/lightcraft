@@ -37,8 +37,9 @@ pub(super) struct Transfer {
 pub(super) enum How {
     /// A verified copy, under `name` (default: the file's own).
     Copy { name: Option<String> },
-    /// Move: placed (linked or copied) without touching the source.
-    Place { name: String },
+    /// Move: placed (linked or copied) without touching the source; with the shared stem sidecar
+    /// when the file owns it ([`crate::import_move::place`]).
+    Place { name: String, owns_stem: bool },
 }
 
 /// The names a file called `name` could end up with, as one key: the transfers number a taken name
@@ -145,7 +146,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     let mut placed = None;
     let mut converted = false;
     let mut stored = match how {
-        How::Place { name } => match crate::import_move::place(Path::new(&path), &dir, &name) {
+        How::Place { name, owns_stem } => match crate::import_move::place(Path::new(&path), &dir, &name, owns_stem) {
             Ok(pl) => {
                 let dst = pl.dst.to_string_lossy().to_string();
                 placed = Some(pl);
@@ -168,6 +169,10 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
                 stored = dng;
                 converted = true;
                 info.format = "DNG".into();
+                // the photo records the DNG's length, not the raw's: a folder scan compares the file on disk with it
+                if let Ok(m) = std::fs::metadata(&stored) {
+                    info.file_size = m.len();
+                }
             }
             Err(e) => log::warn!("import {path}: copy as DNG: {e}"),
         }
@@ -226,16 +231,34 @@ fn trashed_file_is_gone(cat: &lightcraft_catalog::Catalog, id: PhotoId) -> bool 
 /// capture time, the import defaults, then its XMP sidecar. Returns the sidecar when it said
 /// anything (labels read through the library's label names).
 pub(crate) fn start_from_file(s: &Session, p: &mut Photo, file: FileFacts, now: &str) -> Option<crate::sidecar::SidecarData> {
-    let FileFacts { meta, captured, orientation, sidecar } = file;
+    let FileFacts { meta, captured, orientation, stated_orientation, sidecar, .. } = file;
     p.meta = meta;
     p.captured = captured;
     apply_import_defaults(s, p);
     let sc = sidecar.map(|sc| sc.resolve_label(&s.catalog)).filter(|sc| *sc != crate::sidecar::SidecarData::default())?;
     // the photo is upright as the file's own orientation turns it, when the file states one
     // (after the check above: an orientation alone isn't a sidecar that said something)
-    let sc = crate::sidecar::SidecarData { orientation: orientation.or(sc.orientation), ..sc };
+    // (regions read as drawn on the photo as stored turn only by an orientation the photo is shown by)
+    let orientation = if sc.stored_regions { stated_orientation } else { orientation.or(sc.orientation) };
+    let sc = crate::sidecar::SidecarData { orientation, ..sc };
     crate::sidecar::merge_into(p, &sc, now);
     Some(sc)
+}
+
+impl Session {
+    /// An older sidecar or preset can enable denoise without naming a model. Remember
+    /// the effective default for those settings, including the intermediate import looks.
+    pub(crate) fn pin_import_denoisers(&self, photo: &mut Photo, default: &mut Option<lightcraft_develop::DenoiseModelPin>) {
+        if !crate::denoise::eligible(photo) {
+            return;
+        }
+        for settings in photo.settings_holders_mut() {
+            if settings.enhance.needs_denoise_model() {
+                let pin = default.get_or_insert_with(|| self.denoise_assignment_pin());
+                std::sync::Arc::make_mut(settings).enhance.denoise_model = Some(pin.clone());
+            }
+        }
+    }
 }
 
 /// The catalog half of an import: add the photos [`ImportJob::prepare`] readied (one undoable op;
@@ -244,6 +267,7 @@ pub(crate) fn start_from_file(s: &Session, p: &mut Photo, file: FileFacts, now: 
 pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepared: Prepared) -> crate::Result<ImportReport> {
     let now = now.to_string();
     let mut report = ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, ..Default::default() };
+    let mut default_denoiser = None;
     let mut ops = Vec::new();
     // Move: placed at the destination, sources untouched until the records are committed
     // (with its backup: where it was made, or why it wasn't, so the source stays)
@@ -264,6 +288,9 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     }
     let mut purge: Vec<PhotoId> = Vec::new();
     let mut purged: std::collections::HashSet<PhotoId> = Default::default();
+    let mut restored = std::collections::HashSet::new();
+    let mut existing_by_hash = None;
+    let mut held_paths = None;
     for it in prepared.items {
         match it {
             PreparedItem::Promote(id, fresh) => {
@@ -288,23 +315,41 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
             PreparedItem::Duplicate { path, existing, reason, hash, file } => {
                 let existing = existing.or_else(|| {
                     let h = hash?;
-                    new_hash
-                        .get(&h)
-                        .copied()
-                        .or_else(|| s.catalog.photos().find(|p| !p.local && p.content_hash.as_deref() == Some(h.as_str())).map(|p| p.id))
+                    new_hash.get(&h).copied().or_else(|| {
+                        let index = existing_by_hash.get_or_insert_with(|| {
+                            let mut index = HashMap::new();
+                            for photo in s.catalog.photos().filter(|p| !p.local) {
+                                if let Some(hash) = &photo.content_hash {
+                                    index.entry(hash.clone()).or_insert(photo.id);
+                                }
+                            }
+                            index
+                        });
+                        index.get(&h).copied()
+                    })
                 });
                 let trashed = existing.filter(|id| s.catalog.photo(*id).is_some_and(|p| p.deleted));
                 match trashed {
                     // (browsing a folder in Local only looks: it never restores)
                     Some(id) if opts.on_deleted == OnDeleted::Restore && !opts.local => {
-                        if !report.restored.contains(&id.0) {
+                        if restored.insert(id) {
                             ops.push(Op::SetDeleted { id, deleted: false });
                             // matched by content from another path, and the file the record
                             // points at is gone (moved, renamed): the photo follows the file
                             // (not onto a path another record holds, a file only browsed in Local)
                             if reason == "content"
                                 && trashed_file_is_gone(&s.catalog, id)
-                                && !s.catalog.photos().any(|p| matches!(&p.source, Source::File { path: held } if *held == path))
+                                && !held_paths
+                                    .get_or_insert_with(|| {
+                                        s.catalog
+                                            .photos()
+                                            .filter_map(|p| match &p.source {
+                                                Source::File { path } => Some(path.clone()),
+                                                _ => None,
+                                            })
+                                            .collect::<std::collections::HashSet<_>>()
+                                    })
+                                    .contains(&path)
                             {
                                 ops.push(crate::cmd::missing::relink_op(id, &path));
                             }
@@ -339,10 +384,21 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 p.as_shot_wb = info.as_shot_wb;
                 p.content_hash = info.content_hash;
                 p.embedded_lens = info.embedded_lens.map(Box::new);
+                p.proraw_local_tone = info.proraw_local_tone;
                 p.set_preview_only(info.preview_only.clone());
-                if let Some(sc) =
-                    start_from_file(s, &mut p, FileFacts { meta: info.meta, captured: info.captured, orientation: info.orientation, sidecar }, &now)
-                {
+                if let Some(sc) = start_from_file(
+                    s,
+                    &mut p,
+                    FileFacts {
+                        meta: info.meta,
+                        captured: info.captured,
+                        orientation: info.orientation,
+                        stated_orientation: info.stated_orientation,
+                        sidecar,
+                        proraw_local_tone: info.proraw_local_tone,
+                    },
+                    &now,
+                ) {
                     report.sidecars += 1;
                     report.warnings.extend(sc.warnings.into_iter().map(|mut warning| {
                         warning.path = path.clone();
@@ -379,6 +435,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                     p.history.push(lightcraft_catalog::HistoryStep { label: "Import adjustments".into(), settings: d });
                 }
                 report.imported.push(id.0);
+                s.pin_import_denoisers(&mut p, &mut default_denoiser);
                 p.local = opts.local;
                 if opts.local {
                     // the state as browsed: a later change keeps the record from being forgotten

@@ -328,6 +328,8 @@ fn larger_texture_for_another_key_does_not_count_as_current() {
         histogram: None,
         ms: 0.0,
         quick: None,
+        full_res: false,
+        first_pixel: None,
         pixels: None,
         native: None,
         slide_photo: None,
@@ -341,6 +343,32 @@ fn larger_texture_for_another_key_does_not_count_as_current() {
     assert!(!r.thumb_current(&p, 256, 10), "a mismatched texture key must not serve a smaller bucket");
     r.textures.insert(slot, tex(77));
     assert!(r.thumb_current(&p, 256, 10), "the recorded key's larger texture serves the smaller bucket");
+}
+
+/// Print asks for a photo's thumbnail at the size it already has (#4849), but not behind a
+/// request that failed: that size would stay failed, so the print cell asks at its own.
+#[test]
+fn a_failed_thumbnail_gives_no_size_to_ask_at() {
+    let p = photo();
+    let quick = Slot::ThumbQuick(p.id);
+    let mut r = Renderer::default();
+    r.remember_embedded_thumb(&p, 512, 77, 10);
+    r.pending.insert(quick, (77, 11));
+    assert_eq!(r.thumb_bucket(p.id), Some(512), "on its way");
+    r.pending.remove(&quick);
+    r.failed.insert(quick, (77, "unrecognised image format".into(), r.catalog_rev, p.id));
+    assert_eq!(r.thumb_bucket(p.id), None, "failed");
+}
+
+/// Another library reuses photo ids: what the camera previews of the last one were asked at
+/// is forgotten with the rest.
+#[test]
+fn another_library_forgets_the_embedded_thumbnail_sizes() {
+    let p = photo();
+    let mut r = Renderer::default();
+    r.remember_embedded_thumb(&p, 128, 77, 10);
+    r.forget_all();
+    assert!(r.embedded_thumbs.is_empty());
 }
 
 /// Issue #2682: writes to other photos in the background (faces found, metadata read) moved
@@ -390,6 +418,45 @@ fn a_failed_thumbnail_is_retried_only_when_its_photo_changes() {
     catalog.apply(Op::SetRating { id: other, rating: 1 }).unwrap();
     r.follow_catalog(&catalog, &files);
     assert!(r.request_needed(slot, 77, 10), "a missing file is tried again");
+}
+
+/// A quick thumbnail that answered "online only" is asked for again when a library change touches its photo, not
+/// only the regular thumbnail slot; another photo's change leaves it.
+#[test]
+fn a_library_change_asks_again_for_an_online_only_quick_thumbnail() {
+    let mut catalog = Catalog::default();
+    let p = photo();
+    let other = PhotoId(2);
+    catalog.apply(Op::AddPhoto { photo: Box::new((*p).clone()) }).unwrap();
+    let other_photo = Photo::new(other, Source::File { path: "other.jpg".into() }, "other.jpg", "JPEG", 60, 40, "2026-01-01");
+    catalog.apply(Op::AddPhoto { photo: Box::new(other_photo) }).unwrap();
+    // the files are there (a missing file is tried at every change)
+    let mut files = lightcraft_engine::availability::Availability::default();
+    files.set_probe(Arc::new(|_| true));
+    let slot = Slot::ThumbQuick(p.id);
+    let mut r = Renderer::default();
+    r.follow_catalog(&catalog, &files);
+    r.failed.insert(slot, (77, lightcraft_engine::media::ONLINE_ONLY.into(), r.catalog_rev, p.id));
+    r.quick_tried.insert(slot, 77);
+    catalog.apply(Op::SetRating { id: other, rating: 3 }).unwrap();
+    r.follow_catalog(&catalog, &files);
+    assert!(r.quick_tried.contains_key(&slot), "another photo's change retries nothing");
+    catalog.apply(Op::SetRating { id: p.id, rating: 2 }).unwrap();
+    r.follow_catalog(&catalog, &files);
+    assert!(!r.quick_tried.contains_key(&slot), "its own photo changed");
+    assert!(r.failed.contains_key(&slot), "the cloud stays until the new answer");
+}
+
+/// Cells of unedited raws request only the quick thumbnail, so retrying a regular thumbnail's online-only answer
+/// also frees the quick one to be asked for again.
+#[test]
+fn retrying_online_only_also_frees_the_quick_thumbnail() {
+    let mut r = Renderer::default();
+    let id = PhotoId(1);
+    r.failed.insert(Slot::Thumb(id), (7, lightcraft_engine::media::ONLINE_ONLY.into(), r.catalog_rev, id));
+    r.quick_tried.insert(Slot::ThumbQuick(id), 7);
+    r.retry_online_only(Some(id));
+    assert!(!r.quick_tried.contains_key(&Slot::ThumbQuick(id)));
 }
 
 #[test]
@@ -469,12 +536,28 @@ fn request(app: &mut crate::LightcraftApp) {
     crate::panels::grid::request_thumb(app, PhotoId(1), 256, 10);
 }
 
-/// Draws GPU-resident renders under one fixed id, and reads them back from the test's device.
+/// What a [`TestScreen`] was asked to show: (the id to update, the sampling).
 #[cfg(not(target_arch = "wasm32"))]
-struct TestScreen(lightcraft_engine::gpu::wgpu::Device, lightcraft_engine::gpu::wgpu::Queue, std::sync::Arc<std::sync::Mutex<Vec<egui::TextureId>>>);
+type Shown = std::sync::Arc<std::sync::Mutex<Vec<(Option<egui::TextureId>, egui::TextureOptions)>>>;
+
+/// Draws GPU-resident renders under one fixed id, and reads them back from the test's device;
+/// records the ids it frees and each `show` call.
+#[cfg(not(target_arch = "wasm32"))]
+struct TestScreen(
+    lightcraft_engine::gpu::wgpu::Device,
+    lightcraft_engine::gpu::wgpu::Queue,
+    std::sync::Arc<std::sync::Mutex<Vec<egui::TextureId>>>,
+    Shown,
+);
 #[cfg(not(target_arch = "wasm32"))]
 impl ScreenTextures for TestScreen {
-    fn show(&mut self, _: &lightcraft_engine::media::ScreenFrame, _: Option<egui::TextureId>) -> Option<egui::TextureId> {
+    fn show(
+        &mut self,
+        _: &lightcraft_engine::media::ScreenFrame,
+        id: Option<egui::TextureId>,
+        options: egui::TextureOptions,
+    ) -> Option<egui::TextureId> {
+        self.3.lock().unwrap().push((id, options));
         Some(egui::TextureId::User(7))
     }
     fn free(&mut self, id: egui::TextureId) {
@@ -490,22 +573,45 @@ impl ScreenTextures for TestScreen {
 /// from the GPU has its pixels. Before, a mid-drag `ui.screenshot {"headless": true}` showed the
 /// photo as a white rectangle: the GPU-resident draft left no CPU copy (review of PR #1065).
 /// The test fixture with a small GPU texture (5 × 3 known texels) and a [`TestScreen`] that
-/// records the ids it frees; `None` without a GPU adapter.
+/// records the ids it frees; `Err` (why the test is skipped) without a GPU adapter, or when the
+/// process is ending.
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::type_complexity)]
 fn gpu_drawn_fixture(
     freed: std::sync::Arc<std::sync::Mutex<Vec<egui::TextureId>>>,
-) -> Option<(crate::LightcraftApp, std::rc::Rc<std::cell::RefCell<Work>>, egui::Context, lightcraft_engine::media::ScreenFrame)> {
+    shown: Shown,
+) -> Result<(crate::LightcraftApp, std::rc::Rc<std::cell::RefCell<Work>>, egui::Context, lightcraft_engine::media::ScreenFrame), &'static str> {
     use lightcraft_engine::gpu::wgpu;
-    let device = (|| {
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = lightcraft_engine::gpu::backend::window_backends();
-        desc.backend_options = lightcraft_engine::gpu::backend::backend_options();
-        let instance = wgpu::Instance::new(desc);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("test window"), ..Default::default() })).ok()
-    })();
-    let (device, queue) = device?;
+    // The render device (created if need be, also while another test has turned GPU rendering
+    // off), or, only when no render device can exist in this process (the environment switches the
+    // GPU off, or creating it failed), one device of our own for the whole process, never dropped.
+    // A Vulkan instance created while other tests render on the render device on other threads
+    // crashed Vulkan loaders before 1.4.345 with SIGSEGV (Vulkan-Loader#1863:
+    // `vkEnumeratePhysicalDevices` unloads drivers that another thread's device call is walking).
+    static OWN: std::sync::OnceLock<Option<(wgpu::Device, wgpu::Queue)>> = std::sync::OnceLock::new();
+    let (device, queue) = match lightcraft_gpu::shared_device() {
+        Some(shared) => shared,
+        // (`gpu::begin_shutdown`: a device of our own would be created during teardown)
+        None if lightcraft_gpu::shutting_down() => return Err("the process is ending: no device is created any more"),
+        None => OWN
+            .get_or_init(|| {
+                let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+                desc.backends = lightcraft_engine::gpu::backend::window_backends();
+                desc.backend_options = lightcraft_engine::gpu::backend::backend_options();
+                let instance = wgpu::Instance::new(desc);
+                let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("test window"), ..Default::default() })).ok()
+            })
+            .clone()
+            .ok_or("no GPU adapter")?,
+    };
+    // (an error outside a scope on the render device stops GPU rendering for every test in the
+    // process: this one's are caught here, on this thread)
+    let scopes = [
+        device.push_error_scope(wgpu::ErrorFilter::Validation),
+        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory),
+        device.push_error_scope(wgpu::ErrorFilter::Internal),
+    ];
     let (w, h) = (5usize, 3usize);
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
@@ -524,9 +630,14 @@ fn gpu_drawn_fixture(
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w as u32 * 4), rows_per_image: Some(h as u32) },
         wgpu::Extent3d { width: w as u32, height: h as u32, depth_or_array_layers: 1 },
     );
+    for scope in scopes.into_iter().rev() {
+        if let Some(e) = pollster::block_on(scope.pop()) {
+            panic!("the test texture: {e}");
+        }
+    }
     let (mut app, work, ctx) = fixture();
-    app.renderer.set_screen_textures(Box::new(TestScreen(device, queue, freed)));
-    Some((app, work, ctx, lightcraft_engine::media::ScreenFrame { texture, width: w, height: h }))
+    app.renderer.set_screen_textures(Box::new(TestScreen(device, queue, freed, shown)));
+    Ok((app, work, ctx, lightcraft_engine::media::ScreenFrame { texture, width: w, height: h }))
 }
 
 /// A headless screenshot (driven by the control channel: `keep_pixels`) of a view drawn straight
@@ -535,9 +646,12 @@ fn gpu_drawn_fixture(
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_headless_screenshot_reads_back_a_view_drawn_from_the_gpu() {
-    let Some((mut app, work, ctx, frame)) = gpu_drawn_fixture(Default::default()) else {
-        lightcraft_testkit::skip!(Gpu, "no GPU adapter");
-        return;
+    let (mut app, work, ctx, frame) = match gpu_drawn_fixture(Default::default(), Default::default()) {
+        Ok(fixture) => fixture,
+        Err(why) => {
+            lightcraft_testkit::skip!(Gpu, "{why}");
+            return;
+        }
     };
     let (w, h) = (frame.width, frame.height);
     assert!(app.renderer.keep_pixels);
@@ -563,9 +677,12 @@ fn a_headless_screenshot_reads_back_a_view_drawn_from_the_gpu() {
 #[test]
 fn releasing_a_slot_frees_its_gpu_texture() {
     let freed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let Some((mut app, work, ctx, frame)) = gpu_drawn_fixture(freed.clone()) else {
-        lightcraft_testkit::skip!(Gpu, "no GPU adapter");
-        return;
+    let (mut app, work, ctx, frame) = match gpu_drawn_fixture(freed.clone(), Default::default()) {
+        Ok(fixture) => fixture,
+        Err(why) => {
+            lightcraft_testkit::skip!(Gpu, "{why}");
+            return;
+        }
     };
     let job = app.session.render_job(PhotoId(1), 64, 64, false, true).unwrap().draft();
     app.renderer.request(Slot::Main, job, 100);
@@ -578,6 +695,52 @@ fn releasing_a_slot_frees_its_gpu_texture() {
     app.renderer.release(Slot::Main);
     assert_eq!(*freed.lock().unwrap(), vec![egui::TextureId::User(7)], "the window's texture is freed");
     assert!(app.renderer.natives.is_empty() && app.renderer.native_frames.is_empty());
+}
+
+/// #2643 on the GPU path (the desktop default since #1065): a native-resolution render that stays
+/// on the GPU reaches the host with nearest magnification past 100 %, and the same texture is
+/// registered again with the linear sampler when the zoom goes back to Fit, without a new render.
+/// Before, the host got no sampling choice and drew every GPU-resident view linear.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_gpu_drawn_native_render_reaches_the_host_with_nearest_magnification() {
+    let shown: Shown = Default::default();
+    let (mut app, work, ctx, frame) = match gpu_drawn_fixture(Default::default(), shown.clone()) {
+        Ok(fixture) => fixture,
+        Err(why) => {
+            lightcraft_testkit::skip!(Gpu, "{why}");
+            return;
+        }
+    };
+    let (w, h) = (frame.width, frame.height);
+    app.renderer.set_texture_zoom(Slot::Main, crate::state::Zoom::Percent(400.0));
+    let mut job = app.session.render_job(PhotoId(1), w, w, false, true).unwrap().draft();
+    let source = lightcraft_engine::media::DecodedSource::new(Arc::new(lightcraft_raster::Rgb32f::new(w, h)), None);
+    job.source = lightcraft_engine::media::SourceRef::Loaded(Box::new(source));
+    job.level = lightcraft_engine::SourceLevel::Full;
+    job.info = Default::default();
+    app.renderer.request(Slot::Main, job, 100);
+    let (slot, job) = take_job(&work);
+    let mut result = job.run();
+    // as the GPU path hands it back: the histogram and an empty image, the pixels in `frame`
+    result.rendered.as_mut().unwrap().image = lightcraft_raster::Rgba8 { width: 0, height: 0, data: Vec::new() };
+    result.frame = Some(frame);
+    finish(&mut app, &work, &ctx, slot, result);
+    let t = app.renderer.textures.get(&Slot::Main).unwrap();
+    assert_eq!(t.id(), egui::TextureId::User(7), "drawn from the GPU");
+    assert!(t.full_res, "a native-resolution render, sized by its frame");
+    let nearest = egui::TextureOptions { magnification: egui::TextureFilter::Nearest, ..egui::TextureOptions::LINEAR };
+    assert_eq!(*shown.lock().unwrap(), vec![(None, nearest)], "registered with nearest magnification");
+    app.renderer.set_texture_zoom(Slot::Main, crate::state::Zoom::Fit);
+    assert_eq!(shown.lock().unwrap().last(), Some(&(Some(egui::TextureId::User(7)), egui::TextureOptions::LINEAR)), "Fit: linear again");
+    // another zoom that stays linear registers nothing new
+    app.renderer.set_texture_zoom(Slot::Main, crate::state::Zoom::Percent(50.0));
+    assert_eq!(shown.lock().unwrap().len(), 2);
+    let cpu = app.renderer.cpu_textures();
+    assert_eq!(cpu[&egui::TextureId::User(7)].magnification, egui::TextureFilter::Linear);
+    app.renderer.set_texture_zoom(Slot::Main, crate::state::Zoom::Percent(200.0));
+    assert_eq!(shown.lock().unwrap().last(), Some(&(Some(egui::TextureId::User(7)), nearest)), "past 100 % again: nearest");
+    assert_eq!(app.renderer.cpu_textures()[&egui::TextureId::User(7)].magnification, egui::TextureFilter::Nearest);
 }
 
 fn relink_destination() -> std::path::PathBuf {
@@ -1655,8 +1818,8 @@ fn curve_input_native_worker_keeps_request_identity_through_failure_and_recovery
     assert!(app.renderer.pool.wait(timeout));
     app.renderer.poll(&ctx, &mut app.session);
     let message = app.renderer.failure_messages.last().unwrap();
-    assert!(message.contains(replacement.to_str().unwrap()), "{message}");
-    assert!(!message.contains(later.to_str().unwrap()), "the catalog changed after submission: {message}");
+    assert!(message.contains(&format!("{:?}", replacement.to_str().unwrap())), "{message}");
+    assert!(!message.contains(&format!("{:?}", later.to_str().unwrap())), "the catalog changed after submission: {message}");
     assert!(!app.renderer.requests.contains_key(&slot));
     assert!(!app.renderer.is_pending(slot));
     app.session.media.file_loader =
@@ -1717,7 +1880,7 @@ fn curve_input_relink_retries_current_file_with_retained_content_hash() {
     app.renderer.poll(&ctx, &mut app.session);
     assert_eq!(paths.recv_timeout(timeout).unwrap(), original.to_str().unwrap());
     assert!(app.renderer.failure_of(slot, id).is_some());
-    assert!(app.renderer.failure_messages.last().unwrap().contains(original.to_str().unwrap()));
+    assert!(app.renderer.failure_messages.last().unwrap().contains(&format!("{:?}", original.to_str().unwrap())));
     assert!(app.renderer.curve_histogram.is_none());
 
     app.session.execute("photo.relink", &serde_json::json!({"id": id.0, "path": replacement})).unwrap();
@@ -2171,4 +2334,317 @@ fn stepping_fast_drops_the_queued_before_render() {
     for slot in [Slot::Main, Slot::Before, Slot::Region, Slot::RegionBefore] {
         assert!(!app.renderer.is_pending(slot), "{slot:?} still queued");
     }
+}
+
+#[test]
+fn fractional_native_crops_use_nearest_only_at_the_native_render_size() {
+    let (mut app, _, _) = fixture();
+    for (w, h, native) in [(125, 100, (101, 81)), (100, 125, (81, 101))] {
+        let mut settings = lightcraft_develop::DevelopSettings::default();
+        settings.crop.geometry.rect = lightcraft_geom::Rect::new(0.0, 0.0, 0.8049, 0.8049);
+        let frame = lightcraft_pipeline::geometry::Frame::new(w, h, &settings, true);
+        let (nw, nh) = frame.native_size();
+        assert!((nw.min(nh) - 80.49).abs() < 1e-9);
+        assert!((nw.max(nh) - 100.6125).abs() < 1e-9);
+        for edge in [100, 101, 102] {
+            let dims = if w > h { (edge, (edge as f32 / 1.25).round() as usize) } else { ((edge as f32 / 1.25).round() as usize, edge) };
+            assert_eq!(frame.fit(dims.0, dims.1), dims);
+            for window in [None, Some(lightcraft_pipeline::PixelWindow { x: 2, y: 3, w: 10, h: 9 })] {
+                let mut job = app.session.render_job(PhotoId(1), dims.0, dims.1, false, true).unwrap();
+                job.source = lightcraft_engine::media::SourceRef::Loaded(Box::new(lightcraft_engine::media::DecodedSource::new(
+                    Arc::new(lightcraft_raster::Rgb32f::new(w, h)),
+                    Some(Default::default()),
+                )));
+                job.settings = Arc::new(settings.clone());
+                job.level = lightcraft_engine::SourceLevel::Full;
+                job.info = lightcraft_pipeline::SourceInfo { native_long: Some(w.max(h)), ..Default::default() };
+                job.request.window = window;
+                let sampling = PhotoSampling::new(&job);
+                let result = job.run();
+                let image = &result.rendered.as_ref().unwrap().image;
+                let expected = window.map_or(dims, |win| (win.w, win.h));
+                assert_eq!((image.width, image.height), expected);
+                assert_eq!(sampling.full_res(&result), dims == native, "source {w}x{h}, request {dims:?}, window {window:?}");
+            }
+        }
+    }
+}
+
+// Stand-ins and reduced renders stay smooth, even when replacing native pixels in the same slot.
+#[test]
+fn only_native_photo_pixels_use_nearest_magnification() {
+    let (mut app, work, ctx) = fixture();
+    for level in [lightcraft_engine::SourceLevel::Thumb, lightcraft_engine::SourceLevel::Preview, lightcraft_engine::SourceLevel::Full] {
+        for native_long in [None, Some(8), Some(16)] {
+            for slot in
+                [Slot::Main, Slot::Before, Slot::Region, Slot::RegionBefore, Slot::Hover, Slot::Compare(0), Slot::CompareRegion(0), Slot::Second]
+            {
+                for (edge, window, display_fit, proxy, quick, nearest) in [
+                    (8, None, None, false, None, true),
+                    (4, None, None, false, None, false),
+                    (8, Some(lightcraft_pipeline::PixelWindow { x: 2, y: 2, w: 3, h: 3 }), None, false, None, true),
+                    (4, Some(lightcraft_pipeline::PixelWindow { x: 0, y: 0, w: 3, h: 3 }), None, false, None, false),
+                    (8, None, Some((4, 4)), false, None, false),
+                    (8, None, None, true, None, false),
+                    (8, None, None, false, Some(QuickSource::Cached), false),
+                ] {
+                    let mut job = app.session.render_job(PhotoId(1), edge, edge, false, true).unwrap();
+                    // Decoder facts must retain the catalog's original size, including when a cached
+                    // source was reduced before this job requested an otherwise 1:1 render.
+                    let mut source =
+                        lightcraft_engine::media::DecodedSource::new(Arc::new(lightcraft_raster::Rgb32f::new(8, 8)), Some(Default::default()));
+                    source.from_proxy = proxy;
+                    job.source = lightcraft_engine::media::SourceRef::Loaded(Box::new(source));
+                    job.level = level;
+                    job.info = lightcraft_pipeline::SourceInfo { native_long, ..Default::default() };
+                    job.request.window = window;
+                    job.display_fit = display_fit;
+                    job.key = lightcraft_preview::next_tick();
+                    app.renderer.set_texture_zoom(slot, crate::state::Zoom::Percent(200.0));
+                    app.renderer.request(slot, job, 100);
+                    let (_, job) = take_job(&work);
+                    let mut result = job.run();
+                    result.quick = quick;
+                    finish(&mut app, &work, &ctx, slot, result);
+                    let t = &app.renderer.textures[&slot];
+                    let nearest = nearest && native_long != Some(16) && (level == lightcraft_engine::SourceLevel::Full || native_long == Some(8));
+                    assert_eq!(
+                        t.full_res, nearest,
+                        "{slot:?}, {level:?}, native {native_long:?}, edge {edge}, window {window:?}, display fit {display_fit:?}, proxy {proxy}, quick {quick:?}"
+                    );
+                    let mut delta = ctx.tex_manager().write().take_delta();
+                    let options = delta.set.get(&t.tex.id()).and_then(|updates| updates.last()).unwrap().options;
+                    delta.clear();
+                    assert_eq!(options.magnification, if nearest { egui::TextureFilter::Nearest } else { egui::TextureFilter::Linear });
+                    assert_eq!(options.minification, egui::TextureFilter::Linear);
+                    let cpu = app.renderer.cpu_textures();
+                    assert_eq!(cpu[&t.tex.id()].magnification, options.magnification);
+                }
+            }
+        }
+    }
+}
+
+// The curve diagnostic is a histogram-only slot: even when its render is native-size it makes no
+// texture, and it must not change the sampler of the photo view beside it.
+#[test]
+fn a_native_size_curve_histogram_leaves_the_photo_views_sampler_alone() {
+    use lightcraft_engine::pipeline::curve_input::CurveInput;
+    let (mut app, work, ctx) = fixture();
+    let native_job = |app: &mut crate::LightcraftApp| {
+        let mut job = app.session.render_job(PhotoId(1), 8, 8, false, true).unwrap();
+        job.source = lightcraft_engine::media::SourceRef::Loaded(Box::new(lightcraft_engine::media::DecodedSource::new(
+            Arc::new(lightcraft_raster::Rgb32f::new(8, 8)),
+            Some(Default::default()),
+        )));
+        job.level = lightcraft_engine::SourceLevel::Full;
+        job.info = lightcraft_pipeline::SourceInfo { native_long: Some(8), ..Default::default() };
+        job.key = lightcraft_preview::next_tick();
+        job
+    };
+    app.renderer.set_texture_zoom(Slot::Main, crate::state::Zoom::Percent(200.0));
+    let job = native_job(&mut app);
+    app.renderer.request(Slot::Main, job, 100);
+    let (_, job) = take_job(&work);
+    finish(&mut app, &work, &ctx, Slot::Main, job.run());
+    assert!(app.renderer.textures[&Slot::Main].full_res);
+    let main_id = app.renderer.textures[&Slot::Main].tex.id();
+    let main_key = app.renderer.textures[&Slot::Main].key;
+    ctx.tex_manager().write().take_delta().clear();
+
+    let job = native_job(&mut app).with_curve_input(CurveInput::Master);
+    let key = job.key;
+    app.renderer.request(Slot::CurveHistogram, job, 90);
+    let (_, job) = take_job(&work);
+    finish(&mut app, &work, &ctx, Slot::CurveHistogram, job.run());
+
+    assert_eq!(app.renderer.curve_histogram.as_ref().map(|h| h.1), Some(key), "the diagnostic keeps its result");
+    assert!(!app.renderer.textures.contains_key(&Slot::CurveHistogram), "a histogram-only slot shows no texture");
+    let main = &app.renderer.textures[&Slot::Main];
+    assert_eq!((main.key, main.full_res), (main_key, true), "the photo view is untouched");
+    let delta = ctx.tex_manager().write().take_delta();
+    assert!(!delta.set.contains_key(&main_id), "the photo view's texture and sampler were not rewritten");
+    assert_eq!(app.renderer.cpu_textures()[&main_id].magnification, egui::TextureFilter::Nearest);
+}
+
+/// A small original can fill its Thumb cache entry without reduction, but a scaled grid or
+/// filmstrip still needs smooth magnification. Check texture creation and same-slot updates,
+/// including the CPU mirrors used by the software painter.
+#[test]
+fn thumbnail_slots_stay_linear_for_native_small_originals() {
+    for slot in [Slot::Thumb(PhotoId(1)), Slot::ThumbQuick(PhotoId(1)), Slot::Preview, Slot::Variant(1), Slot::Import(0), Slot::SlidePreview] {
+        let (mut app, work, ctx) = fixture();
+        for _ in 0..2 {
+            let mut job = app.session.render_job(PhotoId(1), 512, 512, false, true).unwrap();
+            job.source = lightcraft_engine::media::SourceRef::Loaded(Box::new(lightcraft_engine::media::DecodedSource::new(
+                Arc::new(lightcraft_raster::Rgb32f::new(512, 512)),
+                Some(Default::default()),
+            )));
+            job.level = lightcraft_engine::SourceLevel::Thumb;
+            job.info = lightcraft_pipeline::SourceInfo { native_long: Some(512), ..Default::default() };
+            job.key = lightcraft_preview::next_tick();
+            app.renderer.request(slot, job, 100);
+            let (_, job) = take_job(&work);
+            finish(&mut app, &work, &ctx, slot, job.run());
+            let t = &app.renderer.textures[&slot];
+            assert!(t.full_res, "the 512px original really is native in {slot:?}");
+            let mut delta = ctx.tex_manager().write().take_delta();
+            let options = delta.set.get(&t.tex.id()).and_then(|updates| updates.last()).unwrap().options;
+            delta.clear();
+            assert_eq!(options, egui::TextureOptions::LINEAR, "GPU thumbnail {slot:?}");
+            let cpu = app.renderer.cpu_textures();
+            assert_eq!(cpu[&t.tex.id()].magnification, egui::TextureFilter::Linear, "CPU thumbnail {slot:?}");
+            assert_eq!(cpu[&t.tex.id()].minification, egui::TextureFilter::Linear);
+        }
+    }
+}
+
+#[test]
+fn native_small_main_stays_linear_in_fit() {
+    let (mut app, work, ctx) = fixture();
+    let mut job = app.session.render_job(PhotoId(1), 512, 512, false, true).unwrap();
+    job.source = lightcraft_engine::media::SourceRef::Loaded(Box::new(lightcraft_engine::media::DecodedSource::new(
+        Arc::new(lightcraft_raster::Rgb32f::new(512, 512)),
+        Some(Default::default()),
+    )));
+    job.level = lightcraft_engine::SourceLevel::Full;
+    job.info = lightcraft_pipeline::SourceInfo { native_long: Some(512), ..Default::default() };
+    app.renderer.request(Slot::Main, job, 100);
+    let (_, job) = take_job(&work);
+    finish(&mut app, &work, &ctx, Slot::Main, job.run());
+    let t = &app.renderer.textures[&Slot::Main];
+    assert!(t.full_res);
+    let mut delta = ctx.tex_manager().write().take_delta();
+    let options = delta.set[&t.tex.id()].last().unwrap().options;
+    delta.clear();
+    assert_eq!(options, egui::TextureOptions::LINEAR, "native small Main in Fit");
+    let id = t.tex.id();
+    let key = t.key;
+    let pixels = t.pixels.clone().unwrap();
+    assert_eq!(app.renderer.cpu_textures()[&id].magnification, egui::TextureFilter::Linear);
+    // No render finishes during these switches: exercise the retained SizeHold texture.
+    for (zoom, filter, changed) in [
+        (crate::state::Zoom::Percent(200.0), egui::TextureFilter::Nearest, true),
+        (crate::state::Zoom::Percent(400.0), egui::TextureFilter::Nearest, false),
+        (crate::state::Zoom::Fit, egui::TextureFilter::Linear, true),
+        (crate::state::Zoom::Fill, egui::TextureFilter::Linear, false),
+        (crate::state::Zoom::Percent(100.0), egui::TextureFilter::Linear, false),
+        (crate::state::Zoom::Percent(200.0), egui::TextureFilter::Nearest, true),
+        (crate::state::Zoom::Percent(50.0), egui::TextureFilter::Linear, true),
+    ] {
+        app.renderer.set_texture_zoom(Slot::Main, zoom);
+        let t = &app.renderer.textures[&Slot::Main];
+        assert_eq!(t.tex.id(), id);
+        assert_eq!(t.tex.size(), [512, 512]);
+        assert_eq!(t.key, key);
+        assert!(Arc::ptr_eq(t.pixels.as_ref().unwrap(), &pixels));
+        let mut delta = ctx.tex_manager().write().take_delta();
+        if changed {
+            let updates = &delta.set[&id];
+            assert_eq!(updates.len(), 1);
+            let update = &updates[0];
+            assert_eq!(update.pos, Some([0, 0]));
+            assert_eq!(update.image.size(), [1, 1], "never re-upload the whole texture");
+            assert_eq!(update.options.magnification, filter);
+            assert_eq!(update.options.minification, egui::TextureFilter::Linear);
+            let egui::ImageData::Color(image) = &update.image;
+            assert_eq!(image.pixels, vec![pixels.pixels[0]], "rewrite the same texel");
+        } else {
+            assert!(delta.set.is_empty(), "unchanged filtering must not upload anything");
+        }
+        delta.clear();
+        let cpu = app.renderer.cpu_textures();
+        assert!(app.renderer.main_for_fit(PhotoId(1), [256.0, 256.0]).is_some(), "minifying Main is safe in either zoom mode");
+        assert_eq!(app.renderer.main_for_fit(PhotoId(1), [768.0, 768.0]).is_some(), filter == egui::TextureFilter::Linear);
+        assert!(app.renderer.main_for_fit(PhotoId(2), [256.0, 256.0]).is_none());
+        assert_eq!(cpu[&id].magnification, filter);
+        assert_eq!(cpu[&id].minification, egui::TextureFilter::Linear);
+    }
+    // The normal GPU path does not retain the full CPU image.
+    app.renderer.textures.get_mut(&Slot::Main).unwrap().pixels = None;
+    app.renderer.set_texture_zoom(Slot::Main, crate::state::Zoom::Percent(200.0));
+    let mut delta = ctx.tex_manager().write().take_delta();
+    assert_eq!(delta.set[&id].last().unwrap().options.magnification, egui::TextureFilter::Nearest);
+    delta.clear();
+}
+
+/// A cell that failed only because its original is online only is asked again after a build of previews (which fills
+/// the thumbnail cache without touching the catalog); a cell that failed for another reason is not.
+#[test]
+fn only_an_online_only_failure_is_asked_again() {
+    let mut r = Renderer::default();
+    let (cloud, broken) = (Slot::Thumb(PhotoId(1)), Slot::Thumb(PhotoId(2)));
+    r.failed.insert(cloud, (7, lightcraft_engine::media::ONLINE_ONLY.into(), r.catalog_rev, PhotoId(1)));
+    r.failed.insert(broken, (8, "bad header".into(), r.catalog_rev, PhotoId(2)));
+    r.quick_tried.insert(cloud, 7);
+    assert!(!r.request_needed(cloud, 7, 5));
+    r.retry_online_only(None);
+    assert!(r.request_needed(cloud, 7, 5), "asked again");
+    assert!(!r.quick_tried.contains_key(&cloud));
+    assert!(!r.request_needed(broken, 8, 5), "a real failure stays");
+}
+
+/// Opening a photo downloads it, so only that photo's online-only cell is asked again, not every other one's.
+#[test]
+fn opening_a_photo_asks_again_for_its_own_online_only_cell_only() {
+    let mut r = Renderer::default();
+    let (opened, other) = (Slot::Thumb(PhotoId(1)), Slot::Thumb(PhotoId(2)));
+    for (slot, id) in [(opened, 1), (other, 2)] {
+        r.failed.insert(slot, (7, lightcraft_engine::media::ONLINE_ONLY.into(), r.catalog_rev, PhotoId(id)));
+    }
+    r.retry_online_only(Some(PhotoId(1)));
+    assert!(r.request_needed(opened, 7, 5), "asked again");
+    assert!(!r.request_needed(other, 7, 5), "another photo's cell stays");
+}
+
+/// A quick thumbnail's online-only answer still in flight when its photo opens (and downloads it) is stale, even
+/// though no failure was remembered yet to retry; another photo's answer is not.
+#[test]
+fn a_late_online_only_answer_before_the_photo_opened_is_stale() {
+    let mut r = Renderer::default();
+    let asked = lightcraft_preview::next_tick();
+    r.retry_online_only(Some(PhotoId(1)));
+    assert!(r.online_only_is_stale(PhotoId(1), asked), "asked before the photo opened");
+    assert!(!r.online_only_is_stale(PhotoId(2), asked), "another photo's request is unaffected");
+    assert!(!r.online_only_is_stale(PhotoId(1), lightcraft_preview::next_tick()), "asked after it opened");
+}
+
+/// A current online-only answer of the quick thumbnail shows the cloud even when the regular thumbnail's older
+/// error is still remembered.
+#[test]
+fn the_online_only_answer_wins_over_an_older_thumbnail_error() {
+    let mut r = Renderer::default();
+    let id = PhotoId(1);
+    r.failed.insert(Slot::Thumb(id), (6, "bad header".into(), r.catalog_rev, id));
+    r.failed.insert(Slot::ThumbQuick(id), (7, lightcraft_engine::media::ONLINE_ONLY.into(), r.catalog_rev, id));
+    assert_eq!(r.thumb_failure(id), Some(lightcraft_engine::media::ONLINE_ONLY));
+}
+
+/// An unedited raw is asked only for its quick thumbnail, so that is where "online only" is remembered: the cell still
+/// shows its cloud, while a quick thumbnail's other failure leaves the cell as it was.
+#[test]
+fn a_cell_shows_the_online_only_answer_of_its_quick_thumbnail() {
+    let mut r = Renderer::default();
+    let (cloud, broken) = (PhotoId(1), PhotoId(2));
+    r.failed.insert(Slot::ThumbQuick(cloud), (7, lightcraft_engine::media::ONLINE_ONLY.into(), r.catalog_rev, cloud));
+    r.failed.insert(Slot::ThumbQuick(broken), (8, "no quick preview".into(), r.catalog_rev, broken));
+    assert_eq!(r.thumb_failure(cloud), Some(lightcraft_engine::media::ONLINE_ONLY));
+    assert_eq!(r.thumb_failure(broken), None);
+}
+
+/// A regular thumbnail error that arrives after the quick thumbnail's online-only answer is the newer one (the
+/// original became local, then the render failed): the cell shows it, not the cloud.
+#[test]
+fn a_thumbnail_error_after_an_online_only_quick_answer_replaces_it() {
+    let (mut app, work, ctx) = fixture();
+    let id = PhotoId(1);
+    request(&mut app);
+    let (slot, job) = take_job(&work);
+    let catalog_rev = app.renderer.catalog_rev;
+    app.renderer.failed.insert(Slot::ThumbQuick(id), (7, lightcraft_engine::media::ONLINE_ONLY.into(), catalog_rev, id));
+    assert_eq!(app.renderer.thumb_failure(id), Some(lightcraft_engine::media::ONLINE_ONLY));
+    let mut result = job.run();
+    result.rendered = Err("bad header".into());
+    finish(&mut app, &work, &ctx, slot, result);
+    assert_eq!(app.renderer.thumb_failure(id), Some("bad header"));
 }
