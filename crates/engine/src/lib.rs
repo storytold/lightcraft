@@ -233,6 +233,9 @@ impl FolderMove {
 /// An in-progress slider drag / brush stroke: one undo step when it ends.
 #[derive(Clone, Debug)]
 pub struct Interaction {
+    /// Which interaction this is: each begun one gets a new number, so a client that holds one
+    /// can tell that another began over it ([`Session::interaction_serial`]).
+    pub serial: u64,
     pub label: String,
     pub photo: PhotoId,
     pub original: Arc<DevelopSettings>,
@@ -345,6 +348,8 @@ pub struct Session {
     /// Exact filesystem repairs from discarded history; catalog inverses stay discarded.
     pub(crate) pending_sidecar_repairs: Vec<rename::SidecarMove>,
     pub interaction: Option<Interaction>,
+    /// The number the last begun interaction was given ([`Interaction::serial`]).
+    interaction_serial: u64,
     /// Set by a command whose change must not rewrite the photo's XMP sidecar even with auto-write on
     /// (a catalog-only edit of data the sidecar writer does not emit); consumed when the command ends.
     pub(crate) skip_auto_write: bool,
@@ -607,6 +612,7 @@ impl Session {
             redo: Vec::new(),
             pending_sidecar_repairs: Vec::new(),
             interaction: None,
+            interaction_serial: 0,
             skip_auto_write: false,
             reload_tickets: Default::default(),
             unsaved_sidecars: Default::default(),
@@ -1467,7 +1473,9 @@ impl Session {
             return Vec::new();
         }
         let Some(old) = self.develop_of(id) else { return Vec::new() };
-        // (Remove Hot Pixels, omitted when off, is stated: switching it off is a change)
+        // (Remove Hot Pixels, omitted when off, and an identity channel mixer, omitted from stored
+        // JSON, are stated on both sides as `hdr` below: switching either back is a change the synced
+        // photos receive, not a key the delta silently drops)
         let mut old_json = old.to_json_for_merge();
         let mut new_json = new.to_json_for_merge();
         // False is omitted from stored profile JSON. Keep it explicit for this comparison so
@@ -1477,6 +1485,9 @@ impl Session {
         // Compare actual HDR leaves even when persisted defaults omit the whole HDR object.
         old_json["hdr"] = serde_json::json!(old.hdr);
         new_json["hdr"] = serde_json::json!(new.hdr);
+        // Lens Blur is compared as stored, defaults left out, as on main: to_json_for_merge states them for copying only (issue #5190)
+        old_json["lens_blur"] = serde_json::json!(old.lens_blur);
+        new_json["lens_blur"] = serde_json::json!(new.lens_blur);
         let Some(mut delta) = json_delta(&old_json, &new_json) else { return Vec::new() };
         if let Some(o) = delta.as_object_mut() {
             for k in ["spots", "red_eye", "version", "process"] {
@@ -1496,6 +1507,12 @@ impl Session {
                 if optics.is_empty() {
                     o.remove("optics");
                 }
+            }
+            // The channel mixer is one matrix, so it goes over whole. The delta is leaf-wise: a pick or
+            // a swap on the active photo would send only the coefficients that changed there, and a
+            // photo whose mixer was different would keep its others, a matrix neither photo had.
+            if o.contains_key("channel_mixer") {
+                o.insert("channel_mixer".into(), new_json["channel_mixer"].clone());
             }
             if o.is_empty() {
                 return Vec::new();
@@ -1613,8 +1630,18 @@ impl Session {
             self.apply_silent(Op::SetDevelop { id, settings: Arc::new(on), label: label.into(), edited: original_edited.clone() })?;
         }
         let original = self.develop_of(id).unwrap_or_default();
-        self.interaction = Some(Interaction { label: label.into(), photo: id, original, original_edited, crop_edited: false, superseded: None });
+        self.interaction_serial = self.interaction_serial.wrapping_add(1);
+        let serial = self.interaction_serial;
+        self.interaction =
+            Some(Interaction { serial, label: label.into(), photo: id, original, original_edited, crop_edited: false, superseded: None });
         Ok(())
+    }
+
+    /// The number of the running interaction, if there is one. Another `begin_interaction` over it
+    /// gives the new one a different number, so a client that began one and finds this changed (or
+    /// gone) no longer holds it.
+    pub fn interaction_serial(&self) -> Option<u64> {
+        self.interaction.as_ref().map(|i| i.serial)
     }
 
     /// Commit the interaction as one undo step (no-op if nothing changed).
