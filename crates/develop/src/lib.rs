@@ -39,10 +39,12 @@ impl DevelopSettings {
         serde_json::from_value(v.clone())
     }
 
-    /// [`Self::to_json`] with the defaults for Remove Hot Pixels, AI Denoise and AI Defringe
-    /// stated explicitly for copy / paste, presets and Auto Sync. A merge needs to see a
-    /// default value when copying it must clear the target's setting. The stored JSON leaves
-    /// these defaults out so existing settings keep their hashes.
+    /// [`Self::to_json`] with the defaults it leaves out stated explicitly, for JSON that is copied, merged, scaled
+    /// or compared key by key (copy / paste, presets, Auto Sync): Remove Hot Pixels, AI Denoise, AI Defringe, Lens
+    /// Blur, and the channel mixer when it is the identity. A merge needs to see a default value when copying it must
+    /// clear the target's setting, and a partial `channel_mixer` would otherwise zero the coefficients it doesn't name,
+    /// a mix returning to the identity would not sync, and a preset applied at an amount would not find its base value
+    /// (issue #2158). The stored JSON leaves these defaults out so existing settings keep their hashes.
     pub fn to_json_for_merge(&self) -> Value {
         let mut v = self.to_json();
         if let Some(detail) = v.get_mut("detail").and_then(Value::as_object_mut) {
@@ -58,6 +60,21 @@ impl DevelopSettings {
             optics.insert("ai_defringe".into(), Value::from(self.optics.ai_defringe));
             optics.insert("ai_defringe_on".into(), serde_json::json!(self.optics.ai_defringe_on));
         }
+        // Lens Blur leaves out its Boost, Transition, focus mask, brushes, fixed shape and focus area at their
+        // defaults: copying Lens Blur must bring those back to the source's values too
+        if let Some(lens_blur) = v.get_mut("lens_blur").and_then(Value::as_object_mut) {
+            let b = &self.lens_blur;
+            lens_blur.insert("boost".into(), Value::from(b.boost));
+            lens_blur.insert("transition".into(), Value::from(b.transition));
+            lens_blur.insert("focus_mask".into(), serde_json::json!(b.focus_mask));
+            lens_blur.insert("focus_strokes".into(), serde_json::json!(b.focus_strokes));
+            lens_blur.insert("blur_strokes".into(), serde_json::json!(b.blur_strokes));
+            lens_blur.insert("shape".into(), serde_json::json!(b.shape));
+            lens_blur.insert("area".into(), serde_json::json!(b.area));
+        }
+        if let (Some(o), Ok(m)) = (v.as_object_mut(), serde_json::to_value(self.channel_mixer)) {
+            o.entry("channel_mixer").or_insert(m);
+        }
         v
     }
 
@@ -72,9 +89,11 @@ impl DevelopSettings {
     /// Merge a partial JSON object into these settings (fields not mentioned are kept). A white balance that
     /// names no [`WbScale`] keeps the meaning it always had (`Legacy`), whatever scale these settings were on: a
     /// partial from before the scale existed, or one that never said, must not become Kelvin by landing on
-    /// Kelvin settings. Out-of-range values are brought back into range ([`DevelopSettings::keep_in_range`]).
+    /// Kelvin settings. The base states what stored JSON leaves out ([`Self::to_json_for_merge`]), so a partial
+    /// `channel_mixer` names single coefficients, not zero-filled rows. Out-of-range values are brought back
+    /// into range ([`DevelopSettings::keep_in_range`]).
     pub fn merged(&self, partial: &Value) -> Result<DevelopSettings, serde_json::Error> {
-        let mut v = self.to_json();
+        let mut v = self.to_json_for_merge();
         presets::deep_merge(&mut v, partial);
         // An exact model identity is a single choice; a partial must never retain the
         // previous model's SHA when the new identity has no SHA.
@@ -325,6 +344,49 @@ mod tests {
         assert_ne!(back.hash64(), DevelopSettings::default().hash64());
     }
 
+    /// Issue #2158: an untouched channel mixer adds nothing to the settings (so every saved edit and cached preview
+    /// keeps its JSON and hash), a touched one round-trips, and the section resets to the identity.
+    #[test]
+    fn channel_mixer_is_invisible_until_used() {
+        let s = DevelopSettings::default();
+        assert!(s.to_json().get("channel_mixer").is_none());
+        let mut m = s.clone();
+        assert!(controls::set(&mut m, "channelMixer.red.blue", 100.0));
+        assert!(controls::set(&mut m, "channelMixer.red.red", 0.0));
+        assert_eq!(controls::get(&m, "channelMixer.red.blue"), Some(100.0));
+        assert_eq!(m.to_json()["channel_mixer"]["red"], json!({"red": 0.0, "green": 0.0, "blue": 100.0}));
+        assert_eq!(DevelopSettings::from_json(&m.to_json()).unwrap(), m);
+        assert_ne!(m.hash64(), s.hash64());
+        assert!(!m.is_unedited());
+        // out of range clamps through the control spec
+        assert!(controls::set(&mut m, "channelMixer.green.red", 900.0));
+        assert_eq!(m.channel_mixer.green.red, 200.0);
+        m.reset_section(Section::ChannelMixer);
+        assert!(m.channel_mixer.is_identity());
+        assert_eq!(m.hash64(), s.hash64());
+        // settings saved before the mixer existed read as the identity
+        let old = json!({"version": SCHEMA_VERSION, "light": {"exposure": 0.5}});
+        assert!(DevelopSettings::from_json(&old).unwrap().channel_mixer.is_identity());
+    }
+
+    /// A partial `channel_mixer` merged onto identity settings names single coefficients: the ones it
+    /// doesn't mention keep the identity, because `to_json` leaves an identity mixer out and serde would
+    /// otherwise fill the missing `MixRow` fields with zero (issue #2158 review).
+    #[test]
+    fn merged_partial_channel_mixer_keeps_the_unmentioned_coefficients() {
+        let s = DevelopSettings::default();
+        let m = s.merged(&json!({"channel_mixer": {"red": {"blue": 100.0}}})).unwrap();
+        assert_eq!(m.channel_mixer.red, MixRow { red: 100.0, green: 0.0, blue: 100.0 }, "red keeps its own 100 %");
+        assert_eq!(m.channel_mixer.green, MixRow { green: 100.0, ..MixRow::default() });
+        assert_eq!(m.channel_mixer.blue, MixRow { blue: 100.0, ..MixRow::default() });
+        // the same partial over a stored mix keeps the stored coefficients it doesn't name
+        let mut mixed = s.clone();
+        controls::set(&mut mixed, "channelMixer.green.green", 50.0);
+        let m = mixed.merged(&json!({"channel_mixer": {"red": {"blue": 100.0}}})).unwrap();
+        assert_eq!(m.channel_mixer.red, MixRow { red: 100.0, green: 0.0, blue: 100.0 });
+        assert_eq!(m.channel_mixer.green, MixRow { green: 50.0, ..MixRow::default() });
+    }
+
     #[test]
     fn white_balance_scale_reads_absent_as_legacy_and_writes_only_kelvin() {
         // settings from before the scale existed: no field, `Legacy`, and written back without it
@@ -527,6 +589,23 @@ mod tests {
         let pasted = target.merged(&DevelopSettings::default().to_json_for_merge()).unwrap();
         assert_eq!((pasted.optics.ai_defringe, pasted.optics.ai_defringe_on), (0.0, None));
         assert!(!pasted.optics.ai_defringe_enabled());
+    }
+
+    #[test]
+    fn copying_lens_blur_brings_back_the_fields_left_out_at_their_defaults() {
+        let mut source = DevelopSettings::default();
+        source.lens_blur.enabled = true;
+        source.lens_blur.amount = 60.0;
+        let mut target = source.clone();
+        target.lens_blur.boost = 40.0;
+        target.lens_blur.transition = 90.0;
+        target.lens_blur.focus_mask = Some(3);
+        target.lens_blur.focus_strokes = vec![BrushStroke::default()];
+        target.lens_blur.blur_strokes = vec![BrushStroke::default()];
+        target.lens_blur.shape = FocusShape::Round;
+        target.lens_blur.area = Some(FocusArea { center: lightcraft_geom::Point::new(0.3, 0.4), rx: 0.1, ry: 0.1 });
+        let group = presets::extract_groups(&source, &[presets::SettingsGroup::LensBlur]);
+        assert_eq!(presets::apply_partial(&target, &group, 1.0).lens_blur, source.lens_blur);
     }
 
     #[test]

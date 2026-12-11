@@ -1800,6 +1800,39 @@ fn dng_gain_table_map_renders_when_asked() {
     assert!(!lightcraft_pipeline::local_tone::enabled(&jpeg, &s));
 }
 
+/// Import learns from the file's header alone whether a raw is an Apple ProRAW carrying its gain
+/// table map, which turns Camera local tone mapping on in its defaults (`Photo::camera_defaults`).
+/// Another DNG with a map keeps it off (rendering the map runs the scene-linear stage on the CPU).
+#[test]
+fn probing_a_dng_tells_whether_it_is_a_proraw_with_a_gain_table_map() {
+    use lightcraft_raw::gaintable::GainTableMap;
+    let plain = crate::tests_xmp::synthetic_dng_with(None, Default::default());
+    let mut raw = lightcraft_raw::decode(&plain).unwrap();
+    raw.color.profile.gain_table_map = Some(GainTableMap {
+        points_v: 1,
+        points_h: 1,
+        points_n: 1,
+        spacing_v: 1.0,
+        spacing_h: 1.0,
+        origin_v: 0.0,
+        origin_h: 0.0,
+        weights: [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0, 0.0],
+        gamma: 1.0,
+        gains: vec![2.0],
+    });
+    // each negative case differs from the ProRAW by one thing: the tone curve, or the camera's make
+    raw.metadata.make = Some("Apple".into());
+    let no_curve = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
+    raw.color.profile.tone_curve = Some(lightcraft_raw::profile::ToneCurve { points: vec![[0.0, 0.0], [0.5, 0.3], [1.0, 1.0]] });
+    let proraw = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
+    raw.metadata.make = Some("Example Camera".into());
+    let other_camera = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
+    assert!(probe_bytes("a.dng", &proraw).unwrap().proraw_local_tone, "Apple ProRAW");
+    assert!(!probe_bytes("b.dng", &other_camera).unwrap().proraw_local_tone, "another camera's DNG with a map");
+    assert!(!probe_bytes("c.dng", &no_curve).unwrap().proraw_local_tone, "Apple without the ProRAW tone curve");
+    assert!(!probe_bytes("d.dng", &plain).unwrap().proraw_local_tone, "no map");
+}
+
 #[test]
 fn unsupported_raw_falls_back_to_embedded_preview() {
     let b = cr3_with_preview(48, 32);
@@ -1845,6 +1878,7 @@ fn unsupported_raw_imports_as_preview_only_and_survives_reopen() {
     assert!(s.render_job(id, 48, 48, false, true).unwrap().run().rendered.is_ok());
     // agents see it
     let q = s.execute("catalog.query", &json!({"filter": {}})).unwrap();
+    assert_eq!(q["photos"][0]["path"], json!(path));
     assert_eq!(q["photos"][0]["previewOnly"], json!(why), "{q}");
     let i = s.execute("photo.inspect", &json!({"id": id.0})).unwrap();
     assert_eq!(i["preview_only"], json!(why), "{i}");
@@ -2260,4 +2294,15 @@ fn v5_extends_a_dng_tone_curve_past_white_in_stops() {
     assert_eq!(at(Process::V4, 1.0), 255.0, "V4 is frozen");
     let (white, beyond) = (at(Process::V5, 0.0), at(Process::V5, 1.0));
     assert!(beyond < 254.0 && beyond - white >= 3.0, "{white} then {beyond} a stop past the sensor's white");
+}
+
+/// `std::time::Instant::now()` panics on wasm32-unknown-unknown ("time not implemented on this platform"), and the
+/// web build develops every raw through these loaders: the hot-pixel timer in `load.rs` (on for newly imported raws)
+/// made raws fail there with `RuntimeError: unreachable`, after showing the camera preview. No CI job runs tests on
+/// wasm32, so this reads the sources instead.
+#[test]
+fn raw_loaders_read_the_clock_through_web_time() {
+    for (file, src) in [("load.rs", include_str!("load.rs")), ("preview.rs", include_str!("preview.rs"))] {
+        assert!(!src.contains("std::time::Instant"), "{file}: use web_time::Instant, std's panics on wasm32");
+    }
 }

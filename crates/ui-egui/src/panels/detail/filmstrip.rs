@@ -1,4 +1,4 @@
-use super::{Align2, Color32, LightcraftApp, PhotoId, Pos2, Rect, Sense, Slot, Stroke, StrokeKind, Tokens, host, json, pos2, register, vec2};
+use super::{Align2, Color32, LightcraftApp, PhotoId, Pos2, Rect, Sense, Stroke, StrokeKind, Tokens, host, json, pos2, register, vec2};
 
 /// Size of the Navigator mini map (points).
 const NAV_W: f32 = 180.0;
@@ -10,9 +10,10 @@ pub(super) fn navigator(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect
     if !app.ui.navigator || !zoomed || app.ui.fullscreen {
         return None;
     }
-    let tex = app.renderer.thumb(id).or_else(|| app.renderer.textures.get(&Slot::Main).filter(|t| t.photo == id));
     let aspect = img.width() / img.height().max(1.0);
     let (w, h) = if aspect >= 1.0 { (NAV_W, NAV_W / aspect) } else { (NAV_W * aspect, NAV_W) };
+    let ppp = ui.ctx().pixels_per_point();
+    let tex = app.renderer.thumb(id).or_else(|| app.renderer.main_for_fit(id, [w * ppp, h * ppp]));
     let frame = Rect::from_min_size(pos2(canvas.right() - w - 16.0, canvas.bottom() - h - 16.0), vec2(w, h));
     let p = ui.painter_at(canvas);
     p.rect_filled(frame.expand(5.0), 4.0, Color32::from_black_alpha(190));
@@ -48,14 +49,6 @@ pub(super) fn navigator(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect
 /// ellipsis. Counts characters, not bytes, so a CJK name is never cut inside a character (#266).
 pub(super) fn film_label(name: &str) -> String {
     if name.chars().nth(14).is_some() { format!("{}…", name.chars().take(13).collect::<String>()) } else { name.to_string() }
-}
-
-/// The cells `first..last` of a strip of `len` cells (`cell_w` wide) that the viewport `left..right`
-/// reaches, with 4 cells of margin on either side and one more for rounding.
-pub(super) fn visible_cells(left: f32, right: f32, cell_w: f32, len: usize) -> (usize, usize) {
-    let first = ((left / cell_w).floor() - 5.0).max(0.0) as usize;
-    let last = ((right / cell_w).ceil() + 5.0).max(0.0) as usize;
-    (first.min(len), last.min(len))
 }
 
 /// Draw the horizontal filmstrip in `r`: selectable thumbnail cells with names and format when
@@ -97,28 +90,28 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
             }
             let (area, _) = ui.allocate_exact_size(vec2(ids.len() as f32 * cell_w, r.height() - 16.0), Sense::hover());
             app.film_scroll = Some(vp.left());
-            // only the cells near the viewport are visited: a frame costs what the strip shows, not the view
-            let (first, last) = visible_cells(vp.left(), vp.right(), cell_w, ids.len());
-            if follow
-                && let Some(active) = active
-                && let Some(i) = app.look_ahead.position(&ids, visible_gen, active)
-            {
-                let local = Rect::from_min_size(pos2(i as f32 * cell_w, 0.0), vec2(cell_w, area.height()));
-                // centred when it is (partly) off screen; a click on a visible thumbnail leaves the strip alone
-                if !(local.left() >= vp.left() && local.right() <= vp.right()) {
-                    ui.scroll_to_rect(local.translate(vec2(area.left(), area.top())), Some(egui::Align::Center));
+            let cell = |i: usize| Rect::from_min_size(pos2(area.left() + i as f32 * cell_w, area.top()), vec2(cell_w, area.height()));
+            // the active photo's place from the look-ahead's cached index, not a search of the whole view
+            if follow && let Some(i) = active.and_then(|id| app.look_ahead.position(&ids, visible_gen, id)) {
+                let left = i as f32 * cell_w;
+                if left < vp.left() || left + cell_w > vp.right() {
+                    ui.scroll_to_rect(cell(i), Some(egui::Align::Center));
                 }
             }
-            for (k, id) in ids.get(first..last).unwrap_or(&[]).iter().enumerate() {
-                let i = first + k;
-                let cr = Rect::from_min_size(pos2(area.left() + i as f32 * cell_w, area.top()), vec2(cell_w, area.height()));
-                let local = Rect::from_min_size(pos2(i as f32 * cell_w, 0.0), cr.size());
-                if !local.intersects(vp.expand2(vec2(cell_w * 4.0, 0.0))) {
-                    continue;
-                }
+            let padded = vp.expand2(vec2(cell_w * 4.0, 0.0));
+            let start = ((padded.left() / cell_w).ceil() as usize).saturating_sub(1).min(ids.len());
+            let end = ((padded.right() / cell_w) as usize).saturating_add(1).min(ids.len());
+            for (i, id) in ids.iter().enumerate().take(end).skip(start) {
+                let cr = cell(i);
                 let resp = ui.interact(cr, egui::Id::unique(("film", id.0)), Sense::click_and_drag());
-                let failed = app.renderer.thumb(*id).is_none() && app.renderer.failure(Slot::Thumb(*id)).is_some();
-                crate::widgets::announce(&resp, film_spoken(app.session.catalog.photo(*id).map_or("", |p| p.file_name.as_str()), failed));
+                let failure = app.renderer.thumb(*id).is_none().then(|| app.renderer.thumb_failure(*id)).flatten();
+                let name = app.session.catalog.photo(*id).map_or("", |p| p.file_name.as_str());
+                let spoken = match failure {
+                    // not a failure: opening the photo downloads it
+                    Some(e) if crate::thumb::online_only(e) => film_spoken_online_only(name),
+                    other => film_spoken(name, other.is_some()),
+                };
+                crate::widgets::announce(&resp, spoken);
                 register(ui, format!("film:{}", id.0), cr);
                 let state = app.session.selection.state_of(*id);
                 let p = ui.painter();
@@ -153,7 +146,7 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
                         let ph = crate::thumb::placeholder_rect(img_area, crate::panels::grid::photo_aspect(Some(&*photo)));
                         crate::thumb::paint_placeholder(p, ph, &t);
                         crate::panels::grid::selection_ring(p, &t, ph, state);
-                        (ph, app.renderer.failure(crate::render::Slot::Thumb(*id)).map(str::to_owned))
+                        (ph, app.renderer.thumb_failure(*id).map(str::to_owned))
                     };
                     let stack = app.session.catalog.stack_of(*id).map(|st| (st.id, st.position(*id).unwrap_or(0)));
                     let overlay = crate::thumb::Thumb {
@@ -211,6 +204,12 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
     );
 }
 
+/// What a screen reader says for a filmstrip thumbnail whose original is online only (the cloud mark).
+pub(crate) fn film_spoken_online_only(file_name: &str) -> String {
+    let hint = crate::i18n::tr("Online only · no preview kept");
+    if file_name.is_empty() { hint.to_string() } else { format!("{file_name}, {hint}") }
+}
+
 /// What a screen reader says for a filmstrip thumbnail: the file, and why there is no picture
 /// when the thumbnail failed (the painted `!` has no name of its own). The name is empty when the
 /// catalog no longer has the photo (or its file name is blank); the reason then stands alone.
@@ -219,23 +218,5 @@ pub(crate) fn film_spoken(file_name: &str, failed: bool) -> String {
         (_, false) => file_name.to_string(),
         (true, true) => crate::i18n::tr("This photo can't be opened").to_string(),
         (false, true) => format!("{file_name}, {}", crate::i18n::tr("This photo can't be opened")),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::visible_cells;
-
-    /// A strip of millions of cells visits the few its viewport reaches (and a margin), wherever it is scrolled.
-    #[test]
-    fn only_the_cells_near_the_viewport_are_visited() {
-        let (first, last) = visible_cells(1_200_000.0, 1_201_600.0, 120.0, 2_000_000);
-        assert!(first <= 10_000 && last >= 10_013, "reaches the viewport: {first}..{last}");
-        assert!(last - first < 40, "{first}..{last}");
-        assert_eq!(visible_cells(0.0, 1600.0, 120.0, 3), (0, 3), "a short strip is all of it");
-        assert_eq!(visible_cells(0.0, 1600.0, 120.0, 0), (0, 0), "an empty one nothing");
-        let (first, last) = visible_cells(-50.0, 100.0, 120.0, 10);
-        assert_eq!(first, 0);
-        assert!(last >= 2);
     }
 }
