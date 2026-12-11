@@ -131,7 +131,7 @@ pub(super) fn framed_proxies<'a>(
     {
         return None;
     }
-    let mut reference = decoded.to_working();
+    let mut reference = decoded.into_working();
     if crop.width == 0 || crop.height == 0 || reference.width == 0 || reference.height == 0 {
         return None;
     }

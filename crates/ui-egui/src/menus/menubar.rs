@@ -64,6 +64,8 @@ pub fn native_menu_delivers(sc: &str) -> bool {
 
 /// Native label and accelerator for a menu row. A grid row may borrow the cycle key as a
 /// hint, but must not consume a modified key and turn cycling into direct grid selection.
+/// Delete Permanently borrows Delete's key the same way: as an accelerator it would bypass
+/// what egui checks before the key deletes anything.
 /// AppKit has no separate shortcut-hint column: borrowed native-owned keys are appended to
 /// the translated label instead, leaving their dispatch with egui. Ordinary G stays in the
 /// native key-equivalent column because AppKit never hands it to the menu.
@@ -75,7 +77,8 @@ pub fn native_item_presentation<'a>(
     shortcut: Option<&'a str>,
 ) -> (String, Option<&'a str>) {
     let label = display_item_label(id, params, label);
-    let borrowed = matches!(id, "view.photoGrid" | "view.squareGrid") && shortcut != crate::shortcuts::shortcut_of(keymap, id);
+    let borrowed =
+        matches!(id, "view.photoGrid" | "view.squareGrid" | "photo.deletePermanently") && shortcut != crate::shortcuts::shortcut_of(keymap, id);
     match shortcut.filter(|sc| borrowed && native_menu_delivers(sc)) {
         Some(sc) => (format!("{label} ({})", shortcut_text(sc, true)), None),
         None => (label.to_string(), shortcut),
@@ -315,6 +318,9 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "view.photoCounts",
             "view.filmstrip",
             "view.histogram",
+            "view.pixelValues",
+            "view.vectorscope",
+            "view.waveform",
             "view.navigator",
             "---",
             "view.secondWindow",
@@ -440,6 +446,8 @@ fn host_supports(app: &LightcraftApp, id: &str) -> bool {
     match id {
         // Nightly is updated by the ArtCraft Launcher: the Help item would query the stable feed.
         "app.checkForUpdates" => !crate::channel::is_nightly(),
+        "app.newLibrary" | "app.openLibrary" => app.services.picker.is_some() || app.services.pick_folder.is_some(),
+        "file.importLightroom" => app.services.picker.is_some() || app.services.pick_lightroom_catalog.is_some(),
         "file.backupLibrary" => app.services.backup_library.is_some(),
         "file.restoreLibrary" => app.services.restore_library.is_some(),
         "photo.restore" | "photo.deletePermanently" => selection_deleted(app),
@@ -545,6 +553,8 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "view.filmstrip" => Some(u.filmstrip),
         "view.frameRate" => Some(u.frame_rate),
         "view.histogram" => Some(u.histogram),
+        "view.pixelValues" => Some(u.pixel_values),
+        c if crate::panels::scopes::command_checked(u, c).is_some() => crate::panels::scopes::command_checked(u, c),
         "view.clipping" => Some(u.show_clipping),
         "view.visualizeHdr" => Some(u.hdr_visualize),
         "view.softProof" => Some(u.soft_proof),
@@ -695,9 +705,10 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
                         Some(custom) => format!("{custom} ({})", crate::i18n::tr(&name)),
                         None => name.clone(),
                     };
+                    // (`toggle`: the menu's own, taken off in `run_item`)
                     item(
                         "photo.label",
-                        json!({"label": name.to_lowercase()}),
+                        json!({"label": name.to_lowercase(), "toggle": true}),
                         label,
                         sc,
                         has,
@@ -1017,11 +1028,13 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
 fn node(app: &LightcraftApp, e: &MenuEntry) -> MenuNode {
     // Shift+P picks and advances in Library; don't advertise it on Presets in those views.
     let shortcut = if e.id == "panel.presets" && crate::shortcuts::library_grid(app) { None } else { e.shortcut.as_deref() };
-    // in an album the Delete key removes from the album (issue #1805): the menu says so
+    // in an album the Delete key removes from the album (issue #1805), and in Recently Deleted it deletes
+    // permanently (issue #4425): the menus say so
     let delete_key = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "photo.delete");
     let shortcut = match e.id.as_str() {
         "view.photoGrid" | "view.squareGrid" => shortcut.or_else(|| crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "view.gridToggle")),
         "album.removePhotos" => delete_key,
+        "photo.deletePermanently" if crate::shortcuts::delete_key_deletes_permanently(app) => shortcut.or(delete_key),
         "photo.delete" if matches!(app.session.source, lightcraft_engine::LibrarySource::Album(_)) => None,
         _ => shortcut,
     };
@@ -1169,6 +1182,14 @@ pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Valu
     }
     if id == "photo.delete" && crate::menus::confirm_delete(app) {
         return Ok(Value::Null);
+    }
+    // a Set Color Label item takes the label off the active photo's colour, as its key does (#3081)
+    if id == "photo.label"
+        && let Some(o) = params.as_object_mut()
+        && o.remove("toggle").and_then(|t| t.as_bool()) == Some(true)
+        && let Some(l) = o.get("label").and_then(Value::as_str).map(str::to_owned)
+    {
+        o.insert("label".into(), Value::String(crate::shortcuts::toggled_label(app, &l)));
     }
     let was = app.session.active();
     let r = app.run(id, params);
