@@ -1194,7 +1194,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter_map(|(id, d)| s.develop_op(id, lightcraft_develop::apply_partial(&d, &partial, 1.0), "Paste from Previous"))
                     .collect::<Vec<_>>();
                 let n = ops.len();
-                s.commit("Paste from Previous", Op::Batch { ops })?;
+                // nothing to change: no empty undo step, which would clear the redo history
+                if n > 0 {
+                    s.commit("Paste from Previous", Op::Batch { ops })?;
+                }
                 Ok(json!({"changed": n, "from": prev.0}))
             }
         ),
@@ -1221,7 +1224,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter_map(|(id, d)| s.develop_op(id, lightcraft_develop::apply_partial(&d, &clip, 1.0), "Paste Settings"))
                     .collect::<Vec<_>>();
                 let n = ops.len();
-                s.commit("Paste Settings", Op::Batch { ops })?;
+                // nothing to change: no empty undo step, which would clear the redo history
+                if n > 0 {
+                    s.commit("Paste Settings", Op::Batch { ops })?;
+                }
                 Ok(json!({"changed": n}))
             }
         ),
@@ -1248,7 +1254,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter_map(|(x, dd)| s.develop_op(x, lightcraft_develop::apply_partial(&dd, &partial, 1.0), "Sync Settings"))
                     .collect::<Vec<_>>();
                 let n = ops.len();
-                s.commit("Sync Settings", Op::Batch { ops })?;
+                // nothing to change: no empty undo step, which would clear the redo history
+                if n > 0 {
+                    s.commit("Sync Settings", Op::Batch { ops })?;
+                }
                 Ok(json!({"changed": n}))
             }
         ),

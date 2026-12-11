@@ -2144,6 +2144,127 @@ fn settling_waits_for_a_recount_owed_during_a_timed_refresh() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A photo moved to another folder while a count of Missing Photos runs is not counted at its
+/// old place: the count, which listed the photos before the move and checked the files after it,
+/// doesn't bring up a Missing Photos row that the recount then takes away again. That row moved
+/// every folder row below it for a moment, so a photo dragged onto a folder just then landed in
+/// the folder above.
+#[test]
+fn a_photo_moved_during_a_count_is_not_missing_at_its_old_place() {
+    use lightcraft_catalog::{Op, PhotoId, Source};
+    let delay = Duration::from_secs(1);
+    let dir = std::env::temp_dir().join(format!("lc-ui-missing-moved-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (trip, home) = (dir.join("trip"), dir.join("home"));
+    std::fs::create_dir_all(&trip).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let (old, new) = (trip.join("a.jpg"), home.join("a.jpg"));
+    std::fs::write(&old, b"photo").unwrap();
+    std::fs::write(home.join("b.jpg"), b"photo").unwrap();
+    let services = Services { png: None, ..Default::default() };
+    let paths = [old.to_string_lossy().to_string(), home.join("b.jpg").to_string_lossy().to_string()];
+    let mut h = folders_app_prepared(&[&paths[0], &paths[1]], [1400.0, 900.0], services, |app| app.missing_count_test_delay = Some(delay));
+    assert!(!has(&h, "source:missing"), "nothing is missing");
+    let id = h.app.session.catalog.photos().find(|p| p.source == Source::File { path: paths[0].clone() }).map(|p| p.id).unwrap();
+    // no count running (a timed refresh started while settling has ended), then one starts for an edit
+    std::thread::sleep(delay + delay / 2);
+    h.app.session.catalog.apply(Op::SetRating { id: PhotoId(id.0), rating: 3 }).unwrap();
+    h.step();
+    // while it runs, the photo moves to home: its file first, then the library
+    std::fs::rename(&old, &new).unwrap();
+    let source = Source::File { path: new.to_string_lossy().into() };
+    h.app.session.catalog.apply(Op::SetFile { id, file_name: "a.jpg".into(), source }).unwrap();
+    // the count lands, then the recount the move asked for
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < delay * 3 {
+        h.step();
+        assert!(!has(&h, "source:missing"), "the moved photo is not missing at {:?}", t0.elapsed());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(h.settle(Duration::from_secs(30)), "the sidebar settles");
+    assert!(!has(&h, "source:missing"), "nothing is missing after the recount");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A count that lands after the library changed still shows the files it found gone that are
+/// still the library's: while edits keep coming (an import, a batch of ratings), every count is
+/// one the catalog has moved past, and the Missing Photos row must not wait for them to stop.
+#[test]
+fn a_count_overtaken_by_edits_still_shows_a_file_that_is_gone() {
+    use lightcraft_catalog::{Op, PhotoId};
+    let delay = Duration::from_millis(300);
+    let dir = std::env::temp_dir().join(format!("lc-ui-missing-overtaken-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.jpg");
+    std::fs::write(&file, b"photo").unwrap();
+    let services = Services { png: None, ..Default::default() };
+    let mut h = folders_app_prepared(&[&file.to_string_lossy()], [1400.0, 900.0], services, |app| app.missing_count_test_delay = Some(delay));
+    assert!(!has(&h, "source:missing"), "nothing is missing yet");
+    let id = h.app.session.catalog.photos().next().map(|p| p.id).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    // an edit every frame: each count is out of date by the time it lands
+    let t0 = std::time::Instant::now();
+    let mut rating = 0u8;
+    while !has(&h, "source:missing") {
+        assert!(t0.elapsed() < Duration::from_secs(30), "the Missing Photos row never came while edits kept coming");
+        rating = (rating + 1) % 5;
+        h.app.session.catalog.apply(Op::SetRating { id: PhotoId(id.0), rating }).unwrap();
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A photo relinked from a temporary KDE mount to a file that is there, while a count of Missing
+/// Photos runs, doesn't bring up the KDE recovery hint: the count found it gone at the mount but
+/// doesn't count it, as it is no longer there, so the hint about the photos counted leaves it out
+/// too.
+#[test]
+fn a_photo_relinked_off_a_kde_mount_during_a_count_does_not_bring_up_the_kde_hint() {
+    use lightcraft_catalog::{Op, Source};
+    let hint = |h: &Headless| {
+        h.view.shapes.iter().any(|s| matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.job.text.contains("temporary KDE mount")))
+    };
+    let delay = Duration::from_secs(1);
+    let dir = std::env::temp_dir().join(format!("lc-ui-missing-kde-relinked-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.jpg");
+    std::fs::write(&file, b"photo").unwrap();
+    let kde = "/run/user/1000/kio-fuse-test/smb/nas/a.jpg";
+    // a photo that stays missing keeps the Missing Photos row, and the hint's place under it
+    let (file, gone) = (file.to_string_lossy().to_string(), dir.join("gone.jpg").to_string_lossy().to_string());
+    let services = Services { png: None, ..Default::default() };
+    let mut h = folders_app_prepared(&[&file, &gone], [1400.0, 900.0], services, |app| app.missing_count_test_delay = Some(delay));
+    click(&mut h, "source:missing");
+    assert!(h.settle(SETTLE), "the sidebar settles");
+    assert!(!hint(&h), "no missing photo is on a KDE mount");
+    let id = h.app.session.catalog.photos().find(|p| p.source == Source::File { path: file.clone() }).map(|p| p.id).unwrap();
+    let relink = |h: &mut Headless, path: &str| {
+        let source = Source::File { path: path.into() };
+        h.app.session.catalog.apply(Op::SetFile { id, file_name: "a.jpg".into(), source }).unwrap();
+    };
+    // no count running (a timed refresh started while settling has ended), then one starts with
+    // the photo on the mount
+    std::thread::sleep(delay + delay / 2);
+    relink(&mut h, kde);
+    h.step();
+    // while it runs, the photo is relinked to its file; the count lands, then the recount
+    relink(&mut h, &file);
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < delay * 3 {
+        h.step();
+        assert!(!hint(&h), "the KDE hint is shown for a photo that isn't counted, at {:?}", t0.elapsed());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // a photo counted on the mount does show it
+    relink(&mut h, kde);
+    assert!(h.settle(SETTLE), "the sidebar settles");
+    assert!(hint(&h), "a missing photo on a KDE mount shows the hint");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Right-click a folder ▸ Set Color Label ▸ a colour: the folder's row shows the label's dot (a
 /// row without a label shows none), and None takes it off again.
 #[test]
@@ -2883,6 +3004,7 @@ fn the_delete_key_in_recently_deleted_deletes_permanently() {
         h.request("ui.key", json!({"key": "delete"}), T);
         h.settle(SETTLE);
         assert_eq!(h.app.ui.dialog, None, "nothing to confirm (confirm {confirm})");
+        assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains('2')), "a toast says how many (confirm {confirm})");
         assert!(pair.iter().all(|&i| h.app.session.catalog.photo(photos[i]).is_none()), "deleted permanently (confirm {confirm})");
         assert!(in_trash(&h, other), "only the selection (confirm {confirm})");
         assert_eq!(h.app.session.source, lightcraft_engine::LibrarySource::RecentlyDeleted);
@@ -2899,10 +3021,111 @@ fn the_delete_key_in_recently_deleted_deletes_permanently() {
         assert_eq!(h.app.session.selected(), vec![photos[0], live], "a mixed selection in {kind}");
         h.request("ui.key", json!({"key": "delete"}), T);
         h.settle(SETTLE);
-        assert_eq!(h.app.ui.dialog, Some(crate::state::Dialog::ConfirmDelete { count: 2 }), "the move asks ({kind})");
+        assert_eq!(h.app.ui.dialog, Some(crate::state::Dialog::ConfirmDelete { count: 1 }), "the dialog counts only the photo that moves ({kind})");
         h.request("ui.dialog.cancel", json!({}), T);
         assert!(in_trash(&h, 0), "the deleted photo stays in Recently Deleted ({kind})");
         assert!(h.app.session.catalog.photo(live).is_some_and(|p| !p.deleted), "the photo of the library stays ({kind})");
+    }
+}
+
+/// The existing painted HUD toast exposes its text without moving focus or changing the
+/// live node every animation frame, including the count used by Delete Permanently.
+#[test]
+fn toast_has_a_polite_live_region_without_taking_focus() {
+    use egui::accesskit::{Live, Role};
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
+    let ctx = h.view.ctx.clone();
+    ctx.enable_accesskit();
+    h.step();
+    let focus = h.view.accesskit.as_ref().expect("accessibility tree").focus;
+    let message = "Deleted 2 photos permanently";
+    h.app.toast(&ctx, message);
+    let node = |h: &Headless| {
+        let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+        let (id, n) = tree.nodes.iter().find(|(_, n)| n.value() == Some(message)).expect("toast node");
+        assert_eq!(n.role(), Role::Label);
+        assert_eq!(n.live(), Some(Live::Polite));
+        assert_eq!(tree.focus, focus, "the toast does not take keyboard focus");
+        *id
+    };
+    h.step();
+    let first = node(&h);
+    h.step();
+    assert_eq!(node(&h), first, "repainting a toast retains its accessible identity");
+    h.app.toast(&ctx, message);
+    h.step();
+    assert_ne!(node(&h), first, "a second identical message is a new live region");
+}
+
+/// The menus show Delete's key on Delete Permanently only where pressing it would do that: every
+/// selected photo is in Recently Deleted and no tool on screen takes the key (#4425).
+#[test]
+fn delete_permanently_shows_the_key_only_when_it_would_do_that() {
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
+    let all = h.app.session.visible_cloned();
+    let (trashed, live) = (all[0], all[1]);
+    exec(&mut h, "photo.delete", json!({"ids": [trashed.0]}));
+    exec(&mut h, "library.source", json!({"kind": "recentlyDeleted"}));
+    h.settle(SETTLE);
+    let hint = |h: &Headless| -> Option<String> {
+        let bar = crate::menubar::menu_bar(&h.app);
+        let photo = &bar.iter().find(|(t, _)| t == "Photo").expect("Photo menu").1;
+        photo
+            .iter()
+            .find_map(|n| match n {
+                crate::menubar::MenuNode::Item { id, shortcut, .. } if id == "photo.deletePermanently" => Some(shortcut.clone()),
+                _ => None,
+            })
+            .expect("Delete Permanently")
+    };
+
+    exec(&mut h, "library.select", json!({"ids": [trashed.0]}));
+    assert_eq!(hint(&h).as_deref(), Some("Delete"));
+    // a key of the row's own stays on it, also with Delete's unbound
+    let keymap = h.app.ui.settings.keymap.clone();
+    crate::shortcuts::assign(&mut h.app.ui.settings.keymap, "photo.delete", None).unwrap();
+    crate::shortcuts::assign(&mut h.app.ui.settings.keymap, "photo.deletePermanently", Some("Cmd+Shift+Delete")).unwrap();
+    let own = crate::shortcuts::shortcut_of(&h.app.ui.settings.keymap, "photo.deletePermanently").map(str::to_string);
+    assert!(own.is_some());
+    assert_eq!(hint(&h), own);
+    h.app.ui.settings.keymap = keymap;
+    exec(&mut h, "library.select", json!({"ids": [trashed.0, live.0]}));
+    assert_eq!(hint(&h), None, "a photo of the library is selected too");
+
+    exec(&mut h, "library.select", json!({"ids": [trashed.0]}));
+    let r = h.request("ui.set", json!({"view": "detail", "right": "masking"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(hint(&h), None, "Masking takes the key");
+}
+
+/// Outside Recently Deleted, the Delete key leaves photos that are in it already alone: it used to
+/// ask "Move 2 photos to Recently Deleted?" for a selection of only deleted photos, and OK then did
+/// nothing (with the confirmation off it silently did nothing). The Photo menu hides Delete Photo for
+/// them; the key now says where to restore or delete them instead.
+#[test]
+fn the_delete_key_leaves_already_deleted_photos_alone_outside_recently_deleted() {
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
+    let all = h.app.session.visible_cloned();
+    let photos = all[..2].to_vec();
+    let ids: Vec<u64> = photos.iter().map(|p| p.0).collect();
+    exec(&mut h, "photo.delete", json!({"ids": ids}));
+    exec(&mut h, "library.source", json!({"kind": "all"}));
+    h.settle(SETTLE);
+
+    for confirm in [true, false] {
+        h.app.ui.settings.confirm_delete = confirm;
+        h.app.ui.toast = None;
+        exec(&mut h, "library.select", json!({"ids": ids}));
+        assert_eq!(h.app.session.selected(), photos, "the deleted photos are selected (confirm {confirm})");
+        h.request("ui.key", json!({"key": "delete"}), T);
+        h.settle(SETTLE);
+        assert_eq!(h.app.ui.dialog, None, "no move is offered (confirm {confirm})");
+        assert!(h.app.ui.toast.is_some(), "a toast says what to do instead (confirm {confirm})");
+        assert!(
+            photos.iter().all(|p| h.app.session.catalog.photo(*p).is_some_and(|p| p.deleted)),
+            "the photos are still in Recently Deleted (confirm {confirm})"
+        );
     }
 }
 
