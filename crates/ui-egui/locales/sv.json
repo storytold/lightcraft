@@ -3899,5 +3899,13 @@
   "Export time (HHMM)": "Exporttid (HHMM)",
   "Insert variable": "Infoga variabel",
   "Insert…": "Infoga…",
-  "none  ({album}, {date}, {hour})": "ingen  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "ingen  ({album}, {date}, {hour})",
+  "Back Up Library": "Säkerhetskopiera bibliotek",
+  "Backing up the library": "Säkerhetskopierar biblioteket",
+  "Backup Status": "Säkerhetskopians status",
+  "Check Backup": "Kontrollera säkerhetskopian",
+  "Backup Preferences": "Inställningar för säkerhetskopiering",
+  "Backups": "Säkerhetskopior",
+  "Restore Library from Backup": "Återställ bibliotek från säkerhetskopia",
+  "Restoring the library": "Återställer biblioteket"
 }

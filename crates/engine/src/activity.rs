@@ -142,7 +142,7 @@ impl Unit {
 #[serde(rename_all = "camelCase")]
 pub struct TaskInfo {
     pub id: u64,
-    /// A stable id: `import`, `export`, `scan`, `previews`, `smartPreviews`, `lightroom`, `merge`, `download`,
+    /// A stable id: `import`, `export`, `scan`, `previews`, `smartPreviews`, `backup`, `lightroom`, `merge`, `download`,
     /// `faces`, `facesGpu`, `denoise`, `findMissing`, `applePhotos`, `cache`, `focus`, `geocode`, `move`, `sync`, `recheck`, `reload`, `revealFiles`.
     pub kind: &'static str,
     /// English; the frontend translates it.
