@@ -76,7 +76,7 @@ mod info_dialogs;
 mod info_reveal;
 mod keymap;
 mod keyword_files;
-mod keyword_list;
+pub(crate) mod keyword_list;
 mod keyword_set;
 mod keyword_sidebar;
 mod keywording;
