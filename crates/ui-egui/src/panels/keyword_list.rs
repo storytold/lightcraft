@@ -258,8 +258,9 @@ fn live_filter(ui: &mut egui::Ui, filter: &mut String, width: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(width, 24.0), Sense::hover());
     let label = crate::i18n::tr("Filter Keywords");
     let enabled = ui.is_enabled();
-    // the inspect record only matters while the field can show its context menu: focused or under the pointer
-    let menuable = ui.rect_contains_pointer(rect);
+    // the inspect record only matters while the field can show its context menu: under the pointer or
+    // focused (a right-click focuses the field, so the menu stays recorded once the pointer leaves)
+    let menuable = ui.rect_contains_pointer(rect) || ui.memory(|m| m.has_focus(field));
     let (shown, record) = if menuable {
         craft::ui::runtime::inspect::record(ui, field.with("inspect"), |ui| {
             TextField::new(label, Bind::bound(filter)).id(field).enabled(enabled).placeholder(label).limit(None).submits().show_at(ui, rect)
@@ -600,7 +601,7 @@ fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Row, place: SetPosition, 
         app.ui.dialog = Some(edit_dialog(app, r.path));
     }
     if !crate::widgets::carrying(ui.ctx())
-        && (resp.hovered() || resp.secondary_clicked() || picked || last.menu.as_deref().is_some_and(|m| same(m, r.path)))
+        && (resp.hovered() || resp.response.has_focus() || resp.secondary_clicked() || picked || last.menu.as_deref().is_some_and(|m| same(m, r.path)))
     {
         Menu::context(r.path.to_string(), &resp.response).id_salt(("keyword-context", r.path)).show(ui, |ui, _| {
             // (its menu open, the row is built next pass too, out of view or not)
