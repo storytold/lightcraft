@@ -125,12 +125,17 @@ fn assert_only_the_sample_imported(s: &crate::Session, r: &Value, with_copy: boo
 }
 
 /// A refused photo whose id reads as 0 (a malformed catalog) refuses only itself: `masterImage`
-/// is 0 for every master, so every master was skipped with it and got no catalog record.
+/// is 0 for every master, so every master was skipped with it and got no catalog record (and was
+/// counted as refused).
 #[test]
 fn a_refused_photo_with_id_zero_refuses_only_itself() {
     let (s, r) = import_with_refused(false, 0);
     assert_only_the_sample_imported(&s, &r, false);
-    assert!(r["missing"].as_array().is_some_and(|m| m.contains(&json!("//server/share/far.ARW"))), "the refused photo is listed as missing: {r}");
+    assert_eq!((r["added"].as_u64(), r["pathRefused"].as_u64()), (Some(1), Some(1)), "only the refused photo is counted as refused: {r}");
+    assert!(
+        r["missing"].as_array().is_some_and(|m| !m.contains(&json!("//server/share/far.ARW"))),
+        "the refused photo has no record, so it isn't missing: {r}"
+    );
 }
 
 /// The same with a virtual copy: its master was skipped, so the copy failed the import with

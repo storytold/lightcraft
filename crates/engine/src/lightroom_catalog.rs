@@ -275,7 +275,8 @@ pub enum Original {
     #[default]
     NotHere,
     /// `path` is refused (why): it is on another computer or a device, or its folder or file name
-    /// is an absolute path. The photo is reported missing and not added to the library.
+    /// is an absolute path. The photo gets no library record, so it isn't reported missing either:
+    /// the import counts it in `pathRefused`.
     Refused(String),
 }
 
