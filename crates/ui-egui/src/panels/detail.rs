@@ -343,12 +343,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         draw_hover(&p, &t, tex, label, [img_rect, canvas], badge_top_inset);
         shown = "hover";
     } else {
-        shown = draw(Slot::Main, img_rect, canvas);
-        none_message(app, &p, &t, canvas, id, Slot::Main, shown);
+        // a wipe draws the After view only on its side of the line: the Before side is the Before view's (#2248)
+        let after_side = crate::region::window_clip(app.ui.before_after, false, canvas, canvas, img_rect);
+        shown = draw(Slot::Main, img_rect, after_side);
+        none_message(app, &p, &t, after_side, id, Slot::Main, shown);
     }
     // a wipe shows the Before whole-frame render on its side of the line…
     let line = crate::region::wipe_line(img_rect, canvas);
-    draw_wipe_before(app, &p, id, img_rect, line);
+    draw_wipe_before(app, &p, &t, id, ppp, [img_rect, canvas], [show_before, shown == "hover"]);
     let camera_full_drawn = camera_full && draw_camera_full(app, &p, id, img_rect, display_aspect, window_cover(&windows));
     // …and the window renders go over the whole-frame ones, all of them, where they belong in the
     // frame (clipped to their pane, or their side of the line)
@@ -481,23 +483,27 @@ fn face_boxes(
     }
 }
 
-/// A wipe shows the Before whole-frame render on its side of the line.
-fn draw_wipe_before(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, img_rect: Rect, line: Pos2) {
-    if app.ui.before_after == BeforeAfter::Split
-        && let Some(tex) = app.renderer.textures.get(&Slot::Before).filter(|t| t.photo == id)
-    {
-        let before_rect = fit_texture_rect(img_rect, tex.size);
-        let u = ((line.x - before_rect.left()) / before_rect.width().max(1.0)).clamp(0.0, 1.0);
-        let left = Rect::from_min_max(before_rect.min, pos2(before_rect.left() + u * before_rect.width(), before_rect.bottom()));
-        p.image(tex.id(), left, Rect::from_min_max(pos2(0.0, 0.0), pos2(u, 1.0)), Color32::WHITE);
+/// The Before side of a wipe, drawn as the Before view alone is: its own whole-frame render, else only a stand-in
+/// of its before settings, else why it is empty (its render's failure, or that it is rendering). Never the edited
+/// After view, which stays on its side of the line, so the edits don't show on the Before side while its render
+/// comes (#2248). Over a hovered look, which covers the canvas, an empty side says nothing. With `\` held, the Before
+/// view covers the canvas and there is no side to draw.
+fn draw_wipe_before(
+    app: &LightcraftApp,
+    p: &egui::Painter,
+    t: &Tokens,
+    id: PhotoId,
+    ppp: f32,
+    [img_rect, canvas]: [Rect; 2],
+    [show_before, over_hover]: [bool; 2],
+) {
+    if show_before || !matches!(app.ui.before_after, BeforeAfter::Split | BeforeAfter::SplitTopBottom) {
+        return;
     }
-    if app.ui.before_after == BeforeAfter::SplitTopBottom
-        && let Some(tex) = app.renderer.textures.get(&Slot::Before).filter(|t| t.photo == id)
-    {
-        let before_rect = fit_texture_rect(img_rect, tex.size);
-        let v = ((line.y - before_rect.top()) / before_rect.height().max(1.0)).clamp(0.0, 1.0);
-        let top = Rect::from_min_max(before_rect.min, pos2(before_rect.right(), before_rect.top() + v * before_rect.height()));
-        p.image(tex.id(), top, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, v)), Color32::WHITE);
+    let side = crate::region::window_clip(app.ui.before_after, true, canvas, canvas, img_rect);
+    let shown = draw_slot(app, p, id, ppp, Slot::Before, img_rect, side);
+    if !over_hover {
+        none_message(app, p, t, side, id, Slot::Before, shown);
     }
 }
 
