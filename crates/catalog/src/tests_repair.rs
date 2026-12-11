@@ -40,7 +40,8 @@ fn sound() -> (Catalog, Vec<PhotoId>) {
 
 /// The snapshot file of `c` with `edit` applied to its JSON, loaded through the journal.
 fn load_edited(c: &Catalog, edit: impl FnOnce(&mut serde_json::Value)) -> (Catalog, LoadReport) {
-    let m = MemStore::new();
+    // (one file: the edit is applied to the snapshot's JSON, photos included)
+    let m = MemStore { single_file: true, ..Default::default() };
     let (mut j, _, _) = Journal::open(Box::new(m.clone())).unwrap();
     j.snapshot(c).unwrap();
     let mut v: serde_json::Value = serde_json::from_slice(&m.get(SNAPSHOT).unwrap()).unwrap();

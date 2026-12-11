@@ -316,6 +316,7 @@ impl Headless {
         app.headless_host = true;
         let view = HeadlessView::new();
         app.install_framework(&view.ctx);
+        app.backs_up_by_itself = false;
         Headless {
             app,
             view,
