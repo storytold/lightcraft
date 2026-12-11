@@ -129,6 +129,7 @@ mod rules_editor;
 mod rules_reorder;
 mod sam_setup;
 mod scan_probes;
+mod scope_tabs;
 mod scroll;
 mod sidebar_reveal;
 mod slider_cancel;

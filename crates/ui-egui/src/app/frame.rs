@@ -89,7 +89,7 @@ impl LightcraftApp {
         if self.queued_input_needs_repaint() {
             ctx.request_repaint();
         }
-        self.renderer.measure_scope = self.ui.scope;
+        self.renderer.measure_scope = self.ui.scopes.front();
         self.renderer.poll(ctx, &mut self.session);
         merge::poll(self, ctx);
         import::poll_scan(self, ctx);
