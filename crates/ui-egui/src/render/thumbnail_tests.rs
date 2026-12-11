@@ -420,6 +420,35 @@ fn a_failed_thumbnail_is_retried_only_when_its_photo_changes() {
     assert!(r.request_needed(slot, 77, 10), "a missing file is tried again");
 }
 
+/// A photo whose file is missing, shown at two sizes at once (the grid and the filmstrip, the
+/// filmstrip and the loupe's look-ahead): each caller took the other's failure for another job
+/// and asked again, so the file failed, and was logged, once a frame while the app was open.
+#[test]
+fn a_failed_thumbnail_is_not_asked_again_at_another_size() {
+    let (mut app, work, ctx) = fixture();
+    let id = PhotoId(1);
+    let mut asked = 0;
+    for _ in 0..30 {
+        for size in [256, 512] {
+            crate::panels::grid::request_thumb(&mut app, id, size, 10);
+            let job = work.borrow_mut().jobs.pop();
+            if let Some((slot, job)) = job {
+                asked += 1;
+                let mut result = job.run();
+                result.rendered = Err("No such file or directory (os error 2)".into());
+                finish(&mut app, &work, &ctx, slot, result);
+            }
+        }
+    }
+    assert!(app.renderer.thumb_failure(id).is_some(), "the cells show the failure");
+    assert!(asked <= 2, "the failure stands at every size: asked {asked} times in 30 frames");
+    // the photo changing is still a reason to try again
+    app.session.catalog.apply(Op::SetRating { id, rating: 2 }).unwrap();
+    app.renderer.poll(&ctx, &mut app.session);
+    crate::panels::grid::request_thumb(&mut app, id, 256, 10);
+    assert!(app.renderer.is_pending(Slot::Thumb(id)), "asked again once its photo changed");
+}
+
 /// A quick thumbnail that answered "online only" is asked for again when a library change touches its photo, not
 /// only the regular thumbnail slot; another photo's change leaves it.
 #[test]

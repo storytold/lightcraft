@@ -723,6 +723,9 @@ impl Renderer {
         if old.as_ptr() != Arc::as_ptr(photo) {
             return false;
         }
+        if self.thumb_failed_as_is(photo) {
+            return true;
+        }
         let slot = Slot::Thumb(photo.id);
         if size > bucket {
             // A larger thumbnail that has already arrived for this photo and settings serves a
@@ -752,6 +755,22 @@ impl Renderer {
             return !self.request_needed(slot, key, crate::panels::grid::BACKGROUND_THUMB_PRIORITY);
         }
         !self.request_needed(slot, key, priority)
+    }
+
+    /// Whether this photo's last thumbnail request failed and nothing has changed since: the same
+    /// photo (an edit makes another `Arc<Photo>`), no library change that retries it
+    /// ([`Self::follow_catalog`]), and nothing on its way. Such a failure stands at every size: the
+    /// file is missing or unreadable whatever the bucket. Without this, two callers at different
+    /// buckets (the grid and the filmstrip, the filmstrip and the loupe's look-ahead) each took
+    /// the other's remembered failure for a different job and asked again, replacing it: a missing
+    /// file failed and was logged once a frame for as long as the app was open.
+    pub fn thumb_failed_as_is(&self, photo: &Arc<lightcraft_catalog::Photo>) -> bool {
+        let Some(&(ref old, _, key, _, _)) = self.thumb_inputs.get(&photo.id) else { return false };
+        let slot = Slot::Thumb(photo.id);
+        old.as_ptr() == Arc::as_ptr(photo)
+            && !self.pending.contains_key(&slot)
+            && !self.pending.contains_key(&Slot::ThumbQuick(photo.id))
+            && self.failed.get(&slot).is_some_and(|f| f.0 == key && f.2 == self.catalog_rev && f.3 == photo.id)
     }
 
     /// Remember the inputs of the thumbnail just requested (`quick`: through a stand-in).

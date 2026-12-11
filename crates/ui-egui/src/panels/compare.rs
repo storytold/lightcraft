@@ -216,6 +216,10 @@ fn request_tile_renders(app: &mut LightcraftApp, id: PhotoId, slot: Slot, want: 
 
 /// Ask for the thumbnail a tile shows until its render is there.
 fn request_thumb(app: &mut LightcraftApp, id: PhotoId) {
+    // (a thumbnail that failed at the filmstrip's size fails at this one too: asking would replace that failure)
+    if app.session.catalog.photo(id).is_some_and(|p| app.renderer.thumb_failed_as_is(p)) {
+        return;
+    }
     if let Some(job) = app.session.thumb_job(id, 256) {
         app.renderer.request(Slot::Thumb(id), job, 30);
     }
