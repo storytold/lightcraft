@@ -2186,6 +2186,45 @@ fn find_missing_done(app: &mut LightcraftApp, ctx: &egui::Context, plan: Result<
     }
 }
 
+/// `library.findMissing {folder}` from the control channel, searched the way the menu searches: the
+/// engine's command would hold the UI thread for minutes on a network share.
+pub(crate) fn find_missing_for_control(app: &mut LightcraftApp, folder: String, reply: std::sync::mpsc::Sender<Value>) -> crate::control::Outcome {
+    use crate::control::{Outcome, failure, success};
+    const LABEL: &str = "Find Missing Photos";
+    if app.tasks.is_running(LABEL) {
+        return Outcome::Done(failure("Find Missing Photos is already searching"));
+    }
+    let candidates = lightcraft_engine::cmd::missing::find_candidates(&app.session.catalog);
+    let library = app.session.library_generation();
+    #[cfg(test)]
+    let test_delay = app.ui.find_missing_test_delay;
+    let work = move || {
+        #[cfg(test)]
+        if let Some(d) = test_delay {
+            std::thread::sleep(d);
+        }
+        lightcraft_engine::cmd::missing::plan_find_missing(&candidates, &folder)
+    };
+    let answer = reply.clone();
+    let done = move |app: &mut LightcraftApp, ctx: &egui::Context, plan| {
+        let result = if app.session.library_generation() == library {
+            find_missing_done(app, ctx, plan);
+            app.ui.last_find_missing_result.take().unwrap_or_else(|| Err("Find Missing Photos: no result".into()))
+        } else {
+            Err("Find Missing Photos: another library was opened before the search ended".into())
+        };
+        // (a caller that gave up waiting has no one to send to; the relink is done all the same)
+        let _ = answer.send(match result {
+            Ok(v) => success(v),
+            Err(e) => failure(e),
+        });
+    };
+    match crate::tasks::spawn(app, LABEL, Some("findMissing"), work, done) {
+        Ok(()) => Outcome::Later,
+        Err(e) => Outcome::Done(failure(e)),
+    }
+}
+
 /// The `photo.locate` command.
 fn photo_locate_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     let Some(id) = app.session.active() else { return Err("no photo selected".into()) };
