@@ -1925,7 +1925,7 @@ fn the_conflict_policy_still_applies_to_files_already_on_disk() {
 /// (`blind`); the disk afterwards, sorted, and whether any photo was skipped or failed.
 fn export_on_disk(blind: bool, before: &[(&str, &[u8])], batch: &[(&str, &[u8])], conflict: Conflict) -> (Vec<(String, Vec<u8>)>, bool) {
     let guard = crate::originals::OriginalGuard::default();
-    let same = |a: &str, b: &str| if blind { a.eq_ignore_ascii_case(b) } else { a == b };
+    let same = |a: &str, b: &str| if blind { a.to_lowercase() == b.to_lowercase() } else { a == b };
     let o = ExportOptions { conflict, ..Default::default() };
     let to = Destination { dir: "out".into(), exact: None };
     let disk = std::cell::RefCell::new(before.iter().map(|(p, b)| (p.to_string(), b.to_vec())).collect::<Vec<_>>());
@@ -1955,17 +1955,20 @@ fn export_on_disk(blind: bool, before: &[(&str, &[u8])], batch: &[(&str, &[u8])]
 /// when the folder already holds the file from an earlier export.
 #[test]
 fn photos_of_one_batch_whose_names_differ_only_in_case_never_replace_or_skip_each_other() {
-    let batch: &[(&str, &[u8])] = &[("Sunset.jpg", b"one"), ("sunset.jpg", b"two")];
-    for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
-        for before in [&[][..], &[("out/Sunset.jpg", &b"old"[..])][..]] {
-            // (Skip keeps the file that was there, and the second photo's name in another case is that file)
-            if conflict == Conflict::Skip && !before.is_empty() {
-                continue;
+    // (also letters that are upper case already and fold to another one: the Kelvin sign, `ϴ`, `ẞ`)
+    for (first, second) in [("Sunset.jpg", "sunset.jpg"), ("\u{212a}.jpg", "k.jpg"), ("\u{3f4}.jpg", "\u{3b8}.jpg"), ("\u{1e9e}.jpg", "\u{df}.jpg")] {
+        let at = format!("out/{first}");
+        for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
+            for before in [&[][..], &[(at.as_str(), &b"old"[..])][..]] {
+                // (Skip keeps the file that was there, and the second photo's name in another case is that file)
+                if conflict == Conflict::Skip && !before.is_empty() {
+                    continue;
+                }
+                let (disk, missed) = export_on_disk(true, before, &[(first, b"one"), (second, b"two")], conflict);
+                let ours = disk.iter().filter(|(_, b)| b.as_slice() != b"old").count();
+                assert!(!missed, "{first:?} {conflict:?} {before:?}: {disk:?}");
+                assert_eq!(ours, 2, "{first:?} {conflict:?} {before:?}: both photos are on disk: {disk:?}");
             }
-            let (disk, missed) = export_on_disk(true, before, batch, conflict);
-            let ours = disk.iter().filter(|(_, b)| b.as_slice() != b"old").count();
-            assert!(!missed, "{conflict:?} {before:?}: {disk:?}");
-            assert_eq!(ours, 2, "{conflict:?} {before:?}: both photos are on disk: {disk:?}");
         }
     }
 }
@@ -1991,10 +1994,12 @@ fn on_a_case_sensitive_disk_names_that_differ_only_in_case_stay_two_files() {
 
 /// The same on the disk the tests run on, whichever kind it is (APFS on macOS doesn't tell case apart, most Linux
 /// file systems do): two exports of `Sunset.jpg` and `sunset.jpg` (or Greek `Φως.jpg` and `ΦΩΣ.jpg`, whose lower
-/// case differs in the final sigma) with Overwrite keep both photos, in two files.
+/// case differs in the final sigma, or the Kelvin sign and `k`, whose upper case differs) with Overwrite keep both
+/// photos, in two files.
 #[test]
 fn names_that_differ_only_in_case_keep_both_photos_on_the_real_disk() {
-    for (tag, first, second) in [("latin", "Sunset.jpg", "sunset.jpg"), ("greek", "Φως.jpg", "ΦΩΣ.jpg")] {
+    let folds = [("kelvin", "\u{212a}.jpg", "k.jpg"), ("theta", "\u{3f4}.jpg", "\u{3b8}.jpg"), ("sharp-s", "\u{1e9e}.jpg", "\u{df}.jpg")];
+    for (tag, first, second) in [("latin", "Sunset.jpg", "sunset.jpg"), ("greek", "Φως.jpg", "ΦΩΣ.jpg")].into_iter().chain(folds) {
         names_keep_both_photos_on_the_real_disk(tag, first, second);
     }
 }
