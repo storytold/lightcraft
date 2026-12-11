@@ -78,6 +78,11 @@
   opened about 1.5 stops too dark. Lightroom's default look for ProRAW applies the map as well. Photos already in
   your library keep their settings: turn the option on in the Profile panel.
 
+### The update prompt's What's new link opens the release notes
+- In the window that offers a new version, the What's new link (and Download, where the update can't install itself)
+  did nothing on the desktop app: they asked egui to open the page, which this build of the app can't do on its own.
+  They now open in your browser, as LightCraft's other links do (issue #3689).
+
 ### Rights metadata per export
 - Exports from the command line, automation and saved presets can set the creator, copyright notice and status, usage
   terms and copyright URL written into the files, for a client delivery or a publication's credit, without changing the
