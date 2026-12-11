@@ -1353,6 +1353,12 @@ impl Renderer {
         self.pool.wait(timeout)
     }
 
+    /// Test seam: a failure left by an earlier request of `slot` for `photo` (a key no later job has).
+    #[cfg(test)]
+    pub(crate) fn record_failure_for_test(&mut self, slot: Slot, photo: PhotoId) {
+        self.failed.insert(slot, (0, "an earlier failure".into(), 0, photo));
+    }
+
     /// Test seam: make the renderer look busy without starting a job (capture deadlines).
     #[cfg(test)]
     pub(crate) fn force_in_flight_for_test(&mut self, count: usize) {
@@ -1367,11 +1373,27 @@ impl Renderer {
         self.failed.get(&slot).map(|f| f.1.as_str())
     }
 
-    /// Why a grid/filmstrip cell has no thumbnail: that its original is online only (an unedited raw is asked only for its
-    /// quick thumbnail, whose one answer that says so wins over an older error), else the thumbnail's own failure.
+    /// Why a photo has no grid thumbnail and won't get one. A current online-only answer of the embedded
+    /// preview wins over an older error of the regular thumbnail (the cell shows its cloud). Otherwise: the
+    /// thumbnail's own render failed, or the embedded preview failed and nothing else is on its way (an
+    /// unedited raw asks for no other: see `request_thumb`). A new request of either kind (another size or
+    /// look, a relinked file; an undone edit asks only for the embedded preview, under a key of its own) is
+    /// on its way too; a retry of the very request that failed keeps the failure until it answers.
     pub fn thumb_failure(&self, id: PhotoId) -> Option<&str> {
-        // (a current online-only answer of the quick slot wins over an older error of the regular one)
-        self.failure_of(Slot::ThumbQuick(id), id).filter(|e| *e == lightcraft_engine::media::ONLINE_ONLY).or_else(|| self.failure(Slot::Thumb(id)))
+        let (full, quick) = (Slot::Thumb(id), Slot::ThumbQuick(id));
+        if let Some(e) = self.failure_of(quick, id).filter(|e| *e == lightcraft_engine::media::ONLINE_ONLY) {
+            return Some(e);
+        }
+        if self.is_pending(full) && !self.retrying(full) {
+            return None;
+        }
+        if let Some((key, why, ..)) = self.failed.get(&full) {
+            // the full render failed: that stands unless a new embedded-preview request is on its way (it carries
+            // its job's key, so the key that failed is the retry)
+            return if self.pending.get(&quick).is_some_and(|p| p.0 != *key) { None } else { Some(why.as_str()) };
+        }
+        // else the embedded preview's failure, unless a new request of it is on its way
+        if self.is_pending(quick) && !self.retrying(quick) { None } else { self.failure(quick) }
     }
 
     /// Why the last render of `photo` for `slot` failed: a view slot shows one photo after

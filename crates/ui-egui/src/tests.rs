@@ -91,6 +91,7 @@ mod library_problem;
 mod lifecycle_037;
 mod lightroom_destination;
 mod lights_out;
+mod loading_cell;
 mod looping_albums;
 mod map_esri;
 mod map_filmstrip;

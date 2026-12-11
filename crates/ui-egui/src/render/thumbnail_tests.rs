@@ -2337,6 +2337,63 @@ fn stepping_fast_drops_the_queued_before_render() {
 }
 
 #[test]
+fn thumb_failure_reports_only_a_thumbnail_that_will_not_arrive() {
+    let id = PhotoId(5);
+    let mut r = Renderer::default();
+    assert_eq!(r.thumb_failure(id), None, "nothing failed");
+    // An unedited raw asks only for the embedded preview: its failure is final.
+    r.failed.insert(Slot::ThumbQuick(id), (1, "no embedded preview".into(), 0, id));
+    assert_eq!(r.thumb_failure(id), Some("no embedded preview"));
+    // While the full render is still on its way, the cell is loading, not unreadable.
+    r.pending.insert(Slot::Thumb(id), (2, 10));
+    assert_eq!(r.thumb_failure(id), None, "a pending thumbnail may still arrive");
+    r.failed.insert(Slot::Thumb(id), (2, "decode failed".into(), 0, id));
+    assert_eq!(r.thumb_failure(id), Some("decode failed"));
+}
+
+#[test]
+fn thumb_failure_waits_for_a_new_quick_request_but_not_for_a_retry_of_the_failed_one() {
+    let id = PhotoId(6);
+    let mut r = Renderer::default();
+    r.failed.insert(Slot::ThumbQuick(id), (1, "no embedded preview".into(), 0, id));
+    // the size changed: a new embedded-preview request (another key) is on its way, so the cell is loading
+    r.pending.insert(Slot::ThumbQuick(id), (3, 10));
+    assert_eq!(r.thumb_failure(id), None, "a replacement of the failed quick render is pending");
+    // the very request that failed is asked for again (after an eviction): until it answers the failure stands
+    r.pending.insert(Slot::ThumbQuick(id), (1, 10));
+    assert_eq!(r.thumb_failure(id), Some("no embedded preview"));
+}
+
+#[test]
+fn thumb_failure_waits_for_a_new_full_request_but_not_for_a_retry_of_the_failed_one() {
+    let id = PhotoId(7);
+    let mut r = Renderer::default();
+    r.failed.insert(Slot::Thumb(id), (1, "decode failed".into(), 0, id));
+    // the size changed or the file was relinked: a replacement with another key is on its way, so the cell is loading
+    r.pending.insert(Slot::Thumb(id), (3, 10));
+    assert_eq!(r.thumb_failure(id), None, "a replacement of the failed full render is pending");
+    // the very request that failed is asked for again: until it answers the failure stands
+    r.pending.insert(Slot::Thumb(id), (1, 10));
+    assert_eq!(r.thumb_failure(id), Some("decode failed"));
+}
+
+#[test]
+fn thumb_failure_waits_for_a_new_quick_request_after_a_full_failure_but_not_for_a_retry_of_the_failed_one() {
+    let id = PhotoId(8);
+    let mut r = Renderer::default();
+    // an edited raw's full render failed; its edit was undone, so only the embedded preview is asked for
+    r.failed.insert(Slot::Thumb(id), (1, "decode failed".into(), 0, id));
+    r.pending.insert(Slot::ThumbQuick(id), (3, 10));
+    assert_eq!(r.thumb_failure(id), None, "a quick request with another key is on its way: the cell is loading");
+    // the very request that failed is asked for again: until it answers the failure stands
+    r.pending.insert(Slot::ThumbQuick(id), (1, 10));
+    assert_eq!(r.thumb_failure(id), Some("decode failed"));
+    // nothing is on its way
+    r.pending.clear();
+    assert_eq!(r.thumb_failure(id), Some("decode failed"));
+}
+
+#[test]
 fn fractional_native_crops_use_nearest_only_at_the_native_render_size() {
     let (mut app, _, _) = fixture();
     for (w, h, native) in [(125, 100, (101, 81)), (100, 125, (81, 101))] {
@@ -2621,7 +2678,7 @@ fn the_online_only_answer_wins_over_an_older_thumbnail_error() {
 }
 
 /// An unedited raw is asked only for its quick thumbnail, so that is where "online only" is remembered: the cell still
-/// shows its cloud, while a quick thumbnail's other failure leaves the cell as it was.
+/// shows its cloud, and a quick thumbnail's other failure, with nothing else on its way, is the cell's failure.
 #[test]
 fn a_cell_shows_the_online_only_answer_of_its_quick_thumbnail() {
     let mut r = Renderer::default();
@@ -2629,7 +2686,7 @@ fn a_cell_shows_the_online_only_answer_of_its_quick_thumbnail() {
     r.failed.insert(Slot::ThumbQuick(cloud), (7, lightcraft_engine::media::ONLINE_ONLY.into(), r.catalog_rev, cloud));
     r.failed.insert(Slot::ThumbQuick(broken), (8, "no quick preview".into(), r.catalog_rev, broken));
     assert_eq!(r.thumb_failure(cloud), Some(lightcraft_engine::media::ONLINE_ONLY));
-    assert_eq!(r.thumb_failure(broken), None);
+    assert_eq!(r.thumb_failure(broken), Some("no quick preview"));
 }
 
 /// A regular thumbnail error that arrives after the quick thumbnail's online-only answer is the newer one (the

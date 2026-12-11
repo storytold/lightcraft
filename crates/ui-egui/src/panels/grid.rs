@@ -804,7 +804,15 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
     let state = app.session.selection.state_of(id);
     let selected = state != lightcraft_engine::SelectionState::NotSelected;
-    let spoken = cell_description(app, &photo);
+    let img_rect = if square { Rect::from_min_max(r.min + vec2(10.0, 24.0), r.max - vec2(10.0, 10.0)) } else { r };
+    // asked for before the cell says what it shows: a failure left by an earlier request is not its verdict once a new
+    // one is on its way
+    request_thumb(app, id, thumb_px(img_rect.width().max(img_rect.height()), ppp), if onscreen { 10 } else { 5 });
+    let mut spoken = cell_description(app, &photo);
+    if thumb_loading(app, id) {
+        // the loading cue is painted only: a screen reader hears it here (the failure mark is a node of its own)
+        spoken.push_str(&format!(", {}", crate::i18n::tr("Thumbnail loading")));
+    }
     // sizing and SDK measuring passes only paint: they sense, publish and act on nothing
     let resp = host::live(ui).then(|| host::target(ui, ("cell", id.0), r, host::Target::new(spoken).drag().selected(selected)));
     if let Some(resp) = &resp {
@@ -812,14 +820,11 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     }
     let hovered = resp.as_ref().is_some_and(|resp| resp.hovered());
     let p = ui.painter();
-    let img_rect = if square {
+    if square {
         let base = if selected { t.cell_selected } else { t.cell };
         p.rect_filled(r, 0.0, crate::theme::label_background(base, photo.label, selected));
-        Rect::from_min_max(r.min + vec2(10.0, 24.0), r.max - vec2(10.0, 10.0))
-    } else {
-        r
-    };
-    let flags = ThumbFlags { state, onscreen, ppp, aspect: photo_aspect(Some(&*photo)) };
+    }
+    let flags = ThumbFlags { state, aspect: photo_aspect(Some(&*photo)) };
     let (photo_rect, failure) = paint_cell_thumbnail(app, p, &t, id, img_rect, flags);
     // labels and badges
     paint_cell_caption(app, p, &t, &photo, r, square);
@@ -872,9 +877,7 @@ fn paint_cell_thumbnail(
     img_rect: Rect,
     flags: ThumbFlags,
 ) -> (Rect, Option<String>) {
-    let ThumbFlags { state, onscreen, ppp, aspect } = flags;
-    let size = thumb_px(img_rect.width().max(img_rect.height()), ppp);
-    request_thumb(app, id, size, if onscreen { 10 } else { 5 });
+    let ThumbFlags { state, aspect } = flags;
     let (photo_rect, failure) = if let Some(tex) = app.renderer.thumb(id) {
         let [tw, th] = tex.size;
         // Preserve the decoded preview's ratio when it differs from the catalog dimensions.
@@ -887,9 +890,47 @@ fn paint_cell_thumbnail(
         crate::thumb::paint_placeholder(p, ph, t);
         // not drawn yet (or unreadable): the selection is still visible
         selection_ring(p, t, ph, state);
-        (ph, app.renderer.thumb_failure(id).map(str::to_owned))
+        let failure = app.renderer.thumb_failure(id).map(str::to_owned);
+        if failure.is_none() && thumb_may_arrive(app, id) {
+            paint_loading_cue(p, t, img_rect, ph, "badge:loading:", id.0);
+        }
+        (ph, failure)
     };
     (photo_rect, failure)
+}
+
+/// Whether a thumbnail of `id` can still arrive, so its placeholder says so with the loading cue: no
+/// thumbnail job is ever asked for a video (`Session::thumb_job`: the image decoders can't read one), and
+/// its placeholder stays plain.
+pub(crate) fn thumb_may_arrive(app: &LightcraftApp, id: PhotoId) -> bool {
+    !app.session.catalog.photo(id).is_some_and(|p| p.is_video())
+}
+
+/// Whether `id`'s cell is waiting for its thumbnail: none is drawn, none failed, and one can still arrive (what the
+/// loading cue shows, and what the cell's and the filmstrip tile's accessible names say).
+pub(crate) fn thumb_loading(app: &LightcraftApp, id: PhotoId) -> bool {
+    app.renderer.thumb(id).is_none() && app.renderer.thumb_failure(id).is_none() && thumb_may_arrive(app, id)
+}
+
+/// A quiet cue on a thumbnail's placeholder while the picture is still on its way (an unreadable one
+/// shows the failure mark instead): three small dots in the middle, in the icon color (3:1 on every theme's placeholder). It stands still, so
+/// Reduce motion has nothing to stop. It is left off tiles too small to hold it: judged by the
+/// `tile` (the placeholder's cell, smaller than 32 pt either way) and by the `rect` (the
+/// placeholder, which must have room for the dots). Registered as `{prefix}{id}` (the grid's
+/// `badge:loading:{id}`, the filmstrip's `film:badge:loading:{id}`).
+pub(crate) fn paint_loading_cue(p: &egui::Painter, t: &Tokens, tile: Rect, rect: Rect, prefix: &str, id: u64) {
+    const RADIUS: f32 = 1.75;
+    const GAP: f32 = 7.0;
+    const CUE_W: f32 = 2.0 * (GAP + RADIUS);
+    const CUE_H: f32 = 2.0 * RADIUS;
+    if tile.width().min(tile.height()) < 32.0 || rect.width() < CUE_W || rect.height() < CUE_H {
+        return;
+    }
+    let middle = rect.center();
+    for dx in [-GAP, 0.0, GAP] {
+        p.circle_filled(middle + vec2(dx, 0.0), RADIUS, t.icon);
+    }
+    crate::widgets::register_geometry(p.ctx(), format!("{prefix}{id}"), Rect::from_center_size(middle, vec2(2.0 * (GAP + RADIUS), 2.0 * RADIUS)));
 }
 
 fn paint_cell_caption(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, photo: &lightcraft_catalog::Photo, r: Rect, square: bool) {
@@ -974,8 +1015,6 @@ fn cell_interaction(
 
 struct ThumbFlags {
     state: lightcraft_engine::SelectionState,
-    onscreen: bool,
-    ppp: f32,
     aspect: f32,
 }
 
