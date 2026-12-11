@@ -130,7 +130,8 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !ops.is_empty() {
         let n = converted.len();
-        s.commit(&format!("Convert {n} Photo{} to DNG", if n == 1 { "" } else { "s" }), Op::Batch { ops }).map_err(|e| bad(C, e.to_string()))?;
+        s.commit_lossless_conversion(&format!("Convert {n} Photo{} to DNG", if n == 1 { "" } else { "s" }), Op::Batch { ops })
+            .map_err(|e| bad(C, e.to_string()))?;
     }
     Ok(json!({"converted": converted, "skipped": skipped}))
 }
