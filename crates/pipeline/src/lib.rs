@@ -64,7 +64,7 @@ pub use visualize::{MaskView, Overlay};
 use lightcraft_develop::DevelopSettings;
 use std::any::Any;
 use std::borrow::Cow;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use lightcraft_raster::{Histogram, Plane, Rgb32f, Rgba8, par_rows};
 
@@ -371,11 +371,15 @@ pub struct StageCache {
     capacity: usize,
     /// Another renderer's per-view state (the GPU renderer keeps its device-resident stages here).
     ext: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
+    /// A source made for this view's renders that nothing else keeps (AI Defringe's corrected
+    /// picture): held here so the view's renders keep finding their stages; counted by
+    /// [`Self::bytes`], dropped by [`Self::clear`].
+    kept: Mutex<Option<Arc<Rgb32f>>>,
 }
 
 impl Default for StageCache {
     fn default() -> Self {
-        StageCache { entries: Mutex::new(Vec::new()), capacity: 2, ext: Mutex::new(None) }
+        StageCache { entries: Mutex::new(Vec::new()), capacity: 2, ext: Mutex::new(None), kept: Mutex::new(None) }
     }
 }
 
@@ -384,6 +388,13 @@ impl StageCache {
     pub fn clear(&self) {
         self.lock().clear();
         *self.ext.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.kept.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Keep `source` alive with this view (replacing the one kept before), or keep none. For a
+    /// source made per render that only weak memos point at, so it lives as long as the view shows it.
+    pub fn keep_source(&self, source: Option<Arc<Rgb32f>>) {
+        *self.kept.lock().unwrap_or_else(|e| e.into_inner()) = source;
     }
 
     /// Per-view state of type `T` kept alongside this cache (created on first use). Lets another
@@ -405,8 +416,8 @@ impl StageCache {
         self.ext.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|e| e.clone().downcast::<T>().ok())
     }
 
-    /// Bytes of the intermediate images held (each buffer counted once; the sources they were
-    /// made from belong to their owner and are not counted).
+    /// Bytes of the intermediate images held (each buffer counted once). The sources they were
+    /// made from are not held, so they are not counted, except one kept with [`Self::keep_source`].
     pub fn bytes(&self) -> usize {
         fn size<T>(i: &lightcraft_raster::Image<T>) -> usize {
             i.data.len() * std::mem::size_of::<T>()
@@ -419,6 +430,9 @@ impl StageCache {
                 total += n;
             }
         };
+        if let Some(k) = self.kept.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            add(Arc::as_ptr(k) as usize, size(k));
+        }
         for e in self.lock().iter() {
             add(Arc::as_ptr(&e.sampled) as usize, size(&e.sampled));
             if let Some((_, l)) = &e.lin {
@@ -443,16 +457,18 @@ impl StageCache {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<CacheEntry>> {
-        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+        let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|e| e.src.strong_count() > 0); // entries of a freed source can never hit
+        g
     }
 
     fn get(&self, src: &Arc<Rgb32f>, geo: u64) -> Option<CacheEntry> {
-        self.lock().iter().find(|e| e.geo == geo && Arc::ptr_eq(&e.src, src)).cloned()
+        self.lock().iter().find(|e| e.geo == geo && std::ptr::eq(e.src.as_ptr(), Arc::as_ptr(src))).cloned()
     }
 
     fn put(&self, e: CacheEntry) {
         let mut v = self.lock();
-        v.retain(|o| !(o.geo == e.geo && Arc::ptr_eq(&o.src, &e.src)));
+        v.retain(|o| !(o.geo == e.geo && std::ptr::eq(o.src.as_ptr(), e.src.as_ptr())));
         v.push(e);
         while v.len() > self.capacity {
             v.remove(0);
@@ -462,7 +478,8 @@ impl StageCache {
 
 #[derive(Clone)]
 struct CacheEntry {
-    src: Arc<Rgb32f>,
+    /// Identifies the source without keeping it alive (a source its owner evicted is freed, and its entries go the next time the cache is looked at).
+    src: Weak<Rgb32f>,
     geo: u64,
     sampled: Arc<Rgb32f>,
     lin: Option<(u64, Arc<Rgb32f>)>,
@@ -879,7 +896,7 @@ fn render_impl(
     }
     lap("prepare", &mut t);
     if let Some((a, c)) = shared {
-        c.put(CacheEntry { src: a.clone(), geo, sampled, lin: Some((lin_key, lin)), colour_noise, planes });
+        c.put(CacheEntry { src: Arc::downgrade(a), geo, sampled, lin: Some((lin_key, lin)), colour_noise, planes });
     }
     if let Some(input) = input {
         return curve_input::finish(&prep, s, frame, info, req, input);

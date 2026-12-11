@@ -9,6 +9,11 @@
 
 ## Unreleased
 
+### Zoom to 1600 %
+- The detail view now zooms to 1600 % instead of stopping at 800 %: zoom in, pinch, the wheel, the bottom bar's zoom
+  menu (which now offers 800 % and 1600 %) and `view.navigate` all reach it, so you can check single pixels
+  (issue #2652).
+
 ### Untouched raws keep their camera's preview
 - A raw you haven't edited that was imported before its camera's white balance moved to Kelvin shows the camera's
   preview again, as its thumbnail and as the loupe's first picture, instead of a render of the whole raw
@@ -155,6 +160,11 @@
   Photo ▸ Update to Current Process.
 - A source without the curve, including an older offline smart preview, keeps V16 rendering.
 
+### File names sort by their numbers
+- Sorting by File Name now reads the numbers in a name as numbers, so `IMG_2.jpg` comes before `IMG_10.jpg`
+  instead of after it. Letters still ignore case. The import list, Recently Added and Auto-Stack use the same
+  order (#4881).
+
 ### JPEG brackets merge in linear light
 - Photo ▸ Photo Merge ▸ HDR… now works out the tone curve the camera applied to JPEG brackets, from the bracket
   itself, and undoes it before merging, so the frames agree more closely about each part of the scene. It needs
@@ -218,6 +228,10 @@
   could only select three stars and up (#3311).
 
 ## 0.22.0 (2026-11-28)
+
+### ISO for Panasonic and Leica raws
+- Panasonic and Leica raws (RW2, RWL and the older RAW files) now import with their ISO. Many bodies used to show
+  none (issue #3508). Photos imported earlier get it with Photo ▸ Reload from Disk.
 
 ### Brush Density
 - The brush has a Density slider beside Size, Feather and Flow, as in Lightroom: the most a stroke covers, however
