@@ -8,6 +8,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use craft::ui::runtime::access::{Politeness, announce};
 use lightcraft_engine::EngineError;
 use lightcraft_engine::cmd::reload;
 use serde_json::{Value, json};
@@ -16,6 +17,12 @@ use crate::LightcraftApp;
 
 /// The activity stack's label while the files are read (the menu item's name, already translated).
 pub const LABEL: &str = "Reload from Disk";
+
+/// Report a Reload error while leaving keyboard focus on the original control.
+pub(crate) fn report_error(app: &mut LightcraftApp, ctx: &egui::Context, message: String) {
+    announce(ctx, message.clone(), Politeness::Polite);
+    app.toast_error(ctx, message);
+}
 
 /// `photo.reload` from the app: start reading the targeted files in the background →
 /// `{background: true, count}`. `None` hands the command to the engine: with `wait: true`, or when
@@ -71,7 +78,7 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
             }
             Ok(out.to_json())
         }) {
-            return app.toast_error(ctx, e.to_string());
+            return report_error(app, ctx, e.to_string());
         }
         // stopped before the files were read: they weren't tried again, so say nothing about them
         // (a raw that did decode before the stop is still reported)
@@ -79,7 +86,7 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
             return;
         }
         if let Some(error) = read_error {
-            return app.toast_error(ctx, crate::i18n::tr_format!("Could not read this photo. {error}", error = error));
+            return report_error(app, ctx, crate::i18n::tr_format!("Could not read this photo. {error}", error = error));
         }
         let message = match (count, preview_only.len(), cleared) {
             (1, 1, 1) => crate::i18n::tr("This raw is now developed from its raw data").to_string(),
