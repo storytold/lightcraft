@@ -1,4 +1,5 @@
 use super::{LightcraftApp, PhotoId, Tokens, divider, header, json, padded, slider, text_button};
+use crate::widgets::text_button_named;
 
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Props as _, Show as _};
@@ -233,13 +234,16 @@ fn edit_list(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, can: bo
             if room.is_finite() && room > 0.0 {
                 ui.add_space(room);
             }
-            if i > 0 && text_button(ui, &format!("cropAspectUp-{i}"), "↑", false).clicked() {
+            // every row has the same buttons: each is named with the ratio it acts on ("Delete Client A"), its visible
+            // label first where it has a word
+            let named = |action: &str| format!("{} {}", crate::i18n::tr(action), a.name);
+            if i > 0 && text_button_named(ui, &format!("cropAspectUp-{i}"), "↑", &named("Move Up"), false).clicked() {
                 run(app, ui, "crop.customAspect.move", json!({"name": a.name, "to": i - 1}));
             }
-            if i < last && text_button(ui, &format!("cropAspectDown-{i}"), "↓", false).clicked() {
+            if i < last && text_button_named(ui, &format!("cropAspectDown-{i}"), "↓", &named("Move Down"), false).clicked() {
                 run(app, ui, "crop.customAspect.move", json!({"name": a.name, "to": i + 1}));
             }
-            if text_button(ui, &format!("cropAspectDelete-{i}"), "Delete", false).clicked() {
+            if text_button_named(ui, &format!("cropAspectDelete-{i}"), "Delete", &named("Delete"), false).clicked() {
                 run(app, ui, "crop.customAspect.delete", json!({"name": a.name}));
             }
         });

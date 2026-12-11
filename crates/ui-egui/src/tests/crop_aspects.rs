@@ -171,6 +171,35 @@ fn edit_list_reorders_deletes_and_hides_without_closing_the_menu() {
     assert_eq!(widgets(&mut h, "button:cropAspectSaved-").len(), 2);
 }
 
+/// Review of #3762: every Edit List row has the same ↑, ↓ and Delete buttons, so a screen reader hears each named with
+/// the ratio it acts on ("Delete 3:2 Print", "Move Up 3:2 Print"), not "Delete" in every row or only an arrow.
+#[test]
+fn edit_list_buttons_are_named_with_their_ratio() {
+    let mut h = crop_panel();
+    for (name, w, hgt) in [("A4", 210, 297), ("3:2 Print", 3, 2), ("Banner", 3, 1)] {
+        exec(&mut h, "crop.customAspect.save", json!({"name": name, "aspect": [w, hgt]}));
+    }
+    open_menu(&mut h);
+    click(&mut h, "button:cropAspectEdit");
+    h.view.ctx.enable_accesskit();
+    h.step();
+    h.step();
+    let tree = h.view.accesskit.clone().expect("an accessibility tree");
+    let buttons: Vec<String> = tree
+        .nodes
+        .iter()
+        .map(|(_, n)| n)
+        .filter(|n| n.role() == egui::accesskit::Role::Button)
+        .filter_map(|n| n.label().map(str::to_owned))
+        .collect();
+    for name in ["Move Down A4", "Delete A4", "Move Up 3:2 Print", "Move Down 3:2 Print", "Delete 3:2 Print", "Move Up Banner", "Delete Banner"] {
+        assert_eq!(buttons.iter().filter(|b| *b == name).count(), 1, "one button named {name:?} in {buttons:?}");
+    }
+    // the names are only names: each button still acts on its own row
+    click(&mut h, "button:cropAspectDelete-1");
+    assert_eq!(custom_names(&h), ["A4", "Banner"]);
+}
+
 /// CodeRabbit on #3762: the button names the saved ratio whose rounded value is the lock, not
 /// the first one within the label's tolerance.
 #[test]
