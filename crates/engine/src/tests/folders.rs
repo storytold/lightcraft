@@ -708,8 +708,11 @@ fn a_master_with_its_virtual_copies_moves_its_file_once_and_a_repeated_id_counts
     let sorted = crate::move_check::sort(&s, &dir.0.join("out"), &s.targets(&json!({"ids": ids})).unwrap(), &Default::default(), false).unwrap();
     assert_eq!(sorted.plans.len(), 1, "one file, one plan: {sorted:?}");
     assert!(sorted.problems.is_empty(), "the copies don't clash with their master: {sorted:?}");
+    let check = s.execute("photo.checkMove", &json!({"ids": ids, "folder": dir.path("out")})).unwrap();
+    assert_eq!((check["photos"].clone(), check["movable"].clone()), (json!(3), json!(3)), "the repeated id once: {check}");
     let r = s.execute("photo.moveToFolder", &json!({"ids": ids, "folder": dir.path("out")})).unwrap();
     assert_eq!(r["moved"], 3, "three photos, the repeated id once: {r}");
+    assert_eq!(r["files"], 1, "one file, as the interface counts: {r}");
     for id in [a, copies[0], copies[1]] {
         assert_eq!(file_of(&s, id), dir.path("out/a.jpg"));
     }

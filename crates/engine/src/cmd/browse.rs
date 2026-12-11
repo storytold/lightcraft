@@ -451,14 +451,15 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     let skipped: Vec<Value> = sorted.skipped.iter().map(crate::move_check::Left::json).collect();
     let n = sorted.plans.len();
     if n == 0 {
-        return Ok(json!({"moved": 0, "folder": folder, "skipped": skipped}));
+        return Ok(json!({"moved": 0, "files": 0, "folder": folder, "skipped": skipped}));
     }
     let plural = |k: usize| if k == 1 { "" } else { "s" };
     let _task = s.activity.start("move", &format!("Moving {n} photo{}", plural(n)), crate::activity::Cancel::No);
     let name = dir.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| folder.to_string());
     s.apply_file_plans(&crate::rename::RealFs, &sorted.plans, &|k| format!("Move {k} Photo{} to “{name}”", plural(k)))?;
-    // photos as the person sees them (a virtual copy is one, though it moves with its master's file), not file plans
-    Ok(json!({"moved": sorted.movable, "folder": folder, "skipped": skipped}))
+    // `moved`: photos as the person sees them (a virtual copy is one, though it moves with its master's file);
+    // `files`: the files moved, what the interface counts ("Moved 1 file")
+    Ok(json!({"moved": sorted.movable, "files": n, "folder": folder, "skipped": skipped}))
 }
 
 /// Names below `from` in `path`. Letter case is ignored only when `fold_case` is set (a folder inside the open
