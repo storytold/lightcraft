@@ -183,7 +183,7 @@ fn a_negative_reload_notice_requires_an_accepted_probe_even_when_unchanged() {
         let ctx = egui::Context::default();
         app.install_framework(&ctx);
         ctx.enable_accesskit();
-        let frame = ctx.run_pass(Default::default(), |ctx| {
+        let mut frame = ctx.run_pass(Default::default(), |ctx| {
             assert!(crate::tasks::wait(&mut app, ctx, Duration::from_secs(10)));
         });
         assert_eq!(app.session.catalog.photo(id).unwrap(), &before);
@@ -192,7 +192,7 @@ fn a_negative_reload_notice_requires_an_accepted_probe_even_when_unchanged() {
         match case {
             "unreadable" => {
                 assert!(notice.is_some_and(|text| text.starts_with("Could not read this photo.") && text.contains("preview.dng")), "{notice:?}");
-                let tree = frame.platform_output.accesskit_update.expect("AccessKit is on");
+                let tree = frame.platform_output.accesskit_update.take().expect("AccessKit is on");
                 assert!(tree.nodes.iter().any(|(_, node)| {
                     node.role() == egui::accesskit::Role::Status && node.live() == Some(egui::accesskit::Live::Polite) && node.label() == notice
                 }));
@@ -200,6 +200,7 @@ fn a_negative_reload_notice_requires_an_accepted_probe_even_when_unchanged() {
             "unchanged" => assert_eq!(notice, Some("This raw variant still can't be decoded")),
             _ => assert_eq!(notice, None, "{case}"),
         }
+        frame.drop_without_applying_deltas();
     }
 }
 
