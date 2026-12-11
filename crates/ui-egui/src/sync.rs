@@ -134,6 +134,8 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         copies: changes.importable_duplicates(&app.session.catalog).len(),
         unreadable: changes.unreadable.len(),
         missing: changes.missing.len(),
+        changed: changes.changed.len(),
+        changed_paths: changes.changed.iter().map(|p| p.path.clone()).collect(),
         metadata: changes.metadata.len(),
         moved: changes.moved.len(),
     };
@@ -202,10 +204,23 @@ pub fn body(app: &LightcraftApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
             dim(ui, &count("Skipped: files that can't be read", c.unreadable));
         }
     };
+    if c.changed > 0 {
+        dim(ui, &count("Original files changed on disk: use Reload from Disk to update these photos", c.changed));
+        let row = ui.text_style_height(&egui::TextStyle::Body);
+        egui::ScrollArea::both().max_height(4.0 * row).show_rows(ui, row, c.changed_paths.len(), |ui, rows| {
+            for path in &c.changed_paths[rows] {
+                // A literal line break is valid in a Unix filename. Keep the row a single
+                // line and expose the original spelling in the tooltip.
+                ui.add(egui::Label::new(path.replace(['\r', '\n'], "⏎")).extend()).on_hover_text(path);
+            }
+        });
+    }
     if c.up_to_date() {
         // nothing to choose: the answer takes the choices' place, and the one button closes
         // (`only_shows`)
-        ui.label(crate::i18n::tr("The library is up to date with this folder."));
+        if c.changed == 0 {
+            ui.label(crate::i18n::tr("The library is up to date with this folder."));
+        }
         skipped(ui, c.duplicates);
         return;
     }

@@ -59,6 +59,22 @@ pub struct XmpPrefs {
     /// Write the sidecar after every change to a photo's metadata or develop settings.
     pub auto_write: bool,
     pub naming: SidecarNaming,
+    /// Which frame face regions in files that don't say how the photo was turned (no `mwg-rs:Rotation`) are drawn on
+    /// ([`lightcraft_meta::RegionFrame`]). Read when a photo is imported or its metadata is read from the file; never
+    /// written. A value `prefs.json` holds that isn't one of the frames reads as the default, so the library's other
+    /// preferences still load.
+    #[serde(deserialize_with = "lenient_region_frame")]
+    pub region_frame: lightcraft_meta::RegionFrame,
+}
+
+/// [`XmpPrefs::region_frame`] as `prefs.json` holds it, or the default ([`lightcraft_meta::RegionFrame::Detect`]) with
+/// a log line when it isn't one of the frames (written by a newer build, or edited by hand).
+fn lenient_region_frame<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<lightcraft_meta::RegionFrame, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).unwrap_or_else(|e| {
+        log::warn!("prefs.json xmp.regionFrame: {e}; detecting the frame from the region size");
+        lightcraft_meta::RegionFrame::default()
+    }))
 }
 
 /// The sidecar path for an original, by naming convention.
@@ -76,16 +92,39 @@ pub fn find_sidecar(original: &str, naming: SidecarNaming) -> Option<PathBuf> {
     sidecar_candidates(original, naming).find(|p| p.is_file())
 }
 
+/// Where to look for a catalogued photo's sidecar: how the library names it, and whether the photo
+/// may read the shared stem sidecar (`IMG_0001.xmp`) of its stem. A photo that shares its stem
+/// with a file that owns that sidecar (see [`Session::sidecar_naming`]) reads its own `<file>.xmp`
+/// and never the packet of the sibling that owns the stem one (issue #1523).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SidecarLookup {
+    pub naming: SidecarNaming,
+    /// False when another file with the same stem owns the stem sidecar.
+    pub owns_stem: bool,
+    /// The library's [`XmpPrefs::region_frame`]: how a sidecar read for this photo reads its face regions.
+    pub region_frame: lightcraft_meta::RegionFrame,
+}
+
+impl SidecarLookup {
+    /// The names a sidecar for `original` can have, in the order they are looked for: those of
+    /// [`sidecar_candidates`], without the shared stem sidecar when the photo does not own it.
+    pub(crate) fn candidates(self, original: &str) -> impl Iterator<Item = PathBuf> {
+        let shared = (!self.owns_stem).then(|| xmp_cases(sidecar_path(original, SidecarNaming::Stem)));
+        sidecar_candidates(original, self.naming).filter(move |p| shared.as_ref().is_none_or(|shared| !shared.contains(p)))
+    }
+
+    /// [`find_sidecar`], except that a photo that does not own its stem sidecar never reads it.
+    pub fn find(self, original: &str) -> Option<PathBuf> {
+        self.candidates(original).find(|p| p.is_file())
+    }
+}
+
 /// Find the sidecar for a file an import is adding, by the ownership [`ImportStems`] worked out
 /// (issue #1905): [`find_sidecar`] with the library's naming, except that a file which does not
 /// own its stem sidecar reads its own `<file>.xmp` (the name it writes) and never the packet of
 /// the sibling that owns the stem one.
 pub(crate) fn find_sidecar_for_import(stems: &ImportStems, naming: SidecarNaming, original: &str) -> Option<PathBuf> {
-    if stems.owns(original) {
-        return find_sidecar(original, naming);
-    }
-    let shared = xmp_cases(sidecar_path(original, SidecarNaming::Stem));
-    sidecar_candidates(original, SidecarNaming::Full).filter(|p| !shared.contains(p)).find(|p| p.is_file())
+    SidecarLookup { naming, owns_stem: stems.owns(original), region_frame: Default::default() }.find(original)
 }
 
 /// The names `original`'s sidecar can have, in the order they are looked for: under `naming`,
@@ -138,6 +177,15 @@ pub struct SidecarData {
     pub extended_description: Option<String>,
     pub keywords: Option<Vec<String>>,
     pub regions: Option<Vec<lightcraft_meta::Region>>,
+    /// The size the regions were drawn on, when they don't say how the photo was turned
+    /// ([`lightcraft_meta::XmpData::regions_drawn_on`]), and how the photo's stored pixels turn upright: the
+    /// sidecar's `tiff:Orientation`, or the file's own Exif orientation where the caller knows it. With both,
+    /// [`merge_into`] puts boxes drawn on the photo as stored where the upright photo has them (#2674).
+    pub regions_drawn_on: Option<(f64, f64)>,
+    /// The regions have no `mwg-rs:Rotation` and the library reads them as drawn on the photo as stored
+    /// ([`XmpPrefs::region_frame`]): then they turn with the orientation whether or not a size is stated.
+    pub stored_regions: bool,
+    pub orientation: Option<lightcraft_meta::Orientation>,
     /// Capture time (ISO 8601) from `exif:DateTimeOriginal`, `photoshop:DateCreated` or
     /// `xmp:CreateDate` (first found). Used only when the file itself has no capture time.
     pub captured: Option<String>,
@@ -159,7 +207,14 @@ pub enum DevelopPatch {
 /// ([`crate::crs::Target`]: absolute Kelvin for raws with a measured illuminant, a shift from the
 /// as-shot white for everything developed relative to it).
 pub fn parse_sidecar(xmp: &str, target: crate::crs::Target) -> std::result::Result<SidecarData, String> {
+    parse_sidecar_with(xmp, target, lightcraft_meta::RegionFrame::Detect)
+}
+
+/// [`parse_sidecar`], reading face regions that don't say how the photo was turned in the frame `frame` says.
+pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcraft_meta::RegionFrame) -> std::result::Result<SidecarData, String> {
     let d = lightcraft_meta::parse_xmp(xmp).map_err(|e| e.to_string())?;
+    let hint = d.region_frame_hint();
+    let stored_regions = frame == lightcraft_meta::RegionFrame::Stored && hint.is_some();
     let m = &d.metadata;
     let lc = |k: &str| d.properties.get(&format!("lc:{k}")).and_then(|v| v.first()).cloned();
     let mut out = SidecarData {
@@ -184,6 +239,10 @@ pub fn parse_sidecar(xmp: &str, target: crate::crs::Target) -> std::result::Resu
         // `mwg-rs:Regions` byte for byte but never writes one) says nothing about regions, and the
         // photo's are kept.
         regions: d.values.contains_key("mwg-rs:Regions").then(|| m.regions.clone()),
+        regions_drawn_on: hint.flatten(),
+        stored_regions,
+        // (only what the regions need: a packet that says nothing else still says nothing)
+        orientation: m.orientation.filter(|_| stored_regions || hint.flatten().is_some()),
         captured: m.capture_time.map(|d| d.to_iso()),
         ..Default::default()
     };
@@ -195,14 +254,19 @@ pub fn parse_sidecar(xmp: &str, target: crate::crs::Target) -> std::result::Resu
             out.rating = Some(r.clamp(0, 5) as u8);
         }
     }
-    if let Some(f) = lc("flag").and_then(|f| Flag::parse(&f)) {
+    // LightCraft never writes `-1` beside an `lc:flag` other than `reject`: a `-1` there is a reject another app made
+    // after LightCraft's last save (keeping the `lc:` properties it doesn't know), which the older flag doesn't undo
+    if let Some(f) = lc("flag").and_then(|f| Flag::parse(&f))
+        && out.flag != Some(Flag::Reject)
+    {
         out.flag = Some(f);
     }
     if let Some(l) = &m.label {
         out.label = Some(ColorLabel::parse(l.trim()));
         out.label_text = Some(l.trim().to_string());
     }
-    let full = d.lc_settings.as_deref().and_then(|j| serde_json::from_str::<Value>(j).ok()).and_then(|v| DevelopSettings::from_json(&v).ok());
+    let full =
+        d.lc_settings.as_deref().and_then(|j| serde_json::from_str::<Value>(j).ok()).and_then(|v| DevelopSettings::from_untrusted_json(&v).ok());
     out.develop = match full {
         Some(s) => Some(DevelopPatch::Full(Box::new(s))),
         None if crate::crs::has_adjustments(&d.properties) => {
@@ -313,6 +377,12 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
     }
     if let Some(r) = &sc.regions {
         m.regions = r.clone();
+        // (the photo's size is the upright one)
+        if let Some(o) = sc.orientation {
+            let stored = if o.swaps_axes() { (p.height, p.width) } else { (p.width, p.height) };
+            let frame = if sc.stored_regions { lightcraft_meta::RegionFrame::Stored } else { lightcraft_meta::RegionFrame::Detect };
+            lightcraft_meta::upright_regions(&mut m.regions, frame, sc.regions_drawn_on, o, Some(stored));
+        }
     }
     let develop = match &sc.develop {
         Some(DevelopPatch::Full(s)) => (**s).clone(),
@@ -342,18 +412,399 @@ impl SidecarData {
         }
         self
     }
+
+    /// Overlay fields supplied by `other` onto `self`: any field present in `other`
+    /// replaces the one in `self`.
+    pub fn override_with(&mut self, other: SidecarData) {
+        if other.rating.is_some() {
+            self.rating = other.rating;
+            if self.flag == Some(Flag::Reject) && other.flag.is_none() {
+                self.flag = Some(Flag::None);
+            }
+        }
+        if other.flag.is_some() {
+            self.flag = other.flag;
+        }
+        if other.label.is_some() {
+            self.label = other.label;
+            self.label_text = other.label_text;
+        }
+        if other.title.is_some() {
+            self.title = other.title;
+        }
+        if other.caption.is_some() {
+            self.caption = other.caption;
+        }
+        if other.copyright.is_some() {
+            self.copyright = other.copyright;
+        }
+        if other.copyright_marked.is_some() {
+            self.copyright_marked = other.copyright_marked;
+        }
+        if other.usage_terms.is_some() {
+            self.usage_terms = other.usage_terms;
+        }
+        if other.copyright_url.is_some() {
+            self.copyright_url = other.copyright_url;
+        }
+        if other.creator.is_some() {
+            self.creator = other.creator;
+        }
+        if other.location.is_some() {
+            self.location = other.location;
+        }
+        if other.city.is_some() {
+            self.city = other.city;
+        }
+        if other.state.is_some() {
+            self.state = other.state;
+        }
+        if other.country.is_some() {
+            self.country = other.country;
+        }
+        if other.alt_text.is_some() {
+            self.alt_text = other.alt_text;
+        }
+        if other.extended_description.is_some() {
+            self.extended_description = other.extended_description;
+        }
+        if other.keywords.is_some() {
+            self.keywords = other.keywords;
+        }
+        if other.regions.is_some() {
+            self.regions = other.regions;
+            // The size the regions were drawn on describes them, so it always goes with them: a replacement with a
+            // `mwg-rs:Rotation` or no `AppliedToDimensions` must not be turned by the earlier packet's size.
+            self.regions_drawn_on = other.regions_drawn_on;
+            // Read as drawn on the photo as stored (either packet), the orientation goes with them too. Under `Detect`
+            // (neither packet is read as stored) the earlier packet's orientation stays, as it always has: it is also
+            // the photo's own orientation.
+            if self.stored_regions || other.stored_regions {
+                self.stored_regions = other.stored_regions;
+                self.orientation = other.orientation;
+            }
+        }
+        if other.captured.is_some() {
+            self.captured = other.captured;
+        }
+        if other.develop.is_some() {
+            self.develop = other.develop;
+            self.warnings = other.warnings;
+        } else {
+            self.warnings.extend(other.warnings);
+        }
+    }
+
+    /// Take the orientation of the photo file at `original` (LightCraft shows the photo turned by it, and the packet
+    /// may not repeat it) when the regions need it: they were drawn on a stated size ([`SidecarData::regions_drawn_on`])
+    /// or are read as drawn on the photo as stored ([`SidecarData::stored_regions`]). Only then is the file read
+    /// ([`file_orientation`]).
+    pub fn with_file_orientation(self, original: &str) -> Self {
+        if self.regions_drawn_on.is_none() && !self.stored_regions {
+            return self;
+        }
+        // Read as drawn on the photo as stored, the boxes turn only by an orientation the photo is shown by: the
+        // file's Exif (a raw's decoder), not one only an XMP packet states, and normal when it states none.
+        if self.stored_regions {
+            return SidecarData { orientation: file_orientation_in(original, false), ..self };
+        }
+        SidecarData { orientation: file_orientation(original).or(self.orientation), ..self }
+    }
 }
+
+/// The orientation the photo file at `path` states, matching what the import stores on [`crate::media::ProbeInfo`]:
+/// for a raw, the decoder's (`lightcraft_raw::probe_info`: CIFF for a CRW, the raw IFD for a MEF, …); otherwise Exif,
+/// else XMP, as [`lightcraft_meta::extract`] reads it. A file shorter than [`ORIENTATION_SPAN`] is read whole. Most
+/// non-raws state it in the Exif of their first [`ORIENTATION_SPAN`]; when that part doesn't, the Exif may come later
+/// ([`late_orientation`]). A WebP's or PNG's chunks are always walked, since the last Exif chunk is the one that counts
+/// ([`webp_orientation`], [`png_orientation`]).
+fn file_orientation(path: &str) -> Option<lightcraft_meta::Orientation> {
+    file_orientation_in(path, true)
+}
+
+/// [`file_orientation`] with `xmp` false leaves out an orientation only the file's XMP states: the photo is shown by
+/// its Exif (a raw's decoder) alone, so that is the frame its stored pixels are in.
+fn file_orientation_in(path: &str, xmp: bool) -> Option<lightcraft_meta::Orientation> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut head = Vec::new();
+    (&mut file).take(ORIENTATION_SPAN).read_to_end(&mut head).ok()?;
+    // Import takes a raw's orientation from the decoder, not from Exif IFD0 / XMP alone. Re-read and sync must do the
+    // same, or face boxes turned at import are put back and Synchronize Folder reports changes every pass (#2857).
+    if lightcraft_raw::probe(&head).is_some() {
+        let bytes = if (head.len() as u64) < ORIENTATION_SPAN {
+            head
+        } else {
+            file.rewind().ok()?;
+            let mut all = Vec::new();
+            file.read_to_end(&mut all).ok()?;
+            all
+        };
+        return match lightcraft_raw::probe_info(&bytes) {
+            Ok(raw) => Some(raw.orientation),
+            // unsupported / preview-only: same fallback the import uses (`ProbeInfo::orientation` from meta)
+            Err(_) if xmp => lightcraft_meta::extract(&bytes).orientation,
+            Err(_) => lightcraft_meta::exif_orientation(&bytes),
+        };
+    }
+    if (head.len() as u64) < ORIENTATION_SPAN {
+        return if xmp { lightcraft_meta::extract(&head).orientation } else { lightcraft_meta::exif_orientation(&head) };
+    }
+    if head.get(..4) == Some(b"RIFF") && head.get(8..12) == Some(b"WEBP") {
+        return webp_orientation(&mut file, xmp);
+    }
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return png_orientation(&mut file, xmp);
+    }
+    if let Some(o) = exif_orientation(&head, xmp) {
+        return Some(o);
+    }
+    late_orientation(&mut file, &head, xmp).or_else(|| xmp.then(|| lightcraft_meta::extract(&head).orientation).flatten())
+}
+
+/// The orientation the Exif in `bytes` (a file, or the start of one) states, leaving out a separate XMP packet. With
+/// `xmp_counts`, the one the Exif holds in tag 700 counts, as in [`lightcraft_meta::read_exif`]; without, only the
+/// first IFD's own tag does, as [`lightcraft_meta::exif_orientation`] reads it (what the import's
+/// [`crate::media::ProbeInfo::stated_orientation`] is).
+fn exif_orientation(bytes: &[u8], xmp_counts: bool) -> Option<lightcraft_meta::Orientation> {
+    if !xmp_counts {
+        return lightcraft_meta::exif_orientation(bytes);
+    }
+    lightcraft_meta::embedded(bytes).exif.as_deref().map(lightcraft_meta::read_exif).and_then(|m| m.orientation)
+}
+
+/// The orientation of a JPEG, TIFF or PSD whose `head` has no Exif stating it, found by the file's structure without
+/// reading its image data (a JPEG's Exif can follow other long segments, many TIFF writers put the first IFD after the
+/// strips, and a PSD's image resources can outgrow `head`). As the import does, a JPEG takes its first Exif segment,
+/// else, with `xmp_counts`, its first XMP segment; without it only the Exif (a TIFF IFD's own orientation tag) counts.
+fn late_orientation(file: &mut (impl Read + Seek), head: &[u8], xmp_counts: bool) -> Option<lightcraft_meta::Orientation> {
+    let len = file.seek(SeekFrom::End(0)).ok()?;
+    file.rewind().ok()?;
+    match head.get(..4)? {
+        [0xff, 0xd8, ..] => {
+            let (mut exif_seen, mut xmp) = (false, None);
+            let exif = read_jpeg_app1(file, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS, |segment| {
+                let embedded = lightcraft_meta::embedded(segment);
+                if embedded.exif.is_some() && !exif_seen {
+                    // the first Exif segment ends the walk if it states one; later ones don't count (the packet in its
+                    // tag 700 only with `xmp_counts`, as [`exif_orientation`] reads it)
+                    exif_seen = true;
+                    return exif_orientation(segment, xmp_counts);
+                }
+                if xmp_counts && xmp.is_none() {
+                    xmp = embedded.xmp.map(|x| lightcraft_meta::parse_xmp(&x).ok().and_then(|x| x.metadata.orientation));
+                }
+                None
+            });
+            exif.or(xmp.flatten())
+        }
+        b"II*\0" | b"MM\0*" => tiff_orientation(file, 0, len, xmp_counts),
+        b"8BPS" => psd_orientation(file, xmp_counts),
+        _ => None,
+    }
+}
+
+/// A WebP's orientation as the import takes it: from its last `EXIF` chunk, else, with `xmp_counts`, its last `XMP `
+/// chunk, in whichever order they come; without it only the Exif (its IFD's own orientation tag) counts. The chunk
+/// headers are walked from the start of `file` (at most [`WEBP_CHUNK_STEPS`], ending at a chunk that runs past the end
+/// of the file); then only the first IFD of the EXIF chunk is read, whatever its size ([`tiff_orientation`]), and the
+/// XMP chunk if it is at most [`ORIENTATION_SPAN`].
+fn webp_orientation(file: &mut (impl Read + Seek), xmp_counts: bool) -> Option<lightcraft_meta::Orientation> {
+    let len = file.seek(SeekFrom::End(0)).ok()?;
+    let (mut exif, mut xmp) = (None, None);
+    let mut at = 12u64;
+    for _ in 0..WEBP_CHUNK_STEPS {
+        let mut header = [0; 8];
+        if file.seek(SeekFrom::Start(at)).is_err() || file.read_exact(&mut header).is_err() {
+            break;
+        }
+        let [a, b, c, d, s0, s1, s2, s3] = header;
+        let size = u64::from(u32::from_le_bytes([s0, s1, s2, s3]));
+        let Some(end) = at.checked_add(8 + size).filter(|&end| end <= len) else { break };
+        match &[a, b, c, d] {
+            b"EXIF" => exif = Some((at + 8, end)),
+            b"XMP " => xmp = Some((at + 8, size)),
+            _ => {}
+        }
+        // chunks are padded to an even size
+        at = end + (size & 1);
+    }
+    if let Some(o) = exif.and_then(|(start, end)| exif_chunk_orientation(file, start, end, xmp_counts)) {
+        return Some(o);
+    }
+    let (start, size) = xmp.filter(|_| xmp_counts)?;
+    xmp_orientation(file, start, size)
+}
+
+/// How many chunks [`webp_orientation`] passes over (an animated WebP has one per frame).
+const WEBP_CHUNK_STEPS: usize = 4096;
+
+/// The orientation the Exif chunk from `start` to `end` in `file` states: its TIFF stream comes after an `Exif\0\0` if
+/// the chunk starts with one (as `strip_exif_header` takes it).
+fn exif_chunk_orientation(file: &mut (impl Read + Seek), start: u64, end: u64, xmp_counts: bool) -> Option<lightcraft_meta::Orientation> {
+    let mut prefix = [0; 5];
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let prefixed = start + 6 <= end && file.read_exact(&mut prefix).is_ok() && &prefix == b"Exif\0";
+    tiff_orientation(file, if prefixed { start + 6 } else { start }, end, xmp_counts)
+}
+
+/// A PNG's orientation as the import takes it: from its last `eXIf` chunk, else, with `xmp_counts`, its last
+/// uncompressed XMP `iTXt` chunk, wherever they come (a writer may put them after the image data); without it only the
+/// Exif (its IFD's own orientation tag) counts. The chunk headers are walked from the start of `file` to `IEND` (at
+/// most [`png_chunk_steps`], ending at a chunk that runs past the end of the file); then only the first IFD of the
+/// `eXIf` chunk is read, whatever its size ([`tiff_orientation`]), and the `iTXt` chunk if it is at most
+/// [`ORIENTATION_SPAN`].
+fn png_orientation(file: &mut (impl Read + Seek), xmp_counts: bool) -> Option<lightcraft_meta::Orientation> {
+    let len = file.seek(SeekFrom::End(0)).ok()?;
+    let (mut exif, mut xmp) = (None, None);
+    let mut at = 8u64;
+    for _ in 0..png_chunk_steps(len) {
+        let (mut header, mut key) = ([0; 8], [0; 19]);
+        if at + 12 > len || file.seek(SeekFrom::Start(at)).is_err() || file.read_exact(&mut header).is_err() {
+            break;
+        }
+        let [s0, s1, s2, s3, a, b, c, d] = header;
+        let size = u64::from(u32::from_be_bytes([s0, s1, s2, s3]));
+        let Some(end) = at.checked_add(8 + size).filter(|&end| end <= len) else { break };
+        match &[a, b, c, d] {
+            b"eXIf" => exif = Some((at + 8, end)),
+            // the keyword, then compression flag 0
+            b"iTXt" if size >= 20 && file.read_exact(&mut key).is_ok() && &key == b"XML:com.adobe.xmp\0\0" => xmp = Some((at + 8, size)),
+            b"IEND" => break,
+            _ => {}
+        }
+        // past the chunk's CRC
+        at = end + 4;
+    }
+    if let Some(o) = exif.and_then(|(start, end)| exif_chunk_orientation(file, start, end, xmp_counts)) {
+        return Some(o);
+    }
+    let (start, size) = xmp.filter(|_| xmp_counts)?;
+    let chunk = read_within_span(file, start, size)?;
+    // keyword\0 compression-flag compression-method language\0 translated\0 text
+    let text = chunk.get(20..)?.splitn(3, |&c| c == 0).nth(2)?;
+    lightcraft_meta::parse_xmp(&String::from_utf8_lossy(text)).ok()?.metadata.orientation
+}
+
+/// How many chunks [`png_orientation`] passes over in a file of `len` bytes: 4096 and one per KiB of the file, at most
+/// 2^20. Image data is often split into many `IDAT` chunks (libpng writes 8 KiB ones by default), so the limit grows
+/// with the file; each chunk costs two system calls, so a short file of empty chunks can't hold a worker for seconds.
+fn png_chunk_steps(len: u64) -> u64 {
+    (4096 + len / 1024).min(1 << 20)
+}
+
+/// A PSD's or PSB's orientation as the import takes it, from its image resources: the file's start up to their end is
+/// read if it is at most [`PSD_RESOURCES_SPAN`]. They come before the layers and the image data, after the 26-byte
+/// header and the colour-mode data; each of those two sections starts with its length. The XMP there counts, when the
+/// Exif states no orientation, only with `xmp_counts`; without it only the Exif does.
+fn psd_orientation(file: &mut (impl Read + Seek), xmp_counts: bool) -> Option<lightcraft_meta::Orientation> {
+    let mut length = [0; 4];
+    file.seek(SeekFrom::Start(26)).ok()?;
+    file.read_exact(&mut length).ok()?;
+    let resources = 30 + u64::from(u32::from_be_bytes(length));
+    file.seek(SeekFrom::Start(resources)).ok()?;
+    file.read_exact(&mut length).ok()?;
+    let end = resources + 4 + u64::from(u32::from_be_bytes(length));
+    if end > PSD_RESOURCES_SPAN {
+        return None;
+    }
+    file.rewind().ok()?;
+    let mut bytes = Vec::new();
+    (&mut *file).take(end).read_to_end(&mut bytes).ok()?;
+    if xmp_counts { lightcraft_meta::extract(&bytes).orientation } else { lightcraft_meta::exif_orientation(&bytes) }
+}
+
+/// How far into a PSD or PSB [`psd_orientation`] reads.
+const PSD_RESOURCES_SPAN: u64 = 16 * 1024 * 1024;
+
+/// The orientation the TIFF stream from `start` to `end` in `file` states in its first IFD (a TIFF file, or the Exif
+/// block of a WebP's EXIF chunk; its offsets count from `start`, and nothing past `end` is read). Only the IFD's 12-byte
+/// entries are read (at most 65535 of them, under 1 MiB): its orientation tag, else, with `xmp_counts` (as
+/// [`lightcraft_meta::read_exif`] does), the XMP packet its tag 700 holds, read if it is at most [`ORIENTATION_SPAN`].
+/// Without it only the IFD's own orientation tag counts.
+fn tiff_orientation(file: &mut (impl Read + Seek), start: u64, end: u64, xmp_counts: bool) -> Option<lightcraft_meta::Orientation> {
+    // where the `len` bytes at `offset` in the stream are in the file, when all of them are in the stream
+    let within = |offset: u32, len: u64| {
+        let at = start.checked_add(u64::from(offset))?;
+        (at.checked_add(len)? <= end).then_some(at)
+    };
+    file.seek(SeekFrom::Start(within(0, 8)?)).ok()?;
+    let mut header = [0; 8];
+    file.read_exact(&mut header).ok()?;
+    let [b0, b1, b2, b3, i0, i1, i2, i3] = header;
+    let le = match &[b0, b1, b2, b3] {
+        b"II*\0" => true,
+        b"MM\0*" => false,
+        _ => return None,
+    };
+    let u16_of = |b: [u8; 2]| if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) };
+    let u32_of = |b: [u8; 4]| if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) };
+    let ifd = u32_of([i0, i1, i2, i3]);
+    file.seek(SeekFrom::Start(within(ifd, 2)?)).ok()?;
+    let mut count = [0; 2];
+    file.read_exact(&mut count).ok()?;
+    let count = u16_of(count);
+    within(ifd, 2 + 12 * u64::from(count))?;
+    let mut entries = vec![0; usize::from(count) * 12];
+    file.read_exact(&mut entries).ok()?;
+    let mut xmp = None;
+    for &[t0, t1, y0, y1, c0, c1, c2, c3, v0, v1, v2, v3] in entries.as_chunks::<12>().0 {
+        let (tag, kind, count) = (u16_of([t0, t1]), u16_of([y0, y1]), u32_of([c0, c1, c2, c3]));
+        match (tag, kind) {
+            // exactly one SHORT (with more, the field also holds a second value, or an offset to them all)
+            (274, 3) if count == 1 => {
+                let v = u16_of([v0, v1]);
+                if (1..=8).contains(&v) {
+                    return Some(lightcraft_meta::Orientation::from_exif(v));
+                }
+            }
+            // BYTE or UNDEFINED, at an offset (a packet longer than the field's four bytes)
+            (700, 1 | 7) if xmp_counts && count > 4 => xmp = Some((u32_of([v0, v1, v2, v3]), u64::from(count))),
+            _ => {}
+        }
+    }
+    let (offset, len) = xmp?;
+    xmp_orientation(file, within(offset, len)?, len)
+}
+
+/// The orientation the XMP packet of `len` bytes at `at` in `file` states, read if it is at most [`ORIENTATION_SPAN`].
+fn xmp_orientation(file: &mut (impl Read + Seek), at: u64, len: u64) -> Option<lightcraft_meta::Orientation> {
+    let packet = read_within_span(file, at, len)?;
+    lightcraft_meta::parse_xmp(&String::from_utf8_lossy(&packet)).ok()?.metadata.orientation
+}
+
+/// The `len` bytes at `at` in `file`, read if they are at most [`ORIENTATION_SPAN`].
+fn read_within_span(file: &mut (impl Read + Seek), at: u64, len: u64) -> Option<Vec<u8>> {
+    if len > ORIENTATION_SPAN {
+        return None;
+    }
+    file.seek(SeekFrom::Start(at)).ok()?;
+    let mut bytes = Vec::new();
+    (&mut *file).take(len).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// How much of a photo file [`file_orientation`] reads first.
+const ORIENTATION_SPAN: u64 = 1 << 20;
 
 /// The sidecar packet for a photo; the colour label is written by its name in `cat` (custom
 /// label names included, as other editors do).
 pub fn sidecar_packet(p: &Photo, cat: &lightcraft_catalog::Catalog) -> String {
-    sidecar_packet_with(p, cat, false)
+    sidecar_packet_with(p, cat, false, None)
 }
 
 /// [`sidecar_packet`], without any location (GPS, sublocation, city, state, country) when
-/// `remove_location` is set (an export with "Remove location info").
-pub fn sidecar_packet_with(p: &Photo, cat: &lightcraft_catalog::Catalog, remove_location: bool) -> String {
+/// `remove_location` is set (an export with "Remove location info"). `rights` replaces the photo's rights
+/// fields (an export's override, issue #5067): for an Original export it goes in the XMP sidecar, and the
+/// copied original's own embedded metadata is unchanged.
+pub fn sidecar_packet_with(
+    p: &Photo,
+    cat: &lightcraft_catalog::Catalog,
+    remove_location: bool,
+    rights: Option<&crate::export::RightsOverride>,
+) -> String {
     let nz = |s: &str| (!s.trim().is_empty()).then(|| s.to_string());
+    // Names in `dc:subject`, paths in `lr:hierarchicalSubject` (`keywords::to_file`).
+    let keywords = lightcraft_catalog::keywords::to_file(&p.meta.keywords);
     let meta = lightcraft_meta::Metadata {
         software: Some("LightCraft".into()),
         title: nz(&p.meta.title),
@@ -369,14 +820,20 @@ pub fn sidecar_packet_with(p: &Photo, cat: &lightcraft_catalog::Catalog, remove_
         usage_terms: nz(&p.meta.usage_terms),
         copyright_url: nz(&p.meta.copyright_url),
         artist: nz(&p.meta.creator),
-        keywords: p.meta.keywords.clone(),
-        rating: Some(p.rating.min(5) as i8),
+        keywords: keywords.flat,
+        hierarchical_keywords: keywords.hierarchical,
+        // a reject with no stars is `xmp:Rating="-1"`, the XMP convention other apps read (and the
+        // one a reject was read from); a rated reject keeps its stars, the reject in `lc:flag`
+        rating: Some(if p.flag == Flag::Reject && p.rating == 0 { -1 } else { p.rating.min(5) as i8 }),
         label: p.label.map(|l| cat.label_name(l)),
         capture_time: p.captured.as_deref().and_then(lightcraft_meta::DateTime::parse_iso),
         gps: p.meta.gps.map(|(latitude, longitude)| lightcraft_meta::Gps { latitude, longitude, altitude: None }),
         ..Default::default()
     };
     let mut meta = meta;
+    if let Some(r) = rights {
+        r.apply(&mut meta);
+    }
     if remove_location {
         (meta.sublocation, meta.city, meta.state, meta.country, meta.gps) = (None, None, None, None, None);
     }
@@ -404,6 +861,7 @@ pub const OWNED: &[&str] = &[
     "dc:rights",
     "dc:creator",
     "dc:subject",
+    "lr:hierarchicalSubject",
     "Iptc4xmpCore:Location",
     "Iptc4xmpCore:AltTextAccessibility",
     "Iptc4xmpCore:ExtDescrAccessibility",
@@ -421,6 +879,16 @@ pub const OWNED: &[&str] = &[
 /// writes (`xmp:CreatorTool`) goes only into new sidecars.
 pub const OWNED_IF_STATED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCreated", "exif:GPSLatitude", "exif:GPSLongitude"];
 
+/// GPS properties added to [`OWNED`] for a photo whose position was set or cleared in LightCraft
+/// ([`Session::gps_edited`]): its position is LightCraft's, so one cleared (or a geotag undone) is
+/// removed from the sidecar instead of the old value staying (ported from PR #810).
+pub const GPS_OWNED: &[&str] = &["exif:GPSLatitude", "exif:GPSLongitude", "exif:GPSAltitude", "exif:GPSAltitudeRef"];
+
+/// Capture-time properties (the ones LightCraft writes) added to [`OWNED`] for a photo whose
+/// capture time was edited in LightCraft ([`Session::captured_edited`]): an edit undone back to no
+/// capture time is removed from the sidecar, as [`GPS_OWNED`] does for the position.
+pub const CAPTURED_OWNED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCreated"];
+
 /// Write `data` to `path` atomically: a temp file next to it, synced, then renamed over it.
 fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     lightcraft_catalog::safe_file::write_atomic(path, data)
@@ -429,7 +897,12 @@ fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
 /// Copy `path` to a new `<name>.bak-<stamp>` (`-1`, `-2`… if taken; never overwriting).
 fn backup(path: &Path, stamp: &str) -> std::io::Result<PathBuf> {
     use std::io::Write;
-    let bytes = std::fs::read(path)?;
+    // only a plain file is copied aside: a link under the sidecar's name would have its target's
+    // contents copied into a new, readable file
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(std::io::Error::other(format!("{} is not a regular file", path.display())));
+    }
+    let bytes = crate::read_file::read_regular(path, SIDECAR_READ_MAX)?;
     let stamp: String = stamp.chars().filter(char::is_ascii_alphanumeric).collect();
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     for k in 0..1000 {
@@ -459,8 +932,14 @@ pub struct SidecarSaved {
 
 /// The new contents for the sidecar at `path`: `fresh` merged into the existing file, if any.
 /// Returns (contents, merged, backup).
-fn sidecar_contents(path: &Path, fresh: String, stamp: &str) -> std::io::Result<(String, bool, Option<PathBuf>)> {
-    let bytes = match std::fs::read(path) {
+fn sidecar_contents(
+    path: &Path,
+    fresh: String,
+    stamp: &str,
+    gps_owned: bool,
+    captured_owned: bool,
+) -> std::io::Result<(String, bool, Option<PathBuf>)> {
+    let bytes = match crate::read_file::read_regular(path, SIDECAR_READ_MAX) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((fresh, false, None)),
         // can't see what is there: never overwrite it blindly
@@ -469,23 +948,58 @@ fn sidecar_contents(path: &Path, fresh: String, stamp: &str) -> std::io::Result<
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok((fresh, false, None));
     }
-    let rules = lightcraft_meta::MergeRules { owned: OWNED, owned_if_present: OWNED_IF_STATED };
-    match std::str::from_utf8(&bytes)
-        .map_err(|e| e.to_string())
-        .and_then(|old| lightcraft_meta::merge_xmp(old, &fresh, rules).map_err(|e| e.to_string()))
-    {
-        Ok(merged) => Ok((merged, true, None)),
-        Err(why) => {
-            let b = backup(path, stamp)?;
-            log::warn!("{}: not readable as XMP ({why}); kept a copy as {} before replacing it", path.display(), b.display());
-            Ok((fresh, false, Some(b)))
-        }
-    }
+    let owned: Vec<&str> =
+        OWNED.iter().chain(if gps_owned { GPS_OWNED } else { &[] }).chain(if captured_owned { CAPTURED_OWNED } else { &[] }).copied().collect();
+    let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: OWNED_IF_STATED };
+    let why = match std::str::from_utf8(&bytes) {
+        Ok(old) => match lightcraft_meta::merge_xmp(old, &fresh, rules) {
+            Ok(merged) => return Ok((merged, true, None)),
+            // a readable sidecar whose merge fails (e.g. the merged packet exceeds the XMP limits), or one
+            // that is valid but over the parser's complexity limits: fail the save and keep the file
+            // as it is, rather than replace metadata that could be read
+            // (text with no `rdf:RDF` element parses as empty metadata but holds nothing to keep: it is replaced
+            // after a backup, as any sidecar that is not XMP)
+            Err(why)
+                if why == lightcraft_meta::XmpError::TooComplex
+                    || (lightcraft_meta::parse_xmp(old.strip_prefix('\u{feff}').unwrap_or(old)).is_ok()
+                        && !matches!(&why, lightcraft_meta::XmpError::Xml(m) if m.contains("no rdf:RDF element"))) =>
+            {
+                return Err(std::io::Error::other(format!("the sidecar is readable but could not be merged ({why}); it was left unchanged")));
+            }
+            Err(why) => why.to_string(),
+        },
+        Err(why) => why.to_string(),
+    };
+    let b = backup(path, stamp)?;
+    log::warn!("{}: not readable as XMP ({why}); kept a copy as {} before replacing it", path.display(), b.display());
+    Ok((fresh, false, Some(b)))
 }
 
-/// Key of the stem sidecar a file maps to (case-insensitive).
+/// Key of the stem sidecar a file maps to: case-insensitive, and in a Windows path ([`windows_style`]) `\` and `/`
+/// are one separator, as a library can hold one folder spelled both ways (a Windows import and a folder
+/// synchronization; issue #4466), and files that share a stem must share a key whatever their spelling. A POSIX
+/// path keeps a `\` as the character it is there: part of a name, not a separator (review of #4467).
 fn stem_key(original: &str) -> String {
-    sidecar_path(original, SidecarNaming::Stem).to_string_lossy().to_lowercase()
+    sidecar_path(&separators_folded(original), SidecarNaming::Stem).to_string_lossy().to_lowercase()
+}
+
+/// A path written the Windows way: a drive (`C:\`, `C:/`) or a UNC share (`\\server`, or `//server` spelled with a `\`
+/// somewhere, as a synchronization can write the root of a share with `/` and the rest with `\`). Only there is `\` a
+/// separator; a `//`-rooted path with no `\` has nothing to fold either way.
+fn windows_style(path: &str) -> bool {
+    let b = path.as_bytes();
+    let sep = |c: u8| c == b'\\' || c == b'/';
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && sep(b[2])) || (b.len() >= 2 && sep(b[0]) && sep(b[1]) && path.contains('\\'))
+}
+
+/// `path` with its separators written `/` when it is a Windows path ([`windows_style`]); as it is otherwise.
+fn separators_folded(path: &str) -> std::borrow::Cow<'_, str> {
+    if windows_style(path) && path.contains('\\') { path.replace('\\', "/").into() } else { path.into() }
+}
+
+/// Whether files `a` and `b` map to the same stem sidecar.
+pub(crate) fn same_stem(a: &str, b: &str) -> bool {
+    stem_key(a) == stem_key(b)
 }
 
 /// Where a plain path is cut to make its [`stem_key`]: at the dot of its extension, which is
@@ -502,16 +1016,20 @@ fn plain_cut(original: &str) -> Option<usize> {
 }
 
 /// [`stem_key`] written into `key`, which is reused: nothing is allocated for a plain path
-/// ([`plain_cut`]). Any other shape goes the long way.
+/// ([`plain_cut`], of the path with its separators made `/`). Any other shape goes the long way.
 fn stem_key_into(key: &mut String, original: &str) {
     key.clear();
-    match plain_cut(original) {
+    key.push_str(&separators_folded(original));
+    match plain_cut(key) {
         Some(cut) => {
-            key.push_str(original.get(..cut).unwrap_or_default());
+            key.truncate(cut);
             key.make_ascii_lowercase();
             key.push_str(".xmp");
         }
-        None => key.push_str(&stem_key(original)),
+        None => {
+            key.clear();
+            key.push_str(&stem_key(original));
+        }
     }
 }
 
@@ -523,13 +1041,13 @@ fn file_path(p: &Photo) -> Option<&str> {
 }
 
 /// The XMP packet that describes a photo on disk: its sidecar, else embedded raw/DNG or JPEG XMP.
-pub fn read_packet(original: &str, kind: MediaKind, naming: SidecarNaming) -> Option<(String, PathBuf)> {
-    if let Some(sc) = find_sidecar(original, naming) {
+pub fn read_packet(original: &str, kind: MediaKind, lookup: SidecarLookup) -> Option<(String, PathBuf)> {
+    if let Some(sc) = lookup.find(original) {
         // A discovered sidecar keeps precedence even when reading it fails.
-        return std::fs::read_to_string(&sc).ok().map(|s| (s, sc));
+        return crate::read_file::read_regular(&sc, SIDECAR_READ_MAX).ok().and_then(|b| String::from_utf8(b).ok()).map(|s| (s, sc));
     }
     if kind == MediaKind::Raw {
-        let bytes = std::fs::read(original).ok()?;
+        let bytes = crate::read_file::read_regular(original, crate::read_file::MAX_MEDIA_BYTES).ok()?;
         let x = lightcraft_meta::embedded(&bytes).xmp?;
         return Some((x, PathBuf::from(original)));
     }
@@ -541,6 +1059,9 @@ pub fn read_packet(original: &str, kind: MediaKind, naming: SidecarNaming) -> Op
     None
 }
 
+/// Most bytes of a sidecar read whole (the opened file must be a regular file).
+const SIDECAR_READ_MAX: u64 = 256 << 20;
+
 const JPEG_XMP_HEADER_SPAN: u64 = 16 * 1024 * 1024;
 const JPEG_XMP_HEADER_STEPS: usize = 4096;
 
@@ -549,6 +1070,11 @@ const JPEG_XMP_HEADER_STEPS: usize = 4096;
 /// consumes one iteration. Only a complete APP1 payload (at most 65533 bytes) reaches the shared
 /// parser, in a single SOI+APP1 wrapper (at most 65539 bytes). This does not validate the whole JPEG.
 fn read_jpeg_xmp(reader: &mut (impl Read + Seek), header_span: u64, marker_steps: usize) -> Option<String> {
+    read_jpeg_app1(reader, header_span, marker_steps, |segment| lightcraft_meta::jpeg_segments(segment).xmp)
+}
+
+/// Like [`read_jpeg_xmp`], stopping at the first APP1 segment (in its SOI+APP1 wrapper) that `pick` finds something in.
+fn read_jpeg_app1<T>(reader: &mut (impl Read + Seek), header_span: u64, marker_steps: usize, mut pick: impl FnMut(&[u8]) -> Option<T>) -> Option<T> {
     let mut header = reader.take(header_span);
     let mut soi = [0; 2];
     header.read_exact(&mut soi).ok()?;
@@ -589,8 +1115,8 @@ fn read_jpeg_xmp(reader: &mut (impl Read + Seek), header_span: u64, marker_steps
         segment.extend_from_slice(&[0xff, 0xd8, 0xff, 0xe1, hi, lo]);
         segment.resize(segment_len, 0);
         header.read_exact(segment.get_mut(6..)?).ok()?;
-        if let Some(xmp) = lightcraft_meta::jpeg_segments(&segment).xmp {
-            return Some(xmp);
+        if let Some(found) = pick(&segment) {
+            return Some(found);
         }
     }
     None
@@ -599,7 +1125,12 @@ fn read_jpeg_xmp(reader: &mut (impl Read + Seek), header_span: u64, marker_steps
 /// Photo ids touched by an op (for auto-write).
 pub(crate) fn op_photos(op: &Op, out: &mut Vec<PhotoId>) {
     match op {
-        Op::SetRating { id, .. } | Op::SetFlag { id, .. } | Op::SetLabel { id, .. } | Op::SetDevelop { id, .. } | Op::SetMeta { id, .. }
+        Op::SetRating { id, .. }
+        | Op::SetFlag { id, .. }
+        | Op::SetLabel { id, .. }
+        | Op::SetDevelop { id, .. }
+        | Op::SetMeta { id, .. }
+        | Op::SetCaptured { id, .. }
             if !out.contains(id) =>
         {
             out.push(*id);
@@ -614,9 +1145,23 @@ pub(crate) fn op_photos(op: &Op, out: &mut Vec<PhotoId>) {
 /// last among files of its kind and name: see [`ImportStems`]).
 type Rank = (bool, String, u64);
 
+/// Per stem key: the best of the library's files, and the best arriving file with its path.
+type StemBest<'a> = HashMap<String, (Option<Rank>, Option<(Rank, &'a str)>)>;
+
 /// The rank of the file at `path`, of kind `kind`, catalogued as `id`.
 fn rank_of(path: &str, kind: MediaKind, id: u64) -> Rank {
-    (kind != MediaKind::Raw, path.to_lowercase(), id)
+    // folded as the stem key is, so a file ranks the same whichever way its path is spelled
+    (kind != MediaKind::Raw, separators_folded(path).to_lowercase(), id)
+}
+
+/// A file's identity for telling an arriving file from its own record: the path with its separators folded, and in a
+/// Windows path ([`windows_style`]) its drive letter's case too, as `C:` and `c:` are one drive there.
+fn identity_of(path: &str) -> String {
+    let mut id = separators_folded(path).into_owned();
+    if windows_style(&id) {
+        id[..1].make_ascii_lowercase();
+    }
+    id
 }
 
 /// Which photo owns each stem sidecar that several catalogued files map to (see
@@ -675,11 +1220,47 @@ impl StemOwners {
         StemOwners(best.into_iter().filter(|(_, v)| v.2 > 1).map(|(k, v)| (k, v.1)).collect())
     }
 
+    /// Whether photo `p` may read the shared stem sidecar of its stem: no other file owns it.
+    fn owns(&self, p: &Photo) -> bool {
+        file_path(p).is_none_or(|path| self.0.get(&stem_key(path)).is_none_or(|owner| *owner == p.id))
+    }
+
+    /// For photo `p` whose stem another catalogued file shares: whether `p` owns the stem sidecar.
+    /// `None` when no other catalogued file has its stem.
+    pub(crate) fn owns_shared(&self, p: &Photo) -> Option<bool> {
+        file_path(p).and_then(|path| self.0.get(&stem_key(path))).map(|owner| *owner == p.id)
+    }
+
     /// `naming` for photo `p`, except that a stem sidecar another file owns becomes Full.
     fn naming(&self, p: &Photo, naming: SidecarNaming) -> SidecarNaming {
         match (naming, file_path(p)) {
             (SidecarNaming::Stem, Some(path)) if self.0.get(&stem_key(path)).is_some_and(|owner| *owner != p.id) => SidecarNaming::Full,
             _ => naming,
+        }
+    }
+}
+
+/// The files the files an import adds are ranked against for the stem sidecars, batch after batch
+/// ([`ImportStems::against`]): by stem key, each file's rank and its path as [`identity_of`].
+#[derive(Default)]
+pub(crate) struct StemRivals(HashMap<String, Vec<(Rank, String)>>);
+
+impl StemRivals {
+    /// The files of library `cat`, passed over once.
+    pub(crate) fn of_library(cat: &lightcraft_catalog::Catalog) -> StemRivals {
+        let mut rivals = StemRivals::default();
+        for p in cat.photos().filter(|p| p.copy_of.is_none()) {
+            if let Some(path) = file_path(p) {
+                rivals.0.entry(stem_key(path)).or_default().push((rank_of(path, p.kind, p.id.0), identity_of(path)));
+            }
+        }
+        rivals
+    }
+
+    /// Add the files a batch brought in (in the order they arrived): they rank after the library's.
+    pub(crate) fn add<'a>(&mut self, arrived: impl Iterator<Item = (&'a str, MediaKind)>) {
+        for (path, kind) in arrived {
+            self.0.entry(stem_key(path)).or_default().push((rank_of(path, kind, u64::MAX), identity_of(path)));
         }
     }
 }
@@ -702,31 +1283,72 @@ impl ImportStems {
     /// library already looked over (a job prepared twice): there is nothing to rank against, so
     /// every arriving file reads as it did before. The library is passed over once, and only the
     /// stems the arriving files map to are looked at closer.
+    #[cfg(test)]
     pub(crate) fn for_import<'a>(cat: Option<&lightcraft_catalog::Catalog>, incoming: impl Iterator<Item = (&'a str, MediaKind)>) -> ImportStems {
-        // per stem: the best of the library's files, and the best arriving file with its path
-        let mut best: HashMap<String, (Option<Rank>, Option<(Rank, &'a str)>)> = HashMap::new();
-        let mut arriving_paths = HashSet::new();
-        for (arriving, (path, kind)) in incoming.enumerate() {
-            arriving_paths.insert(path);
-            let e = best.entry(stem_key(path)).or_default();
-            let rank = rank_of(path, kind, arriving as u64);
-            if e.1.as_ref().is_none_or(|(b, _)| rank < *b) {
-                e.1 = Some((rank, path));
-            }
-        }
+        ImportStems::for_moves(cat, incoming, &HashSet::new())
+    }
+
+    /// [`ImportStems::for_import`] for files that move: the library's files at the paths in `leaving`
+    /// (they move away in the same batch) are no rivals at the stems the files `incoming` arrive at.
+    pub(crate) fn for_moves<'a>(
+        cat: Option<&lightcraft_catalog::Catalog>,
+        incoming: impl Iterator<Item = (&'a str, MediaKind)>,
+        leaving: &HashSet<&str>,
+    ) -> ImportStems {
+        let (mut best, arriving_paths) = Self::arriving(incoming);
         if let Some(cat) = cat {
             let mut key = String::new();
             for p in cat.photos().filter(|p| p.copy_of.is_none()) {
-                // the arriving file's own record (a trashed photo imported again) is not a rival
-                let Some(path) = file_path(p).filter(|path| !arriving_paths.contains(*path)) else { continue };
+                // (a file that leaves the stem in the same batch is not a rival either)
+                let Some(path) = file_path(p).filter(|path| !leaving.contains(*path)) else { continue };
                 stem_key_into(&mut key, path);
                 let Some(e) = best.get_mut(key.as_str()) else { continue };
+                // the arriving file's own record (a trashed photo imported again) is not a rival,
+                // whichever separators and drive-letter case the record and the arriving path are spelled with
+                if arriving_paths.contains(&identity_of(path)) {
+                    continue;
+                }
                 let rank = rank_of(path, p.kind, p.id.0);
                 if e.0.as_ref().is_none_or(|b| rank < *b) {
                     e.0 = Some(rank);
                 }
             }
         }
+        Self::owners(best)
+    }
+
+    /// [`ImportStems::for_import`] for one batch of an import that prepares its files a few at a
+    /// time: ranked against `rivals`, the library as the import found it and the files its earlier
+    /// batches brought in. A JPEG arriving in a later batch than its raw, or beside a raw the
+    /// library has, never takes the raw's packet.
+    pub(crate) fn against<'a>(rivals: &StemRivals, incoming: impl Iterator<Item = (&'a str, MediaKind)>) -> ImportStems {
+        let (mut best, arriving_paths) = Self::arriving(incoming);
+        for (key, e) in &mut best {
+            // (the arriving file's own record, a trashed photo imported again, is not a rival)
+            let others = rivals.0.get(key).into_iter().flatten().filter(|(_, identity)| !arriving_paths.contains(identity));
+            e.0 = others.map(|(rank, _)| rank).min().cloned();
+        }
+        Self::owners(best)
+    }
+
+    /// Per stem the best arriving file with its path (the library's best left for the caller), and
+    /// the arriving paths as [`identity_of`] (a file's own record may spell them otherwise).
+    fn arriving<'a>(incoming: impl Iterator<Item = (&'a str, MediaKind)>) -> (StemBest<'a>, HashSet<String>) {
+        let mut best = StemBest::new();
+        let mut arriving_paths: HashSet<String> = HashSet::new();
+        for (arriving, (path, kind)) in incoming.enumerate() {
+            arriving_paths.insert(identity_of(path));
+            let e = best.entry(stem_key(path)).or_default();
+            let rank = rank_of(path, kind, arriving as u64);
+            if e.1.as_ref().is_none_or(|(b, _)| rank < *b) {
+                e.1 = Some((rank, path));
+            }
+        }
+        (best, arriving_paths)
+    }
+
+    /// The arriving files that beat the library's best at their stem.
+    fn owners(best: StemBest<'_>) -> ImportStems {
         let owners = best
             .into_values()
             .filter_map(|(in_library, arriving)| {
@@ -747,11 +1369,21 @@ impl ImportStems {
 /// How the sidecar of each of photos `ids` is named in library `cat`, whose naming is `naming`
 /// ([`Session::sidecar_namings`], for a thread that has the library and not the session).
 pub(crate) fn namings_in(cat: &lightcraft_catalog::Catalog, naming: SidecarNaming, ids: &[PhotoId]) -> Vec<SidecarNaming> {
-    let owners = (naming == SidecarNaming::Stem).then(|| StemOwners::among(cat, ids));
+    lookups_in(cat, naming, Default::default(), ids).into_iter().map(|l| l.naming).collect()
+}
+
+/// [`namings_in`], with whether each photo may read the stem sidecar of its stem.
+pub(crate) fn lookups_in(
+    cat: &lightcraft_catalog::Catalog,
+    naming: SidecarNaming,
+    region_frame: lightcraft_meta::RegionFrame,
+    ids: &[PhotoId],
+) -> Vec<SidecarLookup> {
+    let owners = StemOwners::among(cat, ids);
     ids.iter()
-        .map(|id| match (cat.photo(*id), &owners) {
-            (Some(p), Some(o)) => o.naming(p, naming),
-            _ => naming,
+        .map(|id| match cat.photo(*id) {
+            Some(p) => SidecarLookup { naming: owners.naming(p, naming), owns_stem: owners.owns(p), region_frame },
+            None => SidecarLookup { naming, owns_stem: true, region_frame },
         })
         .collect()
 }
@@ -765,6 +1397,20 @@ impl Session {
     /// photo that is a pass over the whole catalog).
     pub fn sidecar_namings(&self, ids: &[PhotoId]) -> Vec<SidecarNaming> {
         namings_in(&self.catalog, self.xmp.naming, ids)
+    }
+
+    /// [`Session::sidecar_naming`] and the stem-sidecar ownership of photo `id`, for reading its sidecar.
+    pub fn sidecar_lookup(&self, id: PhotoId) -> SidecarLookup {
+        lookups_in(&self.catalog, self.xmp.naming, self.xmp.region_frame, &[id]).into_iter().next().unwrap_or(SidecarLookup {
+            naming: self.xmp.naming,
+            owns_stem: true,
+            region_frame: self.xmp.region_frame,
+        })
+    }
+
+    /// [`Session::sidecar_lookup`] for many photos, their stems' owners worked out once.
+    pub fn sidecar_lookups(&self, ids: &[PhotoId]) -> Vec<SidecarLookup> {
+        lookups_in(&self.catalog, self.xmp.naming, self.xmp.region_frame, ids)
     }
 
     pub fn sidecar_naming(&self, id: PhotoId) -> SidecarNaming {
@@ -815,7 +1461,9 @@ impl Session {
         self.validate_sidecar_packets_for_paths(std::slice::from_ref(&path), &crate::rename::RealFs)?;
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let err = |e: std::io::Error| EngineError::Other(format!("{}: {e}", path.display()));
-        let (data, merged, backup) = sidecar_contents(&path, sidecar_packet(p, &self.catalog), &(self.clock)()).map_err(err)?;
+        let (gps_owned, captured_owned) = (self.gps_edited.contains(&id), self.captured_edited.contains(&id));
+        let (data, merged, backup) =
+            sidecar_contents(&path, sidecar_packet(p, &self.catalog), &(self.clock)(), gps_owned, captured_owned).map_err(err)?;
         write_atomic(&path, data.as_bytes()).map_err(err)?;
         self.note_sidecar_write(&path, data.as_bytes());
         Ok(SidecarSaved { path, merged, backup })
@@ -830,8 +1478,10 @@ impl Session {
     pub fn read_sidecar_op_with_warnings(&self, id: PhotoId) -> Result<Option<(Op, PathBuf, Vec<crate::import::ImportWarning>)>> {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let Some(orig) = file_path(p) else { return Ok(None) };
-        let Some((packet, from)) = read_packet(orig, p.kind, self.sidecar_naming(id)) else { return Ok(None) };
-        let sc = parse_sidecar(&packet, crate::crs::Target::for_photo(p)).map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
+        let Some((packet, from)) = read_packet(orig, p.kind, self.sidecar_lookup(id)) else { return Ok(None) };
+        let sc = parse_sidecar_with(&packet, crate::crs::Target::for_photo(p), self.xmp.region_frame)
+            .map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
+        let sc = sc.with_file_orientation(orig);
         let mut warnings = sc.warnings.clone();
         for warning in &mut warnings {
             warning.path = orig.to_string();
@@ -943,6 +1593,321 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    /// Under the stored frame, replacing the regions replaces what describes them too: a packet with no size or
+    /// orientation of its own (`mwg-rs:Rotation`, or no `AppliedToDimensions`) is not turned by the packet it replaces.
+    #[test]
+    fn replacing_regions_drops_the_earlier_packets_size_and_orientation() {
+        let mut base = super::SidecarData {
+            regions: Some(Vec::new()),
+            regions_drawn_on: Some((32.0, 24.0)),
+            stored_regions: true,
+            orientation: Some(lightcraft_meta::Orientation::Rotate90),
+            ..Default::default()
+        };
+        base.override_with(super::SidecarData { regions: Some(Vec::new()), ..Default::default() });
+        assert!(!base.stored_regions);
+        assert!(base.regions_drawn_on.is_none());
+        assert!(base.orientation.is_none());
+    }
+
+    /// Whatever the frame, replacing the regions replaces the size they were drawn on: a replacement that states none
+    /// is not turned by the packet it replaces.
+    #[test]
+    fn replacing_regions_drops_the_earlier_drawn_on_size_under_detect() {
+        let mut base = super::SidecarData { regions: Some(Vec::new()), regions_drawn_on: Some((32.0, 24.0)), ..Default::default() };
+        base.override_with(super::SidecarData { regions: Some(Vec::new()), ..Default::default() });
+        assert!(base.regions_drawn_on.is_none());
+    }
+
+    /// Issue #2674: a WebP keeps its EXIF and XMP chunks after the image data, a TIFF's first IFD can follow its strips
+    /// and a JPEG's Exif other long segments, so the orientation can be past the first [`super::ORIENTATION_SPAN`] of
+    /// the file. Every file gives what the import gives reading it whole: Exif over XMP wherever each is, a WebP's last
+    /// EXIF chunk and a JPEG's first Exif segment, and none for a file that states none.
+    #[test]
+    fn the_file_orientation_is_found_after_the_image_data() {
+        let dir = std::env::temp_dir().join(format!("lightcraft-file-orientation-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exif = lightcraft_meta::write_exif(&lightcraft_meta::Metadata {
+            orientation: Some(lightcraft_meta::Orientation::Rotate90),
+            ..Default::default()
+        });
+        let span = super::ORIENTATION_SPAN as usize;
+        let (o6, o8) = (Some(lightcraft_meta::Orientation::Rotate90), Some(lightcraft_meta::Orientation::Rotate270));
+        // a WebP: VP8X, then `chunks`
+        let webp = |chunks: &[(&[u8], Vec<u8>)]| {
+            let mut w = b"RIFF\0\0\0\0WEBP".to_vec();
+            for (id, data) in [(&b"VP8X"[..], vec![0; 10])].iter().chain(chunks) {
+                w.extend_from_slice(id);
+                w.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                w.extend_from_slice(data);
+                if data.len() % 2 == 1 {
+                    w.push(0);
+                }
+            }
+            let size = u32::try_from(w.len() - 8).unwrap();
+            w[4..8].copy_from_slice(&size.to_le_bytes());
+            w
+        };
+        let image = |len: usize| (&b"VP8L"[..], vec![0; len]);
+        let exif_chunk = (&b"EXIF"[..], [&b"Exif\0\0"[..], &exif].concat());
+        // an EXIF chunk over the span (orientation 6 too), one stating no orientation, and an XMP packet stating 8
+        let huge_exif = (&b"EXIF"[..], [&b"Exif\0\0"[..], &exif, &vec![0; span]].concat());
+        let plain = lightcraft_meta::write_exif(&lightcraft_meta::Metadata::default());
+        let plain_chunk = (&b"EXIF"[..], [&b"Exif\0\0"[..], &plain].concat());
+        let packet = lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { orientation: o8, ..Default::default() }, None);
+        let xmp_chunk = (&b"XMP "[..], packet.clone().into_bytes());
+        // the XMP packet padded with whitespace to `len` bytes
+        let padded_xmp = |len: usize| {
+            let mut p = packet.clone().into_bytes();
+            p.resize(len, b' ');
+            (&b"XMP "[..], p)
+        };
+        // an EXIF chunk holding only a TIFF header, whose IFD offset (16) points past the chunk's end into the next
+        // chunk's data, where an IFD stating orientation 6 sits
+        let stray_exif = (&b"EXIF"[..], b"II*\0\x10\0\0\0".to_vec());
+        let stray_ifd = (&b"JUNK"[..], vec![1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0]);
+        // a TIFF whose first IFD follows more than the first MiB of image data: an orientation tag of `values` values
+        // whose field starts with `value` (with more than two, it is an offset), a tag pointing elsewhere, and an XMP
+        // packet (tag 700) stored after the IFD
+        let tiff = |le: bool, orientation: Option<(u32, u16)>, xmp: Option<&str>| {
+            let (u16_of, u32_of): (fn(u16) -> [u8; 2], fn(u32) -> [u8; 4]) =
+                if le { (u16::to_le_bytes, u32::to_le_bytes) } else { (u16::to_be_bytes, u32::to_be_bytes) };
+            let strips = span + 64;
+            let mut entries = Vec::new();
+            if let Some((values, value)) = orientation {
+                entries.push((274u16, 3u16, values, [u16_of(value), [0, 0]].concat()));
+            }
+            entries.push((305, 2, 64, u32_of(4).to_vec()));
+            let packet_at = 8 + strips + 2 + 12 * (entries.len() + usize::from(xmp.is_some())) + 4;
+            if let Some(x) = xmp {
+                entries.push((700, 7, x.len() as u32, u32_of(packet_at as u32).to_vec()));
+            }
+            let mut t = if le { b"II*\0".to_vec() } else { b"MM\0*".to_vec() };
+            t.extend_from_slice(&u32_of(8 + strips as u32));
+            t.resize(8 + strips, 0);
+            t.extend_from_slice(&u16_of(entries.len() as u16));
+            for (tag, kind, count, value) in entries {
+                t.extend_from_slice(&u16_of(tag));
+                t.extend_from_slice(&u16_of(kind));
+                t.extend_from_slice(&u32_of(count));
+                t.extend_from_slice(&value);
+            }
+            t.extend_from_slice(&[0; 4]);
+            t.extend_from_slice(xmp.unwrap_or_default().as_bytes());
+            t
+        };
+        // a JPEG: the APP1 payloads `early`, more than the first MiB of other segments, `late`, the image data
+        let jpeg = |early: &[Vec<u8>], late: &[Vec<u8>]| {
+            let app1 = |j: &mut Vec<u8>, payload: &Vec<u8>| {
+                j.extend_from_slice(&[0xff, 0xe1]);
+                j.extend_from_slice(&(payload.len() as u16 + 2).to_be_bytes());
+                j.extend_from_slice(payload);
+            };
+            let mut j = vec![0xff, 0xd8];
+            early.iter().for_each(|p| app1(&mut j, p));
+            for _ in 0..17 {
+                j.extend_from_slice(&[0xff, 0xef, 0xff, 0xff]);
+                j.resize(j.len() + 0xfffd, 0);
+            }
+            late.iter().for_each(|p| app1(&mut j, p));
+            j.extend_from_slice(&[0xff, 0xda, 0, 2, 0xff, 0xd9]);
+            j
+        };
+        let exif_app1 = [&b"Exif\0\0"[..], &exif].concat();
+        let plain_app1 = [&b"Exif\0\0"[..], &plain].concat();
+        let xmp_app1 = [&b"http://ns.adobe.com/xap/1.0/\0"[..], packet.as_bytes()].concat();
+        for (name, bytes, want) in [
+            ("small.webp", webp(&[image(64), exif_chunk.clone()]), o6),
+            ("large.webp", webp(&[image(span + 64), exif_chunk.clone(), xmp_chunk.clone()]), o6),
+            // EXIF wins in whichever order the chunks come, and an XMP in the first MiB doesn't stop the search
+            ("reversed.webp", webp(&[image(span + 64), xmp_chunk.clone(), exif_chunk.clone()]), o6),
+            ("xmp-first.webp", webp(&[xmp_chunk.clone(), image(span + 64), exif_chunk.clone()]), o6),
+            ("none.webp", webp(&[image(span + 64), exif_chunk.clone()])[..span + 100].to_vec(), None),
+            ("xmp.webp", webp(&[image(span + 64), xmp_chunk.clone()]), o8),
+            // an EXIF chunk of any size is read by its IFD: one over the span, one (without `Exif\0\0`, big-endian)
+            // whose IFD is more than the span into it
+            ("huge.webp", webp(&[image(span + 64), huge_exif, xmp_chunk.clone()]), o6),
+            ("late-ifd.webp", webp(&[image(span + 64), (&b"EXIF"[..], tiff(false, Some((1, 6)), None)), xmp_chunk.clone()]), o6),
+            // nothing outside the EXIF chunk is read for its IFD
+            ("outside.webp", webp(&[image(span + 64), stray_exif, stray_ifd, xmp_chunk.clone()]), o8),
+            // the last EXIF chunk counts, here a late one stating no orientation after one in the first MiB
+            ("last-exif.webp", webp(&[exif_chunk, image(span + 64), plain_chunk, xmp_chunk]), o8),
+            // an XMP chunk of the span is read
+            ("span-xmp.webp", webp(&[image(64), padded_xmp(span)]), o8),
+            ("le.tif", tiff(true, Some((1, 8)), None), o8),
+            ("be.tif", tiff(false, Some((1, 8)), None), o8),
+            ("offset.tif", tiff(true, Some((3, 8)), None), None),
+            // the tag wins over the IFD's XMP; XMP fills in for no tag or an invalid one
+            ("both.tif", tiff(true, Some((1, 6)), Some(&packet)), o6),
+            ("xmp.tif", tiff(false, None, Some(&packet)), o8),
+            ("invalid.tif", tiff(true, Some((1, 0)), Some(&packet)), o8),
+            ("none.jpg", jpeg(&[], &[]), None),
+            ("xmp-first.jpg", jpeg(std::slice::from_ref(&xmp_app1), std::slice::from_ref(&exif_app1)), o6),
+            ("xmp-only.jpg", jpeg(&[], std::slice::from_ref(&xmp_app1)), o8),
+            // the first Exif segment counts, though it states no orientation
+            ("two-exif.jpg", jpeg(&[plain_app1], &[exif_app1, xmp_app1]), o8),
+        ] {
+            assert_eq!(lightcraft_meta::extract(&bytes).orientation, want, "import: {name}");
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(super::file_orientation(&path.to_string_lossy()), want, "{name}");
+        }
+        // a larger XMP chunk isn't read, where the import (reading the whole file) takes its orientation
+        let over = webp(&[image(64), padded_xmp(span + 1)]);
+        assert_eq!(lightcraft_meta::extract(&over).orientation, o8);
+        std::fs::write(dir.join("over-xmp.webp"), over).unwrap();
+        assert_eq!(super::file_orientation(&dir.join("over-xmp.webp").to_string_lossy()), None);
+        assert_eq!(super::file_orientation(&dir.join("missing.webp").to_string_lossy()), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Issue #2674: the same for a PNG, whose `eXIf` and XMP `iTXt` chunks can follow the image data, and a PSD, whose
+    /// image resources can outgrow the first [`super::ORIENTATION_SPAN`].
+    #[test]
+    fn a_png_or_psd_gives_the_orientation_the_import_gives() {
+        let dir = std::env::temp_dir().join(format!("lightcraft-png-psd-orientation-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let span = super::ORIENTATION_SPAN as usize;
+        let (o6, o8) = (Some(lightcraft_meta::Orientation::Rotate90), Some(lightcraft_meta::Orientation::Rotate270));
+        let exif = lightcraft_meta::write_exif(&lightcraft_meta::Metadata { orientation: o6, ..Default::default() });
+        let plain = lightcraft_meta::write_exif(&lightcraft_meta::Metadata::default());
+        let packet = lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { orientation: o8, ..Default::default() }, None);
+        // a PNG: its IHDR, then `chunks`, each with a CRC (nothing checks it)
+        let png = |chunks: &[(&[u8], Vec<u8>)]| {
+            let mut p = b"\x89PNG\r\n\x1a\n".to_vec();
+            for (id, data) in [(&b"IHDR"[..], vec![0; 13])].iter().chain(chunks) {
+                p.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                p.extend_from_slice(id);
+                p.extend_from_slice(data);
+                p.extend_from_slice(&[0; 4]);
+            }
+            p
+        };
+        let idat = |len: usize| (&b"IDAT"[..], vec![0; len]);
+        let iend = (&b"IEND"[..], Vec::new());
+        let exif_chunk = (&b"eXIf"[..], exif.clone());
+        let plain_chunk = (&b"eXIf"[..], plain.clone());
+        // an `iTXt` chunk: the keyword, compression flag `flag`, method, no language, no translated keyword, the text
+        let itxt = |keyword: &[u8], flag: u8, text: &[u8]| (&b"iTXt"[..], [keyword, &[0, flag, 0, 0, 0], text].concat());
+        let xmp_key = &b"XML:com.adobe.xmp"[..];
+        let xmp_chunk = itxt(xmp_key, 0, packet.as_bytes());
+        // the XMP packet padded with whitespace, in a chunk of `len` bytes
+        let padded_xmp = |len: usize| {
+            let mut p = packet.clone().into_bytes();
+            p.resize(len - 22, b' ');
+            itxt(xmp_key, 0, &p)
+        };
+        // a big-endian TIFF stream whose IFD, stating orientation 6, is more than the span into it
+        let ifd = [0u8, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0];
+        let late_ifd = [&b"MM\0*"[..], &(8 + span as u32).to_be_bytes(), &vec![0; span], &ifd].concat();
+        // an `eXIf` holding only a TIFF header, whose IFD offset (20) points past the chunk's end into the next chunk's
+        // data, where an IFD stating orientation 6 sits
+        let stray_exif = (&b"eXIf"[..], b"II*\0\x14\0\0\0".to_vec());
+        let stray_ifd = (&b"juNK"[..], vec![1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0]);
+        // a PSD: its header, `colour` bytes of colour-mode data, the image resources (id, data), `pixels` other bytes
+        let psd = |colour: usize, resources: &[(u16, &[u8])], pixels: usize| {
+            let mut section = Vec::new();
+            for (id, data) in resources {
+                section.extend_from_slice(b"8BIM");
+                section.extend_from_slice(&id.to_be_bytes());
+                section.extend_from_slice(&[0, 0]);
+                section.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                section.extend_from_slice(data);
+                if data.len() % 2 == 1 {
+                    section.push(0);
+                }
+            }
+            // a valid header: one RGB pixel, 8 bits
+            let mut p = b"8BPS\0\x01".to_vec();
+            p.resize(12, 0);
+            p.extend_from_slice(&[0, 3, 0, 0, 0, 1, 0, 0, 0, 1, 0, 8, 0, 3]);
+            p.extend_from_slice(&(colour as u32).to_be_bytes());
+            p.resize(p.len() + colour, 0);
+            p.extend_from_slice(&(section.len() as u32).to_be_bytes());
+            p.extend_from_slice(&section);
+            p.resize(p.len() + pixels, 0);
+            p
+        };
+        let long = vec![0; span + 64];
+        let (exif_res, plain_res, xmp_res, long_res) = ((1058, &exif[..]), (1058, &plain[..]), (1060, packet.as_bytes()), (1039, &long[..]));
+        let late_png = png(&[idat(span + 64), exif_chunk.clone()]);
+        let late_psd = psd(0, &[long_res, exif_res], 0);
+        for (name, bytes, want) in [
+            ("early.png", png(&[exif_chunk.clone(), idat(span + 64), iend.clone()]), o6),
+            ("late.png", png(&[idat(span + 64), exif_chunk.clone(), xmp_chunk.clone(), iend.clone()]), o6),
+            // the `eXIf` wins in whichever order the chunks come, and an XMP in the first MiB doesn't stop the search
+            ("reversed.png", png(&[idat(span + 64), xmp_chunk.clone(), exif_chunk.clone(), iend.clone()]), o6),
+            ("xmp-first.png", png(&[xmp_chunk.clone(), idat(span + 64), exif_chunk.clone(), iend.clone()]), o6),
+            ("xmp.png", png(&[idat(span + 64), xmp_chunk.clone(), iend.clone()]), o8),
+            ("none.png", png(&[idat(span + 64), iend.clone()]), None),
+            // the `eXIf` is cut short, or comes after the end of the image
+            ("cut.png", late_png[..late_png.len() - 6].to_vec(), None),
+            ("after-iend.png", png(&[idat(span + 64), iend.clone(), exif_chunk.clone()]), None),
+            // an `eXIf` of any size is read by its IFD: with `Exif\0\0`, over the span, and with its IFD past the span
+            ("prefixed.png", png(&[idat(span + 64), (&b"eXIf"[..], [&b"Exif\0\0"[..], &exif].concat())]), o6),
+            ("huge.png", png(&[idat(64), (&b"eXIf"[..], [&exif[..], &vec![0; span]].concat()), xmp_chunk.clone()]), o6),
+            ("late-ifd.png", png(&[idat(span + 64), (&b"eXIf"[..], late_ifd), xmp_chunk.clone()]), o6),
+            // nothing outside the `eXIf` is read for its IFD
+            ("outside.png", png(&[idat(span + 64), stray_exif, stray_ifd, xmp_chunk.clone()]), o8),
+            // the last `eXIf` counts, here a late one stating no orientation after one in the first MiB
+            ("last-exif.png", png(&[exif_chunk.clone(), idat(span + 64), plain_chunk, xmp_chunk.clone()]), o8),
+            // a compressed packet or another keyword isn't the XMP; a chunk of the span is read
+            ("compressed.png", png(&[idat(span + 64), xmp_chunk.clone(), itxt(xmp_key, 1, packet.as_bytes())]), o8),
+            ("only-compressed.png", png(&[idat(span + 64), itxt(xmp_key, 1, packet.as_bytes())]), None),
+            ("other-text.png", png(&[idat(span + 64), itxt(b"Comment", 0, packet.as_bytes())]), None),
+            ("short-text.png", png(&[idat(span + 64), xmp_chunk.clone(), (&b"iTXt"[..], b"XML:com.adobe.xmp\0\0".to_vec())]), o8),
+            ("span-xmp.png", png(&[idat(64), padded_xmp(span)]), o8),
+            ("late.psd", late_psd.clone(), o6),
+            ("early.psd", psd(0, &[exif_res], span + 64), o6),
+            // Exif wins in whichever order the resources come; XMP fills in for none, or none stating an orientation
+            ("both.psd", psd(0, &[xmp_res, long_res, exif_res], 0), o6),
+            ("xmp.psd", psd(768, &[long_res, xmp_res], 0), o8),
+            ("plain.psd", psd(0, &[long_res, plain_res, xmp_res], 0), o8),
+            ("none.psd", psd(0, &[long_res], span), None),
+            // as at import, nothing is taken from resources that are cut short or state their Exif twice
+            ("cut.psd", late_psd[..late_psd.len() - 1].to_vec(), None),
+            ("two-exif.psd", psd(0, &[long_res, exif_res, exif_res], 0), None),
+        ] {
+            assert_eq!(lightcraft_meta::extract(&bytes).orientation, want, "import: {name}");
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(super::file_orientation(&path.to_string_lossy()), want, "{name}");
+        }
+        // a larger XMP chunk isn't read, where the import (reading the whole file) takes its orientation
+        let over = png(&[idat(64), padded_xmp(span + 1)]);
+        assert_eq!(lightcraft_meta::extract(&over).orientation, o8);
+        std::fs::write(dir.join("over-xmp.png"), over).unwrap();
+        assert_eq!(super::file_orientation(&dir.join("over-xmp.png").to_string_lossy()), None);
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // the `eXIf` as the last chunk walked, and as the first one not: IHDR, `chunks` of empty `IDAT`, the `eXIf`
+        let steps = super::png_chunk_steps;
+        let split = |chunks: usize| png(&[vec![idat(0); chunks], vec![exif_chunk.clone()]].concat());
+        let len = |chunks: usize| (8 + 25 + 12 * chunks + 12 + exif.len()) as u64;
+        let walked = (0..).find(|&n| n as u64 + 2 == steps(len(n)) && n as u64 + 3 > steps(len(n + 1))).unwrap();
+        let (last, past) = (split(walked), split(walked + 1));
+        assert_eq!(last.len() as u64, len(walked));
+        assert_eq!(super::png_orientation(&mut std::io::Cursor::new(&last), true), o6);
+        assert_eq!(lightcraft_meta::extract(&past).orientation, o6);
+        assert_eq!(super::png_orientation(&mut std::io::Cursor::new(&past), true), None);
+        // image data split into chunks of a KiB is walked whatever its length, up to the limit
+        let kib_chunks = png(&[vec![idat(1012); 6000], vec![exif_chunk.clone()]].concat());
+        assert_eq!(super::png_orientation(&mut std::io::Cursor::new(&kib_chunks), true), o6);
+        assert_eq!(steps(u64::MAX), 1 << 20);
+
+        // image resources that end exactly at the limit, and a byte past it
+        let limit = super::PSD_RESOURCES_SPAN as usize;
+        let padding = vec![0; limit - 58 - exif.len().next_multiple_of(2)];
+        let within = psd(0, &[(1039, &padding[..]), exif_res], 0);
+        assert_eq!(within.len(), limit);
+        assert_eq!(super::psd_orientation(&mut std::io::Cursor::new(&within), true), o6);
+        let past = psd(1, &[(1039, &padding[..]), exif_res], 0);
+        assert_eq!(lightcraft_meta::extract(&past).orientation, o6);
+        assert_eq!(super::psd_orientation(&mut std::io::Cursor::new(&past), true), None);
+    }
+
     #[test]
     fn sidecars_are_written_only_beside_an_existing_original() {
         let dir = std::env::temp_dir().join(format!("lightcraft-sidecar-local-{}", std::process::id()));
@@ -967,6 +1932,62 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A readable sidecar whose merged packet fails read-back (too many namespace declarations in scope) is kept: the
+    /// save fails instead of moving it to a backup and writing fresh content only.
+    #[test]
+    fn a_readable_sidecar_that_cannot_be_merged_is_kept() {
+        let dir = std::env::temp_dir().join(format!("lightcraft-sidecar-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let decls: String = (0..500).map(|i| format!(" xmlns:n{i}=\"urn:n:{i}\"")).collect();
+        let old = format!(
+            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"{decls}><rdf:Description rdf:about=\"\"/></rdf:RDF></x:xmpmeta>"
+        );
+        assert!(lightcraft_meta::parse_xmp(&old).is_ok(), "the existing sidecar is readable");
+        let path = dir.join("a.xmp");
+        std::fs::write(&path, &old).unwrap();
+        let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
+        assert!(super::sidecar_contents(&path, fresh, "t", false, false).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no backup was made");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Text that is not XMP at all (it parses as empty metadata, but has no `rdf:RDF` element) is backed up and replaced.
+    #[test]
+    fn a_sidecar_with_no_rdf_element_is_backed_up_and_replaced() {
+        let dir = std::env::temp_dir().join(format!("lightcraft-sidecar-plain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.xmp");
+        std::fs::write(&path, "not xml at all").unwrap();
+        let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
+        let (data, merged, backup) = super::sidecar_contents(&path, fresh.clone(), "t", false, false).unwrap();
+        assert!(!merged && data == fresh);
+        assert!(backup.is_some_and(|b| std::fs::read_to_string(b).unwrap() == "not xml at all"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A sidecar over the parser's namespace-declaration limit cannot be read or merged: the save fails and the file stays.
+    #[test]
+    fn a_sidecar_over_the_complexity_limit_is_kept() {
+        let dir = std::env::temp_dir().join(format!("lightcraft-sidecar-complex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let decls: String = (0..600).map(|i| format!(" xmlns:n{i}=\"urn:n:{i}\"")).collect();
+        let old = format!(
+            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"{decls}><rdf:Description rdf:about=\"\"/></rdf:RDF></x:xmpmeta>"
+        );
+        assert_eq!(lightcraft_meta::parse_xmp(&old).unwrap_err(), lightcraft_meta::XmpError::TooComplex);
+        let path = dir.join("a.xmp");
+        std::fs::write(&path, &old).unwrap();
+        let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
+        assert!(super::sidecar_contents(&path, fresh, "t", false, false).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no backup was made");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A sidecar written by Lightroom Classic (names flat, paths in `lr:hierarchicalSubject`)
     /// gives the photo its keywords as paths.
     #[test]
@@ -978,6 +1999,23 @@ mod tests {
         };
         let sc = super::parse_sidecar(&lightcraft_meta::write_xmp(&m, None), crate::crs::Target::Rendered).unwrap();
         assert_eq!(sc.keywords, Some(vec!["Places|Lisbon".to_string()]));
+    }
+
+    /// Issue #2556: a sidecar's `lc:settings` colour-range mask keeps at most `MAX_COLOR_RANGE_SAMPLES` samples.
+    #[test]
+    fn sidecar_color_range_samples_are_capped() {
+        use lightcraft_develop::{MAX_COLOR_RANGE_SAMPLES, Mask, MaskComponent, MaskOp, MaskShape};
+        let samples: Vec<[f64; 3]> = (0..1000).map(|i| [i as f64 / 1000.0, 0.1, -0.1]).collect();
+        let mut d = DevelopSettings::default();
+        let shape = MaskShape::ColorRange { samples: samples.clone(), refine: 50.0 };
+        d.masks.push(Mask { id: 1, components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }], ..Default::default() });
+        let xmp = lightcraft_meta::write_xmp(&lightcraft_meta::Metadata::default(), Some(&d.to_json().to_string()));
+        let sc = super::parse_sidecar(&xmp, crate::crs::Target::Rendered).unwrap();
+        let Some(DevelopPatch::Full(s)) = sc.develop else { panic!("expected full settings") };
+        let Some(MaskShape::ColorRange { samples: got, .. }) = s.masks.first().and_then(|m| m.components.first()).map(|c| &c.shape) else {
+            panic!("expected a colour range")
+        };
+        assert_eq!(got.as_slice(), &samples[..MAX_COLOR_RANGE_SAMPLES]);
     }
 
     use super::*;
@@ -1033,6 +2071,54 @@ mod tests {
     }
 
     #[test]
+    fn export_rights_override_reaches_the_packet_only_when_given() {
+        let p = photo();
+        let cat = lightcraft_catalog::Catalog::new();
+        let r = crate::export::RightsOverride { creator: Some("Studio X".into()), copyright: Some(String::new()), ..Default::default() };
+        let artist = |x: &str| lightcraft_meta::parse_xmp(x).unwrap().metadata;
+        let over = artist(&sidecar_packet_with(&p, &cat, false, Some(&r)));
+        assert_eq!((over.artist.as_deref(), over.copyright.as_deref()), (Some("Studio X"), None));
+        let plain = artist(&sidecar_packet(&p, &cat));
+        assert_eq!((plain.artist.as_deref(), plain.copyright.as_deref()), (Some("Ann Lee"), Some("© 2026 Me")));
+    }
+
+    /// Another app rejects a photo in a sidecar LightCraft wrote (Bridge writes `xmp:Rating="-1"` and keeps the
+    /// `lc:` properties it doesn't know): the reject is read, not undone by the `lc:flag` LightCraft wrote before.
+    #[test]
+    fn a_reject_another_app_wrote_wins_over_an_older_lc_flag() {
+        let cat = lightcraft_catalog::Catalog::new();
+        for flag in [Flag::None, Flag::Pick] {
+            let mut p = photo();
+            p.flag = flag;
+            let ours = sidecar_packet(&p, &cat);
+            let rating = "<xmp:Rating>4</xmp:Rating>";
+            assert!(ours.contains(rating), "{ours}");
+            let theirs = ours.replace(rating, "<xmp:Rating>-1</xmp:Rating>");
+            let sc = parse_sidecar(&theirs, crate::crs::Target::RawAbsolute).unwrap();
+            assert_eq!((sc.rating, sc.flag), (Some(0), Some(Flag::Reject)), "lc:flag {flag:?}");
+        }
+    }
+
+    #[test]
+    fn deferred_crs_sidecar_keeps_existing_adjustments() {
+        let x = r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+            xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+            crs:Exposure2012="-999999" crs:IncrementalTemperature="-999999" crs:PerspectiveUpright="-999999" crs:Blacks2012="-22"/>"#;
+        let sc = parse_sidecar(x, crate::crs::Target::Rendered).unwrap();
+        let mut p = photo();
+        let develop = std::sync::Arc::make_mut(&mut p.develop);
+        develop.light.exposure = 1.25;
+        develop.wb.temp = 7000.0;
+        develop.geometry.upright = lightcraft_develop::Upright::Level;
+        assert!(merge_into(&mut p, &sc, "t"));
+        assert_eq!(p.develop.light.exposure, 1.25);
+        assert_eq!(p.develop.wb.temp, 7000.0);
+        assert_eq!(p.develop.geometry.upright, lightcraft_develop::Upright::Level);
+        assert_eq!(p.develop.light.blacks, -22.0);
+        assert!(sc.warnings.iter().any(|w| w.fields.iter().any(|f| f == "Exposure2012")));
+    }
+
+    #[test]
     fn foreign_sidecar_rating_reject_label_and_crs() {
         let x = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
           <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
@@ -1046,6 +2132,21 @@ mod tests {
         assert_eq!(p.develop.color.vibrance, 12.0);
         assert_eq!(p.develop.effects.clarity, before.effects.clarity, "crs partial keeps unrelated settings");
         assert_eq!(p.meta.title, "Dune & sky", "fields the sidecar doesn't state are kept");
+    }
+
+    /// A reject read from another app's `xmp:Rating="-1"` is written back as -1, so the photo is
+    /// still rejected in that app after LightCraft saves the sidecar; a rated reject keeps its stars.
+    #[test]
+    fn a_reject_is_written_as_rating_minus_one() {
+        let mut p = photo();
+        (p.rating, p.flag) = (0, Flag::Reject);
+        let x = sidecar_packet(&p, &lightcraft_catalog::Catalog::new());
+        assert_eq!(lightcraft_meta::parse_xmp(&x).unwrap().metadata.rating, Some(-1), "{x}");
+        let sc = parse_sidecar(&x, crate::crs::Target::Rendered).unwrap();
+        assert_eq!((sc.rating, sc.flag), (Some(0), Some(Flag::Reject)));
+        p.rating = 3;
+        let x = sidecar_packet(&p, &lightcraft_catalog::Catalog::new());
+        assert_eq!(lightcraft_meta::parse_xmp(&x).unwrap().metadata.rating, Some(3), "{x}");
     }
 
     #[test]
@@ -1062,6 +2163,19 @@ mod tests {
             &mut v,
         );
         assert_eq!(v, vec![PhotoId(1), PhotoId(3)]);
+        // Edit Capture Time (and its undo), alone and in a batch
+        let mut v = Vec::new();
+        op_photos(&Op::SetCaptured { id: PhotoId(4), captured: None }, &mut v);
+        op_photos(
+            &Op::Batch {
+                ops: vec![
+                    Op::SetCaptured { id: PhotoId(5), captured: Some("1987-06-05T04:03:02".into()) },
+                    Op::SetCaptured { id: PhotoId(4), captured: Some("1987-06-05T04:03:02".into()) },
+                ],
+            },
+            &mut v,
+        );
+        assert_eq!(v, vec![PhotoId(4), PhotoId(5)]);
     }
 }
 
