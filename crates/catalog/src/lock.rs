@@ -31,7 +31,8 @@
 //!   advisory and depend on the server; the owner file is then the only hint.
 //! - A `catalog.lock` that is a link, or anything else that isn't a regular file, is never created
 //!   or locked through (issue #2552): the library opens unlocked, with a warning that says to remove
-//!   it ([`LibraryLock::refused_entry`]).
+//!   it ([`LibraryLock::refused_entry`]). Until it is removed, a second program can open the library
+//!   too, as on a file system without locks; deleting what the user put there unasked seemed worse.
 //! - Browser storage (OPFS) has no file locks: see the web host for its own guard.
 
 use std::fs::{File, OpenOptions, TryLockError};
@@ -170,7 +171,8 @@ impl LibraryLock {
         Ok(LibraryLock { dir: dir.to_path_buf(), file: Some(file), held: true, folder, note, refused_entry: false })
     }
 
-    /// The OS lock is held (`false`: the file system can't lock; opened unprotected).
+    /// The OS lock is held (`false`: opened unprotected, because the file system can't lock or
+    /// `catalog.lock` isn't a regular file, see [`Self::refused_entry`]).
     pub fn held(&self) -> bool {
         self.held
     }

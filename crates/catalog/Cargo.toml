@@ -21,7 +21,7 @@ chrono = { workspace = true }
 web-time = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-# O_NOFOLLOW and ELOOP for the library's own files (safe_file); MIT OR Apache-2.0
+# O_NOFOLLOW, O_NONBLOCK, ELOOP and ENXIO for the library's own files (safe_file); MIT OR Apache-2.0
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
