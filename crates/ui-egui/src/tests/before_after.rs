@@ -601,3 +601,55 @@ fn a_wipe_shows_no_edits_on_its_before_side() {
         assert!(!says(&h), "{mode:?}: and the Before side no longer says it is rendering");
     }
 }
+
+/// Review of #3993: hovering a look in the Profile browser drew it (the edits with that look) across the whole
+/// canvas of a wipe, and the Before side said nothing while its render was on its way, so the edits showed there.
+/// The hovered look now stays on the After side, as the After view does, and the Before side says it is rendering.
+#[test]
+fn a_wipe_keeps_a_hovered_look_off_its_before_side() {
+    use std::{cell::Cell, rc::Rc};
+    for mode in [BeforeAfter::Split, BeforeAfter::SplitTopBottom] {
+        let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+        let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+        h.app.ui.settings.loupe_messages = true;
+        let id = h.app.session.visible_cloned()[2];
+        assert_eq!(h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0], "active": id.0}}), T)["ok"], true);
+        assert_eq!(
+            h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "light.exposure", "value": 1.5}}), T)["ok"],
+            true
+        );
+        h.app.ui.view = ViewMode::Detail;
+        assert_eq!(h.request("engine.execute", json!({"command": "panel.profiles"}), T)["ok"], true);
+        assert!(h.settle(SETTLE), "{mode:?}: the edited photo's render settles");
+        // only the Before render is held back: the hovered look renders
+        let open = Rc::new(Cell::new(false));
+        h.app.renderer.set_offload(Box::new(RenderGate::holding(open.clone(), |s| s == Slot::Before)));
+        h.app.ui.before_after = mode;
+        assert_eq!(h.request("ui.hoverWidget", json!({"id": "profileCell:lc.vivid"}), T)["ok"], true);
+        assert!(
+            h.step_until(SETTLE, |h| h.app.loupe_shown.is_some_and(|(p, shown)| p == id && shown == "hover")),
+            "{mode:?}: the hovered look is on screen"
+        );
+        h.step();
+        assert!(h.app.renderer.textures.get(&Slot::Before).is_none_or(|t| t.photo != id), "{mode:?}: no Before render of the photo yet");
+        let (img, canvas) = (h.app.image_rect.expect("image"), h.app.canvas_rect.expect("canvas"));
+        let side = crate::region::window_clip(mode, true, canvas, canvas, img);
+        let hover = h.app.renderer.textures[&Slot::Hover].tex.id();
+        let on_side: Vec<egui::Rect> = h
+            .view
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::epaint::Shape::Mesh(m) if m.texture_id == hover => Some(m.calc_bounds().intersect(c.clip_rect).intersect(side)),
+                _ => None,
+            })
+            .filter(|r| r.width() > 0.5 && r.height() > 0.5)
+            .collect();
+        assert_eq!(on_side, Vec::<egui::Rect>::new(), "{mode:?}: the hovered look stays off the Before side");
+        let says = h.view.shapes.iter().any(|c| {
+            matches!(&c.shape, egui::epaint::Shape::Text(t)
+                if t.galley.text() == crate::i18n::tr("Rendering…") && side.contains(t.visual_bounding_rect().center()))
+        });
+        assert!(says, "{mode:?}: the Before side says it is rendering");
+    }
+}

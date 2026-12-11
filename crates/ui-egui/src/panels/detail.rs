@@ -359,9 +359,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     } else if let Some((_key, label)) = &hover_key
         && let Some(tex) = app.renderer.textures.get(&Slot::Hover).filter(|t| t.photo == id)
     {
-        draw(Slot::Hover, img_rect, canvas);
+        // the hovered look is the edits with it, so a wipe keeps it on the After side too (#2248), with its label
+        let after_side = wipe.after_clip(app.ui.before_after);
+        draw(Slot::Hover, img_rect, after_side);
         let g = p.layout_no_wrap(label.to_string(), t.font(12.0), Color32::WHITE);
-        let bg = label_badge_rect(fit_texture_rect(img_rect, tex.size), canvas, g.size(), badge_top_inset);
+        let bg = label_badge_rect(fit_texture_rect(img_rect, tex.size), after_side, g.size(), badge_top_inset);
         paint_badge(&p, bg, g);
         shown = "hover";
     } else {
@@ -372,7 +374,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     // a wipe shows the Before whole-frame render on its side of the line…
     let line = crate::region::wipe_line(wipe.cut, canvas);
-    draw_wipe_before(app, &p, &t, id, ppp, &wipe, [show_before, shown == "hover"]);
+    draw_wipe_before(app, &p, &t, id, ppp, &wipe, show_before);
     let camera_full_drawn = camera_full && draw_camera_full(app, &p, id, img_rect, display_aspect, window_cover(&windows));
     // …and the window renders go over the whole-frame ones, all of them, where they belong in the
     // frame (clipped to their pane, or their side of the line).
@@ -591,20 +593,18 @@ fn wipe_cut(app: &LightcraftApp, id: PhotoId, turn: Option<(egui::Vec2, f64)>, [
 /// The Before side of a wipe, drawn as the Before view alone is: its own whole-frame render with the photo's
 /// transform, else only a stand-in of its before settings, else why it is empty (its render's failure, or that it
 /// is rendering), clipped at the on-screen divider. Never the edited After view, which stays on its side of the
-/// line, so the edits don't show on the Before side while its render comes (#2248). Over a hovered look, which
-/// covers the canvas, an empty side says nothing. With `\` held, the Before view covers the canvas and there is no
+/// line, so the edits don't show on the Before side while its render comes (#2248); nor does a hovered look, which is
+/// the edits with that look. With `\` held, the Before view covers the canvas and there is no
 /// side to draw. A Before picture drawn unlike the After view ([`Wipe::agrees`]) would not meet it at the line: the
 /// side stays empty until its render agrees.
-fn draw_wipe_before(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, id: PhotoId, ppp: f32, w: &Wipe, [show_before, over_hover]: [bool; 2]) {
+fn draw_wipe_before(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, id: PhotoId, ppp: f32, w: &Wipe, show_before: bool) {
     if show_before || !matches!(app.ui.before_after, BeforeAfter::Split | BeforeAfter::SplitTopBottom) {
         return;
     }
     let side = crate::region::window_clip(app.ui.before_after, true, w.canvas, w.canvas, w.cut);
     let shown =
         if w.agrees { draw_slot(app, p, id, ppp, &SlotDraw { slot: Slot::Before, r: w.img, clip: side, turn: w.before_turn }) } else { "none" };
-    if !over_hover {
-        none_message(app, p, t, side, id, Slot::Before, shown);
-    }
+    none_message(app, p, t, side, id, Slot::Before, shown);
 }
 
 /// Once a photo is on screen, prepare its neighbours in filmstrip order (source decoded and kept,
