@@ -615,13 +615,14 @@ fn op_variants_are_versioned() {
             Op::SetFolderRecord { .. } => 6,
             Op::SetAsShotWb { .. } => 7,
             Op::SetHistoryCursor { .. } => 8,
-            Op::SetSourceWb { .. } => 16,
+            Op::SetLensChecked { .. } => 16,
+            Op::SetSourceWb { .. } => 17,
         }
     }
-    /// v16: `Op::Relink.kind` and `Photo.source_relative_wb`; v15: `Enhance.denoise_model` (v14: `Analysis.rank`; v13: Lens Blur; v12: `Catalog.grids` and `SegMask.grid`;
-    /// v11: `EmbeddedLens.source`; v10: `Mask.on_photo`; v9: `Photo.preview_checked` and `Op::SetContent.preview_checked`).
-    const NEWEST_FIELDS: u32 = 16;
-    let newest = since(&Op::SetHistoryCursor { id: PhotoId(1), cursor: None });
+    /// v17: `Op::Relink.kind` and `Photo.source_relative_wb`; v16: `Photo.lens_checked`.
+    /// Earlier fields include the denoiser choice (v15), rank (v14) and Lens Blur (v13).
+    const NEWEST_FIELDS: u32 = 17;
+    let newest = since(&Op::SetSourceWb { id: PhotoId(1), wb: None, relative: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
 

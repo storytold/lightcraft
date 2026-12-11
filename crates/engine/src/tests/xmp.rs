@@ -134,7 +134,7 @@ fn auto_write_and_naming_preference() {
     assert!(!src.join("a.xmp").exists(), "auto-write is off by default");
 
     let v = s.execute("library.xmpPreferences", &json!({"autoWrite": true, "naming": "full"})).unwrap();
-    assert_eq!(v, json!({"autoWrite": true, "naming": "full"}));
+    assert_eq!(v, json!({"autoWrite": true, "naming": "full", "regionFrame": "detect"}));
     s.execute("photo.rate", &json!({"rating": 5})).unwrap();
     let sidecar = src.join("a.png.xmp");
     assert!(sidecar.is_file());
@@ -280,6 +280,82 @@ fn the_keyword_repair_writes_the_sidecar_with_auto_write_on() {
     let xmp = std::fs::read_to_string(src.join("frame.xmp")).expect("the sidecar is written");
     assert!(xmp.contains(">Bride<") && xmp.contains(">Groom<") && !xmp.contains("Bride\r") && !xmp.contains("Bride\n"), "{xmp}");
     let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Edit Capture Time is written to the sidecar with auto-write on, like every other change the
+/// sidecar carries: another app sees the corrected time, and so does a library rebuilt from the
+/// sidecars for a file with no capture time of its own (a time embedded in the file is kept over
+/// the sidecar's: [`crate::sidecar::merge_into`]).
+#[test]
+fn edit_capture_time_writes_the_sidecar_with_auto_write_on() {
+    let src = temp_dir("capture-time-autowrite");
+    write_png(&src.join("scan.png"), 7);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let id = only(&s);
+    let r = s.execute("photo.setCaptureTime", &json!({"ids": [id.0], "time": "1987-06-05T04:03:02"})).unwrap();
+    assert_eq!(r["changed"], 1, "{r}");
+    let xmp = std::fs::read_to_string(src.join("scan.xmp")).expect("the sidecar is written");
+    assert!(xmp.contains("1987-06-05T04:03:02"), "{xmp}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Undoing Edit Capture Time on a photo that had no capture time takes the date out of the sidecar
+/// again (the capture time is LightCraft's once edited, as an edited position is), so Read
+/// Metadata from File doesn't bring the undone time back.
+#[test]
+fn undoing_edit_capture_time_takes_it_out_of_the_sidecar_with_auto_write_on() {
+    let src = temp_dir("capture-time-undo");
+    write_png(&src.join("scan.png"), 7);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let id = only(&s);
+    // a photo with no capture time (one from a Lightroom catalog, say: an import dates a file by
+    // its modification time)
+    s.catalog.apply(lightcraft_catalog::Op::SetCaptured { id, captured: None }).unwrap();
+    s.execute("photo.setCaptureTime", &json!({"ids": [id.0], "time": "1987-06-05T04:03:02"})).unwrap();
+    let sidecar = src.join("scan.xmp");
+    assert!(std::fs::read_to_string(&sidecar).unwrap().contains("1987-06-05"));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().captured, None);
+    let xmp = std::fs::read_to_string(&sidecar).unwrap();
+    assert!(!xmp.contains("1987-06-05"), "the undone time left the sidecar: {xmp}");
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    let captured = s.catalog.photo(id).unwrap().captured.clone();
+    assert!(!captured.as_deref().is_some_and(|c| c.starts_with("1987-06-05")), "not brought back by a re-read: {captured:?}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// With automatic writing off, an Edit Capture Time saved to the sidecar and then undone still
+/// leaves the sidecar when it is saved after the library was closed and opened again: which photos'
+/// capture time is LightCraft's is kept with the library (`prefs.json` `capturedOwned`).
+#[test]
+fn an_undone_capture_time_leaves_the_sidecar_after_a_reopen() {
+    let src = temp_dir("capture-time-reopen");
+    let lib = temp_dir("capture-time-reopen-lib");
+    write_png(&src.join("scan.png"), 7);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    s.catalog.apply(lightcraft_catalog::Op::SetCaptured { id, captured: None }).unwrap();
+    let sidecar = src.join("scan.xmp");
+    s.execute("photo.setCaptureTime", &json!({"ids": [id.0], "time": "1987-06-05T04:03:02"})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert!(std::fs::read_to_string(&sidecar).unwrap().contains("1987-06-05"));
+    s.execute("edit.undo", &json!({})).unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(s.captured_edited.contains(&id), "kept with the library");
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    let xmp = std::fs::read_to_string(&sidecar).unwrap();
+    assert!(!xmp.contains("1987-06-05"), "the undone time left the sidecar: {xmp}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
 }
 
 /// Issue #934, the round trip the write-back broke: after a read with auto-write on, another app
@@ -580,9 +656,13 @@ const STORED_FRAME_REGIONS: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
 
 /// A JPEG of 32 × 24 pixels stored sideways (Exif orientation 6, shown 24 × 32), with `packet` embedded when given.
 fn write_turned_jpeg(path: &Path, packet: Option<&str>) {
+    write_oriented_jpeg(path, lightcraft_meta::Orientation::Rotate90, packet);
+}
+
+/// [`write_turned_jpeg`]'s photo turned by Exif orientation `orientation` instead.
+fn write_oriented_jpeg(path: &Path, orientation: lightcraft_meta::Orientation, packet: Option<&str>) {
     let img = lightcraft_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
-    let exif =
-        lightcraft_meta::write_exif(&lightcraft_meta::Metadata { orientation: Some(lightcraft_meta::Orientation::Rotate90), ..Default::default() });
+    let exif = lightcraft_meta::write_exif(&lightcraft_meta::Metadata { orientation: Some(orientation), ..Default::default() });
     let meta = lightcraft_codecs::EncodeMeta { exif: Some(&exif), xmp: packet, ..Default::default() };
     let bytes = lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap();
     std::fs::write(path, bytes).unwrap();
@@ -643,6 +723,136 @@ fn regions_drawn_on_the_photo_as_stored_land_on_the_upright_photo() {
         assert_eq!(read["read"].as_array().map(Vec::len), Some(1), "{what}: {read}");
         assert_on_the_upright_face(&s, id, &format!("{what}, read again"));
     }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Issue #4935: a half turn gives no shape to tell the frame of face boxes by, so the library's setting says it. With
+/// "as stored", import puts the box where the upright photo has the face, and reading the file's metadata again keeps
+/// it there (turned once, not again); with detection it is read as written, and the sidecar path follows the setting.
+#[test]
+fn the_region_frame_setting_decides_a_half_turn_on_import_and_reread() {
+    use lightcraft_meta::Orientation;
+    let src = temp_dir("regions-frame-setting");
+    let file = src.join("half.jpg");
+    write_oriented_jpeg(&file, Orientation::Rotate180, Some(STORED_FRAME_REGIONS));
+    let mut s = Session::new().with_fs();
+    s.execute("library.xmpPreferences", &json!({"regionFrame": "stored"})).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    assert_eq!(r["imported"].as_array().map(Vec::len), Some(1), "{r}");
+    let id = only(&s);
+    let rect = |s: &Session| {
+        let p = s.catalog.photo(id).unwrap();
+        assert_eq!(p.meta.regions.len(), 1);
+        p.meta.regions[0].rect
+    };
+    let read = |s: &mut Session| {
+        let r = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(r["failed"], json!([]), "{r}");
+        assert_eq!(r["read"].as_array().map(Vec::len), Some(1), "{r}");
+    };
+    // the box as the packet has it, and where the upright photo has the face
+    let written = lightcraft_meta::Rect { x0: 0.2, y0: 0.325, x1: 0.3, y1: 0.475 };
+    let upright = Orientation::Rotate180.map_norm_rect(written);
+    let near =
+        |a: lightcraft_meta::Rect, b: lightcraft_meta::Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 1e-9);
+    assert!(!near(written, upright));
+    assert!(near(rect(&s), upright), "imported as stored: {:?}", rect(&s));
+    read(&mut s);
+    assert!(near(rect(&s), upright), "read again as stored, turned once: {:?}", rect(&s));
+    s.execute("library.xmpPreferences", &json!({"regionFrame": "detect"})).unwrap();
+    read(&mut s);
+    assert!(near(rect(&s), written), "read again with detection: {:?}", rect(&s));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Review of the region-frame setting: under "as stored", a half turn only the XMP states (the Exif has none) doesn't
+/// turn boxes, as the photo is shown as stored; at import and when the file's metadata is read again, which agree.
+#[test]
+fn stored_frame_regions_ignore_a_half_turn_only_the_xmp_states() {
+    let src = temp_dir("regions-frame-xmp-half-turn");
+    let file = src.join("p.jpg");
+    let packet = STORED_FRAME_REGIONS.replace(r#"rdf:about="""#, r#"rdf:about="" xmlns:tiff="http://ns.adobe.com/tiff/1.0/" tiff:Orientation="3""#);
+    let img = lightcraft_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
+    let meta = lightcraft_codecs::EncodeMeta { xmp: Some(&packet), ..Default::default() };
+    std::fs::write(&file, lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap())
+        .unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.xmpPreferences", &json!({"regionFrame": "stored"})).unwrap();
+    s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    let boxes = |s: &Session| {
+        let p = s.catalog.photo(id).unwrap();
+        assert_eq!(p.meta.regions.len(), 1);
+        let r = p.meta.regions[0].rect;
+        [r.x0, r.y0, r.x1, r.y1]
+    };
+    let want = [0.2, 0.325, 0.3, 0.475];
+    let close = |got: [f64; 4]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9);
+    assert!(close(boxes(&s)), "imported: {:?}", boxes(&s));
+    let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(read["failed"], json!([]), "{read}");
+    assert!(close(boxes(&s)), "read again: {:?}", boxes(&s));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Under "as stored", a half turn that only the XMP packet in the Exif's tag 700 states (the Exif's own orientation tag
+/// is absent) doesn't turn a sidecar's boxes, on import, on Read Metadata from File and on Synchronize Folder alike. The
+/// JPEG is over a MiB, so reading it again goes through the partial read of its first MiB, not the whole-file one.
+#[test]
+fn stored_frame_regions_ignore_a_half_turn_only_the_exifs_xmp_states_on_every_path() {
+    let src = temp_dir("regions-frame-exif-xmp-half-turn");
+    let file = src.join("p.jpg");
+    let sidecar = src.join("p.xmp");
+    // the Exif: no orientation tag of its own, and a tag 700 packet that says a half turn
+    let half_turn = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:tiff="http://ns.adobe.com/tiff/1.0/" tiff:Orientation="3"/></rdf:RDF></x:xmpmeta>"#;
+    let mut ifd0 = craft_tiff::IfdBuilder::new();
+    ifd0.set(craft_tiff::tags::XMP, craft_tiff::Value::Byte(half_turn.as_bytes().to_vec()));
+    let exif = craft_tiff::TiffWriter::new(craft_tiff::ByteOrder::Little, false).write(&[ifd0]).unwrap();
+    assert_eq!(lightcraft_meta::read_exif(&exif).orientation, Some(lightcraft_meta::Orientation::Rotate180), "the Exif's packet says it");
+    let img = lightcraft_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
+    let meta = lightcraft_codecs::EncodeMeta { exif: Some(&exif), ..Default::default() };
+    let jpeg = lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap();
+    // more than a MiB of comment segments right after the Exif segment
+    let mut at = 2;
+    while jpeg[at + 1] != 0xe1 {
+        at += 2 + usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
+    }
+    at += 2 + usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
+    let mut padded = jpeg[..at].to_vec();
+    for _ in 0..17 {
+        padded.extend_from_slice(&[0xff, 0xfe, 0xff, 0xff]);
+        padded.resize(padded.len() + 0xfffd, b' ');
+    }
+    padded.extend_from_slice(&jpeg[at..]);
+    assert!(padded.len() > 1 << 20);
+    std::fs::write(&file, padded).unwrap();
+    std::fs::write(&sidecar, STORED_FRAME_REGIONS).unwrap();
+
+    let mut s = Session::new().with_fs();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": false, "regionFrame": "stored"})).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    assert_eq!(r["imported"].as_array().map(Vec::len), Some(1), "{r}");
+    let id = only(&s);
+    let boxes = |s: &Session| {
+        let p = s.catalog.photo(id).unwrap();
+        assert_eq!(p.meta.regions.len(), 1);
+        let r = p.meta.regions[0].rect;
+        [r.x0, r.y0, r.x1, r.y1]
+    };
+    let want = [0.2, 0.325, 0.3, 0.475];
+    let close = |got: [f64; 4]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9);
+    assert!(close(boxes(&s)), "imported: {:?}", boxes(&s));
+    let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(read["read"].as_array().map(Vec::len), Some(1), "{read}");
+    assert!(close(boxes(&s)), "read again: {:?}", boxes(&s));
+    // the sidecar changes elsewhere (a rating), so the sync reads it
+    let rated = STORED_FRAME_REGIONS.replace(r#"rdf:about="""#, r#"rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="3""#);
+    std::fs::write(&sidecar, rated).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    std::fs::File::options().write(true).open(&sidecar).unwrap().set_modified(later).unwrap();
+    let synced = s.execute("folder.synchronize", &json!({"path": src.to_string_lossy(), "readMetadata": true})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 3, "the sidecar was read: {synced}");
+    assert!(close(boxes(&s)), "synchronized: {:?}", boxes(&s));
     let _ = std::fs::remove_dir_all(&src);
 }
 
@@ -1584,6 +1794,69 @@ fn convert_to_dng_is_verified_and_atomic() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Issue #5392: a photo moved onto a DNG by Convert to DNG, or imported with Copy as DNG, records the DNG's size, so
+/// Scan Folder for Changes doesn't list it as changed on disk (it compared the DNG's length with the raw's).
+#[test]
+fn a_photo_converted_to_dng_is_not_reported_as_changed_on_disk() {
+    let changed = |s: &mut Session, dir: &Path| -> Vec<String> {
+        let r = s.execute("folder.scanChanges", &json!({"path": dir.to_string_lossy()})).unwrap();
+        r["changed"].as_array().unwrap().iter().map(|c| c["path"].as_str().unwrap_or_default().to_string()).collect()
+    };
+    // synthetic raws (stored as DNG), probed and catalogued as NEFs so Convert to DNG and Copy as DNG take them
+    let nef_session = || {
+        let mut s = Session::new().with_fs();
+        let real = s.media.file_probe.clone().unwrap();
+        s.media.file_probe = Some(std::sync::Arc::new(move |path: &str| {
+            let mut info = real(path)?;
+            if info.kind == lightcraft_catalog::MediaKind::Raw && !path.to_ascii_lowercase().ends_with(".dng") {
+                info.format = "NEF".into();
+            }
+            Ok(info)
+        }));
+        s
+    };
+    // Convert to DNG
+    let dir = temp_dir("todng-size");
+    let raw = dir.join("shot.nef");
+    std::fs::write(&raw, synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = nef_session();
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    assert_eq!(s.catalog.photo(id).unwrap().format, "NEF");
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let r = s.execute("photo.convertToDng", &json!({})).unwrap();
+    let out = r["converted"][0]["path"].as_str().unwrap().to_string();
+    assert_ne!(std::fs::metadata(&out).unwrap().len(), std::fs::metadata(&raw).unwrap().len(), "the DNG is another size than the raw");
+    assert_eq!(changed(&mut s, &dir), Vec::<String>::new(), "after Convert to DNG");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().file_size, std::fs::metadata(&raw).unwrap().len(), "undo gives the raw's size back");
+    assert_eq!(changed(&mut s, &dir), Vec::<String>::new(), "after undo");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Copy as DNG at import
+    let dir = temp_dir("copy-dng-size");
+    let card = dir.join("card");
+    std::fs::create_dir_all(&card).unwrap();
+    std::fs::write(card.join("DSC_1.nef"), synthetic_dng_with(None, Default::default())).unwrap();
+    let dest = dir.join("dest");
+    let mut s = nef_session();
+    let r = s
+        .execute(
+            "library.import",
+            &json!({"paths": [card.to_string_lossy()], "mode": "copy", "destination": dest.to_string_lossy(), "organize": "flat", "dng": true}),
+        )
+        .unwrap();
+    let id = PhotoId(r["imported"][0].as_u64().unwrap());
+    assert_eq!(s.catalog.photo(id).unwrap().file_name, "DSC_1.dng", "{r}");
+    assert_ne!(
+        std::fs::metadata(dest.join("DSC_1.dng")).unwrap().len(),
+        std::fs::metadata(card.join("DSC_1.nef")).unwrap().len(),
+        "the DNG is another size than the raw"
+    );
+    assert_eq!(changed(&mut s, &dest), Vec::<String>::new(), "after Copy as DNG");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Edit in External Editor (engine half): a 16-bit TIFF `-Edit` copy with the edits, next to
 /// the original, added and stacked on top of it; a second one doesn't overwrite the first.
 #[test]
@@ -2054,7 +2327,15 @@ fn dng_export_compression_choices() {
             out = b.to_vec();
             Ok(())
         };
-        crate::export::export_batch(&mut s, &[id], &o, &crate::export::Destination { dir: "x".into(), exact: None }, &mut write, &|_| false).unwrap();
+        crate::export::export_batch(
+            &mut s,
+            &[id],
+            &o,
+            &crate::export::Destination { dir: "x".into(), exact: None },
+            &mut write,
+            crate::export::Disk::with_exists(&|_| false),
+        )
+        .unwrap();
         let raw = lightcraft_raw::decode(&out).unwrap_or_else(|e| panic!("{c}: {e}"));
         assert!(raw.width > 1000, "{c}");
         sizes.push((c, out.len()));
@@ -2097,7 +2378,15 @@ fn dngs_of_raws_without_colour_matrices_carry_the_colour_they_open_with() {
             exported = b.to_vec();
             Ok(())
         };
-        crate::export::export_batch(&mut s, &[id], &o, &crate::export::Destination { dir: "x".into(), exact: None }, &mut write, &|_| false).unwrap();
+        crate::export::export_batch(
+            &mut s,
+            &[id],
+            &o,
+            &crate::export::Destination { dir: "x".into(), exact: None },
+            &mut write,
+            crate::export::Disk::with_exists(&|_| false),
+        )
+        .unwrap();
         let converted = crate::cmd::convert::write_dng_with(None, &path.to_string_lossy(), String::new()).unwrap();
         for (how, dng) in [("export", exported), ("convert", std::fs::read(&converted).unwrap())] {
             let back = lightcraft_raw::decode(&dng).unwrap();
@@ -2448,18 +2737,19 @@ fn lossy_dng_export_scales_and_shrinks() {
     let id = s.catalog.photos().next().unwrap().id;
     let mut export = |p: serde_json::Value| {
         let o = crate::export::ExportOptions::from_json(&p);
-        let mut out = Vec::new();
-        let mut write = |_: &str, b: &[u8]| {
-            out = b.to_vec();
-            Ok(())
-        };
-        crate::export::export_batch(&mut s, &[id], &o, &crate::export::Destination { dir: "x".into(), exact: None }, &mut write, &|_| false).unwrap();
-        out
+        let result = crate::export::export_photo(&mut s, id, &o, 1).unwrap();
+        let written = lightcraft_raw::decode(&result.bytes).unwrap();
+        assert_eq!((result.width, result.height), (written.width, written.height));
+        result.bytes
     };
     let lossless = export(json!({"format": "dng"}));
-    let lossy = export(json!({"format": "dng", "dngCompression": "lossy", "quality": 80, "longEdge": 32}));
+    let original = lightcraft_raw::decode(&lossless).unwrap();
+    let long_edge = original.width.max(original.height) / 2;
+    let lossy = export(json!({"format": "dng", "dngCompression": "lossy", "quality": 80, "longEdge": long_edge}));
     let raw = lightcraft_raw::decode(&lossy).unwrap();
-    assert_eq!((raw.cpp, raw.cfa.is_none(), raw.width.max(raw.height)), (3, true, 32));
+    assert_eq!((raw.cpp, raw.cfa.is_none()), (3, true));
+    assert_eq!(raw.width.max(raw.height), long_edge);
+    assert_eq!(raw.width * original.height, raw.height * original.width);
     assert_eq!(raw.color.as_shot_neutral, Some([0.5, 1.0, 0.7]));
     assert!(lossy.len() < lossless.len(), "{} vs {}", lossy.len(), lossless.len());
     let _ = std::fs::remove_dir_all(&src);
