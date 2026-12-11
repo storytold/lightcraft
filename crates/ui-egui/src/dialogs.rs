@@ -13,6 +13,7 @@ mod export;
 mod frame;
 mod keyword_set;
 mod rename;
+mod restore_backup;
 mod sam_model;
 mod save_effect;
 
@@ -28,6 +29,7 @@ use frame::{
     only_shows, return_confirms,
 };
 use rename::{person_rename_plan, rename_body, rename_keyword_body, rename_person_body};
+use restore_backup::{choose_backup_folder, refresh_backups, restore_backup_body};
 pub(crate) use sam_model::show_model_folder;
 use sam_model::{sam_by_hand, sam_model_body};
 use slideshow_export::slideshow_export_body;
@@ -552,6 +554,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
     let mut open = true;
     let mut confirm = false;
     let mut close = false;
+    let mut choose_folder = false;
     let mut content_w = 0.0f32;
     let mut content_h = 0.0f32;
     let mut dialog = FrameworkDialog::new(crate::i18n::tr(&title).to_owned())
@@ -631,7 +634,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
             }
             ui.spacing_mut().item_spacing.y = 8.0;
             // (the import review and Print size their own lists to the dialog)
-            fit_lists(ui, !import && !print, body_max, |ui| dialog_content(app, ui, &t, body_max, &mut confirm, &mut close, &mut dlg));
+            fit_lists(ui, !import && !print, body_max, |ui| dialog_content(app, ui, &t, body_max, &mut confirm, &mut close, &mut choose_folder, &mut dlg));
             if import {
                 crate::import::note_dialog_bottom(ui);
             }
@@ -691,6 +694,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
             ok_at,
             confirm,
             close,
+            choose_folder,
             raw_blocked,
             blocked,
             window: window_rect,
@@ -710,6 +714,7 @@ struct Closing<'a> {
     ok_at: Option<usize>,
     confirm: bool,
     close: bool,
+    choose_folder: bool,
     raw_blocked: bool,
     blocked: bool,
     window: egui::Rect,
@@ -725,7 +730,7 @@ struct Closing<'a> {
 fn settle_dialog(app: &mut LightcraftApp, ctx: &egui::Context, mut dlg: Dialog, closing: Closing<'_>) {
     use craft::ui::runtime::overlay::CloseReason;
 
-    let Closing { at_start, informational, ok_at, mut confirm, mut close, raw_blocked, blocked, window, title_bar, popup_was_open, closed, picked } =
+    let Closing { at_start, informational, ok_at, mut confirm, mut close, choose_folder, raw_blocked, blocked, window, title_bar, popup_was_open, closed, picked } =
         closing;
     let import = matches!(dlg, Dialog::Import { .. });
     // The startup dialog is recorded once it was presented, not when the logic tick picked it: a host that runs
@@ -764,6 +769,9 @@ fn settle_dialog(app: &mut LightcraftApp, ctx: &egui::Context, mut dlg: Dialog, 
             Some(_) => close = true,
             None => {}
         }
+    }
+    if !raw_blocked && choose_folder {
+        close |= choose_backup_folder(app, ctx);
     }
     if confirm {
         close |= confirmed(app, ctx, &mut dlg);
@@ -856,6 +864,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::FaceModel { .. } => "Add Face Model",
         Dialog::WhatsNew => "What's New",
         Dialog::Welcome { .. } => WELCOME_TITLE,
+        Dialog::RestoreBackup { .. } => "Restore Library from Backup",
         Dialog::Cull { .. } => "Assisted Culling",
         Dialog::SmartRules { id: None, .. } => "New Smart Album",
         Dialog::SmartRules { .. } => "Edit Smart Album",
@@ -999,6 +1008,7 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         Dialog::KeywordTag { editing: None, .. } => "Create",
         Dialog::KeywordTag { .. } => "Save",
         Dialog::RemoveFolder { .. } => "Remove",
+        Dialog::RestoreBackup { .. } => "Restore",
         Dialog::LightroomCatalog { .. } => "Import Lightroom Catalog…",
         d @ Dialog::LightroomDestination { .. } => crate::lightroom_destination::ok_label(d),
         Dialog::Welcome { .. } => "",
@@ -1045,7 +1055,11 @@ fn can_confirm(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> bool {
     };
     let waiting = matches!(
         dlg,
-        Dialog::DenoiseModel { accepted: false, .. } | Dialog::FaceModel { accepted: false, .. } | Dialog::SynchronizeFolder { counts: None, .. }
+        Dialog::DenoiseModel { accepted: false, .. }
+            | Dialog::FaceModel { accepted: false, .. }
+            | Dialog::SynchronizeFolder { counts: None, .. }
+            // (a backup is chosen before it is restored)
+            | Dialog::RestoreBackup { selected: None, .. }
     );
     let bad_rules = matches!(dlg, Dialog::SmartRules { id, rules, .. }
         if no_match_album(app, *id).is_none() && !rules.check_for(&app.session.catalog, id.map(lightcraft_catalog::AlbumId)).is_empty());
@@ -1090,6 +1104,11 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
                     | Dialog::LensDatabase { .. }
             ) =>
         {
+            app.toast(ctx, e)
+        }
+        // the list of backups stays too, as the folder now is (the backup may be gone since)
+        Err(e) if matches!(dlg, Dialog::RestoreBackup { .. }) => {
+            refresh_backups(app, dlg);
             app.toast(ctx, e)
         }
         // the SAM 3 dialog stays open to show the download (or why it can't start)
@@ -2256,12 +2275,13 @@ pub(crate) fn show_root(app: &mut LightcraftApp, root: &mut egui::Ui, blocked: b
 
 /// The body of the open dialog: what each kind of dialog shows between its title and its buttons. `confirm` is set
 /// by a dialog that is confirmed from its body (a text field's Return).
-fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_max: f32, confirm: &mut bool, close: &mut bool, dlg: &mut Dialog) {
+fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_max: f32, confirm: &mut bool, close: &mut bool, choose_folder: &mut bool, dlg: &mut Dialog) {
     match dlg {
         Dialog::AutoStack { .. } => auto_stack_body(app, ui, t, dlg),
         Dialog::Cull { .. } => cull_body(app, ui, t, dlg),
         Dialog::WhatsNew => whats_new_body(ui, t, dlg),
         Dialog::Welcome { page } => welcome_body(app, ui, t, page, close),
+        Dialog::RestoreBackup { dir, backups, selected } => *choose_folder = restore_backup_body(app, ui, t, dir, backups, selected),
         Dialog::DenoiseModel { info, accepted } => crate::panels::denoise::model_dialog(app, ui, t, info, accepted),
         Dialog::FaceModel { info, accepted, .. } => crate::panels::faces::model_dialog(app, ui, t, info, accepted),
         Dialog::LightroomResult { .. } => lightroom_result_body(ui, dlg),
