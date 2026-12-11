@@ -266,18 +266,24 @@ fn v18_key_leaves_out_the_tools_after_the_curve_stage() {
     }
 }
 
-/// Under V18 the colour mixer runs before the curve stage, so it changes both the sample and its key.
+/// Under V18 the colour mixer and Calibration's primaries run before the curve stage, so each changes both the sample
+/// and its key.
 #[test]
 fn v18_key_keeps_the_mixer_before_the_curve_stage() {
     use lightcraft_develop::Process;
+    let base = DevelopSettings { process: Process::V18.version(), ..DevelopSettings::default() };
+    let mut mixed = base.clone();
+    mixed.mixer.orange.sat = 70.0;
+    mixed.mixer.blue.lum = -60.0;
+    let mut calibrated = base.clone();
+    calibrated.calibration.red_hue = 60.0;
+    calibrated.calibration.blue_sat = -80.0;
     for ch in [CurveInput::Parametric, CurveInput::Master, CurveInput::Red] {
-        let base = DevelopSettings { process: Process::V18.version(), ..DevelopSettings::default() };
-        let mut mixed = base.clone();
-        mixed.mixer.orange.sat = 70.0;
-        mixed.mixer.blue.lum = -60.0;
-        let same_key = ch.settings_key(&base) == ch.settings_key(&mixed);
-        let same_sample = sample(&base, ch).histogram == sample(&mixed, ch).histogram;
-        assert!(!same_key && !same_sample, "{ch:?}: key {same_key}, sample {same_sample}");
+        for (name, edited) in [("mixer", &mixed), ("calibration", &calibrated)] {
+            let same_key = ch.settings_key(&base) == ch.settings_key(edited);
+            let same_sample = sample(&base, ch).histogram == sample(edited, ch).histogram;
+            assert!(!same_key && !same_sample, "{ch:?} {name}: key {same_key}, sample {same_sample}");
+        }
     }
 }
 
