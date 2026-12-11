@@ -388,6 +388,16 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 app.widgets.iter().filter(|(id, _)| id.contains(filter)).map(|(id, r)| json!({"id": id, "rect": rect_json(*r)})).collect(),
             ))
         }
+        "ui.revealWidget" => {
+            let Some(id) = s("id") else { return err("missing `id`") };
+            match crate::panels::keyword_list::reveal(app, ctx, id) {
+                Ok(()) => {
+                    ctx.request_repaint();
+                    ok(Value::Null)
+                }
+                Err(e) => err(e),
+            }
+        }
         "ui.dropFiles" => {
             // every entry must be a string: a script is not told `ok` for a part of what it sent
             let Some(paths) =
@@ -429,6 +439,9 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                             "ui.set: the programs Edit In starts (settings.externalEditor, settings.photocraftPath) are chosen in Settings ▸ External Editing, not by a client",
                         );
                     }
+                    if let Err(error) = u.fold_legacy_scope_key(p) {
+                        return err(error);
+                    }
                     if let Err(error) = crate::docking::set_widths(&mut u, p) {
                         return err(error);
                     }
@@ -458,6 +471,12 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.right_shown_by_f8 = app.ui.right_shown_by_f8;
                     u.dialog = app.ui.dialog.clone();
                     u.status = app.ui.status.clone();
+                    // the crop pan in progress or kept (runtime only, so a rebuild would drop it and
+                    // the photo and frame would jump back)
+                    u.crop_pan = app.ui.crop_pan;
+                    u.crop_pan_norm = app.ui.crop_pan_norm;
+                    u.crop_pan_rect = app.ui.crop_pan_rect;
+                    u.crop_pan_photo = app.ui.crop_pan_photo;
                     let right_changed = u.right != app.ui.right;
                     crate::docking::cancel_replaced_gesture(app, u.docking.as_deref());
                     app.ui = u;

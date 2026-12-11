@@ -183,8 +183,9 @@ fn bool_param(command: &str, p: &Value, key: &str) -> Result<Option<bool>, Strin
 }
 
 /// `view.vectorscope {show?, skinTones?, rings?, targets?, zoom?: 1 | 2 | 4, color?, extents?, brightness?: low | normal | high}`:
-/// shows or hides the vectorscope under the histogram and sets how it draws. With no params it toggles; a
-/// setting alone leaves it shown or hidden as it is. A bad value changes nothing.
+/// turns the vectorscope on or off under the histogram (on, it comes to the front) and sets how it draws. With no
+/// params it toggles; a setting alone leaves it on or off as it is. A bad value changes nothing. The result says
+/// `show` (on) and `front` (in front).
 fn vectorscope_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     const COMMAND: &str = "view.vectorscope";
     let mut set = app.ui.vectorscope;
@@ -215,13 +216,13 @@ fn vectorscope_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
     }
     let show = scope_shown_after(app, COMMAND, p, crate::state::Scope::Vectorscope, changed)?;
     app.ui.vectorscope = set;
-    app.ui.scope = scope_after(app.ui.scope, crate::state::Scope::Vectorscope, show);
-    Ok(scope_result(set, show))
+    scope_set(app, crate::state::Scope::Vectorscope, show);
+    Ok(scope_result(app, crate::state::Scope::Vectorscope, set))
 }
 
 /// `view.waveform {show?, color?, graticule?, clipping?, gain?: 0.25 | 0.5 | 1 | 2 | 4}`: shows or hides the waveform
 /// under the histogram and sets how it draws, as `view.vectorscope` does: with no params it toggles, a setting alone
-/// leaves it shown or hidden as it is, and a bad value changes nothing. Showing it replaces the vectorscope.
+/// leaves it on or off as it is, and a bad value changes nothing. It and the vectorscope can be on together.
 fn waveform_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     const COMMAND: &str = "view.waveform";
     let mut set = app.ui.waveform;
@@ -242,35 +243,49 @@ fn waveform_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String>
     }
     let show = scope_shown_after(app, COMMAND, p, crate::state::Scope::Waveform, changed)?;
     app.ui.waveform = set;
-    app.ui.scope = scope_after(app.ui.scope, crate::state::Scope::Waveform, show);
-    Ok(scope_result(set, show))
+    scope_set(app, crate::state::Scope::Waveform, show);
+    Ok(scope_result(app, crate::state::Scope::Waveform, set))
 }
 
-/// Whether the scope `scope` is shown after a `view.*` command of it: `show` when given, else (no params) toggled,
+/// Whether the scope `scope` is on after a `view.*` command of it: `show` when given, else (no params) toggled,
 /// or as it is when a setting was `changed`.
 fn scope_shown_after(app: &LightcraftApp, command: &str, p: &Value, scope: crate::state::Scope, changed: bool) -> Result<bool, String> {
-    let on = app.ui.scope == Some(scope);
+    let on = app.ui.scopes.is_on(scope);
     Ok(bool_param(command, p, "show")?.unwrap_or(if changed { on } else { !on }))
 }
 
-/// The scope shown once `scope` is shown or hidden: showing it replaces any other, hiding it leaves another as it is.
-fn scope_after(now: Option<crate::state::Scope>, scope: crate::state::Scope, show: bool) -> Option<crate::state::Scope> {
-    if show {
-        Some(scope)
-    } else if now == Some(scope) {
-        None
-    } else {
-        now
+/// Turn `scope` on (it comes to the front, unless it already was on and `show` only repeats that) or off.
+fn scope_set(app: &mut LightcraftApp, scope: crate::state::Scope, show: bool) {
+    match (show, app.ui.scopes.is_on(scope)) {
+        (true, false) => app.ui.scopes.show(scope),
+        (false, true) => app.ui.scopes.hide(scope),
+        _ => {}
     }
 }
 
-/// A scope command's result: its settings, and whether it is shown.
-fn scope_result(set: impl serde::Serialize, show: bool) -> Value {
+/// A scope command's result: its settings, whether it is on (`show`), and whether it is in front (`front`).
+fn scope_result(app: &LightcraftApp, scope: crate::state::Scope, set: impl serde::Serialize) -> Value {
     let mut out = serde_json::to_value(set).unwrap_or_default();
     if let Some(o) = out.as_object_mut() {
-        o.insert("show".into(), json!(show));
+        o.insert("show".into(), json!(app.ui.scopes.is_on(scope)));
+        o.insert("front".into(), json!(app.ui.scopes.front() == Some(scope)));
     }
     out
+}
+
+/// `view.scopeFront {scope: "vectorscope" | "waveform"}`: bring a scope that is on to the front of the tabs under the
+/// histogram. A scope that is off, or one that is unknown, is an error and changes nothing. Returns the scope in front
+/// and the ones that are on, in order.
+fn scope_front_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
+    const COMMAND: &str = "view.scopeFront";
+    let scope = p
+        .get("scope")
+        .and_then(|s| serde_json::from_value::<crate::state::Scope>(s.clone()).ok())
+        .ok_or_else(|| format!("{COMMAND}: `scope` must be vectorscope or waveform"))?;
+    if !app.ui.scopes.bring_to_front(scope) {
+        return Err(format!("{COMMAND}: the {} is not on; turn it on first", crate::i18n::tr(crate::panels::scopes::label_of(scope))));
+    }
+    Ok(json!({"front": scope, "on": app.ui.scopes.on()}))
 }
 
 /// What Shift+H says it switched to (the pins themselves may be off screen).
@@ -984,13 +999,13 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             Ok(json!({"ratio": app.ui.click_zoom / 100}))
         }
         "view.zoomIn" | "view.zoomOut" => {
-            let steps = [25.0, 50.0, 100.0, 200.0, 400.0, 800.0];
+            let steps = [25.0, 50.0, 100.0, 200.0, 400.0, 800.0, crate::state::MAX_ZOOM];
             let cur = match app.ui.zoom {
                 Zoom::Percent(p) => p,
                 _ => 25.0,
             };
             let next = if id == "view.zoomIn" {
-                steps.iter().find(|s| **s > cur).copied().unwrap_or(800.0)
+                steps.iter().find(|s| **s > cur).copied().unwrap_or(crate::state::MAX_ZOOM)
             } else {
                 steps.iter().rev().find(|s| **s < cur).copied().unwrap_or(0.0)
             };
@@ -1023,8 +1038,8 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             // Validate the complete request before changing either part of the viewport.
             let zoom = match p.get("zoom") {
                 Some(v) => match serde_json::from_value::<Zoom>(v.clone()) {
-                    Ok(Zoom::Percent(p)) if !p.is_finite() || p <= 0.0 || p > 800.0 => {
-                        return Some(Err("view.navigate: zoom percent must be greater than 0 and at most 800".into()));
+                    Ok(Zoom::Percent(p)) if !p.is_finite() || p <= 0.0 || p > crate::state::MAX_ZOOM => {
+                        return Some(Err(format!("view.navigate: zoom percent must be greater than 0 and at most {}", crate::state::MAX_ZOOM)));
                     }
                     Ok(z) => z,
                     Err(e) => return Some(Err(format!("view.navigate: {e}"))),
@@ -1078,6 +1093,7 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         }
         "view.vectorscope" => vectorscope_command(app, p),
         "view.waveform" => waveform_command(app, p),
+        "view.scopeFront" => scope_front_command(app, p),
         "view.maskOverlay" => {
             // O shows or hides what is on screen now: an overlay that showed by itself (a mask
             // without settings yet) is hidden for that mask
