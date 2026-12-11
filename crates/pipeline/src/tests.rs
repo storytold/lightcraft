@@ -1195,25 +1195,25 @@ fn overlay_alphas_all_caps_masks_and_reuses_or_evaluates_planes() {
             ..Default::default()
         });
     }
-    let req = RenderRequest { window: Some(crate::PixelWindow { x: 0, y: 0, w: 4, h: 4 }), ..RenderRequest::fit(20_000, 20_000) };
+    let req = RenderRequest { window: Some(crate::PixelWindow { x: 0, y: 0, w: 4, h: 4 }), ..RenderRequest::fit(13_000, 13_000) };
     let p = crate::plan(&src, &info, &s, &req);
     let sampled = Arc::new(p.frame.sample(&src, p.w, p.h));
     let mut planes = crate::local::Planes::default();
     let mut prep = crate::local::prepare(sampled, &p, req.quality, &mut planes);
-    assert_eq!(prep.masks.len(), 16);
+    assert_eq!(prep.masks.len(), 3);
     assert!(crate::overlay_alphas_all(crate::Overlay::None, &p, &prep).is_none());
 
     let o = crate::Overlay::AllMasks { view: crate::MaskView::WhiteOnBlack, color: [255, 0, 0], opacity: 100 };
     let alphas = crate::overlay_alphas_all(o, &p, &prep).unwrap();
-    assert_eq!(alphas.len(), 16);
+    assert_eq!(alphas.len(), 3);
     assert!(alphas.iter().all(|a| matches!(a, Cow::Borrowed(_))));
 
     // Removing one prepared mask exercises the owned fallback evaluation path.
     prep.masks.pop();
     let mixed = crate::overlay_alphas_all(o, &p, &prep).unwrap();
-    assert_eq!(mixed.len(), 16);
+    assert_eq!(mixed.len(), 3);
     assert!(matches!(mixed[0], Cow::Borrowed(_)));
-    assert!(matches!(mixed[15], Cow::Owned(_)));
+    assert!(matches!(mixed[2], Cow::Owned(_)));
 
     // Exercise the owned-slice `visualize::apply` wrapper as well as `apply_borrowed`.
     let mut img = Rgba8 { width: 4, height: 4, data: vec![[0, 0, 0, 255]; 16] };

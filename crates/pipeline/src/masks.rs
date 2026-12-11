@@ -144,15 +144,16 @@ fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Most bytes of alpha planes a render keeps at once, and the fewest masks it always keeps: every evaluated mask
-/// retains a full-size `f32` plane, so a sidecar listing thousands of masks must not multiply the output size.
-// u64: 8 GiB does not fit a 32-bit usize
-const MAX_ALPHA_BYTES: u64 = 8 << 30;
-const MIN_MASKS: usize = 16;
+/// Most bytes of alpha planes a render keeps at once: every evaluated mask retains a full-size `f32` plane, so a
+/// sidecar listing thousands of masks must not multiply the output size. Only the first mask is kept regardless of
+/// the budget (one plane is the least a mask render can use), so the retained planes never exceed
+/// `max(budget, one plane)`.
+// u64: the byte counts do not fit a 32-bit usize for large frames
+const MAX_ALPHA_BYTES: u64 = 2 << 30;
 
 fn cap_for(w: usize, h: usize) -> usize {
     let plane = (w as u64).saturating_mul(h as u64).saturating_mul(4).max(1);
-    usize::try_from(MAX_ALPHA_BYTES / plane).unwrap_or(usize::MAX).max(MIN_MASKS)
+    usize::try_from(MAX_ALPHA_BYTES / plane).unwrap_or(usize::MAX).max(1)
 }
 
 /// How many masks of a `w` × `h` render of `frame` are evaluated (the first ones, in order). The cap is defined on the
