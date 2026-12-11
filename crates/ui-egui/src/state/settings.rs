@@ -122,6 +122,9 @@ pub struct AppSettings {
     #[serde(deserialize_with = "lenient")]
     pub at_launch: LaunchLibrary,
     pub startup_view: StartupView,
+    /// Look for a newer release once the window is up (Settings ▸ General ▸ Startup; the
+    /// `--no-update-check` flag turns it off for that run). The web build never checks.
+    pub check_for_updates_at_start: bool,
     /// Ask before moving photos to Recently Deleted. Saved under a new key: earlier versions saved
     /// `confirmDelete: false` by default (#1239).
     #[serde(rename = "askBeforeDelete")]
@@ -199,6 +202,11 @@ pub struct AppSettings {
     /// View ▸ Loupe Overlay ▸ View Options…: the lines the loupe's info overlay shows in Info 1 and Info 2.
     #[serde(deserialize_with = "lenient")]
     pub loupe_info: LoupeInfo,
+    /// The crop tool's canvas interaction ("lightroom" | "photoshop"): Lightroom keeps the frame
+    /// fixed and pans / rotates the image under it and draws a new box in the dimmed area;
+    /// Photoshop moves the box over a still image (the tool's earlier behaviour). An unknown
+    /// saved value keeps the Photoshop-style canvas.
+    pub crop_interaction_style: String,
     /// File ▸ Import Lightroom Catalog…: ask whether the catalog merges into the open library or
     /// gets a new one, or always merge (issue #2672; the window's "Don't ask again" picks that).
     #[serde(deserialize_with = "lenient")]
@@ -233,6 +241,7 @@ impl Default for AppSettings {
             recent_opened: Default::default(),
             at_launch: LaunchLibrary::Last,
             startup_view: StartupView::Last,
+            check_for_updates_at_start: true,
             confirm_delete: true,
             ask_before_move: true,
             close_dialogs_outside: false,
@@ -262,10 +271,21 @@ impl Default for AppSettings {
             focus_point: false,
             zoom_to_focus: true,
             loupe_info: LoupeInfo::default(),
+            crop_interaction_style: "photoshop".to_string(),
             lightroom_import: LightroomImport::Ask,
             reduce_motion: None,
             lens_database: Default::default(),
         }
+    }
+}
+
+impl AppSettings {
+    /// The crop canvas follows Lightroom (the frame stays put; the image pans and rotates under
+    /// it, and a drag in the dimmed area draws a new box) when the saved style is "lightroom";
+    /// anything else — including the default and an unknown value — keeps the Photoshop-style
+    /// canvas (the tool's earlier behaviour).
+    pub fn crop_lightroom(&self) -> bool {
+        self.crop_interaction_style == "lightroom"
     }
 }
 
@@ -497,5 +517,19 @@ mod loupe_info_tests {
         assert_eq!(saved["loupeMessages"], false);
         let read: AppSettings = serde_json::from_value(saved).unwrap();
         assert!(!read.loupe_messages);
+    }
+
+    /// The update check at start is on until it is turned off, and is saved with the app's
+    /// settings (`--no-update-check` overrides it for one run, in `main`).
+    #[test]
+    fn the_update_check_at_start_is_saved_with_the_settings() {
+        assert!(AppSettings::default().check_for_updates_at_start);
+        let old: AppSettings = serde_json::from_value(serde_json::json!({"filmNames": false})).unwrap();
+        assert!(old.check_for_updates_at_start, "a settings file from before the choice existed keeps the check");
+        let settings = AppSettings { check_for_updates_at_start: false, ..AppSettings::default() };
+        let saved = serde_json::to_value(&settings).unwrap();
+        assert_eq!(saved["checkForUpdatesAtStart"], false);
+        let read: AppSettings = serde_json::from_value(saved).unwrap();
+        assert!(!read.check_for_updates_at_start);
     }
 }

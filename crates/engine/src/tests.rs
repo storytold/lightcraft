@@ -52,6 +52,7 @@ mod opened_folder;
 mod organize;
 mod persist;
 mod prefs;
+mod preset_ids;
 mod presets_scale;
 mod preview_prep;
 mod print;
@@ -70,11 +71,35 @@ mod spots;
 mod sync;
 mod task_queue;
 mod tracklog;
+mod vectorscope;
 mod view_follow;
+mod waveform;
 pub(super) mod xmp;
 
 fn demo() -> Session {
     Session::with_demo()
+}
+
+/// Sync with only the active photo selected, Paste from Previous onto just the previous photo, and
+/// Paste given no photos (`ids: []`) have no photo to change: they add no undo step, so they don't
+/// wipe the redo history and the next Cmd+Z undoes the last real edit.
+#[test]
+fn sync_and_paste_with_nothing_to_change_keep_the_redo_history() {
+    let mut s = demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
+    s.execute("library.select", &json!({"ids": [ids[0].0]})).unwrap();
+    s.execute("library.select", &json!({"ids": [ids[1].0]})).unwrap();
+    assert_eq!(s.previous_active, Some(ids[0]));
+    s.execute("develop.set", &json!({"values": {"light.exposure": 0.75}})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!s.redo.is_empty());
+    s.execute("develop.copy", &json!({})).unwrap();
+    let undo_len = s.undo.len();
+    for (cmd, params) in [("develop.sync", json!({})), ("develop.pastePrevious", json!({"ids": [ids[0].0]})), ("develop.paste", json!({"ids": []}))] {
+        let r = s.execute(cmd, &params).unwrap();
+        assert_eq!(r["changed"], 0, "{cmd}: {r}");
+        assert_eq!((s.undo.len(), s.redo.is_empty()), (undo_len, false), "{cmd} added an empty undo step and cleared redo");
+    }
 }
 
 #[test]
@@ -228,6 +253,21 @@ fn develop_set_and_interaction_coalesces() {
     // clamped
     s.execute("develop.set", &json!({"values": {"light.contrast": 500}})).unwrap();
     assert_eq!(active_dev(&s).light.contrast, 100.0);
+}
+
+#[test]
+fn a_new_interaction_over_a_held_one_is_told_apart_by_its_serial() {
+    let mut s = demo();
+    assert_eq!(s.interaction_serial(), None);
+    s.begin_interaction("Crop").unwrap();
+    let first = s.interaction_serial().expect("running");
+    s.begin_interaction("Other").unwrap();
+    let second = s.interaction_serial().expect("running");
+    assert_ne!(first, second, "the replacement is not the interaction the first client began");
+    s.end_interaction().unwrap();
+    assert_eq!(s.interaction_serial(), None);
+    s.begin_interaction("Crop").unwrap();
+    assert_ne!(s.interaction_serial(), Some(second), "and a later one is another again");
 }
 
 #[test]
@@ -641,6 +681,41 @@ fn auto_skips_a_selected_photo_it_cannot_read() {
     assert!(s.execute("develop.auto", &json!({"ids": [good.0, 999_999]})).is_err(), "a wrong id is refused, not skipped");
 }
 
+/// A call that names its photos (`ids`, or `id`) is not held back by the selection, as `develop.updateProcess`'s is
+/// not: an agent's `develop.auto {ids}` works with nothing selected (#1752). A list that names none is refused, as
+/// `develop.updateProcess` refuses it, not a success that set nothing.
+#[test]
+fn auto_on_named_photos_needs_no_selection() {
+    use lightcraft_catalog::PhotoId;
+    let mut s = demo();
+    let ids: Vec<u64> = s.catalog.photos().take(4).map(|p| p.id.0).collect();
+    let (ids, single, bystander) = (ids[..2].to_vec(), ids[2], ids[3]);
+    let dev = |s: &Session, id: u64| s.develop_of(PhotoId(id)).map(|d| (*d).clone()).unwrap_or_default();
+    s.selection = Default::default();
+    // Shift+A from the UI sends no `ids`: with nothing selected it still gets the selection gate's message
+    let e = s.execute("develop.auto", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("no photos selected"), "nothing named and nothing selected: {e}");
+    assert!(s.execute("develop.auto", &json!({"ids": [999_999]})).is_err(), "a wrong id is still refused");
+    assert!(s.execute("develop.auto", &json!({"ids": [ids[0], 999_999]})).is_err(), "a wrong id refuses the whole call");
+    assert!(s.execute("develop.auto", &json!({"ids": []})).is_err(), "an empty list names no photos");
+    for id in &ids {
+        assert!(dev(&s, *id).is_unedited(), "photo {id} is untouched by the refused calls");
+    }
+    // named photos need no selection
+    s.execute("develop.auto", &json!({"ids": ids.clone()})).unwrap();
+    for id in &ids {
+        assert_eq!(dev(&s, *id).color.vibrance, 30.0, "photo {id} got Auto with nothing selected");
+    }
+    // and a selected photo is not a target when the call names its photos
+    s.selection.active = Some(PhotoId(bystander));
+    let untouched = dev(&s, bystander);
+    s.execute("develop.auto", &json!({"ids": ids.clone()})).unwrap();
+    assert_eq!(dev(&s, bystander), untouched, "the selected photo is not a target of a call that names its photos");
+    s.execute("develop.auto", &json!({"id": single})).unwrap();
+    assert_eq!(dev(&s, single).color.vibrance, 30.0, "the photo named by `id` got Auto");
+    assert_eq!(dev(&s, bystander), untouched, "nor of a call that names one photo by `id`");
+}
+
 #[test]
 fn versions_history_and_reset() {
     let mut s = demo();
@@ -1051,6 +1126,99 @@ fn crop_drag_rejects_unknown_handles_and_bad_points() {
 }
 
 #[test]
+fn crop_box_draws_from_the_press_corner() {
+    let mut s = demo();
+    s.execute("crop.set", &json!({"rect": [0.2, 0.2, 0.8, 0.8]})).unwrap();
+    s.execute("crop.box", &json!({"from": [0.1, 0.1], "to": [0.6, 0.7]})).unwrap();
+    let r = active_dev(&s).crop.geometry.rect;
+    assert!((r.x0 - 0.1).abs() < 1e-9 && (r.y0 - 0.1).abs() < 1e-9, "anchor moved: {r:?}");
+    assert!((r.x1 - 0.6).abs() < 1e-9 && (r.y1 - 0.7).abs() < 1e-9, "{r:?}");
+    // dragging up-left from its own corner draws the other way
+    s.execute("crop.box", &json!({"from": [0.6, 0.7], "to": [0.1, 0.1]})).unwrap();
+    let r = active_dev(&s).crop.geometry.rect;
+    assert!((r.x1 - 0.6).abs() < 1e-9 && (r.y1 - 0.7).abs() < 1e-9, "anchor moved: {r:?}");
+    assert!((r.x0 - 0.1).abs() < 1e-9 && (r.y0 - 0.1).abs() < 1e-9, "{r:?}");
+}
+
+#[test]
+fn crop_box_stops_at_the_image_edge_and_keeps_the_minimum() {
+    let mut s = demo();
+    let id = s.active().unwrap();
+    let p = s.catalog.photo(id).unwrap();
+    let (w, h) = if active_dev(&s).orientation.swaps_axes() { (p.height as f64, p.width as f64) } else { (p.width as f64, p.height as f64) };
+    s.execute("crop.box", &json!({"from": [0.9, 0.9], "to": [3.0, 3.0]})).unwrap();
+    let r = active_dev(&s).crop.geometry.rect;
+    assert!((r.x0 - 0.9).abs() < 1e-9, "anchor moved: {r:?}");
+    assert!(r.x1 <= 1.0 + 1e-9 && r.y1 <= 1.0 + 1e-9, "{r:?}");
+    assert!(
+        r.width() * w >= lightcraft_geom::MIN_CROP_FRACTION * w.min(h) - 1e-6
+            && r.height() * h >= lightcraft_geom::MIN_CROP_FRACTION * w.min(h) - 1e-6,
+        "{r:?}"
+    );
+    // a click makes the minimum frame, never an empty one
+    s.execute("crop.box", &json!({"from": [0.5, 0.5], "to": [0.5, 0.5]})).unwrap();
+    let r = active_dev(&s).crop.geometry.rect;
+    assert!(
+        (r.width() * w - lightcraft_geom::MIN_CROP_FRACTION * w.min(h)).abs() < 1e-6
+            && (r.height() * h - lightcraft_geom::MIN_CROP_FRACTION * w.min(h)).abs() < 1e-6,
+        "{r:?}"
+    );
+}
+
+#[test]
+fn crop_box_honours_the_lock_and_shift() {
+    let mut s = demo();
+    let id = s.active().unwrap();
+    let p = s.catalog.photo(id).unwrap();
+    let (w, h) = if active_dev(&s).orientation.swaps_axes() { (p.height as f64, p.width as f64) } else { (p.width as f64, p.height as f64) };
+    s.execute("crop.aspect", &json!({"aspect": "16x9"})).unwrap();
+    // the lock reinterprets the tuple to follow the image's own orientation; the frame is the truth
+    let want = active_dev(&s).crop.geometry.rect_px(w, h).aspect();
+    s.execute("crop.box", &json!({"from": [0.1, 0.2], "to": [0.6, 0.5]})).unwrap();
+    let g = active_dev(&s).crop.geometry;
+    assert!((g.rect_px(w, h).aspect() - want).abs() < 1e-6, "{} vs {want}", g.rect_px(w, h).aspect());
+    assert!((g.rect.x0 - 0.1).abs() < 1e-9 && (g.rect.y0 - 0.2).abs() < 1e-9, "anchor moved: {:?}", g.rect);
+    // Shift holds the drawn shape for one gesture with the lock off
+    s.execute("crop.aspect", &json!({"aspect": "toggle"})).unwrap();
+    let want = active_dev(&s).crop.geometry.rect_px(w, h).aspect();
+    s.execute("crop.box", &json!({"from": [0.1, 0.1], "to": [0.4, 0.4], "keepRatio": true})).unwrap();
+    let g = active_dev(&s).crop.geometry;
+    assert!((g.rect_px(w, h).aspect() - want).abs() < 1e-6, "{} vs {want}", g.rect_px(w, h).aspect());
+    assert!(active_dev(&s).crop.aspect.is_none(), "the lock toggle is untouched");
+}
+
+#[test]
+fn crop_box_keeps_the_angle_and_stays_inside_when_turned() {
+    let mut s = demo();
+    s.execute("crop.straighten", &json!({"angle": 30.0})).unwrap();
+    s.execute("crop.box", &json!({"from": [0.3, 0.3], "to": [1.5, 1.5]})).unwrap();
+    let g = active_dev(&s).crop.geometry;
+    assert!((g.angle - 30.0).abs() < 1e-9, "{g:?}");
+    let id = s.active().unwrap();
+    let p = s.catalog.photo(id).unwrap();
+    let (w, h) = if active_dev(&s).orientation.swaps_axes() { (p.height as f64, p.width as f64) } else { (p.width as f64, p.height as f64) };
+    assert!(g.is_within_image(w, h), "{g:?}");
+    assert!((g.rect.x0 - 0.3).abs() < 1e-9 && (g.rect.y0 - 0.3).abs() < 1e-9, "anchor moved: {:?}", g.rect);
+}
+
+#[test]
+fn crop_box_rejects_bad_points() {
+    let mut s = demo();
+    assert!(s.execute("crop.box", &json!({"from": [0.5], "to": [0.6, 0.6]})).is_err());
+    assert!(s.execute("crop.box", &json!({"from": [0.5, 0.5]})).is_err());
+    assert!(s.execute("crop.box", &json!({"to": [0.6, 0.6]})).is_err());
+}
+
+#[test]
+fn crop_box_off_the_turned_photo_is_an_error_and_keeps_the_crop() {
+    let mut s = demo();
+    s.execute("crop.straighten", &json!({"angle": 5.0})).unwrap();
+    let before = active_dev(&s).crop;
+    assert!(s.execute("crop.box", &json!({"from": [-0.5, -0.5], "to": [0.5, 0.5]})).is_err());
+    assert_eq!(before.geometry, active_dev(&s).crop.geometry, "a refused box leaves the crop alone");
+}
+
+#[test]
 fn crop_aspect_rejects_degenerate_custom_ratios() {
     let mut s = demo();
     let before = active_dev(&s).crop;
@@ -1204,6 +1372,36 @@ fn auto_sync_carries_remove_hot_pixels_off() {
     d.detail.nr_outliers = false;
     s.set_develop(ids[0], d, "Remove Hot Pixels").unwrap();
     assert!(!s.develop_of(ids[1]).unwrap().detail.nr_outliers);
+}
+
+/// Lens Blur is not among the default copy groups: a Sync with them leaves the other photo's Lens Blur (its Boost,
+/// brushes, shape and area included) as it is, even now that copying states its defaults (issue #5190).
+#[test]
+fn a_default_sync_leaves_the_other_photos_lens_blur_alone() {
+    use lightcraft_catalog::PhotoId;
+    use lightcraft_develop::{BrushStroke, FocusArea, FocusShape};
+    let mut s = demo();
+    let ids: Vec<PhotoId> = s.catalog.photos().take(2).map(|p| p.id).collect();
+    let mut d = (*s.develop_of(ids[0]).unwrap()).clone();
+    d.lens_blur.enabled = true;
+    d.lens_blur.amount = 70.0;
+    s.set_develop(ids[0], d, "Setup").unwrap();
+    let mut d = (*s.develop_of(ids[1]).unwrap()).clone();
+    let b = &mut d.lens_blur;
+    b.enabled = true;
+    b.amount = 50.0;
+    b.boost = 40.0;
+    b.transition = 90.0;
+    b.focus_mask = Some(1);
+    b.focus_strokes = vec![BrushStroke::default()];
+    b.blur_strokes = vec![BrushStroke::default()];
+    b.shape = FocusShape::Round;
+    b.area = Some(FocusArea { center: lightcraft_geom::Point::new(0.6, 0.4), rx: 0.1, ry: 0.1 });
+    s.set_develop(ids[1], d, "Setup").unwrap();
+    let other = s.develop_of(ids[1]).unwrap().lens_blur.clone();
+    s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
+    s.execute("develop.sync", &json!({})).unwrap();
+    assert_eq!(s.develop_of(ids[1]).unwrap().lens_blur, other, "a default Sync keeps the other photo's Lens Blur");
 }
 
 #[test]

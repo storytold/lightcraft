@@ -390,6 +390,17 @@ pub struct Photo {
     /// "Enable Profile Corrections" is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedded_lens: Option<Box<lightcraft_develop::EmbeddedLens>>,
+    /// The lens database (its content hash, the engine's `lens_profiles::stamp`) a lens-profile lookup (the library-wide
+    /// one, or one asked for by photo) last read this raw's file against and found no profile in; empty when it never
+    /// did. The lookup that runs when a library opens skips the photo while the database is the same (issue #3767: a lens the database knows by
+    /// name may still give no profile for this file, which was read again at every start).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lens_checked: String,
+    /// An Apple ProRAW carrying its camera's local tone mapping (DNG `ProfileGainTableMap`): new
+    /// photos start with "Camera local tone mapping" on ([`Photo::camera_defaults`]). Omitted when
+    /// false, so photos imported before it existed keep their defaults.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub proraw_local_tone: bool,
     /// A virtual copy: the photo it was copied from (it shares that photo's file but has its own
     /// settings, metadata and history).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -527,6 +538,8 @@ impl Photo {
             as_shot_wb: None,
             content_hash: None,
             embedded_lens: None,
+            lens_checked: String::new(),
+            proraw_local_tone: false,
             copy_of: None,
             copy_name: None,
             import_look: None,
@@ -595,7 +608,10 @@ impl Photo {
         }
     }
     /// The built-in defaults for this photo, before any user default preset: raws start from
-    /// their as-shot white balance; embedded lens corrections on when the file has them. They
+    /// their as-shot white balance; embedded lens corrections on when the file has them; the
+    /// camera's local tone mapping on for Apple ProRAW that carries it (its `ProfileToneCurve`
+    /// is made to follow the gain table map, so without the map the photo renders far too dark;
+    /// Lightroom's default "Apple ProRaw" look applies the map at full strength). They
     /// carry the photo's own rendering process ([`lightcraft_develop::ProcessVersion`]): which
     /// process a photo renders with is not an edit, so comparisons with its defaults (edited?
     /// still as imported?) don't change when a newer process exists. A new photo has the latest.
@@ -604,6 +620,9 @@ impl Photo {
         let wb = if relative { Some((6500.0, 0.0)) } else { self.as_shot_wb };
         let mut d = match wb {
             Some((t, tint)) => DevelopSettings::for_raw(t, tint),
+            // (a raw edited in Kelvin whose as-shot white hasn't been read from its file yet, e.g. one imported before
+            // its camera was known: still a raw's sharpening, colour noise reduction and Remove Hot Pixels)
+            None if self.develops_raw() => DevelopSettings::for_raw(6500.0, 0.0),
             None => DevelopSettings::default(),
         };
         if self.develops_raw() && !relative {
@@ -611,6 +630,9 @@ impl Photo {
         }
         if self.embedded_lens.is_some() {
             d.optics.lens_profile = true;
+        }
+        if self.proraw_local_tone && self.develops_raw() {
+            d.profile.camera_local_tone = true;
         }
         d.process = self.develop.process;
         d
@@ -680,14 +702,27 @@ impl Photo {
             _ => None,
         }
     }
-    /// Edited by the user: settings differ from what import gave the photo.
-    pub fn is_edited(&self) -> bool {
-        let mut defaults = self.import_defaults();
-        // As Shot reads the source's current WB; stored numbers can predate a decoder update.
+    /// Whether the photo's settings are `defaults` ([`DevelopSettings::matches_default_look`]), As Shot counting as
+    /// As Shot whatever numbers it stores: it reads the source's current white, and stored numbers can predate a
+    /// decoder update or be on the relative scale of a raw imported before its camera was edited in Kelvin (issue
+    /// #730).
+    pub fn develop_matches(&self, mut defaults: DevelopSettings) -> bool {
         if self.develop.wb.mode == WbMode::AsShot && defaults.wb.mode == WbMode::AsShot {
             defaults.wb = self.develop.wb;
         }
-        !self.develop.matches_default_look(defaults) && !self.develop.is_unedited()
+        self.develop.matches_default_look(defaults)
+    }
+    /// Edited by the user: settings differ from what import gave the photo, As Shot's stored numbers aside.
+    /// Without an import look, Remove Hot Pixels is set aside too: such a photo doesn't record which default it had.
+    pub fn is_edited(&self) -> bool {
+        let mut defaults = self.import_defaults();
+        // Remove Hot Pixels is on for raws imported since the box exists and off for older ones
+        // (#4255). A photo without an import look doesn't record which it had, so neither is an edit;
+        // an import look records the box, so a change to it is one.
+        if self.import_look.is_none() {
+            defaults.detail.nr_outliers = self.develop.detail.nr_outliers;
+        }
+        !self.develop_matches(defaults) && !self.develop.is_unedited()
     }
     /// Capture time if known, else import time (sort key).
     pub fn date(&self) -> &str {
@@ -767,6 +802,41 @@ mod edited_tests {
         assert!(!p.is_edited(), "a full reset is unedited too");
     }
 
+    /// Issue #4255: a raw imported before Remove Hot Pixels existed has the box off, one imported since
+    /// has it on: neither is an edit, and a real edit on top of either still is one.
+    #[test]
+    fn remove_hot_pixels_on_or_off_is_not_an_edit() {
+        let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a.arw", "ARW", 10, 10, "2026-10-01T00:00:00");
+        p.kind = MediaKind::Raw;
+        let now = p.import_defaults();
+        assert!(now.detail.nr_outliers, "a raw imported now has the box on");
+        let mut before = now.clone();
+        before.detail.nr_outliers = false;
+        for (settings, what) in [(before, "imported before the box"), (now, "imported now")] {
+            p.develop = Arc::new(settings.clone());
+            assert!(!p.is_edited(), "{what}");
+            let mut edited = settings;
+            edited.light.exposure = 0.5;
+            p.develop = Arc::new(edited);
+            assert!(p.is_edited(), "{what}: an edit still is one");
+        }
+    }
+
+    /// A default preset's import look records the box, so switching only it is still an edit there.
+    #[test]
+    fn remove_hot_pixels_against_an_import_look_is_an_edit() {
+        let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a.arw", "ARW", 10, 10, "2026-10-01T00:00:00");
+        p.kind = MediaKind::Raw;
+        let mut look = p.camera_defaults();
+        look.light.exposure = 0.25;
+        p.import_look = Some(Arc::new(look.clone()));
+        p.develop = Arc::new(look.clone());
+        assert!(!p.is_edited(), "the preset's look is as imported");
+        look.detail.nr_outliers = !look.detail.nr_outliers;
+        p.develop = Arc::new(look);
+        assert!(p.is_edited(), "switching Remove Hot Pixels against the preset's look is an edit");
+    }
+
     #[test]
     fn an_inactive_denoiser_choice_keeps_a_raw_unedited() {
         use lightcraft_develop::DenoiseModelPin;
@@ -822,6 +892,29 @@ mod edited_tests {
         d.light.exposure = 1.0;
         p.develop = Arc::new(d);
         assert!(p.is_edited(), "an edit still is one");
+    }
+
+    #[test]
+    fn an_apple_proraw_starts_with_the_camera_local_tone_mapping_on() {
+        let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a.dng", "DNG", 10, 10, "2026-10-01T00:00:00");
+        p.kind = MediaKind::Raw;
+        p.as_shot_wb = Some((5200.0, 4.0));
+        assert!(!p.camera_defaults().profile.camera_local_tone, "no map: off, as before");
+        p.proraw_local_tone = true;
+        assert!(p.camera_defaults().profile.camera_local_tone, "Apple ProRAW: on");
+        p.develop = Arc::new(p.import_defaults());
+        assert!(!p.is_edited(), "the option on is part of the import look, not an edit");
+        // shown from its embedded preview, the photo isn't developed from its raw data: nothing to map
+        p.preview_only = Some("unsupported".into());
+        assert!(!p.camera_defaults().profile.camera_local_tone);
+        // the flag is left out of the catalog when false, so older photos read back unchanged
+        let mut plain = Photo::new(PhotoId(2), Source::Demo { scene: 0 }, "b.dng", "DNG", 10, 10, "2026-10-01T00:00:00");
+        plain.kind = MediaKind::Raw;
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("proraw_local_tone"), "{json}");
+        let back: Photo = serde_json::from_str(&json).unwrap();
+        assert!(!back.proraw_local_tone && !back.camera_defaults().profile.camera_local_tone);
+        assert!(serde_json::from_str::<Photo>(&serde_json::to_string(&p).unwrap()).unwrap().proraw_local_tone, "kept when true");
     }
 
     #[test]
@@ -908,6 +1001,31 @@ mod edited_tests {
             assert_eq!(p.camera_defaults().wb.mode, WbMode::AsShot);
             assert!(!p.is_edited());
         }
+    }
+
+    /// A raw whose camera is edited in Kelvin but whose as-shot white hasn't been read from its file yet (one imported
+    /// before its camera was known) still starts from a raw's defaults: sharpening, colour noise reduction and Remove
+    /// Hot Pixels, as import gave it. A raw shown from its embedded preview and a rendered photo don't.
+    #[test]
+    fn a_raw_whose_as_shot_white_is_not_read_yet_keeps_a_raws_defaults() {
+        let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "IMG_1370.CR3", "CR3", 10, 10, "2026-10-01T00:00:00");
+        p.kind = MediaKind::Raw;
+        p.meta.camera = "Canon Canon EOS R8".into();
+        assert!(!p.relative_wb(), "the R8 is edited in Kelvin");
+        assert_eq!(p.as_shot_wb, None);
+        let raw = DevelopSettings::for_raw(6500.0, 0.0);
+        let d = p.camera_defaults();
+        assert_eq!(d.detail, raw.detail, "a raw's sharpening, noise reduction and Remove Hot Pixels");
+        assert_eq!((d.wb.mode, d.wb.scale), (WbMode::AsShot, WbScale::Kelvin));
+        // imported while the camera was not known yet, on the relative scale: not an edit
+        p.develop = Arc::new(raw);
+        assert!(!p.is_edited());
+        // a raw shown from its embedded preview develops nothing from raw data: no raw defaults
+        p.preview_only = Some("not decodable yet".into());
+        assert_eq!(p.camera_defaults(), DevelopSettings::default());
+        // nor does a rendered photo
+        let jpeg = Photo::new(PhotoId(2), Source::Demo { scene: 0 }, "a.jpg", "JPEG", 10, 10, "2026-10-01T00:00:00");
+        assert_eq!(jpeg.camera_defaults(), DevelopSettings::default());
     }
 }
 

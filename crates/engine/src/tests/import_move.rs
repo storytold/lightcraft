@@ -147,6 +147,74 @@ fn move_across_volumes_copies_then_removes() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Hands out at most 8 KiB per read, as `io::copy` reads a file.
+struct Trickle<'a>(&'a [u8]);
+
+impl std::io::Read for Trickle<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = buf.len().min(8192).min(self.0.len());
+        buf[..n].copy_from_slice(&self.0[..n]);
+        self.0 = &self.0[n..];
+        Ok(n)
+    }
+}
+
+/// Keeps what is written and counts the writes.
+#[derive(Default)]
+struct CountedWrites {
+    data: Vec<u8>,
+    writes: usize,
+}
+
+impl std::io::Write for CountedWrites {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.writes += 1;
+        self.data.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Copies to another volume reach it in 1 MiB writes, not one per 8 KiB read: on a network share
+/// every write waits for the server (issue #3561).
+#[test]
+fn copies_are_written_in_large_chunks() {
+    use crate::import_move::{COPY_CHUNK, copy_in_chunks};
+    for len in [0, 1, COPY_CHUNK - 1, COPY_CHUNK, COPY_CHUNK + 1, 3 * COPY_CHUNK + 12_345] {
+        let src: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+        let mut out = CountedWrites::default();
+        let n = copy_in_chunks(&mut Trickle(&src), &mut out).unwrap();
+        assert_eq!(n, len as u64);
+        assert!(out.data == src, "{len} bytes: the copy differs");
+        assert_eq!(out.writes, len.div_ceil(COPY_CHUNK), "{len} bytes");
+    }
+}
+
+/// Both copies to another volume go through `copy_in_chunks`: moving a photo
+/// (`RealFs::copy_no_replace`) and Import > Copy (`copy_verified`). A caller back on `io::copy`
+/// would write 8 KiB at a time on Windows again (issue #3561).
+#[test]
+fn copies_to_another_volume_go_through_large_chunks() {
+    use crate::import_move::{CHUNKED_COPIES, COPY_CHUNK, copy_verified};
+    use crate::rename::{MoveFs, RealFs};
+    let base = temp_dir("chunkedcopies");
+    let src = base.join("src.bin");
+    let bytes: Vec<u8> = (0..2 * COPY_CHUNK + 7).map(|i| (i * 31 % 251) as u8).collect();
+    std::fs::write(&src, &bytes).unwrap();
+    let copies = || CHUNKED_COPIES.with(|c| c.get());
+    let before = copies();
+    RealFs.copy_no_replace(&src, &base.join("moved.bin")).unwrap();
+    assert_eq!(copies(), before + 1, "copy_no_replace copies through copy_in_chunks");
+    copy_verified(&src, &base.join("imported.bin"), None).unwrap();
+    assert_eq!(copies(), before + 2, "copy_verified copies through copy_in_chunks");
+    for name in ["moved.bin", "imported.bin"] {
+        assert!(std::fs::read(base.join(name)).unwrap() == bytes, "{name}: the copy differs");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// A copy that fails while writing, or comes out different, leaves nothing behind and keeps the
 /// source; nothing is catalogued.
 #[test]
@@ -364,6 +432,37 @@ fn a_shared_sidecar_stays_with_the_photo_left_behind() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Issue #4713 for Import → Move: a JPEG and a PNG of one name, renamed apart by the move, don't
+/// both take the shared stem sidecar. Only the file that owns it (the one that read it) gets it
+/// under its new name; the other is not handed a copy of a packet that isn't its own.
+#[test]
+fn a_renamed_move_gives_the_stem_sidecar_only_to_its_owner() {
+    let base = temp_dir("stem-owner");
+    let (card, dest) = (base.join("card"), base.join("out"));
+    write_png(&card.join("x.png"), 1);
+    let img = lightcraft_raster::Rgba8 { width: 16, height: 16, data: vec![[90, 120, 150, 255]; 256] };
+    let jpeg = lightcraft_codecs::encode_jpeg(
+        &lightcraft_codecs::EncodeImage::rgba8(&img),
+        90,
+        lightcraft_codecs::ChromaSubsampling::S444,
+        &lightcraft_codecs::EncodeMeta::default(),
+    )
+    .unwrap();
+    std::fs::write(card.join("x.jpg"), jpeg).unwrap();
+    std::fs::write(card.join("x.xmp"), xmp(2)).unwrap();
+    let mut s = session();
+    let r = import_move(&mut s, &[&card], &dest, json!({"organize": "flat", "rename": "{seq:4}"}));
+    assert_eq!(len(&r, "moved"), 2, "{r}");
+    let files = files_under(&dest);
+    let sidecars: Vec<&String> = files.iter().filter(|f| f.ends_with(".xmp")).collect();
+    assert_eq!(sidecars.len(), 1, "one photo owns x.xmp: {files:?}");
+    let rated: Vec<String> = s.catalog.photos().filter(|p| p.rating == 2).map(|p| p.file_name.clone()).collect();
+    assert_eq!(rated.len(), 1, "{rated:?}");
+    let owner_stem = rated[0].rsplit_once('.').map_or(rated[0].as_str(), |(stem, _)| stem);
+    assert_eq!(sidecars[0].as_str(), format!("{owner_stem}.xmp"), "the sidecar went with the photo that read it: {files:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// Into the open library's Originals/ (default destination): the records are saved before the
 /// sources go, and are there after reopening. Move needs somewhere to go and never browses.
 #[test]
@@ -517,18 +616,18 @@ fn finish_keeps_the_original_when_the_copy_changed_to_the_same_length() {
     std::fs::create_dir_all(src.parent().unwrap()).unwrap();
     std::fs::write(&src, b"original bytes").unwrap();
     inject(Fault::NoLink);
-    let placed = place(&src, &dest, "IMG_1.jpg").unwrap();
+    let placed = place(&src, &dest, "IMG_1.jpg", true).unwrap();
     // unchanged copy: the original goes
     assert!(finish(&placed).is_ok());
     assert!(!src.exists());
     // a copy replaced by other bytes of the same length: the original stays
     std::fs::write(&src, b"original bytes").unwrap();
-    let placed = place(&src, &dest, "IMG_1.jpg").unwrap();
+    let placed = place(&src, &dest, "IMG_1.jpg", true).unwrap();
     std::fs::write(&placed.dst, b"different byte").unwrap();
     assert!(finish(&placed).is_err());
     assert_eq!(std::fs::read(&src).unwrap(), b"original bytes");
     // an original edited meanwhile to other bytes of the same length: it stays too
-    let placed = place(&src, &dest, "IMG_1.jpg").unwrap();
+    let placed = place(&src, &dest, "IMG_1.jpg", true).unwrap();
     std::fs::write(&src, b"edited  bytes!").unwrap();
     assert!(finish(&placed).is_err());
     assert_eq!(std::fs::read(&src).unwrap(), b"edited  bytes!");

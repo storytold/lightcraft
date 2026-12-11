@@ -257,12 +257,18 @@ pub(crate) fn register_with_tooltip(ui: &egui::Ui, id: impl Into<String>, rect: 
 /// geometry, and remains a valid automation target when disabled (`ui.clickWidget` on a disabled
 /// control is a successful no-op, which is the documented automation semantics).
 pub fn register_response(id: impl Into<String>, rect: Rect, response: &egui::Response) {
+    let hit = WidgetHit { id: response.id, layer_id: response.layer_id, interact_rect: response.interact_rect };
+    register_hit(&response.ctx, id, rect, hit);
+}
+
+/// [`register_response`] from a recorded [`WidgetHit`] and the context to publish in, for a caller that holds no
+/// `egui::Response` (a stored one would keep its `Context` alive from the context's own memory).
+pub(crate) fn register_hit(ctx: &egui::Context, id: impl Into<String>, rect: Rect, hit: WidgetHit) {
     let id = id.into();
-    let ctx = response.ctx.clone();
     ctx.data_mut(|d| {
         let registry = d.get_temp_mut_or_default::<Registry>(egui::Id::unique("lc-registry"));
         registry.rects.push((id.clone(), rect));
-        registry.hits.push((id, WidgetHit { id: response.id, layer_id: response.layer_id, interact_rect: response.interact_rect }));
+        registry.hits.push((id, hit));
     });
 }
 
@@ -756,6 +762,21 @@ fn value_dropdown<T: Copy + PartialEq>(
         node.set_expanded(open);
     });
     if ui.is_enabled() { chosen } else { None }
+}
+
+/// The rows `first..end` of a block of `n` rows `row_h` high starting at `top` that meet
+/// `visible`: plain arithmetic, for a list that decides itself which other rows to build (the
+/// Presets panel, and the Keyword List, which also builds a focused row and one with its menu open
+/// wherever they are). The sidebar's lists use `left::rows::rows_in_view`, which also lays out the
+/// room for the rows it leaves out and only windows lists longer than 80 rows.
+pub(crate) fn visible_rows(top: f32, row_h: f32, n: usize, visible: egui::Rect) -> (usize, usize) {
+    if row_h <= 0.0 || !top.is_finite() {
+        return (0, n);
+    }
+    // `as usize` saturates (negative and NaN give 0)
+    let first = (((visible.top() - top) / row_h).floor() as usize).min(n);
+    let end = (((visible.bottom() - top) / row_h).ceil() as usize).clamp(first, n);
+    (first, end)
 }
 
 #[cfg(test)]

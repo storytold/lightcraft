@@ -2,7 +2,7 @@
 
 use lightcraft_catalog::{Op, PhotoId, Version};
 use lightcraft_develop::{DevelopSettings, Preset, ProcessVersion, Section, SettingsGroup, Treatment, Upright, WbMode, controls};
-use lightcraft_geom::{CropGeometry, CropHandle, MIN_CROP_FRACTION, Point, Rect, crop_fit_angle, drag_crop};
+use lightcraft_geom::{CropGeometry, CropHandle, MIN_CROP_FRACTION, Point, Rect, crop_box, crop_fit_angle, drag_crop};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, f64_or, f64_req, has_active, has_clipboard, has_selection, index_req, ok, str_param};
@@ -663,52 +663,58 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"mix": m}))
             }
         ),
-        cmd!("develop.auto", "Auto Settings", ["Photo"], Some("Shift+A"), "{}", has_selection, |s, p| {
-            const C: &str = "develop.auto";
-            let ids = s.targets(p)?;
-            // a wrong id is a bad request, unlike a photo that can't be read just now
-            if let Some(id) = ids.iter().find(|id| s.catalog.photo(**id).is_none()) {
-                return Err(bad(C, format!("no such photo: {}", id.0)));
-            }
-            let mut first: Option<Value> = None;
-            let mut ops: Vec<Op> = Vec::new();
-            let mut failed = None;
-            for id in ids {
-                // a photo that can't be read (offline, no decoder) is left out, not the whole selection
-                let src = match s.source_now(id, SourceLevel::Thumb) {
-                    Ok(src) => src,
-                    Err(e) => {
-                        failed.get_or_insert(e);
-                        continue;
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!("develop.auto", "Auto Settings", ["Photo"], Some("Shift+A"), "{ids?}", has_selection, |s, p| {
+                const C: &str = "develop.auto";
+                let ids = s.targets(p)?;
+                if ids.is_empty() {
+                    return Err(bad(C, "`ids` names no photos"));
+                }
+                // a wrong id is a bad request, unlike a photo that can't be read just now
+                if let Some(id) = ids.iter().find(|id| s.catalog.photo(**id).is_none()) {
+                    return Err(bad(C, format!("no such photo: {}", id.0)));
+                }
+                let mut first: Option<Value> = None;
+                let mut ops: Vec<Op> = Vec::new();
+                let mut failed = None;
+                for id in ids {
+                    // a photo that can't be read (offline, no decoder) is left out, not the whole selection
+                    let src = match s.source_now(id, SourceLevel::Thumb) {
+                        Ok(src) => src,
+                        Err(e) => {
+                            failed.get_or_insert(e);
+                            continue;
+                        }
+                    };
+                    let info = s.source_info(id);
+                    let d = s.develop_of(id).unwrap_or_default();
+                    let a = lightcraft_pipeline::auto::auto_tone(&src, &info, &d);
+                    if first.is_none() {
+                        first = Some(serde_json::to_value(a).unwrap_or_default());
                     }
-                };
-                let info = s.source_info(id);
-                let d = s.develop_of(id).unwrap_or_default();
-                let a = lightcraft_pipeline::auto::auto_tone(&src, &info, &d);
-                if first.is_none() {
-                    first = Some(serde_json::to_value(a).unwrap_or_default());
+                    let mut nd = (*d).clone();
+                    nd.light.exposure = a.exposure;
+                    nd.light.contrast = a.contrast;
+                    nd.light.highlights = a.highlights;
+                    nd.light.shadows = a.shadows;
+                    nd.light.whites = a.whites;
+                    nd.light.blacks = a.blacks;
+                    nd.color.vibrance = a.vibrance;
+                    nd.color.saturation = a.saturation;
+                    if let Some(op) = s.develop_op(id, nd, "Auto") {
+                        ops.push(op);
+                    }
                 }
-                let mut nd = (*d).clone();
-                nd.light.exposure = a.exposure;
-                nd.light.contrast = a.contrast;
-                nd.light.highlights = a.highlights;
-                nd.light.shadows = a.shadows;
-                nd.light.whites = a.whites;
-                nd.light.blacks = a.blacks;
-                nd.color.vibrance = a.vibrance;
-                nd.color.saturation = a.saturation;
-                if let Some(op) = s.develop_op(id, nd, "Auto") {
-                    ops.push(op);
+                if let (None, Some(e)) = (&first, failed) {
+                    return Err(bad(C, e));
                 }
-            }
-            if let (None, Some(e)) = (&first, failed) {
-                return Err(bad(C, e));
-            }
-            if !ops.is_empty() {
-                s.commit("Auto", Op::Batch { ops })?;
-            }
-            Ok(first.unwrap_or_default())
-        }),
+                if !ops.is_empty() {
+                    s.commit("Auto", Op::Batch { ops })?;
+                }
+                Ok(first.unwrap_or_default())
+            })
+        },
         cmd!(
             "develop.wb",
             "White Balance",
@@ -797,6 +803,10 @@ pub fn specs() -> Vec<CommandSpec> {
             // file's own colour without saying so
             if crate::cmd::dcp_profiles::is_dcp_id(&id) && !s.media.camera_profiles.contains_key(&id) {
                 return Err(bad("develop.profile", format!("camera profile `{id}` can't be used: its file is missing or damaged")));
+            }
+            // the same for an imported LUT that couldn't be loaded: the photo would render with no profile
+            if s.lut_profiles.iter().any(|x| x.id == id) && lightcraft_pipeline::lut::get(&id).is_none() {
+                return Err(bad("develop.profile", format!("LUT profile `{id}` can't be used: its file is missing or damaged")));
             }
             edit(s, "develop.profile", "Profile", |d| {
                 d.profile.id = id.clone();
@@ -918,6 +928,36 @@ pub fn specs() -> Vec<CommandSpec> {
                     // `keepRatio` (Shift held) asks for the same thing for one drag without touching the lock.
                     let ratio = (d.crop.aspect.is_some() || keep_ratio).then(|| start.rect_px(w, h).aspect()).filter(|a| a.is_finite() && *a > 0.0);
                     d.crop.geometry = drag_crop(start, handle, from, to, w, h, ratio);
+                    Ok(())
+                })
+            }
+        ),
+        cmd!(
+            "crop.box",
+            "Draw Crop Box",
+            [],
+            None,
+            "{from: [x,y], to: [x,y] (normalized, straightened frame), keepRatio?: bool (default false)} — draws a new crop box from the press point (its corner stays put) to the pointer, honouring the aspect lock; stops at the image edge and never goes below the minimum frame; an error (crop unchanged) when no such frame fits at `from`, e.g. off the turned photo",
+            has_active,
+            |s, p| {
+                let id = active(s, "crop.box")?;
+                let (w, h) = crop_dims(s, id);
+                let point = |k: &str| -> Result<Point> {
+                    match numbers(p.get(k)).as_deref() {
+                        Some([x, y]) if x.is_finite() && y.is_finite() => Ok(Point::new(*x, *y)),
+                        _ => Err(bad("crop.box", format!("`{k}` needs [x, y]"))),
+                    }
+                };
+                let (from, to) = (point("from")?, point("to")?);
+                let keep_ratio = bool_or(p, "keepRatio", false);
+                edit(s, "crop.box", "Crop", |d| {
+                    let angle = d.crop.geometry.angle;
+                    // same truth as crop.drag: a locked crop keeps the shape it has; Shift holds it for
+                    // one gesture without touching the lock
+                    let ratio =
+                        (d.crop.aspect.is_some() || keep_ratio).then(|| d.crop.geometry.rect_px(w, h).aspect()).filter(|a| a.is_finite() && *a > 0.0);
+                    d.crop.geometry = crop_box(from, to, angle, w, h, ratio)
+                        .ok_or_else(|| bad("crop.box", "no crop box of the minimum size fits at `from`; the crop is unchanged"))?;
                     Ok(())
                 })
             }
@@ -1147,7 +1187,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Copy Edit Settings",
             ["Edit"],
             Some("Cmd+C"),
-            "{groups?: [settingsGroup]} (default: all but crop, masks, remove)",
+            "{groups?: [settingsGroup]} (default: all but crop, masks, remove, red eye, lens blur)",
             has_active,
             |s, p| {
                 let c = "develop.copy";
@@ -1180,7 +1220,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter_map(|(id, d)| s.develop_op(id, lightcraft_develop::apply_partial(&d, &partial, 1.0), "Paste from Previous"))
                     .collect::<Vec<_>>();
                 let n = ops.len();
-                s.commit("Paste from Previous", Op::Batch { ops })?;
+                // nothing to change: no empty undo step, which would clear the redo history
+                if n > 0 {
+                    s.commit("Paste from Previous", Op::Batch { ops })?;
+                }
                 Ok(json!({"changed": n, "from": prev.0}))
             }
         ),
@@ -1207,7 +1250,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter_map(|(id, d)| s.develop_op(id, lightcraft_develop::apply_partial(&d, &clip, 1.0), "Paste Settings"))
                     .collect::<Vec<_>>();
                 let n = ops.len();
-                s.commit("Paste Settings", Op::Batch { ops })?;
+                // nothing to change: no empty undo step, which would clear the redo history
+                if n > 0 {
+                    s.commit("Paste Settings", Op::Batch { ops })?;
+                }
                 Ok(json!({"changed": n}))
             }
         ),
@@ -1234,7 +1280,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter_map(|(x, dd)| s.develop_op(x, lightcraft_develop::apply_partial(&dd, &partial, 1.0), "Sync Settings"))
                     .collect::<Vec<_>>();
                 let n = ops.len();
-                s.commit("Sync Settings", Op::Batch { ops })?;
+                // nothing to change: no empty undo step, which would clear the redo history
+                if n > 0 {
+                    s.commit("Sync Settings", Op::Batch { ops })?;
+                }
                 Ok(json!({"changed": n}))
             }
         ),
@@ -1359,7 +1408,10 @@ pub fn specs() -> Vec<CommandSpec> {
             let group = str_param(p, "group").unwrap_or("User Presets");
             let groups = groups_param(p, c)?.unwrap_or_else(SettingsGroup::default_copy);
             let d = s.develop_of(id).unwrap_or_default();
-            let pid = format!("user.{}.{}", s.presets.len(), name.to_lowercase().replace(' ', "-"));
+            // the list's length repeats once a preset is deleted, so the id is checked against the presets there
+            // (#4903): two presets with one id act as one, and the second is lost when the library is opened again
+            let base = format!("user.{}.{}", s.presets.len(), name.to_lowercase().replace(' ', "-"));
+            let pid = crate::presets::free_id(&base, |id| s.presets.iter().any(|q| q.id == id));
             s.presets.push(Preset::from_settings(&pid, name, group, &d, &groups));
             Ok(json!({"id": pid}))
         }),
