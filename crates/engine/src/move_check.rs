@@ -227,15 +227,20 @@ pub(crate) fn folder_name(folder: &str) -> String {
     Path::new(folder).file_name().map_or_else(|| folder.to_string(), |f| f.to_string_lossy().to_string())
 }
 
-/// The file names of `of`, each once, in order.
+/// The file names of `of`, each once (letter case aside, as file systems that fold case compare
+/// them; #4415), in order.
 fn unique_names(of: &[&Left]) -> Vec<String> {
     let mut seen = HashSet::new();
-    of.iter().filter(|l| seen.insert(l.file.as_str())).map(|l| l.file.clone()).collect()
+    of.iter().filter(|l| seen.insert(l.file.to_lowercase())).map(|l| l.file.clone()).collect()
 }
 
-/// Up to three names, then "and N more".
-fn names(of: &[String]) -> String {
-    let shown = &of[..of.len().min(3)];
+/// How many clashing names a refusal lists in all (#4415: a library-wide move can clash on
+/// thousands); the rest are counted.
+const LISTED: usize = 5;
+
+/// Up to `room` names, then "and N more".
+fn names(of: &[String], room: usize) -> String {
+    let shown = &of[..of.len().min(room)];
     match of.len() - shown.len() {
         0 => shown.join(", "),
         more => format!("{} and {more} more", shown.join(", ")),
@@ -244,20 +249,38 @@ fn names(of: &[String]) -> String {
 
 /// Why a move with `problems` was refused, in plain words with what to do about it.
 pub(crate) fn refusal(folder: &str, problems: &[Left]) -> String {
-    let of =
-        |kind: Kind, twin: bool| -> Vec<String> { unique_names(&problems.iter().filter(|l| l.kind == kind && l.twin == twin).collect::<Vec<_>>()) };
-    let (clashes, twins, missing) = (of(Kind::Clash, false), of(Kind::Clash, true), of(Kind::Missing, false));
+    // each clashing name once (case aside), spelled as first met; a name already in the folder is
+    // the one to rename, whatever else of the move shares it: told as already there, never as shared
+    let mut found: Vec<(String, bool)> = Vec::new();
+    let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for l in problems.iter().filter(|l| l.kind == Kind::Clash) {
+        match at.get(&l.file.to_lowercase()).and_then(|&i| found.get_mut(i)) {
+            Some(n) => n.1 |= !l.twin,
+            None => {
+                at.insert(l.file.to_lowercase(), found.len());
+                found.push((l.file.clone(), !l.twin));
+            }
+        }
+    }
+    let pick = |in_folder: bool| -> Vec<String> { found.iter().filter(|n| n.1 == in_folder).map(|n| n.0.clone()).collect() };
+    let (clashes, twins) = (pick(true), pick(false));
+    let missing = unique_names(&problems.iter().filter(|l| l.kind == Kind::Missing).collect::<Vec<_>>());
     let verb = |n: usize| if n == 1 { "is" } else { "are" };
     let dest = folder_name(folder);
     let mut text = String::from("Nothing was moved. ");
+    // the clashing names share one limit, those already in the folder first
+    let twin_room = LISTED.saturating_sub(clashes.len());
     if !clashes.is_empty() {
-        text += &format!("{} {} already in “{dest}”. ", names(&clashes), verb(clashes.len()));
+        text += &format!("{} {} already in “{dest}”. ", names(&clashes, LISTED), verb(clashes.len()));
     }
-    if !twins.is_empty() {
-        text += &format!("More than one photo being moved is named {}, and only one of each name can go into “{dest}”. ", names(&twins));
+    if !twins.is_empty() && twin_room == 0 {
+        let s = if twins.len() == 1 { "" } else { "s" };
+        text += &format!("{} more name{s} would be taken by more than one photo being moved. ", twins.len());
+    } else if !twins.is_empty() {
+        text += &format!("More than one photo being moved is named {}, and only one of each name can go into “{dest}”. ", names(&twins, twin_room));
     }
     if !missing.is_empty() {
-        text += &format!("{} {} missing or offline. ", names(&missing), verb(missing.len()));
+        text += &format!("{} {} missing or offline. ", names(&missing, LISTED), verb(missing.len()));
     }
     let mut fixes = Vec::new();
     if !clashes.is_empty() || !twins.is_empty() {
@@ -291,4 +314,25 @@ pub(crate) fn check_command(s: &Session, p: &Value) -> Result<Value> {
         "here": sorted.here,
         "problems": sorted.problems.iter().map(Left::json).collect::<Vec<_>>(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Kind, Left, refusal};
+    use lightcraft_catalog::PhotoId;
+
+    fn clash(file: &str, twin: bool) -> Left {
+        Left { id: PhotoId(1), file: file.into(), kind: Kind::Clash, twin }
+    }
+
+    /// A name the folder has, and the same name in another case that two photos share (as a
+    /// case-sensitive volume sees them, whatever the disk running the test does): one name,
+    /// listed once, as already in the folder.
+    #[test]
+    fn a_name_in_two_cases_is_one_clash() {
+        let problems = [clash("A.jpg", false), clash("a.jpg", true), clash("a.jpg", true), clash("b.jpg", true), clash("B.JPG", false)];
+        let text = refusal("/x/out", &problems);
+        assert!(text.starts_with("Nothing was moved. A.jpg, b.jpg are already in “out”. To go on:"), "{text}");
+        assert!(!text.contains("More than one photo"), "{text}");
+    }
 }
