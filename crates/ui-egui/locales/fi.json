@@ -2487,9 +2487,5 @@
   "Export time (HHMM)": "Vientiaika (HHMM)",
   "Insert variable": "Lisää muuttuja",
   "Insert…": "Lisää…",
-  "none  ({album}, {date}, {hour})": "ei mitään  ({album}, {date}, {hour})",
-  "Show Parent Folder": "Näytä yläkansio",
-  "Hide This Parent": "Piilota tämä yläkansio",
-  "Hides this row. Nothing on disk or in the library changes": "Piilottaa tämän rivin. Levyllä tai kirjastossa ei muutu mitään",
-  "This folder stays listed while the grid shows its photos": "Tämä kansio pysyy luettelossa, kun ruudukko näyttää sen kuvat"
+  "none  ({album}, {date}, {hour})": "ei mitään  ({album}, {date}, {hour})"
 }

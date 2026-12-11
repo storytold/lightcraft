@@ -3636,9 +3636,5 @@
   "Export time (HHMM)": "Exportzeit (HHMM)",
   "Insert variable": "Variable einfügen",
   "Insert…": "Einfügen…",
-  "none  ({album}, {date}, {hour})": "keine  ({album}, {date}, {hour})",
-  "Show Parent Folder": "Übergeordneten Ordner anzeigen",
-  "Hide This Parent": "Diesen übergeordneten Ordner ausblenden",
-  "Hides this row. Nothing on disk or in the library changes": "Blendet diese Zeile aus. Auf dem Datenträger und in der Bibliothek ändert sich nichts",
-  "This folder stays listed while the grid shows its photos": "Dieser Ordner bleibt aufgelistet, solange das Raster seine Fotos zeigt"
+  "none  ({album}, {date}, {hour})": "keine  ({album}, {date}, {hour})"
 }

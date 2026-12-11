@@ -2458,9 +2458,5 @@
   "Export time (HHMM)": "Czas eksportu (HHMM)",
   "Insert variable": "Wstaw zmienną",
   "Insert…": "Wstaw…",
-  "none  ({album}, {date}, {hour})": "brak  ({album}, {date}, {hour})",
-  "Show Parent Folder": "Pokaż folder nadrzędny",
-  "Hide This Parent": "Ukryj ten folder nadrzędny",
-  "Hides this row. Nothing on disk or in the library changes": "Ukrywa ten wiersz. Nic nie zmienia się na dysku ani w bibliotece",
-  "This folder stays listed while the grid shows its photos": "Ten folder pozostaje na liście, dopóki siatka pokazuje jego zdjęcia"
+  "none  ({album}, {date}, {hour})": "brak  ({album}, {date}, {hour})"
 }

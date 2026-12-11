@@ -3714,9 +3714,5 @@
   "Export time (HHMM)": "Heure d'export (HHMM)",
   "Insert variable": "Insérer une variable",
   "Insert…": "Insérer…",
-  "none  ({album}, {date}, {hour})": "aucun  ({album}, {date}, {hour})",
-  "Show Parent Folder": "Afficher le dossier parent",
-  "Hide This Parent": "Masquer ce dossier parent",
-  "Hides this row. Nothing on disk or in the library changes": "Masque cette ligne. Rien ne change sur le disque ni dans la bibliothèque",
-  "This folder stays listed while the grid shows its photos": "Ce dossier reste affiché tant que la grille montre ses photos"
+  "none  ({album}, {date}, {hour})": "aucun  ({album}, {date}, {hour})"
 }

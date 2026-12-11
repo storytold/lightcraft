@@ -2377,9 +2377,5 @@
   "Export time (HHMM)": "Hora de exportação (HHMM)",
   "Insert variable": "Inserir variável",
   "Insert…": "Inserir…",
-  "none  ({album}, {date}, {hour})": "nenhum  ({album}, {date}, {hour})",
-  "Show Parent Folder": "Mostrar pasta superior",
-  "Hide This Parent": "Ocultar esta pasta superior",
-  "Hides this row. Nothing on disk or in the library changes": "Oculta esta linha. Nada muda no disco nem na biblioteca",
-  "This folder stays listed while the grid shows its photos": "Esta pasta continua listada enquanto a grade mostra as fotos dela"
+  "none  ({album}, {date}, {hour})": "nenhum  ({album}, {date}, {hour})"
 }

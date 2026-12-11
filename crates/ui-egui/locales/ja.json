@@ -2532,9 +2532,5 @@
   "Export time (HHMM)": "書き出し時刻 (HHMM)",
   "Insert variable": "変数を挿入",
   "Insert…": "挿入…",
-  "none  ({album}, {date}, {hour})": "なし  ({album}, {date}, {hour})",
-  "Show Parent Folder": "親フォルダを表示",
-  "Hide This Parent": "この親フォルダを隠す",
-  "Hides this row. Nothing on disk or in the library changes": "この行を隠します。ディスクとライブラリは何も変わりません",
-  "This folder stays listed while the grid shows its photos": "グリッドがこのフォルダの写真を表示している間は、一覧に残ります"
+  "none  ({album}, {date}, {hour})": "なし  ({album}, {date}, {hour})"
 }

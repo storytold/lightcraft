@@ -2813,9 +2813,5 @@
   "Export time (HHMM)": "Giờ xuất (HHMM)",
   "Insert variable": "Chèn biến",
   "Insert…": "Chèn…",
-  "none  ({album}, {date}, {hour})": "không có  ({album}, {date}, {hour})",
-  "Show Parent Folder": "Hiện thư mục cha",
-  "Hide This Parent": "Ẩn thư mục cha này",
-  "Hides this row. Nothing on disk or in the library changes": "Ẩn hàng này. Không có gì thay đổi trên đĩa hoặc trong thư viện",
-  "This folder stays listed while the grid shows its photos": "Thư mục này vẫn được liệt kê khi lưới hiển thị ảnh của nó"
+  "none  ({album}, {date}, {hour})": "không có  ({album}, {date}, {hour})"
 }

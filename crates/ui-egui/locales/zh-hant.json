@@ -2533,9 +2533,5 @@
   "Export time (HHMM)": "匯出時間 (HHMM)",
   "Insert variable": "插入變數",
   "Insert…": "插入…",
-  "none  ({album}, {date}, {hour})": "無  ({album}, {date}, {hour})",
-  "Show Parent Folder": "顯示上層資料夾",
-  "Hide This Parent": "隱藏此上層資料夾",
-  "Hides this row. Nothing on disk or in the library changes": "隱藏此列。磁碟和圖庫中不會有任何變更",
-  "This folder stays listed while the grid shows its photos": "格狀檢視顯示此資料夾的照片時，它會保留在清單中"
+  "none  ({album}, {date}, {hour})": "無  ({album}, {date}, {hour})"
 }

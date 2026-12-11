@@ -3917,9 +3917,5 @@
   "Export time (HHMM)": "Exporttid (HHMM)",
   "Insert variable": "Infoga variabel",
   "Insert…": "Infoga…",
-  "none  ({album}, {date}, {hour})": "ingen  ({album}, {date}, {hour})",
-  "Show Parent Folder": "Visa överordnad mapp",
-  "Hide This Parent": "Dölj den här överordnade mappen",
-  "Hides this row. Nothing on disk or in the library changes": "Döljer den här raden. Inget ändras på disken eller i biblioteket",
-  "This folder stays listed while the grid shows its photos": "Den här mappen står kvar i listan medan rutnätet visar dess foton"
+  "none  ({album}, {date}, {hour})": "ingen  ({album}, {date}, {hour})"
 }

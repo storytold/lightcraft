@@ -332,6 +332,5 @@
   "{n} already there": "{n} đã có sẵn",
   "Rule {n} of {m}: {what}. Move with the arrow keys": "Quy tắc {n}/{m}: {what}. Di chuyển bằng phím mũi tên",
   "Group {n} of {m}: match {mode}, {count} inside. Move with the arrow keys": "Nhóm {n}/{m}: khớp {mode}, bên trong: {count}. Di chuyển bằng phím mũi tên",
-  ", rating {} of 5": ", xếp hạng: {} trên 5",
-  "Lists “{name}”, the folder this one is in": "Hiển thị “{name}”, thư mục chứa thư mục này"
+  ", rating {} of 5": ", xếp hạng: {} trên 5"
 }
