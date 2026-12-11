@@ -23,23 +23,33 @@ fn shows(h: &mut Headless, id: &str) -> bool {
     h.request("ui.widgets", json!({}), T).to_string().contains(&format!("\"{id}\""))
 }
 
-#[test]
-fn a_folder_with_my_photos_missing_files_offers_to_relink_them() {
+/// A library of `n` small PNGs imported from `<dir>/old`, and an empty `<dir>/new`: (the app, dir, old, new).
+fn library(tag: &str, n: u8) -> (Headless, std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
     let services = crate::Services { png: None, ..Default::default() };
     let mut app = LightcraftApp::new(lightcraft_engine::Session::new().with_fs(), services);
     app.ui.view = ViewMode::PhotoGrid;
     let mut h = Headless::new(app, [1300.0, 900.0], 1.0);
-    let dir = std::env::temp_dir().join(format!("lc-ui-missing-here-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("lc-ui-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (old, new) = (dir.join("old"), dir.join("new"));
     std::fs::create_dir_all(&old).unwrap();
     std::fs::create_dir_all(&new).unwrap();
     let o = lightcraft_engine::export::ExportOptions { format: lightcraft_engine::export::ExportFormat::Png, ..Default::default() };
-    for i in 0..2u8 {
+    for i in 0..n {
         let img = lightcraft_raster::Rgba8::from_fn(24, 16, |x, y| [(x * 9) as u8, (y * 12) as u8, 90 * i, 255]);
         std::fs::write(old.join(format!("p{i}.png")), lightcraft_engine::export::encode_image(&img, &o).unwrap()).unwrap();
     }
     exec(&mut h, "library.import", json!({"paths": [old.to_string_lossy()]}));
+    (h, dir, old, new)
+}
+
+fn offered(h: &Headless) -> bool {
+    h.app.widgets.iter().any(|(w, _)| w == "button:relinkMissingHere")
+}
+
+#[test]
+fn a_folder_with_my_photos_missing_files_offers_to_relink_them() {
+    let (mut h, dir, old, new) = library("missing-here", 2);
     let a = h.app.session.catalog.photos().find(|p| p.file_name == "p0.png").map(|p| p.id).unwrap();
     exec(&mut h, "photo.rate", json!({"ids": [a.0], "rating": 4}));
     // the file checks last saw it there: the note must not wait for something else to look again
@@ -53,13 +63,28 @@ fn a_folder_with_my_photos_missing_files_offers_to_relink_them() {
     assert!(!at_new(&h), "browsing relinks nothing");
     // (once the answer that it is there is old enough to be checked again)
     let again = lightcraft_engine::availability::RECHECK * 3;
-    assert!(h.step_until(again, |h| h.app.widgets.iter().any(|(w, _)| w == "button:relinkMissingHere")), "the moved one is offered");
+    assert!(h.step_until(again, offered), "the moved one is offered");
     assert_eq!(exec(&mut h, "library.missingHere", json!({}))["photos"], 1, "the copied one's photo is not missing");
     assert!(shows(&mut h, "grid:missingHere"));
     let r = h.request("ui.clickWidget", json!({"id": "button:relinkMissingHere"}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert!(h.step_until(T, |h| at_new(h)), "Relink finds it here");
     assert_eq!(h.app.session.catalog.photo(a).map(|p| p.rating), Some(4), "with its rating");
-    assert!(h.step_until(T, |h| !h.app.widgets.iter().any(|(w, _)| w == "button:relinkMissingHere")), "and the offer goes");
+    assert!(h.step_until(T, |h| !offered(h)), "and the offer goes");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A photo whose file is only away (its disk unplugged) and comes back: the note goes, with nothing else changed.
+#[test]
+fn the_offer_goes_when_the_missing_file_comes_back() {
+    let (mut h, dir, old, new) = library("missing-back", 1);
+    std::fs::copy(old.join("p0.png"), new.join("p0.png")).unwrap();
+    let away = dir.join("away");
+    std::fs::rename(&old, &away).unwrap();
+    exec(&mut h, "library.browse", json!({"path": new.to_string_lossy()}));
+    let again = lightcraft_engine::availability::RECHECK * 3;
+    assert!(h.step_until(again, offered), "missing while away");
+    std::fs::rename(&away, &old).unwrap();
+    assert!(h.step_until(again, |h| !offered(h)), "there again");
     let _ = std::fs::remove_dir_all(&dir);
 }

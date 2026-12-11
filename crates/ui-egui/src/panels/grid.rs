@@ -95,7 +95,8 @@ pub struct GridCache {
     /// How many of the photos are browsed (Local) ones, by generation.
     local: Option<(u64, usize)>,
     /// How many library photos are missing with the content of a browsed file here, by generation, catalog revision
-    /// and the file checks' generation; and when it was counted, if it may grow (some files not checked or there).
+    /// and the file checks' generation; and when it was counted, if it may change (some files with a browsed file's
+    /// content are missing, there, or not checked yet).
     missing_here: Option<((u64, u64, u64), usize, Option<web_time::Instant>)>,
     /// What was read of each photo of the list last shown.
     read: Option<ListRead>,
@@ -269,8 +270,9 @@ impl GridCache {
     }
 
     /// [`lightcraft_engine::cmd::missing::missing_here`], counted again when the photos shown, the catalog or a file's
-    /// presence changed, and every few seconds while it may grow: the file checks answer from what they found last,
-    /// and look again only when asked once that is old, so a file moved away since it was last seen is found gone.
+    /// presence changed, and every few seconds while it may change: the file checks answer from what they found last,
+    /// and look again only when asked once that is old. Asking again finds a file moved away since it was last seen,
+    /// and one back again (a disk plugged in), so the note comes and goes with them.
     fn missing_here(&mut self, ctx: &egui::Context, s: &lightcraft_engine::Session, ids: &[PhotoId], generation: u64) -> usize {
         const AGAIN: web_time::Duration = web_time::Duration::from_secs(5);
         let key = (generation, s.catalog.revision, s.media.availability.gone_generation());
@@ -281,11 +283,11 @@ impl GridCache {
             return n;
         }
         let m = lightcraft_engine::cmd::missing::missing_here(s, ids);
-        let may_grow = m.checking || m.present > 0;
-        if may_grow {
+        let may_change = m.photos > 0 || m.checking || m.present > 0;
+        if may_change {
             ctx.request_repaint_after(AGAIN);
         }
-        self.missing_here = Some((key, m.photos, may_grow.then(web_time::Instant::now)));
+        self.missing_here = Some((key, m.photos, may_change.then(web_time::Instant::now)));
         m.photos
     }
 
