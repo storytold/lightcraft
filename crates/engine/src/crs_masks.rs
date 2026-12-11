@@ -128,11 +128,15 @@ fn pt(x: f64, y: f64) -> Value {
 /// Whether a `Mask/CircularGradient` component puts its effect inside the ellipse, given the
 /// container it came from (`crs:Flipped` means different things in different formats).
 ///
-/// What Lightroom Classic does, from its exports of synthetic DNGs whose masks we wrote (issue #1815):
+/// What Lightroom Classic does, from its exports of synthetic DNGs whose masks we wrote (issue #1815)
+/// and from a reporter's Lightroom Classic 15.6 XMP (issue #3592):
 /// - **`MaskGroupBasedCorrections`, `crs:Version` ≥ 2** (what Lightroom writes today): an ordinary
 ///   radial — effect inside — is written `Flipped="true"`, so `Flipped` is the "inside" flag.
-///   Inverting the mask is a separate field, `crs:MaskInverted` (see [`component`]). `Flipped="false"`
-///   is read as outside, the same sense as the legacy filter's; Lightroom never wrote one for us.
+///   Inverting the mask is a separate field, `crs:MaskInverted` (see [`component`]). Lightroom
+///   Classic 15.6 (Camera Raw 18.7) writes an inverted radial as `MaskInverted="true"` *with*
+///   `Flipped="false"` (issue #3592): so when `MaskInverted` is true, `Flipped` isn't read, or the two
+///   would cancel out. Otherwise `Flipped="false"` is read as outside, the same sense as the legacy
+///   filter's; a lone `Flipped="false"` without `MaskInverted="true"` hasn't been seen from Lightroom.
 /// - **`MaskGroupBasedCorrections` without `crs:Version`**: Lightroom renders the effect inside
 ///   whatever `Flipped` says, and rewrites both `Flipped="false"` and `"true"` as `Flipped="true"`
 ///   with `Version="2"`. So `Flipped` is ignored here.
@@ -142,7 +146,8 @@ fn pt(x: f64, y: f64) -> Value {
 fn radial_inside(m: &XmpValue, container: &str) -> bool {
     let flipped = flag(m, "crs:Flipped");
     if container == "crs:MaskGroupBasedCorrections" {
-        if num(m, "crs:Version").is_some_and(|v| v >= 2.0) { flipped.unwrap_or(true) } else { true }
+        let inverted = flag(m, "crs:MaskInverted").unwrap_or(false);
+        if num(m, "crs:Version").is_some_and(|v| v >= 2.0) && !inverted { flipped.unwrap_or(true) } else { true }
     } else {
         flipped.unwrap_or(false)
     }
@@ -274,14 +279,19 @@ pub fn masks(values: &Values, aspect: f64) -> (Vec<Value>, Vec<String>) {
             skipped.extend(unmapped_local(c));
             // brush dabs of one correction are one brush component
             let mut merged: Vec<Value> = Vec::new();
+            // where the brush of each op sits in `merged` (no scan of it per dab)
+            let mut brush_at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
             for p in parts {
                 let is_brush = p["shape"]["kind"] == "brush";
                 if is_brush
-                    && let Some(prev) = merged.iter_mut().find(|q| q["shape"]["kind"] == "brush" && q["op"] == p["op"])
+                    && let Some(prev) = brush_at.get(&p["op"].to_string()).and_then(|&i| merged.get_mut(i))
                     && let (Some(a), Some(b)) = (prev["shape"]["strokes"].as_array_mut(), p["shape"]["strokes"].as_array())
                 {
                     a.extend(b.iter().cloned());
                     continue;
+                }
+                if is_brush {
+                    brush_at.insert(p["op"].to_string(), merged.len());
                 }
                 merged.push(p);
             }
