@@ -148,10 +148,12 @@ impl GrainModel {
                     seed: g.seed,
                 })
             }),
-            Process::V7 | Process::V8 | Process::V10 | Process::V13 | Process::V14 | Process::V15 | Process::V16 | Process::V17 if draft => {
+            Process::V7 | Process::V8 | Process::V10 | Process::V13 | Process::V14 | Process::V15 | Process::V16 | Process::V17 | Process::V18
+                if draft =>
+            {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
             }
-            Process::V7 | Process::V8 | Process::V10 | Process::V13 | Process::V14 | Process::V15 | Process::V16 | Process::V17 => {
+            Process::V7 | Process::V8 | Process::V10 | Process::V13 | Process::V14 | Process::V15 | Process::V16 | Process::V17 | Process::V18 => {
                 crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal)
             }
         }
@@ -256,6 +258,9 @@ pub struct FinishParams {
     /// A LUT profile and its amount (0..2), applied to the display-encoded colour.
     pub lut: Option<(std::sync::Arc<crate::lut::Lut3d>, f32)>,
     pub tone: ToneMap,
+    /// Process V18 with the fitted default curve ([`crate::default_tone`]): the tone map applies hue preserving
+    /// on linear ProPhoto channels ([`crate::default_tone::rgb_tone`]) instead of scaling by luminance.
+    pub rgb_tone: bool,
     /// Process V4's calibrated Contrast and Blacks on the camera-look path, applied after
     /// the tone map (`None`: another process or path, or both at 0; see [`crate::light_v3`]).
     pub light: Option<crate::light_v3::LightOps>,
@@ -271,6 +276,13 @@ pub struct FinishParams {
     pub shadow_tint: f32,
     /// Tone curves (parametric ∘ point, per channel) on encoded values, 1024 entries each.
     pub curves: Option<[Lut1; 3]>,
+    /// Process V18's colour mixer (it replaces the mixer in `ops`).
+    pub mixer_stage: Option<crate::mixer_stage::MixerStage>,
+    /// Process V18's Whites and tone curves (they replace `curves`, which stays `None` from V18 on).
+    pub curve_stage: Option<crate::curve_stage::CurveStage>,
+    /// A curve-input sample ([`crate::curve_input`]) under V18 is taken where the curve stage reads: right after it, as
+    /// sRGB-encoded linear ProPhoto, before the colour tools and the output.
+    pub sample_at_curve_stage: bool,
     /// Refine Saturation as 0..1 (1 = the curves' own saturation).
     pub refine_sat: f32,
     pub vig: Option<Vig>,
@@ -359,10 +371,14 @@ impl FinishParams {
             calib: if calibration { crate::colorops::calibration_matrix(&s.calibration) } else { None },
             shadow_tint: if calibration { (s.calibration.shadows_tint / 100.0) as f32 } else { 0.0 },
             tone: base_tone(s, info, peak),
+            rgb_tone: crate::default_tone::for_source(s, info).is_some(),
             light: crate::light_v3::LightOps::new(s, info),
             lut: crate::lut::get(&s.profile.id).map(|l| (l, (s.profile.amount / 100.0).clamp(0.0, 2.0) as f32)),
             ops: ColorOps::new(s),
-            curves: curve_luts(&s.curve),
+            curves: if s.process.process() < Process::V18 { curve_luts(&s.curve) } else { None },
+            mixer_stage: crate::mixer_stage::MixerStage::new(s),
+            sample_at_curve_stage: false,
+            curve_stage: curve_stage_for(s, proraw.is_some()),
             refine_sat: (s.curve.refine_saturation / 100.0).clamp(0.0, 1.0) as f32,
             vig: if effects { vignette(s) } else { None },
             to_out: space.from_working(),
@@ -489,6 +505,26 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
             None if info.raw => ToneMap::rolloff_hdr(l.contrast, l.whites, l.blacks, peak),
             None => ToneMap::display_hdr(l.contrast, l.whites, l.blacks, peak),
         },
+        // V17, with Whites moved out of the tone map: the curve stage applies Whites (`crate::curve_stage`). A raw
+        // whose profile has no tone curve gets the fitted default curve (`crate::default_tone`) instead of its own.
+        Process::V18 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
+            Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
+            None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
+            None => ToneMap::display_hdr(l.contrast, 0.0, l.blacks, peak),
+        },
+    }
+}
+
+/// The curve stage of `s` ([`crate::curve_stage`]). Apple ProRAW's chain applies Whites itself (`crate::proraw`), so
+/// on ProRAW (`proraw`) the stage keeps only the curves. The render and the curve editor's input sample
+/// ([`crate::curve_input`]) both build it here, so Whites applies once in each.
+pub(crate) fn curve_stage_for(s: &DevelopSettings, proraw: bool) -> Option<crate::curve_stage::CurveStage> {
+    if proraw && s.light.whites != 0.0 {
+        let mut no_whites = s.clone();
+        no_whites.light.whites = 0.0;
+        crate::curve_stage::CurveStage::new(&no_whites)
+    } else {
+        crate::curve_stage::CurveStage::new(s)
     }
 }
 
@@ -589,6 +625,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
     let preview_light = if exact { None } else { light.as_ref().and_then(|lo| crate::light_v3::PreviewOps::new(lo, &|v| encode_srgb(srgb, v))) };
     let peak = fp.peak;
     let hdr = peak > 1.0;
+    let to_pro = crate::light_v3::prophoto_matrices().0;
     let mut out = vec![T::default(); w * h];
     // the vignette splits into a column term and a row term, so each is computed once
     let vig_fall = vig.as_ref().map(|v| VigFalloff::new(v, aspect));
@@ -626,11 +663,21 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
             // Lightroom's chain (per channel, with its Highlights / Shadows)
             let mut d = match &fp.proraw {
                 Some(map) => proraw_tone(map, fp.lr_hs.as_ref(), c, base),
-                None => luminance_tone(&fp.tone, c, peak),
+                None => luminance_tone(&fp.tone, c, peak, fp.rgb_tone),
             };
 
             // --- process V4: calibrated Contrast, Blacks (ProPhoto with the sRGB transfer)
             d = apply_light(d, light.as_ref(), preview_light.as_ref(), exact, srgb);
+
+            // --- process V18: the colour mixer, then Whites and the tone curves
+            d = fp.mixer_stage.as_ref().map_or(d, |stage| stage.apply(d));
+            d = fp.curve_stage.as_ref().map_or(d, |stage| stage.apply(d));
+            if stop_after_curves && fp.sample_at_curve_stage {
+                let pro = mul3(&to_pro, d);
+                // (above SDR white stays above 1, beyond the curve's axes, as on the output path)
+                *px = store(vx_u + x, vy_u + y, pro.map(|v| linear_to_srgb(v.max(0.0))));
+                continue;
+            }
 
             // --- colour
             d = fp.ops.apply(d, l_sat, l_hue);
@@ -843,10 +890,18 @@ fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 
 }
 
 /// The tone map on luminance, with the curve's chroma scale and desaturation above `peak`.
-fn luminance_tone(tone: &ToneMap, c: [f32; 3], peak: f32) -> [f32; 3] {
+fn luminance_tone(tone: &ToneMap, c: [f32; 3], peak: f32, rgb: bool) -> [f32; 3] {
     let yl = luminance_2020(c);
     let o = tone.apply(yl);
-    let mut d = if yl > 1e-9 { c.map(|v| v * o / yl) } else { [0.0; 3] };
+    // from process V18 the fitted default curve applies hue preserving on linear ProPhoto channels
+    // ([`FinishParams::rgb_tone`]) instead of scaling by the luminance change
+    let mut d = if rgb {
+        crate::default_tone::rgb_tone(c, |v| tone.apply(v))
+    } else if yl > 1e-9 {
+        c.map(|v| v * o / yl)
+    } else {
+        [0.0; 3]
+    };
     let k = tone.chroma_scale(o);
     if k != 1.0 {
         d = d.map(|v| o + (v - o) * k);
