@@ -124,6 +124,8 @@ struct App(LightcraftApp, PrefsWriter, Option<HostWindow>, NightlyExit, #[cfg(ta
 struct HostWindow {
     ctx: egui::Context,
     textures: Option<WindowTextures>,
+    /// The pen reader for the main window; `None` without one (tests).
+    tablet: Option<craft_tablet::egui::Tablet>,
 }
 
 /// What the exit path must finish: the Nightly session record (if this window owns it) and whether
@@ -255,6 +257,10 @@ impl eframe::App for App {
     /// Forwards the host's raw-input pass to the app's hook before egui processes it, keeping
     /// modal/prompt input barriers and queued synthetic or dropped input ahead of the panels.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // the pen's pressure first, so the app's input barriers treat it like the pointer it belongs to
+        if let Some(tablet) = self.2.as_mut().and_then(|window| window.tablet.as_mut()) {
+            tablet.raw_input_hook(ctx, raw);
+        }
         self.0.drain_ui_completions(ctx);
         self.0.raw_input_hook(ctx, raw);
     }
@@ -757,7 +763,15 @@ fn main() -> eframe::Result {
                 Ok(Box::new(App(
                     app,
                     writer,
-                    Some(HostWindow { ctx: cc.egui_ctx.clone(), textures: window_textures }),
+                    Some(HostWindow {
+                        ctx: cc.egui_ctx.clone(),
+                        textures: window_textures,
+                        tablet: Some(craft_tablet::egui::Tablet::start(
+                            &cc.egui_ctx,
+                            cc.winit_window().cloned(),
+                            craft_tablet::egui::Options::new("lightcraft"),
+                        )),
+                    }),
                     NightlyExit { session: session_state_in_callback, notice_shown: notice_shown_in_callback },
                     #[cfg(target_os = "macos")]
                     menu,
@@ -821,7 +835,7 @@ fn native_exit_drains_the_final_owned_output_before_shutdown() {
         let ctx = egui::Context::default();
         let inner = LightcraftApp::new(Session::new(), Services::default());
         inner.install_framework(&ctx);
-        let mut app = App(inner, PrefsWriter::default(), Some(HostWindow { ctx: ctx.clone(), textures: None }), NightlyExit::none());
+        let mut app = App(inner, PrefsWriter::default(), Some(HostWindow { ctx: ctx.clone(), textures: None, tablet: None }), NightlyExit::none());
         for _ in 0..3 {
             ctx.run_ui(egui::RawInput::default(), |ui| {
                 app.0.logic(ui.ctx());

@@ -3072,3 +3072,34 @@ fn a_masks_lens_blur_block_picks_the_side_and_switches_off() {
     assert!(!h.app.ui.section_folded("maskLensBlur"));
     h.settle(SETTLE);
 }
+
+/// Pen pressure that arrives as craft-tablet's adapter hands it to each frame (the frame's pen force) reaches the
+/// brush stroke, harder where pressed harder.
+#[test]
+fn pen_pressure_from_the_tablet_adapter_reaches_the_brush_stroke() {
+    let mut h = detail("panel.masking");
+    h.settle(SETTLE);
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    h.app.ui.brush_auto_mask = false;
+    assert!(h.app.ui.brush_pressure, "pressure is on by default");
+    let img = h.app.image_rect.expect("the photo is on screen");
+    let at = |x: f32| egui::pos2(img.left() + x * img.width(), img.center().y);
+    let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    craft_tablet::egui::set_pen_force(&h.view.ctx, Some(0.2));
+    h.events.extend([egui::Event::PointerMoved(at(0.2)), press(at(0.2), true)]);
+    h.step();
+    for (x, force) in [(0.3, 0.4), (0.4, 0.6), (0.5, 0.9)] {
+        craft_tablet::egui::set_pen_force(&h.view.ctx, Some(force));
+        h.events.push(egui::Event::PointerMoved(at(x)));
+        h.step();
+    }
+    h.events.push(press(at(0.5), false));
+    h.step();
+    h.settle(SETTLE);
+    let d = develop(&h);
+    let MaskShape::Brush { strokes } = &d.masks[0].components[0].shape else { panic!("brush") };
+    let pressure = &strokes[0].pressure;
+    assert!(pressure.len() > 1, "a pressure per point: {strokes:?}");
+    assert!(pressure.iter().all(|p| *p < 1.0), "not full pressure: {pressure:?}");
+    assert!(pressure.last() > pressure.first(), "pressing harder records more: {pressure:?}");
+}

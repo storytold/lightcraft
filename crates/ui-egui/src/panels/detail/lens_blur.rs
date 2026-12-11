@@ -99,7 +99,7 @@ pub(super) fn lens_blur_brush_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui
         && (resp.drag_started() || resp.dragged() || resp.clicked())
     {
         let n = map.norm(q);
-        let force = if app.ui.brush_pressure { ui.input(pen_force) } else { None };
+        let force = if app.ui.brush_pressure { pen_force(ui.ctx()) } else { None };
         match &mut app.gesture {
             Some(Gesture::Brush { points, .. }) if points.last() == Some(&n) => {}
             Some(Gesture::Brush { points, pressure, .. }) => {
