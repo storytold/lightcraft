@@ -1,12 +1,18 @@
-//! The Waveform: the photo's brightness (BT.709 luma of its sRGB values) against its width. A point's
-//! place across is its place across the photo, its height its brightness (0 % at the bottom, 100 %
-//! at the top), and how bright it is drawn is how many pixels of that column have that brightness.
+//! The Waveform: the photo's values against its width. A point's place across is its place across the
+//! photo, its height the value (0 % at the bottom, 100 % at the top), and how bright it is drawn is how
+//! many pixels of that column have that value. Which values are plotted is the Channels setting: the
+//! brightness (BT.709 luma of the sRGB values, in the pixels' own colours), the red, green and blue values
+//! drawn together on one plot (added, so equal channels come out white and a colour cast shows as coloured
+//! fringes), or one channel alone in its colour. The measurement holds every grid, so switching between
+//! them measures nothing again.
 //! Lines mark 0, 25, 50, 75 and 100 %; short bars above the plot mark columns holding pure white
-//! pixels and below it those holding pure black ones, which the line under the plot also says in
-//! words; a line and a dot mark the pixel under the pointer when it is over the photo.
+//! pixels (in a channel mode, that channel at 100 %) and below it those holding pure black ones (at 0 %),
+//! which the line under the plot also says in words; a line and a dot (one per channel in RGB) mark the
+//! pixel under the pointer when it is over the photo.
 //!
-//! Its settings menu (the header's button, or `view.waveform`) turns the points' own colours, the
-//! graticule and the clipping marks off and on, and sets how brightly the points are drawn (gain).
+//! Its settings menu (the header's button, or `view.waveform`) sets the channels, turns the points' own
+//! colours (brightness only), the graticule and the clipping marks off and on, and sets how brightly the
+//! points are drawn (gain).
 //!
 //! The layout follows the usual video-scope conventions; the drawing, glyphs and colours are our own.
 
@@ -17,14 +23,14 @@ use craft::ui::display::Divider;
 use craft::ui::menu::{Menu, MenuItem};
 use egui::{Align2, Color32, Rect, Sense, Shape, Stroke, pos2, vec2};
 use lightcraft_catalog::PhotoId;
-use lightcraft_raster::scope::{Waveform, luma};
+use lightcraft_raster::scope::{ColumnGrid, Waveform, luma};
 use serde_json::json;
 
 use super::State;
 use super::vectorscope::{is_dark, trace_color};
 use crate::LightcraftApp;
 use crate::icons::Icon;
-use crate::state::WaveformSettings;
+use crate::state::{WaveformChannels, WaveformSettings};
 use crate::theme::Tokens;
 use crate::widgets::button::Button;
 
@@ -43,6 +49,41 @@ const MAX_HEIGHT: f32 = 150.0;
 /// The graticule's levels, 0..1 from the bottom; the ones labelled are the major ones.
 const LEVELS: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
 
+/// The channels on offer, in the menu's order.
+const MODES: [WaveformChannels; 5] =
+    [WaveformChannels::Luma, WaveformChannels::Rgb, WaveformChannels::Red, WaveformChannels::Green, WaveformChannels::Blue];
+
+/// A mode's name (English; translated where shown).
+fn mode_label(mode: WaveformChannels) -> &'static str {
+    match mode {
+        WaveformChannels::Luma => "Luma",
+        WaveformChannels::Rgb => "RGB",
+        WaveformChannels::Red => "Red",
+        WaveformChannels::Green => "Green",
+        WaveformChannels::Blue => "Blue",
+    }
+}
+
+/// The three channels' colours, red, green, blue.
+fn channel_tones(t: &Tokens) -> [Color32; 3] {
+    [t.scope_red, t.scope_green, t.scope_blue]
+}
+
+/// The grid a mode plots when it plots one: the luma grid for luma (and for RGB, which plots three).
+fn grid_of(scope: &Waveform, mode: WaveformChannels) -> &ColumnGrid {
+    match mode {
+        WaveformChannels::Red => &scope.red,
+        WaveformChannels::Green => &scope.green,
+        WaveformChannels::Blue => &scope.blue,
+        WaveformChannels::Luma | WaveformChannels::Rgb => &scope.luma,
+    }
+}
+
+/// Lines and text drawn over the (dark) plot: lighter than its graticule.
+fn plot_ink(t: &Tokens) -> Color32 {
+    t.scope_grid.lerp_to_gamma(Color32::WHITE, 0.5)
+}
+
 pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let t = Tokens::get(ui.ctx());
     let plot_w = (ui.available_width() - GUTTER - RIGHT).max(40.0);
@@ -55,7 +96,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let set = app.ui.waveform;
     header(app, ui, r, &t, set);
     let plot = Rect::from_min_size(pos2(r.left() + GUTTER, r.top() + HEADER + MARK), vec2(plot_w, plot_h));
-    p.rect_filled(plot, 0.0, t.inset);
+    p.rect_filled(plot, 0.0, t.scope_plot);
     let state = super::state(app, id);
     let mut note = None;
     let mut clear = false;
@@ -71,8 +112,8 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         let tex = density_texture(ui.ctx(), measured.key, scope, size, &t, set);
         p.image(tex.id(), plot, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         if set.clipping {
-            paint_clipping(&p, plot, scope, &t);
-            note = clipped_note(scope);
+            paint_clipping(&p, plot, scope, set.channels, &t);
+            note = clipped_note(scope, set.channels);
             if note.is_none() {
                 clear = true;
             }
@@ -83,7 +124,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     }
     // the pixel under the pointer, while it is over the photo
     if let (Some(rgb), Some([fx, _])) = (super::hovered_color(app, ui.ctx(), id), super::hovered_point(app, ui.ctx())) {
-        paint_marker(&p, plot, fx, rgb, &t);
+        paint_marker(&p, plot, fx, rgb, set.channels, &t);
     }
     if let Some(note) = &note {
         p.text(pos2(plot.left(), plot.bottom() + MARK + NOTE / 2.0), Align2::LEFT_CENTER, note.as_str(), t.font(11.0), t.text_dim);
@@ -91,24 +132,29 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     // with nothing to plot yet, why, in its place
     let status = status(&state);
     if let Some(status) = &status {
-        p.text(plot.center(), Align2::CENTER_CENTER, status.as_str(), t.font(12.5), t.text_label);
+        p.text(plot.center(), Align2::CENTER_CENTER, status.as_str(), t.font(12.5), plot_ink(&t));
     }
     if crate::panels::detail::host::live(ui) {
         // what the plot says in words, for screen readers: the status, else the clipped note, else that nothing is clipped
         let says = status.or(note).or_else(|| clear.then(|| crate::i18n::tr("No clipping").to_string()));
-        targets(ui, id, plot, says.as_deref());
+        targets(ui, id, plot, says.as_deref(), set.channels);
     }
 }
 
-/// The name over the plot, its gain when it isn't 1 (said in words, not only by the plot), and the
-/// settings menu at the other end.
+/// The name over the plot, the channels when they aren't the brightness and the gain when it isn't 1 (said
+/// in words, not only by the plot), and the settings menu at the other end.
 fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, t: &Tokens, set: WaveformSettings) {
     let p = ui.painter().clone();
     let y = r.top() + HEADER / 2.0 + 2.0;
     let name = p.text(pos2(r.left() + 12.0, y), Align2::LEFT_CENTER, crate::i18n::tr("Waveform"), t.font(12.5), t.text_label);
+    let mut right = name.right();
+    if set.channels != WaveformChannels::Luma {
+        let mode = p.text(pos2(right + 6.0, y), Align2::LEFT_CENTER, crate::i18n::tr(mode_label(set.channels)), t.font(12.5), t.text_dim);
+        right = mode.right();
+    }
     if set.gain_factor() != 1.0 {
         let label = WaveformSettings::GAINS.iter().zip(GAIN_LABELS).find(|(g, _)| **g == set.gain_factor()).map_or("", |(_, l)| l);
-        p.text(pos2(name.right() + 6.0, y), Align2::LEFT_CENTER, crate::i18n::tr(label), t.font(12.5), t.text_dim);
+        p.text(pos2(right + 6.0, y), Align2::LEFT_CENTER, crate::i18n::tr(label), t.font(12.5), t.text_dim);
     }
     let at = Rect::from_center_size(pos2(r.right() - 18.0, y), vec2(24.0, 20.0));
     let face =
@@ -138,9 +184,16 @@ fn settings_menu(ui: &mut egui::Ui, set: WaveformSettings, picked: &mut Option<s
             *picked = Some(params);
         }
     };
-    MenuItem::heading(crate::i18n::tr("Points").to_owned()).show(ui);
-    row(ui, "Color", set.color, json!({"color": !set.color}));
+    MenuItem::heading(crate::i18n::tr("Channels").to_owned()).show(ui);
+    for mode in MODES {
+        row(ui, mode_label(mode), set.channels == mode, json!({"channels": mode}));
+    }
     Divider::horizontal().show(ui);
+    if set.channels == WaveformChannels::Luma {
+        MenuItem::heading(crate::i18n::tr("Points").to_owned()).show(ui);
+        row(ui, "Color", set.color, json!({"color": !set.color}));
+        Divider::horizontal().show(ui);
+    }
     MenuItem::heading(crate::i18n::tr("Guides").to_owned()).show(ui);
     row(ui, "Graticule", set.graticule, json!({"graticule": !set.graticule}));
     row(ui, "Clipping", set.clipping, json!({"clipping": !set.clipping}));
@@ -151,11 +204,22 @@ fn settings_menu(ui: &mut egui::Ui, set: WaveformSettings, picked: &mut Option<s
     }
 }
 
+/// What the plot shows, in words, for its description (English; translated where shown).
+fn describe(mode: WaveformChannels) -> &'static str {
+    match mode {
+        WaveformChannels::Luma => "Brightness of the photo against position across it, from dark at the bottom to bright at the top",
+        WaveformChannels::Rgb => "Red, green and blue values of the photo against position across it, from 0 at the bottom to 100 % at the top",
+        WaveformChannels::Red => "Red values of the photo against position across it, from 0 at the bottom to 100 % at the top",
+        WaveformChannels::Green => "Green values of the photo against position across it, from 0 at the bottom to 100 % at the top",
+        WaveformChannels::Blue => "Blue values of the photo against position across it, from 0 at the bottom to 100 % at the top",
+    }
+}
+
 /// What the framework senses over the plot: the plot itself, a Tab stop named for its visible label, with what
 /// it shows as its description and what it says in words (`says`) as its value, in a polite live region.
-fn targets(ui: &mut egui::Ui, id: PhotoId, plot: Rect, says: Option<&str>) {
+fn targets(ui: &mut egui::Ui, id: PhotoId, plot: Rect, says: Option<&str>, mode: WaveformChannels) {
     use crate::panels::detail::host::{Target, target};
-    let what = crate::i18n::tr("Brightness of the photo against position across it, from dark at the bottom to bright at the top");
+    let what = crate::i18n::tr(describe(mode));
     let shown = target(ui, ("waveform", id), plot, Target::new(crate::i18n::tr("Waveform")).tooltip(what));
     ui.ctx().accesskit_node_builder(shown.response.id, |node| {
         if let Some(says) = says {
@@ -175,21 +239,54 @@ fn status(state: &State<'_>) -> Option<String> {
     }
 }
 
+/// `n` of `total` pixels as a percentage (a few clipped pixels are not "0.0 %": the marks show them).
+fn percent(n: u32, total: u32) -> String {
+    let share = f64::from(n) * 100.0 / f64::from(total);
+    if n > 0 && share < 0.05 { "<0.1".to_string() } else { format!("{share:.1}") }
+}
+
 /// The line under the plot that says, in words, what the clipping marks show; `None` when nothing is clipped.
-fn clipped_note(scope: &Waveform) -> Option<String> {
-    if scope.luma.total == 0 || (scope.luma.clipped_high == 0 && scope.luma.clipped_low == 0) {
-        return None;
+fn clipped_note(scope: &Waveform, mode: WaveformChannels) -> Option<String> {
+    match mode {
+        WaveformChannels::Luma => {
+            let g = &scope.luma;
+            if g.total == 0 || (g.clipped_high == 0 && g.clipped_low == 0) {
+                return None;
+            }
+            Some(crate::i18n::tr_format!(
+                "Clipped: {white} % white, {black} % black",
+                white = percent(g.clipped_high, g.total),
+                black = percent(g.clipped_low, g.total)
+            ))
+        }
+        WaveformChannels::Rgb => {
+            let mut parts = Vec::new();
+            for (name, g) in [(crate::i18n::tr("Red"), &scope.red), (crate::i18n::tr("Green"), &scope.green), (crate::i18n::tr("Blue"), &scope.blue)]
+            {
+                if g.total == 0 {
+                    continue;
+                }
+                if g.clipped_high > 0 {
+                    parts.push(crate::i18n::tr_format!("{channel} {percent} % high", channel = name, percent = percent(g.clipped_high, g.total)));
+                }
+                if g.clipped_low > 0 {
+                    parts.push(crate::i18n::tr_format!("{channel} {percent} % low", channel = name, percent = percent(g.clipped_low, g.total)));
+                }
+            }
+            (!parts.is_empty()).then(|| format!("{} {}", crate::i18n::tr("Clipped:"), parts.join(", ")))
+        }
+        WaveformChannels::Red | WaveformChannels::Green | WaveformChannels::Blue => {
+            let g = grid_of(scope, mode);
+            if g.total == 0 || (g.clipped_high == 0 && g.clipped_low == 0) {
+                return None;
+            }
+            Some(crate::i18n::tr_format!(
+                "Clipped: {high} % high, {low} % low",
+                high = percent(g.clipped_high, g.total),
+                low = percent(g.clipped_low, g.total)
+            ))
+        }
     }
-    // (a few clipped pixels are not "0.0 %": the marks show them)
-    let percent = |n: u32| {
-        let share = f64::from(n) * 100.0 / f64::from(scope.luma.total);
-        if n > 0 && share < 0.05 { "<0.1".to_string() } else { format!("{share:.1}") }
-    };
-    Some(crate::i18n::tr_format!(
-        "Clipped: {white} % white, {black} % black",
-        white = percent(scope.luma.clipped_high),
-        black = percent(scope.luma.clipped_low)
-    ))
 }
 
 /// Where level `f` (0..1 from the bottom) is drawn on `plot`.
@@ -203,68 +300,98 @@ fn paint_graticule(p: &egui::Painter, plot: Rect, t: &Tokens) {
         let y = level_y(plot, f);
         let line = [pos2(plot.left(), y), pos2(plot.right(), y)];
         if label.is_empty() {
-            p.extend(Shape::dashed_line(&line, Stroke::new(0.8, t.text_dim.gamma_multiply(0.5)), 4.0, 3.5));
+            p.extend(Shape::dashed_line(&line, Stroke::new(0.8, t.scope_grid.gamma_multiply(0.6)), 4.0, 3.5));
         } else {
-            p.line_segment(line, Stroke::new(1.0, t.text_dim.gamma_multiply(0.7)));
+            p.line_segment(line, Stroke::new(1.0, t.scope_grid));
             p.text(pos2(plot.left() - 5.0, y), Align2::RIGHT_CENTER, label, t.font(10.5), t.text_dim);
         }
     }
 }
 
-/// Bars above the columns that hold pure white pixels and below those that hold pure black ones.
-fn paint_clipping(p: &egui::Painter, plot: Rect, scope: &Waveform, t: &Tokens) {
+/// Whether column `col` holds a pixel clipped high and one clipped low, in the grids `mode` plots.
+fn clips(scope: &Waveform, mode: WaveformChannels, col: usize) -> (bool, bool) {
+    match mode {
+        WaveformChannels::Rgb => {
+            let grids = [&scope.red, &scope.green, &scope.blue];
+            (grids.iter().any(|g| g.clips_high(col)), grids.iter().any(|g| g.clips_low(col)))
+        }
+        _ => {
+            let g = grid_of(scope, mode);
+            (g.clips_high(col), g.clips_low(col))
+        }
+    }
+}
+
+/// Bars above the columns that hold clipped-high pixels and below those that hold clipped-low ones.
+fn paint_clipping(p: &egui::Painter, plot: Rect, scope: &Waveform, mode: WaveformChannels, t: &Tokens) {
     let column = plot.width() / scope.luma.columns as f32;
     for col in 0..scope.luma.columns {
         let x = plot.left() + col as f32 * column;
         let width = column.max(1.0);
-        if scope.luma.clips_high(col) {
+        let (high, low) = clips(scope, mode, col);
+        if high {
             p.rect_filled(Rect::from_min_size(pos2(x, plot.top() - 4.0), vec2(width, 3.0)), 0.0, t.caution);
         }
-        if scope.luma.clips_low(col) {
+        if low {
             p.rect_filled(Rect::from_min_size(pos2(x, plot.bottom() + 1.0), vec2(width, 3.0)), 0.0, t.caution);
         }
     }
 }
 
-/// The pixel under the pointer: a line down its column and a dot at its brightness, filled with its colour,
-/// in two strokes so it stands out over dark and light plots alike. `fx` is its place across the photo (0..1).
-fn paint_marker(p: &egui::Painter, plot: Rect, fx: f32, rgb: [u8; 3], t: &Tokens) {
+/// The pixel under the pointer: a line down its column and a dot at its value (one per channel in RGB, one for
+/// the channel alone), filled with its colour, in two strokes so it stands out over dark and light points alike.
+/// `fx` is its place across the photo (0..1).
+fn paint_marker(p: &egui::Painter, plot: Rect, fx: f32, rgb: [u8; 3], mode: WaveformChannels, t: &Tokens) {
     let x = plot.left() + fx.clamp(0.0, 1.0) * plot.width();
-    p.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], Stroke::new(1.0, t.text.gamma_multiply(0.6)));
-    let at = pos2(x, level_y(plot, luma(rgb)));
-    p.circle_filled(at, 4.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
-    p.circle_stroke(at, 5.0, Stroke::new(2.5, t.canvas));
-    p.circle_stroke(at, 5.0, Stroke::new(1.25, t.text));
+    p.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], Stroke::new(1.0, plot_ink(t).gamma_multiply(0.7)));
+    let tones = channel_tones(t);
+    let dot = |value: f32, fill: Color32| {
+        let at = pos2(x, level_y(plot, value));
+        p.circle_filled(at, 4.0, fill);
+        p.circle_stroke(at, 5.0, Stroke::new(2.5, t.canvas));
+        p.circle_stroke(at, 5.0, Stroke::new(1.25, t.text));
+    };
+    let value = |c: usize| f32::from(rgb[c]) / 255.0;
+    match mode {
+        WaveformChannels::Luma => dot(luma(rgb), Color32::from_rgb(rgb[0], rgb[1], rgb[2])),
+        WaveformChannels::Rgb => (0..3).for_each(|c| dot(value(c), tones[c])),
+        WaveformChannels::Red => dot(value(0), tones[0]),
+        WaveformChannels::Green => dot(value(1), tones[1]),
+        WaveformChannels::Blue => dot(value(2), tones[2]),
+    }
 }
 
 /// The plot's points as a texture, made again only for a new frame, another theme or other settings.
-/// Each cell shows the colour of the pixels in it (or, with Color off, the theme's text colour), more
-/// opaque the larger its share of its column (the gain lifts the sparse cells or dims them).
-/// The image is binned to `size` (the plot's physical pixels, at most the scope's cells), as a texture
-/// drawn smaller than it is would otherwise lose its thin traces to the sampler.
+/// Each cell shows the colour of the pixels in it (or, with Color off, the theme's text colour; in a channel
+/// mode, the channel's own), more opaque the larger its share of its column (the gain lifts the sparse cells
+/// or dims them). The image is binned to `size` (the plot's physical pixels, at most the scope's cells), as a
+/// texture drawn smaller than it is would otherwise lose its thin traces to the sampler.
 fn density_texture(ctx: &egui::Context, key: u64, scope: &Arc<Waveform>, size: [usize; 2], t: &Tokens, set: WaveformSettings) -> egui::TextureHandle {
     let id = egui::Id::unique("waveform-texture");
-    let made_for = (key, size, t.text, t.inset, set.color, set.gain_factor().to_bits());
-    type MadeFor = (u64, [usize; 2], Color32, Color32, bool, u32);
+    let tones = channel_tones(t);
+    let made_for = (key, size, plot_ink(t), t.scope_plot, set.color, set.gain_factor().to_bits(), set.channels, tones);
+    type MadeFor = (u64, [usize; 2], Color32, Color32, bool, u32, WaveformChannels, [Color32; 3]);
     if let Some((k, tex)) = ctx.data(|d| d.get_temp::<(MadeFor, egui::TextureHandle)>(id))
         && k == made_for
     {
         return tex;
     }
-    let look = Look { neutral: t.text, dark: is_dark(t.inset), color: set.color, gain: set.gain_factor() };
+    let look = Look { neutral: plot_ink(t), dark: is_dark(t.scope_plot), color: set.color, gain: set.gain_factor(), channels: set.channels, tones };
     let tex = ctx.load_texture("waveform", density_image(scope, size, look), egui::TextureOptions::LINEAR);
     ctx.data_mut(|d| d.insert_temp(id, (made_for, tex.clone())));
     tex
 }
 
-/// How the points are drawn: the theme's text colour (for greys, and every point with `color` off),
-/// whether the plot is dark, and the gain.
+/// How the points are drawn: the ink over the dark plot (for greys, and every point with `color` off),
+/// whether the plot is dark, the gain, which channels are plotted and their colours.
 #[derive(Clone, Copy)]
 struct Look {
     neutral: Color32,
     dark: bool,
     color: bool,
     gain: f32,
+    channels: WaveformChannels,
+    tones: [Color32; 3],
 }
 
 /// How opaque a cell is for `density` (0..1): the gain lifts the sparse cells (above 1) or dims them (below).
@@ -272,10 +399,62 @@ fn opacity(density: f32, gain: f32) -> f32 {
     (density.clamp(0.0, 1.0).powf(0.5 / gain.max(0.01)) * 0.95).clamp(0.0, 1.0)
 }
 
+/// The colour of one bin made of the scope's cells `cells` (indices into the grids): clear when it holds none.
+fn bin_color(scope: &Waveform, look: Look, cells: &mut dyn Iterator<Item = usize>) -> Color32 {
+    let Look { neutral, dark, color, gain, channels, tones } = look;
+    match channels {
+        WaveformChannels::Luma => {
+            let (mut density, mut n, mut sums) = (0.0f32, 0u64, [0u64; 3]);
+            for i in cells {
+                density = density.max(scope.luma.density(i));
+                n += u64::from(scope.luma.counts[i]);
+                for (total, s) in sums.iter_mut().zip(scope.sums[i]) {
+                    *total += u64::from(s);
+                }
+            }
+            if n == 0 {
+                return Color32::TRANSPARENT;
+            }
+            let mean = |s: u64| ((s + n / 2) / n).min(255) as u8;
+            let [r, g, b] = trace_color([mean(sums[0]), mean(sums[1]), mean(sums[2])], neutral, dark, color);
+            Color32::from_rgba_unmultiplied(r, g, b, (opacity(density, gain) * 255.0) as u8)
+        }
+        WaveformChannels::Rgb => {
+            let grids = [&scope.red, &scope.green, &scope.blue];
+            let mut density = [0.0f32; 3];
+            for i in cells {
+                for (d, g) in density.iter_mut().zip(grids) {
+                    *d = d.max(g.density(i));
+                }
+            }
+            let o = density.map(|d| if d > 0.0 { opacity(d, gain) } else { 0.0 });
+            let top = o[0].max(o[1]).max(o[2]);
+            if top <= 0.0 {
+                return Color32::TRANSPARENT;
+            }
+            // premultiplied, so that blending over the plot adds the channels: equal ones reach white
+            let sum = |k: usize| (0..3).map(|c| f32::from(tones[c].to_array()[k]) * o[c]).sum::<f32>().min(255.0).round() as u8;
+            Color32::from_rgba_premultiplied(sum(0), sum(1), sum(2), (top * 255.0).round() as u8)
+        }
+        WaveformChannels::Red | WaveformChannels::Green | WaveformChannels::Blue => {
+            let grid = grid_of(scope, channels);
+            let density = cells.map(|i| grid.density(i)).fold(0.0f32, f32::max);
+            if density <= 0.0 {
+                return Color32::TRANSPARENT;
+            }
+            let tone = tones[match channels {
+                WaveformChannels::Red => 0,
+                WaveformChannels::Green => 1,
+                _ => 2,
+            }];
+            Color32::from_rgba_unmultiplied(tone.r(), tone.g(), tone.b(), (opacity(density, gain) * 255.0) as u8)
+        }
+    }
+}
+
 /// The scope's cells binned into `size` (`[w, h]`, each at least 1 and at most the scope's columns and levels):
-/// a bin is as opaque as its busiest cell and has the mean colour of the pixels in it; an empty bin is clear.
+/// a bin is as opaque as its busiest cell and (in luma) has the mean colour of the pixels in it; an empty bin is clear.
 fn density_image(scope: &Waveform, size: [usize; 2], look: Look) -> egui::ColorImage {
-    let Look { neutral, dark, color, gain } = look;
     let (c, l) = (scope.luma.columns, scope.luma.levels);
     if c == 0 || l == 0 {
         return egui::ColorImage { size: [0, 0], source_size: vec2(0.0, 0.0), pixels: Vec::new() };
@@ -284,24 +463,8 @@ fn density_image(scope: &Waveform, size: [usize; 2], look: Look) -> egui::ColorI
     let mut pixels = Vec::with_capacity(w * h);
     for oy in 0..h {
         for ox in 0..w {
-            let (mut density, mut n, mut sums) = (0.0f32, 0u64, [0u64; 3]);
-            for row in oy * l / h..(oy + 1) * l / h {
-                for col in ox * c / w..(ox + 1) * c / w {
-                    let i = row * c + col;
-                    density = density.max(scope.luma.density(i));
-                    n += u64::from(scope.luma.counts[i]);
-                    for (total, s) in sums.iter_mut().zip(scope.sums[i]) {
-                        *total += u64::from(s);
-                    }
-                }
-            }
-            pixels.push(if n == 0 {
-                Color32::TRANSPARENT
-            } else {
-                let mean = |s: u64| ((s + n / 2) / n).min(255) as u8;
-                let [r, g, b] = trace_color([mean(sums[0]), mean(sums[1]), mean(sums[2])], neutral, dark, color);
-                Color32::from_rgba_unmultiplied(r, g, b, (opacity(density, gain) * 255.0) as u8)
-            });
+            let mut cells = (oy * l / h..(oy + 1) * l / h).flat_map(move |row| (ox * c / w..(ox + 1) * c / w).map(move |col| row * c + col));
+            pixels.push(bin_color(scope, look, &mut cells));
         }
     }
     egui::ColorImage { size: [w, h], source_size: vec2(w as f32, h as f32), pixels }
@@ -314,7 +477,20 @@ mod tests {
     use super::*;
 
     fn look(gain: f32) -> Look {
-        Look { neutral: Color32::WHITE, dark: true, color: true, gain }
+        Look {
+            neutral: Color32::WHITE,
+            dark: true,
+            color: true,
+            gain,
+            channels: WaveformChannels::Luma,
+            tones: [Color32::from_rgb(255, 70, 56), Color32::from_rgb(52, 224, 84), Color32::from_rgb(60, 96, 255)],
+        }
+    }
+
+    /// The rows (from the top) of `image`'s lit cells.
+    fn lit(image: &egui::ColorImage) -> Vec<usize> {
+        let [w, _] = image.size;
+        (0..image.pixels.len()).filter(|&i| image.pixels[i].a() > 0).map(|i| i / w).collect()
     }
 
     /// A higher gain draws a sparse cell at least as strongly; the busiest cell is drawn at about full strength at
@@ -362,15 +538,55 @@ mod tests {
     #[test]
     fn the_note_says_what_is_clipped() {
         let clean = Waveform::of_srgb8(&Rgba8::from_fn(4, 1, |_, _| [100, 100, 100, 255]));
-        assert_eq!(clipped_note(&clean), None);
+        assert_eq!(clipped_note(&clean, WaveformChannels::Luma), None);
         let blown = Waveform::of_srgb8(&Rgba8::from_fn(4, 1, |x, _| if x < 1 { [255, 255, 255, 255] } else { [100, 100, 100, 255] }));
-        let note = clipped_note(&blown).unwrap_or_default();
+        let note = clipped_note(&blown, WaveformChannels::Luma).unwrap_or_default();
         assert!(!note.is_empty(), "the blown note says something");
         // one clipped pixel in thousands still reads as some, not as none
         let speck = Waveform::of_srgb8(&Rgba8::from_fn(100, 30, |x, y| if (x, y) == (0, 0) { [255, 255, 255, 255] } else { [100, 100, 100, 255] }));
-        let speck_note = clipped_note(&speck).unwrap_or_default();
+        let speck_note = clipped_note(&speck, WaveformChannels::Luma).unwrap_or_default();
         assert_ne!(speck_note, note, "a speck reads differently from a quarter");
         assert!(!speck_note.contains("Clipped: 0.0"), "{speck_note}");
         assert!(speck_note.contains("<0.1"), "{speck_note}");
+    }
+
+    /// In RGB the channels add: a neutral grey comes out nearly colourless, a red-only photo clearly red.
+    #[test]
+    fn rgb_adds_the_channels() {
+        let draw = |px: [u8; 4]| {
+            let scope = Waveform::of_srgb8(&Rgba8::from_fn(4, 4, |_, _| px));
+            let look = Look { channels: WaveformChannels::Rgb, ..look(1.0) };
+            let image = density_image(&scope, [scope.luma.columns, scope.luma.levels], look);
+            // (the reddest cell: premultiplied colours add when blended)
+            image.pixels.iter().copied().max_by_key(|p| p.r()).unwrap_or_default()
+        };
+        let grey = draw([128, 128, 128, 255]);
+        let (hi, lo) = (grey.r().max(grey.g()).max(grey.b()), grey.r().min(grey.g()).min(grey.b()));
+        assert!(hi > 0 && (hi - lo) * 5 < hi, "a grey is near neutral: {grey:?}");
+        let red = draw([200, 0, 0, 255]);
+        assert!(red.r() > red.g() + 60 && red.r() > red.b() + 60, "a red-only photo is red: {red:?}");
+    }
+
+    /// A single channel draws only its own values: pure red has Green at 0 %, the bottom row, and Red high up.
+    #[test]
+    fn a_single_channel_sits_at_its_own_value() {
+        let scope = Waveform::of_srgb8(&Rgba8::from_fn(4, 4, |_, _| [200, 0, 0, 255]));
+        let size = [scope.luma.columns, scope.luma.levels];
+        let green = density_image(&scope, size, Look { channels: WaveformChannels::Green, ..look(1.0) });
+        let rows = lit(&green);
+        assert!(!rows.is_empty() && rows.iter().all(|&r| r == size[1] - 1), "green is only in the bottom row: {rows:?}");
+        let red = density_image(&scope, size, Look { channels: WaveformChannels::Red, ..look(1.0) });
+        assert!(lit(&red).iter().all(|&r| r < size[1] / 2), "red is in the upper half");
+    }
+
+    /// In a channel mode the note names that channel's own clipping; in RGB only the channels that clip.
+    #[test]
+    fn the_note_follows_the_channels() {
+        let img = Waveform::of_srgb8(&Rgba8::from_fn(4, 1, |_, _| [255, 100, 100, 255]));
+        assert_eq!(clipped_note(&img, WaveformChannels::Green), None, "green does not clip");
+        assert!(clipped_note(&img, WaveformChannels::Red).is_some());
+        let rgb = clipped_note(&img, WaveformChannels::Rgb).unwrap_or_default();
+        assert!(rgb.contains("Red") && !rgb.contains("Green") && !rgb.contains("Blue"), "{rgb}");
+        assert_eq!(clipped_note(&img, WaveformChannels::Luma), None, "luma clips only with all three");
     }
 }
