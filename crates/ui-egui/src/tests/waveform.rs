@@ -1,5 +1,5 @@
-//! The Waveform under the histogram (Window ▸ Waveform): shown only when asked for, one scope at a
-//! time with the vectorscope, measured for the scope that is shown, and set by `view.waveform`.
+//! The Waveform under the histogram (Window ▸ Waveform): shown only when asked for, on together with the
+//! vectorscope (as tabs: tests/scope_tabs.rs), measured while it is in front, and set by `view.waveform`.
 
 use std::time::Duration;
 
@@ -39,15 +39,14 @@ fn run(h: &mut Headless, command: &str, params: serde_json::Value) -> serde_json
 fn the_waveform_shows_under_the_histogram_only_when_asked_for() {
     let mut h = edit_panel();
     assert!(widget(&h, "waveform").is_none());
-    assert!(h.app.renderer.scope_measurement.is_none(), "nothing measured while it is off");
+    assert!(h.app.renderer.scope_measurements.is_empty(), "nothing measured while it is off");
     let r = run(&mut h, "view.waveform", json!({}));
     assert_eq!(r["result"]["show"], true, "{r}");
     h.settle(SETTLE);
     let scope = widget(&h, "waveform").expect("the waveform is on screen");
     let histogram = widget(&h, "histogram").expect("the histogram is on screen");
     assert!(scope.top() >= histogram.bottom(), "under the histogram: {scope:?} {histogram:?}");
-    let measured = h.app.renderer.scope_measurement.as_ref().expect("measured");
-    assert_eq!(measured.scope, Scope::Waveform);
+    let measured = h.app.renderer.scope_measurement(Scope::Waveform).expect("measured");
     assert!(measured.waveform().is_some_and(|w| w.total > 0));
     h.view.ctx.enable_accesskit();
     h.step();
@@ -78,7 +77,7 @@ fn the_settings_round_trip_and_a_bad_gain_changes_nothing() {
         let r = run(&mut h, "view.waveform", bad.clone());
         assert_eq!(r["ok"], false, "{bad} refused: {r}");
         assert_eq!(h.app.ui.waveform, set, "{bad} changed nothing");
-        assert_eq!(h.app.ui.scope, Some(Scope::Waveform));
+        assert_eq!(h.app.ui.scopes.front(), Some(Scope::Waveform));
     }
     run(&mut h, "view.waveform", json!({"gain": 1, "graticule": true}));
     h.settle(SETTLE);
@@ -89,33 +88,28 @@ fn the_settings_round_trip_and_a_bad_gain_changes_nothing() {
     assert!(["Points", "Guides", "Graticule", "Clipping", "Gain"].iter().all(|w| text.iter().any(|t| t == w)), "the menu is open: {text:?}");
 }
 
-/// One scope is shown at a time: showing either hides the other, hiding one that isn't shown leaves the
-/// other, and the Window menu's checks follow.
+/// The scopes are on together (a later one comes to the front), turning one off leaves the other, and the
+/// Window menu's checks follow what is on.
 #[test]
-fn the_waveform_and_the_vectorscope_replace_each_other() {
+fn the_waveform_and_the_vectorscope_are_on_together() {
     let mut h = edit_panel();
     let checked = |h: &Headless, c: &str| crate::panels::scopes::command_checked(&h.app.ui, c);
     run(&mut h, "view.vectorscope", json!({"show": true}));
     assert_eq!((checked(&h, "view.vectorscope"), checked(&h, "view.waveform")), (Some(true), Some(false)));
-    run(&mut h, "view.waveform", json!({"show": true}));
-    assert_eq!(h.app.ui.scope, Some(Scope::Waveform));
-    assert_eq!((checked(&h, "view.vectorscope"), checked(&h, "view.waveform")), (Some(false), Some(true)));
+    let r = run(&mut h, "view.waveform", json!({"show": true}));
+    assert_eq!((r["result"]["show"].as_bool(), r["result"]["front"].as_bool()), (Some(true), Some(true)), "{r}");
+    assert_eq!(h.app.ui.scopes.front(), Some(Scope::Waveform), "the one turned on last is in front");
+    assert_eq!(h.app.ui.scopes.on(), [Scope::Vectorscope, Scope::Waveform], "in the order they were turned on");
+    assert_eq!((checked(&h, "view.vectorscope"), checked(&h, "view.waveform")), (Some(true), Some(true)));
     h.settle(SETTLE);
-    assert!(widget(&h, "vectorscope").is_none() && widget(&h, "waveform").is_some());
+    assert!(widget(&h, "vectorscope").is_none() && widget(&h, "waveform").is_some(), "only the one in front is drawn");
     run(&mut h, "view.vectorscope", json!({"show": false}));
-    assert_eq!(h.app.ui.scope, Some(Scope::Waveform), "hiding the other leaves it");
+    assert_eq!(h.app.ui.scopes.front(), Some(Scope::Waveform), "turning the other off leaves it");
     run(&mut h, "view.vectorscope", json!({}));
-    assert_eq!(h.app.ui.scope, Some(Scope::Vectorscope));
+    assert_eq!(h.app.ui.scopes.front(), Some(Scope::Vectorscope), "turned on, it comes to the front");
+    assert!(h.app.ui.scopes.is_on(Scope::Waveform), "the waveform stays on");
     h.settle(SETTLE);
     assert!(widget(&h, "waveform").is_none() && widget(&h, "vectorscope").is_some());
-    // the measurement follows the scope that is shown
-    let measured = h.app.renderer.scope_measurement.as_ref().expect("measured");
-    assert_eq!(measured.scope, Scope::Vectorscope);
+    let measured = h.app.renderer.scope_measurement(Scope::Vectorscope).expect("measured");
     assert!(measured.vectorscope(1).is_some());
-    // the waveform measured before is kept with it, so switching back needs no new measurement
-    let before = h.app.renderer.scope_measurement.clone().expect("measured");
-    assert!(before.has(Scope::Waveform), "the waveform was kept");
-    run(&mut h, "view.waveform", json!({"show": true}));
-    let after = h.app.renderer.scope_measurement.as_ref().expect("measured");
-    assert!(after.has(Scope::Waveform), "switching back has its measurement at once");
 }

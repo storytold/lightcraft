@@ -316,8 +316,9 @@ pub struct Correction {
     index: Vec<u32>,
     gain: Vec<[u16; 3]>,
     /// The last source it was applied to, at an amount (thousandths), and the result: renders of one view reuse the
-    /// corrected picture, so the stage cache keeps working while sliders move. Both are weak: the memo keeps no picture
-    /// alive (each would be a whole picture), and a source freed and replaced at the same address never matches.
+    /// corrected picture. Both are weak: the memo keeps no picture alive (each would be a whole picture); the view's
+    /// render keeps the result with its stage cache (`StageCache::keep_source`), so the stages keep hitting while
+    /// sliders move. A source freed and replaced at the same address never matches.
     memo: Mutex<Option<Memo>>,
 }
 
