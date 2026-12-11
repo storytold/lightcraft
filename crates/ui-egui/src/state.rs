@@ -20,15 +20,95 @@ pub use view::{
     ToolOverlay, ViewMode, Zoom,
 };
 
-/// A scope the Edit panel can show under its histogram ([`crate::panels::scopes`]). One is shown at
-/// a time; an RGB parade is meant to join the vectorscope and the waveform here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// A scope the Edit panel can show under its histogram ([`crate::panels::scopes`]). Several can be on at
+/// once ([`ScopeStack`]); an RGB parade is meant to join the vectorscope and the waveform here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Scope {
     /// Chroma on the BT.709 Cb/Cr plane, with the skin tone range.
     Vectorscope,
     /// Luma against position across the photo.
     Waveform,
+}
+
+/// Which scopes are on under the histogram, in the order they were turned on, and which of them is in front
+/// (drawn under the tab strip, and the only one measured). This is where scopes live, apart from how they
+/// draw ([`VectorscopeSettings`], [`WaveformSettings`]), so a later placement (a floating or docked scope)
+/// can be added here without a new save format. Never holds a scope twice, and `front` is always one of `on`
+/// (also after a hand-edited settings file is read).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "RawScopeStack", rename_all = "camelCase")]
+pub struct ScopeStack {
+    on: Vec<Scope>,
+    front: Option<Scope>,
+}
+
+/// What a settings file says of a [`ScopeStack`], before it is made consistent.
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawScopeStack {
+    on: Vec<Scope>,
+    front: Option<Scope>,
+}
+
+impl From<RawScopeStack> for ScopeStack {
+    fn from(raw: RawScopeStack) -> Self {
+        let mut on: Vec<Scope> = Vec::new();
+        for s in raw.on {
+            if !on.contains(&s) {
+                on.push(s);
+            }
+        }
+        // (a front that is not on, or none among scopes that are, falls to the last one turned on)
+        let front = raw.front.filter(|f| on.contains(f)).or_else(|| on.last().copied());
+        ScopeStack { on, front }
+    }
+}
+
+impl ScopeStack {
+    /// The scopes that are on, in the order they were turned on.
+    pub fn on(&self) -> &[Scope] {
+        &self.on
+    }
+
+    /// The scope in front, if any is on.
+    pub fn front(&self) -> Option<Scope> {
+        self.front
+    }
+
+    pub fn is_on(&self, scope: Scope) -> bool {
+        self.on.contains(&scope)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.on.is_empty()
+    }
+
+    /// Turn `scope` on (after the others, if it was off) and bring it to the front.
+    pub fn show(&mut self, scope: Scope) {
+        if !self.is_on(scope) {
+            self.on.push(scope);
+        }
+        self.front = Some(scope);
+    }
+
+    /// Turn `scope` off. When it was in front, the next one in order comes forward, else the previous one.
+    pub fn hide(&mut self, scope: Scope) {
+        let Some(at) = self.on.iter().position(|s| *s == scope) else { return };
+        self.on.remove(at);
+        if self.front == Some(scope) {
+            self.front = self.on.get(at).or_else(|| at.checked_sub(1).and_then(|p| self.on.get(p))).copied();
+        }
+    }
+
+    /// Bring `scope` to the front; false, and no change, when it is off.
+    pub fn bring_to_front(&mut self, scope: Scope) -> bool {
+        let on = self.is_on(scope);
+        if on {
+            self.front = Some(scope);
+        }
+        on
+    }
 }
 
 /// How the vectorscope draws (its settings menu, `view.vectorscope`).
@@ -248,8 +328,13 @@ pub struct UiState {
     /// opened painted after the update (#3888). The control channel still reads and sets them.
     pub show_clipping: bool,
     pub histogram: bool,
-    /// The scope shown under the histogram in the Edit panel, if any (Window ▸ Vectorscope).
-    pub scope: Option<Scope>,
+    /// The scopes on under the histogram in the Edit panel, and the one in front (Window ▸ Vectorscope,
+    /// Waveform); with two or more on they are tabs.
+    pub scopes: ScopeStack,
+    /// Legacy: the one scope an older settings file saved. Only read: [`UiState::sanitized`] turns it on and in
+    /// front in `scopes` when it loads, and it is never written.
+    #[serde(rename = "scope", skip_serializing)]
+    pub legacy_scope: Option<Scope>,
     pub vectorscope: VectorscopeSettings,
     pub waveform: WaveformSettings,
     /// The strip under the histogram with the values of the pixel under the pointer (Window ▸
@@ -739,7 +824,8 @@ impl Default for UiState {
             single_panel: false,
             show_clipping: false,
             histogram: true,
-            scope: None,
+            scopes: ScopeStack::default(),
+            legacy_scope: None,
             vectorscope: VectorscopeSettings::default(),
             waveform: WaveformSettings::default(),
             pixel_values: true,
@@ -978,6 +1064,23 @@ impl UiState {
             self.open_flyouts.push(id.to_string());
         }
     }
+    /// `ui.set`'s older `scope` key (what scripts from before several scopes send), given in the params `p`: the scope it
+    /// names is the only one on and in front, `null` turns every scope off. Giving it with `scopes` is an error.
+    pub(crate) fn fold_legacy_scope_key(&mut self, p: &serde_json::Value) -> Result<(), String> {
+        let legacy = self.legacy_scope.take();
+        if p.get("scope").is_none() {
+            return Ok(());
+        }
+        if p.get("scopes").is_some() {
+            return Err("ui.set: give `scopes` or the older `scope`, not both".to_string());
+        }
+        self.scopes = ScopeStack::default();
+        if let Some(scope) = legacy {
+            self.scopes.show(scope);
+        }
+        Ok(())
+    }
+
     /// Clamp values restored from disk.
     pub fn sanitized(mut self) -> Self {
         self.thumb_size = self.thumb_size.clamp(THUMB_SIZE_MIN, THUMB_SIZE_MAX);
@@ -991,6 +1094,12 @@ impl UiState {
         self.dialog = None;
         self.fullscreen = false;
         self.show_clipping = false;
+        // (a settings file from before several scopes could be on: its one scope is on, and in front)
+        if let Some(legacy) = self.legacy_scope.take()
+            && self.scopes.is_empty()
+        {
+            self.scopes.show(legacy);
+        }
         if !crate::state::PREVIEW_LIMITS.contains(&self.settings.preview_limit) {
             self.settings.preview_limit = AppSettings::default().preview_limit;
         }
@@ -1128,5 +1237,40 @@ mod tests {
         assert!(h.app.ui.show_clipping, "a ui.set of another field keeps the warnings on");
         h.request("ui.set", json!({"showClipping": false}), t);
         assert!(!h.app.ui.show_clipping);
+    }
+}
+
+#[cfg(test)]
+mod scope_stack_tests {
+    use super::{Scope, ScopeStack};
+
+    /// Hiding the front scope brings the next one in order forward, else the previous; hiding another leaves it.
+    #[test]
+    fn hiding_the_front_picks_the_next_then_the_previous() {
+        let mut s = ScopeStack::default();
+        s.show(Scope::Vectorscope);
+        s.show(Scope::Waveform);
+        assert_eq!(s.front(), Some(Scope::Waveform), "the one shown last is in front");
+        s.hide(Scope::Waveform);
+        assert_eq!((s.front(), s.on()), (Some(Scope::Vectorscope), &[Scope::Vectorscope][..]), "no next: the previous");
+        s.show(Scope::Waveform);
+        assert!(s.bring_to_front(Scope::Vectorscope));
+        s.hide(Scope::Waveform);
+        assert_eq!(s.front(), Some(Scope::Vectorscope), "hiding another leaves the front");
+        s.hide(Scope::Vectorscope);
+        assert!(s.is_empty() && s.front().is_none());
+        assert!(!s.bring_to_front(Scope::Waveform), "off: refused");
+        assert!(s.front().is_none());
+    }
+
+    /// A hand-edited file cannot break the invariants.
+    #[test]
+    fn a_hand_edited_stack_is_made_consistent() {
+        let s: ScopeStack = serde_json::from_str(r#"{"on":["waveform","waveform","vectorscope"],"front":"waveform"}"#).unwrap();
+        assert_eq!(s.on(), &[Scope::Waveform, Scope::Vectorscope]);
+        let s: ScopeStack = serde_json::from_str(r#"{"on":[],"front":"waveform"}"#).unwrap();
+        assert!(s.is_empty() && s.front().is_none(), "a front that is not on");
+        let s: ScopeStack = serde_json::from_str(r#"{"on":["vectorscope"]}"#).unwrap();
+        assert_eq!(s.front(), Some(Scope::Vectorscope), "some scope is in front when any is on");
     }
 }
