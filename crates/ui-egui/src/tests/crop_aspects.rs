@@ -172,7 +172,7 @@ fn edit_list_reorders_deletes_and_hides_without_closing_the_menu() {
 }
 
 /// Review of #3762: every Edit List row has the same ↑, ↓ and Delete buttons, so a screen reader hears each named with
-/// the ratio it acts on ("Delete 3:2 Print", "Move Up 3:2 Print"), not "Delete" in every row or only an arrow.
+/// the ratio it acts on ("Delete 3:2 Print", "Move 3:2 Print up"), not "Delete" in every row or only an arrow.
 #[test]
 fn edit_list_buttons_are_named_with_their_ratio() {
     let mut h = crop_panel();
@@ -192,7 +192,7 @@ fn edit_list_buttons_are_named_with_their_ratio() {
         .filter(|n| n.role() == egui::accesskit::Role::Button)
         .filter_map(|n| n.label().map(str::to_owned))
         .collect();
-    for name in ["Move Down A4", "Delete A4", "Move Up 3:2 Print", "Move Down 3:2 Print", "Delete 3:2 Print", "Move Up Banner", "Delete Banner"] {
+    for name in ["Move A4 down", "Delete A4", "Move 3:2 Print up", "Move 3:2 Print down", "Delete 3:2 Print", "Move Banner up", "Delete Banner"] {
         assert_eq!(buttons.iter().filter(|b| *b == name).count(), 1, "one button named {name:?} in {buttons:?}");
     }
     // the names are only names: each button still acts on its own row

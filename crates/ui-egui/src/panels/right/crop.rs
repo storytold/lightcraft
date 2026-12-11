@@ -234,16 +234,19 @@ fn edit_list(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, can: bo
             if room.is_finite() && room > 0.0 {
                 ui.add_space(room);
             }
-            // every row has the same buttons: each is named with the ratio it acts on ("Delete Client A"), its visible
-            // label first where it has a word
-            let named = |action: &str| format!("{} {}", crate::i18n::tr(action), a.name);
-            if i > 0 && text_button_named(ui, &format!("cropAspectUp-{i}"), "↑", &named("Move Up"), false).clicked() {
+            // every row has the same buttons: each is named with the ratio it acts on ("Delete Client A", "Move Client A
+            // up"), Delete's visible label first, as one phrase a translation can order its own way
+            let name = &a.name;
+            let up = crate::i18n::tr_format!("Move {name} up", name = name);
+            if i > 0 && text_button_named(ui, &format!("cropAspectUp-{i}"), "↑", &up, false).clicked() {
                 run(app, ui, "crop.customAspect.move", json!({"name": a.name, "to": i - 1}));
             }
-            if i < last && text_button_named(ui, &format!("cropAspectDown-{i}"), "↓", &named("Move Down"), false).clicked() {
+            let down = crate::i18n::tr_format!("Move {name} down", name = name);
+            if i < last && text_button_named(ui, &format!("cropAspectDown-{i}"), "↓", &down, false).clicked() {
                 run(app, ui, "crop.customAspect.move", json!({"name": a.name, "to": i + 1}));
             }
-            if text_button_named(ui, &format!("cropAspectDelete-{i}"), "Delete", &named("Delete"), false).clicked() {
+            let delete = crate::i18n::tr_format!("Delete {name}", name = name);
+            if text_button_named(ui, &format!("cropAspectDelete-{i}"), "Delete", &delete, false).clicked() {
                 run(app, ui, "crop.customAspect.delete", json!({"name": a.name}));
             }
         });
