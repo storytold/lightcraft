@@ -22,6 +22,7 @@ pub mod aidefringe;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod apple_photos;
 pub mod availability;
+pub mod backup_schedule;
 pub(crate) mod camera_preview;
 pub mod camera_profiles;
 pub mod cloud_files;
@@ -520,6 +521,26 @@ pub struct Session {
     /// Builds that ended and were replaced by the next one before a frontend announced them
     /// ([`Session::take_unreported_builds`]).
     unreported_builds: Vec<std::sync::Arc<cmd::previews::PreviewBuild>>,
+    /// The library backup under way, or the last one made (`library.backup`).
+    pub backup: Option<std::sync::Arc<cmd::backup::BackupJob>>,
+    /// Where the library's backups go (a library preference; `None`: Backups in its folder).
+    pub backup_dir: Option<std::path::PathBuf>,
+    /// When the library is backed up without being asked (`library.backupPreferences`).
+    pub backup_schedule: backup_schedule::BackupSchedule,
+    /// When the library was last backed up to the folder its backups go to (the session clock's
+    /// time; saved with the library).
+    pub last_backup: Option<String>,
+    /// When a backup by itself was last started in this session (see `backup_schedule::due`).
+    pub backup_tried: Option<String>,
+    /// Holds a backup before it starts reading (tests look at its row meanwhile).
+    #[doc(hidden)]
+    pub backup_hold: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The restore of the library that runs in the background, or the last one made that way
+    /// (`library.restore` with `background`).
+    pub restore: Option<std::sync::Arc<cmd::backup::RestoreJob>>,
+    /// Holds a restore before it starts (tests look at its row meanwhile).
+    #[cfg(test)]
+    pub(crate) restore_hold: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Develop defaults applied on import (persisted in prefs.json).
     pub import_defaults: import::ImportDefaults,
     /// Disk budget of the library's thumbnail cache in MB (0 = default; persisted in prefs.json).
@@ -680,6 +701,15 @@ impl Session {
             loupe_edge: 0,
             unreported_builds: Vec::new(),
             slideshow_export: None,
+            backup: None,
+            backup_dir: None,
+            backup_schedule: Default::default(),
+            last_backup: None,
+            backup_tried: None,
+            backup_hold: Default::default(),
+            restore: None,
+            #[cfg(test)]
+            restore_hold: Default::default(),
             import_defaults: import::ImportDefaults::default(),
             cache_mb: 0,
             disk_alert: Default::default(),
@@ -727,7 +757,10 @@ impl Session {
         }
         let empty = Value::Object(Default::default());
         let params = if params.is_null() { &empty } else { params };
-        self.run_command(id, (journal && spec.journal).then_some(params), |s| (spec.run)(s, params)).map_err(|e| match e {
+        if spec.journal {
+            self.not_stuck()?;
+        }
+                self.run_command(id, (journal && spec.journal).then_some(params), |s| (spec.run)(s, params)).map_err(|e| match e {
             // a shared parameter check ([`Session::targets`]) names the command it ran for
             EngineError::BadParams { cmd, msg } if cmd.is_empty() => EngineError::BadParams { cmd: id.to_string(), msg },
             e => e,
@@ -837,6 +870,7 @@ impl Session {
     /// it is journaled all the same (replaying it leaves the same changes), and what is left of its rollback is the
     /// undo step: undoing it finishes the rollback. The error still reaches the caller.
     pub fn commit(&mut self, label: &str, op: Op) -> Result<()> {
+        self.not_stuck()?;
         let fwd = op.clone();
         let (inv, failure) = match self.apply_through(op, Catalog::apply_new) {
             Ok(inv) => (inv, None),
@@ -972,6 +1006,7 @@ impl Session {
     /// scan, a raw's as-shot white read by a decode, raws rechecked after an update): journaled like any op, but not
     /// an undo step, and it leaves the redo stack alone.
     pub(crate) fn apply_system(&mut self, op: Op) -> Result<()> {
+        self.not_stuck()?;
         let fwd = op.clone();
         let applied = self.catalog.apply(op);
         if applied.is_ok() || matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
@@ -1187,6 +1222,7 @@ impl Session {
     }
 
     pub(crate) fn undo_step_with(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
+        self.not_stuck()?;
         let mut e = self.undo.pop().ok_or_else(|| EngineError::Other("nothing to undo".into()))?;
         let redo = match self.apply_with_files(&mut e, fs) {
             Ok(r) => r,
@@ -1243,6 +1279,7 @@ impl Session {
     }
 
     pub(crate) fn redo_step_with(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
+        self.not_stuck()?;
         let mut e = self.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
         let undo = match self.apply_with_files(&mut e, fs) {
             Ok(r) => r,
