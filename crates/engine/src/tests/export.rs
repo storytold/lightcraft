@@ -2086,6 +2086,29 @@ fn keeping_the_saved_locations_list_lets_exports_keep_locations_again() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A locations.json that couldn't be read can't be kept as it is (map.locations.confirm refuses
+/// it): a refused original says to make the file readable and reopen, not to keep the list.
+#[test]
+fn an_original_refused_for_an_unreadable_locations_file_says_to_reopen() {
+    let dir = temp_dir("export-unreadable-locations");
+    // a folder where the file should be: reading fails
+    std::fs::create_dir_all(dir.join("locations.json")).unwrap();
+    let gps = lightcraft_meta::Metadata { gps: Some(lightcraft_meta::Gps { latitude: 10.0, longitude: 20.0, altitude: None }), ..Default::default() };
+    let raw = dir.join("Geo.dng");
+    std::fs::write(&raw, synthetic_dng_with(Some(&lightcraft_meta::write_xmp(&gps, None)), Default::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, true).unwrap();
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let rid = s.catalog.photos().find(|p| p.file_name == "Geo.dng").unwrap().id;
+    s.execute("photo.setMeta", &json!({"ids": [rid.0], "gps": [10.0, 20.0]})).unwrap();
+    assert!(s.execute("map.locations.confirm", &json!({})).is_err(), "the list can't be kept");
+    let opts = ExportOptions::from_json(&json!({"format": "original", "removeLocation": false}));
+    let err = export_photo(&mut s, rid, &opts, 1).err().unwrap();
+    assert!(err.contains("reopen the library") && !err.contains("Keep This List"), "{err}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_location_dropped_from_locations_json_keeps_exports_protected_after_reopen() {
     // the entry with no name is left out when the library opens and the file is written without

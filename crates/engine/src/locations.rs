@@ -592,6 +592,20 @@ impl PositionIndex {
     pub fn inside(&self, c: &GpsCircle) -> Vec<u64> {
         self.band(c).iter().filter(|p| c.contains(p.0, p.1)).map(|p| p.2).collect()
     }
+
+    /// The ids of the positions inside any of `circles`, each once. A position already found isn't
+    /// measured again, so overlapping circles cost a lookup, not a distance, per position shared.
+    pub fn inside_any(&self, circles: &[GpsCircle]) -> std::collections::HashSet<u64> {
+        let mut found = std::collections::HashSet::new();
+        for c in circles {
+            for p in self.band(c) {
+                if !found.contains(&p.2) && c.contains(p.0, p.1) {
+                    found.insert(p.2);
+                }
+            }
+        }
+        found
+    }
 }
 
 #[cfg(test)]
@@ -719,6 +733,9 @@ mod tests {
             assert_eq!(got, brute, "{c:?}");
             assert_eq!(idx.count(&c), brute.len());
         }
+        // overlapping circles: each position inside any of them, once
+        let union: std::collections::HashSet<u64> = circles.iter().flat_map(|c| idx.inside(c)).collect();
+        assert_eq!(idx.inside_any(&circles), union);
         // the circle around the south pole holds every position at −90 whatever its longitude
         let south = GpsCircle::new(-90.0, 0.0, 1_000_000.0).unwrap();
         assert!(idx.count(&south) >= (-180..=180).step_by(7).count() * 3);

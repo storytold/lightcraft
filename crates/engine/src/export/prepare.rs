@@ -77,8 +77,9 @@ enum Work {
         lossy_edge: Option<u32>,
         /// The original must not carry a location ([`removes_location`]).
         remove_location: bool,
-        /// It must because the saved locations aren't all known (said when the original is refused).
-        locations_unknown: bool,
+        /// It must because the saved locations aren't all known: why, and what to do (said when
+        /// the original is refused).
+        locations_unknown: Option<&'static str>,
         label: String,
         size: (usize, usize),
     },
@@ -208,9 +209,14 @@ fn prepare_guarded(
     // is, while locations.json couldn't be read or lost entries (which locations are private isn't
     // known; a photo without one is inside none of them either way)
     let private_opts;
-    let unknown = (session.locations_writable().is_err() || session.map.locations.is_incomplete())
-        && lightcraft_catalog::rules::valid_gps(p.meta.gps).is_some();
-    let locations_unknown = !o.remove_location && unknown;
+    let unreadable = session.locations_writable().is_err();
+    let unknown = (unreadable || session.map.locations.is_incomplete()) && lightcraft_catalog::rules::valid_gps(p.meta.gps).is_some();
+    // an unreadable file can't be kept as it is (map.locations.confirm refuses it): it is read again on reopening
+    let locations_unknown = (!o.remove_location && unknown).then_some(if unreadable {
+        " (it is removed because locations.json couldn't be read when the library opened, so which saved locations are private isn't known; make the file readable again and reopen the library)"
+    } else {
+        " (it is removed because some saved locations couldn't be read, so which are private isn't known; check the saved locations on the Map view, then Keep This List (map.locations.confirm))"
+    });
     let o = if !o.remove_location && (unknown || session.map.locations.private_at(p.meta.gps).is_some()) {
         private_opts = ExportOptions { remove_location: true, ..o.clone() };
         &private_opts
@@ -354,11 +360,7 @@ impl PreparedExport {
                                 .any(|value| !value.trim().is_empty());
                         if metadata.gps.is_some() || embeds_place_name || lightcraft_meta::embeds_location(&bytes) {
                             let instead = if lightcraft_raw::probe(&bytes).is_some() { "JPEG, TIFF or DNG" } else { "JPEG or TIFF" };
-                            let why = if locations_unknown {
-                                " (it is removed because some saved locations couldn't be read, so which are private isn't known; check the saved locations on the Map view, then Keep This List (map.locations.confirm))"
-                            } else {
-                                ""
-                            };
+                            let why = locations_unknown.unwrap_or("");
                             return Err(format!(
                                 "{label}: can't remove the location from this original file{why}: it contains GPS or place names, or its location metadata could not be fully checked; export as {instead} instead"
                             ));

@@ -296,6 +296,11 @@ fn library_index(s: &Session) -> PositionIndex {
 /// view's location filter).
 fn view_index(s: &mut Session) -> PositionIndex {
     let (_, ids) = s.visible_base_shared();
+    index_of(s, &ids)
+}
+
+/// The positions of the photos `ids`.
+fn index_of(s: &Session, ids: &[lightcraft_catalog::PhotoId]) -> PositionIndex {
     PositionIndex::new(ids.iter().map(|id| (id.0, s.catalog.photo(*id).and_then(|p| p.meta.gps))))
 }
 
@@ -309,10 +314,9 @@ fn with_counts(l: &SavedLocation, library: &PositionIndex, view: &PositionIndex)
 /// A folder with the photos in all its locations, at any depth, each photo counted once.
 fn folder_with_counts(s: &Session, f: &LocationFolder, library: &PositionIndex, view: &PositionIndex) -> Value {
     let circles: Vec<GpsCircle> = s.map.locations.locations_in(f.id).iter().map(|l| l.circle()).collect();
-    let union = |idx: &PositionIndex| circles.iter().flat_map(|c| idx.inside(c)).collect::<std::collections::HashSet<u64>>().len();
     let mut v = f.to_json();
-    v["photos"] = json!(union(library));
-    v["inView"] = json!(union(view));
+    v["photos"] = json!(library.inside_any(&circles).len());
+    v["inView"] = json!(view.inside_any(&circles).len());
     v
 }
 
@@ -514,14 +518,13 @@ fn folder_photos(s: &mut Session, p: &Value) -> Result<Value> {
     let in_view = opt_bool(C, p, "inView")?.unwrap_or(false);
     let circles: Vec<GpsCircle> = s.map.locations.locations_in(id).iter().map(|l| l.circle()).collect();
     let ids: Vec<u64> = if in_view {
-        // each circle looks only at the view's photos in its latitude band; then in the order of the view
-        let index = view_index(s);
-        let inside: std::collections::HashSet<u64> = circles.iter().flat_map(|c| index.inside(c)).collect();
+        // each circle looks only at the view's photos in its latitude band; then in the order of the
+        // view (one read of it, so the index and the order are of the same view)
         let (_, view) = s.visible_base_shared();
+        let inside = index_of(s, &view).inside_any(&circles);
         view.iter().map(|i| i.0).filter(|i| inside.contains(i)).collect()
     } else {
-        let index = library_index(s);
-        let mut v: Vec<u64> = circles.iter().flat_map(|c| index.inside(c)).collect::<std::collections::HashSet<u64>>().into_iter().collect();
+        let mut v: Vec<u64> = library_index(s).inside_any(&circles).into_iter().collect();
         v.sort_unstable();
         v
     };
