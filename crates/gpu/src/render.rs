@@ -1092,17 +1092,23 @@ fn defringe(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>) -> Buf {
     out
 }
 
-/// Spot removal (`spots::apply`), spot by spot on `img` in place: each spot reads the image as
-/// the earlier ones left it.
+/// Spot removal (`spots::apply`), spot by spot written to `img` in place: each spot reads its
+/// source, target tone and automatic source from a copy of the image as it was before any spot,
+/// and blends against the pixel as the earlier spots left it.
 fn spots(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>) -> Buf {
     use lightcraft_pipeline::spots;
     let (w, h) = (plan.w, plan.h);
-    for spot in &plan.settings.spots {
-        let Some(l) = spots::layout(spot, &plan.frame, w, h, plan.px_per_long) else { continue };
+    let layouts: Vec<_> =
+        plan.settings.spots.iter().filter_map(|spot| spots::layout(spot, &plan.frame, w, h, plan.px_per_long)).filter(|l| l.opacity > 0.0).collect();
+    if layouts.is_empty() {
+        return img;
+    }
+    let orig = cx.copy(&img);
+    for l in layouts {
         let Some(&first) = l.pts.first() else { continue };
         let offset = match l.offset {
             Some(o) => o,
-            None => auto_source(cx, &img, w, h, first, l.r),
+            None => auto_source(cx, &orig, w, h, first, l.r),
         };
         let pts = cx.gpu.upload(&l.pts.iter().flat_map(|p| [p.0, p.1]).collect::<Vec<f32>>());
         let nb = l.bw * l.bh;
@@ -1111,20 +1117,20 @@ fn spots(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>) -> Buf {
         p.extend([l.r, l.inner, l.opacity, offset.0, offset.1].map(f32::to_bits));
         p.push(l.heal as u32);
         let groups = groups2(l.bw, l.bh, [16, 16]);
-        cx.run("spot_prep", &p, &[Some(&img), Some(&pts), Some(&al), Some(&sp), Some(&df), Some(&wt)], groups);
+        cx.run("spot_prep", &p, &[Some(&img), Some(&pts), Some(&al), Some(&sp), Some(&df), Some(&wt), Some(&orig)], groups);
         // Heal: the tone correction is the masked difference's normalized blur
         let blurred = l.heal.then(|| {
             let sigma = (l.r * 0.6).max(1.0);
             (gaussian(cx, &df, l.bw, l.bh, 3, sigma), gaussian(cx, &wt, l.bw, l.bh, 1, sigma))
         });
         let (bd, bm) = blurred.as_ref().map_or((&df, &wt), |(d, m)| (d, m));
-        cx.run("spot_apply", &p, &[Some(&img), Some(&pts), Some(&al), Some(&sp), Some(bd), Some(bm)], groups);
+        cx.run("spot_apply", &p, &[Some(&img), Some(&pts), Some(&al), Some(&sp), Some(bd), Some(bm), Some(&orig)], groups);
     }
     img
 }
 
-/// `spots::auto_source` on the device: every candidate scored at once, the 48 scores read back.
-fn auto_source(cx: &mut Cx<'_>, img: &Buf, w: usize, h: usize, target: (f32, f32), r: f32) -> (f32, f32) {
+/// `spots::auto_source` on the device, on `orig` (the image before any spot): every candidate scored at once, the 48 scores read back.
+fn auto_source(cx: &mut Cx<'_>, orig: &Buf, w: usize, h: usize, target: (f32, f32), r: f32) -> (f32, f32) {
     use lightcraft_pipeline::spots;
     let cands = spots::candidates(r);
     let mut data: Vec<f32> = cands.iter().flat_map(|d| [d.0, d.1]).collect();
@@ -1134,7 +1140,7 @@ fn auto_source(cx: &mut Cx<'_>, img: &Buf, w: usize, h: usize, target: (f32, f32
     let mut p = vec![w as u32, h as u32];
     p.extend([target.0, target.1].iter().chain(&around).chain(&within).map(|v| v.to_bits()));
     let scores = cx.gpu.buffer(cands.len());
-    cx.run("spot_score", &p, &[Some(img), Some(&pts), Some(&scores), None, None, None], [cands.len().div_ceil(64) as u32, 1, 1]);
+    cx.run("spot_score", &p, &[None, Some(&pts), Some(&scores), None, None, None, Some(orig)], [cands.len().div_ceil(64) as u32, 1, 1]);
     let scores: Vec<f32> = cx.read(&scores, cands.len());
     spots::rank(&cands, &scores).first().copied().unwrap_or_else(|| spots::fallback_source(r))
 }
