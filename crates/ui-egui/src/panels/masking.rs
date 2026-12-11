@@ -445,12 +445,64 @@ fn note_focused_slider(ctx: &egui::Context, slider: egui::Id) {
     }
 }
 
+/// The inset of [`mask_local_scalar`]'s row: its measured width and its frame both come from these.
+const MASK_ROW_LEFT: i8 = 24;
+const MASK_ROW_RIGHT: i8 = 22;
+
+/// The part of [`mask_local_scalar`]'s field that sets its size (label, range, step, track, value text), built once
+/// for the real row and for its measurement, so the two cannot differ in height.
+fn mask_local_field(spec: &ControlSpec, current: f64, id: egui::Id) -> craft::ui::form::SliderField<'_> {
+    use craft::behavior::{NumberCodec, Reader};
+    use craft::ui::contract::{Bind, Props as _};
+    use craft::ui::form::SliderField;
+
+    let number_spec = *spec;
+    let mut field = SliderField::new(crate::i18n::tr(spec.label).to_owned(), Bind::given(current).reset(spec.default), spec.min..=spec.max)
+        .id(id)
+        .step(spec.step)
+        .fill(false)
+        .number_codec(
+            NumberCodec::new(Reader::new(), usize::from(spec.decimals)).parse_with(move |text| crate::widgets::typed_value(&number_spec, text)),
+        );
+    if let Some(face) = mask_local_track::face(spec.track) {
+        field = field.track_face(face);
+    }
+    field
+}
+
+/// The height of [`mask_local_scalar`]'s row at `ui`'s width: the same framework field, measured inside the row's
+/// inset, without allocating or registering anything. Kept per row while its label and width stay the same, so a
+/// sizing pass lays out each label once. With no usable width (zero, infinite) the theme's row height stands in.
+fn mask_local_row_height(ui: &egui::Ui, spec: &ControlSpec, current: f64) -> f32 {
+    use craft::behavior::Proposal;
+    use craft::ui::contract::Show as _;
+
+    let inset = f32::from(MASK_ROW_LEFT) + f32::from(MASK_ROW_RIGHT);
+    let width = ui.available_width() - inset;
+    let fallback = Tokens::get(ui.ctx()).slider_row_h;
+    if !width.is_finite() || width < 1.0 {
+        return fallback;
+    }
+    let label = crate::i18n::tr(spec.label);
+    let key = ui.scope_id().with(("mask-local-height", spec.id));
+    if let Some((cached_label, cached_width, height)) = ui.data(|data| data.get_temp::<(String, u32, f32)>(key))
+        && cached_label == label
+        && cached_width == width.to_bits()
+    {
+        return height;
+    }
+    let mut field = mask_local_field(spec, current, ui.scope_id().with(("mask-local-measure", spec.id)));
+    let height = field.measure_in(ui, Proposal::Width(width)).y;
+    let height = if height.is_finite() && height > 0.0 { height } else { fallback };
+    ui.data_mut(|data| data.insert_temp(key, (label.to_owned(), width.to_bits(), height)));
+    height
+}
+
 /// Only the selected mask's seventeen local adjustments, Amount and Refine use this binding.
 /// Scalar keys belong to the SDK's real composite row; no app key handler or hover proxy routes them.
 fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, target: (PhotoId, u32), spec: &ControlSpec, current: f64) {
-    use craft::behavior::{EditEvent, NumberCodec, Reader};
-    use craft::ui::contract::{Bind, Props as _, Show as _};
-    use craft::ui::form::SliderField;
+    use craft::behavior::EditEvent;
+    use craft::ui::contract::{Props as _, Show as _};
     use craft::ui::runtime::env::{WheelScope, with_env};
     use craft::ui::runtime::keys::{ScalarKeyPolicy, ScalarKeyTrigger};
 
@@ -469,7 +521,9 @@ fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, target: (PhotoI
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
     // A structural action earlier in this parent may have retired its cloned mask. Never bind it to a replacement.
     if !real || app.session.active() != Some(target.0) || app.session.active_mask != Some(target.1) {
-        ui.allocate_space(vec2(ui.available_width(), Tokens::get(ui.ctx()).slider_row_h));
+        // the room the real row takes: a measuring pass that saw the panel shorter held its scroll above the end (#5391)
+        let height = mask_local_row_height(ui, spec, current);
+        ui.allocate_space(vec2(ui.available_width(), height));
         return;
     }
     let owner = (app.session.library_generation(), target.0, target.1);
@@ -492,28 +546,18 @@ fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, target: (PhotoI
         visit = Visit { owner, revision: app.session.catalog.revision, epoch: visit.epoch.wrapping_add(1), pass, enabled, editing: false };
     }
     let id = ui.scope_id().with(("mask-local", owner, spec.id, visit.epoch));
-    let number_spec = *spec;
     let nudge = crate::widgets::nudge_unit(spec);
     let policy = ScalarKeyPolicy::new(nudge).model_step(spec.step).shift_factor(5.0).trigger(ScalarKeyTrigger::HoveredOrFocused);
-    let mut control = SliderField::new(crate::i18n::tr(spec.label).to_owned(), Bind::given(current).reset(spec.default), spec.min..=spec.max)
-        .id(id)
-        .step(spec.step)
+    let control = mask_local_field(spec, current, id)
         .wheel_step(nudge)
         .key_policy(policy)
         .pointer_model_step(spec.step)
         .pointer_modifiers(craft::ui::value_drag::DragModifiers::new(Some(craft::ui::value_drag::DragModifier::Shift), None))
-        .fill(false)
-        .enabled(enabled)
-        .number_codec(
-            NumberCodec::new(Reader::new(), usize::from(spec.decimals)).parse_with(move |text| crate::widgets::typed_value(&number_spec, text)),
-        );
-    if let Some(face) = mask_local_track::face(spec.track) {
-        control = control.track_face(face);
-    }
+        .enabled(enabled);
     // (inset like the other rows of the panel, so the label and the value box lie inside it)
     let (out, record) = craft::ui::runtime::inspect::record(ui, id.with("record"), |ui| {
         egui::Frame::NONE
-            .inner_margin(egui::Margin { left: 24, right: 22, top: 0, bottom: 0 })
+            .inner_margin(egui::Margin { left: MASK_ROW_LEFT, right: MASK_ROW_RIGHT, top: 0, bottom: 0 })
             .show(ui, |ui| with_env(ui, |env| env.wheel = Some(WheelScope::Directional), |ui| control.show(ui)))
             .inner
     });

@@ -322,27 +322,64 @@ pub fn check_pipeline(device: &wgpu::Device, build: impl FnOnce(&wgpu::Device)) 
 /// which then tries the next renderer. `false`: not relaunched (it came up, nothing written to
 /// disk, or the retries are used up). `before_spawn` runs once the decision to retry is made and
 /// before the new process exists, so a resource the new process must own (the Nightly session
-/// lease) is released first.
-pub fn relaunch_after_failure(files: &Files, before_spawn: impl FnOnce()) -> bool {
+/// lease) is released first. `cpu_only` sets `LIGHTCRAFT_GPU=0` for the new process: this start
+/// turned GPU compute off for a crash or loss marker it removed, and the switched-off preference is
+/// saved only once the app is created, which a failed start never reached.
+pub fn relaunch_after_failure(files: &Files, cpu_only: bool, before_spawn: impl FnOnce()) -> bool {
     if !files.armed() {
         return false;
     }
     // this start failed: the marker now belongs to the next one (relaunched, or started later while
     // this copy shows its error), and a lock still held here would hide it from that one
     files.release_for_relaunch();
-    let tries = std::env::var(RETRY_VAR).ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    log::warn!("window: the renderer failed to start; starting again with the next one");
+    let env: &[(&str, &str)] = if cpu_only { &[("LIGHTCRAFT_GPU", "0")] } else { &[] };
+    respawn(std::env::args_os().skip(1).collect(), env, before_spawn)
+}
+
+/// The window stopped on a lost GPU device (issue #1337): start the app again with `args`, which
+/// renders on the CPU. Counts against the same bound as [`relaunch_after_failure`], so a device
+/// that keeps dying ends in the dialog, not a loop. `false`: not relaunched.
+/// `cpu_only` sets `LIGHTCRAFT_GPU=0` for the new process (no GPU compute), for when the loss
+/// could not be recorded in the settings folder.
+pub fn relaunch_after_gpu_lost(args: Vec<std::ffi::OsString>, cpu_only: bool, before_spawn: impl FnOnce()) -> bool {
+    log::warn!("window: the GPU device was lost; starting again");
+    let mut env = vec![(GPU_LOST_VAR, "1")];
+    if cpu_only {
+        env.push(("LIGHTCRAFT_GPU", "0"));
+    }
+    respawn(args, &env, before_spawn)
+}
+
+/// Set on the process [`relaunch_after_gpu_lost`] starts, so it can say why it restarted.
+const GPU_LOST_VAR: &str = "LIGHTCRAFT_GPU_LOST_RESTART";
+
+/// This start was made by [`relaunch_after_gpu_lost`].
+pub fn relaunched_after_gpu_lost() -> bool {
+    std::env::var(GPU_LOST_VAR).is_ok_and(|v| v == "1")
+}
+
+fn retries() -> u32 {
+    std::env::var(RETRY_VAR).ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0)
+}
+
+/// Start this program again with `args`, counting the relaunch. `before_spawn` runs once the
+/// decision is made and before the new process exists, so a resource the new process must own (the
+/// Nightly session lease) is released first.
+fn respawn(args: Vec<std::ffi::OsString>, env: &[(&str, &str)], before_spawn: impl FnOnce()) -> bool {
+    let tries = retries();
     if tries >= MAX_RETRIES {
+        log::error!("window: relaunched {tries} times already; not again");
         return false;
     }
     let Ok(exe) = std::env::current_exe() else { return false };
     before_spawn();
-    log::warn!("window: the renderer failed to start; starting again with the next one");
-    std::process::Command::new(exe)
-        .args(std::env::args_os().skip(1))
-        .env(RETRY_VAR, (tries + 1).to_string())
-        .spawn()
-        .map_err(|e| log::error!("window: could not start again: {e}"))
-        .is_ok()
+    let mut command = std::process::Command::new(exe);
+    command.args(args).env(RETRY_VAR, (tries + 1).to_string());
+    for (k, v) in env {
+        command.env(k, v);
+    }
+    command.spawn().map_err(|e| log::error!("window: could not start again: {e}")).is_ok()
 }
 
 /// Only DX12 windows use the compositor; fallback renderers retain their normal presentation.
@@ -403,7 +440,7 @@ mod tests {
         // nothing written without a settings folder
         let none = Files::new(None);
         none.arm(dx);
-        assert!(!none.armed() && !relaunch_after_failure(&none, || {}));
+        assert!(!none.armed() && !relaunch_after_failure(&none, false, || {}));
         let _ = std::fs::remove_dir_all(&d);
     }
 
