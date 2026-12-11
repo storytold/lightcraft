@@ -365,7 +365,7 @@ pub fn rule_date(s: &str) -> Result<String, Issue> {
                 }
                 let hours = (*h1 - b'0') * 10 + (*h2 - b'0');
                 let minutes = (*m1 - b'0') * 10 + (*m2 - b'0');
-                hours < 18 || hours == 18 && minutes == 0
+                minutes < 60 && (hours < 18 || hours == 18 && minutes == 0)
             }
             _ => false,
         }

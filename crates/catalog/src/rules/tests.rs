@@ -612,6 +612,7 @@ fn rule_dates_have_one_reading() {
         "2026-08-14T10:00:00+2",
         "2026-08-14T10:00:00+99:99",
         "2026-08-14T10:00:00+18:01",
+        "2026-08-14T10:00:00+05:99",
     ] {
         let p = rule("is", json!(v)).check(&cat);
         assert_eq!(p.first().map(|p| p.issue), Some(Issue::NeedsDate), "{v}");
