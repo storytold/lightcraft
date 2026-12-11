@@ -672,6 +672,22 @@ fn v15_relink_replays_without_kind_and_new_classification_has_an_exact_inverse()
 }
 
 #[test]
+fn format_16_lens_stamps_survive_the_source_facts_upgrade() {
+    let (catalog, _, _) = legacy_parts();
+    let id = catalog.photos().next().unwrap().id;
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(16, &catalog, ""));
+    let stamp = Op::SetLensChecked { id, checked: "1:old".into() };
+    files.set(LOG, format!("{}\n", encode_record(3, &stamp)).into_bytes());
+
+    let (_, reopened, report) = Journal::open(Box::new(files.clone())).unwrap();
+
+    assert_eq!(report.upgraded_from, Some(16));
+    assert_eq!(reopened.photo(id).unwrap().lens_checked, "1:old");
+    assert_eq!(snapshot_version(&files), u64::from(VERSION));
+}
+
+#[test]
 fn a_classifying_relink_is_saved_only_after_the_new_format_is_durable() {
     let (base, log, _) = legacy_parts();
     let files = MemStore::new();

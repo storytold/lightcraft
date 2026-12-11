@@ -113,7 +113,7 @@
   when the database changes (a download or update), when Enable Lens Corrections is ticked on it, when an agent asks
   for every photo (`library.refreshLensProfiles` with `all`), or when its file changed or was replaced (Reload from
   Disk, relinking, Find Missing Photos, Locate Folder, Convert to DNG).
-- The catalog format is now version 16 (`Photo.lens_checked`, `Op::SetLensChecked`). Once this version has opened a
+- The catalog format is now version 17. It records source classification and white balance after a verified read and retains the lens lookup stamps introduced in version 16. Once this version has opened a
   library, older versions refuse it, as with every format change.
 
 ### Renaming one photo of a pair no longer gives it the other's metadata
