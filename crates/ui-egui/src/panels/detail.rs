@@ -583,7 +583,7 @@ impl Wipe {
 fn wipe_cut(app: &LightcraftApp, id: PhotoId, turn: Option<(egui::Vec2, f64)>, [img, canvas]: [Rect; 2]) -> Wipe {
     let main_turn = drawn_turn(app, id, Slot::Main, turn);
     let wipe = matches!(app.ui.before_after, BeforeAfter::Split | BeforeAfter::SplitTopBottom);
-    let before = slot_texture(app, id, Slot::Before).filter(|_| wipe);
+    let before = if wipe { slot_texture(app, id, Slot::Before) } else { None };
     let before_turn = before.and_then(|(tex, what)| turn.filter(|_| turns_texture(what, tex.look)));
     Wipe { img, canvas, cut: wipe_rect(img, canvas, main_turn), main_turn, before_turn, agrees: before.is_none() || before_turn == main_turn }
 }
