@@ -27,8 +27,28 @@ pub(crate) fn albums_for_photo(app: &LightcraftApp, id: lightcraft_catalog::Phot
         .collect();
     let mut seen = std::collections::HashSet::new();
     for (id, label) in &mut labels {
-        if !seen.insert(label.clone()) {
-            label.push_str(&format!(" (#{})", id.0));
+        if seen.insert(label.clone()) {
+            continue;
+        }
+
+        let base = format!("{label} (#{})", id.0);
+        let mut candidate = base.clone();
+        let mut suffix = 2usize;
+        loop {
+            if seen.insert(candidate.clone()) {
+                *label = candidate;
+                break;
+            }
+            let Some(next_suffix) = suffix.checked_add(1) else {
+                candidate.push('#');
+                while !seen.insert(candidate.clone()) {
+                    candidate.push('#');
+                }
+                *label = candidate;
+                break;
+            };
+            candidate = format!("{base} ({suffix})");
+            suffix = next_suffix;
         }
     }
     labels

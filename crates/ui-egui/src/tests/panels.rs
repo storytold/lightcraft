@@ -2126,6 +2126,45 @@ fn show_in_album_menu_lists_containing_albums_with_user_names_as_data() {
 }
 
 #[test]
+fn show_in_album_menu_reserves_generated_labels_before_natural_names() {
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
+    let folder_a = h.app.session.execute("album.create", &json!({"name": "Folder", "folder": true})).unwrap()["id"].as_u64().unwrap();
+    let folder_b = h.app.session.execute("album.create", &json!({"name": "Folder", "folder": true})).unwrap()["id"].as_u64().unwrap();
+    let duplicate_a =
+        h.app.session.execute("album.create", &json!({"name": "Echo", "parent": folder_a, "addSelected": true})).unwrap()["id"].as_u64().unwrap();
+    let duplicate_b =
+        h.app.session.execute("album.create", &json!({"name": "Echo", "parent": folder_b, "addSelected": true})).unwrap()["id"].as_u64().unwrap();
+    let generated = format!("Folder / Echo (#{duplicate_b})");
+    let natural = h.app.session.execute("album.create", &json!({"name": generated.clone(), "addSelected": true})).unwrap()["id"].as_u64().unwrap();
+
+    let labels: std::collections::HashMap<_, _> =
+        crate::menus::albums_for_photo(&h.app, h.app.session.active().unwrap()).into_iter().map(|(id, label)| (id.0, label)).collect();
+    assert_eq!(labels.get(&duplicate_a).map(String::as_str), Some("Folder / Echo"));
+    assert_eq!(labels.get(&duplicate_b).map(String::as_str), Some(generated.as_str()));
+    assert_ne!(labels.get(&natural), labels.get(&duplicate_b), "a natural name cannot reuse a reserved generated label");
+    assert_eq!(labels.values().collect::<std::collections::HashSet<_>>().len(), labels.len(), "every destination has a unique label");
+}
+
+#[test]
+fn show_in_album_menu_rechecks_generated_labels_against_earlier_natural_names() {
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
+    let folder_a = h.app.session.execute("album.create", &json!({"name": "Alpha", "folder": true})).unwrap()["id"].as_u64().unwrap();
+    let folder_b = h.app.session.execute("album.create", &json!({"name": "Alpha", "folder": true})).unwrap()["id"].as_u64().unwrap();
+    let duplicate_a =
+        h.app.session.execute("album.create", &json!({"name": "Zulu", "parent": folder_a, "addSelected": true})).unwrap()["id"].as_u64().unwrap();
+    let duplicate_b =
+        h.app.session.execute("album.create", &json!({"name": "Zulu", "parent": folder_b, "addSelected": true})).unwrap()["id"].as_u64().unwrap();
+    let natural_name = format!("Alpha / Zulu (#{duplicate_b})");
+    let natural = h.app.session.execute("album.create", &json!({"name": natural_name, "addSelected": true})).unwrap()["id"].as_u64().unwrap();
+
+    let labels: std::collections::HashMap<_, _> =
+        crate::menus::albums_for_photo(&h.app, h.app.session.active().unwrap()).into_iter().map(|(id, label)| (id.0, label)).collect();
+    assert_ne!(labels.get(&natural), labels.get(&duplicate_b), "a generated label must avoid labels already seen");
+    assert_eq!(labels.values().collect::<std::collections::HashSet<_>>().len(), labels.len(), "every destination has a unique label");
+    assert!(labels.contains_key(&duplicate_a));
+}
+
+#[test]
 fn a_renamed_folder_keeps_its_place_in_the_tree() {
     /// Removes the folder however the test ends.
     struct Cleanup(std::path::PathBuf);
