@@ -1921,11 +1921,14 @@ fn the_conflict_policy_still_applies_to_files_already_on_disk() {
     }
 }
 
-/// Export `batch` (name, bytes) into `out` on a fake disk that holds `before` and tells letter case apart or not
-/// (`blind`); the disk afterwards, sorted, and whether any photo was skipped or failed.
+/// Export `batch` (name, bytes) into `out` on a fake disk that holds `before` and tells letter case and Unicode forms
+/// apart or not (`blind`, as APFS: `Café` composed and decomposed are one name); the disk afterwards, sorted, and
+/// whether any photo was skipped or failed.
 fn export_on_disk(blind: bool, before: &[(&str, &[u8])], batch: &[(&str, &[u8])], conflict: Conflict) -> (Vec<(String, Vec<u8>)>, bool) {
+    use unicode_normalization::UnicodeNormalization;
     let guard = crate::originals::OriginalGuard::default();
-    let same = |a: &str, b: &str| if blind { a.to_lowercase() == b.to_lowercase() } else { a == b };
+    let fold = |a: &str| a.nfd().collect::<String>().to_lowercase();
+    let same = |a: &str, b: &str| if blind { fold(a) == fold(b) } else { a == b };
     let o = ExportOptions { conflict, ..Default::default() };
     let to = Destination { dir: "out".into(), exact: None };
     let disk = std::cell::RefCell::new(before.iter().map(|(p, b)| (p.to_string(), b.to_vec())).collect::<Vec<_>>());
@@ -1990,6 +1993,55 @@ fn on_a_case_sensitive_disk_names_that_differ_only_in_case_stay_two_files() {
             }
         }
     }
+}
+
+/// A name with an accent comes composed (`é`, U+00E9) or decomposed (`e` and U+0301): names read from macOS often are
+/// decomposed, typed titles composed. On a disk that doesn't tell the two forms apart (APFS, HFS+), two photos of one
+/// batch whose names differ only so are one file: the second gets a number whatever the policy, as for the same name.
+/// Also when the folder already holds the file from an earlier export.
+#[test]
+fn photos_of_one_batch_whose_names_differ_only_in_unicode_form_never_replace_or_skip_each_other() {
+    for (first, second) in [("Caf\u{e9}.jpg", "Cafe\u{301}.jpg"), ("\u{d55c}\u{ac15}.jpg", "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1161}\u{11bc}.jpg")] {
+        for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
+            let at = format!("out/{first}");
+            for before in [&[][..], &[(at.as_str(), &b"old"[..])][..]] {
+                // (Skip keeps the file that was there, and the second photo's name in another form is that file)
+                if conflict == Conflict::Skip && !before.is_empty() {
+                    continue;
+                }
+                let (disk, missed) = export_on_disk(true, before, &[(first, b"one"), (second, b"two")], conflict);
+                let ours = disk.iter().filter(|(_, b)| b.as_slice() != b"old").count();
+                assert!(!missed, "{first:?} {conflict:?} {before:?}: {disk:?}");
+                assert_eq!(ours, 2, "{first:?} {conflict:?} {before:?}: both photos are on disk: {disk:?}");
+            }
+        }
+    }
+}
+
+/// On a disk that tells Unicode forms apart (most Linux file systems, NTFS), a composed and a decomposed `Café.jpg`
+/// are two files: no photo gets a number, and one already in the folder is still overwritten (Overwrite) or kept
+/// (Skip).
+#[test]
+fn on_a_disk_that_tells_unicode_forms_apart_composed_and_decomposed_names_stay_two_files() {
+    let (first, second) = ("Caf\u{e9}.jpg", "Cafe\u{301}.jpg");
+    let at = |n: &str| format!("out/{n}");
+    for conflict in [Conflict::Overwrite, Conflict::Skip] {
+        for before in [&[][..], &[(at(second).as_str(), &b"old"[..])][..]] {
+            let (disk, _) = export_on_disk(false, before, &[(first, b"one"), (second, b"two")], conflict);
+            let kept = if conflict == Conflict::Skip && !before.is_empty() { b"old".to_vec() } else { b"two".to_vec() };
+            let mut want = vec![(at(first), b"one".to_vec()), (at(second), kept)];
+            want.sort();
+            assert_eq!(disk, want, "{conflict:?} {before:?}");
+        }
+    }
+}
+
+/// The same on the disk the tests run on: a composed and a decomposed `Café.jpg` exported twice with Overwrite keep
+/// both photos, in two files (APFS on macOS takes the names for one file: fails without the batch telling them
+/// apart; a Linux disk that tells them apart: passes either way).
+#[test]
+fn names_that_differ_only_in_unicode_form_keep_both_photos_on_the_real_disk() {
+    names_keep_both_photos_on_the_real_disk("unicode-form", "Caf\u{e9}.jpg", "Cafe\u{301}.jpg");
 }
 
 /// The same on the disk the tests run on, whichever kind it is (APFS on macOS doesn't tell case apart, most Linux

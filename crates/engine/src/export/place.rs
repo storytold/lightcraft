@@ -35,7 +35,8 @@ pub struct Disk<'a> {
     /// Whether a path is taken.
     pub exists: &'a dyn Fn(&str) -> bool,
     /// Whether two existing paths are one file: on a disk that doesn't tell letter case apart,
-    /// `sunset.jpg` is the `Sunset.jpg` written before.
+    /// `sunset.jpg` is the `Sunset.jpg` written before; on one that doesn't tell Unicode forms
+    /// apart (APFS, HFS+), a decomposed `Café.jpg` is the composed one.
     pub same_file: &'a dyn Fn(&str, &str) -> bool,
 }
 
@@ -88,7 +89,8 @@ pub(super) struct Placer<'a> {
     to: &'a Destination,
     pub(super) single: bool,
     taken: std::collections::HashSet<String>,
-    /// [`Placer::taken`] by [`case_key`]: the batch's files a name in another case may be.
+    /// [`Placer::taken`] by [`fold_key`]: the batch's files a name in another case or Unicode
+    /// form may be.
     taken_folded: std::collections::HashMap<String, Vec<String>>,
     pub(super) out: Vec<serde_json::Value>,
     write: &'a mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
@@ -96,13 +98,17 @@ pub(super) struct Placer<'a> {
     stop_on_error: bool,
 }
 
-/// `path` in one case, so names that differ only in letter case share it (`Sunset.jpg`,
-/// `sunset.jpg`). Upper case: lower case tells the Greek final sigma apart (`Φως`, `ΦΩΣ` → `φως`,
-/// `φωσ`). Lower case first: some letters are upper case already and still fold to another one,
-/// as a disk folds them (the Kelvin sign `K` and `k`, `ϴ` and `θ`, `ẞ` and `ß`). Wider than a
-/// disk's own folding, which only costs a [`Disk::same_file`] question.
-fn case_key(path: &str) -> String {
-    path.to_lowercase().to_uppercase()
+/// `path` in one case and one Unicode form, so names that differ only in letter case
+/// (`Sunset.jpg`, `sunset.jpg`) or in how their accents are encoded (`Café.jpg` with a composed
+/// `é` or with `e` and a combining accent, as names from macOS and from typed text can be) share
+/// it. Upper case: lower case tells the Greek final sigma apart (`Φως`, `ΦΩΣ` → `φως`, `φωσ`).
+/// Lower case first: some letters are upper case already and still fold to another one, as a
+/// disk folds them (`ϴ` and `θ`, `ẞ` and `ß`). Decomposed before the case change, so canonically
+/// equivalent names give one key. Wider than a disk's own folding, which only costs a
+/// [`Disk::same_file`] question.
+fn fold_key(path: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    path.nfd().collect::<String>().to_lowercase().to_uppercase().nfd().collect()
 }
 
 fn join_path(a: &str, b: &str) -> String {
@@ -277,10 +283,10 @@ impl<'a> Placer<'a> {
             None => {
                 let path = join_path(dir, &e.file_name);
                 let (taken, folded, same_file) = (&self.taken, &self.taken_folded, self.disk.same_file);
-                // a name in another case is the batch's own file where the disk says it is that file
-                // (a disk that doesn't tell letter case apart); elsewhere it is another file
+                // a name in another case or Unicode form is the batch's own file where the disk says
+                // it is that file (a disk that doesn't tell them apart); elsewhere it is another file
                 let in_batch = |main: &str| {
-                    group(main).iter().any(|p| taken.contains(p) || folded.get(&case_key(p)).is_some_and(|ours| ours.iter().any(|f| same_file(f, p))))
+                    group(main).iter().any(|p| taken.contains(p) || folded.get(&fold_key(p)).is_some_and(|ours| ours.iter().any(|f| same_file(f, p))))
                 };
                 let on_disk = |main: &str| group(main).iter().any(|p| exists(p));
                 // a name an earlier photo of this batch took gets a number whatever the policy
@@ -322,7 +328,7 @@ impl<'a> Placer<'a> {
         match written {
             Ok((path, files, sidecars)) => {
                 for f in &files {
-                    self.taken_folded.entry(case_key(f)).or_default().push(f.clone());
+                    self.taken_folded.entry(fold_key(f)).or_default().push(f.clone());
                 }
                 self.taken.extend(files);
                 let mut entry = json!({"path": path, "width": e.width, "height": e.height, "bytes": e.bytes.len(), "sidecars": sidecars});

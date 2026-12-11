@@ -7,8 +7,9 @@ use super::prepare::{Destination, Exported, PreparedExport};
 /// policy applies to a file and its sidecars as one: with Unique both get the same free name, with
 /// Skip the photo is skipped when either is taken. Two photos of the batch with the same name both
 /// get written, the later one numbered, whatever the policy: Overwrite and Skip are for files that
-/// were already there. So are two names that differ only in letter case where `disk` says they
-/// are one file (`Sunset.jpg` and `sunset.jpg` on a disk that doesn't tell case apart). A
+/// were already there. So are two names that differ only in letter case or Unicode form where
+/// `disk` says they are one file (`Sunset.jpg` and `sunset.jpg` on a disk that doesn't tell case
+/// apart, a composed and a decomposed `Café.jpg` on APFS). A
 /// path that is a catalogued original (or its sidecar) is refused whatever the policy.
 /// `progress(done, next file)` is called before each photo; returning false cancels the rest.
 /// Returns one JSON object per photo: `{path, width, height, bytes, sidecars}`,
