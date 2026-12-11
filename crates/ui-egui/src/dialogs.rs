@@ -266,6 +266,8 @@ fn dialog_width(dlg: &Dialog) -> f32 {
         Dialog::LightroomCatalog { .. } => 440.0,
         Dialog::LightroomDestination { .. } => 480.0,
         Dialog::Welcome { .. } => 460.0,
+        // release notes are running text: at the 380 default every note wraps into a tall, thin column (#4382)
+        Dialog::WhatsNew => 560.0,
         Dialog::LensDatabase { .. } => 440.0,
         Dialog::ManageEffects { .. } => 560.0,
         // Keep Export wide for the sliders, watermark preview and folder path even with compact dropdowns.
