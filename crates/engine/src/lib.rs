@@ -475,6 +475,14 @@ pub struct Session {
     /// Of [`Session::gps_edited`], the photos whose GPS change isn't on disk yet: left out of
     /// `prefs.json` until it is ([`Session::own_gps`]).
     pub(crate) gps_unconfirmed: std::collections::HashSet<PhotoId>,
+    /// Photos whose capture time was edited by a command in this library (Edit Capture Time): as
+    /// [`Session::gps_edited`] for the position, their sidecars take LightCraft's capture time as
+    /// it is ([`sidecar::CAPTURED_OWNED`]), so an edit undone back to no capture time is removed
+    /// from the sidecar too. Kept with the library's preferences (`prefs.json` `capturedOwned`).
+    pub captured_edited: std::collections::HashSet<PhotoId>,
+    /// Of [`Session::captured_edited`], the photos whose change isn't on disk yet
+    /// ([`Session::own_captured`]).
+    pub(crate) captured_unconfirmed: std::collections::HashSet<PhotoId>,
     /// Auto import: files seen in the watched folder and their size then (a file is imported once
     /// its size held between two scans).
     pub auto_import_seen: std::collections::HashMap<String, u64>,
@@ -491,6 +499,11 @@ pub struct Session {
     /// The last Synchronize Folder scan, which `folder.synchronize` acts on while it is current
     /// (see [`Session::take_folder_changes`]).
     pub folder_changes: Option<sync::FolderChanges>,
+    /// For each photo, how many times a change that went through the undo history (an edit, an undo or a redo) altered
+    /// its detector-made regions ([`cmd::face_detect::detector_made`]); photos never so changed are absent. Background
+    /// detection is not one of them. A saved folder scan ignores a photo's detector-made regions only while its count
+    /// stays as it was when the scan began.
+    pub(crate) detector_region_edits: std::collections::HashMap<PhotoId, u64>,
     /// Background tasks in flight (imports, exports, preview builds…), for the activity stack and
     /// `activity.list` / `activity.cancel`.
     pub activity: activity::Activity,
@@ -651,6 +664,8 @@ impl Session {
             target_album: None,
             gps_edited: Default::default(),
             gps_unconfirmed: Default::default(),
+            captured_edited: Default::default(),
+            captured_unconfirmed: Default::default(),
             auto_import_seen: Default::default(),
             keyword_sets: Vec::new(),
             keyword_set: None,
@@ -658,6 +673,7 @@ impl Session {
             before: Default::default(),
             import_probes: Default::default(),
             folder_changes: None,
+            detector_region_edits: Default::default(),
             activity: Default::default(),
             preview_build: None,
             prep: Default::default(),
@@ -875,12 +891,18 @@ impl Session {
         let mut denoise_changed = Vec::new();
         // photos whose file was replaced: the faces made from the old pixels go too (issue #1524)
         let mut replaced = Vec::new();
+        // whether a photo's detector-made regions are replaced by different ones (they are not compared again after the apply)
+        let mut detector_regions_changed = Vec::new();
         let mut pending = vec![&op];
         while let Some(op) = pending.pop() {
             match op {
-                Op::SetContent { id, .. } => {
+                Op::SetContent { id, content_hash, .. } => {
                     invalidated.push(*id);
-                    replaced.push(*id);
+                    // the same bytes on record (Convert to DNG keeps the raw's hash and records the DNG's size): the faces
+                    // made from them stay, and the photo isn't searched again
+                    if content_hash.is_none() || self.catalog.photo(*id).is_none_or(|p| p.content_hash != *content_hash) {
+                        replaced.push(*id);
+                    }
                 }
                 Op::SetDevelop { id, settings, .. }
                     if self.catalog.photo(*id).is_some_and(|p| p.develop.enhance.denoise_model != settings.enhance.denoise_model) =>
@@ -889,6 +911,16 @@ impl Session {
                 }
                 Op::SetFile { id, .. } | Op::Relink { id, .. } | Op::RemovePhoto { id } => invalidated.push(*id),
                 Op::AddPhoto { photo } => invalidated.push(photo.id),
+                Op::SetMeta { id, meta } => {
+                    use cmd::face_detect::detector_made;
+                    if self
+                        .catalog
+                        .photo(*id)
+                        .is_some_and(|p| !p.meta.regions.iter().filter(|r| detector_made(r)).eq(meta.regions.iter().filter(|r| detector_made(r))))
+                    {
+                        detector_regions_changed.push(*id);
+                    }
+                }
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
             }
@@ -897,6 +929,9 @@ impl Session {
         let applied = apply(&mut self.catalog, op);
         if applied.is_err() && !matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
             return applied.map_err(Into::into);
+        }
+        for id in detector_regions_changed {
+            *self.detector_region_edits.entry(id).or_default() += 1;
         }
         for id in denoise_changed {
             self.denoise_photo_changed(id);

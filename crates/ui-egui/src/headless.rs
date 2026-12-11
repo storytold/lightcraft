@@ -218,6 +218,8 @@ impl HeadlessView {
         fn flat(shape: &egui::epaint::Shape, out: &mut Vec<egui::epaint::Shape>) {
             match shape {
                 egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|shape| flat(shape, out)),
+                // a settled framework view's replayed paint
+                egui::epaint::Shape::PaintChunk(chunk) => chunk.iter().for_each(|clipped| flat(&clipped.shape, out)),
                 other => out.push(other.clone()),
             }
         }
@@ -231,6 +233,7 @@ impl HeadlessView {
             match shape {
                 egui::epaint::Shape::Text(shape) => out.push(shape.galley.job.text.clone()),
                 egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+                egui::epaint::Shape::PaintChunk(chunk) => chunk.iter().for_each(|clipped| texts(&clipped.shape, out)),
                 _ => {}
             }
         }
@@ -417,6 +420,7 @@ impl Headless {
     /// queued input)?
     pub fn busy(&self) -> bool {
         self.app.renderer.in_flight() > 0
+            || self.app.renderer.measuring_scopes()
             || crate::panels::left::fs_cached_running(&self.view.ctx) > 0
             || self.app.caches.album_recount_running()
             || self.app.merge.busy()
