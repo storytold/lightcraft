@@ -13,9 +13,84 @@ struct Meta<'a> {
     node: &'a FolderNode,
     open_id: egui::Id,
     open: bool,
+    parents: FolderParents<'a>,
+}
+
+/// A folder that only leads on: it holds none of the library's photos itself, says nothing of
+/// its own (no colour label) and has one folder inside it (`Users` → `me`).
+fn only_leads_on(n: &FolderNode) -> bool {
+    !n.volume && n.own == 0 && n.children.len() == 1 && n.label.is_none()
+}
+
+/// Whether the grid shows the folder at `path` (the Local / library folder source).
+fn shown_folder(app: &LightcraftApp, path: &str) -> bool {
+    app.session.source == LibrarySource::LibraryFolder && app.session.library_folder.as_deref().is_some_and(|f| same_folder(f, path))
+}
+
+/// Where a folder stands in the Folders tree, for Show Parent Folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FolderPlace {
+    /// On the way from its disk to the library's first folder there, with nothing drawn above
+    /// it: passed over unless asked for.
+    Leading,
+    /// Such a folder too, but below one that is drawn (named here: asked for, or what the grid
+    /// shows): it has its row for as long as that one has.
+    Below(String),
+    /// A disk, or a folder that holds photos, branches or carries a label, or one below such a folder.
+    Listed,
+}
+
+/// The node of the folder spelled `key` ([`lightcraft_catalog::query::folder_key`]) and where it
+/// stands, as [`folder_rows`] draws it; `None` when the library has no photo in or below such a
+/// folder.
+pub(crate) fn folder_place<'a>(app: &LightcraftApp, tree: &'a [FolderNode], key: &str) -> Option<(&'a FolderNode, FolderPlace)> {
+    fn find<'a>(
+        app: &LightcraftApp,
+        nodes: &'a [FolderNode],
+        key: &str,
+        leading: bool,
+        below: Option<&'a FolderNode>,
+    ) -> Option<(&'a FolderNode, FolderPlace)> {
+        for n in nodes {
+            let leads = leading && only_leads_on(n);
+            let own = lightcraft_catalog::query::folder_key(&n.path);
+            if own == key {
+                let place = match (leads, below) {
+                    (false, _) => FolderPlace::Listed,
+                    (true, Some(above)) => FolderPlace::Below(above.path.clone()),
+                    (true, None) => FolderPlace::Leading,
+                };
+                return Some((n, place));
+            }
+            // (the tree is at most `folders::MAX_DEPTH` deep)
+            if lightcraft_catalog::query::folder_within(key, &n.path) {
+                // a folder on the way that is drawn brings every one below it with it
+                let drawn = leads && (app.ui.folder_parents.contains(&own) || shown_folder(app, &n.path));
+                let below = below.or(drawn.then_some(n));
+                if let Some(found) = find(app, &n.children, key, n.volume || leads, below) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    find(app, tree, key, false, None)
+}
+
+/// Where the rows [`flatten`] adds stand: `leading`, they are reached from their disk through
+/// folders that are passed over, so one that only leads on itself is passed over too (its row
+/// is left out and what it leads to takes its place) unless it was asked for (Show Parent
+/// Folder) or is what the grid shows. Below a row that is drawn, every folder is a row: the tree
+/// never shows a folder inside one it is not directly in. `passed`: the folder passed over just
+/// above these rows, if any.
+#[derive(Clone, Copy)]
+struct Way<'a> {
+    leading: bool,
+    passed: Option<&'a FolderNode>,
 }
 
 /// The rows of `nodes` and, for the open ones, of the folders inside them.
+#[allow(clippy::too_many_arguments)]
 fn flatten<'a>(
     app: &LightcraftApp,
     ui: &egui::Ui,
@@ -24,12 +99,20 @@ fn flatten<'a>(
     rows: &mut Vec<SideRow>,
     meta: &mut HashMap<String, Meta<'a>>,
     above: Option<Said>,
+    way: Way<'a>,
 ) {
     for n in nodes {
         let key = lightcraft_catalog::query::folder_key(&n.path);
+        let on_the_way = way.leading && only_leads_on(n);
+        let asked_for = on_the_way && app.ui.folder_parents.contains(&key);
+        if on_the_way && !asked_for && !shown_folder(app, &n.path) {
+            // (the tree is at most `folders::MAX_DEPTH` deep)
+            flatten(app, ui, &n.children, depth, rows, meta, above, Way { leading: true, passed: Some(n) });
+            continue;
+        }
         let open_id = egui::Id::unique(("libfolder-open", key));
         // a disk starts open, and so does a folder that holds nothing itself and leads to one
-        // folder (`Users` → `me`): the first row where the library branches is what you look for
+        // folder (`2026` → `05`): the first row where the library branches is what you look for
         let leads_on = n.own == 0 && n.children.len() == 1;
         let open = tree_open(ui, open_id, n.volume || leads_on, above);
         // what an Alt-click on this row's triangle said of the folders inside it
@@ -53,9 +136,9 @@ fn flatten<'a>(
             row = row.group(open, format!("libraryFolderToggle:{}", n.path));
         }
         rows.push(row);
-        meta.insert(id, Meta { node: n, open_id, open });
+        meta.insert(id, Meta { node: n, open_id, open, parents: FolderParents { above: way.passed, asked_for } });
         if open && !n.children.is_empty() && depth < MAX_DEPTH {
-            flatten(app, ui, &n.children, depth + 1, rows, meta, inside);
+            flatten(app, ui, &n.children, depth + 1, rows, meta, inside, Way { leading: n.volume, passed: None });
         }
     }
 }
@@ -63,15 +146,8 @@ fn flatten<'a>(
 pub(super) fn folder_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[FolderNode]) {
     let mut rows = Vec::new();
     let mut meta = HashMap::new();
-    flatten(app, ui, nodes, 0, &mut rows, &mut meta, None);
-    let selected = meta
-        .iter()
-        .find(|(_, m)| {
-            m.node.selectable
-                && app.session.source == LibrarySource::LibraryFolder
-                && app.session.library_folder.as_deref().is_some_and(|f| same_folder(f, &m.node.path))
-        })
-        .map(|(key, _)| key.clone());
+    flatten(app, ui, nodes, 0, &mut rows, &mut meta, None, Way { leading: false, passed: None });
+    let selected = meta.iter().find(|(_, m)| m.node.selectable && shown_folder(app, &m.node.path)).map(|(key, _)| key.clone());
     let spec = SideSpec::new("folders", crate::i18n::tr("Folders"), app.ui.show_counts).selected(selected.as_deref());
     let out = side_list(ui, spec, rows);
     let mut request = None;
@@ -110,9 +186,52 @@ pub(super) fn folder_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[F
     }
     host_menu(ui, "folders", crate::i18n::tr("Folder"), out.response.as_ref(), request, |ui, key| {
         if let Some(m) = meta.get(key) {
-            row_menu(app, ui, m.node);
+            row_menu(app, ui, m.node, m.parents);
         }
     });
+}
+
+/// What a Folders row's menu offers about the folders that only lead to it.
+#[derive(Clone, Copy)]
+struct FolderParents<'a> {
+    /// The folder passed over just above the row: Show Parent Folder lists it.
+    above: Option<&'a FolderNode>,
+    /// The row is itself such a folder, the topmost listed because it was asked for: Hide This
+    /// Parent.
+    asked_for: bool,
+}
+
+/// Show Parent Folder / Hide This Parent of a Folders row (`view.folderParent`; widgets
+/// `folderShowParent`, `folderHideParent`): neither when the row has no folder passed over above
+/// it and was not asked for itself. Returns whether an item was drawn.
+fn folder_parent_items(app: &mut LightcraftApp, ui: &mut egui::Ui, n: &FolderNode, parents: FolderParents) -> bool {
+    let mut run = None;
+    if let Some(above) = parents.above {
+        let tip = crate::i18n::tr_format!("Lists “{name}”, the folder this one is in", name = above.name);
+        if entry("folder", crate::i18n::tr("Show Parent Folder")).widget("folderShowParent").tip(&tip).show(ui) {
+            run = Some(json!({"path": above.path, "show": true}));
+        }
+    }
+    if parents.asked_for {
+        // what the grid shows keeps its row whatever is asked: say so instead of doing nothing
+        let shown = shown_folder(app, &n.path);
+        let tip = if shown {
+            crate::i18n::tr("This folder stays listed while the grid shows its photos")
+        } else {
+            crate::i18n::tr("Hides this row. Nothing on disk or in the library changes")
+        };
+        if entry("folder", crate::i18n::tr("Hide This Parent")).enabled(!shown).widget("folderHideParent").tip(tip).show(ui) {
+            run = Some(json!({"path": n.path, "show": false}));
+        }
+    }
+    if let Some(params) = run
+        && let Err(e) = app.run("view.folderParent", params)
+    {
+        // a refusal (all 256 entries taken by folders that still lead on, or the folder left the
+        // library meanwhile) says why
+        app.toast(ui.ctx(), e);
+    }
+    parents.above.is_some() || parents.asked_for
 }
 
 // "Folders" (drawn in `show`): where on disk the library's photos were imported from, with photo counts (see
@@ -312,9 +431,9 @@ fn move_photos_here(app: &mut LightcraftApp, ctx: &egui::Context, ids: Option<&[
 }
 
 /// The context menu of a Folders row: a folder's own, a disk's (remove it).
-fn row_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, n: &FolderNode) {
+fn row_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, n: &FolderNode, parents: FolderParents) {
     if !n.volume {
-        folder_menu_for_library(app, ui, n);
+        folder_menu_for_library(app, ui, n, parents);
         return;
     }
     folder_label_menu(app, ui, n);
@@ -441,7 +560,7 @@ fn folder_label_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, n: &FolderNode)
 
 /// The context menu of a folder row: the folder's disk actions (the same as Local's, photos
 /// follow) and taking its photos out of the library.
-fn folder_menu_for_library(app: &mut LightcraftApp, ui: &mut egui::Ui, n: &FolderNode) {
+fn folder_menu_for_library(app: &mut LightcraftApp, ui: &mut egui::Ui, n: &FolderNode, parents: FolderParents) {
     let path = n.path.as_str();
     let name = std::path::Path::new(path).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
     // what dialogs call it: the last two names, so same-named folders are told apart
@@ -480,6 +599,9 @@ fn folder_menu_for_library(app: &mut LightcraftApp, ui: &mut egui::Ui, n: &Folde
     locate_missing_item(app, ui, n);
     synchronize_item(app, ui, n, &label);
     rule(ui);
+    if folder_parent_items(app, ui, n, parents) {
+        rule(ui);
+    }
     if entry("folder", crate::i18n::tr("Remove from Library…"))
         .tip(crate::i18n::tr("Moves the photos imported from this folder to Recently Deleted; no file is touched"))
         .show(ui)

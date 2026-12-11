@@ -16,8 +16,8 @@ pub use settings::{
 };
 pub use view::{
     BRIEF_INFO_SECS, BeforeAfter, BriefInfo, CLICK_ZOOMS, CropOverlay, FOCUS_KEYWORDS_PASSES, InfoOverlay, KeywordingView, LEFT_WIDTH, LayoutImage,
-    LightsOut, LoupeInfo, LoupeInfoField, MAX_ZOOM, MIN_PHOTO_WIDTH, PanelWidth, RIGHT_WIDTH, RightPanel, THUMB_SIZE_MAX, THUMB_SIZE_MIN,
-    THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom,
+    LightsOut, LoupeInfo, LoupeInfoField, MAX_FOLDER_PARENTS, MAX_ZOOM, MIN_PHOTO_WIDTH, PanelWidth, RIGHT_WIDTH, RightPanel, THUMB_SIZE_MAX,
+    THUMB_SIZE_MIN, THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom,
 };
 
 /// A scope the Edit panel can show under its histogram ([`crate::panels::scopes`]). Several can be on at
@@ -431,6 +431,10 @@ pub struct UiState {
     pub face_boxes: bool,
     /// The left sidebar's sections: their order, which are hidden and which are folded shut.
     pub sidebar: crate::sidebar::SidebarLayout,
+    /// Folders (as [`lightcraft_catalog::query::folder_key`] spells them) that only lead from a
+    /// disk to the library's first folder and were asked for with Show Parent Folder: the
+    /// sidebar's Folders lists them, where it otherwise passes them over.
+    pub folder_parents: std::collections::BTreeSet<String>,
     /// What settings files said before [`UiState::sidebar`]: the ids of the folded sections. Read
     /// so they stay folded ([`UiState::sanitized`] moves them over), never written.
     #[serde(skip_serializing)]
@@ -894,6 +898,7 @@ impl Default for UiState {
             show_counts: true,
             face_boxes: true,
             sidebar: Default::default(),
+            folder_parents: Default::default(),
             collapsed_sidebar: Vec::new(),
             name_edit: None,
             person_page: None,
@@ -1106,6 +1111,16 @@ impl UiState {
             self.open_flyouts.push(id.to_string());
         }
     }
+    /// Spell every entry of [`UiState::folder_parents`] as `folder_key` does, the one name Show and
+    /// Hide look folders up by (a file or a `ui.set` that spells a folder another way, with
+    /// backslashes, a capital drive letter or a trailing separator, still finds its row, and two
+    /// spellings are one entry), and keep the list within [`MAX_FOLDER_PARENTS`].
+    pub fn normalize_folder_parents(&mut self) {
+        self.folder_parents = std::mem::take(&mut self.folder_parents).iter().map(|p| lightcraft_catalog::query::folder_key(p)).collect();
+        while self.folder_parents.len() > MAX_FOLDER_PARENTS {
+            self.folder_parents.pop_last();
+        }
+    }
     /// `ui.set`'s older `scope` key (what scripts from before several scopes send), given in the params `p`: the scope it
     /// names is the only one on and in front, `null` turns every scope off. Giving it with `scopes` is an error.
     pub(crate) fn fold_legacy_scope_key(&mut self, p: &serde_json::Value) -> Result<(), String> {
@@ -1133,6 +1148,7 @@ impl UiState {
         // (a settings file from before Density has none: the default fills it in)
         self.brush_density = if self.brush_density.is_finite() { self.brush_density.clamp(1.0, 100.0) } else { 100.0 };
         self.sidebar.adopt_collapsed(&std::mem::take(&mut self.collapsed_sidebar));
+        self.normalize_folder_parents();
         self.dialog = None;
         self.fullscreen = false;
         self.show_clipping = false;
