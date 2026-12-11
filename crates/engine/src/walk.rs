@@ -819,6 +819,10 @@ pub fn files_in_parallel(
             let mut linked_dirs: Vec<PathBuf> = Vec::new();
             let mut tripped = false;
             for e in entries.into_iter().flatten() {
+                // (`keep` may read the file: a cancel stops it within a folder, not after it)
+                if cancel.load(Relaxed) {
+                    break 'walk;
+                }
                 if counted >= limits.max_entries {
                     tripped = true;
                     break;
@@ -1083,6 +1087,27 @@ mod tests {
         assert!(truncated);
         let cancelled = std::sync::atomic::AtomicBool::new(true);
         assert!(!files_in_parallel(&root, Limits::default(), 4, keep, &cancelled, |_| panic!("nothing is listed once cancelled")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Given a folder of many files, when the walk is cancelled from `keep` on the first file, then
+    /// `keep` is asked about no other file of that folder and nothing is handed over.
+    #[test]
+    fn a_cancel_stops_keep_within_a_folder() {
+        let root = tmp("parallel-cancel-in-folder");
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..50 {
+            std::fs::write(root.join(format!("{i:02}.jpg")), b"x").unwrap();
+        }
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let keep = |_: &Path| {
+            asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            true
+        };
+        files_in_parallel(&root, Limits::default(), 2, keep, &cancel, |_| panic!("nothing is handed over once cancelled"));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 1, "one file asked about, not the folder's 50");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1787,8 +1812,9 @@ mod tests {
         ((walked, noted), by_workers)
     }
 
-    /// A tree with wide and deep parts, hidden entries, a skipped folder, links to folders (twice
-    /// to one, one up the tree) and to a file, and a folder that cannot be read.
+    /// A tree with wide and deep parts, hidden entries, a library whose data folder is kept out
+    /// (and a link into it), links to folders (twice to one, one up the tree) and to a file, and a
+    /// folder that cannot be read.
     fn tree(tag: &str) -> (PathBuf, PathBuf) {
         let d = tmp(tag);
         for i in 0..40 {
@@ -1812,6 +1838,8 @@ mod tests {
         std::fs::write(d.join(".hidden/in/h.jpg"), b"x").unwrap();
         std::fs::create_dir_all(d.join("lib/x")).unwrap();
         std::fs::write(d.join("lib/x/l.jpg"), b"x").unwrap();
+        std::fs::create_dir_all(d.join("lib/thumbs")).unwrap();
+        std::fs::write(d.join("lib/thumbs/x.jpg"), b"x").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
@@ -1821,6 +1849,8 @@ mod tests {
             symlink(d.join("deep/l0"), d.join("w39/to-deep")).unwrap();
             symlink(d.join("w01/top.jpg"), d.join("w39/file-link.jpg")).unwrap();
             symlink(d.join("nowhere"), d.join("w39/dangling")).unwrap();
+            symlink(d.join("lib/thumbs"), d.join("w39/to-thumbs")).unwrap();
+            symlink(d.join("lib/thumbs/x.jpg"), d.join("w39/thumb-link.jpg")).unwrap();
         }
         (d.clone(), d.join("lib"))
     }
@@ -1835,6 +1865,9 @@ mod tests {
         let (oracle, by_workers) = seen(&d, Some(&lib), Limits::default(), 0);
         assert_eq!(by_workers, 0);
         assert!(oracle.0.files.len() > 400 && !oracle.0.truncated, "{}", oracle.0.files.len());
+        // (the library's data folder is kept out, also through a link to it or to a file in it)
+        assert!(oracle.0.files.iter().all(|f| !f.ends_with("thumbs/x.jpg") && !f.ends_with("thumb-link.jpg")), "{:?}", oracle.0.files);
+        assert!(oracle.0.files.iter().any(|f| f.ends_with("lib/x/l.jpg")), "the library's own photo folder is walked");
         let all = oracle.0.entries;
         let mut limits = vec![Limits::default()];
         limits.extend([1, 2, 3, 5, 11, 12, 13].map(|max_depth| Limits { max_depth, max_entries: MAX_ENTRIES }));
@@ -2018,6 +2051,8 @@ mod tests {
             max_entries: 10,
         };
         let listed = std::thread::scope(|scope| {
+            // (a failed assert below still stops the paused reader, so the scope ends)
+            let _halt = Halt(&shared);
             let reader = scope.spawn(|| read_ahead(&shared, cfg));
             let t0 = std::time::Instant::now();
             while shared.lock().read_by_workers < 10 {
