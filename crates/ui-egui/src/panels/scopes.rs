@@ -109,12 +109,20 @@ pub(crate) fn request_frame(app: &mut LightcraftApp, ui: &egui::Ui, id: PhotoId)
 }
 
 /// Draw the scopes for photo `id`: nothing when none is on, the plot of the one that is on, and with several a strip
-/// of tabs (in the order they were turned on) over the plot of the one in front.
+/// of tabs (in the order they were turned on) over the plot of the one in front. A polite live region says which one
+/// is in front.
 pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let Some(front) = app.ui.scopes.front() else { return };
     if app.ui.scopes.on().len() > 1 {
         tabs(app, ui, front);
     }
+    // a tab may have brought another scope forward in this pass
+    let Some(front) = app.ui.scopes.front() else { return };
+    // what a screen reader says when another scope comes forward, also when hiding one leaves a single scope: a polite
+    // live region whose text is the scope in front
+    let says = ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover());
+    says.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, crate::i18n::tr(row_of(front).front_message)));
+    crate::widgets::announce_live(&says);
     match front {
         Scope::Vectorscope => vectorscope::show(app, ui, id),
         Scope::Waveform => waveform::show(app, ui, id),
@@ -150,10 +158,6 @@ fn tabs(app: &mut LightcraftApp, ui: &mut egui::Ui, front: Scope) {
     let out = framed.inner;
     let card = framed.response.rect;
     ui.painter().line_segment([card.left_top(), card.right_top()], egui::Stroke::new(1.0, t.divider));
-    // what a screen reader says when another scope comes forward: a polite live region whose text is the scope in front
-    let says = ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover());
-    says.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, crate::i18n::tr(row_of(front).front_message)));
-    crate::widgets::announce_live(&says);
     // SDK measurement renders the strip too: it may neither publish invisible automation targets nor run a command
     if !crate::panels::detail::host::live(ui) {
         return;

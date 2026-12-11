@@ -197,7 +197,8 @@ fn the_tabs_work_from_the_keyboard_and_do_not_trap_the_focus() {
     assert_eq!(h.app.ui.scopes.front(), Some(scope_of(&first)), "leaving changes nothing");
 }
 
-/// A screen reader hears which scope came forward, in a polite live region, and a click on a tab does what the command does.
+/// A screen reader hears which scope came forward, in a polite live region, also when hiding one leaves a single scope;
+/// and a click on a tab does what the command does.
 #[test]
 fn bringing_a_tab_forward_is_announced() {
     let mut h = edit_panel();
@@ -223,6 +224,12 @@ fn bringing_a_tab_forward_is_announced() {
     let tabs = tab_nodes(&h);
     assert_eq!(tabs.iter().filter(|t| t.1 == Some(true)).count(), 1, "one tab is selected: {tabs:?}");
     assert!(tabs.iter().any(|t| t.1 == Some(true) && t.0.starts_with("Vectorscope")), "the front one: {tabs:?}");
+    run(&mut h, "view.vectorscope", json!({"show": false}));
+    settled(&mut h);
+    assert_eq!(h.app.ui.scopes.front(), Some(Scope::Waveform), "hiding the front one brings the other forward");
+    assert!(tab_nodes(&h).is_empty(), "one scope left: no tabs");
+    let last = says(&h);
+    assert!(last.as_deref().is_some_and(|l| l.starts_with("Waveform")), "the scope that came forward is announced with no tab strip: {last:?}");
 }
 
 /// A scope that is off cannot be brought forward, and neither can an unknown one: an error, nothing changed.
