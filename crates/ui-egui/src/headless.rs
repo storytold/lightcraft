@@ -433,12 +433,13 @@ impl Headless {
         }
     }
 
-    /// Is anything still in progress (renders, file-system checks the sidebar waits for, the albums' counts,
-    /// queued input)?
+    /// Is anything still in progress (renders, file-system checks the sidebar waits for, a count
+    /// of the library, the albums' counts, queued input)?
     pub fn busy(&self) -> bool {
         self.app.renderer.in_flight() > 0
             || self.app.renderer.measuring_scopes()
             || crate::panels::left::fs_cached_running(&self.view.ctx) > 0
+            || self.app.caches.library.busy()
             || self.app.caches.album_recount_running()
             || self.app.merge.busy()
             || self.app.scan.is_some()

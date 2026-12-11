@@ -137,7 +137,7 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     const COUNT: ColumnKey = ColumnKey::new("by-date-count");
     // tells this list's row height from the sidebar's other lists
     const SALT: &str = "by-date";
-    let groups = app.caches.date_groups(&app.session.catalog);
+    let groups = app.caches.date_groups(&app.session.catalog, app.session.library_generation());
     let all = DateItems::from_groups(ui, groups.as_ref());
     if all.shown.is_empty() {
         return;

@@ -47,7 +47,7 @@ pub(crate) fn reveal(app: &mut LightcraftApp, ctx: &egui::Context, id: &str) -> 
     if app.ui.right != crate::state::RightPanel::Keywords || app.ui.section_folded("keywordList") {
         return Err("ui.revealWidget: the Keyword List isn't shown (ui.set {\"right\": \"keywords\"}, and its title unfolded)".into());
     }
-    let flat = app.caches.keyword_flat(&app.session.catalog);
+    let flat = app.caches.keyword_flat(&app.session.catalog, app.session.library_generation());
     let Some(place) = flat.place(path) else { return Err(format!("ui.revealWidget: there is no keyword `{path}`")) };
     let filter: String = ctx.data(|d| d.get_temp(egui::Id::unique(FILTER))).unwrap_or_default();
     if filter.trim().is_empty() {
@@ -60,7 +60,7 @@ pub(crate) fn reveal(app: &mut LightcraftApp, ctx: &egui::Context, id: &str) -> 
             }
         }
     } else {
-        let (_, rows) = app.caches.keyword_rows(&app.session.catalog, &filter, &app.ui.keyword_list_open);
+        let (_, rows) = app.caches.keyword_rows(&app.session.catalog, app.session.library_generation(), &filter, &app.ui.keyword_list_open);
         if rows.binary_search_by_key(&place, |s| s.at as usize).is_err() {
             return Err(format!("ui.revealWidget: `{path}` is not in the Keyword List: its filter `{}` leaves it out", filter.trim()));
         }
@@ -113,7 +113,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         if header_action(ui, "keywordList:create", "+", "Create Keyword Tag", true) {
             app.ui.dialog = Some(create_dialog(app));
         }
-        let picked = app.ui.keyword_list_selected.clone().filter(|k| app.caches.keyword_flat(&app.session.catalog).has(k));
+        let picked =
+            app.ui.keyword_list_selected.clone().filter(|k| app.caches.keyword_flat(&app.session.catalog, app.session.library_generation()).has(k));
         if header_action(ui, "keywordList:delete", "−", "Delete Keyword", picked.is_some())
             && let Some(k) = picked
         {
@@ -122,7 +123,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     });
     ui.data_mut(|d| d.insert_temp(fid, filter.clone()));
     ui.add_space(6.0);
-    let (flat, rows) = app.caches.keyword_rows(&app.session.catalog, &filter, &app.ui.keyword_list_open);
+    let (flat, rows) = app.caches.keyword_rows(&app.session.catalog, app.session.library_generation(), &filter, &app.ui.keyword_list_open);
     if rows.is_empty() {
         let none = if filter.trim().is_empty() { "No keywords yet" } else { "No keywords match" };
         ui.horizontal(|ui| {

@@ -22,6 +22,7 @@ pub mod folders;
 mod index;
 pub mod journal;
 pub mod keywords;
+pub mod library_tally;
 pub mod local;
 pub mod lock;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1754,6 +1755,8 @@ mod tests_grids;
 mod tests_index;
 #[cfg(test)]
 mod tests_journal;
+#[cfg(test)]
+mod tests_library_tally;
 #[cfg(test)]
 mod tests_local;
 #[cfg(test)]

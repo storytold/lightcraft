@@ -718,7 +718,7 @@ pub(crate) fn scroll_row_to(h: &mut Headless, id: &str, y: f32) {
 pub(crate) fn listed(h: &mut Headless) -> Vec<String> {
     let filter: String = h.view.ctx.data(|d| d.get_temp(egui::Id::unique("keyword-list-filter"))).unwrap_or_default();
     let open = h.app.ui.keyword_list_open.clone();
-    let (flat, rows) = h.app.caches.keyword_rows(&h.app.session.catalog, &filter, &open);
+    let (flat, rows) = h.app.caches.keyword_rows(&h.app.session.catalog, h.app.session.library_generation(), &filter, &open);
     rows.iter().filter_map(|&s| flat.row(s)).map(|r| r.path.to_string()).collect()
 }
 

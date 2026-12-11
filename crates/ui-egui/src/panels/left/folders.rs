@@ -191,7 +191,7 @@ fn folder_drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, n:
     }
     spring_open(ui, n, open_id, open);
     // (the label, the confirmation and the toast say which folder when another row has the name)
-    let name = crate::destination::folder(&app.caches.folder_tree(&app.session.catalog), &n.path);
+    let name = crate::destination::folder(&app.caches.folder_tree(&app.session.catalog, app.session.library_generation()), &n.path);
     let photos: Vec<_> = ids.iter().filter_map(|id| app.session.catalog.photo(lightcraft_catalog::PhotoId(*id))).collect();
     let refused = if !n.selectable {
         Some(crate::i18n::tr("This row covers more than one disk: drop on a folder inside it"))
@@ -472,7 +472,7 @@ fn folder_menu_for_library(app: &mut LightcraftApp, ui: &mut egui::Ui, n: &Folde
             .tip(crate::i18n::tr("Moves the files and their XMP sidecars into this folder; never overwrites"))
             .show(ui)
     {
-        let name = crate::destination::folder(&app.caches.folder_tree(&app.session.catalog), path);
+        let name = crate::destination::folder(&app.caches.folder_tree(&app.session.catalog, app.session.library_generation()), path);
         move_photos_here(app, ui.ctx(), None, path, &name);
     }
     reveal_item(app, ui, path);

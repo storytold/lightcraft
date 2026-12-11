@@ -108,7 +108,7 @@ fn action(key: &str) -> String {
     format!("source:date:{key}")
 }
 fn draw_section(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    let rows = app.caches.date_groups(&app.session.catalog).len();
+    let rows = app.caches.date_groups(&app.session.catalog, app.session.library_generation()).len();
     super::super::sections::section(app, ui, SidebarSection::ByDate, rows, date_rows);
 }
 struct Fixture {

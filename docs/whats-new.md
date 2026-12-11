@@ -1449,6 +1449,13 @@
   reject flag stays clear. Right-clicking the stack badge opens the photo's menu.
 - Screen readers say "rating 3 of 5" in every language, instead of building "stars" from an English plural.
 
+### Importing into a large library keeps the window responsive
+- While an import or Synchronize Folder adds photos to a large library, the sidebar's counts (Folders, By Date,
+  Keywords, All Photos, Picks, Recently Deleted) take in each batch as it lands instead of counting every photo of
+  the library again, which made the window slow and at times unresponsive for as long as the import ran. A change
+  too large to follow, such as thousands of photos at once, is counted in the background while the sidebar keeps the
+  counts it showed; a large library just opened shows its counts once its first count is done.
+
 ### Find photos whose file is in the library twice
 - Smart albums and the library filter have a new rule, File ▸ Same Content as Another Photo. It finds the photos
   whose file has the same content as another photo's, under another name or in another folder, such as a copy made

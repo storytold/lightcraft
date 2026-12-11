@@ -164,7 +164,7 @@ fn a_folded_keyword_header_paints_its_full_four_digit_count() {
     for _ in 0..5 {
         h.step();
     }
-    assert_eq!(h.app.caches.keyword_tree(&h.app.session.catalog).len(), LONG);
+    assert_eq!(h.app.caches.keyword_tree(&h.app.session.catalog, h.app.session.library_generation()).len(), LONG);
     let key = "sidebarSectionCount:keywords";
     painted_count_in_slot(&h, key, widget(&h, key), LONG);
 }

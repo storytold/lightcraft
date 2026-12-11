@@ -34,6 +34,7 @@ pub mod headless;
 pub mod i18n;
 pub mod icons;
 pub mod lens_db;
+pub mod library_work;
 pub mod lightroom_import;
 pub mod links;
 pub mod loupe_timing;
@@ -101,7 +102,7 @@ mod services;
 use app::{import_tick_allowed, sam_download_ended, shot_ready};
 pub(crate) use caches::key_of;
 use caches::{AlbumCounts, AlbumRecount};
-pub use caches::{FilterValues, LibraryCounts, RulesView};
+pub use caches::{FilterValues, RulesView};
 use clock::AppClock;
 pub use clock::{monotonic_ms, now_ms};
 #[cfg(target_os = "linux")]
@@ -650,7 +651,11 @@ pub fn split_presets(dropped: Vec<String>) -> (Vec<String>, Vec<String>) {
 /// Results recomputed only when the catalog (or their inputs) change.
 #[derive(Default)]
 pub struct Caches {
-    keyword_tree: Option<(u64, std::sync::Arc<Vec<lightcraft_catalog::KeywordNode>>)>,
+    /// The library's tally (folders, dates, keywords, counts): followed edit by edit,
+    /// counted whole off the UI thread ([`library_work::LibraryWork`]).
+    pub library: library_work::LibraryWork,
+    /// The trees built from it: (the tally's stamp, catalog revision, tree).
+    keyword_tree: Option<(u64, u64, std::sync::Arc<Vec<lightcraft_catalog::KeywordNode>>)>,
     /// The Bursts panel's bursts, by the view's generation.
     bursts: Option<(u64, panels::bursts::Shown)>,
     /// Every burst of the library (pick first), by the view's generation: what a drag in the
@@ -672,13 +677,12 @@ pub struct Caches {
     keyword_flat: Option<(std::sync::Arc<Vec<lightcraft_catalog::KeywordNode>>, std::sync::Arc<panels::keyword_list::Flat>)>,
     /// The Keyword List's rows, by its keywords in order, the filter and the open levels.
     keyword_rows: Option<(std::sync::Arc<panels::keyword_list::Flat>, u64, std::sync::Arc<Vec<panels::keyword_list::Shown>>)>,
-    folder_tree: Option<(u64, std::sync::Arc<Vec<lightcraft_catalog::FolderNode>>)>,
+    folder_tree: Option<(u64, u64, std::sync::Arc<Vec<lightcraft_catalog::FolderNode>>)>,
     people: Option<(u64, lightcraft_catalog::Filter, std::sync::Arc<Vec<lightcraft_catalog::Person>>)>,
     suggestions: Option<(u64, std::sync::Arc<Vec<String>>)>,
     /// What the Add keyword box offers for the text typed in it, by library revision, the
     /// selection's keywords and that text.
     completions: Option<(u64, std::sync::Arc<panels::keywording::Offers>)>,
-    counts: Option<(u64, LibraryCounts)>,
     date_groups: Option<(u64, std::sync::Arc<Vec<lightcraft_catalog::DateGroup>>)>,
     filter_values: Option<(u64, std::sync::Arc<FilterValues>)>,
     /// The albums' counts as the sidebar shows them, with the tally that follows edits.

@@ -258,7 +258,7 @@ fn apply_row_events(
 fn folder_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &Meta) {
     let (path, name, top) = (m.path.as_str(), m.name.as_str(), m.depth == 0);
     // the library actions of the Folders tree, when this folder (or one inside it) holds library photos
-    let library = app.caches.folder_tree(&app.session.catalog);
+    let library = app.caches.folder_tree(&app.session.catalog, app.session.library_generation());
     let held = library_node_for(&library, path);
     if (m.transient || !top)
         && entry("local", crate::i18n::tr(if m.transient { "Keep in Local" } else { "Add to Local" }))
