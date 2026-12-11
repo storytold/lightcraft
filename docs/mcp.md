@@ -14,7 +14,7 @@ It runs in one of these modes:
 | **Headless** | `lightcraft-cli mcp --headless`, or with `--demo`, `--library DIR` or FILES/FOLDERS | An in-process engine `Session`. Develop, render and export without a window. Plain `mcp` is this mode while no window accepts agents. |
 | **Connect** | `lightcraft-cli mcp --connect [127.0.0.1:7980]` | A running desktop app started with `lightcraft --control 7980`, through its loopback JSON-lines control channel ([control-protocol.md](control-protocol.md)). Use the same port in both. |
 
-The open-window and connect modes add the UI tools (screenshot, clicks, keys, pointer gestures).
+The connect mode, and the open-window mode while it can reach a window, add the UI tools (screenshot, clicks, keys, pointer gestures); a session without a window doesn't list them, with the exceptions below. In the open-window mode that means an established headless session (it stays headless until the MCP server restarts) and a session where agents aren't allowed. The exception: before a route is established, with agents allowed, the UI tools are listed even without an open window when the closed-app choice is `launch` (a UI call opens the app) or `error` (the call's message says to open it); with `headless` and no open window they are not listed.
 
 Options: `--library DIR` opens (or creates) a persistent LightCraft library — the same crash-safe
 format the desktop app uses (`~/Pictures/LightCraft Library` by default there) — so ratings, edits and albums
@@ -136,6 +136,10 @@ existing paths. The library path does not relocate settings, logs or optional mo
 the README's settings/log locations). Make sure an external drive is mounted before
 starting either process.
 
+Folder imports, Local browsing and Synchronize Folder scans skip the library's managed
+folders, including `Originals/`, `thumbs/` and links to files inside them. Photo folders
+beside the catalog remain browsable. Import still attempts explicitly selected files.
+
 `codex mcp list` confirms registration, not a successful tool call. After adding the server,
 restart the client's MCP connections and verify `doc_inspect` or `query_photos` against the
 expected library before editing. Configuration options are in the
@@ -214,6 +218,8 @@ Generated `cmd_*` tools and nested command params remain free-form: the registry
 parameter docs, not machine-readable schemas. Existing command validation (including strict
 export options) is preserved. Escaped tool panics return `isError: true`, and the session keeps
 serving; backend panics during resource reads or tool listing return an internal error.
+`prefs.setBackgroundPrep` rejects unknown setting names and rejects `settings` when `reset` is true.
+Reset requires an open library.
 The headless backend owns its session directly, without a session mutex.
 
 `import`, `set_develop`, `command_batch`, `render_photo`, `render_preview` and the screenshot tools
@@ -260,6 +266,7 @@ selected photo, and `export` uses the selection for batch export, as above.
 | `ui_inspect` | View, panel, window/image rects, selection, status |
 | `set_ui {state}` | Merge UI state, e.g. `{"view": "detail"}` |
 | `list_widgets {filter?}` / `click {widget \| x,y, count?, button?}` | Widgets by automation id; real egui clicks (`button: "right"` right-clicks) |
+| `reveal_widget {widget}` | Scrolls a Keyword List row (`keywordRow:<keyword>`, `keywordRowToggle:`, `keywordCheck:`, `keywordShow:`) into view, opening the levels above it; only rows near the view are built and listed |
 | `press_key {key, cmd?, shift?, alt?}` / `type_text {text}` | Keyboard input (shortcuts) |
 | `clipboard {action, text?}` | Cut, copy or paste in the focused text field (⌘X / ⌘C / ⌘V; refused when none has the focus; cut and copy write the system clipboard); `ui_inspect` → `copied` is what was copied |
 | `pointer_gesture {events}` | Gestures in normalized image coordinates (brush strokes, gradients, crop handles) |
@@ -424,7 +431,13 @@ until the export ends. EOF lets a pending export finish and preserves queued req
 photo, suppressing its response. Unknown/completed request ids are ignored. A photo already
 being processed finishes first: completed photos remain, each written with the existing atomic
 file writer, and there are no partial files to delete. Unrelated outputs and earlier exports
-are untouched. A failed export is an `isError` tool result. Transport mutexes recover poisoning.
+are untouched. In a headless batch export, a photo that fails while it is exported (a missing
+original, for one) is listed as `{photo, file, error}` in `files` and later photos continue
+exporting; when every photo fails, the request is an `isError` tool result that names the
+first failure. A photo that can't be prepared (a generated demo photo exported as Original, an
+export too large for the computer's memory) makes the whole request an `isError` tool result
+before anything is written, as in the desktop app. A failed single-photo export is an `isError`
+tool result. Transport mutexes recover poisoning.
 
 If a protocol write or flush fails, the CLI reports the output error and shuts down without
 waiting for stdin to close. Output failures are observable only when writing. An active direct

@@ -336,6 +336,31 @@ fn compare_files(a: &Path, b: &Path, strict: bool) -> io::Result<bool> {
     }
 }
 
+/// Whether `a` and `b` are one file by their identity on disk alone: the device and inode, or on
+/// Windows the volume serial number and file index. Unlike [`same_file`], whose Windows fallback
+/// compares resolved paths in lower case, two files a folder that tells letter case apart holds
+/// as `IMG.JPG` and `img.jpg` are not taken for one by their names (on ReFS two files can still
+/// share a 64-bit file index). `None` when either identity can't be read (a path that doesn't
+/// exist, a file index of 0, a platform without one).
+pub fn same_file_identity(a: &Path, b: &Path) -> Option<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (ma, mb) = (fs::metadata(a).ok()?, fs::metadata(b).ok()?);
+        Some(ma.dev() == mb.dev() && ma.ino() == mb.ino())
+    }
+    #[cfg(windows)]
+    {
+        let (ia, ib) = file_ids(a, b).ok()?;
+        (ia.1 != 0 && ib.1 != 0).then_some(ia == ib)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (a, b);
+        None
+    }
+}
+
 /// The volume serial number and file index of `a` and `b`, read while both files are open.
 #[cfg(windows)]
 fn file_ids(a: &Path, b: &Path) -> io::Result<((u64, u64), (u64, u64))> {
@@ -505,6 +530,9 @@ mod tests {
         assert!(same_file(&p, &linked), "a hard link is the same file");
         assert!(same_file(&linked, &p));
         assert!(!same_file(&p, &d.join("copy.png")), "a copy with the same content and length is another file");
+        assert_eq!(same_file_identity(&p, &linked), Some(true), "a hard link is the same file");
+        assert_eq!(same_file_identity(&p, &d.join("copy.png")), Some(false), "a copy with the same content and length is another file");
+        assert_eq!(same_file_identity(&p, &d.join("missing.png")), None, "a missing file has no identity");
         let _ = fs::remove_dir_all(&d);
     }
 
