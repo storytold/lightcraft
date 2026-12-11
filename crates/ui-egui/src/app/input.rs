@@ -240,8 +240,7 @@ impl LightcraftApp {
             raw.events.push(egui::Event::ModifiersChanged(self.host_mods));
         }
         if self.synthetic.is_empty() {
-            crate::panels::edit::prepare_light_keys(self, ctx, raw);
-            crate::panels::edit::prepare_color_keys(self, ctx, raw);
+            crate::panels::edit::prepare_keys(self, ctx, raw);
             return;
         }
         let pointer =
@@ -321,8 +320,7 @@ impl LightcraftApp {
             gesture.deadline_ms = now + GESTURE_TIMEOUT_MS;
         }
         self.synthetic_in_flight = true;
-        crate::panels::edit::prepare_light_keys(self, ctx, raw);
-        crate::panels::edit::prepare_color_keys(self, ctx, raw);
+        crate::panels::edit::prepare_keys(self, ctx, raw);
     }
 }
 
