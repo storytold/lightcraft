@@ -343,13 +343,14 @@ impl PreparedExport {
                 let Some(dng) = dng else {
                     // the file is copied byte for byte: refuse rather than leak a location it embeds
                     if remove_location {
+                        let why = locations_unknown.unwrap_or("");
                         let metadata = lightcraft_meta::try_extract(&bytes)
-                            .map_err(|e| format!("{label}: can't verify location metadata in this original file: {e}"))?;
+                            .map_err(|e| format!("{label}: can't verify location metadata in this original file{why}: {e}"))?;
                         if !bytes.starts_with(b"8BPS") {
                             let embedded = lightcraft_meta::embedded(&bytes);
                             if let Some(xmp) = embedded.xmp.as_deref() {
                                 lightcraft_meta::parse_xmp(xmp).map_err(|e| {
-                                    format!("{label}: can't verify location metadata in this original file: malformed embedded XMP: {e}")
+                                    format!("{label}: can't verify location metadata in this original file{why}: malformed embedded XMP: {e}")
                                 })?;
                             }
                         }
@@ -360,7 +361,6 @@ impl PreparedExport {
                                 .any(|value| !value.trim().is_empty());
                         if metadata.gps.is_some() || embeds_place_name || lightcraft_meta::embeds_location(&bytes) {
                             let instead = if lightcraft_raw::probe(&bytes).is_some() { "JPEG, TIFF or DNG" } else { "JPEG or TIFF" };
-                            let why = locations_unknown.unwrap_or("");
                             return Err(format!(
                                 "{label}: can't remove the location from this original file{why}: it contains GPS or place names, or its location metadata could not be fully checked; export as {instead} instead"
                             ));

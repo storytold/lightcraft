@@ -2110,6 +2110,28 @@ fn an_original_refused_for_an_unreadable_locations_file_says_to_reopen() {
 }
 
 #[test]
+fn an_original_with_malformed_xmp_refused_for_unreadable_locations_says_to_reopen() {
+    let dir = temp_dir("export-unreadable-locations-xmp");
+    std::fs::create_dir_all(dir.join("locations.json")).unwrap();
+    let pixels = [96u8; 12];
+    let image = lightcraft_codecs::EncodeImage::new(2, 2, 3, lightcraft_codecs::Samples::U8(&pixels));
+    let encoded = lightcraft_codecs::EncodeMeta { xmp: Some("<x:xmpmeta><broken"), ..Default::default() };
+    let bytes = lightcraft_codecs::encode_jpeg(&image, 90, lightcraft_codecs::ChromaSubsampling::S444, &encoded).unwrap();
+    let path = dir.join("Broken.jpg");
+    std::fs::write(&path, bytes).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, true).unwrap();
+    s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().find(|p| p.file_name == "Broken.jpg").unwrap().id;
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "gps": [10.0, 20.0]})).unwrap();
+    let opts = ExportOptions::from_json(&json!({"format": "original", "removeLocation": false}));
+    let err = export_photo(&mut s, id, &opts, 1).err().unwrap();
+    assert!(err.contains("malformed embedded XMP") && err.contains("reopen the library"), "{err}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_location_dropped_from_locations_json_keeps_exports_protected_after_reopen() {
     // the entry with no name is left out when the library opens and the file is written without
     // it; the photo's GPS stays out of exports on that open and on every later one
