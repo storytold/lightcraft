@@ -424,7 +424,7 @@ fn a_failed_thumbnail_is_retried_only_when_its_photo_changes() {
 /// filmstrip and the loupe's look-ahead): each caller took the other's failure for another job
 /// and asked again, so the file failed, and was logged, once a frame while the app was open.
 #[test]
-fn a_failed_thumbnail_is_not_asked_again_at_another_size() {
+fn a_failed_thumbnail_is_asked_once_at_each_size() {
     let (mut app, work, ctx) = fixture();
     let id = PhotoId(1);
     let mut asked = 0;
@@ -441,7 +441,7 @@ fn a_failed_thumbnail_is_not_asked_again_at_another_size() {
         }
     }
     assert!(app.renderer.thumb_failure(id).is_some(), "the cells show the failure");
-    assert!(asked <= 2, "the failure stands at every size: asked {asked} times in 30 frames");
+    assert!(asked <= 2, "each size is asked once: asked {asked} times in 30 frames");
     // the photo changing is still a reason to try again
     app.session.catalog.apply(Op::SetRating { id, rating: 2 }).unwrap();
     app.renderer.poll(&ctx, &mut app.session);
@@ -449,7 +449,31 @@ fn a_failed_thumbnail_is_not_asked_again_at_another_size() {
     assert!(app.renderer.is_pending(Slot::Thumb(id)), "asked again once its photo changed");
 }
 
-/// A failure that stands at every size must not outlive the missing file: when its drive comes
+/// A failure can depend on the size (a brush budget counted at the output size) and another size can
+/// still be cached, so a thumbnail that failed at 512 is still asked for at 256; once 256 has failed
+/// too, neither is asked again.
+#[test]
+fn a_thumbnail_failed_at_one_size_is_still_asked_at_another() {
+    let (mut app, work, ctx) = fixture();
+    let id = PhotoId(1);
+    for (size, why) in [(512, "asked at the first size"), (256, "another size is asked once")] {
+        crate::panels::grid::request_thumb(&mut app, id, size, 10);
+        assert!(app.renderer.is_pending(Slot::Thumb(id)), "{why}");
+        let jobs = std::mem::take(&mut work.borrow_mut().jobs);
+        for (slot, job) in jobs {
+            let mut result = job.run();
+            result.rendered = Err("over the brush budget".into());
+            finish(&mut app, &work, &ctx, slot, result);
+        }
+    }
+    for size in [512, 256] {
+        crate::panels::grid::request_thumb(&mut app, id, size, 10);
+    }
+    assert!(work.borrow().jobs.is_empty(), "both sizes failed: none is asked again");
+    assert!(!app.renderer.is_pending(Slot::Thumb(id)));
+}
+
+/// A failure must not outlive the missing file: when its drive comes
 /// back (found back, with no library change), the photo is asked for again at another size.
 #[test]
 fn a_missing_file_found_back_is_asked_again_at_another_size() {
@@ -490,10 +514,10 @@ fn a_missing_file_found_back_is_asked_again_at_another_size() {
 
 /// Compare asks for its tiles' thumbnails at 256 px, outside `grid::request_thumb`, while the
 /// filmstrip under it asks at 512 px on a 2x display, first in the frame. Compare's request
-/// replaces the filmstrip's, so the failure that comes back is Compare's: it must stand for the
-/// filmstrip too, or the two ask again every frame.
+/// replaces the filmstrip's, so the failure that comes back is Compare's: each size is asked once,
+/// then neither again, or the two would ask again every frame.
 #[test]
-fn a_failed_thumbnail_in_compare_stands_for_the_filmstrip_that_asked_first() {
+fn a_failed_thumbnail_in_compare_and_the_filmstrip_is_asked_once_each() {
     let (mut app, work, ctx) = fixture();
     let id = PhotoId(1);
     let mut asked = 0;
@@ -513,11 +537,10 @@ fn a_failed_thumbnail_in_compare_stands_for_the_filmstrip_that_asked_first() {
 }
 
 /// An unedited raw's thumbnail is its camera preview alone (no render behind it), so a missing
-/// file fails in the quick slot. Asked at two sizes, the failure at the smaller one stands for the
-/// larger one; a smaller cell still asks for its own preview after a larger one failed
+/// file fails in the quick slot. Asked at two sizes, each size asks once, then neither again
 /// (`missing_or_failed_larger_embedded_preview_does_not_cover_a_smaller_cell`).
 #[test]
-fn a_failed_camera_preview_is_not_asked_again_at_a_larger_size() {
+fn a_failed_camera_preview_is_asked_once_at_each_size() {
     let (mut app, _work, ctx) = raw_quick_fixture();
     app.renderer.pool = JobPool::new(0);
     app.session.media.preview_loader = Some(Arc::new(|_, _| None));

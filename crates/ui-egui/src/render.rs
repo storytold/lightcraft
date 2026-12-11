@@ -511,6 +511,8 @@ pub struct Renderer {
     /// The failed photos whose files were known missing: when such a file is found back, its
     /// failures are dropped, see [`Self::follow_catalog`].
     missing_failed: std::collections::HashSet<PhotoId>,
+    /// Photo → (the photo as it failed, the thumbnail buckets that failed for it since its failure first stood): see [`Self::thumb_failed_as_is`].
+    thumb_failed_at: HashMap<PhotoId, (std::sync::Weak<lightcraft_catalog::Photo>, Vec<usize>)>,
     /// Prefetch slot → key of the last job submitted (each runs once).
     prefetched: HashMap<Slot, u64>,
     /// Variant key → frame it was last asked for (LRU of [`Slot::Variant`] textures).
@@ -662,6 +664,7 @@ impl Renderer {
             catalog_rev: 0,
             files_generation: 0,
             missing_failed: std::collections::HashSet::new(),
+            thumb_failed_at: HashMap::new(),
             prefetched: HashMap::new(),
             variant_used: HashMap::new(),
             variant_want: 0,
@@ -766,31 +769,67 @@ impl Renderer {
 
     /// Whether this photo's thumbnail failed and nothing has changed since, so asking at `bucket`
     /// would fail too: the same photo (an edit makes another `Arc<Photo>`), no library change that
-    /// retries it ([`Self::follow_catalog`]), and nothing on its way. Without this, two callers at
+    /// retries it ([`Self::follow_catalog`]). A request in flight at another bucket doesn't change
+    /// that: Compare would otherwise replace the filmstrip's request with its own failed one every
+    /// frame, so neither ever finished. Without this, two callers at
     /// different buckets (the grid and the filmstrip, the filmstrip and the loupe's look-ahead,
     /// Compare and the filmstrip) each took the other's remembered failure for a different job and
     /// asked again, replacing it: a missing file failed and was logged once a frame for as long as
     /// the app was open.
     ///
-    /// A rendered thumbnail's failure stands at every size: the file is missing or unreadable
-    /// whatever the bucket. An unedited raw's camera preview, its final thumbnail (nothing renders
-    /// behind it), is read at the edge asked for, so its failure stands only for that bucket and
-    /// larger ones: a smaller cell still asks for its own (a smaller preview can be there). An
-    /// online-only answer depends on which sizes were kept, so it stands only for its own bucket,
-    /// as before.
+    /// A failure stands only for the buckets that failed: each other bucket is asked once, because
+    /// a failure can depend on the size (a brush budget counted at the output size, a camera
+    /// preview read at the edge asked for) and another size can still be in the thumbnail cache;
+    /// once every bucket shown has failed, none is asked again. An online-only answer depends on
+    /// which sizes were kept, so it stands only for its own bucket, as before. Library changes and
+    /// a missing file found back drop the failures, and with them this record.
     pub fn thumb_failed_as_is(&self, photo: &Arc<lightcraft_catalog::Photo>, bucket: usize) -> bool {
         let id = photo.id;
-        if self.pending.contains_key(&Slot::Thumb(id)) || self.pending.contains_key(&Slot::ThumbQuick(id)) {
-            return false;
+        self.thumb_failure_stands(id)
+            && self.thumb_failed_at.get(&id).is_some_and(|(old, buckets)| old.as_ptr() == Arc::as_ptr(photo) && buckets.contains(&bucket))
+    }
+
+    /// Whether a failure of this photo's thumbnail (not an online-only answer) is remembered for
+    /// the current library.
+    fn thumb_failure_stands(&self, id: PhotoId) -> bool {
+        [Slot::Thumb(id), Slot::ThumbQuick(id)]
+            .iter()
+            .any(|slot| self.failed.get(slot).is_some_and(|f| f.3 == id && f.2 == self.catalog_rev && f.1 != lightcraft_engine::media::ONLINE_ONLY))
+    }
+
+    /// Record the bucket a thumbnail just failed at (before the failure is stored in `failed`).
+    fn note_thumb_failure(&mut self, slot: Slot, key: u64, error: &str) {
+        if error == lightcraft_engine::media::ONLINE_ONLY {
+            return; // stands only for its own bucket, through the slot's failure
         }
-        let same = |old: &std::sync::Weak<lightcraft_catalog::Photo>| old.as_ptr() == Arc::as_ptr(photo);
-        let stands = |slot: Slot, key: u64| {
-            self.failed.get(&slot).is_some_and(|f| f.0 == key && f.2 == self.catalog_rev && f.3 == id && f.1 != lightcraft_engine::media::ONLINE_ONLY)
+        let (id, weak, bucket) = match slot {
+            Slot::Thumb(id) => match self.thumb_inputs.get(&id) {
+                Some((weak, bucket, k, _, _)) if *k == key => (id, weak.clone(), *bucket),
+                _ => return,
+            },
+            // (only camera previews that are final are recorded here: another's failure lets the real render run)
+            Slot::ThumbQuick(id) => match self.embedded_thumbs.get(&id) {
+                Some((weak, bucket, k)) if *k == key => (id, weak.clone(), *bucket),
+                _ => return,
+            },
+            _ => return,
         };
-        let rendered = self.thumb_inputs.get(&id).is_some_and(|(old, _, key, _, _)| same(old) && stands(Slot::Thumb(id), *key));
-        let embedded =
-            self.embedded_thumbs.get(&id).is_some_and(|(old, size, key)| same(old) && *size <= bucket && stands(Slot::ThumbQuick(id), *key));
-        rendered || embedded
+        let standing = self.thumb_failure_stands(id);
+        if self.thumb_failed_at.len() >= 1024 && !self.thumb_failed_at.contains_key(&id) {
+            self.thumb_failed_at.retain(|_, (p, _)| p.strong_count() > 0);
+            if self.thumb_failed_at.len() >= 1024
+                && let Some(old) = self.thumb_failed_at.keys().next().copied()
+            {
+                self.thumb_failed_at.remove(&old);
+            }
+        }
+        let entry = self.thumb_failed_at.entry(id).or_insert_with(|| (weak.clone(), Vec::new()));
+        if !standing || !entry.0.ptr_eq(&weak) {
+            *entry = (weak, Vec::new());
+        }
+        if !entry.1.contains(&bucket) {
+            entry.1.push(bucket);
+        }
     }
 
     /// Remember the inputs of the thumbnail just requested (`quick`: through a stand-in).
@@ -1502,6 +1541,9 @@ impl Renderer {
             }
         }
         for slot in back {
+            if let Slot::Thumb(id) | Slot::ThumbQuick(id) = slot {
+                self.thumb_failed_at.remove(&id);
+            }
             self.failed.remove(&slot);
             if !self.pending.contains_key(&slot) {
                 self.quick_tried.remove(&slot);
@@ -1872,6 +1914,29 @@ impl Renderer {
         true
     }
 
+    /// Remember (and log) a render that failed.
+    fn note_failure(&mut self, session: &Session, slot: Slot, photo: PhotoId, key: u64, source: Option<&lightcraft_catalog::Source>, e: String) {
+        if matches!(slot, Slot::Prefetch(_) | Slot::QuickAhead(_)) {
+            // (a prefetch only prepares: its failure is no warning, but the trace says how it ended)
+            self.decided(|| format!("{}: prefetch failed: {e}", render_subject(slot, photo, source)));
+            return;
+        }
+        let message = render_failure_message(slot, photo, source, &e);
+        #[cfg(test)]
+        self.failure_messages.push(message.clone());
+        log::warn!("{message}");
+        self.note_thumb_failure(slot, key, &e);
+        // (the newest answer wins: an older online-only quick one no longer hides this error)
+        if let Slot::Thumb(id) = slot {
+            self.failed.remove(&Slot::ThumbQuick(id));
+        }
+        // (a file already known missing: its failures are dropped when it is found back)
+        if photo_file_missing(&session.catalog, &session.media.availability, photo) {
+            self.missing_failed.insert(photo);
+        }
+        self.failed.insert(slot, (key, e, self.catalog_rev, photo));
+    }
+
     /// Turn finished jobs into textures. Returns true if anything changed.
     fn collect(&mut self, ctx: &egui::Context, session: &mut Session, inline_ms: f64) -> bool {
         let finished = self.take_finished(inline_ms);
@@ -1957,24 +2022,7 @@ impl Renderer {
                     continue;
                 }
                 Err(e) => {
-                    if !matches!(slot, Slot::Prefetch(_) | Slot::QuickAhead(_)) {
-                        let message = render_failure_message(slot, r.photo, source.as_ref(), &e);
-                        #[cfg(test)]
-                        self.failure_messages.push(message.clone());
-                        log::warn!("{message}");
-                        // (the newest answer wins: an older online-only quick one no longer hides this error)
-                        if let Slot::Thumb(id) = slot {
-                            self.failed.remove(&Slot::ThumbQuick(id));
-                        }
-                        // (a file already known missing: its failures are dropped when it is found back)
-                        if photo_file_missing(&session.catalog, &session.media.availability, r.photo) {
-                            self.missing_failed.insert(r.photo);
-                        }
-                        self.failed.insert(slot, (r.key, e, self.catalog_rev, r.photo));
-                    } else {
-                        // (a prefetch only prepares: its failure is no warning, but the trace says how it ended)
-                        self.decided(|| format!("{}: prefetch failed: {e}", render_subject(slot, r.photo, source.as_ref())));
-                    }
+                    self.note_failure(session, slot, r.photo, r.key, source.as_ref(), e);
                     continue;
                 }
             };

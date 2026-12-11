@@ -218,12 +218,12 @@ fn request_tile_renders(app: &mut LightcraftApp, id: PhotoId, slot: Slot, want: 
 pub(crate) fn request_thumb(app: &mut LightcraftApp, id: PhotoId) {
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
     let bucket = lightcraft_engine::media::thumb_bucket(256);
-    // (a thumbnail that failed at the filmstrip's size fails at this one too: asking would replace that failure)
+    // (a thumbnail already failed at this size is not asked again: asking would replace the filmstrip's failure with the same one)
     if app.renderer.thumb_failed_as_is(&photo, bucket) {
         return;
     }
     if let Some(job) = app.session.thumb_job(id, 256) {
-        // recorded as the grid records its own, so a failure here stands for the filmstrip too
+        // recorded as the grid records its own, so a failure here is held for this size like the grid's
         app.renderer.remember_thumb(&photo, bucket, job.key, false, 30);
         app.renderer.request(Slot::Thumb(id), job, 30);
     }
