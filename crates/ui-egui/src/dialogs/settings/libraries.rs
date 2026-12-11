@@ -113,6 +113,8 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     // the Map view's saved-location and pin state, and Show Map approvals, are for the library being
     // left (ids are per library)
     app.ui.map.library_changed();
+    // photos carried while the library changed: let go, their ids would land on the new library's photos
+    app.ui.dragging_photos = None;
     if app.ui.view == crate::state::ViewMode::Reference {
         app.ui.view = crate::state::ViewMode::PhotoGrid;
     }

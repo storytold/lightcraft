@@ -24,7 +24,7 @@ valid GPS position as pins. A position that is out of range or not a number coun
   its card and Shift+← / Shift+→ step it (see the keys below); `map.hoverCard` does the same without a pointer.
 - **Moving around.** Drag the map to pan, scroll to zoom around the pointer, double-click the empty map to
   zoom in. Alt-drag (Option-drag) draws a box: let go, and the map zooms to show it. The bottom toolbar has the Map Style list, Tracklog, Fit to Photos, − / the zoom slider / +, Hide Pins
-  and Lock Markers. Its first button lists them with check boxes: untick one to hide it (saved in `ui.json`;
+  and Lock Markers. The chevron next to its first button (which folds the navigator panel) lists them with check boxes: untick one to hide it (saved in `ui.json`;
   `map.toolbar {item, on?}`); its command and keys still work. The first time the map is shown in a session it fits the photos with a position; after that it
   stays where you left it.
 - **Photos without a position.** "N photos without GPS" at the bottom left counts the photos of the list
@@ -66,9 +66,11 @@ As in Lightroom Classic's Map module:
   pin let go outside the map (over the filmstrip, say) stays where it was.
 - **The map's right-click menu.** On the empty map: **Add GPS Coordinates to Selected Photos** gives the selected
   photos the point clicked, and **Paste Coordinates to Selected Photos** the position Copy Coordinates took (one undo
-  step each, "Set GPS Coordinates"). On a pin: **Copy Coordinates** (a single photo's pin) keeps its position for
-  Paste Coordinates and copies it as text (`48.858400, 2.294500`), **Create Collection…** selects the pin's photos
-  and opens Create Album with them, and Remove GPS Coordinates. Photo ▸ Copy Coordinates / Paste Coordinates do the
+  step each, "Set GPS Coordinates"). With Lock Markers on, both place only the selected photos that have no position
+  yet and leave the others alone (when every selected photo has one, nothing changes and a message says why); the
+  Photo menu's Paste Coordinates is not limited this way. On a pin: **Copy Coordinates** (a single photo's pin) keeps its position for
+  Paste Coordinates and copies it as text (`48.858400, 2.294500`), **Create Collection…** opens Create Album with the pin's photos as its
+  contents, without changing the selection, and Remove GPS Coordinates. Photo ▸ Copy Coordinates / Paste Coordinates do the
   same for the active photo and the selection (`map.copyCoordinates {id?}`, `map.pasteCoordinates {ids?}`).
 - **Lock Markers** (the bottom toolbar, ⌘K / Ctrl+K in the Map view, `map.lockMarkers {on?}`) stops pins
   from being moved; dragging one then pans the map. It is saved with the window state (`ui.json`).

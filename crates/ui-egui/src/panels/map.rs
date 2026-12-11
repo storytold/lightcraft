@@ -480,7 +480,6 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
             app.ui.map.navigator_width = NAVIGATOR_WIDTH.clamp(w as f32);
             Ok(json!({"width": app.ui.map.navigator_width}))
         }
-        // {on?}: the Albums section under the saved locations (opens and closes it without `on`)
         // {photo?, step?, close?}: open the hover card on the pin holding `photo` (it stays open
         // without the pointer), step through the open card's photos, or close it
         "map.hoverCard" => {
@@ -488,16 +487,25 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
                 app.ui.map.hover_card = None;
                 return Some(Ok(state(app)));
             }
+            // every parameter is checked before the card changes: a refused request leaves it
+            let step = match p.get("step").map(Value::as_i64) {
+                None => None,
+                Some(Some(s)) => Some(s),
+                Some(None) => return Some(Err("map.hoverCard: `step` is a whole number".into())),
+            };
             if let Some(photo) = p.get("photo") {
                 let Some(photo) = photo.as_u64() else { return Some(Err("map.hoverCard: `photo` is a photo id".into())) };
-                let Some(pin) = app.map_drawn.pins.iter().find(|pin| pin.ids.contains(&photo)) else {
+                // at low zoom the world repeats: the copy of the pin on the canvas, not one beside it
+                let canvas = app.map_drawn.canvas.unwrap_or(Rect::EVERYTHING);
+                let pins = &app.map_drawn.pins;
+                let holding = |pin: &&DrawnPin| pin.ids.contains(&photo);
+                let Some(pin) = pins.iter().filter(holding).find(|pin| canvas.contains(pin.at)).or_else(|| pins.iter().find(holding)) else {
                     return Some(Err(format!("map.hoverCard: photo {photo} has no pin on the map")));
                 };
                 let index = pin.ids.iter().position(|id| *id == photo).unwrap_or(0);
                 app.ui.map.hover_card = Some(HoverCard { ids: pin.ids.clone(), index, at: pin.at, keep: Rect::NOTHING, held: true });
             }
-            if let Some(step) = p.get("step") {
-                let Some(step) = step.as_i64() else { return Some(Err("map.hoverCard: `step` is a whole number".into())) };
+            if let Some(step) = step {
                 let Some(card) = app.ui.map.hover_card.as_mut().filter(|c| !c.ids.is_empty()) else {
                     return Some(Err("map.hoverCard: no hover card is open (give `photo`)".into()));
                 };
@@ -508,6 +516,7 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
             }
             Ok(state(app))
         }
+        // {on?}: the Albums section under the saved locations (opens and closes it without `on`)
         "map.showAlbums" => {
             let on = match p.get("on") {
                 None | Some(Value::Null) => !app.ui.map.albums_open,
@@ -761,11 +770,16 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         Some(ids) => (app.map_drawn.pins.iter().find(|p| &p.ids == ids).map(|p| (ids.clone(), p.at)), None),
         None => (None, focused),
     };
+    // the keyboard focus on the card's own Previous / Next buttons (Tab from a focused group) keeps it too
+    let on_buttons = ui
+        .ctx()
+        .memory(|m| m.focused())
+        .is_some_and(|f| ui.data(|d| d.get_temp::<[egui::Id; 2]>(egui::Id::unique(CARD_BUTTONS))).is_some_and(|b| b.contains(&f)));
     // kept only while its pin is still drawn (pins hidden, or the photos' GPS removed: it closes), where it is now
     let kept = map_ui
         .hover_card
         .as_ref()
-        .filter(|c| c.held || pointer.is_some_and(|p| c.keep.contains(p)))
+        .filter(|c| c.held || on_buttons || pointer.is_some_and(|p| c.keep.contains(p)))
         // the copy nearest where the card was (the world repeats at low zoom, and a focused copy may be the one shown)
         .and_then(|c| {
             app.map_drawn
@@ -1487,6 +1501,9 @@ fn pin_menu(
     }
 }
 
+/// Where the hover card's Previous / Next buttons leave their ids for the next frame.
+const CARD_BUTTONS: &str = "map-card-buttons";
+
 /// The hovered pin's photo number `index` as a thumbnail card above it; a cluster's card says which
 /// of its photos it shows ("2 of 7") and has buttons to the previous and next one. Returns the
 /// index after a button click and the area that keeps the card open.
@@ -1519,19 +1536,22 @@ fn hover_thumbnail(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, at: P
         p.rect_filled(b, 8.0, t.map_selected_bubble);
         p.text(b.center(), Align2::CENTER_CENTER, text, FontId::proportional(10.0), t.text);
         // over the card: the next frame shows the photo stepped to
-        for (icon, key, step, x) in
-            [(Icon::ChevronLeft, "prev", ids.len() - 1, card.left() + 4.0), (Icon::ChevronRight, "next", 1, card.right() - 24.0)]
-        {
-            let r = Rect::from_min_size(pos2(x, card.bottom() - 24.0), vec2(20.0, 20.0));
-            let tip = if key == "prev" { "Previous photo" } else { "Next photo" };
-            let b = ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
-                crate::widgets::icon_button(ui, &format!("map:hoverThumb:{key}"), icon, vec2(20.0, 20.0), false, true, tip)
-            });
-            if b.inner.clicked() {
-                index = (index + step) % ids.len();
-                ui.ctx().request_repaint();
-            }
-        }
+        let buttons = [(Icon::ChevronLeft, "prev", ids.len() - 1, card.left() + 4.0), (Icon::ChevronRight, "next", 1, card.right() - 24.0)].map(
+            |(icon, key, step, x)| {
+                let r = Rect::from_min_size(pos2(x, card.bottom() - 24.0), vec2(20.0, 20.0));
+                let tip = if key == "prev" { "Previous photo" } else { "Next photo" };
+                let b = ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
+                    crate::widgets::icon_button(ui, &format!("map:hoverThumb:{key}"), icon, vec2(20.0, 20.0), false, true, tip)
+                });
+                if b.inner.clicked() {
+                    index = (index + step) % ids.len();
+                    ui.ctx().request_repaint();
+                }
+                b.inner.id
+            },
+        );
+        // (read next frame: the keyboard focus on one of them keeps the card open)
+        ui.data_mut(|d| d.insert_temp(egui::Id::unique(CARD_BUTTONS), buttons));
     }
     (index, keep)
 }
@@ -2069,7 +2089,13 @@ fn albums(app: &mut LightcraftApp, ui: &mut egui::Ui, map_ui: &mut crate::state:
         }
     });
     if map_ui.albums_open {
-        egui::ScrollArea::vertical().id_salt("map-albums").show(ui, |ui| crate::panels::left::albums_rows(app, ui, None));
+        // the album drags are the framework's (see `adopt_drags`): adopted here too, as the Library
+        // sidebar, which also adopts them, may be hidden
+        crate::panels::left::adopt_drags(app, ui);
+        egui::ScrollArea::vertical().id_salt("map-albums").show(ui, |ui| {
+            crate::panels::left::albums_rows(app, ui, None);
+            crate::panels::left::adopt_drags(app, ui);
+        });
     }
 }
 

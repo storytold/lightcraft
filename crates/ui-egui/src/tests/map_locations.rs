@@ -269,8 +269,11 @@ fn opening_another_library_forgets_the_saved_location_state() {
     m.renaming = Some((id, "Home".into()));
     m.active_pin_photo = Some(lightcraft_catalog::PhotoId(1));
     m.private_view_shown.push((id, 1, 2));
+    // photos carried from the filmstrip when the library changes (their ids are this library's)
+    h.app.ui.dragging_photos = Some(vec![1]);
     let r = h.app.run("app.openLibrary", json!({"path": dir.join("second").to_string_lossy()}));
     assert!(r.is_ok(), "{r:?}");
+    assert!(h.app.ui.dragging_photos.is_none(), "the carried photos are let go: no saved location of the new library takes them");
     let m = &h.app.ui.map;
     assert!(m.active_location.is_none() && m.confirm_delete.is_none() && m.renaming.is_none() && m.active_pin_photo.is_none());
     assert!(m.private_view_shown.is_empty(), "the Map view's Show Map approvals are for the library they were given in");
@@ -533,6 +536,24 @@ fn an_album_picked_in_the_map_view_becomes_the_pins() {
     assert_eq!(h.app.run("map.showAlbums", json!({"on": false})).unwrap()["on"], false);
 }
 
+/// Given the Library sidebar hidden, When an album is dragged onto a folder in the Map view's
+/// Albums section, Then it moves into the folder (the drag is adopted without the sidebar).
+#[test]
+fn an_album_dragged_in_the_map_view_moves_without_the_sidebar() {
+    let (mut h, _) = demo([1200.0, 1400.0]);
+    let folder = h.app.run("album.create", json!({"name": "Trips", "folder": true})).unwrap()["id"].as_u64().unwrap();
+    let album = h.app.run("album.create", json!({"name": "Loose"})).unwrap()["id"].as_u64().unwrap();
+    h.app.ui.left_panel = false;
+    h.app.run("map.showAlbums", json!({"on": true})).unwrap();
+    frames(&mut h, 3);
+    assert!(widget(&h, "panel:left_panel").is_none(), "the sidebar is hidden");
+    let from = widget(&h, &format!("source:album:{album}")).expect("the album row").center();
+    let to = widget(&h, &format!("source:folder:{folder}")).expect("the folder row").center();
+    drag(&mut h, from, to);
+    let parent = h.app.session.catalog.album(lightcraft_catalog::AlbumId(album)).and_then(|a| a.parent);
+    assert_eq!(parent, Some(lightcraft_catalog::AlbumId(folder)), "the album went into the folder");
+}
+
 /// Given Europe holding France holding Paris, both closed, When the Europe row has the focus,
 /// Then Right opens it and then goes into it, down to Paris, Enter goes to Paris, Left goes back
 /// to France and closes it, Up reaches Europe, and F2 renames it: keys only.
@@ -572,6 +593,53 @@ fn the_saved_locations_tree_works_by_keys() {
     key(&mut h, "Up");
     key(&mut h, "F2");
     assert_eq!(h.app.ui.map.renaming_folder.as_ref().map(|(f, _)| *f), Some(europe), "F2 renames the row with the focus");
+}
+
+/// Given a rename left open in a folder closed since (its field hidden), When F2 is pressed on
+/// another folder, Then that folder's rename starts (the hidden draft does not swallow it).
+#[test]
+fn renaming_another_folder_starts_although_a_hidden_rename_was_open() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let id = |v: Value| v["id"].as_u64().unwrap();
+    let europe = id(h.app.run("map.folder.add", json!({"name": "Europe"})).unwrap());
+    let france = id(h.app.run("map.folder.add", json!({"name": "France", "parent": europe})).unwrap());
+    let asia = id(h.app.run("map.folder.add", json!({"name": "Asia"})).unwrap());
+    h.app.ui.map.renaming_folder = Some((france, "France".into()));
+    h.app.run("map.folder.update", json!({"id": europe, "open": false})).unwrap();
+    frames(&mut h, 3);
+    let rows: Vec<(String, egui::Id)> = h.view.ctx.data(|d| d.get_temp(crate::panels::map::locations::rows_focus_id())).expect("the rows' focus ids");
+    let focus = rows.iter().find(|(name, _)| *name == format!("map:folder:{asia}")).expect("Asia listed").1;
+    h.view.ctx.memory_mut(|m| m.request_focus(focus));
+    frames(&mut h, 2);
+    let r = h.request("ui.key", json!({"key": "F2"}), std::time::Duration::from_secs(20));
+    assert_eq!(r["ok"], true, "{r}");
+    frames(&mut h, 3);
+    assert_eq!(h.app.ui.map.renaming_folder.as_ref().map(|(f, _)| *f), Some(asia), "F2 renames the focused folder");
+}
+
+/// Given the focus on a top-level location under a closed folder, When the folder opens (rows are
+/// drawn above the location), Then Return still goes to that location, not to a row drawn in its place.
+#[test]
+fn opening_a_folder_above_the_focused_row_keeps_the_focus_on_it() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let id = |v: Value| v["id"].as_u64().unwrap();
+    let europe = id(h.app.run("map.folder.add", json!({"name": "Europe"})).unwrap());
+    for i in 0..3 {
+        h.app.run("map.location.add", json!({"name": format!("Inside {i}"), "lat": 48.0, "lon": 2.0, "folder": europe})).unwrap();
+    }
+    let home = id(h.app.run("map.location.add", json!({"name": "Home", "lat": 40.0, "lon": -3.0})).unwrap());
+    h.app.run("map.folder.update", json!({"id": europe, "open": false})).unwrap();
+    frames(&mut h, 3);
+    let rows: Vec<(String, egui::Id)> = h.view.ctx.data(|d| d.get_temp(crate::panels::map::locations::rows_focus_id())).expect("the rows' focus ids");
+    let focus = rows.iter().find(|(name, _)| *name == format!("map:location:{home}")).expect("Home listed").1;
+    h.view.ctx.memory_mut(|m| m.request_focus(focus));
+    frames(&mut h, 2);
+    h.app.run("map.folder.update", json!({"id": europe, "open": true})).unwrap();
+    frames(&mut h, 3);
+    let r = h.request("ui.key", json!({"key": "Enter"}), std::time::Duration::from_secs(20));
+    assert_eq!(r["ok"], true, "{r}");
+    frames(&mut h, 3);
+    assert_eq!(h.app.ui.map.active_location, Some(home), "Return acts on the row that had the focus");
 }
 
 /// Given a 1.5 km location in Edit Radius…, When the unit is switched to miles and Apply pressed

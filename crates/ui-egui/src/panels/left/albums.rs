@@ -454,7 +454,7 @@ pub(crate) fn forget_hover(app: &LightcraftApp, ctx: &egui::Context) {
     let ids: Vec<u64> = app.session.catalog.albums().filter(|a| a.folder).map(|a| a.id.0).collect();
     ctx.data_mut(|d| {
         for id in ids {
-            d.remove_temp::<f64>(egui::Id::unique(("album-hover", id)));
+            d.remove_temp::<(f64, u64)>(egui::Id::unique(("album-hover", id)));
         }
     });
 }
@@ -525,27 +525,31 @@ fn album_drag_over(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, row: 
     let hover_id = egui::Id::unique(("album-hover", row.id.0));
     let Some(dragged) = app.ui.dragging_album.map(AlbumId) else { return false };
     let pos = ui.input(|i| i.pointer.latest_pos()).filter(|_| pointer_over_row(ui, rect));
-    let Some(pos) = pos else {
-        if ui.data(|d| d.get_temp::<f64>(hover_id)).is_some() {
-            ui.data_mut(|d| d.remove_temp::<f64>(hover_id));
-        }
-        return false;
-    };
+    // (the timer is left alone here: the same folder in the other tree, the sidebar's or the Map
+    // view's, may be the copy under the pointer; a rest that skipped a pass starts again below)
+    let Some(pos) = pos else { return false };
     let expanded = open.as_deref().copied().unwrap_or(false);
     let frac = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
     let drop = album_drop_at(app, dragged, row, frac, expanded);
     let mut opened = false;
     // only a drop that goes inside opens the folder: on its edges the rows would shift under the pointer
     let inside = matches!(drop, Some(AlbumDrop::Into(_)));
-    if !inside && ui.data(|d| d.get_temp::<f64>(hover_id)).is_some() {
-        ui.data_mut(|d| d.remove_temp::<f64>(hover_id));
+    if !inside && ui.data(|d| d.get_temp::<(f64, u64)>(hover_id)).is_some() {
+        ui.data_mut(|d| d.remove_temp::<(f64, u64)>(hover_id));
     }
     if inside
         && let Some(open) = open
         && !*open
     {
-        let now = ui.input(|i| i.time);
-        let since = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(hover_id, || now));
+        let (now, pass) = (ui.input(|i| i.time), ui.ctx().cumulative_pass_nr());
+        let since = ui.data_mut(|d| {
+            let rest = d.get_temp_mut_or_insert_with(hover_id, || (now, pass));
+            if rest.1.saturating_add(1) < pass {
+                rest.0 = now;
+            }
+            rest.1 = pass;
+            rest.0
+        });
         if now - since >= HOVER_OPEN_SECS {
             *open = true;
             opened = true;

@@ -463,14 +463,15 @@ impl SavedLocations {
         }
         // parents: missing ones, loops and too deep go back to the top level, one folder at a time
         // (each pass looks at the folders as repaired so far)
+        // a file without lastFolderId (or a lower one) must not let a deleted folder's id come back
+        let last_folder_id = folders.iter().map(|f| f.id).max().unwrap_or(0).max(file.last_folder_id);
         let mut s = SavedLocations {
             list: Vec::new(),
             folders,
             revision: revision.wrapping_add(1),
             membership: revision.wrapping_add(1),
             last_id: 0,
-            // (add_folder also looks past the folders' own ids)
-            last_folder_id: file.last_folder_id,
+            last_folder_id,
             incomplete: file.incomplete,
         };
         for i in 0..s.folders.len() {
@@ -679,6 +680,11 @@ mod tests {
         let (mut t, _) = SavedLocations::load(serde_json::from_slice(&s.to_file()).unwrap(), 0);
         let next = t.add_folder("Work", None).unwrap().id;
         assert!(next != gone && next != kept, "{next} reuses {gone} or {kept}");
+        // a file of an older build has no lastFolderId: deleting its folder still retires the id
+        let old = json!({"id": 7, "name": "Trips"});
+        let (mut u, _) = SavedLocations::load(LocationsFile { version: 1, folders: Value::Array(vec![old]), ..LocationsFile::default() }, 0);
+        u.remove_folder(7).unwrap();
+        assert_ne!(u.add_folder("Work", None).unwrap().id, 7);
     }
 
     #[test]

@@ -224,8 +224,7 @@ fn folders_all_selected(
 
 /// What the list draws from: the saved locations and folders, and the photos in view inside each.
 struct Tree<'a> {
-    locations: &'a [SavedLocation],
-    folders: &'a [LocationFolder],
+    kids: Kids<'a>,
     /// photos in view inside each location, by id; and how many each folder holds
     held: &'a HashMap<u64, Vec<u64>>,
     held_folders: &'a HashMap<u64, usize>,
@@ -254,13 +253,33 @@ struct NavRow {
     open: bool,
 }
 
-impl Tree<'_> {
-    /// The folders and locations directly in `parent`: folders by name, then locations in the
-    /// order they were made.
-    fn children(&self, parent: Option<u64>) -> (Vec<&LocationFolder>, Vec<&SavedLocation>) {
-        let mut folders: Vec<&LocationFolder> = self.folders.iter().filter(|f| f.parent == parent).collect();
+/// The folders and locations directly in each folder (`None`: the top level), found in one pass:
+/// folders by name, then locations in the order they were made.
+fn children_by_parent<'a>(folders: &'a [LocationFolder], locations: &'a [SavedLocation]) -> Kids<'a> {
+    let mut kids = Kids::new();
+    for f in folders {
+        kids.entry(f.parent).or_default().0.push(f);
+    }
+    for l in locations {
+        kids.entry(l.folder).or_default().1.push(l);
+    }
+    for (folders, _) in kids.values_mut() {
         folders.sort_by_cached_key(|f| f.name.to_lowercase());
-        (folders, self.locations.iter().filter(|l| l.folder == parent).collect())
+    }
+    kids
+}
+
+/// A row's own scope: its widget ids come from `key` (`push_id` would still mix in the draw order).
+fn row_scope(ui: &egui::Ui, key: (&str, u64)) -> egui::UiBuilder {
+    egui::UiBuilder::new().scope_id(ui.scope_id().with(("map-row", key)))
+}
+
+type Kids<'a> = HashMap<Option<u64>, (Vec<&'a LocationFolder>, Vec<&'a SavedLocation>)>;
+
+impl Tree<'_> {
+    /// The folders and locations directly in `parent` (see [`children_by_parent`]).
+    fn children(&self, parent: Option<u64>) -> (&[&LocationFolder], &[&SavedLocation]) {
+        self.kids.get(&parent).map_or((&[], &[]), |(f, l)| (f.as_slice(), l.as_slice()))
     }
 
     /// Draw the rows of `parent` (and, when open, of the folders in it) at `depth`.
@@ -270,14 +289,16 @@ impl Tree<'_> {
             return;
         }
         let (folders, locations) = self.children(parent);
+        // each row's widget ids come from what it shows, not where it is drawn: a folder opening above
+        // the focused row leaves the focus on it
         for f in folders {
-            self.folder_row(ui, m, f, depth, ask);
+            ui.scope_builder(row_scope(ui, ("folder", f.id)), |ui| self.folder_row(ui, m, f, depth, ask));
             if f.open {
                 self.level(ui, m, Some(f.id), depth + 1, ask);
             }
         }
         for l in locations {
-            self.location_row(ui, m, l, depth, ask);
+            ui.scope_builder(row_scope(ui, ("location", l.id)), |ui| self.location_row(ui, m, l, depth, ask));
         }
     }
 
@@ -738,8 +759,7 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
     let held = app.map_points.inside.as_ref().map_or(&none, |(_, h)| h);
     let folder_all = folders_all_selected(&locations, &folders, held, &selected);
     let tree = Tree {
-        locations: &locations,
-        folders: &folders,
+        kids: children_by_parent(&folders, &locations),
         held,
         held_folders: &app.map_points.folder_inside,
         folder_all: &folder_all,
@@ -769,9 +789,7 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
                 Moving::Location(id) => app.run("map.location.update", json!({"id": id, "folder": to})),
                 Moving::Folder(id) => app.run("map.folder.update", json!({"id": id, "parent": to})),
             };
-            if let Err(e) = r {
-                app.toast(&ctx, e);
-            }
+            report(app, &ctx, r);
         }
         None => {}
     }
@@ -836,6 +854,19 @@ fn new_folder(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, paren
     }
 }
 
+/// A refusal, or a change made but not written to disk (`notSaved`: the engine keeps it and
+/// writes it with the next change), as a toast.
+fn report(app: &mut LightcraftApp, ctx: &egui::Context, r: Result<Value, String>) {
+    match r {
+        Err(e) => app.toast(ctx, e),
+        Ok(v) => {
+            if let Some(e) = v.get("notSaved").and_then(Value::as_str) {
+                app.toast(ctx, crate::i18n::tr_format!("Changed, but the saved locations could not be written: {error}", error = e));
+            }
+        }
+    }
+}
+
 /// What a folder row, its menu or the confirmation asked for.
 fn act_folder(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, id: u64, what: &str, v: Value) {
     let r = match what {
@@ -846,10 +877,11 @@ fn act_folder(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, id: u
         "open" => app.run("map.folder.update", json!({"id": id, "open": v})),
         "select" | "deselect" => select_inside(app, "map.folder.photos", id, what == "select"),
         "rename" if v.is_null() => {
-            // asked from the menu, or (when already renaming) the field left: start / stop
+            // this folder's field left: stop; asked from a menu or F2: start on this folder (a draft
+            // of another, hidden in a folder closed since, is dropped)
             m.renaming_folder = match m.renaming_folder.take() {
-                Some(_) => None,
-                None => app.session.map.locations.folder(id).map(|f| (id, f.name.clone())),
+                Some((r, _)) if r == id => None,
+                _ => app.session.map.locations.folder(id).map(|f| (id, f.name.clone())),
             };
             Ok(Value::Null)
         }
@@ -870,9 +902,7 @@ fn act_folder(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, id: u
         }
         _ => Ok(Value::Null),
     };
-    if let Err(e) = r {
-        app.toast(ctx, e);
-    }
+    report(app, ctx, r);
 }
 
 /// Add the photos in view inside location or folder `id` (`command`: its `….photos`) to the
@@ -912,10 +942,11 @@ fn act(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, view: (&mut 
         }
         "select" | "deselect" => select_inside(app, "map.location.photos", id, what == "select"),
         "rename" if v.is_null() => {
-            // asked from the menu, or (when already renaming) the field left: start / stop
+            // this location's field left: stop; asked from a menu or F2: start on this location (a
+            // draft of another, hidden in a folder closed since, is dropped)
             m.renaming = match m.renaming.take() {
-                Some(_) => None,
-                None => app.session.map.locations.get(id).map(|l| (id, l.name.clone())),
+                Some((r, _)) if r == id => None,
+                _ => app.session.map.locations.get(id).map(|l| (id, l.name.clone())),
             };
             Ok(Value::Null)
         }
@@ -977,9 +1008,7 @@ fn act(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, view: (&mut 
         },
         _ => Ok(Value::Null),
     };
-    if let Err(e) = r {
-        app.toast(ctx, e);
-    }
+    report(app, ctx, r);
 }
 
 /// `map.state` → `locations`: each location drawn last frame `{id, x, y, radiusPx, active}`.
@@ -1032,8 +1061,7 @@ mod tests {
         let selected = HashSet::new();
         let t = Tokens::get(&ctx);
         let tree = Tree {
-            locations: &locations,
-            folders: &folders,
+            kids: children_by_parent(&folders, &locations),
             held: &held,
             held_folders: &held_folders,
             folder_all: &HashSet::new(),

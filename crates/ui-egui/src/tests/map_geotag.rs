@@ -650,6 +650,9 @@ fn a_clusters_hover_card_steps_through_its_photos() {
     assert!(state(&mut h)["hoverCard"].is_null());
     assert!(h.app.run("map.hoverCard", json!({"step": 1})).is_err(), "nothing to step");
     assert!(h.app.run("map.hoverCard", json!({"photo": 987_654_321})).is_err(), "no such pin");
+    // a refused step opens no card
+    assert!(h.app.run("map.hoverCard", json!({"photo": card[1], "step": "bad"})).is_err());
+    assert!(h.app.ui.map.hover_card.is_none(), "the refused request left the card closed");
 }
 
 /// A focused group shows its hover card, and Shift+← / Shift+→ step through its photos (wrapping)
@@ -683,6 +686,18 @@ fn a_focused_group_steps_its_card_by_keyboard() {
     let before = index(&mut h);
     step(&mut h, "ArrowRight");
     assert!(before.is_some() && index(&mut h) != before, "Shift+→ steps after Return: {before:?}");
+    // the keyboard focus moved onto the card's Next button (Tab from the last pin reaches it): the
+    // card stays open, and the button pressed by key steps it
+    let before = index(&mut h);
+    let buttons: [egui::Id; 2] = h.view.ctx.data(|d| d.get_temp(egui::Id::unique("map-card-buttons"))).expect("the card's buttons drawn");
+    h.view.ctx.memory_mut(|m| m.request_focus(buttons[1]));
+    frames(&mut h, 3);
+    assert!(index(&mut h).is_some(), "the card stays open with the focus on its button");
+    assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(buttons[1]), "the focus stays on the button");
+    let r = h.request("ui.key", json!({"key": "Enter"}), std::time::Duration::from_secs(20));
+    assert_eq!(r["ok"], true, "{r}");
+    frames(&mut h, 3);
+    assert!(index(&mut h).is_some() && index(&mut h) != before, "the focused button stepped the card: {before:?}");
 }
 
 /// Given a single photo's pin being moved, When Hide Pins takes effect before it is let go, Then the
