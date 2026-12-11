@@ -1213,6 +1213,16 @@ fn ui_commands_6(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         }
         // A under the Crop panel: the aspect lock (the panel's button runs the same toggle)
         "crop.lockAspect" => app.run("crop.aspect", json!({"aspect": "toggle"})),
+        "view.cropMaskOpacity" => {
+            let opacity = p.get("opacity").and_then(Value::as_u64).and_then(|value| u8::try_from(value).ok());
+            match opacity.filter(|value| crate::state::CROP_MASK_OPACITY_LEVELS.contains(value)) {
+                Some(opacity) => {
+                    app.ui.crop_mask_opacity = opacity;
+                    Ok(json!({"opacity": opacity}))
+                }
+                None => Err("view.cropMaskOpacity: opacity must be 0, 20, 50, 60, 80, or 100".into()),
+            }
+        }
         "view.cropOverlay" => {
             use crate::state::CropOverlay::*;
             app.ui.crop_overlay = match app.ui.crop_overlay {

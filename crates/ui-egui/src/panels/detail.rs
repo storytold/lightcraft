@@ -408,8 +408,20 @@ fn announce_photo(app: &LightcraftApp, resp: &egui::Response, photo: &lightcraft
 
 /// The loupe's right-click menu: zoom commands and the grid's photo menu.
 fn loupe_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, id: PhotoId) {
-    use craft::ui::contract::Show as _;
+    use craft::ui::contract::{Props as _, Show as _};
     host::context_menu(ui, resp, crate::i18n::tr("Photo"), |ui| {
+        if app.ui.right == RightPanel::Crop && !matches!(app.ui.tool.as_str(), "guidedUpright" | "straighten") {
+            craft::ui::menu::Menu::submenu_row(ui, crate::i18n::tr("Crop Mask"), |ui, _| {
+                for opacity in crate::state::CROP_MASK_OPACITY_LEVELS {
+                    let label = if opacity == 0 { crate::i18n::tr("Off").to_owned() } else { format!("{opacity}%") };
+                    let row = craft::ui::menu::MenuItem::new(label).id_salt(opacity).radio_mark(app.ui.crop_mask_opacity == opacity);
+                    if row.show(ui).ran {
+                        let _ = app.run("view.cropMaskOpacity", json!({"opacity": opacity}));
+                    }
+                }
+            });
+            craft::ui::display::Divider::horizontal().show(ui);
+        }
         craft::ui::menu::Menu::submenu_row(ui, crate::i18n::tr("Zoom"), |ui, _| {
             for (label, cmd) in [("Fit", "view.zoomFit"), ("100%", "view.zoom100"), ("Zoom In", "view.zoomIn"), ("Zoom Out", "view.zoomOut")] {
                 if craft::ui::menu::MenuItem::new(crate::i18n::tr(label)).show(ui).ran {
