@@ -924,11 +924,15 @@ pub(crate) fn gesture_events_at(
                             "ui.clipboard: no paste from the system clipboard into the programs Edit In starts: the user chooses those in Settings ▸ External Editing".into(),
                         );
                     }
-                    None => match paste {
-                        PasteDispatch::Context => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
-                        PasteDispatch::OwnOutput(true) => {}
-                        PasteDispatch::OwnOutput(false) => return Err("ui.clipboard: its own paste output is unavailable".into()),
-                    },
+                    None => {
+                        match paste {
+                            PasteDispatch::Context => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
+                            PasteDispatch::OwnOutput(true) => {}
+                            PasteDispatch::OwnOutput(false) => return Err("ui.clipboard: its own paste output is unavailable".into()),
+                        }
+                        // the user's click may move the focus into one of those before the host's answer comes
+                        app.client_paste_asked = true;
+                    }
                 },
                 _ => return Err("ui.clipboard: `action` is cut, copy or paste".into()),
             }

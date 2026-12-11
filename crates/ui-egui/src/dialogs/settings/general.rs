@@ -82,6 +82,10 @@ const PROGRAM_FIELDS: [&str; 2] = ["field:photocraftPath", "field:externalEditor
 /// paste for the rest of an edit it took part in (the field's menu does those a pass or two after
 /// the click, the host answering a paste with the clipboard's text). The user's typing in that
 /// edit stays: it never shares a pass with synthetic input ([`LightcraftApp::raw_input_hook`]).
+/// The host's first paste after a client asked for the system clipboard (`ui.clipboard` paste
+/// without text, in another field) is taken back too, since the user's click may have moved the
+/// focus here before the answer came. With nothing on the clipboard no answer comes, so the user's
+/// own next paste here is the one taken back; the one after that stays.
 /// The one exception fails closed: a batch injected on a hidden logic tick stays in flight until
 /// the next UI pass, which then counts as wholly synthetic, so the user's keys in it are taken
 /// back too. Giving back the text the edit began with (Esc) is not choosing a program, so that stays too.
@@ -107,7 +111,7 @@ fn program_field(app: &mut LightcraftApp, ui: &mut egui::Ui, widget: &str, hint:
         });
     }
     let now = value(&mut app.ui.settings).clone();
-    if (synthetic || client && app.host_clipboard) && now != before && now != began {
+    if (synthetic || client && app.host_clipboard || app.client_paste) && now != before && now != began {
         *value(&mut app.ui.settings) = before;
         // nor can the field's undo bring it back
         let text = crate::text_field::text_id(id);

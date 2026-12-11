@@ -102,6 +102,8 @@ impl LightcraftApp {
             deferred_dropped_file_count: 0,
             synthetic_in_flight: false,
             host_clipboard: false,
+            client_paste_asked: false,
+            client_paste: false,
             ui_passes: 0,
             #[cfg(test)]
             library_passes: vec![],

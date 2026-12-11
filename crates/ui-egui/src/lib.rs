@@ -232,6 +232,11 @@ pub struct LightcraftApp {
     /// The host's input for this pass cuts or pastes (the framework takes those events before a
     /// field's caller sees them).
     host_clipboard: bool,
+    /// A client asked the host to paste the system clipboard, and no completed UI pass has had
+    /// the host's answer yet: the host reads the clipboard later, so the focus may have moved by then.
+    client_paste_asked: bool,
+    /// The host's input for this pass pastes, and it may be the answer to `client_paste_asked`.
+    client_paste: bool,
     /// Completed, nondiscarded root UI passes; host frames, not layout passes.
     ui_passes: u64,
     /// Test-only: the library barrier's per-pass decisions, so a first-return test can observe the

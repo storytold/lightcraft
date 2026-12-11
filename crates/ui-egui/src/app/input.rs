@@ -127,6 +127,7 @@ impl LightcraftApp {
     /// the fonts are not installed (the pass would draw nothing and the events would be lost).
     pub fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.host_clipboard = raw.events.iter().any(|e| matches!(e, egui::Event::Cut | egui::Event::Paste(_)));
+        self.client_paste = self.client_paste_asked && raw.events.iter().any(|e| matches!(e, egui::Event::Paste(_)));
         self.prepare_raw_input(ctx, raw);
         // The framework routes Escape to its captured press or focused control and removes it
         // from egui input. The app's drop targets must see that cancellation too, before a

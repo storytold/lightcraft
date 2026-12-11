@@ -2074,6 +2074,53 @@ fn a_client_s_edit_ends_when_settings_closes() {
     assert!(pasted != "DxO PhotoLab" && pasted.contains('8'), "the user's paste was taken back: {pasted:?}");
 }
 
+/// Issue #2551: the system clipboard a client asked to paste into another field stays out of the
+/// Other editor field when the user's click moves the focus there before the host's answer comes
+/// (the host reads the clipboard later, and on some systems a while later); the user's own paste
+/// after that stays.
+#[test]
+fn a_client_s_paste_answered_after_the_user_s_click_stays_out_of_the_editor() {
+    let services = Services { png: None, ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    h.view.clipboard = "/bin/sh".into();
+    exec(&mut h, "app.settings", json!({"tab": "import"}));
+    h.settle(SETTLE);
+    click(&mut h, "field:settings.copyright");
+    h.settle(SETTLE);
+    let reply = h.send("ui.clipboard", json!({"action": "paste"})).unwrap();
+    // the host's answer is still on its way
+    assert!(h.step_until(SETTLE, |h| !h.view.owed.is_empty()), "the client's paste asked the host for the clipboard");
+    let answer = std::mem::take(&mut h.view.owed);
+    assert!(matches!(answer.as_slice(), [egui::Event::Paste(text)] if text == "/bin/sh"), "{answer:?}");
+    exec(&mut h, "app.settings", json!({"tab": "general"}));
+    h.settle(SETTLE);
+    let r = h.request("ui.hoverWidget", json!({"id": "settings:pageRoom"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..6 {
+        h.request("ui.scroll", json!({"dy": -400.0}), T);
+        h.step();
+    }
+    h.settle(SETTLE);
+    // the user's own click gives the field the focus
+    let at = h.app.widgets.iter().find(|(w, _)| w == "field:externalEditor").map(|(_, r)| r.center()).expect("on screen");
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.events.extend([egui::Event::PointerMoved(at), button(true)]);
+    h.step();
+    h.events.push(button(false));
+    h.settle(SETTLE);
+    assert!(crate::text_field::focused(&h.view.ctx, "field:externalEditor"), "the user's click gave the field the focus");
+    h.view.owed = answer;
+    h.settle(SETTLE);
+    assert_eq!(reply.try_recv().map(|r| r["ok"] == true), Ok(true), "the client's paste was asked for");
+    assert_eq!(h.app.ui.settings.external_editor, "DxO PhotoLab", "the client's paste landed in the editor field");
+    h.events.push(egui::Event::Paste(" 8".into()));
+    h.settle(SETTLE);
+    let pasted = h.app.ui.settings.external_editor.clone();
+    assert!(pasted != "DxO PhotoLab" && pasted.contains('8'), "the user's paste was taken back: {pasted:?}");
+}
+
 #[test]
 fn second_window_shows_the_active_photo() {
     let mut h = detail("panel.edit");

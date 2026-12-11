@@ -82,6 +82,10 @@ pub(super) fn install(ctx: &egui::Context) {
 }
 impl LightcraftApp {
     pub(crate) fn capture_ui_completion(&mut self, ctx: &egui::Context) {
+        // a UI pass had the host's paste: the answer a client asked for has come
+        if self.client_paste {
+            self.client_paste_asked = false;
+        }
         let Some(plugin) = ctx.plugin_opt::<Completion>() else {
             // Preserve direct legacy callers; native/headless hosts install outside their first pass.
             self.finish_ui_pass(ctx);
