@@ -1,6 +1,6 @@
 use super::clock::{AppClock, monotonic_ms};
 use super::services::Services;
-use super::state::{GestureFrame, InjectedDrop, InjectedPress};
+use super::state::{GestureFrame, InjectedDrop, InjectedPress, Zoom};
 use super::{
     AiModel, Caches, CommandError, ControlRequest, ControlResponse, ErrorKind, GESTURE_TIMEOUT_MS, LightcraftApp, MAX_PENDING_GESTURES,
     MAX_PENDING_SHOTS, MAX_SHOT_BYTES, MAX_SHOT_TOTAL_BYTES, MAX_TEXTURE_SIDE, PendingGesture, PendingShot, Perf, Receiver, SCREEN_PROFILE,
@@ -38,6 +38,31 @@ pub(crate) fn install_runtime(ctx: &egui::Context) -> Result<(), String> {
 }
 
 impl LightcraftApp {
+    fn detail_loupe(&self) -> bool {
+        (self.ui.fullscreen || self.ui.view == state::ViewMode::Detail) && self.ui.slideshow.is_none()
+    }
+
+    /// Apply a zoom from a magnification control or gesture.
+    pub(crate) fn set_manual_zoom(&mut self, zoom: Zoom) {
+        if self.detail_loupe()
+            && let Zoom::Percent(percent) = zoom
+        {
+            self.last_detail_zoom = Some(percent);
+        }
+        self.ui.zoom = zoom;
+    }
+
+    /// Toggle from the logical zoom state, even while the previous transition is animating.
+    pub(crate) fn toggle_zoom(&mut self) {
+        self.ui.zoom = if self.ui.zoom == Zoom::Fit {
+            let recent = if self.detail_loupe() { self.last_detail_zoom } else { None };
+            Zoom::Percent(self.ui.click_zoom.target(recent))
+        } else {
+            Zoom::Fit
+        };
+        self.ui.zoom_anim = true;
+    }
+
     /// Installs the framework runtime before this context's first pass and supplies the shell's
     /// presentation values. It does not replace LightCraft's fonts, commands or saved workspace.
     pub fn install_framework(&self, ctx: &egui::Context) {
@@ -65,6 +90,7 @@ impl LightcraftApp {
         Self {
             session,
             ui: UiState::default(),
+            last_detail_zoom: None,
             services,
             renderer: render::Renderer::default(),
             perf: Perf::default(),

@@ -12,7 +12,7 @@ use serde_json::json;
 
 use crate::LightcraftApp;
 use crate::icons::{Icon, paint};
-use crate::state::{ViewMode, Zoom};
+use crate::state::{ClickZoom, ViewMode, Zoom};
 use crate::theme::Tokens;
 use crate::widgets::icon_button;
 
@@ -325,18 +325,17 @@ fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, compact_zo
             });
         }
         if let Some(z) = zoom_pick {
-            app.ui.zoom = z;
-            app.ui.pan = (0.5, 0.5);
+            let _ = app.run("view.navigate", json!({"zoom": z, "pan": [0.5, 0.5]}));
         }
         if !compact_zoom {
             child.add_space(6.0);
-            let cz = dropdown_face(&mut child, "clickZoom", &crate::i18n::tr_format!("Click {}:1", app.ui.click_zoom / 100));
-            let mut ratio = None;
+            let cz = dropdown_face(&mut child, "clickZoom", &click_zoom_label(app.ui.click_zoom));
+            let mut params = None;
             Menu::new(crate::i18n::tr("Click zoom")).id_salt("click-zoom-menu").values().opened_by(&cz, Trigger::Click).show(&mut child, |ui, _| {
-                ratio = click_zoom_rows(app.ui.click_zoom, ui);
+                params = click_zoom_rows(app.ui.click_zoom, ui);
             });
-            if let Some(ratio) = ratio {
-                let _ = app.run("view.clickZoom", json!({"ratio": ratio}));
+            if let Some(params) = params {
+                let _ = app.run("view.clickZoom", params);
             }
         }
     } else {
@@ -400,13 +399,23 @@ fn value_row(ui: &mut egui::Ui, salt: impl egui::AsIdSalt, caption: &str, checke
     !measuring(ui) && out.ran
 }
 
+fn click_zoom_label(mode: ClickZoom) -> String {
+    match mode {
+        ClickZoom::Fixed(pct) => crate::i18n::tr_format!("Click {}:1", pct / 100),
+        ClickZoom::LastUsed => crate::i18n::tr("Click Last Used").to_owned(),
+    }
+}
+
 /// The click-zoom ratios as value rows; the command that sets the one that ran.
-fn click_zoom_rows(current: u32, ui: &mut egui::Ui) -> Option<serde_json::Value> {
+fn click_zoom_rows(current: ClickZoom, ui: &mut egui::Ui) -> Option<serde_json::Value> {
     let mut ran = None;
     for pct in crate::state::CLICK_ZOOMS {
-        if value_row(ui, ("click-zoom", pct), &format!("{}:1", pct / 100), current == pct) {
+        if value_row(ui, ("click-zoom", pct), &format!("{}:1", pct / 100), current == ClickZoom::Fixed(pct)) {
             ran = Some(json!({"ratio": pct / 100}));
         }
+    }
+    if value_row(ui, ("click-zoom", "lastUsed"), crate::i18n::tr("Last Used"), current == ClickZoom::LastUsed) {
+        ran = Some(json!({"ratio": "lastUsed"}));
     }
     ran
 }
@@ -515,7 +524,7 @@ fn view_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, opener: &egui::Response
         Divider::horizontal().show(ui);
         Menu::submenu_row_enabled(ui, crate::i18n::tr("Sort"), enabled, |ui, _| sort_rows(app, ui, enabled, &mut pick));
         if compact_zoom && matches!(app.ui.view, ViewMode::Detail | ViewMode::Compare) {
-            let label = crate::i18n::tr_format!("Click {}:1", app.ui.click_zoom / 100);
+            let label = click_zoom_label(app.ui.click_zoom);
             Menu::submenu_row_enabled(ui, label, enabled, |ui, _| {
                 if let Some(params) = click_zoom_rows(app.ui.click_zoom, ui) {
                     pick = Some(("view.clickZoom", params));
