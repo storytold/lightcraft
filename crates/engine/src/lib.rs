@@ -478,6 +478,14 @@ pub struct Session {
     /// Of [`Session::gps_edited`], the photos whose GPS change isn't on disk yet: left out of
     /// `prefs.json` until it is ([`Session::own_gps`]).
     pub(crate) gps_unconfirmed: std::collections::HashSet<PhotoId>,
+    /// Photos whose capture time was edited by a command in this library (Edit Capture Time): as
+    /// [`Session::gps_edited`] for the position, their sidecars take LightCraft's capture time as
+    /// it is ([`sidecar::CAPTURED_OWNED`]), so an edit undone back to no capture time is removed
+    /// from the sidecar too. Kept with the library's preferences (`prefs.json` `capturedOwned`).
+    pub captured_edited: std::collections::HashSet<PhotoId>,
+    /// Of [`Session::captured_edited`], the photos whose change isn't on disk yet
+    /// ([`Session::own_captured`]).
+    pub(crate) captured_unconfirmed: std::collections::HashSet<PhotoId>,
     /// Auto import: files seen in the watched folder and their size then (a file is imported once
     /// its size held between two scans).
     pub auto_import_seen: std::collections::HashMap<String, u64>,
@@ -660,6 +668,8 @@ impl Session {
             target_album: None,
             gps_edited: Default::default(),
             gps_unconfirmed: Default::default(),
+            captured_edited: Default::default(),
+            captured_unconfirmed: Default::default(),
             auto_import_seen: Default::default(),
             keyword_sets: Vec::new(),
             keyword_set: None,

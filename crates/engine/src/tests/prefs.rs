@@ -336,6 +336,52 @@ fn curve_presets_save_apply_export_import_and_persist() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// A scratch folder that goes away with the test, however it ends.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Scratch {
+        Scratch(temp_dir(tag))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Issue #2570: a curve-preset file is read under a byte cap (through the opened regular file), so a
+/// huge file, a device or a FIFO named as one fails cleanly instead of being read whole.
+#[test]
+fn curve_import_refuses_a_file_over_its_cap() {
+    let dir = Scratch::new("curve-cap");
+    let big = dir.0.join("big.lccurve");
+    std::fs::File::create(&big).unwrap().set_len(crate::cmd::curves::MAX_PRESET_FILE + 1).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("curve.importPresets", &json!({"path": big.to_string_lossy()})).unwrap();
+    assert!(r["imported"].as_array().unwrap().is_empty(), "{r}");
+    assert_eq!(r["failed"].as_array().unwrap().len(), 1, "{r}");
+    let why = r["failed"][0][1].as_str().unwrap_or_default();
+    assert!(!why.is_empty() && !why.contains("not a curve preset file"), "refused for its size, before parsing: {r}");
+}
+
+/// A file of many presets can't grow the user's presets without bound: the ones past the cap fail.
+#[test]
+fn curve_import_keeps_at_most_the_preset_cap() {
+    use crate::cmd::curves::MAX_CURVE_PRESETS;
+    let dir = Scratch::new("curve-count");
+    let written = MAX_CURVE_PRESETS + 5;
+    let presets: Vec<_> = (0..written).map(|i| json!({"name": format!("p{i}")})).collect();
+    let file = dir.0.join("many.lccurve");
+    std::fs::write(&file, serde_json::to_vec(&presets).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("curve.importPresets", &json!({"path": file.to_string_lossy()})).unwrap();
+    assert!(s.curve_presets.len() <= MAX_CURVE_PRESETS, "{}", s.curve_presets.len());
+    assert!(r["imported"].as_array().unwrap().len() < written, "{r}");
+    assert!(!r["failed"].as_array().unwrap().is_empty(), "{r}");
+}
+
 #[test]
 fn mask_effects_import_apply_save_export_and_persist() {
     let lib = temp_dir("effects");

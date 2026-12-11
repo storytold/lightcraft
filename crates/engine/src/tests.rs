@@ -73,10 +73,33 @@ mod task_queue;
 mod tracklog;
 mod vectorscope;
 mod view_follow;
+mod waveform;
 pub(super) mod xmp;
 
 fn demo() -> Session {
     Session::with_demo()
+}
+
+/// Sync with only the active photo selected, Paste from Previous onto just the previous photo, and
+/// Paste given no photos (`ids: []`) have no photo to change: they add no undo step, so they don't
+/// wipe the redo history and the next Cmd+Z undoes the last real edit.
+#[test]
+fn sync_and_paste_with_nothing_to_change_keep_the_redo_history() {
+    let mut s = demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
+    s.execute("library.select", &json!({"ids": [ids[0].0]})).unwrap();
+    s.execute("library.select", &json!({"ids": [ids[1].0]})).unwrap();
+    assert_eq!(s.previous_active, Some(ids[0]));
+    s.execute("develop.set", &json!({"values": {"light.exposure": 0.75}})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!s.redo.is_empty());
+    s.execute("develop.copy", &json!({})).unwrap();
+    let undo_len = s.undo.len();
+    for (cmd, params) in [("develop.sync", json!({})), ("develop.pastePrevious", json!({"ids": [ids[0].0]})), ("develop.paste", json!({"ids": []}))] {
+        let r = s.execute(cmd, &params).unwrap();
+        assert_eq!(r["changed"], 0, "{cmd}: {r}");
+        assert_eq!((s.undo.len(), s.redo.is_empty()), (undo_len, false), "{cmd} added an empty undo step and cleared redo");
+    }
 }
 
 #[test]
