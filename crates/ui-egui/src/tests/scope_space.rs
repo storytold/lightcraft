@@ -1,0 +1,102 @@
+//! The colour space the scopes measure in (#5362): one setting shared by the vectorscope, the waveform and the
+//! pixel readout, set by `view.vectorscope` / `view.waveform` `space` and by either scope's settings menu.
+
+use std::time::Duration;
+
+use lightcraft_engine::pipeline::OutputSpace;
+use serde_json::json;
+
+use crate::headless::Headless;
+use crate::{LightcraftApp, Services};
+
+const T: Duration = Duration::from_secs(20);
+const SETTLE: Duration = Duration::from_secs(120);
+
+/// The demo library in Detail with the Edit panel on a selected photo.
+fn edit_panel() -> Headless {
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1400.0, 1000.0], 1.0);
+    let id = h.app.session.visible_cloned()[0].0;
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    h
+}
+
+fn run(h: &mut Headless, command: &str, params: serde_json::Value) -> serde_json::Value {
+    h.request("engine.execute", json!({"command": command, "params": params}), T)
+}
+
+fn widget(h: &Headless, id: &str) -> Option<egui::Rect> {
+    h.app.widgets.iter().rev().find(|(w, _)| w == id).map(|(_, r)| *r)
+}
+
+/// The space is one setting: set through either command it is reported by both and asked for by the scopes' next
+/// render, which keeps the soft proof; a bad one errors and changes nothing.
+#[test]
+fn the_space_is_shared_and_asked_for_with_the_proof() {
+    let mut h = edit_panel();
+    let id = h.app.session.visible_cloned()[0].0;
+    let r = run(&mut h, "view.vectorscope", json!({"show": true}));
+    assert_eq!(r["result"]["space"], "srgb", "sRGB unless chosen: {r}");
+    let r = run(&mut h, "view.vectorscope", json!({"space": "displayP3"}));
+    assert_eq!(r["result"]["space"], "displayP3", "{r}");
+    assert_eq!(r["result"]["show"], true, "a setting alone keeps it shown: {r}");
+    let r = run(&mut h, "view.waveform", json!({"show": true}));
+    assert_eq!(r["result"]["space"], "displayP3", "the other scope reports the same space: {r}");
+    h.app.ui.soft_proof = true;
+    let (space, proof) = crate::panels::scopes::requested(&mut h.app, id).expect("a request");
+    assert_eq!(space, OutputSpace::DisplayP3, "the scopes' render is in that space");
+    assert!(proof.is_some(), "and still soft-proofed");
+    for (command, bad) in [
+        ("view.vectorscope", json!({"space": "proPhoto"})),
+        ("view.vectorscope", json!({"space": "lab"})),
+        ("view.waveform", json!({"space": 3})),
+        ("view.waveform", json!({"space": "rec2020", "gain": 3})),
+    ] {
+        let r = run(&mut h, command, bad.clone());
+        assert_eq!(r["ok"], false, "{bad} refused: {r}");
+        assert_eq!(h.app.ui.scope_space, OutputSpace::DisplayP3, "{bad} changed nothing");
+    }
+    let r = run(&mut h, "view.waveform", json!({"space": "srgb"}));
+    assert_eq!(r["result"]["space"], "srgb", "{r}");
+}
+
+/// A measurement of another space is not drawn against the chosen one's graticule: after the space changes, the
+/// scope waits for a measurement in the new space.
+#[test]
+fn a_measurement_of_another_space_is_never_shown() {
+    let mut h = edit_panel();
+    run(&mut h, "view.vectorscope", json!({"show": true}));
+    h.settle(SETTLE);
+    let id = h.app.session.visible_cloned()[0].0;
+    assert!(crate::panels::scopes::measured_now(&h.app, id), "measured in sRGB");
+    h.app.ui.scope_space = OutputSpace::Rec2020;
+    assert!(!crate::panels::scopes::measured_now(&h.app, id), "the sRGB measurement is not one of Rec. 2020");
+    h.settle(SETTLE);
+    assert!(crate::panels::scopes::measured_now(&h.app, id), "measured again in the new space");
+    assert!(h.app.renderer.scope_frame.as_ref().is_some_and(|f| f.space == OutputSpace::Rec2020));
+}
+
+/// The vectorscope's settings menu offers the spaces; choosing one runs the command, so the waveform follows, and
+/// the header names the space.
+#[test]
+fn the_settings_menu_chooses_the_space() {
+    let mut h = edit_panel();
+    run(&mut h, "view.vectorscope", json!({"show": true}));
+    h.settle(SETTLE);
+    let r = h.request("ui.clickWidget", json!({"id": "button:vectorscopeSettings"}), T);
+    assert_eq!(r["ok"], true, "the settings button is on screen: {r}");
+    h.settle(SETTLE);
+    for space in crate::state::SCOPE_SPACES {
+        assert!(widget(&h, &format!("vectorscopeSpace:{}", space.id())).is_some(), "a row for {space:?}");
+    }
+    let r = h.request("ui.clickWidget", json!({"id": "vectorscopeSpace:displayP3"}), T);
+    assert_eq!(r["ok"], true, "the row is reachable: {r}");
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.scope_space, OutputSpace::DisplayP3);
+    let r = run(&mut h, "view.waveform", json!({"show": true}));
+    assert_eq!(r["result"]["space"], "displayP3", "{r}");
+}

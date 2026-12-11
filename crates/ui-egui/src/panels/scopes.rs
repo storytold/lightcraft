@@ -4,8 +4,10 @@
 //! tabs of a strip over the plot of the one in front. Only that one is measured, so a scope behind a tab costs
 //! nothing, and it keeps its last plot to show at once when it comes forward.
 //!
-//! Every scope measures one small sRGB render of the photo ([`Slot::Scopes`], kept as
-//! [`crate::render::ScopeFrame`]), requested only while a scope is on. Each kind draws itself
+//! Every scope measures one small render of the photo ([`Slot::Scopes`], kept as
+//! [`crate::render::ScopeFrame`]) in the colour space the user chose ([`crate::state::UiState::scope_space`],
+//! sRGB unless set; each scope's settings menu), requested only while a scope is on. A measurement is
+//! only ever drawn against its own space's graticule. Each kind draws itself
 //! in its own module; a further scope joins as a [`Scope`] variant, a module here and
 //! a measurement in `lightcraft_raster::scope`, reading the same frame.
 //!
@@ -123,6 +125,7 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let says = ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover());
     says.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, crate::i18n::tr(row_of(front).front_message)));
     crate::widgets::announce_live(&says);
+    announce_space(ui, app.ui.scope_space);
     match front {
         Scope::Vectorscope => vectorscope::show(app, ui, id),
         Scope::Waveform => waveform::show(app, ui, id),
@@ -180,12 +183,27 @@ fn tabs(app: &mut LightcraftApp, ui: &mut egui::Ui, front: Scope) {
 }
 
 /// Ask for the scopes' render of `id` as the loupe shows it: cropped, soft-proofed and with hidden
-/// grading wheels hidden, a draft while a control is being dragged.
+/// grading wheels hidden, a draft while a control is being dragged, in the scopes' colour space.
 fn request(app: &mut LightcraftApp, id: PhotoId) {
-    let Some(job) = app.session.render_job(id, EDGE, EDGE, false, true) else { return };
+    if let Some(job) = job(app, id) {
+        app.renderer.request(Slot::Scopes, job, PRIORITY);
+    }
+}
+
+/// The job that makes the scopes' frame of `id`.
+fn job(app: &mut LightcraftApp, id: PhotoId) -> Option<lightcraft_engine::media::RenderJob> {
+    let job = app.session.render_job(id, EDGE, EDGE, false, true)?;
     let job = if app.session.interaction.is_some() { job.draft() } else { job };
-    let job = job.with_proof(app.ui.soft_proof.then_some(app.ui.proof)).with_hidden_grading(app.ui.grading_hidden_for(id));
-    app.renderer.request(Slot::Scopes, job, PRIORITY);
+    Some(job.with_proof(app.ui.soft_proof.then_some(app.ui.proof)).with_space(app.ui.scope_space).with_hidden_grading(app.ui.grading_hidden_for(id)))
+}
+
+/// The scopes' next render request for `id`, as (colour space, soft proof).
+#[cfg(test)]
+pub(crate) fn requested(
+    app: &mut LightcraftApp,
+    id: PhotoId,
+) -> Option<(lightcraft_engine::pipeline::OutputSpace, Option<lightcraft_engine::pipeline::Proof>)> {
+    job(app, id).map(|j| (j.request.space, j.request.proof))
 }
 
 /// The scopes' frame for `id`, once one has been measured (the last one while the next renders).
@@ -195,7 +213,8 @@ fn frame(app: &LightcraftApp, id: PhotoId) -> Option<&ScopeFrame> {
 
 /// What the scope in front can say about its photo: measured (the last measurement while the next is made, also
 /// one of an older frame of a scope that has just come forward),
-/// still on its way, or not to be had.
+/// still on its way, or not to be had. A measurement in another colour space than the one now chosen is
+/// not one: it is never drawn against this space's graticule, so the scope says it is measuring.
 enum State<'a> {
     Measured(&'a ScopeMeasurement),
     Measuring,
@@ -203,7 +222,7 @@ enum State<'a> {
 }
 
 fn state(app: &LightcraftApp, id: PhotoId) -> State<'_> {
-    let measured = app.ui.scopes.front().and_then(|s| app.renderer.scope_measurement(s)).filter(|m| m.photo == id);
+    let measured = app.ui.scopes.front().and_then(|s| app.renderer.scope_measurement(s)).filter(|m| m.photo == id && m.space == app.ui.scope_space);
     if let Some(m) = measured {
         return State::Measured(m);
     }
@@ -223,10 +242,63 @@ pub(crate) fn measured_now(app: &LightcraftApp, id: PhotoId) -> bool {
     matches!(state(app, id), State::Measured(_))
 }
 
-/// The colour of the photo under the pointer (sRGB), once the scopes' frame of `id` is measured.
-pub(crate) fn hovered_color(app: &LightcraftApp, ctx: &egui::Context, id: PhotoId) -> Option<[u8; 3]> {
+/// The colour of the photo under the pointer, encoded in the colour space of the scopes' frame of `id`
+/// (returned with it), once that frame is rendered.
+pub(crate) fn hovered_color(app: &LightcraftApp, ctx: &egui::Context, id: PhotoId) -> Option<([u8; 3], lightcraft_engine::pipeline::OutputSpace)> {
     let frame = frame(app, id)?;
-    lightcraft_raster::scope::color_at(&frame.image, hovered_point(app, ctx)?)
+    let rgb = lightcraft_raster::scope::color_at(&frame.image, hovered_point(app, ctx)?)?;
+    Some((rgb, frame.space))
+}
+
+/// A space's short name for a scope's header (English; translated where shown): `label` without the
+/// "(1998) compatible" of the profile it stands for.
+pub(crate) fn space_short(space: lightcraft_engine::pipeline::OutputSpace) -> &'static str {
+    use lightcraft_engine::pipeline::OutputSpace;
+    match space {
+        OutputSpace::AdobeRgb => "Adobe RGB",
+        other => other.label(),
+    }
+}
+
+/// The settings menus' "Color Space" group: one radio row per space of [`crate::state::SCOPE_SPACES`], `current`
+/// checked. The one chosen leaves its `space` params in `picked` (for the scope's own command). Each row is the
+/// automation widget `{widget}:{id}` (`vectorscopeSpace:displayP3`).
+pub(super) fn space_rows(
+    ui: &mut egui::Ui,
+    widget: &str,
+    setting: &'static str,
+    current: lightcraft_engine::pipeline::OutputSpace,
+    picked: &mut Option<serde_json::Value>,
+) {
+    use craft::ui::contract::{Props as _, Show as _};
+    use craft::ui::menu::MenuItem;
+
+    MenuItem::heading(crate::i18n::tr("Color Space").to_owned()).show(ui);
+    // SDK measurement renders these rows too: it may neither publish invisible automation targets nor run a command
+    let live = crate::panels::detail::host::live(ui);
+    for space in crate::state::SCOPE_SPACES {
+        let shown = MenuItem::new(crate::i18n::tr(space.label()).to_owned())
+            .id_salt((setting, space.id()))
+            .entry_checked(current == space)
+            .keep_open(true)
+            .show(ui);
+        if live {
+            crate::widgets::register_response(format!("{widget}:{}", space.id()), shown.response.rect, &shown.response);
+        }
+        if shown.ran {
+            *picked = Some(serde_json::json!({"space": space.id()}));
+        }
+    }
+}
+
+/// A polite live region whose text is the colour space the scopes measure in, so a screen reader says it when
+/// the choice changes (from either scope's menu, or `view.vectorscope` / `view.waveform` `space`) while the
+/// focus stays where it is. Text that stays the same is not read again.
+fn announce_space(ui: &egui::Ui, space: lightcraft_engine::pipeline::OutputSpace) {
+    let text = crate::i18n::tr_format!("Scopes measure in {space}", space = crate::i18n::tr(space.label()));
+    let says = ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover());
+    says.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text.clone()));
+    crate::widgets::announce_live(&says);
 }
 
 /// The point of the photo under the pointer, as a fraction of the cropped photo's width and

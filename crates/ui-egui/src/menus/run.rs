@@ -188,10 +188,25 @@ fn bool_param(command: &str, p: &Value, key: &str) -> Result<Option<bool>, Strin
     }
 }
 
-/// `view.vectorscope {show?, skinTones?, rings?, targets?, zoom?: 1 | 2 | 4, color?, extents?, brightness?: low | normal | high}`:
+/// An optional `space` parameter, the colour space the scopes measure in: absent or null is `None`, one of
+/// `srgb`, `displayP3`, `adobeRgb` or `rec2020` is that space, anything else is refused.
+fn scope_space_param(command: &str, p: &Value) -> Result<Option<lightcraft_engine::pipeline::OutputSpace>, String> {
+    match p.get("space") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_str()
+            .and_then(lightcraft_engine::pipeline::OutputSpace::parse)
+            .filter(|s| crate::state::SCOPE_SPACES.contains(s))
+            .map(Some)
+            .ok_or_else(|| format!("{command}: `space` must be srgb, displayP3, adobeRgb or rec2020")),
+    }
+}
+
+/// `view.vectorscope {show?, skinTones?, rings?, targets?, zoom?: 1 | 2 | 4, color?, extents?, brightness?: low | normal | high, space?: "srgb" | "displayP3" | "adobeRgb" | "rec2020"}`:
 /// turns the vectorscope on or off under the histogram (on, it comes to the front) and sets how it draws. With no
-/// params it toggles; a setting alone leaves it on or off as it is. A bad value changes nothing. The result says
-/// `show` (on) and `front` (in front).
+/// params it toggles; a setting alone leaves it on or off as it is. A bad value changes nothing. `space` is the
+/// colour space the scopes measure in (the waveform and the pixel readout too: one setting shared by all). The
+/// result says `show` (on), `front` (in front) and `space`.
 fn vectorscope_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     const COMMAND: &str = "view.vectorscope";
     let mut set = app.ui.vectorscope;
@@ -220,15 +235,19 @@ fn vectorscope_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
         set.brightness = serde_json::from_value(b.clone()).map_err(|_| format!("{COMMAND}: `brightness` must be low, normal or high"))?;
         changed = true;
     }
+    let space = scope_space_param(COMMAND, p)?;
+    changed |= space.is_some();
     let show = scope_shown_after(app, COMMAND, p, crate::state::Scope::Vectorscope, changed)?;
     app.ui.vectorscope = set;
+    app.ui.scope_space = space.unwrap_or(app.ui.scope_space);
     scope_set(app, crate::state::Scope::Vectorscope, show);
     Ok(scope_result(app, crate::state::Scope::Vectorscope, set))
 }
 
-/// `view.waveform {show?, channels?: "luma" | "rgb" | "red" | "green" | "blue", color?, graticule?, clipping?, gain?: 0.25 | 0.5 | 1 | 2 | 4}`: shows or hides the waveform
+/// `view.waveform {show?, channels?: "luma" | "rgb" | "red" | "green" | "blue", color?, graticule?, clipping?, gain?: 0.25 | 0.5 | 1 | 2 | 4, space?: "srgb" | "displayP3" | "adobeRgb" | "rec2020"}`: shows or hides the waveform
 /// under the histogram and sets how it draws, as `view.vectorscope` does: with no params it toggles, a setting alone
-/// leaves it on or off as it is, and a bad value changes nothing. It and the vectorscope can be on together.
+/// leaves it on or off as it is, and a bad value changes nothing. `space` is the one colour space all the scopes
+/// measure in, as for `view.vectorscope`. It and the vectorscope can be on together.
 fn waveform_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     const COMMAND: &str = "view.waveform";
     let mut set = app.ui.waveform;
@@ -251,8 +270,11 @@ fn waveform_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String>
             .ok_or_else(|| format!("{COMMAND}: `gain` must be 0.25, 0.5, 1, 2 or 4"))?;
         changed = true;
     }
+    let space = scope_space_param(COMMAND, p)?;
+    changed |= space.is_some();
     let show = scope_shown_after(app, COMMAND, p, crate::state::Scope::Waveform, changed)?;
     app.ui.waveform = set;
+    app.ui.scope_space = space.unwrap_or(app.ui.scope_space);
     scope_set(app, crate::state::Scope::Waveform, show);
     Ok(scope_result(app, crate::state::Scope::Waveform, set))
 }
@@ -273,12 +295,14 @@ fn scope_set(app: &mut LightcraftApp, scope: crate::state::Scope, show: bool) {
     }
 }
 
-/// A scope command's result: its settings, whether it is on (`show`), and whether it is in front (`front`).
+/// A scope command's result: its settings, whether it is on (`show`), whether it is in front (`front`) and the
+/// colour space the scopes measure in (`space`).
 fn scope_result(app: &LightcraftApp, scope: crate::state::Scope, set: impl serde::Serialize) -> Value {
     let mut out = serde_json::to_value(set).unwrap_or_default();
     if let Some(o) = out.as_object_mut() {
         o.insert("show".into(), json!(app.ui.scopes.is_on(scope)));
         o.insert("front".into(), json!(app.ui.scopes.front() == Some(scope)));
+        o.insert("space".into(), json!(app.ui.scope_space.id()));
     }
     out
 }

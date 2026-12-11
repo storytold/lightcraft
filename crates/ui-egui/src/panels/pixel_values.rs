@@ -1,8 +1,10 @@
 //! The strip under the histogram with the values of the pixel under the pointer (Window ▸ Pixel
 //! Values): a swatch and the colour written as RGB, RGB %, HSL, HSB or Lab, chosen from its menu.
 //!
-//! The colour is read from the photo as rendered for the scopes ([`crate::panels::scopes`]): sRGB,
-//! cropped, the 3 × 3 pixels round the point averaged.
+//! The colour is read from the photo as rendered for the scopes ([`crate::panels::scopes`]): in the colour
+//! space they measure in (sRGB unless chosen), cropped, the 3 × 3 pixels round the point averaged. RGB is
+//! written as that space encodes it; HSL, HSB and Lab are of the colour as sRGB shows it. In a space other
+//! than sRGB the readout's name says which.
 
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _, Trigger};
@@ -11,6 +13,7 @@ use craft::ui::menu::{Menu, MenuItem};
 use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
 use lightcraft_catalog::PhotoId;
 use lightcraft_color::perceptual::{rgb_to_hsl, rgb_to_hsv, srgb_to_cielab};
+use lightcraft_raster::scope::ScopeSpace;
 use serde_json::json;
 
 use crate::LightcraftApp;
@@ -59,12 +62,17 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let color = crate::panels::scopes::hovered_color(app, ui.ctx(), id);
     let x = face_rect.right() + 12.0;
     let text = match color {
-        Some(rgb) => {
+        Some((rgb, of)) => {
+            let space = of.scope_space();
             let swatch = Rect::from_center_size(pos2(x + 6.0, r.center().y), vec2(12.0, 12.0));
-            p.rect_filled(swatch, 2.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+            let [sr, sg, sb] = space.to_srgb8(rgb);
+            p.rect_filled(swatch, 2.0, Color32::from_rgb(sr, sg, sb));
             p.rect_stroke(swatch, 2.0, Stroke::new(1.0, t.text_dim), egui::StrokeKind::Outside);
-            p.text(pos2(swatch.right() + 8.0, r.center().y), Align2::LEFT_CENTER, values(format, rgb), t.font(12.5), t.text);
-            values(format, rgb)
+            let text = values_in(format, rgb, &space);
+            // (in another space than sRGB, which one: the values mean nothing without it)
+            let shown = if space.is_srgb() { text.clone() } else { format!("{}  ({})", text, crate::i18n::tr(super::scopes::space_short(of))) };
+            p.text(pos2(swatch.right() + 8.0, r.center().y), Align2::LEFT_CENTER, &shown, t.font(12.5), t.text);
+            if space.is_srgb() { text } else { crate::i18n::tr_format!("{values} in {space}", values = text, space = crate::i18n::tr(of.label())) }
         }
         None => {
             let hint = crate::i18n::tr("Point at the photo").to_string();
@@ -100,9 +108,12 @@ fn degrees(h: f32) -> f32 {
     whole(h).rem_euclid(360.0)
 }
 
-/// `rgb` (sRGB, 0..255) written in `format`.
-pub(crate) fn values(format: PixelFormat, rgb: [u8; 3]) -> String {
-    let c = rgb.map(|v| f32::from(v) / 255.0);
+/// `rgb` (0..255, encoded in `space`) written in `format`: RGB as it is encoded, the rest of the colour as sRGB
+/// shows it.
+pub(crate) fn values_in(format: PixelFormat, rgb: [u8; 3], space: &ScopeSpace) -> String {
+    let shown = space.to_srgb8(rgb);
+    let c = shown.map(|v| f32::from(v) / 255.0);
+    let c_enc = rgb.map(|v| f32::from(v) / 255.0);
     let pct = |v: f32| whole(v * 100.0);
     match format {
         PixelFormat::Rgb => {
@@ -110,7 +121,7 @@ pub(crate) fn values(format: PixelFormat, rgb: [u8; 3]) -> String {
             crate::i18n::tr_format!("R {r}  G {g}  B {b}", r = r, g = g, b = b)
         }
         PixelFormat::RgbPercent => {
-            let [r, g, b] = c.map(|v| v * 100.0);
+            let [r, g, b] = c_enc.map(|v| v * 100.0);
             crate::i18n::tr_format!("R {r:.1}%  G {g:.1}%  B {b:.1}%", r = r, g = g, b = b)
         }
         PixelFormat::Hsl => {
@@ -131,6 +142,10 @@ pub(crate) fn values(format: PixelFormat, rgb: [u8; 3]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn values(format: PixelFormat, rgb: [u8; 3]) -> String {
+        values_in(format, rgb, &ScopeSpace::SRGB)
+    }
 
     /// The numbers in a readout, in order.
     fn numbers(s: &str) -> Vec<f32> {

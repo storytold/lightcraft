@@ -111,6 +111,13 @@ impl ScopeStack {
     }
 }
 
+/// The colour spaces the scopes can measure in, in the order the settings menus list them
+/// ([`UiState::scope_space`]): the one table the menus and the commands read.
+pub const SCOPE_SPACES: [lightcraft_engine::pipeline::OutputSpace; 4] = {
+    use lightcraft_engine::pipeline::OutputSpace;
+    [OutputSpace::Srgb, OutputSpace::DisplayP3, OutputSpace::AdobeRgb, OutputSpace::Rec2020]
+};
+
 /// How the vectorscope draws (its settings menu, `view.vectorscope`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -371,6 +378,9 @@ pub struct UiState {
     pub legacy_scope: Option<Scope>,
     pub vectorscope: VectorscopeSettings,
     pub waveform: WaveformSettings,
+    /// The colour space both scopes and the pixel readout measure in ([`SCOPE_SPACES`]); sRGB unless
+    /// chosen (either scope's settings menu, `view.vectorscope` / `view.waveform` `space`).
+    pub scope_space: lightcraft_engine::pipeline::OutputSpace,
     /// The strip under the histogram with the values of the pixel under the pointer (Window ▸
     /// Pixel Values), and how it writes them.
     pub pixel_values: bool,
@@ -869,6 +879,7 @@ impl Default for UiState {
             legacy_scope: None,
             vectorscope: VectorscopeSettings::default(),
             waveform: WaveformSettings::default(),
+            scope_space: lightcraft_engine::pipeline::OutputSpace::Srgb,
             pixel_values: true,
             pixel_format: PixelFormat::default(),
             soft_proof: false,
@@ -1136,6 +1147,10 @@ impl UiState {
         self.dialog = None;
         self.fullscreen = false;
         self.show_clipping = false;
+        // (a hand-edited settings file may name a space the scopes don't offer)
+        if !SCOPE_SPACES.contains(&self.scope_space) {
+            self.scope_space = lightcraft_engine::pipeline::OutputSpace::Srgb;
+        }
         // (a settings file from before several scopes could be on: its one scope is on, and in front)
         if let Some(legacy) = self.legacy_scope.take()
             && self.scopes.is_empty()
