@@ -3081,7 +3081,8 @@ fn the_wheel_scrolls_the_mask_settings_to_the_lens_blur_sliders() {
     exec(&mut h, "mask.add", json!({"kind": "linear", "start": [0.5, 0.2], "end": [0.5, 0.7]}));
     h.settle(T);
     assert!(!h.app.ui.section_folded("maskLensBlur"), "the Lens Blur block starts open");
-    h.events.push(egui::Event::PointerMoved(egui::pos2(1100.0, 450.0)));
+    let panel = h.app.widgets.iter().find(|(w, _)| w == "panel:right_panel").map(|(_, r)| *r).expect("the right panel is laid out");
+    h.events.push(egui::Event::PointerMoved(panel.center()));
     h.step();
     for _ in 0..80 {
         h.events.push(egui::Event::MouseWheel {
@@ -3094,7 +3095,7 @@ fn the_wheel_scrolls_the_mask_settings_to_the_lens_blur_sliders() {
         h.step();
     }
     h.settle(T);
-    let window = h.view.ctx.content_rect();
+    let panel = h.app.widgets.iter().find(|(w, _)| w == "panel:right_panel").map(|(_, r)| *r).expect("the right panel is laid out");
     let last = h.app.widgets.iter().find(|(w, _)| w == "slider:lens_blur_transition").map(|(_, r)| *r).expect("the Transition slider is drawn");
-    assert!(window.contains_rect(last), "the Transition slider {last:?} is out of the window {window:?}");
+    assert!(panel.contains_rect(last), "the Transition slider {last:?} is out of the right panel {panel:?}");
 }
