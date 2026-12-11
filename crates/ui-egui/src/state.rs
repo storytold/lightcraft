@@ -264,6 +264,24 @@ pub struct UiState {
     /// (`crate::frame_rate`). A debugging aid, never saved; `LIGHTCRAFT_FPS=1` starts with it on.
     #[serde(skip)]
     pub frame_rate: bool,
+    /// The Lightroom-style crop display offset (screen points), derived each frame from
+    /// `crop_pan_norm` through the photo's current display, so it follows zoom and flips.
+    #[serde(skip)]
+    pub crop_pan: egui::Vec2,
+    /// The pan in normalized photo coordinates: the applied rect's movement since the pan began.
+    /// It survives the release so the photo keeps sitting where the pan left it while the tool
+    /// stays open; the tool closing, another photo, or the rect changing outside a crop gesture
+    /// (undo, Reset, a command) clears it.
+    #[serde(skip)]
+    pub crop_pan_norm: [f64; 2],
+    /// The crop rect the surviving pan was last valid for.
+    #[serde(skip)]
+    pub crop_pan_rect: Option<lightcraft_geom::Rect>,
+    /// Which photo the surviving pan (see `crop_pan`) belongs to, as the library's generation and
+    /// the photo's id (ids are per catalog): it is cleared when either changes, so the next photo
+    /// is not drawn with the previous one's offset.
+    #[serde(skip)]
+    pub crop_pan_photo: Option<(u64, u64)>,
     pub view: ViewMode,
     pub left_panel: bool,
     pub right: RightPanel,
@@ -800,6 +818,10 @@ impl Default for UiState {
             language: crate::i18n::default_language(),
             unsaved_seen: false,
             frame_rate: std::env::var("LIGHTCRAFT_FPS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes")),
+            crop_pan: egui::Vec2::ZERO,
+            crop_pan_norm: [0.0; 2],
+            crop_pan_rect: None,
+            crop_pan_photo: None,
             luminance_map_restore: None,
             view: ViewMode::Detail,
             left_panel: false,
