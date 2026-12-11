@@ -454,6 +454,11 @@
   process 5: new photos (and Reset) get it, photos you already edited keep their look until you choose Photo ▸ Update
   to Current Process. See [process versions](process-versions.md).
 
+### A synchronize canceled at the very end says it finished
+- Canceling Synchronize Folder when it had already handed over its last piece of work still showed "Stopped · Imported N",
+  although every photo had come in. "Stopped" now appears only when something was left undone; a Cancel that
+  arrives too late to stop anything shows the normal result.
+
 ### No point added on top of another on the point curve
 - Clicking the point curve's graph level with a point, but away from it, added a second point at the same spot in the
   input range, and the curve fell off a cliff between the two. A drag already kept a point at least 1 % of the graph
