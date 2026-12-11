@@ -124,6 +124,25 @@ thread_local! {
     static CAN: std::cell::RefCell<Option<std::collections::BTreeSet<String>>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The fields [`to_partial`] looks up, there or not, while a test collects them ([`READ`] has
+    /// only those with a value it takes).
+    static ASKED: std::cell::RefCell<Option<std::collections::BTreeSet<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Say that [`to_partial`] looked up the field `k`, for a test that collects every field it reads.
+fn asked(k: &str) {
+    #[cfg(test)]
+    ASKED.with(|a| {
+        if let Some(s) = a.borrow_mut().as_mut() {
+            s.insert(k.to_string());
+        }
+    });
+    #[cfg(not(test))]
+    let _ = k;
+}
+
 /// Say that [`to_partial`] can write the develop setting at `path`, whether or not this packet has it.
 fn can(path: &str) {
     CAN.with(|c| {
@@ -162,11 +181,13 @@ fn skipped(what: &str) {
 }
 
 fn first<'a>(props: &'a Props, k: &str) -> Option<&'a str> {
+    asked(k);
     note(k);
     props.get(k).and_then(|v| v.first()).map(|s| s.trim()).filter(|s| !s.is_empty())
 }
 
 fn num(props: &Props, k: &str) -> Option<f64> {
+    asked(k);
     let value = parse_num(props.get(k)?.first()?)?;
     note(k);
     Some(value)
@@ -211,6 +232,7 @@ pub fn rel_to_kelvin(r: f64) -> f64 {
 
 /// Parse a point curve stored as an `rdf:Seq` of `"x, y"` strings in 0..255.
 fn curve(props: &Props, k: &str) -> Option<Value> {
+    asked(k);
     let items = props.get(k)?;
     let mut pts = Vec::new();
     for it in items {
