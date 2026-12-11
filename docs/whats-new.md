@@ -9,6 +9,14 @@
 
 ## Unreleased
 
+### Your own crop aspect ratios
+- The Crop panel's aspect menu keeps ratios you save under a name: type the width, height and a name in the Custom
+  rows and press Save. Edit List at the bottom of the menu reorders and deletes them and hides built-in ratios you
+  don't use (Free and Original always show). The list is the same in every library. Picking a saved ratio puts its
+  name on the aspect button. Agents and scripts reach the same list with `crop.aspects`,
+  `crop.customAspect.save`, `crop.customAspect.delete`, `crop.customAspect.move` and `crop.builtinAspect.hide`
+  (issue #1854).
+
 ### Broader Whites and parametric curve, hue-preserving tone curves (process 18)
 - Whites now reaches into the upper midtones, and the Highlights, Lights, Darks and Shadows regions of the
   parametric curve are broader, overlap and add up when several are set. A contrast curve no longer turns orange
@@ -186,14 +194,6 @@
 - With lens or perspective correction on, the White Balance Selector read the photo's colour at another spot than the
   one under the pointer: the correction moves pixels, and the click wasn't moved back with them. Near the edges of a
   strongly corrected photo that was often the colour next to the one you clicked. It now samples the pixel you click.
-
-### Your own crop aspect ratios
-- The Crop panel's aspect menu keeps ratios you save under a name: type the width, height and a name in the Custom
-  rows and press Save. Edit List at the bottom of the menu reorders and deletes them and hides built-in ratios you
-  don't use (Free and Original always show). The list is the same in every library. Picking a saved ratio puts its
-  name on the aspect button. Agents and scripts reach the same list with `crop.aspects`,
-  `crop.customAspect.save`, `crop.customAspect.delete`, `crop.customAspect.move` and `crop.builtinAspect.hide`
-  (issue #1854).
 
 ## 2026-12-01
 
