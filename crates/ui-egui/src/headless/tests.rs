@@ -122,16 +122,6 @@ fn denoise_manifest_help_copies_a_valid_example() {
     h.step();
     let manifest = lightcraft_denoise::manifest::parse(h.view.clipboard.as_bytes()).unwrap();
     assert_eq!(manifest.id, "my-bayer-model");
-    if let Ok(path) = std::env::var("LIGHTCRAFT_MANIFEST_HELP_SNAPSHOT") {
-        let img = h.snapshot(SETTLE);
-        let img = lightcraft_raster::Rgba8 {
-            width: img.size[0],
-            height: img.size[1],
-            data: img.pixels.iter().map(|pixel| pixel.to_srgba_unmultiplied()).collect(),
-        };
-        let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
-        std::fs::write(path, png).unwrap();
-    }
 }
 
 /// The pretend host has a clipboard, as a desktop does: text the UI copies lands in it, and a
