@@ -51,6 +51,12 @@ fn click(h: &mut Headless, at: Pos2, button: egui::PointerButton) {
 }
 
 fn drag(h: &mut Headless, a: Pos2, b: Pos2) {
+    press_and_move(h, a, b);
+    release(h, b);
+}
+
+/// The first half of [`drag`]: pressed at `a` and carried to `b`, not released.
+fn press_and_move(h: &mut Headless, a: Pos2, b: Pos2) {
     h.app.synthetic.push(egui::Event::PointerMoved(a));
     h.step();
     h.app.synthetic.push(egui::Event::PointerButton {
@@ -64,6 +70,9 @@ fn drag(h: &mut Headless, a: Pos2, b: Pos2) {
         h.app.synthetic.push(egui::Event::PointerMoved(a + (b - a) * (i as f32 / 10.0)));
         h.step();
     }
+}
+
+fn release(h: &mut Headless, b: Pos2) {
     h.app.synthetic.push(egui::Event::PointerButton {
         pos: b,
         button: egui::PointerButton::Primary,
@@ -346,10 +355,18 @@ fn rows_move_into_folders_by_drag_and_drop_or_move_to() {
     let at = row(&h, &format!("map:move:{trips}"));
     click(&mut h, at, egui::PointerButton::Primary);
     assert_eq!(folder_of(&h, home), Some(trips), "moved from the menu");
-    // a folder dropped on itself: refused, nothing changes
+    // a folder dropped on itself: the drag starts, the engine refuses the move, nothing changes
+    let before = (h.app.session.map.locations.folders().to_vec(), h.app.session.map.locations.list().to_vec());
+    h.app.ui.toast = None;
     let at = row(&h, &format!("map:folder:{trips}"));
-    drag(&mut h, at, at + egui::vec2(30.0, 0.0));
-    assert_eq!(h.app.session.map.locations.folder(trips).and_then(|f| f.parent), None);
+    let onto = at + egui::vec2(30.0, 0.0);
+    press_and_move(&mut h, at, onto);
+    let carried = egui::DragAndDrop::payload::<crate::panels::map::locations::Moving>(&h.view.ctx);
+    assert_eq!(carried.as_deref(), Some(&crate::panels::map::locations::Moving::Folder(trips)), "the folder is being dragged");
+    release(&mut h, onto);
+    assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("itself")), "the engine refused: {:?}", h.app.ui.toast);
+    let after = (h.app.session.map.locations.folders().to_vec(), h.app.session.map.locations.list().to_vec());
+    assert_eq!(after, before, "the tree is unchanged");
 }
 
 /// Given a folder picked inside a closed folder, both closed, When `+` makes a location, Then it

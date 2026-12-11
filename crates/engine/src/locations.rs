@@ -475,6 +475,12 @@ impl SavedLocations {
             last_folder_id,
             incomplete: file.incomplete,
         };
+        // missing parents first, so a valid child link survives whatever the record order
+        let ids: std::collections::HashSet<u64> = s.folders.iter().map(|f| f.id).collect();
+        for f in s.folders.iter_mut().filter(|f| f.parent.is_some_and(|p| !ids.contains(&p))) {
+            f.parent = None;
+            dropped += 1;
+        }
         for i in 0..s.folders.len() {
             let Some(f) = s.folders.get(i) else { break };
             if f.parent.is_some() && s.depth(f.id).is_none() {
@@ -896,5 +902,19 @@ mod tests {
         let (s, dropped) = SavedLocations::load(file, 0);
         assert_eq!((s.len(), dropped), (1, 1));
         assert!(!s.is_incomplete());
+    }
+
+    /// A folder whose parent is missing goes to the top level; its child stays inside it,
+    /// whichever record comes first.
+    #[test]
+    fn a_missing_parent_keeps_the_child_link_in_either_order() {
+        let child = json!({"id": 2, "name": "Child", "parent": 1});
+        let parent = json!({"id": 1, "name": "Parent", "parent": 99});
+        for folders in [json!([child.clone(), parent.clone()]), json!([parent.clone(), child.clone()])] {
+            let file: LocationsFile = serde_json::from_value(json!({"version": 2, "locations": [], "folders": folders})).unwrap();
+            let (s, dropped) = SavedLocations::load(file, 0);
+            let at = |id: u64| s.folder(id).map(|f| f.parent);
+            assert_eq!((at(1), at(2), dropped), (Some(None), Some(Some(1)), 1), "{folders}");
+        }
     }
 }

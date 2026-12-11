@@ -236,13 +236,11 @@ impl HoverCard {
 
 /// The drawn pin a kept card goes on: the copy of its own pin nearest where it was (the world repeats
 /// at low zoom, and a focused copy may be the one shown); for a held card whose group a zoom split or
-/// merged, the pin now holding the photo it shows.
-fn card_pin(pins: &[DrawnPin], c: &HoverCard) -> Option<(Vec<u64>, Pos2)> {
+/// merged, the pin now holding the photo it shows. A copy inside `canvas` wins over one outside it.
+fn card_pin(pins: &[DrawnPin], c: &HoverCard, canvas: Rect) -> Option<(Vec<u64>, Pos2)> {
+    let key = |at: Pos2| (!canvas.contains(at), (at - c.at).length_sq());
     let nearest = |pick: &dyn Fn(&[u64]) -> bool| {
-        pins.iter()
-            .filter(|p| pick(&p.ids))
-            .map(|p| (p.ids.clone(), p.at))
-            .reduce(|a, b| if (b.1 - c.at).length_sq() < (a.1 - c.at).length_sq() { b } else { a })
+        pins.iter().filter(|p| pick(&p.ids)).map(|p| (p.ids.clone(), p.at)).reduce(|a, b| if key(b.1) < key(a.1) { b } else { a })
     };
     nearest(&|ids| ids == c.ids.as_slice()).or_else(|| {
         let shown = c.ids.get(c.index).filter(|_| c.held)?;
@@ -797,10 +795,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let focused = focused.filter(|(ids, _)| loupe_shown.is_none_or(|a| !ids.contains(&a)));
     // the pointer's pin, then a card held or kept under the pointer, then the keyboard focus's copy
     // (where it is: the world repeats at low zoom)
-    let (pointer_card, focus_card) = match &hovered {
-        Some(hit) => (Some(hit.clone()), None),
-        None => (None, focused),
-    };
+    let (pointer_card, focus_card) = (hovered.clone(), focused);
     // the keyboard focus on the card's own Previous / Next buttons (Tab from a focused group) keeps it too
     let on_buttons = ui
         .ctx()
@@ -811,8 +806,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         .hover_card
         .as_ref()
         .filter(|c| c.held || on_buttons || pointer.is_some_and(|p| c.keep.contains(p)))
-        .and_then(|c| card_pin(&app.map_drawn.pins, c));
-    map_ui.hover_card = match pointer_card.or(kept).or(focus_card).filter(|_| !carrying && map_ui.pin_drag.is_none()) {
+        .and_then(|c| card_pin(&app.map_drawn.pins, c, canvas_rect));
+    // Shift+arrows on a focused group show and step its card, over the pointer's or a held one
+    let stepped = focus_card.clone().filter(|_| card_step != 0);
+    map_ui.hover_card = match stepped.or(pointer_card).or(kept).or(focus_card).filter(|_| !carrying && map_ui.pin_drag.is_none()) {
         Some((ids, at)) => {
             let (index, held) = map_ui.hover_card.as_ref().map_or((0, false), |c| c.on(&ids));
             // Shift+arrows step the focused group's own card (wrapping), not another pin's
@@ -1990,9 +1987,11 @@ fn render_left_navigator(
                 - f32::from(i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)))
         });
     }
-    if step != 0.0 {
-        // within the limits and leaving the map its least width, as the next frame lays it out
-        map_ui.navigator_width = navigator_width(left_w + step, rect.width()).unwrap_or(left_w);
+    // within the limits and leaving the map its least width, as the next frame lays it out; stored
+    // only when the drawn width changes, so a wider stored one comes back when the window widens
+    let resized = navigator_width(left_w + step, rect.width()).unwrap_or(left_w);
+    if step != 0.0 && resized != left_w {
+        map_ui.navigator_width = resized;
     }
     let edge_hot = handle.hovered() || handle.dragged() || handle.has_focus();
     if handle.hovered() || handle.dragged() {

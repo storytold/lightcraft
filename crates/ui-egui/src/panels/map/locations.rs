@@ -152,7 +152,7 @@ pub fn zoom_for(radius: f64) -> f64 {
 /// A row dragged in the list (egui's drag-and-drop payload): it moves into the folder it is
 /// dropped on, or to the top level when dropped on the list's header.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Moving {
+pub(crate) enum Moving {
     Location(u64),
     Folder(u64),
 }
@@ -445,7 +445,7 @@ impl Tree<'_> {
             if let Some((id, text)) = m.renaming_folder.as_mut()
                 && *id == f.id
             {
-                if let Some(done) = rename_field(ui, text) {
+                if let Some(done) = rename_field(ui, &format!("field:folderName:{}", f.id), text) {
                     *ask = Some(Ask::Folder(f.id, "rename", done.map_or(Value::Null, |n| json!(n))));
                 }
                 return;
@@ -514,7 +514,7 @@ impl Tree<'_> {
             if let Some((id, text)) = m.renaming.as_mut()
                 && *id == l.id
             {
-                if let Some(done) = rename_field(ui, text) {
+                if let Some(done) = rename_field(ui, &format!("field:locationName:{}", l.id), text) {
                     *ask = Some(Ask::Location(l.id, "rename", done.map_or(Value::Null, |n| json!(n))));
                 }
                 return;
@@ -591,7 +591,8 @@ impl Tree<'_> {
         {
             let unit = unit_of(&m.radius_unit);
             let mut done = None;
-            ui.horizontal(|ui| {
+            // wrapped: at the panel's least width the field, unit, Apply and Cancel don't fit on one line
+            ui.horizontal_wrapped(|ui| {
                 ui.add_space(indent(ui, 24.0, depth));
                 let before = text.clone();
                 let begin = ui.data_mut(|d| d.remove_temp::<bool>(radius_begin_key())).unwrap_or(false);
@@ -649,8 +650,22 @@ impl Tree<'_> {
         }
     }
 
+    /// How many levels the folders inside `id` add below it (0 when it holds none), as the engine
+    /// counts them; never past [`MAX_DEPTH`].
+    fn height(&self, id: u64) -> usize {
+        let mut level = vec![id];
+        for h in 0..MAX_DEPTH {
+            level = level.iter().flat_map(|p| self.children(Some(*p)).0.iter().map(|f| f.id)).collect();
+            if level.is_empty() {
+                return h;
+            }
+        }
+        MAX_DEPTH
+    }
+
     /// A row's Move To submenu: the top level, then every folder by depth (a folder itself and
-    /// those inside it left out; where the row is now greyed). Returns where to (none: the top level).
+    /// those inside it left out; where the row is now, and a folder a moved folder would nest past
+    /// [`MAX_DEPTH`] in, greyed). Returns where to (none: the top level).
     fn move_menu(&self, ui: &mut egui::Ui, row: Moving, now: Option<u64>) -> Option<Option<u64>> {
         let mut to = None;
         let menu = ui.menu_button(crate::i18n::tr("Move To"), |ui| {
@@ -669,11 +684,18 @@ impl Tree<'_> {
         if depth >= MAX_DEPTH {
             return;
         }
+        // the levels the row adds inside a folder: a location none, a folder itself and those it holds
+        let added = match row {
+            Moving::Folder(id) => 1 + self.height(id),
+            Moving::Location(_) => 0,
+        };
+        // (a folder here is `depth + 1` deep; the engine refuses past MAX_DEPTH)
+        let fits = depth + 1 + added <= MAX_DEPTH;
         for f in self.children(parent).0 {
             if row == Moving::Folder(f.id) {
                 continue;
             }
-            let b = ui.add_enabled(now != Some(f.id), egui::Button::new(format!("{}{}", "    ".repeat(depth), f.name)));
+            let b = ui.add_enabled(fits && now != Some(f.id), egui::Button::new(format!("{}{}", "    ".repeat(depth), f.name)));
             crate::widgets::register(ui, format!("map:move:{}", f.id), b.rect);
             if b.clicked() {
                 *to = Some(Some(f.id));
@@ -720,11 +742,12 @@ fn row_menu(ui: &egui::Ui, resp: &egui::Response, add: impl FnOnce(&mut egui::Ui
     popup.show(add);
 }
 
-/// An inline rename field: `Some(Some(name))` when committed, `Some(None)` when cancelled or left.
-fn rename_field(ui: &mut egui::Ui, text: &mut String) -> Option<Option<String>> {
-    let r = crate::text_field::TextField::singleline("field:locationName", text).width(120.0).show(ui);
+/// An inline rename field, its id `name` its row's own: `Some(Some(name))` when committed,
+/// `Some(None)` when cancelled or left.
+fn rename_field(ui: &mut egui::Ui, name: &str, text: &mut String) -> Option<Option<String>> {
+    let r = crate::text_field::TextField::singleline(name, text).width(120.0).show(ui);
     if !r.editing {
-        crate::text_field::focus(ui.ctx(), "field:locationName");
+        crate::text_field::focus(ui.ctx(), name);
     }
     if r.committed() {
         Some(Some(text.clone()))
@@ -848,27 +871,34 @@ fn new_location(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, cen
     }
     match app.run("map.location.add", p) {
         Ok(v) => {
-            reveal(app, ctx, v["folder"].as_u64());
             m.active_location = v["id"].as_u64();
             m.renaming = m.active_location.map(|id| (id, name));
-            // made, but maybe not written (`notSaved`): said, and still named in place
-            report(app, ctx, Ok(v));
+            // made, but maybe not written (`notSaved`): said once, after the reveal's own writes, and
+            // still named in place
+            let last = reveal(app, ctx, v["folder"].as_u64(), v);
+            report(app, ctx, Ok(last));
         }
         Err(e) => app.toast(ctx, e),
     }
 }
 
 /// Open `folder` and every folder above it, so a row just made in it is listed (and named in place).
-fn reveal(app: &mut LightcraftApp, ctx: &egui::Context, folder: Option<u64>) {
+/// Returns the answer of the last write, starting from `made` (the create's): each write saves the
+/// whole file, so a later one that succeeds clears an earlier `notSaved`, and a failing one keeps it.
+fn reveal(app: &mut LightcraftApp, ctx: &egui::Context, folder: Option<u64>, made: Value) -> Value {
+    let mut last = made;
     let mut at = folder;
     for _ in 0..MAX_DEPTH {
-        let Some(f) = at.and_then(|id| app.session.map.locations.folder(id).cloned()) else { return };
+        let Some(f) = at.and_then(|id| app.session.map.locations.folder(id).cloned()) else { break };
         if !f.open {
-            let r = app.run("map.folder.update", json!({"id": f.id, "open": true}));
-            report(app, ctx, r);
+            match app.run("map.folder.update", json!({"id": f.id, "open": true})) {
+                Ok(v) => last = v,
+                Err(e) => app.toast(ctx, e),
+            }
         }
         at = f.parent;
     }
+    last
 }
 
 /// The folder button and New Folder Inside: a folder in `parent` (which opens, with those above it), picked
@@ -879,10 +909,10 @@ fn new_folder(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, paren
     let parent = parent.filter(|f| app.session.map.locations.folder(*f).is_some());
     match app.run("map.folder.add", json!({"name": name, "parent": parent})) {
         Ok(v) => {
-            reveal(app, ctx, parent);
             m.active_folder = v["id"].as_u64();
             m.renaming_folder = m.active_folder.map(|id| (id, name));
-            report(app, ctx, Ok(v));
+            let last = reveal(app, ctx, parent, v);
+            report(app, ctx, Ok(last));
         }
         Err(e) => app.toast(ctx, e),
     }
