@@ -1011,12 +1011,12 @@ pub(crate) fn announce_live(resp: &egui::Response) {
     resp.ctx.accesskit_node_builder(resp.id, |node| node.set_live(egui::accesskit::Live::Polite));
 }
 
-/// A photo's thumbnail (grid cell, filmstrip thumbnail) for screen readers: a selectable list
-/// item that is, or is not, selected.
+/// A filmstrip thumbnail for screen readers: a selectable list item that is, or is not, selected.
 ///
 /// egui's `WidgetInfo::selected` publishes AccessKit's `Toggled`, which macOS turns into a check box
 /// ("checked"). A list item with AccessKit's `selected` state is what macOS reads as "selected",
-/// and it keeps the click action, so one helper gives the grid and the filmstrip the same role.
+/// and it keeps the click action. The grid's cell, a framework target, gets the same role and
+/// state from `host::Target::list_item`.
 pub(crate) fn announce_cell(resp: &egui::Response, name: impl Into<String>, selected: bool) {
     let name = name.into();
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListItem, resp.enabled(), name.clone()));
