@@ -1176,6 +1176,20 @@ fn inverted_radial_mask_keeps_its_inversion_on_import() {
     assert!(c["invert"].as_bool().unwrap_or(false) || shape["invert"].as_bool().unwrap_or(false), "{c}");
 }
 
+#[test]
+fn inverted_radial_with_flipped_false_is_inverted_once_on_import() {
+    // #3592: Lightroom Classic 15.6 stores an inverted radial as `Inverted = true` with
+    // `Flipped = false`. The catalog's `Inverted` is the component's inversion (#3862), and reading
+    // `Flipped = false` as "outside" as well would cancel it out
+    let s = r#"s = { MaskGroupBasedCorrections = { { What = "Correction", CorrectionAmount = 1, LocalExposure2012 = 0.1, CorrectionMasks = {
+        { What = "Mask/CircularGradient", Left = 0.3, Right = 0.7, Top = 0.3, Bottom = 0.7, Feather = 38, Midpoint = 50, Roundness = 0, Version = 2, Flipped = false, Inverted = true } } } } }"#;
+    let (partial, _) = mapped_settings(s, crate::crs::Target::RawAbsolute, 1.5, Orientation::Normal, 1.5, Orientation::Normal).unwrap();
+    let c = &partial["masks"][0]["components"][0];
+    assert_eq!(c["shape"]["kind"], "radial", "{c}");
+    // the effect lands outside the ellipse: only the component is inverted, the radial is not
+    assert_eq!((c["invert"].as_bool(), c["shape"]["invert"].as_bool()), (Some(true), Some(false)), "{c}");
+}
+
 /// The `crs` corners and angle Lightroom would store for LightCraft crop `g` on a stored image
 /// of aspect `w` (height 1) shown with orientation `o`.
 fn lightroom_crop(g: CropGeometry, o: Orientation, w: f64) -> String {
