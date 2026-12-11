@@ -49,15 +49,28 @@ fn tree(h: &Headless) -> &egui::accesskit::TreeUpdate {
     h.view.accesskit.as_ref().expect("an accessibility tree")
 }
 
-/// The names of the Tab nodes, in tree order, and which of them is selected.
-fn tab_nodes(h: &Headless) -> Vec<(String, Option<bool>)> {
-    tree(h)
+/// The scope tabs' nodes: the Tab children of the list named "Scopes" (the dock's own panel tabs are Tab nodes too), else
+/// the Tab nodes named for a scope.
+fn scope_tab_ids(h: &Headless) -> Vec<egui::accesskit::NodeId> {
+    let t = tree(h);
+    let is_tab = |id: &egui::accesskit::NodeId| t.nodes.iter().any(|(i, n)| i == id && n.role() == Role::Tab);
+    let listed: Vec<_> = t
         .nodes
         .iter()
-        .map(|(_, n)| n)
-        .filter(|n| n.role() == Role::Tab)
-        .map(|n| (n.label().unwrap_or_default().to_string(), n.is_selected()))
-        .collect()
+        .find(|(_, n)| n.role() == Role::TabList && n.label() == Some("Scopes"))
+        .map(|(_, list)| list.children().iter().copied().filter(is_tab).collect())
+        .unwrap_or_default();
+    if !listed.is_empty() {
+        return listed;
+    }
+    let named = |n: &egui::accesskit::Node| crate::panels::scopes::SCOPES.iter().any(|row| n.label().is_some_and(|l| l.starts_with(row.label)));
+    t.nodes.iter().filter(|(_, n)| n.role() == Role::Tab && named(n)).map(|(id, _)| *id).collect()
+}
+
+/// The names of the scope tabs, in tree order, and which of them is selected.
+fn tab_nodes(h: &Headless) -> Vec<(String, Option<bool>)> {
+    let ids = scope_tab_ids(h);
+    tree(h).nodes.iter().filter(|(id, _)| ids.contains(id)).map(|(_, n)| (n.label().unwrap_or_default().to_string(), n.is_selected())).collect()
 }
 
 /// The name of the node the keyboard focus is on, with its role.
@@ -67,7 +80,11 @@ fn focus(h: &Headless) -> Option<(Role, String)> {
 }
 
 fn on_tab(h: &Headless) -> Option<String> {
-    focus(h).filter(|(role, _)| *role == Role::Tab).map(|(_, name)| name)
+    let t = tree(h);
+    if !scope_tab_ids(h).contains(&t.focus) {
+        return None;
+    }
+    focus(h).map(|(_, name)| name)
 }
 
 /// Tab until the keyboard focus is on one of the scope tabs.
@@ -103,7 +120,7 @@ fn two_scopes_make_tabs_and_one_makes_none() {
     assert_eq!(tabs.len(), 2, "a tab per scope: {tabs:?}");
     assert!(tabs[0].0.starts_with("Vectorscope") && tabs[1].0.starts_with("Waveform"), "in the order they were turned on: {tabs:?}");
     assert_eq!((tabs[0].1, tabs[1].1), (Some(false), Some(true)), "the front one is selected: {tabs:?}");
-    assert!(tree(&h).nodes.iter().any(|(_, n)| n.role() == Role::TabList), "the tabs are a list");
+    assert!(tree(&h).nodes.iter().any(|(_, n)| n.role() == Role::TabList && n.label() == Some("Scopes")), "the tabs are a list");
     let histogram = widget(&h, "histogram").expect("the histogram");
     let tab = widget(&h, "scopeTab:waveform").expect("the waveform's tab is on screen");
     let plot = widget(&h, "waveform").expect("the front scope's plot");
@@ -180,8 +197,8 @@ fn bringing_a_tab_forward_is_announced() {
             .nodes
             .iter()
             .map(|(_, n)| n)
-            .find(|n| n.live() == Some(Live::Polite) && n.label().is_some_and(|l| l.ends_with(" in front")))
-            .and_then(|n| n.label().map(str::to_owned))
+            .find(|n| n.live() == Some(Live::Polite) && n.value().or_else(|| n.label()).is_some_and(|l| l.ends_with(" in front")))
+            .and_then(|n| n.value().or_else(|| n.label()).map(str::to_owned))
     };
     let first = says(&h).expect("a live region says which scope is in front");
     assert!(first.starts_with("Waveform"), "{first}");
