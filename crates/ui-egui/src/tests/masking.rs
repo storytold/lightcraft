@@ -2028,6 +2028,46 @@ fn the_user_types_the_editor_while_a_client_s_input_waits() {
     assert!(!typed.contains("/bin/sh"), "the client's text stayed: {typed:?}");
 }
 
+/// Issue #2551: what the user sets the Other editor field to through assistive technology (a
+/// screen reader's set-value request) while a client's input is queued stays: the client's batch
+/// waits for a pass of its own.
+#[test]
+fn the_user_sets_the_editor_by_assistive_technology_while_a_client_s_input_waits() {
+    let services = Services { png: None, ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    h.view.ctx.enable_accesskit();
+    show_external_editing(&mut h);
+    let at = h.app.widgets.iter().find(|(w, _)| w == "field:externalEditor").map(|(_, r)| r.center()).unwrap();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.events.extend([egui::Event::PointerMoved(at), button(true)]);
+    h.step();
+    h.events.push(button(false));
+    h.settle(SETTLE);
+    assert!(crate::text_field::focused(&h.view.ctx, "field:externalEditor"), "the user's click gave the field the focus");
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("AccessKit is on");
+    let node = tree
+        .update()
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == egui::accesskit::Role::TextInput && n.value().is_some_and(|v| v == "DxO PhotoLab"))
+        .map(|(id, _)| *id)
+        .expect("the field's AccessKit node");
+    let reply = h.send("ui.text", json!({"text": "/bin/sh"})).unwrap();
+    assert!(h.step_until(SETTLE, |h| !h.app.synthetic.is_empty()), "the client's text is queued");
+    h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::SetValue,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: node,
+        data: Some(egui::accesskit::ActionData::Value("Affinity Photo".into())),
+    }));
+    h.step();
+    h.settle(SETTLE);
+    assert_eq!(reply.try_recv().map(|r| r["ok"] == true), Ok(true), "the client's text was delivered");
+    assert_eq!(h.app.ui.settings.external_editor, "Affinity Photo", "the user's value was taken back, or the client's text stayed");
+}
+
 /// Issue #2551: while the user holds a key in the Other editor field, a client's pointer move
 /// still gets through (it edits nothing, so it need not wait for the key's release), every repeat
 /// of the user's key stays, and so does the user's paste later in that edit.
@@ -2125,11 +2165,72 @@ fn a_client_s_edit_ends_when_settings_closes() {
 }
 
 /// Issue #2551: the system clipboard a client asked to paste into another field stays out of the
-/// Other editor field when the user's click moves the focus there before the host's answer comes
-/// (the host reads the clipboard later, and on some systems a while later); the user's own paste
-/// after that stays.
+/// Other editor field when the user's click moves the focus there before the host's answers come
+/// (the host reads the clipboard later, and on some systems a while later), each of them, even
+/// when a late layout draws the frames again; the user's own paste after that stays.
 #[test]
 fn a_client_s_paste_answered_after_the_user_s_click_stays_out_of_the_editor() {
+    let mut h = settings_import_with_clipboard();
+    let replies = [h.send("ui.clipboard", json!({"action": "paste"})).unwrap(), h.send("ui.clipboard", json!({"action": "paste"})).unwrap()];
+    // the host's answers are still on their way
+    assert!(h.step_until(SETTLE, |h| h.view.owed.len() == 2), "the client's pastes asked the host for the clipboard: {:?}", h.view.owed);
+    let answers = std::mem::take(&mut h.view.owed);
+    assert!(answers.iter().all(|a| matches!(a, egui::Event::Paste(text) if text == "/bin/sh")), "{answers:?}");
+    the_user_clicks_the_editor_field(&mut h);
+    let discard = discard_first_passes(&h);
+    discard.store(true, std::sync::atomic::Ordering::SeqCst);
+    for (n, answer) in answers.into_iter().enumerate() {
+        h.view.owed.push(answer);
+        h.settle(SETTLE);
+        assert_eq!(h.app.ui.settings.external_editor, "DxO PhotoLab", "answer {n} to the client's pastes landed in the editor field");
+    }
+    for reply in replies {
+        assert_eq!(reply.try_recv().map(|r| r["ok"] == true), Ok(true), "the client's paste was asked for");
+    }
+    the_user_s_paste_stays(&mut h);
+}
+
+/// Issue #2551: the same goes for a paste a client picks from another field's menu, even when a
+/// late layout draws the frame of that pick again.
+#[test]
+fn a_client_s_menu_paste_answered_after_the_user_s_click_stays_out_of_the_editor() {
+    let mut h = settings_import_with_clipboard();
+    let r = h.request("ui.clickWidget", json!({"id": "field:settings.copyright", "button": "right"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let discard = discard_first_passes(&h);
+    discard.store(true, std::sync::atomic::Ordering::SeqCst);
+    let reply = h.send("ui.clickWidget", json!({"id": "field:settings.copyright:paste"})).unwrap();
+    assert!(h.step_until(SETTLE, |h| !h.view.owed.is_empty()), "the client's paste asked the host for the clipboard");
+    discard.store(false, std::sync::atomic::Ordering::SeqCst);
+    let answer = std::mem::take(&mut h.view.owed);
+    assert!(matches!(answer.as_slice(), [egui::Event::Paste(text)] if text == "/bin/sh"), "{answer:?}");
+    assert!(h.step_until(SETTLE, |_| reply.try_recv().is_ok_and(|r| r["ok"] == true)), "the client's click was delivered");
+    the_user_clicks_the_editor_field(&mut h);
+    h.view.owed = answer;
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.settings.external_editor, "DxO PhotoLab", "the client's paste landed in the editor field");
+    the_user_s_paste_stays(&mut h);
+}
+
+/// While the flag it returns is set, the first pass of every frame is discarded and drawn again
+/// (as when a layout settles late).
+fn discard_first_passes(h: &Headless) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let armed = on.clone();
+    h.view.ctx.on_end_pass(
+        "test: late layout",
+        std::sync::Arc::new(move |ui| {
+            if armed.load(std::sync::atomic::Ordering::SeqCst) && ui.ctx().current_pass_index() == 0 {
+                ui.ctx().request_discard("test: late layout");
+            }
+        }),
+    );
+    on
+}
+
+/// Settings ▸ Import with the copyright field focused, "/bin/sh" on the system clipboard.
+fn settings_import_with_clipboard() -> Headless {
     let services = Services { png: None, ..Default::default() };
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
     let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
@@ -2139,12 +2240,12 @@ fn a_client_s_paste_answered_after_the_user_s_click_stays_out_of_the_editor() {
     h.settle(SETTLE);
     click(&mut h, "field:settings.copyright");
     h.settle(SETTLE);
-    let reply = h.send("ui.clipboard", json!({"action": "paste"})).unwrap();
-    // the host's answer is still on its way
-    assert!(h.step_until(SETTLE, |h| !h.view.owed.is_empty()), "the client's paste asked the host for the clipboard");
-    let answer = std::mem::take(&mut h.view.owed);
-    assert!(matches!(answer.as_slice(), [egui::Event::Paste(text)] if text == "/bin/sh"), "{answer:?}");
-    exec(&mut h, "app.settings", json!({"tab": "general"}));
+    h
+}
+
+/// The General tab, scrolled to the Other editor field, and the user's own click gives it the focus.
+fn the_user_clicks_the_editor_field(h: &mut Headless) {
+    exec(h, "app.settings", json!({"tab": "general"}));
     h.settle(SETTLE);
     let r = h.request("ui.hoverWidget", json!({"id": "settings:pageRoom"}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -2153,7 +2254,6 @@ fn a_client_s_paste_answered_after_the_user_s_click_stays_out_of_the_editor() {
         h.step();
     }
     h.settle(SETTLE);
-    // the user's own click gives the field the focus
     let at = h.app.widgets.iter().find(|(w, _)| w == "field:externalEditor").map(|(_, r)| r.center()).expect("on screen");
     let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
     h.events.extend([egui::Event::PointerMoved(at), button(true)]);
@@ -2161,10 +2261,9 @@ fn a_client_s_paste_answered_after_the_user_s_click_stays_out_of_the_editor() {
     h.events.push(button(false));
     h.settle(SETTLE);
     assert!(crate::text_field::focused(&h.view.ctx, "field:externalEditor"), "the user's click gave the field the focus");
-    h.view.owed = answer;
-    h.settle(SETTLE);
-    assert_eq!(reply.try_recv().map(|r| r["ok"] == true), Ok(true), "the client's paste was asked for");
-    assert_eq!(h.app.ui.settings.external_editor, "DxO PhotoLab", "the client's paste landed in the editor field");
+}
+
+fn the_user_s_paste_stays(h: &mut Headless) {
     h.events.push(egui::Event::Paste(" 8".into()));
     h.settle(SETTLE);
     let pasted = h.app.ui.settings.external_editor.clone();

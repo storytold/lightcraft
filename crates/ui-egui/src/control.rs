@@ -950,7 +950,7 @@ pub(crate) fn gesture_events_at(
                             PasteDispatch::OwnOutput(false) => return Err("ui.clipboard: its own paste output is unavailable".into()),
                         }
                         // the user's click may move the focus into one of those before the host's answer comes
-                        app.client_paste_asked = true;
+                        app.client_pastes_asked = app.client_pastes_asked.saturating_add(1);
                     }
                 },
                 _ => return Err("ui.clipboard: `action` is cut, copy or paste".into()),

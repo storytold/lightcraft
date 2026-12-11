@@ -53,10 +53,13 @@ above has. The MCP server's connect
 mode ([mcp.md](mcp.md)) is a thin layer over this channel. A client can't choose a program for LightCraft to start:
 `photo.editInExternal`, `photo.editInPhotoCraft` and `photo.openOriginalInExternal` take an `app` only when it names the
 editor set in Settings ▸ External Editing again, or PhotoCraft (by name or by the location set there, and it
-then starts the PhotoCraft Settings names); an empty `app` is the same as none. Neither `ui.set` nor typing or pasting there
+then starts the PhotoCraft Settings names); an empty `app` is the same as none, and an `app` that is not a string is refused. Neither `ui.set` nor typing or pasting there
 (`ui.text`, `ui.key`, `ui.clipboard`) changes which editors those are. While the user types in one of those two fields,
 input that may edit text waits for a frame without the user's typing; `ui.move`, `ui.hoverWidget`, `ui.scroll` and
-`ui.zoom` edit nothing and go ahead, unless the client holds a modifier. Implementation:
+`ui.zoom` edit nothing and go ahead, unless the client holds a modifier. A paste of the system clipboard a client
+asks for, by `ui.clipboard` or from a field's menu, is taken back if it lands in one of those fields, one host paste for
+each request; when the host never answers (an empty clipboard, or a prompt that drops its answer), the user's own
+next paste there is taken back instead. Implementation:
 `crates/ui-egui/src/control.rs` (methods) and `apps/lightcraft/src/control_server.rs` (transport).
 
 ## Agents in the open window

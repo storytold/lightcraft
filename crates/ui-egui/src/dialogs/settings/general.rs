@@ -83,10 +83,14 @@ const PROGRAM_FIELDS: [&str; 2] = ["field:photocraftPath", "field:externalEditor
 /// pass or two after the click, the host answering a paste with the clipboard's text). Input that
 /// only moves the pointer, scrolls or zooms edits nothing and takes no part. The user's typing in
 /// that edit stays: it never shares a pass with input that may edit ([`LightcraftApp::raw_input_hook`]).
-/// The host's first paste after a client asked for the system clipboard (`ui.clipboard` paste
-/// without text, in another field) is taken back too, since the user's click may have moved the
-/// focus here before the answer came. With nothing on the clipboard no answer comes, so the user's
-/// own next paste here is the one taken back; the one after that stays.
+/// The host's pastes that answer a client's requests for the system clipboard (`ui.clipboard`
+/// paste without text, or any paste the host is asked for in a pass carrying a client's input
+/// that may edit, such as a pick from a field's menu, in another field) are taken back too, one
+/// host paste per outstanding request, since the user's click may have moved the focus here
+/// before the answers came. Both fail closed: when no answer comes (nothing on the clipboard, or
+/// a prompt's input barrier drops it), the user's own next paste here is the one taken back, the
+/// one after that stays; a paste the user asks for in such a pass, or a `ui.clipboard` paste
+/// asked for in one, counts as one more of the client's.
 /// The one exception fails closed: a batch injected on a hidden logic tick stays in flight until
 /// the next UI pass, which then counts as wholly synthetic, so the user's keys in it are taken
 /// back too. Giving back the text the edit began with (Esc) is not choosing a program, so that stays too.
@@ -113,7 +117,7 @@ fn program_field(app: &mut LightcraftApp, ui: &mut egui::Ui, widget: &str, hint:
         });
     }
     let now = value(&mut app.ui.settings).clone();
-    if (synthetic || client && app.host_clipboard || app.client_paste) && now != before && now != began {
+    if (synthetic || client && app.host_clipboard || app.client_pastes_asked > 0 && app.host_pastes > 0) && now != before && now != began {
         *value(&mut app.ui.settings) = before;
         // nor can the field's undo bring it back
         let text = crate::text_field::text_id(id);

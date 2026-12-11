@@ -127,7 +127,7 @@ impl LightcraftApp {
     /// the fonts are not installed (the pass would draw nothing and the events would be lost).
     pub fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.host_clipboard = raw.events.iter().any(|e| matches!(e, egui::Event::Cut | egui::Event::Paste(_)));
-        self.client_paste = self.client_paste_asked && raw.events.iter().any(|e| matches!(e, egui::Event::Paste(_)));
+        self.host_pastes = u32::try_from(raw.events.iter().filter(|e| matches!(e, egui::Event::Paste(_))).count()).unwrap_or(u32::MAX);
         self.prepare_raw_input(ctx, raw);
         // The framework routes Escape to its captured press or focused control and removes it
         // from egui input. The app's drop targets must see that cancellation too, before a
@@ -221,7 +221,9 @@ impl LightcraftApp {
         // What a synthetic pass that may edit text changes in the fields naming a program Edit In
         // starts is taken back (#2551), so the user's own typing there never shares a pass with
         // such a batch: it waits for the next one. A batch that only moves the pointer, scrolls or
-        // zooms, with no modifier of the client's held, edits nothing and goes ahead.
+        // zooms, with no modifier of the client's held, edits nothing and goes ahead. An assistive
+        // technology's request (set the value, replace the selection) is the user's too: clients
+        // cannot send those.
         let edits = self.synthetic_mods != egui::Modifiers::NONE
             || !self.synthetic[..n].iter().all(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseWheel { .. } | egui::Event::Zoom(_)));
         let user_edits_a_program = || {
@@ -233,6 +235,7 @@ impl LightcraftApp {
                             | egui::Event::Paste(_)
                             | egui::Event::Cut
                             | egui::Event::Ime(_)
+                            | egui::Event::AccessKitActionRequest(_)
                             | egui::Event::Key { pressed: true, .. }
                     )
                 })

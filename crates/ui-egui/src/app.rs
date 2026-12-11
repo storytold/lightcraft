@@ -103,8 +103,8 @@ impl LightcraftApp {
             synthetic_in_flight: false,
             synthetic_edits: false,
             host_clipboard: false,
-            client_paste_asked: false,
-            client_paste: false,
+            client_pastes_asked: 0,
+            host_pastes: 0,
             ui_passes: 0,
             #[cfg(test)]
             library_passes: vec![],

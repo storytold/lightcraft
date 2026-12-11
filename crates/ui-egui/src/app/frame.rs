@@ -408,6 +408,8 @@ impl LightcraftApp {
             gestures: self.completion_gestures(ctx, self.layout_epoch.wrapping_add(1), self.ui_passes.wrapping_add(1)),
             notice: panels::notices::capture_completion(self),
             library: panels::library_problem::capture_completion(self),
+            client_edits: false,
+            client_pastes: 0,
         }
     }
     pub(super) fn apply_ui_completion(&mut self, ctx: &egui::Context, body: Snapshot) {
@@ -418,6 +420,7 @@ impl LightcraftApp {
         self.loupe_timing.end_frame(body.ui_time);
         panels::notices::apply_completion(self, body.notice);
         panels::library_problem::apply_completion(self, body.library);
+        self.client_pastes_asked = self.client_pastes_asked.saturating_add(body.client_pastes);
         self.ui_passes = body.gestures.passes;
         self.layout_epoch = body.gestures.epoch;
         if body.gestures.pastes.is_none() {
