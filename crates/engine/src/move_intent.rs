@@ -21,6 +21,9 @@ use crate::{EngineError, Result, Session};
 
 /// The folder of the library that holds the records.
 const DIR: &str = "moves";
+/// How long the records of settled moves wait before the log's thread is asked again, after it
+/// couldn't confirm a write.
+const SETTLE_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 /// The records' format, so a later one can tell an older file apart.
 const VERSION: u32 = 1;
 
@@ -82,12 +85,19 @@ impl Session {
         if self.settled_moves.is_empty() || !self.pending_log.is_empty() {
             return;
         }
+        // after a write the log's thread didn't confirm, ask again only after a while (from a
+        // command or the frame loop): on a hung drive each ask waits up to a minute
+        if self.settled_retry_at.is_some_and(|t| web_time::Instant::now() < t) {
+            return;
+        }
         // an empty queue means the log's own thread took the changes, not that they are on disk:
         // wait for it (only after a move) and keep the records if it couldn't write them
         if let Err(e) = self.flush_log() {
             log::warn!("move records kept: {e}");
+            self.settled_retry_at = Some(web_time::Instant::now() + SETTLE_RETRY);
             return;
         }
+        self.settled_retry_at = None;
         for path in std::mem::take(&mut self.settled_moves) {
             if let Err(e) = std::fs::remove_file(&path)
                 && e.kind() != std::io::ErrorKind::NotFound

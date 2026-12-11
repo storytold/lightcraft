@@ -433,6 +433,9 @@ pub struct Session {
     pub(crate) moving: std::sync::Weak<move_job::MoveTicket>,
     /// Records of file moves now in the catalog ([`move_intent`]), removed once it is saved.
     pub(crate) settled_moves: Vec<std::path::PathBuf>,
+    /// After the catalog log's thread couldn't confirm a write (a failing or hung drive), when to
+    /// ask it again before removing [`Session::settled_moves`]: each ask can wait up to a minute.
+    pub(crate) settled_retry_at: Option<web_time::Instant>,
     /// Photos whose automatic sidecar write waits for their file to arrive at the folder it is
     /// being moved to ([`move_job`]); written when the move ends. Not a failure: no notice.
     pub(crate) held_sidecars: std::collections::BTreeSet<PhotoId>,
@@ -666,6 +669,7 @@ impl Session {
             library_identity: Arc::new(()),
             moving: std::sync::Weak::new(),
             settled_moves: Vec::new(),
+            settled_retry_at: None,
             held_sidecars: Default::default(),
             xmp: sidecar::XmpPrefs::default(),
             last_export: None,

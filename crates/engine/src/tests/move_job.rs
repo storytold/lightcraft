@@ -569,6 +569,18 @@ fn a_settled_record_stays_until_the_log_thread_has_written_the_move() {
     }
     s.execute("photo.rate", &json!({"rating": 4})).unwrap();
     assert_eq!(records(), 1, "the record goes only once the log's thread has written what follows the move");
+    // the library's own folder is back and everything is written, but a command doesn't ask the
+    // log's thread again at once (on a hung drive each ask waits up to a minute)
+    std::fs::rename(&lib, lib.with_extension("theirs")).unwrap();
+    std::fs::rename(lib.with_extension("away"), &lib).unwrap();
+    s.flush_log().unwrap();
+    s.persist().unwrap();
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    assert_eq!(records(), 1, "asked again only after a while");
+    // once the while is over, the frame loop's save asks again and the record goes
+    s.settled_retry_at = None;
+    s.persist_if_dirty();
+    assert_eq!(records(), 0, "the log's thread wrote the move");
 }
 
 #[test]

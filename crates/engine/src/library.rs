@@ -933,6 +933,7 @@ impl Session {
         // the records of moves this session had settled belong to the library it leaves: they stay
         // on disk (forgetting them here deletes none)
         self.settled_moves.clear();
+        self.settled_retry_at = None;
         // photo ids are per library: positions set in the last one say nothing about this one's
         self.gps_edited.clear();
         self.gps_unconfirmed.clear();
@@ -1282,6 +1283,8 @@ impl Session {
         } else if let Some(lib) = self.library.as_mut() {
             poll_compaction(lib);
         }
+        // move records held back by a log write that wasn't confirmed go once it is
+        self.clear_settled_moves();
     }
 
     /// Read again what the catalog log's own thread holds because writing it failed (never waits):
