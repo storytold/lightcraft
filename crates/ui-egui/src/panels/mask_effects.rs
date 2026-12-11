@@ -384,7 +384,7 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, mask: &Mask, current: Option
         close = true;
     }
     if action(ui, "maskEffectMenu:import", "Import Presets…", app.services.pick_preset_files.is_some(), true).clicked {
-        let _ = app.run("file.importPresets", json!({}));
+        let _ = app.run("file.importPresets", json!({"from": "panel"}));
         close = true;
     }
     let any = !app.session.mask_effects.is_empty();

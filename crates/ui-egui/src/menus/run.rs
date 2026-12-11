@@ -1752,6 +1752,18 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
     Some(r)
 }
 
+/// The preset export dialog's title, after the menu item that opened it: a group's Export Group…
+/// names the group as the panel shows it (a stock group's name in the UI language).
+fn export_presets_title(app: &LightcraftApp, group: Option<&str>) -> String {
+    match group {
+        Some(g) => {
+            let builtin = app.session.presets.iter().any(|p| p.builtin && p.group == g);
+            crate::i18n::tr_format!("Export Group “{name}”", name = crate::i18n::builtin_label(g, builtin))
+        }
+        None => crate::i18n::tr("Export Presets").to_string(),
+    }
+}
+
 /// The catalogs `file.importLightroom` names in `paths`: `None` when it is absent (or null), else every entry as
 /// text. A value that isn't a list, or a list with an entry that isn't text, is an error, so no catalog is dropped
 /// without the caller hearing of it.
@@ -1846,7 +1858,12 @@ fn ui_commands_11(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
                 Some(x) => Some(x.to_string()),
                 None => {
                     let name = format!("{}.lcpreset", group.as_deref().unwrap_or("LightCraft Presets"));
-                    let req = PickRequest::save(crate::i18n::tr("Export Presets"), crate::i18n::tr("LightCraft Preset"), &["lcpreset"], name.clone());
+                    let req = PickRequest::save(
+                        export_presets_title(app, group.as_deref()),
+                        crate::i18n::tr("LightCraft Preset"),
+                        &["lcpreset"],
+                        name.clone(),
+                    );
                     match crate::pick::ask(app, id, p, "path", req, |s| s.save_preset_file.as_mut().map(|f| f(&name).into_iter().collect())) {
                         Picked::Now(v) => v.into_iter().next(),
                         Picked::Later => return Some(Ok(Value::Null)),
@@ -2447,10 +2464,12 @@ fn toast_import_news(app: &mut LightcraftApp, ctx: &egui::Context, news: &Import
     app.toast_error(ctx, msg);
 }
 
-/// The `file.importPresets` command.
+/// The `file.importPresets` command. Its dialog is titled after the menu item: File ▸ Import
+/// Profiles & Presets…, or a panel's Import Presets… (`{from: "panel"}`).
 fn file_import_presets_command(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Value) -> Result<Value, String> {
-    let request =
-        PickRequest::files(Some(crate::i18n::tr("Import Presets").into()), crate::i18n::tr("Presets & Profiles"), crate::pick::PRESET_EXTENSIONS);
+    let panel = p.get("from").and_then(Value::as_str) == Some("panel");
+    let title = crate::i18n::tr(if panel { "Import Presets" } else { "Import Profiles & Presets" });
+    let request = PickRequest::files(Some(title.into()), crate::i18n::tr("Presets & Profiles"), crate::pick::PRESET_EXTENSIONS);
     let paths = match paths_or_pick(app, id, p, request, |s| s.pick_preset_files.as_mut().map(|f| f())) {
         Ok(paths) => paths,
         Err(answer) => return answer,
