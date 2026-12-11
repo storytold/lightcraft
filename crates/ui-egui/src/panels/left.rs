@@ -36,7 +36,9 @@ use local::{local_now, local_rows};
 pub(crate) use rows::disclosure_name;
 #[cfg(test)]
 pub(crate) use rows::{INDENT_STEP, MIN_INDENT_STEP, indent_step, step_for};
-use rows::{LIBFOLDER_REVEALED, SCROLL_TO_ROW, SideEvent, SideRow, SideSpec, content_width, set_tree_open, settle_layout, side_list};
+use rows::{
+    LIBFOLDER_OPEN_ABOVE, LIBFOLDER_REVEALED, SCROLL_TO_ROW, SideEvent, SideRow, SideSpec, content_width, set_tree_open, settle_layout, side_list,
+};
 pub(crate) use sections::PlacedSection;
 pub use sections::section_drag_feedback;
 
@@ -145,6 +147,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             {
                 app.ui.sidebar.reveal(SidebarSection::Folders);
                 ui.data_mut(|d| d.remove::<Option<String>>(egui::Id::unique(LIBFOLDER_REVEALED)));
+                ui.data_mut(|d| d.insert_temp(egui::Id::unique(LIBFOLDER_OPEN_ABOVE), path.clone()));
                 // …and the sidebar scrolls to it
                 ui.data_mut(|d| d.insert_temp(egui::Id::unique(SCROLL_TO_ROW), format!("libfolder:{path}").to_lowercase()));
             }

@@ -257,7 +257,7 @@ fn apply_row_events(
 /// The context menu of a Local folder row.
 fn folder_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &Meta) {
     let (path, name, top) = (m.path.as_str(), m.name.as_str(), m.depth == 0);
-    // the library actions of the Folders tree, when this folder (or one inside it) holds library photos
+    // the library actions of the Folders tree, when this folder is one of its rows (or one inside it holds library photos)
     let library = app.caches.folder_tree(&app.session.catalog);
     let held = library_node_for(&library, path);
     if (m.transient || !top)

@@ -26,6 +26,8 @@ pub(super) const SCROLL_TO_ROW: &str = "left-scroll-to-row";
 /// Temp-data key of the Folders choice whose rows above were last opened ([`reveal_chosen`]):
 /// removed, they open again.
 pub(super) const LIBFOLDER_REVEALED: &str = "libfolder-revealed";
+/// The folder (a path) whose rows above it open once, without choosing it.
+pub(super) const LIBFOLDER_OPEN_ABOVE: &str = "libfolder-open-above";
 
 /// Keep the Library’s pre-port 29 pt row rhythm, intentionally one point below Comfortable’s
 /// default 30 pt slot. The 13 pt body line and 18 pt icon still fit; this also sizes empty hints.
