@@ -4,9 +4,9 @@ use super::gpu::{GPU_CRASHED, GPU_MAX_FALLBACKS, GPU_PARALLEL, GPU_SLOW, GPU_STU
 use super::settings::{installed_models, read_settings};
 #[cfg(feature = "denoise")]
 use super::state::Pace;
-use super::{Arc, DenoiserManifest, Mutex, Path, TileRunner, Value, json};
+use super::{Arc, DenoiserManifest, Mutex, Path, PoisonError, TileRunner, Value, json};
 #[cfg(feature = "denoise")]
-use super::{AtomicBool, AtomicUsize, OnceLock, Ordering, PathBuf, PoisonError, RunError};
+use super::{AtomicBool, AtomicUsize, OnceLock, Ordering, PathBuf, RunError};
 /// Stack of the threads that run the model (the runtime recurses through its graph).
 pub(super) const STACK: usize = 16 << 20;
 
@@ -439,4 +439,29 @@ pub fn serving(dir: Option<&Path>, id: Option<&str>, run_on: RunOn) -> Result<Se
 }
 
 /// A model that is loaded on first use and kept, shared by the background job and the exports.
-pub(crate) type ModelSlot = Arc<Mutex<Option<Arc<dyn Model>>>>;
+type CachedNetwork = Mutex<Option<Arc<dyn Model>>>;
+pub(crate) type ModelSlot = Arc<CachedNetwork>;
+
+/// Only the most recently loaded network stays resident between jobs. Concurrent inference owns its own Arc.
+#[derive(Default)]
+pub(crate) struct WarmModel(Mutex<std::sync::Weak<CachedNetwork>>);
+
+impl WarmModel {
+    pub(super) fn keep(&self, slot: &ModelSlot, model: Arc<dyn Model>) {
+        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(previous) = last.upgrade()
+            && !Arc::ptr_eq(&previous, slot)
+        {
+            previous.lock().unwrap_or_else(PoisonError::into_inner).take();
+        }
+        *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(model);
+        *last = Arc::downgrade(slot);
+    }
+
+    pub(super) fn forget(&self) {
+        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = std::mem::take(&mut *last).upgrade() {
+            slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+        }
+    }
+}
