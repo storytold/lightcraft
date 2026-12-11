@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+/// How many track logs Recent Tracklogs keeps.
+pub const RECENT_TRACKS: usize = 5;
+
 /// State for the Map module (viewport center, zoom, locked, filters). The tile source is a
 /// library preference in the engine (`map.tileSource`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -17,9 +20,21 @@ pub struct MapUi {
     pub tracklog_visible: bool,
     pub legend_open: bool,
     pub navigator_open: bool,
+    /// The navigator panel's width (dragging its edge, `map.navigatorWidth`; saved), within
+    /// [`crate::panels::map::NAVIGATOR_WIDTH`].
+    pub navigator_width: f32,
     /// The photo pins are shown (H in the Map view, `map.showPins`); hidden pins can't be clicked,
     /// hovered or dragged, and saved locations and track logs stay.
     pub show_pins: bool,
+    /// The track logs loaded last (paths, newest first, at most [`RECENT_TRACKS`]): the Tracklog
+    /// menu's Recent Tracklogs. Saved with the window state (`ui.json`), not with a library.
+    pub recent_tracks: Vec<String>,
+    /// The unit Edit Radius… shows a saved location's radius in: m, km, ft or mi (saved).
+    pub radius_unit: String,
+    /// The Map view's Albums section is open (under the saved locations; saved).
+    pub albums_open: bool,
+    /// The bottom toolbar's items hidden from its end menu (`TOOLBAR_ITEMS` keys; saved).
+    pub toolbar_hidden: Vec<String>,
     /// The view was set (fitted, moved, zoomed) this session: the first showing fits the photos
     /// only while this is false. Not saved.
     #[serde(skip)]
@@ -30,9 +45,31 @@ pub struct MapUi {
     /// A single photo's pin being dragged to a new place. Not saved.
     #[serde(skip)]
     pub pin_drag: Option<crate::panels::map::PinDrag>,
-    /// The photos of the pin whose right-click menu is open. Not saved.
+    /// The photos of the pin whose right-click menu is open (none: the menu of the empty map). Not saved.
     #[serde(skip)]
     pub menu_for: Vec<u64>,
+    /// Where on the map (lat, lon) the right-click menu was opened; `None` when no menu is open. Not saved.
+    #[serde(skip)]
+    pub menu_at: Option<(f64, f64)>,
+    /// Where an Alt-drag zoom box started (screen point), while it is drawn. Not saved.
+    #[serde(skip)]
+    pub zoom_box: Option<egui::Pos2>,
+    /// The zoom box's rectangle this frame, drawn by `show` over the tiles and pins. Not saved.
+    #[serde(skip)]
+    pub zoom_rect: Option<egui::Rect>,
+    /// The position Copy Coordinates took (lat, lon), for Paste Coordinates. Not saved.
+    #[serde(skip)]
+    pub copied_gps: Option<(f64, f64)>,
+    /// The search field's text, the places it found (listed under it) or why none were. Not saved.
+    #[serde(skip)]
+    pub search: String,
+    #[serde(skip)]
+    pub search_hits: Vec<crate::panels::map::search::Hit>,
+    #[serde(skip)]
+    pub search_error: Option<String>,
+    /// The place the last search went to, drawn as the search pin until Esc or the next search. Not saved.
+    #[serde(skip)]
+    pub search_pin: Option<crate::panels::map::search::Hit>,
     /// The area Visible on Map narrows the photos to (the view's, once it rested). Not saved.
     #[serde(skip)]
     pub applied_area: Option<lightcraft_catalog::rules::GpsArea>,
@@ -51,6 +88,24 @@ pub struct MapUi {
     /// The location whose Delete… asks for confirmation. Not saved.
     #[serde(skip)]
     pub confirm_delete: Option<u64>,
+    /// The location folder picked in the list: new locations and folders go into it. Not saved.
+    #[serde(skip)]
+    pub active_folder: Option<u64>,
+    /// The location folder being renamed in the list, and the name typed so far. Not saved.
+    #[serde(skip)]
+    pub renaming_folder: Option<(u64, String)>,
+    /// The location folder whose Delete… asks for confirmation. Not saved.
+    #[serde(skip)]
+    pub confirm_delete_folder: Option<u64>,
+    /// The location whose Edit Radius… is open, and the number typed so far. Not saved.
+    #[serde(skip)]
+    pub editing_radius: Option<(u64, String)>,
+    /// A number was typed in Edit Radius… (so a change of unit keeps it, read in the new unit). Not saved.
+    #[serde(skip)]
+    pub radius_typed: bool,
+    /// The hover card shown over a pin (kept while the pointer is on it). Not saved.
+    #[serde(skip)]
+    pub hover_card: Option<crate::panels::map::HoverCard>,
     /// Photos in a private location whose Info panel map was asked for (Show Map): the photo, the
     /// location's id and its centre (bits), so another location, or another place under a reused id,
     /// asks again. Cleared when another library is opened. Not saved.
@@ -77,6 +132,12 @@ impl MapUi {
         self.location_drag = None;
         self.renaming = None;
         self.confirm_delete = None;
+        self.active_folder = None;
+        self.renaming_folder = None;
+        self.confirm_delete_folder = None;
+        self.editing_radius = None;
+        self.radius_typed = false;
+        self.hover_card = None;
         self.private_shown.clear();
         self.private_view_shown.clear();
     }
@@ -97,17 +158,36 @@ impl Default for MapUi {
             tracklog_visible: true,
             legend_open: true,
             navigator_open: true,
+            navigator_width: crate::panels::map::NAVIGATOR_WIDTH.default,
             show_pins: true,
+            recent_tracks: Vec::new(),
+            radius_unit: "km".into(),
+            albums_open: false,
+            toolbar_hidden: Vec::new(),
             fitted: false,
             last_canvas: None,
             pin_drag: None,
             menu_for: Vec::new(),
+            menu_at: None,
+            zoom_box: None,
+            zoom_rect: None,
+            copied_gps: None,
+            search: String::new(),
+            search_hits: Vec::new(),
+            search_error: None,
+            search_pin: None,
             applied_area: None,
             seen_area: None,
             active_location: None,
             location_drag: None,
             renaming: None,
             confirm_delete: None,
+            active_folder: None,
+            renaming_folder: None,
+            confirm_delete_folder: None,
+            editing_radius: None,
+            radius_typed: false,
+            hover_card: None,
             private_shown: Vec::new(),
             private_view_shown: Vec::new(),
         }

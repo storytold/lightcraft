@@ -61,6 +61,11 @@ pub struct TrackState {
     pub clip_ms: f64,
     /// A track log being read on a worker thread (Load Tracklog…), its file, and what stops it.
     pending: Option<(std::sync::mpsc::Receiver<Result<lightcraft_engine::tracklog::LoadedTrack, String>>, String, Arc<AtomicBool>)>,
+    /// Recent Tracklogs' files found gone by the last look, the look running on a worker (a file on a
+    /// slow network share must not hold up the menu), and whether the submenu was open last frame.
+    recent_gone: Vec<String>,
+    recent_check: Option<std::sync::mpsc::Receiver<Vec<String>>>,
+    recent_open: bool,
 }
 
 /// Read and prepare the track log at `path` off the UI thread, with a row on the activity stack
@@ -97,10 +102,85 @@ pub fn load(app: &mut LightcraftApp, path: String) -> Result<Value, String> {
     }
     #[cfg(target_arch = "wasm32")]
     {
+        // not remembered: a browser file doesn't survive a reload, so Recent Tracklogs couldn't reopen it
         let t = lightcraft_engine::tracklog::prepare_file(&path, &AtomicBool::new(false))?;
         let r = lightcraft_engine::tracklog::install(&mut app.session, t);
         fit(app);
         Ok(r)
+    }
+}
+
+/// A track log that loaded goes first in Recent Tracklogs (once; the oldest past the limit drops).
+fn remember(app: &mut LightcraftApp, path: String) {
+    let recent = &mut app.ui.map.recent_tracks;
+    recent.retain(|p| *p != path);
+    recent.insert(0, path);
+    recent.truncate(crate::state::RECENT_TRACKS);
+}
+
+/// Look for Recent Tracklogs' files on a worker, one look at a time; until it answers every file is
+/// offered (a pick of one that is gone reports it, as Load Tracklog… does).
+fn check_recent(app: &mut LightcraftApp) {
+    if app.map_tracks.recent_check.is_some() || cfg!(target_arch = "wasm32") {
+        return;
+    }
+    let paths = app.ui.map.recent_tracks.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let look = move || {
+        let _ = tx.send(paths.into_iter().filter(|p| !std::path::Path::new(p).is_file()).collect());
+    };
+    if std::thread::Builder::new().name("tracklog-recent".into()).spawn(look).is_ok() {
+        app.map_tracks.recent_check = Some(rx);
+    }
+}
+
+/// Recent Tracklogs ▸: the logs loaded last (a file that is gone greyed, its path on hover), then
+/// Clear Recent Tracklogs.
+fn recent_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    if app.ui.map.recent_tracks.is_empty() {
+        return;
+    }
+    if let Some(rx) = &app.map_tracks.recent_check {
+        match rx.try_recv() {
+            Ok(gone) => (app.map_tracks.recent_gone, app.map_tracks.recent_check) = (gone, None),
+            Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(std::time::Duration::from_millis(50)),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => app.map_tracks.recent_check = None,
+        }
+    }
+    let gone = &app.map_tracks.recent_gone;
+    let mut load = None;
+    let mut clear = false;
+    let menu = ui.menu_button(crate::i18n::tr("Recent Tracklogs"), |ui| {
+        for (i, path) in app.ui.map.recent_tracks.iter().enumerate() {
+            let name = std::path::Path::new(path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+            let there = !gone.contains(path);
+            // a greyed entry still shows its path (the pinned egui shows no hover text on a disabled widget)
+            let b = ui.add_enabled(there, egui::Button::new(name)).on_hover_text(path.as_str()).on_disabled_hover_text(path.as_str());
+            register(ui, format!("map:tracklog:recent:{i}"), b.rect);
+            if b.clicked() {
+                load = Some(path.clone());
+            }
+        }
+        ui.separator();
+        let c = ui.button(crate::i18n::tr("Clear Recent Tracklogs"));
+        register(ui, "map:tracklog:recentClear", c.rect);
+        clear = c.clicked();
+    });
+    register(ui, "map:tracklog:recent", menu.response.rect);
+    // looked for again each time the submenu opens
+    let open = menu.inner.is_some();
+    if open && !app.map_tracks.recent_open {
+        check_recent(app);
+    }
+    app.map_tracks.recent_open = open;
+    if let Some(path) = load {
+        if let Err(e) = app.run("map.loadTrackLog", json!({"path": path})) {
+            app.toast(ui.ctx(), e);
+        }
+        ui.close();
+    } else if clear {
+        app.ui.map.recent_tracks.clear();
+        ui.close();
     }
 }
 
@@ -110,7 +190,9 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     let Some((rx, _, _)) = app.map_tracks.pending.as_ref() else { return };
     match rx.try_recv() {
         Ok(Ok(t)) => {
-            app.map_tracks.pending = None;
+            if let Some((_, path, _)) = app.map_tracks.pending.take() {
+                remember(app, path);
+            }
             lightcraft_engine::tracklog::install(&mut app.session, t);
             fit(app);
             ctx.request_repaint();
@@ -286,10 +368,16 @@ pub fn button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     };
     let b = b.on_hover_text(hover);
     // the menu's contents only while it is open
-    egui::Popup::menu(&b).show(|ui| {
-        let r = report(app);
-        menu(app, ui, &r);
-    });
+    let open = egui::Popup::menu(&b)
+        .show(|ui| {
+            let r = report(app);
+            menu(app, ui, &r);
+        })
+        .is_some();
+    // the submenu's check runs again the next time it opens, even with the pointer still over it
+    if !open {
+        app.map_tracks.recent_open = false;
+    }
 }
 
 fn report(app: &LightcraftApp) -> Value {
@@ -320,6 +408,7 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Value) {
         if item(ui, "load", can_load, crate::i18n::tr("Load Tracklog…")).clicked() {
             run(app, ui, "map.loadTrackLog", json!({}));
         }
+        recent_menu(app, ui);
         return;
     }
     let dim = |s: String| egui::RichText::new(s).font(t.font(11.5)).color(t.text_label);
@@ -395,6 +484,7 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Value) {
     if item(ui, "load", can_load, crate::i18n::tr("Load Another Tracklog…")).clicked() {
         run(app, ui, "map.loadTrackLog", json!({}));
     }
+    recent_menu(app, ui);
     if item(ui, "clear", true, crate::i18n::tr("Clear Tracklog")).clicked() {
         run(app, ui, "map.trackLog", json!({"clear": true}));
     }

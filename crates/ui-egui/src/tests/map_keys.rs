@@ -220,3 +220,52 @@ fn show_in_map_on_the_first_visit_keeps_the_photos_place() {
     assert_eq!(s["zoom"].as_f64(), Some(15.0), "{s}");
     assert!((s["lat"].as_f64().unwrap() - 48.8584).abs() < 1e-9 && (s["lon"].as_f64().unwrap() - 2.2945).abs() < 1e-9, "{s}");
 }
+
+/// In the Map view, Cmd+1… pick the Map Style list's styles in order and Cmd+Shift+K shows / hides
+/// the legend; past the list's end nothing changes; outside the Map view Cmd+2 leaves the map alone.
+#[test]
+fn cmd_digits_pick_map_styles_and_cmd_shift_k_the_legend() {
+    let (mut h, _) = demo();
+    let source = |h: &mut Headless| state(h)["source"].as_str().unwrap_or("").to_string();
+    key(&mut h, "2", true);
+    let second = h.app.session.map.offered()[1].id().to_string();
+    assert_eq!(source(&mut h), second, "the list's second style");
+    key(&mut h, "1", true);
+    assert_eq!(source(&mut h), "osm");
+    key(&mut h, "7", true);
+    assert_eq!(source(&mut h), "osm", "no seventh style");
+    let legend = h.app.ui.map.legend_open;
+    let r = h.request("ui.key", json!({"key": "K", "cmd": true, "shift": true}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    frames(&mut h, 2);
+    assert_eq!(h.app.ui.map.legend_open, !legend, "Cmd+Shift+K");
+    h.app.run("view.photoGrid", json!({})).unwrap();
+    frames(&mut h, 2);
+    key(&mut h, "2", true);
+    assert_eq!(h.app.session.map.effective_source().id(), "osm", "Cmd+2 is not a map key outside the Map view");
+}
+
+/// Given the Map view, When the toolbar's end menu unticks Tracklog and Fit to Photos, Then their
+/// buttons aren't drawn though their commands still work; `map.toolbar` shows one again, and an
+/// unknown item is refused.
+#[test]
+fn the_toolbars_menu_hides_and_shows_its_items() {
+    let (mut h, _) = demo();
+    assert!(widget(&h, "map:tracklog").is_some() && widget(&h, "map:fit").is_some());
+    for item in ["tracklog", "fit"] {
+        let menu = widget(&h, "icon:map:toolbar").expect("the toolbar's menu button").center();
+        click_at(&mut h, menu);
+        let tick = widget(&h, &format!("map:toolbar:{item}")).unwrap_or_else(|| panic!("{item} listed")).center();
+        click_at(&mut h, tick);
+        key(&mut h, "Escape", false);
+    }
+    frames(&mut h, 2);
+    assert!(widget(&h, "map:tracklog").is_none() && widget(&h, "map:fit").is_none(), "hidden");
+    assert!(widget(&h, "map:lockMarkers").is_some(), "the others stay");
+    assert!(h.app.run("map.fit", json!({})).is_ok(), "the command still works");
+    let r = h.app.run("map.toolbar", json!({"item": "tracklog", "on": true})).unwrap();
+    assert_eq!(r["hidden"], json!(["fit"]));
+    frames(&mut h, 2);
+    assert!(widget(&h, "map:tracklog").is_some(), "shown again");
+    assert!(h.app.run("map.toolbar", json!({"item": "legend"})).is_err());
+}

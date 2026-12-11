@@ -134,7 +134,7 @@ pub(crate) fn section_drop_before(placed: &[PlacedSection], y: f32) -> Option<Si
 /// The drags of sections and albums are the framework's drag sessions (so Escape and a lost press end
 /// them): the app's own `dragging_section` and `dragging_album` follow the session, which the drop
 /// targets, the auto-scroll and the tests read. Called first thing, before the lists are drawn.
-pub(super) fn adopt_drags(app: &mut LightcraftApp, ui: &egui::Ui) {
+pub(crate) fn adopt_drags(app: &mut LightcraftApp, ui: &egui::Ui) {
     if app.drawing_offscreen {
         return;
     }
@@ -397,7 +397,7 @@ pub(super) fn sections_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, on: Opti
 /// The menu of Albums' +: Create Album, Smart Album, Folder…
 fn new_album_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if entry("new-album", crate::i18n::tr("Create Album…")).show(ui) {
-        app.ui.dialog = Some(crate::state::Dialog::NewAlbum { name: String::new(), folder: false, parent: None, include_selected: true });
+        app.ui.dialog = Some(crate::state::Dialog::NewAlbum { name: String::new(), folder: false, parent: None, include_selected: true, ids: None });
     }
     if entry("new-album", crate::i18n::tr("Create Smart Album…")).show(ui) {
         app.ui.dialog = Some(crate::state::Dialog::smart_rules(
@@ -411,7 +411,7 @@ fn new_album_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         app.ui.dialog = Some(crate::state::Dialog::NewSmartAlbum { name: String::new(), parent: None });
     }
     if entry("new-album", crate::i18n::tr("Create Folder…")).show(ui) {
-        app.ui.dialog = Some(crate::state::Dialog::NewAlbum { name: String::new(), folder: true, parent: None, include_selected: false });
+        app.ui.dialog = Some(crate::state::Dialog::NewAlbum { name: String::new(), folder: true, parent: None, include_selected: false, ids: None });
     }
     // only once the albums were put in an order by hand
     if app.session.catalog.album_children_are_ordered(None) {

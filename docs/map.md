@@ -16,12 +16,16 @@ valid GPS position as pins. A position that is out of range or not a number coun
 - **Selection.** Selected photos' pins are yellow. A cluster holding selected photos is yellow and carries a
   small blue bubble with how many of its photos are selected. A click on a pin selects its photo; a click on
   a cluster selects all its photos, the first one active. The filmstrip shows them selected and scrolls to
-  the active one. ⌘-click (Ctrl-click) adds them to the selection instead.
+  the active one. ⌘-click (Ctrl-click) adds them to the selection instead. Hovering a photo in the filmstrip makes its pin (or the
+  cluster holding it) pulse.
 - **Opening.** A double-click on a pin opens its photo in Detail; on a cluster it zooms in two levels.
-  Hovering a pin shows its (first) photo's thumbnail, with the cluster's count.
+  Hovering a pin shows its photo's thumbnail. A cluster's card says which of its photos it shows ("2 of 7") and
+  has previous / next buttons: the card stays open while the pointer moves onto it. By keyboard, a focused pin shows
+  its card and Shift+← / Shift+→ step it (see the keys below); `map.hoverCard` does the same without a pointer.
 - **Moving around.** Drag the map to pan, scroll to zoom around the pointer, double-click the empty map to
-  zoom in. The bottom toolbar has the Map Style list, Fit to Photos, − / the zoom slider / +, and Lock
-  Markers. The first time the map is shown in a session it fits the photos with a position; after that it
+  zoom in. Alt-drag (Option-drag) draws a box: let go, and the map zooms to show it. The bottom toolbar has the Map Style list, Tracklog, Fit to Photos, − / the zoom slider / +, Hide Pins
+  and Lock Markers. The chevron next to its first button (which folds the navigator panel) lists them with check boxes: untick one to hide it (saved in `ui.json`;
+  `map.toolbar {item, on?}`); its command and keys still work. The first time the map is shown in a session it fits the photos with a position; after that it
   stays where you left it.
 - **Photos without a position.** "N photos without GPS" at the bottom left counts the photos of the list
   that have none. Drag them onto the map from the filmstrip (below), type a position in the Info panel, or use
@@ -32,6 +36,21 @@ right of the bottom bar, which in the Map view takes the place of the grid's thu
 
 **Performance.** Clustering 50,000 photos in view (spread over Europe, zoom 5, 240 clusters) took 1.7 ms in a
 release build on the machine this was measured on (the `many_photos_cluster_quickly` test prints it).
+
+## Search
+
+The field at the map's top right (under the location filter bar) finds a place and centres the map on it:
+
+- **Coordinates** go there as typed, in any form the Info panel's GPS field takes (`48.8584, 2.2945`,
+  `48°51'30"N 2°17'40"E`, `40.7484 N 73.9857 W`).
+- **Place names** are looked up in the offline GeoNames list that Fill Location from GPS uses (towns of 15 000
+  people or more): places whose name starts with what you type come first, then those with a later word that does
+  (`par` finds Paris, then Cormeilles-en-Parisis), the most populous first. The accent-free spelling also matches
+  (`montreal` finds Montréal). Without the list, the field offers Download Place Names.
+- Return goes to the first place listed, a click to another; the map shows it with a **search pin** in the theme's
+  accent colour until Esc in the field or the next search. Nothing you type leaves the machine.
+
+`map.search {query, limit?}` (engine) lists what a query finds; `map.find {query}` (app) goes to the first.
 
 ## Geotagging
 
@@ -45,6 +64,14 @@ As in Lightroom Classic's Map module:
 - **Move a pin.** Drag a single photo's pin to its new place: one undo step. A cluster isn't moved:
   dragging it pans the map, as a drag on the empty map does, so zoom in until the photo has its own pin. A
   pin let go outside the map (over the filmstrip, say) stays where it was.
+- **The map's right-click menu.** On the empty map: **Add GPS Coordinates to Selected Photos** gives the selected
+  photos the point clicked, and **Paste Coordinates to Selected Photos** the position Copy Coordinates took (one undo
+  step each, "Set GPS Coordinates"). With Lock Markers on, both place only the selected photos that have no position
+  yet and leave the others alone (when every selected photo has one, nothing changes and a message says why); the
+  Photo menu's Paste Coordinates is not limited this way. On a pin: **Copy Coordinates** (a single photo's pin) keeps its position for
+  Paste Coordinates and copies it as text (`48.858400, 2.294500`), **Create Collection…** opens Create Album with the pin's photos as its
+  contents, without changing the selection, and Remove GPS Coordinates. Photo ▸ Copy Coordinates / Paste Coordinates do the
+  same for the active photo and the selection (`map.copyCoordinates {id?}`, `map.pasteCoordinates {ids?}`).
 - **Lock Markers** (the bottom toolbar, ⌘K / Ctrl+K in the Map view, `map.lockMarkers {on?}`) stops pins
   from being moved; dragging one then pans the map. It is saved with the window state (`ui.json`).
 - **Remove GPS Coordinates.** Photo ▸ Remove GPS Coordinates clears the position of the selected photos; a
@@ -65,9 +92,9 @@ As in Lightroom Classic's Map module:
 canvas, whether the filmstrip is drawn, every pin or cluster drawn in the last frame (`pins`: `ids`, `count`,
 `selected`, screen `x` / `y`, `lat` / `lon`; at most 500 listed, `clusterCount` counts them all),
 `clusterMs`, `withGps` / `withoutGps`, `lockMarkers`, `movingPin` (`{id, x, y}` while a pin is dragged),
-`hovered` (the hovered pin's photos) and `drop` (`{count, x, y, lat, lon}` while photos are carried over the
+`hovered` (the hovered pin's photos), `hoverCard` (`{ids, index}`: the card shown) and `hoverPhoto` (the photo on it), `stripHover` (`{id, x, y}`: the photo hovered in the filmstrip and its pin) and `drop` (`{count, x, y, lat, lon}` while photos are carried over the
 map). Widgets: `map:canvas`, `map:pin:<first photo id>`, `map:fit`, `map:lockMarkers`, `map:withoutGps`,
-`map:hoverThumb`, `map:pinMenu:removeGps`, `map:attribution`.
+`map:hoverThumb`, `icon:map:hoverThumb:<prev|next>`, `map:pinMenu:<addGps|pasteCoordinates|copyCoordinates|createCollection|removeGps>`, `map:attribution`.
 
 ## Info panel map
 
@@ -127,13 +154,31 @@ release build (`narrowing_and_counting_many_photos`).
 Saved locations are named circles on the map: a centre and a radius (1 m to 1000 km), measured along the
 Earth's surface, so a circle across ±180° or around a pole holds what it should.
 
-- **The list** is in the navigator panel at the left of the map (Window ▸ Map ▸ Map Navigator). Each location
+- **The list** is in the navigator panel at the left of the map (Window ▸ Map ▸ Map Navigator), above its **Albums**
+  section: open it (its header) to pick another album without leaving the map, and the pins follow. Each location
   shows how many photos in view are inside it. A click goes to it (the map centres and zooms to show it) and
   makes it the active one. Its checkbox selects its photos in view, or takes them out of the selection. Its
-  right-click menu has Go To, Select Photos, Rename…, Private, and Delete…, which asks first.
+  right-click menu has Go To, Select Photos, Rename…, Edit Radius…, Private, and Delete…, which asks first.
+- **Edit Radius…** opens a field under the row: type the radius in metres, kilometres, feet or miles (the unit
+  is remembered in `ui.json`) and press Return or Apply. It is kept in metres (`map.location.update {radius}`);
+  past 1 m–1000 km it is refused and the field stays open.
+- **Drop photos on a location.** Photos dragged from the filmstrip and let go on a location's row get its centre,
+  overwriting a position they had: one undo step, "Set GPS Coordinates" (`photo.setGps` with the location's
+  `lat` and `lon`). A folder's row takes nothing. Place names aren't filled in; Fill Location from GPS does that.
 - **`+`** makes a new location around the selected photos that have a position (a radius that holds them, 10 % to
   spare, at least 100 m), or at the map's centre with a 1 km radius when none has. Its name is offered for
   editing at once.
+- **Folders.** Locations can be kept in folders, and folders in folders (up to 16 levels). The folder button next
+  to `+` makes one (in the folder picked, or at the top level); `+` also makes its location in the folder picked.
+  A folder's disclosure button opens and closes it (remembered with the library); its count and checkbox cover
+  every location inside it, at any depth, each photo once. Its right-click menu has New Folder Inside, Rename…,
+  Move To, and Delete…, which asks first: what the folder holds moves up to its parent, nothing else is
+  deleted. To move a location or a folder, drag it onto a folder (onto the list's header for the top level), or
+  use Move To in its right-click menu. A folder never goes inside itself or a folder it holds.
+- **By keys.** With a row's name focused (Tab), Up and Down move to the row above and below, Right opens a
+  closed folder (an open one: to its first row), Left closes an open folder (else to the folder holding the
+  row), Return goes to a location or picks a folder, F2 renames the row, and the Menu key or Shift+F10 opens
+  the row's menu (Tab moves through its items, Return runs one).
 - **On the map** every location in view is drawn as a circle with its name; private ones are red. The active
   one has a centre handle and a radius handle: drag them to move it or change its size (saved when let go over
   the map). Lock Markers keeps them in place; a drag then pans the map.
@@ -151,7 +196,8 @@ Earth's surface, so a circle across ±180° or around a pole holds what it shoul
   the catalog's journal: they are not undo steps. The file is hostile input: one that doesn't parse is kept aside
   as `locations.json.corrupt-<time>` with a warning and the library opens without locations; entries that aren't
   valid (NaN, out of range, an empty name, a duplicate id, past 10,000) are left out one by one after the file is
-  kept aside. A file that can't be read is never overwritten in that session.
+  kept aside, and a location or folder whose folder is missing (or folders nested in a loop, or past 16 levels)
+  goes back to the top level the same way. A file that can't be read is never overwritten in that session.
 - **Older libraries.** Builds of this branch before kept saved locations in `prefs.json` (`savedLocations`). On
   first open they are written to `locations.json`, read back to confirm, and only then left out of `prefs.json`
   (from its next save). Until confirmed, and when `locations.json` is damaged, `prefs.json` keeps them. Their ids
@@ -187,6 +233,9 @@ Lightroom Classic's Map ▸ Tracklog does.
   window; the map fits the log when it lands. A file that isn't GPX, has no tracks or no timed points, is larger
   than 50 MB or has more than 2 million timed points (or 10,000 tracks) is refused with a message, and the log
   loaded before stays. The log is for the session only: it isn't saved with the library.
+- **Recent Tracklogs.** The Tracklog menu lists the last 5 logs that loaded, newest first (kept with the window
+  state in `ui.json`, not with a library; a refused file isn't listed). Picking one loads it again; a file that is
+  gone is greyed. Clear Recent Tracklogs empties the list.
 - **Drawing.** Each track's segments are projected once when it loads. Every point gets a Douglas–Peucker rank, so
   the line for a zoom keeps the points above that zoom's tolerance (about 0.6 points of error; the ends are always
   kept), built once per zoom in chunks that are clipped to the view. Lines are cut where they cross ±180° and
@@ -213,7 +262,8 @@ Lightroom Classic's Map ▸ Tracklog does.
 
 `map.state` → `trackLog` adds `loading` (the file being read), `drawn` (lines, points handed to the painter, the
 level's points, zoom, `levelMs`, `clipMs`), `ticks` (the marks on screen) and `onTrack`. Widgets: `map:tracklog`,
-`map:tracklog:<load|info|offset|autoTag|fit|clear|name>`, `map:tracklog:track:<index|all>`.
+`map:tracklog:<load|info|offset|autoTag|fit|clear|name>`, `map:tracklog:track:<index|all>`, `map:tracklog:recent`,
+`map:tracklog:recent:<index>`, `map:tracklog:recentClear`.
 
 The track maths, the loader and the menu are ported from PR #916 (Jason Baldwin); the GPX parser's track indexes,
 names and caps are in the shared craft-metadata library this repository already uses.
@@ -230,11 +280,14 @@ In the Map view (and only there; elsewhere the keys keep their meaning, see `doc
 | `O` | Saved locations list (the navigator panel) shown / hidden |
 | `=` / `-`, ⌘= / ⌘- | Zoom the map in / out |
 | ⌘0 | Fit to Photos |
+| ⌘1 … ⌘6 | The Map Style list's styles, in its order (`map.style1` … `map.style6`) |
+| ⌘⇧K / Ctrl+Shift+K | Map legend shown / hidden |
 
 **By keyboard.** Tab reaches the pins; with a pin (or group) focused, the arrow keys move to the nearest pin in
 that direction, Return or Space selects its photos (⌘/Ctrl+Return adds them to the selection) and its preview
-shows, as on hover; the other Map keys keep working. Screen readers hear each pin as a button ("Photo pin" or
-"Group of 3 photos, 1 selected") that their Click action selects.
+shows, as on hover; Shift+← / Shift+→ step a group's card through its photos. The other Map keys keep working.
+Screen readers hear each pin as a button ("Photo pin" or "Group of 3 photos, 1 selected", with "2 of 7" for the
+photo a group's card shows) that their Click action selects.
 
 **Hide Pins** (`H`, the bottom toolbar, `map.showPins {on?}`) hides the photo pins: hidden, they can't be clicked,
 hovered or dragged. Saved locations and the track log stay. The choice is saved with the window state (`ui.json`).
@@ -254,10 +307,14 @@ and the ArcGIS API key. The map's offline note ("Map tiles are off (Settings ›
 | Command | Params | Result |
 |---|---|---|
 | `map.showPins` | `{on?}` | Hide Pins off / on (toggles without `on`) → `{on}` (app only) |
-| `map.showLocations` | `{on?}` | The saved locations list (navigator panel) → `{on}` (app only) |
+| `map.showLocations` | `{on?}` | The saved locations list (navigator panel; the toolbar's first button folds it) → `{on}` (app only) |
+| `map.navigatorWidth` | `{width}` | The navigator panel's width (dragging its edge, or Left / Right with the edge focused), kept within 180–420 points and saved in `ui.json`; the map keeps at least 240 → `{width}` (app only) |
+| `map.toolbar` | `{item, on?}`: `style`, `tracklog`, `fit`, `zoom`, `pins` or `lock` | Shows or hides that toolbar item (toggles without `on`) → `{item, on, hidden}` (app only) |
+| `map.hoverCard` | `{photo?, step?, close?}`: opens the hover card on the pin holding `photo` (it stays open without the pointer until closed or another pin is hovered), steps through the open card's photos (`step` wraps), or closes it → the map state (`hoverCard`, `hoverPhoto`) (app only) |
+| `map.showAlbums` | `{on?}` | The navigator panel's Albums section, under the saved locations (toggles without `on`; saved in `ui.json`) → `{on}` (app only) |
 | `map.settings` | — | Opens Settings ▸ Map (app only) |
 
-`map.state` also reports `showPins` and `showLocations`. Widgets: `map:hidePins`, `settings:mapSource:<id>`,
+`map.state` also reports `showPins`, `showLocations` and `navigatorWidth`. Long location and folder names are cut short with … in the panel and shown in full on hover. Widgets: `map:hidePins`, `map:navigator:toggle`, `map:navigator:resize`, `settings:mapSource:<id>`,
 `settings:mapSource:custom`, `field:mapTemplate`, `field:mapAttribution`, `field:mapMaxZoom`, `button:mapCustomApply`,
 `settings:mapError`, `settings:mapCacheSize`, `button:mapClearCache`, `link:mapDocs`.
 
@@ -407,10 +464,14 @@ GeoNames). Choose Offline to fetch nothing.
 | `map.fit` | Fit the view to the photos with a position (app only) |
 | `map.setView` | `{lat?, lon?, zoom?}`: centre and zoom; lat −90…90 (shown within ±85.05°), lon wrapped, zoom 0…24 shown within the source's own range (`zoom: 22` on OpenStreetMap shows 19); anything else is refused (app only) |
 | `map.zoomIn` / `map.zoomOut` | One zoom level in / out (app only) |
+| `map.search` | `{query, limit?}`: typed coordinates → `{coordinates: {lat, lon}}`; else the places whose name starts with the query (then those with a later word that does), most populous first, from the offline place names → `{places: [{name, state, country, iso, lat, lon, population}]}`; at most 200 characters, no control characters |
+| `map.find` | `{query}`: centres the map on the first place `map.search` finds and shows the search pin; `""` removes the pin (app only) |
 | `map.lockMarkers` | `{on?}`: Lock Markers on / off, toggles without `on` (app only) |
 | `map.locationFilter` | `{mode?}`: the location filter (visible, tagged, untagged, none) and its counts (app only) |
 | `photo.setGps` | `{ids?, lat, lon}`: sets the position of the photos (default: the selection), one undo step; lat −90…90, lon wrapped into −180…180; unknown ids are refused |
 | `photo.removeGps` | `{ids?}`: removes the position of the photos (default: the selection), one undo step; unknown ids are refused; `photo.clearGps` is its older name |
+| `map.copyCoordinates` | `{id?}`: keeps the photo's position (default: the active photo) for Paste Coordinates and copies it as text; refused for a photo without one (app only) |
+| `map.pasteCoordinates` | `{ids?}`: gives the photos (default: the selection) the copied position, one undo step (app only) |
 
 The tile core (Web Mercator maths, source checks, cache, fetch queue) and the pin clustering are ported
 from PR #797, and the pin moves, Lock Markers, Remove GPS Coordinates and the sidecar GPS rule from PR #810,

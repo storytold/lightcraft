@@ -51,6 +51,12 @@ fn click(h: &mut Headless, at: Pos2, button: egui::PointerButton) {
 }
 
 fn drag(h: &mut Headless, a: Pos2, b: Pos2) {
+    press_and_move(h, a, b);
+    release(h, b);
+}
+
+/// The first half of [`drag`]: pressed at `a` and carried to `b`, not released.
+fn press_and_move(h: &mut Headless, a: Pos2, b: Pos2) {
     h.app.synthetic.push(egui::Event::PointerMoved(a));
     h.step();
     h.app.synthetic.push(egui::Event::PointerButton {
@@ -64,6 +70,9 @@ fn drag(h: &mut Headless, a: Pos2, b: Pos2) {
         h.app.synthetic.push(egui::Event::PointerMoved(a + (b - a) * (i as f32 / 10.0)));
         h.step();
     }
+}
+
+fn release(h: &mut Headless, b: Pos2) {
     h.app.synthetic.push(egui::Event::PointerButton {
         pos: b,
         button: egui::PointerButton::Primary,
@@ -269,11 +278,596 @@ fn opening_another_library_forgets_the_saved_location_state() {
     m.renaming = Some((id, "Home".into()));
     m.active_pin_photo = Some(lightcraft_catalog::PhotoId(1));
     m.private_view_shown.push((id, 1, 2));
+    // photos carried from the filmstrip when the library changes (their ids are this library's)
+    h.app.ui.dragging_photos = Some(vec![1]);
     let r = h.app.run("app.openLibrary", json!({"path": dir.join("second").to_string_lossy()}));
     assert!(r.is_ok(), "{r:?}");
+    assert!(h.app.ui.dragging_photos.is_none(), "the carried photos are let go: no saved location of the new library takes them");
     let m = &h.app.ui.map;
     assert!(m.active_location.is_none() && m.confirm_delete.is_none() && m.renaming.is_none() && m.active_pin_photo.is_none());
     assert!(m.private_view_shown.is_empty(), "the Map view's Show Map approvals are for the library they were given in");
     drop(h);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn folder_of(h: &Headless, location: u64) -> Option<u64> {
+    h.app.session.map.locations.get(location).and_then(|l| l.folder)
+}
+
+/// Given Europe ▸ France ▸ Paris and Europe ▸ London, When Europe is closed, Then nothing inside it
+/// is listed until it is opened again (the state saved with the folder); its checkbox selects the
+/// photos of every location inside it, at any depth.
+#[test]
+fn folders_open_and_close_and_their_checkbox_selects_every_location_inside() {
+    let (mut h, ids) = demo([1200.0, 1000.0]);
+    let europe = h.app.run("map.folder.add", json!({"name": "Europe"})).unwrap()["id"].as_u64().unwrap();
+    let france = h.app.run("map.folder.add", json!({"name": "France", "parent": europe})).unwrap()["id"].as_u64().unwrap();
+    let paris = h.app.run("map.location.add", json!({"name": "Paris", "lat": 48.857, "lon": 2.33, "radius": 3000, "folder": france})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let london =
+        h.app.run("map.location.add", json!({"name": "London", "lat": 51.505, "lon": -0.1, "radius": 5000, "folder": europe})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+    frames(&mut h, 3);
+    assert!(widget(&h, &format!("map:location:{paris}")).is_some(), "an open folder lists what it holds");
+    let toggle = widget(&h, &format!("icon:map:folder:toggle:{europe}")).expect("Europe's disclosure button").center();
+    click(&mut h, toggle, egui::PointerButton::Primary);
+    assert!(widget(&h, &format!("map:folder:{france}")).is_none() && widget(&h, &format!("map:location:{london}")).is_none(), "closed");
+    assert_eq!(h.app.session.map.locations.folder(europe).map(|f| f.open), Some(false), "kept with the folder");
+    click(&mut h, toggle, egui::PointerButton::Primary);
+    assert!(widget(&h, &format!("map:location:{paris}")).is_some(), "open again");
+    // Europe's checkbox: the photos of Paris (in France) and London
+    h.app.run("library.select", json!({"ids": []})).unwrap();
+    frames(&mut h, 2);
+    let cb = widget(&h, &format!("map:folder:check:{europe}")).unwrap().center();
+    click(&mut h, cb, egui::PointerButton::Primary);
+    let mut sel: Vec<u64> = h.app.session.selection.ids.iter().map(|p| p.0).collect();
+    sel.sort_unstable();
+    let mut want = ids[..5].to_vec();
+    want.sort_unstable();
+    assert_eq!(sel, want, "Paris's three and London's two");
+    click(&mut h, cb, egui::PointerButton::Primary);
+    assert!(h.app.session.selection.ids.is_empty(), "and cleared");
+}
+
+/// A location dragged onto a folder goes into it, dragged onto the list's header back to the top
+/// level; the right-click menu's Move To does the same; a folder dropped on itself stays put.
+#[test]
+fn rows_move_into_folders_by_drag_and_drop_or_move_to() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let trips = h.app.run("map.folder.add", json!({"name": "Trips"})).unwrap()["id"].as_u64().unwrap();
+    let home = h.app.run("map.location.add", json!({"name": "Home", "lat": 48.86, "lon": 2.33})).unwrap()["id"].as_u64().unwrap();
+    frames(&mut h, 3);
+    let row = |h: &Headless, id: &str| widget(h, id).unwrap_or_else(|| panic!("{id} listed")).center();
+    let (from, onto) = (row(&h, &format!("map:location:{home}")), row(&h, &format!("map:folder:{trips}")));
+    drag(&mut h, from, onto);
+    assert_eq!(folder_of(&h, home), Some(trips), "dropped on the folder");
+    let (from, onto) = (row(&h, &format!("map:location:{home}")), row(&h, "map:locations:header"));
+    drag(&mut h, from, onto);
+    assert_eq!(folder_of(&h, home), None, "dropped on the header: the top level");
+    // Move To ▸ Trips from the row's menu
+    let at = row(&h, &format!("map:location:{home}"));
+    click(&mut h, at, egui::PointerButton::Secondary);
+    let move_to = row(&h, "map:menu:moveTo");
+    h.app.synthetic.push(egui::Event::PointerMoved(move_to));
+    frames(&mut h, 3);
+    let at = row(&h, &format!("map:move:{trips}"));
+    click(&mut h, at, egui::PointerButton::Primary);
+    assert_eq!(folder_of(&h, home), Some(trips), "moved from the menu");
+    // a folder dropped on itself: the drag starts, the engine refuses the move, nothing changes
+    let before = (h.app.session.map.locations.folders().to_vec(), h.app.session.map.locations.list().to_vec());
+    h.app.ui.toast = None;
+    let at = row(&h, &format!("map:folder:{trips}"));
+    let onto = at + egui::vec2(30.0, 0.0);
+    press_and_move(&mut h, at, onto);
+    let carried = egui::DragAndDrop::payload::<crate::panels::map::locations::Moving>(&h.view.ctx);
+    assert_eq!(carried.as_deref(), Some(&crate::panels::map::locations::Moving::Folder(trips)), "the folder is being dragged");
+    release(&mut h, onto);
+    assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("itself")), "the engine refused: {:?}", h.app.ui.toast);
+    let after = (h.app.session.map.locations.folders().to_vec(), h.app.session.map.locations.list().to_vec());
+    assert_eq!(after, before, "the tree is unchanged");
+}
+
+/// Given a folder picked inside a closed folder, both closed, When `+` makes a location, Then it
+/// goes into the picked folder and both open, so the new row is listed with its name to edit.
+#[test]
+fn a_new_location_in_a_closed_folder_opens_it_to_be_named() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let outer = h.app.run("map.folder.add", json!({"name": "Outer"})).unwrap()["id"].as_u64().unwrap();
+    let inner = h.app.run("map.folder.add", json!({"name": "Inner", "parent": outer})).unwrap()["id"].as_u64().unwrap();
+    for id in [inner, outer] {
+        h.app.run("map.folder.update", json!({"id": id, "open": false})).unwrap();
+    }
+    h.app.ui.map.active_folder = Some(inner);
+    h.app.run("library.select", json!({"ids": []})).unwrap();
+    frames(&mut h, 3);
+    let plus = widget(&h, "map:location:new").unwrap().center();
+    click(&mut h, plus, egui::PointerButton::Primary);
+    let made = h.app.ui.map.active_location.expect("a location was made");
+    assert_eq!(folder_of(&h, made), Some(inner));
+    let open = |id| h.app.session.map.locations.folder(id).is_some_and(|f| f.open);
+    assert!(open(inner) && open(outer), "the folders above it opened");
+    assert!(h.app.ui.map.renaming.as_ref().is_some_and(|(id, _)| *id == made), "named in place");
+}
+
+/// Given a saved location's row with the keyboard focus, When the Menu key is pressed, Then its menu
+/// opens (as a right-click does), and Tab and Return reach and run Rename…; Shift+F10 opens it too.
+#[test]
+fn a_saved_location_rows_menu_opens_by_keyboard() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let spot = h.app.run("map.location.add", json!({"name": "Spot", "lat": 48.86, "lon": 2.33, "radius": 1500})).unwrap()["id"].as_u64().unwrap();
+    h.app.ui.map.renaming = None;
+    frames(&mut h, 3);
+    let key = |h: &mut Headless, k: &str, shift: bool| {
+        let r = h.request("ui.key", json!({"key": k, "shift": shift}), std::time::Duration::from_secs(20));
+        assert_eq!(r["ok"], true, "{k}: {r}");
+        frames(h, 3);
+    };
+    let focused_on = |h: &Headless, w: &str| {
+        let focused = h.view.ctx.memory(|m| m.focused()).and_then(|f| h.view.ctx.read_response(f)).map(|r| r.rect.center());
+        widget(h, w).zip(focused).is_some_and(|(r, c)| r.contains(c))
+    };
+    let focus_row = |h: &mut Headless, w: &str| {
+        let id = crate::control::widget_hit(&h.app, w).expect("the row is registered").id;
+        h.view.ctx.memory_mut(|m| m.request_focus(id));
+        frames(h, 2);
+        assert!(focused_on(h, w), "{w} has the focus");
+    };
+    let tab_to = |h: &mut Headless, w: &str| {
+        for _ in 0..80 {
+            if focused_on(h, w) {
+                return;
+            }
+            key(h, "Tab", false);
+        }
+        panic!("Tab never reached {w}");
+    };
+    let row = format!("map:location:{spot}");
+    focus_row(&mut h, &row);
+    assert!(widget(&h, "map:location:menu:rename").is_none(), "no menu yet");
+    key(&mut h, "Menu", false);
+    assert!(widget(&h, "map:location:menu:rename").is_some(), "the Menu key opens the row's menu");
+    tab_to(&mut h, "map:location:menu:rename");
+    key(&mut h, "Enter", false);
+    assert_eq!(h.app.ui.map.renaming.as_ref().map(|(id, _)| *id), Some(spot), "Rename… ran from the keyboard");
+    key(&mut h, "Escape", false);
+    h.app.ui.map.renaming = None;
+    frames(&mut h, 2);
+    focus_row(&mut h, &row);
+    key(&mut h, "F10", true);
+    assert!(widget(&h, "map:location:menu:rename").is_some(), "Shift+F10 opens it too");
+}
+
+/// Given two photos selected in the filmstrip, When they are dragged onto a saved location's row,
+/// Then both get its centre in one undo step; a folder row takes nothing.
+#[test]
+fn photos_dropped_on_a_location_row_get_its_centre() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let trips = h.app.run("map.folder.add", json!({"name": "Trips"})).unwrap()["id"].as_u64().unwrap();
+    let rome = h.app.run("map.location.add", json!({"name": "Rome", "lat": 41.9, "lon": 12.5, "radius": 2000})).unwrap()["id"].as_u64().unwrap();
+    let v: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    let (a, b, c) = (v[0], v[1], v[2]);
+    h.app.run("library.select", json!({"ids": [a, b]})).unwrap();
+    frames(&mut h, 4);
+    let gps = |h: &Headless, id: u64| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).and_then(|p| p.meta.gps);
+    let row = |h: &Headless, id: &str| widget(h, id).unwrap_or_else(|| panic!("{id} drawn")).center();
+    let steps = h.app.session.undo.len();
+    let (from, onto) = (row(&h, &format!("film:{a}")), row(&h, &format!("map:location:{rome}")));
+    drag(&mut h, from, onto);
+    assert_eq!((gps(&h, a), gps(&h, b)), (Some((41.9, 12.5)), Some((41.9, 12.5))), "both at the location's centre");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+    assert!(h.app.ui.dragging_photos.is_none(), "the drag ended");
+    // a folder isn't a place
+    h.app.run("library.select", json!({"ids": [c]})).unwrap();
+    frames(&mut h, 3);
+    let before = gps(&h, c);
+    let (from, onto) = (row(&h, &format!("film:{c}")), row(&h, &format!("map:folder:{trips}")));
+    drag(&mut h, from, onto);
+    assert_eq!(gps(&h, c), before, "dropped on a folder: unchanged");
+}
+
+/// Given a saved location, When its menu's Edit Radius… takes "2" in miles, Then its radius is
+/// 2 miles in metres; the unit is remembered, and a radius out of range is refused with the editor
+/// left open.
+#[test]
+fn edit_radius_takes_a_number_in_the_unit_picked() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let home = h.app.run("map.location.add", json!({"name": "Home", "lat": 48.86, "lon": 2.33, "radius": 1000})).unwrap()["id"].as_u64().unwrap();
+    frames(&mut h, 3);
+    let at = |h: &Headless, id: &str| widget(h, id).unwrap_or_else(|| panic!("{id} drawn")).center();
+    let radius = |h: &mut Headless| location(h, home)["radius"].as_f64().unwrap();
+    let typed = |h: &mut Headless, text: &str| {
+        let field = at(h, "field:locationRadius");
+        click(h, field, egui::PointerButton::Primary);
+        h.request("ui.key", json!({"key": "A", "cmd": true}), std::time::Duration::from_secs(20));
+        h.request("ui.text", json!({"text": text}), std::time::Duration::from_secs(20));
+        frames(h, 2);
+    };
+    let open = |h: &mut Headless| {
+        let row = at(h, &format!("map:location:{home}"));
+        click(h, row, egui::PointerButton::Secondary);
+        let item = at(h, "map:location:menu:radius");
+        click(h, item, egui::PointerButton::Primary);
+    };
+    open(&mut h);
+    assert_eq!(h.app.ui.map.editing_radius.as_ref().map(|(_, t)| t.as_str()), Some("1"), "shown in km first");
+    typed(&mut h, "2");
+    let unit = at(&h, "dropdown:map:radiusUnit");
+    click(&mut h, unit, egui::PointerButton::Primary);
+    let mi = at(&h, "map:radiusUnit:mi");
+    click(&mut h, mi, egui::PointerButton::Primary);
+    let apply = at(&h, "map:location:radiusApply");
+    click(&mut h, apply, egui::PointerButton::Primary);
+    assert!((radius(&mut h) - 3218.688).abs() < 0.01, "2 mi: {}", radius(&mut h));
+    assert!(h.app.ui.map.editing_radius.is_none(), "applied: the editor closes");
+    // the unit stays: shown in miles next time; past 1000 km is refused and the editor stays open
+    open(&mut h);
+    assert_eq!(h.app.ui.map.editing_radius.as_ref().map(|(_, t)| t.as_str()), Some("2"));
+    typed(&mut h, "700");
+    let apply = at(&h, "map:location:radiusApply");
+    click(&mut h, apply, egui::PointerButton::Primary);
+    assert!((radius(&mut h) - 3218.688).abs() < 0.01, "refused: unchanged");
+    assert!(h.app.ui.map.editing_radius.is_some(), "the editor stays open to correct it");
+}
+
+/// Given a 1 m location shown in miles (rounded to "0.001"), When Apply is pressed unedited, Then the
+/// radius stays 1 m.
+#[test]
+fn edit_radius_applied_unedited_keeps_the_radius() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let tiny = h.app.run("map.location.add", json!({"name": "Spot", "lat": 48.86, "lon": 2.33, "radius": 1})).unwrap()["id"].as_u64().unwrap();
+    h.app.ui.map.radius_unit = "mi".into();
+    frames(&mut h, 3);
+    let at = |h: &Headless, id: &str| widget(h, id).unwrap_or_else(|| panic!("{id} drawn")).center();
+    let row = at(&h, &format!("map:location:{tiny}"));
+    click(&mut h, row, egui::PointerButton::Secondary);
+    let item = at(&h, "map:location:menu:radius");
+    click(&mut h, item, egui::PointerButton::Primary);
+    let apply = at(&h, "map:location:radiusApply");
+    click(&mut h, apply, egui::PointerButton::Primary);
+    assert_eq!(location(&mut h, tiny)["radius"].as_f64(), Some(1.0));
+    assert!(h.app.ui.map.editing_radius.is_none());
+}
+
+/// Given an album of two placed photos, When the Map view's Albums section is opened and the album
+/// clicked, Then the map shows only those two photos as pins.
+#[test]
+fn an_album_picked_in_the_map_view_becomes_the_pins() {
+    // (tall enough to list every demo album without scrolling)
+    let (mut h, ids) = demo([1200.0, 1400.0]);
+    h.app.run("library.select", json!({"ids": [ids[0], ids[3]]})).unwrap();
+    let album = h.app.run("album.create", json!({"name": "Trip", "addSelected": true})).unwrap()["id"].as_u64().unwrap();
+    h.app.run("map.fit", json!({})).unwrap();
+    frames(&mut h, 3);
+    assert_eq!(state(&mut h)["withGps"], 6, "the whole library first");
+    let toggle = widget(&h, "icon:map:albums:toggle").expect("the Albums header").center();
+    click(&mut h, toggle, egui::PointerButton::Primary);
+    assert!(h.app.ui.map.albums_open, "opened");
+    let row =
+        widget(&h, &format!("source:album:{album}")).or_else(|| widget(&h, &format!("label:album:{album}"))).expect("the album listed").center();
+    click(&mut h, row, egui::PointerButton::Primary);
+    frames(&mut h, 3);
+    let s = state(&mut h);
+    assert_eq!(s["withGps"], 2, "the album's photos: {}", s["withGps"]);
+    assert_eq!(h.app.run("map.showAlbums", json!({"on": false})).unwrap()["on"], false);
+}
+
+/// Given the Library sidebar hidden, When an album is dragged onto a folder in the Map view's
+/// Albums section, Then it moves into the folder (the drag is adopted without the sidebar).
+#[test]
+fn an_album_dragged_in_the_map_view_moves_without_the_sidebar() {
+    let (mut h, _) = demo([1200.0, 1400.0]);
+    let folder = h.app.run("album.create", json!({"name": "Trips", "folder": true})).unwrap()["id"].as_u64().unwrap();
+    let album = h.app.run("album.create", json!({"name": "Loose"})).unwrap()["id"].as_u64().unwrap();
+    h.app.ui.left_panel = false;
+    h.app.run("map.showAlbums", json!({"on": true})).unwrap();
+    frames(&mut h, 3);
+    assert!(widget(&h, "panel:left_panel").is_none(), "the sidebar is hidden");
+    let from = widget(&h, &format!("source:album:{album}")).expect("the album row").center();
+    let to = widget(&h, &format!("source:folder:{folder}")).expect("the folder row").center();
+    drag(&mut h, from, to);
+    let parent = h.app.session.catalog.album(lightcraft_catalog::AlbumId(album)).and_then(|a| a.parent);
+    assert_eq!(parent, Some(lightcraft_catalog::AlbumId(folder)), "the album went into the folder");
+}
+
+/// Given Europe holding France holding Paris, both closed, When the Europe row has the focus,
+/// Then Right opens it and then goes into it, down to Paris, Enter goes to Paris, Left goes back
+/// to France and closes it, Up reaches Europe, and F2 renames it: keys only.
+#[test]
+fn the_saved_locations_tree_works_by_keys() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let id = |v: Value| v["id"].as_u64().unwrap();
+    let europe = id(h.app.run("map.folder.add", json!({"name": "Europe"})).unwrap());
+    let france = id(h.app.run("map.folder.add", json!({"name": "France", "parent": europe})).unwrap());
+    let paris = id(h.app.run("map.location.add", json!({"name": "Paris", "lat": 48.857, "lon": 2.35, "radius": 3000, "folder": france})).unwrap());
+    for f in [europe, france] {
+        h.app.run("map.folder.update", json!({"id": f, "open": false})).unwrap();
+    }
+    frames(&mut h, 3);
+    let open = |h: &Headless, f: u64| h.app.session.map.locations.folder(f).is_some_and(|f| f.open);
+    let key = |h: &mut Headless, k: &str| {
+        let r = h.request("ui.key", json!({"key": k}), std::time::Duration::from_secs(20));
+        assert_eq!(r["ok"], true, "{k}: {r}");
+        frames(h, 3);
+    };
+    // the focus on Europe's row, as Tab brings it there
+    let rows: Vec<(String, egui::Id)> = h.view.ctx.data(|d| d.get_temp(crate::panels::map::locations::rows_focus_id())).expect("the rows' focus ids");
+    let focus = rows.iter().find(|(name, _)| *name == format!("map:folder:{europe}")).expect("Europe listed").1;
+    h.view.ctx.memory_mut(|m| m.request_focus(focus));
+    frames(&mut h, 2);
+    key(&mut h, "Right");
+    assert!(open(&h, europe), "Right opens a closed folder");
+    key(&mut h, "Right");
+    key(&mut h, "Right");
+    assert!(open(&h, france), "the second Right went to France, the third opened it");
+    key(&mut h, "Right");
+    key(&mut h, "Enter");
+    assert_eq!(h.app.ui.map.active_location, Some(paris), "Enter on Paris goes to it");
+    key(&mut h, "Left");
+    key(&mut h, "Left");
+    assert!(!open(&h, france), "Left from Paris went to France, the next closed it");
+    key(&mut h, "Up");
+    key(&mut h, "F2");
+    assert_eq!(h.app.ui.map.renaming_folder.as_ref().map(|(f, _)| *f), Some(europe), "F2 renames the row with the focus");
+}
+
+/// Given a rename left open in a folder closed since (its field hidden), When F2 is pressed on
+/// another folder, Then that folder's rename starts (the hidden draft does not swallow it).
+#[test]
+fn renaming_another_folder_starts_although_a_hidden_rename_was_open() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let id = |v: Value| v["id"].as_u64().unwrap();
+    let europe = id(h.app.run("map.folder.add", json!({"name": "Europe"})).unwrap());
+    let france = id(h.app.run("map.folder.add", json!({"name": "France", "parent": europe})).unwrap());
+    let asia = id(h.app.run("map.folder.add", json!({"name": "Asia"})).unwrap());
+    h.app.ui.map.renaming_folder = Some((france, "France".into()));
+    h.app.run("map.folder.update", json!({"id": europe, "open": false})).unwrap();
+    frames(&mut h, 3);
+    let rows: Vec<(String, egui::Id)> = h.view.ctx.data(|d| d.get_temp(crate::panels::map::locations::rows_focus_id())).expect("the rows' focus ids");
+    let focus = rows.iter().find(|(name, _)| *name == format!("map:folder:{asia}")).expect("Asia listed").1;
+    h.view.ctx.memory_mut(|m| m.request_focus(focus));
+    frames(&mut h, 2);
+    let r = h.request("ui.key", json!({"key": "F2"}), std::time::Duration::from_secs(20));
+    assert_eq!(r["ok"], true, "{r}");
+    frames(&mut h, 3);
+    assert_eq!(h.app.ui.map.renaming_folder.as_ref().map(|(f, _)| *f), Some(asia), "F2 renames the focused folder");
+}
+
+/// Given the focus on a top-level location under a closed folder, When the folder opens (rows are
+/// drawn above the location), Then Return still goes to that location, not to a row drawn in its place.
+#[test]
+fn opening_a_folder_above_the_focused_row_keeps_the_focus_on_it() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let id = |v: Value| v["id"].as_u64().unwrap();
+    let europe = id(h.app.run("map.folder.add", json!({"name": "Europe"})).unwrap());
+    for i in 0..3 {
+        h.app.run("map.location.add", json!({"name": format!("Inside {i}"), "lat": 48.0, "lon": 2.0, "folder": europe})).unwrap();
+    }
+    let home = id(h.app.run("map.location.add", json!({"name": "Home", "lat": 40.0, "lon": -3.0})).unwrap());
+    h.app.run("map.folder.update", json!({"id": europe, "open": false})).unwrap();
+    frames(&mut h, 3);
+    let rows: Vec<(String, egui::Id)> = h.view.ctx.data(|d| d.get_temp(crate::panels::map::locations::rows_focus_id())).expect("the rows' focus ids");
+    let focus = rows.iter().find(|(name, _)| *name == format!("map:location:{home}")).expect("Home listed").1;
+    h.view.ctx.memory_mut(|m| m.request_focus(focus));
+    frames(&mut h, 2);
+    h.app.run("map.folder.update", json!({"id": europe, "open": true})).unwrap();
+    frames(&mut h, 3);
+    let r = h.request("ui.key", json!({"key": "Enter"}), std::time::Duration::from_secs(20));
+    assert_eq!(r["ok"], true, "{r}");
+    frames(&mut h, 3);
+    assert_eq!(h.app.ui.map.active_location, Some(home), "Return acts on the row that had the focus");
+}
+
+/// Given a 1.5 km location in Edit Radius…, When the unit is switched to miles and Apply pressed
+/// without typing, Then the field showed the same length in miles and the radius is unchanged.
+#[test]
+fn edit_radius_switching_the_unit_keeps_the_radius() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let spot = h.app.run("map.location.add", json!({"name": "Spot", "lat": 48.86, "lon": 2.33, "radius": 1500})).unwrap()["id"].as_u64().unwrap();
+    frames(&mut h, 3);
+    let at = |h: &Headless, id: &str| widget(h, id).unwrap_or_else(|| panic!("{id} drawn")).center();
+    let row = at(&h, &format!("map:location:{spot}"));
+    click(&mut h, row, egui::PointerButton::Secondary);
+    let item = at(&h, "map:location:menu:radius");
+    click(&mut h, item, egui::PointerButton::Primary);
+    assert_eq!(h.app.ui.map.editing_radius.as_ref().map(|(_, t)| t.as_str()), Some("1.5"));
+    let unit = at(&h, "dropdown:map:radiusUnit");
+    click(&mut h, unit, egui::PointerButton::Primary);
+    let mi = at(&h, "map:radiusUnit:mi");
+    click(&mut h, mi, egui::PointerButton::Primary);
+    assert_eq!(h.app.ui.map.editing_radius.as_ref().map(|(_, t)| t.as_str()), Some("0.932"), "the field follows the unit");
+    let apply = at(&h, "map:location:radiusApply");
+    click(&mut h, apply, egui::PointerButton::Primary);
+    assert_eq!(location(&mut h, spot)["radius"].as_f64(), Some(1500.0), "unchanged");
+}
+
+/// Given a 1.5 km location in Edit Radius…, When 0.932 is typed (what 1.5 km shows in miles) and
+/// miles picked, Then Apply saves 0.932 miles: a typed number is read in the unit picked.
+#[test]
+fn edit_radius_reads_a_typed_number_in_the_unit_picked() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let spot = h.app.run("map.location.add", json!({"name": "Spot", "lat": 48.86, "lon": 2.33, "radius": 1500})).unwrap()["id"].as_u64().unwrap();
+    frames(&mut h, 3);
+    let at = |h: &Headless, id: &str| widget(h, id).unwrap_or_else(|| panic!("{id} drawn")).center();
+    let row = at(&h, &format!("map:location:{spot}"));
+    click(&mut h, row, egui::PointerButton::Secondary);
+    let item = at(&h, "map:location:menu:radius");
+    click(&mut h, item, egui::PointerButton::Primary);
+    // the field has the focus with its text selected: typing replaces it
+    h.app.synthetic.push(egui::Event::Text("0.932".into()));
+    frames(&mut h, 2);
+    let unit = at(&h, "dropdown:map:radiusUnit");
+    click(&mut h, unit, egui::PointerButton::Primary);
+    let mi = at(&h, "map:radiusUnit:mi");
+    click(&mut h, mi, egui::PointerButton::Primary);
+    assert_eq!(h.app.ui.map.editing_radius.as_ref().map(|(_, t)| t.as_str()), Some("0.932"), "the typed text stays");
+    let apply = at(&h, "map:location:radiusApply");
+    click(&mut h, apply, egui::PointerButton::Primary);
+    let r = location(&mut h, spot)["radius"].as_f64().unwrap();
+    assert!(r != 1500.0 && (r - 0.932 * 1609.344).abs() < 0.01, "0.932 mi saved: {r}");
+}
+
+/// Given more saved locations than the list shows, When photos are let go where a scrolled-out
+/// row's rect lies (under the Albums section), Then no location takes them.
+#[test]
+fn photos_let_go_over_a_scrolled_out_location_row_are_not_placed() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let ids: Vec<u64> = (0..40)
+        .map(|i| {
+            h.app.run("map.location.add", json!({"name": format!("Place {i:02}"), "lat": 10.0 + f64::from(i), "lon": 5.0})).unwrap()["id"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    h.app.run("map.showAlbums", json!({"on": true})).unwrap();
+    let photo = h.app.session.visible_cloned()[0].0;
+    h.app.run("library.select", json!({"ids": [photo]})).unwrap();
+    frames(&mut h, 4);
+    let gps = |h: &Headless| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(photo)).and_then(|p| p.meta.gps);
+    // (the drag works: let go on a visible row, the photo gets its centre)
+    let first = widget(&h, &format!("map:location:{}", ids[0])).expect("the first row").center();
+    let from = widget(&h, &format!("film:{photo}")).expect("the photo in the filmstrip").center();
+    drag(&mut h, from, first);
+    assert_eq!(gps(&h), Some((10.0, 5.0)), "a visible row takes the photo");
+    let header = widget(&h, "icon:map:albums:toggle").expect("the Albums header").top();
+    // a row the list scrolled out: its rect is registered, but below the list's visible part
+    // (the first such row: it lies under the Albums section, inside the window)
+    let hidden =
+        ids.iter().find_map(|id| widget(&h, &format!("map:location:{id}")).filter(|r| r.top() > header + 4.0)).expect("a row below the list's end");
+    let canvas = widget(&h, "map:canvas").expect("the map");
+    assert!(hidden.center().y < canvas.bottom(), "the hidden row lies over the Albums section: {hidden:?}");
+    drag(&mut h, from, hidden.center());
+    assert_eq!(gps(&h), Some((10.0, 5.0)), "a hidden row takes nothing");
+}
+
+/// A long location or folder name is cut short inside the navigator panel (never over the map),
+/// with the full name on hover; dragging the panel's edge widens it and the map gives way, and the
+/// arrows do the same with the edge focused.
+#[test]
+fn long_names_stay_in_the_navigator_panel_and_its_edge_resizes_it() {
+    let (mut h, _) = demo([1300.0, 1000.0]);
+    let long = "A very long saved location name that would run far past the navigator panel onto the map";
+    let id = h.app.run("map.location.new", json!({"name": long})).unwrap()["id"].as_u64().unwrap();
+    let folder = h.app.session.execute("map.folder.add", &json!({"name": long})).unwrap()["id"].as_u64().unwrap();
+    frames(&mut h, 3);
+    let canvas = widget(&h, "map:canvas").expect("the map");
+    for row in [format!("map:location:{id}"), format!("map:folder:{folder}")] {
+        let r = widget(&h, &row).unwrap_or_else(|| panic!("{row} drawn"));
+        assert!(r.right() <= canvas.left(), "{row} stays left of the map: {r:?} {canvas:?}");
+    }
+    // cut short in the row, in full on hover
+    // (the glyphs drawn starting in the panel: an elided galley keeps the whole text in its job, and
+    // the map labels the location's circle with its name)
+    let whole = |h: &Headless| {
+        h.view.painted_shapes().into_iter().any(|shape| match shape {
+            egui::epaint::Shape::Text(t) if t.pos.x < canvas.left() => {
+                let drawn: String = t.galley.rows.iter().flat_map(|r| r.glyphs.iter().map(|g| g.chr)).filter(|c| !c.is_whitespace()).collect();
+                drawn.contains(&long.replace(' ', ""))
+            }
+            _ => false,
+        })
+    };
+    assert!(!whole(&h), "the rows show the name cut short");
+    let t = std::time::Duration::from_secs(20);
+    assert_eq!(h.request("ui.hoverWidget", json!({"id": format!("map:location:{id}")}), t)["ok"], true);
+    assert!(h.step_until(t, whole), "the hover shows the whole name");
+
+    // the edge: a drag to the right widens the panel, the map narrows
+    let edge = widget(&h, "map:navigator:resize").expect("the panel's edge").center();
+    let before = state(&mut h)["navigatorWidth"].as_f64().unwrap();
+    drag(&mut h, edge, edge + egui::vec2(80.0, 0.0));
+    let wider = state(&mut h)["navigatorWidth"].as_f64().unwrap();
+    assert!(wider > before, "{before} → {wider}");
+    assert!(widget(&h, "map:canvas").unwrap().left() > canvas.left(), "the map gives way");
+    // focused, Left narrows it again
+    let handle = egui::Id::unique("map:navigator:resize");
+    h.view.ctx.memory_mut(|m| m.request_focus(handle));
+    frames(&mut h, 1);
+    h.request("ui.key", json!({"key": "ArrowLeft"}), std::time::Duration::from_secs(20));
+    frames(&mut h, 2);
+    assert!(state(&mut h)["navigatorWidth"].as_f64().unwrap() < wider, "Left narrows it");
+}
+
+/// Given a location inside the deepest nesting of folders, When the navigator is at its narrowest,
+/// Then the location's checkbox and name still start inside the panel, left of the map.
+#[test]
+fn a_deeply_nested_location_stays_in_sight_at_the_narrowest_navigator() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    h.app.run("map.navigatorWidth", json!({"width": 0})).unwrap();
+    let mut parent: Option<u64> = None;
+    for i in 0..lightcraft_engine::locations::MAX_DEPTH {
+        parent = h.app.run("map.folder.add", json!({"name": format!("L{i}"), "parent": parent})).unwrap()["id"].as_u64();
+    }
+    let deep = h.app.run("map.location.add", json!({"name": "Deep", "lat": 48.86, "lon": 2.33, "folder": parent})).unwrap()["id"].as_u64().unwrap();
+    frames(&mut h, 4);
+    let canvas = widget(&h, "map:canvas").expect("the map");
+    for id in [format!("map:location:check:{deep}"), format!("map:location:{deep}")] {
+        let r = widget(&h, &id).unwrap_or_else(|| panic!("{id} drawn"));
+        assert!(r.left() < canvas.left(), "{id} starts in the panel: {r:?} {canvas:?}");
+    }
+    let check = widget(&h, &format!("map:location:check:{deep}")).unwrap();
+    assert!(check.right() <= canvas.left(), "the checkbox is whole in the panel: {check:?} {canvas:?}");
+}
+
+/// Given Edit Radius… open on a 1.5 km location, When the radius is changed elsewhere and Apply is
+/// pressed without an edit, Then the newer radius stays.
+#[test]
+fn edit_radius_applied_unedited_keeps_a_radius_changed_meanwhile() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let spot = h.app.run("map.location.add", json!({"name": "Spot", "lat": 48.86, "lon": 2.33, "radius": 1500})).unwrap()["id"].as_u64().unwrap();
+    frames(&mut h, 3);
+    let at = |h: &Headless, id: &str| widget(h, id).unwrap_or_else(|| panic!("{id} drawn")).center();
+    let row = at(&h, &format!("map:location:{spot}"));
+    click(&mut h, row, egui::PointerButton::Secondary);
+    let item = at(&h, "map:location:menu:radius");
+    click(&mut h, item, egui::PointerButton::Primary);
+    h.app.run("map.location.update", json!({"id": spot, "radius": 2000})).unwrap();
+    frames(&mut h, 2);
+    let apply = at(&h, "map:location:radiusApply");
+    click(&mut h, apply, egui::PointerButton::Primary);
+    assert_eq!(location(&mut h, spot)["radius"].as_f64(), Some(2000.0), "the newer radius is kept");
+}
+
+/// Given a 1.5 km location shown in miles ("0.932"), When that same text is typed over it, Then Apply
+/// saves 0.932 miles: an edit counts even when it leaves the text as shown.
+#[test]
+fn edit_radius_typed_as_shown_is_an_edit() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let spot = h.app.run("map.location.add", json!({"name": "Spot", "lat": 48.86, "lon": 2.33, "radius": 1500})).unwrap()["id"].as_u64().unwrap();
+    h.app.ui.map.radius_unit = "mi".into();
+    frames(&mut h, 3);
+    let at = |h: &Headless, id: &str| widget(h, id).unwrap_or_else(|| panic!("{id} drawn")).center();
+    let row = at(&h, &format!("map:location:{spot}"));
+    click(&mut h, row, egui::PointerButton::Secondary);
+    let item = at(&h, "map:location:menu:radius");
+    click(&mut h, item, egui::PointerButton::Primary);
+    assert_eq!(h.app.ui.map.editing_radius.as_ref().map(|(_, t)| t.as_str()), Some("0.932"));
+    // the field has the focus with its text selected: typing replaces it
+    h.app.synthetic.push(egui::Event::Text("0.932".into()));
+    frames(&mut h, 2);
+    let apply = at(&h, "map:location:radiusApply");
+    click(&mut h, apply, egui::PointerButton::Primary);
+    let r = location(&mut h, spot)["radius"].as_f64().unwrap();
+    assert!(r != 1500.0 && (r - 0.932 * 1609.344).abs() < 0.01, "0.932 mi saved: {r}");
+}
+
+/// Given the Untagged location filter (no placed photo is in view), When a folder's checkbox is
+/// clicked, Then no photo the filter hides is selected; with no filter it selects them.
+#[test]
+fn a_folders_checkbox_selects_only_what_the_location_filter_leaves() {
+    let (mut h, ids) = demo([1200.0, 1000.0]);
+    let trips = h.app.run("map.folder.add", json!({"name": "Trips"})).unwrap()["id"].as_u64().unwrap();
+    h.app.run("map.location.add", json!({"name": "Paris", "lat": 48.857, "lon": 2.33, "radius": 3000, "folder": trips})).unwrap();
+    h.app.run("library.select", json!({"ids": []})).unwrap();
+    h.app.run("map.locationFilter", json!({"mode": "untagged"})).unwrap();
+    frames(&mut h, 3);
+    let cb = widget(&h, &format!("map:folder:check:{trips}")).expect("the folder's checkbox").center();
+    click(&mut h, cb, egui::PointerButton::Primary);
+    let selected = |h: &Headless| h.app.session.selection.ids.iter().map(|p| p.0).collect::<Vec<_>>();
+    assert!(ids[..3].iter().all(|id| !selected(&h).contains(id)), "hidden photos are not selected: {:?}", selected(&h));
+    h.app.run("map.locationFilter", json!({"mode": "none"})).unwrap();
+    frames(&mut h, 3);
+    click(&mut h, cb, egui::PointerButton::Primary);
+    assert!(ids[..3].iter().all(|id| selected(&h).contains(id)), "in view, they are: {:?}", selected(&h));
 }

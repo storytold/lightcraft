@@ -300,6 +300,9 @@ pub struct LightcraftApp {
     /// drawn last (`ui.inspect` → `scroll`).
     pub grid_scroll: Option<f32>,
     pub film_scroll: Option<f32>,
+    /// The photo whose filmstrip thumbnail is under the pointer (set by the filmstrip each frame it
+    /// is drawn, taken by the Map view, which highlights its pin).
+    pub film_hover: Option<u64>,
     /// What the Map view drew last frame (pins, the drop under the pointer), for `map.state`.
     pub map_drawn: panels::map::MapDrawn,
     /// The Map view's pins: the current list's positions, projected once per change of the list.
