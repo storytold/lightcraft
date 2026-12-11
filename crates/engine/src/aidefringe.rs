@@ -798,12 +798,19 @@ impl Session {
 
     /// The key of photo `p`'s correction when a render of it uses one already in memory, else 0.
     pub(crate) fn aidefringe_salt(&self, p: &Photo) -> u64 {
+        let k = self.aidefringe_identity(p);
+        if k != 0 && self.aidefringe.ready.iter().any(|(id, c)| *id == p.id && c.key == k) { k } else { 0 }
+    }
+
+    /// Which correction a render of photo `p` uses, whether or not it is in memory now: its key by the installed
+    /// model while AI Defringe is on for the photo, else 0. For what is kept across sessions (the prepared-preview
+    /// marker), which must not change when a correction is let go of from memory ([`Self::aidefringe_salt`] does);
+    /// another model, or the photo's content or lens profile, is another value.
+    pub(crate) fn aidefringe_identity(&self, p: &Photo) -> u64 {
         if p.develop.ai_defringe_amount() <= 0.0 {
             return 0;
         }
-        let Some((m, _)) = &self.aidefringe.installed else { return 0 };
-        let k = key(p, &m.sha256);
-        if self.aidefringe.ready.iter().any(|(id, c)| *id == p.id && c.key == k) { k } else { 0 }
+        self.aidefringe.installed.as_ref().map_or(0, |(m, _)| key(p, &m.sha256))
     }
 
     /// What a render of photo `p` with settings `s` does about AI Defringe (`None`: nothing, as it is off, has no
