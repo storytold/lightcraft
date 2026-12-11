@@ -1,4 +1,4 @@
-//! Process V19 (#1371) keys Highlights to the frame and keeps V18's fitted Whites.
+//! Process V19 (#1371) keys Highlights to the frame, evens out raw Blacks and keeps V18's fitted Whites.
 
 use lightcraft_develop::{DevelopSettings, Process, controls};
 use lightcraft_raster::Rgb32f;
@@ -104,7 +104,43 @@ fn bright_percentile_ignores_non_finite_values() {
     assert_eq!(bright_percentile(&v, f32::NAN), Some(99.0));
 }
 
-/// Without Highlights and Whites, and on a frame bright enough to key as before, V19 is V18.
+/// Follow the same shadow pixels throughout the sweep. Including already black
+/// pixels would hide a stalled response, and reselecting would change the sample.
+#[test]
+fn v19_blacks_move_raw_shadows_evenly() {
+    let src = scene(1.0);
+    for info in [raw(), camera_look()] {
+        let at = |process, b| luma(&src, &info, &settings(process, &[("light.blacks", b)]));
+        let base = at(Process::V18, 0.0);
+        assert_eq!(base, at(Process::V19, 0.0));
+        let band: Vec<_> = (0..base.len()).filter(|&i| (24.0..56.0).contains(&base[i])).collect();
+        let sweep = |process| {
+            let mut clipped = 0;
+            [-100., -75., -50., -25., 0., 25., 50., 75., 100.].map(|b| {
+                let edited = at(process, b);
+                if process == Process::V19 && b <= 0.0 {
+                    let zeros = edited.iter().filter(|&&y| y == 0.0).count();
+                    if b > -100.0 {
+                        assert!(zeros < clipped, "clipping stalled at {b}: {zeros} vs {clipped}");
+                    }
+                    clipped = zeros;
+                }
+                band.iter().map(|&i| edited[i]).sum::<f32>() / band.len() as f32
+            })
+        };
+        let old = sweep(Process::V18);
+        let new = sweep(Process::V19);
+        eprintln!("camera={}: V18 {old:.2?}, V19 {new:.2?}", info.camera_tone.is_some());
+        for b in [-25., 50.] {
+            assert_eq!(at(Process::V18, b), at(Process::V17, b));
+        }
+        let steps: Vec<_> = new.windows(2).map(|w| w[1] - w[0]).collect();
+        let mean = (new[8] - new[0]) / 8.0;
+        assert!(mean > 5.0 && steps.iter().all(|&d| (0.5 * mean..1.5 * mean).contains(&d)), "{steps:?}");
+    }
+}
+
+/// With Blacks neutral, V19 is V18 at zero Highlights or on a bright frame.
 #[test]
 fn v19_renders_as_v18_at_zero_and_on_bright_frames() {
     let (bright, dark) = (scene(2.0), scene(1.0 / 64.0));

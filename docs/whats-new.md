@@ -17,7 +17,9 @@
   photos per frame (LRC-PERF-PREP). The "Preparing photos in the background" row shows while they are planned, with no
   count until the photos are planned and the build starts, and its ✕ stops the planning.
 
-### Highlights responds to dark photos (process 19)
+### Highlights and Blacks (process 19)
+- Global Blacks darkens or lifts raw shadows in more even steps, with or without a camera look.
+  Apple ProRAW keeps its own tone controls.
 - Highlights now adjusts the brightest parts of a night shot or a photo darkened with Exposure, even when those
   tones fall well below white (#1371). Photos with bright highlights respond as before.
 - New photos and Reset use process 19. Existing edits keep their look until you choose Photo ▸ Update to Current Process.

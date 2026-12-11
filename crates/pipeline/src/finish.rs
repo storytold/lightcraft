@@ -274,7 +274,7 @@ pub struct FinishParams {
     /// A LUT profile and its amount (0..2), applied to the display-encoded colour.
     pub lut: Option<(std::sync::Arc<crate::lut::Lut3d>, f32)>,
     pub tone: ToneMap,
-    /// Process V4's calibrated Contrast and Blacks on the camera-look path, applied after
+    /// Camera-look Contrast and Blacks (from V19 also generic raw Blacks), applied after
     /// the tone map (`None`: another process or path, or both at 0; see [`crate::light_v3`]).
     pub light: Option<crate::light_v3::LightOps>,
     /// Apple ProRAW's tone in Lightroom's chain for process V17 ([`crate::proraw`]). When present,
@@ -550,6 +550,8 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         // V17, with Whites moved out of the tone map: the curve stage applies Whites (`crate::curve_stage`)
         Process::V18 | Process::V19 => match info.camera_tone.as_ref().filter(|_| info.raw) {
             Some(curve) => ToneMap::camera_rolloff_hdr(curve, 0.0, 0.0, 0.0, peak),
+            // V19 applies global raw Blacks in LightOps, before fitted Whites.
+            None if info.raw && s.process.process() >= Process::V19 => ToneMap::rolloff_hdr(l.contrast, 0.0, 0.0, peak),
             None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
             None => ToneMap::display_hdr(l.contrast, 0.0, l.blacks, peak),
         },

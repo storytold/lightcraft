@@ -1,8 +1,8 @@
-//! Process V4's Contrast and Blacks on the camera-look path, backed by `craft_develop::light_v3`.
+//! Post-map Contrast and Blacks on camera looks and, from V19, Blacks on generic raws.
 
 use std::ops::Deref;
 
-use lightcraft_develop::DevelopSettings;
+use lightcraft_develop::{DevelopSettings, Process};
 
 use crate::SourceInfo;
 
@@ -21,11 +21,12 @@ impl Deref for LightOps {
     }
 }
 
-/// Whether `s` renders `info` with the V4 operators (except Apple ProRAW in process V17, whose
+/// Whether the post-map operators apply (except Apple ProRAW from V17, whose
 /// Contrast and Blacks run inside [`crate::proraw`]).
 pub fn applies(s: &DevelopSettings, info: &SourceInfo) -> bool {
     crate::proraw::active(s, info).is_none()
-        && craft_develop::light_v3::applies(&crate::bridge::to_craft_settings(s), info.raw, info.camera_tone.is_some())
+        && ((info.raw && s.process.process() >= Process::V19)
+            || craft_develop::light_v3::applies(&crate::bridge::to_craft_settings(s), info.raw, info.camera_tone.is_some()))
 }
 
 impl LightOps {
@@ -33,8 +34,40 @@ impl LightOps {
         if crate::proraw::active(s, info).is_some() {
             return None;
         }
-        craft_develop::light_v3::LightOps::new(&crate::bridge::to_craft_settings(s), info.raw, info.camera_tone.is_some()).map(LightOps)
+        let camera = info.camera_tone.is_some();
+        let amount = s.light.blacks;
+        if info.raw && s.process.process() >= Process::V19 && amount.is_finite() && amount != 0.0 {
+            // Generic raw Contrast is already in the tone map.
+            let mut ops = Vec::with_capacity(2);
+            if camera {
+                ops.extend(Operator::new(FITS[0], s.light.contrast));
+            }
+            ops.push(linear_blacks(amount)?);
+            let (to_pro, from_pro) = prophoto_matrices();
+            return Some(LightOps(craft_develop::light_v3::LightOps { ops, to_pro, from_pro }));
+        }
+        craft_develop::light_v3::LightOps::new(&crate::bridge::to_craft_settings(s), info.raw, camera).map(LightOps)
     }
+}
+
+/// V19, issue #1371. Scale the fitted displacements directly in encoded ProPhoto.
+/// Cap the negative knots at 0.16 (about 40 codes at full travel). This gives a
+/// moving black point of about ten codes per quarter. Simply linearising the
+/// fitted amount would already crush the bottom 25 codes at −25.
+fn linear_blacks(amount: f64) -> Option<Operator> {
+    let mut fit = FITS[1].unpack()?;
+    let t = (amount.abs() / 100.0).min(1.0);
+    fit.d_neg = fit.d_neg.map(|d| t * d.min(0.16));
+    fit.d_pos = fit.d_pos.map(|d| t * d);
+    // Evaluate at full strength to bypass the fitted amount law.
+    let mut lut = Box::new([0.0; LUT_N]);
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let v = i as f64 / (LUT_N - 1) as f64;
+        let y = fit.curve(amount.signum() * 100.0, v);
+        *slot = lightcraft_color::transfer::srgb_to_linear(y as f32);
+    }
+    let (mode, weight) = if amount < 0.0 { (Mode::PerChannel, 1.0) } else { (Mode::Mix, fit.weights.0 as f32) };
+    Some(Operator { mode, weight, lut })
 }
 
 /// CPU preview tables for per-channel operations, built once per render.

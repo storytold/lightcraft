@@ -28,6 +28,12 @@ stronger Light sliders, issue #196) without changing a single photo someone has 
 | **V18** | V17 plus: Whites, the parametric curve and the point curves as Lightroom applies them ([curve-stage.md](curve-stage.md), `crates/pipeline/src/curve_stage.rs`), measured on Camera Raw renders of synthetic grey steps; the point curves keep LightCraft's spline shape, and what was measured is how Lightroom applies them. Whites leaves the tone map (Apple ProRAW keeps Whites in V17's chain, and the stage then applies only the curves) and, with the parametric curve at Lightroom's default splits, comes from LightCraft's model fitted to those measurements (Whites reaches into the midtones; the regions are broad and add; moved splits keep the analytic model of V1 to V17); the master curve acts hue-preserving on sRGB-encoded linear ProPhoto RGB (largest and smallest channel through the curve, the middle one in proportion in linear light), then the red, green and blue curves per channel, between the calibrated Contrast and Blacks and the colour stage. V1 to V17 keep Whites in the tone map (Apple ProRAW from V17: in its own chain) and their per-channel curves on the output. CPU (`finish::finish_with`) and GPU (`finish.wgsl::curve_stage`) share the curve tables built from the model. With Whites, the parametric curve and the point curves neutral the curve stage does not run. |
 | **V19** (the latest) | V18 plus frame-relative Highlights (#1371). Outside the Apple ProRAW chain, a 256 px whole-frame preview with local tone mapping and white balance supplies the 98th percentile of log luminance, blurred over 1% of the long edge. Blank canvas outside a warped photo contributes to neither the blur nor the percentile. If that level including Exposure falls below 1 EV above grey, the global and masked Highlights ramp (−1 to 2.8 EV) moves down by the difference, capped at 6 EV. Thumbnails, zoomed views and exports share the same measurement. V18's fitted Whites and tone curves and the Apple ProRAW chain stay unchanged. |
 
+In V19, global raw Blacks follows the tone map and Contrast and precedes fitted Whites.
+CPU and GPU share the same table on camera and generic raws. Each quarter step scales
+the fitted displacement by another quarter in sRGB-encoded ProPhoto. Negative drops
+are capped at 0.16 before scaling. Local Blacks, rendered images and the dedicated
+Apple ProRAW chain keep their V18 behaviour.
+
 ## The rule
 
 **A change that alters how existing settings render ships as a new process. V1 is frozen.**
@@ -136,7 +142,7 @@ extra field and retain their existing cached renders. No cache-version bump is n
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-11 | minor | V19 keys Highlights to the frame (#1371). V1 to V18 keep their rendering. |
+| 2026-12-11 | minor | V19 keys Highlights to the frame and evens out global raw Blacks steps (#1371). V1 to V18 keep their rendering. |
 | 2026-12-03 | minor | V18: Whites and the tone curves measured against Lightroom ([curve-stage.md](curve-stage.md)); V1 to V17 keep theirs |
 | 2026-12-03 | minor | V17: fitted Apple ProRAW tone chain (#613, #4196); V1 to V16 and non-ProRAW photos remain unchanged |
 | 2026-12-02 | minor | V16: a brush stroke's edge is feathered as one dab's is; V1 to V15 keep the accumulated soft edges |

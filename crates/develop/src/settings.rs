@@ -132,7 +132,7 @@ pub enum Process {
     /// blue curves per channel, before the colour stage (`lightcraft_pipeline::curve_stage`,
     /// `docs/curve-stage.md`).
     V18,
-    /// V18 with Highlights keyed to the bright tones of the whole frame (#1371).
+    /// V18 with Highlights keyed to the bright tones of the whole frame and more even global Blacks steps on raws (#1371).
     V19,
 }
 
