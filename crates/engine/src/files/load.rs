@@ -381,6 +381,9 @@ impl WbScaleOf {
 /// they reached us ([`lightcraft_raw::ColorData::balanced_with`], Sony M / S ARWs): then the white they were balanced
 /// to, through `color`'s matrices, explicit as-shot tags first. [`WbScaleOf`] does this through the camera's measured
 /// matrices; this covers an imported camera profile's, where the scale has no white of its own (issue #4078).
+/// It sets As Shot only: under a camera profile the picture is still developed for `xy`
+/// ([`lightcraft_pipeline::CameraColor::developed_for`]), so the converter must not set `balanced_with` before
+/// that follows.
 pub(super) fn balanced_white(color: &lightcraft_raw::ColorData, xy: lightcraft_color::Xy) -> lightcraft_color::Xy {
     match usable_balance(color) {
         Some(m) => lightcraft_raw::color::as_shot_white_of(color, Some(m)),
