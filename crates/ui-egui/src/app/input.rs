@@ -200,26 +200,7 @@ impl LightcraftApp {
             self.synthetic_mods = egui::Modifiers::NONE;
             raw.events.push(egui::Event::ModifiersChanged(self.host_mods));
         }
-        // What a synthetic pass changes in the fields naming a program Edit In starts is taken
-        // back (#2551), so the user's own typing there never shares a pass with a batch: the
-        // batch waits for the next one.
-        let user_edits_a_program = || {
-            crate::dialogs::settings::program_field_focused(ctx)
-                && raw.events.iter().any(|e| {
-                    matches!(
-                        e,
-                        egui::Event::Text(_)
-                            | egui::Event::Paste(_)
-                            | egui::Event::Cut
-                            | egui::Event::Ime(_)
-                            | egui::Event::Key { pressed: true, .. }
-                    )
-                })
-        };
-        if self.synthetic.is_empty() || user_edits_a_program() {
-            if !self.synthetic.is_empty() {
-                ctx.request_repaint();
-            }
+        if self.synthetic.is_empty() {
             crate::panels::edit::prepare_keys(self, ctx, raw);
             return;
         }
@@ -237,6 +218,32 @@ impl LightcraftApp {
                 (r, q) => r.or(q).unwrap_or(self.synthetic.len()),
             }
         };
+        // What a synthetic pass that may edit text changes in the fields naming a program Edit In
+        // starts is taken back (#2551), so the user's own typing there never shares a pass with
+        // such a batch: it waits for the next one. A batch that only moves the pointer, scrolls or
+        // zooms, with no modifier of the client's held, edits nothing and goes ahead.
+        let edits = self.synthetic_mods != egui::Modifiers::NONE
+            || !self.synthetic[..n]
+                .iter()
+                .all(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseWheel { .. } | egui::Event::Zoom(_)));
+        let user_edits_a_program = || {
+            crate::dialogs::settings::program_field_focused(ctx)
+                && raw.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Text(_)
+                            | egui::Event::Paste(_)
+                            | egui::Event::Cut
+                            | egui::Event::Ime(_)
+                            | egui::Event::Key { pressed: true, .. }
+                    )
+                })
+        };
+        if edits && user_edits_a_program() {
+            ctx.request_repaint();
+            crate::panels::edit::prepare_keys(self, ctx, raw);
+            return;
+        }
         // A press needs the pointer at its position before the button event; the move that is
         // itself the first event is delivered by the drain below, so it must not be sent twice.
         if let Some(egui::Event::PointerButton { pos: p, .. }) = self.synthetic.first() {
@@ -300,6 +307,7 @@ impl LightcraftApp {
             gesture.deadline_ms = now + GESTURE_TIMEOUT_MS;
         }
         self.synthetic_in_flight = true;
+        self.synthetic_edits = edits;
         crate::panels::edit::prepare_keys(self, ctx, raw);
     }
 }

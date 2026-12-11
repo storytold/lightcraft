@@ -229,6 +229,9 @@ pub struct LightcraftApp {
     /// A synthetic batch was injected into a pass and has not been consumed by a completed
     /// (nondiscarded) UI pass yet: a hidden logic tick must not inject another one.
     synthetic_in_flight: bool,
+    /// The batch in flight may edit text: it does more than move the pointer, scroll or zoom, or
+    /// a modifier of the client's is held (#2551).
+    synthetic_edits: bool,
     /// The host's input for this pass cuts or pastes (the framework takes those events before a
     /// field's caller sees them).
     host_clipboard: bool,

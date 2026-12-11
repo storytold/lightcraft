@@ -101,6 +101,7 @@ impl LightcraftApp {
             dropped_files: vec![],
             deferred_dropped_file_count: 0,
             synthetic_in_flight: false,
+            synthetic_edits: false,
             host_clipboard: false,
             client_paste_asked: false,
             client_paste: false,

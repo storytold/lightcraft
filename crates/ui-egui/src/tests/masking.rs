@@ -2010,14 +2010,51 @@ fn the_user_types_the_editor_while_a_client_s_input_waits() {
     h.events.push(button(false));
     h.settle(SETTLE);
     assert!(crate::text_field::focused(&h.view.ctx, "field:externalEditor"), "the user's click gave the field the focus");
-    let reply = h.send("ui.move", json!({"x": at.x + 1.0, "y": at.y})).unwrap();
-    assert!(h.step_until(SETTLE, |h| !h.app.synthetic.is_empty()), "the client's move is queued");
+    let reply = h.send("ui.text", json!({"text": "/bin/sh"})).unwrap();
+    assert!(h.step_until(SETTLE, |h| !h.app.synthetic.is_empty()), "the client's text is queued");
     h.events.push(egui::Event::Text(" 8".into()));
     h.step();
     h.settle(SETTLE);
-    assert_eq!(reply.try_recv().map(|r| r["ok"] == true), Ok(true), "the client's move was delivered");
+    assert_eq!(reply.try_recv().map(|r| r["ok"] == true), Ok(true), "the client's text was delivered");
     let typed = h.app.ui.settings.external_editor.clone();
     assert!(typed != "DxO PhotoLab" && typed.contains('8'), "the user's typing was taken back: {typed:?}");
+    assert!(!typed.contains("/bin/sh"), "the client's text stayed: {typed:?}");
+}
+
+/// Issue #2551: while the user holds a key in the Other editor field, a client's pointer move
+/// still gets through (it edits nothing, so it need not wait for the key's release), and every
+/// repeat of the user's key stays.
+#[test]
+fn a_client_s_pointer_move_gets_through_while_the_user_holds_a_key_in_the_editor() {
+    let services = Services { png: None, ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    show_external_editing(&mut h);
+    let at = h.app.widgets.iter().find(|(w, _)| w == "field:externalEditor").map(|(_, r)| r.center()).unwrap();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.events.extend([egui::Event::PointerMoved(at), button(true)]);
+    h.step();
+    h.events.push(button(false));
+    h.settle(SETTLE);
+    assert!(crate::text_field::focused(&h.view.ctx, "field:externalEditor"), "the user's click gave the field the focus");
+    let backspace = |pressed, repeat| egui::Event::Key { key: egui::Key::Backspace, physical_key: None, pressed, repeat, modifiers: Default::default() };
+    h.events.push(backspace(true, false));
+    h.step();
+    let reply = h.send("ui.move", json!({"x": at.x + 1.0, "y": at.y})).unwrap();
+    let mut presses = 1;
+    let mut moved = None;
+    while moved.is_none() && presses < 12 {
+        h.events.push(backspace(true, true));
+        h.step();
+        presses += 1;
+        moved = reply.try_recv().ok();
+    }
+    h.events.push(backspace(false, false));
+    h.settle(SETTLE);
+    assert_eq!(moved.map(|r| r["ok"] == true), Some(true), "the client's move waited for the user's key");
+    let left = h.app.ui.settings.external_editor.clone();
+    assert!("DxO PhotoLab".starts_with(&left) && left.len() + presses == "DxO PhotoLab".len(), "{presses} backspaces left {left:?}");
 }
 
 /// Issue #2551: what a client typed in the Other editor field stays out when the user's own key

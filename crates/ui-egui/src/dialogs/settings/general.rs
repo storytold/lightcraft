@@ -78,10 +78,11 @@ const PROGRAM_FIELDS: [&str; 2] = ["field:photocraftPath", "field:externalEditor
 
 /// The field naming a program Edit In starts (`widget`, holding the setting `value` picks). Only
 /// the user's own typing sets it, since a client must not choose what runs (#2551): what a pass
-/// carrying synthetic input (the control channel, MCP) changes is taken back, and so is a cut or
-/// paste for the rest of an edit it took part in (the field's menu does those a pass or two after
-/// the click, the host answering a paste with the clipboard's text). The user's typing in that
-/// edit stays: it never shares a pass with synthetic input ([`LightcraftApp::raw_input_hook`]).
+/// carrying synthetic input (the control channel, MCP) that may edit text changes is taken back,
+/// and so is a cut or paste for the rest of an edit it took part in (the field's menu does those a
+/// pass or two after the click, the host answering a paste with the clipboard's text). Input that
+/// only moves the pointer, scrolls or zooms edits nothing and takes no part. The user's typing in
+/// that edit stays: it never shares a pass with input that may edit ([`LightcraftApp::raw_input_hook`]).
 /// The host's first paste after a client asked for the system clipboard (`ui.clipboard` paste
 /// without text, in another field) is taken back too, since the user's click may have moved the
 /// focus here before the answer came. With nothing on the clipboard no answer comes, so the user's
@@ -91,7 +92,8 @@ const PROGRAM_FIELDS: [&str; 2] = ["field:photocraftPath", "field:externalEditor
 /// back too. Giving back the text the edit began with (Esc) is not choosing a program, so that stays too.
 fn program_field(app: &mut LightcraftApp, ui: &mut egui::Ui, widget: &str, hint: &str, value: fn(&mut crate::state::AppSettings) -> &mut String) {
     let id = crate::text_field::id(widget);
-    let synthetic = app.synthetic_in_flight;
+    // a batch that only moves the pointer, scrolls or zooms edits nothing, so it is no client's part in the edit
+    let synthetic = app.synthetic_in_flight && app.synthetic_edits;
     // what the last edit noted counts only while that edit goes on: one left when Settings closed
     // or its tab changed is not this one's
     let going_on = crate::text_field::was_editing(ui.ctx(), widget);
