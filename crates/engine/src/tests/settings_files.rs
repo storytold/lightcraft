@@ -97,10 +97,10 @@ fn unreadable_settings_are_not_overwritten() {
 }
 
 /// Issue #171: a library whose `catalog.lock` can't be locked (here a directory of that name, which
-/// takes the same path as a file system without locks) still opens, and the user is told it is
+/// opens unlocked as a file system without locks does) still opens, and the user is told it is
 /// unprotected — in `library.info` and once through the library warnings the app's notices and the
-/// CLI show. Since #2552 the warning says what is wrong with the name instead of blaming the file
-/// system. A normally locked library says nothing.
+/// CLI show. Since #2552 the warning for a folder or link at that name says to remove it instead of
+/// blaming the file system. A normally locked library says nothing.
 #[test]
 fn an_unlockable_library_opens_with_a_warning() {
     let lib = temp_dir("unlocked");

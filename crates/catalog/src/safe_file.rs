@@ -341,7 +341,7 @@ fn compare_files(a: &Path, b: &Path, strict: bool) -> io::Result<bool> {
 
 /// Open the regular file `path` in place with `opts`, never through a link at that name: a library
 /// folder may come from a share, a sync or an archive, and a link planted there would have a write
-/// land in, or a read take, a file elsewhere (issue #2552). A link, a FIFO (whose open would block),
+/// land in, or a read take, a file elsewhere (issue #2552). A link, a FIFO (whose plain open would wait),
 /// a device or a folder at the name is refused with a message saying what to do; nothing there is
 /// `None`. `opts` must not create or truncate: [`open_or_create_regular`] makes a missing file. "Link" means
 /// a symbolic link (on Windows, any reparse point the open stops at): a hard link is a regular file and is
@@ -359,7 +359,7 @@ pub fn open_regular(path: &Path, opts: &OpenOptions) -> io::Result<Option<File>>
             ),
         )
     };
-    // looked at first, so that a FIFO (whose open would block) or a device is never opened
+    // looked at first, so that a FIFO (whose plain open would wait) or a device is never opened
     let before = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
