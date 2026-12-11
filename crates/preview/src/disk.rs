@@ -542,7 +542,7 @@ pub fn encode_jpeg(img: &Rgba8) -> Option<Vec<u8>> {
     {
         return None;
     }
-    let mut rgb = Vec::with_capacity(img.width * img.height * 3);
+    let mut rgb = Vec::with_capacity(img.width.checked_mul(img.height)?.checked_mul(3)?);
     for p in &img.data {
         rgb.extend_from_slice(&p[..3]);
     }
@@ -551,10 +551,10 @@ pub fn encode_jpeg(img: &Rgba8) -> Option<Vec<u8>> {
     craft_image_codecs::encode(&ic_img, craft_image_codecs::Format::Jpeg, &opts).ok()
 }
 
-/// Most pixels of a cached picture, read or written (16384 x 16384: above a 150 MP medium-format full-size preview). The
-/// same bound applies to what is written, to what `dims` reports and to what `get` decodes, so a stored preview is
-/// always one that reads back.
-const MAX_THUMB_PIXELS: usize = 256 << 20;
+/// Most pixels of a cached picture, read or written: the pipeline's output limit (1 << 30 pixels, at most 65535 px per
+/// side), so a 1:1 preview of any photo the app can make, a 512 MP panorama included, is cached. The same bound applies to
+/// what is written, to what `dims` reports and to what `get` decodes, so a stored preview is always one that reads back.
+const MAX_THUMB_PIXELS: usize = 1 << 30;
 
 /// How much of a cached file [`DiskCache::dims`] reads: the JPEG headers this cache writes come
 /// first and are a few hundred bytes.
