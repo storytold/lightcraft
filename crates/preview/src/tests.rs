@@ -182,17 +182,13 @@ fn pool_priorities_dedupe_and_drop() {
         1000,
         Box::new(move || {
             let (m, cv) = &*g;
-            let mut open = m.lock().unwrap();
-            while !*open {
-                open = cv.wait(open).unwrap();
-            }
+            let (_open, waited) = cv.wait_timeout_while(m.lock().unwrap(), std::time::Duration::from_secs(60), |open| !*open).unwrap();
+            assert!(!waited.timed_out(), "the test never opened the gate");
             999
         }),
     );
     // wait until the worker took the gate job
-    while p.queued() > 0 {
-        std::thread::yield_now();
-    }
+    assert!(eventually(30, || p.queued() == 0), "the worker never took the gate job");
     p.submit(1, 1, 5, Box::new(|| 1)); // off-screen thumb
     p.submit(2, 1, 10, Box::new(|| 2)); // visible thumb
     p.submit(3, 1, 100, Box::new(|| 3)); // loupe
@@ -207,14 +203,55 @@ fn pool_priorities_dedupe_and_drop() {
         cv.notify_all();
     }
     let mut order = Vec::new();
-    while order.len() < 4 {
-        if let Some(d) = p.try_recv() {
-            order.push((d.slot, d.key, d.result));
-        } else {
-            std::thread::yield_now();
+    let all_done = eventually(30, || {
+        order.extend(std::iter::from_fn(|| p.try_recv()).map(|d| (d.slot, d.key, d.result)));
+        order.len() >= 4
+    });
+    assert!(all_done, "four jobs done: {order:?}");
+    assert_eq!(order, vec![(999, 0, 999), (3, 1, 3), (2, 2, 22), (1, 1, 1)]);
+}
+
+#[test]
+fn queue_slots_and_priorities_are_indexed() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COMPARISONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[derive(Copy, Clone, Eq)]
+    struct CountedSlot(u32);
+
+    impl std::hash::Hash for CountedSlot {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            state.write_u32(self.0);
         }
     }
-    assert_eq!(order, vec![(999, 0, 999), (3, 1, 3), (2, 2, 22), (1, 1, 1)]);
+
+    impl PartialEq for CountedSlot {
+        fn eq(&self, other: &Self) -> bool {
+            COMPARISONS.with(|count| count.set(count.get() + 1));
+            self.0 == other.0
+        }
+    }
+
+    let mut pool = JobPool::new(0);
+    COMPARISONS.with(|count| count.set(0));
+    for id in 0..128 {
+        pool.submit(CountedSlot(id), 0, 1, Box::new(move || id));
+    }
+    pool.submit(CountedSlot(10), 1, 1, Box::new(|| 999));
+    let dropped = pool.reprioritize(|slot, priority| match slot.0 {
+        127 => None,
+        20 => Some(priority + 1),
+        _ => Some(priority),
+    });
+    assert_eq!(dropped.iter().map(|slot| slot.0).collect::<Vec<_>>(), [127]);
+    assert_eq!(pool.run_inline(128), 127);
+    let results: Vec<_> = std::iter::from_fn(|| pool.try_recv()).map(|done| done.result).collect();
+    assert_eq!(&results[..3], &[20, 999, 126]);
+    assert!(!results.contains(&10));
+    assert!(COMPARISONS.with(Cell::get) < 128 * 32, "the queue should not scan every pending slot for each submission");
 }
 
 #[test]
@@ -243,7 +280,7 @@ fn pool_with_a_running_job() -> (JobPool<u8, ()>, std::sync::mpsc::Sender<()>) {
             let _ = released.recv_timeout(std::time::Duration::from_secs(60));
         }),
     );
-    has_started.recv().unwrap();
+    has_started.recv_timeout(std::time::Duration::from_secs(30)).expect("the job starts");
     (p, release)
 }
 
@@ -265,7 +302,7 @@ fn pool_drop_waits_for_running_job() {
             f.store(true, Ordering::SeqCst);
         }),
     );
-    has_started.recv().unwrap();
+    has_started.recv_timeout(std::time::Duration::from_secs(30)).expect("the job starts");
     let q = queued_ran.clone();
     p.submit(2, 0, 1, Box::new(move || q.store(true, Ordering::SeqCst)));
     drop(p);
@@ -311,9 +348,7 @@ fn pool_stops_after_a_job_panicked_and_when_dropped_by_its_own_job() {
     // a worker that unwound is not waited for
     let mut p: JobPool<u8, ()> = JobPool::new(1);
     p.submit(1, 0, 1, Box::new(|| panic!("a job panics (expected in this test)")));
-    while p.live_workers() > 0 {
-        std::thread::yield_now();
-    }
+    assert!(eventually(30, || p.live_workers() == 0), "the worker that panicked is still counted");
     assert!(p.shutdown(std::time::Duration::from_secs(30)));
 
     // the last owner of a pool is one of its jobs: the worker must not wait for (or join) itself
@@ -732,7 +767,7 @@ fn a_slot_runs_one_job_at_a_time() {
         })
     };
     p.submit(1, 1, 9, job(1, Some(released)));
-    assert_eq!(has_started.recv().unwrap(), 1);
+    assert_eq!(has_started.recv_timeout(std::time::Duration::from_secs(30)).expect("slot 1's first job starts"), 1);
     // two newer requests for the busy slot: the second replaces the first, neither starts
     p.submit(1, 2, 9, job(2, None));
     p.submit(1, 3, 9, job(3, None));
@@ -850,5 +885,142 @@ fn a_write_the_pruning_removes_is_not_reported_as_kept() {
     assert!(!d.put(hash_bytes(b"too big"), &gradient(64, 64, 9)), "pruned away at once");
     let roomy = DiskCache::new(&dir, 1 << 20);
     assert!(roomy.put(hash_bytes(b"fits"), &gradient(64, 64, 9)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The cache's folder as it is: every file with its bytes and its date.
+fn folder_as_is(dir: &std::path::Path) -> Vec<(String, Vec<u8>, std::time::SystemTime)> {
+    let mut out = Vec::new();
+    for f in files_under(dir) {
+        let p = dir.join(&f);
+        out.push((f, std::fs::read(&p).unwrap(), modified(&p)));
+    }
+    out
+}
+
+/// Given a cache whose gate says no (the library's path leads to another folder than the one it was
+/// opened from, issue #3240), when it is asked to write, prune, clear, tidy, or to read a thumbnail
+/// that it would take over, touch or remove, then its folder is as it was: nothing is written, made,
+/// renamed or removed, and reads still serve. With the gate open again, all of that works.
+#[test]
+fn a_closed_gate_keeps_the_cache_from_changing_its_folder() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = temp_dir("gate");
+    let open = Arc::new(AtomicBool::new(true));
+    let d = DiskCache::new(&dir, 10 << 20);
+    let flag = open.clone();
+    d.set_gate(Arc::new(move || flag.load(Ordering::SeqCst)));
+
+    let (kept, stale, old, junk) = (hash_bytes(b"kept"), hash_bytes(b"stale"), hash_bytes(b"old"), hash_bytes(b"junk"));
+    let path = |k: Hash128, ext: &str| {
+        let hex = k.to_string();
+        dir.join(&hex[..2]).join(format!("{hex}.{ext}"))
+    };
+    assert!(d.put(kept, &gradient(160, 100, 1)));
+    assert!(d.put(stale, &gradient(160, 100, 2)));
+    let jpeg = disk::encode_jpeg(&gradient(160, 100, 3)).unwrap();
+    for (key, ext, bytes) in [(old, "jpg", &jpeg[..]), (junk, "lcthumb", b"not a picture")] {
+        std::fs::create_dir_all(path(key, ext).parent().unwrap()).unwrap();
+        std::fs::write(path(key, ext), bytes).unwrap();
+    }
+    // not used for two months: reading it brings its date forward
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 24 * 3600);
+    std::fs::File::options().write(true).open(path(stale, "lcthumb")).unwrap().set_modified(long_ago).unwrap();
+    let before = folder_as_is(&dir);
+
+    open.store(false, Ordering::SeqCst);
+    assert!(!d.put(hash_bytes(b"new"), &gradient(160, 100, 4)), "not written");
+    assert!(d.get(kept).is_some() && d.get(stale).is_some(), "reads still serve, and touch nothing");
+    assert!(d.get(old).is_some(), "found under the name of before, and not renamed");
+    assert!(d.get(junk).is_none(), "unreadable, and not removed");
+    d.set_budget(1);
+    d.prune();
+    d.clear();
+    assert_eq!(d.take_over_old(&|| false, &|_, _| {}), 0);
+    assert_eq!(folder_as_is(&dir), before, "the folder is as it was");
+    // a folder that isn't there is not made
+    let fresh = temp_dir("gate-fresh").join("thumbs");
+    let nowhere = DiskCache::new(&fresh, 10 << 20);
+    nowhere.set_gate(Arc::new(|| false));
+    assert!(!nowhere.put(kept, &gradient(160, 100, 1)));
+    assert!(!fresh.exists());
+
+    open.store(true, Ordering::SeqCst);
+    d.set_budget(10 << 20);
+    assert_eq!(d.take_over_old(&|| false, &|_, _| {}), 1, "the thumbnail under the name of before is taken over");
+    assert!(d.get(junk).is_none() && !path(junk, "lcthumb").exists(), "an unreadable one goes");
+    assert!(d.put(hash_bytes(b"new"), &gradient(160, 100, 4)));
+    assert!(d.get(stale).is_some() && modified(&path(stale, "lcthumb")) > long_ago, "and one not used for long is touched");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `n` files of the cache's own shape named by the keys `0..n`, all in one shard, holding `bytes`.
+fn thumbnails_named(dir: &std::path::Path, n: usize, ext: &str, bytes: &[u8]) -> Vec<std::path::PathBuf> {
+    (0..n as u128)
+        .map(|i| {
+            let hex = Hash128((0xab << 120) | i).to_string();
+            let path = dir.join(&hex[..2]).join(format!("{hex}.{ext}"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            path
+        })
+        .collect()
+}
+
+/// A gate that closes while the cache is pruned or cleared stops the pass at the next look (every
+/// `TIDY_GATE_EVERY` files), not only at the one before it starts: no more files are removed from
+/// the folder the library's path leads to now (issue #3240). With the gate open again the rest goes.
+#[test]
+fn a_gate_that_closes_during_a_prune_or_a_clear_stops_it() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let n = disk::TIDY_GATE_EVERY * 2 + 44;
+    for what in ["prune", "clear"] {
+        let dir = temp_dir(&format!("gate-pass-{what}"));
+        let files = thumbnails_named(&dir, n, "lcthumb", b"x");
+        let d = DiskCache::new(&dir, 1);
+        // open for the look before the pass starts and for no other, until it is opened again
+        let (looks, reopened) = (AtomicUsize::new(0), Arc::new(AtomicBool::new(false)));
+        let again = reopened.clone();
+        d.set_gate(Arc::new(move || looks.fetch_add(1, Ordering::SeqCst) < 1 || again.load(Ordering::SeqCst)));
+        let pass = |d: &DiskCache| if what == "prune" { d.prune() } else { d.clear() };
+
+        pass(&d);
+        let left = files.iter().filter(|p| p.exists()).count();
+        assert_eq!(left, n - disk::TIDY_GATE_EVERY, "{what}: stopped at the first look inside the pass");
+
+        reopened.store(true, Ordering::SeqCst);
+        pass(&d);
+        assert_eq!(files.iter().filter(|p| p.exists()).count(), 0, "{what}: with the gate open again the rest goes");
+        assert_eq!(d.known_size(), Some(0), "{what}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The same for the takeover of old thumbnails: the gate closed from the progress callback at the
+/// last file before a look stops it right there, with the files it hadn't got to as they were and the
+/// folder not marked as tidied, so the rest is done at the next open. (The test above closes the gate
+/// before the call, which the first look of the takeover catches.)
+#[test]
+fn a_gate_that_closes_during_the_takeover_stops_it() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let n = disk::TIDY_GATE_EVERY + 44;
+    let dir = temp_dir("gate-takeover");
+    let jpeg = disk::encode_jpeg(&gradient(32, 20, 3)).unwrap();
+    let old = thumbnails_named(&dir, n, "jpg", &jpeg);
+    let open = Arc::new(AtomicBool::new(true));
+    let d = DiskCache::new(&dir, 100 << 20);
+    let flag = open.clone();
+    d.set_gate(Arc::new(move || flag.load(Ordering::SeqCst)));
+
+    let taken = d.take_over_old(&|| false, &|done, _| {
+        if done == disk::TIDY_GATE_EVERY - 1 {
+            open.store(false, Ordering::SeqCst);
+        }
+    });
+    assert_eq!(taken, disk::TIDY_GATE_EVERY, "stopped at the look after the last one it was allowed");
+    let left: Vec<_> = old.iter().filter(|p| p.exists()).collect();
+    assert_eq!(left.len(), n - disk::TIDY_GATE_EVERY, "the others are as they were");
+    assert!(left.iter().all(|p| std::fs::read(p).unwrap() == jpeg && !p.with_extension("lcthumb").exists()));
+    assert!(d.needs_tidying() && !dir.join("CACHEDIR.TAG").exists(), "not finished, so not marked as done");
     let _ = std::fs::remove_dir_all(&dir);
 }
