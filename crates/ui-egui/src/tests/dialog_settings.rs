@@ -125,19 +125,19 @@ fn every_tab_keeps_its_controls_inside_the_window() {
 
 #[test]
 fn a_row_of_many_choices_wraps_under_itself() {
-    // Given an app window too narrow for the languages in one line
-    let mut h = demo([900.0, 560.0]);
-    show(&mut h, "general");
-    let languages: Vec<egui::Rect> = (0..=crate::i18n::Locale::ALL.len()).map(|i| rect(&h, &format!("button:settingsLanguage-{i}"))).collect();
+    // Given an app window too narrow for the cache sizes in one line
+    let mut h = demo([420.0, 560.0]);
+    show(&mut h, "performance");
+    let limits: Vec<egui::Rect> = (0..5).map(|i| rect(&h, &format!("button:settingsMemory-{i}"))).collect();
     // Then they take more than one line
-    let first = languages[0];
-    assert!(languages.iter().any(|r| r.top() > first.bottom()), "the languages wrap: {languages:?}");
+    let first = limits[0];
+    assert!(limits.iter().any(|r| r.top() > first.bottom()), "the cache sizes wrap: {limits:?}");
     // And each further line starts under the first choice, not under the row's label
-    for r in languages.iter().filter(|r| r.top() > first.bottom()) {
-        assert!(r.left() >= first.left() - 0.5, "{r:?} starts left of the first language {first:?}");
+    for r in limits.iter().filter(|r| r.top() > first.bottom()) {
+        assert!(r.left() >= first.left() - 0.5, "{r:?} starts left of the first size {first:?}");
     }
     assert!(
-        languages.iter().filter(|r| r.top() > first.bottom()).any(|r| (r.left() - first.left()).abs() < 0.5),
+        limits.iter().filter(|r| r.top() > first.bottom()).any(|r| (r.left() - first.left()).abs() < 0.5),
         "a wrapped line starts at the first choice"
     );
 }
@@ -294,12 +294,16 @@ fn other_than(image: &egui::ColorImage, rect: egui::Rect, colour: egui::Color32)
 #[test]
 fn a_page_that_goes_on_below_shows_a_scroll_handle_without_the_pointer_on_it() {
     let mut h = demo([900.0, 560.0]);
-    let chrome = crate::theme::Tokens::get(&h.view.ctx).chrome;
     // (the pointer is nowhere near the window)
     h.request("ui.move", json!({"x": 5.0, "y": 5.0}), T);
+    // The strip at the page's right edge against the dialog's own surface, read at the strip's foot: a handle starts
+    // at the top of an unscrolled page and is shorter than it. (The framework dialog's surface is its own colour, not
+    // the app's chrome token.)
     let handle = |h: &Headless| {
         let room = rect(h, "settings:pageRoom");
-        other_than(&h.paint(), egui::Rect::from_min_max(egui::pos2(room.right() - 6.0, room.top()), room.max), chrome)
+        let image = h.paint();
+        let surface = image.pixels[(room.bottom() - 2.0).round() as usize * image.size[0] + (room.right() - 3.0).round() as usize];
+        other_than(&image, egui::Rect::from_min_max(egui::pos2(room.right() - 6.0, room.top()), room.max), surface)
     };
     // Given Import, which is taller than the room a 560 pt tall app window has for it
     show(&mut h, "import");
@@ -375,7 +379,16 @@ fn each_tab_remembers_how_far_it_was_scrolled() {
         h.step();
     }
     h.settle(T);
-    let scrolled = rect(&h, "check:settings.perCamera").top();
+    // (the wheel's smooth scroll may still be a point short of where it stops: measured once it is at rest)
+    let mut scrolled = rect(&h, "check:settings.perCamera").top();
+    for _ in 0..30 {
+        h.step();
+        let now = rect(&h, "check:settings.perCamera").top();
+        if now == scrolled {
+            break;
+        }
+        scrolled = now;
+    }
     assert!(scrolled < top - 50.0);
     // When another tab is opened, it starts at its top
     show(&mut h, "interface");
@@ -383,7 +396,8 @@ fn each_tab_remembers_how_far_it_was_scrolled() {
     assert!(same(fresh, mode), "Interface is at its top, as when first opened: {fresh:?} -> {mode:?}");
     // And Import is where it was left
     show(&mut h, "import");
-    assert!((rect(&h, "check:settings.perCamera").top() - scrolled).abs() < 0.5, "Import is where it was left");
+    let back = rect(&h, "check:settings.perCamera").top();
+    assert!((back - scrolled).abs() < 0.5, "Import is where it was left: {top} scrolled to {scrolled}, back at {back}");
     // And it is still there when Settings is closed and opened again (documented in What's New)
     assert_eq!(h.request("ui.dialog.cancel", json!({}), T)["ok"], true);
     h.settle(T);
@@ -397,19 +411,43 @@ fn the_language_row_can_go_back_to_the_system_s_language() {
     crate::i18n::set_default_language(crate::i18n::Locale::Ru);
     let mut h = demo([1600.0, 1000.0]);
     show(&mut h, "general");
-    let picker = crate::i18n::Locale::for_picker();
-    // (the first choice is Sync with System, so the languages follow it)
-    let german = 1 + picker.iter().position(|l| *l == crate::i18n::Locale::De).unwrap();
-    assert_eq!(h.request("ui.clickWidget", json!({"id": format!("button:settingsLanguage-{german}")}), T)["ok"], true);
-    h.settle(T);
+    let pick = |h: &mut Headless, code: &str| {
+        for id in ["combo:settingsLanguage".to_string(), format!("settingsLanguage:{code}")] {
+            let r = h.request("ui.clickWidget", json!({"id": id}), T);
+            assert_eq!(r["ok"], true, "{id}: {r}");
+            h.step();
+            h.step();
+        }
+    };
+    pick(&mut h, "de");
     assert_eq!((h.app.ui.language, h.app.ui.follow_system_language), (crate::i18n::Locale::De, false));
     // When Sync with System is chosen
-    assert_eq!(h.request("ui.clickWidget", json!({"id": "button:settingsLanguage-0"}), T)["ok"], true);
-    h.settle(T);
+    pick(&mut h, "system");
     // Then the language is the system's at once, and the choice is remembered
     assert_eq!((h.app.ui.language, h.app.ui.follow_system_language), (crate::i18n::Locale::Ru, true));
     assert_eq!(crate::i18n::language(), crate::i18n::Locale::Ru);
     let saved = serde_json::to_string(&h.app.ui).unwrap();
     assert!(saved.contains(r#""followSystemLanguage":true"#), "{saved}");
+    crate::i18n::set_language(crate::i18n::Locale::En);
+}
+
+/// Settings ▸ General ▸ Language is where the interface language is chosen (Edit has no Language
+/// menu): a dropdown, each choice of which switches the app at once.
+#[test]
+fn each_language_choice_in_general_switches_the_interface() {
+    let mut h = demo([1600.0, 1000.0]);
+    show(&mut h, "general");
+    let picker = crate::i18n::Locale::for_picker();
+    assert!(!h.app.widgets.iter().any(|(id, _)| id.starts_with("button:settingsLanguage-")), "no row of language buttons");
+    for (i, language) in picker.iter().enumerate() {
+        for id in ["combo:settingsLanguage".to_string(), format!("settingsLanguage:{}", language.code())] {
+            let r = h.request("ui.clickWidget", json!({"id": id}), T);
+            assert_eq!(r["ok"], true, "{language:?} {id}: {r}");
+            h.step();
+            h.step();
+        }
+        assert_eq!(h.app.ui.language, *language, "choice {i}");
+        assert_eq!(crate::i18n::language(), *language, "choice {i} is applied at once");
+    }
     crate::i18n::set_language(crate::i18n::Locale::En);
 }

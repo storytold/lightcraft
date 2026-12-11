@@ -3,13 +3,15 @@
 //! that can be cancelled. The tasks come from the engine's registry ([`lightcraft_engine::activity`]); ✕ runs
 //! `activity.cancel` like any other frontend would.
 
+use craft::ui::buttons::{IconButton, Link};
+use craft::ui::contract::{Props as _, Show as _};
+use craft::ui::primitives::IconSpec;
 use egui::{Align, Layout, Margin, RichText, Sense, Stroke, pos2, vec2};
 use lightcraft_engine::activity::{TaskInfo, Unit};
 use serde_json::json;
 
 use crate::LightcraftApp;
 use crate::i18n::{tr, tr_format};
-use crate::icons::{Icon, paint};
 use crate::theme::Tokens;
 use crate::widgets::register;
 
@@ -20,8 +22,17 @@ pub const MAX_ROWS: usize = 3;
 /// The stack's width (points).
 pub const WIDTH: f32 = 280.0;
 
+/// Inner margin around the activity stack frame (points).
 const MARGIN: i8 = 8;
+/// Size of the ✕ cancel cross (points).
 const CROSS: f32 = 16.0;
+/// Height of the grip strip at the top of the stack (points): a drag there always moves the stack, also when the
+/// task list overflows and a drag over its rows scrolls it (touch screens).
+const HANDLE_H: f32 = 10.0;
+
+fn measuring(ui: &egui::Ui) -> bool {
+    ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())
+}
 
 /// "3 of 25", "12 of 340 MB", "40 %"; empty while the amount of work isn't known.
 pub fn count_text(t: &TaskInfo) -> String {
@@ -35,6 +46,7 @@ pub fn count_text(t: &TaskInfo) -> String {
     }
 }
 
+/// Format bytes as a decimal megabyte string ("1.2", "42").
 fn megabytes(bytes: u64) -> String {
     let mb = bytes as f64 / 1_048_576.0;
     if mb < 10.0 { format!("{mb:.1}") } else { format!("{:.0}", mb.floor()) }
@@ -55,7 +67,11 @@ fn detail_line(t: &TaskInfo) -> String {
 
 /// Draw the stack (called every frame, after the panels and dialogs).
 pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
-    let all = app.session.activity.list();
+    if craft::ui::runtime::measure::active(ctx) {
+        return;
+    }
+    // Waiting tasks have no visible progress yet; automation still sees them in activity.list.
+    let all: Vec<TaskInfo> = app.session.activity.list().into_iter().filter(|t| !t.waiting).collect();
     if all.is_empty() {
         app.activity_expanded = false;
         return;
@@ -69,38 +85,71 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
     let shown = if app.activity_expanded { tasks.len() } else { tasks.len().min(MAX_ROWS) };
     let hidden = tasks.len().saturating_sub(shown);
-    let max_height = (ctx.content_rect().height() - t.top_bar_h - 60.0).max(80.0);
     let mut cancel = None;
     let mut toggle = false;
     let frame = egui::Frame::NONE.fill(t.chrome).stroke(Stroke::new(1.0, t.field_border)).corner_radius(6).inner_margin(Margin::same(MARGIN));
-    egui::Area::new(egui::Id::unique("activity-stack")).order(egui::Order::Middle).fixed_pos(pos2(8.0, t.top_bar_h + 8.0)).show(ctx, |ui| {
-        // An area lays out in the size it had last frame, and the scroll area would take that as all the room there
-        // is: the stack would never grow when rows are added. Give it the whole height below the top bar instead
-        // (the scroll area keeps to `max_height`).
-        ui.set_max_height((ctx.content_rect().height() - t.top_bar_h - 16.0).max(80.0));
-        frame.show(ui, |ui| {
-            let inner = WIDTH - 2.0 * (f32::from(MARGIN) + 1.0);
-            ui.set_width(inner);
-            ui.spacing_mut().item_spacing.y = 3.0;
-            egui::ScrollArea::vertical().max_height(max_height).auto_shrink([false, true]).show(ui, |ui| {
-                for (i, task) in tasks.iter().take(shown).enumerate() {
-                    if i > 0 {
-                        ui.add_space(6.0);
-                    }
-                    if row(ui, &t, task, inner) {
-                        cancel = Some(task.id);
-                    }
+    let area_resp = egui::Area::new(egui::Id::unique("activity-stack"))
+        .order(egui::Order::Middle)
+        .default_pos(pos2(8.0, t.top_bar_h + 8.0))
+        .movable(true)
+        .constrain(true)
+        .show(ctx, |ui| {
+            // An area lays out in the size it had last frame, and the scroll area would take that as all the room there
+            // is: the stack would never grow when rows are added. Give it the whole height below its position instead
+            // (the scroll area keeps to `max_scroll_h`).
+            let has_footer = hidden > 0 || (app.activity_expanded && tasks.len() > MAX_ROWS);
+            // the footer (or the frame's margins alone) and the grip strip with its spacing
+            let footer_reserve = if has_footer { 44.0 } else { 20.0 } + HANDLE_H + 3.0;
+            let space_below = (ctx.content_rect().bottom() - ui.cursor().top() - 16.0).max(0.0);
+            // Cap at the true viewport capacity so the stack never claims more height
+            // than the viewport can provide, even when it is shorter than `footer_reserve`.
+            let max_stack_h = (ctx.content_rect().height() - 16.0).max(0.0);
+            let available_h = space_below.clamp(max_stack_h.min(footer_reserve), max_stack_h);
+            ui.set_max_height(available_h);
+            let frame_resp = frame.show(ui, |ui| {
+                let inner = WIDTH - 2.0 * (f32::from(MARGIN) + 1.0);
+                ui.set_width(inner);
+                ui.spacing_mut().item_spacing.y = 3.0;
+                let mut interactive_hovered = false;
+                // the grip: not a widget, so a drag on it is the area's (moves the stack), never the list's
+                let (grip, _) = ui.allocate_exact_size(vec2(inner, HANDLE_H), Sense::hover());
+                register(ui, "activity:handle", grip);
+                for dy in [-1.5, 1.5] {
+                    let y = grip.center().y + dy;
+                    ui.painter().line_segment([pos2(grip.center().x - 12.0, y), pos2(grip.center().x + 12.0, y)], Stroke::new(1.0, t.text_dim));
                 }
+                let max_scroll_h = (available_h - footer_reserve).max(0.0);
+                egui::ScrollArea::vertical().max_height(max_scroll_h).min_scrolled_height(0.0).auto_shrink([false, true]).show(ui, |ui| {
+                    for (i, task) in tasks.iter().take(shown).enumerate() {
+                        if i > 0 {
+                            ui.add_space(6.0);
+                        }
+                        let (clicked, hovered) = row_with_hover(ui, &t, task, inner);
+                        if clicked {
+                            cancel = Some(task.id);
+                        }
+                        interactive_hovered |= hovered;
+                    }
+                });
+                if has_footer {
+                    ui.add_space(4.0);
+                    let text = if hidden > 0 { tr_format!("+{n} more", n = hidden) } else { tr("Show less").to_string() };
+                    let (clicked, hovered) = more_control_with_hover(ui, &t, &text);
+                    toggle = clicked;
+                    interactive_hovered |= hovered;
+                }
+                interactive_hovered
             });
-            if hidden > 0 || (app.activity_expanded && tasks.len() > MAX_ROWS) {
-                ui.add_space(4.0);
-                let text = if hidden > 0 { tr_format!("+{n} more", n = hidden) } else { tr("Show less").to_string() };
-                let r = ui.add(egui::Label::new(RichText::new(text).font(t.font(11.0)).color(t.accent)).sense(Sense::click()));
-                register(ui, "activity:more", r.rect);
-                toggle = r.clicked();
-            }
+            frame_resp.inner
         });
-    });
+    let interactive_hovered = area_resp.inner;
+    if area_resp.response.dragged() {
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if interactive_hovered {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    } else if area_resp.response.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::Grab);
+    }
     if let Some(id) = cancel {
         self::cancel(app, id);
     }
@@ -115,9 +164,10 @@ pub(crate) fn cancel(app: &mut LightcraftApp, id: u64) {
     let _ = app.session.execute("activity.cancel", &json!({"id": id}));
 }
 
-/// One task: name and ✕, the bar, the detail line. True when ✕ was clicked.
-fn row(ui: &mut egui::Ui, t: &Tokens, task: &TaskInfo, width: f32) -> bool {
+/// One task: name and ✕, the bar, the detail line. Returns `(cancel_clicked, cross_hovered)`.
+fn row_with_hover(ui: &mut egui::Ui, t: &Tokens, task: &TaskInfo, width: f32) -> (bool, bool) {
     let mut clicked = false;
+    let mut cross_hovered = false;
     let r = ui.vertical(|ui| {
         ui.set_width(width);
         ui.horizontal(|ui| {
@@ -129,11 +179,7 @@ fn row(ui: &mut egui::Ui, t: &Tokens, task: &TaskInfo, width: f32) -> bool {
                 ui.add(egui::Label::new(RichText::new(tr(&task.label)).font(t.font(12.5)).color(t.text)).truncate());
             });
             if cross {
-                let (rect, resp) = ui.allocate_exact_size(vec2(CROSS, CROSS), Sense::click());
-                crate::widgets::announce(&resp, crate::i18n::tr("Cancel"));
-                paint(ui.painter(), rect.shrink(2.0), Icon::Close, if resp.hovered() { t.text } else { t.icon });
-                register(ui, format!("activity:cancel:{}", task.id), rect);
-                clicked = resp.on_hover_text(tr("Cancel")).clicked();
+                (clicked, cross_hovered) = cancel_control(ui, task.id);
             }
         });
         bar(ui, task, width);
@@ -142,15 +188,66 @@ fn row(ui: &mut egui::Ui, t: &Tokens, task: &TaskInfo, width: f32) -> bool {
             ui.add(egui::Label::new(RichText::new(line).font(t.font(11.0)).color(t.text_dim)).truncate());
         }
     });
-    register(ui, format!("activity:row:{}", task.id), r.response.rect);
-    clicked
+    if !measuring(ui) {
+        register(ui, format!("activity:row:{}", task.id), r.response.rect);
+    }
+    (clicked, cross_hovered)
+}
+
+/// Per-task ids, not labels, identify both the sensed SDK control and the cancel command.
+fn cancel_control(ui: &mut egui::Ui, task_id: u64) -> (bool, bool) {
+    let widget = format!("activity:cancel:{task_id}");
+    let measuring = measuring(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(CROSS, CROSS), Sense::hover());
+    let shown = IconButton::new(IconSpec::svg(craft::behavior::IconId::new("close")))
+        .label(tr("Cancel"))
+        .tooltip(tr("Cancel"))
+        .id(egui::Id::unique(("activity-cancel", task_id)))
+        .enabled(ui.is_enabled() && !measuring)
+        .show_at(ui, rect);
+    if !measuring {
+        crate::widgets::register_response(widget, rect, &shown.response);
+    }
+    (!measuring && shown.clicked(), !measuring && shown.response.hovered())
+}
+
+/// Keep the compact label-sized target; the SDK Link adds natural Tab/Space/Enter activation.
+fn more_control_with_hover(ui: &mut egui::Ui, t: &Tokens, text: &str) -> (bool, bool) {
+    let measuring = measuring(ui);
+    // show_at does not allocate: reserve the same text-sized row as the native label,
+    // rather than importing a push button's larger padded minimum into the activity stack.
+    let size = ui.painter().layout_no_wrap(text.to_owned(), t.font(11.0), t.accent).size();
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let shown = Link::new(text.to_owned())
+        .role(craft::theme::TypeRole::Caption)
+        .id(egui::Id::unique("activity-more"))
+        .enabled(ui.is_enabled() && !measuring)
+        .show_at(ui, rect);
+    if !measuring {
+        crate::widgets::register_response("activity:more", rect, &shown.response);
+    }
+    (!measuring && shown.clicked(), !measuring && shown.response.hovered())
+}
+
+#[cfg(test)]
+fn row(ui: &mut egui::Ui, t: &Tokens, task: &TaskInfo, width: f32) -> bool {
+    row_with_hover(ui, t, task, width).0
+}
+
+#[cfg(test)]
+fn more_control(ui: &mut egui::Ui, t: &Tokens, text: &str) -> bool {
+    more_control_with_hover(ui, t, text).0
 }
 
 /// The progress bar, named after its task for screen readers; while the amount of work isn't
-/// known, a segment sweeps across.
+/// known, a segment sweeps across (it stands still with Reduce motion on).
 pub(crate) fn bar(ui: &mut egui::Ui, task: &TaskInfo, width: f32) -> egui::Response {
     let fraction = (task.total > 0).then(|| (task.done as f64 / task.total as f64) as f32);
     let response = crate::progress::Progress::new(fraction).width(width).dimmed(task.cancelling).show(ui);
     crate::widgets::screen_reader_name(ui.ctx(), response.id, tr(&task.label));
     response
 }
+
+#[cfg(test)]
+#[path = "activity_controls_port_tests.rs"]
+mod activity_controls_port_tests;
