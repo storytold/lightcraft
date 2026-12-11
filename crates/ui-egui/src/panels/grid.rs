@@ -1146,6 +1146,8 @@ fn missing_here_note(app: &mut LightcraftApp, ui: &mut egui::Ui, b: &lightcraft_
     };
     let shown = ui.label(egui::RichText::new(&note).size(12.5).color(t.text_dim));
     register(ui, "grid:missingHere", shown.rect);
+    // it comes when the background file checks find a file gone, away from where focus is
+    crate::widgets::announce_live(&shown);
     let button = || {
         craft::ui::buttons::Button::new(crate::i18n::tr("Relink").to_owned())
             .id_salt(("folder-header-relink", &b.path))

@@ -50,6 +50,7 @@ fn offered(h: &Headless) -> bool {
 #[test]
 fn a_folder_with_my_photos_missing_files_offers_to_relink_them() {
     let (mut h, dir, old, new) = library("missing-here", 2);
+    h.view.ctx.enable_accesskit();
     let a = h.app.session.catalog.photos().find(|p| p.file_name == "p0.png").map(|p| p.id).unwrap();
     exec(&mut h, "photo.rate", json!({"ids": [a.0], "rating": 4}));
     // the file checks last saw it there: the note must not wait for something else to look again
@@ -66,6 +67,10 @@ fn a_folder_with_my_photos_missing_files_offers_to_relink_them() {
     assert!(h.step_until(again, offered), "the moved one is offered");
     assert_eq!(exec(&mut h, "library.missingHere", json!({}))["photos"], 1, "the copied one's photo is not missing");
     assert!(shows(&mut h, "grid:missingHere"));
+    h.step();
+    let tree = h.view.accesskit.as_ref().expect("AccessKit is on");
+    let note = tree.nodes.iter().find(|(_, n)| [n.value(), n.label()].into_iter().flatten().any(|t| t.contains("in My Photos, but")));
+    assert_eq!(note.expect("the note has a node").1.live(), Some(egui::accesskit::Live::Polite), "screen readers hear it come");
     let r = h.request("ui.clickWidget", json!({"id": "button:relinkMissingHere"}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert!(h.step_until(T, |h| at_new(h)), "Relink finds it here");
