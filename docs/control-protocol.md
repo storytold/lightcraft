@@ -54,7 +54,9 @@ mode ([mcp.md](mcp.md)) is a thin layer over this channel. A client can't choose
 `photo.editInExternal`, `photo.editInPhotoCraft` and `photo.openOriginalInExternal` take an `app` only when it names the
 editor set in Settings ▸ External Editing again, or PhotoCraft (by name or by the location set there, and it
 then starts the PhotoCraft Settings names); an empty `app` is the same as none. Neither `ui.set` nor typing or pasting there
-(`ui.text`, `ui.key`, `ui.clipboard`) changes which editors those are. Implementation:
+(`ui.text`, `ui.key`, `ui.clipboard`) changes which editors those are. While the user types in one of those two fields,
+input that may edit text waits for a frame without the user's typing; `ui.move`, `ui.hoverWidget`, `ui.scroll` and
+`ui.zoom` edit nothing and go ahead. Implementation:
 `crates/ui-egui/src/control.rs` (methods) and `apps/lightcraft/src/control_server.rs` (transport).
 
 ## Agents in the open window
