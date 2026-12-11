@@ -93,7 +93,7 @@ impl std::fmt::Debug for MoveFinish {
 pub enum Started {
     /// The files to move: the work for a worker, and the half that finishes on the session.
     Job(MoveWork, MoveFinish),
-    /// Nothing to move (every photo is there already or skipped): the result, `{moved: 0, folder, skipped}`.
+    /// Nothing to move (every photo is there already or skipped): the result, `{moved: 0, files: 0, folder, skipped}`.
     Nothing(Value),
 }
 

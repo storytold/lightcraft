@@ -189,6 +189,8 @@ fn move_to_folder_from_the_context_menu_leaves_no_hidden_photo_selected() {
     h.step();
     h.step();
     click(&mut h, "button:contextMoveToFolder");
+    // the files move on a worker: wait for the move to end before reading its result
+    settle(&mut h);
     assert!(home.join("beach.png").is_file(), "moved on disk");
     let dunes = lightcraft_catalog::PhotoId(id_of(&h, "dunes.png"));
     let visible = h.app.session.visible_cloned();
@@ -349,6 +351,7 @@ fn question_over_home(tag: &str, extra_copies: usize, pick: impl Fn(&Headless) -
     assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::MovePhotos { .. })), "{:?}", h.app.ui.dialog);
     let text = h.painted_text().into_iter().find(|t| t.starts_with("Move ") && t.ends_with('?')).unwrap_or_default();
     click(&mut h, "button:dialogOk");
+    settle(&mut h);
     let told = toast(&h);
     let _ = std::fs::remove_dir_all(&root);
     (text, told)
