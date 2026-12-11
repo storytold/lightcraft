@@ -9,6 +9,12 @@
 
 ## Unreleased
 
+### Only you choose the program Edit In starts
+- A control-channel or MCP client can no longer make LightCraft start a program of its choosing (issue #2551). Edit In
+  and Open Original in Other Editor accept an editor named by automation only when it is the one set in
+  Settings ▸ External Editing, or PhotoCraft. Automation can't change those two settings either: `ui.set` refuses
+  them, and nothing it types or pastes into their fields stays. Type your editor there yourself, as before.
+
 ### Untouched raws keep their camera's preview
 - A raw you haven't edited that was imported before its camera's white balance moved to Kelvin shows the camera's
   preview again, as its thumbnail and as the loupe's first picture, instead of a render of the whole raw
@@ -69,12 +75,6 @@
 - Pressing a colour label key again takes the label off, as in Lightroom: 6 on a red photo clears its label. Photo
   ▸ Set Color Label does the same for the colour the photo has. With several photos selected, the active photo
   decides, as the Info panel's colour circles do. Shift+6 to Shift+9 still set the label and go on (issue #3081).
-
-### Only you choose the program Edit In starts
-- A control-channel or MCP client can no longer make LightCraft start a program of its choosing (issue #2551). Edit In
-  and Open Original in Other Editor accept an editor named by automation only when it is the one set in
-  Settings ▸ External Editing, or PhotoCraft. Automation can't change those two settings either: `ui.set` refuses
-  them, and nothing it types or pastes into their fields stays. Type your editor there yourself, as before.
 
 ### Delete in Recently Deleted deletes permanently
 - In Recently Deleted, the Delete key deletes the selected photos permanently, as Photo ▸ Delete Permanently does.

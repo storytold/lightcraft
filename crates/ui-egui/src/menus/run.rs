@@ -2618,12 +2618,18 @@ fn file_import_curve_presets_command(app: &mut LightcraftApp, ctx: &egui::Contex
 /// What an import of point curve presets did.
 fn curve_import_message(v: &Value) -> String {
     let n = v["imported"].as_array().map_or(0, Vec::len);
-    let failed = v["failed"].as_array().map_or(0, Vec::len);
-    let imported = crate::i18n::tr_format!("Imported {n} point curve preset{}", crate::i18n::plural_s(n), n = n);
-    if failed == 0 {
-        return imported;
+    let failed = v["failed"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut msg = crate::i18n::tr_format!("Imported {n} point curve preset{}", crate::i18n::plural_s(n), n = n);
+    // an entry with a count is a readable file whose presets did not fit (#5410)
+    let over: u64 = failed.iter().filter_map(|f| f.get(2).and_then(Value::as_u64)).sum();
+    if over > 0 {
+        msg += &crate::i18n::tr_format!(", {over} over the preset limit", over = over);
     }
-    imported + &crate::i18n::tr_format!(", {failed} file{} not readable", crate::i18n::plural_s(failed), failed = failed)
+    let unread = failed.iter().filter(|f| f.get(2).is_none()).count();
+    if unread > 0 {
+        msg += &crate::i18n::tr_format!(", {failed} file{} not readable", crate::i18n::plural_s(unread), failed = unread);
+    }
+    msg
 }
 
 /// The `file.exportCurvePresets` command.
