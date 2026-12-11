@@ -280,11 +280,16 @@ fn clipped_note(scope: &Waveform, mode: WaveformChannels) -> Option<String> {
             if g.total == 0 || (g.clipped_high == 0 && g.clipped_low == 0) {
                 return None;
             }
-            Some(crate::i18n::tr_format!(
-                "Clipped: {high} % high, {low} % low",
-                high = percent(g.clipped_high, g.total),
-                low = percent(g.clipped_low, g.total)
-            ))
+            // only the end that clips, as in RGB
+            Some(match (g.clipped_high > 0, g.clipped_low > 0) {
+                (true, true) => crate::i18n::tr_format!(
+                    "Clipped: {high} % high, {low} % low",
+                    high = percent(g.clipped_high, g.total),
+                    low = percent(g.clipped_low, g.total)
+                ),
+                (true, false) => crate::i18n::tr_format!("Clipped: {high} % high", high = percent(g.clipped_high, g.total)),
+                _ => crate::i18n::tr_format!("Clipped: {low} % low", low = percent(g.clipped_low, g.total)),
+            })
         }
     }
 }
@@ -584,7 +589,8 @@ mod tests {
     fn the_note_follows_the_channels() {
         let img = Waveform::of_srgb8(&Rgba8::from_fn(4, 1, |_, _| [255, 100, 100, 255]));
         assert_eq!(clipped_note(&img, WaveformChannels::Green), None, "green does not clip");
-        assert!(clipped_note(&img, WaveformChannels::Red).is_some());
+        let red = clipped_note(&img, WaveformChannels::Red).unwrap_or_default();
+        assert!(red.contains("high") && !red.contains("low"), "only the end that clips: {red}");
         let rgb = clipped_note(&img, WaveformChannels::Rgb).unwrap_or_default();
         assert!(rgb.contains("Red") && !rgb.contains("Green") && !rgb.contains("Blue"), "{rgb}");
         assert_eq!(clipped_note(&img, WaveformChannels::Luma), None, "luma clips only with all three");
