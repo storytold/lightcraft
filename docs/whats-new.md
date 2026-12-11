@@ -9,6 +9,17 @@
 
 ## Unreleased
 
+### Folders opens at your photo folders
+- In the left panel's Folders, a disk now opens at the first folder that holds photos or branches. The folders
+  that only lead there (`Users` ▸ `me` ▸ …) no longer get a row each, so the folder you look for is at the top
+  and the same count is not repeated down a staircase. A row's tooltip still gives its whole path. When your
+  photos are in several places on a disk, it opens at the folder they share; below that, every folder is a row
+  as before.
+- Right-click a folder ▸ **Show Parent Folder** lists the folder above it, one level each time; **Hide This
+  Parent** on the topmost such row takes it away again. Nothing on disk or in the library changes. A folder you
+  gave a colour label always keeps its row, and so does the folder the grid is showing.
+- For agents: `view.folderParent` `{path, show?}`.
+
 ### Broader Whites and parametric curve, hue-preserving tone curves (process 18)
 - Whites now reaches into the upper midtones, and the Highlights, Lights, Darks and Shadows regions of the
   parametric curve are broader, overlap and add up when several are set. A contrast curve no longer turns orange
@@ -1387,17 +1398,6 @@
   that tests it. On a synthetic library of 312,000 photos with 77 smart albums, 51 of them testing one shared album,
   the full count took about 14 s instead of about 23 s on a heavily loaded machine; the rest is the text rules of
   the albums themselves. The counts are the same as before, including for albums that loop through each other.
-
-### Folders opens at your photo folders
-- In the left panel's Folders, a disk now opens at the first folder that holds photos or branches. The folders
-  that only lead there (`Users` ▸ `me` ▸ …) no longer get a row each, so the folder you look for is at the top
-  and the same count is not repeated down a staircase. A row's tooltip still gives its whole path. When your
-  photos are in several places on a disk, it opens at the folder they share; below that, every folder is a row
-  as before.
-- Right-click a folder ▸ **Show Parent Folder** lists the folder above it, one level each time; **Hide This
-  Parent** on the topmost such row takes it away again. Nothing on disk or in the library changes. A folder you
-  gave a colour label always keeps its row, and so does the folder the grid is showing.
-- For agents: `view.folderParent` `{path, show?}`.
 
 ### Cleaner thumbnails in the grid
 - With Settings ▸ Interface ▸ Grid ▸ Ratings & flags set to Stars on hover (the default, which used to read "When rated
