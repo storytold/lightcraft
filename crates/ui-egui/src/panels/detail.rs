@@ -994,6 +994,10 @@ fn loupe_request_job(
     // allow a smaller cached view to satisfy the request, as the engine's fit_cached
     // will upscale it with the 1% tolerance.
     if !interacting && app.ui.settings.preview_limit != 0 {
+        // the explicit size is the requested source edge: a cached view must reach it, not only
+        // cover the drawn size
+        let edge = job.request.max_w.max(job.request.max_h);
+        job = job.with_source_edge(edge);
         reject_undersized_cached_view(&mut job);
     }
     job
@@ -1629,6 +1633,31 @@ mod tests {
         assert!(job.cached_view().is_some(), "the warmed 3840 view cache is present before the request");
         let job = loupe_request_job(&app, job, false, [1920, 1920]);
         assert!(job.cached_view().is_some(), "a warmed view cache at the explicit Preview size is reused at rest");
+    }
+
+    /// The loupe at rest with an explicit 3840 px Preview size, drawn at 1920 px, on a view cache
+    /// warmed at 2560 px: the warmed view covers the drawn size, but it is not reused for the
+    /// request; the higher-resolution input is rendered instead.
+    #[test]
+    fn explicit_preview_limit_renders_past_a_smaller_warmed_view() {
+        use super::loupe_request_job;
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        // not the Develop panels, where the view cache is dropped anyway
+        app.ui.right = crate::state::RightPanel::None;
+        app.ui.settings.preview_limit = 3840;
+        let id = app.session.active().unwrap();
+        app.session.execute("library.buildPreviews", &serde_json::json!({"ids": [id.0], "edge": 2560, "wait": true})).unwrap();
+        let job = app.session.loupe_job(id, 3840, 3840, true).unwrap();
+        let warmed = job.clone().with_display_fit(1920, 1920).cached_view().expect("the warmed view covers the drawn size");
+        assert_eq!(warmed.width.max(warmed.height), 2560, "the view cache was warmed at 2560 px");
+        let job = loupe_request_job(&app, job, false, [1920, 1920]);
+        assert_eq!(job.source_edge, Some(3840), "the explicit Preview size is the requested source edge");
+        assert!(job.cached_view().is_none(), "the 2560 px warmed view is not reused for a 3840 px request");
+        assert_eq!(job.level, lightcraft_engine::SourceLevel::Full, "the input above the preview level is read");
+        let r = job.run();
+        assert!(r.quick.is_none(), "rendered, not taken from the warmed view");
+        let image = r.rendered.unwrap().image;
+        assert_eq!(image.width.max(image.height), 1920, "the render is shrunk to the drawn size");
     }
 
     /// Rejecting an undersized cached view must stop it satisfying the request while keeping the

@@ -22,6 +22,23 @@ fn a_display_fit_shrinks_the_loupe_render_to_the_drawn_size() {
     assert_ne!(a.key, b.key, "the fit is part of the result key");
 }
 
+/// An explicit source edge (the user's Preview size): a cached view that covers the drawn size but
+/// is smaller than that edge is not the render (a 2560 px view for a 3840 px request drawn at
+/// 1920 px); a view that reaches the edge still is.
+#[test]
+fn a_cached_view_below_an_explicit_source_edge_is_not_used() {
+    let mut s = crate::Session::with_demo();
+    let id = s.active().unwrap();
+    let job = s.loupe_job(id, 3840, 3840, true).unwrap().with_display_fit(1920, 1920);
+    let (cache, key) = job.view_cache.clone().expect("the loupe keeps its view");
+    assert!(cache.put_at(job.cache_generation, key, Arc::new(Rgba8::from_fn(2560, 1707, |_, _| [128, 128, 128, 255]))));
+    assert!(job.cached_view().is_some(), "without an explicit edge, covering the display fit is enough");
+    let explicit = job.clone().with_source_edge(3840);
+    assert!(explicit.cached_view().is_none(), "a 2560 px view must not satisfy an explicit 3840 px edge through the display fit");
+    assert!(cache.put_at(job.cache_generation, key, Arc::new(Rgba8::from_fn(3840, 2560, |_, _| [128, 128, 128, 255]))));
+    assert!(explicit.cached_view().is_some(), "a view that reaches the explicit edge is reused");
+}
+
 #[test]
 fn renders_know_the_original_size_whichever_level_they_come_from() {
     // issue #960: noise reduction works in the original's pixels, so a grid cell drawn from the

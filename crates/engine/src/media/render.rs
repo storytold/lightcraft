@@ -45,6 +45,10 @@ pub struct RenderJob {
     /// to a 64 px step) and the window would otherwise shrink the texture with 2-tap bilinear sampling, which blurs fine detail at
     /// small ratios and aliases it at large ones. The caches keep the full render.
     pub display_fit: Option<(usize, usize)>,
+    /// The source edge asked for explicitly (the user's Preview size), in pixels: a cached view
+    /// serves the job only when its long edge reaches it, not merely because it covers the
+    /// display fit ([`Self::with_source_edge`]).
+    pub source_edge: Option<usize>,
 }
 
 /// `img` shrunk to fit `max_w × max_h` with a Lanczos filter (see [`RenderJob::display_fit`]).
@@ -100,6 +104,13 @@ impl RenderJob {
     pub fn with_display_fit(mut self, w: usize, h: usize) -> Self {
         self.display_fit = Some((w, h));
         self.key ^= ((w as u64) << 32 | h as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self
+    }
+
+    /// Ask for a render whose long edge is `edge` pixels explicitly (see [`Self::source_edge`]): a
+    /// cached view smaller than that is not used through the display fit.
+    pub fn with_source_edge(mut self, edge: usize) -> Self {
+        self.source_edge = Some(edge);
         self
     }
 
@@ -243,7 +254,7 @@ impl RenderJob {
 
     /// The view render kept for this job's photo and settings ([`Self::view_cache`]), fitted to the
     /// size asked for, when it is at least that big, or unchanged when it covers the job's display
-    /// fit (else `None`: render). Only for what the cached
+    /// fit and reaches its [`Self::source_edge`] if one is set (else `None`: render). Only for what the cached
     /// view is: a full-quality, 8-bit, whole-frame SDR render (the cache holds sRGB; a display
     /// profile is applied to it like to any cached picture, [`crate::display::present`]).
     pub fn cached_view(&self) -> Option<Rgba8> {
@@ -259,11 +270,13 @@ impl RenderJob {
         let img = cache.get_at(self.cache_generation, *key)?;
         fit_cached(&img, self.request.max_w, self.request.max_h).or_else(|| {
             // the loupe at rest asks for at least the preview level and shows the render shrunk to
-            // the drawn size (the display fit): a cached view that covers the drawn size is enough
+            // the drawn size (the display fit): a cached view that covers the drawn size is enough,
+            // unless a source edge was asked for explicitly: then the view must reach that edge
             let (fw, fh) = self.display_fit?;
             let (w, h) = (img.width, img.height);
             let s = (fw as f64 / w.max(1) as f64).min(fh as f64 / h.max(1) as f64);
-            (w > 0 && h > 0 && fw > 0 && fh > 0 && s <= 1.0 + VIEW_REUSE_SLACK).then(|| Arc::unwrap_or_clone(img))
+            let edge_met = self.source_edge.is_none_or(|edge| edge as f64 / w.max(h).max(1) as f64 <= 1.0 + VIEW_REUSE_SLACK);
+            (w > 0 && h > 0 && fw > 0 && fh > 0 && s <= 1.0 + VIEW_REUSE_SLACK && edge_met).then(|| Arc::unwrap_or_clone(img))
         })
     }
 
