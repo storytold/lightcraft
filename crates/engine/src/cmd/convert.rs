@@ -88,7 +88,10 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                 let file_name = Path::new(&out).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 let file_size = match std::fs::metadata(&out) {
                     Ok(metadata) => metadata.len(),
-                    Err(error) => return Err(bad(C, format!("{out}: could not read converted file size ({error})"))),
+                    Err(error) => {
+                        skipped.push(json!([id.0, format!("{out}: could not read converted file size ({error})")]));
+                        continue;
+                    }
                 };
                 // virtual copies of this photo follow it to the DNG
                 for c in s.catalog.photos().filter(|c| c.copy_of == Some(id)) {
