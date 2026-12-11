@@ -90,8 +90,9 @@ pub type Result<T> = std::result::Result<T, CatalogError>;
 pub const HISTORY_LIMIT: usize = 200;
 
 /// The label of the History step a photo's first edit adds at the bottom of its History: the photo as it was before
-/// any edit, to go back to (#4203). Trimming to [`HISTORY_LIMIT`] keeps it and drops the oldest edits after it. No
-/// ordinary edit carries this label (the engine refuses it as a caller's label), so History can tell the step by it.
+/// any edit, to go back to (#4203). Trimming to [`HISTORY_LIMIT`] keeps it and drops the oldest edits after it. The
+/// engine refuses this label for an edit, so History can tell the step by it; only a journal from an older version
+/// can still hold an edit labelled this way, which [`Op::PushHistory`] replays as an ordinary step.
 pub const IMPORT_STEP: &str = "Import";
 
 /// The History steps to drop so that `history` keeps [`HISTORY_LIMIT`]: the oldest, except an [`IMPORT_STEP`] at the
@@ -1099,9 +1100,13 @@ impl Catalog {
             }
             Op::PushHistory { id, mut step } => {
                 let p = self.photo_mut(id)?;
-                // only an empty History takes an Import step: a batch naming one photo twice prepares both edits
-                // from the same empty History, and the second Import step would hold a state the photo no longer had
-                if step.label == IMPORT_STEP && !p.history.is_empty() {
+                // a batch naming one photo twice prepares both edits from the same empty History, so its second
+                // Import step repeats the first one, and would hold a state the photo no longer had: skip it. Any
+                // other step is kept, such as an edit an older version let a caller label Import, replayed from
+                // its journal onto a History that has no such Import step
+                let repeats_import = step.label == IMPORT_STEP
+                    && p.history.first().is_some_and(|first| first.label == IMPORT_STEP && *first.settings == *step.settings);
+                if repeats_import {
                     return Ok(Op::SetHistory { id, history: p.history.clone() });
                 }
                 shared::Anchor::new(p.develop.clone()).step(&mut step);

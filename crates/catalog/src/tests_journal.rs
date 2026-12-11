@@ -323,6 +323,46 @@ fn trimming_keeps_the_import_step_and_moves_the_cursor_past_it() {
     assert_eq!(label, kept_label, "a cursor on a kept step stays on it");
 }
 
+/// An older version let a caller label an edit Import. Its journal still replays that edit onto a photo that already
+/// has History as an ordinary step: listed, with the steps after the cursor dropped and the cursor back at the newest
+/// step (#4203).
+#[test]
+fn an_old_import_labelled_edit_replays_onto_existing_history() {
+    let m = MemStore::new();
+    let (mut j, mut c, _) = open(&m);
+    let id = c.alloc_photo_id();
+    let exposure = |ev: f64| {
+        let mut d = DevelopSettings::default();
+        d.light.exposure = ev;
+        Arc::new(d)
+    };
+    let edit = |label: &str, ev: f64| {
+        let settings = exposure(ev);
+        Op::Batch {
+            ops: vec![
+                Op::SetDevelop { id, settings: settings.clone(), label: label.into(), edited: None },
+                Op::PushHistory { id, step: HistoryStep { label: label.into(), settings } },
+            ],
+        }
+    };
+    // what an older version logged; nothing here is applied live, so the reopen below replays all of it
+    j.append(&[
+        Op::AddPhoto { photo: Box::new(Photo::new(id, Source::Demo { scene: 1 }, "a", "JPEG", 1, 1, "t")) },
+        edit("Exposure", 0.5),
+        edit("Exposure", 1.0),
+        Op::SetHistoryCursor { id, cursor: Some(0) },
+        edit(IMPORT_STEP, 1.5),
+    ])
+    .unwrap();
+    drop(j);
+    let (_, c, _) = open(&m);
+    let p = c.photo(id).unwrap();
+    let steps: Vec<(&str, f64)> = p.history.iter().map(|s| (s.label.as_str(), s.settings.light.exposure)).collect();
+    assert_eq!(steps, [("Exposure", 0.5), (IMPORT_STEP, 1.5)], "the edit is listed after the step the cursor was on");
+    assert_eq!(p.history_cursor, None, "the cursor is back at the newest step");
+    assert_eq!(p.develop.light.exposure, 1.5);
+}
+
 #[test]
 fn fs_store_roundtrip() {
     let dir = std::env::temp_dir().join(format!("lc-journal-{}", std::process::id()));
