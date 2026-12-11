@@ -280,7 +280,7 @@ pub(super) fn space_rows(
     for space in crate::state::SCOPE_SPACES {
         let shown = MenuItem::new(crate::i18n::tr(space.label()).to_owned())
             .id_salt((setting, space.id()))
-            .entry_checked(current == space)
+            .radio_mark(current == space)
             .keep_open(true)
             .show(ui);
         if live {
