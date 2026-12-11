@@ -960,6 +960,15 @@ fn at_text_defaults(p: &Photo) -> Result<lightcraft_develop::DevelopSettings, St
     lightcraft_develop::DevelopSettings::from_json(&out).map_err(|e| e.to_string())
 }
 
+/// Set `p`'s settings a catalog's develop text can carry to the camera's defaults ([`at_text_defaults`]);
+/// should that fail, `p` is left as it is and `warnings` says so for catalog image `source_id`.
+fn start_at_text_defaults(p: &mut Photo, source_id: i64, warnings: &mut Vec<String>) {
+    match at_text_defaults(p) {
+        Ok(develop) => p.develop = Arc::new(develop),
+        Err(e) => warnings.push(format!("image {source_id} settings: {e}")),
+    }
+}
+
 /// Lightroom's `Adobe_images.orientation`: where the stored image's top-left and top-right corners
 /// land in the displayed photo, naming the displayed corners A, B, C, D clockwise from the top left
 /// (`AB` upright, `BC` a quarter turn clockwise, `DA` a quarter turn counter-clockwise, `BA` mirrored).
@@ -1669,10 +1678,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 // default, not at what the record had or the catalog's XMP (older than the text, and
                 // merged above) said. The XMP still gives what the text can't (spots, LightCraft's
                 // own settings), and the record keeps the rest (its rotation, process version).
-                match at_text_defaults(&p) {
-                    Ok(develop) => p.develop = Arc::new(develop),
-                    Err(e) => warnings.push(format!("image {} settings: {e}", src.source_id)),
-                }
+                start_at_text_defaults(&mut p, src.source_id, &mut warnings);
                 let (partial, unknown) = mapped(
                     settings,
                     crate::crs::Target::for_photo(&p),
