@@ -449,6 +449,45 @@ fn a_failed_thumbnail_is_not_asked_again_at_another_size() {
     assert!(app.renderer.is_pending(Slot::Thumb(id)), "asked again once its photo changed");
 }
 
+/// A failure that stands at every size must not outlive the missing file: when its drive comes
+/// back (found back, with no library change), the photo is asked for again at another size.
+#[test]
+fn a_missing_file_found_back_is_asked_again_at_another_size() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (mut app, work, ctx) = fixture();
+    let here = Arc::new(AtomicBool::new(false));
+    let probe = {
+        let h = here.clone();
+        move || -> lightcraft_engine::availability::ExistsProbe {
+            let h = h.clone();
+            Arc::new(move |_| h.load(Ordering::SeqCst))
+        }
+    };
+    app.session.media.availability.set_probe(probe());
+    let id = PhotoId(1);
+    for size in [256, 512] {
+        crate::panels::grid::request_thumb(&mut app, id, size, 10);
+        let job = work.borrow_mut().jobs.pop();
+        if let Some((slot, job)) = job {
+            let mut result = job.run();
+            result.rendered = Err("No such file or directory (os error 2)".into());
+            finish(&mut app, &work, &ctx, slot, result);
+        }
+    }
+    assert!(app.renderer.thumb_failure(id).is_some());
+    // another file found gone or back: this one is still missing, so its failure stands
+    app.session.media.availability.set_probe(probe());
+    app.renderer.poll(&ctx, &mut app.session);
+    crate::panels::grid::request_thumb(&mut app, id, 512, 10);
+    assert!(!app.renderer.is_pending(Slot::Thumb(id)), "still missing: not asked again");
+    // its drive is back
+    here.store(true, Ordering::SeqCst);
+    app.session.media.availability.set_probe(probe());
+    app.renderer.poll(&ctx, &mut app.session);
+    crate::panels::grid::request_thumb(&mut app, id, 512, 10);
+    assert!(app.renderer.is_pending(Slot::Thumb(id)), "found back: asked again");
+}
+
 /// Compare asks for its tiles' thumbnails at 256 px, outside `grid::request_thumb`, while the
 /// filmstrip under it asks at 512 px on a 2x display, first in the frame. Compare's request
 /// replaces the filmstrip's, so the failure that comes back is Compare's: it must stand for the

@@ -506,6 +506,11 @@ pub struct Renderer {
     /// The catalog revision seen at the last poll: a failure is retried once the catalog changes
     /// its photo (a relinked or re-imported file), see [`Self::follow_catalog`].
     catalog_rev: u64,
+    /// The availability's `gone_generation` seen at the last poll: a file found gone or back.
+    files_generation: u64,
+    /// The failed photos whose files were known missing: when such a file is found back, its
+    /// failures are dropped, see [`Self::follow_catalog`].
+    missing_failed: std::collections::HashSet<PhotoId>,
     /// Prefetch slot → key of the last job submitted (each runs once).
     prefetched: HashMap<Slot, u64>,
     /// Variant key → frame it was last asked for (LRU of [`Slot::Variant`] textures).
@@ -655,6 +660,8 @@ impl Renderer {
             quick_edge: HashMap::new(),
             failed: HashMap::new(),
             catalog_rev: 0,
+            files_generation: 0,
+            missing_failed: std::collections::HashSet::new(),
             prefetched: HashMap::new(),
             variant_used: HashMap::new(),
             variant_want: 0,
@@ -1447,15 +1454,18 @@ impl Renderer {
     /// A quick thumbnail's online-only failure that goes stale here is asked for again (its
     /// `quick_tried` mark is dropped), as the full-size slots are by `request_needed`.
     /// A file `files` knows to be missing (its drive unplugged) is still tried at every change, so
-    /// its photo comes back with the drive, as before.
+    /// its photo comes back with the drive, as before. A missing file found back with no library
+    /// change has its failures dropped, so it is tried again at every size; while it stays missing
+    /// they stand, and other files' failures stand whatever is found gone or back.
     fn follow_catalog(&mut self, catalog: &lightcraft_catalog::Catalog, files: &lightcraft_engine::availability::Availability) {
+        self.follow_files(catalog, files);
         let rev = catalog.revision;
         if rev == self.catalog_rev {
             return;
         }
         let old = self.catalog_rev;
         let touched = catalog.touched_since(old);
-        let missing = |id| matches!(catalog.photo(id).map(|p| &p.source), Some(lightcraft_catalog::Source::File { path }) if files.is_offline(path));
+        let missing = |id| photo_file_missing(catalog, files, id);
         let mut retry = Vec::new();
         for (slot, f) in self.failed.iter_mut() {
             if f.2 != old {
@@ -1473,6 +1483,30 @@ impl Renderer {
             }
         }
         self.catalog_rev = rev;
+    }
+
+    /// Drop the failures of photos whose files were known missing and are now found back.
+    fn follow_files(&mut self, catalog: &lightcraft_catalog::Catalog, files: &lightcraft_engine::availability::Availability) {
+        let generation = files.gone_generation();
+        if generation == self.files_generation {
+            return;
+        }
+        self.files_generation = generation;
+        let was = std::mem::take(&mut self.missing_failed);
+        let mut back = Vec::new();
+        for (slot, f) in &self.failed {
+            if photo_file_missing(catalog, files, f.3) {
+                self.missing_failed.insert(f.3);
+            } else if was.contains(&f.3) {
+                back.push(*slot);
+            }
+        }
+        for slot in back {
+            self.failed.remove(&slot);
+            if !self.pending.contains_key(&slot) {
+                self.quick_tried.remove(&slot);
+            }
+        }
     }
 
     /// The slots with a render pending (diagnostics: `ui.inspect`).
@@ -1932,6 +1966,10 @@ impl Renderer {
                         if let Slot::Thumb(id) = slot {
                             self.failed.remove(&Slot::ThumbQuick(id));
                         }
+                        // (a file already known missing: its failures are dropped when it is found back)
+                        if photo_file_missing(&session.catalog, &session.media.availability, r.photo) {
+                            self.missing_failed.insert(r.photo);
+                        }
                         self.failed.insert(slot, (r.key, e, self.catalog_rev, r.photo));
                     } else {
                         // (a prefetch only prepares: its failure is no warning, but the trace says how it ended)
@@ -2306,6 +2344,11 @@ impl Renderer {
 /// module, or a test is looking.
 fn logs_decisions() -> bool {
     cfg!(test) || log::log_enabled!(log::Level::Debug)
+}
+
+/// Whether `id`'s file is known to be missing (its drive unplugged): unknown counts as there.
+fn photo_file_missing(catalog: &lightcraft_catalog::Catalog, files: &lightcraft_engine::availability::Availability, id: PhotoId) -> bool {
+    matches!(catalog.photo(id).map(|p| &p.source), Some(lightcraft_catalog::Source::File { path }) if files.is_offline(path))
 }
 
 /// How the log names a render: its slot, its photo and that photo's source, for every
