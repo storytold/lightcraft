@@ -157,6 +157,7 @@ fn dragging_in_the_dimmed_area_draws_a_new_box() {
     let b = rect(&h);
     assert!((b.x0 - 0.75).abs() < 1e-3 && (b.x1 - 0.9).abs() < 1e-3, "drawn from the press point: {b:?}");
     assert!((b.y0 - 0.7).abs() < 1e-3 && (b.y1 - 0.9).abs() < 1e-3, "and to the release point");
+    assert!(has(&h, "cropSizeReadout"), "the size shows by the pointer while the new box is drawn");
 }
 
 /// A new box drawn while the photo is turned still lands under the pointer: the Lightroom pointer
@@ -429,4 +430,69 @@ fn before_wipes_turn_with_the_photo_and_guided_upright_uses_an_unturned_image() 
     h.settle(SETTLE);
     let edge = mesh_top_edge(&h, Slot::Main, h.app.canvas_rect.expect("canvas"));
     assert!(edge.y.abs() < 1.0, "the guide and photo share the upright coordinate system");
+}
+
+/// A pan begun on one photo does not follow the user to the next: switching photos mid-drag drops
+/// the gesture and the offset, and the release changes nothing on the new photo.
+#[test]
+fn a_pan_left_open_by_switching_photos_does_not_touch_the_next_photo() {
+    let mut h = crop_tool_lr();
+    let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.25, 0.25, 0.75, 0.75]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let first = h.app.session.active().expect("a photo");
+    let r = h.request(
+        "ui.pointer",
+        json!({"events": [{"kind": "down", "x": 0.5, "y": 0.5}, {"kind": "drag", "x": 0.55, "y": 0.5}, {"kind": "drag", "x": 0.6, "y": 0.5}]}),
+        T,
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_ne!(rect(&h), lightcraft_geom::Rect::new(0.25, 0.25, 0.75, 0.75), "the pan moved the first photo's crop");
+    let r = h.request("engine.execute", json!({"command": "library.next"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let second = h.app.session.active().expect("a photo");
+    assert_ne!(first, second, "stepped to the next photo");
+    let second_rect = rect(&h);
+    let r = h.request("ui.pointer", json!({"events": [{"kind": "drag", "x": 0.7, "y": 0.5}, {"kind": "up", "x": 0.7, "y": 0.5}]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(rect(&h), second_rect, "the old drag did not move the next photo's crop");
+    assert_eq!(h.app.ui.crop_pan_norm, [0.0; 2], "and left no pan on it");
+}
+
+/// A crop drag cut short by switching to Guided Upright (which draws no crop view) still ends as an
+/// undo step of its own once the button is up: the drag is not left as an open preview.
+#[test]
+fn a_crop_drag_cut_short_by_guided_upright_is_one_undo_step() {
+    let mut h = crop_tool_lr();
+    let start = lightcraft_geom::Rect::new(0.25, 0.25, 0.75, 0.75);
+    let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.25, 0.25, 0.75, 0.75]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let r = h.request(
+        "ui.pointer",
+        json!({"events": [{"kind": "down", "x": 0.5, "y": 0.5}, {"kind": "drag", "x": 0.55, "y": 0.5}, {"kind": "drag", "x": 0.6, "y": 0.5}]}),
+        T,
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let panned = rect(&h);
+    assert_ne!(panned, start, "the pan moved the crop");
+    let r = h.request("engine.execute", json!({"command": "tool.guidedUpright"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("ui.pointer", json!({"events": [{"kind": "up", "x": 0.6, "y": 0.5}]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let r = h.request("engine.execute", json!({"command": "panel.crop"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(h.app.gesture.is_none(), "no stale crop gesture");
+    assert!(h.app.session.interaction.is_none(), "the drag is not left open");
+    assert_eq!(rect(&h), panned, "the pan stays applied");
+    let r = h.request("engine.execute", json!({"command": "edit.undo"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(rect(&h), start, "one undo takes the whole pan back");
 }

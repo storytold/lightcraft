@@ -19,6 +19,7 @@ pub(super) fn crop_overlay(
     d: &DevelopSettings,
     id: PhotoId,
 ) {
+    end_stale_crop_gesture(app, ui, resp);
     // the selected guide belongs to this photo and to the Guided Upright tool, and to a guide
     // that still exists (a Delete after the last one leaves the selection behind)
     if app.ui.tool != "guidedUpright" || app.ui.selected_guide.is_some_and(|(photo, i)| photo != id.0 || i >= d.geometry.guides.len()) {
@@ -184,18 +185,6 @@ impl CropView<'_> {
         self.resp.hover_pos().or_else(|| if self.rotating() { self.ui.input(|i| i.pointer.latest_pos()) } else { None })
     }
 
-    /// A crop drag cut short (the tool closed before the release) leaves its gesture behind: with no
-    /// button held it is over.
-    fn expire(&mut self) {
-        let stale = matches!(
-            self.app.gesture,
-            Some(Gesture::CropRotate { .. } | Gesture::CropHandle { .. } | Gesture::CropPan { .. } | Gesture::CropNewBox { .. })
-        );
-        if stale && !self.resp.drag_stopped() && !self.ui.input(|i| i.pointer.any_down()) {
-            self.app.gesture = None;
-        }
-    }
-
     /// The cursor at `q`: a resize on a handle, a move inside the box, a crosshair for a new box
     /// (Lightroom style), else the rotate glyph (which no system cursor shows, so it is drawn).
     fn set_cursor(&mut self, q: Pos2) {
@@ -323,7 +312,7 @@ impl CropView<'_> {
             Some(Gesture::CropRotate { start_angle, a0 }) => {
                 let c = self.map.screen(Point::new(0.5, 0.5)) + self.pan;
                 let a = (q - c).angle();
-                let delta = (a - a0).to_degrees() as f64;
+                let delta = shortest_arc(a - a0).to_degrees() as f64;
                 let delta = display_angle(delta, self.frame.flip_h, self.frame.flip_v);
                 let ang = (start_angle + delta).clamp(-45.0, 45.0);
                 let shown = (ang * 100.0).round() / 100.0;
@@ -360,7 +349,6 @@ impl CropView<'_> {
 
     /// The pointer pass: the cursor, the press that starts a gesture, its drag, and the release.
     fn interact(&mut self) {
-        self.expire();
         let rotating = self.rotating();
         // with ⌘ held a drag draws a level line (the straighten crosshair, set above), not a rotation
         let straightening = !rotating && self.ui.input(|i| i.modifiers.command);
@@ -386,7 +374,7 @@ impl CropView<'_> {
             shown_angle = angle;
         }
         self.stop();
-        if let Some(Gesture::CropHandle { handle: 0..=7, .. }) = self.app.gesture
+        if matches!(self.app.gesture, Some(Gesture::CropHandle { handle: 0..=7, .. } | Gesture::CropNewBox { .. }))
             && let Some(at) = self.resp.interact_pointer_pos().or_else(|| self.ui.input(|i| i.pointer.latest_pos()))
             && let Some(text) = crop_size_text(self.app, self.id)
         {
@@ -397,6 +385,26 @@ impl CropView<'_> {
             angle_readout(self.ui, at, shown_angle, self.resp.rect);
         }
     }
+}
+
+/// A crop drag cut short (the tool switched before the release, Guided Upright included) leaves its
+/// gesture behind: with no button held it is over. It ends like a release, so the drag becomes its
+/// own undo step instead of staying an open preview.
+fn end_stale_crop_gesture(app: &mut LightcraftApp, ui: &egui::Ui, resp: &egui::Response) {
+    let stale =
+        matches!(app.gesture, Some(Gesture::CropRotate { .. } | Gesture::CropHandle { .. } | Gesture::CropPan { .. } | Gesture::CropNewBox { .. }));
+    if stale && !resp.drag_stopped() && !ui.input(|i| i.pointer.any_down()) {
+        app.gesture = None;
+        let _ = app.run("develop.endInteraction", json!({}));
+    }
+}
+
+/// The signed shortest arc (radians, in (-pi, pi]) that turns direction `a0` into `a`: the pointer
+/// crossing the back of the dial is a small step, not a near full turn.
+fn shortest_arc(d: f32) -> f32 {
+    let tau = std::f32::consts::TAU;
+    let r = d.rem_euclid(tau);
+    if r > std::f32::consts::PI { r - tau } else { r }
 }
 
 /// The cursor for a handle: 0..3 corners, 4..7 edges, 8 the whole box.
@@ -944,5 +952,23 @@ fn straighten_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::R
         if !held {
             app.ui.tool.clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shortest_arc;
+    use std::f32::consts::PI;
+
+    /// The pointer crossing the back of the dial is a small step of the right sign.
+    #[test]
+    fn crossing_the_back_of_the_dial_is_a_small_step() {
+        let from = PI - 0.05;
+        let to = -PI + 0.05;
+        let d = shortest_arc(to - from);
+        assert!(d > 0.0 && d < 0.2, "{d}");
+        let d = shortest_arc(from - to);
+        assert!(d < 0.0 && d > -0.2, "{d}");
+        assert!(shortest_arc(0.1).abs() < 0.2);
     }
 }

@@ -328,19 +328,16 @@ fn clip_half_plane(poly: &[Vec2], n: Vec2, b: f64) -> Vec<Vec2> {
 /// width/height ratio in pixels, if any. The sides never go below [`MIN_CROP_FRACTION`] and the
 /// result stays inside the rotated image, shrunk about the anchor when it would run past the
 /// edge. On an axis where the edge leaves no room for the minimum frame, the box turns round
-/// there at the minimum size instead of resetting to the whole photo. Hostile input falls back
-/// to the largest crop of that aspect at that angle.
-pub fn crop_box(anchor: Point, pointer: Point, angle: f64, w: f64, h: f64, aspect: Option<f64>) -> CropGeometry {
+/// there at the minimum size instead of resetting to the whole photo. `None` when hostile input or
+/// the turned photo's edge leaves no box of the minimum size at the anchor.
+pub fn crop_box(anchor: Point, pointer: Point, angle: f64, w: f64, h: f64, aspect: Option<f64>) -> Option<CropGeometry> {
     let sane = |v: f64| v.is_finite();
     let bad = ![anchor.x, anchor.y, pointer.x, pointer.y, w, h, angle].iter().copied().all(sane)
         || w <= 0.0
         || h <= 0.0
         || aspect.is_some_and(|a| !(a.is_finite() && a > 0.0));
     if bad {
-        if sane(w) && sane(h) && w > 0.0 && h > 0.0 {
-            return crate::crop_fit_angle(w, h, if angle.is_finite() { angle } else { 0.0 }, aspect.filter(|a| a.is_finite() && *a > 0.0));
-        }
-        return CropGeometry::default();
+        return None;
     }
     // Ratios beyond 20:1 make even the minimum frame larger than the image; treat them as 20:1.
     let aspect = aspect.map(|a| a.clamp(1.0 / MAX_RATIO, MAX_RATIO));
@@ -374,7 +371,7 @@ pub fn crop_box(anchor: Point, pointer: Point, angle: f64, w: f64, h: f64, aspec
     };
     // the anchor itself off the turned photo leaves nothing to grow towards
     if !feasible((sx, sy, nw, nh), 0.0) {
-        return crate::crop_fit_angle(w, h, angle, aspect);
+        return None;
     }
     let (min_w, min_h) = match aspect {
         Some(a) => (min_side.max(min_side * a), min_side.max(min_side / a)),
@@ -388,16 +385,31 @@ pub fn crop_box(anchor: Point, pointer: Point, angle: f64, w: f64, h: f64, aspec
     let candidates = [(sx, sy, nw, nh), (-sx, sy, fw, fh), (sx, -sy, gw, gh), (-sx, -sy, min_w, min_h)];
     for (i, c) in candidates.into_iter().enumerate() {
         if i == 0 && feasible(c, 1.0) {
-            return CropGeometry { rect: at(c, 1.0).scale(1.0 / w, 1.0 / h), angle };
+            return Some(CropGeometry { rect: at(c, 1.0).scale(1.0 / w, 1.0 / h), angle });
         }
         let floor = (min_w / c.2).max(min_h / c.3).min(1.0);
         let t = bisect(0.0, 1.0, |t| feasible(c, t));
         if t >= floor {
-            return CropGeometry { rect: at(c, t).scale(1.0 / w, 1.0 / h), angle };
+            return Some(CropGeometry { rect: at(c, t).scale(1.0 / w, 1.0 / h), angle });
+        }
+        // a side the shrink pushed under the minimum stays at the minimum; the other shrinks only
+        // as far as the edge needs
+        if aspect.is_none() && feasible((c.0, c.1, min_w, min_h), 1.0) {
+            let (hold_w, hold_h) = (c.2 * t < min_w, c.3 * t < min_h);
+            let rect = if hold_w {
+                let s = bisect(0.0, 1.0, |s| feasible((c.0, c.1, min_w, min_h + (c.3 - min_h) * s), 1.0));
+                at((c.0, c.1, min_w, min_h + (c.3 - min_h) * s), 1.0)
+            } else if hold_h {
+                let s = bisect(0.0, 1.0, |s| feasible((c.0, c.1, min_w + (c.2 - min_w) * s, min_h), 1.0));
+                at((c.0, c.1, min_w + (c.2 - min_w) * s, min_h), 1.0)
+            } else {
+                continue;
+            };
+            return Some(CropGeometry { rect: rect.scale(1.0 / w, 1.0 / h), angle });
         }
     }
-    // no direction has room for the minimum frame: never return a degenerate box
-    crate::crop_fit_angle(w, h, angle, aspect)
+    // no direction has room for the minimum frame
+    None
 }
 
 /// Which sides a handle moves: (left, right, top, bottom).

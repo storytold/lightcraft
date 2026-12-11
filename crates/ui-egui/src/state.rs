@@ -197,10 +197,11 @@ pub struct UiState {
     /// The crop rect the surviving pan was last valid for.
     #[serde(skip)]
     pub crop_pan_rect: Option<lightcraft_geom::Rect>,
-    /// Which photo the surviving pan (see `crop_pan`) belongs to: it is cleared when the active
-    /// photo changes, so the next photo is not drawn with the previous one's offset.
+    /// Which photo the surviving pan (see `crop_pan`) belongs to, as the library's generation and
+    /// the photo's id (ids are per catalog): it is cleared when either changes, so the next photo
+    /// is not drawn with the previous one's offset.
     #[serde(skip)]
-    pub crop_pan_photo: Option<u64>,
+    pub crop_pan_photo: Option<(u64, u64)>,
     pub view: ViewMode,
     pub left_panel: bool,
     pub right: RightPanel,

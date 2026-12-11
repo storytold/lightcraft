@@ -937,7 +937,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Draw Crop Box",
             [],
             None,
-            "{from: [x,y], to: [x,y] (normalized, straightened frame), keepRatio?: bool (default false)} — draws a new crop box from the press point (its corner stays put) to the pointer, honouring the aspect lock; stops at the image edge and never goes below the minimum frame",
+            "{from: [x,y], to: [x,y] (normalized, straightened frame), keepRatio?: bool (default false)} — draws a new crop box from the press point (its corner stays put) to the pointer, honouring the aspect lock; stops at the image edge and never goes below the minimum frame; an error (crop unchanged) when no such frame fits at `from`, e.g. off the turned photo",
             has_active,
             |s, p| {
                 let id = active(s, "crop.box")?;
@@ -956,7 +956,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     // one gesture without touching the lock
                     let ratio =
                         (d.crop.aspect.is_some() || keep_ratio).then(|| d.crop.geometry.rect_px(w, h).aspect()).filter(|a| a.is_finite() && *a > 0.0);
-                    d.crop.geometry = crop_box(from, to, angle, w, h, ratio);
+                    d.crop.geometry = crop_box(from, to, angle, w, h, ratio)
+                        .ok_or_else(|| bad("crop.box", "no crop box of the minimum size fits at `from`; the crop is unchanged"))?;
                     Ok(())
                 })
             }

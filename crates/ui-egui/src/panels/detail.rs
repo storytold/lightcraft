@@ -361,8 +361,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
     }
     // a wipe shows the Before whole-frame render on its side of the line…
-    let line = crate::region::wipe_line(img_rect, canvas);
-    draw_wipe_before(app, &p, id, ppp, [img_rect, canvas], turn);
+    // (a turned or panned photo is cut where it is seen, not where it would sit unturned)
+    let wipe_img = turned_bounds(img_rect, turn);
+    let line = crate::region::wipe_line(wipe_img, canvas);
+    draw_wipe_before(app, &p, id, ppp, [img_rect, canvas, wipe_img], turn);
     let camera_full_drawn = camera_full && draw_camera_full(app, &p, id, img_rect, display_aspect, window_cover(&windows));
     // …and the window renders go over the whole-frame ones, all of them, where they belong in the
     // frame (clipped to their pane, or their side of the line).
@@ -381,7 +383,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         register(ui, "canvas:beforeLabel", bg);
     }
     // the line of a wipe over both
-    draw_wipe_line(app.ui.before_after, &p, img_rect, line);
+    draw_wipe_line(app.ui.before_after, &p, wipe_img, line);
     let over = OverPhoto { photo: &photo, d: &d, map: &map, canvas, img_rect, fullscreen, crop_tool, crop_transformed: transformed };
     photo_overlays(app, ui, &p, &over);
     // Cursor selection must also run on gesture frames, when tool input is suppressed.
@@ -431,20 +433,30 @@ fn announce_photo(app: &LightcraftApp, resp: &egui::Response, photo: &lightcraft
 fn crop_display(app: &mut LightcraftApp, d: &DevelopSettings, map: &CanvasMap, crop_tool: bool, id: PhotoId) -> (bool, egui::Vec2, f64) {
     let lr = crop_tool && app.ui.settings.crop_lightroom() && app.ui.tool != "guidedUpright";
     let angle = crop::display_angle(d.crop.geometry.angle, d.crop.flip_h, d.crop.flip_v);
+    // a pan survives the release but belongs to the photo it was made on: switching photos
+    // (while the crop tool stays open, in either crop style) clears it, so the new photo is not
+    // drawn with the previous one's offset
+    let owner = (app.session.library_generation(), id.0);
+    if app.ui.crop_pan_photo != Some(owner) {
+        app.ui.crop_pan_norm = [0.0; 2];
+        app.ui.crop_pan_rect = None;
+        // a crop gesture begun on the previous photo holds that photo's start rect; the switch
+        // already ended its engine interaction, so only the gesture is dropped
+        if app.ui.crop_pan_photo.is_some()
+            && matches!(
+                &app.gesture,
+                Some(Gesture::CropPan { .. } | Gesture::CropHandle { .. } | Gesture::CropRotate { .. } | Gesture::CropNewBox { .. })
+            )
+        {
+            app.gesture = None;
+        }
+        app.ui.crop_pan_photo = Some(owner);
+    }
     if !lr {
         app.ui.crop_pan = egui::Vec2::ZERO;
         app.ui.crop_pan_norm = [0.0; 2];
         app.ui.crop_pan_rect = None;
-        app.ui.crop_pan_photo = None;
         return (false, egui::Vec2::ZERO, angle);
-    }
-    // a pan survives the release but belongs to the photo it was made on: switching photos
-    // (while the crop tool stays open) clears it, so the new photo is not drawn with the
-    // previous one's offset
-    if app.ui.crop_pan_photo != Some(id.0) {
-        app.ui.crop_pan_norm = [0.0; 2];
-        app.ui.crop_pan_rect = None;
-        app.ui.crop_pan_photo = Some(id.0);
     }
     let rect = d.crop.geometry.rect;
     match &app.gesture {
@@ -540,11 +552,18 @@ fn face_boxes(
 }
 
 /// Draw the Before image with the photo's transform, then clip it at the on-screen divider.
-fn draw_wipe_before(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, [img_rect, canvas]: [Rect; 2], turn: Option<(egui::Vec2, f64)>) {
+fn draw_wipe_before(
+    app: &LightcraftApp,
+    p: &egui::Painter,
+    id: PhotoId,
+    ppp: f32,
+    [img_rect, canvas, wipe_img]: [Rect; 3],
+    turn: Option<(egui::Vec2, f64)>,
+) {
     if matches!(app.ui.before_after, BeforeAfter::Split | BeforeAfter::SplitTopBottom)
         && app.renderer.textures.get(&Slot::Before).is_some_and(|t| t.photo == id)
     {
-        let clip = crate::region::window_clip(app.ui.before_after, true, canvas, canvas, img_rect);
+        let clip = crate::region::window_clip(app.ui.before_after, true, canvas, canvas, wipe_img);
         draw_slot(app, p, id, ppp, &SlotDraw { slot: Slot::Before, r: img_rect, clip, turn });
     }
 }
@@ -1124,6 +1143,20 @@ fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, v: &
     what
 }
 
+/// The box around the photo as it is seen: `r` moved by the pan and turned by the angle (degrees)
+/// about its own centre, as `crop::draw_rotated_image` draws it. `r` itself when it is not turned.
+fn turned_bounds(r: Rect, turn: Option<(egui::Vec2, f64)>) -> Rect {
+    let Some((pan, angle)) = turn else { return r };
+    let r = r.translate(pan);
+    let c = r.center();
+    let xf = Affine::rotate_about(angle.to_radians(), Point::new(f64::from(c.x), f64::from(c.y)));
+    let pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()].map(|q| {
+        let m = xf.apply(Point::new(f64::from(q.x), f64::from(q.y)));
+        pos2(m.x as f32, m.y as f32)
+    });
+    Rect::from_points(&pts)
+}
+
 /// A label on a dark pill.
 fn paint_badge(p: &egui::Painter, bg: Rect, g: std::sync::Arc<egui::Galley>) {
     p.rect_filled(bg, 4.0, Color32::from_black_alpha(160));
@@ -1487,6 +1520,22 @@ pub(crate) fn click_zoom_and_pan(app: &mut LightcraftApp, resp: &egui::Response,
 
 #[cfg(test)]
 mod tests {
+    /// A pan that moves the photo right moves the wipe line with it, and an untransformed view
+    /// keeps its line.
+    #[test]
+    fn the_wipe_line_follows_a_panned_photo() {
+        use super::turned_bounds;
+        use egui::{Rect, pos2, vec2};
+        let img = Rect::from_min_max(pos2(100.0, 50.0), pos2(700.0, 450.0));
+        let canvas = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 500.0));
+        let still = crate::region::wipe_line(img, canvas);
+        assert_eq!(crate::region::wipe_line(turned_bounds(img, None), canvas), still);
+        let panned = crate::region::wipe_line(turned_bounds(img, Some((vec2(50.0, 0.0), 0.0))), canvas);
+        assert!(panned.x > still.x, "{panned:?} vs {still:?}");
+        // turned, the box grows to hold the corners
+        assert!(turned_bounds(img, Some((vec2(0.0, 0.0), 10.0))).contains_rect(img));
+    }
+
     /// The camera JPEG goes only where the window render will: a window of the left half of the
     /// frame covers the left half of the drawn photo, not the strips beside it.
     #[test]

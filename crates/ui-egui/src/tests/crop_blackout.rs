@@ -64,6 +64,27 @@ fn black_share(im: &egui::ColorImage, rect: egui::Rect) -> f64 {
     if total == 0 { 0.0 } else { black as f64 / total as f64 }
 }
 
+/// How much of a small patch at the middle of the photo is white (the native fixture is): the
+/// photo must be drawn there, not just be not black.
+fn white_share(im: &egui::ColorImage, rect: egui::Rect) -> f64 {
+    let rect = egui::Rect::from_center_size(rect.center(), rect.size() * 0.2);
+    let (mut white, mut total) = (0usize, 0usize);
+    let x0 = rect.left().max(0.0).floor() as usize;
+    let y0 = rect.top().max(0.0).floor() as usize;
+    let x1 = (rect.right().min(im.size[0] as f32)).ceil() as usize;
+    let y1 = (rect.bottom().min(im.size[1] as f32)).ceil() as usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let c = im.pixels[y * im.size[0] + x];
+            total += 1;
+            if c.r() > 230 && c.g() > 230 && c.b() > 230 {
+                white += 1;
+            }
+        }
+    }
+    if total == 0 { 0.0 } else { white as f64 / total as f64 }
+}
+
 /// Put the loupe's render in the state a GPU-resident render leaves it in: the picture lives in a
 /// native texture and the egui texture holds a 1 × 1 black placeholder (see `Tex::show_native`).
 fn make_the_render_live_on_the_gpu(h: &mut Headless) {
@@ -100,8 +121,11 @@ fn the_loupe_draws_a_gpu_resident_render_from_its_native_texture() {
         assert_eq!(r["ok"], true, "{r}");
         h.settle(SETTLE);
         draw_the_gpu_resident_render(&mut h);
-        let black = black_share(&h.paint(), photo_area(&h));
+        let im = h.paint();
+        let black = black_share(&im, photo_area(&h));
         assert!(black < 0.5, "lr={lr}: the loupe drew the black placeholder instead of the native texture (black share {black})");
+        let white = white_share(&im, photo_area(&h));
+        assert!(white > 0.5, "lr={lr}: the native texture is not drawn (white share {white})");
     }
 }
 
@@ -121,7 +145,12 @@ fn the_loupe_draws_a_gpu_resident_draft_from_its_native_texture() {
         );
         assert_eq!(r["ok"], true, "{r}");
         draw_the_gpu_resident_render(&mut h);
-        let black = black_share(&h.paint(), photo_area(&h));
+        assert!(h.app.gesture.is_some(), "lr={lr}: the crop drag is live when painting");
+        assert!(h.app.session.interaction.is_some(), "lr={lr}: the drag's interaction is open when painting");
+        let im = h.paint();
+        let black = black_share(&im, photo_area(&h));
         assert!(black < 0.5, "lr={lr}: the loupe drew the black placeholder instead of the native texture while dragging (black share {black})");
+        let white = white_share(&im, photo_area(&h));
+        assert!(white > 0.5, "lr={lr}: the native texture is not drawn while dragging (white share {white})");
     }
 }

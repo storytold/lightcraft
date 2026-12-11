@@ -1195,6 +1195,15 @@ fn crop_box_rejects_bad_points() {
 }
 
 #[test]
+fn crop_box_off_the_turned_photo_is_an_error_and_keeps_the_crop() {
+    let mut s = demo();
+    s.execute("crop.straighten", &json!({"angle": 5.0})).unwrap();
+    let before = active_dev(&s).crop;
+    assert!(s.execute("crop.box", &json!({"from": [-0.5, -0.5], "to": [0.5, 0.5]})).is_err());
+    assert_eq!(before.geometry, active_dev(&s).crop.geometry, "a refused box leaves the crop alone");
+}
+
+#[test]
 fn crop_aspect_rejects_degenerate_custom_ratios() {
     let mut s = demo();
     let before = active_dev(&s).crop;
