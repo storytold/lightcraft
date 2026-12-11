@@ -422,11 +422,23 @@ pub(crate) fn move_all(fs: &dyn MoveFs, moves: &[(String, String)]) -> std::resu
 /// Moves that can't be undone (e.g. the network share went away) are reported, not ignored. Each
 /// file stands to the sidecar of its stem as `shares` says.
 pub(crate) fn move_all_shared(fs: &dyn MoveFs, moves: &[(String, String)], shares: &StemShares) -> std::result::Result<(), BatchMoveError> {
+    move_all_shared_with(fs, moves, shares, &mut |_, _| {})
+}
+
+/// [`move_all_shared`], telling `before(k, move)` before each move (`k` moved so far): progress
+/// for a batch that runs on a worker.
+pub(crate) fn move_all_shared_with(
+    fs: &dyn MoveFs,
+    moves: &[(String, String)],
+    shares: &StemShares,
+    before: &mut dyn FnMut(usize, &(String, String)),
+) -> std::result::Result<(), BatchMoveError> {
     let listed = ListedSources::new(fs, moves);
     let fs: &dyn MoveFs = &listed;
     let share = |a: &str, b: &str| share_of(shares, a, b).unwrap_or_default();
     let mut done: Vec<&(String, String)> = Vec::new();
     for m in moves {
+        before(done.len(), m);
         let Err(e) = move_file_shared(fs, &m.0, &m.1, share(&m.0, &m.1)) else {
             done.push(m);
             continue;

@@ -276,6 +276,8 @@ impl eframe::App for App {
         if let Some(window) = &self.2 {
             self.0.drain_ui_completions(&window.ctx);
         }
+        // a finished move's result is waiting for a frame that won't come: the library follows it now
+        self.0.finish_ready_move();
         // (a size the window was just given is remembered too)
         self.0.ui.window = self.1.window_at_exit(self.0.ui.window);
         if let Err(e) = self.1.save(&self.0) {

@@ -2532,5 +2532,7 @@
   "Export time (HHMM)": "导出时间 (HHMM)",
   "Insert variable": "插入变量",
   "Insert…": "插入…",
-  "none  ({album}, {date}, {hour})": "无  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "无  ({album}, {date}, {hour})",
+  "Moving photos": "正在移动照片",
+  "Moving was stopped by an error (see the log). The library follows the files that had moved; an XMP sidecar may have stayed at the old place.": "移动因出错而停止（见日志）。图库会跟随已移动的文件；XMP 附属文件可能还留在原位置。"
 }

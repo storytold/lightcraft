@@ -232,7 +232,7 @@ fn folder_drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, n:
             let library = app.session.library_generation();
             app.ui.dialog = Some(crate::state::Dialog::MovePhotos { ids, folder: n.path.clone(), name, files: count, dont_ask: false, library });
         } else {
-            move_photos_here(app, ui.ctx(), Some(&ids), &n.path, &name);
+            move_photos_here(app, ui.ctx(), Some(&ids), &n.path);
         }
     }
 }
@@ -260,19 +260,6 @@ fn spring_open(ui: &egui::Ui, n: &FolderNode, open_id: egui::Id, open: &mut bool
         // keep the clock running while the pointer rests
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
     }
-}
-
-/// Move photos (`ids`, else the selection) into the folder `path` on disk (`photo.moveToFolder`).
-/// Photos that leave the view leave the selection, so nothing done next (Delete, an edit) reaches
-/// photos no longer on screen. How many moved, or why none did.
-pub(crate) fn move_photos(app: &mut LightcraftApp, ids: Option<&[u64]>, path: &str) -> Result<u64, String> {
-    let mut params = json!({"folder": path});
-    if let Some(ids) = ids {
-        params["ids"] = json!(ids);
-    }
-    let r = app.run("photo.moveToFolder", params)?;
-    keep_selection_visible(app);
-    Ok(r["moved"].as_u64().unwrap_or(0))
 }
 
 /// After a move: the photos no longer in the view leave the selection, and the active photo
@@ -303,12 +290,16 @@ pub(crate) fn created_text(path: &str, parent: &str) -> String {
     crate::i18n::tr_format!("Created folder “{name}” in “{parent}”", name = name, parent = lightcraft_catalog::folders::folder_label(parent))
 }
 
-/// [`move_photos`], saying how it went in a toast.
-fn move_photos_here(app: &mut LightcraftApp, ctx: &egui::Context, ids: Option<&[u64]>, path: &str, name: &str) {
-    match move_photos(app, ids, path) {
-        Ok(n) => app.toast(ctx, moved_text(n, name)),
-        Err(e) => app.toast(ctx, e),
+/// Move photos (`ids`, else the selection) into the folder `path` on disk, in the background
+/// (`move_task`: a toast says how it went once it ends, and the photos that left the view leave the
+/// selection then); a toast says why when it can't begin.
+fn move_photos_here(app: &mut LightcraftApp, ctx: &egui::Context, ids: Option<&[u64]>, path: &str) {
+    let mut params = json!({"folder": path});
+    if let Some(ids) = ids {
+        params["ids"] = json!(ids);
     }
+    // (a refusal is told in a toast by `start`)
+    let _ = crate::move_task::start(app, ctx, &params);
 }
 
 /// The context menu of a Folders row: a folder's own, a disk's (remove it).
@@ -472,8 +463,7 @@ fn folder_menu_for_library(app: &mut LightcraftApp, ui: &mut egui::Ui, n: &Folde
             .tip(crate::i18n::tr("Moves the files and their XMP sidecars into this folder; never overwrites"))
             .show(ui)
     {
-        let name = crate::destination::folder(&app.caches.folder_tree(&app.session.catalog), path);
-        move_photos_here(app, ui.ctx(), None, path, &name);
+        move_photos_here(app, ui.ctx(), None, path);
     }
     reveal_item(app, ui, path);
     folder_label_menu(app, ui, n);

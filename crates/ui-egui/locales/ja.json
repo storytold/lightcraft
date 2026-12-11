@@ -2532,5 +2532,7 @@
   "Export time (HHMM)": "書き出し時刻 (HHMM)",
   "Insert variable": "変数を挿入",
   "Insert…": "挿入…",
-  "none  ({album}, {date}, {hour})": "なし  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "なし  ({album}, {date}, {hour})",
+  "Moving photos": "写真を移動中",
+  "Moving was stopped by an error (see the log). The library follows the files that had moved; an XMP sidecar may have stayed at the old place.": "エラーのため移動が停止しました（ログを参照）。ライブラリは移動済みのファイルに追従します。XMPサイドカーが元の場所に残っている場合があります。"
 }

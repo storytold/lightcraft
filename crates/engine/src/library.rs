@@ -753,6 +753,9 @@ impl Session {
     /// Nothing is created; a library folder that exists gets its lock taken and released again.
     /// Opening can still fail afterwards (a damaged catalog, a disk going away).
     pub fn check_library(&self, dir: impl AsRef<Path>) -> Result<PathBuf> {
+        // a switch checks first and only then closes this library: a move running in it is
+        // refused here, before anything is closed (closing itself stays open to quitting)
+        self.refuse_while_moving()?;
         let input = dir.as_ref().to_path_buf();
         if let Some(place) = crate::lightroom_folder::lightroom_catalog_at(&input) {
             return Err(EngineError::LightroomCatalog { path: input.clone(), catalog: place.catalog });
@@ -800,6 +803,9 @@ impl Session {
     /// created ([`crate::lightroom_folder`]); a LightCraft library always opens, whatever else
     /// its folder holds.
     pub fn open_library(&mut self, dir: impl AsRef<Path>, seed_demo: bool) -> Result<&LoadReport> {
+        // a move in progress belongs to the open library: refused before the target is touched
+        // (no folder or lock file made, and a lock held elsewhere doesn't hide the reason)
+        self.refuse_while_moving()?;
         let input = dir.as_ref().to_path_buf();
         if let Some(place) = crate::lightroom_folder::lightroom_catalog_at(&input) {
             return Err(EngineError::LightroomCatalog { path: input.clone(), catalog: place.catalog });
@@ -866,6 +872,8 @@ impl Session {
     /// folder they write to, when they write to one: the thumbnail cache asks it too.
     fn open_stores(&mut self, stores: LibraryStores, seed_demo: bool, lock: &mut Option<LibraryLock>, folder: Option<OpenedFolder>) -> Result<()> {
         let LibraryStores { dir, catalog, mut files, on_disk } = stores;
+        // a move in progress belongs to the open library: it finishes first
+        self.refuse_while_moving()?;
         // changes the log couldn't take yet are cleared with the library below: written first, or it stays open
         if !self.pending_log.is_empty()
             && let Err(e) = self.persist()
@@ -920,6 +928,12 @@ impl Session {
         }
         self.undo.clear();
         self.redo.clear();
+        // photo ids are per library: none held back for a move carries over
+        self.held_sidecars.clear();
+        // the records of moves this session had settled belong to the library it leaves: they stay
+        // on disk (forgetting them here deletes none)
+        self.settled_moves.clear();
+        self.settled_upto = None;
         // photo ids are per library: positions set in the last one say nothing about this one's
         self.gps_edited.clear();
         self.gps_unconfirmed.clear();
@@ -1269,6 +1283,8 @@ impl Session {
         } else if let Some(lib) = self.library.as_mut() {
             poll_compaction(lib);
         }
+        // move records held back by a log write that wasn't confirmed go once it is
+        self.clear_settled_moves();
     }
 
     /// Read again what the catalog log's own thread holds because writing it failed (never waits):
@@ -1283,6 +1299,12 @@ impl Session {
     /// the catalog log's thread still holds or failed to reset. `false` without a library.
     pub fn snapshot_holds_everything(&self) -> bool {
         self.pending_log.is_empty() && self.library.as_ref().is_some_and(|l| l.journal.snapshot_seq() >= l.journal.seq())
+    }
+
+    /// `(handed, synced)` of the catalog log's own thread ([`Journal::log_progress`]); `None` with
+    /// no library or a log written on the caller's thread. Never waits.
+    pub(crate) fn log_progress(&self) -> Option<(u64, u64)> {
+        self.library.as_ref().and_then(|l| l.journal.log_progress())
     }
 
     /// Wait until what the catalog log's thread was handed is on disk, then read again what it

@@ -72,6 +72,12 @@ pub trait Store: Send {
     fn unwritten(&self) -> Option<(usize, String)> {
         None
     }
+    /// `(handed, synced)` for a store that writes appends on a thread of its own: appends handed
+    /// over so far, and how many are written and synced. `None`: an append is on the drive when
+    /// it returns. Never waits for the drive.
+    fn log_progress(&self) -> Option<(u64, u64)> {
+        None
+    }
     /// Is there a folder called `name` among the files? The journal refuses a library laid out
     /// with a folder this version doesn't read (#3962) rather than load part of it and overwrite
     /// the rest, so the answer decides whether [`crate::Journal::open`] may write. The rules:
@@ -471,6 +477,11 @@ impl Store for FsStore {
     #[cfg(not(target_arch = "wasm32"))]
     fn unwritten(&self) -> Option<(usize, String)> {
         self.log.as_ref().and_then(|w| w.unwritten())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn log_progress(&self) -> Option<(u64, u64)> {
+        self.log.as_ref().map(|w| w.progress())
     }
 
     fn has_folder(&mut self, name: &str) -> io::Result<bool> {
