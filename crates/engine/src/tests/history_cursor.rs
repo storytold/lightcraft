@@ -209,7 +209,7 @@ fn fractional_history_restore_preserves_the_cursor() {
 }
 
 /// Issue #4203: a photo's first edit also lists where it started, as an "Import" step at the bottom of History;
-/// going to it brings back the photo as it was before any edit. Later edits add no second one.
+/// going to it brings back the photo's settings before that edit. Later edits add no second one.
 #[test]
 fn the_first_edit_lists_an_import_step_to_go_back_to() {
     let mut s = Session::with_demo();
@@ -238,8 +238,8 @@ fn undoing_the_first_edit_removes_its_import_step() {
     assert_eq!(s.catalog.photo(id).unwrap().history.len(), 2, "redo brings both back");
 }
 
-/// Review of #4216: past the History limit the oldest edits go, not the Import step, so the photo as it was before
-/// any edit is still there to go back to. Clear History still clears everything.
+/// Review of #4216: past the History limit the oldest edits go, not the Import step, so the photo's settings before
+/// its first edit in History are still there to go back to. Clear History still clears everything.
 #[test]
 fn the_import_step_outlives_the_history_limit() {
     let mut s = Session::with_demo();

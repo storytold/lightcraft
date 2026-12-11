@@ -89,8 +89,8 @@ pub type Result<T> = std::result::Result<T, CatalogError>;
 /// Maximum History entries kept per photo.
 pub const HISTORY_LIMIT: usize = 200;
 
-/// The label of the History step a photo's first edit adds at the bottom of its History: the photo as it was before
-/// any edit, to go back to (#4203). Trimming to [`HISTORY_LIMIT`] keeps it and drops the oldest edits after it. The
+/// The label of the History step a photo's first edit in History adds at the bottom: the photo's settings before that
+/// edit, to go back to (#4203). Trimming to [`HISTORY_LIMIT`] keeps it and drops the oldest edits after it. The
 /// engine refuses this label for an edit, so History can tell the step by it; only a journal from an older version
 /// can still hold an edit labelled this way, which [`Op::PushHistory`] replays as an ordinary step.
 pub const IMPORT_STEP: &str = "Import";
