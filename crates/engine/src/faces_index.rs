@@ -137,10 +137,22 @@ impl Index {
             // bounded (not the whole file) and a failed rename is logged, not swallowed.
             if let Some(old) = Self::read_cache_tag(&p).filter(|old| old.as_slice() != tag.as_bytes()) {
                 let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                let aside = p.with_file_name(format!("{stem}.{:016x}.bin", Self::tag_hash(&old)));
+                // never replace an existing archive: pick the first free destination
+                let mut aside = p.with_file_name(format!("{stem}.{:016x}.bin", Self::tag_hash(&old)));
+                for n in 1u32.. {
+                    if !aside.exists() {
+                        break;
+                    }
+                    aside = p.with_file_name(format!("{stem}.{:016x}.{n}.bin", Self::tag_hash(&old)));
+                }
                 match std::fs::rename(&p, &aside) {
                     Ok(()) => log::info!("moved aside a faces cache written for another model: {}", aside.display()),
-                    Err(e) => log::warn!("could not move aside a mismatched faces cache {}; it will be overwritten: {e}", p.display()),
+                    Err(e) => {
+                        // the original still holds the old model's embeddings; do not let a later
+                        // save overwrite them
+                        log::warn!("could not move aside a mismatched faces cache {}; keeping it in place: {e}", p.display());
+                        self.path = None;
+                    }
                 }
             }
             self.load(&p);
