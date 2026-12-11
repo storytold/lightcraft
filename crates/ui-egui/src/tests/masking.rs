@@ -2029,8 +2029,8 @@ fn the_user_types_the_editor_while_a_client_s_input_waits() {
 }
 
 /// Issue #2551: while the user holds a key in the Other editor field, a client's pointer move
-/// still gets through (it edits nothing, so it need not wait for the key's release), and every
-/// repeat of the user's key stays.
+/// still gets through (it edits nothing, so it need not wait for the key's release), every repeat
+/// of the user's key stays, and so does the user's paste later in that edit.
 #[test]
 fn a_client_s_pointer_move_gets_through_while_the_user_holds_a_key_in_the_editor() {
     let services = Services { png: None, ..Default::default() };
@@ -2063,6 +2063,10 @@ fn a_client_s_pointer_move_gets_through_while_the_user_holds_a_key_in_the_editor
     assert_eq!(moved.map(|r| r["ok"] == true), Some(true), "the client's move waited for the user's key");
     let left = h.app.ui.settings.external_editor.clone();
     assert!("DxO PhotoLab".starts_with(&left) && left.len() + presses == "DxO PhotoLab".len(), "{presses} backspaces left {left:?}");
+    // nor did the move take part in the edit: the user's own paste in it stays
+    h.events.push(egui::Event::Paste(" 8".into()));
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.settings.external_editor, format!("{left} 8"), "the user's paste was taken back");
 }
 
 /// Issue #2551: what a client typed in the Other editor field stays out when the user's own key
