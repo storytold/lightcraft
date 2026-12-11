@@ -71,6 +71,59 @@ fn write_png_with_metadata(path: &Path, seed: u8, exif: Option<&[u8]>, xmp: Opti
     std::fs::File::options().write(true).open(path).unwrap().set_modified(t).unwrap();
 }
 
+/// A RW2 for the import tests: the ISO fields it holds are the arguments.
+fn rw2_iso_fixture(private_iso: u16, standard_iso: Option<u16>, preview_iso: Option<u16>) -> Vec<u8> {
+    use craft_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value, tags as t};
+
+    // JpgFromRaw (IFD0 tag 0x002e) carrying the full Exif of the camera JPEG, as newer Panasonic bodies write it.
+    let jpg_from_raw = preview_iso.map(|iso| {
+        let mut exif = IfdBuilder::new();
+        exif.set(t::ISO_SPEED, Value::Short(vec![iso]));
+        let mut ifd0 = IfdBuilder::new();
+        ifd0.set_child(t::EXIF_IFD, exif);
+        let mut app1 = b"Exif\0\0".to_vec();
+        app1.extend(TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap());
+        let mut jpg = vec![0xff, 0xd8, 0xff, 0xe1];
+        jpg.extend(((app1.len() + 2) as u16).to_be_bytes());
+        jpg.extend(app1);
+        jpg.extend([0xff, 0xda, 0, 2, 0xff, 0xd9]);
+        jpg
+    });
+    let build = |raw_offset: u32| {
+        let mut exif = IfdBuilder::new();
+        if let Some(iso) = standard_iso {
+            exif.set(t::ISO_SPEED, Value::Short(vec![iso]));
+        }
+        let mut ifd0 = IfdBuilder::new();
+        for (tag, value) in [
+            (0x0002, 8),  // sensor width
+            (0x0003, 8),  // sensor height
+            (0x0009, 1),  // CFA pattern
+            (0x000a, 12), // bits per sample
+            (0x002d, 2),  // packed 12-bit raw blocks
+        ] {
+            ifd0.set(tag, Value::Short(vec![value]));
+        }
+        ifd0.set(0x0017, Value::Short(vec![private_iso]));
+        ifd0.set(0x0118, Value::Long(vec![raw_offset]));
+        if let Some(jpg) = &jpg_from_raw {
+            ifd0.set(0x002e, Value::Undefined(jpg.clone()));
+        }
+        ifd0.set(t::MAKE, Value::Ascii("Panasonic".into()));
+        ifd0.set(t::MODEL, Value::Ascii("DMC-GF6".into()));
+        ifd0.set_child(t::EXIF_IFD, exif);
+        let mut bytes = TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap();
+        bytes[2] = b'U'; // IIU\0 RW2 signature
+        bytes
+    };
+    let raw_offset = build(0).len().div_ceil(16) * 16;
+    let mut bytes = build(raw_offset as u32);
+    bytes.resize(raw_offset, 0);
+    // 8 x 8 samples in packed 12-bit blocks: ceil(64 / 10) 16-byte blocks.
+    bytes.resize(raw_offset + 7 * 16, 0);
+    bytes
+}
+
 fn ids(v: &Value, key: &str) -> usize {
     v[key].as_array().map(Vec::len).unwrap_or(0)
 }
@@ -3233,6 +3286,31 @@ fn folder_import_picks_up_undecodable_raw_containers_as_preview_only() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// RW2 ISO that the raw's short Exif lacks reaches the catalog through import: from the Panasonic IFD0 tag, or
+/// from the Exif of its JpgFromRaw, while the raw's own standard Exif keeps precedence. Source bytes stay untouched.
+#[test]
+fn rw2_iso_imports_from_private_tag_and_embedded_jpeg_exif() {
+    let src = temp_dir("rw2-iso");
+    let cases = [
+        ("private.RW2", rw2_iso_fixture(160, None, None), 160),
+        ("preview.RW2", rw2_iso_fixture(160, None, Some(320)), 320),
+        ("standard.rw2", rw2_iso_fixture(160, Some(400), Some(320)), 400),
+    ];
+    for (name, bytes, _) in &cases {
+        std::fs::write(src.join(name), bytes).unwrap();
+    }
+
+    let mut session = Session::new().with_fs();
+    let result = session.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    assert_eq!((ids(&result, "imported"), ids(&result, "failed")), (3, 0), "{result}");
+    for (name, bytes, iso) in &cases {
+        let imported = session.catalog.photos().find(|photo| photo.file_name == *name).and_then(|photo| photo.meta.iso);
+        assert_eq!(imported, Some(*iso), "{name}");
+        assert_eq!(&std::fs::read(src.join(name)).unwrap(), bytes, "{name} source bytes changed");
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// Rewrite the JSON header line of the smart preview at `file`.
 fn edit_smart_header(file: &Path, edit: impl FnOnce(&mut Value)) {
     let bytes = std::fs::read(file).unwrap();
@@ -4486,6 +4564,54 @@ fn a_file_arriving_beside_its_raws_stem_reads_its_own_sidecar() {
     assert_eq!((ids(&r, "imported"), ids(&r, "failed")), (1, 0), "{r}");
     assert_eq!(r["sidecars"], 0, "{r}");
     assert_eq!(read(&s, "IMG_3.TIF"), 0, "the catalogued raw owns IMG_3.xmp");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Issue #1905 across batches: a background import prepares its files a few at a time. The raw
+/// that arrived in an earlier batch, or one already in the library, still owns the stem sidecar
+/// when the JPEG or TIFF beside it arrives in a later batch.
+#[test]
+fn a_file_arriving_in_a_later_batch_beside_its_raw_reads_its_own_sidecar() {
+    use crate::import::{ImportJob, ImportOptions, commit_prepared};
+    use lightcraft_catalog::{MediaKind, Op, Photo, Source};
+    let sidecar = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="5"/></rdf:RDF></x:xmpmeta>"#;
+    let read = |s: &Session, name: &str| -> u8 { s.catalog.photos().find(|p| p.file_name == name).map(|p| p.rating).unwrap_or_default() };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let path = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
+
+    // one import: the raw in the first batch, the TIFF beside it in the second
+    let src = temp_dir("stem-batches");
+    write_raw(&src.join("IMG_1.NEF"));
+    write_tiff(&src.join("IMG_1.TIF"), 7);
+    std::fs::write(src.join("IMG_1.xmp"), sidecar).unwrap();
+    let mut s = Session::new().with_fs();
+    let mut job = ImportJob::new(&mut s, ImportOptions::default()).unwrap();
+    for batch in ["IMG_1.NEF", "IMG_1.TIF"] {
+        let prepared = job.prepare(&[path(src.join(batch))], &cancel);
+        commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    }
+    assert_eq!(read(&s, "IMG_1.NEF"), 5, "the raw reads the stem sidecar");
+    assert_eq!(read(&s, "IMG_1.TIF"), 0, "the TIFF of a later batch never reads the raw's packet");
+    let _ = std::fs::remove_dir_all(&src);
+
+    // the raw already in the library; the TIFF beside it arrives in the second batch
+    let src = temp_dir("stem-library-batches");
+    write_raw(&src.join("IMG_2.NEF"));
+    write_tiff(&src.join("IMG_2.TIF"), 8);
+    write_tiff(&src.join("other.TIF"), 9);
+    std::fs::write(src.join("IMG_2.xmp"), sidecar).unwrap();
+    let mut s = Session::new().with_fs();
+    let id = s.catalog.alloc_photo_id();
+    let mut raw = Photo::new(id, Source::File { path: path(src.join("IMG_2.NEF")) }, "IMG_2.NEF", "NEF", 48, 32, "2026-01-14T05:58:48");
+    raw.kind = MediaKind::Raw;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    let mut job = ImportJob::new(&mut s, ImportOptions::default()).unwrap();
+    for batch in ["other.TIF", "IMG_2.TIF"] {
+        let prepared = job.prepare(&[path(src.join(batch))], &cancel);
+        commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    }
+    assert_eq!(read(&s, "IMG_2.TIF"), 0, "the catalogued raw owns IMG_2.xmp in every batch");
     let _ = std::fs::remove_dir_all(&src);
 }
 
