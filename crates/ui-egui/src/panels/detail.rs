@@ -600,7 +600,8 @@ fn draw_wipe_before(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, id: Phot
         return;
     }
     let side = crate::region::window_clip(app.ui.before_after, true, w.canvas, w.canvas, w.cut);
-    let shown = if w.agrees { draw_slot(app, p, id, ppp, &SlotDraw { slot: Slot::Before, r: w.img, clip: side, turn: w.before_turn }) } else { "none" };
+    let shown =
+        if w.agrees { draw_slot(app, p, id, ppp, &SlotDraw { slot: Slot::Before, r: w.img, clip: side, turn: w.before_turn }) } else { "none" };
     if !over_hover {
         none_message(app, p, t, side, id, Slot::Before, shown);
     }

@@ -502,7 +502,11 @@ fn a_wipe_keeps_the_edits_off_a_before_side_drawn_unlike_the_after_view() {
         let mut h = crop_tool_lr();
         h.app.ui.settings.loupe_messages = true;
         // (the Before state keeps the crop: the exposure is the edit it leaves out)
-        for (command, params) in [("crop.straighten", json!({"angle": 20.0})), ("develop.set", json!({"control": "light.exposure", "value": 1.5})), ("panel.crop", json!({}))] {
+        for (command, params) in [
+            ("crop.straighten", json!({"angle": 20.0})),
+            ("develop.set", json!({"control": "light.exposure", "value": 1.5})),
+            ("panel.crop", json!({})),
+        ] {
             assert_eq!(h.request("engine.execute", json!({"command": command, "params": params}), T)["ok"], true, "{command}");
         }
         h.app.ui.before_after = mode;
