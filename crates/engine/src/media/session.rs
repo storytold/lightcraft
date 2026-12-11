@@ -380,14 +380,23 @@ impl crate::Session {
     /// key, [`Self::variant_key`]): a view rendered before the photo's AI Denoise result was there is
     /// not shown as the denoised one.
     pub(crate) fn view_key(&self, p: &Photo, apply_crop: bool) -> Hash128 {
-        let salt = self.media.denoise_salt(p.id, &p.develop) ^ self.aidefringe_salt(p).rotate_left(11);
+        self.view_key_with(p, apply_crop, p.develop.hash64() ^ crate::files::hot_pixel_key(&p.develop))
+    }
+
+    /// [`Self::view_key`] with the hash of `p`'s settings (`hash64() ^ hot_pixel_key`) already
+    /// worked out: for the keys of many photos, most of which share their settings.
+    pub(crate) fn view_key_with(&self, p: &Photo, apply_crop: bool, settings_hash: u64) -> Hash128 {
+        self.view_key_defringed(p, apply_crop, settings_hash, self.aidefringe_salt(p))
+    }
+
+    /// [`Self::view_key_with`] with what AI Defringe adds given: the renderer's key takes
+    /// [`Self::aidefringe_salt`] (the correction in memory now); what is kept across sessions takes
+    /// [`Self::aidefringe_identity`] (the correction, wherever it is).
+    pub(crate) fn view_key_defringed(&self, p: &Photo, apply_crop: bool, settings_hash: u64, defringe: u64) -> Hash128 {
+        let salt = self.media.denoise_salt(p.id, &p.develop) ^ defringe.rotate_left(11);
         let profile_salt = self.media.camera_profile_salt(&p.develop.profile.id);
         let mut k = Hasher128::new();
-        k.str(&content_key(p))
-            .str("view")
-            .u64(p.develop.hash64() ^ crate::files::hot_pixel_key(&p.develop))
-            .u64(apply_crop as u64)
-            .u64(RENDER_CACHE_VERSION);
+        k.str(&content_key(p)).str("view").u64(settings_hash).u64(apply_crop as u64).u64(RENDER_CACHE_VERSION);
         with_process(&mut k, &p.develop).u64(crate::camera_profiles::cache_key());
         if salt != 0 {
             k.u64(salt);
@@ -606,20 +615,36 @@ impl crate::Session {
     /// Accept a finished job's loaded source into the cache. What the decode learnt about the file that the catalog
     /// has wrong is corrected too ([`Self::learn_as_shot_wb`]).
     pub fn accept(&mut self, r: &RenderResult) {
-        if let Some(src) = &r.loaded
-            && r.source_key.is_none_or(|key| self.catalog.photo(r.photo).is_some_and(|p| super::quick::source_identity(p) == key))
-        {
-            if let Some(twin) = &src.denoised {
-                self.denoise_note_product(&twin.product_key);
-            }
-            if src.denoised.as_ref().map(|t| &t.product_key) != self.media.denoise.spec(r.photo).map(|s| &s.key) {
-                return;
-            }
-            if let Some(info) = &src.info {
-                self.learn_as_shot_wb(r.photo, info);
-            }
-            self.media.insert_source(r.photo, r.level, src.clone());
+        if let Some(info) = self.cache_source(r) {
+            self.learn_as_shot_wb(r.photo, info);
         }
+    }
+
+    /// For a read-only query: keep a finished job's loaded source as [`Self::accept`] would, without correcting the
+    /// catalog. A source that has something to teach the catalog ([`Self::learn_as_shot_wb`]) is not kept, so the
+    /// next ordinary render decodes the file again and its `accept` learns it.
+    pub fn cache_source_read_only(&mut self, r: &RenderResult) {
+        let teaches = r.loaded.as_ref().and_then(|src| src.info.as_ref()).is_some_and(|info| self.as_shot_wb_to_learn(r.photo, info).is_some());
+        if !teaches {
+            self.cache_source(r);
+        }
+    }
+
+    /// Keep a finished job's loaded source in the cache (when it is still the photo's file and its denoise). What the
+    /// decode learnt about the file, for [`Self::accept`] to correct the catalog with.
+    fn cache_source<'r>(&mut self, r: &'r RenderResult) -> Option<&'r SourceInfo> {
+        let src = r.loaded.as_ref()?;
+        if !r.source_key.is_none_or(|key| self.catalog.photo(r.photo).is_some_and(|p| super::quick::source_identity(p) == key)) {
+            return None;
+        }
+        if let Some(twin) = &src.denoised {
+            self.denoise_note_product(&twin.product_key);
+        }
+        if src.denoised.as_ref().map(|t| &t.product_key) != self.media.denoise.spec(r.photo).map(|s| &s.key) {
+            return None;
+        }
+        self.media.insert_source(r.photo, r.level, src.clone());
+        src.info.as_ref()
     }
 
     /// Record the as-shot white balance a decode of photo `id`'s file read (`info`) when the catalog has another:
@@ -628,17 +653,21 @@ impl crate::Session {
     /// change (the pipeline reads the stored settings against the real as-shot white either way), only what As Shot
     /// says and what a smart preview renders with. Only for raws edited in Kelvin.
     fn learn_as_shot_wb(&mut self, id: PhotoId, info: &SourceInfo) {
-        let Some(p) = self.catalog.photo(id) else { return };
-        if !info.raw || info.relative_wb || !p.develops_raw() || p.relative_wb() {
-            return;
-        }
-        let read = (info.as_shot_temp, info.as_shot_tint);
-        if !(read.0.is_finite() && read.1.is_finite()) || p.as_shot_wb == Some(read) {
-            return;
-        }
+        let Some(read) = self.as_shot_wb_to_learn(id, info) else { return };
         if let Err(e) = self.apply_system(Op::SetAsShotWb { id, wb: Some(read) }) {
             log::warn!("photo {}: as-shot white balance not recorded: {e}", id.0);
         }
+    }
+
+    /// The as-shot white balance [`Self::learn_as_shot_wb`] would record from `info`; `None` when the catalog
+    /// already has it or it doesn't apply.
+    fn as_shot_wb_to_learn(&self, id: PhotoId, info: &SourceInfo) -> Option<(f64, f64)> {
+        let p = self.catalog.photo(id)?;
+        if !info.raw || info.relative_wb || !p.develops_raw() || p.relative_wb() {
+            return None;
+        }
+        let read = (info.as_shot_temp, info.as_shot_tint);
+        (read.0.is_finite() && read.1.is_finite() && p.as_shot_wb != Some(read)).then_some(read)
     }
 
     /// Synchronous render (CLI, MCP, tests).

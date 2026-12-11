@@ -233,6 +233,9 @@ impl FolderMove {
 /// An in-progress slider drag / brush stroke: one undo step when it ends.
 #[derive(Clone, Debug)]
 pub struct Interaction {
+    /// Which interaction this is: each begun one gets a new number, so a client that holds one
+    /// can tell that another began over it ([`Session::interaction_serial`]).
+    pub serial: u64,
     pub label: String,
     pub photo: PhotoId,
     pub original: Arc<DevelopSettings>,
@@ -345,6 +348,8 @@ pub struct Session {
     /// Exact filesystem repairs from discarded history; catalog inverses stay discarded.
     pub(crate) pending_sidecar_repairs: Vec<rename::SidecarMove>,
     pub interaction: Option<Interaction>,
+    /// The number the last begun interaction was given ([`Interaction::serial`]).
+    interaction_serial: u64,
     /// Set by a command whose change must not rewrite the photo's XMP sidecar even with auto-write on
     /// (a catalog-only edit of data the sidecar writer does not emit); consumed when the command ends.
     pub(crate) skip_auto_write: bool,
@@ -475,6 +480,14 @@ pub struct Session {
     /// Of [`Session::gps_edited`], the photos whose GPS change isn't on disk yet: left out of
     /// `prefs.json` until it is ([`Session::own_gps`]).
     pub(crate) gps_unconfirmed: std::collections::HashSet<PhotoId>,
+    /// Photos whose capture time was edited by a command in this library (Edit Capture Time): as
+    /// [`Session::gps_edited`] for the position, their sidecars take LightCraft's capture time as
+    /// it is ([`sidecar::CAPTURED_OWNED`]), so an edit undone back to no capture time is removed
+    /// from the sidecar too. Kept with the library's preferences (`prefs.json` `capturedOwned`).
+    pub captured_edited: std::collections::HashSet<PhotoId>,
+    /// Of [`Session::captured_edited`], the photos whose change isn't on disk yet
+    /// ([`Session::own_captured`]).
+    pub(crate) captured_unconfirmed: std::collections::HashSet<PhotoId>,
     /// Auto import: files seen in the watched folder and their size then (a file is imported once
     /// its size held between two scans).
     pub auto_import_seen: std::collections::HashMap<String, u64>,
@@ -491,6 +504,11 @@ pub struct Session {
     /// The last Synchronize Folder scan, which `folder.synchronize` acts on while it is current
     /// (see [`Session::take_folder_changes`]).
     pub folder_changes: Option<sync::FolderChanges>,
+    /// For each photo, how many times a change that went through the undo history (an edit, an undo or a redo) altered
+    /// its detector-made regions ([`cmd::face_detect::detector_made`]); photos never so changed are absent. Background
+    /// detection is not one of them. A saved folder scan ignores a photo's detector-made regions only while its count
+    /// stays as it was when the scan began.
+    pub(crate) detector_region_edits: std::collections::HashMap<PhotoId, u64>,
     /// Background tasks in flight (imports, exports, preview builds…), for the activity stack and
     /// `activity.list` / `activity.cancel`.
     pub activity: activity::Activity,
@@ -594,6 +612,7 @@ impl Session {
             redo: Vec::new(),
             pending_sidecar_repairs: Vec::new(),
             interaction: None,
+            interaction_serial: 0,
             skip_auto_write: false,
             reload_tickets: Default::default(),
             unsaved_sidecars: Default::default(),
@@ -651,6 +670,8 @@ impl Session {
             target_album: None,
             gps_edited: Default::default(),
             gps_unconfirmed: Default::default(),
+            captured_edited: Default::default(),
+            captured_unconfirmed: Default::default(),
             auto_import_seen: Default::default(),
             keyword_sets: Vec::new(),
             keyword_set: None,
@@ -658,6 +679,7 @@ impl Session {
             before: Default::default(),
             import_probes: Default::default(),
             folder_changes: None,
+            detector_region_edits: Default::default(),
             activity: Default::default(),
             preview_build: None,
             prep: Default::default(),
@@ -880,12 +902,18 @@ impl Session {
         let mut denoise_changed = Vec::new();
         // photos whose file was replaced: the faces made from the old pixels go too (issue #1524)
         let mut replaced = Vec::new();
+        // whether a photo's detector-made regions are replaced by different ones (they are not compared again after the apply)
+        let mut detector_regions_changed = Vec::new();
         let mut pending = vec![&op];
         while let Some(op) = pending.pop() {
             match op {
-                Op::SetContent { id, .. } => {
+                Op::SetContent { id, content_hash, .. } => {
                     invalidated.push((*id, true));
-                    replaced.push(*id);
+                    // the same bytes on record (Convert to DNG keeps the raw's hash and records the DNG's size): the faces
+                    // made from them stay, and the photo isn't searched again
+                    if content_hash.is_none() || self.catalog.photo(*id).is_none_or(|p| p.content_hash != *content_hash) {
+                        replaced.push(*id);
+                    }
                 }
                 Op::SetDevelop { id, settings, .. }
                     if self.catalog.photo(*id).is_some_and(|p| p.develop.enhance.denoise_model != settings.enhance.denoise_model) =>
@@ -897,6 +925,16 @@ impl Session {
                 // membership at completion, so a restored same-file copy can use the result.
                 Op::RemovePhoto { id } | Op::SetEmbeddedLens { id, .. } => invalidated.push((*id, false)),
                 Op::AddPhoto { photo } => invalidated.push((photo.id, false)),
+                Op::SetMeta { id, meta } => {
+                    use cmd::face_detect::detector_made;
+                    if self
+                        .catalog
+                        .photo(*id)
+                        .is_some_and(|p| !p.meta.regions.iter().filter(|r| detector_made(r)).eq(meta.regions.iter().filter(|r| detector_made(r))))
+                    {
+                        detector_regions_changed.push(*id);
+                    }
+                }
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
             }
@@ -905,6 +943,9 @@ impl Session {
         let applied = apply(&mut self.catalog, op);
         if applied.is_err() && !matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
             return applied.map_err(Into::into);
+        }
+        for id in detector_regions_changed {
+            *self.detector_region_edits.entry(id).or_default() += 1;
         }
         for id in denoise_changed {
             self.denoise_photo_changed(id);
@@ -1453,6 +1494,9 @@ impl Session {
         // Compare actual HDR leaves even when persisted defaults omit the whole HDR object.
         old_json["hdr"] = serde_json::json!(old.hdr);
         new_json["hdr"] = serde_json::json!(new.hdr);
+        // Lens Blur is compared as stored, defaults left out, as on main: to_json_for_merge states them for copying only (issue #5190)
+        old_json["lens_blur"] = serde_json::json!(old.lens_blur);
+        new_json["lens_blur"] = serde_json::json!(new.lens_blur);
         let Some(mut delta) = json_delta(&old_json, &new_json) else { return Vec::new() };
         if let Some(o) = delta.as_object_mut() {
             for k in ["spots", "red_eye", "version", "process"] {
@@ -1589,8 +1633,18 @@ impl Session {
             self.apply_silent(Op::SetDevelop { id, settings: Arc::new(on), label: label.into(), edited: original_edited.clone() })?;
         }
         let original = self.develop_of(id).unwrap_or_default();
-        self.interaction = Some(Interaction { label: label.into(), photo: id, original, original_edited, crop_edited: false, superseded: None });
+        self.interaction_serial = self.interaction_serial.wrapping_add(1);
+        let serial = self.interaction_serial;
+        self.interaction =
+            Some(Interaction { serial, label: label.into(), photo: id, original, original_edited, crop_edited: false, superseded: None });
         Ok(())
+    }
+
+    /// The number of the running interaction, if there is one. Another `begin_interaction` over it
+    /// gives the new one a different number, so a client that began one and finds this changed (or
+    /// gone) no longer holds it.
+    pub fn interaction_serial(&self) -> Option<u64> {
+        self.interaction.as_ref().map(|i| i.serial)
     }
 
     /// Commit the interaction as one undo step (no-op if nothing changed).

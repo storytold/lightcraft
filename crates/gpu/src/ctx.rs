@@ -695,17 +695,16 @@ impl Gpu {
         }
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
         if let Some(size) = wgpu::BufferSize::new(bytes.len() as u64).filter(|s| s.get() % wgpu::COPY_BUFFER_ALIGNMENT == 0) {
-            // through the queue: the bytes are copied once, into a staging buffer the next submission copies from, in
-            // parallel parts (`create_buffer_init` zeroes a staging buffer first and copies over that, two passes on
-            // one thread over a full-size photo's ~290 MB)
+            // through the queue: the bytes are copied once, into a staging buffer the next submission copies from, on
+            // the calling thread when small and over a few threads when large (`create_buffer_init` zeroes a staging
+            // buffer first and copies over that, two passes on one thread over a full-size photo's ~290 MB)
             let buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: size.get(), usage, mapped_at_creation: false });
             if let Some(mut view) = self.queue.write_buffer_with(&buf, 0, size) {
-                const PART: usize = 1 << 20;
                 {
                     let (whole, mut tail) = view.slice(..).into_chunks::<PART>();
                     let (src, src_tail) = bytes.as_chunks::<PART>();
                     let mut parts: Vec<_> = whole.into_iter().zip(src).map(Some).collect();
-                    lightcraft_raster::par_rows(&mut parts, 1, |_, part| {
+                    lightcraft_raster::par_rows(&mut parts, copy_chunks_per_task(bytes.len()), |_, part| {
                         for (d, s) in part.iter_mut().filter_map(Option::take) {
                             wgpu::WriteOnly::<[u8]>::from(d).copy_from_slice(s);
                         }
@@ -913,14 +912,15 @@ impl Gpu {
             Ok(d) => d,
             Err(e) => return failed(format!("{e:?}")),
         };
-        // copied out in parallel parts: one thread reads mapped memory slowly (~2 GB/s, so ~45 ms for a 24 MP
-        // export's pixels), and the new vector's pages are first touched there too
+        // one thread reads mapped memory slowly (~2 GB/s, so ~45 ms for a 24 MP export's pixels), and the new
+        // vector's pages are first touched there too: a large copy is split over a few threads, a small one runs
+        // on the calling thread
         let src: &[u8] = &data;
         // (`len` counts 32-bit words: as many `T` as they fill)
         let mut out = vec![<T as bytemuck::Zeroable>::zeroed(); src.len() / std::mem::size_of::<T>().max(1)];
-        const PART: usize = 1 << 20;
-        lightcraft_raster::par_rows(bytemuck::cast_slice_mut::<T, u8>(&mut out), PART, |k, part| {
-            if let Some(s) = src.get(k * PART..k * PART + part.len()) {
+        let part_size = PART * copy_chunks_per_task(src.len());
+        lightcraft_raster::par_rows(bytemuck::cast_slice_mut::<T, u8>(&mut out), part_size, |k, part| {
+            if let Some(s) = src.get(k * part_size..k * part_size + part.len()) {
                 part.copy_from_slice(s);
             }
         });
@@ -931,6 +931,22 @@ impl Gpu {
         self.pool([staging]);
         out
     }
+}
+
+/// Chunk size of the copies into and out of mapped staging memory.
+const PART: usize = 1 << 20;
+/// A copy below this many bytes runs as one task, and a parallel task copies at least this much where it can. Mapped
+/// memory (PCIe) is the limit, not the CPU: spreading a small copy over the whole pool only turns waiting into CPU
+/// time (#5289).
+const COPY_TASK_MIN: usize = 16 << 20;
+/// Most tasks one copy is split into: large exports still go parallel, over a few threads.
+const COPY_TASKS_MAX: usize = 4;
+
+/// How many consecutive `PART` chunks one parallel task copies for a copy of `bytes`.
+fn copy_chunks_per_task(bytes: usize) -> usize {
+    let chunks = bytes.div_ceil(PART).max(1);
+    let tasks = (bytes / COPY_TASK_MIN).clamp(1, COPY_TASKS_MAX);
+    chunks.div_ceil(tasks)
 }
 
 /// Longest wait for a render's GPU work: beyond it the render fails over to the CPU (drivers
@@ -1348,15 +1364,32 @@ mod tests {
         Some(stdout)
     }
 
-    /// An upload reaches the device whole: it is copied into staging memory in parallel parts, the last one
-    /// shorter than the others (and a small upload is that last part alone).
+    /// A small copy is one task and a large one a few, never more, and the task count never falls as the size grows.
+    #[test]
+    fn copies_split_over_few_tasks() {
+        let tasks = |bytes: usize| bytes.div_ceil(super::PART).max(1).div_ceil(super::copy_chunks_per_task(bytes));
+        for bytes in [0, 1, 11_500_000, super::COPY_TASK_MIN - 1] {
+            assert!(tasks(bytes) == 1, "{bytes} bytes");
+        }
+        let large = tasks(290_000_000);
+        assert!(large > 1 && large <= super::COPY_TASKS_MAX, "{large} tasks");
+        let mut prev = 0;
+        for bytes in (0..600usize << 20).step_by(777_777) {
+            let t = tasks(bytes);
+            assert!(t >= prev && t <= super::COPY_TASKS_MAX, "{bytes} bytes: {t} tasks after {prev}");
+            prev = t;
+        }
+    }
+
+    /// An upload reaches the device whole: it is copied into staging memory in parts, the last one shorter than
+    /// the others (a small upload is that last part alone), and a copy above the single-task size is split over tasks.
     #[test]
     fn uploads_read_back_exactly() {
         let Some(g) = crate::device() else {
             lightcraft_testkit::skip!(Gpu, "no GPU device");
             return;
         };
-        for len in [1usize, 1000, (3 << 20) / 4 + 777] {
+        for len in [1usize, 1000, (3 << 20) / 4 + 777, (super::COPY_TASK_MIN * 2 + 12345) / 4] {
             let data: Vec<u32> = (0..len as u32).map(|i| i.wrapping_mul(2_654_435_761)).collect();
             let b = g.upload(&data);
             let back: Vec<u32> = g.finish_and_read(g.encoder(), &b, len);

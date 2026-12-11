@@ -2,7 +2,7 @@
 
 use lightcraft_catalog::{Op, PhotoId, Version};
 use lightcraft_develop::{DevelopSettings, Preset, ProcessVersion, Section, SettingsGroup, Treatment, Upright, WbMode, controls};
-use lightcraft_geom::{CropGeometry, CropHandle, MIN_CROP_FRACTION, Point, Rect, crop_fit_angle, drag_crop};
+use lightcraft_geom::{CropGeometry, CropHandle, MIN_CROP_FRACTION, Point, Rect, crop_box, crop_fit_angle, drag_crop};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, f64_or, f64_req, has_active, has_clipboard, has_selection, index_req, ok, str_param};
@@ -933,6 +933,36 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         ),
         cmd!(
+            "crop.box",
+            "Draw Crop Box",
+            [],
+            None,
+            "{from: [x,y], to: [x,y] (normalized, straightened frame), keepRatio?: bool (default false)} — draws a new crop box from the press point (its corner stays put) to the pointer, honouring the aspect lock; stops at the image edge and never goes below the minimum frame; an error (crop unchanged) when no such frame fits at `from`, e.g. off the turned photo",
+            has_active,
+            |s, p| {
+                let id = active(s, "crop.box")?;
+                let (w, h) = crop_dims(s, id);
+                let point = |k: &str| -> Result<Point> {
+                    match numbers(p.get(k)).as_deref() {
+                        Some([x, y]) if x.is_finite() && y.is_finite() => Ok(Point::new(*x, *y)),
+                        _ => Err(bad("crop.box", format!("`{k}` needs [x, y]"))),
+                    }
+                };
+                let (from, to) = (point("from")?, point("to")?);
+                let keep_ratio = bool_or(p, "keepRatio", false);
+                edit(s, "crop.box", "Crop", |d| {
+                    let angle = d.crop.geometry.angle;
+                    // same truth as crop.drag: a locked crop keeps the shape it has; Shift holds it for
+                    // one gesture without touching the lock
+                    let ratio =
+                        (d.crop.aspect.is_some() || keep_ratio).then(|| d.crop.geometry.rect_px(w, h).aspect()).filter(|a| a.is_finite() && *a > 0.0);
+                    d.crop.geometry = crop_box(from, to, angle, w, h, ratio)
+                        .ok_or_else(|| bad("crop.box", "no crop box of the minimum size fits at `from`; the crop is unchanged"))?;
+                    Ok(())
+                })
+            }
+        ),
+        cmd!(
             "crop.straighten",
             "Straighten",
             [],
@@ -1157,7 +1187,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Copy Edit Settings",
             ["Edit"],
             Some("Cmd+C"),
-            "{groups?: [settingsGroup]} (default: all but crop, masks, remove)",
+            "{groups?: [settingsGroup]} (default: all but crop, masks, remove, red eye, lens blur)",
             has_active,
             |s, p| {
                 let c = "develop.copy";
@@ -1190,7 +1220,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter_map(|(id, d)| s.develop_op(id, lightcraft_develop::apply_partial(&d, &partial, 1.0), "Paste from Previous"))
                     .collect::<Vec<_>>();
                 let n = ops.len();
-                s.commit("Paste from Previous", Op::Batch { ops })?;
+                // nothing to change: no empty undo step, which would clear the redo history
+                if n > 0 {
+                    s.commit("Paste from Previous", Op::Batch { ops })?;
+                }
                 Ok(json!({"changed": n, "from": prev.0}))
             }
         ),
@@ -1217,7 +1250,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter_map(|(id, d)| s.develop_op(id, lightcraft_develop::apply_partial(&d, &clip, 1.0), "Paste Settings"))
                     .collect::<Vec<_>>();
                 let n = ops.len();
-                s.commit("Paste Settings", Op::Batch { ops })?;
+                // nothing to change: no empty undo step, which would clear the redo history
+                if n > 0 {
+                    s.commit("Paste Settings", Op::Batch { ops })?;
+                }
                 Ok(json!({"changed": n}))
             }
         ),
@@ -1244,7 +1280,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter_map(|(x, dd)| s.develop_op(x, lightcraft_develop::apply_partial(&dd, &partial, 1.0), "Sync Settings"))
                     .collect::<Vec<_>>();
                 let n = ops.len();
-                s.commit("Sync Settings", Op::Batch { ops })?;
+                // nothing to change: no empty undo step, which would clear the redo history
+                if n > 0 {
+                    s.commit("Sync Settings", Op::Batch { ops })?;
+                }
                 Ok(json!({"changed": n}))
             }
         ),
