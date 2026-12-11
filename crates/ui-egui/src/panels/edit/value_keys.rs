@@ -3,8 +3,8 @@
 //! photos instead of moving a focused slider. Without a hovered readout the keys keep their usual owners.
 //!
 //! This reads host input before the framework's key stage. The nudge itself is applied by the hovered row's own
-//! slider (`widgets::queue_value_nudge`), as one `Set` on its display scale, so every adapter treats it as the
-//! typed value it already handles.
+//! slider, found by the control's name (`widgets::queue_value_nudge`), as one `Set` on its display scale, so every
+//! adapter treats it as the typed value it already handles.
 
 use lightcraft_catalog::PhotoId;
 use lightcraft_develop::controls;
@@ -76,10 +76,11 @@ pub(crate) fn prepare_keys(app: &LightcraftApp, ctx: &egui::Context, raw: &mut e
         }
     }
     let Some(pos) = pointer else { return };
-    let hovered = app.widget_hits.iter().rev().find(|(id, hit)| {
-        id.strip_prefix("sliderValue:").is_some_and(develop_control) && hit.enabled && crate::control::widget_target_visible(ctx, Some(*hit), pos)
+    let hovered = app.widget_hits.iter().rev().find_map(|(id, hit)| {
+        let name = id.strip_prefix("sliderValue:")?;
+        (develop_control(name) && hit.enabled && crate::control::widget_target_visible(ctx, Some(*hit), pos)).then_some(name)
     });
-    let Some((_, hit)) = hovered else { return };
+    let Some(control) = hovered else { return };
     let mut steps = 0i32;
     let mut horizontal = Vec::new();
     raw.events.retain(|event| {
@@ -112,7 +113,7 @@ pub(crate) fn prepare_keys(app: &LightcraftApp, ctx: &egui::Context, raw: &mut e
         ctx.request_repaint();
     }
     if steps != 0 {
-        crate::widgets::queue_value_nudge(ctx, hit.id, steps);
+        crate::widgets::queue_value_nudge(ctx, control, steps);
         ctx.data_mut(|data| data.insert_temp(photo_key(), NudgePhoto(photo)));
         ctx.request_repaint();
     }

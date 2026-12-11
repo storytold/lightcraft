@@ -3429,6 +3429,30 @@ fn a_focused_slider_keeps_left_right_when_no_value_is_hovered() {
     assert!(exposure(&h) > before);
 }
 
+/// The hover targets of the frame that navigated still belong to the old photo; an Up in the very next frame (no repaint
+/// between) must nudge the new photo's value, not be lost on the old photo's row.
+#[test]
+fn up_over_a_slider_value_right_after_navigating_nudges_the_new_photo() {
+    let mut h = demo([1300.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let ids = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids": [ids[0].0]})).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
+    h.settle(SETTLE);
+    assert_eq!(h.request("ui.hoverWidget", json!({"id": "sliderValue:light.exposure"}), t)["ok"], true);
+    let key = |key| egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.events.push(key(egui::Key::ArrowUp));
+    h.events.push(key(egui::Key::ArrowRight));
+    h.step();
+    assert_eq!(h.app.session.active(), Some(ids[1]));
+    let exposure = |h: &Headless| h.app.session.develop_of(ids[1]).unwrap().light.exposure;
+    let before = exposure(&h);
+    h.events.push(key(egui::Key::ArrowUp));
+    h.step();
+    assert_eq!(h.app.session.active(), Some(ids[1]));
+    assert!(exposure(&h) > before, "the press right after the navigation reaches the new photo");
+}
+
 #[test]
 fn an_hdr_slider_value_is_nudged_before_navigation_to_an_sdr_photo() {
     let mut h = demo([1300.0, 1200.0]);

@@ -197,14 +197,28 @@ fn field_named(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>) -> Shown {
     }
     if real(ui)
         && let Some(value_id) = value_id
-        && let Some(steps) = take_value_nudge(ui.ctx(), value_id)
-        && row.enabled
-        && ui.is_enabled()
     {
-        let after = super::nudged(spec, row.value, f64::from(steps));
-        if after != row.value {
-            events.push(EditEvent::set(Mixed::Same(row.value), after, spec.label.into(), None));
-            ui.ctx().accesskit_node_builder(value_id, |node| node.set_live(egui::accesskit::Live::Polite));
+        // The edit lands after the pass that pushed it, so the new value shows up in a later pass: that one speaks it.
+        let announce_key = id.with("lc-value-announce");
+        let marker = ui.ctx().data(|data| data.get_temp::<Announce>(announce_key));
+        if let Some(marker) = marker {
+            if row.value != marker.before {
+                ui.ctx().accesskit_node_builder(value_id, |node| node.set_live(egui::accesskit::Live::Polite));
+                ui.ctx().data_mut(|data| data.remove::<Announce>(announce_key));
+            } else if ui.ctx().cumulative_pass_nr() > marker.pass.saturating_add(2) {
+                ui.ctx().data_mut(|data| data.remove::<Announce>(announce_key));
+            }
+        }
+        if let Some(steps) = take_value_nudge(ui.ctx(), spec.id)
+            && row.enabled
+            && ui.is_enabled()
+        {
+            let after = super::nudged(spec, row.value, f64::from(steps));
+            if after != row.value {
+                events.push(EditEvent::set(Mixed::Same(row.value), after, spec.label.into(), None));
+                let marker = Announce { before: row.value, pass: ui.ctx().cumulative_pass_nr() };
+                ui.ctx().data_mut(|data| data.insert_temp(announce_key, marker));
+            }
         }
     }
     Shown { events, track }
@@ -274,11 +288,18 @@ fn show_row(props: &mut RowProps<'_>, ui: &mut Ui) {
     props.events.send(out.edit.events);
 }
 
-/// A pointer-over-the-value nudge waiting for the pass that draws its row: the value readout's id and the steps
-/// (Shift is five) the arrow presses of one input batch add up to.
+/// A nudge's edit that has been pushed but not yet seen in the row: the value before it, and the pass that pushed it.
+#[derive(Clone, Copy)]
+struct Announce {
+    before: f64,
+    pass: u64,
+}
+
+/// A pointer-over-the-value nudge waiting for the pass that draws its row: the control's name (the same on every
+/// photo, unlike the readout's id) and the steps (Shift is five) the arrow presses of one input batch add up to.
 #[derive(Clone)]
 struct ValueNudge {
-    target: egui::Id,
+    control: String,
     steps: i32,
 }
 
@@ -286,15 +307,15 @@ fn value_nudge_key() -> egui::Id {
     egui::Id::unique("lc-hover-value-nudge")
 }
 
-/// Queues `steps` for the value readout `target`; later calls in the same batch add up.
-pub(crate) fn queue_value_nudge(ctx: &egui::Context, target: egui::Id, steps: i32) {
+/// Queues `steps` for the control named `control`; later calls in the same batch add up.
+pub(crate) fn queue_value_nudge(ctx: &egui::Context, control: &str, steps: i32) {
     ctx.data_mut(|data| {
         let key = value_nudge_key();
         let steps = match data.get_temp::<ValueNudge>(key) {
-            Some(old) if old.target == target => old.steps.saturating_add(steps),
+            Some(old) if old.control == control => old.steps.saturating_add(steps),
             _ => steps,
         };
-        data.insert_temp(key, ValueNudge { target, steps });
+        data.insert_temp(key, ValueNudge { control: control.to_owned(), steps });
     });
 }
 
@@ -308,11 +329,11 @@ pub(crate) fn value_nudge_pending(ctx: &egui::Context) -> bool {
     ctx.data(|data| data.get_temp::<ValueNudge>(value_nudge_key()).is_some())
 }
 
-/// Takes the waiting nudge when it is for the readout `value_id`.
-fn take_value_nudge(ctx: &egui::Context, value_id: egui::Id) -> Option<i32> {
+/// Takes the waiting nudge when it is for the control named `control`.
+fn take_value_nudge(ctx: &egui::Context, control: &str) -> Option<i32> {
     ctx.data_mut(|data| {
         let key = value_nudge_key();
-        let pending = data.get_temp::<ValueNudge>(key).filter(|pending| pending.target == value_id)?;
+        let pending = data.get_temp::<ValueNudge>(key).filter(|pending| pending.control == control)?;
         data.remove::<ValueNudge>(key);
         Some(pending.steps)
     })
