@@ -13,6 +13,7 @@ use serde_json::json;
 /// depends on what the demo happens to carry: one star, three stars, picked with a label, rejected.
 fn harness(view: ViewMode) -> (Harness<'static, LightcraftApp>, Vec<String>) {
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    app.headless_host = true;
     let shown: Vec<_> = app.session.visible_cloned().into_iter().take(4).collect();
     assert_eq!(shown.len(), 4, "the demo library has at least four photos");
     let [one, three, picked, rejected] = [shown[0].0, shown[1].0, shown[2].0, shown[3].0];
@@ -64,8 +65,8 @@ fn a_filmstrip_thumbnail_is_named_with_its_rating_flag_and_label() {
     let (h, files) = harness(ViewMode::Detail);
     let cells = cells(&h);
     let [one, three, picked, rejected] = [0, 1, 2, 3].map(|i| cell_for(&cells, &files[i]));
-    assert!(one.ends_with(", 1 star"), "{one:?} says its one star, in the singular");
-    assert!(three.ends_with(", 3 stars"), "{three:?} says its three stars");
+    assert!(one.ends_with(", rating 1 of 5"), "{one:?} says its rating");
+    assert!(three.ends_with(", rating 3 of 5"), "{three:?} says its rating");
     assert!(picked.contains(", picked"), "{picked:?} says it is picked");
     assert!(picked.ends_with(" label"), "{picked:?} names its color label");
     assert!(rejected.ends_with(", rejected"), "{rejected:?} says it is rejected");

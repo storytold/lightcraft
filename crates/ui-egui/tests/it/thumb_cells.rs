@@ -13,6 +13,7 @@ use lightcraft_ui_egui::{
 
 fn harness(view: ViewMode) -> Harness<'static, LightcraftApp> {
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    app.headless_host = true;
     app.ui.left_panel = false;
     app.ui.view = view;
     app.ui.right = RightPanel::None;

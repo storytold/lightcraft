@@ -182,8 +182,8 @@
 
 ### Screen readers name filmstrip thumbnails like the grid's and read thumbnails as selectable items
 - A thumbnail in the filmstrip is now named as the grid's cell for the same photo is: the file name, then its rating,
-  flag and color label ("LC01207.JPG, 3 stars, picked"), and it says whether it is selected. It was named with the
-  file name only, so VoiceOver told you less in Detail than in the grid.
+  flag and color label ("LC01207.JPG, rating 3 of 5, picked"), and it says whether it is selected. It was named with
+  the file name only, so VoiceOver told you less in Detail than in the grid.
 - A thumbnail, in the grid and in the filmstrip, is also a selectable item now, not a check box: on macOS VoiceOver
   used to say "checked" or "unchecked" for it; it now reports the photos you have selected as selected and the
   others as not selected.
