@@ -9,6 +9,14 @@
 
 ## Unreleased
 
+### Sorting a big library by file name is faster
+- Every comparison of two file names went through the Unicode lower-casing tables, even for a plain camera name such
+  as `IMG_1234.CR3`. The start that two names share in plain ASCII characters is now skipped byte by byte, and only the
+  rest goes through the tables; numbers in names still sort by value, and the order is the same for every name. In a
+  library of 1.66 million photos, measured before numbers sorted by value, sorting every photo by file name took about
+  3.8 s and then about 0.9 s (a view's sort of its own photos: 3.9 s and 1.6 s); a sort by capture date, which reaches
+  the names only for photos that tie, went from 0.83 s to 0.76 s.
+
 ### Zoom to 1600 %
 - The detail view now zooms to 1600 % instead of stopping at 800 %: zoom in, pinch, the wheel, the bottom bar's zoom
   menu (which now offers 800 % and 1600 %) and `view.navigate` all reach it, so you can check single pixels
