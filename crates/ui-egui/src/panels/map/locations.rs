@@ -168,10 +168,28 @@ enum Ask {
 /// Points of indent per folder level.
 const INDENT: f32 = 14.0;
 
+/// The folders and locations directly in each folder (none: the top level).
+type Children<'a> = HashMap<Option<u64>, (Vec<&'a LocationFolder>, Vec<&'a SavedLocation>)>;
+
+/// [`Children`] of `locations` and `folders`, grouped once per frame: folders by name, then
+/// locations in the order they were made.
+fn group<'a>(locations: &'a [SavedLocation], folders: &'a [LocationFolder]) -> Children<'a> {
+    let mut by: Children<'a> = HashMap::new();
+    for f in folders {
+        by.entry(f.parent).or_default().0.push(f);
+    }
+    for l in locations {
+        by.entry(l.folder).or_default().1.push(l);
+    }
+    for (f, _) in by.values_mut() {
+        f.sort_by_cached_key(|f| f.name.to_lowercase());
+    }
+    by
+}
+
 /// What the list draws from: the saved locations and folders, and the photos in view inside each.
 struct Tree<'a> {
-    locations: &'a [SavedLocation],
-    folders: &'a [LocationFolder],
+    by_parent: Children<'a>,
     /// photos in view inside each location, and inside each folder (every location in it), by id
     held: &'a HashMap<u64, Vec<u64>>,
     held_folders: &'a HashMap<u64, Vec<u64>>,
@@ -179,13 +197,11 @@ struct Tree<'a> {
     t: &'a Tokens,
 }
 
-impl Tree<'_> {
+impl<'a> Tree<'a> {
     /// The folders and locations directly in `parent`: folders by name, then locations in the
     /// order they were made.
-    fn children(&self, parent: Option<u64>) -> (Vec<&LocationFolder>, Vec<&SavedLocation>) {
-        let mut folders: Vec<&LocationFolder> = self.folders.iter().filter(|f| f.parent == parent).collect();
-        folders.sort_by_cached_key(|f| f.name.to_lowercase());
-        (folders, self.locations.iter().filter(|l| l.folder == parent).collect())
+    fn children(&self, parent: Option<u64>) -> (&[&'a LocationFolder], &[&'a SavedLocation]) {
+        self.by_parent.get(&parent).map_or((&[], &[]), |(f, l)| (f.as_slice(), l.as_slice()))
     }
 
     /// Draw the rows of `parent` (and, when open, of the folders in it) at `depth`.
@@ -470,6 +486,22 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
         ui.painter().rect_stroke(header.response.rect, 3.0, Stroke::new(1.5, t.pick), egui::StrokeKind::Inside);
     }
     ui.add_space(6.0);
+    // entries of locations.json were left out: exports protect every located photo until the list is kept
+    if app.session.map.locations.is_incomplete() {
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(8.0);
+            let note = crate::i18n::tr("Some saved locations couldn't be read, so exports leave out the location of every photo that has one.");
+            ui.label(egui::RichText::new(note).small().color(t.text));
+            let b = ui.small_button(crate::i18n::tr("Keep This List"));
+            crate::widgets::register(ui, "map:locations:confirm", b.rect);
+            if b.clicked()
+                && let Err(e) = app.run("map.locations.confirm", json!({}))
+            {
+                app.toast(ui.ctx(), e);
+            }
+        });
+        ui.add_space(4.0);
+    }
     let selected: HashSet<u64> = app.session.selection.ids.iter().map(|p| p.0).collect();
     // which photos each location and folder holds: found again only when the points or what the
     // locations hold change (not when a folder is opened or closed)
@@ -496,8 +528,7 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
     let folders = app.session.map.locations.folders().to_vec();
     let none = HashMap::new();
     let tree = Tree {
-        locations: &locations,
-        folders: &folders,
+        by_parent: group(&locations, &folders),
         held: app.map_points.inside.as_ref().map_or(&none, |(_, h)| h),
         held_folders: &app.map_points.folder_inside,
         selected: &selected,
@@ -599,10 +630,10 @@ fn act_folder(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, id: u
         "open" => app.run("map.folder.update", json!({"id": id, "open": v})),
         "select" | "deselect" => select_inside(app, "map.folder.photos", id, what == "select"),
         "rename" if v.is_null() => {
-            // asked from the menu, or (when already renaming) the field left: start / stop
+            // the field of this folder left: stop; asked from the menu: start (another one's stops)
             m.renaming_folder = match m.renaming_folder.take() {
-                Some(_) => None,
-                None => app.session.map.locations.folder(id).map(|f| (id, f.name.clone())),
+                Some((cur, _)) if cur == id => None,
+                _ => app.session.map.locations.folder(id).map(|f| (id, f.name.clone())),
             };
             Ok(Value::Null)
         }
@@ -665,10 +696,10 @@ fn act(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, view: (&mut 
         }
         "select" | "deselect" => select_inside(app, "map.location.photos", id, what == "select"),
         "rename" if v.is_null() => {
-            // asked from the menu, or (when already renaming) the field left: start / stop
+            // the field of this location left: stop; asked from the menu: start (another one's stops)
             m.renaming = match m.renaming.take() {
-                Some(_) => None,
-                None => app.session.map.locations.get(id).map(|l| (id, l.name.clone())),
+                Some((cur, _)) if cur == id => None,
+                _ => app.session.map.locations.get(id).map(|l| (id, l.name.clone())),
             };
             Ok(Value::Null)
         }
@@ -720,7 +751,7 @@ mod tests {
         let (held, held_folders) = (HashMap::from([(2, vec![7])]), HashMap::from([(1, vec![7])]));
         let selected = HashSet::new();
         let t = Tokens::get(&ctx);
-        let tree = Tree { locations: &locations, folders: &folders, held: &held, held_folders: &held_folders, selected: &selected, t: &t };
+        let tree = Tree { by_parent: group(&locations, &folders), held: &held, held_folders: &held_folders, selected: &selected, t: &t };
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| tree.level(ui, &mut MapUi::default(), None, 0, &mut None));
         out.textures_delta.clear();
         let names: Vec<String> = out

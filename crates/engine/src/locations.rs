@@ -215,8 +215,15 @@ impl SavedLocations {
     }
 
     /// Whether the saved file lost entries: its locations may not be all of the library's.
-    pub(crate) fn is_incomplete(&self) -> bool {
+    pub fn is_incomplete(&self) -> bool {
         self.incomplete
+    }
+
+    /// The person checked the list and keeps it as it is (`map.locations.confirm`): exports go by
+    /// its private locations again.
+    pub(crate) fn confirm(&mut self) {
+        self.incomplete = false;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn get(&self, id: u64) -> Option<&SavedLocation> {
@@ -297,10 +304,11 @@ impl SavedLocations {
         self.folders.iter().find(|f| f.id == id)
     }
 
-    /// How deep folder `id` is (1 at the top level); `None` for no such folder or a loop.
+    /// How deep folder `id` is (1 at the top level); `None` for no such folder, a loop, or deeper
+    /// than [`MAX_DEPTH`] (the walk stops there, so a long chain in a hostile file stays cheap).
     fn depth(&self, id: u64) -> Option<usize> {
         let mut at = Some(id);
-        for depth in 1..=self.folders.len() {
+        for depth in 1..=MAX_DEPTH {
             let f = self.folder(at?)?;
             if f.parent.is_none() {
                 return Some(depth);
@@ -475,7 +483,7 @@ impl SavedLocations {
         };
         for i in 0..s.folders.len() {
             let Some(f) = s.folders.get(i) else { break };
-            if f.parent.is_some() && s.depth(f.id).is_none_or(|d| d > MAX_DEPTH) {
+            if f.parent.is_some() && s.depth(f.id).is_none() {
                 if let Some(f) = s.folders.get_mut(i) {
                     f.parent = None;
                 }
@@ -850,6 +858,18 @@ mod tests {
         // written back and read again: the same, nothing to repair
         let (t, d) = SavedLocations::load(serde_json::from_slice(&s.to_file()).unwrap(), 0);
         assert_eq!((t.list(), t.folders(), d), (s.list(), s.folders(), 0));
+    }
+
+    /// A file's chain of folders as long as a library holds: the first [`MAX_DEPTH`] levels stay
+    /// nested, the rest are cut back so nothing ends deeper.
+    #[test]
+    fn a_chain_of_folders_past_max_depth_is_cut_back() {
+        let folders: Vec<Value> =
+            (1..=MAX_FOLDERS as u64).map(|i| json!({"id": i, "name": format!("F{i}"), "parent": (i > 1).then_some(i - 1)})).collect();
+        let (s, _) = SavedLocations::load(LocationsFile { version: 2, folders: json!(folders), ..LocationsFile::default() }, 0);
+        assert_eq!(s.folders().len(), MAX_FOLDERS);
+        assert!(s.folders().iter().all(|f| s.depth(f.id).is_some()), "every folder within the limit");
+        assert_eq!(s.depth(MAX_DEPTH as u64), Some(MAX_DEPTH), "the levels within the limit keep their parents");
     }
 
     #[test]

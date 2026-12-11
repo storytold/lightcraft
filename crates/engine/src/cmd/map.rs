@@ -321,7 +321,21 @@ fn locations(s: &mut Session, _: &Value) -> Result<Value> {
     let (library, view) = (library_index(s), view_index(s));
     let list: Vec<Value> = s.map.locations.list().iter().map(|l| with_counts(l, &library, &view)).collect();
     let folders: Vec<Value> = s.map.locations.folders().iter().map(|f| folder_with_counts(s, f, &library, &view)).collect();
-    Ok(json!({"locations": list, "count": list.len(), "folders": folders, "countMs": t0.elapsed().as_secs_f64() * 1000.0}))
+    let incomplete = s.map.locations.is_incomplete();
+    Ok(json!({"locations": list, "count": list.len(), "folders": folders, "incomplete": incomplete, "countMs": t0.elapsed().as_secs_f64() * 1000.0}))
+}
+
+/// `map.locations.confirm`: the person keeps the list as it is after entries were left out of
+/// `locations.json`, so exports go by its private locations again (saved at once).
+fn locations_confirm(s: &mut Session, _: &Value) -> Result<Value> {
+    const C: &str = "map.locations.confirm";
+    s.locations_writable().map_err(|e| bad(C, e.to_string()))?;
+    s.map.locations.confirm();
+    let mut v = json!({"incomplete": false});
+    if let Err(e) = s.save_locations() {
+        v["notSaved"] = json!(e.to_string());
+    }
+    Ok(v)
 }
 
 /// Where a new location goes when made from photos: the middle of their positions, and a radius
@@ -500,16 +514,11 @@ fn folder_photos(s: &mut Session, p: &Value) -> Result<Value> {
     let in_view = opt_bool(C, p, "inView")?.unwrap_or(false);
     let circles: Vec<GpsCircle> = s.map.locations.locations_in(id).iter().map(|l| l.circle()).collect();
     let ids: Vec<u64> = if in_view {
-        // in the order of the view
+        // each circle looks only at the view's photos in its latitude band; then in the order of the view
+        let index = view_index(s);
+        let inside: std::collections::HashSet<u64> = circles.iter().flat_map(|c| index.inside(c)).collect();
         let (_, view) = s.visible_base_shared();
-        view.iter()
-            .filter(|i| {
-                s.catalog.photo(**i).is_some_and(|ph| {
-                    lightcraft_catalog::rules::valid_gps(ph.meta.gps).is_some_and(|(a, b)| circles.iter().any(|c| c.contains(a, b)))
-                })
-            })
-            .map(|i| i.0)
-            .collect()
+        view.iter().map(|i| i.0).filter(|i| inside.contains(i)).collect()
     } else {
         let index = library_index(s);
         let mut v: Vec<u64> = circles.iter().flat_map(|c| index.inside(c)).collect::<std::collections::HashSet<u64>>().into_iter().collect();
@@ -560,8 +569,17 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             crate::tracklog::track_log
         ),
-        cmd!(query "map.locations", "Saved Locations", [], None, "{} → the library's saved locations and their folders: {locations: [{id, name, lat, lon, radius (metres), private, folder (null: the top level), photos (in the library inside it), inView (of the photos in view)}], count, folders: [{id, name, parent (null: the top level), open, photos, inView (of every location inside it, at any depth, each photo once)}], countMs}", always, locations),
+        cmd!(query "map.locations", "Saved Locations", [], None, "{} → the library's saved locations and their folders: {locations: [{id, name, lat, lon, radius (metres), private, folder (null: the top level), photos (in the library inside it), inView (of the photos in view)}], count, folders: [{id, name, parent (null: the top level), open, photos, inView (of every location inside it, at any depth, each photo once)}], incomplete (entries of locations.json were left out: exports remove the location of every photo that has one until map.locations.confirm), countMs}", always, locations),
         cmd!(query "map.savedLocations.list", "List Saved Locations", [], None, "{} → the older name of map.locations (same answer)", always, locations),
+        cmd!(
+            "map.locations.confirm",
+            "Keep Saved Locations List",
+            [],
+            None,
+            "{} — after entries of locations.json were left out (map.locations → incomplete), keep the list as it is: exports go by its private locations again instead of removing the location of every photo that has one (saved at once in locations.json; not an undo step) → {incomplete: false, notSaved?}",
+            always,
+            locations_confirm
+        ),
         cmd!(
             "map.location.add",
             "New Saved Location",

@@ -77,6 +77,8 @@ enum Work {
         lossy_edge: Option<u32>,
         /// The original must not carry a location ([`removes_location`]).
         remove_location: bool,
+        /// It must because the saved locations aren't all known (said when the original is refused).
+        locations_unknown: bool,
         label: String,
         size: (usize, usize),
     },
@@ -202,10 +204,13 @@ fn prepare_guarded(
         o
     };
     // a photo inside a private saved location is exported without its location, as if "Remove
-    // location info" were on for it (LRC-MAP-LOCATIONS, from PR #906); every photo is, while
-    // locations.json couldn't be read or lost entries (which locations are private isn't known)
+    // location info" were on for it (LRC-MAP-LOCATIONS, from PR #906); every photo with a position
+    // is, while locations.json couldn't be read or lost entries (which locations are private isn't
+    // known; a photo without one is inside none of them either way)
     let private_opts;
-    let unknown = session.locations_writable().is_err() || session.locations_incomplete || session.map.locations.is_incomplete();
+    let unknown = (session.locations_writable().is_err() || session.map.locations.is_incomplete())
+        && lightcraft_catalog::rules::valid_gps(p.meta.gps).is_some();
+    let locations_unknown = !o.remove_location && unknown;
     let o = if !o.remove_location && (unknown || session.map.locations.private_at(p.meta.gps).is_some()) {
         private_opts = ExportOptions { remove_location: true, ..o.clone() };
         &private_opts
@@ -254,6 +259,7 @@ fn prepare_guarded(
                 u32::try_from(w.max(h)).unwrap_or(u32::MAX)
             }),
             remove_location: removes_location(p, &session.catalog, o),
+            locations_unknown,
             label: p.file_name.clone(),
             size: (p.width as usize, p.height as usize),
         };
@@ -323,7 +329,7 @@ impl PreparedExport {
                 };
                 Ok(Exported { file_name, bytes, width: r.image.width, height: r.image.height, sidecars: Vec::new(), gpu_fallback })
             }
-            Work::File { path, read, packet, dng, quality, lossy_edge, label, size, remove_location } => {
+            Work::File { path, read, packet, dng, quality, lossy_edge, label, size, remove_location, locations_unknown } => {
                 let bytes = match &read {
                     Some(r) => r(&path)?,
                     None => std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?,
@@ -348,8 +354,13 @@ impl PreparedExport {
                                 .any(|value| !value.trim().is_empty());
                         if metadata.gps.is_some() || embeds_place_name || lightcraft_meta::embeds_location(&bytes) {
                             let instead = if lightcraft_raw::probe(&bytes).is_some() { "JPEG, TIFF or DNG" } else { "JPEG or TIFF" };
+                            let why = if locations_unknown {
+                                " (it is removed because some saved locations couldn't be read, so which are private isn't known; check the saved locations on the Map view, then Keep This List (map.locations.confirm))"
+                            } else {
+                                ""
+                            };
                             return Err(format!(
-                                "{label}: can't remove the location from this original file: it contains GPS or place names, or its location metadata could not be fully checked; export as {instead} instead"
+                                "{label}: can't remove the location from this original file{why}: it contains GPS or place names, or its location metadata could not be fully checked; export as {instead} instead"
                             ));
                         }
                     }

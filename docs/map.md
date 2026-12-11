@@ -177,6 +177,7 @@ The rule editor and smart albums also have **GPS Radius** (`gpsRadius`, Location
 | `map.location.update` | `{id, name?, lat?, lon?, radius?, private?}` | Checked as a whole: nothing changes when any part is refused |
 | `map.location.remove` | `{id}` | `{removed, name, deleted}`; the photos keep their positions |
 | `map.location.photos` | `{id, inView?}` | `{id, ids, count}` |
+| `map.locations.confirm` | — | `{incomplete: false, notSaved?}`: after entries of `locations.json` were left out (`map.locations` → `incomplete`), exports remove the location of every photo that has one; this keeps the list as it is so they go by its private locations again (the list's Keep This List button) |
 | `map.location.show` / `map.location.select` / `map.location.new` | `{id}` / `{id}` / `{name?}` | Go to a location / select its photos in view / a new one at the map's centre or around the selection (app only) |
 
 `map.savedLocations.list`, `.create` and `.delete` are the older names of `map.locations`, `map.location.add` and
