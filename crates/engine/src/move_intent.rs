@@ -82,6 +82,12 @@ impl Session {
         if self.settled_moves.is_empty() || !self.pending_log.is_empty() {
             return;
         }
+        // an empty queue means the log's own thread took the changes, not that they are on disk:
+        // wait for it (only after a move) and keep the records if it couldn't write them
+        if let Err(e) = self.flush_log() {
+            log::warn!("move records kept: {e}");
+            return;
+        }
         for path in std::mem::take(&mut self.settled_moves) {
             if let Err(e) = std::fs::remove_file(&path)
                 && e.kind() != std::io::ErrorKind::NotFound

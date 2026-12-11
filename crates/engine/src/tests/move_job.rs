@@ -460,6 +460,23 @@ fn the_record_is_on_disk_before_the_first_file_moves_and_gone_once_saved() {
     assert!(dir.records().is_empty(), "{:?}", dir.records());
 }
 
+/// A move whose record can't be written moves nothing: without the record, a stop part-way would
+/// leave files no one can find.
+#[test]
+fn a_move_that_cannot_note_itself_moves_nothing() {
+    let dir = Scratch::new("record-refused");
+    let mut s = open(&dir);
+    let a = add(&mut s, &dir.path("local/a.jpg"), "A");
+    // a file where the records' folder goes
+    std::fs::write(dir.library().join("moves"), "in the way").unwrap();
+    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0], "folder": dir.path("share")})).unwrap().job().unwrap();
+    let out = work.run();
+    let err = s.execute_fn("photo.moveToFolder", |s| finish.finish(s, out)).unwrap_err().to_string();
+    assert!(err.contains("nothing was moved"), "{err}");
+    assert!(Path::new(&dir.path("local/a.jpg")).is_file() && !Path::new(&dir.path("share/a.jpg")).exists());
+    assert_eq!(file_of(&s, a), dir.path("local/a.jpg"));
+}
+
 #[test]
 fn a_rename_and_its_undo_note_their_files_before_the_first_moves() {
     let dir = Scratch::new("rename-record");
@@ -528,6 +545,30 @@ fn a_settled_record_stays_while_the_library_has_changes_not_yet_saved() {
     s.pending_log.clear();
     s.clear_settled_moves();
     assert!(dir.records().is_empty(), "{:?}", dir.records());
+}
+
+/// A save hands the catalog's records to the log's own thread, which syncs them a moment later: a
+/// settled record stays until the thread says they are on disk, so a crash in between still finds
+/// the files it names.
+#[test]
+fn a_settled_record_stays_until_the_log_thread_has_written_the_move() {
+    let dir = Scratch::new("settled-unflushed");
+    let mut s = open(&dir);
+    let a = add(&mut s, &dir.path("local/a.jpg"), "A");
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    // (the record lives outside the library folder, which is replaced below)
+    let record = crate::move_intent::write(Path::new(&dir.path("local")), &[(dir.path("local/a.jpg"), dir.path("share/a.jpg"))]).unwrap();
+    let records = || std::fs::read_dir(dir.path("local/moves")).map(|d| d.count()).unwrap_or(0);
+    s.settle_moves(Some(record));
+    // another library at the path: the log's thread takes the change, then can't write it
+    let lib = dir.library();
+    std::fs::rename(&lib, lib.with_extension("away")).unwrap();
+    std::fs::create_dir(&lib).unwrap();
+    for (name, bytes) in [("catalog.snap", &b"their snapshot"[..]), ("catalog.log", b"their log\n"), ("catalog.lock.owner", b"their note")] {
+        std::fs::write(lib.join(name), bytes).unwrap();
+    }
+    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    assert_eq!(records(), 1, "the record goes only once the log's thread has written what follows the move");
 }
 
 #[test]
