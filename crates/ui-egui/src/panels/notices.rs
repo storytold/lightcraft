@@ -137,6 +137,7 @@ pub fn may_close(app: &mut LightcraftApp) -> bool {
     {
         running.push(task);
     }
+    let moving = running.iter().any(|t| t.kind == "move");
     let mut names = running.iter().map(|t| crate::i18n::tr(&t.label)).collect::<Vec<_>>();
     // an import handed its files this tick (files that waited for a library, #2779) is listed only
     // from its first tick on, and files still waiting will be imported too
@@ -145,7 +146,13 @@ pub fn may_close(app: &mut LightcraftApp) -> bool {
         names.push(crate::i18n::tr("Importing"));
     }
     if !names.is_empty() {
-        app.quit_prompt = Some(QuitPrompt::Tasks(tasks_message(names.len(), &names.join(", "))));
+        let mut text = tasks_message(names.len(), &names.join(", "));
+        if moving {
+            // a move cut short has no rollback yet: say what it leaves behind (review of #1925)
+            text.push('\n');
+            text.push_str(crate::i18n::tr("Photos still moving may be left in the new folder while the library shows them in the old one."));
+        }
+        app.quit_prompt = Some(QuitPrompt::Tasks(text));
         return false;
     }
     // what the catalog log's thread was handed is written first, and what it holds read now: a

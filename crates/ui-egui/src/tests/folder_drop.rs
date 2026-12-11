@@ -591,6 +591,8 @@ fn a_background_move_shows_its_progress_and_holds_back_other_moves_until_it_ends
     assert!(h.app.session.catalog.photo(lightcraft_catalog::PhotoId(beach)).is_some());
     assert!(!crate::panels::notices::may_close(&mut h.app), "Quit asks while the move runs");
     assert!(format!("{:?}", h.app.quit_prompt).contains("Moving photos"), "{:?}", h.app.quit_prompt);
+    // the prompt says what quitting does to the photos still moving
+    assert!(format!("{:?}", h.app.quit_prompt).contains("left in the new folder"), "{:?}", h.app.quit_prompt);
     h.app.quit_prompt = None;
     settle(&mut h);
     // Once it ends: the file moved, the photo follows, the row is gone and the end is reported
