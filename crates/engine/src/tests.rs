@@ -1266,6 +1266,36 @@ fn auto_sync_carries_remove_hot_pixels_off() {
     assert!(!s.develop_of(ids[1]).unwrap().detail.nr_outliers);
 }
 
+/// Lens Blur is not among the default copy groups: a Sync with them leaves the other photo's Lens Blur (its Boost,
+/// brushes, shape and area included) as it is, even now that copying states its defaults (issue #5190).
+#[test]
+fn a_default_sync_leaves_the_other_photos_lens_blur_alone() {
+    use lightcraft_catalog::PhotoId;
+    use lightcraft_develop::{BrushStroke, FocusArea, FocusShape};
+    let mut s = demo();
+    let ids: Vec<PhotoId> = s.catalog.photos().take(2).map(|p| p.id).collect();
+    let mut d = (*s.develop_of(ids[0]).unwrap()).clone();
+    d.lens_blur.enabled = true;
+    d.lens_blur.amount = 70.0;
+    s.set_develop(ids[0], d, "Setup").unwrap();
+    let mut d = (*s.develop_of(ids[1]).unwrap()).clone();
+    let b = &mut d.lens_blur;
+    b.enabled = true;
+    b.amount = 50.0;
+    b.boost = 40.0;
+    b.transition = 90.0;
+    b.focus_mask = Some(1);
+    b.focus_strokes = vec![BrushStroke::default()];
+    b.blur_strokes = vec![BrushStroke::default()];
+    b.shape = FocusShape::Round;
+    b.area = Some(FocusArea { center: lightcraft_geom::Point::new(0.6, 0.4), rx: 0.1, ry: 0.1 });
+    s.set_develop(ids[1], d, "Setup").unwrap();
+    let other = s.develop_of(ids[1]).unwrap().lens_blur.clone();
+    s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
+    s.execute("develop.sync", &json!({})).unwrap();
+    assert_eq!(s.develop_of(ids[1]).unwrap().lens_blur, other, "a default Sync keeps the other photo's Lens Blur");
+}
+
 #[test]
 fn the_hot_pixel_limit_renders_afresh_only_the_photos_that_remove_hot_pixels() {
     use lightcraft_catalog::PhotoId;
