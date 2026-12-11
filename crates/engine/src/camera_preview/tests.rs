@@ -2639,9 +2639,9 @@ fn corpus_raf_colour_and_white_balance() {
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw");
     // (the GFX100S shares the GFX 100's measured sensor, so its white balance is in Kelvin through those
-    // matrices; the X-T2 and X-T20 have none and stay relative)
+    // matrices; the X-T2 and X-T20 have none but read Kelvin from the RAF's own Illuminant A / D65 neutral pair, #730)
     for (name, accepted, kelvin) in
-        [("raf-fuji-xt2-865.raf", true, false), ("raf-fuji-gfx100s-4503.raf", true, true), ("raf-fuji-xt20-compressed.raf", true, false)]
+        [("raf-fuji-xt2-865.raf", true, true), ("raf-fuji-gfx100s-4503.raf", true, true), ("raf-fuji-xt20-compressed.raf", true, true)]
     {
         let Ok(bytes) = std::fs::read(dir.join(name)) else { continue };
         let header = crate::files::probe_bytes(name, &bytes).unwrap();
@@ -2861,6 +2861,133 @@ fn clipped_fit_falls_back_to_all_pixels() {
     assert!(without_clipped(&sensor, &[true; 3]).is_none(), "a mask of another size is ignored");
 }
 
+/// A frame whose upper quarter is a pale, unclipped sky: white in the camera's JPEG, with the sensor's channels
+/// near their ceiling and a tint the colour matrix leaves in, under colourful foliage.
+fn pale_sky_scene() -> (Rgb32f, Rgb32f, Vec<bool>) {
+    let known = Mat3([[1.8, -0.4, -0.1], [-0.2, 1.5, -0.1], [-0.05, -0.3, 1.7]]);
+    let (w, h) = (96usize, 64usize);
+    let mut sensor = Rgb32f::new(w, h);
+    let mut reference = sensor.clone();
+    let mut seed = 0x2545_f491_u32;
+    let mut next = move || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        f32::from((seed >> 16) as u16) / 65536.0
+    };
+    let camera = |p: [f32; 3]| {
+        let y = luminance_2020(p);
+        let o = 1.0 - (-2.5 * y).exp();
+        p.map(|v| (v * o / y).clamp(0.0, 0.97))
+    };
+    let white = known.inverse().unwrap().apply_f32([1.5; 3]);
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        if i < w * h / 4 {
+            let level = 0.9 + 0.2 * next();
+            *src = [white[0] * level * 1.08, white[1] * level * 0.92, white[2] * level * 1.12];
+            *dst = camera([1.5 * level; 3]);
+        } else {
+            let ev = 0.02 + next() * 0.4;
+            *src = [ev * (0.6 + next() * 0.8), ev, ev * (0.5 + next() * 0.8)];
+            *dst = camera(known.apply_f32(*src));
+        }
+    }
+    (sensor, reference, vec![false; w * h])
+}
+
+/// A file's baseline exposure doesn't change what its fitted look makes of a pale sky. The fit's pairs come from a
+/// fixed sensor range, so a baseline gain on the proxy pushed the brightest unclipped pixels out of it: the chroma
+/// curve never saw the sky go white in the camera's JPEG and left it tinted (an X-T50 frame, +0.72 EV, rendered
+/// its sky 8 b* too blue). The look is fitted and rendered at unit gain; a photo with no look keeps the baseline.
+#[test]
+fn a_fitted_looks_sky_does_not_depend_on_the_files_baseline_exposure() {
+    let (sensor, reference, clipped) = pale_sky_scene();
+    let sky = |baseline: f64| {
+        let color = lightcraft_raw::ColorData { baseline_exposure: baseline, ..Default::default() };
+        let mut raw = raw_of(RawFormat::Raf, "FUJIFILM", "X-T50", color);
+        let (_, t, look) = starting_colour_with(
+            &mut raw,
+            |_, t| {
+                // what `proxies` hands the fit: the sensor with the baseline exposure on it
+                let gain = 2f32.powf(t.baseline_exposure as f32);
+                let mut scaled = sensor.clone();
+                scaled.map_in_place(|p| p.map(|v| v * gain));
+                (fit_look(&scaled, &reference, &clipped, None), false)
+            },
+            |_, _| panic!("a colour JPEG never takes the black-and-white step"),
+            |_, _| panic!("an accepted fit takes no dark tone fit"),
+        );
+        let look = look.expect("the fit accepts the look");
+        // as `load` renders a pixel: the look's matrix, the file's gain, then the tone with its chroma curve
+        let gain = 2f64.powf(t.baseline_exposure);
+        let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
+        let sky = &sensor.data[..sensor.data.len() / 4];
+        let chroma = sky
+            .iter()
+            .map(|x| {
+                let p = displayed(look.matrix.apply(x.map(|v| f64::from(v) * gain)), &tone);
+                let y = luma(p);
+                p.iter().map(|v| (v / y - 1.0).powi(2)).sum::<f64>().sqrt()
+            })
+            .sum::<f64>()
+            / sky.len() as f64;
+        (chroma, t.baseline_exposure)
+    };
+    let (plain, _) = sky(0.0);
+    let (with_baseline, gain_used) = sky(0.72);
+    assert_eq!(gain_used, 0.0, "a fitted look is rendered at unit gain");
+    assert!((with_baseline - plain).abs() < 0.01, "sky chroma {with_baseline} with the baseline, {plain} without");
+
+    // no fitted look: the baseline stays
+    let color = lightcraft_raw::ColorData { baseline_exposure: 0.72, ..Default::default() };
+    let mut raw = raw_of(RawFormat::Raf, "FUJIFILM", "X-T50", color);
+    let (_, t, look) = starting_colour_with(&mut raw, |_, _| (None, false), |_, _| None, |_, _| None);
+    assert!(look.is_none());
+    assert_eq!(t.baseline_exposure, 0.72);
+}
+
+/// An imported camera profile without a tone curve keeps the tone of the look fitted to the camera's JPEG
+/// (`files::load`), and its render keeps the file's baseline exposure on the sensor. That tone is fitted with the
+/// baseline on too ([`starting_colour_at_file_gain`]): fitted at unit gain, it met input 0.72 EV brighter than it
+/// was fitted on (an X-T50 frame with a chart-made profile) and the render came out about that much too bright.
+#[test]
+fn a_kept_tone_is_fitted_with_the_baseline_its_profiles_render_keeps() {
+    let (sensor, reference, clipped) = pale_sky_scene();
+    let baseline = 0.72;
+    let error = |keep_baseline: bool| {
+        let color = lightcraft_raw::ColorData { baseline_exposure: baseline, ..Default::default() };
+        let mut raw = raw_of(RawFormat::Raf, "FUJIFILM", "X-T50", color);
+        let (_, _, look) = starting_colour_at(
+            keep_baseline,
+            &mut raw,
+            |_, t| {
+                // what `proxies` hands the fit: the sensor with the transform's baseline exposure on it
+                let gain = 2f32.powf(t.baseline_exposure as f32);
+                let mut scaled = sensor.clone();
+                scaled.map_in_place(|p| p.map(|v| v * gain));
+                (fit_look(&scaled, &reference, &clipped, None), false)
+            },
+            |_, _| panic!("a colour JPEG never takes the black-and-white step"),
+            |_, _| panic!("an accepted fit takes no dark tone fit"),
+        );
+        let look = look.expect("the fit accepts the look");
+        let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
+        // the profile's render of the foliage: the file's gain on the sensor, a matrix (here the one the look was
+        // fitted with), then the kept tone; against the camera's JPEG
+        let gain = 2f64.powf(baseline);
+        let foliage = sensor.data.len() / 4..sensor.data.len();
+        let off: f64 = foliage
+            .clone()
+            .map(|i| {
+                let p = displayed(look.matrix.apply(sensor.data[i].map(|v| f64::from(v) * gain)), &tone);
+                (luma(p) / luma(reference.data[i].map(f64::from))).log2().abs()
+            })
+            .sum();
+        off / foliage.len() as f64
+    };
+    let (kept, unit) = (error(true), error(false));
+    assert!(kept < 0.05, "a tone fitted with the baseline renders {kept:.3} stops from the camera's JPEG");
+    assert!(unit > 10.0 * kept, "fitted without it: {unit:.3} stops, against {kept:.3}");
+}
+
 /// Quantile matching is tried first; the conditional-median fit is the fallback and is used
 /// only where the quantile look misses the acceptance gates, so no photo loses its look.
 #[test]
@@ -2881,6 +3008,96 @@ fn tone_fit_order_quantile_first_conditional_median_as_fallback() {
     let swapped = fit_pairs_ordered(&sensor, &reference, None, &[ToneFit::ConditionalMedian, ToneFit::Quantile]).unwrap();
     let conditional = fit_pairs_ordered(&sensor, &reference, None, &[ToneFit::ConditionalMedian]).unwrap();
     assert_eq!(swapped.tone, conditional.tone);
+}
+
+/// A white sheet filling the frame around a darker subject, as in an ILCE-7M3 burst that posterised: in the sensor
+/// proxy the sheet brightens toward the frame's edges (0.18 in the middle, 0.41 at the corners), while the camera JPEG
+/// renders the edges darker than its global curve does (its own vignetting or local tone: 2.3 EV at the corners). The
+/// brightest scene pixels are then the ones the JPEG renders darker than the sheet's middle. Returns the sensor proxy
+/// and the camera JPEG proxy.
+fn edge_brightened_sheet() -> (Rgb32f, Rgb32f) {
+    let known = Mat3([[1.8, -0.4, -0.1], [-0.2, 1.5, -0.1], [-0.05, -0.3, 1.7]]);
+    let (w, h) = (96usize, 64usize);
+    let mut sensor = Rgb32f::new(w, h);
+    let mut reference = sensor.clone();
+    let mut seed = 0x51ed_270b_u32;
+    let mut next = move || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        f32::from((seed >> 16) as u16) / 65536.0
+    };
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        let (dx, dy) = ((i % w) as f32 / (w - 1) as f32 * 2.0 - 1.0, (i / w) as f32 / (h - 1) as f32 * 2.0 - 1.0);
+        let r2 = (dx * dx + dy * dy) / 2.0;
+        let subject = ((dx + 0.15) / 0.45).powi(2) + (dy / 0.6).powi(2) < 1.0;
+        let (y, tint) = if subject {
+            // a darker, warm subject (skin, a blanket)
+            (0.04 + 0.08 * next(), [1.0 + 0.5 * next(), 0.8, 0.55 + 0.3 * next()])
+        } else {
+            // the sheet, brighter toward the edges in the raw, with a little colour from the room
+            (0.18 * 2f32.powf(1.2 * r2) * (0.95 + 0.1 * next()), [0.85 + 0.3 * next(), 1.0, 0.85 + 0.3 * next()])
+        };
+        *src = tint.map(|v| v * y / luminance_2020(tint));
+        let p = known.apply_f32(*src);
+        let l = luminance_2020(p);
+        let edges = 2f32.powf(-2.3 * r2);
+        *dst = p.map(|v| v * (1.0 - (-2.5 * l).exp()) / l * edges);
+    }
+    (sensor, reference)
+}
+
+/// The conditional-median fallback is refused when its pooling holds a wide scene range at one level: on a frame whose
+/// camera JPEG is darker toward the edges, where the raw is brightest, the JPEG's medians fall as the scene brightens,
+/// and the pooled curve held everything above the sheet's middle at one grey (a flat top over 1.2 stops on the
+/// ILCE-7M3 frames). The quantile look misses the gates there, as on those frames (by 0.04), so the photo gets no
+/// full look.
+#[test]
+fn conditional_median_refuses_a_curve_pooled_over_a_wide_scene_range() {
+    let (sensor, reference) = edge_brightened_sheet();
+    assert!(fit_pairs_ordered(&sensor, &reference, None, &[ToneFit::Quantile]).is_none(), "the quantile look misses the gates");
+    let look = fit_pairs(&sensor, &reference);
+    assert!(look.is_none(), "no look from a pooled curve: {:?}", look.map(|l| *l.tone.knots()));
+
+    // The same on luminance pairs alone: the JPEG's median falls by a third over the scene's brighter stop.
+    let ramp = |n: usize, f: &dyn Fn(f64) -> f64| -> Vec<(f64, f64)> {
+        (0..n).map(|i| 0.02 * 25f64.powf(i as f64 / (n - 1) as f64)).map(|x| (x, f(x))).collect()
+    };
+    let curve = |x: f64| 1.0 - (-2.5 * x).exp();
+    let falling = ramp(4000, &|x| if x < 0.25 { curve(x) } else { curve(0.25) * (0.25 / x).powf(0.6) });
+    assert!(fit_tone_conditional(falling).is_none(), "a pooled block over the top 1.0 stop");
+    // A short dip (about two bins) still pools into a flat step and the curve is kept, as before.
+    let dip = ramp(4000, &|x| if (0.095..0.115).contains(&x) { curve(0.095) * 0.92 } else { curve(x) });
+    let tone = fit_tone_conditional(dip).expect("a short pooled step is kept");
+    let knots = tone.knots();
+    let flat = knots.windows(2).filter(|w| w[1][1] == w[0][1]).count();
+    assert!((1..=3).contains(&flat), "the dip pools into one short step: {knots:?}");
+}
+
+/// The pooling limit is half a stop between a block's first and last knot: the same five pooled bins are kept when
+/// their knots span just under it and refused just over it, so a knot off by one or another limit fails here. It
+/// can't tell `>` from `>=`, which only differ at exactly half a stop.
+#[test]
+fn conditional_median_pooling_limit_is_half_a_stop() {
+    let curve = |x: f64| 1.0 - (-2.5 * x).exp();
+    // 32 bins of 100 samples, log-spaced over `range` stops. The JPEG falls a little over bins 12-16 (samples
+    // 1200-1699), so they pool into one block; the bins on either side stay below and above it, so it takes no more.
+    let falling_bins = |range: f64| -> (Vec<(f64, f64)>, f32) {
+        let n = 3200;
+        let x = |i: usize| 0.05 * 2f64.powf(range * i as f64 / (n - 1) as f64);
+        let top = curve(x(1200));
+        let pairs =
+            (0..n).map(|i| (x(i), if (1200..1700).contains(&i) { top * (1.0 - 1e-4 * (i - 1200) as f64 / 500.0) } else { curve(x(i)) })).collect();
+        // a bin's knot is its upper middle sample (`median`), so the block spans the knots of bins 12 and 16
+        (pairs, (x(1650) / x(1250)).log2() as f32)
+    };
+    let (below, span) = falling_bins(0.48 * 3199.0 / 400.0);
+    assert!((0.47..0.5).contains(&span), "just under half a stop: {span}");
+    let tone = fit_tone_conditional(below).expect("a block over just under half a stop is kept");
+    // pooled into one level (the elasticity limit then eases the step's last knot into the rise after it)
+    let knots = tone.knots();
+    assert!(knots[12..16].iter().all(|k| k[1] == knots[12][1]), "the bins pool into one step: {knots:?}");
+    let (above, span) = falling_bins(0.52 * 3199.0 / 400.0);
+    assert!((0.5..0.53).contains(&span), "just over half a stop: {span}");
+    assert!(fit_tone_conditional(above).is_none(), "a block over just over half a stop is refused");
 }
 
 /// The camera look of `scene` (the known matrix of these tests, then a bright camera curve).
