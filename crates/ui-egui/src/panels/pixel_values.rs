@@ -1,0 +1,167 @@
+//! The strip under the histogram with the values of the pixel under the pointer (Window ▸ Pixel
+//! Values): a swatch and the colour written as RGB, RGB %, HSL, HSB or Lab, chosen from its menu.
+//!
+//! The colour is read from the photo as rendered for the scopes ([`crate::panels::scopes`]): sRGB,
+//! cropped, the 3 × 3 pixels round the point averaged.
+
+use craft::ui::buttons::Button;
+use craft::ui::contract::{Props as _, Show as _, ShowContainer as _, Trigger};
+use craft::ui::controls::disclosure::DisclosureGlyph;
+use craft::ui::menu::{Menu, MenuItem};
+use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
+use lightcraft_catalog::PhotoId;
+use lightcraft_color::perceptual::{rgb_to_hsl, rgb_to_hsv, srgb_to_cielab};
+use serde_json::json;
+
+use crate::LightcraftApp;
+use crate::state::PixelFormat;
+use crate::theme::Tokens;
+
+const HEIGHT: f32 = 30.0;
+
+pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    let t = Tokens::get(ui.ctx());
+    let w = ui.available_width();
+    let (r, _) = ui.allocate_exact_size(vec2(w, HEIGHT), Sense::hover());
+    let p = ui.painter().clone();
+    p.rect_filled(r, 0.0, t.button);
+    p.line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, t.divider));
+    let live = crate::panels::detail::host::live(ui);
+    let format = app.ui.pixel_format;
+    // as wide as its label (measured, then shown at that width)
+    let mut face = face(format);
+    let ctx = ui.ctx().clone();
+    let width = craft::ui::runtime::measure::run(&ctx, || face.measure_in(ui, craft::behavior::Proposal::Ideal)).x;
+    let face_rect = Rect::from_min_size(pos2(r.left() + 8.0, r.center().y - 11.0), vec2(width, 22.0));
+    let face = face.show_at(ui, face_rect);
+    if live {
+        crate::widgets::register_response("dropdown:pixelFormat", face_rect, &face.response);
+    }
+    let mut picked = None;
+    Menu::new(crate::i18n::tr("Pixel value format").to_owned()).id_salt("pixel-format-menu").values().opened_by(&face.response, Trigger::Click).show(
+        ui,
+        |ui, _| {
+            for f in PixelFormat::ALL {
+                let row = MenuItem::new(crate::i18n::tr(f.label()).to_owned())
+                    .id_salt(("pixel-format-item", f.label()))
+                    .entry_checked(f == format)
+                    .show(ui);
+                if row.ran {
+                    picked = Some(f);
+                }
+            }
+        },
+    );
+    if live && let Some(f) = picked {
+        let _ = app.run("view.pixelValues", json!({"format": f}));
+    }
+    // the swatch and the values, or what to do to get some
+    let color = crate::panels::scopes::hovered_color(app, ui.ctx(), id);
+    let x = face_rect.right() + 12.0;
+    let text = match color {
+        Some(rgb) => {
+            let swatch = Rect::from_center_size(pos2(x + 6.0, r.center().y), vec2(12.0, 12.0));
+            p.rect_filled(swatch, 2.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+            p.rect_stroke(swatch, 2.0, Stroke::new(1.0, t.text_dim), egui::StrokeKind::Outside);
+            p.text(pos2(swatch.right() + 8.0, r.center().y), Align2::LEFT_CENTER, values(format, rgb), t.font(12.5), t.text);
+            values(format, rgb)
+        }
+        None => {
+            let hint = crate::i18n::tr("Point at the photo").to_string();
+            p.text(pos2(x, r.center().y), Align2::LEFT_CENTER, &hint, t.font(12.5), t.text_dim);
+            hint
+        }
+    };
+    if live {
+        // a screen reader reads the values as the label they are
+        let values_rect = Rect::from_min_max(pos2(x, r.top()), r.max);
+        let _ =
+            crate::panels::detail::host::target(ui, ("pixelValues", id), values_rect, crate::panels::detail::host::Target::new(text).hover_only());
+        crate::widgets::register(ui, "pixelValues", values_rect);
+    }
+}
+
+/// The format menu's face, showing `format`.
+fn face(format: PixelFormat) -> Button<'static> {
+    Button::new(crate::i18n::tr("Pixel value format"))
+        .painted(crate::i18n::tr(format.label()).to_string())
+        .trailing_icon(DisclosureGlyph::dropdown())
+        .id_salt("pixel-format")
+}
+
+/// `v` rounded to a whole number, without a minus on a zero (a gray's Lab a and b come out a hair
+/// below 0).
+fn whole(v: f32) -> f32 {
+    v.round() + 0.0
+}
+
+/// A hue in whole degrees, 0..360 (one that rounds up to 360 reads 0).
+fn degrees(h: f32) -> f32 {
+    whole(h).rem_euclid(360.0)
+}
+
+/// `rgb` (sRGB, 0..255) written in `format`.
+pub(crate) fn values(format: PixelFormat, rgb: [u8; 3]) -> String {
+    let c = rgb.map(|v| f32::from(v) / 255.0);
+    let pct = |v: f32| whole(v * 100.0);
+    match format {
+        PixelFormat::Rgb => {
+            let [r, g, b] = rgb;
+            crate::i18n::tr_format!("R {r}  G {g}  B {b}", r = r, g = g, b = b)
+        }
+        PixelFormat::RgbPercent => {
+            let [r, g, b] = c.map(|v| v * 100.0);
+            crate::i18n::tr_format!("R {r:.1}%  G {g:.1}%  B {b:.1}%", r = r, g = g, b = b)
+        }
+        PixelFormat::Hsl => {
+            let [h, s, l] = rgb_to_hsl(c);
+            crate::i18n::tr_format!("H {h:.0}°  S {s:.0}%  L {l:.0}%", h = degrees(h), s = pct(s), l = pct(l))
+        }
+        PixelFormat::Hsb => {
+            let [h, s, v] = rgb_to_hsv(c);
+            crate::i18n::tr_format!("H {h:.0}°  S {s:.0}%  B {v:.0}%", h = degrees(h), s = pct(s), v = pct(v))
+        }
+        PixelFormat::Lab => {
+            let [l, a, b] = srgb_to_cielab(c);
+            crate::i18n::tr_format!("L {l:.0}  a {a:.0}  b {b:.0}", l = whole(l), a = whole(a), b = whole(b))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The numbers in a readout, in order.
+    fn numbers(s: &str) -> Vec<f32> {
+        s.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).filter_map(|w| w.parse().ok()).collect()
+    }
+
+    /// Each format writes the colour its own way: a warm orange reads as its channels, as their share
+    /// of 255, as a hue near 30°, and with positive Lab a and b.
+    #[test]
+    fn each_format_writes_the_color() {
+        let orange = [230u8, 130, 30];
+        assert_eq!(numbers(&values(PixelFormat::Rgb, orange)), orange.map(f32::from));
+        let percent = numbers(&values(PixelFormat::RgbPercent, orange));
+        assert!(percent.iter().zip(orange).all(|(p, c)| (p - f32::from(c) / 2.55).abs() < 0.1), "{percent:?}");
+        for f in [PixelFormat::Hsl, PixelFormat::Hsb] {
+            let hue = numbers(&values(f, orange))[0];
+            assert!((hue - 30.0).abs() <= 1.0, "{f:?}: {hue}");
+        }
+        let lab = numbers(&values(PixelFormat::Lab, orange));
+        assert!(lab[1] > 0.0 && lab[2] > 0.0, "{lab:?}");
+    }
+
+    /// A gray reads no saturation and Lab a and b of 0, not "-0"; a red a hair short of 360° reads 0°.
+    #[test]
+    fn grays_and_reds_read_as_zero() {
+        let gray = values(PixelFormat::Lab, [128, 128, 128]);
+        assert!(!gray.contains('-') && numbers(&gray)[1..] == [0.0, 0.0], "{gray}");
+        assert_eq!(numbers(&values(PixelFormat::Hsl, [128, 128, 128]))[1], 0.0, "a gray has no saturation");
+        for f in [PixelFormat::Hsl, PixelFormat::Hsb] {
+            let hue = numbers(&values(f, [255, 0, 1]))[0];
+            assert!(hue < 1.0, "{f:?}: {hue}");
+        }
+    }
+}
