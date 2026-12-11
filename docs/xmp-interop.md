@@ -11,13 +11,13 @@ other tools), and let LightCraft pick up edits made elsewhere.
 | Name | `<stem>.xmp` by default (`IMG_0001.CR3` → `IMG_0001.xmp`); `<file>.xmp` (`IMG_0001.CR3.xmp`) with `naming: "full"`. Reading accepts either (preferred first) and `.XMP`. With stem naming, files sharing a stem don't share a sidecar: see *Shared names* below. |
 | Write | `photo.saveMetadataToFile {ids?}` (Photo ▸ Metadata ▸ Save Metadata to File, ⌘S), or automatically after every change with `library.xmpPreferences {autoWrite: true}` (File ▸ Automatically Write Changes into XMP). Slider drags are written once, when the drag ends; undo/redo rewrite the sidecar. An existing sidecar is **merged into, never replaced** (see *Saving into an existing sidecar*). Written atomically (temp file, fsync, rename). The result lists `written`, `merged` and `backups`. |
 | Read | On import (`library.import`, the report counts `sidecars`), and `photo.readMetadataFromFile {ids?}` (one undo step). Manual rereading uses embedded XMP in raw/DNG and JPEG files when no sidecar exists. A discovered sidecar that cannot be read or parsed is reported in `failed`, without applying embedded values. `photo.readMetadataFromFile` never writes the sidecar, even with auto-write on: writing back what it has just read would add `lc:settings`, which later reads prefer over another app's `crs:` edits (issue #934). A file arriving in an import is ranked as if it were catalogued already: it reads its own `<file>.xmp` when another file of its stem (a raw first) owns the shared stem sidecar (issue #1905). |
-| Preferences | `library.xmpPreferences {autoWrite?, naming?: stem\|full}`, stored in the library's `prefs.json`. |
+| Preferences | `library.xmpPreferences {autoWrite?, naming?: stem\|full, regionFrame?: detect\|stored}`, stored in the library's `prefs.json` (an older file without `regionFrame`, or one whose `regionFrame` isn't one of these, reads as `detect`; the other preferences still load). Every value given is checked first: an unknown value or a wrong type anywhere refuses the whole call, and nothing is changed. `regionFrame` is only about reading face regions: see *Orientation* under Face regions. |
 
 What we write (standard namespaces, so other tools can read the metadata):
 
 | Field | XMP property |
 |---|---|
-| Rating 0–5 | `xmp:Rating` |
+| Rating 0–5 | `xmp:Rating` (`-1` for a reject with no stars, the XMP convention other apps read) |
 | Colour label | `xmp:Label` (`Red`, `Yellow`, `Green`, `Blue`, `Purple`) |
 | Title / caption / copyright / creator | `dc:title` / `dc:description` / `dc:rights` / `dc:creator` |
 | Copyright status | `xmpRights:Marked` (`True` copyrighted, `False` public domain, absent = unknown) |
@@ -37,7 +37,8 @@ has no valid capture time, the sidecar's `exif:DateTimeOriginal`, else `photosho
 (ISO 8601) is used — on import (it then also files a copied photo in its date folder) and by
 `photo.readMetadataFromFile` (undoable). An incomplete or malformed XMP timestamp is not projected as a capture time,
 remains available in the raw property map, and does not prevent the next valid capture-time property from being used.
-`xmp:Rating="-1"` (the XMP convention for rejected) sets the reject flag. Develop settings come from
+`xmp:Rating="-1"` (the XMP convention for rejected) sets the reject flag, also when the sidecar still holds an `lc:flag`
+LightCraft wrote before another app rejected the photo. Develop settings come from
 `lc:settings` when present (exact); otherwise from the `crs:` fields below (approximate).
 
 When foreign `crs:` settings are only partly transferable, `library.import` includes per-photo `warnings` in its
@@ -156,8 +157,20 @@ write them, from sidecars and from XMP embedded in the file. Named faces become 
   one). The exception is a raw with a sidecar that has no `mwg-rs:Regions`: its boxes come from the file and the size
   its Exif states decides, and with no such size they are taken as written. A square photo or size looks the same both
   ways and is taken as written. Boxes follow LightCraft's own Rotate Left/Right and flips.
+  The `regionFrame` setting (Settings ▸ Import ▸ Face regions in files are drawn on; `library.xmpPreferences`) decides
+  this for boxes without a `mwg-rs:Rotation`. **Detect** (the default) is the shape-based rule above. **Stored** reads
+  such boxes as drawn on the photo as stored, so they are turned by the orientation the photo is shown by for every
+  orientation but the normal one (including a half turn, a mirror, a square photo, and a sidecar without
+  `mwg-rs:AppliedToDimensions`), except that a quarter-turn photo whose `mwg-rs:AppliedToDimensions` has the upright
+  shape is still read as upright. That orientation is the file's own Exif orientation tag (a raw's decoder), never one
+  that only an XMP packet states (the sidecar's, the file's, or the one in the Exif's tag 700); on a Lightroom catalog
+  import it is the catalog's orientation, not the packet's `tiff:Orientation`. When any box in a packet has a
+  `mwg-rs:Rotation` (Lightroom's), none of the packet's boxes is turned by this rule under either setting. It applies
+  when a photo is imported (a Lightroom catalog import too) or its metadata is read from the file
+  (`photo.readMetadataFromFile`, Read Metadata from File, and a sync of a folder), and each of these takes the same
+  orientation; photos already in the library are not changed until then, and nothing is ever written.
 - **Re-reading**: a sidecar that has `mwg-rs:Regions` — even with an empty list — replaces the photo's regions, so
-  regions removed in another application go away here too. A sidecar without `mwg-rs:Regions` (an application that
+  regions removed in another application go away here too. The size the replaced regions were drawn on goes with them, so a replacement that states none is not turned by the earlier packet's. A sidecar without `mwg-rs:Regions` (an application that
   doesn't do regions) leaves the photo's regions as they are.
 
 ## Reading `crs:` develop fields
@@ -218,6 +231,12 @@ application's renderer and is not mapped: the photo keeps LightCraft's own proce
 | `HasCrop`, `CropLeft/Top/Right/Bottom`, `CropAngle` | `crop.geometry` | normalized edges → rect; angle in degrees; `HasCrop="False"` → no crop |
 
 Values pass through our control specs, so anything outside our slider ranges gets clamped.
+Lightroom's deferred numeric value `-999999` is omitted before mapping or clamping, including in
+white-balance conversions, numeric modes, curves and local adjustments. Unread global fields are
+included in the import report; an invalid crop leaves existing geometry unchanged.
+Without `HasCrop`, sidecars follow the same rule as catalog import: any valid crop edge or angle
+supplies a crop, a missing edge is the frame's own edge and a missing angle is zero. `0/0/1/1` at
+angle zero is the full image, and an explicit `HasCrop="False"` always clears the crop.
 
 `crs:CameraProfile` is kept as the selected name in the photo's import warning and the active profile is left as it is: the name carries no rendering data and never selects an Adobe profile. Import reports such a profile as not applied (colours may differ from Lightroom), except Lightroom's default profiles (`Adobe Standard`, `Adobe Color`), which every sidecar names and which LightCraft's own starting look stands in for.
 
@@ -233,7 +252,8 @@ References are resolved again whenever profiles are imported or deleted, so a pa
 either order. The look's embedded `Parameters` are not read.
 
 **Not mapped:** camera profiles (`CameraProfile`; we have our own profile set), red eye, lens blur,
-process-version 2010 field names, and AI features. Local adjustments and spot removal are read as described below.
+process-version 2010 field names, AI features, and the RGB channel mixer (Lightroom has none; it is kept in LightCraft's
+own settings). Local adjustments and spot removal are read as described below.
 
 ## Spot removal
 

@@ -97,5 +97,8 @@ display_name = "Pizhy"
 [people.gmrmad1]
 real_name = "Madhav Agarwal"
 
+[people.DAnaeto]
+display_name = "DAnaeto"
+
 [people.ahti123]
 sync_github_name = true

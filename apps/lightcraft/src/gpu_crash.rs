@@ -70,13 +70,18 @@ pub(crate) fn gpu_lost_reason() -> Option<String> {
 }
 
 /// Record that LightCraft stopped after the GPU was lost, for the next launch.
-pub(crate) fn record_gpu_lost(marker: Option<&std::path::Path>, reason: &str) {
-    let Some(m) = marker else { return };
+/// `false`: nothing was written (no marker path, or the write failed).
+pub(crate) fn record_gpu_lost(marker: Option<&std::path::Path>, reason: &str) -> bool {
+    let Some(m) = marker else { return false };
     if let Some(d) = m.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    if let Err(e) = std::fs::write(m, format!("{reason}\n")) {
-        log::warn!("could not write {}: {e}", m.display());
+    match std::fs::write(m, format!("{reason}\n")) {
+        Ok(()) => true,
+        Err(e) => {
+            log::warn!("could not write {}: {e}", m.display());
+            false
+        }
     }
 }
 
@@ -94,4 +99,97 @@ pub(crate) fn gpu_lost_check_at(marker: Option<&std::path::Path>, in_memory: boo
          an up-to-date graphics driver may help.",
         reason.trim()
     ))
+}
+
+/// Why the window's renderer panicked, when it was on a lost GPU device (issue #1337): wgpu-core
+/// unwraps `Err(Lost)` in `PendingWrites::activate` after a driver reset, before any device-lost
+/// callback runs, so the panic message is the only sign. `None` for any other panic.
+pub(crate) fn lost_device_panic(payload: &(dyn std::any::Any + Send)) -> Option<String> {
+    let msg = payload.downcast_ref::<String>().map(String::as_str).or_else(|| payload.downcast_ref::<&str>().copied())?;
+    let lower = msg.to_ascii_lowercase();
+    let lost = msg.trim_end().ends_with("`Err` value: Lost") || lower.contains("device is lost") || lower.contains("device lost");
+    lost.then(|| "the window's GPU device was lost".to_string())
+}
+
+/// The arguments for the restart: the options, without the files named at launch (they were
+/// imported already and are not imported again). The library open when the device was lost (the
+/// launch's choice until a library is open on disk, see `RESTART_LIBRARY` in `main.rs`) is passed
+/// as `--library`, so the restart opens the same one. A Nightly Launcher start's leading
+/// `--launch-profile` / `--profile-root` header, with its values, is kept as it was: the child
+/// parses it again, and without the values it would refuse to start.
+pub(crate) fn restart_args(args: impl IntoIterator<Item = std::ffi::OsString>, library: Option<&std::path::Path>) -> Vec<std::ffi::OsString> {
+    let mut kept = Vec::new();
+    let mut args = args.into_iter().peekable();
+    // the Nightly header, verbatim
+    let mut header = false;
+    while let Some(a) = args.peek() {
+        let Some(t) = a.to_str() else { break };
+        if t == "--launch-profile" || t == "--profile-root" {
+            header = true;
+            kept.extend(args.next());
+            kept.extend(args.next());
+        } else if t.starts_with("--launch-profile=") || t.starts_with("--profile-root=") {
+            header = true;
+            kept.extend(args.next());
+        } else {
+            break;
+        }
+    }
+    // after the header's `--` everything is a file
+    if header && args.peek().is_some_and(|a| a.to_str() == Some("--")) {
+        args.by_ref().for_each(drop);
+    }
+    while let Some(a) = args.next() {
+        match a.to_str() {
+            // everything after it is a file
+            Some("--") => break,
+            Some("--library") => {
+                args.next();
+            }
+            Some("--control") => {
+                kept.push(a);
+                kept.extend(args.next());
+            }
+            Some(o) if o.starts_with("--") => kept.push(a),
+            _ => {}
+        }
+    }
+    if let Some(dir) = library {
+        kept.push("--library".into());
+        kept.push(dir.as_os_str().to_owned());
+    }
+    kept
+}
+
+/// What the restarted window says.
+fn gpu_lost_restart_notice() -> String {
+    lightcraft_ui_egui::i18n::tr(
+        "LightCraft restarted because the graphics driver reset the GPU. Your library was reopened; check that your latest changes are \
+         there. An import or export that was still running when it happened has to be started again.",
+    )
+    .to_string()
+}
+
+/// The restarted start: the notice to show. [`restart_after_gpu_lost`] marks its child in the
+/// environment, so the notice does not depend on the GPU-lost record having been written.
+pub(crate) fn gpu_lost_restart_check() -> Option<String> {
+    window_gpu::relaunched_after_gpu_lost().then(gpu_lost_restart_notice)
+}
+
+/// A GPU loss this soon after a GPU-loss restart is not restarted again: the device dies as fast
+/// as it comes up, and the dialog is the better ending.
+pub(crate) const RAPID_REPEAT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The window lost its GPU again right after a restart that was itself made for a lost GPU.
+/// `running_for`: how long this process has run.
+pub(crate) fn lost_again_too_soon(restarted_after_loss: bool, running_for: std::time::Duration) -> bool {
+    restarted_after_loss && running_for < RAPID_REPEAT
+}
+
+/// Start LightCraft again after the window stopped on a lost GPU device, through the same
+/// bounded relaunch as a failed start ([`window_gpu::relaunch_after_gpu_lost`]). `false`: not
+/// restarted (too many restarts in a row, or the program could not be started). `cpu_only`: the
+/// loss could not be recorded for the next start, so the restart is told to keep the GPU off.
+pub(crate) fn restart_after_gpu_lost(library: Option<&std::path::Path>, cpu_only: bool, before_spawn: impl FnOnce()) -> bool {
+    window_gpu::relaunch_after_gpu_lost(restart_args(std::env::args_os().skip(1), library), cpu_only, before_spawn)
 }

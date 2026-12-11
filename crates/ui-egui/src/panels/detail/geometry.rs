@@ -221,7 +221,7 @@ pub(crate) fn navigate_gesture(app: &mut LightcraftApp, ui: &mut egui::Ui, resp:
     let mut zoom = app.ui.zoom;
     let size = if factor != 1.0 {
         // Start at the displayed scale (including Fit/Fill and an interrupted click animation).
-        let pct = (img.width() * ppp * 100.0 / native[0].max(1) as f32 * factor).clamp(fit_pct.min(800.0), 800.0);
+        let pct = (img.width() * ppp * 100.0 / native[0].max(1) as f32 * factor).clamp(fit_pct.min(crate::state::MAX_ZOOM), crate::state::MAX_ZOOM);
         zoom = if pct <= fit_pct { Zoom::Fit } else { Zoom::Percent(pct) };
         fit_rect(area, aspect, zoom, native, ppp, (0.5, 0.5)).size()
     } else {
@@ -253,6 +253,12 @@ pub(crate) fn output_px(frame: &Frame) -> [usize; 2] {
     let (w, h) = frame.native_size();
     let px = |v: f64| if v.is_finite() { v.round().clamp(1.0, 1e9) as usize } else { 1 };
     [px(w), px(h)]
+}
+
+/// Render dimensions at a rounded long edge, preserving the frame's aspect to rounding.
+pub(crate) fn render_size(edge: usize, aspect: f32) -> (usize, usize) {
+    let short = |a: f32| ((edge as f32 / a).round() as usize).max(1);
+    if aspect >= 1.0 { (edge, short(aspect)) } else { (short(1.0 / aspect), edge) }
 }
 
 /// The camera's focus point of `photo` in the displayed frame (its crop, rotation and flips), as the
