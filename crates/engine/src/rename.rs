@@ -25,8 +25,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use lightcraft_catalog::dates::MONTHS;
-use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+use lightcraft_catalog::{CatalogError, Op, Photo, PhotoId, Source};
 use serde::Serialize;
 
 use crate::sidecar::SidecarNaming;
@@ -39,22 +38,24 @@ mod sidecar;
 mod tokens;
 
 #[cfg(test)]
-use fs::same_contents;
+use fs::{LIST_FOLDER_AT, ListedSources, same_contents};
 pub(crate) use fs::{MoveFs, RealFs, folded_path};
-#[cfg(test)]
-pub(crate) use moves::move_file_with;
-pub(crate) use moves::{BatchMoveError, move_all, move_all_with};
+pub(crate) use moves::{
+    BatchMoveError, StemShare, StemShares, chain_share, move_all_shared, move_all_shared_with, overlay_shares, rest_after_move_back, share_of,
+};
 pub use moves::{MoveError, move_file};
+#[cfg(test)]
+pub(crate) use moves::{move_all, move_file_shared, move_file_with, share_key};
+pub(crate) use plan::file_sources;
 pub use plan::{plan_rename_photos, rename_photos};
 #[cfg(test)]
 pub(crate) use sidecar::PacketVersion;
 #[cfg(test)]
 use sidecar::RetainedPacket;
 pub(crate) use sidecar::{SidecarMove, retry_sidecars, validate_sidecars};
-#[cfg(test)]
-use tokens::format_date;
+pub(crate) use tokens::replace_reserved;
 pub use tokens::{
-    DATE_DIRECTIVES, TEMPLATE_NOTES, TOKENS, TokenHelp, expand, expand_folder, expand_tokens, expand_tokens_with, folder_template_error,
+    DATE_DIRECTIVES, TEMPLATE_NOTES, TOKENS, TokenHelp, expand, expand_folder, expand_tokens, expand_tokens_with, folder_template_error, name_input,
     sample_photo, token_example, token_help_json, token_summary, unknown_tokens,
 };
 
@@ -70,6 +71,10 @@ pub struct RenamePlan {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to_path: Option<String>,
 }
+
+#[cfg(test)]
+#[path = "rename/tests_listed_sources.rs"]
+mod tests_listed_sources;
 
 #[cfg(test)]
 pub(crate) mod tests;

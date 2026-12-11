@@ -82,7 +82,7 @@ fn the_activity_row_shows_progress_and_the_move_is_one_undo_step() {
     std::fs::write(dir.path("local/a.xmp"), "<edits/>").unwrap();
     let b = add(&mut s, &dir.path("local/b.jpg"), "B");
     let steps = s.undo.len();
-    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0, b.0], "folder": dir.path("share")})).unwrap().unwrap();
+    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0, b.0], "folder": dir.path("share")})).unwrap().job().unwrap();
     let row = s.activity.list().into_iter().find(|t| t.kind == "move").unwrap();
     assert_eq!((row.label.as_str(), row.done, row.total, row.cancellable), ("Moving photos", 0, 2, false));
     // the files move while the session isn't asked for anything; the row has caught up when they are done
@@ -92,7 +92,7 @@ fn the_activity_row_shows_progress_and_the_move_is_one_undo_step() {
     // the library only follows when the session finishes the move
     assert_eq!(file_of(&s, a), dir.path("local/a.jpg"));
     let r = s.execute_fn("photo.moveToFolder", |s| finish.finish(s, out)).unwrap();
-    assert_eq!(r, json!({"moved": 2, "folder": dir.path("share")}));
+    assert_eq!(r, json!({"moved": 2, "files": 2, "folder": dir.path("share"), "skipped": []}));
     assert_eq!(file_of(&s, a), dir.path("share/a.jpg"));
     assert_eq!(file_of(&s, b), dir.path("share/b.jpg"));
     assert!(Path::new(&dir.path("share/a.xmp")).is_file() && !Path::new(&dir.path("local/a.xmp")).exists(), "the sidecar goes along");
@@ -113,7 +113,7 @@ fn a_running_move_holds_back_other_file_moves_and_another_library() {
     let b = add(&mut s, &dir.path("local/b.jpg"), "B");
     // a step that moved files, to undo while the next move runs
     s.execute("photo.moveToFolder", &json!({"ids": [b.0], "folder": dir.path("share")})).unwrap();
-    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0], "folder": dir.path("share")})).unwrap().unwrap();
+    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0], "folder": dir.path("share")})).unwrap().job().unwrap();
     assert!(s.move_running());
     let busy = |r: crate::Result<Value>| {
         let e = r.unwrap_err().to_string();
@@ -146,7 +146,7 @@ fn undoing_the_import_of_a_moving_photo_waits_for_the_move() {
     let dir = Scratch::new("busy-remove");
     let mut s = open(&dir);
     let a = add(&mut s, &dir.path("local/a.jpg"), "A");
-    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0], "folder": dir.path("share")})).unwrap().unwrap();
+    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0], "folder": dir.path("share")})).unwrap().job().unwrap();
     let e = s.execute("edit.undo", &json!({})).unwrap_err().to_string();
     assert_eq!(e, "1 photo is being moved to another folder: wait for the move to finish");
     assert!(s.catalog.photo(a).is_some(), "the photo stays while its file moves");
@@ -175,7 +175,7 @@ fn undoing_a_relink_of_a_moving_photo_waits_for_the_move() {
     })
     .unwrap();
     assert_eq!(file_of(&s, a), to);
-    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0], "folder": dir.path("share")})).unwrap().unwrap();
+    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0], "folder": dir.path("share")})).unwrap().job().unwrap();
     let e = s.execute("edit.undo", &json!({})).unwrap_err().to_string();
     assert!(e.contains("being moved"), "{e}");
     assert_eq!(file_of(&s, a), to, "the photo keeps pointing at the file that moves");
@@ -191,7 +191,7 @@ fn moving_one(tag: &str) -> (Scratch, Session, PhotoId, crate::move_job::MoveWor
     let dir = Scratch::new(tag);
     let mut s = open(&dir);
     let a = add(&mut s, &dir.path("local/a.jpg"), "A");
-    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0], "folder": dir.path("share")})).unwrap().unwrap();
+    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0], "folder": dir.path("share")})).unwrap().job().unwrap();
     (dir, s, a, work, finish)
 }
 
@@ -208,7 +208,7 @@ fn delete_permanently_waits_for_the_move_of_the_photos_it_would_remove() {
     let a = add(&mut s, &dir.path("local/a.jpg"), "A");
     let b = add(&mut s, &dir.path("local/b.jpg"), "B");
     let c = add(&mut s, &dir.path("local/c.jpg"), "C");
-    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0, b.0], "folder": dir.path("share")})).unwrap().unwrap();
+    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0, b.0], "folder": dir.path("share")})).unwrap().job().unwrap();
     s.selection = crate::Selection::single(a);
     let steps = s.undo.len();
     let err = s.execute("photo.deletePermanently", &json!({"ids": [a.0]})).unwrap_err();
@@ -255,7 +255,7 @@ fn the_imports_purge_of_a_trashed_photo_waits_for_its_move() {
     let imported = s.execute("library.import", &json!({"paths": [path]})).unwrap();
     let a = PhotoId(imported["imported"][0].as_u64().unwrap());
     s.execute("photo.delete", &json!({"ids": [a.0]})).unwrap();
-    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0], "folder": dir.path("share")})).unwrap().unwrap();
+    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0], "folder": dir.path("share")})).unwrap().job().unwrap();
     // importing the same file as new would delete the trashed record its file belongs to
     let e = s.execute("library.import", &json!({"paths": [path], "onDeleted": "fresh"})).unwrap_err().to_string();
     assert_eq!(e, "1 photo is being moved to another folder: wait for the move to finish");
@@ -280,7 +280,7 @@ fn convert_to_dng_waits_for_the_move_of_the_raw() {
         Ok(Value::Null)
     })
     .unwrap();
-    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0], "folder": dir.path("share")})).unwrap().unwrap();
+    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0], "folder": dir.path("share")})).unwrap().job().unwrap();
     s.selection = crate::Selection::single(a);
     let e = s.execute("photo.convertToDng", &json!({"ids": [a.0]})).unwrap_err().to_string();
     assert!(e.contains("1 photo is being moved to another folder"), "{e}");
@@ -311,7 +311,7 @@ fn a_running_move_refuses_opening_before_touching_the_target() {
     let dir = Scratch::new("busy-open");
     let mut s = open(&dir);
     let a = add(&mut s, &dir.path("local/a.jpg"), "A");
-    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0], "folder": dir.path("share")})).unwrap().unwrap();
+    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0], "folder": dir.path("share")})).unwrap().job().unwrap();
     // a target that doesn't exist yet: refused without creating its folder or lock file
     let missing = dir.0.join("not-yet");
     let e = s.open_library(&missing, false).map(|_| ()).unwrap_err().to_string();
@@ -336,7 +336,7 @@ fn a_moving_photos_sidecar_is_written_once_it_arrives_where_it_arrives() {
     let mut s = open(&dir);
     s.xmp.auto_write = true;
     let a = add(&mut s, &dir.path("local/a.jpg"), "A");
-    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0], "folder": dir.path("share")})).unwrap().unwrap();
+    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0], "folder": dir.path("share")})).unwrap().job().unwrap();
     s.selection = crate::Selection::single(a);
     s.execute("photo.rate", &json!({"ids": [a.0], "rating": 4})).unwrap();
     assert_eq!(s.catalog.photo(a).unwrap().rating, 4, "the edit is kept");
@@ -357,7 +357,7 @@ fn a_move_whose_worker_dies_is_followed_and_its_held_sidecars_are_written() {
     s.xmp.auto_write = true;
     let a = add(&mut s, &dir.path("local/a.jpg"), "A");
     let b = add(&mut s, &dir.path("local/b.jpg"), "B");
-    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0, b.0], "folder": dir.path("share")})).unwrap().unwrap();
+    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0, b.0], "folder": dir.path("share")})).unwrap().job().unwrap();
     s.selection = crate::Selection::single(a);
     s.execute("photo.rate", &json!({"ids": [a.0], "rating": 5})).unwrap();
     // the worker died after the first file, with the second half-copied: no outcome reaches the session
@@ -365,7 +365,7 @@ fn a_move_whose_worker_dies_is_followed_and_its_held_sidecars_are_written() {
     std::fs::write(dir.path("share/b.jpg"), "B (partial)").unwrap();
     drop(work);
     let r = s.execute_fn("photo.moveToFolder", |s| finish.abandon(s)).unwrap();
-    assert_eq!(r, json!({"moved": 1, "folder": dir.path("share")}));
+    assert_eq!(r, json!({"moved": 1, "files": 1, "folder": dir.path("share"), "skipped": []}));
     assert_eq!(file_of(&s, a), dir.path("share/a.jpg"), "the library follows the file that arrived");
     assert_eq!(file_of(&s, b), dir.path("local/b.jpg"), "and leaves the one that did not");
     let xmp = std::fs::read_to_string(dir.path("share/a.xmp")).expect("the held sidecar is written where the photo is");
@@ -380,11 +380,11 @@ fn checks_that_read_the_disk_refuse_on_the_worker_before_anything_moves() {
     let a = add(&mut s, &dir.path("local/a.jpg"), "A");
     let b = add(&mut s, &dir.path("local/b.jpg"), "B");
     // the name is taken after the move was planned: the worker sees it
-    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0, b.0], "folder": dir.path("share")})).unwrap().unwrap();
+    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0, b.0], "folder": dir.path("share")})).unwrap().job().unwrap();
     std::fs::write(dir.path("share/b.jpg"), "someone else's").unwrap();
     let out = work.run();
     let e = s.execute_fn("photo.moveToFolder", |s| finish.finish(s, out)).unwrap_err().to_string();
-    assert!(e.contains("b.jpg already in") && e.contains("nothing was moved"), "{e}");
+    assert!(e.contains("b.jpg is already in “share”") && e.contains("Nothing was moved"), "{e}");
     assert_eq!(file_of(&s, a), dir.path("local/a.jpg"));
     assert!(Path::new(&dir.path("local/a.jpg")).is_file() && !Path::new(&dir.path("share/a.jpg")).exists());
     assert_eq!(std::fs::read_to_string(dir.path("share/b.jpg")).unwrap(), "someone else's");
@@ -398,7 +398,7 @@ fn held_sidecars_are_not_written_when_auto_write_was_switched_off_during_the_mov
     let mut s = open(&dir);
     s.xmp.auto_write = true;
     let a = add(&mut s, &dir.path("local/a.jpg"), "A");
-    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0], "folder": dir.path("share")})).unwrap().unwrap();
+    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0], "folder": dir.path("share")})).unwrap().job().unwrap();
     s.selection = crate::Selection::single(a);
     s.execute("photo.rate", &json!({"ids": [a.0], "rating": 4})).unwrap();
     s.xmp.auto_write = false;
@@ -452,7 +452,7 @@ fn the_record_is_on_disk_before_the_first_file_moves_and_gone_once_saved() {
     let dir = Scratch::new("record");
     let mut s = open(&dir);
     let a = add(&mut s, &dir.path("local/a.jpg"), "A");
-    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0], "folder": dir.path("share")})).unwrap().unwrap();
+    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0], "folder": dir.path("share")})).unwrap().job().unwrap();
     let fs = Recorded { dir: &dir, needle: "share", seen: Cell::new(false) };
     let out = work.run_with(&fs);
     assert!(fs.seen.get());
@@ -489,7 +489,7 @@ fn a_worker_that_dies_leaves_its_record_where_it_is() {
     let dir = Scratch::new("died-record");
     let mut s = open(&dir);
     let a = add(&mut s, &dir.path("local/a.jpg"), "A");
-    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0], "folder": dir.path("share")})).unwrap().unwrap();
+    let (work, finish) = crate::move_job::start(&mut s, &json!({"ids": [a.0], "folder": dir.path("share")})).unwrap().job().unwrap();
     // the files moved, then the worker died before saying so: no outcome reaches the session
     drop(work.run());
     s.execute_fn("photo.moveToFolder", |s| finish.abandon(s)).unwrap();
@@ -528,4 +528,27 @@ fn a_settled_record_stays_while_the_library_has_changes_not_yet_saved() {
     s.pending_log.clear();
     s.clear_settled_moves();
     assert!(dir.records().is_empty(), "{:?}", dir.records());
+}
+
+#[test]
+fn photos_in_skip_stay_put_while_the_rest_move_in_the_background() {
+    let dir = Scratch::new("skip");
+    let mut s = open(&dir);
+    let a = add(&mut s, &dir.path("local/a.jpg"), "A");
+    let b = add(&mut s, &dir.path("local/b.jpg"), "B");
+    // b's name is taken in the folder: without `skip` it refuses the whole move
+    std::fs::write(dir.path("share/b.jpg"), "other").unwrap();
+    let Err(refused) = crate::move_job::start(&mut s, &json!({"ids": [a.0, b.0], "folder": dir.path("share")})) else {
+        panic!("moved with a name taken")
+    };
+    let refused = refused.to_string();
+    assert!(refused.contains("b.jpg") && refused.contains("already in"), "{refused}");
+    let (work, finish) =
+        crate::move_job::start(&mut s, &json!({"ids": [a.0, b.0], "folder": dir.path("share"), "skip": [b.0]})).unwrap().job().unwrap();
+    let out = work.run();
+    let r = s.execute_fn("photo.moveToFolder", |s| finish.finish(s, out)).unwrap();
+    assert_eq!(r, json!({"moved": 1, "files": 1, "folder": dir.path("share"), "skipped": [{"id": b.0, "name": "b.jpg", "kind": "clash"}]}));
+    assert_eq!(file_of(&s, a), dir.path("share/a.jpg"));
+    assert_eq!(file_of(&s, b), dir.path("local/b.jpg"));
+    assert_eq!(std::fs::read_to_string(dir.path("share/b.jpg")).unwrap(), "other", "the file in the folder is untouched");
 }

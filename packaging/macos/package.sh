@@ -2,7 +2,8 @@
 # Build, sign and (optionally) notarize the macOS release artifacts:
 #
 #   $DIST/lightcraft-<version>-macos-<arch>.dmg          LightCraft.app on a drag-to-Applications DMG
-#   $DIST/lightcraft-cli-<version>-macos-<arch>.zip      the headless CLI
+#                                                       (with lightcraft-cli inside, beside the app)
+#   $DIST/lightcraft-cli-<version>-macos-<arch>.zip      the headless CLI on its own
 #
 # Usage: packaging/macos/package.sh [--arch universal|aarch64|x86_64] [--skip-build]
 # Fonts: use CRAFT_FONTS_DIR or ../craft-fonts; download the pinned checkout if absent.
@@ -67,11 +68,25 @@ fi
 
 rm -rf "$WORK"
 mkdir -p "$WORK/bin"
+case "$ARCH" in
+  universal) want_archs="arm64 x86_64" ;;
+  aarch64)   want_archs="arm64" ;;
+  x86_64)    want_archs="x86_64" ;;
+esac
 for bin in lightcraft lightcraft-cli; do
   inputs=()
   for t in "${TARGETS[@]}"; do inputs+=("$CARGO_TARGET_DIR/$t/release/$bin"); done
-  lipo -create -output "$WORK/bin/$bin" "${inputs[@]}"
+  if [[ "${#inputs[@]}" -eq 1 ]]; then
+    cp "${inputs[0]}" "$WORK/bin/$bin"
+  else
+    lipo -create -output "$WORK/bin/$bin" "${inputs[@]}"
+  fi
   lipo -info "$WORK/bin/$bin"
+  have_archs="$(lipo -archs "$WORK/bin/$bin" | tr ' ' '\n' | awk 'NF' | sort | paste -sd ' ' -)"
+  if [[ "$have_archs" != "$want_archs" ]]; then
+    echo "error: $bin architectures mismatch (want: $want_archs, has: $have_archs)" >&2
+    exit 1
+  fi
 done
 
 # ---- signing helpers ---------------------------------------------------------------------------
@@ -82,6 +97,21 @@ sign() {
   local kc=()
   [[ -n "${MACOS_KEYCHAIN:-}" ]] && kc=(--keychain "$MACOS_KEYCHAIN")
   codesign --force --sign "$IDENTITY" ${kc[@]+"${kc[@]}"} "${ts[@]}" "$@"
+}
+
+# `stapler staple` and `stapler validate` both fetch the ticket from Apple's CloudKit, and a dropped
+# connection there (NSURLErrorDomain -1005, "Error 68") fails them although notarization worked.
+# Both are idempotent, so retry with a pause; a missing or bad ticket still fails every try.
+stapler_retry() {
+  local try
+  for try in 1 2 3 4; do
+    xcrun stapler "$1" "$2" && return 0
+    [[ "$try" = 4 ]] && break
+    echo "stapler $1 failed (try $try of 4); retrying in $((try * 20)) s" >&2
+    sleep $((try * 20))
+  done
+  echo "error: stapler $1 $(basename "$2") failed 4 times" >&2
+  exit 1
 }
 
 notarize() {
@@ -106,6 +136,10 @@ echo "==> assembling $APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 # Executable and icon carry the display name (CFBundleExecutable / CFBundleIconFile).
 cp "$WORK/bin/lightcraft" "$APP/Contents/MacOS/LightCraft"
+# The CLI rides in the bundle too: ArtCraft Launcher offers LightCraft to AI agents only when it
+# finds `lightcraft-cli` beside the app's executable, and `lightcraft-cli mcp` opens the app from
+# there. The CLI zip below still ships it on its own.
+cp "$WORK/bin/lightcraft-cli" "$APP/Contents/MacOS/lightcraft-cli"
 cp "$ROOT/assets/app-icon/lightcraft.icns" "$APP/Contents/Resources/LightCraft.icns"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHORT_VERSION@/$SHORT_VERSION/g" \
   -e "s/@BUILD_SHA@/${LIGHTCRAFT_BUILD_SHA:-unknown}/g" \
@@ -121,7 +155,9 @@ copy_docs "$APP/Contents/Resources/Licenses"
 xattr -cr "$APP"
 
 # Sign inside-out: nested code first, then the bundle itself (no --deep on the final signature).
-# Today the only nested code is the main executable; frameworks/helpers would be signed here too.
+# The nested code is the CLI and the main executable; frameworks/helpers would be signed here too.
+# Same entitlements as the app and the CLI zip: `addToPhotos` sends Apple Events to Photos.
+sign --options runtime --entitlements "$HERE/entitlements.plist" "$APP/Contents/MacOS/lightcraft-cli"
 sign --options runtime --entitlements "$HERE/entitlements.plist" "$APP/Contents/MacOS/LightCraft"
 sign --options runtime --entitlements "$HERE/entitlements.plist" "$APP"
 codesign --verify --strict --deep --verbose=2 "$APP"
@@ -129,8 +165,8 @@ codesign --verify --strict --deep --verbose=2 "$APP"
 if [[ "$NOTARIZE" = 1 ]]; then
   ditto -c -k --keepParent "$APP" "$WORK/LightCraft-notarize.zip"
   notarize "$WORK/LightCraft-notarize.zip"
-  xcrun stapler staple "$APP"
-  xcrun stapler validate "$APP"
+  stapler_retry staple "$APP"
+  stapler_retry validate "$APP"
   spctl --assess --type execute -vvv "$APP"
 fi
 
@@ -203,8 +239,8 @@ verify_dmg_app() {
 verify_dmg_app
 if [[ "$NOTARIZE" = 1 ]]; then
   notarize "$DMG"
-  xcrun stapler staple "$DMG"
-  xcrun stapler validate "$DMG"
+  stapler_retry staple "$DMG"
+  stapler_retry validate "$DMG"
   spctl --assess --type open --context context:primary-signature -vvv "$DMG"
 fi
 
@@ -224,6 +260,13 @@ ditto -c -k --keepParent "$CLI_DIR" "$CLI_ZIP"
 # A bare Mach-O can't carry a stapled ticket; Gatekeeper looks the notarization up online.
 if [[ "$NOTARIZE" = 1 ]]; then notarize "$CLI_ZIP"; fi
 
-"$WORK/bin/lightcraft-cli" --version
+HOST_ARCH="$(uname -m)"
+if [[ "$ARCH" = universal || ( "$ARCH" = aarch64 && "$HOST_ARCH" = arm64 ) || ( "$ARCH" = x86_64 && "$HOST_ARCH" = x86_64 ) ]]; then
+  "$WORK/bin/lightcraft-cli" --version
+elif [[ "$ARCH" = x86_64 ]] && arch -x86_64 /usr/bin/true 2>/dev/null; then
+  arch -x86_64 "$WORK/bin/lightcraft-cli" --version
+else
+  warn "macOS: skipped lightcraft-cli --version (cannot execute $ARCH binary on $HOST_ARCH host without Rosetta)"
+fi
 echo "==> done"
 ls -lh "$DMG" "$CLI_ZIP"

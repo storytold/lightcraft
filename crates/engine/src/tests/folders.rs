@@ -16,6 +16,7 @@
 
 use lightcraft_catalog::{Op, Photo, Source};
 use serde_json::json;
+use std::path::Path;
 
 use crate::{LibrarySource, Session, filter_chips};
 
@@ -260,6 +261,27 @@ fn following_a_folder_reads_both_spellings_the_same_way() {
     s.filter.library_folder = Some("/elsewhere/b".into());
     crate::cmd::browse::follow_folder(&mut s, "/a/b", "/a/c");
     assert_eq!(s.filter.library_folder.as_deref(), Some("/elsewhere/b"), "other folders are left alone");
+}
+
+#[test]
+fn a_folder_criterion_of_the_filter_follows_the_folder_when_it_moves() {
+    // the standalone `folder` criterion, not the library folder: the photos moved with it must keep matching
+    let mut s = Session::new();
+    s.filter.folder = Some("/a/b/sub".into());
+    crate::cmd::browse::follow_folder(&mut s, "/a/b", "/a/c");
+    same_folder(s.filter.folder.as_deref(), "/a/c/sub", "the folder criterion follows its folder");
+    s.filter.folder = Some("/a/b".into());
+    crate::cmd::browse::follow_folder(&mut s, "/a/b", "/a/c");
+    same_folder(s.filter.folder.as_deref(), "/a/c", "the moved folder itself is followed too");
+    // other folders are left alone, a sibling sharing only a name prefix among them
+    for other in ["/elsewhere/b", "/a/bc/sub"] {
+        let mut s = Session::new();
+        s.filter.folder = Some(other.into());
+        s.filter.library_folder = Some("/elsewhere/lib".into());
+        crate::cmd::browse::follow_folder(&mut s, "/a/b", "/a/c");
+        assert_eq!(s.filter.folder.as_deref(), Some(other), "{other} is left alone");
+        assert_eq!(s.filter.library_folder.as_deref(), Some("/elsewhere/lib"), "a library folder outside the move is left alone");
+    }
 }
 
 #[test]
@@ -651,6 +673,53 @@ fn photos_move_to_another_folder_with_their_sidecars_and_back_on_undo() {
 }
 
 #[test]
+fn a_move_counts_photos_as_the_person_sees_them_not_files() {
+    let dir = Scratch::new("move-count");
+    std::fs::create_dir_all(dir.0.join("in")).unwrap();
+    std::fs::create_dir_all(dir.0.join("out")).unwrap();
+    let mut s = Session::new();
+    let a = add_file(&mut s, &dir.path("in/a.jpg"), "A");
+    let b = add_file(&mut s, &dir.path("in/b.jpg"), "B");
+    // a virtual copy shares its master's file: two photos, one file
+    let vc = s.catalog.alloc_photo_id();
+    let p = Photo::new(vc, Source::File { path: dir.path("in/a.jpg") }, "a.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let r = s.execute("photo.moveToFolder", &json!({"ids": [a.0, vc.0, b.0], "folder": dir.path("out")})).unwrap();
+    assert_eq!(r["moved"], 3, "{r}");
+    assert_eq!(file_of(&s, vc), dir.path("out/a.jpg"));
+}
+
+#[test]
+fn a_master_with_its_virtual_copies_moves_its_file_once_and_a_repeated_id_counts_once() {
+    let dir = Scratch::new("move-dedupe");
+    std::fs::create_dir_all(dir.0.join("in")).unwrap();
+    std::fs::create_dir_all(dir.0.join("out")).unwrap();
+    let mut s = Session::new();
+    let a = add_file(&mut s, &dir.path("in/a.jpg"), "A");
+    let copies: Vec<lightcraft_catalog::PhotoId> = (0..2)
+        .map(|_| {
+            let vc = s.catalog.alloc_photo_id();
+            let p = Photo::new(vc, Source::File { path: dir.path("in/a.jpg") }, "a.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            vc
+        })
+        .collect();
+    let ids = json!([copies[0].0, a.0, copies[1].0, a.0]);
+    let sorted = crate::move_check::sort(&s, &dir.0.join("out"), &s.targets(&json!({"ids": ids})).unwrap(), &Default::default(), false).unwrap();
+    assert_eq!(sorted.plans.len(), 1, "one file, one plan: {sorted:?}");
+    assert!(sorted.problems.is_empty(), "the copies don't clash with their master: {sorted:?}");
+    let check = s.execute("photo.checkMove", &json!({"ids": ids, "folder": dir.path("out")})).unwrap();
+    assert_eq!((check["photos"].clone(), check["movable"].clone()), (json!(3), json!(3)), "the repeated id once: {check}");
+    let r = s.execute("photo.moveToFolder", &json!({"ids": ids, "folder": dir.path("out")})).unwrap();
+    assert_eq!(r["moved"], 3, "three photos, the repeated id once: {r}");
+    assert_eq!(r["files"], 1, "one file, as the interface counts: {r}");
+    for id in [a, copies[0], copies[1]] {
+        assert_eq!(file_of(&s, id), dir.path("out/a.jpg"));
+    }
+    assert_eq!(std::fs::read_to_string(dir.path("out/a.jpg")).unwrap(), "A");
+}
+
+#[test]
 fn a_name_taken_in_the_destination_refuses_the_move_and_overwrites_nothing() {
     let dir = Scratch::new("move-clash");
     std::fs::create_dir_all(dir.0.join("in")).unwrap();
@@ -660,7 +729,9 @@ fn a_name_taken_in_the_destination_refuses_the_move_and_overwrites_nothing() {
     let b = add_file(&mut s, &dir.path("in/b.jpg"), "B");
     std::fs::write(dir.path("out/b.jpg"), "OTHER").unwrap();
     let e = s.execute("photo.moveToFolder", &json!({"ids": [a.0, b.0], "folder": dir.path("out")})).unwrap_err().to_string();
-    assert!(e.contains("b.jpg already in") && e.contains("nothing was moved"), "{e}");
+    assert!(e.contains("b.jpg is already in") && e.contains("Nothing was moved"), "{e}");
+    assert!(!e.contains("invalid parameters") && !e.contains('`'), "plain words for the person: {e}");
+    assert!(e.contains("leave these photos out of the move"), "it says what can be done: {e}");
     assert_eq!(std::fs::read_to_string(dir.path("out/b.jpg")).unwrap(), "OTHER");
     assert!(dir.0.join("in/a.jpg").is_file() && !dir.0.join("out/a.jpg").exists(), "all or nothing");
     assert_eq!(file_of(&s, a), dir.path("in/a.jpg"));
@@ -673,12 +744,222 @@ fn moving_to_a_missing_folder_or_a_missing_original_is_refused() {
     let mut s = Session::new();
     let a = add_file(&mut s, &dir.path("in/a.jpg"), "A");
     let e = s.execute("photo.moveToFolder", &json!({"ids": [a.0], "folder": dir.path("nope")})).unwrap_err().to_string();
-    assert!(e.contains("not a folder"), "{e}");
+    assert!(e.contains("not a folder") && !e.contains("invalid parameters") && !e.contains('`'), "{e}");
+    assert!(e.contains("“nope”") && !e.contains(&dir.path("nope")), "the folder is named, not shown as a path: {e}");
     std::fs::create_dir_all(dir.0.join("out")).unwrap();
     std::fs::remove_file(dir.path("in/a.jpg")).unwrap();
     let e = s.execute("photo.moveToFolder", &json!({"ids": [a.0], "folder": dir.path("out")})).unwrap_err().to_string();
-    assert!(e.contains("missing or offline"), "{e}");
+    assert!(e.contains("a.jpg is missing or offline"), "{e}");
+    assert!(e.contains("use File → Find Missing Photos…") && !e.contains('▸'), "the menu path uses → (no UI font has ▸, which draws as a box): {e}");
+    assert!(!e.contains("invalid parameters") && !e.contains('`'), "plain words for the person: {e}");
     assert_eq!(file_of(&s, a), dir.path("in/a.jpg"));
+}
+
+/// in/{a,b,c}.jpg, out/b.jpg already taken; ids a, b, c.
+fn clash_setup(name: &str) -> (Scratch, Session, [lightcraft_catalog::PhotoId; 3]) {
+    let dir = Scratch::new(name);
+    std::fs::create_dir_all(dir.0.join("in")).unwrap();
+    std::fs::create_dir_all(dir.0.join("out")).unwrap();
+    let mut s = Session::new();
+    let a = add_file(&mut s, &dir.path("in/a.jpg"), "A");
+    let b = add_file(&mut s, &dir.path("in/b.jpg"), "B");
+    let c = add_file(&mut s, &dir.path("in/c.jpg"), "C");
+    std::fs::write(dir.path("out/b.jpg"), "OTHER").unwrap();
+    (dir, s, [a, b, c])
+}
+
+#[test]
+fn the_photos_told_to_skip_stay_and_the_rest_move_in_one_undo_step() {
+    let (dir, mut s, [a, b, c]) = clash_setup("move-skip");
+    let r = s.execute("photo.moveToFolder", &json!({"ids": [a.0, b.0, c.0], "skip": [b.0], "folder": dir.path("out")})).unwrap();
+    assert_eq!(r["moved"], 2);
+    assert_eq!(r["skipped"], json!([{"id": b.0, "name": "b.jpg", "kind": "clash"}]));
+    assert_eq!(file_of(&s, a), dir.path("out/a.jpg"));
+    assert_eq!(file_of(&s, c), dir.path("out/c.jpg"));
+    assert_eq!(file_of(&s, b), dir.path("in/b.jpg"), "the skipped photo stays");
+    assert_eq!(std::fs::read_to_string(dir.path("out/b.jpg")).unwrap(), "OTHER");
+    assert!(dir.0.join("in/b.jpg").is_file());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(dir.0.join("in/a.jpg").is_file() && dir.0.join("in/c.jpg").is_file() && !dir.0.join("out/a.jpg").exists());
+}
+
+#[test]
+fn a_problem_that_was_not_skipped_still_refuses_the_whole_move() {
+    let (dir, mut s, [a, b, c]) = clash_setup("move-skip-other");
+    std::fs::remove_file(dir.path("in/c.jpg")).unwrap();
+    // b is skipped; c went missing since the check, and nobody said to skip it
+    let e = s.execute("photo.moveToFolder", &json!({"ids": [a.0, b.0, c.0], "skip": [b.0], "folder": dir.path("out")})).unwrap_err().to_string();
+    assert!(e.contains("c.jpg is missing or offline") && !e.contains("b.jpg"), "{e}");
+    assert!(dir.0.join("in/a.jpg").is_file() && !dir.0.join("out/a.jpg").exists(), "all or nothing for the rest");
+}
+
+#[test]
+fn a_missing_file_is_skipped_like_a_clash_and_skipping_everything_moves_nothing() {
+    let (dir, mut s, [a, b, c]) = clash_setup("move-skip-missing");
+    std::fs::remove_file(dir.path("in/c.jpg")).unwrap();
+    let r = s.execute("photo.moveToFolder", &json!({"ids": [a.0, b.0, c.0], "skip": [c.0, b.0], "folder": dir.path("out")})).unwrap();
+    assert_eq!(r["moved"], 1);
+    let kinds: Vec<_> = r["skipped"].as_array().unwrap().iter().map(|x| (x["name"].as_str().unwrap(), x["kind"].as_str().unwrap())).collect();
+    assert_eq!(kinds, [("b.jpg", "clash"), ("c.jpg", "missing")]);
+    // nothing left to move: no undo step, no activity row
+    let (undo, journal) = (s.undo.len(), s.journal.len());
+    let r = s.execute("photo.moveToFolder", &json!({"ids": [b.0, c.0], "skip": [c.0, b.0], "folder": dir.path("out")})).unwrap();
+    assert_eq!(r["moved"], 0);
+    assert_eq!(r["skipped"].as_array().unwrap().len(), 2);
+    assert_eq!(s.undo.len(), undo, "no undo step for a move of nothing");
+    assert!(s.activity.list().is_empty());
+    assert_eq!(file_of(&s, a), dir.path("out/a.jpg"));
+    assert_eq!(s.journal.len(), journal + 1, "the move is journaled, as a command that changed something");
+    assert!(s.execute("photo.moveToFolder", &json!({"ids": [a.0], "skip": "a", "folder": dir.path("out")})).is_err(), "skip is a list of ids");
+}
+
+#[test]
+fn skipping_one_of_two_photos_with_the_same_name_lets_the_other_go() {
+    let dir = Scratch::new("move-skip-batch-clash");
+    for d in ["x", "y", "out"] {
+        std::fs::create_dir_all(dir.0.join(d)).unwrap();
+    }
+    let mut s = Session::new();
+    let first = add_file(&mut s, &dir.path("x/a.jpg"), "X");
+    let second = add_file(&mut s, &dir.path("y/a.jpg"), "Y");
+    let ids = json!([first.0, second.0]);
+    let e = s.execute("photo.moveToFolder", &json!({"ids": ids, "folder": dir.path("out")})).unwrap_err().to_string();
+    assert!(e.contains("More than one photo being moved is named a.jpg") && !e.contains("already in"), "{e}");
+    let r = s.execute("photo.moveToFolder", &json!({"ids": ids, "skip": [first.0], "folder": dir.path("out")})).unwrap();
+    assert_eq!(r["moved"], 1, "a skipped photo doesn't keep its name taken");
+    assert_eq!(r["skipped"], json!([{"id": first.0, "name": "a.jpg", "kind": "clash"}]), "a clash whichever of the two is skipped");
+    assert_eq!(std::fs::read_to_string(dir.path("out/a.jpg")).unwrap(), "Y");
+    assert_eq!(file_of(&s, first), dir.path("x/a.jpg"));
+}
+
+#[test]
+fn a_local_photo_refuses_the_move_unless_it_is_skipped() {
+    let (dir, mut s, [a, b, _]) = clash_setup("move-skip-local");
+    std::fs::write(dir.path("in/l.jpg"), "L").unwrap();
+    let local = s.catalog.alloc_photo_id();
+    let mut p = Photo::new(local, Source::File { path: dir.path("in/l.jpg") }, "l.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+    p.local = true;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let mv = |s: &mut Session, skip: Vec<u64>| {
+        s.execute("photo.moveToFolder", &json!({"ids": [a.0, b.0, local.0], "skip": skip, "folder": dir.path("out")}))
+    };
+    let e = mv(&mut s, vec![b.0]).unwrap_err().to_string();
+    assert!(e.contains("l.jpg is not in the library"), "{e}");
+    // left out like any other photo that was told to be skipped
+    let r = mv(&mut s, vec![b.0, local.0]).unwrap();
+    assert_eq!(r["moved"], 1);
+    let kinds: Vec<_> =
+        r["skipped"].as_array().unwrap().iter().map(|x| (x["name"].as_str().unwrap().to_string(), x["kind"].as_str().unwrap().to_string())).collect();
+    assert_eq!(kinds, [("b.jpg".to_string(), "clash".to_string()), ("l.jpg".to_string(), "asked".to_string())]);
+    assert!(dir.0.join("in/l.jpg").is_file() && dir.0.join("out/a.jpg").is_file());
+}
+
+#[test]
+fn skipping_a_local_photo_leaves_out_a_library_photo_of_the_same_file_and_a_photo_without_a_file_can_be_skipped() {
+    let (dir, mut s, [a, _, _]) = clash_setup("move-skip-shared");
+    let lib = add_file(&mut s, &dir.path("in/l.jpg"), "L");
+    let local = s.catalog.alloc_photo_id();
+    let mut p = Photo::new(local, Source::File { path: dir.path("in/l.jpg") }, "l.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+    p.local = true;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    // the check says up front what skipping the Local photo will do to the library photo of the same file
+    let c = s.execute("photo.checkMove", &json!({"ids": [lib.0, local.0], "folder": dir.path("out")})).unwrap();
+    let listed: Vec<_> = c["problems"].as_array().unwrap().iter().map(|x| (x["id"].as_u64().unwrap(), x["kind"].as_str().unwrap())).collect();
+    assert_eq!((c["movable"].as_u64(), listed), (Some(0), vec![(lib.0, "unmovable"), (local.0, "unmovable")]), "{c}");
+    let r = s.execute("photo.moveToFolder", &json!({"ids": [lib.0, local.0], "skip": [local.0], "folder": dir.path("out")})).unwrap();
+    // the file is one: leaving the Local photo out leaves the library photo of it out too, so it can't move unreported
+    assert_eq!(r["moved"], 0);
+    assert_eq!(r["skipped"].as_array().unwrap().len(), 2);
+    assert!(dir.0.join("in/l.jpg").is_file() && !dir.0.join("out/l.jpg").exists());
+    assert_eq!(file_of(&s, lib), dir.path("in/l.jpg"));
+    // a photo with no file (a demo scene) can't move: it refuses the move unless it is skipped
+    let demo = s.catalog.alloc_photo_id();
+    let p = Photo::new(demo, Source::Demo { scene: 0 }, "d.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let e = s.execute("photo.moveToFolder", &json!({"ids": [a.0, demo.0], "folder": dir.path("out")})).unwrap_err().to_string();
+    assert!(e.contains("d.jpg has no file on disk"), "{e}");
+    let r = s.execute("photo.moveToFolder", &json!({"ids": [a.0, demo.0], "skip": [demo.0], "folder": dir.path("out")})).unwrap();
+    assert_eq!(r["moved"], 1);
+    assert_eq!(r["skipped"], json!([{"id": demo.0, "name": "d.jpg", "kind": "asked"}]));
+}
+
+#[test]
+fn a_photo_skipped_for_sharing_a_name_with_another_of_the_move_is_reported_as_a_clash() {
+    let dir = Scratch::new("move-skip-twin");
+    for d in ["x", "y", "out"] {
+        std::fs::create_dir_all(dir.0.join(d)).unwrap();
+    }
+    let mut s = Session::new();
+    let first = add_file(&mut s, &dir.path("x/a.jpg"), "X");
+    let second = add_file(&mut s, &dir.path("y/a.jpg"), "Y");
+    let r = s.execute("photo.moveToFolder", &json!({"ids": [first.0, second.0], "skip": [second.0], "folder": dir.path("out")})).unwrap();
+    assert_eq!(r["moved"], 1);
+    assert_eq!(r["skipped"], json!([{"id": second.0, "name": "a.jpg", "kind": "clash"}]));
+    assert_eq!(std::fs::read_to_string(dir.path("out/a.jpg")).unwrap(), "X");
+}
+
+#[test]
+fn the_refusal_names_a_file_once_even_when_a_virtual_copy_shares_it() {
+    let (dir, mut s, [_, _, c]) = clash_setup("move-refusal-names");
+    let vc = s.catalog.alloc_photo_id();
+    let p = Photo::new(vc, Source::File { path: dir.path("in/c.jpg") }, "c.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    std::fs::remove_file(dir.path("in/c.jpg")).unwrap();
+    let e = s.execute("photo.moveToFolder", &json!({"ids": [c.0, vc.0], "folder": dir.path("out")})).unwrap_err().to_string();
+    assert!(e.contains("c.jpg is missing or offline") && !e.contains("c.jpg, c.jpg") && !e.contains("are missing"), "{e}");
+}
+
+#[test]
+fn checking_a_move_lists_a_local_photo_and_one_without_a_file_so_they_can_be_skipped() {
+    let (dir, mut s, [a, _, _]) = clash_setup("move-check-unmovable");
+    std::fs::write(dir.path("in/l.jpg"), "L").unwrap();
+    let local = s.catalog.alloc_photo_id();
+    let mut p = Photo::new(local, Source::File { path: dir.path("in/l.jpg") }, "l.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+    p.local = true;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let demo = s.catalog.alloc_photo_id();
+    let p = Photo::new(demo, Source::Demo { scene: 0 }, "d.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let ids = json!([a.0, local.0, demo.0]);
+    // the check lists them, it doesn't fail: that is how the person (or an agent) learns what to skip
+    let r = s.execute("photo.checkMove", &json!({"ids": ids, "folder": dir.path("out")})).unwrap();
+    assert_eq!((r["photos"].as_u64(), r["movable"].as_u64()), (Some(3), Some(1)), "{r}");
+    let problems: Vec<_> = r["problems"].as_array().unwrap().iter().map(|x| (x["id"].as_u64().unwrap(), x["kind"].as_str().unwrap())).collect();
+    assert_eq!(problems, [(local.0, "unmovable"), (demo.0, "unmovable")]);
+    // the move without a skip still refuses, and with exactly those skipped it goes
+    assert!(s.execute("photo.moveToFolder", &json!({"ids": ids, "folder": dir.path("out")})).is_err());
+    let r = s.execute("photo.moveToFolder", &json!({"ids": ids, "skip": [local.0, demo.0], "folder": dir.path("out")})).unwrap();
+    assert_eq!(r["moved"], 1);
+}
+
+#[test]
+fn checking_a_move_lists_the_problems_and_touches_nothing() {
+    let (dir, mut s, [a, b, c]) = clash_setup("move-check");
+    let d = add_file(&mut s, &dir.path("out/d.jpg"), "D"); // in the folder already
+    // a virtual copy of the clashing photo has the same problem
+    let vc = s.catalog.alloc_photo_id();
+    let p = Photo::new(vc, Source::File { path: dir.path("in/b.jpg") }, "b.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    std::fs::remove_file(dir.path("in/c.jpg")).unwrap();
+    let r = s.execute("photo.checkMove", &json!({"ids": [a.0, b.0, c.0, d.0, vc.0], "folder": dir.path("out")})).unwrap();
+    assert_eq!((r["photos"].as_u64(), r["movable"].as_u64(), r["here"].as_u64()), (Some(5), Some(1), Some(1)), "{r}");
+    let problems: Vec<_> = r["problems"].as_array().unwrap().iter().map(|x| (x["id"].as_u64().unwrap(), x["kind"].as_str().unwrap())).collect();
+    assert_eq!(problems, [(b.0, "clash"), (c.0, "missing"), (vc.0, "clash")]);
+    assert!(dir.0.join("in/a.jpg").is_file() && !dir.0.join("out/a.jpg").exists(), "nothing moved");
+    assert_eq!(file_of(&s, a), dir.path("in/a.jpg"));
+    assert!(s.activity.list().is_empty(), "no activity row for a look");
+    assert!(s.journal.is_empty(), "a look isn't a recorded command");
+    // an id the library doesn't have names the command that was asked for
+    let e = s.execute("photo.checkMove", &json!({"ids": [999_999], "folder": dir.path("out")})).unwrap_err().to_string();
+    assert!(e.contains("photo.checkMove") && e.contains("no photo 999999"), "{e}");
+    // the move with exactly those skipped goes through
+    let r =
+        s.execute("photo.moveToFolder", &json!({"ids": [a.0, b.0, c.0, d.0, vc.0], "skip": [b.0, c.0, vc.0], "folder": dir.path("out")})).unwrap();
+    assert_eq!(r["moved"], 1);
+    assert_eq!(r["skipped"].as_array().unwrap().len(), 3);
+    // a folder that isn't there is said in plain words too
+    let e = s.execute("photo.checkMove", &json!({"ids": [a.0], "folder": dir.path("nope")})).unwrap_err().to_string();
+    assert!(e.contains("not a folder") && !e.contains('`'), "{e}");
 }
 
 #[cfg(unix)]
@@ -700,4 +981,300 @@ fn a_destination_without_write_permission_reports_an_error_and_keeps_everything(
         assert!(s.execute("folder.create", &json!({"parent": dir.path("ro"), "name": "x"})).is_err());
     }
     std::fs::set_permissions(dir.0.join("ro"), std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn a_date_folder_inside_the_library_can_be_renamed_but_the_librarys_own_folders_cannot() {
+    let dir = Scratch::new("in-library");
+    let lib = dir.0.join("lib");
+    let mut s = Session::new();
+    s.open_library(&lib, false).unwrap();
+    let day = lib.join("Originals").join("2026-10-16");
+    std::fs::create_dir_all(&day).unwrap();
+    let photo = day.join("a.jpg");
+    std::fs::write(&photo, b"jpeg").unwrap();
+    add(&mut s, &photo.to_string_lossy());
+    let paths = |s: &Session| -> Vec<String> {
+        s.catalog
+            .photos()
+            .filter_map(|p| match &p.source {
+                Source::File { path } => Some(path.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let day = day.to_string_lossy().to_string();
+    let r = s.execute("folder.rename", &json!({"path": day, "name": "Beach"})).unwrap();
+    assert_eq!(r["relinked"], 1, "the photo inside is relinked");
+    assert!(lib.join("Originals/Beach").is_dir(), "the imported date folder is renamed");
+    assert!(!Path::new(&day).exists());
+    let moved = lib.join("Originals").join("Beach").join("a.jpg");
+    assert_eq!(paths(&s), [moved.to_string_lossy().to_string()], "the catalog follows the photo");
+    assert!(moved.is_file());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(Path::new(&day).is_dir(), "undo names it back");
+    assert_eq!(paths(&s), [photo.to_string_lossy().to_string()], "and points the photo back, in one step");
+    assert!(photo.is_file());
+    for own in ["Originals", "thumbs"] {
+        std::fs::create_dir_all(lib.join(own)).unwrap();
+        let path = lib.join(own).to_string_lossy().to_string();
+        assert!(s.execute("folder.rename", &json!({"path": path, "name": "x"})).is_err(), "{own} stays put");
+    }
+    assert!(s.execute("folder.rename", &json!({"path": lib.to_string_lossy(), "name": "x"})).is_err(), "and so does the library");
+    let alias = lib.join("Originals").join("..").join("Originals").to_string_lossy().to_string();
+    assert!(s.execute("folder.rename", &json!({"path": alias, "name": "x"})).is_err(), "even named through '..'");
+    assert!(lib.join("Originals").is_dir());
+}
+
+/// A date folder inside the library named through a link to the library would move on disk while its photos,
+/// stored under the library's own path, kept pointing at the old folder: it is refused and nothing moves.
+#[cfg(unix)]
+#[test]
+fn a_folder_inside_the_library_named_through_a_link_is_refused_and_its_photos_keep_their_paths() {
+    let dir = Scratch::new("in-library-link");
+    let lib = dir.0.join("lib");
+    let mut s = Session::new();
+    s.open_library(&lib, false).unwrap();
+    let day = lib.join("Originals").join("2026-10-16");
+    std::fs::create_dir_all(&day).unwrap();
+    let photo = day.join("a.jpg").to_string_lossy().to_string();
+    std::fs::write(&photo, b"jpeg").unwrap();
+    add(&mut s, &photo);
+    std::os::unix::fs::symlink(&lib, dir.0.join("lib-link")).unwrap();
+    let linked = dir.0.join("lib-link").join("Originals").join("2026-10-16").to_string_lossy().to_string();
+    assert!(s.execute("folder.rename", &json!({"path": linked, "name": "Beach"})).is_err(), "a linked spelling is refused");
+    assert!(day.is_dir() && !lib.join("Originals/Beach").exists(), "nothing moved on disk");
+    let paths: Vec<_> = s
+        .catalog
+        .photos()
+        .filter_map(|p| match &p.source {
+            Source::File { path } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(paths.iter().all(|p| Path::new(p).exists()), "every photo still points at a file: {paths:?}");
+}
+
+/// A date folder inside the library named with only letter case changed is the library's own spelling:
+/// it can be renamed and its photos are relinked under the library's path. On a case-sensitive volume
+/// the flipped path is not a folder, so the command is not reached; the spelling check itself is
+/// covered by `a_path_that_differs_only_in_letter_case_is_the_librarys_spelling`.
+#[test]
+fn a_date_folder_named_with_different_letter_case_can_be_renamed() {
+    let dir = Scratch::new("in-library-case");
+    let lib = dir.0.join("lib");
+    let mut s = Session::new();
+    s.open_library(&lib, false).unwrap();
+    let day = lib.join("Originals").join("2026-10-16");
+    std::fs::create_dir_all(&day).unwrap();
+    let photo = day.join("a.jpg");
+    std::fs::write(&photo, b"jpeg").unwrap();
+    add(&mut s, &photo.to_string_lossy());
+    let flipped = dir.0.join("LIB").join("Originals").join("2026-10-16");
+    if !flipped.is_dir() {
+        // case-sensitive volume: this path is not the library folder, so the #3016 refusal does not arise
+        assert!(!Path::new(&flipped).starts_with(&lib) || flipped == day);
+        return;
+    }
+    let r = s.execute("folder.rename", &json!({"path": flipped.to_string_lossy(), "name": "Beach"})).unwrap();
+    assert_eq!(r["relinked"], 1, "the photo inside is relinked");
+    let moved = lib.join("Originals").join("Beach").join("a.jpg");
+    assert!(moved.is_file(), "renamed on disk under the library's own spelling");
+    let paths: Vec<_> = s
+        .catalog
+        .photos()
+        .filter_map(|p| match &p.source {
+            Source::File { path } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(paths, [moved.to_string_lossy().to_string()], "the catalog uses the library's spelling, not the flipped case");
+    assert_eq!(r["path"], moved.parent().unwrap().to_string_lossy().as_ref(), "the returned path also uses the library's spelling");
+}
+
+/// A link whose name is only a case change of the library folder is still a link: refused, nothing moves.
+#[cfg(unix)]
+#[test]
+fn a_folder_named_through_a_link_that_differs_only_in_letter_case_is_still_refused() {
+    let dir = Scratch::new("in-library-case-link");
+    let lib = dir.0.join("lib");
+    let mut s = Session::new();
+    s.open_library(&lib, false).unwrap();
+    let day = lib.join("Originals").join("2026-10-16");
+    std::fs::create_dir_all(&day).unwrap();
+    let photo = day.join("a.jpg").to_string_lossy().to_string();
+    std::fs::write(&photo, b"jpeg").unwrap();
+    add(&mut s, &photo);
+    // on a case-insensitive volume this name is the library folder itself, so there is no separate link to refuse
+    if dir.0.join("LIB").exists() {
+        return;
+    }
+    std::os::unix::fs::symlink(&lib, dir.0.join("LIB")).unwrap();
+    let linked = dir.0.join("LIB").join("Originals").join("2026-10-16").to_string_lossy().to_string();
+    assert!(s.execute("folder.rename", &json!({"path": linked, "name": "Beach"})).is_err(), "a case-variant link is still refused");
+    assert!(day.is_dir() && !lib.join("Originals/Beach").exists(), "nothing moved on disk");
+    let paths: Vec<_> = s
+        .catalog
+        .photos()
+        .filter_map(|p| match &p.source {
+            Source::File { path } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(paths.iter().all(|p| Path::new(p).exists()), "every photo still points at a file: {paths:?}");
+}
+
+/// On a case-sensitive volume, a destination named like the library with only letter case changed
+/// can be a different folder: a move into it must not be rewritten into the open library.
+#[test]
+fn a_destination_whose_name_differs_only_in_letter_case_is_left_alone_when_it_is_another_folder() {
+    let dir = Scratch::new("dest-other-case");
+    let lib = dir.0.join("lib");
+    let other = dir.0.join("LIB");
+    let mut s = Session::new();
+    s.open_library(&lib, false).unwrap();
+    if other.exists() {
+        // the volume treats lib and LIB as one folder: the distinct-directory case does not arise
+        return;
+    }
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::create_dir_all(dir.0.join("work/Trip")).unwrap();
+    let photo = dir.0.join("work/Trip/a.jpg");
+    std::fs::write(&photo, b"jpeg").unwrap();
+    add(&mut s, &photo.to_string_lossy());
+    s.execute("folder.move", &json!({"path": dir.path("work/Trip"), "into": other.to_string_lossy()})).unwrap();
+    assert!(other.join("Trip").is_dir(), "the folder moved into the destination as given");
+    assert!(!lib.join("Trip").exists(), "it was not rewritten into the open library");
+}
+
+/// Imports keep the path as given, so a photo may be stored under a flipped library prefix. Renaming
+/// the date folder still relinks it, and a browsed path that used that prefix follows too.
+#[test]
+fn a_photo_stored_under_a_differently_cased_library_path_is_relinked() {
+    let dir = Scratch::new("catalog-case");
+    let lib = dir.0.join("lib");
+    let mut s = Session::new();
+    s.open_library(&lib, false).unwrap();
+    let day = lib.join("Originals").join("2026-10-16");
+    std::fs::create_dir_all(&day).unwrap();
+    let photo = day.join("a.jpg");
+    std::fs::write(&photo, b"jpeg").unwrap();
+    let flipped_photo = dir.0.join("LIB").join("Originals").join("2026-10-16").join("a.jpg");
+    add(&mut s, &flipped_photo.to_string_lossy());
+    s.browse = Some(crate::Browse { path: dir.0.join("LIB").join("Originals").join("2026-10-16").to_string_lossy().to_string(), subfolders: false });
+    let r = s.execute("folder.rename", &json!({"path": day.to_string_lossy(), "name": "Beach"})).unwrap();
+    assert_eq!(r["relinked"], 1, "the photo stored under the flipped spelling is relinked");
+    let moved = lib.join("Originals").join("Beach").join("a.jpg");
+    let paths: Vec<_> = s
+        .catalog
+        .photos()
+        .filter_map(|p| match &p.source {
+            Source::File { path } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(paths, [moved.to_string_lossy().to_string()], "the catalog path uses the library's spelling");
+    assert!(moved.is_file());
+    assert_eq!(
+        s.browse.as_ref().expect("browse follows").path,
+        moved.parent().unwrap().to_string_lossy().as_ref(),
+        "the browsed folder follows the resolved path"
+    );
+}
+
+/// A distinct folder whose name only differs in letter case, with a link below it into the library,
+/// must not be rewritten as the library's own path. Otherwise renaming it would move the real folder.
+#[cfg(unix)]
+#[test]
+fn a_folder_reached_through_a_link_below_a_case_distinct_prefix_is_still_refused() {
+    let dir = Scratch::new("link-below-case-prefix");
+    let lib = dir.0.join("lib");
+    let mut s = Session::new();
+    s.open_library(&lib, false).unwrap();
+    let day = lib.join("Originals").join("2026-10-16");
+    std::fs::create_dir_all(&day).unwrap();
+    let photo = day.join("a.jpg");
+    std::fs::write(&photo, b"jpeg").unwrap();
+    add(&mut s, &photo.to_string_lossy());
+    let other = dir.0.join("LIB");
+    if other.exists() {
+        // the volume treats lib and LIB as one folder: the distinct-directory case does not arise
+        return;
+    }
+    std::fs::create_dir_all(&other).unwrap();
+    std::os::unix::fs::symlink(lib.join("Originals"), other.join("Originals")).unwrap();
+    let linked = other.join("Originals").join("2026-10-16").to_string_lossy().to_string();
+    let err = s.execute("folder.rename", &json!({"path": linked, "name": "Beach"})).unwrap_err().to_string();
+    assert!(err.contains("give the folder's path inside the library"), "{err}");
+    assert!(day.is_dir() && !lib.join("Originals").join("Beach").exists(), "the library folder was not renamed");
+    let paths: Vec<_> = s
+        .catalog
+        .photos()
+        .filter_map(|p| match &p.source {
+            Source::File { path } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(paths, [photo.to_string_lossy().to_string()], "the catalog path is unchanged");
+}
+
+/// On a case-sensitive volume, `trip` and `Trip` are different folders. Renaming one outside the
+/// library must not relink a photo in the other, or follow a browse of it.
+#[test]
+fn a_folder_that_differs_only_in_letter_case_is_left_alone_when_it_is_outside_the_library() {
+    let dir = Scratch::new("outside-case");
+    let lib = dir.0.join("lib");
+    let mut s = Session::new();
+    s.open_library(&lib, false).unwrap();
+    let trip = dir.0.join("work/trip");
+    let trip_cap = dir.0.join("work/Trip");
+    std::fs::create_dir_all(&trip).unwrap();
+    if trip_cap.exists() {
+        // the volume treats trip and Trip as one folder: the distinct-directory case does not arise
+        return;
+    }
+    std::fs::create_dir_all(&trip_cap).unwrap();
+    let photo = trip.join("a.jpg");
+    std::fs::write(&photo, b"jpeg").unwrap();
+    add(&mut s, &photo.to_string_lossy());
+    let other = trip_cap.join("b.jpg");
+    std::fs::write(&other, b"jpeg").unwrap();
+    add(&mut s, &other.to_string_lossy());
+    s.browse = Some(crate::Browse { path: trip.to_string_lossy().to_string(), subfolders: false });
+    s.execute("folder.rename", &json!({"path": trip_cap.to_string_lossy(), "name": "Beach"})).unwrap();
+    let mut paths: Vec<_> = s
+        .catalog
+        .photos()
+        .filter_map(|p| match &p.source {
+            Source::File { path } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    paths.sort();
+    let moved = dir.0.join("work").join("Beach").join("b.jpg");
+    let mut expected = vec![photo.to_string_lossy().to_string(), moved.to_string_lossy().to_string()];
+    expected.sort();
+    assert_eq!(paths, expected, "the photo in trip stays; only the renamed folder is relinked");
+    assert!(photo.is_file());
+    assert!(moved.is_file());
+    assert_eq!(
+        s.browse.as_ref().expect("browse stays on trip").path,
+        trip.to_string_lossy().as_ref(),
+        "browsing trip is unchanged when a distinct Trip folder is renamed"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_library_folder_is_protected_however_its_path_is_spelled() {
+    let dir = Scratch::new("library-link");
+    let lib = dir.0.join("library");
+    let mut s = Session::new();
+    s.open_library(&lib, true).unwrap();
+    // a link to the library's folder names the same folder on disk
+    std::os::unix::fs::symlink(&lib, dir.0.join("alias")).unwrap();
+    std::fs::create_dir_all(dir.0.join("elsewhere")).unwrap();
+    let err = s.execute("folder.move", &json!({"path": dir.path("alias"), "into": dir.path("elsewhere")})).unwrap_err().to_string();
+    assert!(err.contains("library's own folders"), "{err}");
+    assert!(lib.is_dir() && !dir.0.join("elsewhere/alias").exists());
 }

@@ -47,12 +47,6 @@ pub(crate) fn stalled(app: &mut LightcraftApp) -> (std::sync::mpsc::Sender<MoveO
     (tx, guard)
 }
 
-/// The name a toast gives the folder `path`.
-fn name_of(path: &str) -> String {
-    let trimmed = path.trim_end_matches(['/', '\\']);
-    std::path::Path::new(trimmed).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string())
-}
-
 /// Start moving photos into a folder on disk: `params` as `photo.moveToFolder` takes them
 /// (`{folder, ids?}`; the selection by default). Returns at once: `{background: true, files}`
 /// while it runs, or `{moved: 0, folder}` when every photo is there already (said in a toast). An error when the move can't begin (Local photos, another move
@@ -69,11 +63,15 @@ pub fn start(app: &mut LightcraftApp, ctx: &egui::Context, params: &Value) -> Re
 fn start_inner(app: &mut LightcraftApp, ctx: &egui::Context, params: &Value) -> Result<Value, String> {
     let raw = params.get("folder").and_then(Value::as_str).unwrap_or_default();
     let path = raw.trim_end_matches(['/', '\\']).to_string();
-    let name = name_of(raw);
+    // as the Folders row and the question name it (two folders of one name are told apart)
+    let name = crate::destination::folder(&app.caches.folder_tree(&app.session.catalog), &path);
     let started = lightcraft_engine::move_job::start(&mut app.session, params).map_err(|e| e.to_string())?;
-    let Some((work, finish)) = started else {
-        app.toast(ctx, crate::panels::left::moved_text(0, &name));
-        return Ok(json!({"moved": 0, "folder": path}));
+    let (work, finish) = match started {
+        lightcraft_engine::move_job::Started::Job(work, finish) => (work, finish),
+        lightcraft_engine::move_job::Started::Nothing(result) => {
+            app.toast(ctx, crate::panels::left::moved_text(0, &name));
+            return Ok(result);
+        }
     };
     let files = finish.files();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -131,14 +129,9 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     };
     // photos that left the view leave the selection, so nothing done next (Delete, an edit)
     // reaches photos no longer on screen
-    let visible: std::collections::HashSet<lightcraft_catalog::PhotoId> = app.session.visible_cloned().into_iter().collect();
-    let sel = &mut app.session.selection;
-    sel.ids.retain(|id| visible.contains(id));
-    if sel.active.is_some_and(|a| !visible.contains(&a)) {
-        sel.active = sel.ids.first().copied();
-    }
+    crate::panels::left::keep_selection_visible(app);
     match &result {
-        Ok(r) => app.toast(ctx, crate::panels::left::moved_text(r["moved"].as_u64().unwrap_or(0), &run.name)),
+        Ok(r) => app.toast(ctx, crate::panels::left::moved_text(r["files"].as_u64().unwrap_or(0), &run.name)),
         Err(e) => app.toast_for(ctx, e.clone(), 12.0),
     }
     app.last_move = Some(match result {

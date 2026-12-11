@@ -1,10 +1,274 @@
 use super::*;
 
+mod settings_keyboard_contract;
+
+/// #2643: a GPU-resident view is registered with the sampler the renderer chose: nearest
+/// magnification and linear minification for a native-resolution photo past 100 %, linear
+/// otherwise (before, the window used one linear sampler for every view).
+#[test]
+fn gpu_views_use_the_sampler_the_renderer_chose() {
+    let nearest = egui::TextureOptions { magnification: egui::TextureFilter::Nearest, ..egui::TextureOptions::LINEAR };
+    let s = view_sampler(nearest);
+    assert_eq!((s.mag_filter, s.min_filter), (eframe::wgpu::FilterMode::Nearest, eframe::wgpu::FilterMode::Linear));
+    let s = view_sampler(egui::TextureOptions::LINEAR);
+    assert_eq!((s.mag_filter, s.min_filter), (eframe::wgpu::FilterMode::Linear, eframe::wgpu::FilterMode::Linear));
+    assert_eq!(s.address_mode_u, eframe::wgpu::AddressMode::ClampToEdge);
+}
+
+#[test]
+fn no_update_check_is_a_single_launch_option() {
+    let parse = |args: &[&str]| {
+        let args = args.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>();
+        app_command(&args, false)
+    };
+    let AppCommand::Start(default) = parse(&["--memory", "Trip"]).unwrap() else { panic!("expected startup options") };
+    assert!(!default.skip_update_check);
+    assert_eq!(parse(&["--memory", "--no-update-check", "Trip"]).unwrap(), AppCommand::Start(AppOptions { skip_update_check: true, ..default }));
+    let AppCommand::Start(positional) = parse(&["--", "--no-update-check"]).unwrap() else { panic!("expected startup options") };
+    assert!(!positional.skip_update_check);
+    assert_eq!(positional.files, ["--no-update-check"]);
+    let AppCommand::Start(library) = parse(&["--library", "--no-update-check"]).unwrap() else { panic!("expected startup options") };
+    assert!(!library.skip_update_check);
+    assert_eq!(library.library.as_deref(), Some(std::path::Path::new("--no-update-check")));
+    assert!(parse(&["--no-update-check=false"]).is_err());
+    assert!(HELP.contains("--no-update-check"));
+}
+
+#[test]
+fn desktop_clear_color_stays_opaque_with_a_modal_open() {
+    let mut app = App(
+        LightcraftApp::new(Session::new(), Services::default()),
+        PrefsWriter::default(),
+        None,
+        NightlyExit::none(),
+        #[cfg(target_os = "macos")]
+        None,
+    );
+    app.0.run("app.settings", serde_json::json!({})).unwrap();
+    assert!(app.0.ui.dialog.is_some());
+    for visuals in [egui::Visuals::dark(), egui::Visuals::light()] {
+        assert_eq!(eframe::App::clear_color(&app, &visuals)[3], 1.0);
+    }
+}
+
+/// The launch profile hands the files over after `--` (launch_profile::parse): a file named like
+/// an option stays a file, and nothing after `--` is read as an option again.
+#[test]
+fn the_launch_profile_hands_files_over_after_a_double_dash() {
+    let args = ["--", "--version", "--library", "--control", "-h", "photo with spaces.dng"].map(String::from);
+    assert_eq!(
+        app_command(&args, true).unwrap(),
+        AppCommand::Start(AppOptions {
+            files: ["--version", "--library", "--control", "-h", "photo with spaces.dng"].map(String::from).to_vec(),
+            seed_demo: true,
+            ..AppOptions::default()
+        })
+    );
+    // Stable and Nightly share the parser: Nightly consumes and ignores --control with its port.
+    assert_eq!(
+        app_command(&["--control".to_string(), "7000".to_string()], true).unwrap(),
+        AppCommand::Start(AppOptions { seed_demo: true, ..AppOptions::default() })
+    );
+    assert_eq!(
+        app_command(&["--control".to_string(), "7000".to_string()], false).unwrap(),
+        AppCommand::Start(AppOptions { control: Some("7000".into()), seed_demo: true, ..AppOptions::default() })
+    );
+    // The queries stay queries, and an unknown option stays a usage error.
+    assert_eq!(app_command(&["--version".to_string()], true).unwrap(), AppCommand::Version);
+    assert_eq!(app_command(&["-h".to_string()], true).unwrap(), AppCommand::Help);
+    assert!(app_command(&["--bogus".to_string()], true).unwrap_err().contains("unknown option `--bogus`"));
+}
+
+/// Regression test for the Launcher hand-off from `launch_profile::prepare` through `app_command`:
+/// forwarded filenames spelled like options (`--library`, `--memory`, `--control`, etc.) must stay
+/// positional file paths, while direct Nightly launches keep normal CLI option parsing.
+#[test]
+fn launcher_forwarded_option_names_stay_files_from_prepare_through_app_command() {
+    let base = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+    let root = base.join(format!("lc-launcher-forwarded-options-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let root_str = root.to_string_lossy().into_owned();
+
+    let launcher_argv = [
+        "--launch-profile",
+        craft_nightly::NIGHTLY_V1_CONTRACT,
+        "--profile-root",
+        &root_str,
+        "--",
+        "--library",
+        "--memory",
+        "--control",
+        "--version",
+        "-h",
+        "photo with spaces.dng",
+    ]
+    .map(std::ffi::OsString::from);
+
+    let launch = launch_profile::prepare(launch_profile::BuildFlavor::NightlyV1, launcher_argv).unwrap();
+    assert!(launch.has_launcher_separator());
+    let args = launch_app_args(&launch);
+    assert_eq!(args.first().map(String::as_str), Some("--"));
+    assert_eq!(
+        app_command(&args, launch.profile.is_nightly()).unwrap(),
+        AppCommand::Start(AppOptions {
+            files: ["--library", "--memory", "--control", "--version", "-h", "photo with spaces.dng"].map(String::from).to_vec(),
+            library: None,
+            in_memory: false,
+            control: None,
+            seed_demo: true,
+            skip_update_check: false,
+        })
+    );
+    let _ = std::fs::remove_dir_all(&root);
+
+    // Direct Nightly launches (no Launcher `--` header) still parse CLI options normally.
+    let direct_argv = ["--library", "/tmp/custom-lib", "--no-demo", "--memory", "photo.dng"].map(std::ffi::OsString::from);
+    let direct = craft_nightly::parse_startup(
+        launch_profile::BuildFlavor::NightlyV1,
+        &profile_root::app_profile_spec(),
+        direct_argv,
+        &craft_nightly::StartupOptions::new(),
+    )
+    .unwrap();
+    assert!(!direct.has_launcher_separator());
+    assert_eq!(
+        app_command(&launch_app_args(&direct), direct.profile.is_nightly()).unwrap(),
+        AppCommand::Start(AppOptions {
+            files: vec!["photo.dng".to_string()],
+            library: Some(std::path::PathBuf::from("/tmp/custom-lib")),
+            in_memory: true,
+            control: None,
+            seed_demo: false,
+            skip_update_check: false,
+        })
+    );
+}
+
 fn dir(tag: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!("lc-app-prefs-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
+}
+
+fn startup_headless(
+    tag: &str,
+    startup_view: lightcraft_ui_egui::state::StartupView,
+    seed_demo: bool,
+) -> (std::path::PathBuf, lightcraft_ui_egui::headless::Headless) {
+    let root = dir(tag);
+    let mut session = Session::new().with_fs();
+    session.open_library(root.join("library"), seed_demo).unwrap();
+    let mut app = LightcraftApp::new(session, Services::default());
+    let mut ui = UiState::default();
+    ui.settings.startup_view = startup_view;
+    app.ui = ui.sanitized();
+    (root, lightcraft_ui_egui::headless::Headless::new(app, [1000.0, 700.0], 1.0))
+}
+
+fn startup_png(path: &std::path::Path, seed: u8) -> Vec<u8> {
+    let image = lightcraft_raster::Rgba8 { width: 8, height: 8, data: vec![[seed, 40, 90, 255]; 64] };
+    let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&image), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(path, &bytes).unwrap();
+    bytes
+}
+
+fn start_launch_photo(h: &mut lightcraft_ui_egui::headless::Headless, path: &std::path::Path) {
+    start_launch_files(&mut h.app, vec![path.to_string_lossy().into_owned()]);
+    assert!(h.settle(std::time::Duration::from_secs(30)), "launch import did not settle");
+    assert!(h.app.import.is_none(), "launch import completed");
+}
+
+fn assert_launch_photo(h: &lightcraft_ui_egui::headless::Headless, name: &str) -> u64 {
+    let id = h.app.session.selection.active.expect("launch import selects a photo");
+    let photo = h.app.session.catalog.photo(id).expect("selected photo is in the catalog");
+    assert_eq!(photo.file_name, name);
+    id.0
+}
+
+#[test]
+fn startup_view_detail_with_new_file() {
+    use lightcraft_ui_egui::state::{StartupView, ViewMode};
+    let (root, mut h) = startup_headless("startup-detail-new", StartupView::Detail, false);
+    let file = root.join("new.png");
+    let original = startup_png(&file, 25);
+
+    start_launch_photo(&mut h, &file);
+
+    assert_eq!(h.app.ui.view, ViewMode::Detail);
+    assert_eq!(h.app.session.catalog.photos().count(), 1);
+    assert_launch_photo(&h, "new.png");
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+    drop(h);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn startup_view_detail_with_existing_file() {
+    use lightcraft_ui_egui::state::{StartupView, ViewMode};
+    let (root, mut h) = startup_headless("startup-detail-existing", StartupView::Grid, false);
+    let file = root.join("existing.png");
+    let original = startup_png(&file, 75);
+    start_launch_photo(&mut h, &file);
+    let original_id = assert_launch_photo(&h, "existing.png");
+
+    let mut ui = h.app.ui.clone();
+    ui.settings.startup_view = StartupView::Detail;
+    h.app.ui = ui.sanitized();
+    start_launch_photo(&mut h, &file);
+
+    assert_eq!(h.app.ui.view, ViewMode::Detail);
+    assert_eq!(h.app.session.catalog.photos().count(), 1, "an existing launch argument is not duplicated");
+    assert_eq!(assert_launch_photo(&h, "existing.png"), original_id);
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+    drop(h);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn startup_view_grid_with_file() {
+    use lightcraft_ui_egui::state::{StartupView, ViewMode};
+    let (root, mut h) = startup_headless("startup-grid-file", StartupView::Grid, false);
+    let file = root.join("grid.png");
+    let original = startup_png(&file, 120);
+
+    start_launch_photo(&mut h, &file);
+
+    assert_eq!(h.app.ui.view, ViewMode::PhotoGrid);
+    assert_eq!(h.app.session.catalog.photos().count(), 1);
+    assert_launch_photo(&h, "grid.png");
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+    drop(h);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn startup_view_without_files_preserves_preferences() {
+    use lightcraft_ui_egui::state::{StartupView, ViewMode};
+    let (root, mut h) = startup_headless("startup-no-files", StartupView::Detail, true);
+    assert!(h.app.session.catalog.photos().count() > 0, "the launch library is populated");
+    start_launch_files(&mut h.app, Vec::new());
+    assert!(h.app.import.is_none());
+    assert_eq!(h.app.ui.view, ViewMode::Detail);
+    drop(h);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn startup_view_last_with_files_preserves_current_policy() {
+    use lightcraft_ui_egui::state::{StartupView, ViewMode};
+    let (root, mut h) = startup_headless("startup-last-file", StartupView::Last, false);
+    let file = root.join("last.png");
+    let original = startup_png(&file, 170);
+
+    start_launch_photo(&mut h, &file);
+
+    assert_eq!(h.app.ui.view, ViewMode::PhotoGrid);
+    assert_eq!(h.app.session.catalog.photos().count(), 1);
+    assert_launch_photo(&h, "last.png");
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+    drop(h);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// Issue #374: launch arguments that would walk a whole drive or home folder are reported,
@@ -14,14 +278,54 @@ fn launch_arguments_never_walk_a_drive_or_the_home_folder() {
     let home = dir("launch");
     std::fs::create_dir_all(home.join("Trip")).unwrap();
     let args: Vec<String> = ["", "  ", ".", "Trip", &home.to_string_lossy()].iter().map(|s| s.to_string()).collect();
-    let (files, notices) = launch_imports_in(&args, Some(&home), Some(&home));
+    let LaunchArgs { files, notices, library } = launch_imports_in(&args, Some(&home), Some(&home));
+    assert_eq!(library, None);
     assert_eq!(files, [home.join("Trip").to_string_lossy().to_string()]);
     assert_eq!(notices.len(), 2, "{notices:?}");
     assert!(notices.iter().all(|n| n.contains("was not imported")), "{notices:?}");
     // the working folder is a drive root (a launcher's choice): `.` is never the whole drive
     let root = home.ancestors().last().unwrap().to_path_buf();
-    let (files, notices) = launch_imports_in(&[".".to_string()], Some(&root), None);
+    let LaunchArgs { files, notices, .. } = launch_imports_in(&[".".to_string()], Some(&root), None);
     assert!(files.iter().all(|f| f.ends_with("DCIM")) && files.len() + notices.len() == 1, "{files:?} {notices:?}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// `--library` and `LIGHTCRAFT_LIBRARY` win over a library given as an argument, which is
+/// then not remembered either.
+#[test]
+fn the_library_flag_and_variable_win_over_a_library_argument() {
+    use std::path::PathBuf;
+    let (flag, env, arg) = (PathBuf::from("flag"), PathBuf::from("env"), PathBuf::from("arg"));
+    assert_eq!(launch_library_choice(Some(flag.clone()), Some(&env), Some(arg.clone())), (Some(flag.clone()), false));
+    assert_eq!(launch_library_choice(None, Some(&env), Some(arg.clone())), (None, false), "the variable is passed on as itself");
+    assert_eq!(launch_library_choice(None, None, Some(arg.clone())), (Some(arg), true));
+    assert_eq!(launch_library_choice(None, None, None), (None, false));
+    assert_eq!(launch_library_choice(Some(flag.clone()), None, None), (Some(flag), false));
+}
+
+/// A library's catalog.snap (double-clicked in Explorer) or its folder given at
+/// launch opens that library and is never imported as photos; a second library is left with a notice.
+#[test]
+fn a_librarys_catalog_given_at_launch_opens_that_library() {
+    let home = dir("launch-library");
+    let lib = home.join("Wedding LC");
+    let mut s = lightcraft_engine::Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.close_library().unwrap();
+    let snap = lib.join("catalog.snap");
+    assert!(snap.is_file(), "a library keeps its catalog.snap");
+    let other = home.join("Other LC");
+    let mut s = lightcraft_engine::Session::new().with_fs();
+    s.open_library(&other, false).unwrap();
+    s.close_library().unwrap();
+    for arg in [snap.to_string_lossy().to_string(), lib.to_string_lossy().to_string(), "Wedding LC/catalog.snap".to_string()] {
+        let got = launch_imports_in(std::slice::from_ref(&arg), Some(&home), Some(&home.join("elsewhere")));
+        assert_eq!(got.library.as_deref(), Some(lib.as_path()), "{arg}");
+        assert!(got.files.is_empty() && got.notices.is_empty(), "{arg}: never imported: {got:?}");
+    }
+    let got = launch_imports_in(&[snap.to_string_lossy().to_string(), other.to_string_lossy().to_string()], Some(&home), None);
+    assert_eq!(got.library.as_deref(), Some(lib.as_path()), "the first one");
+    assert_eq!(got.notices.len(), 1, "{got:?}");
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -29,7 +333,7 @@ fn launch_arguments_never_walk_a_drive_or_the_home_folder() {
 /// adds to Apple Photos on a worker (headless sessions wait instead).
 #[test]
 fn the_desktop_session_adds_to_apple_photos_in_the_background() {
-    let (s, problem) = open_session(true, &Launch::Open { dir: None, alt_asks: false }, false);
+    let (s, problem) = open_session(true, &Launch::Open { dir: None, alt_asks: false, remembered: false }, false);
     assert!(problem.is_none());
     assert!(s.apple_photos_background);
     assert!(!lightcraft_engine::Session::new().apple_photos_background);
@@ -60,6 +364,74 @@ fn asking_at_launch_opens_nothing_and_still_saves_the_settings() {
     w.save(&app).unwrap();
     let saved: UiState = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved.settings.recent_libraries, ["/gone/b"]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Issue #3239: the library remembered in Settings whose folder is missing at launch (a disk or
+/// network share not connected) is reported in the library problem window. Nothing is created
+/// there (not the folder, not its parents) and no demo photos are added.
+#[test]
+fn a_remembered_library_missing_at_launch_is_reported_not_made_anew() {
+    let d = dir("missing-library");
+    let gone = d.join("gone");
+    let lib = gone.join("Lib");
+    let launch = Launch::Open { dir: Some(lib.clone()), alt_asks: true, remembered: true };
+    let (s, problem) = open_session(false, &launch, true);
+    let problem = problem.expect("the missing library is reported");
+    assert_eq!(problem.path, lib.to_string_lossy());
+    assert!(problem.can_retry, "Try Again once the drive is back");
+    assert!(problem.existing_only, "Try Again makes no library there either");
+    assert!(!gone.exists(), "nothing is created where the library was");
+    assert!(s.library.is_none() && s.catalog.is_empty(), "no library, no demo photos");
+    // a remembered folder that is there but holds no library is reported too
+    std::fs::create_dir_all(&lib).unwrap();
+    let (s, problem) = open_session(false, &launch, true);
+    assert!(problem.as_ref().is_some_and(|p| p.existing_only) && s.library.is_none() && s.catalog.is_empty(), "{problem:?}");
+    assert!(!lightcraft_engine::library::is_library(&lib), "nothing written in it");
+    // the default location (or --library) is still made when it's missing, with the demo photos
+    let fresh = d.join("fresh").join("Lib");
+    let (s, problem) = open_session(false, &Launch::Open { dir: Some(fresh.clone()), alt_asks: true, remembered: false }, true);
+    assert!(problem.is_none() && s.library.is_some() && !s.catalog.is_empty(), "{problem:?}");
+    assert!(lightcraft_engine::library::is_library(&fresh));
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Issue #3239: a remembered library whose folder can't be looked into (no permission) is
+/// reported as unreadable at launch, not as gone, and nothing is opened or written there.
+#[cfg(unix)]
+#[test]
+fn a_remembered_library_it_may_not_read_at_launch_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = dir("denied-library");
+    let lib = d.join("Lib");
+    let mut s = lightcraft_engine::Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.close_library().unwrap();
+    drop(s);
+    let names = |dir: &std::path::Path| {
+        let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        names.sort();
+        names
+    };
+    let before = names(&lib);
+    std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&lib).is_ok() {
+        std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        lightcraft_testkit::skip!(System, "running as root: a folder with mode 000 is still readable");
+        return;
+    }
+    let launch = Launch::Open { dir: Some(lib.clone()), alt_asks: true, remembered: true };
+    let (s, problem) = open_session(false, &launch, true);
+    std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let problem = problem.expect("the unreadable library is reported");
+    assert!(problem.error.starts_with("This folder can't be read:"), "{}", problem.error);
+    assert!(problem.error.to_lowercase().contains("permission denied"), "{}", problem.error);
+    assert!(problem.existing_only, "Try Again makes no library there either");
+    assert!(s.library.is_none() && s.catalog.is_empty(), "no library, no demo photos");
+    assert_eq!(names(&lib), before, "nothing written there");
+    drop(s);
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -99,6 +471,42 @@ fn memory_session_leaves_a_damaged_ui_json_alone() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A settings file from before the startup dialog existed (no `seenVersion`) belongs to an
+/// installation that has been run: its first launch after the update shows What's New, never
+/// the first-run tour. A file this version saved before the dialog was presented carries an
+/// explicit `null` and is not migrated; only a missing file stays a first run as well.
+#[test]
+fn legacy_ui_json_shows_whats_new_not_the_first_run_tour() {
+    let d = dir("legacy-startup");
+    let path = d.join("ui.json");
+    std::fs::write(&path, br#"{"language":"en","settings":{"startupView":"detail"}}"#).unwrap();
+    let (ui, warning, keep) = load_prefs_at(&path, true);
+    assert!(warning.is_none() && !keep);
+    let ui = ui.unwrap();
+    assert_eq!(ui.seen_version.as_deref(), Some(lightcraft_ui_egui::startup::LEGACY_SEEN_VERSION));
+    assert_eq!(
+        lightcraft_ui_egui::startup::startup_dialog(ui.seen_version.as_deref(), env!("CARGO_PKG_VERSION")),
+        Some(lightcraft_ui_egui::startup::StartupDialog::WhatsNew)
+    );
+    // a file that already records the running version is migrated nowhere
+    std::fs::write(&path, format!(r#"{{"seenVersion":"{}"}}"#, env!("CARGO_PKG_VERSION"))).unwrap();
+    let (ui, warning, _) = load_prefs_at(&path, true);
+    assert!(warning.is_none());
+    assert_eq!(ui.unwrap().seen_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    // an explicit `null` is this version's "not presented yet" (the launch chooser saves while
+    // the tour still waits): it stays a first run, not a pre-feature file
+    std::fs::write(&path, br#"{"language":"en","seenVersion":null}"#).unwrap();
+    let (ui, warning, _) = load_prefs_at(&path, true);
+    assert!(warning.is_none());
+    let ui = ui.unwrap();
+    assert_eq!(ui.seen_version, None);
+    assert_eq!(
+        lightcraft_ui_egui::startup::startup_dialog(ui.seen_version.as_deref(), env!("CARGO_PKG_VERSION")),
+        Some(lightcraft_ui_egui::startup::StartupDialog::FirstRun)
+    );
+    std::fs::remove_dir_all(d).unwrap();
+}
+
 #[test]
 fn docking_survives_native_settings_file_reload() {
     use lightcraft_ui_egui::docking::Panel;
@@ -116,8 +524,8 @@ fn docking_survives_native_settings_file_reload() {
     restored_app.ui = restored.unwrap();
     restored_app.run("ui.dock", serde_json::json!({"operation":"open", "panel":"tools"})).unwrap();
     assert_eq!(
-        restored_app.ui.docking.as_ref().unwrap().layout.floating.iter().find(|g| g.contains(&Panel::Tools)).unwrap().rect,
-        [70.0, 80.0, 310.0, 500.0]
+        restored_app.ui.docking.as_ref().unwrap().layout().floating.iter().find(|g| g.contains(&Panel::Tools)).unwrap().rect,
+        egui::Rect::from_min_size(egui::pos2(70.0, 80.0), egui::vec2(310.0, 500.0))
     );
     std::fs::remove_dir_all(d).unwrap();
 }
@@ -299,6 +707,104 @@ fn windows_links_open_in_the_browser() {
     assert_eq!(args, ["url.dll,FileProtocolHandler", url]);
 }
 
+/// A scratch directory this test owns: created exclusively under a name no other test or earlier run has used,
+/// and removed when dropped, so a failed assertion leaves no handshake files behind.
+#[cfg(unix)]
+struct Scratch(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Scratch {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        loop {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("lc-link-opener-{}-{n}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                // only a name collision is retried; an unwritable or full temp directory fails the test at once
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => panic!("cannot create the scratch directory {}: {e}", dir.display()),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The desktop `open_url` handler starts the link opener and leaves it to run: it returns while the opener still
+/// waits (an `xdg-open` that stays attached to the browser froze the window; review of #3694), hands the opener the
+/// link, and refuses a link that is not `https://` without starting anything. An opener that can't start is an error.
+#[test]
+#[cfg(unix)]
+fn a_link_opener_is_not_waited_for() {
+    use crate::platform::{launch, open_url_with};
+    let dir = Scratch::new();
+    let (gate, passed, seen) = (dir.0.join("gate"), dir.0.join("passed"), dir.0.join("seen"));
+    let url = "https://github.com/storytold/lightcraft";
+    // a fake opener that records the link it was given, then waits at a gate this test opens only after the
+    // handler has returned (but gives up after two minutes, so a failed assertion cannot leave it polling a
+    // removed scratch directory for ever); the paths are arguments, so no quoting of the temp path is involved
+    let (g, se, pa) = (gate.clone(), seen.clone(), passed.clone());
+    let fake = move |link: &str| {
+        let mut c = std::process::Command::new("sh");
+        c.arg("-c")
+            .arg(r#"printf %s "$3" > "$2"; i=0; while [ ! -e "$1" ] && [ "$i" -lt 2400 ]; do sleep 0.05; i=$((i+1)); done; : > "$4""#)
+            .arg("opener")
+            .arg(&g)
+            .arg(&se)
+            .arg(link)
+            .arg(&pa);
+        c
+    };
+    // a refused link starts no opener
+    let built = std::cell::Cell::new(false);
+    for refused in ["http://example.com", "file:///etc/passwd"] {
+        let r = open_url_with(refused, |_| {
+            built.set(true);
+            std::process::Command::new("true")
+        });
+        assert!(r.is_err(), "{refused} is refused");
+    }
+    assert!(!built.get(), "an opener was built for a refused link");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(open_url_with(url, fake));
+    });
+    // (a watchdog, not a timing check: an opener that was waited for never returns at all)
+    let returned = rx.recv_timeout(std::time::Duration::from_secs(120));
+    let still_gated = !passed.exists();
+    std::fs::write(&gate, b"").unwrap();
+    assert_eq!(returned, Ok(Ok(())), "the handler returned while its opener still waited at the gate");
+    assert!(still_gated, "the opener had not got past its gate when the handler returned");
+    // and the opener was left running: it gets through the gate afterwards
+    for _ in 0..2400 {
+        if passed.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(passed.exists(), "the opener kept running after the handler returned");
+    assert_eq!(std::fs::read_to_string(&seen).unwrap(), url, "the opener was given the link");
+    let missing = launch(std::process::Command::new("lc-no-such-opener"));
+    assert!(missing.as_ref().is_err_and(|e| e.starts_with("lc-no-such-opener: ")), "{missing:?}");
+}
+
+/// The desktop `open_url` service is the system's browser command started by `launch`: an `https://` link only,
+/// handed to the browser command as its last argument.
+#[test]
+fn open_url_hands_https_links_to_the_browser_command() {
+    assert!(crate::platform::open_url("http://example.com").is_err(), "only https links");
+    assert!(crate::platform::open_url("file:///etc/passwd").is_err());
+    let url = "https://github.com/storytold/lightcraft";
+    let c = crate::platform::open_url_command(url);
+    assert_eq!(c.get_args().last().map(|a| a.to_string_lossy().to_string()), Some(url.to_string()));
+}
+
 /// Issue #272: Explorer gets the file to select quoted after `/select,`, with backslashes and
 /// without the verbatim prefix, even when the path has spaces (else it opens Documents).
 #[test]
@@ -314,6 +820,254 @@ fn explorer_select_quotes_the_path() {
     assert_eq!(c.get_program(), "explorer");
     let args: Vec<&std::ffi::OsStr> = c.get_args().collect();
     assert_eq!(args, [r#"/select,"C:\My Photos\a.jpg""#]);
+}
+
+/// A native absolute path under the temp dir that nothing creates: `/photos/...` is rooted but
+/// not absolute on Windows, where the helpers would prepend the current drive. The temp dir is
+/// taken as UTF-8 (lossy) because the tests pass these paths on as `String`s; the native-byte
+/// case is covered by `file_uri_keeps_non_utf8_bytes_of_the_base_directory`.
+fn reveal_fixture(name: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::temp_dir().to_string_lossy().into_owned()).join(name)
+}
+
+/// Issue #4652: reveal builds `file://` URIs for `FileManager1.ShowItems`, so the file manager
+/// selects the file instead of opening its folder. The exact spelling is POSIX.
+#[cfg(unix)]
+#[test]
+fn file_uris_encode_for_show_items() {
+    assert_eq!(file_uri("/photos/IMG_0001.CR3"), "file:///photos/IMG_0001.CR3");
+    assert_eq!(file_uri("/home/Me/My Photos/IMG 1.jpg"), "file:///home/Me/My%20Photos/IMG%201.jpg");
+    assert_eq!(file_uri("/photos/café-étude.jpg"), "file:///photos/caf%C3%A9-%C3%A9tude.jpg");
+    assert_eq!(file_uri("/photos/a#b%c.jpg"), "file:///photos/a%23b%25c.jpg");
+}
+
+/// Platform-neutral part of the URI contract: a native absolute path stays a `file://` URI whose
+/// reserved bytes are percent-encoded, so no space, `#` or non-ASCII byte reaches D-Bus raw.
+#[test]
+fn file_uris_escape_reserved_bytes_for_native_paths() {
+    let path = reveal_fixture("lc-uri-fixture").join("My Photos").join("a#b café.jpg");
+    let uri = file_uri(&path);
+    assert!(uri.starts_with("file://"), "got {uri}");
+    assert!(uri.ends_with("a%23b%20caf%C3%A9.jpg"), "got {uri}");
+    assert!(uri.contains("My%20Photos"), "got {uri}");
+    assert!(uri.is_ascii() && !uri.contains(' ') && !uri.contains('#'), "got {uri}");
+}
+
+/// Review on #4653: a relative path resolves against the working directory before encoding,
+/// so Help ▸ Open Log Folder with `LIGHTCRAFT_CONFIG_DIR=settings` never mints
+/// `file://settings/...` (`settings` as the URI authority). A missing file still resolves (no
+/// `canonicalize`, no existence check).
+#[test]
+fn relative_paths_resolve_against_the_working_directory() {
+    let uri = file_uri("settings/logs/lightcraft.log");
+    assert!(!uri.starts_with("file://settings"), "relative path must not mint a URI authority, got {uri}");
+    assert!(uri.len() > "file://settings/logs/lightcraft.log".len(), "the working directory must be prepended, got {uri}");
+    assert!(uri.ends_with("lightcraft.log"), "suffix must survive, got {uri}");
+    // a deleted file still resolves: nothing may require it to exist
+    let missing = file_uri("nowhere-lightcraft-relative/a b.jpg");
+    assert!(!missing.starts_with("file://nowhere"), "missing file must still resolve, got {missing}");
+    assert!(missing.contains("nowhere-lightcraft-relative"), "got {missing}");
+    assert!(missing.ends_with("a%20b.jpg"), "got {missing}");
+    #[cfg(unix)]
+    {
+        assert!(uri.starts_with("file:///") && uri.ends_with("/settings/logs/lightcraft.log"), "got {uri}");
+        assert_eq!(file_uri("/a/b.jpg"), "file:///a/b.jpg");
+    }
+}
+
+/// Review on #4653: revealing a deleted relative file falls back to its resolved parent, so the
+/// Open Log Folder fallback keeps working when the log is gone.
+#[test]
+fn deleted_relative_file_falls_back_to_its_resolved_parent() {
+    use platform::reveal_files_with;
+    use platform::reveal_one_with;
+    use std::cell::RefCell;
+    let failed = |_: &[String]| Err("no service".to_string());
+    let resolved = |dir: &std::path::Path| dir.is_absolute() && dir.ends_with("nowhere-lightcraft-relative");
+    // single reveal opens the resolved parent, not the relative one
+    let opened = RefCell::new(Vec::new());
+    let ok = reveal_one_with("nowhere-lightcraft-relative/a.jpg", failed, |dir: &std::path::Path| {
+        opened.borrow_mut().push(dir.to_path_buf());
+        Ok(())
+    });
+    assert!(ok.is_ok());
+    assert_eq!(opened.borrow().len(), 1);
+    assert!(resolved(&opened.borrow()[0]), "fallback must be resolved, got {}", opened.borrow()[0].display());
+    // batch reveal does the same for the first file's folder
+    let opened = RefCell::new(Vec::new());
+    let paths = ["nowhere-lightcraft-relative/a.jpg", "nowhere-lightcraft-relative/b.jpg"].map(String::from);
+    let ok = reveal_files_with(&paths, failed, |dir: &std::path::Path| {
+        opened.borrow_mut().push(dir.to_path_buf());
+        Ok(())
+    });
+    assert!(ok.is_ok());
+    assert_eq!(opened.borrow().len(), 1);
+    assert!(resolved(&opened.borrow()[0]), "fallback must be resolved, got {}", opened.borrow()[0].display());
+}
+
+/// Review on #4653 (P2): a failed batch `ShowItems` opens the first file's folder directly —
+/// one D-Bus attempt, never a second `ShowItems` for `paths[0]` (an unresponsive file manager
+/// would otherwise cost two reply timeouts on one UI command).
+#[test]
+fn batch_reveal_falls_back_without_a_second_show_items() {
+    use platform::{parent_dir_for, reveal_files_with};
+    use std::cell::{Cell, RefCell};
+    let attempts = Cell::new(0);
+    let opened = RefCell::new(Vec::new());
+    let folder = reveal_fixture("nowhere-lightcraft-batch");
+    let paths = [folder.join("a.jpg"), folder.join("b.jpg")].map(|p| p.to_string_lossy().to_string());
+    let result = reveal_files_with(
+        &paths,
+        |_: &[String]| {
+            attempts.set(attempts.get() + 1);
+            Err("no service".to_string())
+        },
+        |dir: &std::path::Path| {
+            opened.borrow_mut().push(dir.to_path_buf());
+            Ok(())
+        },
+    );
+    assert_eq!(result, Ok(lightcraft_ui_egui::Revealed::All), "the one folder holds every file");
+    assert_eq!(attempts.get(), 1, "batch failure must cost one ShowItems, not two");
+    assert_eq!(opened.borrow().as_slice(), [parent_dir_for(&paths[0])]);
+    assert_eq!(opened.borrow().as_slice(), [folder]);
+}
+
+/// Issue #4652: several files are selected with one `ShowItems` call carrying every file's URI,
+/// and no folder opens.
+#[test]
+fn batch_reveal_selects_every_file_in_one_show_items_call() {
+    use platform::reveal_files_with;
+    use std::cell::RefCell;
+    let paths = [reveal_fixture("nowhere-lightcraft-many-a").join("a.jpg"), reveal_fixture("nowhere-lightcraft-many-b").join("b.jpg")]
+        .map(|p| p.to_string_lossy().to_string());
+    let calls = RefCell::new(Vec::new());
+    let opened = RefCell::new(Vec::new());
+    let result = reveal_files_with(
+        &paths,
+        |uris: &[String]| {
+            calls.borrow_mut().push(uris.to_vec());
+            Ok(())
+        },
+        |dir: &std::path::Path| {
+            opened.borrow_mut().push(dir.to_path_buf());
+            Ok(())
+        },
+    );
+    assert_eq!(result, Ok(lightcraft_ui_egui::Revealed::All));
+    assert_eq!(calls.borrow().as_slice(), [paths.iter().map(platform::file_uri).collect::<Vec<_>>()]);
+    assert!(opened.borrow().is_empty());
+}
+
+/// Review on #5137: when `ShowItems` fails for files in two folders, only the first file's folder
+/// opens and the result says one file is not shown, instead of plain success.
+#[test]
+fn batch_fallback_reports_the_files_in_other_folders() {
+    use platform::reveal_files_with;
+    use std::cell::RefCell;
+    let first = reveal_fixture("nowhere-lightcraft-split-a");
+    let other = reveal_fixture("nowhere-lightcraft-split-b");
+    let paths = [first.join("a.jpg"), other.join("b.jpg"), first.join("c.jpg")].map(|p| p.to_string_lossy().to_string());
+    let opened = RefCell::new(Vec::new());
+    let result = reveal_files_with(
+        &paths,
+        |_: &[String]| Err("no service".to_string()),
+        |dir: &std::path::Path| {
+            opened.borrow_mut().push(dir.to_path_buf());
+            Ok(())
+        },
+    );
+    assert_eq!(opened.borrow().as_slice(), std::slice::from_ref(&first), "one window, on the first file's folder");
+    assert_eq!(result, Ok(lightcraft_ui_egui::Revealed::OneFolder { folder: first.to_string_lossy().into_owned(), missed: 1 }));
+    // an opener that fails is the error, not a partial success
+    let failed = reveal_files_with(&paths, |_: &[String]| Err("no service".to_string()), |_: &std::path::Path| Err("no opener".to_string()));
+    assert_eq!(failed, Err("no opener".to_string()));
+}
+
+/// A single file through the multi-file entry point: one `ShowItems` call with its URI, and when
+/// that fails its folder opens, which shows everything that was asked for.
+#[test]
+fn batch_reveal_of_one_file_selects_or_opens_its_folder() {
+    use platform::{parent_dir_for, reveal_files_with};
+    use std::cell::RefCell;
+    let file = reveal_fixture("nowhere-lightcraft-one").join("a b.jpg").to_string_lossy().to_string();
+    for selects in [true, false] {
+        let calls = RefCell::new(Vec::new());
+        let opened = RefCell::new(Vec::new());
+        let result = reveal_files_with(
+            std::slice::from_ref(&file),
+            |uris: &[String]| {
+                calls.borrow_mut().push(uris.to_vec());
+                if selects { Ok(()) } else { Err("no service".to_string()) }
+            },
+            |dir: &std::path::Path| {
+                opened.borrow_mut().push(dir.to_path_buf());
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok(lightcraft_ui_egui::Revealed::All));
+        assert_eq!(calls.borrow().as_slice(), [vec![platform::file_uri(&file)]]);
+        let expected: Vec<std::path::PathBuf> = if selects { Vec::new() } else { vec![parent_dir_for(&file)] };
+        assert_eq!(opened.borrow().as_slice(), expected.as_slice());
+    }
+}
+
+/// A non-UTF-8 base directory keeps its raw bytes in the URI (`%FF`), not U+FFFD.
+#[cfg(unix)]
+#[test]
+fn file_uri_keeps_non_utf8_bytes_of_the_base_directory() {
+    use std::os::unix::ffi::OsStrExt;
+    let base = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/tmp/lc-\xFF"));
+    let uri = platform::file_uri_in(std::path::Path::new("a b.jpg"), base);
+    assert_eq!(uri, "file:///tmp/lc-%FF/a%20b.jpg");
+}
+
+/// A bare file name's fallback folder is the current directory, not the empty string.
+#[test]
+fn parent_dir_for_a_bare_name_is_the_current_directory() {
+    assert_eq!(platform::parent_dir_for("a.jpg"), std::path::Path::new("."));
+}
+
+/// The single-file reveal is unchanged: `ShowItems` success selects, failure opens the parent.
+#[test]
+fn single_reveal_selects_or_falls_back_to_its_parent() {
+    use platform::{parent_dir_for, reveal_one_with};
+    use std::cell::{Cell, RefCell};
+    let file = reveal_fixture("nowhere-lightcraft-single").join("a.jpg").to_string_lossy().to_string();
+    // success: selected, no folder opened
+    let attempts = Cell::new(0);
+    let opened = RefCell::new(Vec::new());
+    let ok = reveal_one_with(
+        &file,
+        |_: &[String]| {
+            attempts.set(attempts.get() + 1);
+            Ok(())
+        },
+        |dir: &std::path::Path| {
+            opened.borrow_mut().push(dir.to_path_buf());
+            Ok(())
+        },
+    );
+    assert!(ok.is_ok());
+    assert_eq!(attempts.get(), 1);
+    assert!(opened.borrow().is_empty());
+    // failure: one attempt, then the parent opens
+    let attempts = Cell::new(0);
+    let opened = RefCell::new(Vec::new());
+    let ok = reveal_one_with(
+        &file,
+        |_: &[String]| {
+            attempts.set(attempts.get() + 1);
+            Err("no service".to_string())
+        },
+        |dir: &std::path::Path| {
+            opened.borrow_mut().push(dir.to_path_buf());
+            Ok(())
+        },
+    );
+    assert!(ok.is_ok());
+    assert_eq!(attempts.get(), 1);
+    assert_eq!(opened.borrow().as_slice(), [parent_dir_for(&file)]);
 }
 
 #[test]
@@ -351,12 +1105,15 @@ fn ui_json_is_written_atomically() {
 #[test]
 fn the_window_opens_as_it_was() {
     use lightcraft_ui_egui::window_place::{DEFAULT_SIZE, WindowPlace};
-    let fresh = as_remembered(egui::ViewportBuilder::default(), None);
+    let fresh = as_remembered(egui::ViewportBuilder::default(), None, false);
     assert_eq!((fresh.inner_size, fresh.position, fresh.maximized), (Some(egui::Vec2::from(DEFAULT_SIZE)), None, None));
-    let b = as_remembered(egui::ViewportBuilder::default(), Some(WindowPlace { size: [1300.0, 800.0], zoomed: true }));
+    let b = as_remembered(egui::ViewportBuilder::default(), Some(WindowPlace { size: [1300.0, 800.0], zoomed: true }), false);
     assert_eq!((b.inner_size, b.position, b.maximized), (Some(egui::vec2(1300.0, 800.0)), None, Some(true)));
+    // Windows: built at its size, maximized once it shows
+    let b = as_remembered(egui::ViewportBuilder::default(), Some(WindowPlace { size: [1300.0, 800.0], zoomed: true }), true);
+    assert_eq!((b.inner_size, b.maximized), (Some(egui::vec2(1300.0, 800.0)), None));
     // (not asked to un-zoom: macOS would then resize a window that fills its screen)
-    let b = as_remembered(egui::ViewportBuilder::default(), Some(WindowPlace { size: [1300.0, 800.0], zoomed: false }));
+    let b = as_remembered(egui::ViewportBuilder::default(), Some(WindowPlace { size: [1300.0, 800.0], zoomed: false }), false);
     assert_eq!((b.inner_size, b.position, b.maximized), (Some(egui::vec2(1300.0, 800.0)), None, None));
 }
 
@@ -443,6 +1200,8 @@ fn on_exit_ends_the_process_on_macos() {
         let mut app = App(
             app,
             PrefsWriter::default(),
+            None,
+            NightlyExit::none(),
             #[cfg(target_os = "macos")]
             None,
         );
@@ -461,4 +1220,138 @@ fn on_exit_ends_the_process_on_macos() {
     assert!(out.status.success(), "{stdout}");
     assert!(stdout.contains("calling on_exit"), "the child didn't run the test: {stdout}");
     assert_eq!(stdout.contains("on_exit returned"), !cfg!(target_os = "macos"), "{stdout}");
+}
+
+/// Quitting leaves no `catalog.lock.owner` behind, though the process ends without running
+/// destructors (macOS): `on_exit` releases the library's lock itself. The child opens a library
+/// and calls `on_exit` (on macOS that ends it); the parent looks at the folder afterwards. Other
+/// systems drop the app after `on_exit`, which removes the note anyway.
+#[test]
+fn on_exit_removes_the_lock_owner_note() {
+    if let Some(dir) = std::env::var_os("LIGHTCRAFT_TEST_LOCK_DIR") {
+        let mut session = lightcraft_engine::Session::new();
+        session.open_library(&dir, false).unwrap();
+        let mut app = App(
+            LightcraftApp::new(session, Services::default()),
+            PrefsWriter::default(),
+            None,
+            NightlyExit::none(),
+            #[cfg(target_os = "macos")]
+            None,
+        );
+        eframe::App::on_exit(&mut app, None);
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("lc-app-lock-owner-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::on_exit_removes_the_lock_owner_note", "--nocapture"])
+        .env("LIGHTCRAFT_TEST_LOCK_DIR", &dir)
+        .env("LIGHTCRAFT_NO_PREFS", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    assert!(dir.join("catalog.snap").exists(), "the child didn't open and save the library: {stdout}");
+    assert!(!dir.join("catalog.lock.owner").exists(), "the owner note was left behind");
+    assert!(lightcraft_engine::Session::new().open_library(&dir, false).is_ok(), "the library is still locked");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Quitting waits for a GPU device warm-up still inside the driver, past the exit wait for renders
+/// (issue #620): the process can't end safely until it leaves. Shown with a substitute warm-up held
+/// on the gate the real one enters, so no GPU and no race; in a child, since shutting down is
+/// process-wide. (`shutdown`, not `on_exit`: this runs on macOS too, where `on_exit` ends the process.)
+#[test]
+fn quitting_waits_for_a_warm_up_past_the_exit_wait() {
+    if std::env::var_os("LIGHTCRAFT_TEST_QUIT_WARM_UP").is_some() {
+        let hold = lightcraft_engine::gpu::hold_warm_up_for_test().expect("the warm-up gate is open");
+        let (tx, rx) = std::sync::mpsc::channel::<&'static str>();
+        let quitting = std::thread::spawn(move || {
+            // (built here: the app is not `Send`)
+            let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Services::default());
+            tx.send("quitting").unwrap();
+            // no time at all for renders: only the warm-up wait can hold this up
+            app.shutdown(std::time::Duration::ZERO);
+            tx.send("quit").unwrap();
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap(), "quitting");
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(1)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "quitting returned while a warm-up was in flight"
+        );
+        drop(hold);
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap(), "quit");
+        quitting.join().unwrap();
+        println!("quit after the warm-up");
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::quitting_waits_for_a_warm_up_past_the_exit_wait", "--nocapture"])
+        .env("LIGHTCRAFT_TEST_QUIT_WARM_UP", "1")
+        .env("LIGHTCRAFT_NO_PREFS", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{:?}\n{stdout}{}", out.status, String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("quit after the warm-up"), "the child didn't run the test: {stdout}");
+}
+
+/// The host reports an ordinary render still running at its deadline, but an idle shutdown is quiet.
+#[test]
+fn quit_warns_when_an_ordinary_render_outlasts_the_deadline() {
+    use lightcraft_engine::media::SourceRef;
+    use lightcraft_ui_egui::render::Slot;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    const TEST: &str = "tests::quit_warns_when_an_ordinary_render_outlasts_the_deadline";
+    const CHILD: &str = "LIGHTCRAFT_TEST_QUIT_RENDER_TIMEOUT";
+    if std::env::var_os(CHILD).is_some() {
+        // The app shutdown gate and logger are process-global. No driver is used: a real
+        // render-pool worker waits in its source loader and is released before this child returns.
+        logging::install().expect("logger in a fresh test child").no_file();
+        let mut session = Session::with_demo();
+        let id = session.visible_cloned()[0];
+        let mut job = session.render_job(id, 32, 32, false, false).unwrap();
+        let mut app = LightcraftApp::new(session, Services::default());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        job.source = SourceRef::File {
+            path: "held-render-fixture".into(),
+            max_edge: 32,
+            loader: Some(Arc::new(move |_, _, _| {
+                entered_tx.send(()).unwrap();
+                // The sender also drops during unwinding, so a failed assertion won't strand the worker.
+                let _ = release_rx.lock().unwrap().recv();
+                Err("fixture render released".into())
+            })),
+            fallback: None,
+            denoise: None,
+            camera_profile: None,
+            outliers: false,
+            reduced: None,
+        };
+        app.renderer.request(Slot::Main, job, 1);
+        entered_rx.recv_timeout(Duration::from_secs(30)).expect("the real render worker entered its loader");
+        stop_background_work_at_exit(&mut app, Duration::ZERO);
+        drop(release_tx);
+        assert!(app.renderer.shutdown(Duration::from_secs(30)), "released render drained");
+        stop_background_work_at_exit(&mut app, Duration::ZERO);
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST, "--nocapture"])
+        .env(CHILD, "1")
+        .env("LIGHTCRAFT_GPU", "0")
+        .env("LIGHTCRAFT_NO_PREFS", "1")
+        .env("LIGHTCRAFT_LOG", "warn")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{}\n{stderr}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(stderr.matches("quit: background work was still running past the exit wait").count(), 1, "{stderr}");
 }

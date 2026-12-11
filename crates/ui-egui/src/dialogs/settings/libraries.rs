@@ -3,7 +3,10 @@ use super::{LightcraftApp, Value, json};
 // ------------------------------------------------------------------------------- Open Library…
 
 /// Switching libraries is refused while an import (or the folder scan before one) is running: its
-/// remaining batches would be committed into the new library (issue #1509).
+/// remaining batches would be committed into the new library (issue #1509). So is a switch while
+/// Move Folder To… waits for its destination: the move runs when the dialog closes, and in another
+/// library it would move the folder on disk with nothing to relink, leaving this library's photos
+/// missing (issue #3140).
 pub(crate) fn can_switch_library(app: &LightcraftApp) -> Result<(), String> {
     if crate::lightroom_import::is_running(app) {
         return Err("wait for Lightroom catalog import to finish before switching libraries".into());
@@ -13,6 +16,13 @@ pub(crate) fn can_switch_library(app: &LightcraftApp) -> Result<(), String> {
     }
     if app.move_run.is_some() {
         return Err("wait for the photos being moved to arrive before switching libraries".into());
+    }
+    if app.pending_picks.iter().any(|p| p.command == "folder.move") {
+        return Err("wait for Move Folder To… to finish before switching libraries".into());
+    }
+    // they were meant for the library open now (issue #2779)
+    if !app.waiting_import.files.is_empty() {
+        return Err("wait for the photos waiting to be imported before switching libraries".into());
     }
     Ok(())
 }
@@ -73,11 +83,14 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     app.session.close_library().map_err(|e| e.to_string())?;
     let opened = app.session.open_library(&dir, false).map(|_| ()).map_err(|e| format!("{path}: {e}"));
     app.lightroom_last = None;
-    app.lightroom_result = None;
+    app.lightroom_results.clear();
     if matches!(app.ui.dialog.as_ref(), Some(crate::state::Dialog::LightroomResult { .. })) {
         app.ui.dialog = None;
     }
     app.renderer.forget_all();
+    // photo ids are local to a catalog: a survey tile of the next library must not glide from a
+    // cell of this one, nor keep its render slot
+    app.survey_motion = Default::default();
     if let Err(err) = opened {
         let Some(prev) = previous_dir else { return Err(err) };
         return match app.session.open_library(&prev, false) {
@@ -90,6 +103,15 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     app.ui.reference = None;
     app.ui.compare = None;
     app.ui.brief_info = crate::state::BriefInfo::default();
+    // (masks hidden with O, and the hovered mask, are keyed by photo ID too)
+    app.ui.mask_overlay_hidden.clear();
+    app.ui.mask_hover = None;
+    app.ui.mask_hover_prev = None;
+    // a keyword picked in the Keyword List belongs to the library being left
+    app.ui.keyword_list_selected = None;
+    // the Map view's saved-location and pin state, and Show Map approvals, are for the library being
+    // left (ids are per library)
+    app.ui.map.library_changed();
     if app.ui.view == crate::state::ViewMode::Reference {
         app.ui.view = crate::state::ViewMode::PhotoGrid;
     }
@@ -163,7 +185,7 @@ pub fn new_library(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> 
         None => location,
     };
     if lightcraft_engine::library::is_library(&dir) {
-        return Err(format!("{}: there is a library here already; open it with File ▸ Open Library…", dir.display()));
+        return Err(format!("{}: there is a library here already; open it with File → Open Library…", dir.display()));
     }
     if dir.is_file() {
         return Err(format!("{}: is a file; a library is a folder", dir.display()));
