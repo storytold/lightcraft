@@ -429,7 +429,8 @@ impl RenderJob {
                 // The corrected picture is made per render and only weakly memoised, so the view's stage cache keeps
                 // it (else every render re-corrects and misses the stages); a render without one lets the kept one go.
                 if let Some(st) = &self.stages {
-                    st.keep_source(corrected.clone());
+                    // (a correction that changed no pixel hands back the source itself: not kept, it is the media cache's)
+                    st.keep_source(corrected.clone().filter(|c| !std::sync::Arc::ptr_eq(c, src)));
                 }
                 let src = corrected.as_ref().unwrap_or(src);
                 let info = source.info_or(self.info);
