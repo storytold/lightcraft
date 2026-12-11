@@ -51,9 +51,9 @@ impl CurveInput {
         s.curve = self.predecessors(&s.curve);
         s.grain = Default::default();
         if s.process.process() >= lightcraft_develop::Process::V18 {
-            // sampled right after the curve stage: the colour tools and the vignette come later (review on #4076)
+            // sampled right after the curve stage: the colour tools and the vignette come later (review on #4076);
+            // the mixer stays, it runs before the curve stage
             s.color = Default::default();
-            s.mixer = Default::default();
             s.grading = Default::default();
             s.vignette = Default::default();
         }

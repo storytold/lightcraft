@@ -252,7 +252,6 @@ fn v18_key_leaves_out_the_tools_after_the_curve_stage() {
             let mut later = base.clone();
             later.color.vibrance = 60.0;
             later.color.saturation = -40.0;
-            later.mixer.orange.sat = 70.0;
             later.grading.shadows.hue = 220.0;
             later.grading.shadows.sat = 60.0;
             later.vignette.amount = -80.0;
@@ -264,6 +263,21 @@ fn v18_key_leaves_out_the_tools_after_the_curve_stage() {
                 assert!(!same_key && !same_sample, "{ch:?}: key {same_key}, sample {same_sample}");
             }
         }
+    }
+}
+
+/// Under V18 the colour mixer runs before the curve stage, so it changes both the sample and its key.
+#[test]
+fn v18_key_keeps_the_mixer_before_the_curve_stage() {
+    use lightcraft_develop::Process;
+    for ch in [CurveInput::Parametric, CurveInput::Master, CurveInput::Red] {
+        let base = DevelopSettings { process: Process::V18.version(), ..DevelopSettings::default() };
+        let mut mixed = base.clone();
+        mixed.mixer.orange.sat = 70.0;
+        mixed.mixer.blue.lum = -60.0;
+        let same_key = ch.settings_key(&base) == ch.settings_key(&mixed);
+        let same_sample = sample(&base, ch).histogram == sample(&mixed, ch).histogram;
+        assert!(!same_key && !same_sample, "{ch:?}: key {same_key}, sample {same_sample}");
     }
 }
 
