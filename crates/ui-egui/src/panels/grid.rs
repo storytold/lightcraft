@@ -95,8 +95,8 @@ pub struct GridCache {
     /// How many of the photos are browsed (Local) ones, by generation.
     local: Option<(u64, usize)>,
     /// How many library photos are missing with the content of a browsed file here, by generation, catalog revision
-    /// and the file checks' generation.
-    missing_here: Option<((u64, u64, u64), usize)>,
+    /// and the file checks' generation; and when it was counted, if it may grow (some files not checked or there).
+    missing_here: Option<((u64, u64, u64), usize, Option<web_time::Instant>)>,
     /// What was read of each photo of the list last shown.
     read: Option<ListRead>,
 }
@@ -269,17 +269,24 @@ impl GridCache {
     }
 
     /// [`lightcraft_engine::cmd::missing::missing_here`], counted again when the photos shown, the catalog or a file's
-    /// presence changed.
-    fn missing_here(&mut self, s: &lightcraft_engine::Session, ids: &[PhotoId], generation: u64) -> usize {
+    /// presence changed, and every few seconds while it may grow: the file checks answer from what they found last,
+    /// and look again only when asked once that is old, so a file moved away since it was last seen is found gone.
+    fn missing_here(&mut self, ctx: &egui::Context, s: &lightcraft_engine::Session, ids: &[PhotoId], generation: u64) -> usize {
+        const AGAIN: web_time::Duration = web_time::Duration::from_secs(5);
         let key = (generation, s.catalog.revision, s.media.availability.gone_generation());
-        match self.missing_here {
-            Some((k, n)) if k == key => n,
-            _ => {
-                let n = lightcraft_engine::cmd::missing::missing_here(s, ids).photos;
-                self.missing_here = Some((key, n));
-                n
-            }
+        if let Some((k, n, at)) = self.missing_here
+            && k == key
+            && at.is_none_or(|at| at.elapsed() < AGAIN)
+        {
+            return n;
         }
+        let m = lightcraft_engine::cmd::missing::missing_here(s, ids);
+        let may_grow = m.checking || m.present > 0;
+        if may_grow {
+            ctx.request_repaint_after(AGAIN);
+        }
+        self.missing_here = Some((key, m.photos, may_grow.then(web_time::Instant::now)));
+        m.photos
     }
 
     fn local(&mut self, cat: &Catalog, ids: &[PhotoId], generation: u64) -> usize {
@@ -335,7 +342,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     match app.session.browse.clone().filter(|_| app.session.source == lightcraft_engine::LibrarySource::Folder) {
         Some(b) => {
             let local = app.caches.grid.local(&app.session.catalog, &ids, generation);
-            let missing = app.caches.grid.missing_here(&app.session, &ids, generation);
+            let missing = app.caches.grid.missing_here(ui.ctx(), &app.session, &ids, generation);
             folder_header(app, ui, &b, &ids, (local, missing), &cnt);
         }
         None => {

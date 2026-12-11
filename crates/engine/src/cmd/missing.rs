@@ -490,6 +490,9 @@ pub struct MissingHere {
     pub photos: usize,
     /// Some of their places haven't been checked yet: the count may grow.
     pub checking: bool,
+    /// Library photos with a browsed file's content here whose own file was there when last checked: the count may grow
+    /// when it's checked again and found gone (asking again does that, once the answer is old).
+    pub present: usize,
 }
 
 /// Of the photos `ids` (a folder browsed in Local), the library photos whose file is missing from its place and has the
@@ -512,7 +515,7 @@ pub fn missing_here(s: &Session, ids: &[PhotoId]) -> MissingHere {
         match s.media.availability.exists(f) {
             Some(false) => out.photos += 1,
             None => out.checking = true,
-            Some(true) => {}
+            Some(true) => out.present += 1,
         }
     }
     out

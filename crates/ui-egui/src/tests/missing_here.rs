@@ -42,13 +42,18 @@ fn a_folder_with_my_photos_missing_files_offers_to_relink_them() {
     exec(&mut h, "library.import", json!({"paths": [old.to_string_lossy()]}));
     let a = h.app.session.catalog.photos().find(|p| p.file_name == "p0.png").map(|p| p.id).unwrap();
     exec(&mut h, "photo.rate", json!({"ids": [a.0], "rating": 4}));
+    // the file checks last saw it there: the note must not wait for something else to look again
+    let was = old.join("p0.png").to_string_lossy().to_string();
+    assert!(h.step_until(T, |h| h.app.session.media.availability.exists(&was) == Some(true)));
     // another app moves one file and copies the other
     std::fs::rename(old.join("p0.png"), new.join("p0.png")).unwrap();
     std::fs::copy(old.join("p1.png"), new.join("p1.png")).unwrap();
     exec(&mut h, "library.browse", json!({"path": new.to_string_lossy()}));
     let at_new = |h: &Headless| matches!(&h.app.session.catalog.photo(a).unwrap().source, lightcraft_catalog::Source::File { path } if std::path::Path::new(path).starts_with(&new));
     assert!(!at_new(&h), "browsing relinks nothing");
-    assert!(h.step_until(T, |h| h.app.widgets.iter().any(|(w, _)| w == "button:relinkMissingHere")), "the moved one is offered");
+    // (once the answer that it is there is old enough to be checked again)
+    let again = lightcraft_engine::availability::RECHECK * 3;
+    assert!(h.step_until(again, |h| h.app.widgets.iter().any(|(w, _)| w == "button:relinkMissingHere")), "the moved one is offered");
     assert_eq!(exec(&mut h, "library.missingHere", json!({}))["photos"], 1, "the copied one's photo is not missing");
     assert!(shows(&mut h, "grid:missingHere"));
     let r = h.request("ui.clickWidget", json!({"id": "button:relinkMissingHere"}), T);
