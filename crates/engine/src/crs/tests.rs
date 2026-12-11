@@ -609,9 +609,9 @@ fn mapped_paths_name_every_setting_the_mapping_writes() {
     let mut keys = std::collections::BTreeSet::new();
     loop {
         let props: Props = keys.iter().map(|k: &String| (k.clone(), value(k))).collect();
-        READ.with(|r| *r.borrow_mut() = Some(Default::default()));
+        ASKED.with(|r| *r.borrow_mut() = Some(Default::default()));
         to_partial(&props, Target::Any);
-        let read = READ.with(|r| r.borrow_mut().take()).unwrap_or_default();
+        let read = ASKED.with(|r| r.borrow_mut().take()).unwrap_or_default();
         let before = keys.len();
         keys.extend(read);
         if keys.len() == before {
