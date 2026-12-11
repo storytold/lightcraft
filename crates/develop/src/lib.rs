@@ -42,9 +42,12 @@ impl DevelopSettings {
     /// [`Self::to_json`] with the defaults for Remove Hot Pixels, AI Denoise, AI Defringe and Lens Blur
     /// stated explicitly for copy / paste, presets and Auto Sync. A merge needs to see a
     /// default value when copying it must clear the target's setting. The stored JSON leaves
-    /// these defaults out so existing settings keep their hashes.
+    /// these defaults out so existing settings keep their hashes. Glow is stated for the same reason.
     pub fn to_json_for_merge(&self) -> Value {
         let mut v = self.to_json();
+        if let Some(effects) = v.get_mut("effects").and_then(Value::as_object_mut) {
+            effects.insert("glow".into(), serde_json::to_value(self.effects.glow).unwrap_or(Value::Null));
+        }
         if let Some(detail) = v.get_mut("detail").and_then(Value::as_object_mut) {
             detail.insert("nr_outliers".into(), Value::Bool(self.detail.nr_outliers));
         }
@@ -242,6 +245,7 @@ impl DevelopSettings {
             Section::Profile => {
                 self.profile = Profile::default();
             }
+            Section::Effects => self.effects.glow = Glow::default(),
             _ => {}
         }
     }
@@ -645,5 +649,29 @@ mod tests {
         let next = s.next_mask_id();
         assert!(!s.masks.iter().any(|m| m.id == next), "{next}");
         assert_eq!(next, 2);
+    }
+}
+
+#[cfg(test)]
+mod glow_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn glow_survives_roundtrip_copy_and_reset() {
+        let s = DevelopSettings::default().merged(&json!({"effects":{"glow":{"style":"streak","amount":70,"spread":85,"direction":45}}})).unwrap();
+        assert_eq!(DevelopSettings::from_json(&s.to_json()).unwrap(), s);
+        let patch = extract_groups(&s, &[SettingsGroup::Effects]);
+        let copied = DevelopSettings::default().merged(&patch).unwrap();
+        assert_eq!(copied.effects.glow, s.effects.glow);
+        let mut reset = s.clone();
+        reset.reset_section(Section::Effects);
+        assert_eq!(reset.effects.glow, Glow::default());
+        let clamped = s.merged(&json!({"effects":{"glow":{"amount":999,"direction":999,"range":-30}}})).unwrap();
+        assert_eq!(clamped.effects.glow.amount, 100.0);
+        assert_eq!(clamped.effects.glow.direction, 180.0);
+        assert_eq!(clamped.effects.glow.range, 0.0);
+        assert!(DevelopSettings::default().to_json().pointer("/effects/glow").is_none());
+        let old = DevelopSettings::from_json(&json!({"effects":{"clarity":10}})).unwrap();
+        assert_eq!(old.effects.glow, Glow::default());
     }
 }
