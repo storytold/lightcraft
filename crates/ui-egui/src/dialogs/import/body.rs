@@ -218,6 +218,9 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
                 d.checked.iter_mut().for_each(|c| *c = false);
             }
             if button(ui, "importAll", crate::i18n::tr("Check All"), false).clicked() {
+                if d.checked.len() < n {
+                    d.checked.resize(n, false);
+                }
                 for i in 0..n {
                     d.checked[i] = d.checked_by_default(i);
                 }
@@ -688,6 +691,26 @@ fn recipe_section(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
     });
 }
 
+/// A cell's tooltip: path, size, format and capture time, after, for an unreadable file, the error
+/// the scan hit (issue #3342), so "Unreadable" says why. The error comes first, without the path a
+/// scan error starts with: a tooltip doesn't scroll, so what a deep path pushes past the window's
+/// edge is lost.
+pub(super) fn candidate_tip(c: &super::ImportCandidate) -> String {
+    let reason = |e: &'_ str| e.strip_prefix(c.path.as_str()).and_then(|r| r.strip_prefix(':')).map(str::to_owned).unwrap_or_else(|| e.to_owned());
+    let error = c.error.as_deref().map(reason);
+    let error = error.as_deref().map(str::trim).filter(|e| !e.is_empty());
+    format!(
+        "{}{}\n{} × {} · {} · {:.1} MB{}",
+        error.map(|e| format!("{e}\n")).unwrap_or_default(),
+        c.path,
+        c.width,
+        c.height,
+        c.format,
+        c.file_size as f64 / 1e6,
+        c.captured.as_deref().map(|d| format!("\n{}", d.replace('T', " "))).unwrap_or_default()
+    )
+}
+
 /// Draw one import-dialog candidate cell: register `import:{i}`, request the cell's thumbnail,
 /// paint the selection checkbox, and label duplicates, unreadable or trashed files. A click on an
 /// importable cell toggles it (Shift extends the range); `rect` is the full cell and the thumbnail
@@ -698,15 +721,7 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
     let Ok(slot_index) = u32::try_from(i) else { return };
     let ok = d.importable(i);
     let img = Rect::from_min_size(rect.min, vec2(rect.width(), rect.width()));
-    let tip = format!(
-        "{}\n{} × {} · {} · {:.1} MB{}",
-        c.path,
-        c.width,
-        c.height,
-        c.format,
-        c.file_size as f64 / 1e6,
-        c.captured.as_deref().map(|d| format!("\n{}", d.replace('T', " "))).unwrap_or_default()
-    );
+    let tip = candidate_tip(&c);
     let on = d.checked.get(i).copied().unwrap_or(false) && ok;
     // The cell is host-painted; the framework senses it (click, tooltip, its accessible node), no Tab stop as before;
     // none in speculative layout.

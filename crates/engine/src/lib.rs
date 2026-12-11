@@ -186,6 +186,9 @@ pub struct UndoEntry {
     pub(crate) retry_inverse: Vec<Op>,
     /// Sidecars still separated from their photo after a failed move or rollback.
     pub(crate) retry_sidecars: Vec<rename::SidecarMove>,
+    /// How the step's file moves treated each stem sidecar ([`rename::StemShares`]), reused by
+    /// its undo and redo (issue #4713).
+    pub(crate) stem_shares: rename::StemShares,
 }
 
 /// The one photo an undo step changes, when it changes exactly one through its edit, rating, flag,
@@ -472,6 +475,14 @@ pub struct Session {
     /// Of [`Session::gps_edited`], the photos whose GPS change isn't on disk yet: left out of
     /// `prefs.json` until it is ([`Session::own_gps`]).
     pub(crate) gps_unconfirmed: std::collections::HashSet<PhotoId>,
+    /// Photos whose capture time was edited by a command in this library (Edit Capture Time): as
+    /// [`Session::gps_edited`] for the position, their sidecars take LightCraft's capture time as
+    /// it is ([`sidecar::CAPTURED_OWNED`]), so an edit undone back to no capture time is removed
+    /// from the sidecar too. Kept with the library's preferences (`prefs.json` `capturedOwned`).
+    pub captured_edited: std::collections::HashSet<PhotoId>,
+    /// Of [`Session::captured_edited`], the photos whose change isn't on disk yet
+    /// ([`Session::own_captured`]).
+    pub(crate) captured_unconfirmed: std::collections::HashSet<PhotoId>,
     /// Auto import: files seen in the watched folder and their size then (a file is imported once
     /// its size held between two scans).
     pub auto_import_seen: std::collections::HashMap<String, u64>,
@@ -488,6 +499,11 @@ pub struct Session {
     /// The last Synchronize Folder scan, which `folder.synchronize` acts on while it is current
     /// (see [`Session::take_folder_changes`]).
     pub folder_changes: Option<sync::FolderChanges>,
+    /// For each photo, how many times a change that went through the undo history (an edit, an undo or a redo) altered
+    /// its detector-made regions ([`cmd::face_detect::detector_made`]); photos never so changed are absent. Background
+    /// detection is not one of them. A saved folder scan ignores a photo's detector-made regions only while its count
+    /// stays as it was when the scan began.
+    pub(crate) detector_region_edits: std::collections::HashMap<PhotoId, u64>,
     /// Background tasks in flight (imports, exports, preview builds…), for the activity stack and
     /// `activity.list` / `activity.cancel`.
     pub activity: activity::Activity,
@@ -648,6 +664,8 @@ impl Session {
             target_album: None,
             gps_edited: Default::default(),
             gps_unconfirmed: Default::default(),
+            captured_edited: Default::default(),
+            captured_unconfirmed: Default::default(),
             auto_import_seen: Default::default(),
             keyword_sets: Vec::new(),
             keyword_set: None,
@@ -655,6 +673,7 @@ impl Session {
             before: Default::default(),
             import_probes: Default::default(),
             folder_changes: None,
+            detector_region_edits: Default::default(),
             activity: Default::default(),
             preview_build: None,
             prep: Default::default(),
@@ -839,7 +858,14 @@ impl Session {
             }
         }
         self.pending_log.push(fwd);
-        self.undo.push(UndoEntry { label: label.to_string(), op: inv, folder: None, retry_inverse: Vec::new(), retry_sidecars: Vec::new() });
+        self.undo.push(UndoEntry {
+            label: label.to_string(),
+            op: inv,
+            folder: None,
+            retry_inverse: Vec::new(),
+            retry_sidecars: Vec::new(),
+            stem_shares: rename::StemShares::new(),
+        });
         self.commits = self.commits.wrapping_add(1);
         if self.undo.len() > UNDO_LIMIT {
             let mut dropped = self.undo.remove(0);
@@ -865,12 +891,18 @@ impl Session {
         let mut denoise_changed = Vec::new();
         // photos whose file was replaced: the faces made from the old pixels go too (issue #1524)
         let mut replaced = Vec::new();
+        // whether a photo's detector-made regions are replaced by different ones (they are not compared again after the apply)
+        let mut detector_regions_changed = Vec::new();
         let mut pending = vec![&op];
         while let Some(op) = pending.pop() {
             match op {
-                Op::SetContent { id, .. } => {
+                Op::SetContent { id, content_hash, .. } => {
                     invalidated.push(*id);
-                    replaced.push(*id);
+                    // the same bytes on record (Convert to DNG keeps the raw's hash and records the DNG's size): the faces
+                    // made from them stay, and the photo isn't searched again
+                    if content_hash.is_none() || self.catalog.photo(*id).is_none_or(|p| p.content_hash != *content_hash) {
+                        replaced.push(*id);
+                    }
                 }
                 Op::SetDevelop { id, settings, .. }
                     if self.catalog.photo(*id).is_some_and(|p| p.develop.enhance.denoise_model != settings.enhance.denoise_model) =>
@@ -879,6 +911,16 @@ impl Session {
                 }
                 Op::SetFile { id, .. } | Op::Relink { id, .. } | Op::RemovePhoto { id } => invalidated.push(*id),
                 Op::AddPhoto { photo } => invalidated.push(photo.id),
+                Op::SetMeta { id, meta } => {
+                    use cmd::face_detect::detector_made;
+                    if self
+                        .catalog
+                        .photo(*id)
+                        .is_some_and(|p| !p.meta.regions.iter().filter(|r| detector_made(r)).eq(meta.regions.iter().filter(|r| detector_made(r))))
+                    {
+                        detector_regions_changed.push(*id);
+                    }
+                }
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
             }
@@ -887,6 +929,9 @@ impl Session {
         let applied = apply(&mut self.catalog, op);
         if applied.is_err() && !matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
             return applied.map_err(Into::into);
+        }
+        for id in detector_regions_changed {
+            *self.detector_region_edits.entry(id).or_default() += 1;
         }
         for id in denoise_changed {
             self.denoise_photo_changed(id);
@@ -965,14 +1010,16 @@ impl Session {
         }
     }
 
-    /// Fold the last `n` undo steps into one (commands that commit step by step because each op
-    /// depends on the state the previous one left).
     /// How many undo steps were committed in this session so far: what a command that commits
     /// several steps compares before and after to merge them ([`Session::merge_undo`]).
     pub fn commits(&self) -> u64 {
         self.commits
     }
 
+    /// Fold the last `n` undo steps into one, labelled `label` (commands that commit step by step because each op
+    /// depends on the state the previous one left). They stay apart when one of them moved a folder or was applied in
+    /// part, or when the files they moved can't each be moved back by one move as undoing them one by one would
+    /// ([`Session::merged_stem_shares`]).
     pub fn merge_undo(&mut self, n: usize, label: &str) {
         if n < 2 || n > self.undo.len() {
             return;
@@ -982,6 +1029,7 @@ impl Session {
         if entries.iter().any(|e| e.folder.is_some() || !e.retry_inverse.is_empty() || !e.retry_sidecars.is_empty()) {
             return;
         }
+        let Some(stem_shares) = self.merged_stem_shares(&rename::RealFs, entries) else { return };
         let tail = self.undo.split_off(self.undo.len() - n);
         let ops = tail.into_iter().rev().map(|e| e.op).collect();
         self.undo.push(UndoEntry {
@@ -990,7 +1038,56 @@ impl Session {
             folder: None,
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            stem_shares,
         });
+    }
+
+    /// The stem shares of the undo steps `steps` (oldest first) merged into one (issue #4713), or `None` when one step
+    /// can't stand for them. The merged step moves each photo once, between its path now and its path before the first
+    /// of the steps that moved it. That move must treat the photo's sidecars as the steps did one after the other, each
+    /// with the decision it took for that photo (read from that step alone: another photo's step can have moved between
+    /// the same two paths): which packet it owned where it started, and where each went ([`rename::chain_share`], which
+    /// also looks at the sidecars on `fs` now). A photo whose moves no single move can stand for, or whose moves were
+    /// decided by some of the steps and not by others, keeps the steps apart. A photo none of the steps decided for
+    /// is decided by the library when the merged step is undone, as before.
+    fn merged_stem_shares(&self, fs: &dyn rename::MoveFs, steps: &[UndoEntry]) -> Option<rename::StemShares> {
+        // per photo: its path before each step that sets it, in order
+        let mut paths: std::collections::HashMap<PhotoId, Vec<(usize, String)>> = std::collections::HashMap::new();
+        for (i, step) in steps.iter().enumerate() {
+            for (id, before) in rename::file_sources(&step.op) {
+                paths.entry(id).or_default().push((i, before));
+            }
+        }
+        let mut shares = rename::StemShares::new();
+        for (id, befores) in paths {
+            let Some(lightcraft_catalog::Source::File { path: now }) = self.catalog.photo(id).map(|p| p.source.clone()) else { continue };
+            let Some((_, start)) = befores.first() else { continue };
+            // The moves of the photo, in order, each with where it took the photo and its decision (a step that left the
+            // photo where it was, a merged a → b → a, moved nothing).
+            let afters = befores.iter().skip(1).map(|(_, path)| path).chain(std::iter::once(&now));
+            let mut chain: Vec<(String, rename::StemShare)> = Vec::new();
+            let mut undecided = false;
+            for ((i, before), after) in befores.iter().zip(afters) {
+                if before == after {
+                    continue;
+                }
+                match steps.get(*i).and_then(|step| rename::share_of(&step.stem_shares, before, after)) {
+                    Some(share) => chain.push((after.clone(), share)),
+                    None => undecided = true,
+                }
+            }
+            if undecided {
+                if chain.is_empty() {
+                    continue;
+                }
+                return None;
+            }
+            if let Some(share) = rename::chain_share(fs, start, &chain)? {
+                // (the merged step's move is the first rename's: from where the photo started to where it is now)
+                shares.insert((start.clone(), now), share);
+            }
+        }
+        Some(shares)
     }
 
     /// Where things stand before a command commits a step it may have to take back if it then fails
@@ -1115,6 +1212,7 @@ impl Session {
             folder: e.folder.as_ref().map(FolderMove::reversed),
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            stem_shares: std::mem::take(&mut e.stem_shares),
         });
         Ok(e.label)
     }
@@ -1134,7 +1232,14 @@ impl Session {
             }
             op => Op::Batch { ops: std::iter::once(op).chain(std::mem::take(&mut e.retry_inverse)).collect() },
         };
-        Some(UndoEntry { label: e.label.clone(), op, folder: None, retry_inverse: Vec::new(), retry_sidecars: Vec::new() })
+        Some(UndoEntry {
+            label: e.label.clone(),
+            op,
+            folder: None,
+            retry_inverse: Vec::new(),
+            retry_sidecars: Vec::new(),
+            stem_shares: e.stem_shares.clone(),
+        })
     }
 
     pub fn redo_step(&mut self) -> Result<String> {
@@ -1161,6 +1266,7 @@ impl Session {
             folder: e.folder.as_ref().map(FolderMove::reversed),
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            stem_shares: std::mem::take(&mut e.stem_shares),
         });
         Ok(e.label)
     }
@@ -1210,7 +1316,11 @@ impl Session {
             }
         };
         let moves = self.file_moves(op);
-        if let Err(mut e) = rename::move_all(fs, &moves) {
+        // The step's own decisions first; a move it has none for (an older step, or one merged
+        // from several renames of a photo) is decided by the library as it is now.
+        let mut shares = self.stem_shares(fs, &moves);
+        rename::overlay_shares(&mut shares, &entry.stem_shares);
+        if let Err(mut e) = rename::move_all_shared(fs, &moves, &shares) {
             entry.retry_sidecars.append(&mut e.pending_sidecars);
             if e.stuck.is_empty() {
                 undo_folder();
@@ -1246,7 +1356,7 @@ impl Session {
                     self.pending_log.push(entry.op.clone());
                 }
                 let back: Vec<(String, String)> = moves.iter().rev().map(|(a, b)| (b.clone(), a.clone())).collect();
-                let moved_back = rename::move_all(fs, &back);
+                let moved_back = rename::move_all_shared(fs, &back, &shares);
                 // (what is left of a rollback that failed part-way must follow the files as far as they went back,
                 // not move them again)
                 let e = match e {
@@ -1367,6 +1477,9 @@ impl Session {
         // Compare actual HDR leaves even when persisted defaults omit the whole HDR object.
         old_json["hdr"] = serde_json::json!(old.hdr);
         new_json["hdr"] = serde_json::json!(new.hdr);
+        // Lens Blur is compared as stored, defaults left out, as on main: to_json_for_merge states them for copying only (issue #5190)
+        old_json["lens_blur"] = serde_json::json!(old.lens_blur);
+        new_json["lens_blur"] = serde_json::json!(new.lens_blur);
         let Some(mut delta) = json_delta(&old_json, &new_json) else { return Vec::new() };
         if let Some(o) = delta.as_object_mut() {
             for k in ["spots", "red_eye", "version", "process"] {
@@ -1626,12 +1739,9 @@ impl Session {
                     self.view_filter(self.source, &Filter::default())
                 }
             });
-            // Views whose order or photos are not the query's alone are worked out whole each time: an album in
-            // its own order, Recently Added (how far back it reaches moves with every import), Missing Photos.
-            let own_order = matches!(self.source, LibrarySource::Album(a) if self.sort.key == lightcraft_catalog::SortKey::CaptureDate
-                && self.filter == Filter::default()
-                && self.catalog.album(a).is_some_and(|al| !al.is_smart()));
-            let whole = own_order || matches!(self.source, LibrarySource::RecentlyAdded | LibrarySource::Missing);
+            // Views whose photos are not the query's alone are worked out whole each time: Recently Added (how far
+            // back it reaches moves with every import) and Missing Photos.
+            let whole = matches!(self.source, LibrarySource::RecentlyAdded | LibrarySource::Missing);
             // A view that asks about "the last N days" (itself, or through a smart album it looks into) changes
             // with the clock as well as with edits: a photo nobody touched can stop matching. It is asked whole.
             let clocked = filter_depends_on_clock(&f, &self.catalog);
@@ -1666,36 +1776,29 @@ impl Session {
                 self.library_folder = None;
                 return self.visible_unnarrowed();
             }
-            if matches!(self.source, LibrarySource::Album(_))
-                && self.sort.key == lightcraft_catalog::SortKey::CaptureDate
-                && let LibrarySource::Album(a) = self.source
-                && let Some(al) = self.catalog.album(a)
-                && !al.is_smart()
-                && self.filter == Filter::default()
-            {
-                // each photo's place looked up, not searched for (a big album sorted in O(n log n))
-                let mut place: std::collections::HashMap<PhotoId, usize> = std::collections::HashMap::with_capacity(al.photos.len());
-                for (i, id) in al.photos.iter().enumerate() {
-                    place.entry(*id).or_insert(i);
-                }
-                visible.sort_by_key(|id| place.get(id).copied().unwrap_or(usize::MAX));
-                if !self.sort.ascending {
-                    visible.reverse();
-                }
-            }
             if self.source == LibrarySource::RecentlyAdded {
                 // newest import first, whatever the sort direction (the grid groups by import day);
                 // a batch stays in file order (name, then id)
                 let cat = &self.catalog;
-                visible.sort_by(|a, b| {
-                    let key = |id: &PhotoId| cat.photo(*id).map(|p| p.imported.clone()).unwrap_or_default();
-                    let name = |id: &PhotoId| cat.photo(*id).map(|p| p.file_name.as_str());
-                    let by_name = match (name(a), name(b)) {
-                        (Some(x), Some(y)) => lightcraft_catalog::query::cmp_name(x, y),
-                        _ => std::cmp::Ordering::Equal,
-                    };
-                    key(b).cmp(&key(a)).then(by_name).then(a.cmp(b))
+                let mut entries: Vec<_> = visible
+                    .iter()
+                    .map(|&id| {
+                        let photo = cat.photo(id);
+                        (id, photo.map_or("", |p| p.imported.as_str()), photo.map(|p| p.file_name.as_str()))
+                    })
+                    .collect();
+                entries.sort_unstable_by(|(a, date_a, name_a), (b, date_b, name_b)| {
+                    date_b
+                        .cmp(date_a)
+                        .then_with(|| match (name_a, name_b) {
+                            (Some(x), Some(y)) => lightcraft_catalog::query::cmp_name(x, y),
+                            _ => std::cmp::Ordering::Equal,
+                        })
+                        .then(a.cmp(b))
                 });
+                for (id, (sorted, _, _)) in visible.iter_mut().zip(entries) {
+                    *id = sorted;
+                }
             }
             if self.source == LibrarySource::Missing {
                 // only the photos the query kept (library photos, not Local browse records) are checked
