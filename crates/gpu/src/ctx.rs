@@ -53,6 +53,7 @@ const MODULES: &[Module] = &[
             "guided_apply",
             "clamp_between_k",
             "wb_k",
+            "clamp_rgb_k",
             "nr_lum",
             "chroma_k",
             "nr_col",
