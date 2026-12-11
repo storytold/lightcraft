@@ -202,9 +202,15 @@ fn field_named(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>) -> Shown {
         let announce_key = id.with("lc-value-announce");
         let marker = ui.ctx().data(|data| data.get_temp::<Announce>(announce_key));
         if let Some(marker) = marker {
-            if row.value != marker.before {
-                ui.ctx().accesskit_node_builder(value_id, |node| node.set_live(egui::accesskit::Live::Polite));
+            let frame = ui.ctx().cumulative_frame_nr();
+            if marker.announced.is_some_and(|announced| frame > announced) {
+                // The frame that spoke it completed, so it was seen; a discarded pass and its retry share a frame.
                 ui.ctx().data_mut(|data| data.remove::<Announce>(announce_key));
+            } else if row.value != marker.before {
+                // Kept until that frame completes: a discarded pass rebuilds the tree in its retry, which needs the flag too.
+                ui.ctx().accesskit_node_builder(value_id, |node| node.set_live(egui::accesskit::Live::Polite));
+                let marker = Announce { announced: Some(frame), ..marker };
+                ui.ctx().data_mut(|data| data.insert_temp(announce_key, marker));
             } else if ui.ctx().cumulative_pass_nr() > marker.pass.saturating_add(2) {
                 ui.ctx().data_mut(|data| data.remove::<Announce>(announce_key));
             }
@@ -216,7 +222,7 @@ fn field_named(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>) -> Shown {
             let after = super::nudged(spec, row.value, f64::from(steps));
             if after != row.value {
                 events.push(EditEvent::set(Mixed::Same(row.value), after, spec.label.into(), None));
-                let marker = Announce { before: row.value, pass: ui.ctx().cumulative_pass_nr() };
+                let marker = Announce { before: row.value, pass: ui.ctx().cumulative_pass_nr(), announced: None };
                 ui.ctx().data_mut(|data| data.insert_temp(announce_key, marker));
             }
         }
@@ -288,11 +294,14 @@ fn show_row(props: &mut RowProps<'_>, ui: &mut Ui) {
     props.events.send(out.edit.events);
 }
 
-/// A nudge's edit that has been pushed but not yet seen in the row: the value before it, and the pass that pushed it.
+/// A nudge's edit that has been pushed but not yet seen in the row: the value before it, the pass that pushed it, and
+/// the frame that spoke the new value (set once the row shows it). The marker stays until that frame completes, so a
+/// discarded pass and its retry, which share a frame, both carry the live flag.
 #[derive(Clone, Copy)]
 struct Announce {
     before: f64,
     pass: u64,
+    announced: Option<u64>,
 }
 
 /// A pointer-over-the-value nudge waiting for the pass that draws its row: the control's name (the same on every
@@ -307,12 +316,26 @@ fn value_nudge_key() -> egui::Id {
     egui::Id::unique("lc-hover-value-nudge")
 }
 
+/// The name a control shares its hover target with: white balance has a raw row and a rendered-photo row, and a nudge
+/// queued over one belongs to the other after the photo changes.
+fn hover_target(control: &str) -> &str {
+    match control {
+        "wb.tempRel" => "wb.temp",
+        "wb.tintRel" => "wb.tint",
+        other => other,
+    }
+}
+
+fn same_target(a: &str, b: &str) -> bool {
+    hover_target(a) == hover_target(b)
+}
+
 /// Queues `steps` for the control named `control`; later calls in the same batch add up.
 pub(crate) fn queue_value_nudge(ctx: &egui::Context, control: &str, steps: i32) {
     ctx.data_mut(|data| {
         let key = value_nudge_key();
         let steps = match data.get_temp::<ValueNudge>(key) {
-            Some(old) if old.control == control => old.steps.saturating_add(steps),
+            Some(old) if same_target(&old.control, control) => old.steps.saturating_add(steps),
             _ => steps,
         };
         data.insert_temp(key, ValueNudge { control: control.to_owned(), steps });
@@ -333,7 +356,7 @@ pub(crate) fn value_nudge_pending(ctx: &egui::Context) -> bool {
 fn take_value_nudge(ctx: &egui::Context, control: &str) -> Option<i32> {
     ctx.data_mut(|data| {
         let key = value_nudge_key();
-        let pending = data.get_temp::<ValueNudge>(key).filter(|pending| pending.control == control)?;
+        let pending = data.get_temp::<ValueNudge>(key).filter(|pending| same_target(&pending.control, control))?;
         data.remove::<ValueNudge>(key);
         Some(pending.steps)
     })
