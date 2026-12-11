@@ -265,6 +265,15 @@ fn apply(app: &mut LightcraftApp, ctx: &egui::Context, params: serde_json::Value
     }
 }
 
+/// A key the native menu took while a row was recording (on macOS a Help row keeps its key, so the
+/// window never sees it): it becomes the recording row's shortcut, as if pressed in the window.
+/// Returns whether a row was recording.
+pub fn record_menu_key(app: &mut LightcraftApp, ctx: &egui::Context, shortcut: &str) -> bool {
+    let Some(id) = app.recording_shortcut.take() else { return false };
+    apply(app, ctx, serde_json::json!({"id": id, "shortcut": shortcut}));
+    true
+}
+
 /// While a row is recording: the first key press becomes its shortcut, Esc cancels.
 fn capture(app: &mut LightcraftApp, ctx: &egui::Context) {
     let Some(id) = app.recording_shortcut.clone() else { return };

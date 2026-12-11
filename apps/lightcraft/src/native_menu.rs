@@ -192,6 +192,14 @@ fn settled(had: Option<Accelerator>, want: Option<Accelerator>, native_call_work
     if native_call_worked { want } else { had }
 }
 
+/// The key a chosen row hands to the shortcuts editor instead of running: while a row records, a
+/// row that kept its key (macOS cannot drop a Help row's key, see `Item::swappable`) still takes
+/// that key from the window, so the press is the recording's. A click on such a row records its
+/// key too: AppKit reports both the same way.
+fn recorded_key(recording: bool, macos: bool, swappable: bool, shortcut: Option<&str>) -> Option<&str> {
+    if recording && macos && !swappable { shortcut } else { None }
+}
+
 /// Whether the per-frame accelerator sync has to run: the focus or recording state changed, or an
 /// earlier sync left an item whose native accelerator is not the wanted one (a failed swap).
 fn sync_needed(focus: bool, capturing: bool, synced_focus: bool, synced_capturing: bool, pending: bool) -> bool {
@@ -595,6 +603,11 @@ impl NativeMenu {
             let (cmd, params) = if key == QUIT || key == "app.about" || key == SETTINGS {
                 (key, serde_json::json!({}))
             } else if let Some(it) = self.items.get(&key) {
+                if let Some(sc) = recorded_key(app.recording_shortcut.is_some(), cfg!(target_os = "macos"), it.swappable, it.shortcut.as_deref())
+                    && lightcraft_ui_egui::dialogs::keymap::record_menu_key(app, ctx, sc)
+                {
+                    continue;
+                }
                 (it.cmd.clone(), it.params.clone())
             } else {
                 continue;
@@ -784,6 +797,18 @@ mod tests {
         assert_eq!(shown[1], &row("Custom…", true, None), "Custom… stays enabled and keeps its label");
         assert_eq!(shown[2], &row("Show", true, Some(true)), "the first toggle is checked alone");
         assert_eq!(shown[3], &row("Hide", false, Some(false)), "the second toggle has its own label and state");
+    }
+
+    /// ⇧⌘/ on LightCraft Help while a row records becomes the row's shortcut instead of opening Help
+    /// (CodeRabbit on #3202): only a row that keeps its key on macOS hands it over.
+    #[test]
+    fn a_help_key_taken_while_recording_is_recorded() {
+        let help = Some("Cmd+Shift+/");
+        assert_eq!(recorded_key(true, true, false, help), help, "a Help row's key goes to the recording");
+        assert_eq!(recorded_key(false, true, false, help), None, "not recording: Help opens");
+        assert_eq!(recorded_key(true, true, true, help), None, "a swappable row dropped its key: a click runs it");
+        assert_eq!(recorded_key(true, false, false, help), None, "elsewhere the key was dropped: a click runs it");
+        assert_eq!(recorded_key(true, true, false, None), None, "a row without a key runs");
     }
 
     #[test]

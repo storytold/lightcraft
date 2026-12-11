@@ -140,7 +140,8 @@
 
 ### Skip the update check at startup
 - In Stable, turn off **Check for updates at start** under Settings ▸ General ▸ Startup. Use
-  `--no-update-check` to skip it for one launch. **Help ▸ Check for Updates…** still checks on request.
+  `--no-update-check` to skip it for one launch. Check for Updates… (on macOS **LightCraft ▸ Check for Updates…**,
+  elsewhere **Help ▸ Check for Updates…**) still checks on request.
 
 ### Filter for originals or virtual copies
 - The filter bar has an Originals and copies menu next to Edited or not: Virtual copies shows only the virtual copies,
