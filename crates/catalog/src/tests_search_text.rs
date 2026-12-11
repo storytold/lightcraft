@@ -373,16 +373,15 @@ fn a_clone_builds_its_own() {
     assert_current(&c);
 }
 
-/// `repair` copies the photos others hold (`Arc::make_mut`) without reporting a change, so the cache would
-/// still keep a text for the address the retained photo has. The retained photo, changed on its own, is
-/// read from its fields, never from the text kept for the photo with its id.
+/// `repair` drops the search-text cache without reporting a change, so no text is kept for a
+/// photo address anyone retained across it. A retained photo, changed on its own, is read from
+/// its fields, never from the text kept for the photo with its id.
 #[test]
-fn repair_keeps_no_text_for_a_photo_it_copied() {
+fn repair_keeps_no_text_for_a_retained_photo() {
     let mut c = library();
     warm(&c);
     let mut held = c.photo(PhotoId(1)).unwrap().clone();
     assert!(c.repair().is_empty(), "a sound catalog");
-    assert!(!std::ptr::eq(&*held, &**c.photo(PhotoId(1)).unwrap()), "repair copied the photo");
     std::sync::Arc::make_mut(&mut held).meta.title = "Trip to Nara".into();
     let nara = Filter { text: "nara".into(), ..Default::default() };
     let osaka = Filter { text: "ōsaka".into(), ..Default::default() };

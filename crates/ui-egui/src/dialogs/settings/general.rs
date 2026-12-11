@@ -1,5 +1,5 @@
 use super::widgets::{check, choices, field, heading, hint, path_label, row};
-use super::{LightcraftApp, RichText, StartupView, Tokens, json};
+use super::{LightcraftApp, RichText, StartupView, Tokens, json, register};
 
 // ------------------------------------------------------------------------------------- General
 
@@ -177,12 +177,56 @@ fn lens_profiles(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     if check(ui, "settings.lensDatabaseOffer", &mut offer, "Offer the lens database download when LightCraft starts") {
         app.ui.settings.lens_database = if offer { Offer::Ask } else { Offer::Declined };
     }
+    backups(app, ui, t);
     hint(
         ui,
         t,
         crate::i18n::tr(
             "lensfun's open lens database (CC BY-SA 3.0) corrects distortion and vignetting for many lenses. It is only downloaded when you choose to.",
         ),
+    );
+}
+
+/// Where the library's backups go (`library.backupPreferences`): shown, chosen with a folder
+/// dialog, and put back to Backups in the library folder. Only for a library that is a folder on
+/// disk: nothing else is backed up to a folder.
+fn backups(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    const ID: &str = "library.backupPreferences";
+    // (read, not asked with the command: this is every frame, and a command is journaled)
+    let Some((folder, chosen)) = lightcraft_engine::cmd::backup::backup_folder(&app.session) else { return };
+    let folder = folder.display().to_string();
+    heading(ui, t, crate::i18n::tr("Backups"));
+    row(ui, t, crate::i18n::tr("Folder"), |ui| {
+        path_label(ui, "settingsBackupFolder", &folder, egui::TextStyle::Body.resolve(ui.style()), t.text, 0.0);
+    });
+    if !chosen {
+        row(ui, t, "", |ui| hint(ui, t, crate::i18n::tr("In the library folder")));
+    }
+    let mut result = None;
+    row(ui, t, "", |ui| {
+        let can = app.services.picker.is_some() || app.services.pick_folder.is_some();
+        let r = ui.add_enabled(can, egui::Button::new(crate::i18n::tr("Choose Folder…")));
+        register(ui, "button:settingsBackupChoose", r.rect);
+        if r.clicked() {
+            result = Some(app.run(ID, json!({"choose": true})));
+        }
+        let r = ui.add_enabled(chosen, egui::Button::new(crate::i18n::tr("Use Library Folder")));
+        register(ui, "button:settingsBackupReset", r.rect);
+        if r.clicked() {
+            result = Some(app.run(ID, json!({"dir": null})));
+        }
+        if !can {
+            hint(ui, t, crate::i18n::tr("not available here"));
+        }
+    });
+    // (a folder that was refused: why. One that was set shows in the row above.)
+    if let Some(Err(e)) = result {
+        app.toast(ui.ctx(), e);
+    }
+    hint(
+        ui,
+        t,
+        crate::i18n::tr("A backup holds the catalog, not the photos. Keep it on another drive than the library, so that it outlives that drive."),
     );
 }
 
