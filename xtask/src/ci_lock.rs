@@ -33,13 +33,19 @@ pub const DEFAULT_WAIT_MIN: u64 = 240;
 
 /// A held CI slot; dropping it releases the slot.
 pub struct Held {
-    _file: File,
+    file: File,
     owner: PathBuf,
 }
 
 impl Drop for Held {
+    /// Remove the owner file while still holding the slot (so it can't delete the next holder's),
+    /// then unlock it explicitly. Closing the file isn't enough on Unix: `flock` lasts while any
+    /// copy of the descriptor is open, and a process another thread is spawning holds a copy of
+    /// every descriptor until it execs (as for the library lock, #680). If the unlock fails, the
+    /// file still closes right after, which frees the slot once every copy is gone.
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.owner);
+        let _ = self.file.unlock();
     }
 }
 
@@ -99,7 +105,7 @@ pub fn try_acquire(dir: &Path, slots: usize, owner: &str) -> Result<Option<Held>
                 {
                     eprintln!("ci lock: could not record the owner in {} ({e}; {w}): waiting runs may show a stale owner", owner_file.display());
                 }
-                return Ok(Some(Held { _file: file, owner: owner_file }));
+                return Ok(Some(Held { file, owner: owner_file }));
             }
             Err(TryLockError::WouldBlock) => continue,
             Err(TryLockError::Error(e)) => return Err(format!("ci lock: {}: {e} ({LOCK_HINT})", path.display())),
@@ -203,6 +209,21 @@ mod tests {
         drop(first);
         assert!(holders(&dir, 1).is_empty());
         assert!(try_acquire(&dir, 1, "third").unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A process spawned by any thread holds a copy of every descriptor until it execs, and `flock`
+    /// lasts while any copy is open: dropping the slot must still free it. A `try_clone` of the
+    /// descriptor stands in for the child's copy (the same open file description).
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_slot_is_free_even_if_a_child_holds_a_copy() {
+        let dir = scratch("copy");
+        let first = try_acquire(&dir, 1, "first").unwrap().expect("free slot");
+        let copy = first.file.try_clone().unwrap();
+        drop(first);
+        assert!(try_acquire(&dir, 1, "second").unwrap().is_some(), "the slot is free once its Held is dropped");
+        drop(copy);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
