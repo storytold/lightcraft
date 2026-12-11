@@ -6,8 +6,8 @@
 //!
 //! Every scope measures one small sRGB render of the photo ([`Slot::Scopes`], kept as
 //! [`crate::render::ScopeFrame`]), requested only while a scope is on. Each kind draws itself
-//! in its own module; an RGB parade joins as a [`Scope`] variant, a module here and
-//! the measurement in `lightcraft_raster::scope`, reading the same frame.
+//! in its own module; a further scope joins as a [`Scope`] variant, a module here and
+//! a measurement in `lightcraft_raster::scope`, reading the same frame.
 //!
 //! Hovering the photo marks the colour under the pointer on the scope, and the pixel readout under
 //! the histogram ([`crate::panels::pixel_values`]) writes it out: both read it from the scopes'
@@ -24,7 +24,7 @@ mod vectorscope;
 mod waveform;
 
 /// One scope the user can show: the table [`SCOPES`] drives the Window menu's check marks and the histogram's
-/// right-click menu, so the two cannot drift. An RGB parade (#5359) adds one row here.
+/// right-click menu, so the two cannot drift. A further scope adds one row here.
 pub(crate) struct ScopeRow {
     pub scope: Scope,
     /// The toggling command (it takes no params to toggle).

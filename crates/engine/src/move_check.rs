@@ -227,10 +227,11 @@ pub(crate) fn folder_name(folder: &str) -> String {
     Path::new(folder).file_name().map_or_else(|| folder.to_string(), |f| f.to_string_lossy().to_string())
 }
 
-/// The file names of `of`, each once, in order.
+/// The file names of `of`, each once (letter case aside, as most file systems compare names:
+/// #4415), in order.
 fn unique_names(of: &[&Left]) -> Vec<String> {
     let mut seen = HashSet::new();
-    of.iter().filter(|l| seen.insert(l.file.as_str())).map(|l| l.file.clone()).collect()
+    of.iter().filter(|l| seen.insert(l.file.to_lowercase())).map(|l| l.file.clone()).collect()
 }
 
 /// Up to three names, then "and N more".
