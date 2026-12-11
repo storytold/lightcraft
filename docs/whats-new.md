@@ -17,12 +17,16 @@
   photos per frame (LRC-PERF-PREP). The "Preparing photos in the background" row shows while they are planned, with no
   count until the photos are planned and the build starts, and its ✕ stops the planning.
 
+### Highlights responds to dark photos (process 19)
+- Highlights now adjusts the brightest parts of a night shot or a photo darkened with Exposure, even when those
+  tones fall well below white (#1371). Photos with bright highlights respond as before.
+- New photos and Reset use process 19. Existing edits keep their look until you choose Photo ▸ Update to Current Process.
+
 ### Broader Whites and parametric curve, hue-preserving tone curves (process 18)
 - Whites now reaches into the upper midtones, and the Highlights, Lights, Darks and Shadows regions of the
   parametric curve are broader, overlap and add up when several are set. A contrast curve no longer turns orange
   towards red: the point curve keeps colours' hue, and the red, green and blue curves act on their channel after it.
-  This is rendering process 18: new photos (and Reset) get it, photos you already edited keep their look until you
-  choose Photo ▸ Update to Current Process. See [Whites and the tone curves](curve-stage.md).
+  Process 19 keeps these changes. See [Whites and the tone curves](curve-stage.md).
 
 ### Zoom to 1600 %
 - The detail view now zooms to 1600 % instead of stopping at 800 %: zoom in, pinch, the wheel, the bottom bar's zoom

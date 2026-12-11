@@ -744,7 +744,8 @@ fn can_display(gpu: &Gpu, plan: &Plan<'_>, req: &RenderRequest) -> bool {
     gpu.window && req.overlay == lightcraft_pipeline::Overlay::None && plan.keep.is_none() && plan.w <= max && plan.h <= max && plan.w * plan.h > 0
 }
 
-/// Render on `gpu`, reusing `stages` (if given); with `display`, into a texture when
+/// Render on `gpu`, reusing `stages` (if given) and planning with the view's `cache` (see
+/// [`lightcraft_pipeline::plan_cached`]); with `display`, into a texture when
 /// [`can_display`]. `None` (or a result the caller discards) when the render failed: the reason is
 /// recorded with [`crate::ctx::fail`].
 #[allow(clippy::too_many_arguments)]
@@ -755,6 +756,7 @@ pub fn render(
     s: &DevelopSettings,
     req: &RenderRequest,
     stages: Option<&GpuStages>,
+    cache: Option<&lightcraft_pipeline::StageCache>,
     fault: Option<crate::Fault>,
     display: bool,
 ) -> Option<Output> {
@@ -771,7 +773,11 @@ pub fn render(
         }
         None => cx.flush(),
     };
-    let plan = lightcraft_pipeline::plan(src, info, s, req);
+    // (the view's CPU cache keeps the whole-frame measurements' small renders, as for a CPU render)
+    let plan = match cache {
+        Some(c) => lightcraft_pipeline::plan_cached(src, info, s, req, c),
+        None => lightcraft_pipeline::plan(src, info, s, req),
+    };
     let (w, h) = (plan.w, plan.h);
     let Some(n) = w.checked_mul(h).filter(|n| n.checked_mul(12).is_some()) else {
         fail(FailKind::Limit, format!("{w}×{h} output is too large"));
@@ -858,6 +864,7 @@ pub fn render(
         image_size: (w, h),
         px_per_long: plan.px_per_long,
         air_pre: prep.air,
+        bright_key: plan.bright_key,
         space: req.space,
         draft: req.quality == lightcraft_pipeline::Quality::Draft,
     });

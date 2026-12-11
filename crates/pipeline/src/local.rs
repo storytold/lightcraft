@@ -2,7 +2,7 @@
 //! needs (edge-aware base layer for highlights/shadows, clarity/texture bands, dehaze veil),
 //! backed by `craft_develop::local`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use lightcraft_color::Xy;
 use lightcraft_develop::DevelopSettings;
@@ -364,12 +364,12 @@ pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mu
     };
     let ev = s.light.exposure as f32;
     let masks = timed("masks", || masks::evaluate(&s.masks, frame, img.width, img.height, &img, &log_l, ev, mattes));
-    Prepared { img, log_l, base, clarity_blur, texture_blur, sharpen_blur, dark, chroma_blur, air, masks, px_per_long }
+    Prepared { img, log_l, base, clarity_blur, texture_blur, sharpen_blur, dark, chroma_blur, air, masks, px_per_long, bright_key: plan.bright_key }
 }
 
 /// The airlight of the whole output frame, estimated on a small render of it (`proxy_w` px wide).
-pub(crate) fn frame_airlight(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, proxy_w: usize, proxy_h: usize) -> f32 {
-    let mut img = Rgb32f::clone(&frame_proxy(src, frame, proxy_w, proxy_h));
+pub(crate) fn frame_airlight(src: ProxySource<'_>, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, proxy_w: usize, proxy_h: usize) -> f32 {
+    let mut img = src.proxy(frame, proxy_w, proxy_h);
     white_balance(&mut img, info, s);
     let sigma = (0.02 * frame.px_per_long(proxy_w)).max(1.0) as f32;
     airlight(&gaussian(&img.map(dark_of), sigma))
@@ -379,13 +379,73 @@ pub(crate) fn frame_airlight(src: &Rgb32f, info: &SourceInfo, s: &DevelopSetting
 /// (log luminance blurred by [`crate::proraw::LR_CONTEXT_SIGMA`] of the long edge, as the base plane
 /// of a whole render), estimated on a small render of it (`proxy_w` × `proxy_h`): its σ spans far
 /// more than a zoomed window holds, so a windowed render reads it from here ([`context_window`]).
-pub(crate) fn frame_context(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, proxy_w: usize, proxy_h: usize) -> Plane {
-    let mut img = Rgb32f::clone(&frame_proxy(src, frame, proxy_w, proxy_h));
+pub(crate) fn frame_context(src: ProxySource<'_>, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, proxy_w: usize, proxy_h: usize) -> Plane {
+    let mut img = src.proxy(frame, proxy_w, proxy_h);
     // (with the camera's local tone mapping, as the whole render's source has it)
     crate::local_tone::apply_in(&mut img, info, s, frame);
     white_balance(&mut img, info, s);
     let sigma = (crate::proraw::LR_CONTEXT_SIGMA as f64 * frame.px_per_long(proxy_w)).max(1.0) as f32;
     gaussian(&img.map(log_lum), sigma)
+}
+
+/// Fraction of the frame's pixels at or above its bright key ([`frame_bright_key`]).
+pub const BRIGHT_KEY_TAIL: f32 = 0.02;
+
+/// The whole output frame's bright key from process V19: the log2 luminance over middle grey (before
+/// Exposure) that the brightest [`BRIGHT_KEY_TAIL`] of the frame reaches, measured on a small render
+/// of the whole frame (`proxy_w` × `proxy_h`, white-balanced, with the camera's local tone mapping,
+/// blurred over about 1 % of its long edge so single specular pixels don't set it). The same small
+/// render for a whole render, a zoomed window, a preview and an export, so they all key alike.
+/// `None` when the frame holds no finite luminance.
+///
+/// The small render comes from `src` itself ([`ProxySource`]): sampled on the spot, or from a
+/// view's store, which knows the source by its exact identity, so two sources that differ anywhere
+/// never share a key. A store also keeps the measured key for the inputs it depends on (source,
+/// frame, proxy size, white balance, the camera's local tone mapping): Exposure and every other
+/// slider leave it, so a drag does no proxy work.
+pub(crate) fn frame_bright_key(
+    src: ProxySource<'_>,
+    info: &SourceInfo,
+    s: &DevelopSettings,
+    frame: &Frame,
+    proxy_w: usize,
+    proxy_h: usize,
+) -> Option<f32> {
+    let measure = || {
+        let mut img = src.proxy(frame, proxy_w, proxy_h);
+        crate::local_tone::apply_in(&mut img, info, s, frame);
+        white_balance(&mut img, info, s);
+        let sigma = (0.01 * proxy_w.max(proxy_h) as f64).max(1.0) as f32;
+        let blurred = gaussian(&img.map(log_lum), sigma);
+        bright_percentile(&blurred.data, BRIGHT_KEY_TAIL)
+    };
+    match src {
+        ProxySource::Direct(_) => measure(),
+        ProxySource::Stored(a, store) => {
+            let inputs = KeyInputs {
+                src: Arc::downgrade(a),
+                frame: frame.clone(),
+                w: proxy_w,
+                h: proxy_h,
+                local_tone: info.local_tone.as_ref().filter(|_| crate::local_tone::enabled(info, s)).map(Arc::downgrade),
+                wb: wb_matrix_for(info, s).map(|m| m.map(|r| r.map(f32::to_bits))),
+            };
+            store.bright_key(inputs, measure)
+        }
+    }
+}
+
+/// The value at or above which the top `tail` of the finite `values` lie (`None`: no finite values).
+pub(crate) fn bright_percentile(values: &[f32], tail: f32) -> Option<f32> {
+    let mut v: Vec<f32> = values.iter().copied().filter(|x| x.is_finite()).collect();
+    if v.is_empty() {
+        return None;
+    }
+    let tail = if tail.is_finite() { tail.clamp(0.0, 1.0) } else { 0.0 };
+    let rank = (((v.len() - 1) as f32) * (1.0 - tail)).round() as usize;
+    let rank = rank.min(v.len() - 1);
+    let (_, x, _) = v.select_nth_unstable_by(rank, f32::total_cmp);
+    Some(*x)
 }
 
 /// [`frame_context`] at the pixels of a `w` × `h` window at `view` of the whole output (bilinear,
@@ -416,24 +476,143 @@ pub fn context_window(ctx: &Plane, view: ViewWindow, w: usize, h: usize) -> Plan
     Plane { width: w, height: h, data }
 }
 
-/// How many airlight proxies [`frame_proxy`] keeps (one per photo and frame being zoomed into; each ≤ 1.8 MB).
-const FRAME_PROXIES_KEPT: usize = 4;
+/// Where the whole-frame measurements ([`frame_bright_key`], [`frame_airlight`], [`frame_context`])
+/// take their small render of the source from.
+#[derive(Clone, Copy)]
+pub(crate) enum ProxySource<'a> {
+    /// Sampled from the source on every call (exports, the CLI, renders without a stage cache).
+    Direct(&'a Rgb32f),
+    /// From a view's store ([`crate::StageCache`]), which knows the source by its identity.
+    Stored(&'a Arc<Rgb32f>, &'a FrameProxies),
+}
 
-fn frame_proxy(src: &Rgb32f, frame: &Frame, w: usize, h: usize) -> Arc<Rgb32f> {
-    type Entry = (u64, Frame, usize, usize, Arc<Rgb32f>);
-    static CACHE: std::sync::Mutex<Vec<Entry>> = std::sync::Mutex::new(Vec::new());
-    let key = crate::optics::fingerprint(src);
-    let found = |c: &[Entry]| c.iter().find(|e| e.0 == key && e.1 == *frame && (e.2, e.3) == (w, h)).map(|e| e.4.clone());
-    if let Some(img) = found(&CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)) {
-        return img;
+impl ProxySource<'_> {
+    /// The source.
+    pub(crate) fn image(&self) -> &Rgb32f {
+        match self {
+            ProxySource::Direct(src) => src,
+            ProxySource::Stored(src, _) => src,
+        }
     }
-    let img = Arc::new(frame.sample(src, w, h));
-    let mut c = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    c.push((key, frame.clone(), w, h, img.clone()));
-    if c.len() > FRAME_PROXIES_KEPT {
-        c.remove(0);
+
+    /// The source resampled through `frame` to `w` × `h` (the same pixels either way).
+    fn proxy(&self, frame: &Frame, w: usize, h: usize) -> Rgb32f {
+        match self {
+            ProxySource::Direct(src) => frame.sample(src, w, h),
+            ProxySource::Stored(src, store) => Rgb32f::clone(&store.proxy(src, frame, w, h)),
+        }
     }
-    img
+}
+
+/// How many small renders a [`FrameProxies`] keeps (one per source, frame and size; each ≤ 3.2 MB).
+const FRAME_PROXIES_KEPT: usize = 4;
+/// How many measured bright keys a [`FrameProxies`] keeps.
+const BRIGHT_KEYS_KEPT: usize = 4;
+
+/// A small render of a whole frame of one source.
+struct ProxyEntry {
+    /// The source, by identity: a live `Weak` keeps its allocation, so its address can't be
+    /// reused by another source while the entry exists, and it doesn't keep the pixels.
+    src: Weak<Rgb32f>,
+    frame: Frame,
+    w: usize,
+    h: usize,
+    img: Arc<Rgb32f>,
+}
+
+/// Everything a [`frame_bright_key`] depends on (besides the settings that decide whether one is
+/// measured at all).
+pub(crate) struct KeyInputs {
+    src: Weak<Rgb32f>,
+    frame: Frame,
+    w: usize,
+    h: usize,
+    /// The camera's local tone mapping when it applies (by identity, as the source).
+    local_tone: Option<Weak<crate::local_tone::LocalTone>>,
+    /// The white-balance matrix's bits (`None`: as shot).
+    wb: Option<[[u32; 3]; 3]>,
+}
+
+impl KeyInputs {
+    fn same(&self, o: &KeyInputs) -> bool {
+        let lt = match (&self.local_tone, &o.local_tone) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Weak::ptr_eq(a, b),
+            _ => false,
+        };
+        Weak::ptr_eq(&self.src, &o.src) && self.frame == o.frame && (self.w, self.h) == (o.w, o.h) && lt && self.wb == o.wb
+    }
+
+    fn live(&self) -> bool {
+        self.src.strong_count() > 0 && self.local_tone.as_ref().is_none_or(|l| l.strong_count() > 0)
+    }
+}
+
+/// A view's small renders of whole frames, and the bright keys measured on them, kept with its
+/// [`crate::StageCache`]. Keyed by the source's exact identity (not its content), so a slider drag
+/// resamples nothing and two sources never share an entry.
+#[derive(Default)]
+pub(crate) struct FrameProxies {
+    proxies: Mutex<Vec<ProxyEntry>>,
+    keys: Mutex<Vec<(KeyInputs, Option<f32>)>>,
+    /// How many small renders were sampled (tests).
+    #[cfg(test)]
+    pub(crate) samples: std::sync::atomic::AtomicUsize,
+}
+
+impl FrameProxies {
+    fn lock_proxies(&self) -> MutexGuard<'_, Vec<ProxyEntry>> {
+        self.proxies.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_keys(&self) -> MutexGuard<'_, Vec<(KeyInputs, Option<f32>)>> {
+        self.keys.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `src` resampled through `frame` to `w` × `h`, from the store or sampled into it.
+    fn proxy(&self, src: &Arc<Rgb32f>, frame: &Frame, w: usize, h: usize) -> Arc<Rgb32f> {
+        let at = Arc::as_ptr(src);
+        let hit = |e: &ProxyEntry| std::ptr::eq(e.src.as_ptr(), at) && e.frame == *frame && (e.w, e.h) == (w, h);
+        if let Some(e) = self.lock_proxies().iter().find(|e| hit(e)) {
+            return e.img.clone();
+        }
+        // (sampled without the lock: another view's thread may be measuring too)
+        let img = Arc::new(frame.sample(src, w, h));
+        #[cfg(test)]
+        self.samples.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut v = self.lock_proxies();
+        v.retain(|e| e.src.strong_count() > 0 && !hit(e));
+        v.push(ProxyEntry { src: Arc::downgrade(src), frame: frame.clone(), w, h, img: img.clone() });
+        while v.len() > FRAME_PROXIES_KEPT {
+            v.remove(0);
+        }
+        img
+    }
+
+    /// The bright key for `inputs`: kept, or `measure`d and kept.
+    fn bright_key(&self, inputs: KeyInputs, measure: impl FnOnce() -> Option<f32>) -> Option<f32> {
+        if let Some((_, k)) = self.lock_keys().iter().find(|(i, _)| i.same(&inputs)) {
+            return *k;
+        }
+        let k = measure();
+        let mut v = self.lock_keys();
+        v.retain(|(i, _)| i.live() && !i.same(&inputs));
+        v.push((inputs, k));
+        while v.len() > BRIGHT_KEYS_KEPT {
+            v.remove(0);
+        }
+        k
+    }
+
+    /// Bytes of the small renders held.
+    pub(crate) fn bytes(&self) -> usize {
+        self.lock_proxies().iter().map(|e| std::mem::size_of_val(e.img.data.as_slice())).sum()
+    }
+
+    pub(crate) fn clear(&self) {
+        self.lock_proxies().clear();
+        self.lock_keys().clear();
+    }
 }
 
 /// Airlight estimate: bright end of the dark channel.

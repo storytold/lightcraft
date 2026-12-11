@@ -148,14 +148,30 @@ impl GrainModel {
                     seed: g.seed,
                 })
             }),
-            Process::V7 | Process::V8 | Process::V10 | Process::V13 | Process::V14 | Process::V15 | Process::V16 | Process::V17 | Process::V18
+            Process::V7
+            | Process::V8
+            | Process::V10
+            | Process::V13
+            | Process::V14
+            | Process::V15
+            | Process::V16
+            | Process::V17
+            | Process::V18
+            | Process::V19
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
             }
-            Process::V7 | Process::V8 | Process::V10 | Process::V13 | Process::V14 | Process::V15 | Process::V16 | Process::V17 | Process::V18 => {
-                crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal)
-            }
+            Process::V7
+            | Process::V8
+            | Process::V10
+            | Process::V13
+            | Process::V14
+            | Process::V15
+            | Process::V16
+            | Process::V17
+            | Process::V18
+            | Process::V19 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -290,6 +306,9 @@ pub struct FinishParams {
     pub proof: Option<crate::output::ProofParams>,
     pub hl: f32,
     pub sh: f32,
+    /// Where Highlights (global and local) take hold: the smoothstep in the base plane's log2
+    /// luminance over grey (Exposure included) from no effect to full.
+    pub hl_ramp: [f32; 2],
     pub clar: f32,
     pub tex: f32,
     pub dehaze: f32,
@@ -329,6 +348,8 @@ pub struct FinishParamsInput<'a> {
     pub image_size: (usize, usize),
     pub px_per_long: f64,
     pub air_pre: f32,
+    /// The whole frame's bright key ([`crate::local::frame_bright_key`]; `None`: not measured).
+    pub bright_key: Option<f32>,
     pub space: OutputSpace,
     /// A draft render (a drag, [`crate::Quality::Draft`]): see [`GrainModel::new`].
     pub draft: bool,
@@ -337,7 +358,7 @@ pub struct FinishParamsInput<'a> {
 impl FinishParams {
     /// Parameters for a `w × h` render into `space`; `ev`/`air_pre` as in [`crate::Prepared`].
     pub fn new(input: FinishParamsInput<'_>) -> FinishParams {
-        let FinishParamsInput { settings: s, frame, info, image_size: (w, h), px_per_long, air_pre, space, draft } = input;
+        let FinishParamsInput { settings: s, frame, info, image_size: (w, h), px_per_long, air_pre, bright_key, space, draft } = input;
         let effects = s.section_enabled("effects");
         let (clar, tex, dehaze) = if effects {
             ((s.effects.clarity / 100.0) as f32, texture_slider(s.effects.texture, s.process.process()), (s.effects.dehaze / 100.0) as f32)
@@ -381,6 +402,7 @@ impl FinishParams {
             proof: None,
             hl: if proraw.is_some() { 0.0 } else { (s.light.highlights / 100.0) as f32 },
             sh: if proraw.is_some() { 0.0 } else { tone_slider(s.light.shadows, SHADOWS_EASE, s.process.process()) },
+            hl_ramp: highlight_ramp(s, bright_key, ev),
             proraw,
             lr_hs,
             clar,
@@ -418,6 +440,32 @@ impl FinishParams {
         self.out_trc = OutputTrc::Srgb;
         self.proof = proof.map(|pr| pr.params_display(d));
     }
+}
+
+/// Highlights weight in stops over grey, including Exposure.
+pub(crate) const HL_RAMP: [f32; 2] = [-1.0, 2.8];
+pub(crate) const BRIGHT_KEY_REF: f32 = 1.0;
+pub(crate) const BRIGHT_KEY_MAX_SHIFT: f32 = 6.0;
+
+/// ProRAW has its own chain. Whites alone needs no measurement, even on camera curves:
+/// V18's fitted curve stage already applies it.
+pub(crate) fn needs_bright_key(s: &DevelopSettings, info: &SourceInfo) -> bool {
+    s.process.process() >= Process::V19
+        && crate::proraw::active(s, info).is_none()
+        && (s.light.highlights != 0.0 || s.masks.iter().any(|m| m.adjust.highlights != 0.0))
+}
+
+pub(crate) fn highlight_ramp(s: &DevelopSettings, bright_key: Option<f32>, ev: f32) -> [f32; 2] {
+    if s.process.process() < Process::V19 {
+        return HL_RAMP;
+    }
+    let shift = bright_key.map_or(0.0, |k| bright_shift(k + ev));
+    HL_RAMP.map(|e| e - shift)
+}
+
+pub(crate) fn bright_shift(key: f32) -> f32 {
+    let d = BRIGHT_KEY_REF - key;
+    if d.is_finite() { d.clamp(0.0, BRIGHT_KEY_MAX_SHIFT) } else { 0.0 }
 }
 
 /// How much a full global Shadows (−100 or +100) eases off from V6's strength under V13: it acts at
@@ -500,7 +548,7 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
             None => ToneMap::display_hdr(l.contrast, l.whites, l.blacks, peak),
         },
         // V17, with Whites moved out of the tone map: the curve stage applies Whites (`crate::curve_stage`)
-        Process::V18 => match info.camera_tone.as_ref().filter(|_| info.raw) {
+        Process::V18 | Process::V19 => match info.camera_tone.as_ref().filter(|_| info.raw) {
             Some(curve) => ToneMap::camera_rolloff_hdr(curve, 0.0, 0.0, 0.0, peak),
             None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
             None => ToneMap::display_hdr(l.contrast, 0.0, l.blacks, peak),
@@ -533,6 +581,7 @@ pub(crate) fn finish(p: &Prepared, s: &DevelopSettings, frame: &Frame, info: &So
         image_size: (w, h),
         px_per_long: p.px_per_long,
         air_pre: p.air,
+        bright_key: p.bright_key,
         space,
         draft,
     });
@@ -567,6 +616,7 @@ pub(crate) fn finish_deep(p: &Prepared, s: &DevelopSettings, frame: &Frame, info
         image_size: (w, h),
         px_per_long: p.px_per_long,
         air_pre: p.air,
+        bright_key: p.bright_key,
         space,
         draft,
     });
@@ -926,7 +976,7 @@ fn local_tone_delta(p: &Prepared, fp: &FinishParams, index: usize, base: f32, l1
     let (highlights, shadows) = (fp.hl + l_hl, fp.sh + l_sh);
     if highlights != 0.0 || shadows != 0.0 {
         let shadow_weight = 1.0 - smooth(-4.8, 0.3, base);
-        let highlight_weight = smooth(-1.0, 2.8, base);
+        let highlight_weight = smooth(fp.hl_ramp[0], fp.hl_ramp[1], base);
         delta += shadows * 1.7 * shadow_weight * shadow_weight.sqrt() + highlights * 1.7 * highlight_weight;
     }
     if l_wh != 0.0 {
@@ -1164,6 +1214,7 @@ mod tests {
                 image_size: (64, 8),
                 px_per_long: 64.0,
                 air_pre: 0.0,
+                bright_key: None,
                 space: OutputSpace::Srgb,
                 draft: false,
             });

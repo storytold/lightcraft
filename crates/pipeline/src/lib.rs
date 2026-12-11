@@ -337,6 +337,8 @@ pub(crate) struct Prepared {
     pub masks: Vec<masks::Evaluated>,
     /// Output pixels per unit of the source long edge.
     pub px_per_long: f64,
+    /// The whole frame's bright key ([`Plan::bright_key`]).
+    pub bright_key: Option<f32>,
 }
 
 /// Output size for a source of `src_w × src_h` under `s`, fitting `max_w × max_h`.
@@ -380,11 +382,19 @@ pub struct StageCache {
     /// picture): held here so the view's renders keep finding their stages; counted by
     /// [`Self::bytes`], dropped by [`Self::clear`].
     kept: Mutex<Option<Arc<Rgb32f>>>,
+    /// Small renders of whole frames the frame measurements read ([`plan_cached`]).
+    pub(crate) proxies: local::FrameProxies,
 }
 
 impl Default for StageCache {
     fn default() -> Self {
-        StageCache { entries: Mutex::new(Vec::new()), capacity: 2, ext: Mutex::new(None), kept: Mutex::new(None) }
+        StageCache {
+            entries: Mutex::new(Vec::new()),
+            capacity: 2,
+            ext: Mutex::new(None),
+            kept: Mutex::new(None),
+            proxies: local::FrameProxies::default(),
+        }
     }
 }
 
@@ -392,6 +402,7 @@ impl StageCache {
     /// Drop everything (e.g. when memory is needed).
     pub fn clear(&self) {
         self.lock().clear();
+        self.proxies.clear();
         *self.ext.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.kept.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
@@ -449,7 +460,7 @@ impl StageCache {
                 add(Arc::as_ptr(p) as usize, size(p));
             }
         }
-        total
+        total + self.proxies.bytes()
     }
 
     /// Number of cached output sizes.
@@ -545,7 +556,15 @@ pub struct Plan<'a> {
     /// reduced size, for a windowed render (whose pixels hold a small part of it; see
     /// [`local::frame_context`]).
     pub frame_context: Option<Plane>,
+    /// The whole frame's bright key from process V19 (log2 luminance over grey before Exposure that
+    /// its brightest tones reach, [`local::frame_bright_key`]): Highlights acts on the frame's own
+    /// bright tones. `None` when unused.
+    pub bright_key: Option<f32>,
 }
+
+/// Long edge of the small render the whole frame's bright key is measured on (every render, windowed
+/// or not, whatever its size, so thumbnails, previews, zoomed views and exports key alike).
+const BRIGHT_KEY_PROXY_EDGE: usize = 256;
 
 /// Long edge of the small render a windowed render estimates the whole frame's airlight from.
 const AIRLIGHT_PROXY_EDGE: usize = 384;
@@ -553,8 +572,22 @@ const AIRLIGHT_PROXY_EDGE: usize = 384;
 /// Shadows neighbourhood from ([`local::frame_context`]).
 const CONTEXT_PROXY_EDGE: usize = 512;
 
-/// Resolve `s` against `src` for `req` (see [`Plan`]).
+/// Resolve `s` against `src` for `req` (see [`Plan`]). The whole-frame measurements (the bright
+/// key, a window's airlight and ProRAW neighbourhood) sample their small renders from `src` on
+/// every call; [`plan_cached`] keeps them with a view's [`StageCache`].
 pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest) -> Plan<'a> {
+    plan_with(local::ProxySource::Direct(src), info, s, req)
+}
+
+/// [`plan`] with the small renders of the whole frame (and the bright key measured on them) kept
+/// in `cache`, known by the source's identity: a slider drag on one view resamples nothing. The
+/// same plan, bit for bit, as [`plan`].
+pub fn plan_cached<'a>(src: &Arc<Rgb32f>, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest, cache: &StageCache) -> Plan<'a> {
+    plan_with(local::ProxySource::Stored(src, &cache.proxies), info, s, req)
+}
+
+fn plan_with<'a>(proxies: local::ProxySource<'_>, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest) -> Plan<'a> {
+    let src = proxies.image();
     let mut settings: Cow<'a, DevelopSettings> = match profiles::effective(s) {
         Cow::Borrowed(b) => upright::resolve(src, info, b),
         Cow::Owned(o) => Cow::Owned(upright::resolve(src, info, &o).into_owned()),
@@ -584,6 +617,15 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     let mut frame_context = None;
     let mut keep = None;
     let full = (frame.clone(), full_w, full_h);
+    // (the same proxy size and filter for every output size and quality, from the frame's own
+    // aspect, so a thumbnail keys as the export does)
+    let bright_key = finish::needs_bright_key(s, info)
+        .then(|| {
+            let (pw, ph) = frame.fit(BRIGHT_KEY_PROXY_EDGE, BRIGHT_KEY_PROXY_EDGE);
+            let key_frame = geometry::Frame { downscale: Downscale::Smooth.filter(), ..frame.clone() };
+            local::frame_bright_key(proxies, info, s, &key_frame, pw, ph)
+        })
+        .flatten();
     let (frame, w, h) = match req.window {
         Some(win) => {
             let win = win.clamped(full_w, full_h);
@@ -593,11 +635,11 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
             };
             if s.section_enabled("effects") && (s.effects.dehaze != 0.0 || s.masks.iter().any(|m| m.adjust.dehaze != 0.0)) {
                 let (pw, ph) = proxy(AIRLIGHT_PROXY_EDGE);
-                fixed_air = Some(local::frame_airlight(src, info, s, &frame, pw, ph));
+                fixed_air = Some(local::frame_airlight(proxies, info, s, &frame, pw, ph));
             }
             if lr_tone && local::plane_sigmas(s, px_per_long, native_long as f64, req.quality, true).base.is_some() {
                 let (pw, ph) = proxy(CONTEXT_PROXY_EDGE);
-                frame_context = Some(local::frame_context(src, info, s, &frame, pw, ph));
+                frame_context = Some(local::frame_context(proxies, info, s, &frame, pw, ph));
             }
             // (spots grow the rendered window of 8-bit renders, the lens blur that of every
             // render; a grown window is cut back to the request)
@@ -673,6 +715,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         full,
         lr_tone,
         frame_context,
+        bright_key,
     }
 }
 
@@ -855,7 +898,10 @@ fn render_impl(
         Src::Borrowed(r) => r,
         Src::Shared(a) => a,
     };
-    let plan = plan(src_img, info, s, req);
+    let plan = match (&src, cache) {
+        (Src::Shared(a), Some(c)) => plan_cached(a, info, s, req, c),
+        _ => plan(src_img, info, s, req),
+    };
     let Plan { ref frame, w, h, px_per_long, detail_scale, geo, lin_key, .. } = plan;
     let s = &*plan.settings;
 
@@ -1086,5 +1132,7 @@ mod tests_proraw;
 mod tests_sharpen;
 #[cfg(test)]
 mod tests_tone;
+#[cfg(test)]
+mod tests_tone_key;
 #[cfg(test)]
 mod tests_window;
