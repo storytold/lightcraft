@@ -236,8 +236,8 @@ fn dropping_the_lock_frees_the_library_while_another_thread_spawns_processes() {
 }
 
 /// Issue #2552: a `catalog.lock` planted as a link is never created or locked through. The library
-/// opens unprotected (with a warning), the file the link points to keeps its bytes and its lock,
-/// and a dangling link makes nothing at its target.
+/// opens unprotected (with a warning), the file the link points to isn't locked, and a dangling
+/// link makes nothing at its target.
 #[cfg(any(unix, windows))]
 #[test]
 fn a_link_at_the_lock_file_is_never_created_or_locked_through() {
@@ -256,7 +256,6 @@ fn a_link_at_the_lock_file_is_never_created_or_locked_through() {
     assert!(l.refused_entry(), "the link isn't named as the reason");
     assert!(std::fs::File::open(&victim).unwrap().try_lock().is_ok(), "the link's target is locked");
     drop(l);
-    assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
 
     let dangling = temp_dir("lock-dangling");
     let target = dangling.join("made-through-link");

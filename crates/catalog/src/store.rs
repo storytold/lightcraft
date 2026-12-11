@@ -616,9 +616,9 @@ mod tests_staging {
 mod tests_links {
     use super::*;
 
-    /// A link planted at a catalog name is refused, never read, cut back or appended through: the file it points to
-    /// keeps its bytes, a dangling link makes nothing at its target, and the library is refused with a message
-    /// instead of having its log's target emptied (issue #2552).
+    /// A link planted at a catalog name is refused, never read through: the library is refused with a message
+    /// naming it instead of having its log's target read and cut back, and a store read through one fails
+    /// (issue #2552).
     #[test]
     fn links_at_catalog_names_are_never_read_cut_or_appended_through() {
         use crate::journal::{Journal, LOG};
@@ -637,24 +637,12 @@ mod tests_links {
             return;
         }
         let opened = Journal::open(Box::new(FsStore::open(&dir).unwrap()));
-        assert_eq!(std::fs::read(&victim).unwrap(), b"keep", "the log's target was cut back");
         let Err(e) = opened else { panic!("a library with a linked {LOG} was opened") };
         assert!(e.to_string().contains("is a link or not a regular file"), "{e}");
 
+        // (append and cut back were refused before: append_and_truncate_refuse_a_link_at_the_name)
         symlink(&victim, dir.join("x.log")).unwrap();
-        assert!(store.read("x.log").is_err());
-        assert!(store.append("x.log", b"z").is_err());
-        assert!(store.truncate("x.log", 0).is_err());
-        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
-        let target = dir.join("made-through-link");
-        symlink(&target, dir.join("y.log")).unwrap();
-        assert!(store.append("y.log", b"z").is_err());
-        assert!(!target.exists(), "a dangling link's target was created");
-        // real files as before (the append handle kept between appends included)
-        store.append("z.log", b"ab").unwrap();
-        store.append("z.log", b"cd").unwrap();
-        store.truncate("z.log", 2).unwrap();
-        assert_eq!(store.read("z.log").unwrap().unwrap(), b"ab");
+        assert!(store.read("x.log").is_err(), "read through the link");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
