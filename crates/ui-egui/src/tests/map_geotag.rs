@@ -655,6 +655,25 @@ fn a_clusters_hover_card_steps_through_its_photos() {
     assert!(h.app.ui.map.hover_card.is_none(), "the refused request left the card closed");
 }
 
+/// Given a card held (`map.hoverCard`) on a group's photo, When zooming in splits the group, Then the
+/// card stays open and held on that photo, now on its own pin.
+#[test]
+fn a_held_card_follows_its_photo_when_zoom_splits_the_group() {
+    let (mut h, ids) = demo();
+    h.app.run("photo.setGps", json!({"ids": [ids[0]], "lat": 46.2, "lon": 6.15})).unwrap();
+    h.app.run("photo.setGps", json!({"ids": [ids[1]], "lat": 46.21, "lon": 6.16})).unwrap();
+    view(&mut h, 46.205, 6.155, 3.0);
+    assert!(ids_of(&pin_of(&state(&mut h), ids[1])).contains(&ids[0]), "one group at a low zoom");
+    h.app.run("map.hoverCard", json!({"photo": ids[1]})).unwrap();
+    frames(&mut h, 3);
+    assert_eq!(state(&mut h)["hoverPhoto"].as_u64(), Some(ids[1]));
+    view(&mut h, 46.205, 6.155, 14.0);
+    let s = state(&mut h);
+    assert!(!ids_of(&pin_of(&s, ids[1])).contains(&ids[0]), "split: {s}");
+    assert_eq!(s["hoverPhoto"].as_u64(), Some(ids[1]), "the card stays on its photo: {}", s["hoverCard"]);
+    assert!(h.app.ui.map.hover_card.as_ref().is_some_and(|c| c.held), "and stays held");
+}
+
 /// A focused group shows its hover card, and Shift+← / Shift+→ step through its photos (wrapping)
 /// while the focus stays on the group.
 #[test]

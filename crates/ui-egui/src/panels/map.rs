@@ -88,14 +88,14 @@ pub struct Points {
     pub points: Vec<MapPoint>,
     /// Photos of the list without a valid position.
     pub without: usize,
-    /// Each saved location's photos among [`Points::points`] (by location id), and the saved
-    /// locations' revision they were found for: found again only when the points (a new
-    /// [`Points`]) or the locations change, not every frame.
-    inside: Option<(u64, std::collections::HashMap<u64, Vec<u64>>)>,
-    /// How many of [`Points::points`] each location folder holds (every location inside it, at any
-    /// depth, each photo once), found with [`Points::inside`] for the same revision. Only the count is
-    /// kept: the list works out a folder's checkbox from its locations.
-    folder_inside: std::collections::HashMap<u64, usize>,
+    /// Each saved location's photos among [`Points::points`] (by location id; while the location
+    /// filter narrows, only those it leaves), and the saved locations' revision and the narrowed
+    /// list's generation (0: none) they were found for: found again only when the points (a new
+    /// [`Points`]), the locations or the narrowing change, not every frame.
+    inside: Option<((u64, u64), std::collections::HashMap<u64, Vec<u64>>)>,
+    /// The photos each location folder holds (every location inside it, at any depth, each photo
+    /// once), found with [`Points::inside`] for the same key: its count and checkbox.
+    folder_inside: std::collections::HashMap<u64, Vec<u64>>,
 }
 
 /// The current list's points (recomputed only when the list changed).
@@ -219,6 +219,35 @@ pub struct HoverCard {
     pub keep: Rect,
     /// Opened by `map.hoverCard`: stays open without the pointer, until closed or another pin is hovered.
     pub held: bool,
+}
+
+impl HoverCard {
+    /// The photo shown and whether it stays held once the card is on the pin of photos `ids`: as it
+    /// was on the same pin; a held card on the pin now holding its photo (a zoom split or merged its
+    /// group) stays on that photo, held; another pin starts at its first photo.
+    fn on(&self, ids: &[u64]) -> (usize, bool) {
+        if self.ids == ids {
+            return (self.index, self.held);
+        }
+        let shown = self.ids.get(self.index).filter(|_| self.held);
+        shown.and_then(|s| ids.iter().position(|i| i == s)).map_or((0, false), |i| (i, true))
+    }
+}
+
+/// The drawn pin a kept card goes on: the copy of its own pin nearest where it was (the world repeats
+/// at low zoom, and a focused copy may be the one shown); for a held card whose group a zoom split or
+/// merged, the pin now holding the photo it shows.
+fn card_pin(pins: &[DrawnPin], c: &HoverCard) -> Option<(Vec<u64>, Pos2)> {
+    let nearest = |pick: &dyn Fn(&[u64]) -> bool| {
+        pins.iter()
+            .filter(|p| pick(&p.ids))
+            .map(|p| (p.ids.clone(), p.at))
+            .reduce(|a, b| if (b.1 - c.at).length_sq() < (a.1 - c.at).length_sq() { b } else { a })
+    };
+    nearest(&|ids| ids == c.ids.as_slice()).or_else(|| {
+        let shown = c.ids.get(c.index).filter(|_| c.held)?;
+        nearest(&|ids| ids.contains(shown))
+    })
 }
 
 /// A single photo's pin being dragged to a new place.
@@ -477,7 +506,9 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
             let Some(w) = p.get("width").and_then(Value::as_f64).filter(|w| w.is_finite()) else {
                 return Some(Err("map.navigatorWidth: `width` is a number".into()));
             };
-            app.ui.map.navigator_width = NAVIGATOR_WIDTH.clamp(w as f32);
+            // clamped as f64 first: a huge width would turn infinite as f32 (and fall back to the default)
+            let w = w.clamp(f64::from(NAVIGATOR_WIDTH.min), f64::from(NAVIGATOR_WIDTH.max)) as f32;
+            app.ui.map.navigator_width = NAVIGATOR_WIDTH.clamp(w);
             Ok(json!({"width": app.ui.map.navigator_width}))
         }
         // {photo?, step?, close?}: open the hover card on the pin holding `photo` (it stays open
@@ -767,7 +798,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // the pointer's pin, then a card held or kept under the pointer, then the keyboard focus's copy
     // (where it is: the world repeats at low zoom)
     let (pointer_card, focus_card) = match &hovered {
-        Some(ids) => (app.map_drawn.pins.iter().find(|p| &p.ids == ids).map(|p| (ids.clone(), p.at)), None),
+        Some(hit) => (Some(hit.clone()), None),
         None => (None, focused),
     };
     // the keyboard focus on the card's own Previous / Next buttons (Tab from a focused group) keeps it too
@@ -780,19 +811,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         .hover_card
         .as_ref()
         .filter(|c| c.held || on_buttons || pointer.is_some_and(|p| c.keep.contains(p)))
-        // the copy nearest where the card was (the world repeats at low zoom, and a focused copy may be the one shown)
-        .and_then(|c| {
-            app.map_drawn
-                .pins
-                .iter()
-                .filter(|p| p.ids == c.ids)
-                .map(|p| (c.ids.clone(), p.at))
-                .reduce(|a, b| if (b.1 - c.at).length_sq() < (a.1 - c.at).length_sq() { b } else { a })
-        });
+        .and_then(|c| card_pin(&app.map_drawn.pins, c));
     map_ui.hover_card = match pointer_card.or(kept).or(focus_card).filter(|_| !carrying && map_ui.pin_drag.is_none()) {
         Some((ids, at)) => {
-            let same = map_ui.hover_card.as_ref().filter(|c| c.ids == ids);
-            let (index, held) = same.map_or((0, false), |c| (c.index, c.held));
+            let (index, held) = map_ui.hover_card.as_ref().map_or((0, false), |c| c.on(&ids));
             // Shift+arrows step the focused group's own card (wrapping), not another pin's
             let own = focused_ids.as_ref() == Some(&ids);
             let n = i64::try_from(ids.len()).unwrap_or(1).max(1);
@@ -809,7 +831,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
         None => None,
     };
-    app.map_drawn.hovered = hovered;
+    app.map_drawn.hovered = hovered.map(|(ids, _)| ids);
     app.map_drawn.strip_hover = strip_pulse(app, &map_ui, canvas_rect);
     if let Some((_, at)) = app.map_drawn.strip_hover {
         strip_hover_ring(ui, &painter, at, t.map_edge_hover);
@@ -1223,8 +1245,8 @@ struct PinInput {
     double_clicked_photo: Option<PhotoId>,
     /// A double-clicked cluster: zoom in on it.
     zoom_target: Option<(LatLon, f64)>,
-    /// The photos of the pin under the pointer.
-    hovered: Option<Vec<u64>>,
+    /// The photos of the pin under the pointer, and where that copy of it is drawn.
+    hovered: Option<(Vec<u64>, Pos2)>,
     /// The photos of the pin with the keyboard focus, and where that copy of it is drawn.
     focused: Option<(Vec<u64>, Pos2)>,
     /// An arrow key pressed on the focused pin: where it is and the direction.
@@ -1359,7 +1381,7 @@ fn draw_pins(
         if !is_hovered {
             continue;
         }
-        input.hovered = Some(c.ids.clone());
+        input.hovered = Some((c.ids.clone(), at));
         let movable = c.len() == 1 && !map_ui.locked;
         ui.ctx().set_cursor_icon(if movable { egui::CursorIcon::Grab } else { egui::CursorIcon::PointingHand });
         if canvas_response.double_clicked() {
@@ -2042,9 +2064,11 @@ fn render_left_navigator(
 
         ui.add_space(14.0);
         // the saved locations above, the albums below (open: about half the space left), so the
-        // source can change without leaving the map
-        let rest = Rect::from_min_max(pos2(left_rect.left(), ui.cursor().top()), left_rect.max);
+        // source can change without leaving the map; only the space below the mini-map is shared,
+        // and when it is short the saved locations give way first (down to none), never overlapping
+        let rest = Rect::from_min_max(pos2(left_rect.left(), ui.cursor().top().min(left_rect.bottom())), left_rect.max);
         let albums_h = if map_ui.albums_open { (rest.height() * 0.45).max(ALBUMS_HEADER_H) } else { ALBUMS_HEADER_H };
+        let albums_h = albums_h.min(rest.height());
         let (top, bottom) = rest.split_top_bottom_at_y(rest.bottom() - albums_h);
         let mut locations_ui = ui.new_child(egui::UiBuilder::new().max_rect(top).layout(egui::Layout::top_down(egui::Align::Min)));
         locations::list(app, &mut locations_ui, map_ui, center, zoom);
@@ -2142,7 +2166,7 @@ mod tests {
         let ids: Vec<u64> = app.session.visible().iter().map(|p| p.0).collect();
         app.session.execute("photo.setGps", &json!({"ids": &ids[..2], "lat": 48.86, "lon": 2.33})).unwrap();
         refresh_points(&mut app);
-        app.map_points.inside = Some((7, std::collections::HashMap::new()));
+        app.map_points.inside = Some(((7, 0), std::collections::HashMap::new()));
         app.session.execute("photo.rate", &json!({"ids": [ids[0]], "rating": 4})).unwrap();
         refresh_points(&mut app);
         assert!(app.map_points.inside.is_some(), "a rating: the counts stay");

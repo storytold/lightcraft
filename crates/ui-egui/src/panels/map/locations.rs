@@ -192,34 +192,57 @@ fn radius_text(metres: f64, unit: &str) -> String {
 /// Points of indent per folder level.
 const INDENT: f32 = 14.0;
 
-/// The folders whose photos are all selected, found from the locations' ids in one pass (no id list is
-/// kept per folder). A folder holds a photo when any location in it (at any depth) does.
-fn folders_all_selected(
-    locations: &[SavedLocation],
-    folders: &[LocationFolder],
-    held: &HashMap<u64, Vec<u64>>,
-    selected: &HashSet<u64>,
-) -> HashSet<u64> {
+/// Width a row keeps past its levels' indent for its lead, controls, name and count.
+const ROW_ROOM: f32 = 140.0;
+
+/// The indent of a row `depth` levels deep after `lead`: deep rows in a narrow panel indent less, so
+/// their controls and name stay in sight (the list scrolls only up and down).
+fn indent(ui: &egui::Ui, lead: f32, depth: usize) -> f32 {
+    lead + (INDENT * depth as f32).min((ui.available_width() - ROW_ROOM).max(0.0))
+}
+
+/// The photos each folder holds (any location in it, at any depth, each photo once), from the
+/// locations' photos `held`. A folder's are its own locations' plus its subfolders', merged deepest
+/// first, so a location's photos are gone through once, not again for every folder above it.
+fn folder_photos(locations: &[SavedLocation], folders: &[LocationFolder], held: &HashMap<u64, Vec<u64>>) -> HashMap<u64, Vec<u64>> {
     let parent: HashMap<u64, Option<u64>> = folders.iter().map(|f| (f.id, f.parent)).collect();
-    // per folder: holds a photo, holds one not selected
-    let mut seen: HashMap<u64, (bool, bool)> = HashMap::new();
-    for l in locations {
-        let ids = held.get(&l.id).map_or(&[][..], Vec::as_slice);
-        if ids.is_empty() {
-            continue;
+    // levels above a folder (a loop, or a folder that is missing, ends the walk)
+    let depth = |id: u64| {
+        let mut at = parent.get(&id).copied().flatten();
+        let mut d = 0;
+        while let Some(p) = at.filter(|_| d < MAX_DEPTH) {
+            d += 1;
+            at = parent.get(&p).copied().flatten();
         }
-        let unselected = ids.iter().any(|id| !selected.contains(id));
-        let mut at = l.folder;
-        // (a loop, or a folder that is missing, ends the walk)
-        for _ in 0..=folders.len() {
-            let Some(f) = at else { break };
-            let e = seen.entry(f).or_default();
-            e.0 = true;
-            e.1 |= unselected;
-            at = parent.get(&f).copied().flatten();
+        d
+    };
+    let mut sets: HashMap<u64, HashSet<u64>> = HashMap::new();
+    for l in locations {
+        if let Some(f) = l.folder.filter(|f| parent.contains_key(f)) {
+            sets.entry(f).or_default().extend(held.get(&l.id).into_iter().flatten().copied());
         }
     }
-    seen.into_iter().filter(|(_, (any, unselected))| *any && !*unselected).map(|(f, _)| f).collect()
+    let mut order: Vec<&LocationFolder> = folders.iter().collect();
+    order.sort_by_key(|f| std::cmp::Reverse(depth(f.id)));
+    for f in order {
+        if let Some(p) = f.parent.filter(|p| parent.contains_key(p))
+            && let Some(mine) = sets.remove(&f.id)
+        {
+            sets.entry(p).or_default().extend(mine.iter().copied());
+            sets.insert(f.id, mine);
+        }
+    }
+    sets.into_iter().map(|(f, s)| (f, s.into_iter().collect())).collect()
+}
+
+/// The folders whose photos (see [`folder_photos`]) are all selected; each folder's photos are
+/// gone through once, and a folder stops at its first photo not selected.
+fn folders_all_selected(folder_held: &HashMap<u64, Vec<u64>>, selected: &HashSet<u64>) -> HashSet<u64> {
+    folder_held
+        .iter()
+        .filter(|(_, ids)| !ids.is_empty() && ids.len() <= selected.len() && ids.iter().all(|id| selected.contains(id)))
+        .map(|(f, _)| *f)
+        .collect()
 }
 
 /// What the list draws from: the saved locations and folders, and the photos in view inside each.
@@ -227,7 +250,7 @@ struct Tree<'a> {
     kids: Kids<'a>,
     /// photos in view inside each location, by id; and how many each folder holds
     held: &'a HashMap<u64, Vec<u64>>,
-    held_folders: &'a HashMap<u64, usize>,
+    held_folders: &'a HashMap<u64, Vec<u64>>,
     /// the folders whose photos are all selected (see [`folders_all_selected`])
     folder_all: &'a HashSet<u64>,
     selected: &'a HashSet<u64>,
@@ -398,10 +421,10 @@ impl Tree<'_> {
     }
 
     fn folder_row(&self, ui: &mut egui::Ui, m: &mut MapUi, f: &LocationFolder, depth: usize, ask: &mut Option<Ask>) {
-        let count = self.held_folders.get(&f.id).copied().unwrap_or(0);
+        let count = self.held_folders.get(&f.id).map_or(0, Vec::len);
         let all = self.folder_all.contains(&f.id);
         let row = ui.horizontal(|ui| {
-            ui.add_space(6.0 + INDENT * depth as f32);
+            ui.add_space(indent(ui, 6.0, depth));
             let toggle = crate::widgets::icon_button(
                 ui,
                 &format!("map:folder:toggle:{}", f.id),
@@ -459,7 +482,7 @@ impl Tree<'_> {
         // Delete… asks first
         if m.confirm_delete_folder == Some(f.id) {
             ui.horizontal_wrapped(|ui| {
-                ui.add_space(24.0 + INDENT * depth as f32);
+                ui.add_space(indent(ui, 24.0, depth));
                 let q = crate::i18n::tr_format!("Delete “{name}”? What it holds moves up.", name = f.name);
                 ui.label(egui::RichText::new(q).small().color(self.t.text));
                 let d = ui.small_button(crate::i18n::tr("Delete"));
@@ -478,7 +501,7 @@ impl Tree<'_> {
         let inside: &[u64] = self.held.get(&l.id).map_or(&[], Vec::as_slice);
         ui.horizontal(|ui| {
             // (past a folder's disclosure button, so the checkboxes of a level line up)
-            ui.add_space(6.0 + INDENT * depth as f32 + 16.0 + ui.spacing().item_spacing.x);
+            ui.add_space(indent(ui, 6.0 + 16.0 + ui.spacing().item_spacing.x, depth));
             if let Some(all) = self.checkbox(
                 ui,
                 format!("map:location:check:{}", l.id),
@@ -550,7 +573,7 @@ impl Tree<'_> {
         // Delete… asks first
         if m.confirm_delete == Some(l.id) {
             ui.horizontal_wrapped(|ui| {
-                ui.add_space(24.0 + INDENT * depth as f32);
+                ui.add_space(indent(ui, 24.0, depth));
                 ui.label(egui::RichText::new(crate::i18n::tr_format!("Delete “{name}”?", name = l.name)).small().color(self.t.text));
                 let d = ui.small_button(crate::i18n::tr("Delete"));
                 crate::widgets::register(ui, "map:location:confirmDelete", d.rect);
@@ -569,9 +592,21 @@ impl Tree<'_> {
             let unit = unit_of(&m.radius_unit);
             let mut done = None;
             ui.horizontal(|ui| {
-                ui.add_space(24.0 + INDENT * depth as f32);
+                ui.add_space(indent(ui, 24.0, depth));
                 let before = text.clone();
                 let begin = ui.data_mut(|d| d.remove_temp::<bool>(radius_begin_key())).unwrap_or(false);
+                // typing or a paste in the field is an edit, even one leaving the text as shown
+                let typing = crate::text_field::focused(ui.ctx(), "field:locationRadius")
+                    && ui.input(|i| {
+                        i.events.iter().any(|e| {
+                            matches!(
+                                e,
+                                egui::Event::Text(_)
+                                    | egui::Event::Paste(_)
+                                    | egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: true, .. }
+                            )
+                        })
+                    });
                 let r = crate::text_field::TextField::singleline("field:locationRadius", &mut text)
                     .begin_edit(begin)
                     .label(crate::i18n::tr("Radius"))
@@ -579,7 +614,7 @@ impl Tree<'_> {
                     .select_on_focus(true)
                     .show(ui);
                 // (the text compared: the framework field doesn't mark its response changed)
-                m.radius_typed |= text != before;
+                m.radius_typed |= typing || text != before;
                 if r.ending == Some(crate::text_field::Ending::Return) {
                     done = Some(true);
                 } else if r.cancelled() {
@@ -732,32 +767,29 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
     }
     ui.add_space(6.0);
     let selected: HashSet<u64> = app.session.selection.ids.iter().map(|p| p.0).collect();
-    // which photos each location and folder holds: found again only when the points or what the
-    // locations hold change (not when a folder is opened or closed)
+    // which photos each location and folder holds: found again only when the points, what the
+    // locations hold or the location filter's narrowing change (not when a folder is opened or closed)
     let revision = app.session.map.locations.membership_revision();
-    if app.map_points.inside.as_ref().is_none_or(|(r, _)| *r != revision) {
-        let saved = &app.session.map.locations;
+    // while the location filter narrows the photos in view, only the ones it leaves (the selection follows it)
+    let narrowed = app.session.narrow.is_some().then(|| app.session.visible_shared());
+    let key = (revision, narrowed.as_ref().map_or(0, |(g, _)| *g));
+    let locations = app.session.map.locations.list().to_vec();
+    let folders = app.session.map.locations.folders().to_vec();
+    if app.map_points.inside.as_ref().is_none_or(|(k, _)| *k != key) {
+        let shown: Option<HashSet<u64>> = narrowed.map(|(_, ids)| ids.iter().map(|p| p.0).collect());
         // one index of the points by latitude: each circle looks only at those in its band
         // shortcut: each location keeps the ids of its photos (its checkbox selects them), so many large
         // overlapping locations hold many ids; keep counts and find the ids on a click if that shows up
-        let index = lightcraft_engine::locations::PositionIndex::new(app.map_points.points.iter().map(|p| (p.id, Some((p.pos.lat, p.pos.lon)))));
-        let inside: HashMap<u64, Vec<u64>> = saved.list().iter().map(|l| (l.id, index.inside(&l.circle()))).collect();
-        let folders: HashMap<u64, usize> = saved
-            .folders()
-            .iter()
-            .map(|f| {
-                let union: HashSet<u64> = saved.locations_in(f.id).iter().filter_map(|l| inside.get(&l.id)).flatten().copied().collect();
-                (f.id, union.len())
-            })
-            .collect();
-        app.map_points.inside = Some((revision, inside));
-        app.map_points.folder_inside = folders;
+        let index = lightcraft_engine::locations::PositionIndex::new(
+            app.map_points.points.iter().filter(|p| shown.as_ref().is_none_or(|s| s.contains(&p.id))).map(|p| (p.id, Some((p.pos.lat, p.pos.lon)))),
+        );
+        let inside: HashMap<u64, Vec<u64>> = locations.iter().map(|l| (l.id, index.inside(&l.circle()))).collect();
+        app.map_points.folder_inside = folder_photos(&locations, &folders, &inside);
+        app.map_points.inside = Some((key, inside));
     }
-    let locations = app.session.map.locations.list().to_vec();
-    let folders = app.session.map.locations.folders().to_vec();
     let none = HashMap::new();
     let held = app.map_points.inside.as_ref().map_or(&none, |(_, h)| h);
-    let folder_all = folders_all_selected(&locations, &folders, held, &selected);
+    let folder_all = folders_all_selected(&app.map_points.folder_inside, &selected);
     let tree = Tree {
         kids: children_by_parent(&folders, &locations),
         held,
@@ -819,6 +851,8 @@ fn new_location(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, cen
             reveal(app, ctx, v["folder"].as_u64());
             m.active_location = v["id"].as_u64();
             m.renaming = m.active_location.map(|id| (id, name));
+            // made, but maybe not written (`notSaved`): said, and still named in place
+            report(app, ctx, Ok(v));
         }
         Err(e) => app.toast(ctx, e),
     }
@@ -829,10 +863,9 @@ fn reveal(app: &mut LightcraftApp, ctx: &egui::Context, folder: Option<u64>) {
     let mut at = folder;
     for _ in 0..MAX_DEPTH {
         let Some(f) = at.and_then(|id| app.session.map.locations.folder(id).cloned()) else { return };
-        if !f.open
-            && let Err(e) = app.run("map.folder.update", json!({"id": f.id, "open": true}))
-        {
-            app.toast(ctx, e);
+        if !f.open {
+            let r = app.run("map.folder.update", json!({"id": f.id, "open": true}));
+            report(app, ctx, r);
         }
         at = f.parent;
     }
@@ -849,6 +882,7 @@ fn new_folder(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, paren
             reveal(app, ctx, parent);
             m.active_folder = v["id"].as_u64();
             m.renaming_folder = m.active_folder.map(|id| (id, name));
+            report(app, ctx, Ok(v));
         }
         Err(e) => app.toast(ctx, e),
     }
@@ -909,7 +943,13 @@ fn act_folder(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, id: u
 /// selection, or take them out of it (the active one kept when it stays).
 fn select_inside(app: &mut LightcraftApp, command: &str, id: u64, add: bool) -> Result<Value, String> {
     let found = app.session.execute(command, &json!({"id": id, "inView": true})).map_err(|e| e.to_string())?;
-    let inside: Vec<u64> = found["ids"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+    let mut inside: Vec<u64> = found["ids"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+    // while the location filter narrows the photos in view, only the ones it leaves: the selection follows it
+    if app.session.narrow.is_some() {
+        let (_, shown) = app.session.visible_shared();
+        let shown: HashSet<u64> = shown.iter().map(|p| p.0).collect();
+        inside.retain(|id| shown.contains(id));
+    }
     if add {
         return app.run("library.select", json!({"ids": inside, "mode": "add"}));
     }
@@ -966,9 +1006,9 @@ fn act(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, view: (&mut 
         "setRadius" => {
             let typed = v.as_str().unwrap_or_default().trim().replace(',', ".");
             let unit = unit_of(&m.radius_unit);
-            // the radius as shown, unedited: kept as it is (its shown decimals may have rounded it); a
-            // number typed is read in the unit picked, even one that matches the rounded display
-            let unchanged = !m.radius_typed && app.session.map.locations.get(id).is_some_and(|l| radius_text(l.radius, unit) == typed);
+            // unedited (only shown, maybe rounded, maybe since changed elsewhere): the radius is kept as
+            // it is now; a number typed is read in the unit picked, even one that matches the rounded display
+            let unchanged = !m.radius_typed;
             match typed.parse::<f64>().ok().filter(|r| r.is_finite()) {
                 Some(_) if unchanged => {
                     m.editing_radius = None;
@@ -1043,10 +1083,13 @@ mod tests {
             folder: Some(folder),
         };
         let locations = [loc(10, 1), loc(11, 2)];
-        let held = HashMap::from([(10, vec![7]), (11, vec![8, 9])]);
-        let all = folders_all_selected(&locations, &folders, &held, &HashSet::from([7, 8, 9]));
+        // (photo 7 is in both locations: the outer folder holds it once)
+        let held = HashMap::from([(10, vec![7]), (11, vec![7, 8, 9])]);
+        let photos = folder_photos(&locations, &folders, &held);
+        assert_eq!(photos.get(&1).map(Vec::len), Some(3), "{photos:?}");
+        let all = folders_all_selected(&photos, &HashSet::from([7, 8, 9]));
         assert!(all.contains(&1) && all.contains(&2));
-        let some = folders_all_selected(&locations, &folders, &held, &HashSet::from([7, 8]));
+        let some = folders_all_selected(&photos, &HashSet::from([7, 8]));
         assert!(!some.contains(&1) && !some.contains(&2));
     }
 
@@ -1057,7 +1100,7 @@ mod tests {
         ctx.enable_accesskit();
         let folders = [LocationFolder { id: 1, name: "Trips".into(), parent: None, open: true }];
         let locations = [SavedLocation { id: 2, name: "Home".into(), lat: 1.0, lon: 1.0, radius: 100.0, private: false, folder: Some(1) }];
-        let (held, held_folders) = (HashMap::from([(2, vec![7])]), HashMap::from([(1, 1usize)]));
+        let (held, held_folders) = (HashMap::from([(2, vec![7])]), HashMap::from([(1, vec![7])]));
         let selected = HashSet::new();
         let t = Tokens::get(&ctx);
         let tree = Tree {

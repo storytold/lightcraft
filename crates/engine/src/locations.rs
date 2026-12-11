@@ -297,10 +297,11 @@ impl SavedLocations {
         self.folders.iter().find(|f| f.id == id)
     }
 
-    /// How deep folder `id` is (1 at the top level); `None` for no such folder or a loop.
+    /// How deep folder `id` is (1 at the top level); `None` for no such folder, a loop, or one
+    /// nested deeper than [`MAX_DEPTH`] (the walk stops there, so a long chain stays cheap).
     pub(crate) fn depth(&self, id: u64) -> Option<usize> {
         let mut at = Some(id);
-        for depth in 1..=self.folders.len() {
+        for depth in 1..=MAX_DEPTH {
             let f = self.folder(at?)?;
             if f.parent.is_none() {
                 return Some(depth);
@@ -476,7 +477,7 @@ impl SavedLocations {
         };
         for i in 0..s.folders.len() {
             let Some(f) = s.folders.get(i) else { break };
-            if f.parent.is_some() && s.depth(f.id).is_none_or(|d| d > MAX_DEPTH) {
+            if f.parent.is_some() && s.depth(f.id).is_none() {
                 if let Some(f) = s.folders.get_mut(i) {
                     f.parent = None;
                 }

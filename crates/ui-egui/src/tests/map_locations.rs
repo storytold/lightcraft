@@ -771,3 +771,86 @@ fn long_names_stay_in_the_navigator_panel_and_its_edge_resizes_it() {
     frames(&mut h, 2);
     assert!(state(&mut h)["navigatorWidth"].as_f64().unwrap() < wider, "Left narrows it");
 }
+
+/// Given a location inside the deepest nesting of folders, When the navigator is at its narrowest,
+/// Then the location's checkbox and name still start inside the panel, left of the map.
+#[test]
+fn a_deeply_nested_location_stays_in_sight_at_the_narrowest_navigator() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    h.app.run("map.navigatorWidth", json!({"width": 0})).unwrap();
+    let mut parent: Option<u64> = None;
+    for i in 0..lightcraft_engine::locations::MAX_DEPTH {
+        parent = h.app.run("map.folder.add", json!({"name": format!("L{i}"), "parent": parent})).unwrap()["id"].as_u64();
+    }
+    let deep = h.app.run("map.location.add", json!({"name": "Deep", "lat": 48.86, "lon": 2.33, "folder": parent})).unwrap()["id"].as_u64().unwrap();
+    frames(&mut h, 4);
+    let canvas = widget(&h, "map:canvas").expect("the map");
+    for id in [format!("map:location:check:{deep}"), format!("map:location:{deep}")] {
+        let r = widget(&h, &id).unwrap_or_else(|| panic!("{id} drawn"));
+        assert!(r.left() < canvas.left(), "{id} starts in the panel: {r:?} {canvas:?}");
+    }
+    let check = widget(&h, &format!("map:location:check:{deep}")).unwrap();
+    assert!(check.right() <= canvas.left(), "the checkbox is whole in the panel: {check:?} {canvas:?}");
+}
+
+/// Given Edit Radius… open on a 1.5 km location, When the radius is changed elsewhere and Apply is
+/// pressed without an edit, Then the newer radius stays.
+#[test]
+fn edit_radius_applied_unedited_keeps_a_radius_changed_meanwhile() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let spot = h.app.run("map.location.add", json!({"name": "Spot", "lat": 48.86, "lon": 2.33, "radius": 1500})).unwrap()["id"].as_u64().unwrap();
+    frames(&mut h, 3);
+    let at = |h: &Headless, id: &str| widget(h, id).unwrap_or_else(|| panic!("{id} drawn")).center();
+    let row = at(&h, &format!("map:location:{spot}"));
+    click(&mut h, row, egui::PointerButton::Secondary);
+    let item = at(&h, "map:location:menu:radius");
+    click(&mut h, item, egui::PointerButton::Primary);
+    h.app.run("map.location.update", json!({"id": spot, "radius": 2000})).unwrap();
+    frames(&mut h, 2);
+    let apply = at(&h, "map:location:radiusApply");
+    click(&mut h, apply, egui::PointerButton::Primary);
+    assert_eq!(location(&mut h, spot)["radius"].as_f64(), Some(2000.0), "the newer radius is kept");
+}
+
+/// Given a 1.5 km location shown in miles ("0.932"), When that same text is typed over it, Then Apply
+/// saves 0.932 miles: an edit counts even when it leaves the text as shown.
+#[test]
+fn edit_radius_typed_as_shown_is_an_edit() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let spot = h.app.run("map.location.add", json!({"name": "Spot", "lat": 48.86, "lon": 2.33, "radius": 1500})).unwrap()["id"].as_u64().unwrap();
+    h.app.ui.map.radius_unit = "mi".into();
+    frames(&mut h, 3);
+    let at = |h: &Headless, id: &str| widget(h, id).unwrap_or_else(|| panic!("{id} drawn")).center();
+    let row = at(&h, &format!("map:location:{spot}"));
+    click(&mut h, row, egui::PointerButton::Secondary);
+    let item = at(&h, "map:location:menu:radius");
+    click(&mut h, item, egui::PointerButton::Primary);
+    assert_eq!(h.app.ui.map.editing_radius.as_ref().map(|(_, t)| t.as_str()), Some("0.932"));
+    // the field has the focus with its text selected: typing replaces it
+    h.app.synthetic.push(egui::Event::Text("0.932".into()));
+    frames(&mut h, 2);
+    let apply = at(&h, "map:location:radiusApply");
+    click(&mut h, apply, egui::PointerButton::Primary);
+    let r = location(&mut h, spot)["radius"].as_f64().unwrap();
+    assert!(r != 1500.0 && (r - 0.932 * 1609.344).abs() < 0.01, "0.932 mi saved: {r}");
+}
+
+/// Given the Untagged location filter (no placed photo is in view), When a folder's checkbox is
+/// clicked, Then no photo the filter hides is selected; with no filter it selects them.
+#[test]
+fn a_folders_checkbox_selects_only_what_the_location_filter_leaves() {
+    let (mut h, ids) = demo([1200.0, 1000.0]);
+    let trips = h.app.run("map.folder.add", json!({"name": "Trips"})).unwrap()["id"].as_u64().unwrap();
+    h.app.run("map.location.add", json!({"name": "Paris", "lat": 48.857, "lon": 2.33, "radius": 3000, "folder": trips})).unwrap();
+    h.app.run("library.select", json!({"ids": []})).unwrap();
+    h.app.run("map.locationFilter", json!({"mode": "untagged"})).unwrap();
+    frames(&mut h, 3);
+    let cb = widget(&h, &format!("map:folder:check:{trips}")).expect("the folder's checkbox").center();
+    click(&mut h, cb, egui::PointerButton::Primary);
+    let selected = |h: &Headless| h.app.session.selection.ids.iter().map(|p| p.0).collect::<Vec<_>>();
+    assert!(ids[..3].iter().all(|id| !selected(&h).contains(id)), "hidden photos are not selected: {:?}", selected(&h));
+    h.app.run("map.locationFilter", json!({"mode": "none"})).unwrap();
+    frames(&mut h, 3);
+    click(&mut h, cb, egui::PointerButton::Primary);
+    assert!(ids[..3].iter().all(|id| selected(&h).contains(id)), "in view, they are: {:?}", selected(&h));
+}
