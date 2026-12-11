@@ -2469,5 +2469,15 @@
   "Export time (HHMM)": "Vientiaika (HHMM)",
   "Insert variable": "Lisää muuttuja",
   "Insert…": "Lisää…",
-  "none  ({album}, {date}, {hour})": "ei mitään  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "ei mitään  ({album}, {date}, {hour})",
+  "Back Up Library": "Varmuuskopioi kirjasto",
+  "Backing up the library": "Kirjastoa varmuuskopioidaan",
+  "Backup Status": "Varmuuskopion tila",
+  "Check Backup": "Tarkista varmuuskopio",
+  "Backup Preferences": "Varmuuskopioinnin asetukset",
+  "Backups": "Varmuuskopiot",
+  "Restore Library from Backup": "Palauta kirjasto varmuuskopiosta",
+  "Restoring the library": "Kirjastoa palautetaan",
+  "Restore Status": "Palautuksen tila",
+  "Restored the library": "Kirjasto palautettu"
 }
