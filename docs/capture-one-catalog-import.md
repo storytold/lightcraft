@@ -101,6 +101,12 @@ hemisphere, is read as decimal degrees.
 Only what the user changed in Capture One comes in; what Capture One does by itself stands for what LightCraft does
 by itself. Each variant comes in on its own, not as a copy of its master's edits.
 
+The catalog decides a photo's develop settings: each photo starts from LightCraft's import defaults and gets what
+the catalog says, with or without changes of its own. Develop settings in an XMP sidecar next to the original (or
+in the file's own XMP), from Lightroom, Camera Raw or LightCraft, are not kept: they describe an edit Capture One
+never showed, and would mix two programs' edits on one photo. A photo the library already had keeps its edits
+unless the import updates existing photos.
+
 | Capture One | LightCraft |
 |---|---|
 | Rotation (`ZROTATION`, degrees, clockwise, including the file's orientation) | the quarter turns beyond the file's own as the photo's rotation (Rotate Left / Right), the rest as the crop's straighten angle |
