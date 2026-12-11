@@ -259,8 +259,9 @@ impl CurveStage {
     /// Linear Rec.2020 in and out (display referred, after the tone map).
     ///
     /// The curves are looked up on the colour clamped to [0, 1] in linear ProPhoto; whatever a channel had
-    /// above white is added back after them, so HDR input keeps slope 1 above white and is not clipped by an
-    /// active curve (`hdr_values_keep_slope_one_above_white`).
+    /// above white or below black is added back after them, so HDR input keeps slope 1 above white and is not
+    /// clipped by an active curve (`hdr_values_keep_slope_one_above_white`), and a colour outside ProPhoto keeps its
+    /// negative component (`negative_components_pass_through`).
     pub fn apply(&self, d: [f32; 3]) -> [f32; 3] {
         let (to, from) = matrices();
         let p = mul3(to, d);
@@ -291,8 +292,8 @@ impl CurveStage {
             q = if yr > 1e-6 { r.map(|v| v * yq / yr) } else { r };
         }
         for (k, v) in q.iter_mut().enumerate() {
-            if let Some(over) = p.get(k).filter(|x| **x > 1.0) {
-                *v += over - 1.0;
+            if let Some(x) = p.get(k) {
+                *v += (x - 1.0).max(0.0) + x.min(0.0);
             }
         }
         mul3(from, q)
@@ -569,6 +570,20 @@ mod tests {
         let stage = CurveStage::new(&with_whites(-50.0)).expect("Whites set");
         let (a, b) = (stage.apply([2.0; 3]), stage.apply([3.0; 3]));
         assert!((b[0] - a[0] - 1.0).abs() < 1e-3, "{a:?} {b:?}");
+    }
+
+    /// A component below 0 in linear ProPhoto (a colour outside its gamut, such as a deep LED blue) passes through
+    /// the stage as a component above 1 does, so Whites at ±1 does not shift such a colour (review on #4076).
+    #[test]
+    fn negative_components_pass_through() {
+        let (to, from) = matrices();
+        let stage = CurveStage::new(&with_whites(1.0)).expect("Whites set");
+        let pro = [0.02, 0.05, -0.08];
+        let out = mul3(to, stage.apply(mul3(from, pro)));
+        assert!((out[2] - pro[2]).abs() < 2e-3, "{pro:?} -> {out:?}");
+        let (a, b) = (stage.apply(mul3(from, [0.0, 0.0, -0.1])), stage.apply(mul3(from, [0.0, 0.0, -0.2])));
+        let (a, b) = (mul3(to, a), mul3(to, b));
+        assert!((a[2] - b[2] - 0.1).abs() < 1e-3, "slope 1 below black: {a:?} {b:?}");
     }
 
     #[test]
