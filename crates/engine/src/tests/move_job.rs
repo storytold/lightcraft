@@ -41,6 +41,13 @@ impl Scratch {
     }
 }
 
+/// What the frame loop does once the catalog log's thread has written what it was handed: the
+/// settled move records go.
+fn settled(s: &mut Session) {
+    s.flush_log().unwrap();
+    s.persist_if_dirty();
+}
+
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -457,6 +464,7 @@ fn the_record_is_on_disk_before_the_first_file_moves_and_gone_once_saved() {
     let out = work.run_with(&fs);
     assert!(fs.seen.get());
     s.execute_fn("photo.moveToFolder", |s| finish.finish(s, out)).unwrap();
+    settled(&mut s);
     assert!(dir.records().is_empty(), "{:?}", dir.records());
 }
 
@@ -492,12 +500,14 @@ fn a_rename_and_its_undo_note_their_files_before_the_first_moves() {
     let fs = Recorded { dir: &dir, needle: "b.jpg", seen: Cell::new(false) };
     s.execute_fn("photo.rename", |s| Ok(json!({"renamed": s.apply_rename_with(&fs, &[plan])?}))).unwrap();
     assert!(fs.seen.get(), "the rename moved a file with no record");
+    settled(&mut s);
     assert!(dir.records().is_empty(), "{:?}", dir.records());
     // the Undo moves the file back, noted the same way
     let fs = Recorded { dir: &dir, needle: "a.jpg", seen: Cell::new(false) };
     s.execute_fn("edit.undo", |s| Ok(json!({"label": s.undo_step_with(&fs)?}))).unwrap();
     assert!(fs.seen.get(), "the Undo moved a file with no record");
     assert_eq!(file_of(&s, a), dir.path("local/a.jpg"));
+    settled(&mut s);
     assert!(dir.records().is_empty(), "{:?}", dir.records());
 }
 
@@ -543,6 +553,7 @@ fn a_settled_record_stays_while_the_library_has_changes_not_yet_saved() {
     s.clear_settled_moves();
     assert_eq!(dir.records().len(), 1, "the record goes only once the library has saved what follows the move");
     s.pending_log.clear();
+    s.flush_log().unwrap();
     s.clear_settled_moves();
     assert!(dir.records().is_empty(), "{:?}", dir.records());
 }
@@ -569,18 +580,57 @@ fn a_settled_record_stays_until_the_log_thread_has_written_the_move() {
     }
     s.execute("photo.rate", &json!({"rating": 4})).unwrap();
     assert_eq!(records(), 1, "the record goes only once the log's thread has written what follows the move");
-    // the library's own folder is back and everything is written, but a command doesn't ask the
-    // log's thread again at once (on a hung drive each ask waits up to a minute)
+    s.persist_if_dirty();
+    assert_eq!(records(), 1, "still nothing written");
+    // the library's own folder is back: once the thread has written everything, the frame
+    // loop's save removes the record
     std::fs::rename(&lib, lib.with_extension("theirs")).unwrap();
     std::fs::rename(lib.with_extension("away"), &lib).unwrap();
     s.flush_log().unwrap();
-    s.persist().unwrap();
-    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
-    assert_eq!(records(), 1, "asked again only after a while");
-    // once the while is over, the frame loop's save asks again and the record goes
-    s.settled_retry_at = None;
     s.persist_if_dirty();
     assert_eq!(records(), 0, "the log's thread wrote the move");
+}
+
+/// While the library's drive hangs, neither the frame loop nor a command waits for the log's
+/// thread to get a settled move down (each wait could last a minute): the record stays, and goes
+/// once the drive answers.
+#[test]
+fn a_hung_drive_keeps_the_record_without_freezing_the_frame_loop() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = Scratch::new("settled-hung");
+    let mut s = open(&dir);
+    let a = add(&mut s, &dir.path("local/a.jpg"), "A");
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    let record = crate::move_intent::write(Path::new(&dir.path("local")), &[(dir.path("local/a.jpg"), dir.path("share/a.jpg"))]).unwrap();
+    let records = || std::fs::read_dir(dir.path("local/moves")).map(|d| d.count()).unwrap_or(0);
+    // every write to the library's log blocks until the drive is let go
+    let hung = Arc::new(AtomicBool::new(true));
+    let h = Arc::clone(&hung);
+    lightcraft_catalog::fault::install(
+        &dir.library(),
+        Arc::new(move |_| {
+            while h.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Ok(())
+        }),
+    );
+    s.settle_moves(Some(record));
+    let started = std::time::Instant::now();
+    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    for _ in 0..3 {
+        s.persist_if_dirty();
+    }
+    s.execute("photo.rate", &json!({"rating": 2})).unwrap();
+    // (a wait for the thread would last until the drive is let go below: a minute's timeout)
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "the frame loop waited for the drive");
+    assert_eq!(records(), 1, "the record stays while the move isn't written");
+    hung.store(false, Ordering::SeqCst);
+    s.flush_log().unwrap();
+    s.persist_if_dirty();
+    lightcraft_catalog::fault::remove(&dir.library());
+    assert_eq!(records(), 0, "the record goes once the drive has the move");
 }
 
 #[test]

@@ -63,6 +63,10 @@ struct Shared {
     held_records: usize,
     /// The file isn't the log the thread wrote: only a replace helps, so appends are taken.
     foreign: bool,
+    /// Appends handed over so far (counted by the caller as it sends them).
+    handed: u64,
+    /// Of those, how many the thread has written and synced (or that a cut or replace settled).
+    synced: u64,
 }
 
 pub(crate) struct LogWriter {
@@ -108,12 +112,21 @@ impl LogWriter {
     /// Hand `data` over (never waits for the drive). Refused while bytes handed over before can't
     /// be written: the caller keeps `data` and appends it again later.
     pub(crate) fn append(&self, data: &[u8]) -> io::Result<()> {
-        let sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(why) = sh.failed.as_deref().filter(|_| !sh.foreign) {
             return Err(not_written(why));
         }
+        // counted under the lock, before the thread can take it: `synced` never passes `handed`
+        sh.handed = sh.handed.saturating_add(1);
         drop(sh);
         self.send(Msg::Append(data.to_vec()))
+    }
+
+    /// `(handed, synced)`: appends handed over so far, and how many of them are written and
+    /// synced. Never waits: a caller compares a `handed` it noted with a later `synced`.
+    pub(crate) fn progress(&self) -> (u64, u64) {
+        let sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        (sh.handed, sh.synced)
     }
 
     /// Cut the log to `len` bytes, after everything handed over; waits for it.
@@ -311,14 +324,20 @@ impl Writer {
         Ok(Some(bytes))
     }
 
-    fn publish(&self, shared: &Mutex<Shared>) {
+    fn publish(&self, shared: &Mutex<Shared>, taken: u64) {
         let mut sh = shared.lock().unwrap_or_else(PoisonError::into_inner);
+        // nothing held: every append taken so far is on the drive
+        if self.held.is_empty() {
+            sh.synced = sh.synced.max(taken);
+        }
         sh.failed = self.failed.clone().filter(|_| !self.held.is_empty());
         sh.foreign = self.foreign && sh.failed.is_some();
         sh.held_records = if sh.failed.is_some() { lines(&self.held) } else { 0 };
     }
 
     fn run(&mut self, rx: &Receiver<Msg>, shared: &Mutex<Shared>) {
+        // appends taken off the channel so far
+        let mut taken: u64 = 0;
         loop {
             let first = if self.failed.is_some() && !self.held.is_empty() {
                 match rx.recv_timeout(RETRY) {
@@ -339,16 +358,19 @@ impl Writer {
             let mut flushes = Vec::new();
             for m in batch {
                 match m {
-                    Msg::Append(data) => self.held.extend_from_slice(&data),
+                    Msg::Append(data) => {
+                        taken = taken.saturating_add(1);
+                        self.held.extend_from_slice(&data);
+                    }
                     // (published before the reply: the caller reads what it left at once)
                     Msg::Truncate(len, reply) => {
                         let r = self.truncate(len);
-                        self.publish(shared);
+                        self.publish(shared, taken);
                         let _ = reply.send(r);
                     }
                     Msg::Replace(data, reply) => {
                         let r = self.replace(&data);
-                        self.publish(shared);
+                        self.publish(shared, taken);
                         let _ = reply.send(r);
                     }
                     Msg::Read(reply) => {
@@ -358,7 +380,7 @@ impl Writer {
                 }
             }
             self.step();
-            self.publish(shared);
+            self.publish(shared, taken);
             for r in flushes {
                 let _ = r.send(match &self.failed {
                     Some(why) if !self.held.is_empty() => Err(not_written(why)),
@@ -368,7 +390,7 @@ impl Writer {
         }
         // the store is closing: everything handed over gets one more try
         self.step();
-        self.publish(shared);
+        self.publish(shared, taken);
         if !self.held.is_empty() {
             log::error!("catalog: {} record(s) could not be written to {} (the closing snapshot holds them)", lines(&self.held), self.path.display());
         }

@@ -21,9 +21,6 @@ use crate::{EngineError, Result, Session};
 
 /// The folder of the library that holds the records.
 const DIR: &str = "moves";
-/// How long the records of settled moves wait before the log's thread is asked again, after it
-/// couldn't confirm a write.
-const SETTLE_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 /// The records' format, so a later one can tell an older file apart.
 const VERSION: u32 = 1;
 
@@ -76,6 +73,8 @@ impl Session {
     pub(crate) fn settle_moves(&mut self, record: Option<MoveRecord>) {
         if let Some(r) = record {
             self.settled_moves.push(r.path);
+            // its moves are handed to the log after the mark noted for earlier records
+            self.settled_upto = None;
         }
     }
 
@@ -85,19 +84,23 @@ impl Session {
         if self.settled_moves.is_empty() || !self.pending_log.is_empty() {
             return;
         }
-        // after a write the log's thread didn't confirm, ask again only after a while (from a
-        // command or the frame loop): on a hung drive each ask waits up to a minute
-        if self.settled_retry_at.is_some_and(|t| web_time::Instant::now() < t) {
-            return;
-        }
         // an empty queue means the log's own thread took the changes, not that they are on disk:
-        // wait for it (only after a move) and keep the records if it couldn't write them
-        if let Err(e) = self.flush_log() {
-            log::warn!("move records kept: {e}");
-            self.settled_retry_at = Some(web_time::Instant::now() + SETTLE_RETRY);
-            return;
+        // note how many appends it has been handed, and remove the records once it says that many
+        // are written and synced. Never waits (from a command or the frame loop): on a failing or
+        // hung drive the records stay until the thread gets them down.
+        if let Some((handed, synced)) = self.log_progress() {
+            // (a count below the mark is a new thread, its log opened after the old one closed:
+            // what it has been handed is what is left to wait for)
+            let upto = match self.settled_upto {
+                Some(u) if u <= handed => u,
+                _ => handed,
+            };
+            self.settled_upto = Some(upto);
+            if synced < upto {
+                return;
+            }
         }
-        self.settled_retry_at = None;
+        self.settled_upto = None;
         for path in std::mem::take(&mut self.settled_moves) {
             if let Err(e) = std::fs::remove_file(&path)
                 && e.kind() != std::io::ErrorKind::NotFound

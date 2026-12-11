@@ -933,7 +933,7 @@ impl Session {
         // the records of moves this session had settled belong to the library it leaves: they stay
         // on disk (forgetting them here deletes none)
         self.settled_moves.clear();
-        self.settled_retry_at = None;
+        self.settled_upto = None;
         // photo ids are per library: positions set in the last one say nothing about this one's
         self.gps_edited.clear();
         self.gps_unconfirmed.clear();
@@ -1299,6 +1299,12 @@ impl Session {
     /// the catalog log's thread still holds or failed to reset. `false` without a library.
     pub fn snapshot_holds_everything(&self) -> bool {
         self.pending_log.is_empty() && self.library.as_ref().is_some_and(|l| l.journal.snapshot_seq() >= l.journal.seq())
+    }
+
+    /// `(handed, synced)` of the catalog log's own thread ([`Journal::log_progress`]); `None` with
+    /// no library or a log written on the caller's thread. Never waits.
+    pub(crate) fn log_progress(&self) -> Option<(u64, u64)> {
+        self.library.as_ref().and_then(|l| l.journal.log_progress())
     }
 
     /// Wait until what the catalog log's thread was handed is on disk, then read again what it

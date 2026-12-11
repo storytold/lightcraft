@@ -1244,6 +1244,13 @@ impl Journal {
         self.store.flush().map_err(io)
     }
 
+    /// `(handed, synced)`: appends handed to the store's own log thread so far, and how many of
+    /// them are written and synced; `None` when an append is on the drive once it returns. Never
+    /// waits: a caller notes `handed` and checks later whether `synced` has reached it.
+    pub fn log_progress(&self) -> Option<(u64, u64)> {
+        self.store.log_progress()
+    }
+
     /// Appended records the store holds because writing them failed (retried), and why; `None`
     /// when nothing is held back. Never waits for the drive.
     pub fn unwritten(&self) -> Option<(usize, String)> {
