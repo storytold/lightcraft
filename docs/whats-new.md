@@ -9,6 +9,13 @@
 
 ## Unreleased
 
+### The Before view no longer shows your edits while it renders
+- Switching to an edited photo with Before showing (the Before view, Side by Side, Top/Bottom and both wipes) no
+  longer shows the edited photo on the Before side until the Before render arrives. Only a thumbnail rendered from
+  the photo as it is, while that is its Before state, stands in for it; otherwise the Before side says it is
+  rendering, or shows why its render failed. In the wipes the edited view stays on its side of the line
+  (issue #2248).
+
 ### Untouched raws keep their camera's preview
 - A raw you haven't edited that was imported before its camera's white balance moved to Kelvin shows the camera's
   preview again, as its thumbnail and as the loupe's first picture, instead of a render of the whole raw
