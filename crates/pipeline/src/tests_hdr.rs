@@ -94,6 +94,30 @@ fn hdr_keeps_the_camera_tone_curve_in_the_midtones() {
 }
 
 #[test]
+fn positive_paint_vignette_never_pulls_hdr_highlights_down() {
+    use lightcraft_develop::VignetteStyle;
+    let src = Rgb32f::filled(48, 48, [4.0, 4.0, 4.0]);
+    let plain = hdr_on(3.0);
+    let mut paint = plain.clone();
+    paint.vignette.amount = 100.0;
+    paint.vignette.midpoint = 0.0;
+    paint.vignette.feather = 10.0;
+    paint.vignette.style = VignetteStyle::PaintOverlay;
+    let corner = |s: &DevelopSettings| {
+        let req = RenderRequest { depth: OutputDepth::F32Hdr, ..RenderRequest::fit(48, 48) };
+        match render(&src, &raw(), s, &req).deep.map(|d| d.samples) {
+            Some(DeepSamples::F32(v)) => [v[0], v[1], v[2]],
+            other => panic!("expected float samples, got {other:?}"),
+        }
+    };
+    let (before, after) = (corner(&plain), corner(&paint));
+    assert!(before.iter().all(|c| *c > 1.0), "the corner should be above SDR white: {before:?}");
+    for (a, b) in after.iter().zip(&before) {
+        assert!(a >= b, "positive paint darkened an HDR highlight: {after:?} vs {before:?}");
+    }
+}
+
+#[test]
 fn f32hdr_without_hdr_is_the_sdr_float_render() {
     let src = sunset();
     let s = DevelopSettings::default();
