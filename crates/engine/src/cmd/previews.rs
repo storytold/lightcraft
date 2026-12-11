@@ -608,6 +608,8 @@ pub(crate) struct BuildPlan {
     /// Photos the build is for (marked ones only, in the "marked" scope), planned or not yet.
     pub selected: usize,
     jobs: Vec<PhotoJobs>,
+    /// The view's [`crate::prep::Prepared`] marker, a photo added as it is planned.
+    marker: crate::prep::ViewMarker,
     task: TaskGuard,
     cancel: Arc<AtomicBool>,
 }
@@ -620,10 +622,17 @@ const PLAN_LOOKED_AT: usize = 8192;
 const PLAN_SLICE_TIME: std::time::Duration = std::time::Duration::from_millis(3);
 
 impl BuildPlan {
-    pub(crate) fn new(s: &Session, ids: Arc<[lightcraft_catalog::PhotoId]>, marked_only: bool, edge: Option<usize>) -> Self {
+    /// `sig`: the view's signature, which its marker starts from.
+    pub(crate) fn new(s: &Session, ids: Arc<[lightcraft_catalog::PhotoId]>, marked_only: bool, edge: Option<usize>, sig: u64) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         let task = s.activity.start("previews", BACKGROUND_LABEL, Cancel::Flag(cancel.clone()));
-        BuildPlan { ids, marked_only, edge, next: 0, selected: 0, jobs: Vec::new(), task, cancel }
+        let marker = crate::prep::ViewMarker::new(sig);
+        BuildPlan { ids, marked_only, edge, next: 0, selected: 0, jobs: Vec::new(), marker, task, cancel }
+    }
+
+    /// The marker of the photos planned so far ([`crate::prep::prepared_marker`] of the view once all are).
+    pub(crate) fn view_marker(&self) -> u64 {
+        self.marker.finish()
     }
 
     /// The row's ✕ was pressed: the plan is to end.
@@ -654,6 +663,7 @@ impl BuildPlan {
             }
             self.selected += 1;
             planned += 1;
+            self.marker.add(s, id);
             #[cfg(test)]
             {
                 s.prep.planned += 1;

@@ -1125,6 +1125,48 @@ fn an_edit_while_planning_plans_the_photos_again_but_a_rating_does_not() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// A view's prepared marker goes over every photo of the view in one frame: it is worked out only when a view
+/// prepared at this size is remembered, and once per view, so an edit while the photos are planned (a slider dragged
+/// edits on every frame) begins the plan again without going over the view again. The marker the build records is
+/// worked out as the photos are planned, and opening the library again finds the view prepared by it.
+#[test]
+fn a_plan_begun_again_does_not_go_over_the_whole_view_again() {
+    let (mut s, root, ids) = library("prep-plan-marker", 7);
+    let mode = crate::prep::Mode::Library;
+    let hold = crate::prep::TestHold::new();
+    start_planning(&mut s, &ids, mode);
+    assert_eq!(s.prep.markers, 0, "no view remembered as prepared: none could match, and the view isn't gone over");
+    // another view prepared at this size: this one could be it, and is looked for once
+    let edge = crate::cmd::previews::standard_edge(&s);
+    s.prep.remember(crate::prep::Prepared { view: 1, edge });
+    let planned_first = s.visible_cloned()[0];
+    s.selection = crate::Selection::single(planned_first);
+    for (k, value) in [0.25, 0.5, 0.75].into_iter().enumerate() {
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": value})).unwrap();
+        s.prep_tick(mode, Some(ids[2]), false);
+        assert_eq!(s.prep.planned, 2 + 2 * (k + 1), "the edit began the plan again");
+        assert_eq!(s.prep.markers, 1, "the view was gone over once, not again on each new plan");
+    }
+    let b = finish_planning(&mut s, &ids, mode);
+    drop(hold);
+    assert!(wait_finished(&b), "the build ends");
+    assert_eq!((b.total, b.failed.load(Ordering::Relaxed)), (7, 0));
+    // (seen finished: the view is remembered as prepared)
+    s.prep_tick(mode, Some(ids[2]), false);
+    assert_eq!(s.prep.prepared.len(), 2, "remembered beside the other view");
+    drop(s);
+
+    // opened again: the marker the plan worked out is the view's, so nothing starts
+    let mut s = reopen(&root);
+    for id in &ids[..3] {
+        s.prep_tick(mode, Some(*id), false);
+    }
+    assert_eq!(s.prep.markers, 1);
+    assert!(s.preview_build.is_none() && !s.prep_planning(), "a prepared view starts no build");
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// CodeRabbit on #3936: no preview job reads a photo's analysis (focus and exposure scores, kept by assisted culling
 /// in the background), so one stored while the photos are being planned doesn't begin the plan again.
 #[test]

@@ -249,6 +249,12 @@ pub struct PrepState {
     /// What the running build records if it ends cleanly, with the library it was started in:
     /// (library generation, what it prepares).
     pending: Option<(u64, Prepared)>,
+    /// The view (its signature) and preview edge last looked for among [`Self::prepared`]: a plan begun again for
+    /// the same view and edge (an edit while its photos are planned) doesn't go over the whole view again for it.
+    checked_for: Option<(u64, usize)>,
+    /// Tests: the passes over a whole view for its [`prepared_marker`].
+    #[cfg(test)]
+    pub(crate) markers: usize,
     /// The last tick would have looked at the view but for the library's denoise index, which
     /// isn't made yet ([`Session::prep_waits_for_denoise_index`]).
     index_wait: bool,
@@ -265,8 +271,9 @@ struct Planning {
     cache: Arc<lightcraft_preview::PreviewCache>,
     generation: u64,
     revision: u64,
-    /// What the build records if it ends cleanly ([`PrepState::pending`]).
-    marker: Prepared,
+    /// The edge of the [`Prepared`] the build records if it ends cleanly ([`PrepState::pending`]); its view
+    /// is hashed photo by photo as the plan goes ([`ViewMarker`], in the plan).
+    standard: usize,
 }
 
 #[cfg(test)]
@@ -413,18 +420,45 @@ fn signature(ids: &[PhotoId], s: &Session, scope: Scope) -> u64 {
 /// counts by the correction a photo uses (its model, content and lens profile), not by whether it
 /// is in memory now as the renderer's key does: a correction let go of from memory isn't a change.
 pub(crate) fn prepared_marker(s: &Session, sig: u64, ids: &[u64]) -> u64 {
-    // (most photos share their settings: each shared value is hashed once)
-    let mut settings: std::collections::HashMap<*const lightcraft_develop::DevelopSettings, u64> = std::collections::HashMap::new();
-    let mut h = lightcraft_preview::Hasher128::new();
-    h.u64(sig);
+    let mut m = ViewMarker::new(sig);
     for id in ids {
-        h.u64(*id);
-        let Some(p) = s.catalog.photo(PhotoId(*id)) else { continue };
-        let hash = *settings.entry(Arc::as_ptr(&p.develop)).or_insert_with(|| p.develop.hash64() ^ crate::files::hot_pixel_key(&p.develop));
-        let key = s.view_key_defringed(p, true, hash, s.aidefringe_identity(p));
-        h.u64(key.0 as u64).u64((key.0 >> 64) as u64);
+        m.add(s, PhotoId(*id));
     }
-    h.finish().0 as u64
+    m.finish()
+}
+
+/// [`prepared_marker`] worked out a photo at a time: a plan adds each photo of its view as it plans it
+/// (in the view's order), so no frame goes over the whole view for it.
+pub(crate) struct ViewMarker {
+    h: lightcraft_preview::Hasher128,
+    /// Most photos share their settings: each shared value is hashed once, by its address. (The settings are held,
+    /// so their address isn't reused by other settings while the marker is worked out; an address, not a pointer, so
+    /// the plan can be sent with the session.)
+    settings: std::collections::HashMap<usize, (Arc<lightcraft_develop::DevelopSettings>, u64)>,
+}
+
+impl ViewMarker {
+    pub(crate) fn new(sig: u64) -> Self {
+        let mut h = lightcraft_preview::Hasher128::new();
+        h.u64(sig);
+        ViewMarker { h, settings: std::collections::HashMap::new() }
+    }
+
+    pub(crate) fn add(&mut self, s: &Session, id: PhotoId) {
+        self.h.u64(id.0);
+        let Some(p) = s.catalog.photo(id) else { return };
+        let hash = self
+            .settings
+            .entry(Arc::as_ptr(&p.develop).addr())
+            .or_insert_with(|| (p.develop.clone(), p.develop.hash64() ^ crate::files::hot_pixel_key(&p.develop)))
+            .1;
+        let key = s.view_key_defringed(p, true, hash, s.aidefringe_identity(p));
+        self.h.u64(key.0 as u64).u64((key.0 >> 64) as u64);
+    }
+
+    pub(crate) fn finish(&self) -> u64 {
+        self.h.finish().0 as u64
+    }
 }
 
 /// How many photos of a view remembered as prepared are looked at before it is trusted again.
@@ -642,31 +676,44 @@ impl Session {
             return;
         }
         self.prep.started_for = Some(sig);
-        // a view a build finished on in an earlier session, whose previews are still there: nothing
-        // to go over (issue #5138). (Once per view, as the build's start was: the plan below spreads
-        // only the planning of its jobs over frames.)
-        let standard = crate::cmd::previews::standard_edge(self);
-        let listed: Vec<u64> = match want.scope {
-            Scope::Marked => ids.iter().copied().filter(|id| marked(self, *id)).map(|id| id.0).collect(),
-            _ => ids.iter().map(|id| id.0).collect(),
-        };
-        if listed.is_empty() {
+        if ids.is_empty() {
             return;
         }
+        let standard = crate::cmd::previews::standard_edge(self);
         // (the installed defringe model read first, as a render would: a session that hasn't
         // looked yet doesn't take the photos' corrections for changed)
         self.aidefringe_refresh(false);
-        let marker = Prepared { view: prepared_marker(self, sig, &listed), edge: standard };
-        // (a photo outside the scope isn't looked at: the build wouldn't make its preview)
-        let focus = at.filter(|at| want.scope != Scope::Marked || marked(self, *at));
-        // (previews made at least as large as asked for now serve; smaller ones are made again)
-        if self.prep.is_prepared(marker) && still_prepared(self, &listed, focus) {
-            return;
+        // a view a build finished on in an earlier session, whose previews are still there: nothing to go over (issue
+        // #5138). Its marker goes over every photo of the view in one frame, so it is worked out only when a view
+        // prepared at this size or larger is remembered, and once per view and size: a plan begun again (an edit while
+        // the photos are planned, as a slider dragged makes on every frame) doesn't go over the view again. (A view
+        // found not prepared is then planned as such: an edit undone back to a prepared look plans a build that skips
+        // the previews already there.) The marker the build records is worked out as the plan goes, a photo at a time
+        // ([`ViewMarker`]).
+        if self.prep.checked_for != Some((sig, standard)) && self.prep.prepared.iter().any(|p| p.edge >= standard) {
+            self.prep.checked_for = Some((sig, standard));
+            #[cfg(test)]
+            {
+                self.prep.markers += 1;
+            }
+            let listed: Vec<u64> = match want.scope {
+                Scope::Marked => ids.iter().copied().filter(|id| marked(self, *id)).map(|id| id.0).collect(),
+                _ => ids.iter().map(|id| id.0).collect(),
+            };
+            if listed.is_empty() {
+                return;
+            }
+            let marker = Prepared { view: prepared_marker(self, sig, &listed), edge: standard };
+            // (a photo outside the scope isn't looked at: the build wouldn't make its preview)
+            let focus = at.filter(|at| want.scope != Scope::Marked || marked(self, *at));
+            if self.prep.is_prepared(marker) && still_prepared(self, &listed, focus) {
+                return;
+            }
         }
-        let plan = crate::cmd::previews::BuildPlan::new(self, ids, want.scope == Scope::Marked, Some(standard));
+        let plan = crate::cmd::previews::BuildPlan::new(self, ids, want.scope == Scope::Marked, Some(standard), sig);
         let (cache, revision) = (self.media.rendered.clone(), self.catalog.revision);
         let generation = cache.generation();
-        self.prep.plan = Some(Planning { sig, plan, cache, generation, revision, marker });
+        self.prep.plan = Some(Planning { sig, plan, cache, generation, revision, standard });
         self.advance_plan(at, backward);
     }
 
@@ -716,7 +763,7 @@ impl Session {
         }
         self.drop_plan();
         let p = &mut self.prep;
-        (p.started_for, p.declined_for, p.retry_at) = (None, None, None);
+        (p.started_for, p.declined_for, p.retry_at, p.checked_for) = (None, None, None, None);
         (p.steps_in, p.last_at, p.steps) = (None, None, 0);
     }
 
@@ -748,20 +795,23 @@ impl Session {
     /// Plan one more slice of the build's photos; once all are planned, start the build, from `at` (the photo in the
     /// loupe) when there is one.
     fn advance_plan(&mut self, at: Option<PhotoId>, backward: bool) {
-        let Some(Planning { sig, mut plan, cache, generation, revision, marker }) = self.prep.plan.take() else { return };
+        let Some(Planning { sig, mut plan, cache, generation, revision, standard }) = self.prep.plan.take() else { return };
         #[cfg(test)]
         let slice = self.prep.slice.unwrap_or(crate::cmd::previews::PLAN_SLICE);
         #[cfg(not(test))]
         let slice = crate::cmd::previews::PLAN_SLICE;
         let done = crate::guard::catch("preparing photos", || plan.advance(self, slice));
         self.prep.advancing = matches!(done, Ok(false));
+        // (what the build records if it ends cleanly: worked out once every photo is planned)
+        let mut marker = None;
         let started = match done {
             Ok(false) => {
-                self.prep.plan = Some(Planning { sig, plan, cache, generation, revision, marker });
+                self.prep.plan = Some(Planning { sig, plan, cache, generation, revision, standard });
                 return;
             }
             Ok(true) if plan.selected == 0 => return,
             Ok(true) => {
+                marker = Some(Prepared { view: plan.view_marker(), edge: standard });
                 let launch = crate::cmd::previews::Launch {
                     edge: plan.edge(),
                     background: true,
@@ -788,7 +838,7 @@ impl Session {
         match started {
             Ok(_) => {
                 self.prep.build = self.preview_build.clone();
-                self.prep.pending = Some((self.library_generation(), marker));
+                self.prep.pending = marker.map(|m| (self.library_generation(), m));
                 self.prep.retry_at = None;
             }
             Err(e) => {
