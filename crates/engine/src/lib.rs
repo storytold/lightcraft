@@ -233,6 +233,9 @@ impl FolderMove {
 /// An in-progress slider drag / brush stroke: one undo step when it ends.
 #[derive(Clone, Debug)]
 pub struct Interaction {
+    /// Which interaction this is: each begun one gets a new number, so a client that holds one
+    /// can tell that another began over it ([`Session::interaction_serial`]).
+    pub serial: u64,
     pub label: String,
     pub photo: PhotoId,
     pub original: Arc<DevelopSettings>,
@@ -345,6 +348,8 @@ pub struct Session {
     /// Exact filesystem repairs from discarded history; catalog inverses stay discarded.
     pub(crate) pending_sidecar_repairs: Vec<rename::SidecarMove>,
     pub interaction: Option<Interaction>,
+    /// The number the last begun interaction was given ([`Interaction::serial`]).
+    interaction_serial: u64,
     /// Set by a command whose change must not rewrite the photo's XMP sidecar even with auto-write on
     /// (a catalog-only edit of data the sidecar writer does not emit); consumed when the command ends.
     pub(crate) skip_auto_write: bool,
@@ -607,6 +612,7 @@ impl Session {
             redo: Vec::new(),
             pending_sidecar_repairs: Vec::new(),
             interaction: None,
+            interaction_serial: 0,
             skip_auto_write: false,
             reload_tickets: Default::default(),
             unsaved_sidecars: Default::default(),
@@ -1623,8 +1629,18 @@ impl Session {
             self.apply_silent(Op::SetDevelop { id, settings: Arc::new(on), label: label.into(), edited: original_edited.clone() })?;
         }
         let original = self.develop_of(id).unwrap_or_default();
-        self.interaction = Some(Interaction { label: label.into(), photo: id, original, original_edited, crop_edited: false, superseded: None });
+        self.interaction_serial = self.interaction_serial.wrapping_add(1);
+        let serial = self.interaction_serial;
+        self.interaction =
+            Some(Interaction { serial, label: label.into(), photo: id, original, original_edited, crop_edited: false, superseded: None });
         Ok(())
+    }
+
+    /// The number of the running interaction, if there is one. Another `begin_interaction` over it
+    /// gives the new one a different number, so a client that began one and finds this changed (or
+    /// gone) no longer holds it.
+    pub fn interaction_serial(&self) -> Option<u64> {
+        self.interaction.as_ref().map(|i| i.serial)
     }
 
     /// Commit the interaction as one undo step (no-op if nothing changed).
