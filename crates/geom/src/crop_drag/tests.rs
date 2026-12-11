@@ -194,6 +194,20 @@ fn box_keeps_a_locked_ratio_beyond_the_usual_limit_or_gives_none() {
 }
 
 #[test]
+fn a_locked_resize_keeps_a_ratio_beyond_the_usual_limit() {
+    // a 48:1 frame (the lock a box of that shape leaves) is resized without turning into 20:1
+    let a = 48.0;
+    let start = crop_box(p(0.1, 0.4), p(0.9, 0.425), 0.0, W, H, Some(a)).expect("a box fits");
+    assert!((px_aspect(&start) - a).abs() < 1e-6);
+    let (br, tl) = (start.rect.corners()[2], start.rect.corners()[0]);
+    for (hd, from, to) in [(BottomRight, br, p(br.x - 0.1, br.y + 0.05)), (TopLeft, tl, p(tl.x + 0.05, tl.y - 0.02))] {
+        let g = drag(start, hd, from, to, Some(a));
+        assert_ne!(g.rect, start.rect, "{hd:?} resized it");
+        assert!((px_aspect(&g) - a).abs() < 1e-6, "{hd:?}: {} vs {a}", px_aspect(&g));
+    }
+}
+
+#[test]
 fn box_never_gets_below_the_minimum_side() {
     let g = crop_box(p(0.5, 0.5), p(0.5, 0.5), 0.0, W, H, None).expect("a box fits");
     let r = g.rect;

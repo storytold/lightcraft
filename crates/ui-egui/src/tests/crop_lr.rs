@@ -522,14 +522,15 @@ fn a_pan_whose_interaction_was_replaced_does_not_write_into_the_new_one() {
     let held = h.app.session.interaction_serial().expect("the pan's interaction");
     let r = h.request("engine.execute", json!({"command": "develop.beginInteraction", "params": {"label": "Other"}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    assert_ne!(h.app.session.interaction_serial(), Some(held), "the interaction was replaced");
+    let other = h.app.session.interaction_serial();
+    assert!(other.is_some() && other != Some(held), "the interaction was replaced");
     let replaced = rect(&h);
     let r = h.request("ui.pointer", json!({"events": [{"kind": "drag", "x": 0.7, "y": 0.5}, {"kind": "up", "x": 0.7, "y": 0.5}]}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert!(h.app.gesture.is_none(), "the pan let go");
     assert_eq!(rect(&h), replaced, "the pan's start rect did not reach the replacement");
-    assert!(h.app.session.interaction.is_some(), "the release did not end the other client's interaction");
+    assert_eq!(h.app.session.interaction_serial(), other, "the release did not end the other client's interaction");
 }
 
 /// A pan held over a photo switch is dropped even when the pan's own record of its photo is gone
@@ -592,13 +593,93 @@ fn a_rejected_new_box_shows_no_size_readout() {
     h.settle(SETTLE);
     assert!(has(&h, "cropSizeReadout"), "a box that fits shows its size");
     // the same drag, now from an anchor off the photo, where no box fits
-    h.app.gesture = Some(Gesture::CropNewBox { a0: lightcraft_geom::Point::new(1.5, 0.5) });
+    h.app.gesture = Some(Gesture::CropNewBox { a0: lightcraft_geom::Point::new(1.5, 0.5), applied: false });
     let drawn = rect(&h);
     let r = h.request("ui.pointer", json!({"events": [{"kind": "drag", "x": 0.85, "y": 0.8}]}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert_eq!(rect(&h), drawn, "the crop is unchanged");
     assert!(!has(&h, "cropSizeReadout"), "no size is shown for a box that was not drawn");
+}
+
+/// A new box no `crop.box` ever lands (here an anchor off the photo) must not leave the remembered
+/// ratio `begin_crop` applied on an untouched photo: the release rolls the whole gesture back.
+#[test]
+fn a_new_box_that_never_lands_does_not_commit_the_remembered_ratio() {
+    use crate::panels::detail::Gesture;
+    let mut h = crop_tool_lr();
+    h.app.ui.crop_default_aspect = Some(json!([1, 1]));
+    h.settle(SETTLE);
+    let id = h.app.session.active().expect("a photo");
+    let before = h.app.session.develop_of(id).expect("develop").crop;
+    let undo = h.app.session.undo.len();
+    let r = h.request("ui.pointer", json!({"events": [{"kind": "down", "x": 0.5, "y": 0.5}, {"kind": "drag", "x": 0.52, "y": 0.5}]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(h.app.gesture.is_some(), "a gesture is held");
+    assert_ne!(h.app.session.develop_of(id).expect("develop").crop, before, "the press applied the remembered ratio inside the interaction");
+    // the gesture is a new box from an anchor off the photo, where no box fits
+    h.app.gesture = Some(Gesture::CropNewBox { a0: lightcraft_geom::Point::new(1.5, 0.5), applied: false });
+    let r = h.request("ui.pointer", json!({"events": [{"kind": "drag", "x": 0.6, "y": 0.5}, {"kind": "up", "x": 0.6, "y": 0.5}]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(h.app.gesture.is_none() && h.app.session.interaction.is_none(), "the gesture is over");
+    assert_eq!(h.app.session.develop_of(id).expect("develop").crop, before, "the ratio was not committed");
+    assert_eq!(h.app.session.undo.len(), undo, "and no undo step was left");
+}
+
+/// The pan's offset is recorded with the rect it was applied with: another client replacing the
+/// interaction before the next draw does not make the committed rect look like an outside change.
+#[test]
+fn a_pan_keeps_its_offset_when_the_interaction_is_replaced_right_after_a_drag() {
+    let mut h = crop_tool_lr();
+    let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.25, 0.25, 0.75, 0.75]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let r = h.request(
+        "ui.pointer",
+        json!({"events": [{"kind": "down", "x": 0.5, "y": 0.5}, {"kind": "drag", "x": 0.55, "y": 0.5}, {"kind": "drag", "x": 0.6, "y": 0.5}]}),
+        T,
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("engine.execute", json!({"command": "develop.beginInteraction", "params": {"label": "Other"}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_ne!(rect(&h), lightcraft_geom::Rect::new(0.25, 0.25, 0.75, 0.75), "the pan moved the crop");
+    assert_ne!(h.app.ui.crop_pan_norm, [0.0; 2], "the committed rect keeps the offset that goes with it");
+}
+
+/// A pan or drag still held when the view switches to the grid (where the crop view is not drawn)
+/// ends there as one undo step, instead of leaving the engine's interaction open.
+#[test]
+fn a_pan_held_over_the_switch_to_the_grid_ends_there() {
+    let mut h = crop_tool_lr();
+    let start = lightcraft_geom::Rect::new(0.25, 0.25, 0.75, 0.75);
+    let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.25, 0.25, 0.75, 0.75]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let r = h.request(
+        "ui.pointer",
+        json!({"events": [{"kind": "down", "x": 0.5, "y": 0.5}, {"kind": "drag", "x": 0.55, "y": 0.5}, {"kind": "drag", "x": 0.6, "y": 0.5}]}),
+        T,
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let panned = rect(&h);
+    assert_ne!(panned, start, "the pan moved the crop");
+    assert!(h.app.session.interaction.is_some(), "the pan's interaction is open");
+    let r = h.request("engine.execute", json!({"command": "view.gridToggle"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("ui.pointer", json!({"events": [{"kind": "up", "x": 0.6, "y": 0.5}]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(h.app.gesture.is_none(), "no stale crop gesture");
+    assert!(h.app.session.interaction.is_none(), "the pan is not left open");
+    assert_eq!(rect(&h), panned, "the pan stays applied");
+    let r = h.request("engine.execute", json!({"command": "edit.undo"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(rect(&h), start, "one undo takes the whole pan back");
 }
 
 /// `ui.set` rebuilds the UI state; the crop pan (runtime only) must come through it, or the photo

@@ -33,6 +33,7 @@ pub(crate) use crop::CropOwner;
 pub(crate) use crop::crop_angle_label;
 use crop::crop_overlay;
 pub(crate) use crop::crop_size_text;
+pub(crate) use crop::end_crop_gesture_off_loupe;
 #[cfg(test)]
 pub(crate) use crop::readout_rect;
 #[cfg(test)]
@@ -109,6 +110,8 @@ pub enum Gesture {
     /// (normalized, straightened frame).
     CropNewBox {
         a0: Point,
+        /// A `crop.box` has landed: until one does, the release rolls the interaction back.
+        applied: bool,
     },
     /// Straighten tool: a line drawn along something that should be level (or plumb).
     StraightenLine {
@@ -362,10 +365,18 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
     }
     // a wipe shows the Before whole-frame render on its side of the line…
-    // (a turned or panned photo is cut where it is seen, not where it would sit unturned)
-    let wipe_img = turned_bounds(img_rect, turn);
+    // (a turned or panned photo is cut where it is seen, not where it would sit unturned; and only
+    // as far as it is drawn turned: renders that already hold the crop are drawn straight)
+    let main_turn = drawn_turn(app, id, Slot::Main, turn);
+    let before_turn = drawn_turn(app, id, Slot::Before, turn);
+    let wipe_img = wipe_rect(img_rect, canvas, main_turn);
     let line = crate::region::wipe_line(wipe_img, canvas);
-    draw_wipe_before(app, &p, id, ppp, [img_rect, canvas, wipe_img], turn);
+    // the two sides drawn differently (one turned, one cropped already) do not meet at a line: the
+    // wipe waits for the renders to agree, and the photo alone shows
+    let wipe_agrees = before_turn == main_turn;
+    if wipe_agrees {
+        draw_wipe_before(app, &p, id, ppp, [img_rect, canvas, wipe_img], before_turn);
+    }
     let camera_full_drawn = camera_full && draw_camera_full(app, &p, id, img_rect, display_aspect, window_cover(&windows));
     // …and the window renders go over the whole-frame ones, all of them, where they belong in the
     // frame (clipped to their pane, or their side of the line).
@@ -384,7 +395,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         register(ui, "canvas:beforeLabel", bg);
     }
     // the line of a wipe over both
-    draw_wipe_line(app.ui.before_after, &p, turned_corners(img_rect, turn), line);
+    if wipe_agrees {
+        draw_wipe_line(app.ui.before_after, &p, turned_corners(img_rect, main_turn), line);
+    }
     let over = OverPhoto { photo: &photo, d: &d, map: &map, canvas, img_rect, fullscreen, crop_tool, crop_transformed: transformed };
     photo_overlays(app, ui, &p, &over);
     // Cursor selection must also run on gesture frames, when tool input is suppressed.
@@ -1181,6 +1194,63 @@ fn turns_texture(what: &str, look: Option<(u64, bool)>) -> bool {
     what != "thumb" && !look.is_some_and(|(_, with_crop)| with_crop)
 }
 
+/// The turn a slot's texture is drawn with: `turn` where [`draw_slot`] applies it to what the slot
+/// shows now, `None` where that is drawn straight (or the slot shows nothing).
+fn drawn_turn(app: &LightcraftApp, id: PhotoId, slot: Slot, turn: Option<(egui::Vec2, f64)>) -> Option<(egui::Vec2, f64)> {
+    let (tex, what) = slot_texture(app, id, slot)?;
+    turn.filter(|_| turns_texture(what, tex.look))
+}
+
+/// What a wipe cuts: the photo as it is seen, as far as the canvas shows it. A turned photo's
+/// outline is clipped to the canvas first, so the split sits in the visible part of it, not in the
+/// box around a turned corner that reaches off screen. `img` itself when it is not turned.
+fn wipe_rect(img: Rect, canvas: Rect, turn: Option<(egui::Vec2, f64)>) -> Rect {
+    if turn.is_none() {
+        return img;
+    }
+    let shown = clip_to_rect(&turned_corners(img, turn), canvas);
+    if shown.is_empty() { turned_bounds(img, turn) } else { Rect::from_points(&shown) }
+}
+
+/// The convex polygon `poly` cut to `r` (Sutherland-Hodgman, one side of `r` at a time); empty when
+/// they do not overlap.
+fn clip_to_rect(poly: &[Pos2], r: Rect) -> Vec<Pos2> {
+    let mut out = poly.to_vec();
+    for side in 0..4 {
+        let inside = |q: Pos2| match side {
+            0 => q.x >= r.min.x,
+            1 => q.x <= r.max.x,
+            2 => q.y >= r.min.y,
+            _ => q.y <= r.max.y,
+        };
+        // where the edge `a`-`b`, which has one end inside, crosses this side
+        let cross = |a: Pos2, b: Pos2| match side {
+            0 | 1 => {
+                let x = if side == 0 { r.min.x } else { r.max.x };
+                pos2(x, a.y + (b.y - a.y) * ((x - a.x) / (b.x - a.x)))
+            }
+            _ => {
+                let y = if side == 2 { r.min.y } else { r.max.y };
+                pos2(a.x + (b.x - a.x) * ((y - a.y) / (b.y - a.y)), y)
+            }
+        };
+        let input = std::mem::take(&mut out);
+        for (i, &b) in input.iter().enumerate() {
+            let a = input[(i + input.len() - 1) % input.len()];
+            match (inside(a), inside(b)) {
+                (true, true) => out.push(b),
+                (true, false) => out.push(cross(a, b)),
+                (false, true) => {
+                    out.push(cross(a, b));
+                    out.push(b);
+                }
+                (false, false) => {}
+            }
+        }
+    }
+    out
+}
+
 /// The box around the photo as it is seen ([`turned_corners`]). `r` itself when it is not turned.
 fn turned_bounds(r: Rect, turn: Option<(egui::Vec2, f64)>) -> Rect {
     if turn.is_none() { r } else { Rect::from_points(&turned_corners(r, turn)) }
@@ -1563,6 +1633,25 @@ mod tests {
         assert!(panned.x > still.x, "{panned:?} vs {still:?}");
         // turned, the box grows to hold the corners
         assert!(turned_bounds(img, Some((vec2(0.0, 0.0), 10.0))).contains_rect(img));
+    }
+
+    /// A big photo turned 45° with a corner hanging over the canvas: the wipe sits in the part of it
+    /// the canvas shows, not at the middle of the box around the whole turned outline.
+    #[test]
+    fn the_wipe_of_a_turned_photo_sits_on_the_part_that_is_shown() {
+        use super::{turned_bounds, wipe_rect};
+        use egui::{Rect, pos2, vec2};
+        // a diamond |x| + |y| <= 260 about the origin, with the canvas over its lower-right corner area
+        let half = 260.0 / std::f32::consts::SQRT_2;
+        let img = Rect::from_min_max(pos2(-half, -half), pos2(half, half));
+        let canvas = Rect::from_min_max(pos2(100.0, 100.0), pos2(400.0, 400.0));
+        let turn = Some((vec2(0.0, 0.0), 45.0));
+        let at = crate::region::wipe_line(wipe_rect(img, canvas, turn), canvas);
+        assert!(at.x.abs() + at.y.abs() <= 260.0 + 0.01, "{at:?} is on the photo");
+        assert!(canvas.contains(at), "and on the canvas");
+        let boxed = crate::region::wipe_line(turned_bounds(img, turn), canvas);
+        assert!(boxed.x.abs() + boxed.y.abs() > 260.0 + 1.0, "the box's own middle is off the photo: {boxed:?}");
+        assert_eq!(wipe_rect(img, canvas, None), img, "an unturned photo keeps its rect");
     }
 
     /// The crop display's turn goes on the uncropped render only: the settled cropped render that

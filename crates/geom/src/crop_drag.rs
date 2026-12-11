@@ -93,8 +93,10 @@ pub fn drag_crop(start: CropGeometry, handle: CropHandle, grab: Point, pointer: 
     let sr = base.rect_px(w, h);
     // Moving further than twice the image never matters; clamping keeps the searches well-conditioned.
     let (dx, dy) = (((pointer.x - grab.x) * w).clamp(-2.0 * w, 2.0 * w), ((pointer.y - grab.y) * h).clamp(-2.0 * h, 2.0 * h));
-    // Ratios beyond 20:1 make even the minimum frame larger than the image; treat them as 20:1.
-    let aspect = aspect.map(|a| a.clamp(1.0 / MAX_RATIO, MAX_RATIO));
+    let min_side = MIN_CROP_FRACTION * w.min(h);
+    // Only a ratio whose minimum frame is larger than the image is out of reach; any other keeps its
+    // shape (a stored 48:1 lock is not turned into 20:1 under the crop that has it).
+    let aspect = aspect.map(|a| a.clamp(min_side / h, w / min_side));
     // Unrotated, the frame must be exactly inside the image (`is_within_image` tolerates 1e-6, which
     // would leak out as a sliver past the edge and, after any clamp, a shifted ratio).
     let feasible = |r: Rect| {
@@ -104,7 +106,6 @@ pub fn drag_crop(start: CropGeometry, handle: CropHandle, grab: Point, pointer: 
             CropGeometry { rect: r.scale(1.0 / w, 1.0 / h), angle: base.angle }.is_within_image(w, h)
         }
     };
-    let min_side = MIN_CROP_FRACTION * w.min(h);
 
     let out = match (handle, aspect) {
         (CropHandle::Move, _) => {

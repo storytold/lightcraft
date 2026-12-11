@@ -268,7 +268,7 @@ impl CropView<'_> {
             // corners the rotation brings out.
             None if self.lr && self.on_photo(q) => {
                 let origin = self.ui.input(|i| i.pointer.press_origin()).unwrap_or(q);
-                Gesture::CropNewBox { a0: self.to_crop_space(origin, d.crop.geometry.angle) }
+                Gesture::CropNewBox { a0: self.to_crop_space(origin, d.crop.geometry.angle), applied: false }
             }
             None => rotate(),
         };
@@ -312,13 +312,19 @@ impl CropView<'_> {
                     "crop.drag",
                     json!({"handle": "move", "from": [orig.x, orig.y], "to": [inv.x, inv.y], "start": [start_rect.x0, start_rect.y0, start_rect.x1, start_rect.y1], "keepRatio": false}),
                 );
+                // recorded with the rect it came from: a replaced interaction before the next draw
+                // would otherwise show the rect without the offset that goes with it
+                record_pan(self.app, self.id);
                 None
             }
-            Some(Gesture::CropNewBox { a0 }) => {
+            Some(Gesture::CropNewBox { a0, applied }) => {
                 let n = self.to_crop_space(q, angle);
                 // Shift holds the drawn proportions for this gesture (the Lock toggle is untouched)
                 let keep_ratio = self.ui.input(|i| i.modifiers.shift);
                 self.box_updated = self.app.run("crop.box", json!({"from": [a0.x, a0.y], "to": [n.x, n.y], "keepRatio": keep_ratio})).is_ok();
+                if self.box_updated && !applied {
+                    self.app.gesture = Some(Gesture::CropNewBox { a0, applied: true });
+                }
                 None
             }
             Some(Gesture::CropRotate { start_angle, a0 }) => {
@@ -348,16 +354,10 @@ impl CropView<'_> {
         if self.resp.drag_stopped() && is_crop_gesture(&self.app.gesture) {
             // the release frame's rect is the pan's new reference: `crop_display` runs before the
             // drag applies, so it would read the last step as an outside change and drop the pan
-            if let Some(rect) = self.app.session.develop_of(self.id).map(|d| d.crop.geometry.rect) {
-                if let Some(Gesture::CropPan { start_rect, pan0 }) = &self.app.gesture {
-                    let (c0, c1) = (start_rect.center(), rect.center());
-                    self.app.ui.crop_pan_norm = [pan0[0] + (c0.x - c1.x), pan0[1] + (c0.y - c1.y)];
-                }
-                self.app.ui.crop_pan_rect = Some(rect);
-            }
-            self.app.gesture = None;
+            record_pan(self.app, self.id);
+            let gesture = self.app.gesture.take();
             self.app.crop_owner = None;
-            let _ = self.app.run("develop.endInteraction", json!({}));
+            finish_crop_gesture(self.app, &gesture);
         }
     }
 
@@ -422,12 +422,50 @@ fn end_stale_crop_gesture(app: &mut LightcraftApp, ui: &egui::Ui, resp: &egui::R
         return;
     }
     if is_crop_gesture(&app.gesture) && !resp.drag_stopped() && !ui.input(|i| i.pointer.any_down()) {
-        app.gesture = None;
+        let gesture = app.gesture.take();
         // the interaction is ended only when it is still the one this gesture began
         if app.crop_owner.take().is_some() {
-            let _ = app.run("develop.endInteraction", json!({}));
+            finish_crop_gesture(app, &gesture);
         }
     }
+}
+
+/// A crop gesture still held when the loupe is gone (the view switched to the grid mid-drag):
+/// `crop_overlay` no longer runs to end it, so it ends here, once per UI pass. Like a release, but
+/// only on the interaction it began; another client's is left open.
+pub(crate) fn end_crop_gesture_off_loupe(app: &mut LightcraftApp) {
+    if app.drawing_offscreen || !is_crop_gesture(&app.gesture) || app.ui.fullscreen || app.ui.view == crate::state::ViewMode::Detail {
+        return;
+    }
+    let gesture = app.gesture.take();
+    let owner = app.crop_owner.take();
+    let ours = owner.is_some() && owner == app.session.active().and_then(|id| crop_owner(app, id));
+    if ours {
+        finish_crop_gesture(app, &gesture);
+    }
+}
+
+/// Ends the interaction a crop gesture began. A new box that never landed (every `crop.box` was
+/// refused) is rolled back, so the ratio `begin_crop` applied is not committed with it; anything
+/// else is one undo step.
+fn finish_crop_gesture(app: &mut LightcraftApp, gesture: &Option<Gesture>) {
+    if matches!(gesture, Some(Gesture::CropNewBox { applied: false, .. })) {
+        if let Err(e) = app.session.cancel_interaction() {
+            app.ui.status = e.to_string();
+        }
+    } else {
+        let _ = app.run("develop.endInteraction", json!({}));
+    }
+}
+
+/// Records the pan's offset together with the rect it describes (from the engine's current one).
+fn record_pan(app: &mut LightcraftApp, id: PhotoId) {
+    let Some(rect) = app.session.develop_of(id).map(|d| d.crop.geometry.rect) else { return };
+    if let Some(Gesture::CropPan { start_rect, pan0 }) = &app.gesture {
+        let (c0, c1) = (start_rect.center(), rect.center());
+        app.ui.crop_pan_norm = [pan0[0] + (c0.x - c1.x), pan0[1] + (c0.y - c1.y)];
+    }
+    app.ui.crop_pan_rect = Some(rect);
 }
 
 fn is_crop_gesture(gesture: &Option<Gesture>) -> bool {
@@ -1013,6 +1051,13 @@ fn straighten_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::R
 /// tips past 45° would be read as a vertical.
 fn straighten_angle(base: f64, deg: f64, flip_h: bool, flip_v: bool) -> f64 {
     let mut photo_deg = deg - display_angle(base, flip_h, flip_v);
+    if !photo_deg.is_finite() {
+        return 0.0;
+    }
+    // (a huge stored angle would take the folding loops forever: bring it near first)
+    if photo_deg.abs() > 1e6 {
+        photo_deg = photo_deg.rem_euclid(90.0);
+    }
     while photo_deg > 45.0 {
         photo_deg -= 90.0;
     }
@@ -1042,6 +1087,14 @@ mod tests {
         // the same correction
         let flipped = straighten_angle(40.0, -50.0, true, false);
         assert!((flipped - turned).abs() < 1e-9, "{flipped} vs {turned}");
+    }
+
+    /// A stored angle far out of range still folds to a level angle, and the fold ends.
+    #[test]
+    fn straightening_folds_a_huge_angle() {
+        let a = straighten_angle(1e20, 10.0, false, false);
+        assert!(a.is_finite() && (-45.0..=45.0).contains(&a), "{a}");
+        assert!(straighten_angle(f64::NAN, 10.0, false, false).is_finite());
     }
 
     use std::f32::consts::PI;
