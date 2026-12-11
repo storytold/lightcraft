@@ -119,7 +119,9 @@ fn targeted_adjustment_on_curve_and_mixer() {
     // a second step moves the same point
     s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.5, "y": 0.35, "delta": 12.75})).unwrap();
     assert_eq!(active_dev(&s).curve.master.len(), 3);
-    // colour mixer: the purple sky's bands lose saturation, the dominant one by the full delta
+    // colour mixer: the purple sky's bands lose saturation, the dominant one by the full delta (on V17, whose mixer
+    // bands the B&W mix below shares; V18's are `targeted_mixer_follows_the_v18_bands`)
+    s.execute("develop.merge", &json!({"settings": {"process": lightcraft_develop::Process::V17.version().0}})).unwrap();
     let r = s.execute("develop.targeted", &json!({"target": "sat", "x": 0.5, "y": 0.1, "delta": -30})).unwrap();
     let o = r.as_object().unwrap();
     assert!(!o.is_empty() && o.keys().all(|k| k.starts_with("mixer.") && k.ends_with(".sat")), "{r}");
@@ -606,4 +608,53 @@ fn zero_amount_preset_keeps_as_shot_mode_and_settings() {
     let after = (*s.develop_of(id).unwrap()).clone();
     assert_eq!(after, before);
     assert_eq!(after.wb.mode, WbMode::AsShot);
+}
+
+/// Process V18's curves read the curve stage (before Saturation, Vibrance and grading): a targeted drag puts its
+/// point at that input, so the colour tools do not move it. Up to V17 the curves act on the output, and they do.
+#[test]
+fn targeted_curve_samples_where_the_process_applies_its_curves() {
+    use lightcraft_develop::Process;
+    let point_x = |process: Process, saturation: f64| {
+        let mut s = demo();
+        let merge = json!({"settings": {"process": process.version().0, "color": {"saturation": saturation}}});
+        s.execute("develop.merge", &merge).unwrap();
+        s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.5, "y": 0.1, "delta": 12.75})).unwrap();
+        active_dev(&s).curve.master[1].x
+    };
+    let (plain, saturated) = (point_x(Process::V18, 0.0), point_x(Process::V18, 100.0));
+    assert!((plain - saturated).abs() < 1.5 / 255.0, "V18: {plain} vs {saturated}");
+    let (plain, saturated) = (point_x(Process::V17, 0.0), point_x(Process::V17, 100.0));
+    assert!((plain - saturated).abs() > 1.5 / 255.0, "V17 samples the output: {plain} vs {saturated}");
+}
+
+/// Process V18's mixer has bands of its own shape (Orange centred near OkLCh hue 52, Red narrower): a targeted drag
+/// on a reddish skin tone (hue about 40) moves mostly Orange, the band that renders it under V18, where the earlier
+/// bands also moved Red by about 0.7 of it (review on #4081).
+#[test]
+fn targeted_mixer_follows_the_v18_bands() {
+    use lightcraft_develop::Process;
+    let mut s = demo();
+    s.execute("develop.merge", &json!({"settings": {"process": Process::V18.version().0}})).unwrap();
+    // a saturated pixel of reddish skin-tone hue in the demo photo
+    let img = s.render_now(s.active().unwrap(), 384, 384).unwrap().image;
+    let (w, h) = (img.width, img.height);
+    let at = (0..w * h)
+        .find(|&i| {
+            let p = img.data[i];
+            let e = [p[0], p[1], p[2]].map(|v| lightcraft_color::transfer::srgb_to_linear(v as f32 / 255.0));
+            let lin = lightcraft_color::SRGB.to_space(&lightcraft_color::REC2020).apply_f32(e);
+            let [_, c, hue] = lightcraft_color::perceptual::lab_to_lch(lightcraft_color::perceptual::oklab_from_2020(lin));
+            c > 0.04 && (37.0..41.0).contains(&hue.to_degrees().rem_euclid(360.0))
+        })
+        .expect("the demo photo has a skin-tone hue");
+    let (x, y) = (((at % w) as f64 + 0.5) / w as f64, ((at / w) as f64 + 0.5) / h as f64);
+    let r = s.execute("develop.targeted", &json!({"target": "sat", "x": x, "y": y, "delta": -30})).unwrap();
+    let o = r.as_object().unwrap();
+    let top = o.iter().max_by(|a, b| a.1.as_f64().unwrap().abs().total_cmp(&b.1.as_f64().unwrap().abs())).unwrap().0;
+    assert_eq!(top, "mixer.orange.sat", "{r}");
+    // V18's Red is narrower than the earlier one: it takes well under half of what Orange takes there (the earlier
+    // bands give it about 0.7 of Orange's)
+    let share = |band: &str| o.get(&format!("mixer.{band}.sat")).and_then(|v| v.as_f64()).unwrap_or(0.0).abs();
+    assert!(share("red") < 0.5 * share("orange"), "{r}");
 }

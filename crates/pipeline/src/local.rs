@@ -364,7 +364,7 @@ pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mu
     };
     let ev = s.light.exposure as f32;
     let masks = timed("masks", || masks::evaluate(&s.masks, frame, img.width, img.height, &img, &log_l, ev, mattes));
-    Prepared { img, log_l, base, clarity_blur, texture_blur, sharpen_blur, dark, chroma_blur, air, masks, px_per_long }
+    Prepared { img, log_l, base, clarity_blur, texture_blur, sharpen_blur, dark, chroma_blur, air, hs_range: None, masks, px_per_long }
 }
 
 /// The airlight of the whole output frame, estimated on a small render of it (`proxy_w` px wide).
@@ -373,6 +373,69 @@ pub(crate) fn frame_airlight(src: &Rgb32f, info: &SourceInfo, s: &DevelopSetting
     white_balance(&mut img, info, s);
     let sigma = (0.02 * frame.px_per_long(proxy_w)).max(1.0) as f32;
     airlight(&gaussian(&img.map(dark_of), sigma))
+}
+
+/// The tonal range of the whole output frame for process V18's Highlights ([`crate::hs_range`]): the base layer's
+/// percentiles on a small render of it (`proxy_w` px wide), so that a window, a preview and an export of one photo
+/// share it. Before exposure, like [`Prepared::base`](crate::Prepared), and after the same stages before it that
+/// change tone: the camera's local tone mapping when it is on, then the white balance (as `lin_cpu`).
+///
+/// Cached on what it depends on (the source, frame and proxy size, the process, the base layer's detail settings, the
+/// white balance and the local tone map), so the renders of one slider drag measure it once (review on #4100).
+pub(crate) fn frame_range(
+    src: &Rgb32f,
+    info: &SourceInfo,
+    s: &DevelopSettings,
+    frame: &Frame,
+    proxy_w: usize,
+    proxy_h: usize,
+) -> Option<crate::hs_range::FrameRange> {
+    type Key = (u64, Frame, usize, usize, lightcraft_develop::Process, usize, bool, Option<[[u32; 3]; 3]>, Option<usize>);
+    type Entry = (Key, Option<crate::hs_range::FrameRange>);
+    static CACHE: std::sync::Mutex<Vec<Entry>> = std::sync::Mutex::new(Vec::new());
+    let ppl = frame.px_per_long(proxy_w);
+    let local_tone = info.local_tone.as_ref().filter(|_| crate::local_tone::enabled(info, s)).map(|lt| Arc::as_ptr(lt) as usize);
+    let key: Key = (
+        crate::optics::fingerprint(src),
+        frame.clone(),
+        proxy_w,
+        proxy_h,
+        s.process.process(),
+        tone_base_detail(s, ppl),
+        base_keeps_gaps(s),
+        wb_matrix_for(info, s).map(|m| m.map(|r| r.map(f32::to_bits))),
+        local_tone,
+    );
+    if let Some(e) = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|e| e.0 == key) {
+        return e.1;
+    }
+    let range = frame_range_uncached(src, info, s, frame, proxy_w, proxy_h);
+    let mut c = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    c.push((key, range));
+    if c.len() > FRAME_RANGES_KEPT {
+        c.remove(0);
+    }
+    range
+}
+
+/// How many frame ranges [`frame_range`] keeps (a few bytes each).
+const FRAME_RANGES_KEPT: usize = 16;
+
+/// [`frame_range`], measured.
+fn frame_range_uncached(
+    src: &Rgb32f,
+    info: &SourceInfo,
+    s: &DevelopSettings,
+    frame: &Frame,
+    proxy_w: usize,
+    proxy_h: usize,
+) -> Option<crate::hs_range::FrameRange> {
+    let mut img = Rgb32f::clone(&frame_proxy(src, frame, proxy_w, proxy_h));
+    crate::local_tone::apply_in(&mut img, info, s, frame);
+    white_balance(&mut img, info, s);
+    let ppl = frame.px_per_long(proxy_w);
+    let base = tone_base(&img.map(log_lum), (0.015 * ppl as f32).max(1.0), tone_base_detail(s, ppl), base_keeps_gaps(s));
+    crate::hs_range::FrameRange::of(&base.data, 0.0)
 }
 
 /// The whole output frame's neighbourhood for Lightroom's Highlights / Shadows on Apple ProRAW
@@ -444,6 +507,75 @@ pub fn airlight(dark: &Plane) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Highlights' range is measured on the tones it adjusts: with the camera's local tone mapping on, the range proxy
+    /// gets the same gain as the render before its base (review on #4100).
+    #[test]
+    fn the_range_is_measured_after_the_local_tone_map() {
+        use lightcraft_develop::{DevelopSettings, Process};
+        use lightcraft_raw::gaintable::{GainTableMap, SourcePlacement};
+        let src = Rgb32f::from_fn(192, 128, |x, y| {
+            let t = 0.02 + 0.2 * ((x * 5 + y * 3) % 192) as f32 / 192.0;
+            [t, t, t]
+        });
+        // a gain rising from 1 at the left of the frame to 4 at the right
+        let local_tone = crate::local_tone::LocalTone {
+            map: GainTableMap {
+                points_v: 1,
+                points_h: 2,
+                points_n: 1,
+                spacing_v: 1.0,
+                spacing_h: 1.0,
+                origin_v: 0.0,
+                origin_h: 0.0,
+                weights: [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0, 0.0],
+                gamma: 1.0,
+                gains: vec![1.0, 4.0],
+            },
+            placement: SourcePlacement { rect: [0.0, 0.0, 1.0, 1.0], orientation: lightcraft_geom::Orientation::Normal },
+        };
+        let info = SourceInfo { raw: true, local_tone: Some(Arc::new(local_tone)), ..Default::default() };
+        let mut s = DevelopSettings { process: Process::V18.version(), ..Default::default() };
+        s.light.highlights = -60.0;
+        let range = |on: bool| {
+            let mut s = s.clone();
+            s.profile.camera_local_tone = on;
+            let frame = crate::frame_for(&src, &info, &s, true);
+            frame_range(&src, &info, &s, &frame, 96, 64).expect("a range")
+        };
+        let (off, on) = (range(false), range(true));
+        // the brightened right lifts the top of the range by up to log2(4) = 2 stops, the dark end by less
+        assert!(on.hi - off.hi > 1.0, "{off:?} -> {on:?}");
+        assert!(on.hi - off.hi > on.lo - off.lo, "{off:?} -> {on:?}");
+    }
+
+    /// The cached frame range is always the one the settings would measure: a white balance or crop change measures
+    /// again, an exposure change (which the range does not depend on) reuses it.
+    #[test]
+    fn the_cached_range_follows_what_it_depends_on() {
+        use lightcraft_develop::{DevelopSettings, Process};
+        let src = Rgb32f::from_fn(192, 128, |x, y| {
+            let t = 0.01 + 0.4 * ((x * 7 + y * 5) % 192) as f32 / 192.0;
+            [t, t * 0.8, t * 0.5]
+        });
+        let info = SourceInfo { raw: true, ..Default::default() };
+        let base = DevelopSettings { process: Process::V18.version(), ..Default::default() };
+        let mut variants = vec![base.clone()];
+        for change in [
+            (|s: &mut DevelopSettings| s.light.exposure = 1.5) as fn(&mut DevelopSettings),
+            |s| s.wb.temp = 3200.0,
+            |s| s.wb.tint = 40.0,
+            |s| s.crop.flip_h = true,
+        ] {
+            let mut s = base.clone();
+            change(&mut s);
+            variants.push(s);
+        }
+        for s in variants.iter().chain(variants.iter()) {
+            let frame = crate::frame_for(&src, &info, s, true);
+            assert_eq!(frame_range(&src, &info, s, &frame, 96, 64), frame_range_uncached(&src, &info, s, &frame, 96, 64));
+        }
+    }
 
     #[test]
     fn nr_lum_keep_pins_the_contrast_curve() {
