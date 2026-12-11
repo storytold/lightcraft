@@ -1247,6 +1247,43 @@ fn stage_collections(
     Ok(albums.len())
 }
 
+/// What the catalog row says about the file an XMP packet is merged onto.
+#[derive(Clone, Copy)]
+struct XmpShape {
+    orientation: Orientation,
+    stored_aspect: f64,
+    /// the record's size is the file's as stored, not the upright one: an offline record, or one kept from an earlier
+    /// offline import
+    offline: bool,
+}
+
+fn merge_catalog_xmp(p: &mut Photo, xmp: &str, frame: lightcraft_meta::RegionFrame, shape: XmpShape, now: &str) -> Result<(), String> {
+    let XmpShape { orientation, stored_aspect, offline } = shape;
+    let mut sc = crate::sidecar::parse_sidecar_with(xmp, crate::crs::Target::for_photo(p), frame)?;
+    // regions read as drawn on the stored photo turn by the orientation the catalog gives it, whatever the packet's
+    // `tiff:Orientation` says: as on a file import, an orientation only the XMP states doesn't turn them (merge_into
+    // turns them only with an orientation)
+    if sc.stored_regions {
+        sc.orientation = Some(orientation);
+    }
+    // merge_into takes the photo's size as the upright one, and an offline record has the file's, as stored: give it
+    // the upright size for the region step, so the stored shape it derives is the file's. The mask fit and merge_into
+    // refit the radials by the same size, so it stands for both.
+    let upright = offline && sc.stored_regions && orientation.swaps_axes();
+    if upright {
+        std::mem::swap(&mut p.width, &mut p.height);
+    }
+    if let Some(crate::sidecar::DevelopPatch::Partial(partial)) = &mut sc.develop {
+        strip_xmp_sentinels(partial);
+        catalog_xmp_masks(partial, in_photo_frame(orientation, p.develop.orientation), stored_aspect, p);
+    }
+    crate::sidecar::merge_into(p, &sc, now);
+    if upright {
+        std::mem::swap(&mut p.width, &mut p.height);
+    }
+    Ok(())
+}
+
 /// Turn the read catalog into library records in one undo step and return the import report
 /// (added, missing, failed, warnings and skipped images).
 pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, context: ApplyPrepared<'_>) -> crate::Result<AppliedImport> {
@@ -1297,6 +1334,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             .map(PhotoId)
             .filter(|id| s.catalog.photo(*id).is_some_and(|p| source_path(p).is_some_and(|path| key(path) == key(&src.path))));
         let existing_id = indexed.or_else(|| if master == 0 { by_path.get(&key(&src.path)).copied() } else { None });
+        // (set when the record is made from the catalog's own row alone: its size is the file's, as stored)
+        let mut offline = false;
         let mut p = if let Some(id) = existing_id.and_then(|id| s.catalog.photo(id)) {
             if id.deleted {
                 in_trash.insert(id.id);
@@ -1340,6 +1379,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             p.as_shot_wb = duplicate.as_shot_wb;
             p.content_hash = duplicate.content_hash.clone();
             p.embedded_lens = duplicate.embedded_lens.clone();
+            // what the file's own probe says when it was read: the other photo may predate the flag
+            p.proraw_local_tone = file.map_or(duplicate.proraw_local_tone, |f| f.proraw_local_tone);
             p.preview_only = duplicate.preview_only.clone();
             p.preview_checked = duplicate.preview_checked.clone();
             let file = file.cloned().unwrap_or_else(|| {
@@ -1379,6 +1420,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             if ["RAW", "DNG", "ARW", "CR2", "CR3", "CRW", "NEF", "NRW", "RAF", "ORF", "RW2", "PEF"].contains(&p.format.to_uppercase().as_str()) {
                 p.kind = lightcraft_catalog::MediaKind::Raw;
             }
+            offline = true;
             p
         };
         // Offline videos bypass file probing; Lightroom's format still identifies their kind.
@@ -1395,15 +1437,16 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         let orientation = lightroom_orientation(text(&src.image, "orientation")).unwrap_or_default();
         let stored_aspect = number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64;
         if !src.xmp.is_empty() {
-            match crate::sidecar::parse_sidecar(&src.xmp, crate::crs::Target::for_photo(&p)) {
-                Ok(mut sc) => {
-                    if let Some(crate::sidecar::DevelopPatch::Partial(partial)) = &mut sc.develop {
-                        strip_xmp_sentinels(partial);
-                        catalog_xmp_masks(partial, in_photo_frame(orientation, p.develop.orientation), stored_aspect, &p);
-                    }
-                    crate::sidecar::merge_into(&mut p, &sc, &now);
-                }
-                Err(e) => warnings.push(format!("image {} XMP: {e}", src.source_id)),
+            let stored_frame = s.xmp.region_frame;
+            // a record kept from an earlier offline import (or a copy of one) still has the file's size as stored: it
+            // is the catalog's own size for the file, and only a turned photo's shown size differs from it
+            let stored_sized = offline
+                || (orientation.swaps_axes()
+                    && p.width != p.height
+                    && (i64::from(p.width), i64::from(p.height)) == (number(&src.image, "fileWidth"), number(&src.image, "fileHeight")));
+            let shape = XmpShape { orientation, stored_aspect, offline: stored_sized };
+            if let Err(e) = merge_catalog_xmp(&mut p, &src.xmp, stored_frame, shape, &now) {
+                warnings.push(format!("image {} XMP: {e}", src.source_id));
             }
         }
         p.rating = number(&src.image, "rating").clamp(0, 5) as u8;

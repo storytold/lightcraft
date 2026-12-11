@@ -1,4 +1,6 @@
-use super::options::{Conflict, DestinationMode, ExportFormat, HdrCurve, MetadataPolicy, Resize, ResizeMode, SharpenAmount, SharpenFor};
+use super::options::{
+    Conflict, DestinationMode, ExportFormat, HdrCurve, MetadataPolicy, Resize, ResizeMode, RightsOverride, SharpenAmount, SharpenFor,
+};
 use super::place::clean_subfolder;
 use super::prepare::DngCompression;
 use super::watermark::{Anchor, Watermark};
@@ -24,6 +26,7 @@ impl Default for ExportOptions {
             dng_compression: DngCompression::Lossless,
             metadata: MetadataPolicy::All,
             remove_location: false,
+            rights: None,
             watermark: None,
             color_space: OutputSpace::Srgb,
             bit_depth: None,
@@ -69,6 +72,7 @@ pub const OPTION_PARAMS: &[&str] = &[
     "dngCompression",
     "metadata",
     "removeLocation",
+    "rights",
     "watermark",
     "colorSpace",
     "bitDepth",
@@ -91,6 +95,9 @@ pub fn apple_photos_unsupported() -> Option<&'static str> {
 /// together (what versions before the two margins wrote); either of those, when given, wins.
 pub const WATERMARK_PARAMS: &[&str] =
     &["text", "vertical", "size", "opacity", "anchor", "insetX", "insetY", "inset", "rotation", "color", "shadow", "image", "imageWidth"];
+
+/// The keys of a `rights` object ([`RightsOverride`], camelCase).
+pub const RIGHTS_PARAMS: &[&str] = &["creator", "copyright", "copyrightStatus", "usageTerms", "copyrightUrl"];
 
 /// Text height as a fraction of the short edge: the range the renderer draws without clamping.
 pub const WATERMARK_SIZE_RANGE: (f32, f32) = (0.005, 0.5);
@@ -168,6 +175,9 @@ impl ExportOptions {
             o.retain(|k, _| OPTION_PARAMS.contains(&k.as_str()) || TARGET_PARAMS.contains(&k.as_str()));
             if let Some(w) = o.get_mut("watermark").and_then(serde_json::Value::as_object_mut) {
                 w.retain(|k, _| WATERMARK_PARAMS.contains(&k.as_str()));
+            }
+            if let Some(r) = o.get_mut("rights").and_then(serde_json::Value::as_object_mut) {
+                r.retain(|k, _| RIGHTS_PARAMS.contains(&k.as_str()));
             }
         }
         p
@@ -321,6 +331,7 @@ impl ExportOptions {
                     }
                 }
                 "watermark" => Self::validate_watermark(cmd, v)?,
+                "rights" => Self::validate_rights(cmd, v)?,
                 "id" => {
                     int(k, v, 0, i64::MAX)?;
                 }
@@ -333,6 +344,15 @@ impl ExportOptions {
                 _ => return Err(bad(unknown_key("parameter", k, &known))),
             }
         }
+        // a rendered file takes its rights with the metadata: under `none` it embeds nothing, so they
+        // would silently do nothing. Original and DNG exports write the XMP packet whatever `metadata`
+        // says, so `rights` takes effect there; a format not known yet is judged when it exports.
+        if format.is_some_and(ExportFormat::is_rendered)
+            && obj.get("metadata").and_then(Value::as_str).and_then(MetadataPolicy::parse) == Some(MetadataPolicy::None)
+            && obj.get("rights").and_then(Value::as_object).is_some_and(|r| r.values().any(|v| !v.is_null()))
+        {
+            return Err(bad("`rights` has no effect with `metadata` none: a rendered export then embeds no metadata (choose another `metadata` policy, or leave `rights` out; original and dng exports write `rights` to their XMP)".into()));
+        }
         // issue #1952: a depth the format doesn't have would be written at the format's own depth
         if let (Some(format), Some(depth)) = (format, obj.get("bitDepth").and_then(whole)) {
             let mut depths: Vec<u8> = Self::bit_depths(format).iter().map(|d| d.0).collect();
@@ -343,6 +363,38 @@ impl ExportOptions {
                 let list = if list.is_empty() { last } else { format!("{} or {last}", list.join(", ")) };
                 let name = serde_json::to_value(format).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
                 return Err(bad(format!("`bitDepth` must be {list} for {name}")));
+            }
+        }
+        Ok(())
+    }
+
+    /// A `rights` value: an object of [`RIGHTS_PARAMS`] (issue #5067).
+    pub(crate) fn validate_rights(cmd: &str, v: &serde_json::Value) -> crate::Result<()> {
+        let bad = |msg: String| crate::cmd::bad(cmd, msg);
+        let Some(obj) = v.as_object() else {
+            return Err(bad("`rights` must be an object {creator?, copyright?, copyrightStatus?, usageTerms?, copyrightUrl?}".into()));
+        };
+        for (k, v) in obj {
+            // an unknown key is refused whatever its value, null included
+            if !RIGHTS_PARAMS.contains(&k.as_str()) {
+                return Err(bad(unknown_key("rights key", k, RIGHTS_PARAMS)));
+            }
+            if v.is_null() {
+                continue;
+            }
+            match k.as_str() {
+                "creator" | "copyright" | "usageTerms" | "copyrightUrl" => {
+                    let s = v.as_str().ok_or_else(|| bad(format!("`rights.{k}` must be a string")))?;
+                    if s.contains('\0') {
+                        return Err(bad(format!("`rights.{k}` can't contain a NUL character")));
+                    }
+                }
+                "copyrightStatus" => {
+                    if v.as_str().and_then(lightcraft_catalog::CopyrightStatus::parse).is_none() {
+                        return Err(bad("`rights.copyrightStatus` must be one of unknown|copyrighted|publicDomain".into()));
+                    }
+                }
+                _ => return Err(bad(unknown_key("rights key", k, RIGHTS_PARAMS))),
             }
         }
         Ok(())
@@ -405,7 +457,7 @@ impl ExportOptions {
     }
 
     /// Read options from command params (`format`, `quality`, `limitKb`, `sharpen`, `sharpenAmount`,
-    /// `naming`, `metadata`, `removeLocation`, `watermark`, `colorSpace`, `bitDepth`, `ppi`,
+    /// `naming`, `metadata`, `removeLocation`, `rights`, `watermark`, `colorSpace`, `bitDepth`, `ppi`,
     /// `addToPhotos`, `photosAlbum`) and the
     /// size: one of `longEdge`, `shortEdge`, `width`, `height` (both = fit inside W × H),
     /// `megapixels`, `percent` (absent or 0 = full size), or a [`Resize`] object as `resize`; plus
@@ -451,6 +503,21 @@ impl ExportOptions {
             dng_compression: enm(p, "dngCompression").unwrap_or(d.dng_compression),
             metadata: s("metadata").and_then(MetadataPolicy::parse).unwrap_or(d.metadata),
             remove_location: p.get("removeLocation").and_then(Value::as_bool).unwrap_or(d.remove_location),
+            rights: p
+                .get("rights")
+                .and_then(Value::as_object)
+                .map(|r| {
+                    let text = |k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);
+                    RightsOverride {
+                        creator: text("creator"),
+                        copyright: text("copyright"),
+                        copyright_status: r.get("copyrightStatus").and_then(Value::as_str).and_then(lightcraft_catalog::CopyrightStatus::parse),
+                        usage_terms: text("usageTerms"),
+                        copyright_url: text("copyrightUrl"),
+                    }
+                })
+                .filter(|r| !r.is_empty())
+                .map(Box::new),
             watermark: match p.get("watermark") {
                 Some(Value::String(t)) => Some(Watermark { text: t.clone(), ..Default::default() }),
                 Some(v @ Value::Object(_)) => watermark_from_json(v).ok(),
@@ -609,15 +676,22 @@ impl ExportOptions {
     pub fn file_name_for(&self, p: &lightcraft_catalog::Photo, seq: usize) -> String {
         let base = if self.naming.trim().is_empty() { "{name}" } else { self.naming.as_str() };
         let n = seq + self.start_number.max(1) as usize - 1;
-        let name = crate::rename::expand_tokens(base, p, n, 3);
+        // a creator override feeds `{creator}` too; blank leaves it empty
+        let overridden = self.rights.as_ref().and_then(|r| r.creator.as_deref()).map(|c| {
+            let mut q = p.clone();
+            q.meta.creator = crate::rename::replace_reserved(c.trim()).trim().to_string();
+            q
+        });
+        let name = crate::rename::expand_tokens(base, overridden.as_ref().unwrap_or(p), n, 3);
         // the catalog's own file name is cleaned the same way: a name from a supplied catalog may hold separators
         let clean = |s: &str| -> String { s.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '\0') { '_' } else { c }).collect() };
         let mut name = clean(&name);
         let (stem, ext) = p.file_name.rsplit_once('.').unwrap_or((&p.file_name, ""));
         let ext = clean(ext);
         let ext = ext.as_str();
-        if name.trim().is_empty() {
-            // every token came out empty (no title, no capture time…): keep the original name
+        if name.trim().trim_matches('.').is_empty() {
+            // every token came out empty (no title, no capture time…) or only dots (a creator of
+            // `.`), which would write a hidden file: keep the original name
             name = clean(stem);
         }
         if self.format == ExportFormat::Original {

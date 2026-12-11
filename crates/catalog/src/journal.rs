@@ -69,7 +69,8 @@
 //! | 13 | Lens Blur | `DevelopSettings.lens_blur`, `Mask.adjust.lens_blur` |
 //! | 14 | bursts arranged by hand in Assisted Culling | `Analysis.rank` |
 //! | 15 | per-photo denoiser selection | `DevelopSettings.enhance.denoise_model` |
-//! | 16 | capture-time manual edit | `Photo.captured_manual`, `Op::SetCaptured.manual` |
+//! | 16 | a lens lookup that found nothing isn't repeated at every start (#3767) | `Op::SetLensChecked`, `Photo.lens_checked` |
+//! | 17 | capture-time manual edit | `Photo.captured_manual`, `Op::SetCaptured.manual` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -123,7 +124,7 @@ pub const LOG: &str = "catalog.log";
 const FORMAT: &str = "lightcraft-catalog";
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 16;
+pub const VERSION: u32 = 17;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
@@ -679,9 +680,9 @@ impl Journal {
                 for r in &report.repaired {
                     log::warn!("{SNAPSHOT}: {r}");
                 }
-                // Catalogs created before format v16 didn't track whether capture times were file-derived
+                // Catalogs created before format v17 didn't track whether capture times were file-derived
                 // or manual user edits. Mark snapshot capture times as manual so reloads preserve them.
-                if version < 16 {
+                if version < 17 {
                     catalog.mark_captured_manual_for_upgrade();
                 }
                 (catalog, s.seq, Some(version))

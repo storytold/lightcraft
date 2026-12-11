@@ -89,8 +89,8 @@ pub type Result<T> = std::result::Result<T, CatalogError>;
 /// Maximum History entries kept per photo.
 pub const HISTORY_LIMIT: usize = 200;
 
-/// Pre-v16 `SetCaptured` records lacked the `manual` field and were only emitted for manual user edits.
-const fn default_pre_v16_manual() -> bool {
+/// Pre-v17 `SetCaptured` records lacked the `manual` field and were only emitted for manual user edits.
+const fn default_pre_v17_manual() -> bool {
     true
 }
 
@@ -203,7 +203,7 @@ pub enum Op {
     SetCaptured {
         id: PhotoId,
         captured: Option<String>,
-        #[serde(default = "default_pre_v16_manual")]
+        #[serde(default = "default_pre_v17_manual")]
         manual: bool,
     },
     /// Assisted culling scores.
@@ -249,6 +249,13 @@ pub enum Op {
     SetEmbeddedLens {
         id: PhotoId,
         lens: Option<Box<lightcraft_develop::EmbeddedLens>>,
+    },
+    /// The lens database a lens-profile lookup read a photo's file against and found no profile in (see
+    /// [`Photo::lens_checked`]; empty = none). Bookkeeping: nothing a tally or a render depends on.
+    SetLensChecked {
+        id: PhotoId,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        checked: String,
     },
     /// A raw's as-shot white balance (Kelvin, tint) as its file reads now: what a decode or Reload finds when the
     /// camera's colour matrices give the file a Kelvin scale it was imported without (issue #730). Bookkeeping,
@@ -986,6 +993,7 @@ impl Catalog {
             Op::SetCaptured { .. } => self.changes.now = Aspects::CAPTURED,
             Op::SetFile { .. } | Op::Relink { .. } => self.changes.now = Aspects::FILE,
             Op::SetAnalysis { .. } => self.changes.now = Aspects::ANALYSIS,
+            Op::SetLensChecked { .. } => self.changes.now = Aspects::NONE,
             Op::SetDevelop { .. } | Op::SetVersions { .. } | Op::SetHistory { .. } | Op::PushHistory { .. } | Op::SetHistoryCursor { .. } => {
                 self.changes.now = Aspects::DEVELOP
             }
@@ -1272,6 +1280,10 @@ impl Catalog {
                 let p = self.photo_mut(id)?;
                 Op::SetEmbeddedLens { id, lens: std::mem::replace(&mut p.embedded_lens, lens) }
             }
+            Op::SetLensChecked { id, checked } => {
+                let p = self.photo_mut(id)?;
+                Op::SetLensChecked { id, checked: std::mem::replace(&mut p.lens_checked, checked) }
+            }
             Op::SetAsShotWb { id, wb } => {
                 if wb.is_some_and(|(t, tint)| !(t.is_finite() && tint.is_finite())) {
                     return Err(CatalogError::Invalid("as-shot white balance is not a number".into()));
@@ -1405,7 +1417,7 @@ impl Catalog {
         Ok(c)
     }
 
-    /// Catalogs created before format v16 didn't track whether capture times were file-derived
+    /// Catalogs created before format v17 didn't track whether capture times were file-derived
     /// or manual user edits. Mark existing capture times as manual on upgrade so reloads preserve
     /// their stored values. Local browsed photos are not part of the library and keep their
     /// file-derived provenance.
@@ -1604,6 +1616,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetLocal { .. }
         | Op::SetContent { .. }
         | Op::SetEmbeddedLens { .. }
+        | Op::SetLensChecked { .. }
         | Op::SetAsShotWb { .. }
         | Op::SetRating { .. }
         | Op::SetFlag { .. }

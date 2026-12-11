@@ -158,7 +158,9 @@ fn import_thumbnail_previews_upgrade_for_density_and_stay_bounded_when_scrolling
     review.size(116.0);
     assert_eq!(review.h.app.renderer.textures[&Slot::Import(0)].key, sharp);
     review.size(320.0);
-    // Scrolling a large card retains only the nearby tiles and drops obsolete requests.
+    // Scrolling a large card retains only the nearby tiles and drops obsolete requests, once the
+    // thumbnails scrolled away no longer fit what is kept of them.
+    review.h.app.renderer.import_kept_override = Some(0);
     review.request("ui.hoverWidget", json!({"id": "import:0"}));
     review.request("ui.scroll", json!({"dy": -20000.0}));
     assert!(review.h.settle(T));
@@ -168,6 +170,60 @@ fn import_thumbnail_previews_upgrade_for_density_and_stay_bounded_when_scrolling
     for i in imports {
         assert!(review.h.app.widgets.iter().any(|(w, _)| w == &format!("import:{i}")));
     }
+}
+
+/// Scrolling back to tiles seen before shows their thumbnails again without reading the files again,
+/// also for sources smaller than their bucket (a 64×48 original gives a 64×48 thumbnail).
+#[test]
+fn import_thumbnails_scrolled_back_into_view_are_not_made_again() {
+    for (width, height) in [(1600, 1200), (64, 48)] {
+        scroll_back(Review::with_dimensions(1.0, width, height));
+    }
+}
+
+fn scroll_back(mut review: Review) {
+    let first = review.h.app.renderer.textures[&Slot::Import(0)].key;
+    let shown = |review: &Review| review.h.app.widgets.iter().any(|(w, _)| w == "import:0");
+    review.request("ui.hoverWidget", json!({"id": "import:0"}));
+    review.request("ui.scroll", json!({"dy": -20000.0}));
+    assert!(review.h.settle(T));
+    assert!(!shown(&review), "the first tile scrolled out of view");
+    let built = review.h.app.renderer.import_jobs_built;
+    review.request("ui.scroll", json!({"dy": 20000.0}));
+    assert!(review.h.settle(T));
+    assert!(shown(&review), "the first tile is back in view");
+    assert_eq!(review.h.app.renderer.textures.get(&Slot::Import(0)).map(|t| t.key), Some(first));
+    assert_eq!(review.h.app.renderer.import_jobs_built, built, "no preview is made again for tiles seen before");
+}
+
+/// When only some thumbnails scrolled away fit what is kept, the nearest to the view stay, up to exactly
+/// the budget, and the farther go; the tiles in view don't count against it.
+#[test]
+fn import_thumbnails_scrolled_away_keep_the_nearest_that_fit() {
+    let mut review = Review::new(1.0);
+    let imports = |review: &Review| -> Vec<u32> {
+        let mut v: Vec<u32> = review.h.app.renderer.textures.keys().filter_map(|s| if let Slot::Import(i) = s { Some(*i) } else { None }).collect();
+        v.sort_unstable();
+        v
+    };
+    let shown = |review: &Review, i: u32| review.h.app.widgets.iter().any(|(w, _)| *w == format!("import:{i}"));
+    let seen = imports(&review);
+    assert!(seen.len() > 4, "{seen:?}");
+    let tile = {
+        let t = &review.h.app.renderer.textures[&Slot::Import(0)];
+        t.size[0] * t.size[1] * 4
+    };
+    assert!(seen.iter().all(|i| review.h.app.renderer.textures[&Slot::Import(*i)].size == review.h.app.renderer.textures[&Slot::Import(0)].size));
+    review.h.app.renderer.import_kept_override = Some(3 * tile);
+    review.request("ui.hoverWidget", json!({"id": "import:0"}));
+    review.request("ui.scroll", json!({"dy": -20000.0}));
+    assert!(review.h.settle(T));
+    let now = imports(&review);
+    let (visible, away): (Vec<u32>, Vec<u32>) = now.iter().partition(|i| shown(&review, **i));
+    assert!(!visible.is_empty(), "the tiles in view keep theirs");
+    let nearest: Vec<u32> = seen.iter().copied().filter(|i| !shown(&review, *i)).rev().take(3).collect::<Vec<_>>().into_iter().rev().collect();
+    assert_eq!(away, nearest, "exactly three fit, the nearest to the view; seen {seen:?}, in view {visible:?}");
+    assert!(!now.contains(&0), "the farthest went");
 }
 
 /// A preview smaller than its requested bucket is still built only once while the grid is idle.

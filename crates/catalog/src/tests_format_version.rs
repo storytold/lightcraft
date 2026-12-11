@@ -98,8 +98,8 @@ fn v6_preview_only_photo_loads_unstamped_and_is_upgraded() {
 }
 
 #[test]
-fn pre_v16_libraries_mark_capture_times_manual_on_upgrade() {
-    for old_version in [9, 10, 15] {
+fn pre_v17_libraries_mark_capture_times_manual_on_upgrade() {
+    for old_version in [9, 10, 15, 16] {
         let mut c = Catalog::new();
         let id1 = c.alloc_photo_id();
         let mut p1 = Photo::new(id1, Source::File { path: "/p/1.jpg".into() }, "1.jpg", "JPEG", 100, 100, "2026-01-01");
@@ -129,7 +129,7 @@ fn pre_v16_libraries_mark_capture_times_manual_on_upgrade() {
         assert!(!loaded.photo(id2).unwrap().captured_manual);
         assert!(!loaded.photo(id3).unwrap().captured_manual, "local browsed photo must not be marked manual on upgrade");
 
-        // Reopening the upgraded v16 catalog leaves values unchanged
+        // Reopening the upgraded v17 catalog leaves values unchanged
         let (_, reopened, r2) = Journal::open(Box::new(m)).unwrap();
         assert_eq!(r2.upgraded_from, None);
         assert!(reopened.photo(id1).unwrap().captured_manual);
@@ -158,7 +158,7 @@ fn catalog_repair_clears_spurious_captured_manual_on_local_photos() {
 }
 
 #[test]
-fn v16_library_preserves_captured_manual_values() {
+fn v17_library_preserves_captured_manual_values() {
     let mut c = Catalog::new();
     let id1 = c.alloc_photo_id();
     let mut p1 = Photo::new(id1, Source::File { path: "/p/1.jpg".into() }, "1.jpg", "JPEG", 100, 100, "2026-01-01");
@@ -183,8 +183,8 @@ fn v16_library_preserves_captured_manual_values() {
 }
 
 #[test]
-fn pre_v16_library_replaying_v16_records_after_failed_snapshot_preserves_explicit_manual_values() {
-    for old_version in [9, 15] {
+fn pre_v17_library_replaying_v17_records_after_failed_snapshot_preserves_explicit_manual_values() {
+    for old_version in [9, 15, 16] {
         let mut c = Catalog::new();
         let id1 = c.alloc_photo_id();
         let mut p1 = Photo::new(id1, Source::File { path: "/p/1.jpg".into() }, "1.jpg", "JPEG", 100, 100, "2026-01-01");
@@ -226,8 +226,8 @@ fn pre_v16_library_replaying_v16_records_after_failed_snapshot_preserves_explici
 }
 
 #[test]
-fn pre_v16_set_captured_record_in_log_deserializes_as_manual_true() {
-    for old_version in [9, 15] {
+fn pre_v17_set_captured_record_in_log_deserializes_as_manual_true() {
+    for old_version in [9, 15, 16] {
         let mut c = Catalog::new();
         let id = c.alloc_photo_id();
         let p = Photo::new(id, Source::File { path: "/p/1.jpg".into() }, "1.jpg", "JPEG", 100, 100, "2026-01-01");
@@ -237,7 +237,7 @@ fn pre_v16_set_captured_record_in_log_deserializes_as_manual_true() {
         let m = MemStore::new();
         m.set(SNAPSHOT, format!("{{\"format\":\"lightcraft-catalog\",\"version\":{old_version},\"seq\":1,\"catalog\":{snap}}}\n").into_bytes());
 
-        // Pre-v16 SetCaptured log record (without the "manual" field):
+        // Pre-v17 SetCaptured log record (without the "manual" field):
         let body = format!(r#"{{"op":"setCaptured","id":{},"captured":"2026-01-01T16:00:00"}}"#, id.0);
         let line = format!("{{\"seq\":2,\"crc\":{},\"op\":{body}}}\n", crc32fast::hash(body.as_bytes()));
         m.set(LOG, line.into_bytes());
@@ -245,7 +245,7 @@ fn pre_v16_set_captured_record_in_log_deserializes_as_manual_true() {
         let (_, loaded, r) = Journal::open(Box::new(m)).unwrap();
         assert_eq!(r.upgraded_from, Some(old_version));
         assert_eq!(loaded.photo(id).unwrap().captured.as_deref(), Some("2026-01-01T16:00:00"));
-        assert!(loaded.photo(id).unwrap().captured_manual, "pre-v16 SetCaptured record without manual field must deserialize as manual: true");
+        assert!(loaded.photo(id).unwrap().captured_manual, "pre-v17 SetCaptured record without manual field must deserialize as manual: true");
     }
 }
 
@@ -767,12 +767,14 @@ fn op_variants_are_versioned() {
             Op::SetFolderRecord { .. } => 6,
             Op::SetAsShotWb { .. } => 7,
             Op::SetHistoryCursor { .. } => 8,
+            Op::SetLensChecked { .. } => 16,
         }
     }
-    /// v16: `Photo.captured_manual` and `Op::SetCaptured.manual` (v15: `Enhance.denoise_model`; v14: `Analysis.rank`; v13: Lens Blur; v12: `Catalog.grids` and `SegMask.grid`;
-    /// v11: `EmbeddedLens.source`; v10: `Mask.on_photo`; v9: `Photo.preview_checked` and `Op::SetContent.preview_checked`).
-    const NEWEST_FIELDS: u32 = 16;
-    let newest = since(&Op::SetHistoryCursor { id: PhotoId(1), cursor: None });
+    /// v17: `Photo.captured_manual` and `Op::SetCaptured.manual` (v16: `Photo.lens_checked`; v15: `Enhance.denoise_model`;
+    /// v14: `Analysis.rank`; v13: Lens Blur; v12: `Catalog.grids` and `SegMask.grid`; v11: `EmbeddedLens.source`;
+    /// v10: `Mask.on_photo`; v9: `Photo.preview_checked` and `Op::SetContent.preview_checked`).
+    const NEWEST_FIELDS: u32 = 17;
+    let newest = since(&Op::SetLensChecked { id: PhotoId(1), checked: String::new() });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
 

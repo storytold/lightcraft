@@ -96,6 +96,20 @@ fn a_gpx_with_a_byte_that_isnt_utf8_still_loads() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A load another one replaced stops instead of preparing a track nobody will see.
+#[test]
+fn a_cancelled_preparation_stops() {
+    let dir = temp_dir("cancel");
+    let path = dir.join("walk.gpx");
+    std::fs::write(&path, TWO_TRACKS).unwrap();
+    let path = path.to_string_lossy();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    assert!(crate::tracklog::prepare_file(&path, &cancel).is_ok());
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(crate::tracklog::prepare_file(&path, &cancel).is_err(), "cancelled");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn bad_files_are_refused_and_the_loaded_log_stays() {
     let dir = temp_dir("bad");

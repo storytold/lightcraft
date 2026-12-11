@@ -9,7 +9,9 @@ use std::path::Path;
 pub(crate) const MAX_MEDIA_BYTES: u64 = 8 << 30;
 
 /// `O_NONBLOCK` of the platforms that have a FIFO to wait on (std has no name for it, and libc is a
-/// dev-dependency only); 0 elsewhere, where a FIFO open still waits for a writer.
+/// dev-dependency only); 0 elsewhere, where a FIFO open still waits for a writer. That means unix targets not
+/// listed (for example illumos/Solaris, AIX, and Linux on mips or sparc) get 0, so opening a FIFO that has no
+/// writer still waits there.
 #[cfg(unix)]
 const O_NONBLOCK: i32 = if cfg!(all(
     any(target_os = "linux", target_os = "android"),

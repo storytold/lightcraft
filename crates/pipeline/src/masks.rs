@@ -945,6 +945,58 @@ fn stroke_bounds(bd: &BrushDabs, w: usize, h: usize) -> (usize, usize, usize, us
     (x0, y0, clip(x1.ceil(), w).max(x0), clip(y1.ceil(), h).max(y0))
 }
 
+/// Stamp the dabs in image coordinates into the local alpha plane at `origin`.
+fn stamp_stroke(bd: &BrushDabs, bounds: (usize, usize, usize, usize), origin: (usize, usize), img: &Rgb32f, log_l: &Plane, alpha: &mut Plane) {
+    let (left, top, right, bottom) = bounds;
+    let (width, height) = (right - left, bottom - top);
+    // Cache colour only when the dabs overlap enough to pay for visiting their bounding rectangle.
+    // A long thin diagonal can have a large rectangle but touch few of its pixels.
+    let chroma = (bd.auto && bd.dabs.len() as f64 * bd.r * bd.r > (width * height) as f64)
+        .then(|| Rgb32f::from_fn(width, height, |x, y| chromaticity(img.get(left + x, top + y))));
+    let mut edge = bd.feather_by_stroke.then(|| Plane::new(alpha.width, alpha.height));
+    for (k, d) in bd.dabs.iter().enumerate() {
+        let (r, hard, flow) = bd.dab(k);
+        let refc = bd.auto.then(|| {
+            let j = dab_pixel(*d, img.width, img.height);
+            (log_l.data[j], chromaticity(img.data[j]))
+        });
+        let x0 = ((d.x - r).floor() as usize).max(left);
+        let x1 = ((d.x + r).ceil() as usize).min(right);
+        let y0 = ((d.y - r).floor() as usize).max(top);
+        let y1 = ((d.y + r).ceil() as usize).min(bottom);
+        // Reject the corners cheaply. Leave ties at the circle boundary to the original distance test.
+        let outer2 = r.next_up().powi(2);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let delta = Point::new(x as f64 + 0.5, y as f64 + 0.5) - *d;
+                if delta.dot(delta) > outer2 {
+                    continue;
+                }
+                let dd = delta.len();
+                if dd > r {
+                    continue;
+                }
+                let i = (y - origin.1) * alpha.width + (x - origin.0);
+                let falloff = dab_alpha(dd, r, hard);
+                if let Some(edge) = &mut edge {
+                    feather_dab(&mut alpha.data[i], &mut edge.data[i], falloff, flow);
+                } else {
+                    let sim = refc.map_or(1.0, |(rl, rch)| {
+                        let ch = chroma.as_ref().map_or_else(|| chromaticity(img.get(x, y)), |c| c.get(x - left, y - top));
+                        auto_similarity(log_l.get(x, y), ch, rl, rch)
+                    });
+                    alpha.data[i] = accumulate(alpha.data[i], falloff * sim, flow, bd.density);
+                }
+            }
+        }
+    }
+    if let Some(edge) = edge {
+        for (v, e) in alpha.data.iter_mut().zip(edge.data) {
+            *v = stroke_coverage(*v, e, bd.density);
+        }
+    }
+}
+
 /// Stamp brush strokes into `out` (max-combine; erase strokes subtract). Auto Mask strokes weight
 /// each dab by [`auto_similarity`] to the pixel under its centre and are refined with
 /// [`guided_cross`] on log luminance.
@@ -961,58 +1013,29 @@ fn rasterize_brush(strokes: &[BrushStroke], frame: &Frame, w: usize, h: usize, i
         }
         let bd = brush_dabs_within(s, frame, w, h, room);
         room = room.saturating_sub(bd.dabs.len());
-        let (dens, erase, auto) = (bd.density, bd.erase, bd.auto);
-        let mut stroke_alpha = Plane::new(w, h);
-        // process V16: the Flow build-up goes in `stroke_alpha`, the edge in `edge` (`feather_dab`)
-        // (the edge plane covers only the stroke's bounds: a short stroke on a big render is small)
-        let bounds = stroke_bounds(&bd, w, h);
-        let mut edge = bd.feather_by_stroke.then(|| Plane::new(bounds.2 - bounds.0, bounds.3 - bounds.1));
-        for (k, d) in bd.dabs.iter().enumerate() {
-            let (r, hard, flow) = bd.dab(k);
-            let refc = auto.then(|| {
-                let j = dab_pixel(*d, w, h);
-                (log_l.data[j], chromaticity(img.data[j]))
-            });
-            let (x0, x1) = (((d.x - r).floor().max(0.0)) as usize, ((d.x + r).ceil().max(0.0) as usize).min(w));
-            let (y0, y1) = (((d.y - r).floor().max(0.0)) as usize, ((d.y + r).ceil().max(0.0) as usize).min(h));
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let dd = Point::new(x as f64 + 0.5, y as f64 + 0.5).dist(*d);
-                    if dd > r {
-                        continue;
-                    }
-                    let i = y * w + x;
-                    let sim = refc.map_or(1.0, |(rl, rch)| auto_similarity(log_l.data[i], chromaticity(img.data[i]), rl, rch));
-                    let falloff = dab_alpha(dd, r, hard);
-                    let v = &mut stroke_alpha.data[i];
-                    let ei = y.saturating_sub(bounds.1) * (bounds.2 - bounds.0) + x.saturating_sub(bounds.0);
-                    match edge.as_mut().and_then(|e| e.data.get_mut(ei)) {
-                        Some(e) => feather_dab(v, e, falloff, flow),
-                        // flow accumulates within a stroke up to density
-                        None => *v = accumulate(*v, falloff * sim, flow, dens),
-                    }
-                }
+        let bounds @ (x0, y0, x1, y1) = stroke_bounds(&bd, w, h);
+        if x0 == x1 || y0 == y1 {
+            continue;
+        }
+        let refine = bd.auto.then(|| auto_refine(bd.r));
+        // The guide first averages the samples, then averages the resulting coefficients.
+        // Each average reaches the sum of the three Gaussian box radii along either axis.
+        let margin = refine.map_or(0, |(sigma, _)| 2 * lightcraft_raster::blur::box_radii(sigma).iter().sum::<usize>());
+        let (left, top) = (x0.saturating_sub(margin), y0.saturating_sub(margin));
+        let (right, bottom) = (x1.saturating_add(margin).min(w), y1.saturating_add(margin).min(h));
+        let mut alpha = Plane::new(right - left, bottom - top);
+        stamp_stroke(&bd, bounds, (left, top), img, log_l, &mut alpha);
+        if let Some((sigma, eps)) = refine {
+            let crop = (alpha.width != w || alpha.height != h).then(|| log_l.crop(left, top, alpha.width, alpha.height));
+            let q = guided_cross(crop.as_ref().unwrap_or(log_l), &alpha, sigma, eps);
+            for (v, refined) in alpha.data.iter_mut().zip(q.data) {
+                *v = v.max(refined);
             }
         }
-        if let Some(edge) = &edge {
-            // in place, within the bounds (outside them nothing was painted)
-            let ew = bounds.2 - bounds.0;
-            for y in bounds.1..bounds.3 {
-                for x in bounds.0..bounds.2 {
-                    if let (Some(v), Some(e)) = (stroke_alpha.data.get_mut(y * w + x), edge.data.get((y - bounds.1) * ew + (x - bounds.0))) {
-                        *v = stroke_coverage(*v, *e, dens);
-                    }
-                }
+        for (y, row) in alpha.data.chunks_exact(alpha.width).enumerate() {
+            for (o, &a) in out.row_mut(top + y)[left..right].iter_mut().zip(row) {
+                *o = if bd.erase { *o * (1.0 - a) } else { o.max(a) };
             }
-        }
-        if auto {
-            let (sigma, eps) = auto_refine(bd.r);
-            let q = guided_cross(log_l, &stroke_alpha, sigma, eps);
-            // the refinement fills gaps along edges; it never takes paint away
-            stroke_alpha = stroke_alpha.zip_map(&q, f32::max);
-        }
-        for (o, a) in out.data.iter_mut().zip(&stroke_alpha.data) {
-            *o = if erase { *o * (1.0 - a) } else { o.max(*a) };
         }
     }
 }
