@@ -13,6 +13,7 @@ use serde_json::json;
 /// depends on what the demo happens to carry: one star, three stars, picked with a label, rejected.
 fn harness(view: ViewMode) -> (Harness<'static, LightcraftApp>, Vec<String>) {
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    // a headless host never gains the first-run tour: its modal would disable the cells behind it
     app.headless_host = true;
     let shown: Vec<_> = app.session.visible_cloned().into_iter().take(4).collect();
     assert_eq!(shown.len(), 4, "the demo library has at least four photos");
@@ -26,13 +27,17 @@ fn harness(view: ViewMode) -> (Harness<'static, LightcraftApp>, Vec<String>) {
     app.ui.left_panel = false;
     app.ui.view = view;
     app.ui.right = RightPanel::None;
-    let mut h = Harness::builder().with_size(vec2(1500.0, 950.0)).build_ui_state(
-        |ui, app: &mut LightcraftApp| {
-            app.logic(&ui.ctx().clone());
-            app.ui(ui);
-        },
-        app,
-    );
+    // the framework runtime installs before the first pass, as the app's host does
+    let mut h = Harness::builder()
+        .with_size(vec2(1500.0, 950.0))
+        .with_context_setup(|ctx| LightcraftApp::new(lightcraft_engine::Session::new(), Services::default()).install_framework(ctx))
+        .build_ui_state(
+            |ui, app: &mut LightcraftApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
     h.run_steps(10);
     (h, files)
 }

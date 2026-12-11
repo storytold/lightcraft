@@ -5,7 +5,7 @@
 use egui::accesskit::{Action, Role, Toggled};
 use egui::vec2;
 use egui_kittest::{Harness, kittest::NodeT};
-use lightcraft_engine::Selection;
+use lightcraft_engine::{Selection, SelectionState};
 use lightcraft_ui_egui::{
     LightcraftApp, Services,
     state::{RightPanel, ViewMode},
@@ -13,17 +13,22 @@ use lightcraft_ui_egui::{
 
 fn harness(view: ViewMode) -> Harness<'static, LightcraftApp> {
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    // a headless host never gains the first-run tour: its modal would disable the cells behind it
     app.headless_host = true;
     app.ui.left_panel = false;
     app.ui.view = view;
     app.ui.right = RightPanel::None;
-    let mut h = Harness::builder().with_size(vec2(1500.0, 950.0)).build_ui_state(
-        |ui, app: &mut LightcraftApp| {
-            app.logic(&ui.ctx().clone());
-            app.ui(ui);
-        },
-        app,
-    );
+    // the framework runtime routes AccessKit actions; it installs before the first pass, as the app's host does
+    let mut h = Harness::builder()
+        .with_size(vec2(1500.0, 950.0))
+        .with_context_setup(|ctx| LightcraftApp::new(lightcraft_engine::Session::new(), Services::default()).install_framework(ctx))
+        .build_ui_state(
+            |ui, app: &mut LightcraftApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
     h.run_steps(10);
     h
 }
@@ -45,6 +50,24 @@ fn cell(h: &Harness<'_, LightcraftApp>, file: &str) -> Option<(Role, Option<bool
         .collect();
     assert!(found.len() <= 1, "one cell is named for {file}: {found:?}");
     found.pop()
+}
+
+/// A screen reader's click on the cell named `file` (VoiceOver's "press": AccessKit's `Click`), then the frames
+/// that handle it.
+fn click_cell(h: &mut Harness<'_, LightcraftApp>, file: &str) {
+    let follows = format!("{file}, ");
+    {
+        let root = h.root();
+        let node = root
+            .children_recursive()
+            .find(|n| {
+                let a = n.accesskit_node();
+                a.role() == Role::ListItem && a.label().is_some_and(|l| l == file || l.starts_with(&follows))
+            })
+            .unwrap_or_else(|| panic!("a cell is named for {file}"));
+        node.click_accesskit();
+    }
+    h.run_steps(5);
 }
 
 fn two_photos(h: &mut Harness<'_, LightcraftApp>) -> (lightcraft_catalog::PhotoId, String, String) {
@@ -71,10 +94,12 @@ fn assert_selectable_cells(view: ViewMode) {
     assert_eq!(toggled, None);
     assert!(clickable, "{second_name} takes a click");
 
-    // a selection change reaches the tree
+    // a screen reader's click selects the photo, as a pointer click does, and the change reaches the tree
     let second = h.state_mut().session.visible_cloned().get(1).copied().expect("a second photo");
-    h.state_mut().session.selection = Selection::single(second);
-    h.run_steps(5);
+    click_cell(&mut h, &second_name);
+    let selection = &h.state().session.selection;
+    assert_ne!(selection.state_of(second), SelectionState::NotSelected, "{second_name} is selected by its accessibility click");
+    assert_eq!(selection.state_of(first), SelectionState::NotSelected, "{first_name} is no longer selected");
     assert_eq!(cell(&h, &first_name).map(|c| c.1), Some(Some(false)), "{first_name} is deselected");
     assert_eq!(cell(&h, &second_name).map(|c| c.1), Some(Some(true)), "{second_name} is selected");
 }
