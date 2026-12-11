@@ -41,6 +41,21 @@ use crate::{EngineError, LibrarySource, Result, Selection, Session};
 /// Library directory name inside the user's Pictures folder.
 pub const DEFAULT_NAME: &str = "LightCraft Library";
 
+/// Whether `name` is one of a library folder's own files (`catalog.snap`, `catalog.log`, `catalog.lock`,
+/// `presets.json`, `view.json`, `prefs.json`), in any letter case.
+pub fn is_own_file(name: &str) -> bool {
+    [
+        lightcraft_catalog::journal::SNAPSHOT,
+        lightcraft_catalog::journal::LOG,
+        lightcraft_catalog::lock::LOCK,
+        "presets.json",
+        "view.json",
+        "prefs.json",
+    ]
+    .iter()
+    .any(|own| name.eq_ignore_ascii_case(own))
+}
+
 /// The folders LightCraft keeps its own files in, directly inside a library's folder: the
 /// thumbnail cache, photos copied into the library, smart previews, camera and LUT profiles,
 /// Lightroom catalog archives and denoised results. A folder walk (import, Synchronize Folder,
@@ -48,17 +63,14 @@ pub const DEFAULT_NAME: &str = "LightCraft Library";
 pub const DATA_FOLDERS: &[&str] = &["thumbs", "Originals", "Smart Previews", "Profiles", "Interop", crate::denoise::DIR];
 
 /// The library folder `path` names. A library is a folder; naming one of its own files
-/// (`catalog.snap`, `catalog.log`, `catalog.lock`) means the folder that holds it. Any other
+/// ([`is_own_file`]) means the folder that holds it. Any other
 /// existing file is an error that says so, instead of the OS's "File exists" from creating the
 /// folder.
 pub fn resolve_dir(path: &Path) -> Result<PathBuf> {
     if !path.is_file() {
         return Ok(path.to_path_buf());
     }
-    let own = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| [lightcraft_catalog::journal::SNAPSHOT, lightcraft_catalog::journal::LOG, lightcraft_catalog::lock::LOCK].contains(&n));
+    let own = path.file_name().and_then(|n| n.to_str()).is_some_and(is_own_file);
     if !own {
         return Err(EngineError::Other(format!("{} is a file; a library is a folder", path.display())));
     }
@@ -68,9 +80,30 @@ pub fn resolve_dir(path: &Path) -> Result<PathBuf> {
     })
 }
 
+/// Whether `path` names one of a library's settings files (`presets.json`, `view.json`,
+/// `prefs.json`), in any letter case. Such a path only names a library when the folder that
+/// holds it already is one.
+fn is_settings_file(path: &Path) -> bool {
+    path.is_file()
+        && path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+            let name = name.to_ascii_lowercase();
+            name == "presets.json" || name == "view.json" || name == "prefs.json"
+        })
+}
+
 /// Whether `dir` already holds a library (its catalog files).
 pub fn is_library(dir: &Path) -> bool {
     dir.join(lightcraft_catalog::journal::SNAPSHOT).is_file() || dir.join(lightcraft_catalog::journal::LOG).is_file()
+}
+
+/// Whether `path` names one of a library's catalog files (`catalog.snap`, `catalog.log`, `catalog.lock`),
+/// in any letter case. Such a path only names a library when the folder that holds it already is one.
+fn is_catalog_file(path: &Path) -> bool {
+    path.is_file()
+        && path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+            let name = name.to_ascii_lowercase();
+            name == lightcraft_catalog::journal::SNAPSHOT || name == lightcraft_catalog::journal::LOG || name == lightcraft_catalog::lock::LOCK
+        })
 }
 
 /// [`is_library`] that tells "no library there" from "can't tell": `Ok(false)` only when the
@@ -402,6 +435,10 @@ struct PrefsFile {
     /// that isn't a photo id is skipped, never taking the other preferences with it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     gps_owned: Vec<serde_json::Value>,
+    /// Photos whose capture time was edited in LightCraft ([`Session::captured_edited`]), as
+    /// `gps_owned` is for the position. Read leniently, too.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    captured_owned: Vec<serde_json::Value>,
 }
 
 fn presets_json(s: &Session) -> String {
@@ -716,11 +753,20 @@ impl Session {
     /// Nothing is created; a library folder that exists gets its lock taken and released again.
     /// Opening can still fail afterwards (a damaged catalog, a disk going away).
     pub fn check_library(&self, dir: impl AsRef<Path>) -> Result<PathBuf> {
-        let dir = dir.as_ref().to_path_buf();
-        if let Some(place) = crate::lightroom_folder::lightroom_catalog_at(&dir) {
-            return Err(EngineError::LightroomCatalog { path: dir, catalog: place.catalog });
+        let input = dir.as_ref().to_path_buf();
+        if let Some(place) = crate::lightroom_folder::lightroom_catalog_at(&input) {
+            return Err(EngineError::LightroomCatalog { path: input.clone(), catalog: place.catalog });
         }
-        let dir = resolve_dir(&dir)?;
+        let dir = resolve_dir(&input)?;
+        if let Some(place) = crate::lightroom_folder::lightroom_catalog_at(&dir) {
+            return Err(EngineError::LightroomCatalog { path: dir.clone(), catalog: place.catalog });
+        }
+        if is_settings_file(&input) && !is_library(&dir) {
+            return Err(EngineError::Other(format!("{} is not a LightCraft library", dir.display())));
+        }
+        if is_catalog_file(&input) && !is_library(&dir) {
+            return Err(EngineError::Other(format!("{} is not a LightCraft library", dir.display())));
+        }
         if !dir.exists() {
             return Ok(dir);
         }
@@ -754,9 +800,19 @@ impl Session {
     /// created ([`crate::lightroom_folder`]); a LightCraft library always opens, whatever else
     /// its folder holds.
     pub fn open_library(&mut self, dir: impl AsRef<Path>, seed_demo: bool) -> Result<&LoadReport> {
-        let dir = dir.as_ref().to_path_buf();
+        let input = dir.as_ref().to_path_buf();
+        if let Some(place) = crate::lightroom_folder::lightroom_catalog_at(&input) {
+            return Err(EngineError::LightroomCatalog { path: input.clone(), catalog: place.catalog });
+        }
+        let dir = resolve_dir(&input)?;
         if let Some(place) = crate::lightroom_folder::lightroom_catalog_at(&dir) {
-            return Err(EngineError::LightroomCatalog { path: dir, catalog: place.catalog });
+            return Err(EngineError::LightroomCatalog { path: dir.clone(), catalog: place.catalog });
+        }
+        if is_settings_file(&input) && !is_library(&dir) {
+            return Err(EngineError::Other(format!("{} is not a LightCraft library", dir.display())));
+        }
+        if is_catalog_file(&input) && !is_library(&dir) {
+            return Err(EngineError::Other(format!("{} is not a LightCraft library", dir.display())));
         }
         let dir = resolve_dir(&dir)?;
         let catalog = FsStore::open(&dir).map_err(|e| EngineError::Other(format!("can't open library {}: {e}", dir.display())))?;
@@ -867,6 +923,8 @@ impl Session {
         // photo ids are per library: positions set in the last one say nothing about this one's
         self.gps_edited.clear();
         self.gps_unconfirmed.clear();
+        self.captured_edited.clear();
+        self.captured_unconfirmed.clear();
         // nor do counts of edits to the last one's detector-made regions
         self.detector_region_edits.clear();
         // a saved scan recorded its counts against those edits (and names the last library's
@@ -920,13 +978,11 @@ impl Session {
         self.hold_view = prefs.hold_view;
         self.load_locations(files.as_mut(), &mut settings, prefs.saved_locations);
         // (only ids of this library's photos: the file may be older than the catalog)
-        self.gps_edited = prefs
-            .gps_owned
-            .iter()
-            .filter_map(serde_json::Value::as_u64)
-            .map(lightcraft_catalog::PhotoId)
-            .filter(|id| self.catalog.photo(*id).is_some())
-            .collect();
+        let owned = |ids: &[serde_json::Value]| {
+            ids.iter().filter_map(serde_json::Value::as_u64).map(lightcraft_catalog::PhotoId).filter(|id| self.catalog.photo(*id).is_some()).collect()
+        };
+        self.gps_edited = owned(&prefs.gps_owned);
+        self.captured_edited = owned(&prefs.captured_owned);
         if let Some(notice) = self.map.load_source(prefs.map_source) {
             settings.warnings.push(notice);
         }
@@ -1204,7 +1260,8 @@ impl Session {
         let backing_off = self.library.as_ref().and_then(|l| l.retry_at).is_some_and(|t| web_time::Instant::now() < t);
         let presets_unsaved =
             self.library.as_ref().is_some_and(|l| l.presets_error.is_some() || l.prefs_error.is_some() || l.locations_error.is_some())
-                || !self.gps_unconfirmed.is_empty();
+                || !self.gps_unconfirmed.is_empty()
+                || !self.captured_unconfirmed.is_empty();
         // records the log's thread can't write: a snapshot (a fresh file holding everything) is due
         let log_held = self.library.as_ref().is_some_and(|l| l.log_held.is_some());
         if self.library.is_some() && (!self.pending_log.is_empty() || presets_unsaved || log_held) && !backing_off {
@@ -1300,8 +1357,9 @@ impl Session {
         };
         // ownership not confirmed yet: the closing snapshot holds its changes now, so it is written
         // (or the close fails below with what's left unsaved)
-        if result.is_ok() && !self.gps_unconfirmed.is_empty() {
+        if result.is_ok() && !(self.gps_unconfirmed.is_empty() && self.captured_unconfirmed.is_empty()) {
             self.gps_unconfirmed.clear();
+            self.captured_unconfirmed.clear();
             if let Err(e) = self.save_prefs() {
                 log::error!("library: {e}");
             }
@@ -1374,10 +1432,22 @@ impl Session {
         }
     }
 
-    /// Ownership of GPS changes now in the log: confirmed when nothing is queued and the log is on
-    /// disk. Returns whether some was (prefs.json is due).
+    /// After Edit Capture Time changed the capture time of `ids` (once its commit landed): they
+    /// become LightCraft's for their sidecar capture time ([`Session::captured_edited`]), confirmed
+    /// as [`Session::own_gps`]'s are.
+    pub(crate) fn own_captured(&mut self, ids: impl IntoIterator<Item = lightcraft_catalog::PhotoId>) {
+        let open = self.library.is_some();
+        for id in ids {
+            if self.captured_edited.insert(id) && open {
+                self.captured_unconfirmed.insert(id);
+            }
+        }
+    }
+
+    /// Ownership of GPS and capture-time changes now in the log: confirmed when nothing is queued
+    /// and the log is on disk. Returns whether some was (prefs.json is due).
     fn confirm_gps_ownership(&mut self) -> bool {
-        if self.gps_unconfirmed.is_empty() || !self.pending_log.is_empty() {
+        if (self.gps_unconfirmed.is_empty() && self.captured_unconfirmed.is_empty()) || !self.pending_log.is_empty() {
             return false;
         }
         if let Err(e) = self.flush_log() {
@@ -1388,6 +1458,7 @@ impl Session {
             return false;
         }
         self.gps_unconfirmed.clear();
+        self.captured_unconfirmed.clear();
         true
     }
 
@@ -1468,6 +1539,17 @@ impl Session {
                     .gps_edited
                     .iter()
                     .filter(|id| self.catalog.photo(**id).is_some() && !self.gps_unconfirmed.contains(id))
+                    .map(|id| id.0)
+                    .collect();
+                ids.sort_unstable();
+                ids.into_iter().map(serde_json::Value::from).collect()
+            },
+            captured_owned: {
+                // as gps_owned: only confirmed ownership
+                let mut ids: Vec<u64> = self
+                    .captured_edited
+                    .iter()
+                    .filter(|id| self.catalog.photo(**id).is_some() && !self.captured_unconfirmed.contains(id))
                     .map(|id| id.0)
                     .collect();
                 ids.sort_unstable();
@@ -1616,6 +1698,44 @@ mod resolve_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A library's settings files (`presets.json`, `view.json`, `prefs.json`) name the folder that
+    /// holds them, like its catalog files do.
+    #[test]
+    fn a_library_settings_file_opens_its_folder() {
+        let dir = std::env::temp_dir().join(format!("lc-resolve-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["presets.json", "view.json", "prefs.json", "PREFS.JSON"] {
+            let file = dir.join(name);
+            std::fs::write(&file, b"{}").unwrap();
+            assert_eq!(resolve_dir(&file).ok(), Some(dir.clone()), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Opening a library session with a settings file path (`presets.json`, `view.json`, `prefs.json`)
+    /// opens the library folder that holds them, the same as opening its catalog files do.
+    #[test]
+    fn opening_a_library_via_a_settings_file_opens_the_library_folder() {
+        let dir = std::env::temp_dir().join(format!("lc-open-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::new().with_fs();
+        s.open_library(&dir, false).unwrap();
+        s.close_library().unwrap();
+        drop(s);
+        assert!(is_library(&dir));
+        for name in ["presets.json", "view.json", "prefs.json", "PREFS.JSON"] {
+            std::fs::write(dir.join(name), b"{}").unwrap();
+            let mut s = Session::new().with_fs();
+            s.open_library(dir.join(name), false).unwrap();
+            assert_eq!(s.library.as_ref().map(|l| l.dir.clone()), Some(dir.clone()), "{name}");
+            s.close_library().unwrap();
+            drop(s);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A host that ends the process without destructors releases the lock by hand: the owner note
     /// goes and another opener is let in, while the session keeps its library.
     #[test]
@@ -1661,6 +1781,19 @@ mod resolve_tests {
         assert!(matches!(s.check_library(dir.join("Cat.lrcat")), Err(EngineError::LightroomCatalog { .. })));
         assert!(s.library.as_ref().is_some_and(|l| l.dir == a));
         drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_standalone_settings_file_is_not_opened_as_a_library() {
+        let dir = std::env::temp_dir().join(format!("lc-standalone-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("prefs.json");
+        std::fs::write(&file, b"{}").unwrap();
+        let mut s = Session::new().with_fs();
+        let res = s.open_library(&file, false);
+        assert!(res.is_err(), "a standalone settings file must not be adopted as a library: {res:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

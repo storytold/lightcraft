@@ -16,17 +16,99 @@ pub use settings::{
 };
 pub use view::{
     BRIEF_INFO_SECS, BeforeAfter, BriefInfo, CLICK_ZOOMS, CropOverlay, FOCUS_KEYWORDS_PASSES, InfoOverlay, KeywordingView, LEFT_WIDTH, LayoutImage,
-    LightsOut, LoupeInfo, LoupeInfoField, MIN_PHOTO_WIDTH, PanelWidth, RIGHT_WIDTH, RightPanel, THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP,
-    ToolOverlay, ViewMode, Zoom,
+    LightsOut, LoupeInfo, LoupeInfoField, MAX_ZOOM, MIN_PHOTO_WIDTH, PanelWidth, RIGHT_WIDTH, RightPanel, THUMB_SIZE_MAX, THUMB_SIZE_MIN,
+    THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom,
 };
 
-/// A scope the Edit panel can show under its histogram ([`crate::panels::scopes`]). One is shown at
-/// a time; a waveform and an RGB parade are meant to join the vectorscope here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// A scope the Edit panel can show under its histogram ([`crate::panels::scopes`]). Several can be on at
+/// once ([`ScopeStack`]); an RGB parade is meant to join the vectorscope and the waveform here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Scope {
     /// Chroma on the BT.709 Cb/Cr plane, with the skin tone range.
     Vectorscope,
+    /// Luma against position across the photo.
+    Waveform,
+}
+
+/// Which scopes are on under the histogram, in the order they were turned on, and which of them is in front
+/// (drawn under the tab strip, and the only one measured). This is where scopes live, apart from how they
+/// draw ([`VectorscopeSettings`], [`WaveformSettings`]), so a later placement (a floating or docked scope)
+/// can be added here without a new save format. Never holds a scope twice, and `front` is always one of `on`
+/// (also after a hand-edited settings file is read).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "RawScopeStack", rename_all = "camelCase")]
+pub struct ScopeStack {
+    on: Vec<Scope>,
+    front: Option<Scope>,
+}
+
+/// What a settings file says of a [`ScopeStack`], before it is made consistent.
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawScopeStack {
+    on: Vec<Scope>,
+    front: Option<Scope>,
+}
+
+impl From<RawScopeStack> for ScopeStack {
+    fn from(raw: RawScopeStack) -> Self {
+        let mut on: Vec<Scope> = Vec::new();
+        for s in raw.on {
+            if !on.contains(&s) {
+                on.push(s);
+            }
+        }
+        // (a front that is not on, or none among scopes that are, falls to the last one turned on)
+        let front = raw.front.filter(|f| on.contains(f)).or_else(|| on.last().copied());
+        ScopeStack { on, front }
+    }
+}
+
+impl ScopeStack {
+    /// The scopes that are on, in the order they were turned on.
+    pub fn on(&self) -> &[Scope] {
+        &self.on
+    }
+
+    /// The scope in front, if any is on.
+    pub fn front(&self) -> Option<Scope> {
+        self.front
+    }
+
+    pub fn is_on(&self, scope: Scope) -> bool {
+        self.on.contains(&scope)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.on.is_empty()
+    }
+
+    /// Turn `scope` on (after the others, if it was off) and bring it to the front.
+    pub fn show(&mut self, scope: Scope) {
+        if !self.is_on(scope) {
+            self.on.push(scope);
+        }
+        self.front = Some(scope);
+    }
+
+    /// Turn `scope` off. When it was in front, the next one in order comes forward, else the previous one.
+    pub fn hide(&mut self, scope: Scope) {
+        let Some(at) = self.on.iter().position(|s| *s == scope) else { return };
+        self.on.remove(at);
+        if self.front == Some(scope) {
+            self.front = self.on.get(at).or_else(|| at.checked_sub(1).and_then(|p| self.on.get(p))).copied();
+        }
+    }
+
+    /// Bring `scope` to the front; false, and no change, when it is off.
+    pub fn bring_to_front(&mut self, scope: Scope) -> bool {
+        let on = self.is_on(scope);
+        if on {
+            self.front = Some(scope);
+        }
+        on
+    }
 }
 
 /// How the vectorscope draws (its settings menu, `view.vectorscope`).
@@ -70,6 +152,36 @@ impl Default for VectorscopeSettings {
             extents: false,
             brightness: TraceBrightness::Normal,
         }
+    }
+}
+
+/// How the waveform draws (its settings menu, `view.waveform`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WaveformSettings {
+    /// The points in the colours of their pixels; off, in the theme's text colour.
+    pub color: bool,
+    /// Lines at 0, 25, 50, 75 and 100 %, labelled 0, 50 and 100.
+    pub graticule: bool,
+    /// Marks above the columns that hold pure white and below those that hold pure black.
+    pub clipping: bool,
+    /// How brightly the points are drawn ([`WaveformSettings::GAINS`]); the photo is unchanged.
+    pub gain: f32,
+}
+
+impl WaveformSettings {
+    /// The gains on offer: a quarter, half, 1, 2 and 4 times.
+    pub const GAINS: [f32; 5] = [0.25, 0.5, 1.0, 2.0, 4.0];
+
+    /// The gain, 1 for a value that is none of [`Self::GAINS`] (a hand-edited settings file).
+    pub fn gain_factor(&self) -> f32 {
+        if Self::GAINS.contains(&self.gain) { self.gain } else { 1.0 }
+    }
+}
+
+impl Default for WaveformSettings {
+    fn default() -> Self {
+        WaveformSettings { color: true, graticule: true, clipping: true, gain: 1.0 }
     }
 }
 
@@ -152,6 +264,24 @@ pub struct UiState {
     /// (`crate::frame_rate`). A debugging aid, never saved; `LIGHTCRAFT_FPS=1` starts with it on.
     #[serde(skip)]
     pub frame_rate: bool,
+    /// The Lightroom-style crop display offset (screen points), derived each frame from
+    /// `crop_pan_norm` through the photo's current display, so it follows zoom and flips.
+    #[serde(skip)]
+    pub crop_pan: egui::Vec2,
+    /// The pan in normalized photo coordinates: the applied rect's movement since the pan began.
+    /// It survives the release so the photo keeps sitting where the pan left it while the tool
+    /// stays open; the tool closing, another photo, or the rect changing outside a crop gesture
+    /// (undo, Reset, a command) clears it.
+    #[serde(skip)]
+    pub crop_pan_norm: [f64; 2],
+    /// The crop rect the surviving pan was last valid for.
+    #[serde(skip)]
+    pub crop_pan_rect: Option<lightcraft_geom::Rect>,
+    /// Which photo the surviving pan (see `crop_pan`) belongs to, as the library's generation and
+    /// the photo's id (ids are per catalog): it is cleared when either changes, so the next photo
+    /// is not drawn with the previous one's offset.
+    #[serde(skip)]
+    pub crop_pan_photo: Option<(u64, u64)>,
     pub view: ViewMode,
     pub left_panel: bool,
     pub right: RightPanel,
@@ -216,9 +346,15 @@ pub struct UiState {
     /// opened painted after the update (#3888). The control channel still reads and sets them.
     pub show_clipping: bool,
     pub histogram: bool,
-    /// The scope shown under the histogram in the Edit panel, if any (Window ▸ Vectorscope).
-    pub scope: Option<Scope>,
+    /// The scopes on under the histogram in the Edit panel, and the one in front (Window ▸ Vectorscope,
+    /// Waveform); with two or more on they are tabs.
+    pub scopes: ScopeStack,
+    /// Legacy: the one scope an older settings file saved. Only read: [`UiState::sanitized`] turns it on and in
+    /// front in `scopes` when it loads, and it is never written.
+    #[serde(rename = "scope", skip_serializing)]
+    pub legacy_scope: Option<Scope>,
     pub vectorscope: VectorscopeSettings,
+    pub waveform: WaveformSettings,
     /// The strip under the histogram with the values of the pixel under the pointer (Window ▸
     /// Pixel Values), and how it writes them.
     pub pixel_values: bool,
@@ -417,7 +553,7 @@ pub struct UiState {
     /// the photo that applies to: not an edit, and forgotten on moving to another photo or quitting.
     #[serde(skip)]
     pub grading_hidden: Option<(lightcraft_catalog::PhotoId, [bool; 3])>,
-    /// Active on-canvas tool: "", "brush", "linear", "radial", "wbPicker", "straighten", "remove",
+    /// Active on-canvas tool: "", "brush", "linear", "radial", "wbPicker", "mixerPicker", "straighten", "remove",
     /// "lensBlurFocus" / "lensBlurBlur" (Lens Blur Brush Refinement, in the Edit panel).
     pub tool: String,
     /// Guided Upright: the selected guide (photo id + index) while the tool is open. A Delete /
@@ -492,6 +628,9 @@ pub struct UiState {
     /// The keyword picked in the Keyword List (− deletes it, Edit edits it).
     #[serde(skip)]
     pub keyword_list_selected: Option<String>,
+    /// A keyword the Keyword List scrolls to next frame (`ui.revealWidget`), once.
+    #[serde(skip)]
+    pub keyword_list_reveal: Option<String>,
     /// A keyword being dragged in the Keyword List (onto another to nest it).
     #[serde(skip)]
     pub dragging_keyword: Option<String>,
@@ -679,6 +818,10 @@ impl Default for UiState {
             language: crate::i18n::default_language(),
             unsaved_seen: false,
             frame_rate: std::env::var("LIGHTCRAFT_FPS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes")),
+            crop_pan: egui::Vec2::ZERO,
+            crop_pan_norm: [0.0; 2],
+            crop_pan_rect: None,
+            crop_pan_photo: None,
             luminance_map_restore: None,
             view: ViewMode::Detail,
             left_panel: false,
@@ -706,8 +849,10 @@ impl Default for UiState {
             single_panel: false,
             show_clipping: false,
             histogram: true,
-            scope: None,
+            scopes: ScopeStack::default(),
+            legacy_scope: None,
             vectorscope: VectorscopeSettings::default(),
+            waveform: WaveformSettings::default(),
             pixel_values: true,
             pixel_format: PixelFormat::default(),
             soft_proof: false,
@@ -810,6 +955,7 @@ impl Default for UiState {
             folded_sections: Vec::new(),
             keyword_list_open: Vec::new(),
             keyword_list_selected: None,
+            keyword_list_reveal: None,
             dragging_keyword: None,
             info_overlay: InfoOverlay::Off,
             brief_info: BriefInfo::default(),
@@ -944,6 +1090,23 @@ impl UiState {
             self.open_flyouts.push(id.to_string());
         }
     }
+    /// `ui.set`'s older `scope` key (what scripts from before several scopes send), given in the params `p`: the scope it
+    /// names is the only one on and in front, `null` turns every scope off. Giving it with `scopes` is an error.
+    pub(crate) fn fold_legacy_scope_key(&mut self, p: &serde_json::Value) -> Result<(), String> {
+        let legacy = self.legacy_scope.take();
+        if p.get("scope").is_none() {
+            return Ok(());
+        }
+        if p.get("scopes").is_some() {
+            return Err("ui.set: give `scopes` or the older `scope`, not both".to_string());
+        }
+        self.scopes = ScopeStack::default();
+        if let Some(scope) = legacy {
+            self.scopes.show(scope);
+        }
+        Ok(())
+    }
+
     /// Clamp values restored from disk.
     pub fn sanitized(mut self) -> Self {
         self.thumb_size = self.thumb_size.clamp(THUMB_SIZE_MIN, THUMB_SIZE_MAX);
@@ -957,6 +1120,12 @@ impl UiState {
         self.dialog = None;
         self.fullscreen = false;
         self.show_clipping = false;
+        // (a settings file from before several scopes could be on: its one scope is on, and in front)
+        if let Some(legacy) = self.legacy_scope.take()
+            && self.scopes.is_empty()
+        {
+            self.scopes.show(legacy);
+        }
         if !crate::state::PREVIEW_LIMITS.contains(&self.settings.preview_limit) {
             self.settings.preview_limit = AppSettings::default().preview_limit;
         }
@@ -1094,5 +1263,40 @@ mod tests {
         assert!(h.app.ui.show_clipping, "a ui.set of another field keeps the warnings on");
         h.request("ui.set", json!({"showClipping": false}), t);
         assert!(!h.app.ui.show_clipping);
+    }
+}
+
+#[cfg(test)]
+mod scope_stack_tests {
+    use super::{Scope, ScopeStack};
+
+    /// Hiding the front scope brings the next one in order forward, else the previous; hiding another leaves it.
+    #[test]
+    fn hiding_the_front_picks_the_next_then_the_previous() {
+        let mut s = ScopeStack::default();
+        s.show(Scope::Vectorscope);
+        s.show(Scope::Waveform);
+        assert_eq!(s.front(), Some(Scope::Waveform), "the one shown last is in front");
+        s.hide(Scope::Waveform);
+        assert_eq!((s.front(), s.on()), (Some(Scope::Vectorscope), &[Scope::Vectorscope][..]), "no next: the previous");
+        s.show(Scope::Waveform);
+        assert!(s.bring_to_front(Scope::Vectorscope));
+        s.hide(Scope::Waveform);
+        assert_eq!(s.front(), Some(Scope::Vectorscope), "hiding another leaves the front");
+        s.hide(Scope::Vectorscope);
+        assert!(s.is_empty() && s.front().is_none());
+        assert!(!s.bring_to_front(Scope::Waveform), "off: refused");
+        assert!(s.front().is_none());
+    }
+
+    /// A hand-edited file cannot break the invariants.
+    #[test]
+    fn a_hand_edited_stack_is_made_consistent() {
+        let s: ScopeStack = serde_json::from_str(r#"{"on":["waveform","waveform","vectorscope"],"front":"waveform"}"#).unwrap();
+        assert_eq!(s.on(), &[Scope::Waveform, Scope::Vectorscope]);
+        let s: ScopeStack = serde_json::from_str(r#"{"on":[],"front":"waveform"}"#).unwrap();
+        assert!(s.is_empty() && s.front().is_none(), "a front that is not on");
+        let s: ScopeStack = serde_json::from_str(r#"{"on":["vectorscope"]}"#).unwrap();
+        assert_eq!(s.front(), Some(Scope::Vectorscope), "some scope is in front when any is on");
     }
 }
