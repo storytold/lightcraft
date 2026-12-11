@@ -68,7 +68,8 @@ const READS_FILE: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRE
 const READS_META: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::META);
 
 /// The keyword tree: the keywords photos carry, and the keyword list's own.
-const READS_KEYWORDS: lightcraft_catalog::Aspects = READS_META.with(lightcraft_catalog::Aspects::KEYWORD_LIST);
+const READS_KEYWORDS: lightcraft_catalog::Aspects =
+    lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::KEYWORDS).with(lightcraft_catalog::Aspects::KEYWORD_LIST);
 
 const READS_PEOPLE: lightcraft_catalog::Aspects = READS_META.with(lightcraft_catalog::Aspects::ANALYSIS);
 
@@ -543,6 +544,27 @@ mod cache_tests {
 
     fn counted(c: &mut super::Caches, cat: &Catalog, now: &str) -> Counts {
         counted_in(c, cat, 0, now)
+    }
+
+    /// The sidebar asks for the keyword tree every frame: metadata set without touching the keywords
+    /// (the face scan adds a region to photo after photo) keeps the tree; a keyword change builds it
+    /// anew (#5465).
+    #[test]
+    fn the_keyword_tree_is_kept_until_a_keyword_changes() {
+        let mut cat = Catalog::default();
+        let mut c = super::Caches::default();
+        cat.apply(photo(1, "2026-09-30T11:00:00", 0)).unwrap();
+        let tagged = lightcraft_catalog::Meta { keywords: vec!["travel|Rome".into()], ..Default::default() };
+        cat.apply(Op::SetMeta { id: PhotoId(1), meta: Box::new(tagged.clone()) }).unwrap();
+        let tree = c.keyword_tree(&cat);
+        let titled = lightcraft_catalog::Meta { title: "Forum".into(), ..tagged };
+        cat.apply(Op::SetMeta { id: PhotoId(1), meta: Box::new(titled.clone()) }).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&tree, &c.keyword_tree(&cat)), "the same tree");
+        let renamed = lightcraft_catalog::Meta { keywords: vec!["travel|Roma".into()], ..titled };
+        cat.apply(Op::SetMeta { id: PhotoId(1), meta: Box::new(renamed) }).unwrap();
+        let after = c.keyword_tree(&cat);
+        assert!(!std::sync::Arc::ptr_eq(&tree, &after), "a new tree");
+        assert!(after[0].children.iter().any(|k| k.name == "Roma"), "{after:?}");
     }
 
     /// Smart-album counts: unchanged frames reuse them; metadata and rule changes and (for
