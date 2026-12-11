@@ -247,6 +247,14 @@ impl Overlay {
         matches!(self, Overlay::ClipShadows | Overlay::ClipHighlights | Overlay::ClipWarnings)
     }
 
+    /// Whether the overlay reads the render's colours as sRGB values, so a render for a display profile
+    /// is made in sRGB (histogram-like), the overlay drawn, and the result then converted for the
+    /// display: the clipping views test sRGB values, and the Colour Mixer range classifies hues through
+    /// the sRGB matrix.
+    pub fn works_in_srgb(self) -> bool {
+        self.is_clipping() || matches!(self, Overlay::MixerBand { .. })
+    }
+
     /// Whether the overlay draws from the render's detail planes ([`sharpen_plane`]).
     pub fn reads_detail(self) -> bool {
         matches!(self, Overlay::SharpenDetail | Overlay::SharpenMask)
@@ -529,8 +537,8 @@ fn point_color_range(img: &mut Rgba8, k: &PointK) {
 /// its hue to band `band` ([`band_weights`]) and turns grey as that weight falls to 0. For Hue and
 /// Luminance the weight also carries the mixer's chroma ramp (a pale colour moves less); `sat` leaves
 /// it out, as the mixer's Saturation does. Like the Point Color range it reads the finished 8-bit
-/// render, not the mixer's own stage, so it is exact on an unedited look and approximate on a strongly
-/// graded one.
+/// render (in sRGB, also for a display profile: [`Overlay::works_in_srgb`]), not the mixer's own stage,
+/// so it is exact on an unedited look and approximate on a strongly graded one.
 fn mixer_band_range(img: &mut Rgba8, band: u8, sat: bool) {
     let band = band as usize;
     if band >= 8 {
@@ -884,6 +892,9 @@ mod tests {
             assert_eq!(all.iter().filter(|p| p.key() == o.key()).count(), 1, "{o:?}");
         }
         assert!(Overlay::MixerBand { band: 3, sat: true }.per_pixel(), "a window render shows the same pixels as the whole frame");
+        // like the clipping views, it is drawn in sRGB for a display profile; the other overlays are not
+        assert!(Overlay::MixerBand { band: 3, sat: false }.works_in_srgb() && Overlay::ClipShadows.works_in_srgb());
+        assert!(!Overlay::Grayscale.works_in_srgb());
         assert_eq!(Overlay::from_parts(12, 16.0), Overlay::None, "no such band");
     }
 
