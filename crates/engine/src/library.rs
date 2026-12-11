@@ -401,6 +401,11 @@ struct PrefsFile {
     /// the file is kept.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_prep")]
     prep: Option<crate::prep::PrepSettings>,
+    /// A background build of this library's previews was started and has not run to its end: the
+    /// preparation takes it up again, also after a restart. Set and cleared by
+    /// [`Session::prep_tick`] only; the rules are at [`crate::prep::PrepState::unfinished`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    prep_unfinished: bool,
     /// The views the background preparation finished on, and the size of their previews (see
     /// `PrepState::prepared`). Read leniently, like `prep`.
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_prepared")]
@@ -968,7 +973,9 @@ impl Session {
         self.recent_keywords = prefs.recent_keywords;
         self.import_defaults = prefs.import;
         self.cache_mb = prefs.cache_mb;
+        self.prep.opened_library();
         self.prep.library = prefs.prep.map(crate::prep::PrepSettings::sanitized);
+        self.prep.unfinished = prefs.prep_unfinished;
         self.prep.prepared = prefs.prepared_previews;
         self.slideshow = prefs.slideshow.sanitized();
         self.slide_layout = prefs.slide_layout.sanitized();
@@ -1523,6 +1530,7 @@ impl Session {
             import: self.import_defaults.clone(),
             cache_mb: self.cache_mb,
             prep: self.prep.library,
+            prep_unfinished: self.prep.unfinished,
             prepared_previews: self.prep.prepared.clone(),
             smart_previews_dir: self.smart_previews_dir.as_ref().map(|d| d.to_string_lossy().to_string()),
             forget_local_days: Some(self.forget_local_days),
