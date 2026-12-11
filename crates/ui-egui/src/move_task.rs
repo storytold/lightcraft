@@ -131,7 +131,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     // reaches photos no longer on screen
     crate::panels::left::keep_selection_visible(app);
     match &result {
-        Ok(r) => app.toast(ctx, crate::panels::left::moved_text(r["moved"].as_u64().unwrap_or(0), &run.name)),
+        Ok(r) => app.toast(ctx, crate::panels::left::moved_text(r["files"].as_u64().unwrap_or(0), &run.name)),
         Err(e) => app.toast_for(ctx, e.clone(), 12.0),
     }
     app.last_move = Some(match result {

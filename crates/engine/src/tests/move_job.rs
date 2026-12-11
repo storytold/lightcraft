@@ -83,7 +83,7 @@ fn the_activity_row_shows_progress_and_the_move_is_one_undo_step() {
     // the library only follows when the session finishes the move
     assert_eq!(file_of(&s, a), dir.path("local/a.jpg"));
     let r = s.execute_fn("photo.moveToFolder", |s| finish.finish(s, out)).unwrap();
-    assert_eq!(r, json!({"moved": 2, "folder": dir.path("share"), "skipped": []}));
+    assert_eq!(r, json!({"moved": 2, "files": 2, "folder": dir.path("share"), "skipped": []}));
     assert_eq!(file_of(&s, a), dir.path("share/a.jpg"));
     assert_eq!(file_of(&s, b), dir.path("share/b.jpg"));
     assert!(Path::new(&dir.path("share/a.xmp")).is_file() && !Path::new(&dir.path("local/a.xmp")).exists(), "the sidecar goes along");
@@ -356,7 +356,7 @@ fn a_move_whose_worker_dies_is_followed_and_its_held_sidecars_are_written() {
     std::fs::write(dir.path("share/b.jpg"), "B (partial)").unwrap();
     drop(work);
     let r = s.execute_fn("photo.moveToFolder", |s| finish.abandon(s)).unwrap();
-    assert_eq!(r, json!({"moved": 1, "folder": dir.path("share"), "skipped": []}));
+    assert_eq!(r, json!({"moved": 1, "files": 1, "folder": dir.path("share"), "skipped": []}));
     assert_eq!(file_of(&s, a), dir.path("share/a.jpg"), "the library follows the file that arrived");
     assert_eq!(file_of(&s, b), dir.path("local/b.jpg"), "and leaves the one that did not");
     let xmp = std::fs::read_to_string(dir.path("share/a.xmp")).expect("the held sidecar is written where the photo is");
@@ -415,7 +415,7 @@ fn photos_in_skip_stay_put_while_the_rest_move_in_the_background() {
         crate::move_job::start(&mut s, &json!({"ids": [a.0, b.0], "folder": dir.path("share"), "skip": [b.0]})).unwrap().job().unwrap();
     let out = work.run();
     let r = s.execute_fn("photo.moveToFolder", |s| finish.finish(s, out)).unwrap();
-    assert_eq!(r, json!({"moved": 1, "folder": dir.path("share"), "skipped": [{"id": b.0, "name": "b.jpg", "kind": "clash"}]}));
+    assert_eq!(r, json!({"moved": 1, "files": 1, "folder": dir.path("share"), "skipped": [{"id": b.0, "name": "b.jpg", "kind": "clash"}]}));
     assert_eq!(file_of(&s, a), dir.path("share/a.jpg"));
     assert_eq!(file_of(&s, b), dir.path("local/b.jpg"));
     assert_eq!(std::fs::read_to_string(dir.path("share/b.jpg")).unwrap(), "other", "the file in the folder is untouched");

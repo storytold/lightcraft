@@ -139,7 +139,7 @@ pub fn start(s: &mut Session, p: &Value) -> Result<Started> {
     let plans = sorted.plans;
     let movable = sorted.movable;
     if plans.is_empty() {
-        return Ok(Started::Nothing(json!({"moved": 0, "folder": folder, "skipped": skipped})));
+        return Ok(Started::Nothing(json!({"moved": 0, "files": 0, "folder": folder, "skipped": skipped})));
     }
     // a sidecar repair left by an earlier step goes first, as before any file move
     s.repair_sidecars_with(&RealFs)?;
@@ -232,7 +232,7 @@ impl MoveFinish {
     }
 
     /// Point the photos whose files moved at their new place, as one undo step (labelled as
-    /// before: "Move 3 Photos to “Porto”", counting virtual copies). `{moved, folder, skipped}` (in photos);
+    /// before: "Move 3 Photos to “Porto”", counting virtual copies). `{moved, files, folder, skipped}` (`moved` in photos, `files` the files moved, what the interface counts);
     /// an error when nothing moved (`Refused`, `Failed`: the files went back, or the library
     /// follows those that couldn't). The sidecars held back meanwhile are written after.
     pub fn finish(self, s: &mut Session, out: MoveOutcome) -> Result<Value> {
@@ -293,13 +293,13 @@ impl Session {
         // photos as the person sees them (a virtual copy is one, though it moves with its master's file), not files
         let photos = photos.unwrap_or(ops.len());
         if ops.is_empty() {
-            return Ok(json!({"moved": 0, "folder": folder}));
+            return Ok(json!({"moved": 0, "files": 0, "folder": folder}));
         }
         let steps = self.commits();
         match self.commit(&label(ops.len(), folder), Op::Batch { ops }) {
             Ok(()) => {
                 self.keep_stem_shares(steps, shares);
-                Ok(json!({"moved": photos, "folder": folder}))
+                Ok(json!({"moved": photos, "files": done.len(), "folder": folder}))
             }
             Err(err) => {
                 // the library can't follow: the files go back, each stem sidecar as it went

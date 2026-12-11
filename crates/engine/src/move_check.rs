@@ -285,7 +285,8 @@ pub(crate) fn check_command(s: &Session, p: &Value) -> Result<Value> {
     let sorted = sort(s, dir, &ids, &HashSet::new(), true)?;
     Ok(json!({
         "folder": folder,
-        "photos": ids.len(),
+        // (a photo named twice is one)
+        "photos": ids.iter().collect::<HashSet<_>>().len(),
         "movable": sorted.movable,
         "here": sorted.here,
         "problems": sorted.problems.iter().map(Left::json).collect::<Vec<_>>(),
