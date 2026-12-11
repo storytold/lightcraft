@@ -258,6 +258,32 @@ fn a_stitch_of_more_than_the_frame_cap_is_refused_up_front() {
     assert!(err.to_string().contains("refused"), "the frame cap errors, it does not begin the quadratic match: {err}");
 }
 
+#[test]
+fn moving_texture_registration_remains_conservative() {
+    let e = env();
+    let rs: Vec<M3> = [-22.0, 0.0, 21.0].into_iter().map(|yaw| rot(yaw, 0.0, 0.0)).collect();
+    let clean: Vec<Frame> = rs.iter().map(|r| shoot(&e, r, 800.0, 800, 600, 1.0)).collect();
+    let (cameras, _, rms) = lightcraft_merge::pano::register(&clean, &no_progress).unwrap();
+    assert_eq!(cameras.iter().flatten().count(), 3);
+    eprintln!("three clean frames: used=3, rms={rms:.4}");
+    let mut moving = clean;
+    for (i, frame) in moving.iter_mut().enumerate() {
+        // An original textured band changes independently between exposures. Keep the
+        // surrounding scene fixed to the known cameras. This is not a waterfall model.
+        let mut rng = lightcraft_merge::ransac::Rng::new(1765 + i as u64);
+        let cells: Vec<f32> = (0..80 * 36).map(|_| rng.unit() as f32).collect();
+        for y in 120..480 {
+            for x in 0..800 {
+                let v = cells[(y - 120) / 10 * 80 + x / 10] * 0.7 + 0.1;
+                frame.image.set(x, y, [v; 3]);
+            }
+        }
+    }
+    let result = lightcraft_merge::pano::register(&moving, &no_progress);
+    eprintln!("three moving-texture frames: {result:?}");
+    assert!(matches!(result, Err(lightcraft_merge::MergeError::NoOverlap(_))));
+}
+
 /// Issue #1455: a panorama came out at 40 MP whatever its photos' resolution. It now keeps their
 /// own resolution unless a size is asked for (up to Lightroom's 512 MP); a size scales it down,
 /// and a NaN one (from an agent) is no size at all, not a 0.1 MP thumbnail.
@@ -279,4 +305,57 @@ fn panoramas_keep_the_photos_resolution_unless_asked() {
     assert!(k > 0.9 && k <= 1.02, "a quarter of the size asked: {} MP", mp(&quarter));
     let nan = run(&shots, 800.0, &opts(f64::NAN)).0;
     assert_eq!((nan.image.width, nan.image.height), (full.image.width, full.image.height));
+}
+
+/// Issue #2320: a few wide frames can settle the fitted focal length below the lens's, and a canvas
+/// sized from it holds fewer pixels than the photos. EXIF's focal length sets the native scale.
+#[test]
+fn the_lens_focal_length_sets_the_native_scale() {
+    let e = env();
+    let f = 2000.0; // what the frames were shot with: the fit settles near it
+    let lens = 2400.0; // what EXIF says, on a 4000-pixel long edge
+    let shots = [
+        Shot { yaw: -20.0, pitch: 0.0, roll: 0.0, gain: 1.0 },
+        Shot { yaw: 0.0, pitch: 0.0, roll: 0.0, gain: 1.0 },
+        Shot { yaw: 20.0, pitch: 0.0, roll: 0.0, gain: 1.0 },
+    ];
+    let rs: Vec<M3> = shots.iter().map(|s| rot(s.yaw, s.pitch, s.roll)).collect();
+    let mut frames: Vec<Frame> = shots.iter().zip(&rs).map(|(s, r)| shoot(&e, r, f, 4000, 3000, s.gain)).collect();
+    for frame in &mut frames {
+        frame.metadata.focal_length_35mm = Some(lens / 4000.0 * 36.0);
+    }
+    let res = stitch(frames, &PanoOptions { projection: Projection::Spherical, ..Default::default() }, &no_progress).unwrap();
+    assert_eq!(res.used.len(), 3, "all three frames must connect: {:?}", res.used);
+    assert!((res.focal / lens - 1.0).abs() < 0.01, "output focal {} for a {lens} px lens", res.focal);
+    let mp = (res.image.width * res.image.height) as f64 / 1e6;
+    assert!((mp / res.native_megapixels - 1.0).abs() < 0.02, "canvas {mp} MP for {} MP native", res.native_megapixels);
+}
+
+/// Beyond seven frames only the likeliest overlapping pairs are matched in full; a two-row grid shot
+/// in serpentine order (so neighbours in shooting order are not always neighbours in the scene) must
+/// still register every frame with the right geometry.
+#[test]
+fn a_ten_frame_grid_registers_from_the_shortlisted_pairs() {
+    use lightcraft_merge::pano::camera::PairStatus;
+    let yaws = [-56.0, -28.0, 0.0, 28.0, 56.0];
+    let top = yaws.iter().enumerate().map(|(k, &yaw)| Shot { yaw, pitch: 10.0, roll: 0.4 * k as f64 - 0.8, gain: 1.0 });
+    let bottom = yaws.iter().enumerate().rev().map(|(k, &yaw)| Shot { yaw, pitch: -10.0, roll: 0.5 - 0.3 * k as f64, gain: 1.0 });
+    let shots: Vec<Shot> = top.chain(bottom).collect();
+    let f = 700.0;
+    let opts = PanoOptions { projection: Projection::Spherical, max_megapixels: 0.5, ..Default::default() };
+    let (res, rs, _) = run(&shots, f, &opts);
+    assert_eq!(res.cameras.len(), shots.len());
+    let cams: Vec<_> = res.cameras.iter().map(|c| c.expect("every frame registers")).collect();
+    for i in 0..cams.len() {
+        for j in i + 1..cams.len() {
+            let truth = linalg::mul3(&rs[i], &linalg::transpose3(&rs[j]));
+            let got = linalg::mul3(&cams[i].r, &linalg::transpose3(&cams[j].r));
+            let err = angle_between(&truth, &got);
+            assert!(err < 2.0, "relative rotation {i}-{j} off by {err:.3}°");
+        }
+    }
+    let skipped = res.pairs.iter().filter(|p| p.status == PairStatus::NotShortlisted).count();
+    assert_eq!(res.pairs.len(), shots.len() * (shots.len() - 1) / 2, "every input pair has a record");
+    assert!(skipped > 0, "some pairs were left out of the full comparison");
+    assert!(res.pairs.iter().any(|p| p.status == PairStatus::Accepted));
 }

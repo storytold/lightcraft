@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! lightcraft-cli run [--demo | --library DIR | --connect [ADDR]] [--import PATH]… CMD [key=value…]…
-//! lightcraft-cli mcp [--connect [ADDR]] [--demo] [--compact] [FILES/FOLDERS…]
+//! lightcraft-cli mcp [--headless] [--when-closed launch|headless|error] [--connect [ADDR]] [--demo] [--library DIR] [--command-tools] [FILES/FOLDERS…]
 //! lightcraft-cli render <in> -o <out> [--set control=value]… [--settings FILE.json|FILE.lcpreset] [--preset ID] [--size N] [--quality Q]
 //! lightcraft-cli snapshot [--library DIR | --demo] [--script FILE.jsonl] [-o OUT.png] [--size WxH] [--scale S] [FILES…]
 //! lightcraft-cli merge hdr|panorama|hdr-panorama|hdr-batch [OPTIONS] FILES…
@@ -11,11 +11,13 @@
 //! lightcraft-cli commands [--json]
 //! lightcraft-cli controls [--json]
 //! lightcraft-cli calibrate [--max N] [--out DIR] FOLDERS/FILES…
+//! lightcraft-cli bench-cull FOLDER [--files K] [--n N] [--copy M] [--work DIR] [--json FILE]
 //! ```
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod alloc_release;
+mod bench_cull;
 
 use std::io::Write;
 use std::path::Path;
@@ -45,12 +47,21 @@ USAGE:
         --script FILE|-   also run JSON lines {\"command\": id, \"params\": {…}} (or {\"method\": …})
         --keep-going      continue after a failed command
   lightcraft-cli mcp [OPTIONS] [FILES/FOLDERS…]
-      MCP server (JSON-RPC 2.0 over stdio). Headless by default: an in-process session with the
-      given files imported. Options:
-        --connect [ADDR]  drive a running app instead (`lightcraft --control 7980`; default 127.0.0.1:7980)
+      MCP server (JSON-RPC 2.0 over stdio). While the open LightCraft window accepts agents
+      (Settings › AI Agents), each tool call goes to it (found by itself: no port or token to
+      configure); otherwise, and with --headless, FILES, --demo or --library, to an
+      in-process session without a window, with the given files imported. While LightCraft is
+      closed, Settings › AI Agents › When LightCraft is closed decides. Options:
+        --headless        always work without a window
+        --when-closed launch|headless|error
+                          while LightCraft is closed: open it, work without a window, or report an
+                          error (overrides the setting)
+        --connect [ADDR]  drive an app started with `lightcraft --control 7980` (default
+                          127.0.0.1:7980)
         --demo            headless: start with the procedurally generated demo library
         --library DIR     headless: open (or create) a persistent LightCraft library; edits are saved
-        --compact         list only the helper tools (every command stays reachable via run_command)
+        --command-tools   also list one cmd_* tool per command (several hundred; by default commands run through command_run)
+        --compact         accepted for old configs; it is now the default
   lightcraft-cli render <IN> -o <OUT> [OPTIONS]
       Develop one file and export it (.jpg, .png, .tif, .webp, .avif, .jxl, .psd or .dng by extension) with the
       same encoder as the app's Export dialog. Options:
@@ -71,7 +82,7 @@ USAGE:
       Options:
         --demo            the procedural demo library (default unless --library or FILES)
         --library DIR     open (or create) a LightCraft library
-        --script FILE     JSON-lines control-protocol requests (docs/control-protocol.md), one
+        --script FILE|-   JSON-lines control-protocol requests (docs/control-protocol.md), one
                           per line: {\"method\": \"ui.set\", \"params\": {\"view\": \"detail\"}}.
                           Replies go to stdout. `ui.screenshot` without a path writes -o (then
                           OUT-2.png, OUT-3.png…); `ui.settle {timeoutMs?}` waits for renders.
@@ -106,10 +117,16 @@ USAGE:
   lightcraft-cli controls [--json]   list every develop control id with its range
   lightcraft-cli calibrate [--max N] [--out DIR] FOLDERS/FILES…
       Fit a colour profile per camera model from raw files and their embedded camera JPEGs
-      (Sony ARW, Nikon NEF, Fujifilm RAF): up to N files spread over the folders (default 300; 0 = all), pooled per
+      (Sony ARW, Nikon NEF, Fujifilm RAF, Canon CRW): up to N files spread over the folders (default 300; 0 = all), pooled per
       model, written as <model>.json to DIR (default: the profiles folder LightCraft reads,
       <config>/camera-profiles, or $LIGHTCRAFT_CAMERA_PROFILES). Raws of a profiled model then
       take their colour from the profile and only their tone from their own JPEG.
+  lightcraft-cli bench-cull FOLDER [--files K] [--n N] [--copy M] [--work DIR] [--json FILE]
+      Time what culling a shoot costs on its own files: reading the folder (browse), the first
+      screen of grid thumbnails, camera previews at loupe sizes and full size, a loupe render,
+      rating, and importing N files in place (default 2000) and copying M (default 200). Libraries
+      are made in a new folder under DIR (default: the temp folder); nothing is written next to the
+      photos. --files K reads only the first K files by name (a sample of a slow network folder).
   lightcraft-cli --version | --help
 ";
 
@@ -139,7 +156,27 @@ fn library_error(dir: &str, e: lightcraft_engine::EngineError) -> String {
     }
 }
 
+/// The desktop GUI's Launcher protocol is not a headless option: a CLI invoked with it (a shell
+/// completing `lightcraft` to `lightcraft-cli`, say) must say so rather than import the profile path
+/// as a folder. Checked before the arguments are otherwise read.
+fn launch_profile_refusal(args: impl Iterator<Item = String>) -> Option<String> {
+    for arg in args {
+        // (`--` ends the options: a file after it may be named like one of these.)
+        if arg == "--" {
+            break;
+        }
+        if arg == "--launch-profile" || arg == "--profile-root" || arg.starts_with("--launch-profile=") || arg.starts_with("--profile-root=") {
+            return Some(format!("lightcraft-cli: `{arg}` belongs to the LightCraft desktop app, not the headless CLI"));
+        }
+    }
+    None
+}
+
 fn main() -> ExitCode {
+    if let Some(refusal) = launch_profile_refusal(std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned())) {
+        eprintln!("{refusal}");
+        return ExitCode::from(2);
+    }
     // `--features dhat-heap`: count allocations; the profile is written when `_heap` drops
     // (LIGHTCRAFT_DHAT_FILE, default dhat-heap.json).
     #[cfg(feature = "dhat-heap")]
@@ -176,6 +213,7 @@ fn main() -> ExitCode {
         Some("controls") => controls(&args[1..]),
         Some("denoise-serve") => denoise_serve(&args[1..]),
         Some("calibrate") => calibrate(&args[1..]),
+        Some("bench-cull") => bench_cull::run(&args[1..]),
         Some("--version" | "-V" | "version") => {
             println!("lightcraft-cli {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -196,26 +234,35 @@ fn main() -> ExitCode {
 }
 
 /// Raw files below `path` (or `path` itself), skipping hidden and NAS metadata folders.
-fn raw_files(path: &Path, out: &mut Vec<std::path::PathBuf>, depth: usize) {
-    let is_raw =
-        |p: &Path| p.extension().and_then(|e| e.to_str()).is_some_and(|e| ["arw", "nef", "nrw", "raf"].iter().any(|x| e.eq_ignore_ascii_case(x)));
+///
+/// Folders go through the engine's bounded walk ([`lightcraft_engine::walk::files_in`]): it enters
+/// a folder reached through a link once at most and stops at a depth and an entry budget. A
+/// folder of links pointing back at their parents made the old recursive walk re-read the same
+/// folders exponentially often before its depth limit cut it off (CWE-400).
+fn raw_files(path: &Path, out: &mut Vec<std::path::PathBuf>) {
+    let is_raw = |p: &Path| {
+        p.extension().and_then(|e| e.to_str()).is_some_and(|e| ["arw", "nef", "nrw", "raf", "crw"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+    };
     if path.is_file() {
         if is_raw(path) {
             out.push(path.to_path_buf());
         }
         return;
     }
-    let Ok(entries) = std::fs::read_dir(path) else { return };
-    if depth > 32 {
-        return;
+    // (hidden entries are left out by the walk; `@eaDir` and other NAS metadata folders and files
+    // here, folders before they are listed so their entries do not use up the walk's budget)
+    let nas_metadata = |p: &Path| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('@'));
+    let walked = lightcraft_engine::walk::files_in_entering(
+        path,
+        None,
+        lightcraft_engine::walk::Limits::default(),
+        |p| is_raw(p) && !nas_metadata(p) && p.is_file(),
+        |p| !nas_metadata(p),
+    );
+    if walked.truncated {
+        eprintln!("calibrate: {} has more folders or entries than a walk looks at; the rest is left out", path.display());
     }
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if name.to_string_lossy().starts_with(['.', '@']) {
-            continue;
-        }
-        raw_files(&entry.path(), out, depth + 1);
-    }
+    out.extend(walked.files);
 }
 
 fn calibrate(args: &[String]) -> Result<(), String> {
@@ -237,7 +284,7 @@ fn calibrate(args: &[String]) -> Result<(), String> {
     }
     let mut files = Vec::new();
     for input in &inputs {
-        raw_files(Path::new(input), &mut files, 0);
+        raw_files(Path::new(input), &mut files);
     }
     files.sort();
     files.dedup();
@@ -260,8 +307,11 @@ fn calibrate(args: &[String]) -> Result<(), String> {
                         let result = std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| pool.add(&bytes));
                         let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                         match result {
-                            Ok(Some(model)) => eprintln!("[{n}/{}] {} ({model})", files.len(), path.display()),
-                            Ok(None) => eprintln!("[{n}/{}] {}: skipped (no usable camera JPEG or colour)", files.len(), path.display()),
+                            Ok(Some(added)) if added.colour => eprintln!("[{n}/{}] {} ({})", files.len(), path.display(), added.model),
+                            Ok(Some(added)) => {
+                                eprintln!("[{n}/{}] {} ({}, tone only: too dark or colourless)", files.len(), path.display(), added.model)
+                            }
+                            Ok(None) => eprintln!("[{n}/{}] {}: skipped (no usable or a black-and-white camera JPEG)", files.len(), path.display()),
                             Err(e) => eprintln!("[{n}/{}] {}: {e}", files.len(), path.display()),
                         }
                     }
@@ -281,11 +331,12 @@ fn calibrate(args: &[String]) -> Result<(), String> {
             Ok(profile) => {
                 let path = lightcraft_engine::camera_profiles::save(&profile, &dir)?;
                 println!(
-                    "{}: {} photos, {} colour pairs, hue/saturation table {} → {}",
+                    "{}: {} photos, {} colour pairs, hue/saturation table {}, tone curve {} → {}",
                     profile.model,
                     profile.files,
                     profile.samples,
                     profile.hue_sat.is_some(),
+                    profile.tone.is_some(),
                     path.display()
                 );
                 written += 1;
@@ -304,41 +355,67 @@ fn calibrate(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn optional_address(args: &[String], i: &mut usize) -> String {
+    let Some(value) = args.get(*i + 1) else { return DEFAULT_ADDR.to_string() };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let address = if digits(value) {
+        format!("127.0.0.1:{value}")
+    } else if !value.contains(['=', '/', '\\']) && value.rsplit_once(':').is_some_and(|(host, port)| !host.is_empty() && digits(port)) {
+        value.clone()
+    } else {
+        return DEFAULT_ADDR.to_string();
+    };
+    *i += 1;
+    address
+}
+
 fn mcp(args: &[String]) -> Result<(), String> {
     let mut connect: Option<String> = None;
+    let mut headless = false;
+    let mut when_closed: Option<lightcraft_mcp::live::WhenAppClosed> = None;
     let mut demo = false;
     let mut library: Option<String> = None;
-    let mut compact = false;
+    let mut command_tools = false;
     let mut files = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--connect" => {
-                // Optional address argument. A bare port (all digits) is taken as a port on the
-                // loopback default — matches the help's `--connect [ADDR]` hint alongside the
-                // `--control 7980` example. A non-numeric, non-`--`-prefixed token (e.g. a
-                // command id like `ui.inspect`) leaves the address at its default so the
-                // command is still consumed next. (#1178)
-                match args.get(i + 1).filter(|a| a.contains(':') || a.chars().all(|c| c.is_ascii_digit())) {
-                    Some(a) => {
-                        connect = Some(if a.contains(':') { a.clone() } else { format!("127.0.0.1:{a}") });
-                        i += 1;
-                    }
-                    None => connect = Some(DEFAULT_ADDR.to_string()),
-                }
-            }
+            "--connect" => connect = Some(optional_address(args, &mut i)),
             a if a.starts_with("--connect=") => connect = Some(a["--connect=".len()..].to_string()),
-            "--headless" => connect = None,
+            "--headless" => {
+                connect = None;
+                headless = true;
+            }
+            "--when-closed" => {
+                let name = take_value(args, &mut i, "--when-closed")?;
+                when_closed = Some(
+                    lightcraft_mcp::live::WhenAppClosed::parse(name)
+                        .ok_or_else(|| format!("--when-closed takes launch, headless or error, not `{name}`"))?,
+                );
+            }
             "--demo" => demo = true,
-            "--compact" => compact = true,
+            "--command-tools" => command_tools = true,
+            "--compact" => command_tools = false,
             "--library" => library = Some(take_value(args, &mut i, "--library")?.to_string()),
             a if a.starts_with("--") => return Err(format!("unknown option `{a}`")),
             f => files.push(f.to_string()),
         }
         i += 1;
     }
-    let backend: Box<dyn Backend> = match connect {
-        Some(addr) => {
+    // A session with files or a library of its own works without a window, as --headless does.
+    let headless = headless || !files.is_empty() || demo || library.is_some();
+    let live = connect.is_none() && !headless && lightcraft_mcp::live::mcp_flag();
+    // the open window is found through the settings folder; without one, work without a window as before
+    let live_dir = if live { lightcraft_engine::config::config_dir() } else { None };
+    if live && live_dir.is_none() {
+        eprintln!("lightcraft-cli mcp: no settings folder (no home folder, or LIGHTCRAFT_CONFIG_DIR is empty), so not looking for the open window");
+    }
+    let live = live_dir.is_some();
+    if when_closed.is_some() && !live {
+        return Err("--when-closed decides what happens while LightCraft is closed; this session works without a window (--headless, FILES, --demo, --library, --connect, no AI-MCP flag or no settings folder)".into());
+    }
+    let backend: Box<dyn Backend> = match (connect, live_dir) {
+        (Some(addr), _) => {
             if !files.is_empty() || demo || library.is_some() {
                 return Err("FILES, --demo and --library apply to headless mode only (import through the `import` tool instead)".into());
             }
@@ -353,7 +430,14 @@ fn mcp(args: &[String]) -> Result<(), String> {
                 }
             }
         }
-        None => {
+        (None, Some(dir)) => {
+            use lightcraft_mcp::live;
+            let mut config = live::LiveConfig::new(dir, Box::new(|| Ok(Headless::default())));
+            config.when_closed = when_closed;
+            config.launch = std::env::current_exe().ok().and_then(|exe| live::launcher(&exe));
+            Box::new(live::Live::new(config))
+        }
+        (None, None) => {
             let mut h = match &library {
                 Some(dir) => {
                     let mut h = Headless::default();
@@ -374,7 +458,7 @@ fn mcp(args: &[String]) -> Result<(), String> {
         }
     };
     eprintln!("lightcraft-cli mcp: serving MCP on stdio ({})", backend.describe());
-    let mut server = Server::new(backend).with_command_tools(!compact);
+    let mut server = Server::new(backend).with_command_tools(command_tools);
     server.serve_stdio(std::io::stdout()).map_err(|e| e.to_string())
 }
 
@@ -425,7 +509,7 @@ fn merge(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    let mut s = Session::new().with_fs().with_default_denoise_models().with_system_clock();
+    let mut s = file_session();
     let paths = expand_paths(&files);
     let r = s.execute("library.import", &json!({"paths": paths})).map_err(|e| e.to_string())?;
     let mut ids: Vec<u64> = r["imported"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
@@ -526,6 +610,23 @@ fn run_step(b: &mut dyn Backend, s: &Step) -> Result<Value, String> {
     if direct { b.call(&s.id, s.params.clone()) } else { b.call("engine.execute", json!({"command": s.id, "params": s.params})) }
 }
 
+fn read_script(path: &str) -> Result<String, String> {
+    if path == "-" {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s).map_err(|e| e.to_string())?;
+        Ok(s)
+    } else {
+        std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
+    }
+}
+
+fn script_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.trim_start_matches('\u{feff}').lines().enumerate().filter_map(|(n, line)| {
+        let line = line.trim();
+        (!line.is_empty() && !line.starts_with('#') && !line.starts_with("//")).then_some((n, line))
+    })
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     let mut connect: Option<String> = None;
     let mut demo = false;
@@ -540,13 +641,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 i += 1;
                 break;
             }
-            "--connect" => match args.get(i + 1).filter(|a| !a.contains('=') && (a.contains(':') || a.chars().all(|c| c.is_ascii_digit()))) {
-                Some(a) => {
-                    connect = Some(if a.contains(':') { a.clone() } else { format!("127.0.0.1:{a}") });
-                    i += 1;
-                }
-                None => connect = Some(DEFAULT_ADDR.to_string()),
-            },
+            "--connect" => connect = Some(optional_address(args, &mut i)),
             a if a.starts_with("--connect=") => connect = Some(a["--connect=".len()..].to_string()),
             "--demo" => demo = true,
             "--library" => library = Some(take_value(args, &mut i, "--library")?.to_string()),
@@ -559,16 +654,8 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     let mut steps = parse_steps(&args[i..])?;
     if let Some(path) = &script {
-        let text = if path == "-" {
-            let mut s = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut s).map_err(|e| e.to_string())?;
-            s
-        } else {
-            std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?
-        };
-        // Windows PowerShell 5.1 writes a UTF-8 BOM; it is not part of the first JSON line.
-        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-        for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty() && !l.trim_start().starts_with('#')) {
+        let text = read_script(path)?;
+        for (n, line) in script_lines(&text) {
             let v: Value = serde_json::from_str(line).map_err(|e| format!("{path}:{}: {e}", n + 1))?;
             // `{"command": id, "params": …}` or a control request `{"method": m, "params": …}`
             let id = v
@@ -703,7 +790,14 @@ fn read_settings(p: &str) -> Result<SettingsFile, String> {
     }
 }
 
+/// The session `render` and `merge` develop files in: with the lens database the desktop app downloaded, when it is
+/// there (never fetched from here: scripts and tests stay offline).
+fn file_session() -> Session {
+    Session::new().with_fs().with_default_denoise_models().with_system_clock().with_default_lens_database()
+}
+
 fn render(args: &[String]) -> Result<(), String> {
+    let started = std::time::Instant::now();
     let mut input = None;
     let mut output = None;
     let mut values = serde_json::Map::new();
@@ -741,7 +835,10 @@ fn render(args: &[String]) -> Result<(), String> {
     }
     let input = input.ok_or("render: missing input file")?;
     let output = output.ok_or("render: missing -o OUTPUT")?;
-    let mut s = Session::new().with_fs().with_default_denoise_models().with_system_clock();
+    if Path::new(&input).is_dir() {
+        return Err(format!("render: `{input}` is a folder; render takes one photo file (to export several, use `run` with app.export)"));
+    }
+    let mut s = file_session();
     let abs = expand_paths(std::slice::from_ref(&input));
     let r = s.execute("library.import", &json!({"paths": abs})).map_err(|e| e.to_string())?;
     let id = r["imported"][0].as_u64().ok_or_else(|| format!("{input}: not a readable photo"))?;
@@ -799,12 +896,15 @@ fn render(args: &[String]) -> Result<(), String> {
         }
         eprintln!("lightcraft-cli: added to Apple Photos: {photos}");
     }
+    let paths: Vec<_> = sidecars.iter().map(|(path, _)| path).collect();
+    println!("{}", json!({"path": output, "width": e.width, "height": e.height, "sidecars": paths, "ms": started.elapsed().as_millis()}));
     Ok(())
 }
 
 fn snapshot(args: &[String]) -> Result<(), String> {
     use lightcraft_ui_egui::headless::Headless;
     use std::time::{Duration, Instant};
+    let mut demo = false;
     let mut library: Option<String> = None;
     let mut script: Option<String> = None;
     let mut output: Option<String> = None;
@@ -814,7 +914,7 @@ fn snapshot(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--demo" => {}
+            "--demo" => demo = true,
             "--library" => library = Some(take_value(args, &mut i, "--library")?.to_string()),
             "--script" => script = Some(take_value(args, &mut i, "--script")?.to_string()),
             "-o" | "--output" => output = Some(take_value(args, &mut i, "-o")?.to_string()),
@@ -829,23 +929,24 @@ fn snapshot(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+    if demo && (library.is_some() || !files.is_empty()) {
+        return Err("snapshot: --demo cannot be combined with --library or input files".into());
+    }
     if script.is_none() && output.is_none() {
         return Err("snapshot: give -o OUT.png and/or --script FILE".into());
     }
     lightcraft_ui_egui::headless::viewport_pixels(size, scale).map_err(|e| format!("snapshot: bad --size/--scale: {e}"))?;
     let t0 = Instant::now();
-    let mut session = match &library {
-        Some(dir) => {
-            let mut s =
-                Session::new().with_fs().with_default_denoise_models().with_system_clock().with_default_face_models().with_default_slide_templates();
-            s.open_library(dir, false).map_err(|e| library_error(dir, e))?;
-            s
-        }
-        None if files.is_empty() => {
-            Session::with_demo().with_fs().with_default_denoise_models().with_system_clock().with_default_face_models().with_default_slide_templates()
-        }
-        None => Session::new().with_fs().with_default_denoise_models().with_system_clock().with_default_face_models().with_default_slide_templates(),
-    };
+    let mut session = if library.is_none() && files.is_empty() { Session::with_demo() } else { Session::new() }
+        .with_fs()
+        .with_default_denoise_models()
+        .with_system_clock()
+        .with_default_face_models()
+        .with_default_lens_database()
+        .with_default_slide_templates();
+    if let Some(dir) = &library {
+        session.open_library(dir, false).map_err(|e| library_error(dir, e))?;
+    }
     // Apply compute policy before imports or the first scripted query can discover an adapter.
     session.execute("app.gpu", &json!({"enabled": false})).map_err(|e| e.to_string())?;
     if !files.is_empty() {
@@ -889,26 +990,23 @@ fn snapshot(args: &[String]) -> Result<(), String> {
     // on (like `run --keep-going`), but the exit status reports it — CI judges by exit status.
     let mut failed = 0usize;
     if let Some(script) = &script {
-        let text = std::fs::read_to_string(script).map_err(|e| format!("{script}: {e}"))?;
-        // Windows PowerShell 5.1 writes a UTF-8 BOM; it is not part of the first JSON line.
-        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let text = read_script(script)?;
         let mut out = std::io::stdout().lock();
-        for (n, line) in text.lines().enumerate() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
-                continue;
-            }
+        for (n, line) in script_lines(&text) {
             let msg: Value = serde_json::from_str(line).map_err(|e| format!("{script}:{}: {e}", n + 1))?;
             let id = msg.get("id").cloned().unwrap_or(json!(n + 1));
-            let method = msg.get("method").and_then(Value::as_str).unwrap_or("").to_string();
+            let method = msg.get("method").and_then(Value::as_str);
             let mut params = msg.get("params").cloned().unwrap_or(json!({}));
             let ts = Instant::now();
-            let mut reply = match method.as_str() {
-                "ui.settle" => {
+            let mut reply = match method {
+                None => {
+                    json!({"ok": false, "error": format!("{script}:{}: snapshot needs a control-protocol `method`; use `engine.execute` for a catalog command", n + 1)})
+                }
+                Some("ui.settle") => {
                     let ms = params.get("timeoutMs").and_then(Value::as_u64).unwrap_or(20_000);
                     json!({"ok": true, "result": {"settled": h.settle(Duration::from_millis(ms))}})
                 }
-                "ui.screenshot" => {
+                Some(method @ "ui.screenshot") => {
                     if params.get("path").and_then(Value::as_str).is_none() {
                         match next_path(&mut shots) {
                             Some(p) => {
@@ -928,9 +1026,9 @@ fn snapshot(args: &[String]) -> Result<(), String> {
                             None => return Err(format!("{script}:{}: ui.screenshot needs a `path` (or give -o)", n + 1)),
                         }
                     }
-                    h.request(&method, params, timeout)
+                    h.request(method, params, timeout)
                 }
-                _ => h.request(&method, params, timeout),
+                Some(method) => h.request(method, params, timeout),
             };
             if reply["ok"] != true {
                 failed += 1;
@@ -942,7 +1040,7 @@ fn snapshot(args: &[String]) -> Result<(), String> {
                 o.insert("t".into(), json!((t0.elapsed().as_secs_f64() * 1e4).round() / 10.0));
             }
             writeln!(out, "{reply}").map_err(|e| e.to_string())?;
-            if method == "ui.screenshot" {
+            if method == Some("ui.screenshot") {
                 eprintln!(
                     "lightcraft-cli snapshot: {} ({:.0} ms)",
                     reply["result"]["path"].as_str().unwrap_or("?"),
@@ -1067,6 +1165,69 @@ fn denoise_serve(args: &[String]) -> Result<(), String> {
 #[cfg(not(feature = "denoise"))]
 fn denoise_serve(_: &[String]) -> Result<(), String> {
     Err("denoise-serve: this build has no denoise support (build with the `denoise` feature)".into())
+}
+
+#[cfg(all(test, unix))]
+mod raw_files_tests {
+    use super::raw_files;
+
+    /// Links back to their own folders are entered once, not once per path that reaches them: a
+    /// handful of such links made the old walk list the same folders exponentially often.
+    #[test]
+    fn folder_links_back_up_are_walked_once() {
+        let dir = std::env::temp_dir().join(format!("lightcraft-cli-raw-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = dir.join("a");
+        std::fs::create_dir_all(a.join("@eaDir")).unwrap();
+        std::fs::write(a.join("one.NEF"), b"").unwrap();
+        std::fs::write(a.join("@eaDir").join("thumb.nef"), b"").unwrap();
+        std::fs::write(a.join("notes.txt"), b"").unwrap();
+        for i in 0..8 {
+            std::os::unix::fs::symlink(&dir, a.join(format!("up{i}"))).unwrap();
+        }
+        // a named pipe with a raw extension: not a file, so never opened (a read would block)
+        assert!(std::process::Command::new("mkfifo").arg(a.join("pipe.nef")).status().unwrap().success());
+        let started = std::time::Instant::now();
+        let mut files = Vec::new();
+        raw_files(&dir, &mut files);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "walk took {:?}", started.elapsed());
+        assert_eq!(files, vec![a.join("one.NEF")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod launch_profile_tests {
+    use super::launch_profile_refusal;
+
+    fn refusal(args: &[&str]) -> Option<String> {
+        launch_profile_refusal(args.iter().map(|a| (*a).to_string()))
+    }
+
+    #[test]
+    fn the_desktop_launch_protocol_is_refused_before_it_can_be_read_as_a_folder() {
+        for args in [
+            vec!["--launch-profile", "nightly-v1", "--profile-root", "/p", "--"],
+            vec!["run", "--profile-root=/p"],
+            vec!["--launch-profile=nightly-v1"],
+        ] {
+            assert!(refusal(&args).is_some(), "{args:?}");
+        }
+        assert!(refusal(&["run", "--library", "a", "--", "/p"]).is_none(), "a file named like an option after -- is a file");
+        assert!(refusal(&["run", "--demo"]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// `render` and `merge` read the lens database the desktop app downloaded, as the desktop does (the same raw
+    /// gets the same profile everywhere), but never fetch it.
+    #[test]
+    fn render_reads_the_downloaded_lens_database() {
+        let s = super::file_session();
+        assert_eq!(lightcraft_engine::lens_profiles::host_dir(), lightcraft_engine::lensfun_download::default_dir());
+        assert!(!s.lens_auto_download, "selecting it is not permission to download it");
+    }
 }
 
 #[cfg(test)]
