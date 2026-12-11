@@ -55,12 +55,28 @@ Detail and in the full-screen preview (`F`) it keeps showing the original (Devel
 View → Filter Bar (`Shift+F`) works in every view. A Show Original moved to another key keeps its meaning
 in the grids, and `\` given to another command runs that command.
 
+## Map view
+
+| Key | Action |
+|---|---|
+| ⌘⌥3 / Ctrl+Alt+3 | Open the Map view (View → Map) |
+| `\` (backslash) | In the Map view: show / hide the map's location filter bar |
+| ⌘K / Ctrl+K | In the Map view: lock / unlock the markers (elsewhere it stays Add Keywords) |
+| `H` | In the Map view: hide / show the photo pins (elsewhere it stays Remove) |
+| `O` | In the Map view: show / hide the saved locations list (elsewhere it stays the mask overlay) |
+| `=` / `-` | In the Map view: zoom the map in / out (elsewhere the grid's thumbnail size) |
+| ⌘= / ⌘- / ⌘0 (Ctrl) | In the Map view: zoom the map in / out, fit it to the photos (elsewhere the photo's zoom) |
+
+In the Map view these keys follow the same rule as `\` in the grids: they act on the map only while their default
+commands (Show Original, Add Keywords, Remove, Mask Overlay, the thumbnail size and zoom) keep those keys, and a key
+given to another command runs that command. Window ▸ Map lists them.
+
 Flag cycling and raise/lower use each photo's own flag, so a mixed selection steps together without being made uniform. Adobe's shortcut list names the backtick "Cycle flag settings" but does not state the order; unflagged → pick → reject is LightCraft's choice. The key is the logical grave key, so it follows the keyboard layout (on layouts where it is a dead accent key, assign another key in Help → Keyboard Shortcuts to `photo.cycleFlag`).
 
 `Home` and `End` make the first or last photo of the view the active, selected one. `Shift` + `←` /
 `→` add the previous or next photo of the view to the selection and make the added photo active; the
 key never removes a photo from the selection, and at either end of the view it does nothing. These
-four keys work in Photo Grid and Square Grid only. They wait in Detail, Compare and Survey, in the
+four keys work in Photo Grid and Square Grid only. In both grids, `Page Up` and `Page Down` scroll one page while keeping the active photo and selection. They wait in Detail, Compare and Survey, in the
 full-screen preview (which covers the grid), while a text field or a dialog has the keyboard, and
 when you gave the same key to a command in Help → Keyboard Shortcuts, where they are listed under
 Fixed keys.

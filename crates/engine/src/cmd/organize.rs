@@ -3,7 +3,7 @@
 
 use lightcraft_catalog::{HistoryStep, Op, PhotoId, Stack, StackId};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, f64_or, has_selection, str_param};
 use crate::{Result, Selection, Session};
@@ -100,41 +100,73 @@ fn virtual_copy_names(s: &Session, targets: &[PhotoId], name: Option<&str>) -> R
         .collect()
 }
 
-/// Create one virtual copy of `src`: a new photo sharing its file, with the same settings and
-/// metadata, added to the same albums and stacked right after it (the stack is expanded so the
-/// copy is visible). `name` is resolved by the command before any copies are created.
-fn virtual_copy(s: &mut Session, src: PhotoId, name: &str) -> Result<Option<PhotoId>> {
-    let Some(orig) = s.catalog.photo(src).cloned() else { return Ok(None) };
-    let master = orig.copy_of.unwrap_or(src);
-    let id = s.catalog.alloc_photo_id();
-    let mut c = (*orig).clone();
-    c.id = id;
-    c.copy_of = Some(master);
-    c.copy_name = Some(name.to_string());
-    c.versions.clear();
-    c.history = vec![HistoryStep { label: "Virtual Copy".into(), settings: c.develop.clone() }];
-    c.deleted = false;
-    let mut ops = vec![Op::AddPhoto { photo: Box::new(c) }];
-    for a in s.catalog.albums().filter(|a| !a.is_smart() && a.photos.contains(&src)) {
-        let mut photos = a.photos.clone();
-        let at = photos.iter().position(|p| *p == src).map_or(photos.len(), |i| i + 1);
-        photos.insert(at, id);
-        ops.push(Op::SetAlbumPhotos { id: a.id, photos });
-    }
-    match s.catalog.stack_of(src).cloned() {
-        Some(st) => {
-            let mut photos = st.photos.clone();
-            let at = st.position(src).map_or(photos.len(), |i| i + 1);
-            photos.insert(at, id);
-            ops.push(Op::SetStack { id: st.id, photos, collapsed: false });
+/// Insert each source's copies after its first occurrence, newest first as for successive copies.
+fn insert_virtual_copies(members: &[PhotoId], copies: &HashMap<PhotoId, Vec<PhotoId>>) -> Option<Vec<PhotoId>> {
+    let first = members.iter().position(|id| copies.contains_key(id))?;
+    let mut expanded = members[..first].to_vec();
+    let mut inserted = HashSet::new();
+    for &id in &members[first..] {
+        expanded.push(id);
+        if let Some(new) = copies.get(&id)
+            && inserted.insert(id)
+        {
+            expanded.extend(new.iter().rev().copied());
         }
-        None => {
-            let sid = s.catalog.alloc_stack_id();
-            ops.push(Op::AddStack { stack: Stack { id: sid, photos: vec![src, id], collapsed: false } });
+    }
+    Some(expanded)
+}
+
+fn virtual_copies(s: &mut Session, targets: &[PhotoId], name: Option<&str>) -> Result<Vec<PhotoId>> {
+    let names = virtual_copy_names(s, targets, name)?;
+    let mut made = Vec::new();
+    let mut copies = HashMap::<PhotoId, Vec<PhotoId>>::new();
+    let mut sources = Vec::new();
+    let mut ops = Vec::new();
+    for (&src, name) in targets.iter().zip(names) {
+        let Some(name) = name else { continue };
+        let Some(orig) = s.catalog.photo(src).cloned() else { continue };
+        let id = s.catalog.alloc_photo_id();
+        let mut copy = (*orig).clone();
+        copy.id = id;
+        copy.copy_of = Some(orig.copy_of.unwrap_or(src));
+        copy.copy_name = Some(name);
+        copy.versions.clear();
+        copy.history = vec![HistoryStep { label: "Virtual Copy".into(), settings: copy.develop.clone() }];
+        copy.deleted = false;
+        ops.push(Op::AddPhoto { photo: Box::new(copy) });
+        copies
+            .entry(src)
+            .or_insert_with(|| {
+                sources.push(src);
+                Vec::new()
+            })
+            .push(id);
+        made.push(id);
+    }
+    if made.is_empty() {
+        return Ok(made);
+    }
+    for album in s.catalog.albums().filter(|a| !a.is_smart()) {
+        if let Some(photos) = insert_virtual_copies(&album.photos, &copies) {
+            ops.push(Op::SetAlbumPhotos { id: album.id, photos });
+        }
+    }
+    let mut updated = HashSet::new();
+    for src in sources {
+        if let Some(stack) = s.catalog.stack_of(src) {
+            if updated.insert(stack.id)
+                && let Some(photos) = insert_virtual_copies(&stack.photos, &copies)
+            {
+                ops.push(Op::SetStack { id: stack.id, photos, collapsed: false });
+            }
+        } else {
+            let id = s.catalog.alloc_stack_id();
+            let photos = std::iter::once(src).chain(copies[&src].iter().rev().copied()).collect();
+            ops.push(Op::AddStack { stack: Stack { id, photos, collapsed: false } });
         }
     }
     s.commit("Create Virtual Copy", Op::Batch { ops })?;
-    Ok(Some(id))
+    Ok(made)
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -148,17 +180,8 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             |s, p| {
                 let targets = s.targets(p)?;
-                let name = str_param(p, "name").filter(|n| !n.trim().is_empty()).map(str::to_string);
-                let names = virtual_copy_names(s, &targets, name.as_deref())?;
-                let mut made = Vec::new();
-                for (t, name) in targets.into_iter().zip(names) {
-                    if let Some(name) = name
-                        && let Some(id) = virtual_copy(s, t, &name)?
-                    {
-                        made.push(id);
-                    }
-                }
-                s.merge_undo(made.len(), "Create Virtual Copy");
+                let name = str_param(p, "name").filter(|n| !n.trim().is_empty());
+                let made = virtual_copies(s, &targets, name)?;
                 if let Some(last) = made.last() {
                     s.selection = Selection { ids: made.clone(), active: Some(*last) };
                 }
