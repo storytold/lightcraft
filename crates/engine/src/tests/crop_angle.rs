@@ -222,34 +222,42 @@ fn turning_a_crop_dragged_in_from_a_corner_keeps_that_crop() {
     assert!(r.width() > 0.97 * made.width(), "0.25° keeps nearly all of it: {r:?} from {made:?}");
 }
 
-/// `from` is the crop a drag started from, not a way around the smallest crop `crop.set` enforces
-/// (PR #1876 review). An undersized one (an XMP import or `develop.merge` can store one) is not
-/// used as it stands: it is grown to that minimum, so the drag still turns the photo's crop and no
-/// call persists a sliver.
+/// An undersized `from` (an XMP import or `develop.merge` can store such a crop) is not a crop to
+/// grow back to, and is no way around the smallest crop `crop.set` enforces (PR #1876 review). It is
+/// not used: the call turns the crop as it stands, exactly as without `from`, and refuses nothing.
 #[test]
-fn a_from_rect_below_the_smallest_crop_is_rejected() {
-    let mut s = Session::with_demo();
-    let (w, h) = dims(&s);
+fn an_undersized_from_is_not_used() {
+    let (w, h) = dims(&Session::with_demo());
     let min = lightcraft_geom::MIN_CROP_FRACTION * w.min(h);
-    // a sliver in the document, as `develop.merge` stores it
-    s.execute(
-        "develop.merge",
-        &json!({"settings": {"crop": {"geometry": {"rect": {"x0": 0.5, "y0": 0.5, "x1": 0.505, "y1": 0.505}, "angle": 0.0}}}}),
-    )
-    .unwrap();
-    let sliver = geometry(&s);
-    assert!(sliver.rect.width() * w < min, "the document holds a sliver: {sliver:?}");
-    let from = json!({"rect": [sliver.rect.x0, sliver.rect.y0, sliver.rect.x1, sliver.rect.y1], "angle": 0.0});
-    for from_rect in [from, json!({"rect": [0.0, 0.0, 0.001, 0.001], "angle": 0.0}), json!({"rect": [0.999, 0.999, 1.0, 1.0], "angle": 0.0})] {
-        s.execute("crop.straighten", &json!({"angle": 5.0, "from": from_rect})).unwrap();
-        let g = geometry(&s);
-        let px = g.rect.scale(w, h);
-        assert_eq!(g.angle, 5.0, "{from_rect}: the drag turned the crop");
-        assert!(px.width() >= min * (1.0 - 1e-6) && px.height() >= min * (1.0 - 1e-6), "{from_rect}: no sliver persists, got {px:?}");
-        assert!(g.is_within_image(w, h), "{from_rect}: {g:?}");
+    // the photo's crop is a sliver, as `develop.merge` stores it; `from` is one too
+    let straighten = |from: Option<serde_json::Value>| {
+        let mut s = Session::with_demo();
+        s.execute(
+            "develop.merge",
+            &json!({"settings": {"crop": {"geometry": {"rect": {"x0": 0.5, "y0": 0.5, "x1": 0.505, "y1": 0.505}, "angle": 0.0}}}}),
+        )
+        .unwrap();
+        assert!(geometry(&s).rect.width() * w < min, "the document holds a sliver");
+        let mut p = json!({"angle": 5.0});
+        if let Some(f) = from {
+            p["from"] = f;
+        }
+        s.execute("crop.straighten", &p).unwrap();
+        geometry(&s)
+    };
+    let without = straighten(None);
+    assert_eq!(without.angle, 5.0, "the crop was turned");
+    for from in [
+        json!({"rect": [0.5, 0.5, 0.505, 0.505], "angle": 0.0}),
+        json!({"rect": [0.0, 0.0, 0.001, 0.001], "angle": 0.0}),
+        // thin in one axis only: growing it would change its aspect
+        json!({"rect": [0.0, 0.499, 1.0, 0.501], "angle": 0.0}),
+    ] {
+        assert!(close(straighten(Some(from.clone())), without), "{from}: an undersized `from` changes nothing about the result");
     }
 
-    // a crop that is not undersized is used as it is
+    // a crop that is not undersized is used
+    let mut s = Session::with_demo();
     let r = geometry(&s).rect;
     s.execute("crop.straighten", &json!({"angle": 5.0, "from": {"rect": [r.x0, r.y0, r.x1, r.y1], "angle": 5.0}})).unwrap();
 }

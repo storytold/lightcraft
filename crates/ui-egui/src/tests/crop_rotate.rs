@@ -303,7 +303,7 @@ fn a_flipped_photo_still_turns_the_crop_the_way_the_pointer_does() {
 /// A crop drawn in from the photo's edges, then a drag of `widget` out and back to where it began.
 /// Every step of the drag measures against the crop drawn, so it comes home as it was; measured
 /// against the previous step's shrunken crop it would grow back to the whole photo.
-fn drag_out_and_back_keeps_the_drawn_crop(widget: &str, out: impl Fn(egui::Rect) -> egui::Vec2) {
+fn drag_out_and_back_keeps_the_drawn_crop(widget: &str, out: impl Fn(egui::Rect) -> egui::Vec2, midway: impl FnOnce(&mut Headless)) {
     let mut h = crop_tool();
     let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.05, 0.05, 0.95, 0.95]}}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -323,6 +323,7 @@ fn drag_out_and_back_keeps_the_drawn_crop(widget: &str, out: impl Fn(egui::Rect)
     h.settle(SETTLE);
     assert!(angle(&h).abs() > 5.0, "{widget}: the drag turned the crop ({}°)", angle(&h));
     assert!(width(&h) < drawn - 1e-3, "{widget}: turned far, the crop shrinks to fit ({} of {drawn})", width(&h));
+    midway(&mut h);
     let events: Vec<_> = [("drag", 0.6), ("drag", 0.3), ("drag", 0.0), ("up", 0.0)].iter().map(|(k, d)| ev(k, xy(&h, *d))).collect();
     let r = h.request("ui.pointer", json!({"events": events}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -335,13 +336,27 @@ fn drag_out_and_back_keeps_the_drawn_crop(widget: &str, out: impl Fn(egui::Rect)
 /// The Straighten slider sends the crop its drag began with, so sliding out and back keeps the crop.
 #[test]
 fn a_slider_drag_out_and_back_keeps_the_drawn_crop() {
-    drag_out_and_back_keeps_the_drawn_crop("slider:crop.angle", |track| egui::vec2(track.width() * 0.35, 0.0));
+    drag_out_and_back_keeps_the_drawn_crop("slider:crop.angle", |track| egui::vec2(track.width() * 0.35, 0.0), |_| {});
+}
+
+/// A `ui.set` in the middle of the slider drag rebuilds the UI state; the crop the drag began with
+/// survives it, and the drag still comes home to the drawn crop.
+#[test]
+fn a_ui_set_in_the_middle_of_a_slider_drag_keeps_the_drawn_crop() {
+    drag_out_and_back_keeps_the_drawn_crop(
+        "slider:crop.angle",
+        |track| egui::vec2(track.width() * 0.35, 0.0),
+        |h| {
+            let r = h.request("ui.set", json!({"showClipping": true}), T);
+            assert_eq!(r["ok"], true, "{r}");
+        },
+    );
 }
 
 /// The Angle field's drag does the same.
 #[test]
 fn an_angle_field_drag_out_and_back_keeps_the_drawn_crop() {
-    drag_out_and_back_keeps_the_drawn_crop("cropAngleField", |_| egui::vec2(-400.0, 0.0));
+    drag_out_and_back_keeps_the_drawn_crop("cropAngleField", |_| egui::vec2(-400.0, 0.0), |_| {});
 }
 
 /// Outside the crop box, where a drag rotates, the pointer becomes a curved double arrow drawn at
