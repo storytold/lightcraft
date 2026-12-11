@@ -170,3 +170,16 @@ fn a_keyword_made_with_no_photos_shows_in_the_keyword_tree() {
     assert!(tree.iter().any(|n| n.name == "zebras"), "{tree:?}");
     assert_eq!(shown(&mut a), fresh(&a));
 }
+
+/// The Folders tree shows nothing of the keyword list: a keyword made keeps it, instead of building it again on the
+/// UI thread.
+#[test]
+fn a_keyword_made_keeps_the_folder_tree() {
+    let mut a = app();
+    let library = a.session.library_generation();
+    let was = a.caches.folder_tree(&a.session.catalog, library);
+    a.session.execute("keyword.create", &json!({"name": "zebras"})).unwrap();
+    let now = a.caches.folder_tree(&a.session.catalog, library);
+    assert!(Arc::ptr_eq(&was, &now), "the folder tree is kept");
+    assert_eq!(shown(&mut a), fresh(&a));
+}

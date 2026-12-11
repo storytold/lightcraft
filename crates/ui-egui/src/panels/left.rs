@@ -55,7 +55,11 @@ use sections::{SECTION_GAP, missing_count, pinned_header, section, section_drag,
 fn library_count(row: SideRow, count: Option<usize>, show_counts: bool) -> SideRow {
     match count {
         Some(n) => row.count(Some(n)),
-        None if show_counts => row.note(Some("…".into())).tip(crate::i18n::tr("Counting library")),
+        None if show_counts => {
+            // (said too: a screen reader hears that the number is coming, not the bare label)
+            let spoken = format!("{}, {}", row.label, crate::i18n::tr("Counting library"));
+            row.spoken(spoken).note(Some("…".into())).tip(crate::i18n::tr("Counting library"))
+        }
         None => row,
     }
 }

@@ -62,14 +62,19 @@ const READS_META: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRE
 const READS_PEOPLE: lightcraft_catalog::Aspects = READS_META.with(lightcraft_catalog::Aspects::ANALYSIS);
 
 /// A tree built from the library's tally, kept while the counts it was built from are the
-/// tally's (`stamp`) and nothing but photos changed since `revision` (a folder's label or the
-/// keyword list, which the trees also show, changes no photo: a change to the keyword list is
-/// [`lightcraft_catalog::Aspects::KEYWORD_LIST`], anything else not photo by photo is no answer).
-/// A kept tree moves its revision on.
-fn kept_tree<T>(slot: &mut Option<(u64, u64, std::sync::Arc<T>)>, cat: &lightcraft_catalog::Catalog, stamp: u64) -> Option<std::sync::Arc<T>> {
+/// tally's (`stamp`) and nothing it `shows` besides changed since `revision` (a folder's label or
+/// the keyword list, which the trees also show, changes no photo: a change to the keyword list is
+/// [`lightcraft_catalog::Aspects::KEYWORD_LIST`], which only the Keywords tree shows; anything else
+/// not photo by photo is no answer). A kept tree moves its revision on.
+fn kept_tree<T>(
+    slot: &mut Option<(u64, u64, std::sync::Arc<T>)>,
+    cat: &lightcraft_catalog::Catalog,
+    stamp: u64,
+    shows: lightcraft_catalog::Aspects,
+) -> Option<std::sync::Arc<T>> {
     let (s, r, tree) = slot.take()?;
-    let photos_only = |a: lightcraft_catalog::Aspects| !a.any_of(lightcraft_catalog::Aspects::KEYWORD_LIST);
-    (s == stamp && (r == cat.revision || cat.aspects_since(r).is_some_and(photos_only))).then(|| {
+    let unseen = |a: lightcraft_catalog::Aspects| !a.any_of(shows);
+    (s == stamp && (r == cat.revision || cat.aspects_since(r).is_some_and(unseen))).then(|| {
         *slot = Some((s, cat.revision, tree.clone()));
         tree
     })
@@ -81,7 +86,7 @@ impl Caches {
     pub fn folder_tree(&mut self, cat: &lightcraft_catalog::Catalog, library: u64) -> std::sync::Arc<Vec<lightcraft_catalog::FolderNode>> {
         let Some(t) = self.library.current(cat, library) else { return std::sync::Arc::default() };
         let stamp = t.folders_stamp();
-        kept_tree(&mut self.folder_tree, cat, stamp).unwrap_or_else(|| {
+        kept_tree(&mut self.folder_tree, cat, stamp, lightcraft_catalog::Aspects::NONE).unwrap_or_else(|| {
             let tree = std::sync::Arc::new(t.folder_tree(cat));
             self.folder_tree = Some((stamp, cat.revision, tree.clone()));
             tree
@@ -104,7 +109,7 @@ impl Caches {
     pub fn keyword_tree(&mut self, cat: &lightcraft_catalog::Catalog, library: u64) -> std::sync::Arc<Vec<lightcraft_catalog::KeywordNode>> {
         let Some(t) = self.library.current(cat, library) else { return std::sync::Arc::default() };
         let stamp = t.keywords_stamp();
-        kept_tree(&mut self.keyword_tree, cat, stamp).unwrap_or_else(|| {
+        kept_tree(&mut self.keyword_tree, cat, stamp, lightcraft_catalog::Aspects::KEYWORD_LIST).unwrap_or_else(|| {
             let tree = std::sync::Arc::new(t.keyword_tree(cat));
             self.keyword_tree = Some((stamp, cat.revision, tree.clone()));
             tree
