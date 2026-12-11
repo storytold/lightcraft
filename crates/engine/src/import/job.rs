@@ -39,6 +39,10 @@ pub struct ImportJob {
     /// whether a photo in Recently Deleted is passed over (an import that replaces such photos,
     /// as the options said when the import was set up).
     pub(super) library: Option<(lightcraft_catalog::Catalog, bool)>,
+    /// The library's files and the ones earlier batches brought in, by stem: what each batch's
+    /// files are ranked against for the shared stem sidecars ([`crate::sidecar::ImportStems::against`]).
+    /// Made with the first files, from the library as it was then.
+    stem_rivals: Option<crate::sidecar::StemRivals>,
     /// path → (photo, a Local browse record?)
     pub(super) by_path: HashMap<String, (PhotoId, bool, Option<String>)>,
     /// path → the recorded size and format of a browsed (Local) file
@@ -52,6 +56,8 @@ pub struct ImportJob {
     /// Probes from a preceding scan (not read again).
     pub(super) cache: HashMap<String, ProbeInfo>,
     pub(super) naming: crate::sidecar::SidecarNaming,
+    /// How face regions that don't say how the photo was turned are read ([`crate::sidecar::XmpPrefs::region_frame`]).
+    pub(super) region_frame: lightcraft_meta::RegionFrame,
     /// The `.xmp` names in the folders [`ImportJob::expand`] listed.
     pub(super) listed: ListedFolders,
     now: String,
@@ -324,7 +330,14 @@ impl Prepared {
                     reason: if existing_path.is_some() { "path" } else { "content" },
                     hash: info.content_hash,
                     restore: RestoreTarget::Decide { format: Some(info.format) },
-                    file: Some(Box::new(FileFacts { meta: info.meta, captured: info.captured, orientation: info.orientation, sidecar })),
+                    file: Some(Box::new(FileFacts {
+                        meta: info.meta,
+                        captured: info.captured,
+                        orientation: info.orientation,
+                        stated_orientation: info.stated_orientation,
+                        sidecar,
+                        proraw_local_tone: info.proraw_local_tone,
+                    })),
                 });
             } else {
                 items.push(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, input_hash, copy, generated_dng, sidecar, placed, backup })));
@@ -433,6 +446,7 @@ impl ImportJob {
             copy_root,
             backup_root,
             library: Some((s.catalog.clone(), fresh)),
+            stem_rivals: None,
             by_path: HashMap::new(),
             local_files: HashMap::new(),
             by_hash: HashMap::new(),
@@ -441,6 +455,7 @@ impl ImportJob {
             file_bytes: s.media.file_bytes.clone(),
             cache: std::mem::take(&mut s.import_probes),
             naming: s.xmp.naming,
+            region_frame: s.xmp.region_frame,
             listed: ListedFolders::default(),
             now: (s.clock)(),
             total: Default::default(),
@@ -628,7 +643,9 @@ impl ImportJob {
     pub fn prepare_files(&mut self, files: Vec<String>, cancel: &std::sync::atomic::AtomicBool) -> Prepared {
         use std::sync::atomic::Ordering::Relaxed;
         // the library as it was, kept for the ownership of the shared stem sidecars below
-        let library = self.look_up_library();
+        if let Some(library) = self.look_up_library() {
+            self.stem_rivals = Some(crate::sidecar::StemRivals::of_library(&library));
+        }
         self.listed.new_batch();
         let opts = self.opts.clone();
         let mode = self.mode;
@@ -651,11 +668,11 @@ impl ImportJob {
         crate::memory::release();
         // Who owns the shared stem sidecar (`IMG_0001.xmp`) among the library's files and the ones
         // arriving with this import: a JPEG or a TIFF arriving beside its raw reads its own sidecar
-        // and never the raw's packet (issue #1905).
-        let stems = crate::sidecar::ImportStems::for_import(
-            library.as_ref(),
-            todo.iter().zip(&probed).filter_map(|(path, info)| info.as_ref().ok().map(|i| (path.as_str(), i.kind))),
-        );
+        // and never the raw's packet (issue #1905), in this batch or a later one.
+        let arriving = || todo.iter().zip(&probed).filter_map(|(path, info)| info.as_ref().ok().map(|i| (path.as_str(), i.kind)));
+        let rivals = self.stem_rivals.get_or_insert_default();
+        let stems = crate::sidecar::ImportStems::against(rivals, arriving());
+        rivals.add(arriving());
         // The sidecar of every file that was probed, looked up for the batch at once: each is a few
         // names asked of the disk, which on a network share made a folder of thousands of photos wait
         // a round trip per name, one name after another.
@@ -728,10 +745,12 @@ impl ImportJob {
             let has_embedded_xmp = raw || matches!(info.format.to_ascii_uppercase().as_str(), "JPEG" | "JPG" | "TIFF" | "TIF" | "PNG" | "WEBP");
             let skip_sidecar = duplicate_of.is_some() && info.captured.is_some() && !opts.read_duplicates;
             let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
+            let frame = self.region_frame;
+            info.reframe_regions(frame);
             let mut embedded_sidecar = if skip_sidecar {
                 None
             } else {
-                info.xmp.as_deref().filter(|_| has_embedded_xmp).and_then(|x| match crate::sidecar::parse_sidecar(x, target) {
+                info.xmp.as_deref().filter(|_| has_embedded_xmp).and_then(|x| match crate::sidecar::parse_sidecar_with(x, target, frame) {
                     Ok(sc) => Some(sc),
                     Err(e) => {
                         log::warn!("import {path}: embedded XMP: {e}");
@@ -748,11 +767,13 @@ impl ImportJob {
             let external_sidecar = if skip_sidecar {
                 None
             } else {
-                found_sidecar.and_then(|f| std::fs::read_to_string(f).ok()).and_then(|x| match crate::sidecar::parse_sidecar(&x, target) {
-                    Ok(sc) => Some(sc),
-                    Err(e) => {
-                        log::warn!("import {path}: XMP: {e}");
-                        None
+                found_sidecar.and_then(|f| std::fs::read_to_string(f).ok()).and_then(|x| {
+                    match crate::sidecar::parse_sidecar_with(&x, target, frame) {
+                        Ok(sc) => Some(sc),
+                        Err(e) => {
+                            log::warn!("import {path}: XMP: {e}");
+                            None
+                        }
                     }
                 })
             };
@@ -780,7 +801,14 @@ impl ImportJob {
                     reason: "content",
                     hash: Some(hash),
                     restore: RestoreTarget::Decide { format: Some(info.format) },
-                    file: Some(Box::new(FileFacts { meta: info.meta, captured: info.captured, orientation: info.orientation, sidecar })),
+                    file: Some(Box::new(FileFacts {
+                        meta: info.meta,
+                        captured: info.captured,
+                        orientation: info.orientation,
+                        stated_orientation: info.stated_orientation,
+                        sidecar,
+                        proraw_local_tone: info.proraw_local_tone,
+                    })),
                 }));
                 continue;
             }
@@ -825,7 +853,7 @@ impl ImportJob {
                         }
                     }
                     let how = if mode == ImportMode::Move && !crate::import_move::is_symlink(Path::new(&path)) {
-                        How::Place { name: name.unwrap_or(own) }
+                        How::Place { name: name.unwrap_or(own), owns_stem: stems.owns(&path) }
                     } else {
                         if mode == ImportMode::Move {
                             let reason = "a symbolic link: the file it points to was copied, the link and its target stay";
@@ -990,6 +1018,7 @@ impl Session {
         if let Some(info) = self.import_probes.get(&c.path) {
             p.as_shot_wb = info.as_shot_wb;
             p.embedded_lens = info.embedded_lens.map(Box::new);
+            p.proraw_local_tone = info.proraw_local_tone;
             p.preview_only = info.preview_only.clone();
         }
         p.develop = std::sync::Arc::new(p.import_defaults());

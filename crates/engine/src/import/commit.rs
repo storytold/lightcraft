@@ -37,8 +37,9 @@ pub(super) struct Transfer {
 pub(super) enum How {
     /// A verified copy, under `name` (default: the file's own).
     Copy { name: Option<String> },
-    /// Move: placed (linked or copied) without touching the source.
-    Place { name: String },
+    /// Move: placed (linked or copied) without touching the source; with the shared stem sidecar
+    /// when the file owns it ([`crate::import_move::place`]).
+    Place { name: String, owns_stem: bool },
 }
 
 /// The names a file called `name` could end up with, as one key: the transfers number a taken name
@@ -147,7 +148,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     let mut copy = None;
     let mut generated_dng = false;
     let mut stored = match how {
-        How::Place { name } => match crate::import_move::place(Path::new(&path), &dir, &name) {
+        How::Place { name, owns_stem } => match crate::import_move::place(Path::new(&path), &dir, &name, owns_stem) {
             Ok(pl) => {
                 let dst = pl.dst.to_string_lossy().to_string();
                 placed = Some(pl);
@@ -256,14 +257,16 @@ fn trashed_file_differs(photo: &Photo, hash: Option<&str>, check: Option<&Restor
 /// capture time, the import defaults, then its XMP sidecar. Returns the sidecar when it said
 /// anything (labels read through the library's label names).
 pub(crate) fn start_from_file(s: &Session, p: &mut Photo, file: FileFacts, now: &str) -> Option<crate::sidecar::SidecarData> {
-    let FileFacts { meta, captured, orientation, sidecar } = file;
+    let FileFacts { meta, captured, orientation, stated_orientation, sidecar, .. } = file;
     p.meta = meta;
     p.captured = captured;
     apply_import_defaults(s, p);
     let sc = sidecar.map(|sc| sc.resolve_label(&s.catalog)).filter(|sc| *sc != crate::sidecar::SidecarData::default())?;
     // the photo is upright as the file's own orientation turns it, when the file states one
     // (after the check above: an orientation alone isn't a sidecar that said something)
-    let sc = crate::sidecar::SidecarData { orientation: orientation.or(sc.orientation), ..sc };
+    // (regions read as drawn on the photo as stored turn only by an orientation the photo is shown by)
+    let orientation = if sc.stored_regions { stated_orientation } else { orientation.or(sc.orientation) };
+    let sc = crate::sidecar::SidecarData { orientation, ..sc };
     crate::sidecar::merge_into(p, &sc, now);
     Some(sc)
 }
@@ -373,7 +376,9 @@ fn ready_duplicate(
             meta: ready.info.meta,
             captured: ready.info.captured,
             orientation: ready.info.orientation,
+            stated_orientation: ready.info.stated_orientation,
             sidecar: ready.sidecar,
+            proraw_local_tone: ready.info.proraw_local_tone,
         })),
     }
 }
@@ -654,10 +659,21 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 p.as_shot_wb = info.as_shot_wb;
                 p.content_hash = info.content_hash;
                 p.embedded_lens = info.embedded_lens.map(Box::new);
+                p.proraw_local_tone = info.proraw_local_tone;
                 p.set_preview_only(info.preview_only.clone());
-                if let Some(sc) =
-                    start_from_file(s, &mut p, FileFacts { meta: info.meta, captured: info.captured, orientation: info.orientation, sidecar }, &now)
-                {
+                if let Some(sc) = start_from_file(
+                    s,
+                    &mut p,
+                    FileFacts {
+                        meta: info.meta,
+                        captured: info.captured,
+                        orientation: info.orientation,
+                        stated_orientation: info.stated_orientation,
+                        sidecar,
+                        proraw_local_tone: info.proraw_local_tone,
+                    },
+                    &now,
+                ) {
                     report.sidecars += 1;
                     report.warnings.extend(sc.warnings.into_iter().map(|mut warning| {
                         warning.path = path.clone();
