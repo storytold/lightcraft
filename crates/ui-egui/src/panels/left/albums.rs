@@ -13,7 +13,15 @@ const LEVEL: f32 = 16.0;
 /// Albums: the tree of albums and the folders they are sorted into. `reveal`: an album just made,
 /// whose folders open down to it.
 pub(super) fn albums_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, reveal: Option<u64>) {
-    let kids: AlbumKids = app.session.catalog.album_children_by_parent().into_iter().map(|(k, v)| (k, v.into_iter().cloned().collect())).collect();
+    // the album hierarchy changes only with the catalog, not every frame
+    let kids_key = egui::Id::unique(("album-kids", app.session.catalog.revision));
+    let kids: AlbumKids = ui
+        .data(|d| d.get_temp::<AlbumKids>(kids_key))
+        .unwrap_or_else(|| {
+            let k: AlbumKids = app.session.catalog.album_children_by_parent().into_iter().map(|(k, v)| (k, v.into_iter().cloned().collect())).collect();
+            ui.data_mut(|d| d.insert_temp(kids_key, k.clone()));
+            k
+        });
     let cat = &app.session.catalog;
     let mut open_to = Vec::new();
     let mut cur = reveal.map(AlbumId).and_then(|id| cat.album(id)).and_then(|a| a.parent);
