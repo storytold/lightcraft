@@ -109,6 +109,8 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
                 let spoken = match failure {
                     // not a failure: opening the photo downloads it
                     Some(e) if crate::thumb::online_only(e) => film_spoken_online_only(name),
+                    // the loading cue is painted only: a screen reader hears it here
+                    None if crate::panels::grid::thumb_loading(app, *id) => film_spoken_loading(name),
                     other => film_spoken(name, other.is_some()),
                 };
                 crate::widgets::announce(&resp, spoken);
@@ -210,6 +212,12 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
 /// What a screen reader says for a filmstrip thumbnail whose original is online only (the cloud mark).
 pub(crate) fn film_spoken_online_only(file_name: &str) -> String {
     let hint = crate::i18n::tr("Online only · no preview kept");
+    if file_name.is_empty() { hint.to_string() } else { format!("{file_name}, {hint}") }
+}
+
+/// What a screen reader says for a filmstrip thumbnail whose picture is still on its way (the loading cue).
+pub(crate) fn film_spoken_loading(file_name: &str) -> String {
+    let hint = crate::i18n::tr("Thumbnail loading");
     if file_name.is_empty() { hint.to_string() } else { format!("{file_name}, {hint}") }
 }
 

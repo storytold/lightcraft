@@ -44,6 +44,12 @@ fn ids(h: &Headless, prefix: &str) -> Vec<String> {
     h.app.widgets.iter().filter(|(w, _)| w.starts_with(prefix)).map(|(w, _)| w.clone()).collect()
 }
 
+/// How many of the last frame's accessibility nodes have a name that says a thumbnail is loading.
+fn spoken_loading(h: &Headless) -> usize {
+    let tree = h.view.accesskit.as_ref().expect("AccessKit is on");
+    tree.nodes.iter().filter(|(_, n)| n.label().is_some_and(|l| l.ends_with(", Thumbnail loading"))).count()
+}
+
 /// Frames until the grid has its cells.
 fn first_grid_frame(h: &mut Headless) {
     for _ in 0..20 {
@@ -61,16 +67,20 @@ fn first_grid_frame(h: &mut Headless) {
 fn a_cell_still_loading_differs_from_one_that_failed() {
     for view in [ViewMode::PhotoGrid, ViewMode::SquareGrid] {
         let (mut h, open) = app_with_held_thumbnails(view);
+        h.view.ctx.enable_accesskit();
         first_grid_frame(&mut h);
         let loading = ids(&h, "badge:loading:");
         assert!(loading.len() >= 6, "{view:?}: the cells on screen are loading: {loading:?}");
         assert!(ids(&h, "badge:failed:").is_empty(), "{view:?}: none of them has failed yet");
+        // the cue is painted only: each loading cell's accessible name says it too
+        assert!(spoken_loading(&h) >= loading.len(), "{view:?}: {} cells say they are loading", spoken_loading(&h));
 
         open.set(true);
         assert!(h.settle(SETTLE));
         h.step();
         assert!(ids(&h, "badge:loading:").is_empty(), "{view:?}: the cue goes once the failure is known: {:?}", ids(&h, "badge:loading:"));
         assert!(!ids(&h, "badge:failed:").is_empty(), "{view:?}: an unreadable cell says so");
+        assert_eq!(spoken_loading(&h), 0, "{view:?}: no cell says it is loading once the failure is known");
     }
 }
 
@@ -95,14 +105,18 @@ fn the_filmstrip_tells_loading_from_unreadable_too() {
     let (mut h, open) = app_with_held_thumbnails(ViewMode::PhotoGrid);
     let r = h.request("ui.set", serde_json::json!({"view": "detail"}), SETTLE);
     assert_eq!(r["ok"], true, "{r}");
+    h.view.ctx.enable_accesskit();
     h.step();
     let loading = ids(&h, "film:badge:loading:");
     assert!(!loading.is_empty(), "the tiles are loading: {:?}", ids(&h, "film:"));
+    // grid cells behind the loupe are not drawn: these are the filmstrip's tiles saying it
+    assert!(spoken_loading(&h) >= loading.len(), "{} tiles say they are loading", spoken_loading(&h));
     open.set(true);
     assert!(h.settle(SETTLE));
     h.step();
     assert!(ids(&h, "film:badge:loading:").is_empty(), "gone once the failure is known");
     assert!(!ids(&h, "film:failed:").is_empty(), "an unreadable tile says so");
+    assert_eq!(spoken_loading(&h), 0, "no tile says it is loading once the failure is known");
 }
 
 /// A failure left by an earlier request is not this tile's verdict: the filmstrip asks for its
