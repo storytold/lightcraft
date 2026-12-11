@@ -19,7 +19,7 @@
 //! before the tone map (`FinishParams::calib`); Calibration's Shadows tint stays V17's.
 
 use lightcraft_color::perceptual::{lab_to_lch, lch_to_lab, oklab_from_2020, oklab_to_2020};
-use lightcraft_develop::{DevelopSettings, Process};
+use lightcraft_develop::{DevelopSettings, Process, Treatment};
 
 use crate::mixer_stage_model as m;
 
@@ -177,12 +177,16 @@ fn level(keys: &[f32; 3], x: f32) -> (usize, usize, f32) {
 }
 
 impl MixerStage {
-    /// The stage for `s`: `None` before V18, or when the mixer and calibration's primaries are neutral.
+    /// The stage for `s`: `None` before V18, or when the mixer and calibration's primaries are neutral. A B&W photo
+    /// (B&W treatment or a monochrome profile, as `craft_develop::colorops::is_bw`) converts through its B&W mix in the
+    /// colour stage: its colour mixer sliders are not shown and must not change the render, but calibration's
+    /// primaries still act before that mix, as V17's calibration matrix does.
     pub fn new(s: &DevelopSettings) -> Option<MixerStage> {
+        let bw = s.treatment == Treatment::Bw || s.profile.id == "lc.mono" || s.profile.id.starts_with("lc.bw.");
         if s.process.process() < Process::V18 {
             return None;
         }
-        let sliders: Vec<(usize, f32)> = s.mixer.bands().iter().flat_map(|b| [b.hue, b.sat, b.lum]).enumerate().map(|(i, v)| (i, v as f32)).collect();
+        let sliders: Vec<(usize, f32)> = if bw { Vec::new() } else { s.mixer.bands().iter().flat_map(|b| [b.hue, b.sat, b.lum]).enumerate().map(|(i, v)| (i, v as f32)).collect() };
         let mut primaries = [0.0f64; CAL_SLIDERS];
         if s.section_enabled("calibration") {
             for (slot, v) in primaries.iter_mut().zip(s.calibration.primaries().iter().flat_map(|(h, sat)| [*h, *sat])) {
@@ -340,6 +344,37 @@ mod tests {
         assert!(both.calibration.is_some() && both.table.is_some());
         s.process = Process::V17.version();
         assert!(MixerStage::new(&s).is_none());
+    }
+
+    /// A B&W photo converts through its B&W mix: the colour mixer's sliders, kept from colour mode, leave it alone.
+    #[test]
+    fn a_bw_photo_gets_no_stage() {
+        let mut s = v18();
+        s.mixer.orange.sat = 30.0;
+        assert!(MixerStage::new(&s).is_some());
+        s.treatment = Treatment::Bw;
+        assert!(MixerStage::new(&s).is_none(), "B&W treatment");
+        s.treatment = Treatment::Color;
+        s.profile.id = "lc.mono".into();
+        assert!(MixerStage::new(&s).is_none(), "monochrome profile");
+    }
+
+    /// Calibration's primaries act before the B&W mix, so a B&W photo keeps them while its mixer sliders drop out.
+    #[test]
+    fn a_bw_photo_keeps_calibration() {
+        let mut s = v18();
+        s.treatment = Treatment::Bw;
+        s.mixer.orange.sat = 30.0;
+        s.calibration.blue_sat = 60.0;
+        let bw = MixerStage::new(&s).expect("calibration stays in B&W");
+        let mut c = v18();
+        c.calibration.blue_sat = 60.0;
+        let calibration_only = MixerStage::new(&c).expect("stage");
+        let orange = colour(0.6, 0.12, 60.0);
+        let blue = colour(0.5, 0.12, 265.0);
+        for d in [orange, blue] {
+            assert_eq!(bw.apply(d), calibration_only.apply(d), "{d:?}");
+        }
     }
 
     #[test]

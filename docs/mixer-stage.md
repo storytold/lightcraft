@@ -45,10 +45,11 @@ After the tone map and V4's calibrated Contrast and Blacks, before the curve sta
 
 V17's mixer in `ColorOps` is off under V18 (`ColorOps::mixer`), and so is V17's calibration matrix before the tone map
 (`FinishParams::calib`), so each applies once. With the mixer and Calibration's primaries neutral the stage does not
-run. Saturation, Vibrance, Point Color and B&W keep their V17 operators, now after the
-curve stage (V1 to V17 run them before the output curves). Calibration's Shadows tint keeps its V17 operator, scene
-linear before the tone map. Colour Grading also runs after the curves, through its own measured V18 stage
-([grading-stage.md](grading-stage.md)).
+run. On a B&W photo (B&W treatment or a monochrome profile) the mixer sliders drop out: it converts through its B&W mix,
+and its colour mixer sliders are not shown. Calibration's primaries still apply there, before the B&W mix, as V17's
+matrix does. Saturation, Vibrance, Point Color and B&W keep their V17 operators, now after the curve stage (V1 to V17
+run them before the output curves). Calibration's Shadows tint keeps its V17 operator, scene linear before the tone
+map. Colour Grading also runs after the curves, through its own measured V18 stage ([grading-stage.md](grading-stage.md)).
 
 ## The model
 

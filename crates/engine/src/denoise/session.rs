@@ -26,6 +26,13 @@ impl Session {
         }
     }
 
+    /// Whether the index of the library's denoised pictures waits to be made again (the library was just opened, or
+    /// the model choice or the cache changed): until [`Self::denoise_pump`] makes it, no render counts a photo's
+    /// picture, so a render key worked out now is not the one the photo's renders will have.
+    pub(crate) fn denoise_index_pending(&self) -> bool {
+        self.denoise.dirty
+    }
+
     /// The folder the products of the open library are kept in; `None` without a library on disk.
     pub(crate) fn denoise_products_dir(&self) -> Option<PathBuf> {
         self.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(DIR))

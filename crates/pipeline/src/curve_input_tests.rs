@@ -240,6 +240,47 @@ fn v18_samples_where_the_curve_stage_reads_not_after_the_colour_tools() {
     }
 }
 
+/// Under V18 the colour tools and the vignette, which come after the curve stage, change neither the sample nor its
+/// key, so a colour-slider drag does not re-render the curve editor's input; up to V17 they change both (review on
+/// #4076).
+#[test]
+fn v18_key_leaves_out_the_tools_after_the_curve_stage() {
+    use lightcraft_develop::Process;
+    for ch in [CurveInput::Parametric, CurveInput::Master, CurveInput::Red] {
+        for p in [Process::V17, Process::V18] {
+            let base = DevelopSettings { process: p.version(), ..DevelopSettings::default() };
+            let mut later = base.clone();
+            later.color.vibrance = 60.0;
+            later.color.saturation = -40.0;
+            later.grading.shadows.hue = 220.0;
+            later.grading.shadows.sat = 60.0;
+            later.vignette.amount = -80.0;
+            let same_key = ch.settings_key(&base) == ch.settings_key(&later);
+            let same_sample = sample(&base, ch).histogram == sample(&later, ch).histogram;
+            if p == Process::V18 {
+                assert!(same_key && same_sample, "{ch:?}: key {same_key}, sample {same_sample}");
+            } else {
+                assert!(!same_key && !same_sample, "{ch:?}: key {same_key}, sample {same_sample}");
+            }
+        }
+    }
+}
+
+/// Under V18 the colour mixer runs before the curve stage, so it changes both the sample and its key.
+#[test]
+fn v18_key_keeps_the_mixer_before_the_curve_stage() {
+    use lightcraft_develop::Process;
+    for ch in [CurveInput::Parametric, CurveInput::Master, CurveInput::Red] {
+        let base = DevelopSettings { process: Process::V18.version(), ..DevelopSettings::default() };
+        let mut mixed = base.clone();
+        mixed.mixer.orange.sat = 70.0;
+        mixed.mixer.blue.lum = -60.0;
+        let same_key = ch.settings_key(&base) == ch.settings_key(&mixed);
+        let same_sample = sample(&base, ch).histogram == sample(&mixed, ch).histogram;
+        assert!(!same_key && !same_sample, "{ch:?}: key {same_key}, sample {same_sample}");
+    }
+}
+
 /// On Apple ProRAW the chain applies Whites, so the curve stage the sample is built with leaves it out, as the render's
 /// does: Whites alone gives no stage, a curve a stage of its own (review on #4076).
 #[test]

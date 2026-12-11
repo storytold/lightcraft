@@ -115,7 +115,7 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
         let mut members: std::collections::BTreeMap<u32, Vec<(PhotoId, f32)>> = Default::default();
         let mut arranged: std::collections::BTreeMap<u32, Vec<(u32, PhotoId)>> = Default::default();
         for (i, r) in rows.iter().enumerate() {
-            if index.contains_key(&r.0) || !s.catalog.photo(r.0).is_some_and(|ph| !ph.deleted) {
+            if index.contains_key(&r.0) || s.catalog.photo(r.0).is_none_or(|ph| ph.deleted) {
                 continue;
             }
             match kept[i] {
