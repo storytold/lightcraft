@@ -874,10 +874,11 @@ fn refused_masters(photos: &[CatalogPhoto]) -> HashSet<i64> {
         .collect()
 }
 
-/// The source ids of the photos [`refuse_non_media`] leaves out: the masters it refuses and their
-/// virtual copies.
+/// The source ids of the photos an import leaves out: the masters [`refuse_non_media`] refuses
+/// and those whose path is refused ([`Original::Refused`]), and their virtual copies.
 pub(crate) fn refused_sources(photos: &[CatalogPhoto]) -> HashSet<i64> {
-    let masters = refused_masters(photos);
+    let mut masters = refused_masters(photos);
+    masters.extend(photos.iter().filter(|p| matches!(p.original, Original::Refused(_))).map(|p| p.source_id));
     photos
         .iter()
         .filter(|p| match number(&p.image, "masterImage") {

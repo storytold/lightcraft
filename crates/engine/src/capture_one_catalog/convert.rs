@@ -13,7 +13,7 @@
 //! (`Meta::label_text`) and a keyword finds it. Each photo's row keeps what was read under
 //! `captureOne`, so the import's recovery archive has it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -63,27 +63,8 @@ fn to_import_until(catalog: CaptureOneCatalog, cancel: &AtomicBool) -> CatalogIm
     if catalog.trashed > 0 {
         warnings.push(Notice::new(notice::TRASHED).count("n", catalog.trashed));
     }
-    let count = |test: fn(&CatalogPhoto) -> bool| catalog.photos.iter().filter(|p| test(p)).count();
-    // the colours the library has no label for, each named with the keyword that finds it
-    let kept: Vec<&str> = [ColorTag::Orange, ColorTag::Pink]
-        .into_iter()
-        .filter(|tag| catalog.photos.iter().any(|p| p.color_tag == *tag))
-        .filter_map(kept_label)
-        .collect();
-    let unlabelled = count(|p| kept_label(p.color_tag).is_some());
-    if unlabelled > 0 {
-        let keyword = |name: &str| format!("{KEYWORD_PARENT}|{name}");
-        warnings.push(match kept.as_slice() {
-            [first, second, ..] => {
-                Notice::new(notice::KEPT_COLOURS).count("n", unlabelled).text_value("first", keyword(first)).text_value("second", keyword(second))
-            }
-            names => Notice::new(notice::KEPT_COLOUR).count("n", unlabelled).text_value("keyword", keyword(names.first().copied().unwrap_or(""))),
-        });
-    }
-    let adjusted = count(|p| p.adjusted);
-    if adjusted > 0 {
-        warnings.push(Notice::new(notice::ADJUSTED).count("n", adjusted));
-    }
+    // (the counts of kept colours and adjustments go here once the refused photos are known)
+    let counts_at = warnings.len();
 
     // an image's first variant is the master of its further ones
     let mut masters: HashMap<i64, i64> = HashMap::new();
@@ -113,8 +94,11 @@ fn to_import_until(catalog: CaptureOneCatalog, cancel: &AtomicBool) -> CatalogIm
         warnings.push(Notice::new(notice::MORE_NOT_OPENED).count("n", refused - MAX_NAMED));
     }
 
-    // a smart album's count leaves out the photos the import refuses (not a type LightCraft reads)
+    // the counts, and a smart album's, leave out the photos the import refuses (not a type
+    // LightCraft reads) and their variants
     let refused = crate::lightroom_catalog::refused_sources(&photos);
+    let counts = imported_counts(&catalog.photos, &refused);
+    warnings.splice(counts_at..counts_at, counts);
     let selection = Selection { photos: &catalog.photos, columns: &catalog.metadata_columns, refused: &refused, cancel };
     let (collections, members) = collections(&catalog.collections, &selection, &mut warnings);
     CatalogImport {
@@ -134,6 +118,31 @@ fn to_import_until(catalog: CaptureOneCatalog, cancel: &AtomicBool) -> CatalogIm
             .map(|k| crate::lightroom_catalog::CatalogKeyword { path: k.path.clone(), include_on_export: k.exportable })
             .collect(),
     }
+}
+
+/// The notices that count the imported photos (not those in `refused`) whose colour the library
+/// has no label for, each colour named with the keyword that finds it, and those Capture One
+/// adjusted.
+fn imported_counts(photos: &[CatalogPhoto], refused: &HashSet<i64>) -> Vec<Notice> {
+    let imported = || photos.iter().enumerate().filter(|(at, _)| !refused.contains(&source_id(*at))).map(|(_, p)| p);
+    let mut notices = Vec::new();
+    let kept: Vec<&str> =
+        [ColorTag::Orange, ColorTag::Pink].into_iter().filter(|tag| imported().any(|p| p.color_tag == *tag)).filter_map(kept_label).collect();
+    let unlabelled = imported().filter(|p| kept_label(p.color_tag).is_some()).count();
+    if unlabelled > 0 {
+        let keyword = |name: &str| format!("{KEYWORD_PARENT}|{name}");
+        notices.push(match kept.as_slice() {
+            [first, second, ..] => {
+                Notice::new(notice::KEPT_COLOURS).count("n", unlabelled).text_value("first", keyword(first)).text_value("second", keyword(second))
+            }
+            names => Notice::new(notice::KEPT_COLOUR).count("n", unlabelled).text_value("keyword", keyword(names.first().copied().unwrap_or(""))),
+        });
+    }
+    let adjusted = imported().filter(|p| p.adjusted).count();
+    if adjusted > 0 {
+        notices.push(Notice::new(notice::ADJUSTED).count("n", adjusted));
+    }
+    notices
 }
 
 /// A photo's id in the import: its place in the catalog, from 1 (0 means "no master").
