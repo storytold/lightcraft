@@ -698,6 +698,26 @@ fn a_whole_disk_or_a_folder_holding_disks_is_synchronized_only_on_request() {
     assert!(s.execute("folder.scanChanges", &json!({"path": dir.path("trip")})).is_ok());
 }
 
+/// A copy of a library photo comes in when asked, also while a Local browse record with that
+/// content sits in Recently Deleted: the import skips Local records, so the scan must too. Before,
+/// the trashed browse record kept the copy out of Synchronize and its count.
+#[test]
+fn a_trashed_local_record_does_not_keep_a_copy_out() {
+    let dir = Scratch::new("trashed-local");
+    let mut s = library(&dir);
+    std::fs::create_dir_all(dir.path("elsewhere")).unwrap();
+    std::fs::copy(dir.path("trip/a.png"), dir.path("elsewhere/a.png")).unwrap();
+    s.execute("library.browse", &json!({"path": dir.path("elsewhere")})).unwrap();
+    let local = s.catalog.photos().find(|p| p.local && p.file_name == "a.png").map(|p| p.id).unwrap();
+    s.catalog.apply(lightcraft_catalog::Op::SetDeleted { id: local, deleted: true }).unwrap();
+    let a = s.catalog.photos().find(|p| p.in_library() && p.file_name == "a.png").unwrap();
+    assert_eq!(s.catalog.photo(local).unwrap().content_hash, a.content_hash, "the browse record has the copy's content");
+    std::fs::copy(dir.path("trip/a.png"), dir.path("trip/topic-a.png")).unwrap();
+    s.execute("library.preferences", &json!({"import": {"importDuplicates": true}})).unwrap();
+    let r = s.execute("folder.synchronize", &json!({"path": dir.path("trip")})).unwrap();
+    assert_eq!(r["imported"], 1, "{r}");
+}
+
 #[test]
 fn a_file_only_browsed_in_local_is_new_and_joins_the_library() {
     let dir = Scratch::new("local");

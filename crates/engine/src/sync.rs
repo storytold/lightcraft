@@ -354,7 +354,8 @@ impl FolderChanges {
         let wanted: std::collections::HashSet<&str> = self.duplicates.iter().filter_map(hash_of).collect();
         let mut trashed = std::collections::HashSet::new();
         if !wanted.is_empty() {
-            for p in library.photos().filter(|p| p.deleted) {
+            // (Local browse records are no library photos: the import's own lookup skips them too)
+            for p in library.photos().filter(|p| p.deleted && !p.local) {
                 if let Some(h) = p.content_hash.as_deref().map(base_hash)
                     && wanted.contains(h)
                 {
