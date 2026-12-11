@@ -1112,6 +1112,34 @@ fn a_label_carried_through_a_link_survives_an_old_record_at_the_destination() {
     assert_eq!(listed_label(&mut s, &at("real/Archive/Trip")).as_deref(), Some("red"));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_label_moved_into_a_folder_reached_through_a_link_survives_an_old_record_at_the_destination() {
+    let dir = Scratch::new("linklabel-into");
+    let root = dir.0.canonicalize().unwrap();
+    let at = |rel: &str| root.join(rel).to_string_lossy().to_string();
+    std::fs::create_dir_all(root.join("real/Trip")).unwrap();
+    std::fs::create_dir_all(root.join("real/Archive/Trip")).unwrap();
+    std::os::unix::fs::symlink(root.join("real"), root.join("alias")).unwrap();
+    std::fs::write(root.join("real/Trip/a.jpg"), b"x").unwrap();
+    std::fs::write(root.join("real/Archive/Trip/b.jpg"), b"x").unwrap();
+    let mut s = Session::new();
+    // Given a folder labeled by its real path, and an old record left at the real path it is going to
+    add(&mut s, &at("real/Trip/a.jpg"));
+    add(&mut s, &at("real/Archive/Trip/b.jpg"));
+    s.execute("folder.label", &json!({"path": at("real/Trip"), "label": "red"})).unwrap();
+    s.execute("folder.label", &json!({"path": at("real/Archive/Trip"), "label": "blue"})).unwrap();
+    s.execute("library.removeFolder", &json!({"path": at("real/Archive/Trip")})).unwrap();
+    std::fs::remove_dir_all(root.join("real/Archive/Trip")).unwrap();
+    // When it is moved into a destination given through the link
+    s.execute("folder.move", &json!({"path": at("real/Trip"), "into": at("alias/Archive")})).unwrap();
+    // Then it keeps its own label where the library lists it, and the old record at the real path is
+    // replaced by it too, not left to come back
+    assert!(root.join("real/Archive/Trip/a.jpg").is_file());
+    assert_eq!(listed_label(&mut s, &at("alias/Archive/Trip")).as_deref(), Some("red"));
+    assert_eq!(s.catalog.folder_color_label(&at("real/Archive/Trip")), s.catalog.folder_color_label(&at("alias/Archive/Trip")));
+}
+
 #[test]
 fn a_date_folder_inside_the_library_can_be_renamed_but_the_librarys_own_folders_cannot() {
     let dir = Scratch::new("in-library");

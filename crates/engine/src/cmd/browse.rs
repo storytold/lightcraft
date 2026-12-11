@@ -986,7 +986,8 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
         })
         .collect();
     ops.extend(records);
-    if real_src != src {
+    // a second pass when either end was reached through a link: the records under the real paths follow too
+    if real_src != src || real_dst != dst {
         ops.extend(
             s.catalog
                 .folder_records_follow(&real_src.to_string_lossy(), &real_dst.to_string_lossy())

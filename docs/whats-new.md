@@ -1258,6 +1258,8 @@
   instead of "is not a folder". No permission, a move to another disk (still refused: LightCraft never copies a
   folder and deletes the original; use Finder or your file manager) and other disk errors are sentences that name the
   folder, with no `os error` number. Refusing to move a folder that holds the open library names the library.
+- Undo and Redo of a folder move refuse when the folder they would move it back into is missing, and say to create
+  it again (or connect its disk), then try again; the step stays in the history.
 
 ### Editing a smart album made from an album keeps the album
 - A smart album saved from the view of an album stays limited to that album when you edit its rules and press OK. It used to match the whole library afterwards, because the rules dialog has no album field and replaced the album along with the rules.
