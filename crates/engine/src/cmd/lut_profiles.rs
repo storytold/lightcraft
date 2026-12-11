@@ -39,16 +39,46 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) {
             }
         }
     }
-    for p in &s.lut_profiles {
+    register_profiles(&s.lut_profiles, MAX_REGISTERED_LUT_BYTES);
+}
+
+/// Most bytes of table data held for one library's profiles (about ten 256-point tables).
+const MAX_REGISTERED_LUT_BYTES: usize = 2 << 30;
+
+/// Largest profile file read: a 256-point table (the most `parse_cube` accepts) at 64 bytes a line,
+/// so a file changed after import cannot be read whole and parsed before the budget refuses it.
+const MAX_CUBE_FILE_BYTES: u64 = 256 * 256 * 256 * 64;
+
+/// Register `profiles`: profiles naming one file share one parsed table, and tables are registered
+/// while their distinct data fits `budget` bytes (a profile past it is skipped and logged).
+fn register_profiles(profiles: &[LutProfile], budget: usize) {
+    use std::collections::HashMap;
+    let mut by_file: HashMap<&str, Option<std::sync::Arc<lightcraft_pipeline::lut::Lut3d>>> = HashMap::new();
+    let mut held = 0usize;
+    for p in profiles {
         // an entry without a file (imported with no library on disk) has only its registration
         if p.file.is_empty() {
             continue;
         }
-        // the registry outlives a library: a LUT loaded under this id before (this library opened earlier in the
-        // session, or another one) goes first, so a file that can't be read leaves the profile unloaded
-        lightcraft_pipeline::lut::unregister(&p.id);
-        if let Some(l) = std::fs::read_to_string(&p.file).ok().and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok()) {
-            lightcraft_pipeline::lut::register(&p.id, l);
+        let lut = by_file.entry(p.file.as_str()).or_insert_with(|| {
+            if std::fs::metadata(&p.file).ok()?.len() > MAX_CUBE_FILE_BYTES {
+                log::warn!("LUT profile {}: its file is larger than any 256-point table; it is not loaded", p.id);
+                return None;
+            }
+            let l = std::fs::read_to_string(&p.file).ok().and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok())?;
+            let bytes = l.data.len().saturating_mul(12);
+            if held.saturating_add(bytes) > budget {
+                log::warn!("LUT profile {}: the profiles' tables together pass {} MiB; this one is not loaded", p.id, budget >> 20);
+                return None;
+            }
+            held += bytes;
+            Some(std::sync::Arc::new(l))
+        });
+        if let Some(l) = lut {
+            lightcraft_pipeline::lut::register_shared(&p.id, l.clone());
+        } else {
+            // the registry outlives a library: don't keep serving a table an earlier open registered under this id
+            lightcraft_pipeline::lut::unregister(&p.id);
         }
     }
 }
@@ -223,4 +253,82 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"deleted": id}))
         }),
     ]
+}
+
+#[cfg(test)]
+mod register_tests {
+    use super::*;
+
+    fn profile(id: &str, file: &Path) -> LutProfile {
+        LutProfile { id: id.into(), name: id.into(), group: String::new(), file: file.to_string_lossy().into_owned() }
+    }
+
+    /// A new owner-only folder, removed on drop; creating it fails rather than reuse one that exists.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+            let dir = std::env::temp_dir().join(format!("lc-lut-{tag}-{}-{stamp}", std::process::id()));
+            #[cfg(unix)]
+            let builder = {
+                let mut builder = std::fs::DirBuilder::new();
+                std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+                builder
+            };
+            #[cfg(not(unix))]
+            let builder = std::fs::DirBuilder::new();
+            builder.create(&dir).unwrap();
+            Scratch(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn profiles_naming_one_file_share_a_table_and_the_total_is_bounded() {
+        let scratch = Scratch::new("share");
+        let dir = &scratch.0;
+        let cube = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+        let (a, b) = (dir.join("a.cube"), dir.join("b.cube"));
+        std::fs::write(&a, cube).unwrap();
+        std::fs::write(&b, cube).unwrap();
+        let ps = [profile("lut:share-1", &a), profile("lut:share-2", &a), profile("lut:share-3", &b)];
+        // room for one 2x2x2 table (96 bytes): the alias of `a` shares it, the second file does not fit
+        register_profiles(&ps, 100);
+        let (one, two) = (lightcraft_pipeline::lut::get("lut:share-1").unwrap(), lightcraft_pipeline::lut::get("lut:share-2").unwrap());
+        assert!(std::sync::Arc::ptr_eq(&one, &two));
+        assert!(lightcraft_pipeline::lut::get("lut:share-3").is_none());
+        for p in &ps {
+            lightcraft_pipeline::lut::unregister(&p.id);
+        }
+    }
+
+    #[test]
+    fn an_oversized_file_is_skipped_and_a_skipped_profile_drops_its_old_table() {
+        let scratch = Scratch::new("skip");
+        let dir = &scratch.0;
+        let cube = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+        let (ok, big) = (dir.join("ok.cube"), dir.join("big.cube"));
+        std::fs::write(&ok, cube).unwrap();
+        // A valid table that a trailing comment pads (sparsely) past the cap: it would parse if read.
+        std::fs::write(&big, format!("{cube}#")).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&big).unwrap().set_len(MAX_CUBE_FILE_BYTES + 1).unwrap();
+        // An earlier open registered tables under the ids that are now skipped.
+        let stale = || lightcraft_pipeline::lut::Lut3d::parse_cube(cube).unwrap();
+        lightcraft_pipeline::lut::register("lut:skip-big", stale());
+        lightcraft_pipeline::lut::register("lut:skip-gone", stale());
+        let ps = [profile("lut:skip-ok", &ok), profile("lut:skip-big", &big), profile("lut:skip-gone", &dir.join("gone.cube"))];
+        register_profiles(&ps, usize::MAX);
+        assert!(lightcraft_pipeline::lut::get("lut:skip-ok").is_some());
+        assert!(lightcraft_pipeline::lut::get("lut:skip-big").is_none());
+        assert!(lightcraft_pipeline::lut::get("lut:skip-gone").is_none());
+        for p in &ps {
+            lightcraft_pipeline::lut::unregister(&p.id);
+        }
+    }
 }
