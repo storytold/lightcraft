@@ -28,6 +28,7 @@ mod window;
 
 pub(crate) use brush::settle_wheel_edit;
 use brush::{brush_drag, brush_wheel};
+pub(crate) use crop::CropOwner;
 #[cfg(test)]
 pub(crate) use crop::crop_angle_label;
 use crop::crop_overlay;
@@ -383,7 +384,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         register(ui, "canvas:beforeLabel", bg);
     }
     // the line of a wipe over both
-    draw_wipe_line(app.ui.before_after, &p, wipe_img, line);
+    draw_wipe_line(app.ui.before_after, &p, turned_corners(img_rect, turn), line);
     let over = OverPhoto { photo: &photo, d: &d, map: &map, canvas, img_rect, fullscreen, crop_tool, crop_transformed: transformed };
     photo_overlays(app, ui, &p, &over);
     // Cursor selection must also run on gesture frames, when tool input is suppressed.
@@ -440,18 +441,12 @@ fn crop_display(app: &mut LightcraftApp, d: &DevelopSettings, map: &CanvasMap, c
     if app.ui.crop_pan_photo != Some(owner) {
         app.ui.crop_pan_norm = [0.0; 2];
         app.ui.crop_pan_rect = None;
-        // a crop gesture begun on the previous photo holds that photo's start rect; the switch
-        // already ended its engine interaction, so only the gesture is dropped
-        if app.ui.crop_pan_photo.is_some()
-            && matches!(
-                &app.gesture,
-                Some(Gesture::CropPan { .. } | Gesture::CropHandle { .. } | Gesture::CropRotate { .. } | Gesture::CropNewBox { .. })
-            )
-        {
-            app.gesture = None;
-        }
         app.ui.crop_pan_photo = Some(owner);
     }
+    // a crop gesture begun on the previous photo holds that photo's start rect; the switch already
+    // ended its engine interaction, so only the gesture is dropped (whatever became of the pan's
+    // own record, which a `ui.set` once rebuilt)
+    crop::drop_foreign_crop_gesture(app, id);
     if !lr {
         app.ui.crop_pan = egui::Vec2::ZERO;
         app.ui.crop_pan_norm = [0.0; 2];
@@ -814,18 +809,39 @@ fn gpu_draws_view(app: &LightcraftApp, overlay: lightcraft_pipeline::Overlay) ->
         && lightcraft_engine::gpu::available()
 }
 
-/// The line of a wipe.
-fn draw_wipe_line(mode: BeforeAfter, p: &egui::Painter, img_rect: Rect, line: Pos2) {
-    let stroke = Stroke::new(1.5, Color32::WHITE);
-    match mode {
-        BeforeAfter::Split => {
-            p.line_segment([pos2(line.x, img_rect.top()), pos2(line.x, img_rect.bottom())], stroke);
-        }
-        BeforeAfter::SplitTopBottom => {
-            p.line_segment([pos2(img_rect.left(), line.y), pos2(img_rect.right(), line.y)], stroke);
-        }
-        _ => {}
+/// The line of a wipe, over the photo as it is seen: `photo` is its (possibly turned) outline.
+fn draw_wipe_line(mode: BeforeAfter, p: &egui::Painter, photo: [Pos2; 4], line: Pos2) {
+    if let Some(segment) = wipe_segment(mode, &photo, line) {
+        p.line_segment(segment, Stroke::new(1.5, Color32::WHITE));
     }
+}
+
+/// Where the wipe's divider through `line` crosses the convex `photo` outline: the whole way
+/// across it, and no further (a turned photo is narrower along the divider than the box that
+/// holds it). `None` for other views, or a divider that misses the photo.
+fn wipe_segment(mode: BeforeAfter, photo: &[Pos2; 4], line: Pos2) -> Option<[Pos2; 2]> {
+    // the divider is the vertical `x = line.x` (Split) or the horizontal `y = line.y` (top/bottom)
+    let vertical = match mode {
+        BeforeAfter::Split => true,
+        BeforeAfter::SplitTopBottom => false,
+        _ => return None,
+    };
+    // a point as (its distance across the divider, its place along it)
+    let split = |q: Pos2| if vertical { (q.x - line.x, q.y) } else { (q.y - line.y, q.x) };
+    let mut span: Option<(f32, f32)> = None;
+    let mut take = |v: f32| span = Some(span.map_or((v, v), |(lo, hi)| (lo.min(v), hi.max(v))));
+    for (i, &a) in photo.iter().enumerate() {
+        let b = photo[(i + 1) % 4];
+        let ((da, pa), (db, pb)) = (split(a), split(b));
+        if da == 0.0 {
+            take(pa);
+        }
+        if (da < 0.0) != (db < 0.0) && da != 0.0 && db != 0.0 {
+            take(pa + (pb - pa) * (da / (da - db)));
+        }
+    }
+    let (lo, hi) = span?;
+    Some(if vertical { [pos2(line.x, lo), pos2(line.x, hi)] } else { [pos2(lo, line.y), pos2(hi, line.y)] })
 }
 
 /// Whether the render on its way is not what is on screen (a stand-in, the last render after an
@@ -1133,7 +1149,7 @@ fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, v: &
     let Some((tex, what)) = slot_texture(app, id, v.slot) else { return "none" };
     let image_rect = snap_fit_rect(fit_texture_rect(v.r, tex.size), tex.size, ppp);
     let painter = p.with_clip_rect(v.clip);
-    match v.turn {
+    match v.turn.filter(|_| turns_texture(what, tex.look)) {
         // the image turns with the crop angle; the frame around it stays put
         Some((pan, angle)) => crop::draw_rotated_image(&painter, tex.id(), image_rect.translate(pan), angle),
         None => {
@@ -1143,18 +1159,31 @@ fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, v: &
     what
 }
 
-/// The box around the photo as it is seen: `r` moved by the pan and turned by the angle (degrees)
-/// about its own centre, as `crop::draw_rotated_image` draws it. `r` itself when it is not turned.
-fn turned_bounds(r: Rect, turn: Option<(egui::Vec2, f64)>) -> Rect {
-    let Some((pan, angle)) = turn else { return r };
+/// The outline of the photo as it is seen: `r` moved by the pan and turned by the angle (degrees)
+/// about its own centre, as `crop::draw_rotated_image` draws it. `r`'s own corners when it is not
+/// turned.
+fn turned_corners(r: Rect, turn: Option<(egui::Vec2, f64)>) -> [Pos2; 4] {
+    let Some((pan, angle)) = turn else { return [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()] };
     let r = r.translate(pan);
     let c = r.center();
     let xf = Affine::rotate_about(angle.to_radians(), Point::new(f64::from(c.x), f64::from(c.y)));
-    let pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()].map(|q| {
+    [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()].map(|q| {
         let m = xf.apply(Point::new(f64::from(q.x), f64::from(q.y)));
         pos2(m.x as f32, m.y as f32)
-    });
-    Rect::from_points(&pts)
+    })
+}
+
+/// Whether the crop display's turn is drawn on this texture: only on pixels that are the uncropped
+/// photo. The last settled render (cropped, its angle already in its pixels) stays on screen while
+/// the uncropped one is on its way, and so does the thumbnail; turning those again would apply the
+/// angle twice, so they are drawn straight until the uncropped render arrives.
+fn turns_texture(what: &str, look: Option<(u64, bool)>) -> bool {
+    what != "thumb" && !look.is_some_and(|(_, with_crop)| with_crop)
+}
+
+/// The box around the photo as it is seen ([`turned_corners`]). `r` itself when it is not turned.
+fn turned_bounds(r: Rect, turn: Option<(egui::Vec2, f64)>) -> Rect {
+    if turn.is_none() { r } else { Rect::from_points(&turned_corners(r, turn)) }
 }
 
 /// A label on a dark pill.
@@ -1534,6 +1563,41 @@ mod tests {
         assert!(panned.x > still.x, "{panned:?} vs {still:?}");
         // turned, the box grows to hold the corners
         assert!(turned_bounds(img, Some((vec2(0.0, 0.0), 10.0))).contains_rect(img));
+    }
+
+    /// The crop display's turn goes on the uncropped render only: the settled cropped render that
+    /// stays up while the uncropped one is on its way already has the angle in its pixels.
+    #[test]
+    fn the_turn_is_not_applied_to_pixels_that_already_have_the_crop() {
+        use super::turns_texture;
+        assert!(turns_texture("render", Some((1, false))), "the uncropped render is turned");
+        assert!(!turns_texture("render", Some((1, true))), "the previous cropped render is not turned again");
+        assert!(!turns_texture("thumb", None), "a thumbnail shows the cropped photo");
+        assert!(turns_texture("preview", None), "a stand-in asked for with the tool's crop mode is turned");
+    }
+
+    /// A wipe's divider stops at the edges of the turned photo, not at the box that holds it; an
+    /// unturned photo keeps its full-height line.
+    #[test]
+    fn the_wipe_line_stops_at_the_turned_photo() {
+        use super::{turned_bounds, turned_corners, wipe_segment};
+        use crate::state::BeforeAfter;
+        use egui::{Rect, pos2, vec2};
+        let img = Rect::from_min_max(pos2(100.0, 100.0), pos2(300.0, 300.0));
+        let canvas = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 400.0));
+        let length = |s: [egui::Pos2; 2]| (s[1] - s[0]).length();
+        for mode in [BeforeAfter::Split, BeforeAfter::SplitTopBottom] {
+            let still = wipe_segment(mode, &turned_corners(img, None), crate::region::wipe_line(img, canvas)).expect("crosses the photo");
+            assert!((length(still) - 200.0).abs() < 1e-3, "an unturned photo keeps its full line: {still:?}");
+            let turn = Some((vec2(0.0, 0.0), 30.0));
+            let line = crate::region::wipe_line(turned_bounds(img, turn), canvas);
+            let turned = wipe_segment(mode, &turned_corners(img, turn), line).expect("crosses the photo");
+            let bounds = turned_bounds(img, turn);
+            let extent = if mode == BeforeAfter::Split { bounds.height() } else { bounds.width() };
+            assert!(length(turned) < extent - 1.0, "the line is shorter than the box that holds the photo: {turned:?} in {bounds:?}");
+            assert!(turned.iter().all(|q| bounds.expand(1e-3).contains(*q)), "and it lies within it");
+        }
+        assert_eq!(wipe_segment(BeforeAfter::Off, &turned_corners(img, None), img.center()), None, "no wipe, no line");
     }
 
     /// The camera JPEG goes only where the window render will: a window of the left half of the

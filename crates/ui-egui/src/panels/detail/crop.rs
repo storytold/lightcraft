@@ -19,6 +19,7 @@ pub(super) fn crop_overlay(
     d: &DevelopSettings,
     id: PhotoId,
 ) {
+    drop_foreign_crop_gesture(app, id);
     end_stale_crop_gesture(app, ui, resp);
     // the selected guide belongs to this photo and to the Guided Upright tool, and to a guide
     // that still exists (a Delete after the last one leaves the selection behind)
@@ -116,7 +117,7 @@ pub(super) fn crop_overlay(
     if crop_keys(app, ui, map, &handles, &pts, d, frame) {
         return;
     }
-    CropView { app, ui, resp, map, frame, d, id, pts, handles, lr, pan, angle }.interact();
+    CropView { app, ui, resp, map, frame, d, id, pts, handles, lr, pan, angle, box_updated: false }.interact();
 }
 
 /// The crop tool's pointer pass for one frame: the box on screen, how a point maps back into the
@@ -139,6 +140,9 @@ struct CropView<'a> {
     pan: egui::Vec2,
     /// The crop's angle, in degrees.
     angle: f64,
+    /// This frame's new-box drag was applied (`crop.box` refuses a box that fits nowhere at the
+    /// press point and leaves the crop as it was, whose size the readout must not show).
+    box_updated: bool,
 }
 
 impl CropView<'_> {
@@ -269,7 +273,15 @@ impl CropView<'_> {
             None => rotate(),
         };
         self.app.gesture = Some(gesture);
+        self.app.crop_owner = crop_owner(self.app, self.id);
         true
+    }
+
+    /// Drops the gesture when the interaction it began is no longer the engine's (another client
+    /// began its own over it, or the photo changed): its start rect would write into the other
+    /// one. True when it was dropped; the engine's interaction is then not this gesture's to end.
+    fn lost(&mut self) -> bool {
+        drop_foreign_crop_gesture(self.app, self.id)
     }
 
     /// Apply the drag at `q`; the angle to show while rotating, if it rotates.
@@ -306,7 +318,7 @@ impl CropView<'_> {
                 let n = self.to_crop_space(q, angle);
                 // Shift holds the drawn proportions for this gesture (the Lock toggle is untouched)
                 let keep_ratio = self.ui.input(|i| i.modifiers.shift);
-                let _ = self.app.run("crop.box", json!({"from": [a0.x, a0.y], "to": [n.x, n.y], "keepRatio": keep_ratio}));
+                self.box_updated = self.app.run("crop.box", json!({"from": [a0.x, a0.y], "to": [n.x, n.y], "keepRatio": keep_ratio})).is_ok();
                 None
             }
             Some(Gesture::CropRotate { start_angle, a0 }) => {
@@ -332,7 +344,8 @@ impl CropView<'_> {
     }
 
     fn stop(&mut self) {
-        if self.resp.drag_stopped() {
+        // (with no crop gesture left, the interaction the engine holds is not this drag's to end)
+        if self.resp.drag_stopped() && is_crop_gesture(&self.app.gesture) {
             // the release frame's rect is the pan's new reference: `crop_display` runs before the
             // drag applies, so it would read the last step as an outside change and drop the pan
             if let Some(rect) = self.app.session.develop_of(self.id).map(|d| d.crop.geometry.rect) {
@@ -343,6 +356,7 @@ impl CropView<'_> {
                 self.app.ui.crop_pan_rect = Some(rect);
             }
             self.app.gesture = None;
+            self.app.crop_owner = None;
             let _ = self.app.run("develop.endInteraction", json!({}));
         }
     }
@@ -368,13 +382,24 @@ impl CropView<'_> {
         {
             return;
         }
+        if self.lost() {
+            return;
+        }
         if let Some(q) = self.drag_pos()
             && let Some(angle) = self.drag(q)
         {
             shown_angle = angle;
         }
+        if self.lost() {
+            return;
+        }
         self.stop();
-        if matches!(self.app.gesture, Some(Gesture::CropHandle { handle: 0..=7, .. } | Gesture::CropNewBox { .. }))
+        let sized = match self.app.gesture {
+            Some(Gesture::CropHandle { handle: 0..=7, .. }) => true,
+            Some(Gesture::CropNewBox { .. }) => self.box_updated,
+            _ => false,
+        };
+        if sized
             && let Some(at) = self.resp.interact_pointer_pos().or_else(|| self.ui.input(|i| i.pointer.latest_pos()))
             && let Some(text) = crop_size_text(self.app, self.id)
         {
@@ -391,12 +416,44 @@ impl CropView<'_> {
 /// gesture behind: with no button held it is over. It ends like a release, so the drag becomes its
 /// own undo step instead of staying an open preview.
 fn end_stale_crop_gesture(app: &mut LightcraftApp, ui: &egui::Ui, resp: &egui::Response) {
-    let stale =
-        matches!(app.gesture, Some(Gesture::CropRotate { .. } | Gesture::CropHandle { .. } | Gesture::CropPan { .. } | Gesture::CropNewBox { .. }));
-    if stale && !resp.drag_stopped() && !ui.input(|i| i.pointer.any_down()) {
-        app.gesture = None;
-        let _ = app.run("develop.endInteraction", json!({}));
+    // the offscreen frame of a headless screenshot has no pointer of its own: it would take the
+    // window's held button for a release
+    if app.drawing_offscreen {
+        return;
     }
+    if is_crop_gesture(&app.gesture) && !resp.drag_stopped() && !ui.input(|i| i.pointer.any_down()) {
+        app.gesture = None;
+        // the interaction is ended only when it is still the one this gesture began
+        if app.crop_owner.take().is_some() {
+            let _ = app.run("develop.endInteraction", json!({}));
+        }
+    }
+}
+
+fn is_crop_gesture(gesture: &Option<Gesture>) -> bool {
+    matches!(gesture, Some(Gesture::CropRotate { .. } | Gesture::CropHandle { .. } | Gesture::CropPan { .. } | Gesture::CropNewBox { .. }))
+}
+
+/// Who a crop gesture began its interaction for: the photo (library generation and id) and the
+/// engine's number for that interaction.
+pub(crate) type CropOwner = ((u64, u64), u64);
+
+fn crop_owner(app: &LightcraftApp, id: PhotoId) -> Option<CropOwner> {
+    Some(((app.session.library_generation(), id.0), app.session.interaction_serial()?))
+}
+
+/// Drops a crop gesture that is not on `id`'s own running interaction: begun on another photo, or
+/// its interaction replaced (another client's `develop.beginInteraction`) or gone. Its start rect
+/// would otherwise be written into whatever interaction the engine holds now, and released into a
+/// commit. The interaction, if any, is not ended here: it is not the gesture's. True when dropped.
+pub(super) fn drop_foreign_crop_gesture(app: &mut LightcraftApp, id: PhotoId) -> bool {
+    let ours = app.crop_owner.is_some() && app.crop_owner == crop_owner(app, id);
+    if !is_crop_gesture(&app.gesture) || ours {
+        return false;
+    }
+    app.gesture = None;
+    app.crop_owner = None;
+    true
 }
 
 /// The signed shortest arc (radians, in (-pi, pi]) that turns direction `a0` into `a`: the pointer
@@ -939,15 +996,9 @@ fn straighten_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::R
         app.gesture = None;
         let v = b - a;
         if v.length() > 8.0 {
-            let mut deg = v.y.atan2(v.x).to_degrees() as f64;
-            // fold to the nearest axis: a line closer to vertical straightens plumb lines
-            while deg > 45.0 {
-                deg -= 90.0;
-            }
-            while deg < -45.0 {
-                deg += 90.0;
-            }
-            let _ = app.run("crop.straighten", json!({"angle": ((base - display_angle(deg, frame.flip_h, frame.flip_v)) * 100.0).round() / 100.0}));
+            let deg = v.y.atan2(v.x).to_degrees() as f64;
+            let angle = straighten_angle(base, deg, frame.flip_h, frame.flip_v);
+            let _ = app.run("crop.straighten", json!({"angle": (angle * 100.0).round() / 100.0}));
         }
         if !held {
             app.ui.tool.clear();
@@ -955,9 +1006,43 @@ fn straighten_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::R
     }
 }
 
+/// The crop angle a level line drawn at `deg` (its on-screen slope) asks for, with the display
+/// turned by `base` (the stored crop angle; 0 where the image is drawn straight). The line is
+/// taken back to the unturned photo first, and only there folded to the nearest axis (a line
+/// closer to vertical straightens plumb lines): folded on screen, a horizon the display's own turn
+/// tips past 45° would be read as a vertical.
+fn straighten_angle(base: f64, deg: f64, flip_h: bool, flip_v: bool) -> f64 {
+    let mut photo_deg = deg - display_angle(base, flip_h, flip_v);
+    while photo_deg > 45.0 {
+        photo_deg -= 90.0;
+    }
+    while photo_deg < -45.0 {
+        photo_deg += 90.0;
+    }
+    -display_angle(photo_deg, flip_h, flip_v)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::shortest_arc;
+    use super::{shortest_arc, straighten_angle};
+
+    /// A horizon 10° off the photo's own level reads as a horizon however far the display is
+    /// turned (the old fold on screen took 50° for a vertical and asked for 80°); with the display
+    /// straight nothing changes.
+    #[test]
+    fn straightening_folds_the_line_on_the_unturned_photo() {
+        let turned = straighten_angle(40.0, 50.0, false, false);
+        assert!((turned - -10.0).abs() < 1e-9, "{turned}");
+        // as the line, seen on the photo, is: a 10° tilt leaves an angle of its own size, either way
+        assert!(turned.abs() < 45.0);
+        // straight display: a line near vertical is plumb, near level is a horizon
+        assert!((straighten_angle(0.0, 80.0, false, false) - 10.0).abs() < 1e-9);
+        assert!((straighten_angle(0.0, 6.0, false, false) - -6.0).abs() < 1e-9);
+        // mirrored once, the turn on screen and the correction both reverse
+        let flipped = straighten_angle(40.0, -50.0, true, false);
+        assert!((flipped - 10.0).abs() < 1e-9, "{flipped}");
+    }
+
     use std::f32::consts::PI;
 
     /// The pointer crossing the back of the dial is a small step of the right sign.

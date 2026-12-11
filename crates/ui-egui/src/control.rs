@@ -451,6 +451,12 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.right_shown_by_f8 = app.ui.right_shown_by_f8;
                     u.dialog = app.ui.dialog.clone();
                     u.status = app.ui.status.clone();
+                    // the crop pan in progress or kept (runtime only, so a rebuild would drop it and
+                    // the photo and frame would jump back)
+                    u.crop_pan = app.ui.crop_pan;
+                    u.crop_pan_norm = app.ui.crop_pan_norm;
+                    u.crop_pan_rect = app.ui.crop_pan_rect;
+                    u.crop_pan_photo = app.ui.crop_pan_photo;
                     let right_changed = u.right != app.ui.right;
                     crate::docking::cancel_replaced_gesture(app, u.docking.as_deref());
                     app.ui = u;

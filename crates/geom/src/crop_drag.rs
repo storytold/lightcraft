@@ -339,8 +339,11 @@ pub fn crop_box(anchor: Point, pointer: Point, angle: f64, w: f64, h: f64, aspec
     if bad {
         return None;
     }
-    // Ratios beyond 20:1 make even the minimum frame larger than the image; treat them as 20:1.
-    let aspect = aspect.map(|a| a.clamp(1.0 / MAX_RATIO, MAX_RATIO));
+    // The requested ratio is kept as it is: a ratio whose minimum frame does not fit the image
+    // leaves no box (`None` below). Only ratios too extreme for the arithmetic are refused.
+    if aspect.is_some_and(|a| !(1e-6..=1e6).contains(&a)) {
+        return None;
+    }
     let (ax, ay) = (anchor.x * w, anchor.y * h);
     let (px, py) = (pointer.x * w, pointer.y * h);
     let (sx, sy) = (if px < ax { -1.0 } else { 1.0 }, if py < ay { -1.0 } else { 1.0 });

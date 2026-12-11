@@ -256,6 +256,21 @@ fn develop_set_and_interaction_coalesces() {
 }
 
 #[test]
+fn a_new_interaction_over_a_held_one_is_told_apart_by_its_serial() {
+    let mut s = demo();
+    assert_eq!(s.interaction_serial(), None);
+    s.begin_interaction("Crop").unwrap();
+    let first = s.interaction_serial().expect("running");
+    s.begin_interaction("Other").unwrap();
+    let second = s.interaction_serial().expect("running");
+    assert_ne!(first, second, "the replacement is not the interaction the first client began");
+    s.end_interaction().unwrap();
+    assert_eq!(s.interaction_serial(), None);
+    s.begin_interaction("Crop").unwrap();
+    assert_ne!(s.interaction_serial(), Some(second), "and a later one is another again");
+}
+
+#[test]
 fn copy_paste_sync_presets() {
     let mut s = demo();
     let vis = s.visible_cloned();

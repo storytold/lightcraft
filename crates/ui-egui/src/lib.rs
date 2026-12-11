@@ -318,6 +318,9 @@ pub struct LightcraftApp {
     next_widget_hits: Vec<(String, widgets::WidgetHit)>,
     /// In-progress on-canvas gesture (brush stroke points, gradient drag…).
     pub gesture: Option<panels::detail::Gesture>,
+    /// The photo and engine interaction a running crop gesture began (see
+    /// `panels::detail::crop::drop_foreign_crop_gesture`).
+    pub(crate) crop_owner: Option<panels::detail::CropOwner>,
     /// Space is held over a tool on the photo: the view's hand has the pointer ([`space_hand`]).
     pub space_hand: Option<space_hand::SpaceHand>,
     /// The brush stroke being painted, as drawn on the photo until it's committed (issue #517).

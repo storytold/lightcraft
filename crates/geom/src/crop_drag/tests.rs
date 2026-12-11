@@ -183,6 +183,17 @@ fn box_honours_a_locked_ratio_from_the_anchor() {
 }
 
 #[test]
+fn box_keeps_a_locked_ratio_beyond_the_usual_limit_or_gives_none() {
+    // 48:1 is more than `MAX_RATIO`, but the minimum frame still fits the image
+    let a = 48.0;
+    let g = crop_box(p(0.1, 0.4), p(0.9, 0.425), 0.0, W, H, Some(a)).expect("a box fits");
+    assert!((px_aspect(&g) - a).abs() < 1e-6, "{} vs {a}", px_aspect(&g));
+    // a ratio whose minimum frame is wider than the image leaves no box, not a different ratio
+    assert!(crop_box(p(0.1, 0.4), p(0.9, 0.425), 0.0, W, H, Some(200.0)).is_none());
+    assert!(crop_box(p(0.1, 0.4), p(0.9, 0.425), 0.0, W, H, Some(1.0 / 200.0)).is_none());
+}
+
+#[test]
 fn box_never_gets_below_the_minimum_side() {
     let g = crop_box(p(0.5, 0.5), p(0.5, 0.5), 0.0, W, H, None).expect("a box fits");
     let r = g.rect;
