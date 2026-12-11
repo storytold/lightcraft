@@ -738,9 +738,8 @@ fn a_name_taken_in_the_destination_refuses_the_move_and_overwrites_nothing() {
 }
 
 /// #4415: a library-wide move that clashes on thousands of names says so in a few words. Each
-/// name is listed once, the first three of each kind with a count of the rest
-/// (`move_check::refusal`), and a name two of the photos would both take is told apart from one
-/// already in the folder.
+/// name is listed once, the first five of them with a count of the rest, and a name two of the
+/// photos would both take is told apart from one already in the folder.
 #[test]
 fn a_move_that_clashes_on_many_names_lists_a_few_once() {
     let dir = Scratch::new("move-many-clashes");
@@ -760,16 +759,17 @@ fn a_move_that_clashes_on_many_names_lists_a_few_once() {
     let free = add_file(&mut s, &dir.path("in/free.jpg"), "F");
     ids.push(free.0);
     let e = s.execute("photo.moveToFolder", &json!({"ids": ids, "folder": dir.path("out")})).unwrap_err().to_string();
-    // Three names already in the folder, the five others counted; the shared name once.
-    assert!(e.contains("taken0.jpg, taken1.jpg, taken2.jpg and 5 more are already in"), "{e}");
-    assert!(!e.contains("taken3.jpg"), "{e}");
-    assert_eq!(e.matches("same.jpg").count(), 1, "{e}");
+    // Five names in the whole message, those already in the folder first, the others counted.
+    assert!(e.contains("taken0.jpg, taken1.jpg, taken2.jpg, taken3.jpg, taken4.jpg and 3 more are already in"), "{e}");
+    assert!(e.contains("1 more name would be taken by more than one photo being moved"), "{e}");
+    assert!(!e.contains("taken5.jpg") && !e.contains("same.jpg"), "{e}");
     assert_eq!(file_of(&s, free), dir.path("in/free.jpg"), "all or nothing");
     // Only photos that share a name: no "already in".
     let e = s.execute("photo.moveToFolder", &json!({"ids": &ids[8..11], "folder": dir.path("out")})).unwrap_err().to_string();
     assert!(e.contains("More than one photo being moved is named same.jpg"), "{e}");
     assert!(!e.contains("already in"), "{e}");
-    // One name in two cases, once already in the folder and twice among the photos: listed once.
+    // One name in two cases, once already in the folder and twice among the photos: listed once,
+    // as already there (a case-sensitive volume sees a.jpg as a name two photos share)
     for (f, name) in [("p", "A.jpg"), ("q", "a.jpg"), ("r", "a.jpg")] {
         std::fs::create_dir_all(dir.0.join(f)).unwrap();
         let id = add_file(&mut s, &dir.path(&format!("{f}/{name}")), f);
