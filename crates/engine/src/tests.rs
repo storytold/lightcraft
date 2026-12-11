@@ -52,6 +52,7 @@ mod opened_folder;
 mod organize;
 mod persist;
 mod prefs;
+mod preset_ids;
 mod presets_scale;
 mod preview_prep;
 mod print;
@@ -70,11 +71,35 @@ mod spots;
 mod sync;
 mod task_queue;
 mod tracklog;
+mod vectorscope;
 mod view_follow;
+mod waveform;
 pub(super) mod xmp;
 
 fn demo() -> Session {
     Session::with_demo()
+}
+
+/// Sync with only the active photo selected, Paste from Previous onto just the previous photo, and
+/// Paste given no photos (`ids: []`) have no photo to change: they add no undo step, so they don't
+/// wipe the redo history and the next Cmd+Z undoes the last real edit.
+#[test]
+fn sync_and_paste_with_nothing_to_change_keep_the_redo_history() {
+    let mut s = demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
+    s.execute("library.select", &json!({"ids": [ids[0].0]})).unwrap();
+    s.execute("library.select", &json!({"ids": [ids[1].0]})).unwrap();
+    assert_eq!(s.previous_active, Some(ids[0]));
+    s.execute("develop.set", &json!({"values": {"light.exposure": 0.75}})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!s.redo.is_empty());
+    s.execute("develop.copy", &json!({})).unwrap();
+    let undo_len = s.undo.len();
+    for (cmd, params) in [("develop.sync", json!({})), ("develop.pastePrevious", json!({"ids": [ids[0].0]})), ("develop.paste", json!({"ids": []}))] {
+        let r = s.execute(cmd, &params).unwrap();
+        assert_eq!(r["changed"], 0, "{cmd}: {r}");
+        assert_eq!((s.undo.len(), s.redo.is_empty()), (undo_len, false), "{cmd} added an empty undo step and cleared redo");
+    }
 }
 
 #[test]
@@ -641,6 +666,41 @@ fn auto_skips_a_selected_photo_it_cannot_read() {
     assert!(s.execute("develop.auto", &json!({"ids": [good.0, 999_999]})).is_err(), "a wrong id is refused, not skipped");
 }
 
+/// A call that names its photos (`ids`, or `id`) is not held back by the selection, as `develop.updateProcess`'s is
+/// not: an agent's `develop.auto {ids}` works with nothing selected (#1752). A list that names none is refused, as
+/// `develop.updateProcess` refuses it, not a success that set nothing.
+#[test]
+fn auto_on_named_photos_needs_no_selection() {
+    use lightcraft_catalog::PhotoId;
+    let mut s = demo();
+    let ids: Vec<u64> = s.catalog.photos().take(4).map(|p| p.id.0).collect();
+    let (ids, single, bystander) = (ids[..2].to_vec(), ids[2], ids[3]);
+    let dev = |s: &Session, id: u64| s.develop_of(PhotoId(id)).map(|d| (*d).clone()).unwrap_or_default();
+    s.selection = Default::default();
+    // Shift+A from the UI sends no `ids`: with nothing selected it still gets the selection gate's message
+    let e = s.execute("develop.auto", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("no photos selected"), "nothing named and nothing selected: {e}");
+    assert!(s.execute("develop.auto", &json!({"ids": [999_999]})).is_err(), "a wrong id is still refused");
+    assert!(s.execute("develop.auto", &json!({"ids": [ids[0], 999_999]})).is_err(), "a wrong id refuses the whole call");
+    assert!(s.execute("develop.auto", &json!({"ids": []})).is_err(), "an empty list names no photos");
+    for id in &ids {
+        assert!(dev(&s, *id).is_unedited(), "photo {id} is untouched by the refused calls");
+    }
+    // named photos need no selection
+    s.execute("develop.auto", &json!({"ids": ids.clone()})).unwrap();
+    for id in &ids {
+        assert_eq!(dev(&s, *id).color.vibrance, 30.0, "photo {id} got Auto with nothing selected");
+    }
+    // and a selected photo is not a target when the call names its photos
+    s.selection.active = Some(PhotoId(bystander));
+    let untouched = dev(&s, bystander);
+    s.execute("develop.auto", &json!({"ids": ids.clone()})).unwrap();
+    assert_eq!(dev(&s, bystander), untouched, "the selected photo is not a target of a call that names its photos");
+    s.execute("develop.auto", &json!({"id": single})).unwrap();
+    assert_eq!(dev(&s, single).color.vibrance, 30.0, "the photo named by `id` got Auto");
+    assert_eq!(dev(&s, bystander), untouched, "nor of a call that names one photo by `id`");
+}
+
 #[test]
 fn versions_history_and_reset() {
     let mut s = demo();
@@ -1204,6 +1264,36 @@ fn auto_sync_carries_remove_hot_pixels_off() {
     d.detail.nr_outliers = false;
     s.set_develop(ids[0], d, "Remove Hot Pixels").unwrap();
     assert!(!s.develop_of(ids[1]).unwrap().detail.nr_outliers);
+}
+
+/// Lens Blur is not among the default copy groups: a Sync with them leaves the other photo's Lens Blur (its Boost,
+/// brushes, shape and area included) as it is, even now that copying states its defaults (issue #5190).
+#[test]
+fn a_default_sync_leaves_the_other_photos_lens_blur_alone() {
+    use lightcraft_catalog::PhotoId;
+    use lightcraft_develop::{BrushStroke, FocusArea, FocusShape};
+    let mut s = demo();
+    let ids: Vec<PhotoId> = s.catalog.photos().take(2).map(|p| p.id).collect();
+    let mut d = (*s.develop_of(ids[0]).unwrap()).clone();
+    d.lens_blur.enabled = true;
+    d.lens_blur.amount = 70.0;
+    s.set_develop(ids[0], d, "Setup").unwrap();
+    let mut d = (*s.develop_of(ids[1]).unwrap()).clone();
+    let b = &mut d.lens_blur;
+    b.enabled = true;
+    b.amount = 50.0;
+    b.boost = 40.0;
+    b.transition = 90.0;
+    b.focus_mask = Some(1);
+    b.focus_strokes = vec![BrushStroke::default()];
+    b.blur_strokes = vec![BrushStroke::default()];
+    b.shape = FocusShape::Round;
+    b.area = Some(FocusArea { center: lightcraft_geom::Point::new(0.6, 0.4), rx: 0.1, ry: 0.1 });
+    s.set_develop(ids[1], d, "Setup").unwrap();
+    let other = s.develop_of(ids[1]).unwrap().lens_blur.clone();
+    s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
+    s.execute("develop.sync", &json!({})).unwrap();
+    assert_eq!(s.develop_of(ids[1]).unwrap().lens_blur, other, "a default Sync keeps the other photo's Lens Blur");
 }
 
 #[test]

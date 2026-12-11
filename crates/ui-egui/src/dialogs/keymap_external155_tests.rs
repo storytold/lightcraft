@@ -37,6 +37,17 @@ fn binding<'a>(h: &'a Headless, id: &str) -> Option<&'a str> {
 }
 
 #[test]
+fn recording_an_alt_digit_assigns_it_to_the_selected_command() {
+    let mut h = editor();
+    search(&mut h, "view.survey");
+    click(&mut h, "button:shortcut-view.survey");
+    ask(&mut h, "ui.key", json!({"key": "1", "alt": true}));
+    assert_eq!(binding(&h, "view.survey"), Some("Alt+1"));
+    assert_eq!(h.app.recording_shortcut, None);
+    assert_eq!(h.app.ui.dialog, Some(Dialog::Shortcuts));
+}
+
+#[test]
 fn keymap_external155_search_capture_conflict_and_restore() {
     let mut h = editor();
     search(&mut h, "view.survey");
