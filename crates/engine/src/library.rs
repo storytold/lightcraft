@@ -4,6 +4,7 @@
 //! ```text
 //! LightCraft Library/
 //!   catalog.snap   catalog.log      (lightcraft-catalog journal)
+//!   segments/      (the snapshot's photos: JSON files that catalog.snap lists)
 //!   presets.json   view.json        (user presets + favourites; last source/sort/selection)
 //!   prefs.json     (library preferences: XMP sidecars, import defaults, cache size, last export)
 //!   thumbs/        (rendered thumbnail cache, safe to delete)
@@ -900,6 +901,11 @@ impl Session {
         // what was learned about the old library's faces is saved, and none of it carries over (photo ids are per library)
         #[cfg(not(target_arch = "wasm32"))]
         self.faces.library_changed();
+        if lock.as_ref().is_some_and(|l| l.held()) {
+            // (only with the library's lock actually held, not one the file system could not give:
+            // see `Journal::remove_unlisted_segments`)
+            journal.remove_unlisted_segments();
+        }
         // A loaded catalog counts revisions from 0, like every other one. Caches (sidebar counts,
         // keyword tree, the grid's list…) are keyed on the revision, so give each library loaded
         // in this process its own range: otherwise an empty library opened after one that was
@@ -1338,6 +1344,7 @@ impl Session {
         }
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         let before = lib.journal.seq();
+        let saved = unlogged == 0 && persisted.is_ok();
         let snapshot = lib.journal.snapshot_with_unlogged(&self.catalog, unlogged);
         // (a snapshot that landed holds what the log's thread held)
         lib.log_held = lib.journal.unwritten();
@@ -1351,6 +1358,14 @@ impl Session {
         }
         let result = match (persisted, snapshot) {
             (_, Ok(())) => Ok(()),
+            // everything is in the log and only the compaction failed (a library whose upgrade is
+            // put off, with no room to keep its old files): the next open replays the log, so
+            // closing (also to switch libraries) is not refused for it
+            (_, Err(s)) if saved => {
+                log::warn!("library: closed without compacting: {s}");
+                lib.last_error = Some(format!("compaction: {s}"));
+                Ok(())
+            }
             // neither the log nor the snapshot took the queued ops
             (Err(EngineError::NotSaved(e)), Err(s)) if lib.journal.seq() == before => Err(EngineError::NotSaved(format!("{e}; snapshot: {s}"))),
             (_, Err(s)) => Err(s.into()),
