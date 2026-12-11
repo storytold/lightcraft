@@ -586,6 +586,9 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
                     crate::i18n::tr_format!("{} photos · exposures {} EV", ev.len(), ev.join(" / "))
                 };
                 ui.label(egui::RichText::new(txt).color(t.text_dim));
+                if let Some(why) = info["linearReason"].as_str().and_then(linear_notice) {
+                    ui.add(egui::Label::new(egui::RichText::new(why).color(t.caution)).wrap());
+                }
                 if opts.is_pano() {
                     omitted_photos(ui, info);
                 }
@@ -598,6 +601,21 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
             options(ui, opts, app.merge.ids.len());
         });
     });
+}
+
+/// What the dialog says when JPEG (or other display-encoded) brackets are merged without undoing the camera's tone
+/// curve: `code` is the merge's `linearReason` (`lightcraft_merge::response::Linear::code`).
+fn linear_notice(code: &str) -> Option<&'static str> {
+    Some(crate::i18n::tr(match code {
+        "noExposureTimes" => "Merged without undoing the camera's tone curve: a photo has no exposure time to measure it with.",
+        "sameExposure" => "Merged without undoing the camera's tone curve: the photos have the same exposure, so it can't be measured.",
+        "tooFewSamples" => "Merged without undoing the camera's tone curve: the photos have too few smooth areas to measure it.",
+        "tooFewLevels" => "Merged without undoing the camera's tone curve: the photos cover too few tones to measure it.",
+        "noFit" => "Merged without undoing the camera's tone curve: it could not be measured.",
+        "noGain" => "Merged without undoing the camera's tone curve: the photos show no clear curve to undo.",
+        "mixed" => "Merged without undoing the camera's tone curve: only some positions are JPEG brackets, and one curve can't serve them all.",
+        _ => return None,
+    }))
 }
 
 /// Both layout systems can measure speculatively. Never publish automation hits or draft edits then.

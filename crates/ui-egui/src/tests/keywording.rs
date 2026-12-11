@@ -314,9 +314,13 @@ fn a_keyword_shows_that_one_inside_it_is_applied() {
     let (mut h, ids) = two_selected();
     ask(&mut h, "engine.execute", json!({"command": "photo.setMeta", "params": {"ids": ids, "addKeywords": ["travel|Italy|Rome"]}}));
     h.settle(SETTLE);
+    crate::tests::keyword_list::scroll_row_to(&mut h, "keywordRow:travel", 200.0);
     // folded: `travel` is the only row of the three, and says there is something inside
     assert!(has(&h, "keywordRow:travel") && !has(&h, "keywordRow:travel|Italy"), "folded");
+    assert!(!crate::tests::keyword_list::listed(&mut h).contains(&"travel|Italy".to_string()), "folded, not out of view");
     assert!(has(&h, "keywordInside:travel"));
+    // (the rows are built: no dot means nothing inside, not out of view)
+    assert!(has(&h, "keywordRow:beach") && has(&h, "keywordRow:Weddings"));
     assert!(!has(&h, "keywordInside:beach") && !has(&h, "keywordInside:Weddings"), "nothing is inside these");
     // the dot sits in the keyword's own box
     let rect = |h: &Headless, id: &str| h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r).unwrap();

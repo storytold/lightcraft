@@ -20,16 +20,30 @@ use crate::theme::Tokens;
 use crate::widgets::{BAND_COLORS, SliderOut, divider, flyout_row, hex, register, section_header, slider, text_button};
 
 mod color_controls;
-pub(crate) use color_controls::{frame_begin as color_frame_begin, prepare_keys as prepare_color_keys};
+pub(crate) use color_controls::frame_begin as color_frame_begin;
 mod curve;
 mod grading;
 mod hdr_flow;
 mod histogram;
 mod lens_blur;
 mod light_controls;
-pub(crate) use light_controls::prepare_keys as prepare_light_keys;
 mod mixer;
 mod sliders;
+mod value_keys;
+pub(crate) use value_keys::take_horizontal;
+
+/// The Edit panel's key hooks over host input, in the order that keeps one arrow press from nudging twice: the
+/// hovered value readout takes its keys first, then the Light and Color rows' hovered-or-focused ones.
+pub(crate) fn prepare_keys(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
+    value_keys::prepare_keys(app, ctx, raw);
+    light_controls::prepare_keys(app, ctx, raw);
+    color_controls::prepare_keys(app, ctx, raw);
+}
+
+/// Drops a hovered-value nudge that has nothing to land on.
+pub(crate) fn guard_value_nudge(app: &LightcraftApp, ctx: &egui::Context) {
+    value_keys::guard(app, ctx);
+}
 
 use curve::curve_editor;
 use grading::grading;
@@ -199,6 +213,7 @@ fn camera_line(app: &LightcraftApp, ui: &mut egui::Ui, id: PhotoId, t: &Tokens) 
 }
 
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    value_keys::guard(app, ui.ctx());
     light_controls::apply_pending(app, ui);
     color_controls::apply_pending(app, ui.ctx());
     let t = Tokens::get(ui.ctx());

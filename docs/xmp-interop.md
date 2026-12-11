@@ -17,7 +17,7 @@ What we write (standard namespaces, so other tools can read the metadata):
 
 | Field | XMP property |
 |---|---|
-| Rating 0–5 | `xmp:Rating` |
+| Rating 0–5 | `xmp:Rating` (`-1` for a reject with no stars, the XMP convention other apps read) |
 | Colour label | `xmp:Label` (`Red`, `Yellow`, `Green`, `Blue`, `Purple`) |
 | Title / caption / copyright / creator | `dc:title` / `dc:description` / `dc:rights` / `dc:creator` |
 | Copyright status | `xmpRights:Marked` (`True` copyrighted, `False` public domain, absent = unknown) |
@@ -37,7 +37,8 @@ has no valid capture time, the sidecar's `exif:DateTimeOriginal`, else `photosho
 (ISO 8601) is used — on import (it then also files a copied photo in its date folder) and by
 `photo.readMetadataFromFile` (undoable). An incomplete or malformed XMP timestamp is not projected as a capture time,
 remains available in the raw property map, and does not prevent the next valid capture-time property from being used.
-`xmp:Rating="-1"` (the XMP convention for rejected) sets the reject flag. Develop settings come from
+`xmp:Rating="-1"` (the XMP convention for rejected) sets the reject flag, also when the sidecar still holds an `lc:flag`
+LightCraft wrote before another app rejected the photo. Develop settings come from
 `lc:settings` when present (exact); otherwise from the `crs:` fields below (approximate).
 
 When foreign `crs:` settings are only partly transferable, `library.import` includes per-photo `warnings` in its
