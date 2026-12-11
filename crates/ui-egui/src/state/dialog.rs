@@ -347,6 +347,23 @@ pub enum Dialog {
     DeleteEffects {
         names: Vec<String>,
     },
+    /// Confirm deleting the selected presets. `builtin`: how many of `ids` are built-in and stay.
+    DeletePresets {
+        ids: Vec<String>,
+        builtin: usize,
+        /// The library it was asked in (`Session::library_generation`): ids can mean other presets
+        /// in another one.
+        library: u64,
+    },
+    /// Confirm deleting a preset group and the user presets in it.
+    DeletePresetGroup {
+        name: String,
+        /// The presets it holds as asked: the deletion is refused if they changed meanwhile, a swap too.
+        ids: Vec<String>,
+        /// The library it was asked in (`Session::library_generation`): another one opened
+        /// meanwhile can have a group of that name.
+        library: u64,
+    },
     /// Confirm moving photos to Recently Deleted.
     ConfirmDelete {
         count: usize,
