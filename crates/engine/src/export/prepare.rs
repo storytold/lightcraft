@@ -126,7 +126,8 @@ fn prepare_guarded(
         let mut job = session.export_job(id, w, h, o.effective_space(), o.effective_depth())?;
         job.request.exact_size = true;
         job.key ^= 0x86e2_fadc_0917_b435;
-        let weight = render_weight(full_px, long, job.level, w.saturating_mul(h));
+        let spot_copies = session.catalog.photo(id).map_or(0, |p| spot_snapshot_bytes(p, &job.settings, job.request.apply_crop, (w, h)));
+        let weight = render_weight(full_px, long, job.level, w.saturating_mul(h)).saturating_add(spot_copies);
         if let Some(why) = too_big_for_memory((w, h), native_px, weight, crate::memory::total_ram()) {
             return Err(format!("{label}: {why}"));
         }
@@ -205,6 +206,17 @@ pub(super) fn render_weight(full_px: usize, long: usize, level: crate::media::So
     let scale = edge as f64 / long.max(1) as f64;
     let src_px = (full_px as f64 * scale * scale).min(usize::MAX as f64 / 64.0) as usize;
     src_px.saturating_mul(12).saturating_add(out_px.saturating_mul(36))
+}
+
+/// Working memory the spots of `s` add to rendering photo `p` at `out` pixels: the copies of what
+/// they read from the image before any of them ran ([`lightcraft_pipeline::spots::snapshot_bytes`]).
+fn spot_snapshot_bytes(p: &lightcraft_catalog::Photo, s: &lightcraft_develop::DevelopSettings, apply_crop: bool, out: (usize, usize)) -> usize {
+    if s.spots.is_empty() {
+        return 0;
+    }
+    let frame =
+        lightcraft_pipeline::geometry::Frame::with_lens(p.width.max(1) as usize, p.height.max(1) as usize, s, apply_crop, p.embedded_lens.as_ref());
+    lightcraft_pipeline::spots::snapshot_bytes(&s.spots, &frame, out.0, out.1, frame.px_per_long(out.0))
 }
 
 impl PreparedExport {
