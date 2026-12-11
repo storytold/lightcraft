@@ -196,9 +196,18 @@ impl Index {
             }
             aside = p.with_file_name(format!("{stem}.{:016x}.{n}.bin", Self::tag_hash(&old)));
         }
-        std::fs::rename(&p, &aside)?;
-        self.archival_blocked = false;
-        Ok(())
+        match std::fs::rename(&p, &aside) {
+            Ok(()) => {
+                self.archival_blocked = false;
+                Ok(())
+            }
+            // the cache is gone, so there is nothing to archive: let the fresh write proceed
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.archival_blocked = false;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// The model tag a cache file was written for, or `None` when it is not a cache of this format.
