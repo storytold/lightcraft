@@ -502,18 +502,13 @@ pub(super) fn quick_develop(app: &mut LightcraftApp, ui: &mut egui::Ui, n: usize
 /// came of it once it's done (`crate::reload`).
 pub(crate) fn reload_preview_only(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) {
     match app.run("photo.reload", json!({"ids": [id.0]})) {
-        Err(e) => app.toast_error(ctx, e),
+        Err(e) => crate::reload::report_error(app, ctx, e),
         Ok(r) if r["background"] == true => {}
-        Ok(r) => {
-            // No background work was started: the engine answered in place.
-            if let Some(error) = r["failed"][0]["error"].as_str() {
-                app.toast_error(ctx, crate::i18n::tr_format!("Could not read this photo. {error}", error = error));
-            } else if app.session.catalog.photo(id).is_some_and(|p| p.preview_only.is_none()) {
-                app.toast(ctx, crate::i18n::tr("This raw is now developed from its raw data"));
-            } else {
-                app.toast(ctx, crate::i18n::tr("This raw variant still can't be decoded"));
-            }
+        // No file was scheduled. The background callback reports individual file errors.
+        Ok(_) if app.session.catalog.photo(id).is_some_and(|p| p.preview_only.is_none()) => {
+            app.toast(ctx, crate::i18n::tr("This raw is now developed from its raw data"));
         }
+        Ok(_) => app.toast(ctx, crate::i18n::tr("This raw variant still can't be decoded")),
     }
 }
 
