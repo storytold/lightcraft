@@ -984,6 +984,25 @@ fn before_is_the_import_state_and_can_be_set_copied_and_swapped() {
     assert_ne!(k1, k2);
 }
 
+/// #4256: a raw imported before Remove Hot Pixels existed has the box off; its untouched Before must match it.
+#[test]
+fn before_of_an_older_raw_leaves_remove_hot_pixels_off() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut s = Session::new();
+    let mut raw = Photo::new(PhotoId(1), Source::File { path: "a.arw".into() }, "a.arw", "ARW", 6000, 4000, "2026-10-01");
+    raw.kind = MediaKind::Raw;
+    let mut older = raw.camera_defaults();
+    assert!(older.detail.nr_outliers, "the premise: a raw imported now has the box on");
+    older.detail.nr_outliers = false;
+    raw.develop = std::sync::Arc::new(older);
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    s.execute("library.select", &json!({"ids": [1]})).unwrap();
+    let photo = s.catalog.photo(PhotoId(1)).unwrap();
+    assert!(!s.before_settings(photo).detail.nr_outliers);
+    s.execute("beforeAfter.copyBeforeToAfter", &json!({})).unwrap();
+    assert!(!s.develop_of(PhotoId(1)).unwrap().detail.nr_outliers);
+}
+
 #[test]
 fn presets_versions_history_and_select_by() {
     let mut s = demo();

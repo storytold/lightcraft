@@ -15,9 +15,19 @@ use crate::{Result, Session};
 impl Session {
     /// The settings the "before" side of photo `p` renders with.
     pub fn before_settings(&self, p: &Photo) -> DevelopSettings {
-        let base = self.before.get(&p.id).map(|b| (**b).clone()).unwrap_or_else(|| p.import_defaults());
+        let base = self.before.get(&p.id).map(|b| (**b).clone()).unwrap_or_else(|| default_before(p));
         DevelopSettings { crop: p.develop.crop, orientation: p.develop.orientation, ..base }
     }
+}
+
+/// The before side nobody has set: the photo as imported. A raw imported before Remove Hot Pixels existed has the box
+/// off, so a camera default must not switch it on (#4256).
+fn default_before(p: &Photo) -> DevelopSettings {
+    let mut d = p.import_defaults();
+    if p.import_look.is_none() {
+        d.detail.nr_outliers &= p.develop.detail.nr_outliers;
+    }
+    d
 }
 
 fn active(s: &Session, c: &str) -> Result<lightcraft_catalog::PhotoId> {
@@ -61,7 +71,7 @@ fn before_to_after(s: &mut Session, swap: bool) -> Result<Value> {
     let id = active(s, c)?;
     let photo = s.catalog.photo(id).ok_or_else(|| bad(c, "no photo"))?;
     let after = photo.develop.clone();
-    let before = s.before.get(&id).map(|b| (**b).clone()).unwrap_or_else(|| photo.import_defaults());
+    let before = s.before.get(&id).map(|b| (**b).clone()).unwrap_or_else(|| default_before(photo));
     s.set_develop(id, before, if swap { "Swap Before and After" } else { "Copy Before to After" })?;
     if swap {
         s.before.insert(id, after);
