@@ -100,3 +100,82 @@ fn the_settings_menu_chooses_the_space() {
     let r = run(&mut h, "view.waveform", json!({"show": true}));
     assert_eq!(r["result"]["space"], "displayP3", "{r}");
 }
+
+/// A key pressed through the automation interface (`ui.key`), as a script or an agent sends it.
+fn key(h: &mut Headless, name: &str) {
+    let r = h.request("ui.key", json!({"key": name}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..3 {
+        h.step();
+    }
+}
+
+fn hit_id(h: &Headless, name: &str) -> egui::Id {
+    h.app.widget_hits.iter().rev().find(|(w, _)| w == name).map(|(_, hit)| hit.id).unwrap_or_else(|| panic!("no hit for {name}"))
+}
+
+fn focused(h: &Headless) -> Option<egui::Id> {
+    craft::ui::runtime::focus::focused_rec(&h.view.ctx).map(|focus| focus.stop.id)
+}
+
+fn menu_open(h: &Headless) -> bool {
+    craft::ui::runtime::overlay::any_open(&h.view.ctx, craft::ui::runtime::overlay::OpenFilter::Keys)
+}
+
+/// Whether the accessibility tree reports the node named `label` as checked (`Toggled::True`); `None` when no node
+/// of that name reports a checked state at all.
+fn reports_checked(h: &Headless, label: &str) -> Option<bool> {
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("AccessKit is on");
+    tree.update()
+        .nodes
+        .iter()
+        .map(|(_, node)| node)
+        .filter(|node| node.label().is_some_and(|name| name == label))
+        .find_map(|node| node.toggled().map(|t| t == egui::accesskit::Toggled::True))
+}
+
+/// By keyboard alone: Tab to the settings button and Enter opens the menu, the arrows reach the Display P3 row, Enter
+/// chooses it (the menu stays open), the accessibility tree shows it checked and sRGB not, and Escape closes the menu
+/// with the focus back on the button.
+#[test]
+fn the_space_rows_work_by_keyboard_and_report_which_is_checked() {
+    let mut h = edit_panel();
+    h.view.ctx.enable_accesskit();
+    run(&mut h, "view.vectorscope", json!({"show": true}));
+    h.settle(SETTLE);
+    let button = hit_id(&h, "button:vectorscopeSettings");
+    let mut seen = Vec::new();
+    for _ in 0..120 {
+        if focused(&h) == Some(button) {
+            break;
+        }
+        key(&mut h, "Tab");
+        seen.push(focused(&h));
+    }
+    assert_eq!(focused(&h), Some(button), "Tab never reached the settings button; it visited {seen:?}");
+    assert!(!menu_open(&h));
+    key(&mut h, "Enter");
+    assert!(menu_open(&h), "Enter on the settings button opens the menu");
+    h.settle(SETTLE);
+    assert_eq!(reports_checked(&h, "sRGB"), Some(true), "sRGB is the checked space at first");
+    assert_eq!(reports_checked(&h, "Display P3"), Some(false));
+
+    let row = hit_id(&h, "vectorscopeSpace:displayP3");
+    for _ in 0..40 {
+        if focused(&h) == Some(row) {
+            break;
+        }
+        key(&mut h, "ArrowDown");
+    }
+    assert_eq!(focused(&h), Some(row), "the arrow keys reach the Display P3 row");
+    key(&mut h, "Enter");
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.scope_space, OutputSpace::DisplayP3);
+    assert!(menu_open(&h), "choosing a space keeps the menu open");
+    assert_eq!(reports_checked(&h, "Display P3"), Some(true), "the chosen row reports checked");
+    assert_eq!(reports_checked(&h, "sRGB"), Some(false), "the one left does not");
+
+    key(&mut h, "Escape");
+    assert!(!menu_open(&h), "Escape closes the menu");
+    assert_eq!(focused(&h), Some(button), "the focus is back on the settings button");
+}

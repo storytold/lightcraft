@@ -251,11 +251,12 @@ pub(crate) fn hovered_color(app: &LightcraftApp, ctx: &egui::Context, id: PhotoI
 }
 
 /// A space's short name for a scope's header (English; translated where shown): `label` without the
-/// "(1998) compatible" of the profile it stands for.
+/// "compatible" of the profile it stands for. "Adobe RGB (1998)" is kept whole: the naming standard lists it as
+/// a compatibility name (`standards/naming.md` in craft-contrib), not the bare "Adobe RGB".
 pub(crate) fn space_short(space: lightcraft_engine::pipeline::OutputSpace) -> &'static str {
     use lightcraft_engine::pipeline::OutputSpace;
     match space {
-        OutputSpace::AdobeRgb => "Adobe RGB",
+        OutputSpace::AdobeRgb => "Adobe RGB (1998)",
         other => other.label(),
     }
 }
