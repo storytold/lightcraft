@@ -1976,6 +1976,208 @@ fn show_in_folders_reveals_the_photo_asked_for_and_follows_to_its_folder() {
     assert!(crate::menus::show_in_folders_enabled(&h.app, Some(c)));
 }
 
+fn id_at(h: &Headless, path: &str) -> lightcraft_catalog::PhotoId {
+    h.app.session.catalog.photos().find(|p| matches!(&p.source, lightcraft_catalog::Source::File { path: f } if f == path)).unwrap().id
+}
+
+/// The photo right-clicked within a multi-selection becomes the active one in its folder, and the
+/// rest of the selection the folder shows stays selected (#3455).
+#[test]
+fn show_in_folders_makes_the_photo_right_clicked_the_active_one() {
+    let mut h = folders_app(&["/pics/trip/a.jpg", "/pics/trip/b.jpg", "/pics/home/c.jpg"]);
+    let (a, b, c) = (id_at(&h, "/pics/trip/a.jpg"), id_at(&h, "/pics/trip/b.jpg"), id_at(&h, "/pics/home/c.jpg"));
+    h.app.run("library.select", json!({"ids": [a.0, b.0, c.0], "active": a.0})).unwrap();
+    h.step();
+    h.app.run("app.showInFolders", json!({"id": b.0})).unwrap();
+    h.step();
+    assert_eq!(h.app.session.library_folder.as_deref(), Some("/pics/trip"));
+    assert_eq!(h.app.session.active(), Some(b), "the photo right-clicked, not the one active before");
+    let mut sel = h.app.session.selection.ids.clone();
+    sel.sort();
+    assert_eq!(sel, vec![a, b], "the selected photos of this folder stay selected");
+}
+
+/// A photo under the top of a collapsed stack has no cell until the stack opens: Show in Folders
+/// opens it, and the photo is shown and active (#3457).
+#[test]
+fn show_in_folders_opens_the_collapsed_stack_a_photo_is_hidden_in() {
+    let mut h = folders_app(&["/pics/trip/a.jpg", "/pics/trip/b.jpg", "/pics/home/c.jpg"]);
+    let (a, b) = (id_at(&h, "/pics/trip/a.jpg"), id_at(&h, "/pics/trip/b.jpg"));
+    h.app.run("library.select", json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    h.app.run("stack.group", json!({"ids": [a.0, b.0], "top": a.0, "collapsed": true})).unwrap();
+    h.step();
+    assert!(h.app.session.catalog.stack_of(b).is_some_and(|st| st.collapsed));
+    h.app.run("app.showInFolders", json!({"id": b.0})).unwrap();
+    h.step();
+    h.step();
+    assert!(h.app.session.catalog.stack_of(b).is_some_and(|st| !st.collapsed), "its stack opened");
+    assert_eq!(h.app.session.active(), Some(b));
+    assert!(h.app.session.visible().contains(&b), "the photo is in the grid");
+}
+
+/// A photo under the top of a collapsed stack that the filter bar leaves out: Show in Folders refuses before it
+/// opens the stack, so the stack stays collapsed and no stack step is added to the undo history (review of #3463).
+/// The photo isn't made active without a cell, and the filter is left as it is.
+#[test]
+fn show_in_folders_leaves_the_stack_shut_when_the_filter_hides_its_member() {
+    let mut h = folders_app(&["/pics/trip/a.jpg", "/pics/trip/b.jpg", "/pics/home/c.jpg"]);
+    let (a, b) = (id_at(&h, "/pics/trip/a.jpg"), id_at(&h, "/pics/trip/b.jpg"));
+    h.app.run("library.select", json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    h.app.run("stack.group", json!({"ids": [a.0, b.0], "top": a.0, "collapsed": true})).unwrap();
+    h.app.run("photo.rate", json!({"rating": 3, "ids": [a.0]})).unwrap();
+    h.app.run("library.filter", json!({"rating": 3})).unwrap();
+    h.step();
+    let steps = h.app.session.undo.len();
+    let e = h.app.run("app.showInFolders", json!({"id": b.0})).unwrap_err();
+    assert!(e.contains("filter"), "{e}");
+    assert!(h.app.session.catalog.stack_of(b).is_some_and(|st| st.collapsed), "the stack stays collapsed");
+    assert_eq!(h.app.session.undo.len(), steps, "no stack step in the history");
+    assert_ne!(h.app.session.active(), Some(b), "no active photo without a cell");
+    assert_eq!(h.app.session.filter.rating, 3, "the filter stays");
+}
+
+/// A collapsed stack shows its first member the view has: when the filter bar leaves the top out, the member under
+/// it already has the stack's cell, so Show in Folders makes it active without opening the stack or adding an undo
+/// step.
+#[test]
+fn show_in_folders_keeps_the_stack_shut_when_the_photo_already_is_its_cell() {
+    let mut h = folders_app(&["/pics/trip/a.jpg", "/pics/trip/b.jpg", "/pics/home/c.jpg"]);
+    let (a, b) = (id_at(&h, "/pics/trip/a.jpg"), id_at(&h, "/pics/trip/b.jpg"));
+    h.app.run("library.select", json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    h.app.run("stack.group", json!({"ids": [a.0, b.0], "top": a.0, "collapsed": true})).unwrap();
+    h.app.run("photo.rate", json!({"rating": 3, "ids": [b.0]})).unwrap();
+    h.app.run("library.filter", json!({"rating": 3})).unwrap();
+    h.step();
+    let steps = h.app.session.undo.len();
+    h.app.run("app.showInFolders", json!({"id": b.0})).unwrap();
+    h.step();
+    assert_eq!(h.app.session.active(), Some(b));
+    assert!(h.app.session.visible().contains(&b), "the photo is in the grid");
+    assert!(h.app.session.catalog.stack_of(b).is_some_and(|st| st.collapsed), "the stack stays collapsed");
+    assert_eq!(h.app.session.undo.len(), steps, "no stack step in the history");
+}
+
+/// A held view (Library ▸ Hold View) keeps a photo's cell after it stopped matching the filter bar. With its folder
+/// already shown, Show in Folders makes that photo active as it is on screen, and nothing is refused.
+#[test]
+fn show_in_folders_takes_a_photo_a_held_view_still_shows() {
+    let mut h = folders_app(&["/pics/trip/a.jpg", "/pics/trip/b.jpg", "/pics/home/c.jpg"]);
+    let (a, b) = (id_at(&h, "/pics/trip/a.jpg"), id_at(&h, "/pics/trip/b.jpg"));
+    h.app.session.hold_view = true;
+    h.app.run("library.source", json!({"kind": "libraryFolder", "path": "/pics/trip"})).unwrap();
+    h.app.run("photo.rate", json!({"rating": 3, "ids": [a.0, b.0]})).unwrap();
+    h.app.run("library.filter", json!({"rating": 3})).unwrap();
+    h.app.run("library.select", json!({"ids": [a.0], "active": a.0})).unwrap();
+    h.app.run("photo.rate", json!({"rating": 0, "ids": [b.0]})).unwrap();
+    h.step();
+    assert!(!h.app.session.view_matches(b) && h.app.session.visible().contains(&b), "held in the view, out of the filter");
+    h.app.run("app.showInFolders", json!({"id": b.0})).unwrap();
+    h.step();
+    assert_eq!(h.app.session.active(), Some(b), "the photo on screen is made active");
+    assert!(h.app.ui.toast.is_none(), "no refusal is said");
+}
+
+/// A photo under the top of a collapsed stack that the filter bar keeps but a view's own narrowing (the Map view's
+/// location filter) leaves out: Show in Folders refuses before it opens the stack, so the stack stays collapsed and
+/// no stack step is added to the undo history. The toast names the Location Filter, not the filter bar the photo
+/// matches: clearing that filter would not bring the photo back.
+#[test]
+fn show_in_folders_leaves_the_stack_shut_when_the_views_narrowing_hides_its_member() {
+    let mut h = folders_app(&["/pics/trip/a.jpg", "/pics/trip/b.jpg", "/pics/home/c.jpg"]);
+    let (a, b) = (id_at(&h, "/pics/trip/a.jpg"), id_at(&h, "/pics/trip/b.jpg"));
+    h.app.run("library.select", json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    h.app.run("stack.group", json!({"ids": [a.0, b.0], "top": a.0, "collapsed": true})).unwrap();
+    h.app.run("photo.rate", json!({"rating": 3, "ids": [a.0, b.0]})).unwrap();
+    h.app.run("library.filter", json!({"rating": 3})).unwrap();
+    // the Map view with its Location Filter on Tagged: none of these photos has a position
+    h.app.run("view.map", json!({})).unwrap();
+    h.app.run("map.locationFilter", json!({"mode": "tagged"})).unwrap();
+    h.step();
+    assert!(h.app.session.narrow.is_some() && !h.app.session.visible().contains(&a), "the narrowing leaves the stack out");
+    let steps = h.app.session.undo.len();
+    let e = h.app.run("app.showInFolders", json!({"id": b.0})).unwrap_err();
+    assert!(e.contains("Location Filter"), "{e}");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("Location Filter") && toast.contains("None"), "the narrowing and what to do are said: {toast:?}");
+    assert!(!toast.contains("Clear or change the filter"), "the filter bar keeps the photo: {toast:?}");
+    assert!(h.app.session.catalog.stack_of(b).is_some_and(|st| st.collapsed), "the stack stays collapsed");
+    assert_eq!(h.app.session.undo.len(), steps, "no stack step in the history");
+    h.step();
+    assert!(h.app.ui.view == crate::state::ViewMode::Map && h.app.session.narrow.is_some(), "the Map view and its filter stay, as the toast says");
+    assert!(!h.app.session.visible().contains(&b), "and the photo is still left out");
+}
+
+/// From the grid's photo menu, a photo the filter bar leaves out of its folder is refused in the window, not only in
+/// the command's result: the folder changes and the photo is nowhere to be seen, so a toast says why and what to do
+/// (review of #3463). A held view keeps the photo's cell after it stopped matching the filter, as it does after a
+/// rating changed by hand, so it can still be right-clicked.
+#[test]
+fn show_in_folders_from_the_grid_says_why_the_filter_refuses_the_photo() {
+    let mut h = folders_app(&["/pics/trip/a.jpg", "/pics/home/b.jpg"]);
+    let (a, b) = (id_at(&h, "/pics/trip/a.jpg"), id_at(&h, "/pics/home/b.jpg"));
+    h.app.session.hold_view = true;
+    h.app.run("library.select", json!({"ids": [a.0], "active": a.0})).unwrap();
+    h.app.run("photo.rate", json!({"rating": 3, "ids": [a.0, b.0]})).unwrap();
+    h.app.run("library.filter", json!({"rating": 3})).unwrap();
+    h.app.run("photo.rate", json!({"rating": 0, "ids": [b.0]})).unwrap();
+    h.settle(SETTLE);
+    assert!(!h.app.session.view_matches(b) && h.app.session.visible().contains(&b), "held in the view, out of the filter");
+    assert!(h.app.ui.toast.is_none());
+    let at = widget(&h, &format!("thumb:{}", b.0)).center();
+    let r = h.request("ui.click", json!({"x": at.x, "y": at.y, "button": "right"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    click(&mut h, "button:contextShowInFolders");
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.library_folder.as_deref(), Some("/pics/home"), "the folder is shown");
+    assert_ne!(h.app.session.active(), Some(b), "no active photo without a cell");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("filter") && toast.contains("Clear"), "the refusal and what to do are said: {toast:?}");
+    assert!(h.painted_text().iter().any(|t| t.contains("Clear or change the filter")), "and drawn: {:?}", h.painted_text());
+    assert_eq!(h.app.session.filter.rating, 3, "the filter stays");
+}
+
+/// With the photo's folder already shown and the grid scrolled away from it, Show in Folders brings
+/// the grid back to the photo (#3456).
+#[test]
+fn show_in_folders_scrolls_the_grid_back_to_the_photo() {
+    let paths: Vec<String> = (0..300).map(|i| format!("/pics/trip/{i:03}.jpg")).collect();
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let mut h = folders_app_sized(&refs, [1000.0, 600.0]);
+    activate(&mut h, "/pics/trip/000.jpg");
+    h.app.run("app.showInFolders", json!({})).unwrap();
+    h.settle(SETTLE);
+    let top = h.app.grid_scroll.unwrap_or_default();
+    // scroll far away from the active photo, with the wheel over the grid
+    let grid = widget(&h, "grid:scroll");
+    let r = h.request("ui.move", json!({"x": grid.center().x, "y": grid.center().y}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let dy = if top > 5000.0 { 2000.0 } else { -2000.0 };
+    for _ in 0..10 {
+        let r = h.request("ui.scroll", json!({"dy": dy}), T);
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    // as when the menu is used: the pointer leaves the grid and the scroll's glide has ended
+    let r = h.request("ui.move", json!({"x": 20.0, "y": 300.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    for _ in 0..60 {
+        h.step();
+    }
+    let away = h.app.grid_scroll.unwrap_or_default();
+    assert!((away - top).abs() > 2000.0, "scrolled away: {top} → {away}");
+    h.app.run("app.showInFolders", json!({})).unwrap();
+    // (the grid glides there)
+    for _ in 0..300 {
+        h.step();
+        if h.app.grid_scroll.is_some_and(|y| (y - top).abs() < 300.0) {
+            break;
+        }
+    }
+    let back = h.app.grid_scroll.unwrap_or_default();
+    assert!((back - top).abs() < 300.0, "back at the photo: {top} → {away} → {back}");
+}
+
 /// A folder deeper than the tree goes has no row: the entry is disabled rather than failing.
 #[test]
 fn show_in_folders_is_disabled_for_a_folder_below_the_trees_depth() {
