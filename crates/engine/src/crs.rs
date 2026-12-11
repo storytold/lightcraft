@@ -476,7 +476,12 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
         put(o, "geometry.upright", json!(mode));
     }
 
-    // ---- Crop (normalized edges of the unrotated image + straighten angle)
+    crop(props, o);
+    out
+}
+
+/// The crop fields of `to_partial`: normalized edges of the unrotated image plus the straighten angle.
+fn crop(props: &Props, o: &mut Value) {
     // Catalogs and some sidecars omit HasCrop: a valid crop edge or angle still supplies a crop, and a
     // missing edge is the frame's own edge (the rule catalog import has always used).
     // The full-frame rectangle with angle zero is already our identity (no crop).
@@ -509,7 +514,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
         Some(false) => put(o, "crop.geometry", json!({"rect": {"x0": 0.0, "y0": 0.0, "x1": 1.0, "y1": 1.0}, "angle": 0.0})),
         _ => {}
     }
-    out
 }
 
 /// [`to_partial`], plus the adjustments in the packet it could not carry over (field names
