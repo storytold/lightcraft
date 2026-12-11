@@ -39,7 +39,7 @@ impl DevelopSettings {
         serde_json::from_value(v.clone())
     }
 
-    /// [`Self::to_json`] with the defaults for Remove Hot Pixels, AI Denoise and AI Defringe
+    /// [`Self::to_json`] with the defaults for Remove Hot Pixels, AI Denoise, AI Defringe and Bokeh
     /// stated explicitly for copy / paste, presets and Auto Sync. A merge needs to see a
     /// default value when copying it must clear the target's setting. The stored JSON leaves
     /// these defaults out so existing settings keep their hashes.
@@ -57,6 +57,10 @@ impl DevelopSettings {
         if let Some(optics) = v.get_mut("optics").and_then(Value::as_object_mut) {
             optics.insert("ai_defringe".into(), Value::from(self.optics.ai_defringe));
             optics.insert("ai_defringe_on".into(), serde_json::json!(self.optics.ai_defringe_on));
+        }
+        // A Circle bokeh is left out too: copying it over another shape must turn that back into a circle
+        if let Some(lens_blur) = v.get_mut("lens_blur").and_then(Value::as_object_mut) {
+            lens_blur.insert("bokeh".into(), serde_json::json!(self.lens_blur.bokeh));
         }
         v
     }
@@ -378,6 +382,26 @@ mod tests {
     }
 
     #[test]
+    fn a_circle_bokeh_is_not_serialized_so_existing_hashes_stay() {
+        let mut s = DevelopSettings::default();
+        s.lens_blur.enabled = true;
+        s.lens_blur.amount = 40.0;
+        assert!(s.to_json()["lens_blur"].get("bokeh").is_none(), "Circle must not change the settings JSON or hash64");
+        for b in Bokeh::ALL.into_iter().skip(1) {
+            let mut shaped = s.clone();
+            shaped.lens_blur.bokeh = b;
+            assert!(shaped.to_json()["lens_blur"].get("bokeh").is_some(), "{b:?}");
+            assert_ne!(shaped.hash64(), s.hash64(), "{b:?}");
+            assert_eq!(DevelopSettings::from_json(&shaped.to_json()).unwrap(), shaped);
+        }
+        let read = |v: &str| s.merged(&json!({"lens_blur": {"bokeh": v}})).unwrap().lens_blur.bokeh;
+        assert_eq!(read("blades5"), Bokeh::Blades5);
+        assert_eq!(read("catEye"), Bokeh::CatEye);
+        // a shape this build doesn't know is a circle
+        assert_eq!(read("heart"), Bokeh::Circle);
+    }
+
+    #[test]
     fn hdr_peak_is_finite_for_a_non_finite_headroom() {
         let mut h = Hdr { enabled: true, max_ev: f64::NAN, ..Hdr::default() };
         assert_eq!(h.peak(), (Hdr::DEFAULT_MAX_EV as f32).exp2());
@@ -527,6 +551,18 @@ mod tests {
         let pasted = target.merged(&DevelopSettings::default().to_json_for_merge()).unwrap();
         assert_eq!((pasted.optics.ai_defringe, pasted.optics.ai_defringe_on), (0.0, None));
         assert!(!pasted.optics.ai_defringe_enabled());
+    }
+
+    #[test]
+    fn copying_a_circle_bokeh_over_a_ring_makes_it_a_circle() {
+        let mut target = DevelopSettings::default();
+        target.lens_blur.bokeh = Bokeh::Ring;
+        let source = DevelopSettings::default();
+        assert!(source.to_json()["lens_blur"].get("bokeh").is_none(), "the stored JSON still leaves a circle out");
+        let pasted = target.merged(&source.to_json_for_merge()).unwrap();
+        assert_eq!(pasted.lens_blur.bokeh, Bokeh::Circle);
+        let group = presets::extract_groups(&source, &[presets::SettingsGroup::LensBlur]);
+        assert_eq!(presets::apply_partial(&target, &group, 1.0).lens_blur.bokeh, Bokeh::Circle);
     }
 
     #[test]

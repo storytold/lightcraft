@@ -12,6 +12,12 @@
 //! blurred background around it (no halo). Boost brightens highlights before they are spread, so
 //! they turn into bright discs (bokeh), as a lens does with scene-linear light.
 //!
+//! Bokeh picks the shape the out-of-focus highlights take, as Lightroom's: a disc (Circle), a
+//! disc with a bright rim (Bubble), a pentagon (5-Blade), a doughnut (Ring), or a disc that
+//! narrows towards the frame's edges into an almond along them (Cat Eye). Every shape is summed
+//! from the same per-row spans of the disc, inside its radius, so none costs more than a few
+//! spans per row of the disc, and none changes how the focus is kept from bleeding.
+//!
 //! Brush Refinement paints the focus by hand: Focus brush strokes stay sharp, Blur brush strokes
 //! are blurred whatever the focus says.
 //!
@@ -27,7 +33,7 @@
 //! It runs on the scene-linear image (white-balanced and denoised, before exposure: a blur is
 //! linear, so exposure commutes with it), on the CPU, for both renderers.
 
-use lightcraft_develop::{BrushStroke, DevelopSettings, Mask, MaskShape};
+use lightcraft_develop::{Bokeh, BrushStroke, DevelopSettings, Mask, MaskShape};
 use lightcraft_raster::{Plane, Rgb32f};
 
 use crate::geometry::Frame;
@@ -57,6 +63,13 @@ const MAX_CELLS: usize = 3_000_000;
 const FOCUS_WEIGHT: f32 = 1e-4;
 /// The brightest highlights grow this much brighter at Boost 100 before they are spread.
 const BOOST_GAIN: f32 = 4.0;
+/// Ring (a mirror lens's doughnut) and Bubble (a bright rim): the radius of the dimmer middle, as
+/// a share of the bokeh's, and how bright it is, as a share of the rim.
+const RING: (f32, f64) = (0.6, 0.15);
+const BUBBLE: (f32, f64) = (0.8, 0.5);
+/// Cat Eye: how far apart the two discs it is the overlap of sit at the frame's corners, as a
+/// share of the radius (half as wide across there; a circle in the middle).
+const CAT_EYE: f32 = 1.0;
 
 /// Whether `s` renders a lens blur (switched on, with some amount, and its section's eye open).
 pub fn active(s: &DevelopSettings) -> bool {
@@ -332,6 +345,7 @@ pub fn apply_with(
     // a zoomed view's place in the whole output: its coarse grids line up with the whole render's
     let at = |v: f64| if v.is_finite() && v > 0.0 { v.round() as usize } else { 0 };
     let origin = frame.view.map_or((0, 0), |v| (at(v.x), at(v.y)));
+    let full = frame.view.map_or((w as f32, h as f32), |v| (v.full_w as f32, v.full_h as f32));
     let r = radius_px(s, px_per_long);
     if r >= 0.5 {
         let focus = crate::timed("lens blur focus", || focus_with(img, s, frame, mattes, subject));
@@ -339,7 +353,7 @@ pub fn apply_with(
             // the blur grows with the distance from what is in focus, as with depth
             let ramp = crate::timed("lens blur transition", || transition_ramp(&focus, transition_px(s, px_per_long), px_per_long, origin));
             let coc: Vec<f32> = focus.data.iter().enumerate().map(|(i, f)| (1.0 - f) * ramp.as_ref().map_or(1.0, |r| r.at(i))).collect();
-            blur(img, &coc, r, boost_of(s.lens_blur.boost), origin);
+            blur(img, &coc, r, boost_of(s.lens_blur.boost), origin, Aperture { bokeh: s.lens_blur.bokeh, full });
         }
     }
     let ev = s.light.exposure as f32;
@@ -370,7 +384,7 @@ pub fn apply_with(
         if let Some(ramp) = transition_ramp(&sharp, transition_of(a.lens_blur_transition, px_per_long), px_per_long, origin) {
             coc.iter_mut().enumerate().for_each(|(i, c)| *c *= ramp.at(i));
         }
-        blur(img, &coc, r, boost_of(a.lens_blur_boost), origin);
+        blur(img, &coc, r, boost_of(a.lens_blur_boost), origin, Aperture { bokeh: Bokeh::Circle, full });
     }
 }
 
@@ -482,14 +496,14 @@ fn transition_ramp(focus: &Plane, d: f32, px_per_long: f64, origin: (usize, usiz
 }
 
 /// Blur `img` by a circle of confusion `coc · r` pixels per pixel (`coc` 0..1, one per pixel),
-/// highlights brightened by `boost` (0..1) before they are spread.
+/// highlights brightened by `boost` (0..1) before they are spread into `aperture`'s shape.
 /// `origin`: where `img`'s pixel (0, 0) sits in the whole output (a zoomed view's window), so the
 /// coarse grids line up with the whole render's.
-fn blur(img: &mut Rgb32f, coc: &[f32], r: f32, boost: f32, origin: (usize, usize)) {
+fn blur(img: &mut Rgb32f, coc: &[f32], r: f32, boost: f32, origin: (usize, usize), aperture: Aperture) {
     let w = img.width;
     // highlights brightened before they are spread (the bokeh), the rest as it is
     let gain = |c: [f32; 3]| 1.0 + BOOST_GAIN * boost * smooth(0.5, 1.0, lightcraft_color::luminance_2020(c));
-    let levels = levels(img, coc, r, &gain, origin);
+    let levels = levels(img, coc, r, &gain, origin, aperture);
     // each pixel between the two levels around its circle of confusion (level 0: the image)
     crate::for_rows(&mut img.data, w, |y, row| {
         for (x, px) in row.iter_mut().enumerate() {
@@ -550,13 +564,21 @@ struct BandCells {
 /// The [`LEVELS`] levels (level `k`, from 1: radius `k / LEVELS · r` pixels, the disc blur of the
 /// pixels at least that far out of focus), filled in one pass over `img`: each pixel is read and
 /// its `gain` computed once, then added to every level's cells.
-fn levels(img: &Rgb32f, coc: &[f32], r: f32, gain: &(impl Fn([f32; 3]) -> f32 + Sync), origin: (usize, usize)) -> Vec<Level> {
-    crate::timed("lens blur levels", || levels_banded(img, coc, r, gain, origin, BAND_ROWS))
+fn levels(img: &Rgb32f, coc: &[f32], r: f32, gain: &(impl Fn([f32; 3]) -> f32 + Sync), origin: (usize, usize), aperture: Aperture) -> Vec<Level> {
+    crate::timed("lens blur levels", || levels_banded(img, coc, r, gain, origin, aperture, BAND_ROWS))
 }
 
 /// [`levels`] with bands of at least `min_band` rows. Bands are fixed by the rows (aligned to the
 /// whole output's), not by the threads, so the sums come out the same on any machine.
-fn levels_banded(img: &Rgb32f, coc: &[f32], r: f32, gain: &(impl Fn([f32; 3]) -> f32 + Sync), origin: (usize, usize), min_band: usize) -> Vec<Level> {
+fn levels_banded(
+    img: &Rgb32f,
+    coc: &[f32],
+    r: f32,
+    gain: &(impl Fn([f32; 3]) -> f32 + Sync),
+    origin: (usize, usize),
+    aperture: Aperture,
+    min_band: usize,
+) -> Vec<Level> {
     let (w, h) = (img.width, img.height);
     let grids: Vec<Grid> = (1..=LEVELS)
         .map(|k| {
@@ -638,7 +660,8 @@ fn levels_banded(img: &Rgb32f, coc: &[f32], r: f32, gain: &(impl Fn([f32; 3]) ->
                 }
             });
             drop(parts);
-            Level { img: disc(&cells, g.lw, g.lh, g.radius / g.f as f32), f: g.f, shift: g.shift }
+            let place = aperture.place(g.f, g.shift, origin);
+            Level { img: disc(&cells, g.lw, g.lh, g.radius / g.f as f32, &place), f: g.f, shift: g.shift }
         })
         .collect()
 }
@@ -658,10 +681,150 @@ fn level_grid(w: usize, h: usize, radius: f32, origin: (usize, usize)) -> (usize
     }
 }
 
-/// The normalized disc blur of radius `rho` cells of weighted sums `cells` (`[r·w, g·w, b·w, w]`,
-/// `lw × lh`): per row of the disc, a span read from that row's prefix sums, its two end cells
-/// weighted by the fraction of them inside.
-fn disc(cells: &[[f32; 4]], lw: usize, lh: usize, rho: f32) -> Rgb32f {
+/// The bokeh's shape, and the size of the whole output (pixels) a window of it sits in (Cat Eye
+/// changes across the frame).
+#[derive(Clone, Copy)]
+struct Aperture {
+    bokeh: Bokeh,
+    full: (f32, f32),
+}
+
+impl Aperture {
+    /// Where the cells of a level's grid (`f` pixels wide, image pixel (0, 0) at `shift` on it, the
+    /// image at `origin` in the whole output) sit in the frame.
+    fn place(&self, f: usize, shift: (usize, usize), origin: (usize, usize)) -> Place {
+        let half_diagonal = (self.full.0.hypot(self.full.1) / 2.0).max(1.0);
+        let first = |o: usize, s: usize, full: f32| (o as f32 - s as f32 + f as f32 / 2.0 - full / 2.0) / half_diagonal;
+        Place {
+            bokeh: self.bokeh,
+            x0: first(origin.0, shift.0, self.full.0),
+            y0: first(origin.1, shift.1, self.full.1),
+            step: f as f32 / half_diagonal,
+        }
+    }
+}
+
+/// A level's bokeh, and where its cells sit: cell `(x, y)`'s centre is at `(x0 + x · step, y0 +
+/// y · step)` from the frame's centre, in units of half its diagonal.
+struct Place {
+    bokeh: Bokeh,
+    x0: f32,
+    y0: f32,
+    step: f32,
+}
+
+/// One row of a bokeh kernel, `dy` rows from the cell it is read around: the cells `lo..=hi` along
+/// the row at weight `wt`, and the two partly covered cells beside them (offset, weight).
+struct Span {
+    dy: isize,
+    lo: isize,
+    hi: isize,
+    wt: f64,
+    ends: [(isize, f64); 2],
+}
+
+impl Span {
+    /// Row `dy` taking the cells whose centres lie in `xl..xr` (cell centres at whole numbers),
+    /// and the cells beside them by how far the span reaches past their neighbours' centres, at
+    /// weight `wt`: the disc's rule.
+    fn new(dy: isize, xl: f32, xr: f32, wt: f64) -> Option<Span> {
+        if xl.is_nan() || xr.is_nan() || xl > xr {
+            return None;
+        }
+        let (lo, hi) = (xl.ceil(), xr.floor());
+        Some(Span {
+            dy,
+            lo: lo as isize,
+            hi: hi as isize,
+            wt,
+            ends: [(lo as isize - 1, wt * (lo - xl) as f64), (hi as isize + 1, wt * (xr - hi) as f64)],
+        })
+    }
+
+    /// Row `dy` taking each cell by how much of it `xl..xr` covers, at weight `wt` (the shaped
+    /// bokehs: a row that only grazes the shape weighs little, so its tips stay thin).
+    fn covering(dy: isize, xl: f32, xr: f32, wt: f64) -> Option<Span> {
+        if xl.is_nan() || xr.is_nan() || xl > xr {
+            return None;
+        }
+        if xr - xl >= 1.0 {
+            return Span::new(dy, xl + 0.5, xr - 0.5, wt);
+        }
+        // narrower than a cell: shared by the one or two cells it touches
+        let (k0, k1) = ((xl + 0.5).floor(), (xr + 0.5).floor());
+        let split = if k0 == k1 { xr } else { k0 + 0.5 };
+        Some(Span { dy, lo: 1, hi: 0, wt, ends: [(k0 as isize, wt * (split - xl) as f64), (k1 as isize, wt * (xr - split) as f64)] })
+    }
+}
+
+/// Into `spans`, the kernel of `bokeh` with radius `rho` cells, for a cell at `at` in the frame
+/// (see [`Place`]). The kernel is read around a cell, so it is the shape a point of light spreads
+/// into turned half a turn (the same for all but 5-Blade).
+fn kernel(bokeh: Bokeh, rho: f32, at: (f32, f32), spans: &mut Vec<Span>) {
+    spans.clear();
+    let n = rho.ceil() as isize;
+    // Cat Eye: the overlap of two discs, apart along the line from the frame's centre
+    let (ox, oy) = {
+        let d = at.0.hypot(at.1);
+        let s = if d.is_finite() && d > 1.0 {
+            1.0 / d
+        } else if d.is_finite() {
+            1.0
+        } else {
+            0.0
+        };
+        (CAT_EYE * rho / 2.0 * at.0 * s, CAT_EYE * rho / 2.0 * at.1 * s)
+    };
+    for dy in -n..=n {
+        let centred = |r: f32| {
+            let q = r * r - (dy * dy) as f32;
+            (q >= 0.0).then(|| q.sqrt())
+        };
+        let disc_row = |r: f32, wt: f64| centred(r).and_then(|hw| Span::covering(dy, -hw, hw, wt));
+        match bokeh {
+            Bokeh::Circle => spans.extend(centred(rho).and_then(|hw| Span::new(dy, -hw, hw, 1.0))),
+            Bokeh::Bubble | Bokeh::Ring => {
+                let (inner, fill) = if bokeh == Bokeh::Ring { RING } else { BUBBLE };
+                spans.extend(disc_row(rho, 1.0));
+                spans.extend(disc_row(rho * inner, fill - 1.0));
+            }
+            Bokeh::Blades5 => spans.extend(pentagon(rho, dy as f32).and_then(|(l, r)| Span::covering(dy, l, r, 1.0))),
+            Bokeh::CatEye => {
+                let row = |cx: f32, cy: f32| {
+                    let q = rho * rho - (dy as f32 - cy) * (dy as f32 - cy);
+                    (q >= 0.0).then(|| (cx - q.sqrt(), cx + q.sqrt()))
+                };
+                if let (Some(a), Some(b)) = (row(ox, oy), row(-ox, -oy)) {
+                    spans.extend(Span::covering(dy, a.0.max(b.0), a.1.min(b.1), 1.0));
+                }
+            }
+        }
+    }
+}
+
+/// Where row `dy` crosses a regular pentagon of circumradius `rho` with a corner straight down
+/// (5-Blade read around a cell: a point of light spreads into one with its corner up).
+fn pentagon(rho: f32, dy: f32) -> Option<(f32, f32)> {
+    let corner = |k: usize| {
+        let a = std::f32::consts::TAU * k as f32 / 5.0;
+        (-rho * a.sin(), rho * a.cos())
+    };
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for k in 0..5 {
+        let ((x0, y0), (x1, y1)) = (corner(k), corner(k + 1));
+        if y0 != y1 && dy >= y0.min(y1) && dy <= y0.max(y1) {
+            let x = x0 + (x1 - x0) * (dy - y0) / (y1 - y0);
+            lo = lo.min(x);
+            hi = hi.max(x);
+        }
+    }
+    (lo <= hi).then_some((lo, hi))
+}
+
+/// The normalized bokeh blur of radius `rho` cells of weighted sums `cells` (`[r·w, g·w, b·w, w]`,
+/// `lw × lh`), shaped by `place`'s bokeh: per row of the kernel, spans read from that row's prefix
+/// sums, their end cells weighted by the fraction of them inside.
+fn disc(cells: &[[f32; 4]], lw: usize, lh: usize, rho: f32, place: &Place) -> Rgb32f {
     let stride = lw + 1;
     let mut pre = vec![[0f64; 4]; stride * lh];
     crate::for_rows(&mut pre, stride, |y, p| {
@@ -678,45 +841,48 @@ fn disc(cells: &[[f32; 4]], lw: usize, lh: usize, rho: f32) -> Rgb32f {
     });
     // (a disc past the grid reads nothing more)
     let rho = if rho.is_finite() { rho.clamp(0.0, lw.max(lh) as f32 + 1.0) } else { 0.0 };
-    let n = rho.ceil() as isize;
-    let spans: Vec<(isize, isize, f64)> = (-n..=n)
-        .filter_map(|dy| {
-            let q = rho * rho - (dy * dy) as f32;
-            (q >= 0.0).then(|| {
-                let hw = q.sqrt();
-                (dy, hw.floor() as isize, (hw - hw.floor()) as f64)
-            })
-        })
-        .collect();
+    // one kernel for the whole grid, but Cat Eye's, which changes from cell to cell
+    let mut fixed = Vec::new();
+    let varies = place.bokeh == Bokeh::CatEye;
+    if !varies {
+        kernel(place.bokeh, rho, (0.0, 0.0), &mut fixed);
+    }
     let mut out = Rgb32f::new(lw, lh);
     let (lwi, lhi) = (lw as isize, lh as isize);
     crate::for_rows(&mut out.data, lw, |y, row| {
+        let mut own = Vec::new();
         for (x, px) in row.iter_mut().enumerate() {
+            let spans = if varies {
+                kernel(place.bokeh, rho, (place.x0 + x as f32 * place.step, place.y0 + y as f32 * place.step), &mut own);
+                &own
+            } else {
+                &fixed
+            };
             let x = x as isize;
             let mut acc = [0f64; 4];
-            for &(dy, hw, fr) in &spans {
-                let yy = y as isize + dy;
+            for s in spans {
+                let yy = y as isize + s.dy;
                 if yy < 0 || yy >= lhi {
                     continue;
                 }
                 let base = yy as usize * stride;
-                let (a, b) = ((x - hw).max(0), (x + hw + 1).min(lwi));
+                let (a, b) = ((x + s.lo).max(0), (x + s.hi + 1).min(lwi));
                 if a < b
                     && let (Some(pa), Some(pb)) = (pre.get(base + a as usize), pre.get(base + b as usize))
                 {
                     for ch in 0..4 {
-                        acc[ch] += pb[ch] - pa[ch];
+                        acc[ch] += s.wt * (pb[ch] - pa[ch]);
                     }
                 }
-                if fr > 0.0 {
-                    for xx in [x - hw - 1, x + hw + 1] {
-                        if xx >= 0
-                            && xx < lwi
-                            && let Some(c) = cells.get(yy as usize * lw + xx as usize)
-                        {
-                            for ch in 0..4 {
-                                acc[ch] += fr * c[ch] as f64;
-                            }
+                for &(dx, wt) in &s.ends {
+                    let xx = x + dx;
+                    if wt != 0.0
+                        && xx >= 0
+                        && xx < lwi
+                        && let Some(c) = cells.get(yy as usize * lw + xx as usize)
+                    {
+                        for ch in 0..4 {
+                            acc[ch] += wt * c[ch] as f64;
                         }
                     }
                 }
@@ -1200,7 +1366,8 @@ mod tests {
                 *cell = acc;
             }
         });
-        Level { img: disc(&cells, lw, lh, radius / f as f32), f, shift }
+        let place = Aperture { bokeh: Bokeh::Circle, full: (w as f32, h as f32) }.place(f, shift, origin);
+        Level { img: disc(&cells, lw, lh, radius / f as f32, &place), f, shift }
     }
 
     /// The one-pass fill of all four levels matches gathering each level on its own: bands that
@@ -1215,7 +1382,7 @@ mod tests {
         let coc: Vec<f32> = (0..w * h).map(|i| ((i % w) as f32 / w as f32 + (i / w) as f32 / h as f32) / 2.0).collect();
         let (r, origin) = (200.0, (37, 53));
         let gain = |c: [f32; 3]| 1.0 + BOOST_GAIN * 0.7 * smooth(0.5, 1.0, lightcraft_color::luminance_2020(c));
-        let merged = levels_banded(&img, &coc, r, &gain, origin, 7);
+        let merged = levels_banded(&img, &coc, r, &gain, origin, Aperture { bokeh: Bokeh::Circle, full: (w as f32, h as f32) }, 7);
         assert_eq!(merged.len(), LEVELS);
         let mut scales = Vec::new();
         for (i, m) in merged.iter().enumerate() {
@@ -1230,19 +1397,202 @@ mod tests {
         assert!(scales.windows(2).all(|p| p[0] < p[1]), "the levels share a grid: {scales:?}");
     }
 
+    /// The disc blur as it was before bokeh shapes: the reference a Circle must match bit for bit.
+    fn disc_reference(cells: &[[f32; 4]], lw: usize, lh: usize, rho: f32) -> Rgb32f {
+        let stride = lw + 1;
+        let mut pre = vec![[0f64; 4]; stride * lh];
+        for y in 0..lh {
+            let mut acc = [0f64; 4];
+            for x in 0..lw {
+                for ch in 0..4 {
+                    acc[ch] += cells[y * lw + x][ch] as f64;
+                }
+                pre[y * stride + x + 1] = acc;
+            }
+        }
+        let rho = if rho.is_finite() { rho.clamp(0.0, lw.max(lh) as f32 + 1.0) } else { 0.0 };
+        let n = rho.ceil() as isize;
+        let spans: Vec<(isize, isize, f64)> = (-n..=n)
+            .filter_map(|dy| {
+                let q = rho * rho - (dy * dy) as f32;
+                (q >= 0.0).then(|| (dy, q.sqrt().floor() as isize, (q.sqrt() - q.sqrt().floor()) as f64))
+            })
+            .collect();
+        Rgb32f::from_fn(lw, lh, |x, y| {
+            let (x, mut acc) = (x as isize, [0f64; 4]);
+            for &(dy, hw, fr) in &spans {
+                let yy = y as isize + dy;
+                if yy < 0 || yy >= lh as isize {
+                    continue;
+                }
+                let (a, b) = ((x - hw).max(0), (x + hw + 1).min(lw as isize));
+                if a < b {
+                    for ch in 0..4 {
+                        acc[ch] += pre[yy as usize * stride + b as usize][ch] - pre[yy as usize * stride + a as usize][ch];
+                    }
+                }
+                if fr > 0.0 {
+                    for xx in [x - hw - 1, x + hw + 1] {
+                        if xx >= 0 && xx < lw as isize {
+                            for ch in 0..4 {
+                                acc[ch] += fr * cells[yy as usize * lw + xx as usize][ch] as f64;
+                            }
+                        }
+                    }
+                }
+            }
+            if acc[3] > 0.0 { std::array::from_fn(|c| (acc[c] / acc[3]) as f32) } else { [0.0; 3] }
+        })
+    }
+
+    /// Settings that never pick a shape render exactly as before: a Circle is the old disc, bit
+    /// for bit, at whole, fractional and clamped radii.
+    #[test]
+    fn a_circle_is_the_disc_it_always_was() {
+        let (lw, lh) = (37, 23);
+        let cells: Vec<[f32; 4]> = (0..lw * lh)
+            .map(|i| {
+                let w = 0.1 + (i * 7 % 13) as f32 / 13.0;
+                let v = (i * 31 % 17) as f32 / 4.0;
+                [v * w, 0.5 * v * w, 0.25 * w, w]
+            })
+            .collect();
+        let place = Aperture { bokeh: Bokeh::Circle, full: (lw as f32, lh as f32) }.place(1, (0, 0), (0, 0));
+        for rho in [0.0, 0.4, 1.0, 2.5, 5.999, 8.0, 100.0, f32::NAN] {
+            assert_eq!(disc(&cells, lw, lh, rho, &place), disc_reference(&cells, lw, lh, rho), "rho {rho}");
+        }
+    }
+
+    /// One bright cell on an even grid spread by the kernel of radius `rho` (cells): the shape a
+    /// point of light takes, as a brightness per cell, for a bokeh placed at `at` in the frame.
+    fn footprint(bokeh: Bokeh, rho: f32, at: (f32, f32)) -> (usize, Vec<f32>) {
+        // wide enough that no kernel around a lit cell is cut off by the grid's edge
+        let side = 4 * rho.ceil() as usize + 9;
+        let c = side / 2;
+        let mut cells = vec![[0.0, 0.0, 0.0, 1.0]; side * side];
+        cells[c * side + c] = [100.0, 100.0, 100.0, 1.0];
+        let place = Place { bokeh, x0: at.0, y0: at.1, step: 0.0 };
+        (side, disc(&cells, side, side, rho, &place).data.iter().map(|p| p[1]).collect())
+    }
+
+    /// A point of light spreads into each bokeh's shape, keeps its energy, and stays within the
+    /// disc's radius (so the blur's reach and cost are the disc's).
+    #[test]
+    fn each_bokeh_spreads_a_point_into_its_shape() {
+        let rho = 24.0;
+        let lit = |f: &(usize, Vec<f32>), dx: isize, dy: isize| {
+            let c = (f.0 / 2) as isize;
+            f.1[((c + dy) * f.0 as isize + c + dx) as usize]
+        };
+        for b in Bokeh::ALL {
+            for at in [(0.0, 0.0), (-0.7, -0.7), (0.9, 0.1)] {
+                let f = footprint(b, rho, at);
+                let total: f32 = f.1.iter().sum();
+                assert!((total - 100.0).abs() < 0.5, "{b:?} at {at:?}: {total}");
+                let c = (f.0 / 2) as isize;
+                for (i, v) in f.1.iter().enumerate() {
+                    let (dx, dy) = ((i % f.0) as isize - c, (i / f.0) as isize - c);
+                    if ((dx * dx + dy * dy) as f32).sqrt() > rho + 1.5 {
+                        assert!(*v == 0.0, "{b:?} lit outside the disc at ({dx}, {dy})");
+                    }
+                }
+            }
+        }
+        let centre = (0.0, 0.0);
+        let circle = footprint(Bokeh::Circle, rho, centre);
+        for (dx, dy) in [(20, 0), (-20, 0), (0, 20), (0, -20), (14, 14)] {
+            assert!(lit(&circle, dx, dy) > 0.0, "circle ({dx}, {dy})");
+        }
+        // Ring and Bubble: a rim brighter than the middle, Ring's middle the darker
+        let (ring, bubble) = (footprint(Bokeh::Ring, rho, centre), footprint(Bokeh::Bubble, rho, centre));
+        assert!(lit(&ring, 0, 0) < 0.3 * lit(&ring, 22, 0), "{} vs {}", lit(&ring, 0, 0), lit(&ring, 22, 0));
+        assert!(lit(&bubble, 0, 0) < lit(&bubble, 22, 0));
+        assert!(lit(&ring, 0, 0) / lit(&ring, 22, 0) < lit(&bubble, 0, 0) / lit(&bubble, 22, 0));
+        // the rim's top is as round as its side, not a cell sticking out
+        for f in [&ring, &bubble] {
+            assert!(lit(f, 0, -24) < 0.5 * lit(f, 24, 0) && lit(f, 0, 24) < 0.5 * lit(f, -24, 0));
+        }
+        assert!((lit(&circle, 0, 0) - lit(&circle, 22, 0)).abs() < 1e-4, "a circle is even");
+        // 5-Blade: a pentagon with a corner up: it reaches higher than it reaches down, and its
+        // corner is narrower than its base
+        let blades = footprint(Bokeh::Blades5, rho, centre);
+        assert!(lit(&blades, 0, -22) > 0.0 && lit(&blades, 0, 22) == 0.0);
+        assert!(lit(&blades, 12, -18) == 0.0 && lit(&blades, 12, 18) > 0.0);
+        // Cat Eye: round in the middle; towards a corner narrower along the line from the middle
+        // than across it
+        let round = footprint(Bokeh::CatEye, rho, centre);
+        for (dx, dy) in [(20, 0), (14, 14), (5, 17)] {
+            assert!(lit(&round, dx, dy) > 0.0 && (lit(&round, dx, dy) - lit(&round, dy, dx)).abs() < 1e-4, "({dx}, {dy})");
+        }
+        let eye = footprint(Bokeh::CatEye, rho, (-0.7, -0.7));
+        assert!(lit(&eye, 13, -13) > 0.0 && lit(&eye, -13, 13) > 0.0, "across");
+        assert!(lit(&eye, -13, -13) == 0.0 && lit(&eye, 13, 13) == 0.0, "along");
+        // the same at the opposite side of the frame
+        let other = footprint(Bokeh::CatEye, rho, (0.7, 0.7));
+        assert_eq!(lit(&other, -13, 13), lit(&eye, -13, 13));
+    }
+
+    /// A zoomed view places Cat Eye's cells where the whole render does: the place depends on the
+    /// cell's pixels in the whole output, not on the window.
+    #[test]
+    fn cat_eye_is_placed_by_the_whole_frame() {
+        let (aperture, f) = (Aperture { bokeh: Bokeh::CatEye, full: (960.0, 640.0) }, 6);
+        let whole = aperture.place(f, (0, 0), (0, 0));
+        let origin = (301, 181);
+        let shift = (origin.0 % f, origin.1 % f);
+        let window = aperture.place(f, shift, origin);
+        // the window's cell 0 is the whole output's cell origin / f
+        let (cx, cy) = ((origin.0 / f) as f32, (origin.1 / f) as f32);
+        assert!((window.x0 - (whole.x0 + cx * whole.step)).abs() < 1e-4);
+        assert!((window.y0 - (whole.y0 + cy * whole.step)).abs() < 1e-4);
+        // the frame's centre is the middle of the cells, its corners about a half diagonal away
+        let mid = whole.x0 + (480 / f) as f32 * whole.step - whole.step / 2.0;
+        assert!(mid.abs() < 1e-4, "{mid}");
+        let corner = (whole.x0.hypot(whole.y0) - 1.0).abs();
+        assert!(corner < 0.01, "{corner}");
+    }
+
+    /// Every bokeh blurs a photo, keeps a point's energy and the focus sharp, and renders
+    /// differently from the disc.
+    #[test]
+    fn every_bokeh_blurs_and_keeps_the_focus_sharp() {
+        let (w, h) = (200, 160);
+        let mut s = on(100.0);
+        s.masks.push(centre_mask(2, 0.1));
+        s.lens_blur.focus_mask = Some(2);
+        let mut img = scene(w, h, 30, 30);
+        img.set(170, 130, [50.0; 3]);
+        let render = |s: &DevelopSettings| {
+            let mut out = img.clone();
+            apply(&mut out, s, &frame(s, w, h), w as f64, None);
+            out
+        };
+        let circle = render(&s);
+        let energy = |i: &Rgb32f| i.data.iter().map(|c| c[1]).sum::<f32>();
+        for b in Bokeh::ALL.into_iter().skip(1) {
+            s.lens_blur.bokeh = b;
+            let out = render(&s);
+            assert_eq!(out.get(100, 80), img.get(100, 80), "{b:?}: the focus stays sharp");
+            assert!(out.data != circle.data, "{b:?} renders as the disc");
+            assert!((energy(&out) - energy(&img)).abs() / energy(&img) < 0.15, "{b:?}: {} → {}", energy(&img), energy(&out));
+            assert!(out.data.iter().flatten().all(|v| v.is_finite()), "{b:?}");
+        }
+    }
+
     /// Hostile settings and images: no panic, no NaN.
     #[test]
     fn hostile_input_never_panics() {
-        for amount in [f64::NAN, f64::INFINITY, -5.0, 1e9] {
+        for (amount, bokeh) in [f64::NAN, f64::INFINITY, -5.0, 1e9].into_iter().flat_map(|a| Bokeh::ALL.map(|b| (a, b))) {
             let mut s = on(amount);
             s.lens_blur.boost = f64::NAN;
             s.lens_blur.focus_mask = Some(99);
+            s.lens_blur.bokeh = bokeh;
             for (w, h) in [(1, 1), (1, 7), (9, 1), (33, 5)] {
                 let mut img = Rgb32f::filled(w, h, [0.5, f32::NAN, f32::INFINITY]);
                 apply(&mut img, &s, &frame(&s, w, h), 1e6, None);
                 let mut img = Rgb32f::filled(w, h, [0.5; 3]);
                 apply(&mut img, &s, &frame(&s, w, h), w.max(h) as f64, None);
-                assert!(img.data.iter().flatten().all(|v| v.is_finite()), "{amount} {w}×{h}");
+                assert!(img.data.iter().flatten().all(|v| v.is_finite()), "{amount} {bokeh:?} {w}×{h}");
             }
         }
         // a mismatched buffer is left alone

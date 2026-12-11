@@ -459,6 +459,27 @@ fn lens_blur_brush_strokes_and_reset() {
     assert!(s.develop_of(id).unwrap().lens_blur.focus_strokes.is_empty());
 }
 
+/// `lensBlur.bokeh` sets every shape by its JSON name (one undo step each); an unknown or missing
+/// name is an error and changes nothing.
+#[test]
+fn lens_blur_bokeh_sets_each_shape() {
+    use lightcraft_develop::Bokeh;
+    let mut s = demo();
+    let id = s.active().unwrap();
+    for (name, b) in
+        [("bubble", Bokeh::Bubble), ("blades5", Bokeh::Blades5), ("ring", Bokeh::Ring), ("catEye", Bokeh::CatEye), ("circle", Bokeh::Circle)]
+    {
+        s.execute("lensBlur.bokeh", &json!({"bokeh": name})).unwrap();
+        assert_eq!(s.develop_of(id).unwrap().lens_blur.bokeh, b, "{name}");
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.develop_of(id).unwrap().lens_blur.bokeh, Bokeh::CatEye, "a shape is one undo step");
+    for bad in [json!({"bokeh": "heart"}), json!({"bokeh": 3}), json!({})] {
+        assert!(s.execute("lensBlur.bokeh", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(s.develop_of(id).unwrap().lens_blur.bokeh, Bokeh::CatEye);
+}
+
 /// `lensBlur.findSubject` without the SAM 3 model (or in a build without AI masks) is an error that
 /// leaves the photo as it was: no empty mask, the blur not switched on.
 #[test]
@@ -1264,6 +1285,26 @@ fn auto_sync_carries_remove_hot_pixels_off() {
     d.detail.nr_outliers = false;
     s.set_develop(ids[0], d, "Remove Hot Pixels").unwrap();
     assert!(!s.develop_of(ids[1]).unwrap().detail.nr_outliers);
+}
+
+#[test]
+fn auto_sync_carries_a_ring_bokeh_back_to_a_circle() {
+    use lightcraft_catalog::PhotoId;
+    use lightcraft_develop::Bokeh;
+    let mut s = demo();
+    let ids: Vec<PhotoId> = s.catalog.photos().take(2).map(|p| p.id).collect();
+    for id in &ids {
+        let mut d = (*s.develop_of(*id).unwrap()).clone();
+        d.lens_blur.bokeh = Bokeh::Ring;
+        s.set_develop(*id, d, "Setup").unwrap();
+    }
+    s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    // a circle is omitted from the stored JSON: going back to it is still a change Auto Sync carries
+    let mut d = (*s.develop_of(ids[0]).unwrap()).clone();
+    d.lens_blur.bokeh = Bokeh::Circle;
+    s.set_develop(ids[0], d, "Bokeh").unwrap();
+    assert_eq!(s.develop_of(ids[1]).unwrap().lens_blur.bokeh, Bokeh::Circle);
 }
 
 #[test]
