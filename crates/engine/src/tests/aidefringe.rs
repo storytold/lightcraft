@@ -141,6 +141,37 @@ fn the_switch_needs_a_model_and_the_correction_is_made_in_the_background() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The corrected picture is made per render and only weakly memoised: the view's stage cache has to keep it, or every
+/// render re-corrects into a new picture and misses the stages.
+#[test]
+fn a_defringed_views_stages_outlive_each_render() {
+    let mut x = setup("adf-stages");
+    let id = photo(&x.s);
+    install(&mut x);
+    x.s.execute("aiDefringe.toggle", &json!({"enabled": true})).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        x.s.execute("aiDefringe.pump", &json!({})).unwrap();
+        match x.s.aidefringe_state(id) {
+            PhotoState::Ready { .. } => break,
+            PhotoState::Failed { error } => panic!("{error}"),
+            _ => {}
+        }
+        assert!(std::time::Instant::now() < deadline, "the correction never came");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let stages = std::sync::Arc::new(lightcraft_pipeline::StageCache::default());
+    for _ in 0..2 {
+        let job = x.s.render_job(id, 256, 256, false, true).unwrap().with_stages(stages.clone());
+        assert!(job.run().rendered.is_ok());
+        assert!(
+            stages.bytes() + crate::gpu::stage_bytes(&stages) > 0,
+            "the corrected picture's stages died with the render, so the next one re-corrects and misses them"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&x.dir);
+}
+
 /// Review of #4545: a correction is made for the lens database's profile pinned to the photo. When that profile is
 /// refreshed (same file, same model), the correction made before is not used again; switching back to the old
 /// profile finds it again.
