@@ -2,8 +2,13 @@
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
 use craft::ui::list::{ListRow, RowInk, RowOutput, ThumbAspect, ThumbSize};
 
-pub(super) fn group_row(ui: &mut egui::Ui, rect: egui::Rect, favorites: bool, group: &str, label: &str, open: bool) -> RowOutput {
-    ListRow::new(label.to_owned()).id_salt(("preset-group-row", favorites, group)).strong(true).depth(0).group(open).show_at(ui, rect)
+/// `starred`: the group itself is in Favorites, listed above the other groups with a star.
+pub(super) fn group_row(ui: &mut egui::Ui, rect: egui::Rect, favorites: bool, group: &str, label: &str, open: bool, starred: bool) -> RowOutput {
+    let mut row = ListRow::new(label.to_owned()).id_salt(("preset-group-row", favorites, group)).strong(true).depth(0).group(open);
+    if starred {
+        row = row.trailing_named("★", crate::i18n::tr("Favorites"));
+    }
+    row.show_at(ui, rect)
 }
 
 /// A row remains available for Favorite/Export without a photo, as on main. `preset.apply`

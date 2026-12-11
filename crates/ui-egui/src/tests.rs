@@ -103,6 +103,7 @@ mod panel_restore;
 pub(super) mod panels;
 mod ported_fills;
 mod preset_favorites;
+mod preset_groups;
 mod preset_import;
 mod preview_limit;
 mod print;
