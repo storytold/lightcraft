@@ -21,14 +21,17 @@ mod hue_sat;
 mod look_fit;
 mod mono;
 mod pairs;
+pub(crate) use pairs::plausible_matrix;
 mod proxy;
 mod tone;
 
 #[cfg(test)]
 pub(crate) use colour::{PROFILE_PROXY, dng_colour, dng_tone_eligible};
 #[cfg(test)]
-use colour::{PROXY, starting_colour_with};
-pub(crate) use colour::{correspondence_correction, file_local_look, starting_colour, starting_colour_tags, with_starting_colour};
+use colour::{PROXY, starting_colour_at, starting_colour_with};
+pub(crate) use colour::{
+    correspondence_correction, file_local_look, starting_colour, starting_colour_at_file_gain, starting_colour_tags, with_starting_colour,
+};
 pub(crate) use hue_sat::HueSat;
 #[cfg(test)]
 use hue_sat::{MIN_LUMINANCE_KEPT, NO_LUMINANCE_KEPT, fit_hue_sat, hue_saturation, restore_weight};
@@ -95,7 +98,14 @@ use tone::{HighlightCheck, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// (`camera_vignetting_amount`, ranked within chromaticity classes), not whole: JPEGs that show less of it fitted looks too
 /// dark, with skewed colour. The same for a DNG's tone fit; a CR3 proxy gets the gain where its framed pixels come from.
 /// 27: geometry-gated external lens and camera framing for JPEG calibration correspondences.
-pub const LOOK_VERSION: u32 = 27;
+/// 28: a fitted matrix whose rows aren't led by their own channel is refused (#3973).
+/// 29: resolved lens geometry can align CR3 camera-JPEG colour and tone samples against the existing framing fallback.
+/// 30: the bundled NIKON D780, D750 and D90 profiles.
+/// 31: the conditional-median tone fallback is refused when its pooling holds more than half a stop of the scene at
+/// one level (`tone::MAX_POOLED_STOPS`).
+/// 32: a look fitted to the camera JPEG is fitted and rendered at unit gain, without the file's baseline exposure on
+/// it (a Fujifilm RAF's `RawExposureBias`, +0.72 EV on an X-T50), so the fit keeps the brightest unclipped pixels.
+pub const LOOK_VERSION: u32 = 32;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {

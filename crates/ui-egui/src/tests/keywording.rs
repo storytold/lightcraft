@@ -123,14 +123,14 @@ fn cmd_k_puts_the_cursor_in_the_add_keyword_box() {
     ask(&mut h, "ui.key", json!({"key": "K", "cmd": true}));
     assert_eq!(h.app.ui.right, crate::state::RightPanel::Keywords, "the Keywords panel");
     assert!(!h.app.ui.section_folded("keywording") && has(&h, "field:keyword"), "Keywording is open");
-    assert!(h.view.ctx.memory(|m| m.has_focus(crate::text_field::id("field:keyword"))), "the box has the cursor");
+    assert!(crate::panels::keywording::field_focused(&h.view.ctx), "the box has the cursor");
     ask(&mut h, "ui.text", json!({"text": "harbour"}));
     ask(&mut h, "ui.key", json!({"key": "Enter"}));
     assert!(ids.iter().all(|id| keywords_of(&h, *id).contains(&"harbour".to_string())), "typed and given to both");
-    assert!(!h.view.ctx.memory(|m| m.has_focus(crate::text_field::id("field:keyword"))), "Return gave up the cursor");
+    assert!(!crate::panels::keywording::field_focused(&h.view.ctx), "Return gave up the cursor");
     ask(&mut h, "ui.key", json!({"key": "K", "cmd": true}));
     assert_eq!(h.app.ui.right, crate::state::RightPanel::Keywords, "pressed again: the panel stays");
-    assert!(h.view.ctx.memory(|m| m.has_focus(crate::text_field::id("field:keyword"))), "and the cursor is back in the box");
+    assert!(crate::panels::keywording::field_focused(&h.view.ctx), "and the cursor is back in the box");
 }
 
 /// With no photo, ⌘K shows the Keywords panel and its note; selecting photos afterwards doesn't put the
@@ -146,7 +146,7 @@ fn cmd_k_without_a_photo_leaves_the_cursor_alone() {
     assert!(!has(&h, "field:keyword"), "no box without a photo");
     ask(&mut h, "engine.execute", json!({"command": "library.select", "params": {"ids": ids}}));
     assert!(has(&h, "field:keyword"));
-    assert!(!h.view.ctx.memory(|m| m.has_focus(crate::text_field::id("field:keyword"))), "the box waits for a click");
+    assert!(!crate::panels::keywording::field_focused(&h.view.ctx), "the box waits for a click");
 }
 
 /// An Add Keywords request the box wasn't drawn for in time (the panel couldn't show) expires: a
@@ -159,7 +159,7 @@ fn a_stale_add_keywords_request_leaves_the_cursor_alone() {
     h.app.ui.focus_keywords = Some(h.view.ctx.cumulative_pass_nr().saturating_sub(crate::state::FOCUS_KEYWORDS_PASSES + 1));
     h.step();
     assert_eq!(h.app.ui.focus_keywords, None, "the request is used up");
-    assert!(!h.view.ctx.memory(|m| m.has_focus(crate::text_field::id("field:keyword"))), "the box waits for a click");
+    assert!(!crate::panels::keywording::field_focused(&h.view.ctx), "the box waits for a click");
 }
 
 /// The keyword set's buttons say whether the selection has each keyword, as their ⌥1–⌥9 toggle it
@@ -314,9 +314,13 @@ fn a_keyword_shows_that_one_inside_it_is_applied() {
     let (mut h, ids) = two_selected();
     ask(&mut h, "engine.execute", json!({"command": "photo.setMeta", "params": {"ids": ids, "addKeywords": ["travel|Italy|Rome"]}}));
     h.settle(SETTLE);
+    crate::tests::keyword_list::scroll_row_to(&mut h, "keywordRow:travel", 200.0);
     // folded: `travel` is the only row of the three, and says there is something inside
     assert!(has(&h, "keywordRow:travel") && !has(&h, "keywordRow:travel|Italy"), "folded");
+    assert!(!crate::tests::keyword_list::listed(&mut h).contains(&"travel|Italy".to_string()), "folded, not out of view");
     assert!(has(&h, "keywordInside:travel"));
+    // (the rows are built: no dot means nothing inside, not out of view)
+    assert!(has(&h, "keywordRow:beach") && has(&h, "keywordRow:Weddings"));
     assert!(!has(&h, "keywordInside:beach") && !has(&h, "keywordInside:Weddings"), "nothing is inside these");
     // the dot sits in the keyword's own box
     let rect = |h: &Headless, id: &str| h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r).unwrap();
@@ -427,22 +431,45 @@ fn grouped_keywords_share_a_line_naming_their_parent() {
 #[test]
 fn a_long_grouped_list_is_shortened_until_asked_for() {
     let (mut h, ids) = two_selected();
-    give(&mut h, &ids, &sixteen());
-    assert_eq!(count(&h, "keywordChip:"), 16, "whole names: every keyword, as before");
-    assert!(!has(&h, "keywordChipsMore"));
-    let list_before = rect(&h, "field:keywordFilter").top();
-
     h.app.ui.settings.keyword_chips = crate::state::KeywordChips::Grouped;
-    h.settle(SETTLE);
+    give(&mut h, &ids, &sixteen());
     assert_eq!(count(&h, "keywordChip:"), 7, "a heading and seven chips");
     assert!(has(&h, "keywordChipsMore") && !has(&h, "keywordChipsFewer"));
-    assert!(rect(&h, "field:keywordFilter").top() < list_before - 80.0, "{} from {list_before}", rect(&h, "field:keywordFilter").top());
+    let list_short = rect(&h, "field:keywordFilter").top();
 
     ask(&mut h, "ui.clickWidget", json!({"id": "keywordChipsMore"}));
     assert_eq!(count(&h, "keywordChip:"), 16);
     assert!(has(&h, "keywordChipsFewer") && !has(&h, "keywordChipsMore"));
+    assert!(rect(&h, "field:keywordFilter").top() > list_short + 80.0, "{} from {list_short}", rect(&h, "field:keywordFilter").top());
     ask(&mut h, "ui.clickWidget", json!({"id": "keywordChipsFewer"}));
     assert_eq!(count(&h, "keywordChip:"), 7);
+}
+
+// Given a selection with hundreds of keywords and the whole-name box (the default),
+// when the panel is drawn,
+// then only the chips of its first lines are laid out, with "+N more" for the rest, which shows
+// them all; "Show fewer" brings the short list back (issue #4352).
+#[test]
+fn a_long_whole_name_list_is_shortened_until_asked_for() {
+    let (mut h, ids) = two_selected();
+    let many: Vec<String> = (0..300).map(|i| format!("Subjects|keyword {i:03}")).collect();
+    give(&mut h, &ids, &many);
+    let short = count(&h, "keywordChip:");
+    assert!(short > 0 && short < many.len() / 4, "a few lines of {}: {short}", many.len());
+    assert!(has(&h, "keywordChipsMore") && !has(&h, "keywordChipsFewer"));
+    assert_eq!(count(&h, "keywordGroup:"), 0, "whole names have no headings");
+
+    ask(&mut h, "ui.clickWidget", json!({"id": "keywordChipsMore"}));
+    assert_eq!(count(&h, "keywordChip:"), many.len());
+    assert!(has(&h, "keywordChipsFewer") && !has(&h, "keywordChipsMore"));
+    // (the whole list reaches past the window: the panel is scrolled down to its end)
+    ask(&mut h, "ui.hoverWidget", json!({"id": "keywordChip:Subjects|keyword 000"}));
+    let below = rect(&h, "keywordChipsFewer").top() - 400.0;
+    ask(&mut h, "ui.scroll", json!({"dx": 0, "dy": -below}));
+    // (the scroll eases in over a few frames)
+    h.settle(SETTLE);
+    ask(&mut h, "ui.clickWidget", json!({"id": "keywordChipsFewer"}));
+    assert_eq!(count(&h, "keywordChip:"), short);
 }
 
 // Given the grouped box, chips stay inside the panel and never overlap, whatever their length.
@@ -967,7 +994,7 @@ fn enter(h: &mut Headless, text: &str) {
 }
 
 fn enter_focused(h: &Headless) -> bool {
-    h.view.ctx.memory(|m| m.has_focus(crate::text_field::id("field:enterKeywords")))
+    crate::text_field::focused(&h.view.ctx, "field:enterKeywords")
 }
 
 /// Given two selected photos, when Enter Keywords is chosen, then the box shows their keywords as

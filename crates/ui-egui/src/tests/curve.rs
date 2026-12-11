@@ -6,14 +6,18 @@ use serde_json::json;
 
 use crate::headless::Headless;
 use crate::{LightcraftApp, Services};
-use lightcraft_pipeline::ParametricCurve;
+use lightcraft_pipeline::{ParametricCurve, ParametricGraph};
 
 const T: Duration = Duration::from_secs(20);
 
 /// Detail view with the Edit panel's Curve flyout open on `channel`.
 fn curve_open(channel: &str) -> Headless {
+    curve_open_with(lightcraft_engine::Session::with_demo(), channel)
+}
+
+fn curve_open_with(session: lightcraft_engine::Session, channel: &str) -> Headless {
     let services = Services { png: None, ..Default::default() };
-    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let app = LightcraftApp::new(session, services);
     let mut h = Headless::new(app, [1200.0, 1400.0], 1.0);
     let r = h.request("ui.set", json!({"view": "detail"}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -34,6 +38,11 @@ fn exec(h: &mut Headless, command: &str, params: serde_json::Value) -> serde_jso
     let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
     assert_eq!(r["ok"], true, "{command}: {r}");
     r["result"].clone()
+}
+
+/// The parametric graph the panel draws for the selected photo's settings (its process decides fitted or analytic).
+fn graph(h: &Headless) -> ParametricGraph {
+    ParametricGraph::new(&develop(h))
 }
 
 fn develop(h: &Headless) -> lightcraft_develop::DevelopSettings {
@@ -223,6 +232,35 @@ fn curve_points_from_an_agent_are_stored_in_order() {
     assert!(c[1].0 < c[2].0, "dragged up to its neighbour, not past it: {c:?}");
 }
 
+/// A click, or a drag begun, on empty graph level with a point but too far above or below it to
+/// grab it, used to add a second point on top of the first, closer than a drag lets two points get
+/// (0.01): the curve fell off a cliff between them. Nothing is added now (and a refused drag
+/// leaves no `develop` interaction open); a point clear of the others is added as before.
+#[test]
+fn a_point_is_not_added_on_top_of_another() {
+    let mut h = curve_open("master");
+    exec(&mut h, "develop.curve", json!({"channel": "master", "points": [[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]]}));
+    h.step();
+    let undo_before = h.app.session.undo.len();
+    // level with the point at 0.5, a third of the graph above it
+    let r = h.request("ui.clickWidget", json!({"id": "curve", "fx": 0.502, "fy": 0.2}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert_eq!(pts(&develop(&h).curve.master).len(), 3, "a click above the point adds nothing");
+    let r = h.request("ui.dragWidget", json!({"id": "curve", "fx": 0.498, "fy": 0.2, "dx": 0.0, "dy": 20.0, "steps": 8}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert_eq!(pts(&develop(&h).curve.master).len(), 3, "nor does a drag started there");
+    assert_eq!(h.app.session.undo.len(), undo_before, "and neither is an edit");
+    // clear of the other points: added, as before
+    let r = h.request("ui.clickWidget", json!({"id": "curve", "fx": 0.6, "fy": 0.2}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let c = pts(&develop(&h).curve.master);
+    assert_eq!(c.len(), 4, "{c:?}");
+    assert!(c.windows(2).all(|w| w[1].0 - w[0].0 >= 0.0099), "no two points closer than the drag's minimum: {c:?}");
+}
+
 /// The settings the parametric graph is drawn from: two neighbouring regions pushed opposite ways,
 /// where the raw sum of their bumps folds back on itself before the renderer's running maximum
 /// straightens it out.
@@ -272,9 +310,10 @@ fn the_parametric_graph_paints_the_model_the_renderer_uses() {
     h.step();
     let settings = develop(&h).curve;
     assert_eq!(settings, c, "the sliders hold the folded shape");
-    let graph = curve_graph_rect(&mut h);
-    let painted = painted_param_curve(&h, graph);
-    let model = ParametricCurve::new(&c);
+    let model = graph(&h);
+    let rect = curve_graph_rect(&mut h);
+    let painted = painted_param_curve(&h, rect);
+    assert!(model.is_fitted(), "the demo photo is on the latest process, which renders the fitted regions");
     let mut checked = 0;
     for i in 0..=24 {
         let x = i as f64 / 24.0;
@@ -397,8 +436,8 @@ fn one_graph_drag_that_moves_several_regions_is_one_undo_step() {
 }
 
 /// The screen point where a drag should grab the curve: graph fraction `fx`, on the line itself.
-fn on_curve(r: [f32; 4], c: &lightcraft_develop::ToneCurve, fx: f32) -> [f32; 2] {
-    let y = ParametricCurve::new(c).at(fx as f64);
+fn on_curve(r: [f32; 4], g: &ParametricGraph, fx: f32) -> [f32; 2] {
+    let y = g.at(fx as f64);
     [r[0] + fx * r[2], r[1] + (1.0 - y as f32) * r[3]]
 }
 
@@ -411,9 +450,10 @@ fn dragging_the_curve_moves_the_region_slider() {
     h.step();
     let r = curve_graph_rect(&mut h);
     let c = develop(&h).curve;
+    let g = graph(&h);
     let undo_before = h.app.session.undo.len();
     // grab the line inside the Lights window (x = 0.625) and pull it down
-    let [x, y] = on_curve(r, &c, 0.625);
+    let [x, y] = on_curve(r, &g, 0.625);
     let d = h.request("ui.drag", json!({"x": x, "y": y, "toX": x, "toY": y + 0.08 * r[3], "steps": 8}), T);
     assert_eq!(d["ok"], true, "{d}");
     h.step();
@@ -426,8 +466,13 @@ fn dragging_the_curve_moves_the_region_slider() {
     // the graph really is redrawn below where the line was
     let graph = curve_graph_rect(&mut h);
     let painted = painted_param_curve(&h, graph)(0.625);
-    let before_level = ParametricCurve::new(&c).at(0.625);
+    let before_level = g.at(0.625);
     assert!(painted < before_level - 0.02, "the painted line followed the drag down: {painted} vs before {before_level}");
+    // and lands where the hand is: at most 0.08 lower, and at least that less the drag threshold (6 points), which
+    // swallows the hand's first steps (how many depends on how the framework starts a drag)
+    let moved = before_level - painted;
+    let threshold = 6.0 / r[3] as f64;
+    assert!(moved < 0.08 + 0.006 && moved > 0.08 - threshold - 0.006, "the line moved {moved} for a hand motion of 0.08");
     // and Undo takes the whole gesture back to where it started
     exec(&mut h, "edit.undo", json!({}));
     assert_eq!(develop(&h).curve, c, "undo restores the value the drag started from");
@@ -445,7 +490,7 @@ fn a_horizontal_drag_with_zero_vertical_motion_changes_nothing() {
     assert_eq!(before.darks, 60.0);
     assert_eq!(before.lights, 0.0);
     let r = curve_graph_rect(&mut h);
-    let [x, y] = on_curve(r, &before, 0.51);
+    let [x, y] = on_curve(r, &graph(&h), 0.51);
     // Drag purely horizontally from x=0.51: dx = 20 px, dy = 0
     let d = h.request("ui.drag", json!({"x": x, "y": y, "toX": x + 20.0, "toY": y, "steps": 6}), T);
     assert_eq!(d["ok"], true, "{d}");
@@ -461,16 +506,16 @@ fn a_horizontal_drag_with_zero_vertical_motion_changes_nothing() {
 fn dragging_the_curve_up_raises_the_region_slider() {
     let mut h = curve_open("parametric");
     let r = curve_graph_rect(&mut h);
-    let c = develop(&h).curve;
+    let g = graph(&h);
     // x = 0.375 is inside the Darks window
-    let [x, y] = on_curve(r, &c, 0.375);
+    let [x, y] = on_curve(r, &g, 0.375);
     let d = h.request("ui.drag", json!({"x": x, "y": y, "toX": x, "toY": y - 0.08 * r[3], "steps": 8}), T);
     assert_eq!(d["ok"], true, "{d}");
     h.step();
     let after = develop(&h).curve;
     assert!(after.darks > 0.0, "the Darks slider follows the line up: {}", after.darks);
     assert_eq!((after.shadows, after.lights, after.highlights), (0.0, 0.0, 0.0), "the other regions stay put: {after:?}");
-    assert!(ParametricCurve::new(&after).at(0.375) > ParametricCurve::new(&c).at(0.375), "the curve is drawn bent up at the Darks region");
+    assert!(graph(&h).at(0.375) > g.at(0.375), "the curve is drawn bent up at the Darks region");
 }
 
 /// Which region a drag moves is decided by where on the line it is grabbed: the same drag gesture
@@ -482,9 +527,9 @@ fn the_region_dragged_is_the_one_under_the_pointer() {
     {
         let mut h = curve_open("parametric");
         let r = curve_graph_rect(&mut h);
-        let c = develop(&h).curve;
-        assert_eq!(ParametricCurve::new(&c).region_at(fx as f64), region, "x = {fx} belongs to {control}");
-        let [x, y] = on_curve(r, &c, fx);
+        let g = graph(&h);
+        assert_eq!(g.region_at(fx as f64), region, "x = {fx} belongs to {control}");
+        let [x, y] = on_curve(r, &g, fx);
         let d = h.request("ui.drag", json!({"x": x, "y": y, "toX": x, "toY": y - 0.06 * r[3], "steps": 6}), T);
         assert_eq!(d["ok"], true, "{d}");
         h.step();
@@ -531,7 +576,7 @@ fn hovering_the_line_names_the_region_it_would_move() {
     exec(&mut h, "develop.set", json!({"control": "curve.lights", "value": 60}));
     h.step();
     let r = curve_graph_rect(&mut h);
-    let [x, y] = on_curve(r, &develop(&h).curve, 0.625);
+    let [x, y] = on_curve(r, &graph(&h), 0.625);
     let q = h.request("ui.move", json!({"x": x, "y": y}), T);
     assert_eq!(q["ok"], true, "{q}");
     h.step();
@@ -587,5 +632,188 @@ fn the_four_regions_tile_the_graph() {
         let r = model.region_at(i as f64 / 100.0);
         assert!(r >= prev, "the regions never go backwards: {r} after {prev}");
         prev = r;
+    }
+}
+
+/// Keep native decode and render jobs, but bound the fixture's work: settling a whole demo library
+/// also waits for unrelated procedural thumbnails and neighbour previews on slow CI machines.
+fn curve_input_open() -> Headless {
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+    use std::sync::Arc;
+
+    let mut session = lightcraft_engine::Session::new();
+    let mut files = std::collections::HashMap::new();
+    for id in 1..=2 {
+        let path = format!("curve-{id}.png");
+        let pixels = lightcraft_raster::Rgba8::from_fn(64, 48, |x, y| [(x * 3 + 20) as u8, (y * 4 + 10) as u8, (id * 60) as u8, 255]);
+        let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&pixels), &Default::default()).unwrap();
+        files.insert(path.clone(), bytes);
+        let photo = Photo::new(PhotoId(id), Source::File { path: path.clone() }, &path, "PNG", 64, 48, "2026-10-22");
+        session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    session.media.file_loader = Some(Arc::new(move |path, edge, _| {
+        let bytes = files.get(path).ok_or_else(|| format!("unknown curve fixture: {path}"))?;
+        lightcraft_engine::files::load_bytes(bytes, edge)
+    }));
+    session.execute("library.select", &json!({"ids": [1], "active": 1})).unwrap();
+    curve_open_with(session, "master")
+}
+
+#[test]
+fn curve_input_backdrop_stays_steady_while_its_output_and_upstream_edits_change() {
+    use crate::render::Slot;
+    let mut h = curve_input_open();
+    assert!(h.settle(T), "curve fixture still pending: {:?}", h.app.renderer.pending_slots());
+    let before = h.app.renderer.curve_histogram.clone().unwrap();
+    let output = h.app.renderer.textures.get(&Slot::Main).unwrap().histogram.clone();
+    exec(&mut h, "develop.curve", json!({"channel":"master", "points":[[0,0],[0.25,0.7],[1,1]]}));
+    assert!(h.settle(T));
+    assert_eq!(h.app.renderer.curve_histogram.as_ref(), Some(&before));
+    assert_ne!(h.app.renderer.textures.get(&Slot::Main).unwrap().histogram, output);
+    assert!(h.painted_text().iter().any(|s| s == "Sampled input"));
+    click_widget(&mut h, "curveChannel:red", 1);
+    assert!(h.settle(T));
+    let red = h.app.renderer.curve_histogram.clone().unwrap();
+    assert_ne!(red.1, before.1);
+    assert_ne!(red.2, before.2, "red's input includes the changed master curve");
+    exec(&mut h, "develop.set", json!({"control":"light.exposure", "value":1}));
+    assert!(h.settle(T));
+    assert_ne!(h.app.renderer.curve_histogram.as_ref().unwrap().2, red.2);
+    click_widget(&mut h, "curveChannel:parametric", 1);
+    assert!(h.settle(T));
+    let parametric = h.app.renderer.curve_histogram.clone().unwrap();
+    exec(&mut h, "develop.set", json!({"control":"curve.shadows", "value":60}));
+    assert!(h.settle(T));
+    assert_eq!(h.app.renderer.curve_histogram.as_ref(), Some(&parametric));
+}
+
+#[test]
+fn curve_input_shows_loading_failure_and_no_photo_without_reusing_a_backdrop() {
+    use crate::headless::RenderGate;
+    use crate::render::Slot;
+    use std::{cell::Cell, rc::Rc};
+    let mut h = curve_input_open();
+    assert!(h.settle(T), "curve fixture still pending: {:?}", h.app.renderer.pending_slots());
+    assert!(h.painted_text().iter().any(|t| t == "Sampled input"));
+    let before = h.app.renderer.curve_histogram.clone().expect("a real input histogram before the gate");
+    assert_eq!(Some(before.0), h.app.session.active());
+    let open = Rc::new(Cell::new(false));
+    h.app.renderer.set_offload(Box::new(RenderGate::failing(open.clone(), |s| s == Slot::CurveHistogram)));
+    exec(&mut h, "develop.set", json!({"control":"light.exposure", "value":1}));
+    h.step();
+    assert!(h.app.renderer.is_pending(Slot::CurveHistogram));
+    assert_eq!(h.app.renderer.curve_histogram.as_ref(), Some(&before), "the old result remains cached while its replacement is pending");
+    assert!(h.painted_text().iter().any(|t| t == "Loading input histogram..."));
+    assert!(!h.painted_text().iter().any(|t| t == "Sampled input"));
+    exec(&mut h, "library.select", json!({"ids":[2], "active":2}));
+    h.step();
+    assert!(h.app.renderer.is_pending(Slot::CurveHistogram));
+    assert!(h.painted_text().iter().any(|t| t == "Loading input histogram..."));
+    assert!(!h.painted_text().iter().any(|t| t == "Sampled input"));
+    open.set(true);
+    assert!(h.settle(T));
+    assert!(!h.app.renderer.is_pending(Slot::CurveHistogram));
+    assert!(h.app.renderer.failure_of(Slot::CurveHistogram, lightcraft_catalog::PhotoId(2)).is_some());
+    assert_eq!(h.app.renderer.curve_histogram.as_ref(), Some(&before), "a failed replacement must not expose the cached backdrop");
+    assert!(h.painted_text().iter().any(|t| t == "Input histogram unavailable"));
+    assert!(!h.painted_text().iter().any(|t| t == "Sampled input"));
+    exec(&mut h, "library.select", json!({"ids":[]}));
+    assert!(h.settle(T));
+    assert!(h.app.session.active().is_none());
+    assert!(!h.painted_text().iter().any(|t| t.contains("input histogram") || t == "Sampled input"));
+}
+
+#[test]
+fn review_unknown_curve_channel_uses_point_input_and_default_stays_parametric() {
+    let mut h = curve_input_open();
+    exec(&mut h, "develop.set", json!({"control":"curve.shadows", "value":60}));
+    assert!(h.settle(T));
+    let point = h.app.renderer.curve_histogram.clone().unwrap();
+    h.app.ui.curve_channel = "unknown-saved-channel".into();
+    h.step();
+    assert!(h.settle(T));
+    assert_eq!(h.app.renderer.curve_histogram.as_ref(), Some(&point), "unknown channels draw the Point curve and must sample its input");
+    h.app.ui.curve_channel = crate::state::UiState::default().curve_channel;
+    assert_eq!(h.app.ui.curve_channel, "parametric");
+    h.step();
+    assert!(h.settle(T));
+    let parametric = h.app.renderer.curve_histogram.clone().unwrap();
+    assert_ne!(parametric.1, point.1);
+    assert_ne!(parametric.2, point.2);
+    assert!(h.painted_text().iter().any(|s| s == "Sampled input"));
+}
+
+// Review of #987: a brush mask past its dab budget fails the input sample, as it fails the preview,
+// and the backdrop shows its unavailable state instead of a sample of a mask missing later strokes
+#[test]
+fn an_over_budget_brush_mask_leaves_the_input_histogram_unavailable() {
+    use crate::render::Slot;
+    use lightcraft_catalog::PhotoId;
+    use lightcraft_develop::{BrushStroke, Mask, MaskComponent, MaskShape};
+    let mut h = curve_input_open();
+    assert!(h.settle(T), "curve fixture still pending: {:?}", h.app.renderer.pending_slots());
+    let before = h.app.renderer.curve_histogram.clone().expect("a real input histogram before the brush");
+    // ten far-flung strokes, 640,000 dabs each at 256 px: past the mask's budget of two million
+    let far = BrushStroke {
+        points: vec![lightcraft_geom::Point::new(-4000.0, 0.5), lightcraft_geom::Point::new(4000.0, 0.5)],
+        size: 0.05,
+        ..Default::default()
+    };
+    let component = MaskComponent { name: None, op: Default::default(), invert: false, shape: MaskShape::Brush { strokes: vec![far; 10] } };
+    let mut edit = (*h.app.session.develop_of(PhotoId(1)).unwrap()).clone();
+    edit.masks.push(Mask { visible: true, components: vec![component], ..Default::default() });
+    h.app.session.set_develop(PhotoId(1), edit, "brush").unwrap();
+    assert!(h.settle(T), "still pending: {:?}", h.app.renderer.pending_slots());
+    let failure = h.app.renderer.failure_of(Slot::CurveHistogram, PhotoId(1)).unwrap_or_default();
+    assert!(failure.contains("dabs"), "{failure}");
+    assert_eq!(h.app.renderer.curve_histogram.as_ref(), Some(&before), "the rejected request stores no sample");
+    assert!(h.painted_text().iter().any(|t| t == "Input histogram unavailable"));
+    assert!(!h.painted_text().iter().any(|t| t == "Sampled input"));
+}
+
+// Review of #987: the backdrop follows the selected channel, so a screen reader hears which channel
+// is selected. The caption, which a background sample changes away from focus, stays one live node
+// whose text changes in place: that change is what the platform adapters read out.
+#[test]
+fn curve_channels_report_the_selection_and_the_input_caption_is_a_live_region() {
+    use crate::headless::RenderGate;
+    use crate::render::Slot;
+    use egui::accesskit::{Live, NodeId, Toggled, TreeUpdate};
+    use std::{cell::Cell, rc::Rc};
+    fn tree(h: &Headless) -> &TreeUpdate {
+        h.view.accesskit.as_ref().expect("AccessKit is on")
+    }
+    fn channel(h: &Headless, ch: &str) -> Option<Toggled> {
+        let name = format!("Curve channel {ch}");
+        let node = tree(h).nodes.iter().find(|(_, n)| n.label() == Some(name.as_str()));
+        node.unwrap_or_else(|| panic!("{name} has no node")).1.toggled()
+    }
+    // the caption's node, its text and live setting, and the focused node
+    fn caption(h: &Headless) -> (NodeId, String, Option<Live>, NodeId) {
+        const STATUSES: [&str; 3] = ["Sampled input", "Loading input histogram...", "Input histogram unavailable"];
+        let tree = tree(h);
+        let (id, node) = tree.nodes.iter().find(|(_, n)| n.value().is_some_and(|v| STATUSES.contains(&v))).expect("the caption has a node");
+        (*id, node.value().unwrap_or_default().to_string(), node.live(), tree.focus)
+    }
+    let mut h = curve_input_open();
+    h.view.ctx.enable_accesskit();
+    assert!(h.settle(T), "curve fixture still pending: {:?}", h.app.renderer.pending_slots());
+    assert_eq!((channel(&h, "master"), channel(&h, "red")), (Some(Toggled::True), Some(Toggled::False)));
+    click_widget(&mut h, "curveChannel:red", 1);
+    assert!(h.settle(T));
+    assert_eq!((channel(&h, "master"), channel(&h, "red")), (Some(Toggled::False), Some(Toggled::True)), "the selection follows the click");
+    let sampled = caption(&h);
+    assert_eq!(sampled.2, Some(Live::Polite), "the caption is a live region");
+    let open = Rc::new(Cell::new(false));
+    h.app.renderer.set_offload(Box::new(RenderGate::failing(open.clone(), |s| s == Slot::CurveHistogram)));
+    exec(&mut h, "develop.set", json!({"control":"light.exposure", "value":1}));
+    h.step();
+    let loading = caption(&h);
+    open.set(true);
+    assert!(h.settle(T));
+    let unavailable = caption(&h);
+    for (before, after) in [(&sampled, &loading), (&loading, &unavailable)] {
+        assert_eq!((after.0, after.2, after.3), (before.0, before.2, before.3), "the same live node, and the focus stays: {before:?} then {after:?}");
+        assert_ne!(after.1, before.1, "its text changes, which is what a screen reader hears");
     }
 }

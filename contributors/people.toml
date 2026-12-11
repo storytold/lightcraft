@@ -91,10 +91,17 @@ display_name = "Brian Wang"
 display_name = "Terra854"
 
 [people.P2Hdontusegithub]
+real_name = "Hoang Pham Huy"
 display_name = "Pizhy"
 
 [people.gmrmad1]
 real_name = "Madhav Agarwal"
+
+[people.DAnaeto]
+display_name = "DAnaeto"
+
+[people.ahti123]
+sync_github_name = true
 
 [people.waterdropxel]
 sync_github_name = true

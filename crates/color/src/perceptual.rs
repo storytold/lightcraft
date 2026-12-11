@@ -121,6 +121,18 @@ pub fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
     hsv_to_rgb(h, if v > 0.0 { c / v } else { 0.0 }, v)
 }
 
+/// sRGB-encoded (0..1) → CIE 1976 L*a*b* with a D65 white (CIE 15: L 0..100, a and b about
+/// −128..127): the Lab a pixel readout shows.
+pub fn srgb_to_cielab(c: [f32; 3]) -> [f32; 3] {
+    let lin = c.map(crate::transfer::srgb_to_linear);
+    let xyz = crate::SRGB.to_xyz().apply_f32(lin);
+    let white = crate::D65.to_xyz();
+    let (e, k) = ((6.0f32 / 29.0).powi(3), 3.0 * (6.0f32 / 29.0).powi(2));
+    let f = |t: f32| if t > e { t.cbrt() } else { t / k + 4.0 / 29.0 };
+    let [fx, fy, fz] = [f(xyz[0] / white[0] as f32), f(xyz[1] / white[1] as f32), f(xyz[2] / white[2] as f32)];
+    [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+}
+
 fn hue_of(c: [f32; 3], max: f32, d: f32) -> f32 {
     if d == 0.0 {
         return 0.0;
@@ -160,6 +172,21 @@ mod tests {
         let lch = lab_to_lch([0.5, 0.1, -0.05]);
         let lab = lch_to_lab(lch);
         assert!((lab[1] - 0.1).abs() < 1e-6 && (lab[2] + 0.05).abs() < 1e-6);
+    }
+
+    /// White is L 100 and black L 0, greys have no a or b, and red, green and blue lean the ways
+    /// Lab's axes say (red: +a +b, green: −a, blue: −b).
+    #[test]
+    fn cielab_of_srgb_has_its_axes_the_right_way() {
+        let white = srgb_to_cielab([1.0; 3]);
+        assert!((white[0] - 100.0).abs() < 0.1 && white[1].abs() < 0.1 && white[2].abs() < 0.1, "{white:?}");
+        assert!(srgb_to_cielab([0.0; 3])[0].abs() < 1e-3);
+        let gray = srgb_to_cielab([0.5; 3]);
+        assert!(gray[0] > 40.0 && gray[0] < 60.0 && gray[1].abs() < 0.1 && gray[2].abs() < 0.1, "{gray:?}");
+        let [red, green, blue] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(srgb_to_cielab);
+        assert!(red[1] > 60.0 && red[2] > 40.0, "{red:?}");
+        assert!(green[1] < -60.0 && green[0] > red[0], "{green:?}");
+        assert!(blue[2] < -80.0, "{blue:?}");
     }
 
     #[test]

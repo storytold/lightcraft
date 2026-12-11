@@ -103,6 +103,12 @@ fn file_writers_advertise_destructive_effects() {
     let image_only = tools.iter().find(|t| t["name"] == "ui_screenshot").unwrap();
     assert_eq!(image_only["annotations"]["readOnlyHint"], true);
     assert_eq!(image_only["annotations"]["destructiveHint"], false);
+    assert!(tools.iter().any(|t| t["name"] == "ui_inspect"));
+    assert!(!tools.iter().any(|t| t["name"] == "inspect_ui"), "the older name is not listed");
+    // The older name still answers, exactly as the listed one does.
+    let replies = session(&mut server, &[call(2, "inspect_ui", json!({})), call(3, "ui_inspect", json!({}))]);
+    assert_eq!(replies[0]["result"]["isError"], replies[1]["result"]["isError"], "{replies:?}");
+    assert_eq!(replies[0]["result"]["content"], replies[1]["result"]["content"]);
 }
 
 #[test]
@@ -413,9 +419,9 @@ fn export_without_token_finishes_after_eof() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A batch-edit recipe is reachable over MCP without a tool of its own: `run_command` takes
+/// A batch-edit recipe is reachable over MCP without a tool of its own: `command_run` takes
 /// `library.import` with a `recipe`, the generated `cmd_preset_saveRecipe` tool saves one as a
-/// preset, `list_commands` documents both, and a recipe naming white balance is a tool error that
+/// preset, `command_list` documents both, and a recipe naming white balance is a tool error that
 /// imports nothing.
 #[test]
 fn a_batch_edit_recipe_is_reachable_over_mcp() {
@@ -428,17 +434,17 @@ fn a_batch_edit_recipe_is_reachable_over_mcp() {
     let replies = session(
         &mut server,
         &[
-            call(1, "list_commands", json!({"filter": "recipe"})),
-            call(2, "run_command", json!({"command": "library.import", "params": {"paths": paths, "recipe": [{"id": "wb.temp", "value": 5000}]}})),
+            call(1, "command_list", json!({"filter": "recipe"})),
+            call(2, "command_run", json!({"id": "library.import", "params": {"paths": paths, "recipe": [{"id": "wb.temp", "value": 5000}]}})),
             call(3, "query_photos", json!({"limit": 5})),
             call(
                 4,
-                "run_command",
-                json!({"command": "library.import", "params": {"paths": paths, "recipe": [{"id": "light.exposure", "value": 0.5}, {"id": "color.vibrance", "value": 20}]}}),
+                "command_run",
+                json!({"id": "library.import", "params": {"paths": paths, "recipe": [{"id": "light.exposure", "value": 0.5}, {"id": "color.vibrance", "value": 20}]}}),
             ),
             call(5, "get_develop", json!({})),
             call(6, "cmd_preset_saveRecipe", json!({"name": "Warm", "recipe": [{"id": "light.exposure", "value": 0.5}]})),
-            call(7, "list_commands", json!({"filter": "library.import"})),
+            call(7, "command_list", json!({"filter": "library.import"})),
         ],
     );
     let listed = |r: &Value| -> Vec<Value> { serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap() };
