@@ -303,7 +303,14 @@ impl Session {
     /// The library follows the files `done` moved: one undo step. When it can't (a failed
     /// commit), the files go back (the record covers a stop meanwhile). `moved` reports `photos`
     /// (the photos asked for, when every file moved), or else the photos that followed.
-    fn follow_moved(&mut self, folder: &str, done: &[RenamePlan], photos: Option<usize>, shares: StemShares, record: Option<MoveRecord>) -> Result<Value> {
+    fn follow_moved(
+        &mut self,
+        folder: &str,
+        done: &[RenamePlan],
+        photos: Option<usize>,
+        shares: StemShares,
+        record: Option<MoveRecord>,
+    ) -> Result<Value> {
         let ops = self.set_file_ops(done);
         // photos as the person sees them (a virtual copy is one, though it moves with its master's file), not files
         let photos = photos.unwrap_or(ops.len());
