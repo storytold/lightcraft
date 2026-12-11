@@ -478,27 +478,27 @@ impl LightcraftApp {
         }
     }
 
-    /// The remembered ratio was just applied to the active photo: the saved ratio picked with it by name names that
-    /// photo's crop too, and with no name a name picked there earlier goes. The photos it was picked on keep it.
+    /// The remembered ratio was just applied to the active photo: the ratio picked with it in the menu names that
+    /// photo's crop too, and with none a ratio picked there earlier goes. The photos it was picked on keep it.
     fn picked_aspect_follows_to_active(&mut self) {
         if let Some(active) = self.session.active() {
             match self.ui.crop_aspect_picked_last.clone() {
-                Some(name) => self.ui.crop_aspect_picked.insert(active, name),
+                Some(picked) => self.ui.crop_aspect_picked.insert(active, picked),
                 None => self.ui.crop_aspect_picked.remove(&active),
             };
         }
     }
 
-    /// The saved ratio picked by `name` on the active photo, or none (a built-in, Custom or a ratio chosen outside the
+    /// The saved or built-in ratio picked in the menu on the active photo, or none (Custom or a ratio chosen outside the
     /// menu): it names that photo's crop and goes with the remembered ratio.
-    pub(crate) fn set_picked_aspect(&mut self, name: Option<String>) {
+    pub(crate) fn set_picked_aspect(&mut self, picked: Option<crate::state::PickedAspect>) {
         if let Some(active) = self.session.active() {
-            match &name {
-                Some(name) => self.ui.crop_aspect_picked.insert(active, name.clone()),
+            match &picked {
+                Some(picked) => self.ui.crop_aspect_picked.insert(active, picked.clone()),
                 None => self.ui.crop_aspect_picked.remove(&active),
             };
         }
-        self.ui.crop_aspect_picked_last = name;
+        self.ui.crop_aspect_picked_last = picked;
     }
 
     /// Called only after a crop gesture begins, inside its undo transaction.

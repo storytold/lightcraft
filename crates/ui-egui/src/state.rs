@@ -161,6 +161,14 @@ impl PixelFormat {
     }
 }
 
+/// The aspect ratio picked from the crop menu, by what the user picked: a saved ratio by its name, or a built-in by its
+/// key (`4x5`). Two of them can be the same shape, and the menu shows and ticks the one picked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PickedAspect {
+    Saved(String),
+    Builtin(String),
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UiState {
@@ -302,15 +310,16 @@ pub struct UiState {
     /// Last explicitly chosen aspect, retained across photos and app launches; `None` (nothing
     /// chosen yet) crops locked to the photo's own shape, as Lightroom starts (#991).
     pub crop_default_aspect: Option<serde_json::Value>,
-    /// The saved aspect ratio picked by its name in the aspect menu, for each photo it was picked on: two saved ratios
-    /// can be the same shape (or the photo's own), and the menu shows the one picked while that photo's crop is locked
-    /// to its shape (review of #3762). Another photo's crop of the same shape is not named by it.
+    /// The saved or built-in aspect ratio picked in the aspect menu, for each photo it was picked on: a saved ratio and
+    /// another saved one or a built-in can be the same shape (or the photo's own), and the menu shows the one picked
+    /// while that photo's crop is locked to its shape (review of #3762). Another photo's crop of the same shape is not
+    /// named by it.
     #[serde(skip)]
-    pub crop_aspect_picked: std::collections::HashMap<lightcraft_catalog::PhotoId, String>,
-    /// The name picked with the remembered ratio ([`Self::crop_default_aspect`]): an untouched photo, which shows that
-    /// ratio, shows this name, and a photo cropped to the remembered ratio is named by it.
+    pub crop_aspect_picked: std::collections::HashMap<lightcraft_catalog::PhotoId, PickedAspect>,
+    /// The ratio picked with the remembered ratio ([`Self::crop_default_aspect`]): an untouched photo, which shows that
+    /// ratio, shows this one, and a photo cropped to the remembered ratio is named by it.
     #[serde(skip)]
-    pub crop_aspect_picked_last: Option<String>,
+    pub crop_aspect_picked_last: Option<PickedAspect>,
     pub show_filenames: bool,
     /// What the square grid's caption shows: `filename`, `exposure` (shutter · aperture · ISO ·
     /// focal length) or `date`.

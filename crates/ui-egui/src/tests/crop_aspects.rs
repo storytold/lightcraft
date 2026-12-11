@@ -206,6 +206,53 @@ fn the_second_of_two_equal_saved_ratios_shows_its_own_name() {
     assert!(!shows(&h, "Client B"));
 }
 
+/// Review of #3762: a built-in and a saved ratio of the same shape are two choices. Picking the built-in 4 × 5 after a
+/// saved 4:5 shows and ticks 4 × 5, not the saved name, on this photo and on an untouched one.
+#[test]
+fn a_built_in_picked_over_a_saved_ratio_of_its_shape_stays_picked() {
+    let mut h = crop_panel();
+    let first = h.app.session.active().expect("a photo");
+    let (w, hh) = h.app.session.catalog.photo(first).map(|p| (p.width, p.height)).unwrap();
+    assert_ne!(u64::from(w) * 5, u64::from(hh) * 4, "the photo is not 4:5 itself, so Original can't claim it");
+    assert_ne!(u64::from(w) * 4, u64::from(hh) * 5);
+    exec(&mut h, "crop.customAspect.save", json!({"name": "Client A", "aspect": [4, 5]}));
+    let shows = |h: &Headless, text: &str| h.view.shapes.iter().any(|c| matches!(&c.shape, egui::epaint::Shape::Text(t) if t.galley.text() == text));
+    let builtin = crate::i18n::tr("4 × 5 / 8 × 10");
+    open_menu(&mut h);
+    click(&mut h, "button:cropAspectSaved-0");
+    h.settle(SETTLE);
+    assert!(shows(&h, "Client A"), "the saved ratio picked first is on the button");
+    open_menu(&mut h);
+    click(&mut h, "button:cropAspect-4x5");
+    h.settle(SETTLE);
+    assert!(shows(&h, builtin), "the built-in just picked is on the button");
+    assert!(!shows(&h, "Client A"), "not the saved ratio of the same shape");
+    // and ticked in the menu, the saved ratio not
+    h.view.ctx.enable_accesskit();
+    open_menu(&mut h);
+    let tree = h.view.accesskit.clone().expect("an accessibility tree");
+    let ticked = |label: &str| {
+        tree.nodes.iter().map(|(_, n)| n).find(|n| n.label() == Some(label)).unwrap_or_else(|| panic!("a menu entry {label}")).toggled()
+            == Some(egui::accesskit::Toggled::True)
+    };
+    assert!(ticked(builtin), "the built-in picked is ticked");
+    assert!(!ticked("Client A"), "the saved ratio of the same shape is not");
+    h.view.ctx.disable_accesskit();
+    // an untouched photo, which shows the remembered ratio, shows the built-in picked with it too
+    let untouched = h
+        .app
+        .session
+        .catalog
+        .photos()
+        .map(|p| p.id)
+        .find(|&id| id != first && h.app.session.develop_of(id).is_some_and(|d| d.crop == lightcraft_develop::Crop::default()))
+        .expect("an untouched photo");
+    exec(&mut h, "library.select", json!({"ids": [untouched.0]}));
+    h.settle(SETTLE);
+    assert!(shows(&h, builtin), "the untouched photo shows the built-in picked");
+    assert!(!shows(&h, "Client A"));
+}
+
 /// Review of #3762: Custom → Save makes the ratio just saved the one picked. With Client A picked, saving Client B of
 /// the same shape shows Client B; a Save the engine refuses leaves Client A picked.
 #[test]
@@ -224,7 +271,7 @@ fn saving_a_ratio_of_the_picked_shape_shows_the_new_name() {
     type_into(&mut h, "field:cropCustomName", "Free");
     click(&mut h, "button:cropCustomSave");
     assert_eq!(custom_names(&h), ["Client A"]);
-    assert_eq!(h.app.ui.crop_aspect_picked_last.as_deref(), Some("Client A"), "a refused Save picks nothing");
+    assert_eq!(h.app.ui.crop_aspect_picked_last, Some(crate::state::PickedAspect::Saved("Client A".into())), "a refused Save picks nothing");
     type_into(&mut h, "field:cropCustomName", "Client B");
     click(&mut h, "button:cropCustomSave");
     h.settle(SETTLE);

@@ -28,17 +28,30 @@ fn rounds_to(a: &CustomAspect, (w, h): (u32, u32)) -> bool {
     (x, y) == (f64::from(w), f64::from(h)) || (x, y) == (f64::from(h), f64::from(w))
 }
 
-/// The saved aspect ratio picked last by name ([`crate::state::UiState::crop_aspect_picked`]), while it is still saved and
-/// the crop is locked to its shape (in either orientation): the name the menu shows, before any other of that shape.
-/// Only on a photo it was picked on (or cropped to it as the remembered ratio), or on an untouched photo, which shows
-/// the remembered ratio picked with it.
+/// The aspect ratio picked last in the menu ([`crate::state::UiState::crop_aspect_picked`]) while the crop is locked to
+/// its shape (in either orientation), and a saved one while it is still saved: the name the menu shows, before any
+/// other of that shape. A saved ratio shows its name; a built-in shows its own label, not the name of a saved ratio of
+/// the same shape nor Original for the photo's own shape. Only on a photo it was picked on (or cropped to it as the
+/// remembered ratio), or on an untouched photo, which shows the remembered ratio picked with it.
 fn picked_label(app: &LightcraftApp) -> Option<String> {
+    use crate::state::PickedAspect;
     let active = app.session.active()?;
     let untouched = app.session.develop_of(active).is_some_and(|d| d.crop == lightcraft_develop::Crop::default());
-    let name = if untouched { app.ui.crop_aspect_picked_last.as_ref() } else { app.ui.crop_aspect_picked.get(&active) }?;
+    let picked = if untouched { app.ui.crop_aspect_picked_last.as_ref() } else { app.ui.crop_aspect_picked.get(&active) }?;
     let lock = app.crop_tool_aspect()?;
-    let a = app.session.crop_aspects.custom.iter().find(|a| a.name == *name)?;
-    rounds_to(a, lock).then(|| a.name.clone())
+    match picked {
+        PickedAspect::Saved(name) => {
+            let a = app.session.crop_aspects.custom.iter().find(|a| a.name == *name)?;
+            rounds_to(a, lock).then(|| a.name.clone())
+        }
+        PickedAspect::Builtin(key) => {
+            // Free and Original are what aspect_label says for them already
+            let (label, _) = ASPECT_PRESETS.iter().find(|(_, k)| k == key)?;
+            let (x, y) = key.split_once('x')?;
+            let builtin = CustomAspect { name: String::new(), aspect: [x.parse().ok()?, y.parse().ok()?] };
+            rounds_to(&builtin, lock).then(|| (*label).to_owned())
+        }
+    }
 }
 
 /// What the aspect button says for the stored lock (`aspect` = width × 100, height × 100):
@@ -164,7 +177,7 @@ fn custom_save(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, can: 
                 match saved {
                     Ok(_) => {
                         // the ratio just saved is the one picked, not an earlier saved ratio of the same shape
-                        app.set_picked_aspect(Some(trimmed));
+                        app.set_picked_aspect(Some(crate::state::PickedAspect::Saved(trimmed)));
                         name.clear();
                         done = true;
                     }
@@ -249,8 +262,8 @@ fn aspect_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, ori
     let own_words = app.session.crop_aspects.custom.iter().any(|a| a.name == current);
     let enabled = app.session.active() == Some(owner);
     let mut picked = None;
-    // what picking it makes the picked saved ratio: `Some(None)` for a built-in, `Some(Some(name))` for a saved one
-    let mut picked_name: Option<Option<String>> = None;
+    // what picking it makes the picked ratio: `Some(None)` for Custom, `Some(Some(_))` for a built-in or a saved one
+    let mut picked_name: Option<Option<crate::state::PickedAspect>> = None;
     let face = Button::new(crate::i18n::tr("Aspect Ratio"))
         .painted(if own_words { current.clone() } else { crate::i18n::tr(&current).to_owned() })
         .trailing_icon(DisclosureGlyph::dropdown())
@@ -320,7 +333,8 @@ fn aspect_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, ori
                             crate::widgets::register_response(format!("button:cropAspect-{value}"), item.response.rect, &item.response);
                             if ui.is_enabled() && item.ran {
                                 picked = Some(json!({"aspect": value}));
-                                picked_name = Some(None);
+                                // the built-in goes with it: a saved ratio of the same shape is not the one picked
+                                picked_name = Some(Some(crate::state::PickedAspect::Builtin(value.to_string())));
                             }
                         }
                     }
@@ -338,7 +352,7 @@ fn aspect_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, ori
                             if ui.is_enabled() && item.ran {
                                 picked = Some(json!({"aspect": a.aspect}));
                                 // the name goes with it: another saved ratio of the same shape is not this one
-                                picked_name = Some(Some(a.name.clone()));
+                                picked_name = Some(Some(crate::state::PickedAspect::Saved(a.name.clone())));
                             }
                         }
                     }

@@ -402,6 +402,24 @@ fn crop_aspect_all_named_presets_keep_their_exact_command_values() {
         assert_eq!(f.other_photo(), other);
     }
 }
+/// Review of #3762: a built-in picked is what the button shows and the menu ticks, also when it is the photo's own shape
+/// (2 × 3 on a 3:2 photo), where the button said Original.
+#[test]
+fn crop_aspect_a_built_in_of_the_photos_own_shape_shows_its_own_label() {
+    let mut f = Fixture::new(Presentation::AspectLeaf);
+    let original = crate::i18n::tr("Original").to_owned();
+    let builtin = crate::i18n::tr("2 × 3 / 4 × 6").to_owned();
+    assert!(f.labels.contains(&original), "an untouched 3:2 photo shows Original");
+    f.preset("2x3");
+    // past the menu's closing fade, which still paints its entries
+    for _ in 0..30 {
+        f.frame(vec![]);
+    }
+    assert!(f.labels.contains(&builtin), "the built-in picked is on the button: {:?}", f.labels);
+    assert!(!f.labels.contains(&original), "{:?}", f.labels);
+    f.preset("original");
+    assert!(f.labels.contains(&original), "Original picked shows Original again");
+}
 #[test]
 fn crop_aspect_natural_keyboard_open_custom_enter_apply_and_return_to_preset_use_real_owners() {
     let mut f = Fixture::new(Presentation::AspectLeaf);
@@ -571,7 +589,7 @@ fn crop_aspect_keyboard_saves_a_named_ratio_and_edits_the_list() {
     f.key(Key::Enter);
     assert_eq!(saved(&f), ["Portrait"]);
     assert_eq!(f.aspect(), Some((400, 500)), "and the crop is locked to it");
-    assert_eq!(f.app.ui.crop_aspect_picked_last.as_deref(), Some("Portrait"));
+    assert_eq!(f.app.ui.crop_aspect_picked_last, Some(crate::state::PickedAspect::Saved("Portrait".into())));
     f.assert_menu_closed();
     f.tab_to(OPEN);
     f.key(Key::Space);
