@@ -2112,7 +2112,9 @@ fn an_automation_rights_override_does_not_prefill_the_export_dialog() {
         sink.lock().map_err(|e| e.to_string())?.push(b.to_vec());
         Ok(())
     }));
-    let p = json!({"dir": "/lc-rights-out", "longEdge": 48, "quality": 77, "rights": {"creator": "Studio X"}});
+    // Export with Previous only repeats an export whose folder still exists; the writer is a fake, so nothing goes in it.
+    let out = tempfile::tempdir().unwrap();
+    let p = json!({"dir": out.path().to_str().unwrap(), "longEdge": 48, "quality": 77, "rights": {"creator": "Studio X"}});
     let r = h.request("engine.execute", json!({"command": "app.export", "params": p}), t);
     assert_eq!(r["ok"], true, "{r}");
     let creator = |bytes: &[u8]| lightcraft_meta::extract(bytes).artist;
