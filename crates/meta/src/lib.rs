@@ -12,51 +12,76 @@
 //! - [`cr3`] — the Canon CR3 container (metadata blocks, XMP, the JPEG and raw tracks).
 //! - [`heif`] — the HEIF/HEIC/AVIF container's Exif and XMP items (no HEVC decoder needed).
 #![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-mod container;
-pub mod cr3;
-mod datetime;
+mod convert;
 mod exif;
 pub mod focus;
-mod focus_read;
-mod gpx;
 pub mod heif;
 mod iptc;
 pub mod mrw;
 mod psd;
-pub mod tags;
 mod xmp;
-mod xmp_merge;
 
-pub use container::{Embedded, embedded, jpeg_segments, png_chunks, webp_chunks};
-pub use datetime::DateTime;
+pub use craft_metadata::DateTime;
+pub use craft_metadata::cr3;
+pub use craft_metadata::{Embedded, jpeg_segments, png_chunks, webp_chunks};
+pub use craft_metadata::{Flash, Gps, RegionKind};
+pub use craft_metadata::{GpxError, Match, TrackPoint, Tracklog, parse_gpx};
+pub use craft_metadata::{TagRow, tag_rows};
+
+/// Collect all EXIF/TIFF tag rows from a file (including PSD/PSB and HEIF containers).
+pub fn file_tag_rows(bytes: &[u8]) -> Vec<TagRow> {
+    if bytes.starts_with(b"8BPS") || heif::is_heif(bytes) {
+        let Some(exif) = embedded(bytes).exif else { return Vec::new() };
+        let data = strip_exif_header(&exif);
+        return craft_tiff::Tiff::parse(data).map(|t| tag_rows(&t)).unwrap_or_default();
+    }
+    craft_metadata::file_tag_rows(bytes)
+}
+
+/// The orientation the Exif in `bytes` states in its first IFD, leaving out one only an XMP packet states: the photo
+/// is shown by the Exif alone ([`extract`] still reports the XMP's).
+pub fn exif_orientation(bytes: &[u8]) -> Option<Orientation> {
+    embedded(bytes).exif.as_deref().and_then(exif::ifd0_orientation)
+}
+
+/// Sniff the container and collect its metadata blocks. Unknown containers yield an empty result.
+pub fn embedded(bytes: &[u8]) -> Embedded {
+    if bytes.starts_with(b"8BPS") {
+        return psd::parse(bytes).unwrap_or_default();
+    }
+    if heif::is_heif(bytes) {
+        return heif::metadata(bytes);
+    }
+    craft_metadata::embedded(bytes)
+}
 pub use exif::{from_tiff, read_exif, strip_exif_header, try_read_exif, try_read_exif_with, write_exif};
 pub use focus::FocusPoint;
-pub use gpx::{GpxError, Match, TrackPoint, Tracklog, parse_gpx};
 pub use iptc::parse_iptc;
 pub use lightcraft_geom::{Orientation, Rect};
-pub use tags::{TagRow, file_tag_rows, tag_rows};
-pub use xmp::{CRS_NS, LC_NS, XmpData, XmpError, XmpValue, parse_xmp, write_xmp, write_xmp_lc};
-pub use xmp_merge::{MergeRules, merge_xmp};
+pub use xmp::{CRS_NS, LC_NS, RegionFrame, XmpData, XmpError, XmpValue, parse_xmp, write_xmp, write_xmp_lc};
+
+/// Which properties [`merge_xmp`] takes from the fresh packet.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MergeRules<'a> {
+    /// Always replaced: removed from the existing packet, written from the fresh one if stated.
+    pub owned: &'a [&'a str],
+    /// Replaced only when the fresh packet states them; otherwise the existing value stays.
+    pub owned_if_present: &'a [&'a str],
+}
+
+/// Merge `fresh` into `existing` following `rules`.
+pub fn merge_xmp(existing: &str, fresh: &str, rules: MergeRules) -> Result<String, XmpError> {
+    let namespaces = [craft_metadata::XmpNamespace { prefix: "lc", uri: LC_NS }];
+    craft_metadata::merge_xmp(
+        existing,
+        fresh,
+        craft_metadata::MergeRules { owned: rules.owned, owned_if_present: rules.owned_if_present, namespaces: &namespaces },
+    )
+}
 
 use serde::{Deserialize, Serialize};
-
-/// GPS position (WGS 84). Latitude/longitude in signed decimal degrees (north / east positive).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Gps {
-    pub latitude: f64,
-    pub longitude: f64,
-    /// Metres above sea level (negative below).
-    pub altitude: Option<f64>,
-}
-
-/// Exif `Flash` value decoded.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Flash {
-    pub fired: bool,
-    /// The raw Exif `Flash` bit field.
-    pub raw: u16,
-}
 
 /// A named region of interest on a photo (MWG Region Guidelines, `mwg-rs:Regions`): most often a face,
 /// drawn by Lightroom, digiKam, Picasa or similar tools. Read-only for now — LightCraft does not write
@@ -70,17 +95,6 @@ pub struct Region {
     /// `mwg-rs:Name` (e.g. the person's name).
     pub name: Option<String>,
     pub description: Option<String>,
-}
-
-/// `mwg-rs:Type`. Unrecognised values are kept verbatim rather than dropped.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RegionKind {
-    Face,
-    Pet,
-    Focus,
-    BarCode,
-    /// `mwg-rs:Type` was missing, empty, or a value we don't recognise.
-    Other(String),
 }
 
 /// Everything LightCraft shows or searches about a photo. All fields are optional; unknown = `None`/empty.
@@ -160,6 +174,29 @@ macro_rules! fill {
 }
 macro_rules! overlay {
     ($self:ident, $o:ident, $($f:ident),*) => { $( if $o.$f.is_some() { $self.$f = $o.$f.clone(); } )* };
+}
+
+/// How far (relative) a duration may be from an exact `1/n` second and still be shown as `1/n`:
+/// absorbs decimal EXIF rationals such as `3333/10000` for 1/3 s without turning 0.3 s or
+/// 1/2.8 s into a reciprocal they aren't.
+pub const RECIPROCAL_TOLERANCE: f64 = 1e-3;
+
+/// The one shutter-speed formatter for display (catalog `shutter`, Info panel, All Metadata):
+/// a near-exact `1/n` second as `1/n` (`1/3`, `1/250`), anything else rounded to four
+/// significant digits with trailing zeros dropped (`0.3`, `0.3571`, `2.5`, `30`). Display only:
+/// export writes the exact duration. `None` for a time that isn't positive and finite.
+pub fn format_exposure_time(t: f64) -> Option<String> {
+    if !t.is_finite() || t <= 0.0 {
+        return None;
+    }
+    let n = (1.0 / t).round();
+    if n >= 2.0 && n.is_finite() && (1.0 / (n * t) - 1.0).abs() <= RECIPROCAL_TOLERANCE {
+        return Some(format!("1/{n}"));
+    }
+    // four significant digits; whole seconds never lose digits
+    let decimals = (3 - t.log10().floor() as i32).max(0) as usize;
+    let text = format!("{t:.decimals$}");
+    Some(if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_string() } else { text })
 }
 
 impl Metadata {
@@ -245,19 +282,10 @@ impl Metadata {
         }
     }
 
-    /// Exposure time formatted like cameras show it: `1/250`, `0.5`, `2″`.
+    /// Exposure time formatted like cameras show it: `1/250`, `0.3571`, `2.5″` (see [`format_exposure_time`]).
     pub fn exposure_display(&self) -> Option<String> {
         let t = self.exposure_time?;
-        if t.is_nan() || t <= 0.0 {
-            return None;
-        }
-        Some(if t < 0.3 {
-            format!("1/{}", (1.0 / t).round())
-        } else if t < 1.0 {
-            format!("{}", (t * 10.0).round() / 10.0)
-        } else {
-            format!("{}″", (t * 10.0).round() / 10.0)
-        })
+        format_exposure_time(t).map(|text| if t >= 1.0 { format!("{text}″") } else { text })
     }
 
     /// Human name of the metering mode.
@@ -294,17 +322,23 @@ impl Metadata {
 /// Read everything we understand from a whole file (JPEG, PNG, WebP, TIFF-based incl. DNG/raw).
 /// Precedence: EXIF, then IPTC fills gaps, then XMP overrides user fields and fills the rest.
 pub fn extract(bytes: &[u8]) -> Metadata {
+    extract_with(bytes, RegionFrame::Detect)
+}
+
+/// [`extract`], reading face regions that don't say how the photo was turned in the frame `frame` says
+/// ([`RegionFrame`]).
+pub fn extract_with(bytes: &[u8], frame: RegionFrame) -> Metadata {
     let e = embedded(bytes);
     let exif = e.exif.as_deref().map(read_exif).unwrap_or_default();
     let xmp = e.xmp.as_deref().and_then(|xmp| parse_xmp(xmp).ok());
-    extract_embedded(e, exif, xmp)
+    extract_embedded(e, exif, xmp, frame)
 }
 
 /// Read metadata while reporting malformed PSD/PSB containers, embedded EXIF, or embedded XMP instead of treating
 /// them as empty. Other container formats retain [`extract`]'s best-effort behavior.
 pub fn try_extract(bytes: &[u8]) -> Result<Metadata, ExtractError> {
-    let e = container::try_embedded(bytes)?;
     let is_psd = bytes.starts_with(b"8BPS");
+    let e = if is_psd { psd::parse(bytes).ok_or(ExtractError::MalformedPsd)? } else { embedded(bytes) };
     let exif = match e.exif.as_deref() {
         Some(exif) if is_psd => try_read_exif(exif).map_err(|_| ExtractError::MalformedPsd)?,
         Some(exif) => read_exif(exif),
@@ -315,10 +349,10 @@ pub fn try_extract(bytes: &[u8]) -> Result<Metadata, ExtractError> {
         Some(xmp) => parse_xmp(xmp).ok(),
         None => None,
     };
-    Ok(extract_embedded(e, exif, xmp))
+    Ok(extract_embedded(e, exif, xmp, RegionFrame::Detect))
 }
 
-fn extract_embedded(e: Embedded, mut m: Metadata, xmp: Option<XmpData>) -> Metadata {
+fn extract_embedded(e: Embedded, mut m: Metadata, xmp: Option<XmpData>, frame: RegionFrame) -> Metadata {
     // the size the Exif states: a size only the XMP states may be the upright one, so it can't tell how the photo is stored
     let stored = m.width.zip(m.height);
     // and the orientation the Exif states: the photo is displayed by that alone, so an orientation only the XMP
@@ -331,29 +365,47 @@ fn extract_embedded(e: Embedded, mut m: Metadata, xmp: Option<XmpData>) -> Metad
         m.overlay_user_fields(&xmp.metadata);
         m.fill_missing(&xmp.metadata);
         // boxes another app drew on the photo as stored go where the upright photo has them (#2674)
-        if let (Some(drawn_on), Some(orientation), Some(stored)) = (xmp.regions_drawn_on(), exif_orientation, stored) {
-            upright_regions(&mut m.regions, drawn_on, orientation, stored);
+        if let (Some(drawn_on), Some(orientation)) = (xmp.region_frame_hint(), exif_orientation) {
+            upright_regions(&mut m.regions, frame, drawn_on, orientation, stored);
         }
     }
     m
 }
 
 /// Turn regions drawn on a photo as it is stored onto the upright photo. MWG gives each box as a fraction of
-/// `AppliedToDimensions` (`drawn_on`); for a photo whose Exif `orientation` turns it a quarter turn, some apps give the
-/// stored, sideways size there and boxes on the stored pixels to match (Lightroom says so per box with
-/// `mwg-rs:Rotation` instead, which [`parse_xmp`] reads). When `drawn_on` has the shape of the photo as stored
-/// (`stored`, before `orientation`) rather than the upright one, every box is turned with `orientation`. Returns
-/// whether they were. A square photo or `drawn_on` looks the same both ways, and a half turn or a mirror doesn't
-/// change the shape: their boxes are left as they are.
-pub fn upright_regions(regions: &mut [Region], drawn_on: (f64, f64), orientation: Orientation, stored: (u32, u32)) -> bool {
-    let ((dw, dh), (sw, sh)) = (drawn_on, stored);
-    if regions.is_empty() || !orientation.swaps_axes() || sw == sh || dw == dh || (dw > dh) != (sw > sh) {
+/// `AppliedToDimensions` (`drawn_on`); some apps draw on the photo as stored and give the stored size there (Lightroom
+/// says how it turned the photo per box with `mwg-rs:Rotation` instead, which [`parse_xmp`] reads). Whether a box
+/// without that is on the stored photo is `frame`'s call; `stored` is the photo's size before `orientation` turns it,
+/// when known. Returns whether the boxes were turned with `orientation`.
+///
+/// - [`RegionFrame::Detect`]: only for a quarter turn whose `drawn_on` has the shape of the stored photo rather than
+///   the upright one. A square photo or `drawn_on`, a missing size, a half turn or a mirror (which don't change the
+///   shape) leave the boxes as they are.
+/// - [`RegionFrame::Stored`]: for every orientation but [`Orientation::Normal`], with or without `drawn_on`, except a
+///   quarter turn whose `drawn_on` has the shape of the upright photo, which says the boxes are upright.
+pub fn upright_regions(
+    regions: &mut [Region],
+    frame: RegionFrame,
+    drawn_on: Option<(f64, f64)>,
+    orientation: Orientation,
+    stored: Option<(u32, u32)>,
+) -> bool {
+    if regions.is_empty() || orientation == Orientation::Normal {
         return false;
     }
-    for r in regions.iter_mut() {
-        r.rect = orientation.map_norm_rect(r.rect);
+    // wider than tall, for a size that isn't square
+    let wide = |w: f64, h: f64| (w != h).then_some(w > h);
+    let shapes = drawn_on.and_then(|(w, h)| wide(w, h)).zip(stored.and_then(|(w, h)| wide(f64::from(w), f64::from(h))));
+    let turn = match frame {
+        RegionFrame::Detect => orientation.swaps_axes() && shapes.is_some_and(|(d, s)| d == s),
+        RegionFrame::Stored => !(orientation.swaps_axes() && shapes.is_some_and(|(d, s)| d != s)),
+    };
+    if turn {
+        for r in regions.iter_mut() {
+            r.rect = orientation.map_norm_rect(r.rect);
+        }
     }
-    true
+    turn
 }
 
 /// A container-level error reported by [`try_extract`].
@@ -385,7 +437,25 @@ pub fn lens_spec_name(spec: [f64; 4]) -> Option<String> {
     Some(format!("{focal} mm f/{aperture}"))
 }
 
+/// Does the file embed GPS or a place name anywhere it can be read from? Export's "remove location"
+/// asks before copying an original byte for byte. For HEIF, HEIC and AVIF that is any EXIF or XMP
+/// item, whichever image it describes (a thumbnail's too), and an item that can't be read counts
+/// as a location; for other files, what [`extract`] reads.
+pub fn embeds_location(bytes: &[u8]) -> bool {
+    heif::embeds_location(bytes).unwrap_or_else(|| has_location(&extract(bytes)))
+}
+
+/// Location includes the place names removed by export, as well as GPS coordinates.
+fn has_location(metadata: &Metadata) -> bool {
+    metadata.gps.is_some()
+        || [metadata.sublocation.as_deref(), metadata.city.as_deref(), metadata.state.as_deref(), metadata.country.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|value| !value.trim().is_empty())
+}
+
 /// Lenient number parsing used by XMP/IPTC: `"28/10"`, `"2.8"`, `"+0.7"`.
+#[cfg(test)]
 pub(crate) fn parse_number(s: &str) -> Option<f64> {
     let s = s.trim();
     if let Some((n, d)) = s.split_once('/') {
@@ -420,11 +490,57 @@ mod tests {
     }
 
     #[test]
+    fn exposure_time_formats_reciprocals_and_significant_digits() {
+        for (t, want) in [
+            (1.0 / 3.0, "1/3"),
+            (1.0 / 250.0, "1/250"),
+            (1.0 / 8000.0, "1/8000"),
+            (0.5, "1/2"),
+            (0.3, "0.3"),
+            (0.4, "0.4"),
+            (1.0 / 2.8, "0.3571"),
+            (0.625, "0.625"),
+            (0.003, "0.003"),
+            (1.0, "1"),
+            (1.3, "1.3"),
+            (2.5, "2.5"),
+            (30.0, "30"),
+            (9.99996, "10"),
+            (1800.0, "1800"),
+        ] {
+            assert_eq!(format_exposure_time(t).as_deref(), Some(want), "{t}");
+        }
+        for t in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(format_exposure_time(t), None, "{t}");
+        }
+    }
+
+    #[test]
+    fn exposure_time_reciprocal_tolerance() {
+        // a camera's decimal rational for 1/3 s, and times just inside the tolerance either side
+        assert_eq!(format_exposure_time(3333.0 / 10000.0).as_deref(), Some("1/3"));
+        // a microsecond-level rational error still reads as 1/8000; above ~1/1000 s every time is
+        // within the tolerance of some 1/n, which is how cameras show those speeds anyway
+        assert_eq!(format_exposure_time(1.0 / 8000.0 * (1.0 + 1e-5)).as_deref(), Some("1/8000"));
+        for n in [3.0, 10.0, 250.0] {
+            let inside = 0.9 * RECIPROCAL_TOLERANCE;
+            let outside = 1.1 * RECIPROCAL_TOLERANCE;
+            let want = format!("1/{n}");
+            assert_eq!(format_exposure_time(1.0 / n * (1.0 + inside)).as_deref(), Some(want.as_str()), "{n} +inside");
+            assert_eq!(format_exposure_time(1.0 / n * (1.0 - inside)).as_deref(), Some(want.as_str()), "{n} -inside");
+            assert_ne!(format_exposure_time(1.0 / n * (1.0 + outside)).as_deref(), Some(want.as_str()), "{n} +outside");
+            assert_ne!(format_exposure_time(1.0 / n * (1.0 - outside)).as_deref(), Some(want.as_str()), "{n} -outside");
+        }
+    }
+
+    #[test]
     fn exposure_display() {
         let mut m = Metadata { exposure_time: Some(1.0 / 250.0), ..Default::default() };
         assert_eq!(m.exposure_display().as_deref(), Some("1/250"));
         m.exposure_time = Some(0.5);
-        assert_eq!(m.exposure_display().as_deref(), Some("0.5"));
+        assert_eq!(m.exposure_display().as_deref(), Some("1/2"));
+        m.exposure_time = Some(0.3);
+        assert_eq!(m.exposure_display().as_deref(), Some("0.3"));
         m.exposure_time = Some(2.0);
         assert_eq!(m.exposure_display().as_deref(), Some("2″"));
         m.exposure_time = Some(0.0);
@@ -512,7 +628,7 @@ mod tests {
         };
         let turned = |o: Orientation, drawn_on: (f64, f64), stored: (u32, u32)| {
             let mut regions = [region()];
-            let did = upright_regions(&mut regions, drawn_on, o, stored);
+            let did = upright_regions(&mut regions, RegionFrame::Detect, Some(drawn_on), o, Some(stored));
             (did, regions[0].rect)
         };
         // drawn on the 6000 × 4000 photo as stored: every quarter turn and its mirror image land elsewhere
@@ -554,7 +670,12 @@ mod tests {
                 j.extend(payload);
             };
             // orientation 6, 6000 × 4000 as stored
-            seg([b"Exif\0\0".as_slice(), &crate::exif::tests::sample_exif(lightcraft_tiff::ByteOrder::Little)].concat());
+            let mut ifd0 = craft_tiff::IfdBuilder::new();
+            ifd0.set(craft_tiff::tags::IMAGE_WIDTH, craft_tiff::Value::Long(vec![6000]));
+            ifd0.set(craft_tiff::tags::IMAGE_LENGTH, craft_tiff::Value::Long(vec![4000]));
+            ifd0.set(craft_tiff::tags::ORIENTATION, craft_tiff::Value::Short(vec![6]));
+            let sample_exif = craft_tiff::TiffWriter::new(craft_tiff::ByteOrder::Little, false).write(&[ifd0]).unwrap();
+            seg([b"Exif\0\0".as_slice(), &sample_exif].concat());
             seg([b"http://ns.adobe.com/xap/1.0/\0".as_slice(), packet.as_bytes()].concat());
             j.extend([0xff, 0xd9]);
             j
@@ -573,6 +694,60 @@ mod tests {
         // Lightroom's boxes say how the photo was turned: turned once, by that
         let lightroom = read(&regions_packet(6000, 4000, r#" mwg-rs:Rotation="-1.57080""#));
         assert!(near(lightroom, TURNED_6), "Lightroom's −π/2: {lightroom:?}");
+    }
+
+    /// A JPEG of 6000 × 4000 pixels as stored, with Exif orientation `orientation`, carrying `packet`.
+    fn jpeg_with_regions(orientation: u16, packet: &str) -> Vec<u8> {
+        let mut j = vec![0xff, 0xd8];
+        let mut seg = |payload: Vec<u8>| {
+            j.extend([0xff, 0xe1]);
+            j.extend(u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
+            j.extend(payload);
+        };
+        let mut ifd0 = craft_tiff::IfdBuilder::new();
+        ifd0.set(craft_tiff::tags::IMAGE_WIDTH, craft_tiff::Value::Long(vec![6000]));
+        ifd0.set(craft_tiff::tags::IMAGE_LENGTH, craft_tiff::Value::Long(vec![4000]));
+        ifd0.set(craft_tiff::tags::ORIENTATION, craft_tiff::Value::Short(vec![orientation]));
+        let exif = craft_tiff::TiffWriter::new(craft_tiff::ByteOrder::Little, false).write(&[ifd0]).unwrap();
+        seg([b"Exif\0\0".as_slice(), &exif].concat());
+        seg([b"http://ns.adobe.com/xap/1.0/\0".as_slice(), packet.as_bytes()].concat());
+        j.extend([0xff, 0xd9]);
+        j
+    }
+
+    /// The region frame setting: a half turn leaves no shape to tell the frame by, so it is the setting that says
+    /// whether boxes without `mwg-rs:Rotation` are on the stored photo.
+    #[test]
+    fn stored_frame_turns_a_half_turn_that_detection_leaves() {
+        let jpeg = jpeg_with_regions(3, &regions_packet(6000, 4000, ""));
+        let rect = |frame| {
+            let m = extract_with(&jpeg, frame);
+            assert_eq!(m.regions.len(), 1);
+            m.regions[0].rect
+        };
+        let written = rect(RegionFrame::Detect);
+        assert!(near(written, DRAWN), "detect: {written:?}");
+        assert_eq!(extract(&jpeg).regions, extract_with(&jpeg, RegionFrame::Detect).regions);
+        let upright = rect(RegionFrame::Stored);
+        assert_ne!(upright, written);
+        assert_eq!(upright, Orientation::Rotate180.map_norm_rect(written), "where the upright photo has the face");
+    }
+
+    /// Under the stored frame the size still says so when the boxes are upright, and a box that says how Lightroom
+    /// turned the photo is never turned again.
+    #[test]
+    fn stored_frame_keeps_boxes_the_size_or_a_rotation_says_are_upright() {
+        let rect_in = |orientation, packet: &str, frame| extract_with(&jpeg_with_regions(orientation, packet), frame).regions[0].rect;
+        let stored = |orientation, packet: &str| rect_in(orientation, packet, RegionFrame::Stored);
+        // the quarter turn's size has the upright shape: as written
+        assert!(near(stored(6, &regions_packet(4000, 6000, "")), DRAWN));
+        // the stored shape: turned, as detection does
+        assert!(near(stored(6, &regions_packet(6000, 4000, "")), TURNED_6));
+        // a box with a rotation says how it was turned: read the same either way
+        for (orientation, rotation) in [(6, "-1.57080"), (3, "3.14159")] {
+            let packet = regions_packet(6000, 4000, &format!(r#" mwg-rs:Rotation="{rotation}""#));
+            assert_eq!(stored(orientation, &packet), rect_in(orientation, &packet, RegionFrame::Detect), "orientation {orientation}");
+        }
     }
 
     /// A size only the XMP states can't tell how the photo is stored: `tiff:ImageWidth` and `tiff:ImageLength` of the
@@ -599,10 +774,10 @@ mod tests {
         assert!(near(m.regions[0].rect, DRAWN), "{:?}", m.regions[0].rect);
         assert_eq!(try_extract(&j).unwrap().regions, m.regions);
         // a TIFF-based file: the whole file is the Exif block, with the XMP in its first IFD
-        let mut ifd0 = lightcraft_tiff::IfdBuilder::new();
-        ifd0.set(lightcraft_tiff::tags::ORIENTATION, lightcraft_tiff::Value::Short(vec![6]));
-        ifd0.set(lightcraft_tiff::tags::XMP, lightcraft_tiff::Value::Byte(packet.into_bytes()));
-        let m = extract(&lightcraft_tiff::TiffWriter::default().write(&[ifd0]).unwrap());
+        let mut ifd0 = craft_tiff::IfdBuilder::new();
+        ifd0.set(craft_tiff::tags::ORIENTATION, craft_tiff::Value::Short(vec![6]));
+        ifd0.set(craft_tiff::tags::XMP, craft_tiff::Value::Byte(packet.into_bytes()));
+        let m = extract(&craft_tiff::TiffWriter::default().write(&[ifd0]).unwrap());
         assert_eq!((m.orientation, m.width, m.height), (Some(Orientation::Rotate90), Some(4000), Some(6000)));
         assert!(near(m.regions[0].rect, DRAWN), "TIFF: {:?}", m.regions[0].rect);
     }
@@ -614,14 +789,14 @@ mod tests {
     fn an_orientation_only_the_xmp_states_turns_no_regions() {
         // 6000 × 4000 in the Exif, and no orientation
         let size_ifd = || {
-            let mut sub = lightcraft_tiff::IfdBuilder::new();
-            sub.set(lightcraft_tiff::tags::PIXEL_X_DIMENSION, lightcraft_tiff::Value::Long(vec![6000]));
-            sub.set(lightcraft_tiff::tags::PIXEL_Y_DIMENSION, lightcraft_tiff::Value::Long(vec![4000]));
+            let mut sub = craft_tiff::IfdBuilder::new();
+            sub.set(craft_tiff::tags::PIXEL_X_DIMENSION, craft_tiff::Value::Long(vec![6000]));
+            sub.set(craft_tiff::tags::PIXEL_Y_DIMENSION, craft_tiff::Value::Long(vec![4000]));
             sub
         };
-        let mut exif_ifd0 = lightcraft_tiff::IfdBuilder::new();
-        exif_ifd0.set_child(lightcraft_tiff::tags::EXIF_IFD, size_ifd());
-        let exif = lightcraft_tiff::TiffWriter::new(lightcraft_tiff::ByteOrder::Little, false).write(&[exif_ifd0]).unwrap();
+        let mut exif_ifd0 = craft_tiff::IfdBuilder::new();
+        exif_ifd0.set_child(craft_tiff::tags::EXIF_IFD, size_ifd());
+        let exif = craft_tiff::TiffWriter::new(craft_tiff::ByteOrder::Little, false).write(&[exif_ifd0]).unwrap();
         let packet = regions_packet(6000, 4000, "")
             .replace(r#"rdf:about="""#, r#"rdf:about="" xmlns:tiff="http://ns.adobe.com/tiff/1.0/" tiff:Orientation="6""#);
         let mut j = vec![0xff, 0xd8];
@@ -640,10 +815,10 @@ mod tests {
         assert!(near(m.regions[0].rect, DRAWN), "turned by an orientation the Exif doesn't state: {:?}", m.regions[0].rect);
         assert_eq!(try_extract(&j).unwrap().regions, m.regions);
         // a TIFF-based file: the first IFD has no orientation, its XMP (tag 700) has
-        let mut ifd0 = lightcraft_tiff::IfdBuilder::new();
-        ifd0.set(lightcraft_tiff::tags::XMP, lightcraft_tiff::Value::Byte(packet.into_bytes()));
-        ifd0.set_child(lightcraft_tiff::tags::EXIF_IFD, size_ifd());
-        let m = extract(&lightcraft_tiff::TiffWriter::default().write(&[ifd0]).unwrap());
+        let mut ifd0 = craft_tiff::IfdBuilder::new();
+        ifd0.set(craft_tiff::tags::XMP, craft_tiff::Value::Byte(packet.into_bytes()));
+        ifd0.set_child(craft_tiff::tags::EXIF_IFD, size_ifd());
+        let m = extract(&craft_tiff::TiffWriter::default().write(&[ifd0]).unwrap());
         assert_eq!(m.orientation, Some(Orientation::Rotate90));
         assert!(near(m.regions[0].rect, DRAWN), "TIFF: {:?}", m.regions[0].rect);
     }

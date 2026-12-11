@@ -209,7 +209,7 @@ fn sharpen_increases_edge_contrast() {
     assert!(img.data[3][0] < 80 && img.data[4][0] > 170);
 }
 
-/// Output sharpening's pixels for every target and amount, pinned (its box blurs run row-parallel, which must not
+/// Output sharpening's pixels for every target and amount, pinned (its separable passes run row-parallel, which must not
 /// change a bit), on 8- and 16-bit images; with no target the image is left as it is.
 #[test]
 fn sharpened_pixels_are_pinned() {
@@ -225,7 +225,7 @@ fn sharpened_pixels_are_pinned() {
         let samples = src.data.iter().flat_map(|p| [p[0], p[1], p[2]].map(|v| u16::from(v) * 257)).collect();
         let mut deep = DeepImage { width: src.width, height: src.height, samples: DeepSamples::U16(samples), space: OutputSpace::Srgb };
         output_sharpen_deep(&mut deep, target, SharpenAmount::Standard);
-        let DeepSamples::U16(v) = &deep.samples else { unreachable!() };
+        let DeepSamples::U16(v) = &deep.samples else { panic!("expected U16 samples") };
         got.push(fnv(&v.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>()));
     }
     assert_eq!(got, SHARPENED, "{got:#x?}");
@@ -234,16 +234,65 @@ fn sharpened_pixels_are_pinned() {
     assert_eq!(img, test_image());
 }
 const SHARPENED: [u64; 9] = [
-    0x1494_273e_0bdc_a61c,
-    0x3fbb_40c4_74f4_b0c3,
-    0xa27f_8ff5_82a0_99f9,
-    0x6550_6571_a38d_4d9f,
-    0x5e28_f4f3_fc8a_9685,
-    0xdc2b_6f65_9138_3b1d,
-    0x8ce6_f0b8_d8ed_8026,
-    0x92d8_12e7_4b2e_81fe,
-    0x139f_6d78_b1f2_a910,
+    0x1a04_82d5_edaa_37c8,
+    0xcb78_18b7_938e_beda,
+    0x0490_bb9e_2b64_3d00,
+    0x1662_0293_b8a2_2538,
+    0xa3f7_7957_1af3_1b39,
+    0x30b0_919c_7c6a_705b,
+    0x27ef_4e5b_42e6_d1ed,
+    0x1dc3_3b96_b2f9_c1b6,
+    0xdab7_1280_a47a_ffeb,
 ];
+
+/// Output sharpening (#2970): each step crisper than the one before, Screen / Standard roughly a
+/// typical web export's, and no wide light or dark rim along a strong edge (overshoot stays
+/// within a tenth of the edge's contrast). Colour is left alone: a grey edge stays grey.
+#[test]
+fn sharpen_steps_are_crisper_without_halos() {
+    let edge = || {
+        let mut img = Rgba8::new(32, 8);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            let v = if i % 32 < 16 { 40 } else { 220 };
+            *p = [v, v, v, 255];
+        }
+        img
+    };
+    let mut last = 0u8;
+    for amount in [SharpenAmount::Low, SharpenAmount::Standard, SharpenAmount::High] {
+        let mut img = edge();
+        output_sharpen(&mut img, SharpenFor::Screen, amount);
+        let (dark, light) = (img.data[15], img.data[16]);
+        let spread = (40 - dark[0]).max(light[0] - 220);
+        assert!(spread >= last && spread > 0, "{amount:?}: {dark:?} {light:?}");
+        assert!(dark[0] >= 40 - 18 && light[0] <= 220 + 18, "{amount:?}: {dark:?} {light:?}");
+        assert!(dark[0] == dark[1] && dark[1] == dark[2] && light[0] == light[2], "grey stays grey");
+        assert_eq!(img.data[0][0], 40, "{amount:?}: flat areas untouched");
+        last = spread;
+    }
+    let mut none = edge();
+    output_sharpen(&mut none, SharpenFor::None, SharpenAmount::High);
+    assert_eq!(none.data, edge().data);
+}
+
+/// Output sharpening of a float image with NaN and infinite samples does not panic (#2970 review):
+/// they are sharpened as black and every result is finite.
+#[test]
+fn sharpen_deep_survives_non_finite_samples() {
+    let (nan, inf) = (f32::NAN, f32::INFINITY);
+    let mut samples = vec![0.5f32; 27];
+    samples[..9].copy_from_slice(&[nan, nan, nan, inf, inf, inf, -inf, nan, inf]);
+    samples[12] = nan;
+    samples[20] = inf;
+    for target in [SharpenFor::Screen, SharpenFor::Glossy, SharpenFor::Matte] {
+        let mut img = DeepImage { width: 3, height: 3, space: OutputSpace::Srgb, samples: DeepSamples::F32(samples.clone()) };
+        output_sharpen_deep(&mut img, target, SharpenAmount::High);
+        let DeepSamples::F32(out) = &img.samples else { panic!("expected F32 samples") };
+        assert!(out.iter().all(|v| v.is_finite() && *v >= 0.0), "{target:?}: {out:?}");
+    }
+    let mut all_nan = DeepImage { width: 3, height: 3, space: OutputSpace::Srgb, samples: DeepSamples::F32(vec![nan; 27]) };
+    output_sharpen_deep(&mut all_nan, SharpenFor::Screen, SharpenAmount::Standard);
+}
 
 /// Exported files carry keywords as Lightroom Classic writes them: names flat in `dc:subject`
 /// (with the keywords containing them), full paths in `lr:hierarchicalSubject`, and nothing of
@@ -298,6 +347,52 @@ fn metadata_policies() {
     assert_eq!((back.copyright_marked, back.usage_terms.as_deref()), (Some(true), Some("Editorial use only")));
     assert_eq!(back.copyright_url.as_deref(), Some("https://example.com/rights"));
     assert!(back.gps.is_some());
+}
+
+#[test]
+fn rights_override_replaces_rights_in_the_file_only() {
+    use lightcraft_catalog::{Catalog, CopyrightStatus, Photo, PhotoId, Source};
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+    p.meta.creator = "Ann Lee".into();
+    p.meta.copyright = "(c) Me".into();
+    p.meta.copyright_status = CopyrightStatus::Copyrighted;
+    p.meta.usage_terms = "Editorial use only".into();
+    p.meta.copyright_url = "https://example.com/rights".into();
+    let before = p.meta.clone();
+    let rights = RightsOverride {
+        creator: Some("Studio X".into()),
+        copyright_url: Some(String::new()),
+        copyright_status: Some(CopyrightStatus::PublicDomain),
+        ..Default::default()
+    };
+    for policy in [MetadataPolicy::Copyright, MetadataPolicy::All] {
+        let o = ExportOptions { metadata: policy, rights: Some(Box::new(rights.clone())), ..Default::default() };
+        let m = export_metadata(&p, &Catalog::new(), &o).unwrap();
+        let jpg = encode_with_metadata(&test_image(), &o, Some(&m)).unwrap();
+        let back = lightcraft_meta::extract(&jpg);
+        assert_eq!(back.artist.as_deref(), Some("Studio X"));
+        assert_eq!(back.copyright_url, None);
+        assert_eq!(back.copyright_marked, Some(false));
+        // fields the override leaves out keep the catalogue's values
+        assert_eq!((back.copyright.as_deref(), back.usage_terms.as_deref()), (Some("(c) Me"), Some("Editorial use only")));
+    }
+    assert_eq!(p.meta, before, "the catalogue record is not changed");
+    // no `metadata` to embed: nothing to override
+    let none = ExportOptions { metadata: MetadataPolicy::None, rights: Some(Box::new(rights)), ..Default::default() };
+    assert!(export_metadata(&p, &Catalog::new(), &none).is_none());
+}
+
+#[test]
+fn rights_params_are_checked_and_round_trip() {
+    let err = |v: serde_json::Value| ExportOptions::from_params(&v).unwrap_err().to_string();
+    assert!(err(json!({"rights": {"creater": "x"}})).contains("creater"));
+    assert!(err(json!({"rights": {"copyrightStatus": "maybe"}})).contains("copyrightStatus"));
+    assert!(err(json!({"metadata": "none", "rights": {"creator": "x"}})).contains("no effect"));
+    let o = ExportOptions::from_params(&json!({"rights": {"creator": "x", "copyrightStatus": "publicDomain"}})).unwrap();
+    assert_eq!(o.rights.as_ref().and_then(|r| r.creator.as_deref()), Some("x"));
+    // saved presets go through `to_json` / `from_json`
+    assert_eq!(ExportOptions::from_json(&o.to_json()).rights, o.rights);
+    assert_eq!(ExportOptions::from_json(&ExportOptions::default().to_json()).rights, None);
 }
 
 #[test]
@@ -963,6 +1058,36 @@ fn sixteen_bit_zip_tiff_is_never_larger_than_uncompressed() {
     }
 }
 
+/// Issue #5068: PNG Best is smaller than Fast and decodes to the same pixels, at 8 and 16 bit.
+#[test]
+fn png_best_compression_is_smaller_with_identical_pixels() {
+    assert_eq!(ExportOptions::default().png_compression, PngCompression::Fast, "Fast is the default");
+    let pixels = |bytes: &[u8]| {
+        let d = lightcraft_codecs::decode(bytes, Default::default()).expect("decodes");
+        let v: Vec<u32> = (0..d.image.height)
+            .flat_map(|y| (0..d.image.width).map(move |x| (x, y)))
+            .flat_map(|(x, y)| d.image.get(x, y).iter().map(|c| c.to_bits()).collect::<Vec<_>>())
+            .collect();
+        (d.bit_depth, v)
+    };
+    let r = noisy_render(0.01);
+    let opts = |bit_depth, png_compression| ExportOptions { format: ExportFormat::Png, bit_depth, png_compression, ..Default::default() };
+    let eight = |c| encode_image(&r.image, &opts(Some(8), c)).unwrap();
+    let sixteen = |c| {
+        assert!(matches!(r.deep.as_ref().unwrap().samples, DeepSamples::U16(_)));
+        encode_rendered(&r, &opts(Some(16), c), None).unwrap()
+    };
+    for (name, fast, best) in [
+        ("8-bit", eight(PngCompression::Fast), eight(PngCompression::Best)),
+        ("16-bit", sixteen(PngCompression::Fast), sixteen(PngCompression::Best)),
+    ] {
+        assert!(best.len() < fast.len(), "{name}: Best {} B is not smaller than Fast {} B", best.len(), fast.len());
+        assert_eq!(pixels(&best), pixels(&fast), "{name}: compression must not change pixels");
+    }
+    let o = opts(None, PngCompression::Best);
+    assert_eq!(ExportOptions::from_json(&o.to_json()).png_compression, PngCompression::Best, "presets keep the PNG compression");
+}
+
 #[test]
 fn sixteen_bit_tiff_and_png_have_no_banding() {
     let tiff = |bit_depth| ExportOptions { format: ExportFormat::Tiff, bit_depth, ..Default::default() };
@@ -1383,7 +1508,7 @@ fn lanes_batch(
         seen.push((i, name.to_string()));
         i < cancel_at
     };
-    let files = run_batch_with(items, &mut Placer::new(o, &to, &mut write, &|_| false, stop_on_error), &mut progress, lanes);
+    let files = run_batch_with(items, &mut Placer::new(o, &to, &mut write, Disk::with_exists(&|_| false), stop_on_error), &mut progress, lanes);
     (files, written, seen)
 }
 
@@ -1478,8 +1603,9 @@ fn a_panic_in_progress_does_not_hang_the_lanes() {
             assert!(calls < 2, "progress panics on its second call");
             true
         };
-        let r =
-            crate::guard::catch("test batch", || run_batch_with(items, &mut Placer::new(&o, &to, &mut write, &|_| false, true), &mut progress, 2));
+        let r = crate::guard::catch("test batch", || {
+            run_batch_with(items, &mut Placer::new(&o, &to, &mut write, Disk::with_exists(&|_| false), true), &mut progress, 2)
+        });
         tx.send(r.and_then(|r| r)).ok();
     });
     let r = rx.recv_timeout(std::time::Duration::from_secs(60));
@@ -1524,4 +1650,431 @@ fn export_weights_follow_the_source_and_output_sizes() {
     assert_eq!(render_weight(1000 * 500, 1000, SourceLevel::Preview, 0), 1000 * 500 * 12);
     assert_eq!(render_weight(0, 0, SourceLevel::Full, 0), 0);
     assert!(render_weight(usize::MAX, 1, SourceLevel::Full, usize::MAX) > 0, "no overflow");
+}
+
+/// A raw's linear Rec.2020 near black as decoding leaves it since it stopped clamping channels at zero: a flat dark
+/// patch with sensor noise through a saturating camera matrix (a NIKON D780 profile's), so many channels are
+/// negative, and a few strongly out-of-gamut pixels. `clamped` is the same frame as decoding left it before.
+fn dark_frame_with_negative_channels(clamped: bool) -> lightcraft_raster::Rgb32f {
+    let m = [[3.48f32, -2.41, -0.06], [-0.41, 1.57, -0.16], [0.32, -1.86, 2.58]];
+    // ±0.004 of noise per channel, a hash of the position
+    let noise = |x: usize, y: usize, c: usize| {
+        let h = ((x * 7919 + y * 104_729 + c * 1_299_709) as u32).wrapping_mul(2_654_435_761);
+        (h >> 8) as f32 / (1u32 << 24) as f32 * 0.008 - 0.004
+    };
+    lightcraft_raster::Rgb32f::from_fn(192, 128, |x, y| {
+        let rgb = if (x * 3 + y) % 97 == 0 {
+            [-0.05, 0.01, -0.02]
+        } else {
+            let cam: [f32; 3] = std::array::from_fn(|c| 0.002 + noise(x, y, c));
+            std::array::from_fn(|i| m[i][0] * cam[0] + m[i][1] * cam[1] + m[i][2] * cam[2])
+        };
+        if clamped { rgb.map(|v: f32| v.max(0.0)) } else { rgb }
+    })
+}
+
+/// Exports `src` pushed +4 EV at half its size, rendered as an export renders it (the options' depth and colour
+/// space, a separate HDR render for a gain map JPEG) and written by the export's own encoders.
+fn export_dark_frame(src: &lightcraft_raster::Rgb32f, o: &ExportOptions) -> Vec<u8> {
+    let info = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+    let mut s = lightcraft_develop::DevelopSettings::default();
+    s.light.exposure = 4.0;
+    s.hdr.enabled = o.hdr;
+    let render = |depth| {
+        let req = lightcraft_pipeline::RenderRequest { depth, space: o.effective_space(), ..lightcraft_pipeline::RenderRequest::fit(96, 96) };
+        lightcraft_pipeline::render(src, &info, &s, &req)
+    };
+    let r = render(o.effective_depth());
+    if o.hdr_output() && o.format == ExportFormat::Jpeg {
+        let hdr = render(OutputDepth::F32Hdr).deep.expect("an HDR render has float samples");
+        encode_gain_map_jpeg(&r.image, &hdr, o, None).unwrap()
+    } else {
+        encode_rendered(&r, o, None).unwrap()
+    }
+}
+
+/// Mean 8-bit sRGB of a decoded export.
+fn mean_srgb8(d: &lightcraft_codecs::Decoded) -> [f64; 3] {
+    let img = d.to_srgb8();
+    let n = img.data.len().max(1) as f64;
+    std::array::from_fn(|c| img.data.iter().map(|p| f64::from(p[c])).sum::<f64>() / n)
+}
+
+/// Negative channels from decoding reach the export encoders: a dark frame pushed +4 EV exports in every rendered
+/// format, depth and HDR mode as a file that decodes to the right size with finite samples (AVIF, which LightCraft
+/// can't decode, and the linear DNG are checked for their structure), and comes out less tinted than the same frame
+/// with its channels clamped at decoding. (At full size the white-balance clamp before noise reduction still zeroes
+/// them, #2598; the half-size export averages them first.)
+#[test]
+fn dark_frame_with_negative_channels_exports_in_every_format() {
+    let src = dark_frame_with_negative_channels(false);
+    assert!(src.data.iter().flatten().filter(|v| **v < 0.0).count() > src.data.len() / 4, "the source has few negatives");
+    let cases = [
+        (ExportFormat::Jpeg, None, false),
+        (ExportFormat::Jpeg, None, true),
+        (ExportFormat::Png, Some(8), false),
+        (ExportFormat::Png, Some(16), false),
+        (ExportFormat::Png, None, true),
+        (ExportFormat::Tiff, Some(8), false),
+        (ExportFormat::Tiff, Some(16), false),
+        (ExportFormat::Tiff, Some(32), false),
+        (ExportFormat::Tiff, Some(32), true),
+        (ExportFormat::Psd, Some(8), false),
+        (ExportFormat::Psd, Some(16), false),
+        (ExportFormat::Webp, None, false),
+        (ExportFormat::Avif, Some(8), false),
+        (ExportFormat::Avif, Some(10), false),
+        (ExportFormat::Avif, None, true),
+        (ExportFormat::Jxl, Some(8), false),
+        (ExportFormat::Jxl, Some(16), false),
+        (ExportFormat::Jxl, None, true),
+        (ExportFormat::RenderedDng, None, false),
+        (ExportFormat::RenderedDng, None, true),
+    ];
+    for (format, bit_depth, hdr) in cases {
+        let what = format!("{format:?}, {bit_depth:?} bits, HDR {hdr}");
+        let bytes = export_dark_frame(&src, &ExportOptions { format, bit_depth, hdr, ..Default::default() });
+        match format {
+            ExportFormat::Avif => assert_eq!(bytes.get(4..8), Some(&b"ftyp"[..]), "{what}"),
+            ExportFormat::RenderedDng => {
+                let dng = lightcraft_raw::decode(&bytes).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!((dng.width, dng.height), (96, 64), "{what}");
+            }
+            _ => {
+                let d = lightcraft_codecs::decode(&bytes, Default::default()).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!((d.width, d.height), (96, 64), "{what}");
+                assert!(d.image.data.iter().flatten().all(|v| v.is_finite()), "{what}: non-finite samples");
+                if format == ExportFormat::Jpeg && hdr {
+                    let gm = lightcraft_codecs::gainmap::read_jpeg(&bytes).unwrap_or_else(|| panic!("{what}: no gain map"));
+                    assert!(gm.meta.alternate_headroom.is_finite(), "{what}: gain map headroom");
+                }
+            }
+        }
+    }
+    let jpeg = ExportOptions::default();
+    let tint = |src| {
+        let m = mean_srgb8(&lightcraft_codecs::decode(&export_dark_frame(src, &jpeg), Default::default()).unwrap());
+        m.iter().copied().fold(f64::MIN, f64::max) - m.iter().copied().fold(f64::MAX, f64::min)
+    };
+    let (kept, clamped) = (tint(&src), tint(&dark_frame_with_negative_channels(true)));
+    assert!(kept < clamped / 2.0, "kept negatives tint the export by {kept:.1} codes, clamped ones by {clamped:.1}");
+}
+
+/// A catalog's file name never adds a folder level through the empty-naming fallback or the original's extension.
+#[test]
+fn file_name_fallback_and_extension_are_one_path_component() {
+    let empty = |format| ExportOptions { format, naming: "{title}".into(), ..Default::default() };
+    for name in ["../../x.jpg", "..\\y.jpg", "a/b/c.jpg"] {
+        let f = empty(ExportFormat::Jpeg).file_name_for(&named(name), 1);
+        assert!(!f.contains(['/', '\\']), "{f}");
+    }
+    let f = empty(ExportFormat::Original).file_name_for(&named("x.a/../b"), 1);
+    assert!(!f.contains(['/', '\\']), "{f}");
+    assert_eq!(empty(ExportFormat::Jpeg).file_name_for(&named("IMG_1.jpg"), 1), "IMG_1.jpg");
+}
+
+/// A creator override also feeds the `{creator}` file-name token.
+#[test]
+fn rights_creator_override_feeds_the_creator_file_name_token() {
+    let mut p = named("IMG_1.jpg");
+    p.meta.creator = "Catalogue Person".into();
+    let plain = ExportOptions { naming: "{creator}-{name}".into(), ..Default::default() };
+    let over = ExportOptions { rights: Some(Box::new(RightsOverride { creator: Some("Studio X".into()), ..Default::default() })), ..plain.clone() };
+    let (a, b) = (plain.file_name_for(&p, 1), over.file_name_for(&p, 1));
+    assert!(b.starts_with("Studio X"), "{b}");
+    assert_ne!(a, b);
+}
+
+/// A creator override holding characters Windows cannot put in a file name still gives a creatable name.
+#[test]
+fn creator_override_with_reserved_characters_gives_a_creatable_file_name() {
+    let p = named("IMG_1.jpg");
+    let o = ExportOptions {
+        naming: "{creator}-{name}".into(),
+        rights: Some(Box::new(RightsOverride { creator: Some("Studio|X?".into()), ..Default::default() })),
+        ..Default::default()
+    };
+    let name = o.file_name_for(&p, 1);
+    assert!(name.contains("Studio"), "{name}");
+    assert!(!name.chars().any(|c| "<>:\"/\\|?*".contains(c) || c.is_control()), "{name}");
+}
+
+/// A creator override keeps its dots, like the catalogue creator does: "Dr." names the file the same either way.
+#[test]
+fn creator_override_keeps_its_dots_in_the_file_name() {
+    let mut cat = named("IMG_1.jpg");
+    cat.meta.creator = "Dr.".into();
+    let plain = ExportOptions { naming: "{creator}-{name}".into(), ..Default::default() };
+    let over = ExportOptions {
+        naming: "{creator}-{name}".into(),
+        rights: Some(Box::new(RightsOverride { creator: Some("Dr.".into()), ..Default::default() })),
+        ..Default::default()
+    };
+    assert_eq!(over.file_name_for(&named("IMG_1.jpg"), 1), plain.file_name_for(&cat, 1));
+}
+
+/// A name made only of dots (a creator of `.` or `..` under `{creator}`) never becomes a hidden file: the original stem is used.
+#[test]
+fn a_dots_only_creator_does_not_make_a_hidden_file_name() {
+    for format in [ExportFormat::Jpeg, ExportFormat::Original] {
+        for dots in [".", "..", " . "] {
+            let o = ExportOptions {
+                format,
+                naming: "{creator}".into(),
+                rights: Some(Box::new(RightsOverride { creator: Some(dots.into()), ..Default::default() })),
+                ..Default::default()
+            };
+            let name = o.file_name_for(&named("IMG_1.cr2"), 1);
+            assert!(name.starts_with("IMG_1"), "{dots:?} gave {name}");
+        }
+    }
+}
+
+/// A graphic is read within 8192 x 8192 pixels: a PNG header declaring more is refused before any pixel is allocated.
+#[test]
+fn a_graphic_past_the_pixel_cap_is_refused_before_it_is_decoded() {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+    let mut ihdr = b"IHDR".to_vec();
+    ihdr.extend(10_000u32.to_be_bytes());
+    ihdr.extend(10_000u32.to_be_bytes());
+    ihdr.extend([8, 0, 0, 0, 0]);
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend(13u32.to_be_bytes());
+    png.extend(&ihdr);
+    png.extend(crc32(&ihdr).to_be_bytes());
+    // the start of the image data, so the header is read to its end (no pixels follow)
+    png.extend(0u32.to_be_bytes());
+    png.extend(b"IDAT");
+    png.extend(crc32(b"IDAT").to_be_bytes());
+    let dir = std::env::temp_dir().join(format!("lc-graphic-cap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("huge.png");
+    std::fs::write(&path, &png).unwrap();
+    let e = read_graphic(&path.to_string_lossy()).unwrap_err();
+    assert!(e.contains("too large") || e.contains("10000"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two photos of one batch that get the same export name (a raw and the JPEG beside it, naming
+/// `{name}`) both reach the folder whatever the conflict policy: Overwrite and Skip are about files
+/// already on disk, not about a name an earlier photo of the same batch took.
+#[test]
+fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
+    let guard = crate::originals::OriginalGuard::default();
+    let exported = |bytes: &[u8]| Exported {
+        file_name: "IMG_0001.jpg".into(),
+        bytes: bytes.to_vec(),
+        width: 1,
+        height: 1,
+        sidecars: vec![("xmp", bytes.to_vec())],
+        gpu_fallback: None,
+    };
+    for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
+        let o = ExportOptions { conflict, ..Default::default() };
+        let to = Destination { dir: "out".into(), exact: None };
+        let mut written = Vec::new();
+        let mut write = |p: &str, b: &[u8]| {
+            written.push((p.to_string(), b.to_vec()));
+            Ok(())
+        };
+        let mut placer = Placer::new(&o, &to, &mut write, Disk::with_exists(&|_| false), false);
+        for (i, bytes) in [b"raw", b"jpg"].into_iter().enumerate() {
+            placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), "IMG_0001.jpg".into(), None, None, &guard, Ok(exported(bytes))).unwrap();
+        }
+        let out = std::mem::take(&mut placer.out);
+        drop(placer);
+        assert!(out.iter().all(|f| f.get("skipped").is_none() && f.get("error").is_none()), "{conflict:?}: {out:?}");
+        let paths: std::collections::HashSet<_> = written.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths.len(), written.len(), "{conflict:?}: a file of the batch was written over: {written:?}");
+        assert_eq!(written.len(), 4, "{conflict:?}: both photos and both sidecars: {written:?}");
+    }
+}
+
+/// With Overwrite, a name already on disk is still written over, and with Skip it is still
+/// skipped: the batch's own names don't change the policy for files that were there before.
+#[test]
+fn the_conflict_policy_still_applies_to_files_already_on_disk() {
+    let guard = crate::originals::OriginalGuard::default();
+    let exported = || Exported { file_name: "a.jpg".into(), bytes: b"new".to_vec(), width: 1, height: 1, sidecars: Vec::new(), gpu_fallback: None };
+    for (conflict, want) in [(Conflict::Overwrite, Some("out/a.jpg")), (Conflict::Skip, None), (Conflict::Unique, Some("out/a-2.jpg"))] {
+        let o = ExportOptions { conflict, ..Default::default() };
+        let to = Destination { dir: "out".into(), exact: None };
+        let mut written = Vec::new();
+        let mut write = |p: &str, _: &[u8]| {
+            written.push(p.to_string());
+            Ok(())
+        };
+        let exists = |p: &str| p == "out/a.jpg";
+        let mut placer = Placer::new(&o, &to, &mut write, Disk::with_exists(&exists), false);
+        placer.place(lightcraft_catalog::PhotoId(1), "a.jpg".into(), None, None, &guard, Ok(exported())).unwrap();
+        drop(placer);
+        assert_eq!(written.first().map(String::as_str), want, "{conflict:?}");
+    }
+}
+
+/// Export `batch` (name, bytes) into `out` on a fake disk that holds `before` and tells letter case and Unicode forms
+/// apart or not (`blind`, as APFS: `Café` composed and decomposed are one name); the disk afterwards, sorted, and
+/// whether any photo was skipped or failed.
+fn export_on_disk(blind: bool, before: &[(&str, &[u8])], batch: &[(&str, &[u8])], conflict: Conflict) -> (Vec<(String, Vec<u8>)>, bool) {
+    use unicode_normalization::UnicodeNormalization;
+    let guard = crate::originals::OriginalGuard::default();
+    let fold = |a: &str| a.nfd().collect::<String>().to_lowercase();
+    let same = |a: &str, b: &str| if blind { fold(a) == fold(b) } else { a == b };
+    let o = ExportOptions { conflict, ..Default::default() };
+    let to = Destination { dir: "out".into(), exact: None };
+    let disk = std::cell::RefCell::new(before.iter().map(|(p, b)| (p.to_string(), b.to_vec())).collect::<Vec<_>>());
+    let mut write = |p: &str, b: &[u8]| {
+        let mut d = disk.borrow_mut();
+        d.retain(|(q, _)| !same(q, p));
+        d.push((p.to_string(), b.to_vec()));
+        Ok(())
+    };
+    let exists = |p: &str| disk.borrow().iter().any(|(q, _)| same(q, p));
+    let same_file = |a: &str, b: &str| same(a, b) && exists(a);
+    let mut placer = Placer::new(&o, &to, &mut write, Disk { exists: &exists, same_file: &same_file }, false);
+    for (i, (name, bytes)) in batch.iter().enumerate() {
+        let e = Exported { file_name: name.to_string(), bytes: bytes.to_vec(), width: 1, height: 1, sidecars: Vec::new(), gpu_fallback: None };
+        placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.to_string(), None, None, &guard, Ok(e)).unwrap();
+    }
+    let missed = placer.out.iter().any(|f| f.get("skipped").is_some() || f.get("error").is_some());
+    drop(placer);
+    let mut d = disk.into_inner();
+    d.sort();
+    (d, missed)
+}
+
+/// On a disk that doesn't tell letter case apart (macOS, Windows), two photos of one batch whose names differ only
+/// in case (titles `Sunset` and `sunset` named `{title}`) are one file: the second gets a number whatever the policy,
+/// as for the same name, instead of writing over the first (Overwrite) or being skipped because of it (Skip). Also
+/// when the folder already holds the file from an earlier export.
+#[test]
+fn photos_of_one_batch_whose_names_differ_only_in_case_never_replace_or_skip_each_other() {
+    // (also letters that are upper case already and fold to another one: the Kelvin sign, `ϴ`, `ẞ`)
+    for (first, second) in [("Sunset.jpg", "sunset.jpg"), ("\u{212a}.jpg", "k.jpg"), ("\u{3f4}.jpg", "\u{3b8}.jpg"), ("\u{1e9e}.jpg", "\u{df}.jpg")] {
+        let at = format!("out/{first}");
+        for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
+            for before in [&[][..], &[(at.as_str(), &b"old"[..])][..]] {
+                // (Skip keeps the file that was there, and the second photo's name in another case is that file)
+                if conflict == Conflict::Skip && !before.is_empty() {
+                    continue;
+                }
+                let (disk, missed) = export_on_disk(true, before, &[(first, b"one"), (second, b"two")], conflict);
+                let ours = disk.iter().filter(|(_, b)| b.as_slice() != b"old").count();
+                assert!(!missed, "{first:?} {conflict:?} {before:?}: {disk:?}");
+                assert_eq!(ours, 2, "{first:?} {conflict:?} {before:?}: both photos are on disk: {disk:?}");
+            }
+        }
+    }
+}
+
+/// On a disk that tells letter case apart, `Sunset.jpg` and `sunset.jpg` (or `IMG_0001.JPG` and `img_0001.jpg`) are
+/// two files: one already in the folder is still overwritten (Overwrite) or kept (Skip), as any file on disk is, and
+/// no photo gets a number.
+#[test]
+fn on_a_case_sensitive_disk_names_that_differ_only_in_case_stay_two_files() {
+    for (first, second) in [("Sunset.jpg", "sunset.jpg"), ("IMG_0001.JPG", "img_0001.jpg")] {
+        let at = |n: &str| format!("out/{n}");
+        for conflict in [Conflict::Overwrite, Conflict::Skip] {
+            for before in [&[][..], &[(at(second).as_str(), &b"old"[..])][..]] {
+                let (disk, _) = export_on_disk(false, before, &[(first, b"one"), (second, b"two")], conflict);
+                let kept = if conflict == Conflict::Skip && !before.is_empty() { b"old".to_vec() } else { b"two".to_vec() };
+                let mut want = vec![(at(first), b"one".to_vec()), (at(second), kept)];
+                want.sort();
+                assert_eq!(disk, want, "{conflict:?} {before:?}");
+            }
+        }
+    }
+}
+
+/// A name with an accent comes composed (`é`, U+00E9) or decomposed (`e` and U+0301): names read from macOS often are
+/// decomposed, typed titles composed. On a disk that doesn't tell the two forms apart (APFS, HFS+), two photos of one
+/// batch whose names differ only so are one file: the second gets a number whatever the policy, as for the same name.
+/// Also when the folder already holds the file from an earlier export.
+#[test]
+fn photos_of_one_batch_whose_names_differ_only_in_unicode_form_never_replace_or_skip_each_other() {
+    for (first, second) in [("Caf\u{e9}.jpg", "Cafe\u{301}.jpg"), ("\u{d55c}\u{ac15}.jpg", "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1161}\u{11bc}.jpg")] {
+        for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
+            let at = format!("out/{first}");
+            for before in [&[][..], &[(at.as_str(), &b"old"[..])][..]] {
+                // (Skip keeps the file that was there, and the second photo's name in another form is that file)
+                if conflict == Conflict::Skip && !before.is_empty() {
+                    continue;
+                }
+                let (disk, missed) = export_on_disk(true, before, &[(first, b"one"), (second, b"two")], conflict);
+                let ours = disk.iter().filter(|(_, b)| b.as_slice() != b"old").count();
+                assert!(!missed, "{first:?} {conflict:?} {before:?}: {disk:?}");
+                assert_eq!(ours, 2, "{first:?} {conflict:?} {before:?}: both photos are on disk: {disk:?}");
+            }
+        }
+    }
+}
+
+/// On a disk that tells Unicode forms apart (most Linux file systems, NTFS), a composed and a decomposed `Café.jpg`
+/// are two files: no photo gets a number, and one already in the folder is still overwritten (Overwrite) or kept
+/// (Skip).
+#[test]
+fn on_a_disk_that_tells_unicode_forms_apart_composed_and_decomposed_names_stay_two_files() {
+    let (first, second) = ("Caf\u{e9}.jpg", "Cafe\u{301}.jpg");
+    let at = |n: &str| format!("out/{n}");
+    for conflict in [Conflict::Overwrite, Conflict::Skip] {
+        for before in [&[][..], &[(at(second).as_str(), &b"old"[..])][..]] {
+            let (disk, _) = export_on_disk(false, before, &[(first, b"one"), (second, b"two")], conflict);
+            let kept = if conflict == Conflict::Skip && !before.is_empty() { b"old".to_vec() } else { b"two".to_vec() };
+            let mut want = vec![(at(first), b"one".to_vec()), (at(second), kept)];
+            want.sort();
+            assert_eq!(disk, want, "{conflict:?} {before:?}");
+        }
+    }
+}
+
+/// The same on the disk the tests run on: a composed and a decomposed `Café.jpg` exported twice with Overwrite keep
+/// both photos, in two files (APFS on macOS takes the names for one file: fails without the batch telling them
+/// apart; a Linux disk that tells them apart: passes either way).
+#[test]
+fn names_that_differ_only_in_unicode_form_keep_both_photos_on_the_real_disk() {
+    names_keep_both_photos_on_the_real_disk("unicode-form", "Caf\u{e9}.jpg", "Cafe\u{301}.jpg");
+}
+
+/// The same on the disk the tests run on, whichever kind it is (APFS on macOS doesn't tell case apart, most Linux
+/// file systems do): two exports of `Sunset.jpg` and `sunset.jpg` (or Greek `Φως.jpg` and `ΦΩΣ.jpg`, whose lower
+/// case differs in the final sigma, or the Kelvin sign and `k`, whose upper case differs) with Overwrite keep both
+/// photos, in two files.
+#[test]
+fn names_that_differ_only_in_case_keep_both_photos_on_the_real_disk() {
+    let folds = [("kelvin", "\u{212a}.jpg", "k.jpg"), ("theta", "\u{3f4}.jpg", "\u{3b8}.jpg"), ("sharp-s", "\u{1e9e}.jpg", "\u{df}.jpg")];
+    for (tag, first, second) in [("latin", "Sunset.jpg", "sunset.jpg"), ("greek", "Φως.jpg", "ΦΩΣ.jpg")].into_iter().chain(folds) {
+        names_keep_both_photos_on_the_real_disk(tag, first, second);
+    }
+}
+
+fn names_keep_both_photos_on_the_real_disk(tag: &str, first: &str, second: &str) {
+    let dir = std::env::temp_dir().join(format!("lc-export-case-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let guard = crate::originals::OriginalGuard::default();
+    let o = ExportOptions { conflict: Conflict::Overwrite, ..Default::default() };
+    let to = Destination { dir: dir.to_string_lossy().into_owned(), exact: None };
+    for round in 0..2 {
+        let mut write = crate::export::write_file;
+        let mut placer = Placer::new(&o, &to, &mut write, Disk::native(), false);
+        for (i, (name, bytes)) in [(first, b"one"), (second, b"two")].into_iter().enumerate() {
+            let e = Exported { file_name: name.into(), bytes: bytes.to_vec(), width: 1, height: 1, sidecars: Vec::new(), gpu_fallback: None };
+            placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.into(), None, None, &guard, Ok(e)).unwrap();
+        }
+        assert!(placer.out.iter().all(|f| f.get("path").is_some()), "round {round}: {:?}", placer.out);
+        drop(placer);
+        let mut on_disk: Vec<Vec<u8>> = std::fs::read_dir(&dir).unwrap().map(|f| std::fs::read(f.unwrap().path()).unwrap()).collect();
+        on_disk.sort();
+        assert_eq!(on_disk, vec![b"one".to_vec(), b"two".to_vec()], "{first} and {second}, round {round}: both photos, in two files");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

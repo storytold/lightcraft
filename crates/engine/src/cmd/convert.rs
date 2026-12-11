@@ -86,16 +86,26 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         match write_dng_for(s, path, packet) {
             Ok(out) => {
                 let file_name = Path::new(&out).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                // the DNG's length, not the raw's, is on record: a folder scan compares the file on disk with it
+                let dng_size = std::fs::metadata(&out).map(|m| m.len()).ok();
                 // virtual copies of this photo follow it to the DNG
+                let mut relinked = Vec::new();
                 for c in s.catalog.photos().filter(|c| c.copy_of == Some(id)) {
+                    relinked.push(c.id);
                     ops.push(Op::Relink {
                         id: c.id,
                         file_name: file_name.clone(),
                         source: Source::File { path: out.clone() },
                         format: Some("DNG".into()),
                     });
+                    ops.extend(dng_size.and_then(|n| size_op(c, n)));
                 }
                 ops.push(Op::Relink { id, file_name, source: Source::File { path: out.clone() }, format: Some("DNG".into()) });
+                ops.extend(dng_size.and_then(|n| size_op(&ph, n)));
+                relinked.push(id);
+                // the DNG is another file than the one a lens lookup remembered finding nothing in (the decode the
+                // lookup reads may differ): the photos pointed at it are looked up again
+                ops.extend(clear_lens_stamps(&s.catalog, relinked));
                 converted.push(json!({"id": id.0, "path": out, "original": path}));
             }
             Err(e) => skipped.push(json!([id.0, e])),
@@ -189,15 +199,77 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
         written.push(path.to_string());
         Ok(())
     };
-    let to = crate::export::Destination { dir, exact: None };
-    crate::export::export_batch(s, &[id], opts, &to, &mut write, &|path| Path::new(path).exists()).map_err(|e| bad(C, e))?;
+    let to = crate::export::Destination { dir: dir.clone(), exact: None };
+    crate::export::export_batch(s, &[id], opts, &to, &mut write, crate::export::Disk::native()).map_err(|e| bad(C, e))?;
     let ext = format!(".{}", opts.format.extension());
     let out = written.into_iter().find(|w| w.ends_with(&ext)).ok_or_else(|| bad(C, "nothing was written"))?;
     let r = s.execute("library.import", &json!({"paths": [out]}))?;
-    let new = r["imported"].get(0).and_then(Value::as_u64).ok_or_else(|| bad(C, "the edit copy could not be added"))?;
-    // stack: the edit on top of the original, expanded so both show
-    let _ = s.execute("stack.group", &json!({"ids": [new, id.0], "top": new, "collapsed": false}));
+    let Some(new) = r["imported"].get(0).and_then(Value::as_u64) else {
+        // the render is the same bytes as a copy the library already has (the last one was never changed): that copy
+        // is the one to open, and the file just written is an orphan nobody would ever see (#3617), unless import
+        // restored a trashed copy by relinking it to this very file
+        let existing = r["restored"]
+            .get(0)
+            .and_then(Value::as_u64)
+            .or_else(|| r["duplicates"].get(0).and_then(|d| d["existing"].as_u64()))
+            .and_then(|i| s.catalog.photo(lightcraft_catalog::PhotoId(i)))
+            .filter(|p| !p.deleted)
+            .and_then(|p| match &p.source {
+                // only a copy this command could have made (next to the original, named `<name>-Edit…`: same bytes
+                // alone don't make another photo this one's copy) and whose file is still there
+                Source::File { path } if is_edit_copy_name(&ph.file_name, &dir, path) && Path::new(path).is_file() => Some((p.id.0, path.clone())),
+                _ => None,
+            });
+        if existing.as_ref().is_none_or(|(_, path)| *path != out) {
+            let _ = std::fs::remove_file(&out);
+        }
+        return match existing {
+            Some((copy, path)) => {
+                // as for a new copy, it ends on top of the original's stack and the stack is open, so both show: a restored
+                // copy left its stack when it was deleted, and one still in it may be under the original or collapsed
+                let shown = s
+                    .catalog
+                    .stack_of(lightcraft_catalog::PhotoId(copy))
+                    .is_some_and(|st| st.photos.contains(&id) && st.top().0 == copy && !st.collapsed);
+                if !shown {
+                    stack_on_top(s, copy, id.0);
+                }
+                Ok(json!({"path": path, "id": copy, "original": id.0}))
+            }
+            None => Err(bad(C, "the edit copy could not be added")),
+        };
+    };
+    stack_on_top(s, new, id.0);
     Ok(json!({"path": out, "id": new, "original": id.0}))
+}
+
+/// Whether `copy` is where and as `edit_copy` names the copy of the photo called `original_name` in `dir`: in `dir`, with a
+/// file name that starts with the original's name and `-Edit` (a `-2` for a taken name follows it).
+fn is_edit_copy_name(original_name: &str, dir: &str, copy: &str) -> bool {
+    let same = |a: &str, b: &str| a.replace('\\', "/").trim_end_matches('/') == b.replace('\\', "/").trim_end_matches('/');
+    let copy = Path::new(copy);
+    let stem = Path::new(original_name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let copy_stem = copy.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    !stem.is_empty() && copy.parent().is_some_and(|p| same(&p.to_string_lossy(), dir)) && copy_stem.starts_with(&format!("{stem}-Edit"))
+}
+
+/// Stack an edit copy on top of its original, expanded so both show.
+fn stack_on_top(s: &mut Session, copy: u64, original: u64) {
+    let _ = s.execute("stack.group", &json!({"ids": [copy, original], "top": copy, "collapsed": false}));
+}
+
+/// The op that records `file_size` as `ph`'s file's length, everything else about its content kept, or `None` when it
+/// already is.
+fn size_op(ph: &lightcraft_catalog::Photo, file_size: u64) -> Option<Op> {
+    (ph.file_size != file_size).then(|| Op::SetContent {
+        id: ph.id,
+        width: ph.width,
+        height: ph.height,
+        file_size,
+        content_hash: ph.content_hash.clone(),
+        preview_only: ph.preview_only.clone(),
+        preview_checked: ph.preview_checked.clone(),
+    })
 }
 
 /// The op that brings a photo up to date with what its file is now (`info`, a fresh probe), or
@@ -206,7 +278,7 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
 /// preview-only photo this version hasn't checked yet: its stamp is refreshed so it isn't probed
 /// again (see [`lightcraft_catalog::Photo::preview_checked`]).
 pub(crate) fn content_op(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::Photo, info: crate::media::ProbeInfo) -> Option<Op> {
-    let preview_checked = lightcraft_catalog::preview_stamp(&info.preview_only);
+    let preview_checked = ph.preview_stamp(&info.preview_only);
     let same = info.content_hash == ph.content_hash
         && info.file_size == ph.file_size
         && (info.width, info.height) == (ph.width, ph.height)
@@ -233,12 +305,26 @@ fn fill_missing_meta(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::P
     if m.lens.is_empty() {
         m.lens = src.lens.clone();
     }
+    if m.make.is_empty() {
+        m.make = src.make.clone();
+    }
+    if m.lens_make.is_empty() {
+        m.lens_make = src.lens_make.clone();
+    }
     if m.shutter.is_empty() {
         m.shutter = src.shutter.clone();
+        m.exposure_time = src.exposure_time;
+    } else {
+        repair_legacy_shutter(&mut m, src);
     }
     m.focal_mm = m.focal_mm.or(src.focal_mm);
     m.aperture = m.aperture.or(src.aperture);
     m.iso = m.iso.or(src.iso);
+    m.flash = m.flash.or(src.flash);
+    m.exposure_bias = m.exposure_bias.or(src.exposure_bias);
+    if m.serial_number.is_empty() {
+        m.serial_number = src.serial_number.clone();
+    }
     m.gps = m.gps.or(src.gps);
     // the camera's focus point: photos imported before it was read get it here
     if m.focus.is_none() {
@@ -254,13 +340,33 @@ fn fill_missing_meta(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::P
     ops
 }
 
+/// Repair only the shutter data an old import wrote, keeping independently edited metadata.
+fn repair_legacy_shutter(m: &mut lightcraft_catalog::Meta, src: &lightcraft_catalog::Meta) -> bool {
+    if m.exposure_time.is_none()
+        && let Some(t) = src.exposure_time
+        && (m.shutter.trim() == src.shutter || legacy_shutter_text(t).is_some_and(|old| m.shutter.trim() == old))
+    {
+        m.shutter = src.shutter.clone();
+        m.exposure_time = Some(t);
+        true
+    } else {
+        false
+    }
+}
+
+/// The shutter text an import wrote before the exact exposure time was kept (#1619): whole seconds at
+/// one second and over, otherwise `1/n` with `n` rounded. Only for recognising such a text again.
+fn legacy_shutter_text(t: f64) -> Option<String> {
+    (t.is_finite() && t > 0.0).then(|| if t >= 1.0 { format!("{t:.0}") } else { format!("1/{:.0}", 1.0 / t) })
+}
+
 /// Ops that give a photo the lens data its file carries now (`info`, a fresh probe), or none when
 /// it already has them. A catalog from before the lens data was read at import has none, so such a
 /// photo's correction stayed off. When the photo gains lens data and its develop settings are still
 /// what import gave it, the lens correction is turned on as import would; an edited photo keeps
 /// its settings.
 pub(crate) fn lens_ops(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> Vec<Op> {
-    if info.embedded_lens == ph.embedded_lens {
+    if info.embedded_lens.as_ref() == ph.embedded_lens.as_deref() {
         return Vec::new();
     }
     let mut ops = vec![Op::SetEmbeddedLens { id, lens: info.embedded_lens.map(Box::new) }];
@@ -295,21 +401,106 @@ pub(crate) fn reload_ops(
     // camera fields the catalog lacks (e.g. a raw imported before its format was read) are filled in;
     // nothing already set is overwritten
     let meta_ops = fill_missing_meta(id, ph, info);
-    let mut mine: Vec<Op> =
-        content_op(id, ph, info.clone()).into_iter().chain(meta_ops).chain(lens_ops(id, ph, info)).chain(as_shot_wb_op(id, ph, info)).collect();
+    let content = content_op(id, ph, info.clone());
+    let lens = lens_ops(id, ph, info);
+    // A lens lookup remembered against the file as the catalog knew it then
+    // ([`lightcraft_catalog::Photo::lens_checked`]) says nothing once what it keyed on changes:
+    // the file's content, the embedded lens data this read brought, or the camera/lens/focal
+    // fields it filled in — the last two can arrive with the content unchanged (a catalog that
+    // predates the fields being read). The stamp goes in those cases and a later sweep reads
+    // the file again (this read may itself have run while no lens database was there to look
+    // the file up in).
+    // A refresh of only the app-version stamp (`preview_checked`, as an ORF gets after an update) is not a change of
+    // the file: [`file_changed`] leaves it out.
+    let lookup_meta_changed =
+        meta_ops.iter().any(|op| matches!(op, Op::SetMeta { meta, .. } if meta.camera != ph.meta.camera || meta.lens != ph.meta.lens || meta.focal_mm != ph.meta.focal_mm));
+    let lookup_changed = file_changed(ph, info) || !lens.is_empty() || lookup_meta_changed;
+    let stamp = (lookup_changed && !ph.lens_checked.is_empty()).then(|| Op::SetLensChecked { id, checked: String::new() });
+    let mut mine: Vec<Op> = content.into_iter().chain(meta_ops).chain(lens).chain(as_shot_wb_op(id, ph, info)).collect();
+    // clearing a stamp alone is not a change of the photo: it is not reloaded, only looked up again later
+    let has_changes = !mine.is_empty();
+    mine.extend(stamp);
     if !mine.is_empty() {
         ops.append(&mut mine);
-        changed.push(id);
-    }
-    // virtual copies share the file
-    for c in cat.photos().filter(|c| c.copy_of == Some(id)) {
-        let theirs: Vec<Op> =
-            content_op(c.id, c, info.clone()).into_iter().chain(lens_ops(c.id, c, info)).chain(as_shot_wb_op(c.id, c, info)).collect();
-        if !theirs.is_empty() {
-            ops.extend(theirs);
-            changed.push(c.id);
+        if has_changes {
+            changed.push(id);
         }
     }
+    // virtual copies share the file
+    let mut copy_changed_lookup = false;
+    for c in cat.photos().filter(|c| c.copy_of == Some(id)) {
+        let content = content_op(c.id, c, info.clone());
+        let lens = lens_ops(c.id, c, info);
+        // only a copy that refers to the file read shares its lookup; one relinked to a file of its own keeps its stamp
+        let copy_lookup = c.source == ph.source && (file_changed(c, info) || !lens.is_empty());
+        copy_changed_lookup |= copy_lookup;
+        // the metadata fill above changed what a lookup keys on for the shared file, so it
+        // stales a copy's stamp too, even when the copy's own content and lens ops are empty
+        let stamp = (((lookup_meta_changed && c.source == ph.source) || copy_lookup) && !c.lens_checked.is_empty())
+            .then(|| Op::SetLensChecked { id: c.id, checked: String::new() });
+        let mut meta = c.meta.clone();
+        // Copies share the source file but may have independently edited metadata. Repair only
+        // recognizable legacy shutter values, not every missing field on the copy.
+        let shutter_op = repair_legacy_shutter(&mut meta, &info.meta).then(|| Op::SetMeta { id: c.id, meta: Box::new(meta) });
+        let mut theirs: Vec<Op> = content.into_iter().chain(shutter_op).chain(lens).chain(as_shot_wb_op(c.id, c, info)).collect();
+        let has_changes = !theirs.is_empty();
+        theirs.extend(stamp);
+        if !theirs.is_empty() {
+            ops.extend(theirs);
+            if has_changes {
+                changed.push(c.id);
+            }
+        }
+    }
+    // The lookup keys on the file, not on the record, and the sweep resolves a copy to its original before it looks
+    // at the stamp: a read of any photo of the family that changed the lookup inputs stales the remembered miss of
+    // every other photo that refers to the same file (the original and its copies, not only the one read).
+    if lookup_changed || copy_changed_lookup {
+        for member in file_family(cat, id) {
+            let stale = cat.photo(member).is_some_and(|m| !m.lens_checked.is_empty());
+            if stale && !ops.iter().any(|op| matches!(op, Op::SetLensChecked { id, checked } if *id == member && checked.is_empty())) {
+                ops.push(Op::SetLensChecked { id: member, checked: String::new() });
+            }
+        }
+    }
+}
+
+/// Photo `id` and the photos of its virtual-copy family (its original when it is a copy, and that original's copies)
+/// that refer to the same file as `id` does now. A copy relinked to a file of its own, or an original whose copy
+/// was, is not in it: that is another file.
+pub(crate) fn file_family(cat: &lightcraft_catalog::Catalog, id: lightcraft_catalog::PhotoId) -> Vec<lightcraft_catalog::PhotoId> {
+    let Some(ph) = cat.photo(id) else { return Vec::new() };
+    let root = ph.copy_of.unwrap_or(id);
+    std::iter::once(id)
+        .chain(
+            std::iter::once(root)
+                .chain(cat.photos().filter(|c| c.copy_of == Some(root)).map(|c| c.id))
+                .filter(|m| *m != id && cat.photo(*m).is_some_and(|m| m.source == ph.source)),
+        )
+        .collect()
+}
+
+/// Whether a fresh probe of a photo's file (`info`) shows another file than the catalog has for `ph`, in what a
+/// lens lookup reads: its content, size, dimensions, or whether its raw data decodes. Unlike [`content_op`] it
+/// leaves out [`lightcraft_catalog::Photo::preview_checked`] and the wording of a preview-only reason: those follow
+/// the app version that read the file (an update rechecks ORFs and undecodable raws), not the file.
+pub(crate) fn file_changed(ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> bool {
+    info.content_hash != ph.content_hash
+        || info.file_size != ph.file_size
+        || (info.width, info.height) != (ph.width, ph.height)
+        || info.preview_only.is_some() != ph.preview_only.is_some()
+}
+
+/// The ops that drop the remembered lens miss ([`lightcraft_catalog::Photo::lens_checked`]) of each photo of `ids`
+/// and of the photos that refer to the same file ([`file_family`]), for a step that points them at a file not
+/// confirmed to have the same content. Each photo once; photos without a stamp get none.
+pub(crate) fn clear_lens_stamps(cat: &lightcraft_catalog::Catalog, ids: impl IntoIterator<Item = lightcraft_catalog::PhotoId>) -> Vec<Op> {
+    let mut seen = std::collections::HashSet::new();
+    ids.into_iter()
+        .flat_map(|id| file_family(cat, id))
+        .filter(|m| cat.photo(*m).is_some_and(|p| !p.lens_checked.is_empty()) && seen.insert(*m))
+        .map(|id| Op::SetLensChecked { id, checked: String::new() })
+        .collect()
 }
 
 /// Re-read photos whose files changed on disk (an external editor saved them): new size,
@@ -430,6 +621,78 @@ mod tests {
         assert!(fill_missing_meta(PhotoId(1), &ph, &info).is_empty());
     }
 
+    /// Reload from Disk repairs a shutter speed an older import rounded (0.4 s stored as `1/2`, with no
+    /// exact time): the photo takes the file's exact time and today's text. A shutter speed set by hand
+    /// that is not what an import wrote, and one that already has its exact time, are kept.
+    #[test]
+    fn reload_repairs_a_shutter_speed_an_older_import_rounded() {
+        let mut ph = Photo::new(PhotoId(1), Source::File { path: "/x.nef".into() }, "x.nef", "NEF", 6000, 4000, "2026-10-06T00:00:00");
+        ph.captured = Some("2026-10-04T08:16:11".into());
+        let mut info = crate::media::ProbeInfo { captured: ph.captured.clone(), ..Default::default() };
+        for (t, legacy, shown) in [(0.4, "1/2", "0.4"), (2.5, "2", "2.5"), (1.0 / 2.8, "1/3", "0.3571"), (1.0 / 250.0, "1/250", "1/250")] {
+            info.meta.exposure_time = Some(t);
+            info.meta.shutter = lightcraft_meta::format_exposure_time(t).unwrap();
+            ph.meta.shutter = legacy.into();
+            ph.meta.exposure_time = None;
+            let ops = fill_missing_meta(PhotoId(1), &ph, &info);
+            let Some(Op::SetMeta { meta, .. }) = ops.first() else { panic!("{t}: {ops:?}") };
+            assert_eq!((meta.shutter.as_str(), meta.exposure_time), (shown, Some(t)), "{t}");
+            assert_eq!(meta.shutter_seconds(), Some(t), "{t}");
+            // repaired → nothing more to do
+            ph.meta = (**meta).clone();
+            assert!(fill_missing_meta(PhotoId(1), &ph, &info).is_empty(), "{t}");
+        }
+        // typed by hand, not what any import wrote for this file
+        info.meta.exposure_time = Some(0.4);
+        info.meta.shutter = "0.4".into();
+        ph.meta.shutter = "1/8".into();
+        ph.meta.exposure_time = None;
+        assert!(fill_missing_meta(PhotoId(1), &ph, &info).is_empty(), "a hand-set shutter speed is kept");
+        // already has an exact time (the text was edited afterwards): kept
+        ph.meta.shutter = "1/2".into();
+        ph.meta.exposure_time = Some(0.4);
+        assert!(fill_missing_meta(PhotoId(1), &ph, &info).is_empty(), "a photo with an exact time is left alone");
+    }
+
+    #[test]
+    fn reload_repairs_legacy_shutter_on_copies_without_replacing_edits() {
+        let mut cat = lightcraft_catalog::Catalog::new();
+        let mut source = Photo::new(PhotoId(1), Source::File { path: "/x.nef".into() }, "x.nef", "NEF", 6000, 4000, "");
+        source.meta.shutter = "1/2".into();
+        cat.apply(Op::AddPhoto { photo: Box::new(source.clone()) }).unwrap();
+        for (id, text, exact) in [(2, "1/2", None), (3, "0.4", None), (4, "1/8", None), (5, "1/2", Some(0.4))] {
+            let mut copy = source.clone();
+            copy.id = PhotoId(id);
+            copy.copy_of = Some(source.id);
+            copy.meta.shutter = text.into();
+            copy.meta.exposure_time = exact;
+            copy.meta.title = "My copy".into();
+            cat.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
+        }
+        let mut info = crate::media::ProbeInfo::default();
+        info.meta.shutter = "0.4".into();
+        info.meta.exposure_time = Some(0.4);
+        info.meta.title = "File title".into();
+        let mut ops = Vec::new();
+        let mut changed = Vec::new();
+        reload_ops(&cat, source.id, &info, &mut ops, &mut changed);
+        for op in ops {
+            cat.apply(op).unwrap();
+        }
+        for id in [1, 2, 3] {
+            let m = &cat.photo(PhotoId(id)).unwrap().meta;
+            assert_eq!((m.shutter.as_str(), m.exposure_time), ("0.4", Some(0.4)));
+            assert_eq!(m.shutter_seconds(), Some(0.4));
+        }
+        for (id, text, exact) in [(4, "1/8", None), (5, "1/2", Some(0.4))] {
+            let m = &cat.photo(PhotoId(id)).unwrap().meta;
+            assert_eq!((m.shutter.as_str(), m.exposure_time), (text, exact));
+        }
+        for id in [2, 3, 4, 5] {
+            assert_eq!(cat.photo(PhotoId(id)).unwrap().meta.title, "My copy");
+        }
+    }
+
     /// Reload from Disk gives a photo imported before focus points were read its camera focus point,
     /// and never replaces one it has.
     #[test]
@@ -487,7 +750,7 @@ mod tests {
             c.apply(op).unwrap();
         }
         let after = c.photo(lightcraft_catalog::PhotoId(1)).unwrap();
-        assert_eq!(after.embedded_lens, Some(lens()));
+        assert_eq!(after.embedded_lens, Some(Box::new(lens())));
         assert!(!after.is_edited());
         assert_eq!(*after.develop, after.camera_defaults());
         assert!(lens_ops(after.id, after, &info).is_empty(), "nothing more to do the second time");
@@ -508,7 +771,7 @@ mod tests {
     #[test]
     fn reload_leaves_a_photo_whose_user_switched_the_correction_off_alone() {
         let mut ph = old_rw2();
-        ph.embedded_lens = Some(lens());
+        ph.embedded_lens = Some(Box::new(lens()));
         let mut d = ph.camera_defaults();
         d.optics.lens_profile = false;
         ph.develop = std::sync::Arc::new(d);
