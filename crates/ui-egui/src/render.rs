@@ -723,7 +723,7 @@ impl Renderer {
         if old.as_ptr() != Arc::as_ptr(photo) {
             return false;
         }
-        if self.thumb_failed_as_is(photo) {
+        if self.thumb_failed_as_is(photo, bucket) {
             return true;
         }
         let slot = Slot::Thumb(photo.id);
@@ -757,20 +757,33 @@ impl Renderer {
         !self.request_needed(slot, key, priority)
     }
 
-    /// Whether this photo's last thumbnail request failed and nothing has changed since: the same
-    /// photo (an edit makes another `Arc<Photo>`), no library change that retries it
-    /// ([`Self::follow_catalog`]), and nothing on its way. Such a failure stands at every size: the
-    /// file is missing or unreadable whatever the bucket. Without this, two callers at different
-    /// buckets (the grid and the filmstrip, the filmstrip and the loupe's look-ahead) each took
-    /// the other's remembered failure for a different job and asked again, replacing it: a missing
-    /// file failed and was logged once a frame for as long as the app was open.
-    pub fn thumb_failed_as_is(&self, photo: &Arc<lightcraft_catalog::Photo>) -> bool {
-        let Some(&(ref old, _, key, _, _)) = self.thumb_inputs.get(&photo.id) else { return false };
-        let slot = Slot::Thumb(photo.id);
-        old.as_ptr() == Arc::as_ptr(photo)
-            && !self.pending.contains_key(&slot)
-            && !self.pending.contains_key(&Slot::ThumbQuick(photo.id))
-            && self.failed.get(&slot).is_some_and(|f| f.0 == key && f.2 == self.catalog_rev && f.3 == photo.id)
+    /// Whether this photo's thumbnail failed and nothing has changed since, so asking at `bucket`
+    /// would fail too: the same photo (an edit makes another `Arc<Photo>`), no library change that
+    /// retries it ([`Self::follow_catalog`]), and nothing on its way. Without this, two callers at
+    /// different buckets (the grid and the filmstrip, the filmstrip and the loupe's look-ahead,
+    /// Compare and the filmstrip) each took the other's remembered failure for a different job and
+    /// asked again, replacing it: a missing file failed and was logged once a frame for as long as
+    /// the app was open.
+    ///
+    /// A rendered thumbnail's failure stands at every size: the file is missing or unreadable
+    /// whatever the bucket. An unedited raw's camera preview, its final thumbnail (nothing renders
+    /// behind it), is read at the edge asked for, so its failure stands only for that bucket and
+    /// larger ones: a smaller cell still asks for its own (a smaller preview can be there). An
+    /// online-only answer depends on which sizes were kept, so it stands only for its own bucket,
+    /// as before.
+    pub fn thumb_failed_as_is(&self, photo: &Arc<lightcraft_catalog::Photo>, bucket: usize) -> bool {
+        let id = photo.id;
+        if self.pending.contains_key(&Slot::Thumb(id)) || self.pending.contains_key(&Slot::ThumbQuick(id)) {
+            return false;
+        }
+        let same = |old: &std::sync::Weak<lightcraft_catalog::Photo>| old.as_ptr() == Arc::as_ptr(photo);
+        let stands = |slot: Slot, key: u64| {
+            self.failed.get(&slot).is_some_and(|f| f.0 == key && f.2 == self.catalog_rev && f.3 == id && f.1 != lightcraft_engine::media::ONLINE_ONLY)
+        };
+        let rendered = self.thumb_inputs.get(&id).is_some_and(|(old, _, key, _, _)| same(old) && stands(Slot::Thumb(id), *key));
+        let embedded =
+            self.embedded_thumbs.get(&id).is_some_and(|(old, size, key)| same(old) && *size <= bucket && stands(Slot::ThumbQuick(id), *key));
+        rendered || embedded
     }
 
     /// Remember the inputs of the thumbnail just requested (`quick`: through a stand-in).

@@ -215,12 +215,16 @@ fn request_tile_renders(app: &mut LightcraftApp, id: PhotoId, slot: Slot, want: 
 }
 
 /// Ask for the thumbnail a tile shows until its render is there.
-fn request_thumb(app: &mut LightcraftApp, id: PhotoId) {
+pub(crate) fn request_thumb(app: &mut LightcraftApp, id: PhotoId) {
+    let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
+    let bucket = lightcraft_engine::media::thumb_bucket(256);
     // (a thumbnail that failed at the filmstrip's size fails at this one too: asking would replace that failure)
-    if app.session.catalog.photo(id).is_some_and(|p| app.renderer.thumb_failed_as_is(p)) {
+    if app.renderer.thumb_failed_as_is(&photo, bucket) {
         return;
     }
     if let Some(job) = app.session.thumb_job(id, 256) {
+        // recorded as the grid records its own, so a failure here stands for the filmstrip too
+        app.renderer.remember_thumb(&photo, bucket, job.key, false, 30);
         app.renderer.request(Slot::Thumb(id), job, 30);
     }
 }

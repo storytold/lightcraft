@@ -449,6 +449,54 @@ fn a_failed_thumbnail_is_not_asked_again_at_another_size() {
     assert!(app.renderer.is_pending(Slot::Thumb(id)), "asked again once its photo changed");
 }
 
+/// Compare asks for its tiles' thumbnails at 256 px, outside `grid::request_thumb`, while the
+/// filmstrip under it asks at 512 px on a 2x display, first in the frame. Compare's request
+/// replaces the filmstrip's, so the failure that comes back is Compare's: it must stand for the
+/// filmstrip too, or the two ask again every frame.
+#[test]
+fn a_failed_thumbnail_in_compare_stands_for_the_filmstrip_that_asked_first() {
+    let (mut app, work, ctx) = fixture();
+    let id = PhotoId(1);
+    let mut asked = 0;
+    for _ in 0..30 {
+        crate::panels::grid::request_thumb(&mut app, id, 512, 8);
+        crate::panels::compare::request_thumb(&mut app, id);
+        let jobs = std::mem::take(&mut work.borrow_mut().jobs);
+        for (slot, job) in jobs {
+            asked += 1;
+            let mut result = job.run();
+            result.rendered = Err("No such file or directory (os error 2)".into());
+            finish(&mut app, &work, &ctx, slot, result);
+        }
+    }
+    assert!(app.renderer.thumb_failure(id).is_some(), "the tiles show the failure");
+    assert!(asked <= 4, "asked {asked} times in 30 frames");
+}
+
+/// An unedited raw's thumbnail is its camera preview alone (no render behind it), so a missing
+/// file fails in the quick slot. Asked at two sizes, the failure at the smaller one stands for the
+/// larger one; a smaller cell still asks for its own preview after a larger one failed
+/// (`missing_or_failed_larger_embedded_preview_does_not_cover_a_smaller_cell`).
+#[test]
+fn a_failed_camera_preview_is_not_asked_again_at_a_larger_size() {
+    let (mut app, _work, ctx) = raw_quick_fixture();
+    app.renderer.pool = JobPool::new(0);
+    app.session.media.preview_loader = Some(Arc::new(|_, _| None));
+    app.session.media.file_loader = Some(Arc::new(|_, _, _| Err("No such file or directory (os error 2)".into())));
+    let id = PhotoId(1);
+    let mut asked = 0;
+    for _ in 0..30 {
+        for size in [512, 256] {
+            crate::panels::grid::request_thumb(&mut app, id, size, 10);
+            asked += app.renderer.pool.run_inline(8);
+            app.renderer.poll(&ctx, &mut app.session);
+        }
+    }
+    assert!(app.renderer.failure(Slot::ThumbQuick(id)).is_some(), "the camera preview failed");
+    assert!(!app.renderer.is_pending(Slot::Thumb(id)), "no render of the raw behind it");
+    assert!(asked <= 2, "asked {asked} times in 30 frames");
+}
+
 /// A quick thumbnail that answered "online only" is asked for again when a library change touches its photo, not
 /// only the regular thumbnail slot; another photo's change leaves it.
 #[test]
