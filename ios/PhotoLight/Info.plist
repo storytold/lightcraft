@@ -14,6 +14,8 @@
     <string>com.augustgisler.photolight</string>
     <key>CFBundleName</key>
     <string>PhotoLight</string>
+    <key>CFBundleIconName</key>
+    <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
