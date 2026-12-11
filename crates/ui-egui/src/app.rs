@@ -142,6 +142,7 @@ impl LightcraftApp {
             next_widgets: vec![],
             next_widget_hits: vec![],
             gesture: None,
+            crop_owner: None,
             space_hand: None,
             brush_live: None,
             loupe_shown: None,
@@ -865,6 +866,7 @@ impl LightcraftApp {
         crate::shortcuts::hold_alt_digits(self, &ctx);
         self.ui_pass(&ctx);
         self.draw_window(ui);
+        crate::shortcuts::finish_deferred(self, &ctx);
         self.capture_ui_completion(&ctx);
     }
 }
