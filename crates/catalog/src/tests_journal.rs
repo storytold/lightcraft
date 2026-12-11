@@ -363,6 +363,60 @@ fn an_old_import_labelled_edit_replays_onto_existing_history() {
     assert_eq!(p.develop.light.exposure, 1.5);
 }
 
+/// An older version also let a caller label a photo's first edit Import, so its History can start with a step that
+/// looks like the Import step. A later Import-labelled edit back to those settings is still an edit and replays as one,
+/// whether the cursor had moved back or was at the newest step (#4203).
+#[test]
+fn an_old_import_labelled_edit_back_to_an_old_import_labelled_first_edit_replays() {
+    let m = MemStore::new();
+    let (mut j, mut c, _) = open(&m);
+    let moved = c.alloc_photo_id();
+    let newest = c.alloc_photo_id();
+    let exposure = |ev: f64| {
+        let mut d = DevelopSettings::default();
+        d.light.exposure = ev;
+        Arc::new(d)
+    };
+    let edit = |id: PhotoId, label: &str, ev: f64| {
+        let settings = exposure(ev);
+        Op::Batch {
+            ops: vec![
+                Op::SetDevelop { id, settings: settings.clone(), label: label.into(), edited: None },
+                Op::PushHistory { id, step: HistoryStep { label: label.into(), settings } },
+            ],
+        }
+    };
+    let add = |id: PhotoId| Op::AddPhoto { photo: Box::new(Photo::new(id, Source::Demo { scene: 1 }, "a", "JPEG", 1, 1, "t")) };
+    // what an older version logged; nothing here is applied live, so the reopen below replays all of it
+    j.append(&[
+        add(moved),
+        edit(moved, IMPORT_STEP, 0.5),
+        edit(moved, "Exposure", 1.0),
+        edit(moved, "Exposure", 0.5),
+        Op::SetHistoryCursor { id: moved, cursor: Some(1) },
+        edit(moved, IMPORT_STEP, 0.5),
+        add(newest),
+        edit(newest, IMPORT_STEP, 0.5),
+        edit(newest, "Exposure", 1.0),
+        edit(newest, IMPORT_STEP, 0.5),
+    ])
+    .unwrap();
+    drop(j);
+    let (_, c, _) = open(&m);
+    let steps = |id| {
+        let p = c.photo(id).unwrap();
+        (p.history.iter().map(|s| (s.label.clone(), s.settings.light.exposure)).collect::<Vec<_>>(), p.history_cursor)
+    };
+    let (moved_steps, moved_cursor) = steps(moved);
+    assert_eq!(moved_steps.len(), 3, "the edit replaces the step after the cursor: {moved_steps:?}");
+    assert_eq!(moved_steps.last(), Some(&(IMPORT_STEP.to_string(), 0.5)));
+    assert_eq!(moved_cursor, None, "the cursor is back at the newest step");
+    let (newest_steps, newest_cursor) = steps(newest);
+    assert_eq!(newest_steps.len(), 3, "the edit is listed after the others: {newest_steps:?}");
+    assert_eq!(newest_steps.last(), Some(&(IMPORT_STEP.to_string(), 0.5)));
+    assert_eq!(newest_cursor, None);
+}
+
 #[test]
 fn fs_store_roundtrip() {
     let dir = std::env::temp_dir().join(format!("lc-journal-{}", std::process::id()));

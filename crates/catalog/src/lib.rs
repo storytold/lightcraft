@@ -1101,11 +1101,15 @@ impl Catalog {
             Op::PushHistory { id, mut step } => {
                 let p = self.photo_mut(id)?;
                 // a batch naming one photo twice prepares both edits from the same empty History, so its second
-                // Import step repeats the first one, and would hold a state the photo no longer had: skip it. Any
-                // other step is kept, such as an edit an older version let a caller label Import, replayed from
-                // its journal onto a History that has no such Import step
+                // Import step repeats the first one, and would hold a state the photo no longer had: skip it. That
+                // happens right after the batch's first edit, so the cursor is at the newest step, and the photo has
+                // moved on from the Import step unless the edit changed nothing, when the newest step holds it too.
+                // Any other step is kept, such as an edit an older version let a caller label Import, replayed from
+                // its journal: its step always holds the settings it has just set
                 let repeats_import = step.label == IMPORT_STEP
-                    && p.history.first().is_some_and(|first| first.label == IMPORT_STEP && *first.settings == *step.settings);
+                    && p.history_cursor.is_none()
+                    && p.history.first().is_some_and(|first| first.label == IMPORT_STEP && *first.settings == *step.settings)
+                    && (*p.develop != *step.settings || p.history.last().is_some_and(|last| *last.settings == *step.settings));
                 if repeats_import {
                     return Ok(Op::SetHistory { id, history: p.history.clone() });
                 }
