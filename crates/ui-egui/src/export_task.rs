@@ -27,6 +27,9 @@ pub struct ExportTask {
     rx: Receiver<Result<(Vec<Value>, Option<Value>, bool), String>>,
     /// The export's row in the activity stack (`activity.cancel` sets `cancel`).
     guard: TaskGuard,
+    /// Why the files' folder isn't what the settings suggest (English, the translation key): `{album}` in the
+    /// subfolder came out empty ([`lightcraft_engine::export::subfolder_album_warning`]). Said when the batch ends.
+    warning: Option<String>,
 }
 
 impl ExportTask {
@@ -38,8 +41,15 @@ impl ExportTask {
 }
 
 /// Start exporting `items` in the background, then do `after` with the files written (Add to Apple
-/// Photos). Errors per photo are collected, not fatal.
-pub fn start(app: &mut LightcraftApp, items: Vec<PreparedExport>, opts: ExportOptions, to: Destination, after: AfterExport) -> Result<Value, String> {
+/// Photos). Errors per photo are collected, not fatal. `warning` is added to what the finished export says.
+pub fn start(
+    app: &mut LightcraftApp,
+    items: Vec<PreparedExport>,
+    opts: ExportOptions,
+    to: Destination,
+    after: AfterExport,
+    warning: Option<String>,
+) -> Result<Value, String> {
     if app.export.is_some() {
         return Err("an export is already running".into());
     }
@@ -56,7 +66,7 @@ pub fn start(app: &mut LightcraftApp, items: Vec<PreparedExport>, opts: ExportOp
     let adding = crate::i18n::tr("Adding to Apple Photos…").to_string();
     let work = move || {
         let mut w = |path: &str, bytes: &[u8]| write(path, bytes);
-        let r = run_batch(items, &opts, &to, &mut w, &|path| std::path::Path::new(path).exists(), false, &mut |done, name| {
+        let r = run_batch(items, &opts, &to, &mut w, lightcraft_engine::export::Disk::native(), false, &mut |done, name| {
             if let Ok(mut g) = p.lock() {
                 *g = (done, name.to_string());
             }
@@ -81,7 +91,7 @@ pub fn start(app: &mut LightcraftApp, items: Vec<PreparedExport>, opts: ExportOp
     std::thread::Builder::new().name("export".into()).spawn(work).map_err(|e| e.to_string())?;
     #[cfg(target_arch = "wasm32")]
     work();
-    app.export = Some(ExportTask { total, progress, cancel, rx, guard });
+    app.export = Some(ExportTask { total, progress, cancel, rx, guard, warning });
     Ok(json!({"background": true, "total": total}))
 }
 
@@ -128,7 +138,7 @@ pub fn start_contact_sheet(app: &mut LightcraftApp, params: &Value) -> Result<Va
     work();
     let row = app.session.activity.start("export", "Exporting contact sheet", Cancel::Flag(cancel.clone()));
     row.progress(0, total as u64);
-    app.export = Some(ExportTask { total, progress, cancel, rx, guard: row });
+    app.export = Some(ExportTask { total, progress, cancel, rx, guard: row, warning: None });
     Ok(json!({"background": true, "total": total}))
 }
 
@@ -181,7 +191,7 @@ pub fn start_print(app: &mut LightcraftApp, params: &Value) -> Result<Value, Str
     work();
     let row = app.session.activity.start("export", "Printing to PDF", Cancel::Flag(cancel.clone()));
     row.progress(0, total as u64);
-    app.export = Some(ExportTask { total, progress, cancel, rx, guard: row });
+    app.export = Some(ExportTask { total, progress, cancel, rx, guard: row, warning: None });
     Ok(json!({"background": true, "total": total}))
 }
 
@@ -232,6 +242,35 @@ pub fn poll_photos(app: &mut LightcraftApp, ctx: &egui::Context) {
 #[cfg(target_arch = "wasm32")]
 pub fn poll_photos(_: &mut LightcraftApp, _: &egui::Context) {}
 
+/// What a finished export says: how many files were written, skipped or failed, and the Apple Photos note.
+fn export_summary(files: &[Value], photos: Option<&Value>, total: usize, cancelled: bool) -> String {
+    let sheet = files.first().filter(|f| f["contactSheet"] == true);
+    let ok = files.iter().filter(|f| f.get("path").is_some()).count();
+    let failed: Vec<&Value> = files.iter().filter(|f| f.get("error").is_some()).collect();
+    let skipped = files.iter().filter(|f| f.get("skipped").is_some()).count();
+    let mut m = crate::i18n::tr_format!("Exported {ok} of {total} photo{}", if total == 1 { "" } else { "s" }, ok = ok, total = total);
+    if let Some(sheet) = sheet {
+        m = format!("Exported contact sheet: {} photos, {} pages", sheet["photos"], sheet["pages"]);
+    }
+    if let Some(pdf) = files.first().filter(|f| f["print"] == true) {
+        m = format!("Printed to PDF: {} photos, {} pages", pdf["photos"], pdf["pages"]);
+    }
+    if skipped > 0 {
+        m += &crate::i18n::tr_format!(" · {skipped} skipped (file exists)", skipped = skipped);
+    }
+    if let Some(first) = failed.first() {
+        m += &crate::i18n::tr_format!(" · {} failed: {}", failed.len(), first["error"].as_str().unwrap_or("error"));
+    }
+    if cancelled {
+        m += " · cancelled";
+    }
+    if let Some(photos) = photos {
+        m += " · ";
+        m += &apple_photos_note(photos);
+    }
+    m
+}
+
 /// Per frame: keep the activity row up to date; when the batch finishes, report it.
 pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     let Some(task) = &app.export else { return };
@@ -239,42 +278,27 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         Ok(r) => {
             let cancelled = matches!(&r, Ok((_, _, true)));
             let total = task.total;
+            let warning = task.warning.clone();
             app.export = None;
-            // Photos refused (permission, not installed…): leave the way out on screen longer
+            // Photos refused (permission, not installed…), or the files not where the subfolder suggests: leave
+            // it on screen longer
             let photos_failed = matches!(&r, Ok((_, Some(p), _)) if p.get("error").is_some());
+            let warned = r.is_ok() && warning.is_some();
             let msg = match r {
                 Ok((files, photos, _)) => {
-                    let sheet = files.first().filter(|f| f["contactSheet"] == true);
-                    let ok = files.iter().filter(|f| f.get("path").is_some()).count();
-                    let failed: Vec<&Value> = files.iter().filter(|f| f.get("error").is_some()).collect();
-                    let skipped = files.iter().filter(|f| f.get("skipped").is_some()).count();
-                    let mut m =
-                        crate::i18n::tr_format!("Exported {ok} of {total} photo{}", if total == 1 { "" } else { "s" }, ok = ok, total = total);
-                    if let Some(sheet) = sheet {
-                        m = format!("Exported contact sheet: {} photos, {} pages", sheet["photos"], sheet["pages"]);
-                    }
-                    if let Some(pdf) = files.first().filter(|f| f["print"] == true) {
-                        m = format!("Printed to PDF: {} photos, {} pages", pdf["photos"], pdf["pages"]);
-                    }
-                    if skipped > 0 {
-                        m += &crate::i18n::tr_format!(" · {skipped} skipped (file exists)", skipped = skipped);
-                    }
-                    if let Some(first) = failed.first() {
-                        m += &crate::i18n::tr_format!(" · {} failed: {}", failed.len(), first["error"].as_str().unwrap_or("error"));
-                    }
-                    if cancelled {
-                        m += " · cancelled";
-                    }
-                    if let Some(photos) = &photos {
+                    let mut m = export_summary(&files, photos.as_ref(), total, cancelled);
+                    let mut last = json!({"files": files, "cancelled": cancelled, "applePhotos": photos});
+                    if let Some(w) = &warning {
                         m += " · ";
-                        m += &apple_photos_note(photos);
+                        m += crate::i18n::tr(w);
+                        last["warning"] = json!(w);
                     }
-                    app.last_export_result = Some(json!({"files": files, "cancelled": cancelled, "applePhotos": photos}));
+                    app.last_export_result = Some(last);
                     m
                 }
                 Err(e) => e,
             };
-            if photos_failed {
+            if photos_failed || warned {
                 app.toast_for(ctx, msg, 15.0);
             } else {
                 app.toast(ctx, msg);
@@ -401,6 +425,105 @@ mod contact_sheet_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `{album}` in the subfolder with no album shown: the Export dialog's background export, Export with Previous and
+    /// Export with Preset each say so when they finish, and the results keep the `warning`. Nothing is written: the
+    /// writer only records the paths.
+    #[test]
+    fn background_exports_say_when_the_album_subfolder_is_empty() {
+        use std::time::{Duration, Instant};
+        let written = Arc::new(Mutex::new(Vec::<String>::new()));
+        let paths = written.clone();
+        let services = crate::Services {
+            write_shared: Some(Arc::new(move |path: &str, _: &[u8]| {
+                paths.lock().unwrap().push(path.to_string());
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        // one small procedural photo: a full-size demo makes the wait depend on unrelated renders
+        let demo = lightcraft_engine::Session::with_demo();
+        let id = demo.active().unwrap();
+        let mut photo = (**demo.catalog.photo(id).unwrap()).clone();
+        (photo.width, photo.height) = (96, 64);
+        let mut session = lightcraft_engine::Session::new();
+        session.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        session.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
+        let mut app = LightcraftApp::new(session, services);
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("lc-album-warning-{}", std::process::id()));
+        let finish = |app: &mut LightcraftApp| {
+            // a hang guard, not a speed check
+            let deadline = Instant::now() + Duration::from_secs(300);
+            while app.export.is_some() {
+                poll(app, &ctx);
+                assert!(Instant::now() < deadline, "export did not finish");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+            (app.last_export_result.take().unwrap_or_else(|| panic!("export failed: {toast}")), toast)
+        };
+
+        // the Export dialog's way
+        let p = json!({"dir": dir.to_string_lossy(), "subfolder": "{album}", "longEdge": 32, "format": "png", "background": true});
+        let r = app.run("app.export", p).unwrap();
+        let warning = r["warning"].as_str().expect("the started export says it").to_string();
+        let (last, toast) = finish(&mut app);
+        assert_eq!(last["warning"].as_str(), Some(warning.as_str()), "{last}");
+        assert!(toast.contains(&warning), "{toast}");
+        let first = written.lock().unwrap()[0].clone();
+        assert_eq!(std::path::Path::new(&first).parent(), Some(dir.as_path()), "the export path is unchanged");
+
+        // Export with Previous
+        app.run("app.exportPrevious", json!({})).unwrap();
+        let (last, toast) = finish(&mut app);
+        assert_eq!(last["warning"].as_str(), Some(warning.as_str()), "{last}");
+        assert!(toast.contains(&warning), "{toast}");
+
+        // Export with Preset (as the File menu runs it)
+        let preset = json!({"subfolder": "{album}", "longEdge": 32, "format": "png"});
+        app.session.execute("export.savePreset", &json!({"name": "Album folders", "params": preset})).unwrap();
+        app.run("app.export", json!({"preset": "Album folders", "background": true})).unwrap();
+        let (last, toast) = finish(&mut app);
+        assert_eq!(last["warning"].as_str(), Some(warning.as_str()), "{last}");
+        assert!(toast.contains(&warning), "{toast}");
+    }
+
+    /// Without a background writer (the web) Export with Preset runs here, and what it says afterwards keeps the
+    /// `{album}` warning. Nothing is written: the writer only records the paths.
+    #[test]
+    fn a_foreground_preset_export_still_says_the_album_subfolder_is_empty() {
+        let written = Arc::new(Mutex::new(Vec::<String>::new()));
+        let paths = written.clone();
+        let services = crate::Services {
+            write: Some(Box::new(move |path: &str, _: &[u8]| {
+                paths.lock().unwrap().push(path.to_string());
+                Ok(())
+            })),
+            write_shared: None,
+            ..Default::default()
+        };
+        let demo = lightcraft_engine::Session::with_demo();
+        let id = demo.active().unwrap();
+        let mut photo = (**demo.catalog.photo(id).unwrap()).clone();
+        (photo.width, photo.height) = (96, 64);
+        let mut session = lightcraft_engine::Session::new();
+        session.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        session.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
+        let mut app = LightcraftApp::new(session, services);
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("lc-album-warning-here-{}", std::process::id()));
+        let preset = json!({"subfolder": "{album}", "longEdge": 32, "format": "png"});
+        app.session.execute("export.savePreset", &json!({"name": "Album folders", "params": preset})).unwrap();
+
+        let r = app.run("app.export", json!({"preset": "Album folders", "dir": dir.to_string_lossy(), "background": true})).unwrap();
+        assert!(r.get("background").is_none(), "ran here: {r}");
+        let warning = r["warning"].as_str().expect("the export says it").to_string();
+        crate::panels::grid::preset_export_done(&mut app, &ctx, Ok(r));
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.contains(crate::i18n::tr(&warning)), "{toast}");
+        assert_eq!(written.lock().unwrap().len(), 1);
+    }
 
     /// The toast's Apple Photos part (issue #236): the count and album, a partial import's
     /// warning, an error with what to do, a cancelled export.

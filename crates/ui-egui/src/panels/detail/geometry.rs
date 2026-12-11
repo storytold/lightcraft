@@ -1,27 +1,74 @@
 #[cfg(test)]
 use super::info::label_badge_rect;
-use super::*;
+use super::{Affine, Frame, LightcraftApp, PhotoId, Point, Pos2, Rect, Zoom, json, pos2, vec2};
 
 /// Screen ↔ normalized-image mapping for the displayed frame.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct CanvasMap {
     pub(super) rect: Rect,
     to_norm: Affine,
     from_norm: Affine,
     k: f32,
+    /// The frame's lens / perspective warp (with the oriented size it works in), when it moves
+    /// pixels: a mask on the photo (`Mask::on_photo`) has its coordinates before it.
+    warp: Option<std::sync::Arc<(lightcraft_pipeline::optics::Warp, f64, f64)>>,
+    /// Whether `norm` / `screen` speak a mask's coordinates on the photo ([`CanvasMap::for_mask`]).
+    on_photo: bool,
 }
 
 impl CanvasMap {
-    pub(super) fn new(frame: &Frame, rect: Rect) -> CanvasMap {
+    pub(crate) fn new(frame: &Frame, rect: Rect) -> CanvasMap {
         let k = 8.0f32;
         let (w, h) = ((rect.width() * k).round().max(1.0) as usize, (rect.height() * k).round().max(1.0) as usize);
         let to_norm = frame.out_to_norm(w, h);
-        CanvasMap { rect, to_norm, from_norm: to_norm.inverse().unwrap_or(Affine::IDENTITY), k }
+        let warp = frame.warp.as_ref().filter(|w| w.moves_pixels()).map(|w| std::sync::Arc::new((w.clone(), frame.ow, frame.oh)));
+        CanvasMap { rect, to_norm, from_norm: to_norm.inverse().unwrap_or(Affine::IDENTITY), k, warp, on_photo: false }
+    }
+    /// The mapping for a mask's coordinates: on the photo before lens corrections, Upright and
+    /// Transform (`on_photo`, every mask made now), or an old mask's on the corrected frame.
+    pub(crate) fn for_mask(&self, on_photo: bool) -> CanvasMap {
+        CanvasMap { on_photo, ..self.clone() }
+    }
+    /// Whether `norm` / `screen` go through a lens or perspective warp (a mask's coordinates on a
+    /// warped photo).
+    pub(crate) fn warped(&self) -> bool {
+        self.on_photo && self.warp.is_some()
+    }
+    /// [`Self::for_mask`] for the mask `id` of `d` (none, or a new mask: on the photo).
+    pub(crate) fn for_mask_id(&self, d: &lightcraft_develop::DevelopSettings, id: Option<u32>) -> CanvasMap {
+        self.for_mask(id.and_then(|id| d.masks.iter().find(|m| m.id == id)).is_none_or(|m| m.on_photo))
+    }
+    /// The point of the photo itself under `p`: on the oriented photo before lens and
+    /// perspective correction, where a picker that samples the photo's own pixels looks.
+    /// [`Self::norm`] gives the point of the corrected frame, which is another pixel of the photo
+    /// wherever the warp moves pixels.
+    pub(crate) fn photo_point(&self, p: Pos2) -> Point {
+        self.for_mask(true).norm(p)
     }
     pub fn norm(&self, p: Pos2) -> Point {
-        self.to_norm.apply(Point::new(((p.x - self.rect.left()) * self.k) as f64, ((p.y - self.rect.top()) * self.k) as f64))
+        let n = self.to_norm.apply(Point::new(((p.x - self.rect.left()) * self.k) as f64, ((p.y - self.rect.top()) * self.k) as f64));
+        match self.warp.as_deref().filter(|_| self.on_photo) {
+            Some((w, ow, oh)) => {
+                let s = w.to_source(Point::new(n.x * ow, n.y * oh), 1);
+                Point::new(s.x / ow, s.y / oh)
+            }
+            None => n,
+        }
     }
     pub fn screen(&self, n: Point) -> Pos2 {
+        self.try_screen(n).unwrap_or_else(|| self.place(n))
+    }
+    /// [`Self::screen`], or `None` where the warp can't be undone at `n` (a point a strong
+    /// warp folds away), for drawing that must not join such a point to its neighbours.
+    pub(crate) fn try_screen(&self, n: Point) -> Option<Pos2> {
+        let n = match self.warp.as_deref().filter(|_| self.on_photo) {
+            Some((w, ow, oh)) => w.from_source(Point::new(n.x * ow, n.y * oh)).map(|t| Point::new(t.x / ow, t.y / oh))?,
+            None => n,
+        };
+        Some(self.place(n))
+    }
+    /// A point on the displayed frame (normalized) on screen.
+    fn place(&self, n: Point) -> Pos2 {
         let q = self.from_norm.apply(n);
         pos2(self.rect.left() + q.x as f32 / self.k, self.rect.top() + q.y as f32 / self.k)
     }
@@ -174,7 +221,7 @@ pub(crate) fn navigate_gesture(app: &mut LightcraftApp, ui: &mut egui::Ui, resp:
     let mut zoom = app.ui.zoom;
     let size = if factor != 1.0 {
         // Start at the displayed scale (including Fit/Fill and an interrupted click animation).
-        let pct = (img.width() * ppp * 100.0 / native[0].max(1) as f32 * factor).clamp(fit_pct.min(800.0), 800.0);
+        let pct = (img.width() * ppp * 100.0 / native[0].max(1) as f32 * factor).clamp(fit_pct.min(crate::state::MAX_ZOOM), crate::state::MAX_ZOOM);
         zoom = if pct <= fit_pct { Zoom::Fit } else { Zoom::Percent(pct) };
         fit_rect(area, aspect, zoom, native, ppp, (0.5, 0.5)).size()
     } else {
@@ -208,12 +255,18 @@ pub(crate) fn output_px(frame: &Frame) -> [usize; 2] {
     [px(w), px(h)]
 }
 
+/// Render dimensions at a rounded long edge, preserving the frame's aspect to rounding.
+pub(crate) fn render_size(edge: usize, aspect: f32) -> (usize, usize) {
+    let short = |a: f32| ((edge as f32 / a).round() as usize).max(1);
+    if aspect >= 1.0 { (edge, short(aspect)) } else { (short(1.0 / aspect), edge) }
+}
+
 /// The camera's focus point of `photo` in the displayed frame (its crop, rotation and flips), as the
 /// normalized box over the drawn image: `None` when the photo has none or it is cropped away.
 pub(crate) fn focus_box(photo: &lightcraft_catalog::Photo) -> Option<lightcraft_geom::Rect> {
     let f = photo.meta.focus.as_ref()?;
     let d = &photo.develop;
-    let frame = Frame::with_lens(photo.width.max(1) as usize, photo.height.max(1) as usize, d, true, photo.embedded_lens.as_ref());
+    let frame = Frame::with_lens(photo.width.max(1) as usize, photo.height.max(1) as usize, d, true, photo.embedded_lens.as_deref());
     let [w, h] = output_px(&frame);
     let to_out = frame.out_to_norm(w, h).inverse()?;
     // stored on the upright photo: the user's Rotate / Flip on top, then the crop
@@ -246,7 +299,7 @@ pub(crate) fn focus_pan(app: &LightcraftApp, id: PhotoId) -> Option<(f32, f32)> 
 
 /// Ease the loupe rect toward `target` while a click-zoom animation runs; otherwise follow it exactly.
 pub(super) fn animated_rect(ctx: &egui::Context, anim: &mut bool, target: Rect) -> Rect {
-    let t = if *anim { 0.22 } else { 0.0 };
+    let t = if *anim { crate::motion::zoom_tween_seconds(ctx) } else { 0.0 };
     let id = egui::Id::unique("loupe_anim");
     let v = |k: &str, x: f32| ctx.animate_value_with_time(id.with(k), x, t);
     let (c, s) = (target.center(), target.size());
@@ -296,7 +349,7 @@ mod preview_geometry_tests {
     fn before_label_badge_keeps_clear_of_the_filter_pill_and_the_right_edge() {
         let text = vec2(40.0, 14.0);
         let pane = Rect::from_min_size(pos2(100.0, 50.0), vec2(800.0, 600.0));
-        let inset = super::FILTER_PILL_INSET + super::FILTER_PILL_HEIGHT;
+        let inset = crate::panels::detail::FILTER_PILL_INSET + crate::panels::detail::FILTER_PILL_HEIGHT;
         let past = label_badge_rect(Rect::from_min_size(pos2(-900.0, -700.0), vec2(3000.0, 2000.0)), pane, text, inset);
         assert_eq!(past.min, pos2(108.0, 50.0 + inset + 8.0));
         let under = label_badge_rect(Rect::from_min_size(pos2(200.0, 60.0), vec2(400.0, 300.0)), pane, text, inset);
@@ -381,5 +434,204 @@ mod snap_tests {
         assert_eq!(other, r);
         let bad = snap_fit_rect(r, [1088, 720], f32::NAN);
         assert_eq!((bad.width(), bad.height()), (1088.0, 720.0));
+    }
+}
+
+#[cfg(test)]
+mod mask_map_tests {
+    use super::*;
+    use lightcraft_develop::DevelopSettings;
+
+    fn close(a: Point, b: Point) -> bool {
+        (a.x - b.x).abs() < 1e-4 && (a.y - b.y).abs() < 1e-4
+    }
+
+    /// Under a perspective warp, a mask's on-screen place goes into its coordinates on the photo
+    /// (`Mask::on_photo`) and back: the point clicked is the point the render puts the mask on, and
+    /// its handle draws where it was clicked.
+    #[test]
+    fn a_mask_drawn_on_a_warped_photo_lands_on_the_content_under_the_pointer() {
+        let mut d = DevelopSettings::default();
+        d.geometry.vertical = 30.0;
+        d.geometry.rotate = 5.0;
+        let frame = Frame::new(400, 300, &d, true);
+        let m = CanvasMap::new(&frame, Rect::from_min_size(pos2(100.0, 50.0), vec2(400.0, 300.0)));
+        let q = pos2(220.0, 140.0);
+        let on = m.for_mask(true).norm(q);
+        let plain = m.for_mask(false).norm(q);
+        assert!(!close(on, plain), "the warp moves the photo under the frame: {on:?} {plain:?}");
+        // the render maps the mask's coordinates through the warp to the same frame point
+        assert!(close(frame.for_mask(true).mask_to_norm(on), plain));
+        assert!((m.for_mask(true).screen(on) - q).length() < 0.01, "and its handle draws there");
+        // a new mask (no id) and a mask of today are on the photo; an old one isn't
+        let mut d = d.clone();
+        d.masks.push(lightcraft_develop::Mask { id: 7, on_photo: false, ..Default::default() });
+        assert!(close(m.for_mask_id(&d, None).norm(q), on));
+        assert!(close(m.for_mask_id(&d, Some(7)).norm(q), plain));
+    }
+
+    /// A linear gradient's guides on a warped photo follow its bands through the warp: every
+    /// point drawn is on the band through the gradient's start or end (review of #3550).
+    #[test]
+    fn a_linear_gradients_guides_follow_the_warp() {
+        let mut d = DevelopSettings::default();
+        d.geometry.vertical = 35.0;
+        d.optics.distortion = 50.0;
+        let frame = Frame::new(400, 300, &d, true);
+        let m = CanvasMap::new(&frame, Rect::from_min_size(pos2(100.0, 50.0), vec2(400.0, 300.0))).for_mask(true);
+        assert!(m.warped());
+        let (start, end) = (Point::new(0.3, 0.3), Point::new(0.5, 0.6));
+        // (long-edge units: the frame is 400 × 300)
+        let (sx, sy) = (1.0, 0.75);
+        let dd = ((end.x - start.x) * sx, (end.y - start.y) * sy);
+        let t = |q: Point| ((q.x - start.x) * sx * dd.0 + (q.y - start.y) * sy * dd.1) / (dd.0 * dd.0 + dd.1 * dd.1);
+        for (at, want) in [(start, 0.0), (end, 1.0)] {
+            let guide: Vec<Pos2> = super::super::masks::linear_guide(&m, start, end, at).concat();
+            assert!(guide.len() > 2, "drawn in steps");
+            let inside: Vec<&Pos2> = guide.iter().filter(|g| m.rect.expand(-2.0).contains(**g)).collect();
+            assert!(inside.len() > 2, "the guide crosses the canvas: {}", inside.len());
+            for g in inside {
+                let got = t(m.norm(*g));
+                assert!((got - want).abs() < 1e-3, "{g:?}: band {got}, want {want}");
+            }
+        }
+    }
+
+    /// A guide is cut where a sample can't go through the warp, so no line joins a warped point
+    /// to an unwarped one (review of #3550).
+    #[test]
+    fn a_guide_breaks_where_the_warp_cant_be_undone() {
+        let (a, b, c) = (pos2(1.0, 1.0), pos2(2.0, 2.0), pos2(3.0, 3.0));
+        let runs = super::super::masks::runs([Some(a), Some(b), None, Some(c), None, None, Some(a), Some(b)]);
+        assert_eq!(runs, vec![vec![a, b], vec![a, b]], "single points are dropped, the rest split");
+        assert!(super::super::masks::runs([None, Some(a), None]).is_empty());
+        // a chord far longer than the usual step (across a fold) cuts the run too
+        let line: Vec<Pos2> = (0..10).map(|i| pos2(i as f32, 0.0)).chain((0..10).map(|i| pos2(200.0 + i as f32, 0.0))).collect();
+        let cut = super::super::masks::split_jumps(vec![line]);
+        assert_eq!(cut.len(), 2, "{cut:?}");
+        assert!(cut.iter().all(|r| r.len() == 10));
+    }
+
+    /// A guide through an end far off the photo still crosses the canvas (review of #3550).
+    #[test]
+    fn a_guide_through_an_end_off_the_photo_still_crosses_it() {
+        let mut d = DevelopSettings::default();
+        d.geometry.vertical = 35.0;
+        d.optics.distortion = 50.0;
+        let frame = Frame::new(400, 300, &d, true);
+        let m = CanvasMap::new(&frame, Rect::from_min_size(pos2(100.0, 50.0), vec2(400.0, 300.0))).for_mask(true);
+        // a gradient drawn off the photo's right side (start and end both there): its guides are
+        // horizontal and cross the photo from 2.5 photo widths away
+        let (start, end) = (Point::new(3.5, 0.4), Point::new(3.5, 0.6));
+        for at in [start, end] {
+            let guide: Vec<Pos2> = super::super::masks::linear_guide(&m, start, end, at).concat();
+            assert!(guide.iter().filter(|g| m.rect.expand(-2.0).contains(**g)).count() > 2, "{at:?}: the guide crosses the canvas");
+        }
+    }
+
+    /// A radial gradient that reaches past a strongly warped photo draws no stray lines over it:
+    /// `screen` falls back to the unwarped point where the warp can't be undone, and an outline
+    /// joined through those points crossed the canvas with long straight lines (#5144). Every point
+    /// drawn is on the ellipse, and a radial on the photo is still drawn whole.
+    #[test]
+    fn a_radial_gradients_outline_on_a_warped_photo_has_no_stray_lines() {
+        let mut d = DevelopSettings::default();
+        d.geometry.vertical = 35.0;
+        d.optics.distortion = 50.0;
+        let frame = Frame::new(400, 300, &d, true);
+        let m = CanvasMap::new(&frame, Rect::from_min_size(pos2(100.0, 50.0), vec2(400.0, 300.0))).for_mask(true);
+        assert!(m.warped());
+        let l = super::super::masks::frame_long_norm(&m);
+        let diag = m.rect.size().length();
+        // a step of the outline that is drawn over the canvas and is long: a stray line there (far
+        // off the photo the warp stretches the ellipse, so its steps out there are long anyway)
+        let stray = |a: Pos2, b: Pos2| a.distance(b) >= diag / 4.0 && (0..=16).any(|i| m.rect.contains(a.lerp(b, i as f32 / 16.0)));
+        // (center, rx, ry, angle in degrees): one on the photo, then large ones and one off to a
+        // side, whose samples fall far off the photo where the warp can't be undone
+        let radials = [
+            (Point::new(0.5, 0.5), 0.3, 0.25, 30.0),
+            (Point::new(0.5, 0.5), 1.2, 1.2, 0.0),
+            (Point::new(0.5, 0.5), 2.0, 1.5, 20.0),
+            (Point::new(1.2, 0.5), 1.5, 1.0, 0.0),
+        ];
+        for (k, (center, rx, ry, angle)) in radials.into_iter().enumerate() {
+            let (s, co) = f64::to_radians(angle).sin_cos();
+            let at = |i: usize| {
+                let a = i as f64 / 64.0 * std::f64::consts::TAU;
+                let (x, y) = (rx * a.cos(), ry * a.sin());
+                Point::new(center.x + (x * co - y * s) * l.0, center.y + (x * s + y * co) * l.1)
+            };
+            // the old drawing: every sample through `screen`, joined in a closed line
+            let old_strays = (0..64).filter(|i| stray(m.screen(at(*i)), m.screen(at(i + 1)))).count();
+            assert_eq!(old_strays > 0, k > 0, "{center:?}: the old drawing crosses the canvas with stray lines ({old_strays})");
+
+            let runs = super::super::masks::radial_outline(&m, center, rx, ry, angle);
+            for run in &runs {
+                assert!(!run.windows(2).any(|w| stray(w[0], w[1])), "{center:?}: a stray line over the canvas");
+            }
+            let inside: Vec<Pos2> = runs.concat().into_iter().filter(|q| m.rect.expand(-2.0).contains(*q)).collect();
+            if k == 0 {
+                assert!(runs.len() == 1 && inside.len() > 64, "a radial on the photo is drawn whole: {} runs", runs.len());
+            }
+            for q in inside {
+                let n = m.norm(q);
+                let (dx, dy) = ((n.x - center.x) / l.0, (n.y - center.y) / l.1);
+                let (x, y) = (dx * co + dy * s, -dx * s + dy * co);
+                let r = (x / rx).powi(2) + (y / ry).powi(2);
+                assert!((r - 1.0).abs() < 1e-2, "{center:?} {q:?}: {r} on the ellipse, want 1");
+            }
+        }
+    }
+
+    /// A short run of the outline (two or three samples where the warp can be undone) is still cut
+    /// where the curve jumps between them, as a strong warp's inverse does when it lands on another
+    /// branch, while steps that only bend or speed up stay drawn. On a made-up warp: a circle placed
+    /// only around some samples, shifted far to the side past a chosen point.
+    #[test]
+    fn a_short_run_of_the_outline_is_cut_where_the_warp_jumps() {
+        use super::super::masks::{loop_runs, runs, split_jumps};
+        const STEPS: usize = 96;
+        let step = std::f64::consts::TAU / STEPS as f64;
+        let circle = |a: f64| pos2(300.0 + 100.0 * a.cos() as f32, 200.0 + 60.0 * a.sin() as f32);
+        // placed for samples `lo..=hi` only; past sample `jump` (between it and the next) shifted away
+        let warp = |lo: usize, hi: usize, jump: Option<usize>| {
+            move |a: f64| {
+                let i = a / step;
+                if i < lo as f64 - 0.5 || i > hi as f64 + 0.5 {
+                    return None;
+                }
+                Some(if jump.is_some_and(|j| i > j as f64 + 0.5) { circle(a) + vec2(1200.0, 300.0) } else { circle(a) })
+            }
+        };
+        let longest = |runs: &[Vec<Pos2>]| runs.iter().flat_map(|r| r.windows(2).map(|w| w[0].distance(w[1]))).fold(0.0_f32, f32::max);
+        let at = |i: usize| circle(i as f64 * step);
+        let same = |a: &[Vec<Pos2>], b: &[Vec<Pos2>]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(r, s)| r.len() == s.len() && r.iter().zip(s).all(|(p, q)| p.distance(*q) < 1e-3))
+        };
+        for (lo, hi, jump) in [(10, 11, 10), (20, 22, 21), (30, 32, 30)] {
+            let f = warp(lo, hi, Some(jump));
+            // (joined sample to sample, as before, the run keeps the jump)
+            let old = split_jumps(runs((0..=STEPS).map(|i| f(i as f64 * step))));
+            assert!(longest(&old) > 500.0, "{lo}..={hi}: the old outline bridges the jump");
+            let new = loop_runs(STEPS, f);
+            assert!(longest(&new) < 50.0, "{lo}..={hi}: a stray line across the jump: {new:?}");
+            // the samples on either side that still form an edge are drawn: before the jump in
+            // place, after it shifted
+            let before = (lo..=jump).map(at).collect::<Vec<_>>();
+            let after = (jump + 1..=hi).map(|i| at(i) + vec2(1200.0, 300.0)).collect::<Vec<_>>();
+            let edges: Vec<Vec<Pos2>> = [before, after].into_iter().filter(|e| e.len() >= 2).collect();
+            assert!(same(&new, &edges), "{lo}..={hi}: the edges beside the jump stay: {new:?}");
+        }
+        // a two-sample edge without a jump stays whole
+        assert!(same(&loop_runs(STEPS, warp(40, 41, None)), &[vec![at(40), at(41)]]));
+        // a warp that bends the loop and speeds it up unevenly keeps it one closed run
+        let uneven = |a: f64| {
+            let (s, c) = a.sin_cos();
+            Some(pos2(300.0 + (120.0 * c * (1.0 + 0.6 * s)) as f32, 200.0 + (50.0 * s + 30.0 * (2.0 * a).sin()) as f32))
+        };
+        let whole = loop_runs(STEPS, uneven);
+        assert_eq!(whole.len(), 1, "one run: {}", whole.len());
+        assert_eq!(whole[0].len(), STEPS + 1);
+        assert!(whole[0].first().zip(whole[0].last()).is_some_and(|(a, b)| a.distance(*b) < 1e-3), "closed");
     }
 }
