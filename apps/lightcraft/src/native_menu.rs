@@ -724,7 +724,7 @@ mod tests {
         for (nid, n) in &installed {
             assert_eq!(synced.get(nid.as_str()), Some(n), "{nid}");
         }
-        for (cmd, labels) in [("dialog.export", ["Export…", "Custom…"]), ("dialog.newAlbum", ["New Album…", "New Album…"])] {
+        for (cmd, labels) in [("dialog.export", ["Export…", "Export Custom…"]), ("dialog.newAlbum", ["New Album…", "New Album…"])] {
             let own: Vec<(&str, &str)> = installed
                 .iter()
                 .filter_map(|(nid, n)| match n {
