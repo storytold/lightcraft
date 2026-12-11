@@ -159,6 +159,42 @@ fn photos_dropped_on_a_folder_move_there_on_disk() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The photo context menu's Move to Folder… moves the files as a drop does: the photos that leave
+/// the folder on show leave the selection too (nothing done next reaches a photo no longer on
+/// screen), and the toast says where they went.
+#[test]
+fn move_to_folder_from_the_context_menu_leaves_no_hidden_photo_selected() {
+    let (root, trip, home) = folders("context-menu");
+    std::fs::copy(trip.join("beach.png"), trip.join("dunes.png")).unwrap();
+    let into = home.to_string_lossy().to_string();
+    let mut h = app_prepared(&[(trip.join("beach.png"), false), (trip.join("dunes.png"), false), (home.join("garden.png"), false)], |app| {
+        app.services.pick_folder = Some(Box::new(move || Some(into.clone())));
+    });
+    let beach = id_of(&h, "beach.png");
+    h.app.run("library.source", json!({"kind": "libraryFolder", "path": trip.to_string_lossy()})).unwrap();
+    h.app.run("library.select", json!({"ids": [beach], "active": beach})).unwrap();
+    for _ in 0..4 {
+        h.step();
+    }
+    let thumb = widget(&h, &format!("thumb:{beach}")).expect("the beach photo in the grid");
+    let r = h.request("ui.click", json!({"x": thumb.center().x, "y": thumb.center().y, "button": "right"}), std::time::Duration::from_secs(10));
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    click(&mut h, "button:contextMoveToFolder");
+    assert!(home.join("beach.png").is_file(), "moved on disk");
+    let dunes = lightcraft_catalog::PhotoId(id_of(&h, "dunes.png"));
+    let visible = h.app.session.visible_cloned();
+    assert!(visible.contains(&dunes) && !visible.contains(&lightcraft_catalog::PhotoId(beach)), "{visible:?}");
+    let sel = &h.app.session.selection;
+    assert!(
+        !sel.contains(lightcraft_catalog::PhotoId(beach)) && sel.active != Some(lightcraft_catalog::PhotoId(beach)),
+        "the moved photo left the view and the selection: {sel:?}"
+    );
+    assert!(toast(&h).starts_with("Moved 1 file to “home”."), "{}", toast(&h));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A selection set with a repeated id holds each photo once, so the drag carries it once.
 #[test]
 fn a_drag_after_selecting_with_a_repeated_id_carries_each_photo_once() {

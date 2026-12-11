@@ -1,17 +1,3 @@
-fn settle_timeout_for_instrumentation(instrumented: bool) -> std::time::Duration {
-    std::time::Duration::from_secs(if instrumented { 600 } else { 120 })
-}
-
-fn ui_settle_timeout() -> std::time::Duration {
-    settle_timeout_for_instrumentation(std::env::var_os("LLVM_PROFILE_FILE").is_some())
-}
-
-#[test]
-fn settle_budget_only_expands_for_llvm_coverage_runs() {
-    assert_eq!(settle_timeout_for_instrumentation(false), std::time::Duration::from_secs(120));
-    assert_eq!(settle_timeout_for_instrumentation(true), std::time::Duration::from_secs(600));
-}
-
 mod activity;
 mod aidefringe;
 mod album_picker;
@@ -32,6 +18,8 @@ mod compare;
 mod copy_paste_dialogs;
 mod covered_escape;
 mod crop_aspects;
+mod crop_blackout;
+mod crop_lr;
 mod crop_rotate;
 mod crop_tool;
 mod curve;
@@ -77,7 +65,7 @@ mod info_dialogs;
 mod info_reveal;
 mod keymap;
 mod keyword_files;
-mod keyword_list;
+pub(crate) mod keyword_list;
 mod keyword_set;
 mod keyword_sidebar;
 mod keywording;
@@ -105,6 +93,7 @@ mod masking_layout;
 mod menubar;
 mod merge_preview;
 mod missing_sweep;
+mod mixer_picker;
 mod mode_dropdowns;
 mod move_folder;
 mod offline;
@@ -130,6 +119,7 @@ mod rules_editor;
 mod rules_reorder;
 mod sam_setup;
 mod scan_probes;
+mod scope_tabs;
 mod scroll;
 mod sidebar_reveal;
 mod slider_cancel;
