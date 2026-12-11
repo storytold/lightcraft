@@ -2579,5 +2579,7 @@
   "Export time (HHMM)": "Čas exportu (HHMM)",
   "Insert variable": "Vložit proměnnou",
   "Insert…": "Vložit…",
-  "none  ({album}, {date}, {hour})": "žádné  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "žádné  ({album}, {date}, {hour})",
+  "Moving photos": "Přesouvání fotografií",
+  "Moving was stopped by an error (see the log). The library follows the files that had moved; an XMP sidecar may have stayed at the old place.": "Přesun zastavila chyba (viz protokol). Knihovna následuje soubory, které už byly přesunuty; sidecar XMP mohl zůstat na původním místě."
 }

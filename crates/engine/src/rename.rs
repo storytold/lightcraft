@@ -38,10 +38,12 @@ mod sidecar;
 mod tokens;
 
 #[cfg(test)]
-use fs::{LIST_FOLDER_AT, ListedSources, folded_path, same_contents};
-pub(crate) use fs::{MoveFs, RealFs};
+use fs::{LIST_FOLDER_AT, ListedSources, same_contents};
+pub(crate) use fs::{MoveFs, RealFs, folded_path};
+pub(crate) use moves::{
+    BatchMoveError, StemShare, StemShares, chain_share, move_all_shared, move_all_shared_with, overlay_shares, rest_after_move_back, share_of,
+};
 pub use moves::{MoveError, move_file};
-pub(crate) use moves::{StemShare, StemShares, chain_share, move_all_shared, overlay_shares, rest_after_move_back, share_of};
 #[cfg(test)]
 pub(crate) use moves::{move_all, move_file_shared, move_file_with, share_key};
 pub(crate) use plan::file_sources;

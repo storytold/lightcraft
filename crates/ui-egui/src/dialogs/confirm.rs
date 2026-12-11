@@ -243,13 +243,15 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             if *library != app.session.library_generation() {
                 return Err(crate::i18n::tr("Another library was opened since the photos were dropped: nothing was moved").to_string());
             }
-            let moved = crate::panels::left::move_photos(app, Some(ids), folder)?;
+            // the files move in the background; `move_task` says how it went when it ends
+            let ctx = app.tasks.repaint.clone().unwrap_or_default();
+            let r = crate::move_task::start(app, &ctx, &json!({"ids": ids, "folder": folder}))?;
             // only a move that began turns the question off: one refused, or that found the photos there already,
             // leaves it as it was
-            if *dont_ask && moved > 0 {
+            if *dont_ask && r["background"] == true {
                 app.ui.settings.ask_before_move = false;
             }
-            Ok(json!({"moved": moved}))
+            Ok(r)
         }
         // the catalog found: no file dialog; none: File ▸ Import Lightroom Catalog… asks for it
         Dialog::LightroomCatalog { catalog, .. } => {

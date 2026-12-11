@@ -161,7 +161,11 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
             continue;
         }
         let params = with_answer(&p.params, p.key, p.kind, &paths);
+        // a move in the background (`move_task`) tells how it went itself, in a toast when it ends
+        let background_move = p.command == "photo.moveToFolder" && params["background"] == true;
         match app.run(&p.command, params) {
+            // (`move_task::start` toasts a refusal too)
+            Ok(_) | Err(_) if background_move => {}
             Ok(r) => {
                 if p.command == "photo.moveToFolder" {
                     // as when the dialog answers at once: the photos that left the view leave the selection
@@ -182,7 +186,7 @@ pub fn answered_message(command: &str, result: &Value) -> Option<String> {
     match command {
         "folder.move" => Some(crate::i18n::tr_format!("Moved; {} photo(s) relinked", result["relinked"])),
         "photo.moveToFolder" => {
-            Some(crate::panels::left::moved_text(result["moved"].as_u64().unwrap_or(0), &folder_name(result["folder"].as_str().unwrap_or_default())))
+            Some(crate::panels::left::moved_text(result["files"].as_u64().unwrap_or(0), &folder_name(result["folder"].as_str().unwrap_or_default())))
         }
         _ => None,
     }

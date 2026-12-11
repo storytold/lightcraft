@@ -296,9 +296,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move to Folder",
             [],
             None,
-            "{folder, ids?} — move the photos' files (default: the selection) with their XMP sidecars into `folder` on disk and relink them; virtual copies follow their master; across volumes the file is copied, verified and only then removed; never overwrites (a name taken in `folder` refuses the whole move); missing/offline and Local photos are refused; one undo step (undo moves them back) → {moved, folder}",
+            "{folder, ids?, skip?} — move the photos' files (default: the selection) with their XMP sidecars into `folder` on disk and relink them; virtual copies follow their master; across volumes the file is copied, verified and only then removed; never overwrites (a name taken in `folder`, or a file that is missing or offline, refuses the whole move unless that photo's id is in `skip`: skipped photos stay put and the rest move); Local photos (and ones with no file) are refused unless skipped; one undo step (undo moves them back). In the desktop app `background: true` moves the files on a worker thread (`activity.list` kind `move`; `ui.inspect` → `move`) → {moved, files, folder, skipped: [{id, name, kind: clash|missing|asked}]}; `moved` counts photos (virtual copies included), `files` the files moved",
             always,
             move_to_folder
+        ),
+        cmd!(query
+            "photo.checkMove",
+            "Check Move to Folder",
+            [],
+            None,
+            "{folder, ids?} — how `photo.moveToFolder` would go for the photos (default: the selection), without moving anything → {folder, photos, movable, here, problems: [{id, name, kind: clash|missing|unmovable}]}; photos count as the person sees them (a virtual copy is one, though it moves with its master's file); `here`: already in the folder; a name taken in `folder`, a file that is missing or offline, or a photo that can't move as it is (Local, or no file) or a library photo of the same file as such a photo in the batch, since skipping is by file (`unmovable`) is a problem (pass those ids as `skip` to move the rest)",
+            always,
+            |s, p| crate::move_check::check_command(s, p)
         ),
         cmd!(
             "library.browse",
@@ -384,7 +393,7 @@ fn remove_empty_folder(path: &str) -> std::result::Result<(), String> {
 }
 
 /// A folder path parameter without trailing separators (`None` when missing or blank).
-fn folder_param<'a>(p: &'a Value, key: &str) -> Option<&'a str> {
+pub(crate) fn folder_param<'a>(p: &'a Value, key: &str) -> Option<&'a str> {
     str_param(p, key).map(|x| x.trim_end_matches(['/', '\\'])).filter(|x| !x.is_empty())
 }
 
@@ -412,130 +421,19 @@ fn create_folder(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"path": path}))
 }
 
-/// File names that stop a move, each once (case aside, as file systems compare them), for its
-/// message: a library-wide move can clash on thousands, and the message names the first few of
-/// them, whichever way they clash.
-#[derive(Default)]
-struct Clashes {
-    /// Each name as first seen, and whether `folder` already has it (else two or more of the
-    /// photos would take it there).
-    names: Vec<(String, bool)>,
-    index: std::collections::HashMap<String, usize>,
-    /// How many photos were refused, counting a shared name once per photo that can't take it.
-    photos: usize,
-}
-
-impl Clashes {
-    /// How many names the whole message lists before it counts the rest.
-    const LISTED: usize = 5;
-
-    fn add(&mut self, name: &str, in_folder: bool) {
-        self.photos += 1;
-        match self.index.get(&name.to_lowercase()) {
-            // Already in the folder wins: that's the name to rename, whatever else shares it.
-            Some(&i) => self.names[i].1 |= in_folder,
-            None => {
-                self.index.insert(name.to_lowercase(), self.names.len());
-                self.names.push((name.to_string(), in_folder));
-            }
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.names.len()
-    }
-
-    /// Why the move was refused: the names already in `folder`, then those the photos share,
-    /// [`Self::LISTED`] names in all, then how many more there are.
-    fn reason(&self, folder: &str) -> String {
-        let mut room = Self::LISTED;
-        let mut first = |in_folder: bool| {
-            let names: Vec<&str> = self.names.iter().filter(|n| n.1 == in_folder).map(|n| n.0.as_str()).take(room).collect();
-            room -= names.len();
-            names
-        };
-        let (taken, shared) = (first(true), first(false));
-        let mut why = Vec::new();
-        if !taken.is_empty() {
-            why.push(format!("{} already in {folder}", taken.join(", ")));
-        }
-        if !shared.is_empty() {
-            why.push(format!("{} would be moved there by more than one photo", shared.join(", ")));
-        }
-        match self.len() - taken.len() - shared.len() {
-            0 => {}
-            1 => why.push("1 more name clashes".into()),
-            more => why.push(format!("{more} more names clash")),
-        }
-        why.join("; ")
-    }
-}
-
 /// `photo.moveToFolder`: move the photos' files (with their sidecars) into `folder` and relink
 /// them, as one undo step. Virtual copies follow their master's file. Never overwrites: a name
-/// already taken in `folder` refuses the whole move.
+/// already taken in `folder`, or a file that is missing or offline, refuses the whole move,
+/// unless the photo is in `skip`: those stay where they are and the rest move. Refusals are plain
+/// sentences for the person (`photo.checkMove` finds the same problems beforehand). Here it waits
+/// for the files; the app runs the same job on a worker thread ([`crate::move_job`]).
 fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "photo.moveToFolder";
-    let folder = folder_param(p, "folder").ok_or_else(|| bad(C, "missing folder"))?;
-    let dir = Path::new(folder);
-    if !dir.is_dir() {
-        return Err(bad(C, format!("{folder} is not a folder (create it first with folder.create)")));
-    }
-    let ids = s.targets(p)?;
-    if ids.is_empty() {
-        return Err(bad(C, "no photos to move: select some or give ids"));
-    }
-    let mut plans: Vec<crate::rename::RenamePlan> = Vec::new();
-    let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut moving: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    // Names already in `folder`, and names two or more of the photos would take there, each once.
-    let mut clashes = Clashes::default();
-    for id in ids {
-        let ph = s.catalog.photo(id).ok_or_else(|| bad(C, format!("no photo {}", id.0)))?;
-        if ph.local {
-            return Err(bad(C, format!("{} is not in the library (Local): add it first", ph.file_name)));
-        }
-        let lightcraft_catalog::Source::File { path } = &ph.source else {
-            return Err(bad(C, format!("{} has no file on disk", ph.file_name)));
-        };
-        if !moving.insert(path.as_str()) {
-            continue; // a virtual copy of a photo already moving
-        }
-        let src = Path::new(path);
-        if !src.is_file() {
-            return Err(bad(C, format!("{path} is missing or offline: find it first (Find Missing Photos)")));
-        }
-        let Some(file) = src.file_name() else { return Err(bad(C, format!("{path}: no file name"))) };
-        if src.parent() == Some(dir) {
-            continue; // already there
-        }
-        let to = dir.join(file);
-        let to_s = to.to_string_lossy().to_string();
-        let file = file.to_string_lossy();
-        if to.exists() {
-            clashes.add(&file, true);
-            continue;
-        }
-        if !taken.insert(to_s.to_lowercase()) {
-            clashes.add(&file, false);
-            continue;
-        }
-        let name = ph.file_name.clone();
-        plans.push(crate::rename::RenamePlan { id: id.0, from: name.clone(), to: name, from_path: Some(path.clone()), to_path: Some(to_s) });
-    }
-    if clashes.len() > 0 {
-        let s_ = if clashes.photos == 1 { "" } else { "s" };
-        return Err(bad(C, format!("{}: nothing was moved. Rename the photo{s_} first or choose another folder", clashes.reason(folder))));
-    }
-    let n = plans.len();
-    if n == 0 {
-        return Ok(json!({"moved": 0, "folder": folder}));
-    }
-    let plural = |k: usize| if k == 1 { "" } else { "s" };
-    let _task = s.activity.start("move", &format!("Moving {n} photo{}", plural(n)), crate::activity::Cancel::No);
-    let name = dir.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| folder.to_string());
-    s.apply_file_plans(&crate::rename::RealFs, &plans, &|k| format!("Move {k} Photo{} to “{name}”", plural(k)))?;
-    Ok(json!({"moved": n, "folder": folder}))
+    let (work, finish) = match crate::move_job::start(s, p)? {
+        crate::move_job::Started::Job(work, finish) => (work, finish),
+        crate::move_job::Started::Nothing(result) => return Ok(result),
+    };
+    let out = work.run();
+    finish.finish(s, out)
 }
 
 /// Names below `from` in `path`. Letter case is ignored only when `fold_case` is set (a folder inside the open
@@ -737,6 +635,7 @@ fn foreign_link_in_library_prefix(src: &Path, lib: &Path) -> bool {
 /// the photos inside, as one undo step: undo renames the folder back and restores the photos'
 /// paths, redo repeats the move — each refused (and reported) when the destination is taken.
 pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result::Result<usize, String> {
+    s.refuse_while_moving().map_err(|e| e.to_string())?;
     let src = Path::new(from);
     if !src.is_dir() {
         return Err(format!("{from} is not a folder"));
@@ -1025,19 +924,5 @@ mod tests {
         std::os::unix::fs::symlink(home.join("Pictures"), &shortcut).expect("link");
         assert!(refuse_protected_place_in("folder.rename", &shortcut.to_string_lossy(), Some(&home)).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A name the folder has, and the same name in another case that two photos share (as a
-    /// case-sensitive file system sees them): one name, listed once, as already in the folder.
-    #[test]
-    fn a_name_in_two_cases_is_one_clash() {
-        let mut c = super::Clashes::default();
-        c.add("A.jpg", true);
-        c.add("a.jpg", false);
-        c.add("a.jpg", false);
-        c.add("b.jpg", false);
-        c.add("B.JPG", true);
-        assert_eq!(c.len(), 2);
-        assert_eq!(c.reason("out"), "A.jpg, b.jpg already in out");
     }
 }

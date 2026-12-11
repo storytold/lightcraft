@@ -2458,5 +2458,7 @@
   "Export time (HHMM)": "Czas eksportu (HHMM)",
   "Insert variable": "Wstaw zmienną",
   "Insert…": "Wstaw…",
-  "none  ({album}, {date}, {hour})": "brak  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "brak  ({album}, {date}, {hour})",
+  "Moving photos": "Przenoszenie zdjęć",
+  "Moving was stopped by an error (see the log). The library follows the files that had moved; an XMP sidecar may have stayed at the old place.": "Przenoszenie zatrzymał błąd (zobacz dziennik). Biblioteka podąża za plikami, które już przeniesiono; plik sidecar XMP mógł zostać w starym miejscu."
 }

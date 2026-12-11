@@ -129,7 +129,15 @@ pub fn may_close(app: &mut LightcraftApp) -> bool {
         return true;
     }
     // before the library is touched: a Cancel here keeps working with it
-    let running = app.session.activity.running_cancellable();
+    let mut running = app.session.activity.running_cancellable();
+    // photos on their way to another folder can't be stopped, but quitting cuts the move short
+    if app.move_run.is_some()
+        && !app.quit_cuts_move
+        && let Some(task) = app.session.activity.list().into_iter().find(|t| t.kind == "move")
+    {
+        running.push(task);
+    }
+    let moving = running.iter().any(|t| t.kind == "move");
     let mut names = running.iter().map(|t| crate::i18n::tr(&t.label)).collect::<Vec<_>>();
     // an import handed its files this tick (files that waited for a library, #2779) is listed only
     // from its first tick on, and files still waiting will be imported too
@@ -138,7 +146,13 @@ pub fn may_close(app: &mut LightcraftApp) -> bool {
         names.push(crate::i18n::tr("Importing"));
     }
     if !names.is_empty() {
-        app.quit_prompt = Some(QuitPrompt::Tasks(tasks_message(names.len(), &names.join(", "))));
+        let mut text = tasks_message(names.len(), &names.join(", "));
+        if moving {
+            // a move cut short has no rollback yet: say what it leaves behind (review of #1925)
+            text.push('\n');
+            text.push_str(crate::i18n::tr("Photos still moving may be left in the new folder while the library shows them in the old one."));
+        }
+        app.quit_prompt = Some(QuitPrompt::Tasks(text));
         return false;
     }
     // what the catalog log's thread was handed is written first, and what it holds read now: a
@@ -627,6 +641,8 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         app.quit_prompt = None;
         if buttons.get(i).is_some_and(|(_, _, choice)| *choice == Choice::QuitAnyway) {
             app.session.activity.cancel_all();
+            // a move can't be stopped, so choosing to quit is what lets it be cut short
+            app.quit_cuts_move = true;
             // files waiting for an import, and one handed its files but not started, are given up
             // too, or `may_close` would ask about them again
             app.waiting_import = Default::default();
@@ -637,6 +653,8 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             if may_close(app) {
                 app.ui.quit = true;
             }
+        } else {
+            app.quit_cuts_move = false;
         }
         return;
     }
@@ -667,7 +685,10 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 app.quit_confirmed = true;
                 app.ui.quit = true;
             }
-            Some(Choice::Cancel | Choice::Ok | Choice::Settings) | None => app.quit_prompt = None,
+            Some(Choice::Cancel | Choice::Ok | Choice::Settings) | None => {
+                app.quit_prompt = None;
+                app.quit_cuts_move = false;
+            }
         }
         return;
     }

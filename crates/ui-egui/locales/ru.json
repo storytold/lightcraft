@@ -2739,5 +2739,7 @@
   "Export time (HHMM)": "Время экспорта (HHMM)",
   "Insert variable": "Вставить переменную",
   "Insert…": "Вставить…",
-  "none  ({album}, {date}, {hour})": "нет  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "нет  ({album}, {date}, {hour})",
+  "Moving photos": "Перемещение фото",
+  "Moving was stopped by an error (see the log). The library follows the files that had moved; an XMP sidecar may have stayed at the old place.": "Перемещение остановлено из-за ошибки (см. журнал). Библиотека следует за уже перемещёнными файлами; XMP-файл мог остаться на старом месте."
 }

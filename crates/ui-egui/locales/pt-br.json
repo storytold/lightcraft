@@ -2377,5 +2377,7 @@
   "Export time (HHMM)": "Hora de exportação (HHMM)",
   "Insert variable": "Inserir variável",
   "Insert…": "Inserir…",
-  "none  ({album}, {date}, {hour})": "nenhum  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "nenhum  ({album}, {date}, {hour})",
+  "Moving photos": "Movendo fotos",
+  "Moving was stopped by an error (see the log). The library follows the files that had moved; an XMP sidecar may have stayed at the old place.": "Um erro interrompeu a movimentação (veja o registro). A biblioteca acompanha os arquivos que já tinham sido movidos; um arquivo sidecar XMP pode ter ficado no local antigo."
 }
