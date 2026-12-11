@@ -368,15 +368,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // (a turned or panned photo is cut where it is seen, not where it would sit unturned; and only
     // as far as it is drawn turned: renders that already hold the crop are drawn straight)
     let main_turn = drawn_turn(app, id, Slot::Main, turn);
-    let before_turn = drawn_turn(app, id, Slot::Before, turn);
     let wipe_img = wipe_rect(img_rect, canvas, main_turn);
     let line = crate::region::wipe_line(wipe_img, canvas);
-    // the two sides drawn differently (one turned, one cropped already) do not meet at a line: the
-    // wipe waits for the renders to agree, and the photo alone shows
-    let wipe_agrees = before_turn == main_turn;
-    if wipe_agrees {
-        draw_wipe_before(app, &p, id, ppp, [img_rect, canvas, wipe_img], before_turn);
-    }
+    let wipe_agrees = draw_wipe_before(app, &p, id, ppp, [img_rect, canvas, wipe_img], turn);
     let camera_full_drawn = camera_full && draw_camera_full(app, &p, id, img_rect, display_aspect, window_cover(&windows));
     // …and the window renders go over the whole-frame ones, all of them, where they belong in the
     // frame (clipped to their pane, or their side of the line).
@@ -395,9 +389,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         register(ui, "canvas:beforeLabel", bg);
     }
     // the line of a wipe over both
-    if wipe_agrees {
-        draw_wipe_line(app.ui.before_after, &p, turned_corners(img_rect, main_turn), line);
-    }
+    draw_wipe_line(app.ui.before_after, &p, turned_corners(img_rect, main_turn), line, wipe_agrees);
     let over = OverPhoto { photo: &photo, d: &d, map: &map, canvas, img_rect, fullscreen, crop_tool, crop_transformed: transformed };
     photo_overlays(app, ui, &p, &over);
     // Cursor selection must also run on gesture frames, when tool input is suppressed.
@@ -559,7 +551,9 @@ fn face_boxes(
     }
 }
 
-/// Draw the Before image with the photo's transform, then clip it at the on-screen divider.
+/// Draw the Before image with the photo's transform, then clip it at the on-screen divider. The two
+/// sides drawn differently (one turned, the other a render that already holds the crop) do not meet
+/// at a line: the wipe then waits for the renders to agree, and the photo alone shows. False then.
 fn draw_wipe_before(
     app: &LightcraftApp,
     p: &egui::Painter,
@@ -567,13 +561,18 @@ fn draw_wipe_before(
     ppp: f32,
     [img_rect, canvas, wipe_img]: [Rect; 3],
     turn: Option<(egui::Vec2, f64)>,
-) {
+) -> bool {
+    let before_turn = drawn_turn(app, id, Slot::Before, turn);
+    if before_turn != drawn_turn(app, id, Slot::Main, turn) {
+        return false;
+    }
     if matches!(app.ui.before_after, BeforeAfter::Split | BeforeAfter::SplitTopBottom)
         && app.renderer.textures.get(&Slot::Before).is_some_and(|t| t.photo == id)
     {
         let clip = crate::region::window_clip(app.ui.before_after, true, canvas, canvas, wipe_img);
-        draw_slot(app, p, id, ppp, &SlotDraw { slot: Slot::Before, r: img_rect, clip, turn });
+        draw_slot(app, p, id, ppp, &SlotDraw { slot: Slot::Before, r: img_rect, clip, turn: before_turn });
     }
+    true
 }
 
 /// Once a photo is on screen, prepare its neighbours in filmstrip order (source decoded and kept,
@@ -822,9 +821,10 @@ fn gpu_draws_view(app: &LightcraftApp, overlay: lightcraft_pipeline::Overlay) ->
         && lightcraft_engine::gpu::available()
 }
 
-/// The line of a wipe, over the photo as it is seen: `photo` is its (possibly turned) outline.
-fn draw_wipe_line(mode: BeforeAfter, p: &egui::Painter, photo: [Pos2; 4], line: Pos2) {
-    if let Some(segment) = wipe_segment(mode, &photo, line) {
+/// The line of a wipe, over the photo as it is seen: `photo` is its (possibly turned) outline. None
+/// while the two sides do not agree (`shown` false, see [`draw_wipe_before`]).
+fn draw_wipe_line(mode: BeforeAfter, p: &egui::Painter, photo: [Pos2; 4], line: Pos2, shown: bool) {
+    if shown && let Some(segment) = wipe_segment(mode, &photo, line) {
         p.line_segment(segment, Stroke::new(1.5, Color32::WHITE));
     }
 }
