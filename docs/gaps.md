@@ -96,8 +96,8 @@ Beta-blocking gaps (B) total **~230–430 h**; with the stability and platform w
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-11 | patch | Gap 27: the CPU ↔ GPU equivalence suite passes on an Intel Iris Xe (Vulkan, Linux), the first Intel GPU verified; NVIDIA and DX12 remain; hours unchanged |
 | 2026-11-26 | minor | Gap 31 added: sidebar multi-selection — the batch album, keyword and library-folder commands (#2757) have no sidebar caller yet |
-| 2026-11-22 | patch | Gap 27: the CPU ↔ GPU equivalence suite passes on an Intel Iris Xe (Vulkan, Linux), the first Intel GPU verified; NVIDIA and DX12 remain; hours unchanged |
 | 2026-11-01 | minor | Gap 13: Lightroom catalog backup zips import directly, and a backup of an imported catalog adds no collection twice (#2592); the gap stays open |
 | 2026-11-07 | correction | Compressed ORF sensor support withdrawn pending provenance review; embedded preview fallback remains. Coverage regenerated without the removed decoder: 557 verified, 665 unverified, 187 preview-only, 37 unsupported; 94% use-weighted coverage. |
 | 2026-11-23 | minor | Gap 3: process V13 eases global Shadows off at large amounts, and negative Texture and the Global grading wheel act less, fitted to 56 Lightroom exports of real Canon edits (mean ΔE 9.5 → 9.0, #523); the gap stays open and hours are unchanged |

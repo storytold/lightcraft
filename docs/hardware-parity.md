@@ -50,7 +50,7 @@ NVIDIA and Windows DX12 still rely on user reports.
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-11-22 | minor | CPU ↔ GPU equivalence suite run on an Intel Iris Xe (RPL-U, Vulkan, ANV, Mesa 26.0.8, Linux): 33 tests / 316 cases pass, max 1 LSB, no test skipped; first Intel GPU verified |
+| 2026-12-11 | minor | CPU ↔ GPU equivalence suite run on an Intel Iris Xe (RPL-U, Vulkan, ANV, Mesa 26.0.8, Linux): 35 tests / 419 cases pass, max 1 LSB, no test skipped; first Intel GPU verified |
 | 2026-10-20 | minor | Monitor profile: Windows reads the window's monitor profile from Windows Color System (`crates/wincolor`), sRGB while Windows colour-manages the desktop; verified on Windows 11 by setting and clearing a Display P3 profile while the app ran. Remaining monitor-profile work 4–8 h → 2–4 h |
 | 2026-10-17 | minor | AI on GPU: SAM 3's text detector mask decoder also runs on the GPU through wgpu on Windows and Linux (a description ~0.5–0.7 s with the text cache and box bias of the same change) |
 | 2026-10-17 | minor | AI on GPU: SAM 3's necks and DETR encoder also run on the GPU through wgpu on Windows and Linux |
