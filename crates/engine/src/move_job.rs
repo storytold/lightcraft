@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 
 use crate::activity::{Cancel, TaskGuard, TaskHandle};
 use crate::cmd::bad;
-use crate::rename::{BatchMoveError, MoveFs, RealFs, RenamePlan, folded_path};
+use crate::rename::{BatchMoveError, MoveFs, RealFs, RenamePlan, StemShares, folded_path};
 use crate::{EngineError, Result, Session};
 
 const C: &str = "photo.moveToFolder";
@@ -46,6 +46,8 @@ pub struct MoveWork {
     folder: String,
     /// (from, to), one per file (a master and its virtual copies move once).
     moves: Vec<(String, String)>,
+    /// How each file stands to its stem sidecar, decided on the session before anything moves.
+    shares: StemShares,
     task: TaskHandle,
 }
 
@@ -68,6 +70,8 @@ enum Ran {
 pub struct MoveFinish {
     folder: String,
     plans: Vec<RenamePlan>,
+    /// The same as the worker's, kept with the undo step so its undo and redo move each stem sidecar alike.
+    shares: StemShares,
     identity: Arc<()>,
     ticket: Arc<MoveTicket>,
     guard: TaskGuard,
@@ -136,12 +140,13 @@ pub fn start(s: &mut Session, p: &Value) -> Result<Option<(MoveWork, MoveFinish)
     // a sidecar repair left by an earlier step goes first, as before any file move
     s.repair_sidecars_with(&RealFs)?;
     let moves: Vec<(String, String)> = plans.iter().filter_map(|pl| Some((pl.from_path.clone()?, pl.to_path.clone()?))).collect();
+    let shares = s.stem_shares(&RealFs, &moves);
     let ticket = Arc::new(MoveTicket { paths: moves.iter().map(|(from, _)| folded_path(from)).collect() });
     s.moving = Arc::downgrade(&ticket);
     let guard = s.activity.start("move", "Moving photos", Cancel::No);
     guard.progress(0, moves.len() as u64);
-    let work = MoveWork { folder: folder.to_string(), moves, task: guard.handle() };
-    let finish = MoveFinish { folder: folder.to_string(), plans, identity: Arc::clone(&s.library_identity), ticket, guard };
+    let work = MoveWork { folder: folder.to_string(), moves, shares: shares.clone(), task: guard.handle() };
+    let finish = MoveFinish { folder: folder.to_string(), plans, shares, identity: Arc::clone(&s.library_identity), ticket, guard };
     Ok(Some((work, finish)))
 }
 
@@ -157,7 +162,7 @@ impl MoveWork {
     }
 
     pub(crate) fn run_with(self, fs: &dyn MoveFs) -> MoveOutcome {
-        let MoveWork { folder, moves, task } = self;
+        let MoveWork { folder, moves, shares, task } = self;
         if !Path::new(&folder).is_dir() {
             return MoveOutcome(Ran::Refused(format!("{folder} is not a folder (create it first with folder.create)")));
         }
@@ -174,7 +179,7 @@ impl MoveWork {
             return MoveOutcome(Ran::Refused(clash_message(&clashes, &folder)));
         }
         let total = moves.len() as u64;
-        let ran = crate::rename::move_all_with(fs, &moves, &mut |k, (from, _)| {
+        let ran = crate::rename::move_all_shared_with(fs, &moves, &shares, &mut |k, (from, _)| {
             task.progress(k as u64, total);
             task.detail(&name_of(from));
         });
@@ -215,7 +220,7 @@ impl MoveFinish {
     /// an error when nothing moved (`Refused`, `Failed`: the files went back, or the library
     /// follows those that couldn't). The sidecars held back meanwhile are written after.
     pub fn finish(self, s: &mut Session, out: MoveOutcome) -> Result<Value> {
-        let MoveFinish { folder, plans, identity, ticket, guard } = self;
+        let MoveFinish { folder, plans, shares, identity, ticket, guard } = self;
         // the move is over for the session: other file work, and these photos' sidecars, may go on
         drop(ticket);
         drop(guard);
@@ -230,9 +235,12 @@ impl MoveFinish {
             Ran::Refused(why) => Err(bad(C, why)),
             Ran::Failed { error } => {
                 let op = Op::Batch { ops: s.set_file_ops(&plans) };
-                Err(EngineError::Other(s.follow_stuck(&op, error, true).0))
+                let steps = s.commits();
+                let message = s.follow_stuck(&op, error, true).0;
+                s.keep_stem_shares(steps, shares);
+                Err(EngineError::Other(message))
             }
-            Ran::Moved => s.follow_moved(&folder, &plans),
+            Ran::Moved => s.follow_moved(&folder, &plans, shares),
             Ran::Died => {
                 let arrived: Vec<RenamePlan> = plans
                     .into_iter()
@@ -241,7 +249,7 @@ impl MoveFinish {
                         _ => false,
                     })
                     .collect();
-                s.follow_moved(&folder, &arrived)
+                s.follow_moved(&folder, &arrived, shares)
             }
         };
         // (a sidecar write the person switched off meanwhile isn't made now)
@@ -260,17 +268,21 @@ fn label(n: usize, folder: &str) -> String {
 impl Session {
     /// The library follows the files `done` moved: one undo step. When it can't (a failed
     /// commit), the files go back.
-    fn follow_moved(&mut self, folder: &str, done: &[RenamePlan]) -> Result<Value> {
+    fn follow_moved(&mut self, folder: &str, done: &[RenamePlan], shares: StemShares) -> Result<Value> {
         let ops = self.set_file_ops(done);
         if ops.is_empty() {
             return Ok(json!({"moved": 0, "folder": folder}));
         }
+        let steps = self.commits();
         match self.commit(&label(ops.len(), folder), Op::Batch { ops }) {
-            Ok(()) => Ok(json!({"moved": done.len(), "folder": folder})),
+            Ok(()) => {
+                self.keep_stem_shares(steps, shares);
+                Ok(json!({"moved": done.len(), "folder": folder}))
+            }
             Err(err) => {
-                // the library can't follow: the files go back
+                // the library can't follow: the files go back, each stem sidecar as it went
                 let back: Vec<(String, String)> = done.iter().rev().filter_map(|pl| Some((pl.to_path.clone()?, pl.from_path.clone()?))).collect();
-                match crate::rename::move_all(&RealFs, &back) {
+                match crate::rename::move_all_shared(&RealFs, &back, &shares) {
                     Ok(()) => Err(err),
                     Err(e) => Err(EngineError::Other(format!("{err}; the moved files could not all be moved back: {}", e.message))),
                 }

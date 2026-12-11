@@ -30,7 +30,7 @@ pub enum LaunchLibrary {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum GridBadges {
-    /// On hover, on the selection, and on rated or flagged photos.
+    /// Flags and colour labels always; stars and the edited mark on hover and on the selection.
     #[default]
     Auto,
     Always,
@@ -122,6 +122,9 @@ pub struct AppSettings {
     #[serde(deserialize_with = "lenient")]
     pub at_launch: LaunchLibrary,
     pub startup_view: StartupView,
+    /// Look for a newer release once the window is up (Settings ▸ General ▸ Startup; the
+    /// `--no-update-check` flag turns it off for that run). The web build never checks.
+    pub check_for_updates_at_start: bool,
     /// Ask before moving photos to Recently Deleted. Saved under a new key: earlier versions saved
     /// `confirmDelete: false` by default (#1239).
     #[serde(rename = "askBeforeDelete")]
@@ -136,6 +139,8 @@ pub struct AppSettings {
     pub import_dropped_directly: bool,
     /// GPU rendering allowed (`app.gpu`).
     pub gpu: bool,
+    /// Use Windows DirectComposition to prevent VRR flicker; applies at next launch.
+    pub compose_window: bool,
     /// Largest long edge (pixels) the user lets the loupe render at; 0 = Automatic (the size it is
     /// drawn at, up to the photo's own pixels and [`LOUPE_EDGE_CEILING`]). Not the old
     /// `previewEdge` key: its 2560 px default was the soft-image bug (issue #323).
@@ -151,6 +156,9 @@ pub struct AppSettings {
     pub photocraft_file: EditFile,
     /// Memory the caches may hold together, in MB (0 = automatic; `app.memoryBudget`).
     pub memory_mb: u32,
+    /// Remove Hot Pixels leaves a raw alone when more than this share of its photosites, in percent, would be
+    /// replaced (`app.hotPixelLimit`).
+    pub hot_pixel_limit: f32,
     /// The Info panel's metadata fields with several photos selected: true (the default) shows the
     /// values the selected photos share and marks each field where they differ (Selected Photos),
     /// false shows the active photo's values (Target Photo) (`view.infoSelectedPhotos`).
@@ -161,9 +169,14 @@ pub struct AppSettings {
     pub film_badges: bool,
     /// Grid: when to show the rating / flag / edited badges.
     pub grid_badges: GridBadges,
-    /// View ▸ View Options ▸ Show message when loading or rendering photos: the loupe says
+    /// View ▸ Loupe Overlay ▸ View Options… ▸ Show message when loading or rendering photos: the loupe says
     /// "Rendering…" while the photo it shows is not the finished render.
     pub loupe_messages: bool,
+    /// Settings ▸ Performance ▸ Prepare photos in the background, app-wide (a library may keep its
+    /// own in its `prefs.json`): handed to the session at launch and kept in step with it. Read
+    /// leniently: a value this build doesn't know is the defaults, never the other settings lost.
+    #[serde(deserialize_with = "lenient")]
+    pub background_prep: lightcraft_engine::prep::PrepSettings,
     /// Shortcuts the user changed (Help ▸ Keyboard Shortcuts): command id → shortcut, `""` = none.
     pub keymap: crate::shortcuts::Keymap,
     /// Auto (follow the system), Dark or Light.
@@ -181,18 +194,31 @@ pub struct AppSettings {
     /// The Keywording box: whole keyword paths, or grouped by the keyword they are inside.
     #[serde(deserialize_with = "lenient")]
     pub keyword_chips: KeywordChips,
-    /// View ▸ Focus Point: draw the box the camera focused on (`view.focusPoint`).
+    /// View ▸ Loupe Overlay ▸ Focus Point: draw the box the camera focused on (`view.focusPoint`).
     pub focus_point: bool,
-    /// View ▸ Zoom to Focus Point: Toggle Zoom (Z) centres the zoomed view on the camera's focus point
+    /// View ▸ Loupe Overlay ▸ Zoom to Focus Point: Toggle Zoom (Z) centres the zoomed view on the camera's focus point
     /// when the photo has one (`view.zoomToFocus`).
     pub zoom_to_focus: bool,
-    /// View ▸ View Options: the lines the loupe's info overlay shows in Info 1 and Info 2.
+    /// View ▸ Loupe Overlay ▸ View Options…: the lines the loupe's info overlay shows in Info 1 and Info 2.
     #[serde(deserialize_with = "lenient")]
     pub loupe_info: LoupeInfo,
+    /// The crop tool's canvas interaction ("lightroom" | "photoshop"): Lightroom keeps the frame
+    /// fixed and pans / rotates the image under it and draws a new box in the dimmed area;
+    /// Photoshop moves the box over a still image (the tool's earlier behaviour). An unknown
+    /// saved value keeps the Photoshop-style canvas.
+    pub crop_interaction_style: String,
     /// File ▸ Import Lightroom Catalog…: ask whether the catalog merges into the open library or
     /// gets a new one, or always merge (issue #2672; the window's "Don't ask again" picks that).
     #[serde(deserialize_with = "lenient")]
     pub lightroom_import: LightroomImport,
+    /// Settings ▸ Interface ▸ Reduce motion: things that move or turn stand still; fades stay
+    /// (`view.reduceMotion`; see [`crate::motion`]). `None`: follow the system's Reduce Motion until
+    /// the user chooses.
+    pub reduce_motion: Option<bool>,
+    /// The answer to the first-launch offer of the lens database (Download / Not Now; Settings ▸ General ▸ Lens
+    /// profiles changes it). A value this version doesn't read asks again.
+    #[serde(deserialize_with = "lenient")]
+    pub lens_database: lightcraft_engine::lensfun_download::Offer,
 }
 
 /// Where File ▸ Import Lightroom Catalog… puts a catalog (Settings ▸ General ▸ Library). Saved as
@@ -215,22 +241,26 @@ impl Default for AppSettings {
             recent_opened: Default::default(),
             at_launch: LaunchLibrary::Last,
             startup_view: StartupView::Last,
+            check_for_updates_at_start: true,
             confirm_delete: true,
             ask_before_move: true,
             close_dialogs_outside: false,
             import_dropped_directly: false,
             gpu: true,
+            compose_window: false,
             preview_limit: 0,
             external_editor: String::new(),
             external_file: EditFile::default(),
             photocraft_path: String::new(),
             photocraft_file: EditFile { format: EditFormat::Psd, ..EditFile::default() },
             memory_mb: 0,
+            hot_pixel_limit: HOT_PIXEL_LIMIT_DEFAULT,
             info_selected_photos: true,
             film_names: true,
             film_badges: true,
             grid_badges: GridBadges::Auto,
             loupe_messages: true,
+            background_prep: Default::default(),
             keymap: Default::default(),
             appearance_mode: AppearanceMode::Dark,
             dark_theme: DarkTheme::Charcoal,
@@ -241,8 +271,21 @@ impl Default for AppSettings {
             focus_point: false,
             zoom_to_focus: true,
             loupe_info: LoupeInfo::default(),
+            crop_interaction_style: "photoshop".to_string(),
             lightroom_import: LightroomImport::Ask,
+            reduce_motion: None,
+            lens_database: Default::default(),
         }
+    }
+}
+
+impl AppSettings {
+    /// The crop canvas follows Lightroom (the frame stays put; the image pans and rotates under
+    /// it, and a drag in the dimmed area draws a new box) when the saved style is "lightroom";
+    /// anything else — including the default and an unknown value — keeps the Photoshop-style
+    /// canvas (the tool's earlier behaviour).
+    pub fn crop_lightroom(&self) -> bool {
+        self.crop_interaction_style == "lightroom"
     }
 }
 
@@ -306,6 +349,10 @@ impl EditFile {
 
 /// Preview size limits offered in Settings → Performance (0 = Automatic).
 pub const PREVIEW_LIMITS: [u32; 5] = [0, 1600, 2560, 3840, 5120];
+
+/// Hot pixel limits offered in Settings → Performance (percent of a raw's photosites), and the default.
+pub const HOT_PIXEL_LIMITS: [f32; 5] = [0.05, 0.1, 0.2, 0.5, 1.0];
+pub const HOT_PIXEL_LIMIT_DEFAULT: f32 = 0.2;
 
 /// The most the loupe ever renders in one go (memory and GPU texture size), whatever the setting.
 pub const LOUPE_EDGE_CEILING: u32 = 8192;
@@ -422,6 +469,16 @@ fn deserialize_favorite_themes<'de, D: serde::Deserializer<'de>>(d: D) -> Result
 mod loupe_info_tests {
     use super::*;
 
+    /// A background preparation value this build doesn't know (a newer build's scope) reads as the
+    /// defaults and keeps the rest of the settings.
+    #[test]
+    fn an_unknown_background_preparation_value_costs_nothing_else() {
+        let v = serde_json::json!({"filmNames": false, "backgroundPrep": {"culling": {"scope": "someday"}}});
+        let read: AppSettings = serde_json::from_value(v).unwrap();
+        assert_eq!(read.background_prep, lightcraft_engine::prep::PrepSettings::default());
+        assert!(!read.film_names);
+    }
+
     /// The lines chosen in View Options are saved with the app's settings; a settings file from
     /// before they existed, or with a line this build doesn't know, gets the default lines and
     /// keeps the rest of its settings.
@@ -460,5 +517,19 @@ mod loupe_info_tests {
         assert_eq!(saved["loupeMessages"], false);
         let read: AppSettings = serde_json::from_value(saved).unwrap();
         assert!(!read.loupe_messages);
+    }
+
+    /// The update check at start is on until it is turned off, and is saved with the app's
+    /// settings (`--no-update-check` overrides it for one run, in `main`).
+    #[test]
+    fn the_update_check_at_start_is_saved_with_the_settings() {
+        assert!(AppSettings::default().check_for_updates_at_start);
+        let old: AppSettings = serde_json::from_value(serde_json::json!({"filmNames": false})).unwrap();
+        assert!(old.check_for_updates_at_start, "a settings file from before the choice existed keeps the check");
+        let settings = AppSettings { check_for_updates_at_start: false, ..AppSettings::default() };
+        let saved = serde_json::to_value(&settings).unwrap();
+        assert_eq!(saved["checkForUpdatesAtStart"], false);
+        let read: AppSettings = serde_json::from_value(saved).unwrap();
+        assert!(!read.check_for_updates_at_start);
     }
 }

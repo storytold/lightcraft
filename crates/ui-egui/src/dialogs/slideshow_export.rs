@@ -1,12 +1,17 @@
-//! View ▸ Export Slideshow…: the dialog's choices go to `app.slideshowExport`, which asks where
+//! View ▸ Slideshow ▸ Export Slideshow…: the dialog's choices go to `app.slideshowExport`, which asks where
 //! to write (a PDF or video file, or the folder of a JPEG sequence) and starts the engine's
 //! `slideshow.export` in the background. The export's row in the activity stack shows its
 //! progress and ✕ (the engine owns the row); [`poll`] tells the user how it ended.
 
+use craft::behavior::Proposal;
+use craft::ui::choice::{Checkbox, Radio, RadioGroup};
+use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
+use craft::ui::text::NumberField;
+use craft::ui::value_drag::Slider;
 use serde_json::{Value, json};
 
 use super::Tokens;
-use super::frame::{choices, field};
+use super::frame::field;
 use crate::LightcraftApp;
 use crate::pick::{PickKind, PickRequest, Picked};
 
@@ -74,28 +79,64 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
 }
 
 /// A labelled row (fixed label column).
-/// View ▸ Export Slideshow…: what to write (PDF, JPEG sequence, video) and how big; where comes
+/// View ▸ Slideshow ▸ Export Slideshow…: what to write (PDF, JPEG sequence, video) and how big; where comes
 /// after (a save dialog).
 pub(super) fn slideshow_export_body(app: &mut LightcraftApp, ui: &mut egui::Ui, settings: &mut lightcraft_engine::slideshow_export::ExportSettings) {
     use lightcraft_engine::slideshow_export::{ExportSettings, Format};
     let t = Tokens::get(ui.ctx());
-    let photos = app.session.visible_cloned().len();
-    let slide = app.session.slideshow.slide_duration;
-    let (intro, ending) = app.session.slide_titles.durations(slide);
-    let titles = usize::from(intro.is_some()) + usize::from(ending.is_some());
-    let seconds = photos as f64 * slide + intro.unwrap_or(0.0) + ending.unwrap_or(0.0);
-    let summary = crate::i18n::tr_format!(
-        "{n} photos in view · {slides} slides · {time}",
-        n = photos,
-        slides = photos + titles,
-        time = format!("{}:{:02}", (seconds / 60.0).floor() as u64, (seconds % 60.0).round() as u64)
-    );
-    ui.label(egui::RichText::new(summary).color(t.text_dim));
+    ui.label(egui::RichText::new(slideshow_summary(app)).color(t.text_dim));
     let before = settings.format;
     choices(ui, "Format", "slideshowExportFormat", &[(Format::Pdf, "PDF"), (Format::Jpeg, "JPEG"), (Format::Video, "Video")], &mut settings.format);
     if settings.format != before {
         *settings = ExportSettings { full_screen: settings.full_screen, ..ExportSettings::for_format(settings.format) };
     }
+    slideshow_size_rows(ui, settings);
+    quality_row(ui, &mut settings.quality);
+    let note = match settings.format {
+        Format::Pdf => {
+            let shown = Checkbox::new(Bind::bound(&mut settings.full_screen))
+                .id_salt("slideshowExportFullScreen")
+                .label(crate::i18n::tr("Automatically show full screen").to_owned())
+                .show(ui);
+            register(ui, "check:slideshowExportFullScreen", &shown.response);
+            "One page per slide (the long side in pixels = points), with the slide duration and fade for the viewer's presentation mode."
+        }
+        Format::Jpeg => "Numbered JPEG files (name-001.jpg…) in a new folder named in the next step.",
+        Format::Video => "AV1 video, each slide held for its duration with its fades. No sound: music is not exported yet.",
+    };
+    ui.label(egui::RichText::new(crate::i18n::tr(note)).color(t.text_dim));
+    ui.label(
+        egui::RichText::new(crate::i18n::tr("Slides use the slideshow's layout, overlays and intro and ending screens, in view order."))
+            .color(t.text_dim),
+    );
+}
+
+/// How many photos are in view, how many slides they make with the intro and ending screens, and how long it plays.
+fn slideshow_counts(app: &mut LightcraftApp) -> (usize, usize, f64) {
+    let photos = app.session.visible_cloned().len();
+    let slide = app.session.slideshow.slide_duration;
+    let (intro, ending) = app.session.slide_titles.durations(slide);
+    let titles = usize::from(intro.is_some()) + usize::from(ending.is_some());
+    (photos, photos + titles, photos as f64 * slide + intro.unwrap_or(0.0) + ending.unwrap_or(0.0))
+}
+
+/// "N photos in view · M slides · m:ss".
+fn slideshow_summary(app: &mut LightcraftApp) -> String {
+    let (photos, slides, seconds) = slideshow_counts(app);
+    let time = format!("{}:{:02}", (seconds / 60.0).floor() as u64, (seconds % 60.0).round() as u64);
+    crate::i18n::tr_format!(
+        "{n} photo{} in view · {slides} slide{} · {time}",
+        crate::i18n::plural_s(photos),
+        crate::i18n::plural_s(slides),
+        n = photos,
+        slides = slides,
+        time = time
+    )
+}
+
+/// The size choices of the chosen format, and a video's frame rate and container.
+fn slideshow_size_rows(ui: &mut egui::Ui, settings: &mut lightcraft_engine::slideshow_export::ExportSettings) {
+    use lightcraft_engine::slideshow_export::Format;
     match settings.format {
         Format::Video => {
             choices(ui, "Size", "slideshowExportSize", &[(720, "720p"), (1080, "1080p")], &mut settings.size);
@@ -108,25 +149,78 @@ pub(super) fn slideshow_export_body(app: &mut LightcraftApp, ui: &mut egui::Ui, 
             choices(ui, "Size", "slideshowExportSize", &[(1024, "1024 px"), (1920, "1920 px"), (3840, "3840 px")], &mut settings.size);
         }
     }
-    field(ui, "Quality", |ui| {
-        let r = ui.add(egui::Slider::new(&mut settings.quality, 1..=100));
-        crate::widgets::register(ui, "slider:slideshowExportQuality", r.rect);
-    });
-    let note = match settings.format {
-        Format::Pdf => {
-            let r = ui.checkbox(&mut settings.full_screen, crate::i18n::tr("Automatically show full screen"));
-            crate::widgets::register(ui, "check:slideshowExportFullScreen", r.rect);
-            "One page per slide (the long side in pixels = points), with the slide duration and fade for the viewer's presentation mode."
-        }
-        Format::Jpeg => "Numbered JPEG files (name-001.jpg…) in a new folder named in the next step.",
-        Format::Video => "AV1 video, each slide held for its duration with its fades. No sound: music is not exported yet.",
-    };
-    ui.label(egui::RichText::new(crate::i18n::tr(note)).color(t.text_dim));
-    ui.label(
-        egui::RichText::new(crate::i18n::tr("Slides use the slideshow's layout, overlays and intro and ending screens, in view order."))
-            .color(t.text_dim),
-    );
 }
+
+/// Both native sizing and SDK measurement are speculative: neither publishes hits or edits.
+fn measuring(ui: &egui::Ui) -> bool {
+    ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())
+}
+
+/// Register the real control's response only after committed layout, without widening its hit.
+fn register(ui: &egui::Ui, id: impl Into<String>, response: &egui::Response) {
+    if !measuring(ui) {
+        crate::widgets::register_response(id, response.rect, response);
+    }
+}
+
+/// Mutually exclusive options use the SDK's radio group (including roving keyboard focus).
+/// Keep the existing automation ids while mounting in the native labelled row's remainder.
+fn choices<V: PartialEq + Copy + Send + Sync + 'static>(ui: &mut egui::Ui, label: &str, id: &str, options: &[(V, &str)], value: &mut V) {
+    let body = |ui: &mut egui::Ui, _: &mut craft::ui::contract::BodyCx<'_>| {
+        ui.horizontal_wrapped(|ui| {
+            for (i, (value, label)) in options.iter().enumerate() {
+                let shown = Radio::new(*value).id_salt((id, i)).label(crate::i18n::tr(label).to_owned()).show(ui);
+                register(ui, format!("button:{id}-{i}"), &shown);
+            }
+        });
+    };
+    field(ui, label, |ui| {
+        let width = ui.available_width().max(1.0);
+        let mut measuring = *value;
+        let child = ui.new_child(
+            egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, f32::INFINITY))).sizing_pass().invisible(),
+        );
+        let size =
+            RadioGroup::new(crate::i18n::tr(label).to_owned(), Bind::bound(&mut measuring)).id_salt(id).measure_in(&child, Proposal::Ideal, body);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, size.y.max(24.0)), egui::Sense::hover());
+        RadioGroup::new(crate::i18n::tr(label).to_owned(), Bind::bound(value)).id_salt(id).show_at(ui, rect, body);
+    });
+}
+
+/// Preserve the integer 1–100 slider and exact numeric entry of the native quality control.
+fn quality_row(ui: &mut egui::Ui, value: &mut u8) {
+    let mut quality = f64::from(*value);
+    field(ui, "Quality", |ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(140.0, 24.0), egui::Sense::hover());
+        let shown = Slider::new(Bind::bound(&mut quality), 1.0..=100.0)
+            .id_salt("slideshowExportQuality")
+            .label(crate::i18n::tr("Quality"))
+            .step(1.0)
+            .show_at(ui, rect);
+        register(ui, "slider:slideshowExportQuality", &shown.response);
+        let mut typed = Some(quality);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(64.0, 24.0), egui::Sense::hover());
+        let shown = NumberField::new(crate::i18n::tr("Quality"), Bind::bound(&mut typed))
+            .id_salt("slideshowExportQualityValue")
+            .range(1.0..=100.0)
+            .step(1.0)
+            .snap_typed(true)
+            .commit_decimals(0)
+            .fixed_decimals(0)
+            .show_at(ui, rect);
+        register(ui, "sliderValue:slideshowExportQuality", &shown.response);
+        if let Some(number) = typed.filter(|number| number.is_finite()) {
+            quality = number;
+        }
+    });
+    if !measuring(ui) {
+        *value = quality.round().clamp(1.0, 100.0) as u8;
+    }
+}
+
+#[cfg(test)]
+#[path = "slideshow_export_wave110_tests.rs"]
+mod wave110_tests;
 
 #[cfg(test)]
 mod tests {

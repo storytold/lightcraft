@@ -280,6 +280,7 @@ mod imp {
     use lightcraft_faces::runtime::Embedder;
     use lightcraft_geom::Rect;
     use lightcraft_meta::{Region, RegionKind};
+    use rayon::prelude::*;
     use serde_json::{Value, json};
 
     use super::super::bad;
@@ -345,10 +346,12 @@ mod imp {
         current_with(s, cmd, true)
     }
 
-    /// Whether the background scan should look for faces in this photo: it is in the library, has no face regions at all
-    /// (nothing from XMP, nothing drawn or named, no earlier detection) and has not been searched yet.
+    /// Whether the background scan should look for faces in this photo: it is in the library, is not a video (the image
+    /// decoders can't read one, [`Photo::is_video`]), has no face regions at all (nothing from XMP, nothing drawn or
+    /// named, no earlier detection) and has not been searched yet.
     fn needs_search(s: &Session, photo: &Photo) -> bool {
         photo.in_library()
+            && !photo.is_video()
             && !photo.meta.regions.iter().any(|r| r.kind == RegionKind::Face)
             && !s.faces.scanned.contains(photo.id.0)
             && !s.faces.scan_failed.contains(&photo.id.0)
@@ -731,11 +734,13 @@ mod imp {
             return ready;
         }
         let bar = embedder.manifest().thresholds.match_cosine.unwrap_or(DEFAULT_THRESHOLD) * 0.8;
-        let refs: Vec<(&str, &[f32])> = gallery.iter().map(|e| ("person", &e[..])).collect();
+        let refs: Vec<&[f32]> = gallery.iter().map(|e| &e[..]).collect();
+        // every unnamed face against every face of theirs: some 400 million comparisons for a person with 4 000 faces
+        // in a library of 90 000, so on every core (minutes on one)
         let mut scored: Vec<(f32, u64, usize, Rect)> = candidates
-            .into_iter()
+            .into_par_iter()
             .filter_map(|(photo, index, rect, e)| {
-                let score = matching::rank(&e, &refs).first()?.score;
+                let score = matching::person_score(&e, &refs, matching::TOP_FACES)?;
                 (score >= bar).then_some((score, photo, index, rect))
             })
             .collect();
@@ -971,6 +976,22 @@ mod imp {
             let _ = std::fs::remove_dir_all(&d);
         }
 
+        /// A video went to the image decoders to be searched for faces and failed, once each launch: it is skipped, as the
+        /// grid's thumbnails skip it (issue #2682 is about those).
+        #[test]
+        fn a_video_is_not_searched_for_faces() {
+            let (mut s, d) = loaded("video");
+            let (a, _) = two_photos(&s);
+            let id = s.catalog.alloc_photo_id();
+            let path = d.join("clip.mp4").to_string_lossy().into_owned();
+            let clip = Photo::new(id, lightcraft_catalog::Source::File { path }, "clip.mp4", "VIDEO", 1920, 1080, "2026-10-24T00:00:00");
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(clip) }).unwrap();
+            assert!(needs_search(&s, s.catalog.photo(a).unwrap()), "a photo is searched");
+            assert!(!needs_search(&s, s.catalog.photo(id).unwrap()));
+            assert!(!pending(&s, &[], true).contains(&id));
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
         #[test]
         fn only_the_background_scan_looks_for_faces_and_only_in_photos_without_any() {
             let (mut s, d) = loaded("search");
@@ -1011,6 +1032,44 @@ mod imp {
             // a worker that was still busy with the old library cannot put its faces into the new one
             assert_eq!(ingest(&mut s, old), (0, 0));
             assert!(s.faces.index.len() == 0 && !s.faces.scanned.contains(a.0));
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        /// Issue #5392: a content update that keeps the photo's content hash (Convert to DNG records the DNG's size) is no
+        /// new file: the faces embedded from it and the record that it was searched stay, so faces the user deleted
+        /// don't come back.
+        #[test]
+        fn a_content_update_with_the_same_hash_keeps_the_faces() {
+            let (mut s, d) = loaded("same-content");
+            let (a, _) = two_photos(&s);
+            // the photo's content hash on record, as an import from a file gives it
+            let p = s.catalog.photo(a).unwrap().clone();
+            let hashed = Op::SetContent {
+                id: a,
+                width: p.width,
+                height: p.height,
+                file_size: p.file_size,
+                content_hash: Some("raw".into()),
+                preview_only: p.preview_only.clone(),
+                preview_checked: p.preview_checked.clone(),
+            };
+            s.catalog.apply(hashed).unwrap();
+            let rect = region(0.2, None).rect;
+            s.faces.index.insert(a.0, &rect, unit(&[(0, 1.0)]));
+            s.faces.scanned.insert(a.0);
+            let p = s.catalog.photo(a).unwrap().clone();
+            let resized = Op::SetContent {
+                id: a,
+                width: p.width,
+                height: p.height,
+                file_size: p.file_size + 1000,
+                content_hash: p.content_hash.clone(),
+                preview_only: p.preview_only.clone(),
+                preview_checked: p.preview_checked.clone(),
+            };
+            s.commit("Convert 1 Photo to DNG", resized).unwrap();
+            assert!(s.faces.index.get(a.0, &rect).is_some() && s.faces.scanned.contains(a.0), "the faces stay");
+            assert!(!needs_search(&s, s.catalog.photo(a).unwrap()), "the photo isn't searched again");
             let _ = std::fs::remove_dir_all(&d);
         }
 

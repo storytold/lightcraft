@@ -2,7 +2,9 @@
 //! pan) and **Survey** (the selected photos tiled). Rating, flag and label keys act on the active
 //! photo only here, and with Auto Advance on they move to the next candidate / photo.
 
-use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
+use craft::ui::contract::{Props as _, Show as _};
+use craft::ui::menu::MenuItem;
+use egui::{Align2, Color32, Rect, Stroke, pos2, vec2};
 use lightcraft_catalog::{Flag, PhotoId};
 use serde_json::{Value, json};
 
@@ -12,6 +14,12 @@ use crate::render::Slot;
 use crate::state::{ViewMode, Zoom};
 use crate::theme::Tokens;
 use crate::widgets::register;
+
+pub mod survey;
+
+#[cfg(test)]
+#[path = "compare_external155_tests.rs"]
+mod compare_external155_tests;
 
 /// Most photos a survey shows.
 pub const SURVEY_MAX: usize = 48;
@@ -203,28 +211,63 @@ fn request_tile_renders(app: &mut LightcraftApp, id: PhotoId, slot: Slot, want: 
     if let Some(job) = app.session.render_job(id, rw.max(8), rh.max(8), false, true) {
         app.renderer.request(slot, job, 60);
     }
+    request_thumb(app, id);
+}
+
+/// Ask for the thumbnail a tile shows until its render is there.
+fn request_thumb(app: &mut LightcraftApp, id: PhotoId) {
     if let Some(job) = app.session.thumb_job(id, 256) {
         app.renderer.request(Slot::Thumb(id), job, 30);
     }
 }
 
-/// Draw one photo fitted into `area` (rendered at its display size into `slot`), with its caption
-/// strip below. Returns the image rect and the click/drag response.
-fn photo_tile(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area: Rect, label: &str, zoom: Zoom) -> (Rect, egui::Response) {
-    let t = Tokens::get(ui.ctx());
-    let ppp = ui.ctx().pixels_per_point();
-    let resp = ui.interact(area, egui::Id::unique(("cull-tile", slot_index(slot), id.0)), Sense::click_and_drag());
-    crate::widgets::announce(&resp, app.session.catalog.photo(id).map(|p| p.file_name.clone()).unwrap_or_default());
-    let Some(photo) = app.session.catalog.photo(id).cloned() else { return (area, resp) };
-    let caption_h = 26.0;
-    let img_area = Rect::from_min_max(area.min, pos2(area.right(), area.bottom() - caption_h));
-    let frame = lightcraft_pipeline::geometry::Frame::with_lens(
+/// Survey always fits; interactive panes use the mode after this frame's zoom gesture.
+fn tile_texture_zoom(app: &mut LightcraftApp, slot: Slot, zoom: Zoom) -> Zoom {
+    let zoom = if matches!(app.ui.view, ViewMode::Compare | ViewMode::Reference) { app.ui.zoom } else { zoom };
+    app.renderer.set_texture_zoom(slot, zoom);
+    if let Slot::Compare(i) = slot {
+        app.renderer.set_texture_zoom(Slot::CompareRegion(i), zoom);
+    }
+    zoom
+}
+
+/// The photo's frame as shown: cropped, rotated and lens-corrected.
+fn frame_of(photo: &lightcraft_catalog::Photo) -> lightcraft_pipeline::geometry::Frame {
+    lightcraft_pipeline::geometry::Frame::with_lens(
         photo.width.max(1) as usize,
         photo.height.max(1) as usize,
         &photo.develop,
         true,
-        photo.embedded_lens.as_ref(),
+        photo.embedded_lens.as_deref(),
+    )
+}
+
+/// Draw one photo fitted into `area` (rendered at its display size into `slot`), with its caption
+/// strip below. Returns the image rect and the click/drag response.
+fn photo_tile(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    id: PhotoId,
+    slot: Slot,
+    area: Rect,
+    label: &str,
+    zoom: Zoom,
+) -> (Rect, Rect, super::detail::host::HostOutput) {
+    let t = Tokens::get(ui.ctx());
+    let ppp = ui.ctx().pixels_per_point();
+    // The pane is a control over a painted photo: it clicks (select, double-click zoom), drags (pan) and takes the
+    // menu. It is a Tab stop, as it was: a context menu opened from a target the keyboard cannot reach would not hand
+    // its Escape back to the menu.
+    let resp = super::detail::host::target(
+        ui,
+        ("cull-tile", slot_index(slot), id.0),
+        area,
+        super::detail::host::Target::new(app.session.catalog.photo(id).map(|p| p.file_name.clone()).unwrap_or_default()).drag(),
     );
+    let Some(photo) = app.session.catalog.photo(id).cloned() else { return (area, area, resp) };
+    let caption_h = 26.0;
+    let img_area = Rect::from_min_max(area.min, pos2(area.right(), area.bottom() - caption_h));
+    let frame = frame_of(&photo);
     let aspect = frame.aspect() as f32;
     let native = super::detail::output_px(&frame);
     let mut img = super::detail::fit_rect(img_area, aspect, zoom, native, ppp, app.ui.pan);
@@ -238,10 +281,17 @@ fn photo_tile(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, slot: Slo
             super::detail::pan_image(app, img_area, img, resp.drag_delta());
         }
     }
+    let zoom = tile_texture_zoom(app, slot, zoom);
     let texture_side = super::detail::texture_side(ui.ctx());
     let want =
         (img.width().max(img.height()).min(img_area.width().max(img_area.height()) * 4.0) * ppp).min(2560.0_f32.min(texture_side as f32)) as usize;
-    request_tile_renders(app, id, slot, want, aspect);
+    // a gliding survey tile asks for its render once it has landed, not one per size it passes on
+    // the way, and for its thumbnail (one size) meanwhile; tiles that stay put render as usual
+    if app.ui.view == ViewMode::Survey && app.survey_motion.gliding(id, ui.input(|i| i.time)) {
+        request_thumb(app, id);
+    } else {
+        request_tile_renders(app, id, slot, want, aspect);
+    }
     // zoomed past what that render holds (1:1 to check focus): the part on screen as a window, as
     // in the loupe. Compare and Reference only; Survey tiles are fit views.
     let pane = match slot {
@@ -277,16 +327,16 @@ fn photo_tile(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, slot: Slo
     if let Some(tex) = app.renderer.textures.get(&slot).filter(|x| x.photo == id) {
         let texture_aspect = tex.size[0].max(1) as f32 / tex.size[1].max(1) as f32;
         display = super::detail::fit_rect(img_area, texture_aspect, zoom, native, ppp, app.ui.pan);
-        p.image(tex.tex.id(), display, uv, Color32::WHITE);
+        p.image(tex.id(), display, uv, Color32::WHITE);
         if let Some(i) = window {
-            draw_window(&p, app, i, id, photo.develop.hash64(), display);
+            draw_window(&p, app, i, id, photo.develop.hash64(), img);
         }
     } else if let Some(tex) = app.renderer.textures.get(&Slot::Thumb(id)) {
         let texture_aspect = tex.size[0].max(1) as f32 / tex.size[1].max(1) as f32;
         display = super::detail::fit_rect(img_area, texture_aspect, zoom, native, ppp, app.ui.pan);
-        p.image(tex.tex.id(), display, uv, Color32::WHITE);
+        p.image(tex.id(), display, uv, Color32::WHITE);
     } else {
-        p.rect_filled(img.intersect(img_area), 0.0, Tokens::get(ui.ctx()).skeleton);
+        p.rect_filled(img.intersect(img_area), 0.0, t.skeleton);
     }
     if photo.flag == Flag::Reject {
         p.rect_filled(display, 0.0, Color32::from_black_alpha(110));
@@ -296,7 +346,7 @@ fn photo_tile(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, slot: Slo
     }
     let active = app.session.selection.active == Some(id);
     if active {
-        p.rect_stroke(display.intersect(img_area.shrink(1.0)), 0.0, Stroke::new(2.0, Color32::WHITE), StrokeKind::Outside);
+        super::grid::selection_ring(&p, &t, display.intersect(img_area.shrink(3.0)), lightcraft_engine::SelectionState::Active);
     }
     // Compare and Reference are where sharpness is judged: as in the loupe, say when what is on
     // screen isn't the render on its way (a thumbnail, the last render after an edit, a magnified
@@ -369,7 +419,10 @@ fn photo_tile(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, slot: Slo
         register(ui, format!("cull:{}:label", id.0), lr);
     }
     register(ui, format!("cull:{}", id.0), display);
-    (display, resp)
+    // The frame rect the window was requested in (`img`) and the texture's rect (`display`): they
+    // differ when the texture's aspect differs from the frame's. The first is the window's
+    // reference, the second is the photo as painted.
+    (img, display, resp)
 }
 
 /// Panes that get window renders: Compare's Select and Candidate, Reference's two sides.
@@ -452,7 +505,7 @@ fn draw_window(p: &egui::Painter, app: &LightcraftApp, pane: u8, id: PhotoId, lo
     let (fw, fh) = (tile.full.0.max(1) as f32, tile.full.1.max(1) as f32);
     let at = display.min + vec2(tile.window.x as f32 / fw * display.width(), tile.window.y as f32 / fh * display.height());
     let dst = Rect::from_min_size(at, vec2(tile.window.w as f32 / fw * display.width(), tile.window.h as f32 / fh * display.height()));
-    p.image(tex.tex.id(), dst, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    p.image(tex.id(), dst, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
 }
 
 /// Per frame, before the central view is shown: Compare and Reference keep two photos' originals
@@ -496,6 +549,17 @@ fn slot_index(s: Slot) -> u8 {
     }
 }
 
+/// Keep automation on the actual SDK response; measuring a popup must not publish hits or act.
+fn compare_action(ui: &mut egui::Ui, id: &'static str, label: &'static str) -> bool {
+    let shown = MenuItem::new(crate::i18n::tr(label).to_owned()).id_salt(id).enabled(ui.is_enabled()).show(ui);
+    if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
+        return false;
+    }
+    crate::widgets::register_response(id, shown.response.rect, &shown.response);
+    // Running a row closes the SDK menu, by pointer or by key.
+    shown.ran
+}
+
 pub fn show_compare(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let canvas = area_and_filmstrip(app, ui);
     let Some((sel, cand)) = compare_pair(app) else {
@@ -510,7 +574,7 @@ pub fn show_compare(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     ];
     let zoom = app.ui.zoom;
     for (id, r, label, i) in panes {
-        let (img, resp) = photo_tile(app, ui, id, Slot::Compare(i), r, label, zoom);
+        let (img, _, resp) = photo_tile(app, ui, id, Slot::Compare(i), r, label, zoom);
         if i == 1 {
             app.image_rect = Some(img);
         }
@@ -520,34 +584,19 @@ pub fn show_compare(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         if resp.double_clicked() {
             app.ui.zoom = if app.ui.zoom == Zoom::Fit { Zoom::Percent(100.0) } else { Zoom::Fit };
         }
-        crate::widgets::context_menu(&resp, |ui| {
-            if ui.button(crate::i18n::tr("Swap")).clicked() {
+        super::detail::host::context_menu(ui, &resp, crate::i18n::tr("Compare"), |ui| {
+            if compare_action(ui, "compare:swap", "Swap") {
                 let _ = swap(app);
             }
-            if ui.button(crate::i18n::tr("Make Candidate the Select")).clicked() {
+            if compare_action(ui, "compare:makeSelect", "Make Candidate the Select") {
                 let _ = make_select(app);
             }
-            ui.separator();
+            craft::ui::display::Divider::horizontal().show(ui);
             super::grid::context_menu(app, ui, id);
         });
     }
     let mid = area.center().x;
     ui.painter().line_segment([pos2(mid, area.top()), pos2(mid, area.bottom())], Stroke::new(1.0, Tokens::get(ui.ctx()).divider));
-}
-
-/// Columns for `n` tiles of aspect ~3:2 in `area`, maximizing the tile size.
-pub fn survey_columns(n: usize, area: Rect) -> usize {
-    let mut best = (1, 0.0f32);
-    for cols in 1..=n.max(1) {
-        let rows = n.div_ceil(cols);
-        let w = area.width() / cols as f32;
-        let h = area.height() / rows as f32;
-        let s = w.min(h * 1.5);
-        if s > best.1 {
-            best = (cols, s);
-        }
-    }
-    best.0
 }
 
 pub fn show_survey(app: &mut LightcraftApp, ui: &mut egui::Ui) {
@@ -559,35 +608,52 @@ pub fn show_survey(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         return;
     }
     let area = canvas.shrink(14.0);
-    let cols = survey_columns(photos.len(), area);
-    let rows = photos.len().div_ceil(cols);
-    let (cw, ch) = (area.width() / cols as f32, area.height() / rows as f32);
-    for (i, id) in photos.iter().enumerate() {
-        let (c, r) = (i % cols, i / cols);
-        let cell = Rect::from_min_size(pos2(area.left() + c as f32 * cw, area.top() + r as f32 * ch), vec2(cw, ch)).shrink(6.0);
-        let (img, resp) = photo_tile(app, ui, *id, Slot::Compare(i as u8), cell, "", Zoom::Fit);
+    let aspects: Vec<f32> = photos.iter().map(|id| app.session.catalog.photo(*id).map_or(1.5, |p| frame_of(p).aspect() as f32)).collect();
+    let cells = survey::cells(&aspects, area);
+    let now = ui.input(|i| i.time);
+    let placed = app.survey_motion.place(&photos, &cells, area, ui.ctx().cumulative_frame_nr(), now);
+    let (slots, freed) = app.survey_motion.assign_slots(&photos);
+    for s in freed {
+        app.renderer.release(Slot::Compare(s));
+    }
+    if app.survey_motion.moving(now) {
+        ui.ctx().request_repaint();
+    }
+    for ((id, cell), slot) in photos.iter().zip(placed).zip(slots) {
+        // (Survey tiles are fit views with no windows: what counts is the photo as painted)
+        let (_, img, resp) = photo_tile(app, ui, *id, Slot::Compare(slot), cell.shrink(survey::GAP), "", Zoom::Fit);
         if app.session.selection.active == Some(*id) {
             app.image_rect = Some(img);
         }
-        if resp.clicked() {
+        // ⌘/Ctrl-click removes the photo from the survey (deselects it), as the × does
+        if resp.clicked() && ui.input(|i| i.modifiers.command) {
+            if photos.len() > 1 {
+                let _ = app.run("library.select", json!({"ids": [id.0], "mode": "toggle"}));
+            }
+        } else if resp.clicked() {
             app.session.selection.active = Some(*id);
         }
         if resp.double_clicked() {
             let _ = app.run("library.select", json!({"ids": [id.0]}));
             app.ui.view = ViewMode::Detail;
         }
-        // remove from the survey (deselect) on hover
-        if resp.hovered() && photos.len() > 1 {
+        // remove from the survey (deselect) on hover; the × stays while the pointer is on it, where
+        // the tile has lost its hover to the × (tied to `hovered()`, it vanished before a click landed)
+        if resp.contains_pointer() && photos.len() > 1 {
             let xr = Rect::from_min_size(pos2(img.right() - 26.0, img.top() + 6.0), vec2(20.0, 20.0));
-            let xresp = ui.interact(xr, egui::Id::unique(("survey-x", id.0)), Sense::click()).on_hover_text(crate::i18n::tr("Remove from survey"));
-            crate::widgets::announce(&xresp, crate::i18n::tr("Remove from survey"));
+            let xresp = super::detail::host::target(
+                ui,
+                ("survey-x", id.0),
+                xr,
+                super::detail::host::Target::new(crate::i18n::tr("Remove from survey")).tooltip(crate::i18n::tr("Remove from survey")),
+            );
             ui.painter().circle_filled(xr.center(), 10.0, Color32::from_black_alpha(if xresp.hovered() { 230 } else { 160 }));
             paint(ui.painter(), xr.shrink(4.0), Icon::Close, t.text);
             if xresp.clicked() {
                 let _ = app.run("library.select", json!({"ids": [id.0], "mode": "toggle"}));
             }
         }
-        crate::widgets::context_menu(&resp, |ui| super::grid::context_menu(app, ui, *id));
+        super::detail::host::context_menu(ui, &resp, crate::i18n::tr("Photo"), |ui| super::grid::context_menu(app, ui, *id));
     }
     let n = photos.len();
     let msg = if app.session.selection.ids.len() > SURVEY_MAX {
@@ -606,7 +672,7 @@ pub fn show_reference(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let canvas = area_and_filmstrip(app, ui);
     let reference = app.ui.reference.map(PhotoId).filter(|r| live(app, *r));
     let (Some(r), Some(active)) = (reference, app.session.active()) else {
-        super::empty_message(ui, canvas, "No reference photo", "Right-click a photo ▸ Set as Reference Photo, then View → Reference View (Shift+R)");
+        super::empty_message(ui, canvas, "No reference photo", "Right-click a photo → Set as Reference Photo, then View → Reference View (Shift+R)");
         return;
     };
     let area = canvas.shrink(18.0);
@@ -614,11 +680,11 @@ pub fn show_reference(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let zoom = app.ui.zoom;
     let left = Rect::from_min_size(area.min, vec2(half, area.height()));
     let right = Rect::from_min_size(pos2(area.right() - half, area.top()), vec2(half, area.height()));
-    let (_, lresp) = photo_tile(app, ui, r, Slot::Compare(0), left, "Reference", zoom);
-    let (img, _) = photo_tile(app, ui, active, Slot::Compare(1), right, "Active", zoom);
+    let (_, _, lresp) = photo_tile(app, ui, r, Slot::Compare(0), left, "Reference", zoom);
+    let (img, _, _) = photo_tile(app, ui, active, Slot::Compare(1), right, "Active", zoom);
     app.image_rect = Some(img);
-    crate::widgets::context_menu(&lresp, |ui| {
-        if ui.button(crate::i18n::tr("Clear Reference")).clicked() {
+    super::detail::host::context_menu(ui, &lresp, crate::i18n::tr("Reference"), |ui| {
+        if compare_action(ui, "compare:clearReference", "Clear Reference") {
             app.ui.reference = None;
             app.ui.view = ViewMode::Detail;
         }
