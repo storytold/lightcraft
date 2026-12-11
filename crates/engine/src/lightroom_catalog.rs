@@ -120,8 +120,9 @@ impl Reader {
 
     /// The rows of table `name`. Its compressed settings column ([`compressed_settings`]) is decoded within `budget`
     /// bytes for the whole table: each value is charged its declared length before it is inflated, even one that then
-    /// fails to decode. A value that can't be decoded is left out of its row with a warning naming the image, and
-    /// those past the budget with one warning for all. Other BLOB columns are always left out.
+    /// fails to decode. A value that can't be decoded is left out of its row with a warning naming the image (or the
+    /// table, when the row names no photo), and those past the budget with one warning for all. Other BLOB columns are
+    /// always left out.
     fn table_within(&self, name: &str, required: bool, budget: usize, warnings: &mut Vec<String>) -> Result<Vec<Row>, String> {
         let Some(t) = self.tables.iter().find(|t| t.name == name) else {
             return if required { Err(format!("unsupported Lightroom catalog: missing {name}")) } else { Ok(Vec::new()) };
@@ -171,11 +172,11 @@ impl Reader {
                             charge_entry(&mut row_bytes, column, MAX_ROW_BYTES, name)?;
                             row.insert(column.clone(), Value::String(text));
                         }
-                        Err(why) => warnings.push(format!(
-                            "image {}: {what} {}: {why}; archived without its settings",
-                            number(&row, "image"),
-                            number(&row, "id_local")
-                        )),
+                        Err(why) => {
+                            // as in `xmp_table_within`: a row that names no photo is reported under its table
+                            let label = image_of(&row).map_or_else(|| name.to_string(), |image| format!("image {image}"));
+                            warnings.push(format!("{label}: {what} {}: {why}; archived without its settings", number(&row, "id_local")));
+                        }
                     }
                 }
             }
