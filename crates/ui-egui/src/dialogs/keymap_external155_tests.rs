@@ -148,3 +148,17 @@ fn keymap_external155_measuring_does_not_take_capture_or_register_controls() {
     });
     output.textures_delta.clear();
 }
+
+/// On macOS a Help row keeps its key while a row records, so the native menu takes ⇧⌘/ before the
+/// window sees it and hands it over: it becomes the recording row's shortcut, nothing else.
+#[test]
+fn a_key_the_native_menu_took_while_recording_becomes_the_shortcut() {
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services { png: None, ..Default::default() });
+    let ctx = egui::Context::default();
+    assert!(!super::record_menu_key(&mut app, &ctx, "Cmd+Shift+/"), "nothing records: the menu runs its row");
+    assert_eq!(crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "view.survey"), Some("N"));
+    app.recording_shortcut = Some("view.survey".into());
+    assert!(super::record_menu_key(&mut app, &ctx, "Cmd+Shift+/"));
+    assert_eq!(crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "view.survey"), Some("Cmd+Shift+/"));
+    assert_eq!(app.recording_shortcut, None);
+}
