@@ -620,7 +620,7 @@ mod tests_links {
     /// naming it instead of having its log's target read and cut back, and a store read through one fails
     /// (issue #2552).
     #[test]
-    fn links_at_catalog_names_are_never_read_cut_or_appended_through() {
+    fn links_at_catalog_names_are_never_read_through() {
         use crate::journal::{Journal, LOG};
         use crate::safe_file::plant_link;
         let symlink = |target: &std::path::Path, link: std::path::PathBuf| plant_link(target, &link);

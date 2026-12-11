@@ -344,8 +344,9 @@ fn compare_files(a: &Path, b: &Path, strict: bool) -> io::Result<bool> {
 /// land in, or a read take, a file elsewhere (issue #2552). A link, a FIFO (whose plain open would wait),
 /// a device or a folder at the name is refused with a message saying what to do; nothing there is
 /// `None`. `opts` must not create or truncate: [`open_or_create_regular`] makes a missing file. "Link" means
-/// a symbolic link (on Windows, any reparse point the open stops at): a hard link is a regular file and is
-/// opened like one.
+/// a symbolic link (on Windows, a symbolic link or a junction): a hard link is a regular file and is opened
+/// like one. On Windows other reparse points, such as cloud-file placeholders, count as regular files and are
+/// opened as the reparse point itself; that is a known follow-up.
 ///
 /// On Unix the opened file is checked to be the one looked at (same device and inode) before
 /// anything is read or written through it, so a link swapped in meanwhile is refused too.

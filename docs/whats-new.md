@@ -16,9 +16,10 @@
   `catalog.lock` is no longer locked or, when dangling, created. Appending to `catalog.log` and cutting it back, which
   already refused a link, now also refuse one put there while the file is being opened. A link, or anything else that
   isn't a regular file, at a catalog file's name keeps the library from opening, with a message naming it, until it is
-  removed. At a settings file's name it is left alone and the defaults are used. At `catalog.lock` the library still
-  opens, but without its lock, so a second program could open it too until the entry is removed; a warning names the
-  file and says to remove it. A hard link is a regular file and is used as before.
+  removed. At a settings file's name it is left alone: the defaults are used with a warning, and that file isn't
+  overwritten until the link is removed. At `catalog.lock` the library still opens, but without its lock, so a
+  second program could open it too until the entry is removed; a warning names the file and says to remove it. A hard
+  link is a regular file and is used as before.
 
 ### Zoom to 1600 %
 - The detail view now zooms to 1600 % instead of stopping at 800 %: zoom in, pinch, the wheel, the bottom bar's zoom
