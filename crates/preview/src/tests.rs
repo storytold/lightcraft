@@ -925,7 +925,7 @@ fn dims_skips_an_entry_past_the_byte_cap() {
     let file = files_under(&dir).into_iter().find(|f| f.ends_with(disk::EXT)).expect("the cached file");
     // a sparse file: the valid JPEG start, then a length one past the cap (nothing is allocated)
     let f = std::fs::OpenOptions::new().write(true).open(dir.join(file)).unwrap();
-    f.set_len((64 << 20) + 1).unwrap();
+    f.set_len((2u64 << 30) + 1).unwrap();
     assert_eq!(d.dims(key), None);
     assert!(d.get(key).is_none());
     let _ = std::fs::remove_dir_all(&dir);

@@ -89,8 +89,10 @@ pub struct DiskCache {
     gate: OnceLock<WriteGate>,
 }
 
-/// Most bytes of one cache entry read into memory (a thumbnail is a few hundred KB).
-const MAX_ENTRY_BYTES: u64 = 64 << 20;
+/// Most bytes of one cache entry read into memory (a thumbnail is a few hundred KB; a 1:1 preview of a 512 MP panorama is
+/// a few hundred MB). It covers the largest JPEG `MAX_THUMB_PIXELS` allows at the cache's quality, and `put` refuses an
+/// entry past it, so what is written is always read back.
+const MAX_ENTRY_BYTES: u64 = 2 << 30;
 
 /// The entry at `path`: the OPENED file must be a regular file within [`MAX_ENTRY_BYTES`] (a link planted in the cache
 /// to an endless source or a FIFO is not read to EOF).
@@ -266,6 +268,9 @@ impl DiskCache {
             return false;
         }
         let Some(bytes) = encode_jpeg(img) else { return false };
+        if bytes.len() as u64 > MAX_ENTRY_BYTES {
+            return false;
+        }
         let p = self.path(key);
         let Some(parent) = p.parent() else { return false };
         // a folder the cache makes for itself says that it is a cache; one that was there
