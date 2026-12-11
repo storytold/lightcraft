@@ -347,6 +347,8 @@ progress; ending a changed interaction commits it as one undo step (unchanged dr
 A controller can group `develop.set` / `develop.adjust` updates between
 `develop.beginInteraction {label}` and `develop.endInteraction {}`. The GUI and controllers share
 one interaction: another `develop.beginInteraction` or `library.select` ends the current one.
+The `label` of `develop.beginInteraction` and `develop.merge` names the History step; `Import` is refused, because
+History keeps that name for the step a photo's first edit adds below it.
 Update controller feedback from reads without sending the same values back as new edits.
 
 Each request is a separate snapshot. `photo.inspect` keeps identity and settings together; a
