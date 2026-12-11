@@ -672,6 +672,8 @@ pub struct Caches {
     keyword_flat: Option<(std::sync::Arc<Vec<lightcraft_catalog::KeywordNode>>, std::sync::Arc<panels::keyword_list::Flat>)>,
     /// The Keyword List's rows, by its keywords in order, the filter and the open levels.
     keyword_rows: Option<(std::sync::Arc<panels::keyword_list::Flat>, u64, std::sync::Arc<Vec<panels::keyword_list::Shown>>)>,
+    /// The library-wide keyword marks (default parent, shortcut set), by keyword-list revision.
+    keyword_marks: Option<(u64, Option<String>, std::sync::Arc<std::collections::HashSet<String>>)>,
     folder_tree: Option<(u64, std::sync::Arc<Vec<lightcraft_catalog::FolderNode>>)>,
     people: Option<(u64, lightcraft_catalog::Filter, std::sync::Arc<Vec<lightcraft_catalog::Person>>)>,
     suggestions: Option<(u64, std::sync::Arc<Vec<String>>)>,

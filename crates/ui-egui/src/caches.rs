@@ -129,6 +129,20 @@ impl Caches {
             }
         }
     }
+    /// The library-wide keyword marks: the default parent and the keyword-shortcut set. Both read
+    /// only the keyword list, so they are kept until a keyword-list change, not rescanned every frame.
+    pub(crate) fn keyword_marks(&mut self, cat: &lightcraft_catalog::Catalog) -> (Option<String>, std::sync::Arc<std::collections::HashSet<String>>) {
+        let reads = lightcraft_catalog::Aspects::KEYWORD_LIST;
+        let kept = self.keyword_marks.take().filter(|(r, _, _)| still_right(cat, *r, reads)).map(|(_, p, s)| (p, s));
+        let (parent, shortcuts) = kept.unwrap_or_else(|| {
+            (
+                cat.default_keyword_parent(),
+                std::sync::Arc::new(cat.keyword_shortcut().into_iter().map(|p| lightcraft_catalog::keywords::clean(&p).to_lowercase()).collect()),
+            )
+        });
+        self.keyword_marks = Some((cat.revision, parent.clone(), shortcuts.clone()));
+        (parent, shortcuts)
+    }
     /// The Keywording box's read-only names for the selection: what exported files carry
     /// (`export`), or the keywords with those containing them.
     pub(crate) fn keyword_names(

@@ -119,8 +119,18 @@ fn chip_size(ui: &mut egui::Ui, name: &str, partial: bool, cross: bool, row_w: f
 
 /// The width of the push button that shows `shown` for the keyword `name`.
 fn chip_button_width(ui: &mut egui::Ui, name: &str, shown: &str) -> f32 {
+    let key = egui::Id::unique(("keyword-chip-btn-w", name, shown));
+    if let Some(w) = ui.data(|d| d.get_temp::<f32>(key)) {
+        return w;
+    }
     let child = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()).sizing_pass().invisible());
-    Button::new(name.to_owned()).painted(shown.to_owned()).size(craft::theme::ControlSize::Sm).measure_in(&child, craft::behavior::Proposal::Ideal).x
+    let w = Button::new(name.to_owned())
+        .painted(shown.to_owned())
+        .size(craft::theme::ControlSize::Sm)
+        .measure_in(&child, craft::behavior::Proposal::Ideal)
+        .x;
+    ui.data_mut(|d| d.insert_temp(key, w));
+    w
 }
 
 /// What [`chip`] drew: the name's response, and for a chip with a × the ×'s response and whether

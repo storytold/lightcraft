@@ -1038,13 +1038,20 @@ pub(crate) fn elide_head(text: &str, max: f32, width: impl Fn(&str) -> f32) -> S
         }
     }
     let n = rest.chars().count();
-    for keep in (1..n).rev() {
-        let cand: String = rest.chars().take(keep).chain(std::iter::once('…')).collect();
+    // width is monotone in the kept count, so binary-search the largest prefix that fits
+    let mut lo = 1usize;
+    let mut hi = n;
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let cand: String = rest.chars().take(mid).chain(std::iter::once('…')).collect();
         if width(&cand) <= max {
-            return cand;
+            lo = mid;
+        } else {
+            hi = mid - 1;
         }
     }
-    "…".to_string()
+    let cand: String = rest.chars().take(lo).chain(std::iter::once('…')).collect();
+    if width(&cand) <= max { cand } else { "…".to_string() }
 }
 
 pub mod album_picker;
