@@ -913,7 +913,7 @@ pub(crate) fn thumb_loading(app: &LightcraftApp, id: PhotoId) -> bool {
 }
 
 /// A quiet cue on a thumbnail's placeholder while the picture is still on its way (an unreadable one
-/// says "!" instead): three small dots in the middle, in the icon color (3:1 on every theme's placeholder). It stands still, so
+/// shows the failure mark instead): three small dots in the middle, in the icon color (3:1 on every theme's placeholder). It stands still, so
 /// Reduce motion has nothing to stop. It is left off tiles too small to hold it: judged by the
 /// `tile` (the placeholder's cell, smaller than 32 pt either way) and by the `rect` (the
 /// placeholder, which must have room for the dots). Registered as `{prefix}{id}` (the grid's
