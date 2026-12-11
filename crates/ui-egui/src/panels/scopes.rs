@@ -121,7 +121,7 @@ fn tabs(app: &mut LightcraftApp, ui: &mut egui::Ui, front: Scope) {
     use std::borrow::Cow;
 
     use craft::behavior::{SelectionChange, keyed};
-    use craft::ui::contract::{CollectionEvent, Props as _, ShowCollection as _};
+    use craft::ui::contract::{CollectionEvent, ShowCollection as _};
     use craft::ui::tabs::{Tab, TabKind, TabStrip};
 
     let names: Vec<(Scope, String)> = app.ui.scopes.on().iter().map(|&s| (s, crate::i18n::tr(label_of(s)).to_owned())).collect();

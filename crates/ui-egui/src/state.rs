@@ -333,8 +333,8 @@ pub struct UiState {
     pub scopes: ScopeStack,
     /// Legacy: the one scope an older settings file saved. Only read: [`UiState::sanitized`] turns it on and in
     /// front in `scopes` when it loads, and it is never written.
-    #[serde(skip_serializing)]
-    scope: Option<Scope>,
+    #[serde(rename = "scope", skip_serializing)]
+    pub legacy_scope: Option<Scope>,
     pub vectorscope: VectorscopeSettings,
     pub waveform: WaveformSettings,
     /// The strip under the histogram with the values of the pixel under the pointer (Window ▸
@@ -825,7 +825,7 @@ impl Default for UiState {
             show_clipping: false,
             histogram: true,
             scopes: ScopeStack::default(),
-            scope: None,
+            legacy_scope: None,
             vectorscope: VectorscopeSettings::default(),
             waveform: WaveformSettings::default(),
             pixel_values: true,
@@ -1067,7 +1067,7 @@ impl UiState {
     /// `ui.set`'s older `scope` key (what scripts from before several scopes send), given in the params `p`: the scope it
     /// names is the only one on and in front, `null` turns every scope off. Giving it with `scopes` is an error.
     pub(crate) fn fold_legacy_scope_key(&mut self, p: &serde_json::Value) -> Result<(), String> {
-        let legacy = self.scope.take();
+        let legacy = self.legacy_scope.take();
         if p.get("scope").is_none() {
             return Ok(());
         }
@@ -1095,7 +1095,7 @@ impl UiState {
         self.fullscreen = false;
         self.show_clipping = false;
         // (a settings file from before several scopes could be on: its one scope is on, and in front)
-        if let Some(legacy) = self.scope.take()
+        if let Some(legacy) = self.legacy_scope.take()
             && self.scopes.is_empty()
         {
             self.scopes.show(legacy);
