@@ -36,7 +36,7 @@ use crate::widgets::button::Button;
 
 /// The strip above the plot, with its name.
 const HEADER: f32 = 22.0;
-/// Room above and below the plot for the clipping marks, and the line of text under it.
+/// Room above and below the plot for the clipping marks, and the least room for the text under it (which wraps, and grows the card).
 const MARK: f32 = 6.0;
 const NOTE: f32 = 16.0;
 /// The left gutter, for the 0 / 50 / 100 labels, and the room at the right.
@@ -88,17 +88,25 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let t = Tokens::get(ui.ctx());
     let plot_w = (ui.available_width() - GUTTER - RIGHT).max(40.0);
     let plot_h = (plot_w * ASPECT).clamp(MIN_HEIGHT, MAX_HEIGHT);
-    let (r, _) = ui.allocate_exact_size(vec2(GUTTER + plot_w + RIGHT, HEADER + MARK + plot_h + MARK + NOTE), Sense::hover());
+    let set = app.ui.waveform;
+    // the clipping note, wrapped to the card's width: the card grows to hold however many lines it takes
+    let note = match &super::state(app, id) {
+        State::Measured(measured) if set.clipping => {
+            measured.waveform().filter(|scope| scope.luma.columns > 0).and_then(|scope| clipped_note(scope, set.channels))
+        }
+        _ => None,
+    };
+    let note_galley = note.as_ref().map(|text| ui.painter().layout(text.clone(), t.font(11.0), t.text_dim, plot_w + RIGHT));
+    let note_h = note_galley.as_ref().map_or(NOTE, |g| NOTE.max(g.size().y + 4.0));
+    let (r, _) = ui.allocate_exact_size(vec2(GUTTER + plot_w + RIGHT, HEADER + MARK + plot_h + MARK + note_h), Sense::hover());
     let p = ui.painter().clone();
     p.rect_filled(r, 0.0, t.button);
     // a hairline between it and the histogram above
     p.line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, t.divider));
-    let set = app.ui.waveform;
     header(app, ui, r, &t, set);
     let plot = Rect::from_min_size(pos2(r.left() + GUTTER, r.top() + HEADER + MARK), vec2(plot_w, plot_h));
     p.rect_filled(plot, 0.0, t.scope_plot);
     let state = super::state(app, id);
-    let mut note = None;
     let mut clear = false;
     if let State::Measured(measured) = &state
         && let Some(scope) = measured.waveform()
@@ -113,7 +121,6 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         p.image(tex.id(), plot, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         if set.clipping {
             paint_clipping(&p, plot, scope, set.channels, &t);
-            note = clipped_note(scope, set.channels);
             if note.is_none() {
                 clear = true;
             }
@@ -126,8 +133,8 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     if let (Some(rgb), Some([fx, _])) = (super::hovered_color(app, ui.ctx(), id), super::hovered_point(app, ui.ctx())) {
         paint_marker(&p, plot, fx, rgb, set.channels, &t);
     }
-    if let Some(note) = &note {
-        p.text(pos2(plot.left(), plot.bottom() + MARK + NOTE / 2.0), Align2::LEFT_CENTER, note.as_str(), t.font(11.0), t.text_dim);
+    if let Some(g) = note_galley {
+        p.galley(pos2(plot.left(), plot.bottom() + MARK + (note_h - g.size().y) / 2.0), g, t.text_dim);
     }
     // with nothing to plot yet, why, in its place
     let status = status(&state);
