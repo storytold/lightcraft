@@ -29,6 +29,45 @@ pub fn write_file_new(path: &str, bytes: &[u8]) -> Result<(), String> {
     lightcraft_catalog::safe_file::write_new(p, bytes).map_err(|e| format!("{path}: {e}"))
 }
 
+/// What an export asks of the disk it writes to ([`run_batch`](super::run_batch)).
+#[derive(Clone, Copy)]
+pub struct Disk<'a> {
+    /// Whether a path is taken.
+    pub exists: &'a dyn Fn(&str) -> bool,
+    /// Whether two existing paths are one file: on a disk that doesn't tell letter case apart,
+    /// `sunset.jpg` is the `Sunset.jpg` written before; on one that doesn't tell Unicode forms
+    /// apart (APFS, HFS+), a decomposed `Café.jpg` is the composed one.
+    pub same_file: &'a dyn Fn(&str, &str) -> bool,
+}
+
+impl Disk<'static> {
+    /// The file system the native writers write to (app, CLI, MCP): [`std::path::Path::exists`],
+    /// and the files' identity on disk ([`lightcraft_catalog::safe_file::same_file_identity`]).
+    /// Where that can't be read (a volume without file indexes), resolved paths are compared
+    /// ([`lightcraft_catalog::safe_file::same_file`]).
+    pub fn native() -> Disk<'static> {
+        fn exists(path: &str) -> bool {
+            std::path::Path::new(path).exists()
+        }
+        fn same_file(a: &str, b: &str) -> bool {
+            use lightcraft_catalog::safe_file::{same_file, same_file_identity};
+            let (a, b) = (std::path::Path::new(a), std::path::Path::new(b));
+            same_file_identity(a, b).unwrap_or_else(|| same_file(a, b))
+        }
+        Disk { exists: &exists, same_file: &same_file }
+    }
+}
+
+impl<'a> Disk<'a> {
+    /// A disk that answers `exists` and on which no two paths are one file.
+    pub fn with_exists(exists: &'a dyn Fn(&str) -> bool) -> Disk<'a> {
+        fn never(_: &str, _: &str) -> bool {
+            false
+        }
+        Disk { exists, same_file: &never }
+    }
+}
+
 fn write_with(path: &str, bytes: &[u8], durable: bool) -> Result<(), String> {
     use lightcraft_catalog::safe_file::{write_atomic, write_atomic_nosync};
     let p = std::path::Path::new(path);
@@ -50,10 +89,26 @@ pub(super) struct Placer<'a> {
     to: &'a Destination,
     pub(super) single: bool,
     taken: std::collections::HashSet<String>,
+    /// [`Placer::taken`] by [`fold_key`]: the batch's files a name in another case or Unicode
+    /// form may be.
+    taken_folded: std::collections::HashMap<String, Vec<String>>,
     pub(super) out: Vec<serde_json::Value>,
     write: &'a mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
-    exists: &'a dyn Fn(&str) -> bool,
+    disk: Disk<'a>,
     stop_on_error: bool,
+}
+
+/// `path` in one case and one Unicode form, so names that differ only in letter case
+/// (`Sunset.jpg`, `sunset.jpg`) or in how their accents are encoded (`Café.jpg` with a composed
+/// `é` or with `e` and a combining accent, as names from macOS and from typed text can be) share
+/// it. Upper case: lower case tells the Greek final sigma apart (`Φως`, `ΦΩΣ` → `φως`, `φωσ`).
+/// Lower case first: some letters are upper case already and still fold to another one, as a
+/// disk folds them (`ϴ` and `θ`, `ẞ` and `ß`). Decomposed before the case change, so canonically
+/// equivalent names give one key. Wider than a disk's own folding, which only costs a
+/// [`Disk::same_file`] question.
+fn fold_key(path: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    path.nfd().collect::<String>().to_lowercase().to_uppercase().nfd().collect()
 }
 
 fn join_path(a: &str, b: &str) -> String {
@@ -63,9 +118,104 @@ fn join_path(a: &str, b: &str) -> String {
 /// A subfolder that stays inside the destination folder (issue #2571): `\`, `:` and NUL become `_`
 /// (so no drive, root or Windows separator), and empty, `.` and `..` parts are dropped; `a/b` still
 /// nests. Applied where the folder is used, so presets and the Export dialog's field are covered too.
-pub(super) fn clean_subfolder(s: &str) -> String {
+pub fn clean_subfolder(s: &str) -> String {
     let s = s.trim().replace(['\\', ':', '\0'], "_");
     s.split('/').map(str::trim).filter(|p| !p.is_empty() && *p != "." && *p != "..").collect::<Vec<_>>().join("/")
+}
+
+/// Clean an album name so it is safe to use as a directory or path component.
+///
+/// Characters `/ \ : * ? " < > | \0` and control characters become `_`, and surrounding
+/// whitespace and dots are trimmed. Windows-reserved device names (`CON`, `PRN`, `AUX`, `NUL`,
+/// `COM1`–`COM9`, `LPT1`–`LPT9`, plus superscript forms `COM¹`–`COM³`, `LPT¹`–`LPT³`, case-insensitive)
+/// get `_` inserted after the base component so they remain usable directory components. The result
+/// may be empty if the album name consisted entirely of dots or whitespace.
+pub fn clean_album_name(album: &str) -> String {
+    let mut s: String = album
+        .chars()
+        .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0') || c.is_control() { '_' } else { c })
+        .collect();
+    loop {
+        let trimmed = s.trim().trim_matches('.');
+        if trimmed == s {
+            break;
+        }
+        s = trimmed.to_string();
+    }
+    let base = s.split('.').next().unwrap_or(&s);
+    let upper = base.to_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+            | "COM¹"
+            | "COM²"
+            | "COM³"
+            | "LPT¹"
+            | "LPT²"
+            | "LPT³"
+    ) {
+        s.insert(base.len(), '_');
+    }
+    s
+}
+
+/// Expand `{album}`, `{date}`, `{hour}` variables in a subfolder template, and clean the result
+/// so it stays safely inside the destination folder.
+///
+/// `{date}` and `{hour}` are expanded before `{album}`, so an album name that contains token-like
+/// text (such as `{date}` or `{hour}`) is never double-expanded.
+///
+/// - `album`: the active album name, cleaned with [`clean_album_name`]; `None` expands `{album}` to `""`.
+/// - `now`: the local date and time for `{date}` (YYYYMMDD) and `{hour}` (HHMM), as the person's clock shows it
+///   ([`local_now`]); `None` uses the time now.
+/// - Unknown tokens are left unchanged. The result passes through [`clean_subfolder`].
+///
+/// E.g. `"{album}/{date}_{hour}"` with album `"Vacation"` produces `"Vacation/20261107_0230"`.
+///
+/// Returns immediately without timestamp formatting or album lookup if `template` is empty or has no `{`.
+pub fn expand_subfolder(template: &str, album: Option<&str>, now: Option<chrono::NaiveDateTime>) -> String {
+    if template.is_empty() || !template.contains('{') {
+        return clean_subfolder(template);
+    }
+    let now = now.or_else(local_now).unwrap_or_default();
+    let date_str = now.format("%Y%m%d").to_string();
+    let hour_str = now.format("%H%M").to_string();
+    let album_str = album.map(clean_album_name).unwrap_or_default();
+
+    let res = template.replace("{date}", &date_str).replace("{hour}", &hour_str).replace("{album}", &album_str);
+
+    clean_subfolder(&res)
+}
+
+/// The date and time now on the person's clock, for `{date}` and `{hour}`: the host's zone, with the offset in force
+/// now ([`crate::import::local_civil`]; the web build has no zone to read and uses UTC). A folder named by its
+/// export date is named by the day the person exported on, not by UTC's, which is the next or the previous day
+/// for part of every day away from UTC.
+pub(super) fn local_now() -> Option<chrono::NaiveDateTime> {
+    let since = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap_or_default();
+    let secs = i64::try_from(since.as_secs()).unwrap_or(i64::MAX);
+    chrono::NaiveDateTime::parse_from_str(&crate::import::local_civil(secs), "%Y-%m-%dT%H:%M:%S").ok()
 }
 
 impl<'a> Placer<'a> {
@@ -73,16 +223,17 @@ impl<'a> Placer<'a> {
         o: &'a ExportOptions,
         to: &'a Destination,
         write: &'a mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
-        exists: &'a dyn Fn(&str) -> bool,
+        disk: Disk<'a>,
         stop_on_error: bool,
     ) -> Placer<'a> {
-        Placer { o, to, single: false, taken: Default::default(), out: Vec::new(), write, exists, stop_on_error }
+        let (taken, taken_folded) = Default::default();
+        Placer { o, to, single: false, taken, taken_folded, out: Vec::new(), write, disk, stop_on_error }
     }
 
     /// The folder photo `name` (its original in `source_dir`) is written to: the batch's folder or
     /// the photo's own ([`DestinationMode`]), plus the subfolder. An error for a photo with no
     /// folder of its own, or whose folder is gone: never a file written somewhere else instead.
-    fn folder_for(&self, name: &str, source_dir: Option<&str>) -> Result<String, String> {
+    fn folder_for(&self, name: &str, source_dir: Option<&str>, subfolder: Option<&str>) -> Result<String, String> {
         let base = match self.o.destination_mode {
             DestinationMode::SpecificFolder => self.to.dir.clone(),
             DestinationMode::SameAsOriginal => {
@@ -91,13 +242,13 @@ impl<'a> Placer<'a> {
                         "{name}: the photo has no folder on disk (a demo photo or one in the browser's storage), so it can't be exported to the same folder as its original; choose a specific folder"
                     ));
                 };
-                if !(self.exists)(d) {
+                if !(self.disk.exists)(d) {
                     return Err(format!("{name}: the original's folder is missing ({d}); reconnect it or choose a specific folder"));
                 }
                 d.to_string()
             }
         };
-        let sub = clean_subfolder(&self.o.subfolder);
+        let sub = subfolder.map(clean_subfolder).unwrap_or_else(|| expand_subfolder(&self.o.subfolder, None, None));
         Ok(if sub.is_empty() { base } else { join_path(&base, &sub) })
     }
 
@@ -108,13 +259,14 @@ impl<'a> Placer<'a> {
         photo: lightcraft_catalog::PhotoId,
         name: String,
         source_dir: Option<&str>,
+        subfolder: Option<&str>,
         guard: &crate::originals::OriginalGuard,
         e: Result<Exported, String>,
     ) -> Result<(), String> {
         use serde_json::json;
         // an exact file path needs no folder
-        let dir = if self.to.exact.is_some() && self.single { Ok(String::new()) } else { self.folder_for(&name, source_dir) };
-        let (o, exists) = (self.o, self.exists);
+        let dir = if self.to.exact.is_some() && self.single { Ok(String::new()) } else { self.folder_for(&name, source_dir, subfolder) };
+        let (o, exists) = (self.o, self.disk.exists);
         let (dir, e) = match dir.and_then(|dir| e.map(|e| (dir, e))) {
             Ok(v) => v,
             Err(err) if self.stop_on_error => return Err(err),
@@ -130,23 +282,30 @@ impl<'a> Placer<'a> {
             Some(p) => Ok(p.to_string()),
             None => {
                 let path = join_path(dir, &e.file_name);
-                let taken = &self.taken;
-                let busy = |main: &str| group(main).iter().any(|p| taken.contains(p) || exists(p));
-                if !busy(&path) {
-                    Ok(path)
+                let (taken, folded, same_file) = (&self.taken, &self.taken_folded, self.disk.same_file);
+                // a name in another case or Unicode form is the batch's own file where the disk says
+                // it is that file (a disk that doesn't tell them apart); elsewhere it is another file
+                let in_batch = |main: &str| {
+                    group(main).iter().any(|p| taken.contains(p) || folded.get(&fold_key(p)).is_some_and(|ours| ours.iter().any(|f| same_file(f, p))))
+                };
+                let on_disk = |main: &str| group(main).iter().any(|p| exists(p));
+                // a name an earlier photo of this batch took gets a number whatever the policy
+                // (a raw and the JPEG beside it, both named `{name}`): Overwrite and Skip are
+                // about files that were on disk before, never about the batch's own files
+                let clash = |main: &str| in_batch(main) || (o.conflict == Conflict::Unique && on_disk(main));
+                let free = if !clash(&path) {
+                    Ok(path.clone())
                 } else {
-                    match o.conflict {
-                        Conflict::Overwrite => Ok(path),
-                        Conflict::Skip => {
-                            self.out.push(json!({"skipped": path}));
-                            return Ok(());
-                        }
-                        Conflict::Unique => {
-                            let (stem, ext) = e.file_name.rsplit_once('.').map_or((e.file_name.as_str(), None), |(a, b)| (a, Some(b)));
-                            let name = |n: usize| join_path(dir, &ext.map_or(format!("{stem}-{n}"), |x| format!("{stem}-{n}.{x}")));
-                            (2..1_000_000).map(name).find(|p| !busy(p)).ok_or_else(|| format!("{path}: no free file name"))
-                        }
+                    let (stem, ext) = e.file_name.rsplit_once('.').map_or((e.file_name.as_str(), None), |(a, b)| (a, Some(b)));
+                    let name = |n: usize| join_path(dir, &ext.map_or(format!("{stem}-{n}"), |x| format!("{stem}-{n}.{x}")));
+                    (2..1_000_000).map(name).find(|p| !clash(p)).ok_or_else(|| format!("{path}: no free file name"))
+                };
+                match free {
+                    Ok(p) if o.conflict == Conflict::Skip && on_disk(&p) => {
+                        self.out.push(json!({"skipped": p}));
+                        return Ok(());
                     }
+                    free => free,
                 }
             }
         };
@@ -168,6 +327,9 @@ impl<'a> Placer<'a> {
         });
         match written {
             Ok((path, files, sidecars)) => {
+                for f in &files {
+                    self.taken_folded.entry(fold_key(f)).or_default().push(f.clone());
+                }
                 self.taken.extend(files);
                 let mut entry = json!({"path": path, "width": e.width, "height": e.height, "bytes": e.bytes.len(), "sidecars": sidecars});
                 if let Some(why) = &e.gpu_fallback {

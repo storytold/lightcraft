@@ -315,3 +315,49 @@ impl HdrCurve {
         }
     }
 }
+
+/// Rights metadata written into an export in place of the photo's catalogue values (issue #5067).
+/// A field left out keeps the catalogue value; a given text replaces it, and an empty (or all-space) text leaves the field out of the file.
+/// The catalogue and the photo's sidecar are not changed. The creator also feeds `{creator}` in export file names.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RightsOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub creator: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copyright: Option<String>,
+    /// `Unknown` leaves `xmpRights:Marked` out of the file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copyright_status: Option<lightcraft_catalog::CopyrightStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_terms: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copyright_url: Option<String>,
+}
+
+impl RightsOverride {
+    /// Whether no field is given (the override changes nothing).
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Replace the rights fields of `m` with the ones given here.
+    pub fn apply(&self, m: &mut lightcraft_meta::Metadata) {
+        let text = |s: &String| (!s.trim().is_empty()).then(|| s.clone());
+        if let Some(s) = &self.creator {
+            m.artist = text(s);
+        }
+        if let Some(s) = &self.copyright {
+            m.copyright = text(s);
+        }
+        if let Some(s) = &self.usage_terms {
+            m.usage_terms = text(s);
+        }
+        if let Some(s) = &self.copyright_url {
+            m.copyright_url = text(s);
+        }
+        if let Some(s) = self.copyright_status {
+            m.copyright_marked = s.marked();
+        }
+    }
+}
