@@ -182,6 +182,7 @@ impl crate::Session {
             ai_defringe,
             curve_input: None,
             cache_only,
+            source_edge: None,
         })
     }
 
@@ -303,6 +304,7 @@ impl crate::Session {
             ai_defringe,
             curve_input: None,
             cache_only: None,
+            source_edge: None,
         })
     }
 
@@ -372,6 +374,7 @@ impl crate::Session {
             ai_defringe,
             curve_input: None,
             cache_only: None,
+            source_edge: None,
         })
     }
 
