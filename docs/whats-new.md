@@ -429,6 +429,11 @@
   process 5: new photos (and Reset) get it, photos you already edited keep their look until you choose Photo ▸ Update
   to Current Process. See [process versions](process-versions.md).
 
+### The app and Help menus follow the Mac's order
+- On macOS, Check for Updates… is in the LightCraft menu right under About LightCraft, as in other Mac apps. It stays in Help on Windows, Linux and the web.
+- Help opens with LightCraft Help, then What's New and Keyboard Shortcuts, then Send Feedback… and the ArtCraft Discord, the websites, and System Info, Open Log Folder and Debug. On Windows, Linux and the web, Check for Updates… and About LightCraft follow as the last two rows. Join the ArtCraft Discord… no longer leads the menu, and LightCraft Help is no longer the last row.
+- LightCraft Help is ⇧⌘? on macOS, where F1 needs the fn key. Windows, Linux and the web keep F1.
+
 ### No point added on top of another on the point curve
 - Clicking the point curve's graph level with a point, but away from it, added a second point at the same spot in the
   input range, and the curve fell off a cliff between the two. A drag already kept a point at least 1 % of the graph
