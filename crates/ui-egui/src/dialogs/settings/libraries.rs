@@ -104,6 +104,9 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     app.ui.mask_overlay_hidden.clear();
     app.ui.mask_hover = None;
     app.ui.mask_hover_prev = None;
+    // presets selected in the library being left
+    app.ui.preset_selection.clear();
+    app.ui.preset_anchor = None;
     // a keyword picked in the Keyword List belongs to the library being left
     app.ui.keyword_list_selected = None;
     // the Map view's saved-location and pin state, and Show Map approvals, are for the library being

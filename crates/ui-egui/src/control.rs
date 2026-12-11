@@ -470,6 +470,9 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.crop_pan_norm = app.ui.crop_pan_norm;
                     u.crop_pan_rect = app.ui.crop_pan_rect;
                     u.crop_pan_photo = app.ui.crop_pan_photo;
+                    // the presets selected in the panel aren't settings: another setting changed leaves them selected
+                    u.preset_selection = app.ui.preset_selection.clone();
+                    u.preset_anchor = app.ui.preset_anchor.clone();
                     let right_changed = u.right != app.ui.right;
                     crate::docking::cancel_replaced_gesture(app, u.docking.as_deref());
                     app.ui = u;
