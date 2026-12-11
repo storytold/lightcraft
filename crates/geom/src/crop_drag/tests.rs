@@ -230,7 +230,7 @@ fn box_clipped_by_an_edge_stays_on_the_pointer_side() {
 fn box_with_no_room_at_the_anchor_is_none() {
     // a point just inside the turned photo's top-left corner: the corner is a right angle tilted by
     // 5 degrees, so no axis-aligned frame of the minimum size starts there
-    let angle = 5.0;
+    let angle: f64 = 5.0;
     let turn = Affine::rotate_about(angle.to_radians(), Point::new(W / 2.0, H / 2.0));
     let c = turn.apply(Point::new(0.1, 0.1));
     let anchor = p(c.x / W, c.y / H);
