@@ -2342,13 +2342,17 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
                 crate::i18n::tr_format!("these {count} photos", count = ids.len())
             };
             ui.label(crate::i18n::tr_format!("Remove {what} from the library?", what = what));
-            let kept = match *files {
-                0 => None,
-                1 => Some(crate::i18n::tr("Its file stays on disk. Delete it in your file manager if you no longer need it.").to_string()),
-                n => Some(crate::i18n::tr_format!(
+            // On the web the originals live in the browser's storage, out of reach of a file manager.
+            let web = cfg!(target_arch = "wasm32");
+            let kept = match (*files, web) {
+                (0, _) => None,
+                (1, false) => Some(crate::i18n::tr("Its file stays on disk. Delete it in your file manager if you no longer need it.").to_string()),
+                (1, true) => Some(crate::i18n::tr("Its file stays in the browser's storage.").to_string()),
+                (n, false) => Some(crate::i18n::tr_format!(
                     "Their {files} files stay on disk. Delete them in your file manager if you no longer need them.",
                     files = n
                 )),
+                (n, true) => Some(crate::i18n::tr_format!("Their {files} files stay in the browser's storage.", files = n)),
             };
             if let Some(kept) = kept {
                 ui.label(egui::RichText::new(kept).color(t.text_dim));
