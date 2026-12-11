@@ -929,9 +929,13 @@ impl Session {
         let mut pending = vec![&op];
         while let Some(op) = pending.pop() {
             match op {
-                Op::SetContent { id, .. } => {
+                Op::SetContent { id, content_hash, .. } => {
                     invalidated.push(*id);
-                    replaced.push(*id);
+                    // the same bytes on record (Convert to DNG keeps the raw's hash and records the DNG's size): the faces
+                    // made from them stay, and the photo isn't searched again
+                    if content_hash.is_none() || self.catalog.photo(*id).is_none_or(|p| p.content_hash != *content_hash) {
+                        replaced.push(*id);
+                    }
                 }
                 Op::SetDevelop { id, settings, .. }
                     if self.catalog.photo(*id).is_some_and(|p| p.develop.enhance.denoise_model != settings.enhance.denoise_model) =>
@@ -1536,6 +1540,9 @@ impl Session {
         // Compare actual HDR leaves even when persisted defaults omit the whole HDR object.
         old_json["hdr"] = serde_json::json!(old.hdr);
         new_json["hdr"] = serde_json::json!(new.hdr);
+        // Lens Blur is compared as stored, defaults left out, as on main: to_json_for_merge states them for copying only (issue #5190)
+        old_json["lens_blur"] = serde_json::json!(old.lens_blur);
+        new_json["lens_blur"] = serde_json::json!(new.lens_blur);
         let Some(mut delta) = json_delta(&old_json, &new_json) else { return Vec::new() };
         if let Some(o) = delta.as_object_mut() {
             for k in ["spots", "red_eye", "version", "process"] {

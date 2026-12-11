@@ -72,11 +72,14 @@ impl SettingsGroup {
         SettingsGroup::Calibration,
     ];
 
-    /// Groups included by default when copying (Lightroom excludes crop, masks and spots by default).
+    /// Groups included by default when copying (Lightroom excludes crop, masks and spots by default). Lens Blur is
+    /// left out too: its focus area, brushes and focus mask belong to the photo they were set on.
     pub fn default_copy() -> Vec<SettingsGroup> {
         SettingsGroup::ALL
             .into_iter()
-            .filter(|g| !matches!(g, SettingsGroup::Crop | SettingsGroup::Masks | SettingsGroup::Spots | SettingsGroup::RedEye))
+            .filter(|g| {
+                !matches!(g, SettingsGroup::Crop | SettingsGroup::Masks | SettingsGroup::Spots | SettingsGroup::RedEye | SettingsGroup::LensBlur)
+            })
             .collect()
     }
 
@@ -688,7 +691,8 @@ mod tests {
         a.vignette.amount = -25.0;
         a.lens_blur = crate::LensBlur { enabled: true, amount: 60.0, focal_distance: 30.0, focal_range: 20.0, ..Default::default() };
         a.optics.remove_ca = true;
-        let p = Preset::from_settings("p", "P", "User", &a, &SettingsGroup::default_copy());
+        let groups = [SettingsGroup::default_copy(), vec![SettingsGroup::LensBlur]].concat();
+        let p = Preset::from_settings("p", "P", "User", &a, &groups);
         let mut original = DevelopSettings::default();
         original.curve.master = pts(&[(0.0, 0.1), (0.5, 0.45), (1.0, 1.0)]);
         original.light.exposure = -0.4;
