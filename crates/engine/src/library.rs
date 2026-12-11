@@ -4,6 +4,7 @@
 //! ```text
 //! LightCraft Library/
 //!   catalog.snap   catalog.log      (lightcraft-catalog journal)
+//!   segments/      (the snapshot's photos: JSON files that catalog.snap lists)
 //!   presets.json   view.json        (user presets + favourites; last source/sort/selection)
 //!   prefs.json     (library preferences: XMP sidecars, import defaults, cache size, last export)
 //!   thumbs/        (rendered thumbnail cache, safe to delete)
@@ -175,8 +176,8 @@ pub struct Library {
     /// cached in `thumbs/`.
     pub on_disk: bool,
     journal: Journal,
-    /// presets.json, view.json, prefs.json.
-    files: Box<dyn Store>,
+    /// The library's own files beside the catalog ([`SettingsFile`]).
+    pub(crate) files: Box<dyn Store>,
     /// What happened when the catalog was loaded.
     pub report: LoadReport,
     /// Last persistence error (shown by the UI; ops stay pending and are retried).
@@ -220,13 +221,88 @@ pub struct Library {
     lock: Option<LibraryLock>,
 }
 
+/// One of the library's own files beside the catalog: what it remembers that is not in the
+/// catalog. This is the one list of them. A file the library writes there is a file its backups
+/// take along (`cmd::backup`) and the browser build reads at start-up, so the library's file
+/// store writes no file that is not here ([`Listed`]): add a variant, and both follow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsFile {
+    /// User presets and favourites.
+    Presets,
+    /// What the library shows: source, sort, filter.
+    View,
+    /// Preferences that belong to the library.
+    Prefs,
+}
+
+impl SettingsFile {
+    pub const ALL: [SettingsFile; 3] = [SettingsFile::Presets, SettingsFile::View, SettingsFile::Prefs];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            SettingsFile::Presets => "presets.json",
+            SettingsFile::View => "view.json",
+            SettingsFile::Prefs => "prefs.json",
+        }
+    }
+}
+
+/// The names of [`SettingsFile::ALL`].
+pub const SETTINGS_FILES: [&str; 3] = [SettingsFile::Presets.name(), SettingsFile::View.name(), SettingsFile::Prefs.name()];
+
+const PRESETS: &str = SettingsFile::Presets.name();
+const VIEW: &str = SettingsFile::View.name();
+const PREFS: &str = SettingsFile::Prefs.name();
+
+/// The library's file store, writing only the files the library lists ([`SettingsFile`]), and
+/// one of those set aside under its own name (`prefs.json.corrupt-…`).
+struct Listed(Box<dyn Store>);
+
+impl Listed {
+    fn check(name: &str) -> std::io::Result<()> {
+        let listed = SETTINGS_FILES.iter().any(|file| name.strip_prefix(file).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')));
+        if listed {
+            return Ok(());
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{name} is not one of the library's files: list it in library::SettingsFile, so that backups take it along"),
+        ))
+    }
+}
+
+impl Store for Listed {
+    fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+        self.0.read(name)
+    }
+    fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        Listed::check(name)?;
+        self.0.write_atomic(name, data)
+    }
+    fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        Listed::check(name)?;
+        self.0.append(name, data)
+    }
+    fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
+        Listed::check(name)?;
+        self.0.truncate(name, len)
+    }
+    fn remove(&mut self, name: &str) -> std::io::Result<()> {
+        Listed::check(name)?;
+        self.0.remove(name)
+    }
+    fn describe(&self) -> String {
+        self.0.describe()
+    }
+}
+
 /// Where a library's files live (see [`Session::open_library_in`]).
 pub struct LibraryStores {
     /// Shown as the library's location (`library.info`).
     pub dir: PathBuf,
     /// The catalog journal (`catalog.snap`, `catalog.log`).
     pub catalog: Box<dyn Store>,
-    /// presets.json, view.json, prefs.json.
+    /// The library's own files beside the catalog ([`SettingsFile`]).
     pub files: Box<dyn Store>,
     /// `dir` is a real directory (enables `Originals/` copies and the `thumbs/` disk cache). The cache
     /// is bound to the folder `dir` named when the library opened, which only [`Session::open_library`]
@@ -361,6 +437,9 @@ fn lenient_tile_source<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::R
 #[serde(default, rename_all = "camelCase")]
 struct PrefsFile {
     xmp: crate::sidecar::XmpPrefs,
+    /// Where the library's backups go (`library.backupPreferences`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backup_dir: Option<PathBuf>,
     /// Parameters of the last export (for Export with Previous).
     #[serde(alias = "last_export")]
     last_export: Option<serde_json::Value>,
@@ -865,7 +944,8 @@ impl Session {
     /// Open `stores`; the new library takes `lock` once nothing can fail any more. `folder` is the
     /// folder they write to, when they write to one: the thumbnail cache asks it too.
     fn open_stores(&mut self, stores: LibraryStores, seed_demo: bool, lock: &mut Option<LibraryLock>, folder: Option<OpenedFolder>) -> Result<()> {
-        let LibraryStores { dir, catalog, mut files, on_disk } = stores;
+        let LibraryStores { dir, catalog, files, on_disk } = stores;
+        let mut files: Box<dyn Store> = Box::new(Listed(files));
         // changes the log couldn't take yet are cleared with the library below: written first, or it stays open
         if !self.pending_log.is_empty()
             && let Err(e) = self.persist()
@@ -900,6 +980,11 @@ impl Session {
         // what was learned about the old library's faces is saved, and none of it carries over (photo ids are per library)
         #[cfg(not(target_arch = "wasm32"))]
         self.faces.library_changed();
+        if lock.as_ref().is_some_and(|l| l.held()) {
+            // (only with the library's lock actually held, not one the file system could not give:
+            // see `Journal::remove_unlisted_segments`)
+            journal.remove_unlisted_segments();
+        }
         // A loaded catalog counts revisions from 0, like every other one. Caches (sidebar counts,
         // keyword tree, the grid's list…) are keyed on the revision, so give each library loaded
         // in this process its own range: otherwise an empty library opened after one that was
@@ -941,8 +1026,9 @@ impl Session {
         }
         let mut settings = SettingsLoad::default();
         // preferences
-        let prefs = settings.read::<PrefsFile>(files.as_mut(), "prefs.json").unwrap_or_default();
+        let prefs = settings.read::<PrefsFile>(files.as_mut(), PREFS).unwrap_or_default();
         self.xmp = prefs.xmp;
+        self.backup_dir = prefs.backup_dir;
         self.last_export = prefs.last_export;
         self.last_merge = prefs.last_merge;
         self.export_presets = prefs.export_presets;
@@ -992,7 +1078,7 @@ impl Session {
             self.media.smart_dir = Some(d.clone());
         }
         // presets
-        if let Some(f) = settings.read::<PresetsFile>(files.as_mut(), "presets.json") {
+        if let Some(f) = settings.read::<PresetsFile>(files.as_mut(), PRESETS) {
             for p in &mut self.presets {
                 p.favorite = p.builtin && f.favorites.contains(&p.id) || (!p.builtin && p.favorite);
             }
@@ -1022,7 +1108,7 @@ impl Session {
             self.profile_recent = f.profile_recent.into_iter().filter(known).take(crate::presets::RECENT_PROFILES).collect();
         }
         // view state
-        if let Some(v) = settings.read::<ViewFile>(files.as_mut(), "view.json") {
+        if let Some(v) = settings.read::<ViewFile>(files.as_mut(), VIEW) {
             self.source = v.source;
             self.browse = v.browse;
             self.library_folder = v.library_folder.filter(|f| !f.trim().is_empty());
@@ -1228,7 +1314,7 @@ impl Session {
                 lib.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
             }
         }
-        let due = self.library.as_ref().is_some_and(|l| l.presets_saved.differs(self) && !l.blocked.contains(&"presets.json"));
+        let due = self.library.as_ref().is_some_and(|l| l.presets_saved.differs(self) && !l.blocked.contains(&PRESETS));
         if !due {
             return Ok(());
         }
@@ -1239,7 +1325,7 @@ impl Session {
         if state.hash == lib.presets_saved.hash {
             lib.presets_saved = state;
             lib.presets_error = None;
-        } else if let Err(e) = lib.files.write_atomic("presets.json", presets.as_bytes()) {
+        } else if let Err(e) = lib.files.write_atomic(PRESETS, presets.as_bytes()) {
             // the state stays stale: retried by the next command and the frame loop (backing off);
             // meanwhile the presets count as unsaved, so the UI warns and a backup refuses
             log::error!("library: presets: {e}");
@@ -1338,6 +1424,7 @@ impl Session {
         }
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         let before = lib.journal.seq();
+        let saved = unlogged == 0 && persisted.is_ok();
         let snapshot = lib.journal.snapshot_with_unlogged(&self.catalog, unlogged);
         // (a snapshot that landed holds what the log's thread held)
         lib.log_held = lib.journal.unwritten();
@@ -1351,6 +1438,14 @@ impl Session {
         }
         let result = match (persisted, snapshot) {
             (_, Ok(())) => Ok(()),
+            // everything is in the log and only the compaction failed (a library whose upgrade is
+            // put off, with no room to keep its old files): the next open replays the log, so
+            // closing (also to switch libraries) is not refused for it
+            (_, Err(s)) if saved => {
+                log::warn!("library: closed without compacting: {s}");
+                lib.last_error = Some(format!("compaction: {s}"));
+                Ok(())
+            }
             // neither the log nor the snapshot took the queued ops
             (Err(EngineError::NotSaved(e)), Err(s)) if lib.journal.seq() == before => Err(EngineError::NotSaved(format!("{e}; snapshot: {s}"))),
             (_, Err(s)) => Err(s.into()),
@@ -1409,8 +1504,8 @@ impl Session {
         }
         let v = self.view_json();
         let Some(lib) = self.library.as_mut() else { return };
-        if v != lib.view_written && !lib.blocked.contains(&"view.json") {
-            match lib.files.write_atomic("view.json", &v) {
+        if v != lib.view_written && !lib.blocked.contains(&VIEW) {
+            match lib.files.write_atomic(VIEW, &v) {
                 Ok(()) => lib.view_written = v,
                 Err(e) => log::error!("library: view: {e}"),
             }
@@ -1504,6 +1599,7 @@ impl Session {
     pub fn save_prefs(&mut self) -> Result<()> {
         let v = serde_json::to_vec_pretty(&PrefsFile {
             xmp: self.xmp,
+            backup_dir: self.backup_dir.clone(),
             last_export: self.last_export.clone(),
             last_merge: self.last_merge.clone(),
             export_presets: self.export_presets.clone(),
@@ -1558,7 +1654,7 @@ impl Session {
         })
         .unwrap_or_default();
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
-        if lib.blocked.contains(&"prefs.json") {
+        if lib.blocked.contains(&PREFS) {
             // never overwritten, but recorded: what was changed is reported as unsaved rather than lost
             // silently (save_prefs_or_undo puts the earlier state back when it rolls a change back)
             let why = "prefs: prefs.json couldn't be read when the library opened, so it isn't overwritten; reopen the library to save preferences";
@@ -1566,7 +1662,7 @@ impl Session {
             return Err(EngineError::Other(why.into()));
         }
         // a failed write stays pending (retried by persist) until one lands
-        let written = lib.files.write_atomic("prefs.json", &v).map_err(|e| format!("prefs: {e}"));
+        let written = lib.files.write_atomic(PREFS, &v).map_err(|e| format!("prefs: {e}"));
         lib.prefs_error = written.as_ref().err().cloned();
         written.map_err(EngineError::Other)
     }

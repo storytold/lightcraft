@@ -2795,5 +2795,10 @@
   "Export time (HHMM)": "Giờ xuất (HHMM)",
   "Insert variable": "Chèn biến",
   "Insert…": "Chèn…",
-  "none  ({album}, {date}, {hour})": "không có  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "không có  ({album}, {date}, {hour})",
+  "Back Up Library": "Sao lưu thư viện",
+  "Backing up the library": "Đang sao lưu thư viện",
+  "Backup Status": "Trạng thái sao lưu",
+  "Check Backup": "Kiểm tra bản sao lưu",
+  "Backup Preferences": "Tùy chọn sao lưu"
 }

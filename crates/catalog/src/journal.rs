@@ -1,9 +1,11 @@
 //! Crash-safe catalog persistence: an append-only op log plus periodic snapshots.
 //!
 //! Files (in a [`Store`]):
-//! - `catalog.snap` — `{"format":"lightcraft-catalog","version":V,"seq":N,"catalog":{…}}`, the
-//!   state after op `N` in catalog format `V` ([`VERSION`]); replaced atomically (temp + fsync +
-//!   rename).
+//! - `catalog.snap` — `{"format":"lightcraft-catalog","version":V,"seq":N,"defaults":{…},
+//!   "catalog":{…},"segments":[…]}`, the state after op `N` in catalog format `V` ([`VERSION`]); replaced
+//!   atomically (temp + fsync + rename). The catalog's photos are in the segment files it lists
+//!   (`segments/….json`, see [`crate::segments`]), or in `catalog.snap` itself where the store has
+//!   no segments;
 //! - `catalog.log` — JSON lines, one per op applied after the snapshot:
 //!   `{"seq":N,"crc":C,"op":{…}}` where `C` is the CRC-32 of the op's JSON text. Appends are
 //!   fsynced before [`Journal::append`] returns, except natively: [`crate::FsStore`] hands them to
@@ -47,35 +49,28 @@
 //! # Format versions
 //!
 //! The snapshot's `version` is the catalog format, and it covers the log beside it: the log has
-//! no header of its own, and is appended to under a snapshot of this build's format. (Except
-//! for a library left in an older format because its files could not be kept or its upgrade
-//! written: it goes on as it is, and its log gets this build's ops until a snapshot upgrades it.)
+//! no header of its own, and is only ever appended to under a snapshot that states the defaults
+//! its records leave out (this build's format, or one from 14 on with this build's defaults).
 //!
-//! | Version | Written by | Adds |
-//! |---|---|---|
-//! | (none) | early builds: a log without a snapshot | |
-//! | 1 | up to v0.2.0 | |
-//! | 2 | after v0.2.0 | `Op::SetBrowsed`, `Catalog.browsed`, `Photo.local_baseline` |
-//! | 3 | albums by hand | `Op::SetAlbumOrder`, `Album.order` |
-//! | 4 | Reload reads lens data | `Op::SetEmbeddedLens` |
-//! | 5 | the keyword list | `Op::SetKeyword`, `Catalog.keyword_list` |
-//! | 6 | folder labels | `Op::SetFolderRecord`, `Catalog.folder_records` |
-//! | 7 | Kelvin white balance for raws whose camera has matrices (#730) | `Op::SetAsShotWb`, `WhiteBalance.scale` |
-//! | 8 | History cursor: Go to History Step adds no step | `Op::SetHistoryCursor`, `Photo.history_cursor` |
-//! | 9 | preview-only recheck | `Photo.preview_checked`, `Op::SetContent.preview_checked` |
-//! | 10 | masks stay on the photo under lens corrections, Upright and Transform | `Mask.on_photo` (develop settings) |
-//! | 11 | lens database profiles named in the Optics panel | `EmbeddedLens.source` |
-//! | 12 | history steps and versions share segmentation grids (#2154) | `Catalog.grids`, `SegMask.grid` |
-//! | 13 | Lens Blur | `DevelopSettings.lens_blur`, `Mask.adjust.lens_blur` |
-//! | 14 | bursts arranged by hand in Assisted Culling | `Analysis.rank` |
-//! | 15 | per-photo denoiser selection | `DevelopSettings.enhance.denoise_model` |
-//! | 16 | a lens lookup that found nothing isn't repeated at every start (#3767) | `Op::SetLensChecked`, `Photo.lens_checked` |
+//! Every format, what it adds and which build wrote it first is one row of [`FORMATS`]: the
+//! newest row is [`VERSION`], what this build writes.
 //!
 //! Rules:
-//! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
-//!   serialized field to the catalog, a photo, an album, a stack or develop settings that an older
-//!   build would misread or silently drop. New fields must deserialize from older data
-//!   (`#[serde(default)]`), so newer builds keep reading every older format.
+//! - **Add a row to [`FORMATS`]** in the change that adds an [`Op`] variant or a serialized field
+//!   to the catalog, a photo, an album, a stack or develop settings that an older build would
+//!   misread or silently drop. New fields must deserialize from older data (`#[serde(default)]`),
+//!   so newer builds keep reading every older format. The row says whether it adds an op
+//!   ([`NEW_OP`]) or only fields ([`FIELDS`]); a row's description is free to name an op either
+//!   way (a field an op carries), since nothing reads its words.
+//! - **A number means one format, and is final only on `main`.** Two changes written at the same
+//!   time both take the next number; the one that lands second takes the number after it (and
+//!   renames its fixture). A number that is spoken for but not in this build yet can have its
+//!   row all the same ([`Format::here`] set to `false`), so nothing else takes it.
+//! - **Every format from 6 on has a fixture**, but those that came with `main` from builds whose
+//!   libraries are not kept, and a number spoken for that isn't here yet (`tests_format_version`): a
+//!   small library written by the build of that format (`fixtures/v<N>-catalog.*`;
+//!   `tests_stored::write_this_formats_fixture` writes this build's), which every later build must
+//!   open as it was.
 //! - **Opening an older format upgrades it**: right after loading, [`Journal::open`] writes a
 //!   snapshot in this build's format (also for a new library), before anything is appended — so a
 //!   library is never a mix, and older builds refuse it from then on instead of reading part of it.
@@ -95,13 +90,18 @@
 //!   library on disk is known to be in its old format still: an upgrade at open that did not
 //!   happen leaves none of the copies it wrote (one that was there before stays), and one that was written keeps its copy whatever fails after it.
 //!   Nothing removes them afterwards: they are the user's to delete. (Not where the store says
-//!   there is no going back, [`Store::keeps_replaced_formats`].) A library left in its old format
-//!   at open (its files couldn't be kept, or the upgrade couldn't be written) is upgraded by a
-//!   later snapshot (compaction, or closing), which first keeps the files as they were at open
-//!   (the snapshot, and the log up to where it ended then) and is not written when it can't. Those
-//!   files stay even if that snapshot then fails and the library is still in its old format.
-//!   Until the new snapshot is written, ops carrying a denoiser pin use a journal tag older
-//!   builds refuse. Otherwise they would accept the op and silently drop the new field.
+//!   there is no going back, [`Store::keeps_replaced_formats`].)
+//! - **A library that can't be upgraded is not opened**, where appending to it as it is would
+//!   not be safe: one in a format before 17, or one that states other defaults than this build's
+//!   ([`crate::stored`]). A record written by this build leaves out what equals this build's
+//!   defaults, which a build of a format before 17 reads as its own. It is left as it was, and the
+//!   error says why. (A library in format 17 or later, which writes records so and states its
+//!   defaults, may go on as it is when it can't be upgraded now: a later snapshot, compaction or
+//!   closing, upgrades it, first keeps the files as they were at open (the snapshot, and the log
+//!   up to where it ended then) and is not written when it can't be (a change that could not be
+//!   appended to the log is then saved in the format on disk, in one file, so none is lost);
+//!   those files stay even if that snapshot then fails and the library is still in its old
+//!   format. The next open tries again.)
 //! - **A newer format is refused, untouched**: a snapshot whose `version` is above [`VERSION`],
 //!   or a log record whose CRC matches (so it is exactly what was written) but whose op doesn't
 //!   parse, fails [`Journal::open`] with [`CatalogError::Newer`] before any file is modified — it
@@ -115,26 +115,103 @@
 //!   a new, empty snapshot would otherwise be written beside it. A store that can't tell whether
 //!   the folder is there fails the open with that error instead of guessing.
 
+use crate::segments::{self, Photos, Segment};
 use crate::store::Store;
-use crate::{Catalog, CatalogError, Op, Result};
+use crate::{Catalog, CatalogError, Op, PhotoId, Result};
 
 pub const SNAPSHOT: &str = "catalog.snap";
 pub const LOG: &str = "catalog.log";
-const FORMAT: &str = "lightcraft-catalog";
-/// The catalog format this build writes (and the newest it reads). See the module docs →
-/// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 16;
+pub use crate::segments::{SEGMENT_DIR, SEGMENT_PREFIX, SEGMENT_SUFFIX, segment_file};
+pub(crate) const FORMAT: &str = "lightcraft-catalog";
+/// One catalog format: a number in `catalog.snap` that says how the library beside it is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Format {
+    pub version: u32,
+    /// What it came with.
+    pub written_by: &'static str,
+    /// What it adds to the format before it.
+    pub adds: &'static str,
+    /// It adds an [`Op`] variant ([`NEW_OP`]), not only fields ([`FIELDS`]): the newest of these is the newest op's
+    /// format (the guard test `op_variants_are_versioned` holds that against the ops themselves).
+    pub adds_op: bool,
+    /// This build reads and writes what the format adds. `false`: the number is spoken for by a
+    /// change that is not in this build yet (see the module docs → *Format versions*).
+    pub here: bool,
+}
+
+/// A row of [`FORMATS`] that adds an [`Op`] variant ([`Format::adds_op`]).
+pub const NEW_OP: bool = true;
+/// A row of [`FORMATS`] that adds fields, or a way of storing records, but no op.
+pub const FIELDS: bool = false;
+
+const fn format(version: u32, written_by: &'static str, adds_op: bool, adds: &'static str) -> Format {
+    Format { version, written_by, adds, adds_op, here: true }
+}
+
+/// The newest format in `formats` that this build has and that adds an op, by each row's flag.
+pub fn newest_op_format(formats: &[Format]) -> Option<&Format> {
+    formats.iter().rev().find(|f| f.here && f.adds_op)
+}
+
+/// Every catalog format, oldest first. (Before them: early builds wrote a log without a snapshot.)
+pub const FORMATS: &[Format] = &[
+    format(1, "up to v0.2.0", FIELDS, ""),
+    format(2, "after v0.2.0", NEW_OP, "`Op::SetBrowsed`, `Catalog.browsed`, `Photo.local_baseline`"),
+    format(3, "albums by hand", NEW_OP, "`Op::SetAlbumOrder`, `Album.order`"),
+    format(4, "Reload reads lens data", NEW_OP, "`Op::SetEmbeddedLens`"),
+    format(5, "the keyword list", NEW_OP, "`Op::SetKeyword`, `Catalog.keyword_list`"),
+    format(6, "folder labels", NEW_OP, "`Op::SetFolderRecord`, `Catalog.folder_records`"),
+    format(7, "Kelvin white balance (#730)", NEW_OP, "`Op::SetAsShotWb`, `WhiteBalance.scale`"),
+    format(8, "the History cursor", NEW_OP, "`Op::SetHistoryCursor`, `Photo.history_cursor`"),
+    format(9, "preview-only recheck (#974)", FIELDS, "`Photo.preview_checked`, `Op::SetContent`'s `preview_checked`"),
+    format(10, "masks stay on the photo under lens corrections, Upright and Transform", FIELDS, "`Mask.on_photo` (develop settings)"),
+    format(11, "lens database profiles named in the Optics panel", FIELDS, "`EmbeddedLens.source`"),
+    format(12, "history steps and versions share segmentation grids (#2154)", FIELDS, "`Catalog.grids`, `SegMask.grid`"),
+    format(13, "Lens Blur", FIELDS, "`DevelopSettings.lens_blur`, `Mask.adjust.lens_blur`"),
+    format(14, "bursts arranged by hand in Assisted Culling", FIELDS, "`Analysis.rank`"),
+    format(15, "per-photo denoiser selection", FIELDS, "`DevelopSettings.enhance.denoise_model`"),
+    format(16, "a lens lookup that found nothing isn't repeated at every start (#3767)", NEW_OP, "`Op::SetLensChecked`, `Photo.lens_checked`"),
+    format(17, "compact records", FIELDS, "the stored form (`crate::stored`): unset fields and default develop settings are left out"),
+    format(18, "the snapshot in segments", FIELDS, "`catalog.snap` lists segment files that hold the photos (`crate::segments`)"),
+];
+
+/// The catalog format this build writes (and the newest it reads): the newest of [`FORMATS`]
+/// that is [`Format::here`].
+pub const VERSION: u32 = newest(FORMATS);
+
+/// The first format whose records leave out what equals this build's defaults ([`crate::stored`]).
+const COMPACT_RECORDS: u32 = 17;
+
+const fn newest(formats: &[Format]) -> u32 {
+    match formats.split_last() {
+        Some((f, _)) if f.here => f.version,
+        Some((_, rest)) => newest(rest),
+        None => 0,
+    }
+}
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
 pub struct SnapshotPolicy {
     pub max_records: u64,
     pub max_bytes: u64,
+    /// Photos per segment (see [`crate::segments`]): a segment that changed is written in pieces
+    /// of this many once it holds more than twice as many.
+    pub segment_photos: usize,
+    /// And about this many bytes: where records are large (edited photos with their history), a
+    /// segment holds fewer photos, down to 64. 0: any size.
+    pub segment_bytes: u64,
 }
 
 impl Default for SnapshotPolicy {
     fn default() -> Self {
-        SnapshotPolicy { max_records: 2000, max_bytes: 16 << 20 }
+        SnapshotPolicy {
+            max_records: 2000,
+            max_bytes: 16 << 20,
+            // (measured: docs/catalog-persistence.md, "Segment size")
+            segment_photos: 4096,
+            segment_bytes: 2 << 20,
+        }
     }
 }
 
@@ -143,9 +220,24 @@ impl Default for SnapshotPolicy {
 enum Upgrade {
     /// The library may go on as it is if it can't be upgraded now.
     May,
-    /// The library can't be used as it is: its damaged log would be appended to after the damage,
-    /// so the snapshot must also have replaced that log.
+    /// The library can't be used as it is.
+    Must,
+    /// As [`Upgrade::Must`], for a library whose log was damaged: the snapshot must also have
+    /// replaced that log.
     Repair,
+}
+
+impl Upgrade {
+    /// What a library in format `from` needs at open, when this open hasn't upgraded it already. One in a format that writes
+    /// compact records and states its defaults may go on as it is when it can't be upgraded now (the next open tries again):
+    /// what is appended to it reads the same in every build that reads it. One before that (a build of those formats reads a
+    /// missing value as its own default, and a library of format 16 that states defaults is still read so by builds that don't
+    /// know the statement), or one that states other defaults, must not be appended to as it is: a record written from here on
+    /// leaves out what equals this build's defaults. (One that only lacks a setting this build has may: its records are
+    /// written whole until it is restated, `header_incomplete`.)
+    fn at_open(from: u32, report: &LoadReport, states_defaults: bool) -> Upgrade {
+        if report.other_defaults || !states_defaults || from < COMPACT_RECORDS { Upgrade::Must } else { Upgrade::May }
+    }
 }
 
 /// The files kept for one upgrade (see [`Journal::keep_replaced`]).
@@ -193,6 +285,14 @@ pub struct LoadReport {
     /// store that doesn't (the browser's) has no copy of the library as it was, whatever else it
     /// set aside (a damaged log).
     pub kept_files: bool,
+    /// The library stated other defaults for develop settings than this build has (it was written
+    /// by a build with other ones): its records were read over its own defaults, and it was
+    /// rewritten with this build's.
+    pub other_defaults: bool,
+    /// The library's stated defaults lack a setting this build has (it was written by a build
+    /// that didn't know it): they are restated at open, before any compact record is appended;
+    /// where that can't be written, records state develop settings whole until a snapshot is.
+    pub defaults_added: bool,
 }
 
 /// Where persistence time goes (reported by `library.info` → `persistence`; printed to stderr
@@ -219,15 +319,20 @@ pub struct PersistStats {
     pub snapshot_running: bool,
     /// Background snapshots that failed (the log was kept whole; retried later).
     pub failed_snapshots: u64,
+    /// Segment files the snapshot lists, and the size of the snapshot with them.
+    pub segments: u64,
+    pub snapshot_bytes: u64,
 }
 
 /// One snapshot (compaction), by stage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotTiming {
-    /// Serialising the catalog to JSON, streamed into the temp file (buffered writes included).
+    /// Writing the segments that changed (serialised, fsynced and, when a one-file library is
+    /// split, read back).
     pub serialize_ms: f64,
-    /// Flushing, `sync_all` and the atomic rename of `catalog.snap`.
+    /// Writing `catalog.snap` (serialised, `sync_all`, the atomic rename) and removing the
+    /// segment files it no longer lists.
     pub write_sync_ms: f64,
     /// Resetting `catalog.log` (an atomic rewrite to empty, or to the records appended while a
     /// background snapshot ran; fsynced).
@@ -238,8 +343,10 @@ pub struct SnapshotTiming {
     pub blocking_ms: f64,
     /// Written by a worker thread.
     pub background: bool,
-    /// Size of `catalog.snap`.
+    /// Bytes written: `catalog.snap` and the segments that changed.
     pub bytes: u64,
+    /// Segments written.
+    pub segments: u64,
     /// Log records the snapshot compacted.
     pub records: u64,
 }
@@ -259,6 +366,8 @@ pub struct Journal {
     /// `seq` of the last durable op.
     seq: u64,
     snapshot_seq: u64,
+    /// Size of `catalog.snap` and its segments together (0: none yet), and of `catalog.snap`.
+    snapshot_bytes: u64,
     /// The snapshot in the store is still in an older format (`Some(format)`): the library was
     /// not upgraded at open, because its files could not be kept or the upgrade could not be
     /// written. A later snapshot (a compaction, or closing) writes the upgrade then,
@@ -268,12 +377,24 @@ pub struct Journal {
     /// length of its log. Appends only add to the log after that, so the first `log_len` bytes
     /// and the snapshot are the library as this session opened it, whatever is appended
     /// meanwhile (an earlier session of this build may have appended already, while the library
-    /// stayed in its old format: that is in them, and an older build may refuse it).
+    /// stayed in its old format: that is in them, and an older build may refuse it). After
+    /// changes were saved in the old format ([`Journal::save_in_old_format`]) it is the `seq`
+    /// that snapshot holds and an empty log: its log was reset.
     behind_at: (u64, u64),
     /// The files [`Journal::keep_before_upgrade`] kept for a snapshot that is not written yet,
     /// and, once that snapshot is, the names for [`Journal::take_kept`].
     kept_pending: Option<Vec<String>>,
     kept_written: Vec<String>,
+    head_bytes: u64,
+    /// The segments `catalog.snap` lists, and the photos they hold (see [`crate::segments`]).
+    segments: Vec<Segment>,
+    baseline: Photos,
+    /// `catalog.snap` itself holds photos: a one-file library (formats up to 10, or written
+    /// where there are no segments).
+    inline_photos: bool,
+    /// The snapshot read when the library was opened listed segments (see
+    /// [`Journal::remove_unlisted_segments`]).
+    opened_with_segments: bool,
     log_records: u64,
     log_bytes: u64,
     pub policy: SnapshotPolicy,
@@ -289,6 +410,12 @@ pub struct Journal {
     /// handed over before, which it holds and retries): the next chance writes a snapshot, a fresh
     /// file holding everything, in case only the log's file is broken.
     snapshot_due: bool,
+    /// The snapshot's header doesn't state every setting this build has (it was written by a
+    /// build that didn't know one, and restating it failed at open): develop settings are
+    /// written whole in every record ([`crate::stored::writing_full`]) until a snapshot, which
+    /// states them all, is written. Never set where compact records would be unsafe for another
+    /// reason (other defaults, an older format that can't be upgraded refuse the library).
+    header_incomplete: bool,
 }
 
 /// A background snapshot in flight.
@@ -303,7 +430,9 @@ struct Pending {
     started: web_time::Instant,
     /// Time the caller spent starting it.
     start_ms: f64,
-    worker: std::thread::JoinHandle<std::io::Result<SnapshotTiming>>,
+    /// Returns how it went, with the photos on disk then: the ones it wrote, or after a failure
+    /// the ones that were there before.
+    worker: std::thread::JoinHandle<(std::io::Result<Saved>, Photos)>,
 }
 
 fn io(e: std::io::Error) -> CatalogError {
@@ -448,112 +577,243 @@ fn resync(line: &[u8], last: u64) -> Option<(usize, (u64, Op))> {
     None
 }
 
-/// Write `catalog.snap` for the state after op `seq`, streaming the JSON into the store (no
-/// whole-file string). The bytes are exactly
-/// `{"format":"lightcraft-catalog","version":1,"seq":N,"catalog":<serde_json of the catalog>}\n`,
-/// as before streaming. Each distinct segmentation grid of the photos' settings holders (see
-/// `Photo::settings_holders`) is written once (`Catalog.grids`), with the masks referring to it
-/// by index, so an unchanged mask does not repeat with every history step (issue #2154). Fills
-/// in the serialise / write+sync times and the size.
-fn write_snapshot(store: &mut dyn Store, seq: u64, catalog: &Catalog) -> std::io::Result<SnapshotTiming> {
-    write_snapshot_owned(store, seq, catalog.clone())
+/// What a snapshot is written of, and against.
+struct Job<'a> {
+    /// The snapshot is of the state after this op.
+    seq: u64,
+    catalog: &'a Catalog,
+    /// The segments on disk and the photos they hold.
+    segments: &'a [Segment],
+    baseline: &'a Photos,
+    /// How large segments are to be.
+    size: segments::Size,
+    /// The library is in one file: read the segments it is split into back before committing.
+    verify: bool,
 }
 
-/// The same write, taking the catalog by value: the background path hands over the copy it
-/// already made, so a snapshot in flight holds one catalog, not two ([`Catalog::clone`] copies
-/// the photo pointers and the small tables, and the derived indexes start empty — real work on a
-/// large library).
-fn write_snapshot_owned(store: &mut dyn Store, seq: u64, mut snapshot: Catalog) -> std::io::Result<SnapshotTiming> {
+/// A snapshot that was written.
+struct Saved {
+    timing: SnapshotTiming,
+    /// The segments it lists.
+    segments: Vec<Segment>,
+    /// Size of `catalog.snap`.
+    head_bytes: u64,
+    /// `catalog.snap` holds the photos itself (the store has no segments).
+    inline_photos: bool,
+    /// The stretches of ids whose photos it wrote (see [`segments::refresh`]).
+    changed: Vec<(std::ops::Bound<PhotoId>, std::ops::Bound<PhotoId>)>,
+}
+
+/// Write the snapshot of `job`: the segments whose photos changed, then `catalog.snap`, which
+/// lists the segments and is the commit (replaced atomically); then the segment files it no
+/// longer lists are removed. Where the store has no segments, `catalog.snap` holds the photos
+/// itself. An error leaves the snapshot before this one as it was.
+fn write_snapshot(store: &mut dyn Store, job: &Job<'_>) -> std::io::Result<Saved> {
     let t0 = web_time::Instant::now();
-    let mut serialize_ms = 0.0;
-    let bytes = store.write_atomic_with(SNAPSHOT, &mut |w| {
-        use std::io::Write;
-        let t = web_time::Instant::now();
-        // serde_json emits many tiny writes: buffer them in a concrete writer (inlined), so only
-        // 1 MiB chunks go through the store's `dyn Write`
-        let mut b = std::io::BufWriter::with_capacity(1 << 20, w);
-        write!(b, "{{\"format\":\"{FORMAT}\",\"version\":{VERSION},\"seq\":{seq},\"catalog\":")?;
+    let segmented = store.segmented();
+    let written = if segmented {
+        let on_disk =
+            segments::OnDisk { version: VERSION, seq: job.seq, segments: job.segments, baseline: job.baseline, size: job.size, verify: job.verify };
+        Some(segments::write(store, job.catalog.photo_map(), &on_disk)?)
+    } else {
+        None
+    };
+    // Every segment the snapshot will list is still there, the ones kept as well as the ones
+    // written: a program that opened the library without its lock may have removed files it took
+    // for unused, and committing a snapshot that lists a file that is gone would leave a library
+    // that doesn't open. Only the files written for this snapshot are removed again.
+    if let Some(w) = &written {
+        let listed: Vec<String> = w.segments.iter().map(|s| s.name.clone()).collect();
+        if !segments::present(store, &listed) {
+            segments::discard(store, &w.new);
+            return Err(std::io::Error::other(
+                "a segment was removed while the snapshot was being written (is the library open in another program?)",
+            ));
+        }
+    }
+    let serialize_ms = ms_since(t0);
+    // (one file: the masks refer to the snapshot's table of shared grids, built here on a copy
+    // so the live catalog is never modified, as the one-file write always did; a segmented
+    // snapshot's head holds no photos, and its segments hold their masks whole)
+    let mut inline = None;
+    let mut grid_index: Option<std::collections::HashMap<String, u32>> = Some(std::collections::HashMap::new());
+    if written.is_none() {
+        let mut owned = job.catalog.clone();
         // The shared grids, in first-appearance order. The pool is a serialization detail:
-        // `snapshot` itself is never modified (log records, presets and XMP stay inline).
+        // `job.catalog` itself is never modified (log records, presets and XMP stay inline).
         let mut pool: Vec<String> = Vec::new();
-        let mut index: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
         {
+            let grid_index = grid_index.as_mut().unwrap();
             let mut see = |s: &lightcraft_develop::DevelopSettings| {
                 s.visit_seg_masks(&mut |m| {
                     // borrowed lookup: a grid every history step shares is not cloned just to
                     // find it already indexed (only a new grid is copied, into pool and table)
-                    if !m.data.is_empty() && !index.contains_key(m.data.as_str()) {
-                        index.insert(m.data.clone(), pool.len() as u32);
+                    if !m.data.is_empty() && !grid_index.contains_key(m.data.as_str()) {
+                        grid_index.insert(m.data.clone(), pool.len() as u32);
                         pool.push(m.data.clone());
                     }
                 });
             };
-            for p in snapshot.photos.values() {
+            for p in owned.photos.values() {
                 for settings in p.settings_holders() {
                     see(settings);
                 }
             }
         }
-        snapshot.grids = pool;
-        match lightcraft_develop::with_grid_interner(index, || serde_json::to_writer(&mut b, &snapshot)) {
-            // no interner can be active here (snapshot writes don't nest), so `None` is a bug:
-            // fail the write rather than store a truncated or reference-less snapshot
-            Some(Ok(())) => {}
-            Some(Err(e)) => return Err(std::io::Error::other(e)),
-            None => return Err(std::io::Error::other("nested grid interner while writing a snapshot")),
+        owned.grids = pool;
+        // (the stored form keeps the last difference it worked out for the next equal settings: not into this write, where the masks
+        // refer to the table that is only this snapshot's, and a difference worked out before has the grids inline)
+        crate::stored::forget_last_difference();
+        inline = Some(owned);
+    }
+    let head;
+    let (body, listed): (&Catalog, &[Segment]) = match &written {
+        Some(w) => {
+            head = job.catalog.without_photos();
+            (&head, &w.segments)
         }
+        None => (inline.as_ref().unwrap(), &[]),
+    };
+    let seq = job.seq;
+    let head_bytes = store.write_atomic_with(SNAPSHOT, &mut |w| {
+        use std::io::Write;
+        // serde_json emits many tiny writes: buffer them in a concrete writer (inlined), so only
+        // 1 MiB chunks go through the store's `dyn Write`
+        let mut b = std::io::BufWriter::with_capacity(1 << 20, w);
+        write!(b, "{}", snapshot_head(seq))?;
+        if inline.is_some() {
+            match lightcraft_develop::with_grid_interner(grid_index.take().unwrap_or_default(), || serde_json::to_writer(&mut b, body)) {
+                // no interner can be active here (snapshot writes don't nest), so `None` is a bug:
+                // fail the write rather than store a truncated or reference-less snapshot
+                Some(Ok(())) => {}
+                Some(Err(e)) => return Err(std::io::Error::other(e)),
+                None => return Err(std::io::Error::other("nested grid interner while writing a snapshot")),
+            }
+        } else {
+            serde_json::to_writer(&mut b, body).map_err(std::io::Error::other)?;
+        }
+        b.write_all(b",\"segments\":")?;
+        serde_json::to_writer(&mut b, listed).map_err(std::io::Error::other)?;
+        writeln!(b, ",\"photos\":{}}}", job.catalog.len())?;
+        b.flush()
+    });
+    let head_bytes = match head_bytes {
+        Ok(n) => n,
+        Err(e) => {
+            // Not committed: the segments written for it are no snapshot's. (Unless the
+            // `catalog.snap` in the store lists them after all, or can't be read to say: a
+            // replace that failed after it took effect. Then they stay.)
+            if let Some(w) = &written
+                && !may_list(store, &w.new)
+            {
+                segments::discard(store, &w.new);
+            }
+            return Err(e);
+        }
+    };
+    // committed: what the snapshot before listed and this one doesn't is no longer needed
+    match &written {
+        Some(w) => segments::discard(store, &w.obsolete),
+        None => segments::discard(store, &job.segments.iter().map(|s| s.name.clone()).collect::<Vec<_>>()),
+    }
+    let (segments, count, bytes, changed) = written.map_or((Vec::new(), 0, 0, Vec::new()), |w| (w.segments, w.written, w.bytes, w.changed));
+    let timing = SnapshotTiming {
+        serialize_ms,
+        write_sync_ms: (ms_since(t0) - serialize_ms).max(0.0),
+        bytes: head_bytes + bytes,
+        segments: count,
+        ..Default::default()
+    };
+    Ok(Saved { timing, segments, head_bytes, inline_photos: !segmented && !job.catalog.is_empty(), changed })
+}
+
+/// The highest `seq` a snapshot may hold; beyond it the counter is treated as corrupt, far from overflow.
+const MAX_SEQ: u64 = u64::MAX / 2;
+
+/// How `catalog.snap` starts for the state after op `seq`, up to the catalog itself: what it is,
+/// and what a record's missing develop settings read as ([`crate::stored`]).
+fn snapshot_head(seq: u64) -> String {
+    snapshot_head_in(VERSION, seq)
+}
+
+/// [`snapshot_head`] of a snapshot in format `version`.
+fn snapshot_head_in(version: u32, seq: u64) -> String {
+    format!("{{\"format\":\"{FORMAT}\",\"version\":{version},\"seq\":{seq},\"defaults\":{},\"catalog\":", crate::stored::base().0)
+}
+
+/// Write the snapshot of the state after op `seq` as one file in the older format `version`
+/// (17: the photos in `catalog.snap`, no segments), as a build of that format wrote it. Used
+/// where the upgrade can't be done (the files of that format can't be kept, or the new snapshot
+/// can't be written), so that the library is not upgraded, and what is only in memory is still
+/// saved. An error leaves the snapshot before this one as it was.
+fn write_one_file_snapshot(store: &mut dyn Store, seq: u64, version: u32, catalog: &Catalog) -> std::io::Result<Saved> {
+    let t0 = web_time::Instant::now();
+    let mut serialize_ms = 0.0;
+    let head_bytes = store.write_atomic_with(SNAPSHOT, &mut |w| {
+        use std::io::Write;
+        let t = web_time::Instant::now();
+        let mut b = std::io::BufWriter::with_capacity(1 << 20, w);
+        write!(b, "{}", snapshot_head_in(version, seq))?;
+        serde_json::to_writer(&mut b, catalog).map_err(std::io::Error::other)?;
         b.write_all(b"}\n")?;
         b.flush()?;
         serialize_ms = ms_since(t);
         Ok(())
     })?;
-    Ok(SnapshotTiming { serialize_ms, write_sync_ms: (ms_since(t0) - serialize_ms).max(0.0), bytes, ..Default::default() })
+    let timing = SnapshotTiming { serialize_ms, write_sync_ms: (ms_since(t0) - serialize_ms).max(0.0), bytes: head_bytes, ..Default::default() };
+    Ok(Saved { timing, segments: Vec::new(), head_bytes, inline_photos: !catalog.is_empty(), changed: Vec::new() })
 }
-
-/// The highest `seq` a snapshot may hold; beyond it the counter is treated as corrupt, far from overflow.
-const MAX_SEQ: u64 = u64::MAX / 2;
 
 /// Just the identification of `catalog.snap` (read before the catalog itself).
 #[derive(serde::Deserialize)]
 struct SnapHeader {
     format: String,
     version: u32,
+    /// What a record's missing develop settings read as (from format 16 on).
+    #[serde(default)]
+    defaults: Option<serde_json::Value>,
 }
 
 /// The top-level keys a `catalog.snap` of this format may have. Anything else means the library is
 /// laid out in a way this version doesn't read (#3962): ignoring the key would load part of it and
 /// the upgrade-on-open rewrite would then save that part over the whole.
-const SNAP_KEYS: [&str; 4] = ["format", "version", "seq", "catalog"];
-/// A folder next to `catalog.snap` that this format never writes (a segment-file layout keeps the
-/// photos there). Its presence means the snapshot alone isn't the library (#3962).
-const SEGMENTS: &str = "segments";
+const SNAP_KEYS: [&str; 7] = ["format", "version", "seq", "defaults", "catalog", "segments", "photos"];
+/// A folder next to `catalog.snap` that holds a segmented library's photos
+/// ([`crate::segments::SEGMENT_DIR`]). Beside a snapshot it is left alone (see
+/// [`refuse_unknown_layout`]); with no snapshot it is refused unless the log holds every change
+/// (see [`Journal::open_with_legacy_denoise`]).
+const SEGMENTS: &str = crate::segments::SEGMENT_DIR;
 
 /// The reason every unknown-layout refusal ends with (#3962).
 const LAYOUT: &str = "this library's layout isn't one this version reads";
 
-/// Refuse a library whose layout this version doesn't read, before anything reads it into the
-/// catalog or writes to it: a top-level key in `catalog.snap` outside [`SNAP_KEYS`] (`snap`), or a
-/// [`SEGMENTS`] folder next to it — also when there is no `catalog.snap` (`snap` is `None`), where
-/// a new empty one would otherwise be written beside the folder. Without this guard such a library
-/// loads as an empty catalog and the first snapshot overwrites it (#3962). A store that can't tell
-/// whether the folder is there fails the open with its error: guessing "no" would let it write.
-fn refuse_unknown_layout(store: &mut dyn Store, snap: Option<&[u8]>) -> Result<()> {
-    if let Some(bytes) = snap {
-        // (values are skipped, not built; only reached when the one-pass read in `read_snapshot`
-        // didn't finish, to give the same answer the checks give in order)
-        type Keys = std::collections::BTreeMap<String, serde::de::IgnoredAny>;
-        let keys: Keys = serde_json::from_slice(bytes).map_err(|e| CatalogError::Corrupt(format!("{SNAPSHOT}: {e}")))?;
-        if let Some(key) = keys.keys().find(|k| !SNAP_KEYS.contains(&k.as_str())) {
-            return Err(newer(format!("{SNAPSHOT} has a top-level {key:?} this version doesn't know: {LAYOUT}")));
-        }
-    }
-    refuse_segments_folder(store)
-}
-
-/// The [`SEGMENTS`] half of [`refuse_unknown_layout`].
+/// Refuse a `segments` folder where the snapshot that would list its files is not there: the
+/// folder's photos would be abandoned by a new, empty library written beside them (#3962). A
+/// store that can't tell whether the folder is there fails with its error: guessing "no" would
+/// let the open go on to write.
 fn refuse_segments_folder(store: &mut dyn Store) -> Result<()> {
     if store.has_folder(SEGMENTS).map_err(io)? {
         return Err(newer(format!("the library has a {SEGMENTS:?} folder next to {SNAPSHOT}: {LAYOUT}")));
+    }
+    Ok(())
+}
+
+/// Refuse a snapshot whose layout this version doesn't read, before anything reads it into the
+/// catalog or writes to it: a top-level key outside [`SNAP_KEYS`]. Without this guard such a
+/// library loads as a catalog without what that key holds and the upgrade rewrite would save
+/// over it (#3962). A `segments` folder beside the snapshot is not refused here: from format 18
+/// it is the layout, and before it the snapshot holds its photos itself, so the folder is not
+/// this snapshot's to be refused for (its files are left alone; see
+/// [`Journal::remove_unlisted_segments`], which never touches them for a library opened from a
+/// one-file snapshot). Segment files with no snapshot at all are refused in
+/// [`Journal::open_with_legacy_denoise`] instead.
+fn refuse_unknown_layout(bytes: &[u8]) -> Result<()> {
+    // (values are skipped, not built; only reached when the one-pass read in `read_snapshot`
+    // didn't finish, to give the same answer the checks give in order)
+    type Keys = std::collections::BTreeMap<String, serde::de::IgnoredAny>;
+    let keys: Keys = serde_json::from_slice(bytes).map_err(|e| CatalogError::Corrupt(format!("{SNAPSHOT}: {e}")))?;
+    if let Some(key) = keys.keys().find(|k| !SNAP_KEYS.contains(&k.as_str())) {
+        return Err(newer(format!("{SNAPSHOT} has a top-level {key:?} this version doesn't know: {LAYOUT}")));
     }
     Ok(())
 }
@@ -563,6 +823,35 @@ fn refuse_segments_folder(store: &mut dyn Store) -> Result<()> {
 struct SnapFile {
     seq: u64,
     catalog: Catalog,
+    /// The segments that hold the catalog's photos (none: `catalog` holds them itself).
+    #[serde(default)]
+    segments: Vec<Segment>,
+    /// How many photos the catalog has (format 18 on): a list of segments that doesn't add up to
+    /// this is not the one that was written.
+    #[serde(default)]
+    photos: Option<u64>,
+}
+
+/// Just the segments `catalog.snap` lists.
+#[derive(serde::Deserialize)]
+struct SnapSegments {
+    #[serde(default)]
+    segments: Vec<Segment>,
+}
+
+/// The segments the `catalog.snap` in the store lists (none when there is no such file); `None`
+/// when it can't be read to say.
+fn listed_on_disk(store: &mut dyn Store) -> Option<Vec<Segment>> {
+    match store.read(SNAPSHOT) {
+        Ok(Some(bytes)) => serde_json::from_slice::<SnapSegments>(&bytes).ok().map(|snap| snap.segments),
+        Ok(None) => Some(Vec::new()),
+        Err(_) => None,
+    }
+}
+
+/// Whether the `catalog.snap` in the store lists any of `names`, or can't be read to say.
+fn may_list(store: &mut dyn Store, names: &[String]) -> bool {
+    listed_on_disk(store).is_none_or(|listed| listed.iter().any(|s| names.contains(&s.name)))
 }
 
 /// `catalog.snap` read in one pass, when it is the snapshot this build writes: an object whose
@@ -575,6 +864,13 @@ struct SnapFile {
 struct OnePass {
     version: u32,
     file: SnapFile,
+    /// The snapshot's stated defaults, where they are not this build's: what its records (and
+    /// the log beside it) are read over, and what the caller keeps reading over while it replays
+    /// the log ([`crate::stored::reading_over`]).
+    other_defaults: Option<std::sync::Arc<serde_json::Value>>,
+    /// The snapshot's stated defaults (`"defaults"`), where it states any: whether it states
+    /// them at all is what the caller keeps ([`Journal::open`]'s `states_defaults`).
+    stated_defaults: Option<serde_json::Value>,
 }
 
 impl<'de> serde::Deserialize<'de> for OnePass {
@@ -597,21 +893,42 @@ impl<'de> serde::de::Visitor<'de> for OnePassVisitor {
         // (the messages are never shown: any error here sends `read_snapshot` to the checks)
         let stop = || A::Error::custom("not this build's snapshot layout");
         let (mut format, mut version, mut seq, mut catalog) = (None::<String>, None::<u32>, None::<u64>, None::<Catalog>);
+        let (mut defaults, mut reading) = (None::<serde_json::Value>, None::<crate::stored::ReadingOver>);
+        let (mut segments, mut photos) = (None::<Vec<crate::segments::Segment>>, None::<u64>);
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
                 "format" if format.is_none() => format = Some(map.next_value()?),
                 "version" if version.is_none() => version = Some(map.next_value()?),
                 "seq" if seq.is_none() => seq = Some(map.next_value()?),
+                // what the catalog's missing settings read as, before the catalog: while it is
+                // read, records are read over the snapshot's defaults where they are not this
+                // build's (`reading` lives to the end of this pass)
+                "defaults" if defaults.is_none() && catalog.is_none() => {
+                    defaults = Some(map.next_value()?);
+                    if let Some(theirs) = defaults.as_ref().filter(|theirs| !crate::stored::reads_the_same(theirs)) {
+                        reading = Some(crate::stored::reading_over(Some(std::sync::Arc::new(theirs.clone()))));
+                    }
+                }
                 // the catalog only once the stamp says this version can read it
                 "catalog" if catalog.is_none() && format.as_deref() == Some(FORMAT) && version.is_some_and(|v| v <= VERSION) => {
                     catalog = Some(map.next_value()?)
                 }
-                // an unknown or repeated key, or the catalog before a readable stamp
+                // the segment table and how many photos it holds (format 18 on: after the catalog)
+                "segments" if segments.is_none() => segments = Some(map.next_value()?),
+                "photos" if photos.is_none() => photos = Some(map.next_value()?),
+                // an unknown or repeated key, the catalog before a readable stamp, or
+                // defaults after the catalog (too late to read it over them in this pass)
                 _ => return Err(stop()),
             }
         }
+        let _ = &reading;
         match (version, seq, catalog) {
-            (Some(version), Some(seq), Some(catalog)) => Ok(OnePass { version, file: SnapFile { seq, catalog } }),
+            (Some(version), Some(seq), Some(catalog)) => Ok(OnePass {
+                version,
+                file: SnapFile { seq, catalog, segments: segments.unwrap_or_default(), photos },
+                other_defaults: defaults.as_ref().filter(|theirs| !crate::stored::reads_the_same(theirs)).map(|theirs| std::sync::Arc::new(theirs.clone())),
+                stated_defaults: defaults,
+            }),
             _ => Err(stop()),
         }
     }
@@ -619,14 +936,14 @@ impl<'de> serde::de::Visitor<'de> for OnePassVisitor {
 
 /// Read `catalog.snap` and check it, in order: the stamp ([`SnapHeader`]: a snapshot of another
 /// format is corrupt, a newer version is refused), then the layout ([`refuse_unknown_layout`]: an
-/// unknown top-level key or a [`SEGMENTS`] folder is refused), then the catalog itself. One parse
-/// when the file is laid out as this build writes it ([`OnePass`]); otherwise each check parses
-/// the bytes it needs, as before. Nothing is written either way.
-fn read_snapshot(store: &mut dyn Store, bytes: &[u8]) -> Result<(SnapFile, u32)> {
+/// unknown top-level key is refused), then the catalog itself. One parse when the file is laid out
+/// as this build writes it ([`OnePass`]); otherwise each check parses the bytes it needs, as
+/// before. Nothing is written either way.
+fn read_snapshot(bytes: &[u8]) -> Result<(SnapFile, u32, Option<std::sync::Arc<serde_json::Value>>, Option<serde_json::Value>)> {
     if let Ok(one) = serde_json::from_slice::<OnePass>(bytes) {
-        // format, version and keys were checked during the pass; the folder is all that's left
-        refuse_segments_folder(store)?;
-        return Ok((one.file, one.version));
+        // format, version and keys were checked during the pass (a `segments` folder beside the
+        // snapshot is not refused: see `refuse_unknown_layout`)
+        return Ok((one.file, one.version, one.other_defaults, one.stated_defaults));
     }
     // the header first: a newer snapshot may not parse as this version's catalog
     let h: SnapHeader = serde_json::from_slice(bytes).map_err(|e| CatalogError::Corrupt(format!("{SNAPSHOT}: {e}")))?;
@@ -637,17 +954,30 @@ fn read_snapshot(store: &mut dyn Store, bytes: &[u8]) -> Result<(SnapFile, u32)>
         return Err(newer(format!("{SNAPSHOT} is catalog format v{}", h.version)));
     }
     // a readable stamp, but a layout this version doesn't read: refused untouched (#3962)
-    refuse_unknown_layout(store, Some(bytes))?;
+    refuse_unknown_layout(bytes)?;
+    // the catalog is read over the snapshot's own defaults where they are not this build's
+    let stated_defaults = h.defaults.clone();
+    let other_defaults = h.defaults.filter(|theirs| !crate::stored::reads_the_same(theirs)).map(std::sync::Arc::new);
+    let reading = crate::stored::reading_over(other_defaults.clone());
     let s: SnapFile = serde_json::from_slice(bytes).map_err(|e| CatalogError::Corrupt(format!("{SNAPSHOT}: {e}")))?;
-    Ok((s, h.version))
+    drop(reading);
+    Ok((s, h.version, other_defaults, stated_defaults))
+}
+
+/// Whether `log` starts with the catalog's first change: then it holds the whole catalog.
+fn log_from_the_start(log: Option<&[u8]>) -> bool {
+    let first = log.unwrap_or_default().split(|b| *b == b'\n').find(|l| !l.iter().all(u8::is_ascii_whitespace));
+    first.and_then(|l| std::str::from_utf8(l).ok()).and_then(|l| decode_record(l.trim_end_matches('\r'))).is_some_and(|(seq, _)| seq == 1)
 }
 
 impl Journal {
     /// Open (or create) the catalog in `store`: load the snapshot, replay the log, repair a torn
     /// tail. Fails if the snapshot is unreadable or a newer LightCraft's (then nothing is
     /// modified), or if the library is in an older format and its damaged log can't be replaced,
-    /// its snapshot can't be kept, or it can't be told whether its upgrade was written (see the
-    /// module docs → *Format versions*).
+    /// its snapshot can't be kept, or it can't be told whether its upgrade was written, or if the
+    /// library states other develop defaults than this build's and its rewrite with this build's
+    /// can't be written, or its log can't then be emptied, or if a new library's first snapshot
+    /// can't be written (see the module docs → *Format versions*).
     /// When unassigned denoise edits in an old library need their previous global model,
     /// use [`Self::open_with_legacy_denoise`] to supply it.
     pub fn open(store: Box<dyn Store>) -> Result<(Journal, Catalog, LoadReport)> {
@@ -666,36 +996,111 @@ impl Journal {
         let log = store.read(LOG).map_err(io)?;
         report.created = snap.is_none() && log.is_none();
         report.kept_files = store.keeps_replaced_formats();
+        // Segment files without the snapshot that lists them (a folder copied or synced in part,
+        // a `catalog.snap` that was removed): they hold the photos, and opening this as a new
+        // library would abandon them. Not so when the log holds every change from the first: a
+        // library that never had a snapshot, whose first one got as far as writing segments.
+        if snap.is_none()
+            && store.segmented()
+            && !log_from_the_start(log.as_deref())
+            && let n @ 1.. = segments::files(store.as_mut()).map_err(io)?
+        {
+            return Err(CatalogError::Corrupt(format!(
+                "{SNAPSHOT} is missing, but {n} segment file(s) of a catalog are here ({SEGMENT_PREFIX}…{SEGMENT_SUFFIX})"
+            )));
+        }
+        let head_bytes = snap.as_ref().map_or(0, |b| b.len() as u64);
+        let mut listed = Vec::new();
+        let mut stated = None;
+        // (dropped once the snapshot, its segments and the log are read: their records are read
+        // over the library's own defaults where those are not this build's)
+        let mut reading = None;
+        // (the snapshot says what its records' missing develop settings read as: from format 16)
+        let mut states_defaults = false;
         let (mut catalog, snapshot_seq, snapshot_version) = match &snap {
             Some(bytes) => {
-                // stamp, then layout (#3962), then catalog: refused untouched at any of them
-                let (s, version) = read_snapshot(store.as_mut(), bytes)?;
+                // stamp, then layout (#3962), then catalog: refused untouched at any of them;
+                // the catalog is read over the snapshot's own defaults where they are not this
+                // build's, and the log below is read over them too (`reading`)
+                let (s, version, other_defaults, stated_defaults) = read_snapshot(bytes)?;
+                states_defaults = stated_defaults.is_some();
+                if stated_defaults.as_ref().is_some_and(|theirs| !crate::stored::states_every_setting(theirs)) {
+                    report.defaults_added = true;
+                }
+                if let Some(theirs) = other_defaults {
+                    log::info!("catalog: the library was written with other develop defaults; reading it over its own");
+                    report.other_defaults = true;
+                    reading = Some(crate::stored::reading_over(Some(theirs)));
+                }
                 // a seq this high can't come from real use; the next record's seq would wrap
                 if s.seq > MAX_SEQ {
                     return Err(CatalogError::Corrupt(format!("{SNAPSHOT}: seq {} is out of range", s.seq)));
                 }
-                let mut catalog = s.catalog;
-                report.repaired = catalog.repair();
-                for r in &report.repaired {
-                    log::warn!("{SNAPSHOT}: {r}");
-                }
-                (catalog, s.seq, Some(version))
+                listed = s.segments;
+                stated = s.photos;
+                (s.catalog, s.seq, Some(version))
             }
             None => {
-                // no snapshot: refused all the same, or a fresh one would be written beside the segments
-                refuse_unknown_layout(store.as_mut(), None)?;
+                // no snapshot: a `segments` folder beside it is refused all the same, or a fresh
+                // one would be written beside the segments — unless the log holds every change
+                // from the first (a library whose first snapshot got as far as writing segments
+                // and no further; the segmented case is refused above with its segment count)
+                if !log_from_the_start(log.as_deref()) {
+                    refuse_segments_folder(store.as_mut())?;
+                }
                 (Catalog::new(), 0, None)
             }
         };
         report.snapshot_seq = snapshot_seq;
+        // the photos: in `catalog.snap` itself (a one-file library), or in the segments it lists
+        let inline_photos = !catalog.is_empty();
+        let mut baseline = Photos::new();
+        if !listed.is_empty() {
+            if inline_photos {
+                return Err(CatalogError::Corrupt(format!("{SNAPSHOT}: holds photos and lists segments")));
+            }
+            let readers = segments::readers(store.as_ref(), listed.len());
+            let photos = segments::load(store.as_mut(), readers, &listed).map_err(|e| match e.kind() {
+                std::io::ErrorKind::InvalidData => CatalogError::Corrupt(e.to_string()),
+                _ => io(e),
+            })?;
+            if store.segmented() && !report.other_defaults {
+                // (shared with the catalog: pointers, not copies. Not where the segments were
+                // written with other defaults: none of them is what this build would write, so
+                // none is what the next snapshot may keep.)
+                baseline = photos.clone();
+            }
+            catalog.set_photos(photos);
+        }
+        if stated.is_some_and(|n| n != catalog.len() as u64) {
+            return Err(CatalogError::Corrupt(format!(
+                "{SNAPSHOT}: its segments hold {} photos where it states {}",
+                catalog.len(),
+                stated.unwrap_or(0)
+            )));
+        }
+        // (once the photos are in: on a library in segments `catalog.snap` holds none, and its
+        // stacks would read as stacks of missing photos)
+        report.repaired = catalog.repair();
+        for r in &report.repaired {
+            log::warn!("{SNAPSHOT}: {r}");
+        }
+        let snapshot_bytes = head_bytes + listed.iter().map(|s| s.bytes).sum::<u64>();
         let mut j = Journal {
             store,
             seq: snapshot_seq,
             snapshot_seq,
+            snapshot_bytes,
             behind: None,
             behind_at: (0, 0),
             kept_pending: None,
             kept_written: Vec::new(),
+            header_incomplete: false,
+            head_bytes,
+            opened_with_segments: !listed.is_empty(),
+            segments: listed,
+            baseline,
+            inline_photos,
             log_records: 0,
             log_bytes: 0,
             policy: SnapshotPolicy::default(),
@@ -777,6 +1182,7 @@ impl Journal {
             needs_newline = !has_nl;
         }
 
+        drop(reading);
         // An older (or snapshot-less) library is brought to this build's format before anything
         // is appended: a snapshot in this format makes older builds refuse the library instead
         // of misreading ops or dropping fields they don't know.
@@ -784,6 +1190,8 @@ impl Journal {
         if older.is_some() {
             catalog.pin_legacy_denoise(resolve)?;
         }
+        // (what this open has written the library anew with: this build's format and defaults)
+        let mut rewritten = false;
         if let Some(at) = damaged_at {
             let name = format!("{LOG}.damaged-{}", j.seq);
             j.store.write_atomic(&name, &log).map_err(io)?;
@@ -797,6 +1205,7 @@ impl Journal {
                 }
                 None => j.snapshot(&catalog)?,
             }
+            rewritten = true;
         } else {
             if good_end < log.len() {
                 report.torn_bytes = (log.len() - good_end) as u64;
@@ -812,19 +1221,20 @@ impl Journal {
         }
         if report.created {
             // tiny: written directly, not counted as a compaction
-            let empty = format!("{{\"format\":\"{FORMAT}\",\"version\":{VERSION},\"seq\":0,\"catalog\":{}}}\n", catalog.to_snapshot());
-            if let Err(e) = j.store.write_atomic(SNAPSHOT, empty.as_bytes()) {
-                log::warn!("catalog: can't write the new library's snapshot: {e}");
-                // Until its first snapshot is durable, even a new library is log-only.
-                j.behind = Some(0);
-            }
-        } else if let (Some(from), None) = (older, &report.damaged) {
-            // The library may go on as it is when it can't be upgraded now (the next open tries
-            // again). Appends are not refused meanwhile: refusing them would leave a library
-            // whose files can't be copied (little room left) unable to save anything. What is
-            // appended is this build's ops; the files kept when a later snapshot upgrades it are
-            // the library as it is here (`behind_at`), which an older build reads.
-            if let Some(kept) = j.upgrade(&catalog, from, snap.as_deref(), &log, Upgrade::May)? {
+            let empty = format!("{}{}}}\n", snapshot_head(0), catalog.to_snapshot());
+            // (A new library that can't be written is not one to work in: what would be added to
+            // its log leaves out defaults that nothing states.)
+            j.store
+                .write_atomic(SNAPSHOT, empty.as_bytes())
+                .map_err(|e| CatalogError::Io(format!("can't write the new library's {SNAPSHOT}: {e}")))?;
+            j.head_bytes = empty.len() as u64;
+            j.snapshot_bytes = j.head_bytes;
+        } else if let (Some(from), false) = (older, rewritten) {
+            // (What is appended meanwhile, if it can't be upgraded now, is this build's ops; the files kept when a later snapshot
+            // upgrades it are the library as it is here, `behind_at`.)
+            let how = Upgrade::at_open(from, &report, states_defaults);
+            if let Some(kept) = j.upgrade(&catalog, from, snap.as_deref(), &log, how)? {
+                rewritten = true;
                 report.upgraded_from = Some(from);
                 report.kept = kept;
             } else {
@@ -832,8 +1242,36 @@ impl Journal {
                 j.behind_at = (j.seq, j.log_bytes);
             }
         }
+        if report.other_defaults && !rewritten {
+            // The same format, other defaults: the library must state this build's before
+            // anything is appended, since a compact record leaves out what equals the default the
+            // header states for it. Nothing is kept for that: any build reads a library over the
+            // defaults it states. If it can't be rewritten the library is refused.
+            j.snapshot(&catalog)?;
+        } else if report.defaults_added && !rewritten {
+            j.restate_defaults(&catalog);
+        }
+
         catalog.revision = 0;
         Ok((j, catalog, report))
+    }
+
+    /// A setting this build has that the header doesn't state: restate it before a compact record is appended. If that can't
+    /// be done now (a full disk, a read-only volume; or the upgrade just before failed, which keeps no copies behind, so the
+    /// snapshot is not tried again at once), the library still opens, and every record is written whole until a snapshot
+    /// succeeds (`header_incomplete`). A crash at any point finds the old files whole, or a header that states every setting
+    /// before any compact record was written.
+    fn restate_defaults(&mut self, catalog: &Catalog) {
+        self.header_incomplete = true;
+        if self.behind.is_none() {
+            match self.snapshot(catalog) {
+                Ok(()) => {}
+                Err(e) if self.header_incomplete => {
+                    log::warn!("catalog: can't restate the library's defaults ({e}); writing whole records until it can")
+                }
+                Err(e) => log::warn!("catalog: the library's defaults were restated, but its log could not be reset: {e}"),
+            }
+        }
     }
 
     /// Bring a library in format `from` to this build's: keep the files it was (`snap` and `log`,
@@ -902,7 +1340,9 @@ impl Journal {
     /// these very bytes (that file is reused, and is not this call's to remove).
     fn keep_replaced(&mut self, from: u32, snap: Option<&[u8]>, log: &[u8]) -> std::io::Result<Kept> {
         let mut kept = Kept::default();
-        if !self.store.keeps_replaced_formats() {
+        // (A library in one file: what it was is its snapshot and its log. One in segments would
+        // need its segments kept as well; no format before this build's has any.)
+        if !self.store.keeps_replaced_formats() || self.opened_with_segments {
             return Ok(kept);
         }
         let seq = self.seq;
@@ -953,7 +1393,8 @@ impl Journal {
 
     /// A library that was left in an older format at open (see `behind`) keeps its files, as
     /// they were then, before a snapshot upgrades it: the snapshot as it is (nothing writes it
-    /// until the upgrade) and the log up to its length at open (what was appended since is this
+    /// until the upgrade, but for [`Journal::save_in_old_format`], which moves `behind_at` to
+    /// what it wrote) and the log up to its length at open (what was appended since is this
     /// build's, which an older build may refuse). The names are those the open would have kept
     /// them under (a name taken since ends `-2`, … as there), so files kept for an upgrade that
     /// did not land are not left behind under other names. Kept once: when a snapshot failed and is tried again, they stay as they are
@@ -1024,6 +1465,7 @@ impl Journal {
         let t0 = web_time::Instant::now();
         let mut buf = String::new();
         let mut seq = self.seq;
+        let _whole = self.header_incomplete.then(crate::stored::writing_full);
         for op in ops {
             seq = seq.checked_add(1).ok_or_else(|| CatalogError::Corrupt(format!("{LOG}: op counter overflow")))?;
             let line = if self.behind.is_some() && has_denoiser_pin(op) {
@@ -1081,28 +1523,70 @@ impl Journal {
         if let Err(e) = self.wait() {
             log::warn!("catalog: background snapshot failed ({e}); writing one now");
         }
+        // (a library left behind at open has its files kept first: `keep_before_upgrade`)
         let t0 = web_time::Instant::now();
         let seq = self.seq.checked_add(unlogged).ok_or_else(|| CatalogError::Corrupt(format!("{SNAPSHOT}: op counter overflow")))?;
         if let Err(e) = self.keep_before_upgrade() {
             // not upgraded without its way back; try again later like any failed snapshot
             self.stats.failed_snapshots += 1;
             self.retry_at_records = self.log_records + self.policy.max_records;
-            return Err(e);
+            return match self.behind {
+                // ... but what is only in memory is saved all the same, in the format on disk
+                Some(from) if unlogged > 0 && self.segments.is_empty() => self.save_in_old_format(catalog, seq, from, e),
+                _ => Err(e),
+            };
         }
-        let mut timing = match write_snapshot(self.store.as_mut(), seq, catalog) {
-            Ok(t) => t,
+        let job = Job {
+            seq,
+            catalog,
+            segments: &self.segments,
+            baseline: &self.baseline,
+            size: self.segment_size(catalog),
+            verify: self.inline_photos || self.segments.is_empty(),
+        };
+        let saved = match write_snapshot(self.store.as_mut(), &job) {
+            Ok(saved) => saved,
             Err(e) => {
                 // nothing lost (the log is whole); don't retry on every append
                 self.upgraded_despite_error();
                 self.stats.failed_snapshots += 1;
-                self.retry_at_records = self.log_records + self.policy.max_records;
-                return Err(io(e));
+                // The new snapshot may have been committed all the same (the failure came after
+                // its rename): then the upgrade is done and the files kept before are its way
+                // back, told when asked for. A disk that can't be read, or still reads the old
+                // format, stays `behind`: what was kept stays for the next try, which does not
+                // keep again (unless the changes are saved in the old format just below, which
+                // makes it obsolete: `save_in_old_format` removes it).
+                // (committed all the same, but its folder was not synced: `seq` is not advanced, so the
+                // ops stay queued and are numbered again after the old seq; skipped as stale if
+                // the snapshot survived a crash, replayed if not)
+                if self.on_disk_version() == Some(Some(VERSION)) {
+                    self.upgraded_later();
+                }
+                self.retry_at_records = self.log_records.saturating_add(self.policy.max_records);
+                return match self.behind {
+                    // Still in the old format: what is only in memory is saved all the same, in
+                    // the format on disk.
+                    Some(from) if unlogged > 0 && self.segments.is_empty() => self.save_in_old_format(catalog, seq, from, io(e)),
+                    _ => Err(io(e)),
+                };
             }
         };
-        // the snapshot is durable: it holds every op up to `seq`
+        // the snapshot is durable: it holds every op up to `seq`, and the files it replaced
+        // (if the library was behind) are kept
+        self.behind = None;
+        let mut timing = saved.timing;
+        // what is on disk now: as before, but for the stretches this snapshot wrote
+        let mut on_disk = std::mem::take(&mut self.baseline);
+        if self.store.segmented() {
+            segments::refresh(&mut on_disk, catalog.photo_map(), &saved.changed);
+        } else {
+            on_disk.clear();
+        }
+        self.adopt(saved, on_disk);
         self.seq = seq;
         self.snapshot_seq = seq;
         self.upgraded_later();
+        self.header_incomplete = false;
         let t2 = web_time::Instant::now();
         // A crash here leaves old records in the log; they are skipped by seq on load.
         self.store.write_atomic(LOG, b"").map_err(io)?;
@@ -1114,6 +1598,53 @@ impl Journal {
         self.log_records = 0;
         self.log_bytes = 0;
         self.retry_at_records = 0;
+        self.tail_dirty = false;
+        Ok(())
+    }
+
+    /// [`Journal::snapshot_with_unlogged`] where the upgrade can't be done (`why`: the files of
+    /// the format on disk, `from`, can't be kept, or the new snapshot can't be written): the snapshot is written in that format,
+    /// one file, with the `unlogged` ops in it, so that they are saved, and the library is still
+    /// `behind` (the upgrade is tried again by the next snapshot, which keeps this one: the
+    /// files kept before, the library as it was at open, go, as they are not the way back from
+    /// what is on disk now). If that can't be written either, it is `why` that is returned and
+    /// nothing has changed.
+    fn save_in_old_format(&mut self, catalog: &Catalog, seq: u64, from: u32, why: CatalogError) -> Result<()> {
+        let t0 = web_time::Instant::now();
+        // only over what is known to be the format `from`: not over an upgrade that may have taken effect
+        if self.on_disk_version() != Some(Some(from)) {
+            return Err(why);
+        }
+        let saved = match write_one_file_snapshot(self.store.as_mut(), seq, from, catalog) {
+            Ok(saved) => saved,
+            Err(e) => {
+                log::warn!("catalog: can't upgrade from format v{from} ({why}), and can't save in that format either: {e}");
+                return Err(why);
+            }
+        };
+        log::warn!("catalog: can't upgrade from format v{from} ({why}): saved in that format, not upgraded");
+        let mut timing = saved.timing;
+        self.adopt(saved, Photos::new());
+        self.seq = seq;
+        self.snapshot_seq = seq;
+        // (a header that states this build's defaults: records are compact again)
+        self.header_incomplete = false;
+        if let Some(kept) = self.kept_pending.take() {
+            self.forget_kept(&kept);
+        }
+        self.behind_at = (seq, 0);
+        let t2 = web_time::Instant::now();
+        // A crash here leaves old records in the log; they are skipped by seq on load.
+        self.store.write_atomic(LOG, b"").map_err(io)?;
+        timing.reset_ms = ms_since(t2);
+        timing.total_ms = ms_since(t0);
+        timing.blocking_ms = timing.total_ms;
+        timing.records = self.log_records;
+        self.record_snapshot(timing);
+        self.log_records = 0;
+        self.log_bytes = 0;
+        // (the upgrade is tried again once the log has grown by a compaction's worth, or on close)
+        self.retry_at_records = self.policy.max_records;
         self.tail_dirty = false;
         Ok(())
     }
@@ -1135,10 +1666,26 @@ impl Journal {
         let Some(mut writer) = self.store.background_writer() else { return self.snapshot(catalog) };
         let copy = catalog.clone();
         let seq = self.seq;
-        let spawned = std::thread::Builder::new().name("catalog-snapshot".into()).spawn(move || write_snapshot_owned(writer.as_mut(), seq, copy));
+        // The worker takes what is on disk with it (the segment list and the photos they hold)
+        // and gives back what is on disk when it is done. Nothing else writes snapshots meanwhile.
+        let listed = self.segments.clone();
+        let baseline = std::mem::take(&mut self.baseline);
+        let (size, verify) = (self.segment_size(catalog), self.inline_photos || self.segments.is_empty());
+        let spawned = std::thread::Builder::new().name("catalog-snapshot".into()).spawn(move || {
+            let job = Job { seq, catalog: &copy, segments: &listed, baseline: &baseline, size, verify };
+            match write_snapshot(writer.as_mut(), &job) {
+                Ok(saved) => {
+                    let on_disk = if writer.segmented() { copy.into_photo_map() } else { Photos::new() };
+                    (Ok(saved), on_disk)
+                }
+                Err(e) => (Err(e), baseline),
+            }
+        });
         let worker = match spawned {
             Ok(w) => w,
             Err(e) => {
+                // (what is on disk went with the thread that didn't start: the snapshot written
+                // now takes nothing on disk for granted and writes every segment)
                 log::warn!("catalog: can't start a snapshot thread ({e}); writing it now");
                 return self.snapshot(catalog);
             }
@@ -1180,26 +1727,37 @@ impl Journal {
     fn finish(&mut self) -> Result<()> {
         let Some(p) = self.pending.take() else { return Ok(()) };
         let t0 = web_time::Instant::now();
-        let written = p.worker.join().unwrap_or_else(|_| Err(std::io::Error::other("snapshot thread panicked")));
-        let mut timing = match written {
-            Ok(t) => t,
+        // (a worker that panicked took what is on disk with it: the next snapshot takes nothing
+        // on disk for granted and writes every segment)
+        let (written, on_disk) = p.worker.join().unwrap_or_else(|_| (Err(std::io::Error::other("snapshot thread panicked")), Photos::new()));
+        let saved = match written {
+            Ok(saved) => saved,
             Err(e) => {
                 // the log still holds every record: nothing lost, retry later
                 self.upgraded_despite_error();
+                self.baseline = on_disk;
                 self.stats.failed_snapshots += 1;
-                self.retry_at_records = self.log_records + self.policy.max_records;
+                self.retry_at_records = self.log_records.saturating_add(self.policy.max_records);
                 log::error!("catalog: background snapshot failed: {e}");
+                // (it may have been committed all the same, its folder not synced: then the library
+                // is upgraded and what was kept before stays)
+                if self.on_disk_version() == Some(Some(VERSION)) {
+                    self.upgraded_later();
+                }
                 return Err(io(e));
             }
         };
         // `catalog.snap` (op `p.seq`) is durable; the log's records `<= p.seq` are now stale.
         // Keep exactly the ones appended since (a crash before this rewrite skips the stale ones).
         let t1 = web_time::Instant::now();
+        let mut timing = saved.timing;
+        self.adopt(saved, on_disk);
         self.snapshot_seq = p.seq;
         self.upgraded_later();
+        self.header_incomplete = false;
         if let Err(e) = self.store.write_atomic(LOG, &p.tail) {
             // the log stays whole (stale records are skipped on load); compact again later
-            self.retry_at_records = self.log_records + self.policy.max_records;
+            self.retry_at_records = self.log_records.saturating_add(self.policy.max_records);
             log::error!("catalog: can't trim the log after a snapshot: {e}");
             return Err(io(e));
         }
@@ -1216,6 +1774,23 @@ impl Journal {
         Ok(())
     }
 
+    /// How large the segments of a snapshot of `catalog` are to be.
+    fn segment_size(&self, catalog: &Catalog) -> segments::Size {
+        // (for photos in no segment yet: what a record takes on average in the snapshot there is)
+        let photos = self.snapshot_bytes.saturating_sub(if self.inline_photos { 0 } else { self.head_bytes });
+        let record_bytes = photos.checked_div(catalog.len() as u64).unwrap_or(0);
+        segments::Size { per: self.policy.segment_photos, bytes: self.policy.segment_bytes, record_bytes }
+    }
+
+    /// A snapshot was committed: what is on disk now.
+    fn adopt(&mut self, saved: Saved, on_disk: Photos) {
+        self.head_bytes = saved.head_bytes;
+        self.snapshot_bytes = saved.head_bytes + saved.segments.iter().map(|s| s.bytes).sum::<u64>();
+        self.segments = saved.segments;
+        self.baseline = on_disk;
+        self.inline_photos = saved.inline_photos;
+    }
+
     fn record_snapshot(&mut self, t: SnapshotTiming) {
         self.snapshot_due = false;
         self.stats.snapshots += 1;
@@ -1224,9 +1799,10 @@ impl Journal {
         self.stats.max_blocking_ms = self.stats.max_blocking_ms.max(t.blocking_ms);
         if profiling() {
             eprintln!(
-                "catalog: {}snapshot of {} records, {} B: serialize {:.1} ms, write+sync {:.1} ms, log reset {:.1} ms, total {:.1} ms, blocking {:.1} ms",
+                "catalog: {}snapshot of {} records, {} segment(s), {} B written: segments {:.1} ms, catalog.snap {:.1} ms, log reset {:.1} ms, total {:.1} ms, blocking {:.1} ms",
                 if t.background { "background " } else { "" },
                 t.records,
+                t.segments,
                 t.bytes,
                 t.serialize_ms,
                 t.write_sync_ms,
@@ -1256,7 +1832,12 @@ impl Journal {
 
     /// Where persistence time went so far.
     pub fn stats(&self) -> PersistStats {
-        PersistStats { snapshot_running: self.pending.is_some(), ..self.stats }
+        PersistStats {
+            snapshot_running: self.pending.is_some(),
+            segments: self.segments.len() as u64,
+            snapshot_bytes: self.snapshot_bytes,
+            ..self.stats
+        }
     }
 
     /// The log is long enough to be worth compacting.
@@ -1267,6 +1848,44 @@ impl Journal {
                 || self.unwritten().is_some()
                 || self.log_records >= self.policy.max_records
                 || self.log_bytes >= self.policy.max_bytes)
+    }
+
+    /// Size of the snapshot as last written or loaded: `catalog.snap` and its segments (0: none
+    /// yet).
+    pub fn snapshot_bytes(&self) -> u64 {
+        self.snapshot_bytes
+    }
+
+    /// The library is still in an older format than this build's: its upgrade was put off at
+    /// open, and a snapshot (a compaction, or closing) makes it.
+    pub fn upgrade_put_off(&self) -> bool {
+        self.behind.is_some()
+    }
+
+    /// The segments `catalog.snap` lists.
+    pub fn segments(&self) -> &[Segment] {
+        &self.segments
+    }
+
+    /// Remove the segment files the snapshot doesn't list: what a crash left between writing
+    /// segments and committing the snapshot, or between the commit and removing the old ones.
+    ///
+    /// Only for a caller that has the library to itself (it holds the library's lock): to anyone
+    /// else, the segments another program is writing for its next snapshot look the same. And
+    /// only when the library was opened from a snapshot that lists segments: files beside a
+    /// one-file `catalog.snap` (an older one put back over a newer folder) may be all there is of
+    /// the newer catalog, and are left alone for as long as this journal is open.
+    ///
+    /// What "the snapshot lists" is read from `catalog.snap` as it is on disk, together with what
+    /// this journal takes it to list (the two differ after a snapshot whose outcome it never
+    /// learned); if the file can't be read, nothing is removed.
+    pub fn remove_unlisted_segments(&mut self) {
+        if self.pending.is_some() || !self.store.segmented() || !self.opened_with_segments || self.segments.is_empty() {
+            return;
+        }
+        let Some(mut listed) = listed_on_disk(self.store.as_mut()) else { return };
+        listed.extend(self.segments.iter().cloned());
+        segments::discard_unlisted(self.store.as_mut(), &listed);
     }
 
     pub fn seq(&self) -> u64 {
@@ -1291,10 +1910,11 @@ impl Drop for Journal {
     /// snapshot of a journal reopened on the same files). The log is left whole: the snapshot's
     /// records in it are skipped as stale on the next load.
     fn drop(&mut self) {
-        if let Some(p) = self.pending.take()
-            && let Ok(Err(e)) = p.worker.join()
-        {
-            log::error!("catalog: background snapshot failed: {e}");
+        if let Some(p) = self.pending.take() {
+            let (written, _) = p.worker.join().unwrap_or_else(|_| (Err(std::io::Error::other("snapshot thread panicked")), Photos::new()));
+            if let Err(e) = written {
+                log::error!("catalog: background snapshot failed: {e}");
+            }
         }
     }
 }
@@ -1348,3 +1968,7 @@ mod tests_resync {
         assert_eq!(resync(&line, 4).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
     }
 }
+
+#[cfg(test)]
+#[path = "tests_upgrade_attempts.rs"]
+mod tests_upgrade_attempts;

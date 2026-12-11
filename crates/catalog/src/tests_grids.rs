@@ -15,6 +15,12 @@ fn snapshot_version(m: &MemStore) -> u64 {
     v["version"].as_u64().unwrap()
 }
 
+/// A store without segments: the snapshot is one file, whose table of shared grids these tests
+/// are about (a segmented snapshot's segments hold their masks whole instead).
+fn one_file() -> MemStore {
+    MemStore { single_file: true, ..Default::default() }
+}
+
 fn open(m: &MemStore) -> (Journal, Catalog, LoadReport) {
     Journal::open(Box::new(m.clone())).unwrap()
 }
@@ -91,7 +97,7 @@ fn masked_catalog(steps: usize) -> (Catalog, Vec<Op>, PhotoId, String) {
 #[test]
 fn snapshot_deduplicates_shared_grid() {
     let (live, ops, id, blob) = masked_catalog(20);
-    let m = MemStore::new();
+    let m = one_file();
     let (mut j, _, report) = open(&m);
     assert!(report.created);
     j.append(&ops).unwrap();
@@ -116,6 +122,29 @@ fn snapshot_deduplicates_shared_grid() {
     }
 }
 
+/// The stored form of settings keeps the last difference it worked out for the next settings equal to them. A record that
+/// just stated some settings (an edit's `SetDevelop`, appended on the thread that then compacts) left it holding them with
+/// their grid inline; a snapshot, whose masks refer to its own table of grids, took it and wrote the grid again beside the
+/// table, for the photo and for the step equal to them.
+#[test]
+fn a_snapshot_shares_the_grid_of_settings_a_record_just_stated() {
+    let (live, ops, _, blob) = masked_catalog(1);
+    let m = one_file();
+    let (mut j, _, _) = open(&m);
+    j.append(&ops).unwrap();
+    j.snapshot(&live).unwrap();
+    drop(j);
+
+    let snap_bytes = m.get(SNAPSHOT).unwrap();
+    let body = std::str::from_utf8(&snap_bytes).unwrap();
+    assert_eq!(body.match_indices(&blob).count(), 1, "the grid is in the table once; the photo and its step refer to it");
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["catalog"]["grids"].as_array().unwrap().len(), 1);
+    let (_, loaded, report) = open(&m);
+    assert_eq!(report.repaired, Vec::<String>::new(), "{:?}", report.repaired);
+    assert_eq!(loaded.to_snapshot(), live.to_snapshot());
+}
+
 /// A catalog written before the shared table (grids inline everywhere, format v9) loads as it
 /// was and its upgrade rewrite deduplicates.
 #[test]
@@ -123,7 +152,7 @@ fn v9_catalog_with_inline_grids_loads_and_is_upgraded() {
     let (live, _, _, blob) = masked_catalog(3);
     let body = live.to_snapshot();
     assert!(body.contains(&blob), "a live catalog stores its grids inline");
-    let m = MemStore::new();
+    let m = one_file();
     m.set(SNAPSHOT, format!("{{\"format\":\"lightcraft-catalog\",\"version\":9,\"seq\":2,\"catalog\":{body}}}\n").into_bytes());
     let (_, loaded, report) = open(&m);
     assert_eq!((report.replayed, report.upgraded_from), (0, Some(9)));
@@ -141,7 +170,7 @@ fn v9_catalog_with_inline_grids_loads_and_is_upgraded() {
 #[test]
 fn log_records_keep_their_grids_inline() {
     let (live, ops, _, blob) = masked_catalog(2);
-    let m = MemStore::new();
+    let m = one_file();
     let (mut j, _, _) = open(&m);
     j.append(&ops).unwrap();
     drop(j); // no snapshot: the log holds the whole state
@@ -162,7 +191,7 @@ fn shared_grid_references_resolve_or_are_repaired() {
 
     // a damaged snapshot: the develop mask refers past the one-entry table
     let body = inline.replacen(&format!("\"data\":\"{blob}\""), "\"grid\":7", 1);
-    let m = MemStore::new();
+    let m = one_file();
     m.set(
         SNAPSHOT,
         format!(
@@ -184,7 +213,7 @@ fn shared_grid_references_resolve_or_are_repaired() {
     // a good reference resolves (the normal way a snapshot in this format reads, so it is not
     // reported as a repair): the mask reads exactly as it was written
     let body = inline.replacen(&format!("\"data\":\"{blob}\""), "\"grid\":0", 1);
-    let m = MemStore::new();
+    let m = one_file();
     m.set(
         SNAPSHOT,
         format!(
@@ -202,7 +231,7 @@ fn shared_grid_references_resolve_or_are_repaired() {
 #[test]
 fn background_snapshot_deduplicates_shared_grid() {
     let (live, ops, _, blob) = masked_catalog(5);
-    let mut m = MemStore::new();
+    let mut m = one_file();
     m.background = true;
     let (mut j, _, _) = open(&m);
     j.append(&ops).unwrap();
@@ -232,7 +261,7 @@ fn versions_share_the_grid_too() {
     for op in [&add, &versions, &history] {
         live.apply(op.clone()).unwrap();
     }
-    let m = MemStore::new();
+    let m = one_file();
     let (mut j, _, _) = open(&m);
     j.append(&[add, versions, history]).unwrap();
     j.snapshot(&live).unwrap();
@@ -269,7 +298,7 @@ fn import_look_masks_share_the_table_and_resolve_on_load() {
     let mut live = Catalog::new();
     live.apply(add.clone()).unwrap();
 
-    let m = MemStore::new();
+    let m = one_file();
     let (mut j, _, _) = open(&m);
     j.append(&[add]).unwrap();
     j.snapshot(&live).unwrap();
@@ -319,7 +348,7 @@ fn stray_grid_from_a_document_is_not_written_as_a_reference() {
         live.apply(op.clone()).unwrap();
     }
 
-    let m = MemStore::new();
+    let m = one_file();
     let (mut j, _, _) = open(&m);
     j.append(&ops).unwrap();
     j.snapshot(&live).unwrap();
@@ -328,6 +357,9 @@ fn stray_grid_from_a_document_is_not_written_as_a_reference() {
     assert_eq!(report.repaired, Vec::<String>::new(), "{:?}", report.repaired);
     let MaskShape::Object { seg: Some(seg), .. } = &loaded.photo(two).unwrap().develop.masks[0].components[0].shape else { panic!("an Object mask") };
     assert_eq!((seg.data.as_str(), seg.grid), ("", None), "the stray reference is not resolved to photo one's grid");
+    // (both in the full form: photo two's settings in `live` carry the stray `grid`, which a difference from the defaults
+    // can't read back, so they are written in full there, where the loaded ones, without it, are written as a difference)
+    let _full = crate::stored::writing_full();
     assert_eq!(loaded.to_snapshot(), live.to_snapshot());
 }
 
@@ -342,7 +374,7 @@ fn empty_shared_grid_table_clears_dangling_references() {
 
     // a damaged snapshot: an empty table, but the develop mask still refers to entry 0
     let body = inline.replacen(&format!("\"data\":\"{blob}\""), "\"grid\":0", 1);
-    let m = MemStore::new();
+    let m = one_file();
     m.set(
         SNAPSHOT,
         format!(
@@ -373,7 +405,7 @@ fn omitted_shared_grid_table_clears_dangling_references() {
 
     // a damaged snapshot: no table at all, but the develop mask still refers to entry 0
     let body = inline.replacen(&format!("\"data\":\"{blob}\""), "\"grid\":0", 1);
-    let m = MemStore::new();
+    let m = one_file();
     m.set(
         SNAPSHOT,
         format!("{{\"format\":\"lightcraft-catalog\",\"version\":{VERSION},\"seq\":2,\"catalog\":{{{} }} }}\n", &body[1..body.len() - 1])
@@ -415,7 +447,7 @@ fn resolved_grid_references_share_equal_settings() {
     for op in &ops {
         live.apply(op.clone()).unwrap();
     }
-    let m = MemStore::new();
+    let m = one_file();
     let (mut j, _, _) = open(&m);
     j.append(&ops).unwrap();
     j.snapshot(&live).unwrap();
@@ -455,7 +487,7 @@ fn a_masked_photos_settings_share_with_its_last_step_after_a_long_history() {
     for op in &ops {
         live.apply(op.clone()).unwrap();
     }
-    let m = MemStore::new();
+    let m = one_file();
     let (mut j, _, _) = open(&m);
     j.append(&ops).unwrap();
     j.snapshot(&live).unwrap();

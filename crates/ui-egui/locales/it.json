@@ -2676,5 +2676,10 @@
   "Export time (HHMM)": "Ora di esportazione (HHMM)",
   "Insert variable": "Inserisci variabile",
   "Insert…": "Inserisci…",
-  "none  ({album}, {date}, {hour})": "nessuno  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "nessuno  ({album}, {date}, {hour})",
+  "Back Up Library": "Esegui backup della libreria",
+  "Backing up the library": "Backup della libreria in corso",
+  "Backup Status": "Stato del backup",
+  "Check Backup": "Verifica backup",
+  "Backup Preferences": "Preferenze di backup"
 }

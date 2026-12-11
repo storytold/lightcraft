@@ -525,6 +525,12 @@ pub struct Session {
     /// Builds that ended and were replaced by the next one before a frontend announced them
     /// ([`Session::take_unreported_builds`]).
     unreported_builds: Vec<std::sync::Arc<cmd::previews::PreviewBuild>>,
+    /// The library backup under way, or the last one made (`library.backup`).
+    pub backup: Option<std::sync::Arc<cmd::backup::BackupJob>>,
+    /// Where the library's backups go (a library preference; `None`: Backups in its folder).
+    pub backup_dir: Option<std::path::PathBuf>,
+    /// Holds a backup before it starts reading (tests look at its row meanwhile).
+    pub(crate) backup_hold: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Develop defaults applied on import (persisted in prefs.json).
     pub import_defaults: import::ImportDefaults,
     /// Disk budget of the library's thumbnail cache in MB (0 = default; persisted in prefs.json).
@@ -686,6 +692,9 @@ impl Session {
             loupe_edge: 0,
             unreported_builds: Vec::new(),
             slideshow_export: None,
+            backup: None,
+            backup_dir: None,
+            backup_hold: Default::default(),
             import_defaults: import::ImportDefaults::default(),
             cache_mb: 0,
             disk_alert: Default::default(),
