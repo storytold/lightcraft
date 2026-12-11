@@ -188,6 +188,10 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
     if opts.format.is_rendered() {
         export_size(ui, full_size, resize, &mut opts.ppi);
         export_output_rows(app, ui, opts, *full_size, *resize);
+    } else {
+        // an original, or a DNG of it, still leaves its location out when this is on (and is refused
+        // when its file holds one): the setting stays in view, so it can be seen and turned off
+        check(ui, "check:exportRemoveLocation", "Remove location info", &mut opts.remove_location);
     }
     ui.add_space(4.0);
     export_naming_rows(ui, opts);

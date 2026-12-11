@@ -140,9 +140,28 @@ fn photos_get_their_profile_when_the_database_arrives() {
     assert!(p(3).embedded_lens.is_none());
     assert!(s.undo.is_empty(), "bookkeeping, not an undo step");
     // the Optics panel's words
-    assert_eq!(crate::cmd::lens_refresh::no_profile_reason(&p(3)).as_deref(), Some("No lens profile found for 300mm F4."));
-    assert_eq!(crate::cmd::lens_refresh::no_profile_reason(&p(4)).as_deref(), Some("This file names no lens."));
-    assert_eq!(crate::cmd::lens_refresh::no_profile_reason(&p(1)), None);
+    use crate::cmd::lens_refresh::{NoProfile, no_profile_reason};
+    let reason = |p: &Photo| no_profile_reason(p).map(|r| r.message());
+    assert_eq!(reason(&p(3)).as_deref(), Some("No lens profile found for 300mm F4."));
+    assert_eq!(reason(&p(4)).as_deref(), Some("This file names no lens."));
+    assert_eq!(no_profile_reason(&p(1)), None);
+    // a rendered image (a camera JPEG or HEIF) is never "no profile found for" its lens
+    let mut jpeg = (*p(3)).clone();
+    (jpeg.kind, jpeg.format) = (lightcraft_catalog::MediaKind::Image, "JPG".into());
+    assert_eq!(no_profile_reason(&jpeg), Some(NoProfile::RenderedImage));
+    jpeg.format = "HIF".into();
+    assert_eq!(no_profile_reason(&jpeg), Some(NoProfile::RenderedImage));
+    // a raw whose kind was never probed (`Image`, the default: an offline SRW from a Lightroom catalog) is not
+    let mut unprobed = (*p(3)).clone();
+    (unprobed.kind, unprobed.format) = (lightcraft_catalog::MediaKind::Image, "SRW".into());
+    assert_eq!(no_profile_reason(&unprobed), Some(NoProfile::NotFound("300mm F4".into())));
+    // a raw shown from its embedded preview, and a video, have reasons of their own
+    let mut preview_only = (*p(3)).clone();
+    preview_only.preview_only = Some("a coding not decoded yet".into());
+    assert_eq!(no_profile_reason(&preview_only), Some(NoProfile::PreviewOnly));
+    let mut video = (*p(3)).clone();
+    video.kind = lightcraft_catalog::MediaKind::Video;
+    assert_eq!(no_profile_reason(&video), Some(NoProfile::Video));
     // a result read from a file the photo no longer has (moved meanwhile) is dropped, for its virtual copies too
     let mut copy = raw(5, "300mm F4", false);
     copy.copy_of = Some(PhotoId(3));

@@ -52,7 +52,8 @@ struct Review {
 }
 fn default_groups() -> Vec<SettingsGroup> {
     use SettingsGroup::*;
-    // Explicitly frozen native default groups, including the RedEye exclusion missing in old help.
+    // Explicitly frozen native default groups, including the RedEye and LensBlur exclusions (and the Channel Mixer,
+    // its own group since #3579).
     vec![
         Profile,
         Treatment,
@@ -68,7 +69,7 @@ fn default_groups() -> Vec<SettingsGroup> {
         Detail,
         Optics,
         Geometry,
-        LensBlur,
+        ChannelMixer,
         Calibration,
     ]
 }
