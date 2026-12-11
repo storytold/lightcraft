@@ -105,7 +105,7 @@ impl Headless {
             &opts,
             &Destination { dir: dir.to_string(), exact: exact.map(str::to_string) },
             write,
-            &|path| Path::new(path).exists(),
+            lightcraft_engine::export::Disk::native(),
             stop_on_error,
             &mut |done, name| {
                 cancelled = hook.as_mut().is_some_and(|h| !h(done, total, name));
