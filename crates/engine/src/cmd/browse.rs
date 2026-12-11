@@ -426,6 +426,8 @@ struct Clashes {
     /// photos would take it there).
     names: Vec<(String, bool)>,
     index: std::collections::HashMap<String, usize>,
+    /// How many photos were refused, counting a shared name once per photo that can't take it.
+    photos: usize,
 }
 
 impl Clashes {
@@ -433,6 +435,7 @@ impl Clashes {
     const LISTED: usize = 5;
 
     fn add(&mut self, name: &str, in_folder: bool) {
+        self.photos += 1;
         match self.index.get(&name.to_lowercase()) {
             // Already in the folder wins: that's the name to rename, whatever else shares it.
             Some(&i) => self.names[i].1 |= in_folder,
@@ -526,7 +529,7 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
         plans.push(crate::rename::RenamePlan { id: id.0, from: name.clone(), to: name, from_path: Some(path.clone()), to_path: Some(to_s) });
     }
     if clashes.len() > 0 {
-        let s_ = if clashes.len() == 1 { "" } else { "s" };
+        let s_ = if clashes.photos == 1 { "" } else { "s" };
         return Err(bad(C, format!("{}: nothing was moved. Rename the photo{s_} first or choose another folder", clashes.reason(folder))));
     }
     let n = plans.len();
