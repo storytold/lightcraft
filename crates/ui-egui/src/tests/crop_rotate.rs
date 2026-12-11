@@ -96,6 +96,32 @@ fn rotating_shows_the_angle() {
     assert!(!has(&h, "cropAngleReadout"), "and gone once released");
 }
 
+/// A single flip mirrors the screen, so the same margin drag turns the picture the same way on
+/// screen on a flipped photo: the stored angle takes the opposite sign (the straighten line does
+/// the same).
+#[test]
+fn rotating_a_flipped_photo_turns_the_way_the_pointer_goes() {
+    let drag = |flip: bool| {
+        let mut h = crop_tool();
+        if flip {
+            let r = h.request("engine.execute", json!({"command": "photo.flipHorizontal"}), T);
+            assert_eq!(r["ok"], true, "{r}");
+            h.settle(SETTLE);
+        }
+        let r = h.request(
+            "ui.pointer",
+            json!({"events": [{"kind": "down", "x": -0.05, "y": 0.2}, {"kind": "drag", "x": -0.05, "y": 0.25}, {"kind": "drag", "x": -0.05, "y": 0.3}, {"kind": "up", "x": -0.05, "y": 0.3}]}),
+            T,
+        );
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        angle(&h)
+    };
+    let (plain, flipped) = (drag(false), drag(true));
+    assert!(plain != 0.0 && flipped != 0.0, "both drags rotated: {plain} / {flipped}");
+    assert!(plain.signum() != flipped.signum(), "the flip mirrors the stored angle: {plain} / {flipped}");
+}
+
 /// The Straighten value takes an exact angle: click it, type, Enter.
 #[test]
 fn the_straighten_value_takes_an_exact_angle() {
@@ -393,16 +419,21 @@ fn the_angle_field_writes_the_angle_like_the_readout() {
     assert_eq!(field.map(String::as_str), Some("+2.50"), "{texts:?}");
 }
 
-/// Issue #731: the dimming outside a rotated crop box stays outside it. The photo is shown
-/// unrotated under the box, so a pixel inside the box at -45° looks exactly as it does at 0°,
-/// where the box is the whole photo and nothing is dimmed; the photo's corner, outside the
-/// box, is darker. (The dimming was four quads joining photo and box corners, which crossed the
+/// Issue #731: the dimming outside a rotated crop box stays outside it. In the Photoshop style the
+/// photo is shown unrotated under the box, so a pixel inside the box at -45° looks exactly as it
+/// does at 0°, where the box is the whole photo and nothing is dimmed; the photo's corner, outside
+/// the box, is darker. (The dimming was four quads joining photo and box corners, which crossed the
 /// box once rotated: dimmed wedges inside it, doubly dark ones outside, growing with the angle.)
 #[test]
 fn rotating_the_crop_dims_nothing_inside_the_box() {
     // a real file-backed photo: the regression is a screen-space overlay, not native-resolution detail
     let files = SyntheticLibrary::new("crop-dimming");
     let mut h = crop_tool_with(files.app());
+    // the Photoshop style: the photo stays unrotated under the turned box (the Lightroom style
+    // turns the photo instead, so the comparison with the 0° paint below would not hold)
+    let r = h.request("ui.set", json!({"settings": {"cropInteractionStyle": "photoshop"}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
     let plain = h.paint();
     let r = h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "crop.angle", "value": -45.0}}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -428,9 +459,26 @@ fn rotating_the_crop_dims_nothing_inside_the_box() {
         }
     }
     assert!(checked >= 12, "{checked} points inside the box compared");
-    let corner_px = img.left_top() + egui::vec2(6.0, 6.0);
+    // Nearest magnification can put the old single probe on the fixture's black first texel:
+    // black cannot get darker. Compare a patch containing neighbouring texels instead, and
+    // verify every sample is outside the rotated box. The inside-box equality checks above
+    // still guard #731's dimmed wedges; averaging is only for the outside-dimming check.
     let lum = |c: egui::Color32| u32::from(c.r()) + u32::from(c.g()) + u32::from(c.b());
-    assert!(lum(pixel(&rotated, corner_px)) < lum(pixel(&plain, corner_px)), "the photo's corner, outside the box, is dimmed");
+    let (u_axis, v_axis) = (c[1] - c[0], c[3] - c[0]);
+    let (mut plain_lum, mut rotated_lum) = (0, 0);
+    for y in 6..22 {
+        for x in 6..22 {
+            let p = img.left_top() + egui::vec2(x as f32, y as f32);
+            assert!(img.contains(p), "the outside-dimming patch stays on the photo");
+            let d = p - c[0];
+            let (u, v) = (d.dot(u_axis) / u_axis.length_sq(), d.dot(v_axis) / v_axis.length_sq());
+            assert!(!(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v), "the patch stays outside the crop box: {p:?}");
+            plain_lum += lum(pixel(&plain, p));
+            rotated_lum += lum(pixel(&rotated, p));
+        }
+    }
+    assert!(plain_lum > 0, "the outside-dimming patch must contain non-black pixels");
+    assert!(rotated_lum < plain_lum, "the photo's corner, outside the box, is dimmed: {rotated_lum} < {plain_lum}");
 }
 
 fn crop_rect(h: &Headless) -> lightcraft_geom::Rect {
@@ -498,4 +546,41 @@ fn auto_straighten_says_when_it_finds_nothing() {
     assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0 == "No horizon or vertical lines to level by"), "{:?}", h.app.ui.toast);
     assert_eq!(angle(&h), 0.0);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The size the crop gives, in pixels, as the export at full size would make it (issue #4106).
+fn size_of(h: &Headless) -> String {
+    let id = h.app.session.active().expect("a photo");
+    let p = h.app.session.catalog.photo(id).expect("the photo");
+    let (w, ht) = lightcraft_pipeline::native_output_size(p.width as usize, p.height as usize, &p.develop);
+    format!("{} × {} px", w.round() as u64, ht.round() as u64)
+}
+
+/// The crop's size in pixels shows in the Crop panel, and next to the pointer while a handle is dragged,
+/// and follows the drag (issue #4106: see the resolution a crop leaves while making it).
+#[test]
+fn the_crop_shows_its_size_in_pixels_as_it_is_dragged() {
+    let mut h = crop_tool();
+    let full = size_of(&h);
+    let shown = |h: &Headless, text: &str| h.painted_text().iter().any(|t| t == text);
+    assert!(has(&h, "cropSize") && shown(&h, &full), "the panel shows the uncropped size {full}: {:?}", h.painted_text());
+    assert!(!has(&h, "cropSizeReadout"), "no readout by the pointer before a drag");
+    // drag the right edge's handle a quarter of the way in, and hold it there
+    let r = h.request(
+        "ui.pointer",
+        json!({"events": [{"kind": "down", "x": 1.0, "y": 0.5}, {"kind": "drag", "x": 0.9, "y": 0.5}, {"kind": "drag", "x": 0.75, "y": 0.5}]}),
+        T,
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let cropped = size_of(&h);
+    assert_ne!(cropped, full, "the drag cropped the photo");
+    assert!(has(&h, "cropSizeReadout"), "the size shows by the pointer while resizing");
+    assert!(shown(&h, &cropped), "and reads the crop's new size {cropped}: {:?}", h.painted_text());
+    assert!(!shown(&h, &full), "the old size is gone from the panel too");
+    let r = h.request("ui.pointer", json!({"events": [{"kind": "up", "x": 0.75, "y": 0.5}]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(!has(&h, "cropSizeReadout"), "the readout goes once released");
+    assert!(shown(&h, &size_of(&h)), "the panel keeps the size");
 }
