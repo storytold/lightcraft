@@ -601,7 +601,7 @@ fn a_background_move_shows_its_progress_and_holds_back_other_moves_until_it_ends
     assert!(toast(&h).starts_with("Moved 1 file to “home”."), "{}", toast(&h));
     let inspect = crate::control::inspect(&h.app, &h.view.ctx);
     assert_eq!(inspect["move"]["running"], serde_json::Value::Null);
-    assert_eq!(inspect["move"]["last"], json!({"moved": 1, "folder": home.to_string_lossy()}));
+    assert_eq!(inspect["move"]["last"], json!({"moved": 1, "folder": home.to_string_lossy(), "skipped": []}));
     let _ = std::fs::remove_dir_all(&root);
 }
 

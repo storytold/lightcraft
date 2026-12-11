@@ -66,9 +66,12 @@ fn start_inner(app: &mut LightcraftApp, ctx: &egui::Context, params: &Value) -> 
     // as the Folders row and the question name it (two folders of one name are told apart)
     let name = crate::destination::folder(&app.caches.folder_tree(&app.session.catalog), &path);
     let started = lightcraft_engine::move_job::start(&mut app.session, params).map_err(|e| e.to_string())?;
-    let Some((work, finish)) = started else {
-        app.toast(ctx, crate::panels::left::moved_text(0, &name));
-        return Ok(json!({"moved": 0, "folder": path}));
+    let (work, finish) = match started {
+        lightcraft_engine::move_job::Started::Job(work, finish) => (work, finish),
+        lightcraft_engine::move_job::Started::Nothing(result) => {
+            app.toast(ctx, crate::panels::left::moved_text(0, &name));
+            return Ok(result);
+        }
     };
     let files = finish.files();
     let (tx, rx) = std::sync::mpsc::channel();

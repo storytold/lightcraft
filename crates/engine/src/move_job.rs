@@ -2,8 +2,8 @@
 //! app can run the slow part on a worker thread: copying a large raw or video to a NAS takes as
 //! long as the network needs, and no frame should wait for it.
 //!
-//! * [`start`] (on the session): the checks that need only the library (Local photos, files the
-//!   library doesn't have, names clashing within the batch), the plan, and the activity row.
+//! * [`start`] (on the session): the sort `photo.checkMove` makes (Local photos, files missing or
+//!   offline, names taken; one look at each file), the plan, and the activity row.
 //! * [`MoveWork::run`] (anywhere): the checks that read the disk (the folder, each file, names
 //!   already taken there), then the files, one at a time, reporting progress to the activity row.
 //! * [`MoveFinish::finish`] (on the session): the library follows the files that moved, as one
@@ -70,6 +70,10 @@ enum Ran {
 pub struct MoveFinish {
     folder: String,
     plans: Vec<RenamePlan>,
+    /// The photos asked for that go (a virtual copy counted, though it moves with its master's file).
+    movable: usize,
+    /// The photos left out as `skip` asked (`{id, name, kind}`), for the result.
+    skipped: Vec<Value>,
     /// The same as the worker's, kept with the undo step so its undo and redo move each stem sidecar alike.
     shares: StemShares,
     identity: Arc<()>,
@@ -83,59 +87,59 @@ impl std::fmt::Debug for MoveFinish {
     }
 }
 
-/// Plan the move `p` asks for (`{folder, ids?}`; the selection by default). `None` when every
-/// photo is in that folder already.
-pub fn start(s: &mut Session, p: &Value) -> Result<Option<(MoveWork, MoveFinish)>> {
+/// What [`start`] made of a move.
+// one per move, taken apart at once: boxing the job would only add an allocation
+#[allow(clippy::large_enum_variant)]
+pub enum Started {
+    /// The files to move: the work for a worker, and the half that finishes on the session.
+    Job(MoveWork, MoveFinish),
+    /// Nothing to move (every photo is there already or skipped): the result, `{moved: 0, folder, skipped}`.
+    Nothing(Value),
+}
+
+impl Started {
+    /// The job, if there is one.
+    pub fn job(self) -> Option<(MoveWork, MoveFinish)> {
+        match self {
+            Started::Job(work, finish) => Some((work, finish)),
+            Started::Nothing(_) => None,
+        }
+    }
+}
+
+/// Plan the move `p` asks for (`{folder, ids?, skip?}`; the selection by default), sorted as
+/// `photo.checkMove` sorts it ([`crate::move_check::sort`]): a photo that can't go refuses the move
+/// unless it is in `skip`. [`Started::Nothing`] when every photo is in that folder already or skipped.
+pub fn start(s: &mut Session, p: &Value) -> Result<Started> {
     let folder = crate::cmd::browse::folder_param(p, "folder").ok_or_else(|| bad(C, "missing folder"))?;
     let dir = Path::new(folder);
     s.refuse_while_moving()?;
     // refused before anything touches the disk, as it always was (one look at one folder; the
     // worker looks again before the first file moves)
     if !dir.is_dir() {
-        return Err(bad(C, format!("{folder} is not a folder (create it first with folder.create)")));
+        return Err(EngineError::Other(format!(
+            "“{}” is not a folder (offline, moved or deleted?). Choose another folder",
+            crate::move_check::folder_name(folder)
+        )));
     }
     let ids = s.targets(p).map_err(|e| match e {
         EngineError::BadParams { cmd, msg } if cmd.is_empty() => bad(C, msg),
         e => e,
     })?;
     if ids.is_empty() {
-        return Err(bad(C, "no photos to move: select some or give ids"));
+        return Err(EngineError::Other("There are no photos to move. Select some first".into()));
     }
-    let mut plans: Vec<RenamePlan> = Vec::new();
-    let mut taken: HashSet<String> = HashSet::new();
-    // the source paths already in `plans`: one look per photo, not a scan of the plans (a selection has no size limit)
-    let mut planned: HashSet<&str> = HashSet::new();
-    let mut clashes: Vec<String> = Vec::new();
-    for id in ids {
-        let ph = s.catalog.photo(id).ok_or_else(|| bad(C, format!("no photo {}", id.0)))?;
-        if ph.local {
-            return Err(bad(C, format!("{} is not in the library (Local): add it first", ph.file_name)));
-        }
-        let Source::File { path } = &ph.source else {
-            return Err(bad(C, format!("{} has no file on disk", ph.file_name)));
-        };
-        if planned.contains(path.as_str()) {
-            continue; // a virtual copy of a photo already moving
-        }
-        let src = Path::new(path);
-        let Some(file) = src.file_name() else { return Err(bad(C, format!("{path}: no file name"))) };
-        if src.parent() == Some(dir) {
-            continue; // already there
-        }
-        let to = dir.join(file).to_string_lossy().to_string();
-        if !taken.insert(to.to_lowercase()) {
-            clashes.push(file.to_string_lossy().to_string());
-            continue;
-        }
-        planned.insert(path.as_str());
-        let name = ph.file_name.clone();
-        plans.push(RenamePlan { id: id.0, from: name.clone(), to: name, from_path: Some(path.clone()), to_path: Some(to) });
+    // the same sort as `photo.checkMove`: photos in `skip` stay put and the rest move
+    let skip = crate::move_check::skip_param(p)?;
+    let sorted = crate::move_check::sort(s, dir, &ids, &skip, false)?;
+    if !sorted.problems.is_empty() {
+        return Err(EngineError::Other(crate::move_check::refusal(folder, &sorted.problems)));
     }
-    if !clashes.is_empty() {
-        return Err(bad(C, clash_message(&clashes, folder)));
-    }
+    let skipped: Vec<Value> = sorted.skipped.iter().map(crate::move_check::Left::json).collect();
+    let plans = sorted.plans;
+    let movable = sorted.movable;
     if plans.is_empty() {
-        return Ok(None);
+        return Ok(Started::Nothing(json!({"moved": 0, "folder": folder, "skipped": skipped})));
     }
     // a sidecar repair left by an earlier step goes first, as before any file move
     s.repair_sidecars_with(&RealFs)?;
@@ -146,13 +150,8 @@ pub fn start(s: &mut Session, p: &Value) -> Result<Option<(MoveWork, MoveFinish)
     let guard = s.activity.start("move", "Moving photos", Cancel::No);
     guard.progress(0, moves.len() as u64);
     let work = MoveWork { folder: folder.to_string(), moves, shares: shares.clone(), task: guard.handle() };
-    let finish = MoveFinish { folder: folder.to_string(), plans, shares, identity: Arc::clone(&s.library_identity), ticket, guard };
-    Ok(Some((work, finish)))
-}
-
-fn clash_message(names: &[String], folder: &str) -> String {
-    let s = if names.len() == 1 { "" } else { "s" };
-    format!("{} already in {folder}: nothing was moved. Rename the photo{s} first or choose another folder", names.join(", "))
+    let finish = MoveFinish { folder: folder.to_string(), plans, movable, skipped, shares, identity: Arc::clone(&s.library_identity), ticket, guard };
+    Ok(Started::Job(work, finish))
 }
 
 impl MoveWork {
@@ -164,12 +163,18 @@ impl MoveWork {
     pub(crate) fn run_with(self, fs: &dyn MoveFs) -> MoveOutcome {
         let MoveWork { folder, moves, shares, task } = self;
         if !Path::new(&folder).is_dir() {
-            return MoveOutcome(Ran::Refused(format!("{folder} is not a folder (create it first with folder.create)")));
+            return MoveOutcome(Ran::Refused(format!(
+                "Nothing was moved. “{}” is not a folder (offline, moved or deleted?). Choose another folder",
+                crate::move_check::folder_name(&folder)
+            )));
         }
         let mut clashes = Vec::new();
         for (from, to) in &moves {
             if !fs.is_file(Path::new(from)) {
-                return MoveOutcome(Ran::Refused(format!("{from} is missing or offline: find it first (Find Missing Photos)")));
+                return MoveOutcome(Ran::Refused(format!(
+                    "Nothing was moved. {} is missing or offline. To go on: reconnect the disk or use File → Find Missing Photos…, or leave this photo out of the move.",
+                    name_of(from)
+                )));
             }
             if fs.exists(Path::new(to)) {
                 clashes.push(name_of(to));
@@ -191,6 +196,17 @@ impl MoveWork {
             Err(error) => MoveOutcome(Ran::Failed { error }),
         }
     }
+}
+
+/// The worker's refusal when names became taken in the folder after [`start`] looked: the same
+/// words as [`crate::move_check::refusal`].
+fn clash_message(names: &[String], folder: &str) -> String {
+    let verb = if names.len() == 1 { "is" } else { "are" };
+    format!(
+        "Nothing was moved. {} {verb} already in “{}”. To go on: rename the clashing photos, or leave these photos out of the move.",
+        names.join(", "),
+        crate::move_check::folder_name(folder)
+    )
 }
 
 fn name_of(path: &str) -> String {
@@ -216,11 +232,11 @@ impl MoveFinish {
     }
 
     /// Point the photos whose files moved at their new place, as one undo step (labelled as
-    /// before: "Move 3 Photos to “Porto”", counting virtual copies). `{moved, folder}` (in files);
+    /// before: "Move 3 Photos to “Porto”", counting virtual copies). `{moved, folder, skipped}` (in photos);
     /// an error when nothing moved (`Refused`, `Failed`: the files went back, or the library
     /// follows those that couldn't). The sidecars held back meanwhile are written after.
     pub fn finish(self, s: &mut Session, out: MoveOutcome) -> Result<Value> {
-        let MoveFinish { folder, plans, shares, identity, ticket, guard } = self;
+        let MoveFinish { folder, plans, movable, skipped, shares, identity, ticket, guard } = self;
         // the move is over for the session: other file work, and these photos' sidecars, may go on
         drop(ticket);
         drop(guard);
@@ -232,7 +248,7 @@ impl MoveFinish {
             ));
         }
         let r = match out.0 {
-            Ran::Refused(why) => Err(bad(C, why)),
+            Ran::Refused(why) => Err(EngineError::Other(why)),
             Ran::Failed { error } => {
                 let op = Op::Batch { ops: s.set_file_ops(&plans) };
                 let steps = s.commits();
@@ -240,7 +256,7 @@ impl MoveFinish {
                 s.keep_stem_shares(steps, shares);
                 Err(EngineError::Other(message))
             }
-            Ran::Moved => s.follow_moved(&folder, &plans, shares),
+            Ran::Moved => s.follow_moved(&folder, &plans, Some(movable), shares),
             Ran::Died => {
                 let arrived: Vec<RenamePlan> = plans
                     .into_iter()
@@ -249,14 +265,17 @@ impl MoveFinish {
                         _ => false,
                     })
                     .collect();
-                s.follow_moved(&folder, &arrived, shares)
+                s.follow_moved(&folder, &arrived, None, shares)
             }
         };
         // (a sidecar write the person switched off meanwhile isn't made now)
         if s.xmp.auto_write {
             s.auto_write_sidecar_ids(held);
         }
-        r
+        r.map(|mut v| {
+            v["skipped"] = Value::Array(skipped);
+            v
+        })
     }
 }
 
@@ -267,9 +286,12 @@ fn label(n: usize, folder: &str) -> String {
 
 impl Session {
     /// The library follows the files `done` moved: one undo step. When it can't (a failed
-    /// commit), the files go back.
-    fn follow_moved(&mut self, folder: &str, done: &[RenamePlan], shares: StemShares) -> Result<Value> {
+    /// commit), the files go back. `moved` reports `photos` (the photos asked for, when every file
+    /// moved), or else the photos that followed.
+    fn follow_moved(&mut self, folder: &str, done: &[RenamePlan], photos: Option<usize>, shares: StemShares) -> Result<Value> {
         let ops = self.set_file_ops(done);
+        // photos as the person sees them (a virtual copy is one, though it moves with its master's file), not files
+        let photos = photos.unwrap_or(ops.len());
         if ops.is_empty() {
             return Ok(json!({"moved": 0, "folder": folder}));
         }
@@ -277,7 +299,7 @@ impl Session {
         match self.commit(&label(ops.len(), folder), Op::Batch { ops }) {
             Ok(()) => {
                 self.keep_stem_shares(steps, shares);
-                Ok(json!({"moved": done.len(), "folder": folder}))
+                Ok(json!({"moved": photos, "folder": folder}))
             }
             Err(err) => {
                 // the library can't follow: the files go back, each stem sidecar as it went
