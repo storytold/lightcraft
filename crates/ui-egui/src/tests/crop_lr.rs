@@ -488,6 +488,64 @@ fn a_turned_wipe_keeps_the_edits_off_its_empty_before_side() {
     }
 }
 
+/// Review of #3993: entering the crop tool with an edited, straightened photo in a wipe, the After view comes back
+/// uncropped and drawn turned before the Before render does. The Before side's old render still holds the crop and
+/// is drawn straight, so it would not meet the After view at the line. The After view still stays on its side, and
+/// the Before side says it is rendering, instead of the wipe showing the edited photo across the whole canvas.
+#[test]
+fn a_wipe_keeps_the_edits_off_a_before_side_drawn_unlike_the_after_view() {
+    use std::{cell::Cell, rc::Rc};
+
+    use crate::render::Slot;
+    use crate::state::BeforeAfter;
+    for mode in [BeforeAfter::Split, BeforeAfter::SplitTopBottom] {
+        let mut h = crop_tool_lr();
+        h.app.ui.settings.loupe_messages = true;
+        // (the Before state keeps the crop: the exposure is the edit it leaves out)
+        for (command, params) in [("crop.straighten", json!({"angle": 20.0})), ("develop.set", json!({"control": "light.exposure", "value": 1.5})), ("panel.crop", json!({}))] {
+            assert_eq!(h.request("engine.execute", json!({"command": command, "params": params}), T)["ok"], true, "{command}");
+        }
+        h.app.ui.before_after = mode;
+        h.settle(SETTLE);
+        let id = h.app.session.active().expect("a photo");
+        let with_crop = |h: &Headless, slot: Slot| h.app.renderer.textures.get(&slot).filter(|t| t.photo == id).and_then(|t| t.look).map(|(_, c)| c);
+        assert_eq!(with_crop(&h, Slot::Before), Some(true), "{mode:?}: the wipe's Before render holds the crop");
+        // only the Before render is held back: the After view's comes at once
+        h.app.renderer.set_offload(Box::new(crate::headless::RenderGate::holding(Rc::new(Cell::new(false)), |s| s == Slot::Before)));
+        assert_eq!(h.request("engine.execute", json!({"command": "panel.crop"}), T)["ok"], true);
+        for _ in 0..60 {
+            if with_crop(&h, Slot::Main) == Some(false) {
+                break;
+            }
+            h.step();
+        }
+        h.step();
+        assert_eq!(with_crop(&h, Slot::Main), Some(false), "{mode:?}: the After view is the uncropped photo, drawn turned");
+        assert_eq!(with_crop(&h, Slot::Before), Some(true), "{mode:?}: the Before side still has only its cropped render");
+        let (canvas, image) = (h.app.canvas_rect.expect("canvas"), h.app.image_rect.expect("photo"));
+        // (a few pixels clear of the line, which sits where the turned photo is seen)
+        let side = crate::region::window_clip(mode, true, canvas, canvas, image).shrink(4.0);
+        assert!(side.is_positive() && side.width() * side.height() < canvas.width() * canvas.height(), "{mode:?}: the Before side {side:?}");
+        let main = h.app.renderer.textures.get(&Slot::Main).expect("the After render").id();
+        let on_side: Vec<egui::Rect> = h
+            .view
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::epaint::Shape::Mesh(m) if m.texture_id == main => Some(m.calc_bounds().intersect(c.clip_rect).intersect(side)),
+                _ => None,
+            })
+            .filter(|r| r.width() > 0.5 && r.height() > 0.5)
+            .collect();
+        assert_eq!(on_side, Vec::<egui::Rect>::new(), "{mode:?}: the edited After view stays off the Before side");
+        let says = h.view.shapes.iter().any(|c| {
+            matches!(&c.shape, egui::epaint::Shape::Text(t)
+                if t.galley.text() == crate::i18n::tr("Rendering…") && side.contains(t.visual_bounding_rect().center()))
+        });
+        assert!(says, "{mode:?}: the Before side says it is rendering");
+    }
+}
+
 /// A pan begun on one photo does not follow the user to the next: switching photos mid-drag drops
 /// the gesture and the offset, and the release changes nothing on the new photo.
 #[test]

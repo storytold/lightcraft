@@ -391,7 +391,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         register(ui, "canvas:beforeLabel", bg);
     }
     // the line of a wipe over both
-    draw_wipe_line(app.ui.before_after, &p, turned_corners(img_rect, wipe.main_turn), line, wipe.agrees);
+    draw_wipe_line(app.ui.before_after, &p, turned_corners(img_rect, wipe.main_turn), line);
     let over = OverPhoto { photo: &photo, d: &d, map: &map, canvas, img_rect, fullscreen, crop_tool, crop_transformed: transformed };
     photo_overlays(app, ui, &p, &over);
     // Cursor selection must also run on gesture frames, when tool input is suppressed.
@@ -563,17 +563,17 @@ struct Wipe {
     /// the turns the After view and the Before side are drawn with ([`drawn_turn`])
     main_turn: Option<(egui::Vec2, f64)>,
     before_turn: Option<(egui::Vec2, f64)>,
-    /// The two sides meet at the line: drawn alike (both turned, or both straight), or the Before side has nothing
-    /// to draw yet and says why. Two sides drawn differently (one turned, the other a render that already holds the
-    /// crop) do not: the wipe then waits for the renders to agree, and the photo alone shows.
+    /// The Before side's picture meets the After view at the line: both are drawn alike (both turned, or both
+    /// straight). One drawn differently (one turned, the other a render that already holds the crop) would not, so
+    /// the Before side then draws nothing and says it is rendering until its render agrees.
     agrees: bool,
 }
 
 impl Wipe {
-    /// Where the After view is drawn: its side of the line while the sides agree, so the Before side is the Before
-    /// view's (#2248); else, and outside a wipe, the canvas.
+    /// Where the After view is drawn: in a wipe, always only its side of the line, so the Before side is the Before
+    /// view's (#2248); else the canvas.
     fn after_clip(&self, mode: BeforeAfter) -> Rect {
-        if self.agrees { crate::region::window_clip(mode, false, self.canvas, self.canvas, self.cut) } else { self.canvas }
+        crate::region::window_clip(mode, false, self.canvas, self.canvas, self.cut)
     }
 }
 
@@ -585,7 +585,7 @@ fn wipe_cut(app: &LightcraftApp, id: PhotoId, turn: Option<(egui::Vec2, f64)>, [
     let wipe = matches!(app.ui.before_after, BeforeAfter::Split | BeforeAfter::SplitTopBottom);
     let before = if wipe { slot_texture(app, id, Slot::Before) } else { None };
     let before_turn = before.and_then(|(tex, what)| turn.filter(|_| turns_texture(what, tex.look)));
-    Wipe { img, canvas, cut: wipe_rect(img, canvas, main_turn), main_turn, before_turn, agrees: before.is_none() || before_turn == main_turn }
+    Wipe { img, canvas, cut: wipe_rect(img, canvas, main_turn), main_turn, before_turn, agrees: before_turn == main_turn }
 }
 
 /// The Before side of a wipe, drawn as the Before view alone is: its own whole-frame render with the photo's
@@ -593,13 +593,14 @@ fn wipe_cut(app: &LightcraftApp, id: PhotoId, turn: Option<(egui::Vec2, f64)>, [
 /// is rendering), clipped at the on-screen divider. Never the edited After view, which stays on its side of the
 /// line, so the edits don't show on the Before side while its render comes (#2248). Over a hovered look, which
 /// covers the canvas, an empty side says nothing. With `\` held, the Before view covers the canvas and there is no
-/// side to draw; nor while the sides don't agree ([`Wipe::agrees`]).
+/// side to draw. A Before picture drawn unlike the After view ([`Wipe::agrees`]) would not meet it at the line: the
+/// side stays empty until its render agrees.
 fn draw_wipe_before(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, id: PhotoId, ppp: f32, w: &Wipe, [show_before, over_hover]: [bool; 2]) {
-    if show_before || !w.agrees || !matches!(app.ui.before_after, BeforeAfter::Split | BeforeAfter::SplitTopBottom) {
+    if show_before || !matches!(app.ui.before_after, BeforeAfter::Split | BeforeAfter::SplitTopBottom) {
         return;
     }
     let side = crate::region::window_clip(app.ui.before_after, true, w.canvas, w.canvas, w.cut);
-    let shown = draw_slot(app, p, id, ppp, &SlotDraw { slot: Slot::Before, r: w.img, clip: side, turn: w.before_turn });
+    let shown = if w.agrees { draw_slot(app, p, id, ppp, &SlotDraw { slot: Slot::Before, r: w.img, clip: side, turn: w.before_turn }) } else { "none" };
     if !over_hover {
         none_message(app, p, t, side, id, Slot::Before, shown);
     }
@@ -859,10 +860,9 @@ fn gpu_draws_view(app: &LightcraftApp, overlay: lightcraft_pipeline::Overlay) ->
         && lightcraft_engine::gpu::available()
 }
 
-/// The line of a wipe, over the photo as it is seen: `photo` is its (possibly turned) outline. None
-/// while the two sides do not agree (`shown` false, see [`draw_wipe_before`]).
-fn draw_wipe_line(mode: BeforeAfter, p: &egui::Painter, photo: [Pos2; 4], line: Pos2, shown: bool) {
-    if shown && let Some(segment) = wipe_segment(mode, &photo, line) {
+/// The line of a wipe, over the photo as it is seen: `photo` is its (possibly turned) outline.
+fn draw_wipe_line(mode: BeforeAfter, p: &egui::Painter, photo: [Pos2; 4], line: Pos2) {
+    if let Some(segment) = wipe_segment(mode, &photo, line) {
         p.line_segment(segment, Stroke::new(1.5, Color32::WHITE));
     }
 }
