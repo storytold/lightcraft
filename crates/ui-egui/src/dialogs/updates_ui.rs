@@ -142,7 +142,7 @@ pub(crate) fn check(app: &mut LightcraftApp) -> Result<Value, String> {
     #[cfg(target_arch = "wasm32")]
     {
         app.updates_rt.manual_window_open = true;
-        app.updates_rt.status_message = Some(crate::i18n::tr("Update check is not supported in the web browser.").to_owned());
+        app.updates_rt.status_message = Some("Update check is not supported in the web browser.".to_owned());
         Ok(Value::Null)
     }
 }
@@ -394,7 +394,7 @@ fn show_web_result(ctx: &egui::Context, message: Option<&str>) -> bool {
             .modeless()
             .show(ui, |ui, _| {
                 if let Some(message) = message {
-                    Text::new(message.to_owned()).show(ui);
+                    Text::new(crate::i18n::tr(message).to_owned()).show(ui);
                 }
             })
             .output;
