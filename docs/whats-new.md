@@ -147,6 +147,11 @@
   Photo ▸ Update to Current Process.
 - A source without the curve, including an older offline smart preview, keeps V16 rendering.
 
+### File names sort by their numbers
+- Sorting by File Name now reads the numbers in a name as numbers, so `IMG_2.jpg` comes before `IMG_10.jpg`
+  instead of after it. Letters still ignore case. The import list, Recently Added and Auto-Stack use the same
+  order (#4881).
+
 ### JPEG brackets merge in linear light
 - Photo ▸ Photo Merge ▸ HDR… now works out the tone curve the camera applied to JPEG brackets, from the bracket
   itself, and undoes it before merging, so the frames agree more closely about each part of the scene. It needs
