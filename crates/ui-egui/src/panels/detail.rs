@@ -35,7 +35,7 @@ pub(crate) use crop::crop_size_text;
 #[cfg(test)]
 pub(crate) use crop::readout_rect;
 #[cfg(test)]
-use crop::{flipped_corners, outside_crop_mesh, rotate_cursor_turn};
+use crop::{dim_outside_box, flipped_corners, outside_crop_mesh, rotate_cursor_turn};
 #[cfg(test)]
 use filmstrip::film_label;
 #[cfg(test)]
@@ -101,8 +101,8 @@ pub enum Gesture {
     CropPan {
         /// The crop rect when the pan started (the display offset is measured from it).
         start_rect: lightcraft_geom::Rect,
-        /// The display offset the pan started from (a pan resumes where the last one left).
-        pan0: egui::Vec2,
+        /// The normalized offset the pan started from (a pan resumes where the last one left).
+        pan0: [f64; 2],
     },
     /// Lightroom-style crop: a new box drawn in the dimmed area, anchored at `a0`
     /// (normalized, straightened frame).
@@ -424,13 +424,17 @@ fn announce_photo(app: &LightcraftApp, resp: &egui::Response, photo: &lightcraft
 
 /// The Lightroom-style crop's display transform, as `(on, pan, angle)`: the image turns with the
 /// angle and slides with the pan under the fixed frame (the offset is the applied rect's own
-/// movement; it survives the release — the photo keeps sitting where the pan left it — and the tool
-/// closing clears it). `on` is false in the Photoshop-style crop, where the image is drawn straight.
+/// movement, kept in photo coordinates so it follows zoom and flips; it survives the release — the
+/// photo keeps sitting where the pan left it — until the tool closes or the rect changes by
+/// anything but a crop gesture: undo, Reset, a command, the keyboard). `on` is false in the
+/// Photoshop-style crop, where the image is drawn straight.
 fn crop_display(app: &mut LightcraftApp, d: &DevelopSettings, map: &CanvasMap, crop_tool: bool, id: PhotoId) -> (bool, egui::Vec2, f64) {
     let lr = crop_tool && app.ui.settings.crop_lightroom() && app.ui.tool != "guidedUpright";
     let angle = crop::display_angle(d.crop.geometry.angle, d.crop.flip_h, d.crop.flip_v);
     if !lr {
         app.ui.crop_pan = egui::Vec2::ZERO;
+        app.ui.crop_pan_norm = [0.0; 2];
+        app.ui.crop_pan_rect = None;
         app.ui.crop_pan_photo = None;
         return (false, egui::Vec2::ZERO, angle);
     }
@@ -438,16 +442,27 @@ fn crop_display(app: &mut LightcraftApp, d: &DevelopSettings, map: &CanvasMap, c
     // (while the crop tool stays open) clears it, so the new photo is not drawn with the
     // previous one's offset
     if app.ui.crop_pan_photo != Some(id.0) {
-        app.ui.crop_pan = egui::Vec2::ZERO;
+        app.ui.crop_pan_norm = [0.0; 2];
+        app.ui.crop_pan_rect = None;
         app.ui.crop_pan_photo = Some(id.0);
     }
-    let pan = match &app.gesture {
+    let rect = d.crop.geometry.rect;
+    match &app.gesture {
         Some(Gesture::CropPan { start_rect, pan0 }) => {
-            let (c0, c1) = (start_rect.center(), d.crop.geometry.rect.center());
-            *pan0 + (map.screen(c0) - map.screen(c1))
+            let (c0, c1) = (start_rect.center(), rect.center());
+            app.ui.crop_pan_norm = [pan0[0] + (c0.x - c1.x), pan0[1] + (c0.y - c1.y)];
         }
-        _ => app.ui.crop_pan,
-    };
+        // another crop gesture is in progress: the offset stays as it was
+        Some(Gesture::CropHandle { .. } | Gesture::CropRotate { .. } | Gesture::CropNewBox { .. } | Gesture::StraightenLine { .. }) => {}
+        // the rect changed with no crop gesture behind it (undo, Reset, a command, the keyboard): the
+        // offset no longer describes it
+        _ if app.ui.crop_pan_rect != Some(rect) => app.ui.crop_pan_norm = [0.0; 2],
+        _ => {}
+    }
+    app.ui.crop_pan_rect = Some(rect);
+    // the offset on screen: linear in the photo's display, so it follows zoom and flips
+    let [nx, ny] = app.ui.crop_pan_norm;
+    let pan = map.screen(Point::new(0.5 + nx, 0.5 + ny)) - map.screen(Point::new(0.5, 0.5));
     app.ui.crop_pan = pan;
     (true, pan, angle)
 }
@@ -1529,7 +1544,7 @@ mod tests {
         assert!(near(super::rotate_cursor_turn(&tilted, rot(pos2(200.0, 60.0)), false), 30f32.to_radians()));
     }
 
-    use super::{film_label, flipped_corners, outside_crop_mesh, texture_side};
+    use super::{dim_outside_box, film_label, flipped_corners, outside_crop_mesh, texture_side};
     use egui::{Color32, Pos2, Rect, pos2};
 
     /// A rotated `w` × `h` box centred on `centre`.
@@ -1603,6 +1618,31 @@ mod tests {
                 assert!(inside > 50 && (outside > 50 || w > img.width()), "{w}×{h} at {angle}°: {outside} dimmed, {inside} clear samples");
             }
         }
+    }
+
+    /// The Lightroom-style dimming covers the turned photo minus the box: the canvas wedges between
+    /// the photo's edges and its bounding box stay clear.
+    #[test]
+    fn the_lightroom_dimming_covers_the_turned_photo_minus_the_box() {
+        let photo = box_at(pos2(300.0, 200.0), 400.0, 300.0, 20.0);
+        let bx = Rect::from_center_size(pos2(300.0, 200.0), egui::vec2(120.0, 80.0));
+        let mesh = dim_outside_box(photo, bx, Color32::BLACK);
+        let tris: Vec<[Pos2; 3]> = mesh
+            .indices
+            .chunks(3)
+            .map(|t| [mesh.vertices[t[0] as usize].pos, mesh.vertices[t[1] as usize].pos, mesh.vertices[t[2] as usize].pos])
+            .collect();
+        let covered = |p: Pos2| tris.iter().filter(|t| sides(&t[..], p).iter().all(|d| *d > 0.0)).count();
+        // the bounding box's corner lies outside the turned photo: nothing is dimmed there
+        let bbox = Rect::from_points(&photo);
+        let wedge = pos2(bbox.min.x + 2.0, bbox.min.y + 2.0);
+        assert!(sides(&photo, wedge).iter().any(|d| *d < 0.0), "the wedge is off the photo");
+        assert_eq!(covered(wedge), 0, "the empty canvas is not dimmed");
+        // on the photo but outside the box: dimmed once
+        let on_photo = pos2(300.0 + 150.0, 200.0);
+        assert!(sides(&photo, on_photo).iter().all(|d| *d > 0.0) && !bx.contains(on_photo));
+        assert_eq!(covered(on_photo), 1, "the photo outside the box is dimmed once");
+        assert_eq!(covered(bx.center()), 0, "the box is clear");
     }
 
     /// A flat or broken box dims nothing rather than something arbitrary (or panicking).

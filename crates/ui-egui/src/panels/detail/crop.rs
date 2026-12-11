@@ -77,11 +77,21 @@ pub(super) fn crop_overlay(
     }
     let p = loupe_painter(app, ui);
     // darken outside the crop: around the rotated box in Photoshop; in Lightroom around the
-    // axis-aligned one, over the turned image's bounding box (the corners reach into the margin)
+    // axis-aligned one, over the turned photo only (not the empty canvas past its edges)
     let quad = flipped_corners(&pts, frame.flip_h, frame.flip_v);
     if pts.len() == 4 {
-        let dim = if lr { rotated_image_bbox(map.rect, angle).translate(pan) } else { map.rect };
-        p.add(outside_crop_mesh(dim, &quad, Color32::from_black_alpha(150)));
+        let color = Color32::from_black_alpha(150);
+        if lr {
+            let c = map.rect.center();
+            let xf = Affine::rotate_about(display_angle(angle, frame.flip_h, frame.flip_v).to_radians(), Point::new(f64::from(c.x), f64::from(c.y)));
+            let photo = [map.rect.left_top(), map.rect.right_top(), map.rect.right_bottom(), map.rect.left_bottom()].map(|q| {
+                let m = xf.apply(Point::new(f64::from(q.x), f64::from(q.y)));
+                pos2(m.x as f32, m.y as f32) + pan
+            });
+            p.add(dim_outside_box(photo, Rect::from_points(&pts), color));
+        } else {
+            p.add(outside_crop_mesh(map.rect, &quad, color));
+        }
     }
     p.add(egui::Shape::closed_line(pts.clone(), Stroke::new(1.0, Color32::WHITE)));
     // overlay guides
@@ -207,7 +217,7 @@ impl CropView<'_> {
             // Lightroom style: the strip around the box is the straighten zone (a drag rotates)
             rotate_cursor(self.ui, q, rotate_cursor_turn(&self.pts, q, inside));
             egui::CursorIcon::None
-        } else if self.lr && self.on_photo(q) {
+        } else if self.lr && !rotating && self.on_photo(q) {
             // Lightroom style, in the dimmed area over the image: a drag draws a new box
             egui::CursorIcon::Crosshair
         } else {
@@ -251,7 +261,7 @@ impl CropView<'_> {
             Some(handle) => Gesture::CropHandle { handle: handle as u8, start: d.crop.geometry.rect, angle: d.crop.geometry.angle },
             None if self.inside(q) => {
                 if self.lr {
-                    Gesture::CropPan { start_rect: d.crop.geometry.rect, pan0: self.app.ui.crop_pan }
+                    Gesture::CropPan { start_rect: d.crop.geometry.rect, pan0: self.app.ui.crop_pan_norm }
                 } else {
                     Gesture::CropHandle { handle: 8, start: d.crop.geometry.rect, angle: d.crop.geometry.angle }
                 }
@@ -314,7 +324,7 @@ impl CropView<'_> {
                 let c = self.map.screen(Point::new(0.5, 0.5)) + self.pan;
                 let a = (q - c).angle();
                 let delta = (a - a0).to_degrees() as f64;
-                let delta = if self.lr { display_angle(delta, self.frame.flip_h, self.frame.flip_v) } else { delta };
+                let delta = display_angle(delta, self.frame.flip_h, self.frame.flip_v);
                 let ang = (start_angle + delta).clamp(-45.0, 45.0);
                 let shown = (ang * 100.0).round() / 100.0;
                 let _ = self.app.run("crop.straighten", json!({"angle": shown}));
@@ -334,6 +344,15 @@ impl CropView<'_> {
 
     fn stop(&mut self) {
         if self.resp.drag_stopped() {
+            // the release frame's rect is the pan's new reference: `crop_display` runs before the
+            // drag applies, so it would read the last step as an outside change and drop the pan
+            if let Some(rect) = self.app.session.develop_of(self.id).map(|d| d.crop.geometry.rect) {
+                if let Some(Gesture::CropPan { start_rect, pan0 }) = &self.app.gesture {
+                    let (c0, c1) = (start_rect.center(), rect.center());
+                    self.app.ui.crop_pan_norm = [pan0[0] + (c0.x - c1.x), pan0[1] + (c0.y - c1.y)];
+                }
+                self.app.ui.crop_pan_rect = Some(rect);
+            }
             self.app.gesture = None;
             let _ = self.app.run("develop.endInteraction", json!({}));
         }
@@ -727,17 +746,63 @@ fn dist_to_quad(pts: &[Pos2], q: Pos2) -> f32 {
     (0..4).map(|i| point_segment_dist(q, pts[i], pts[(i + 1) % 4])).fold(f32::INFINITY, f32::min)
 }
 
-/// The bounding box on screen of the photo's rectangle turned by `angle` about its centre (the
-/// Lightroom-style crop's dimmed area: the turned image may reach past the frame into the margin).
-fn rotated_image_bbox(r: Rect, angle: f64) -> Rect {
-    if angle == 0.0 {
-        return r;
+/// The dimming in the Lightroom-style crop: the turned photo (a convex quad on screen) minus the
+/// axis-aligned box `bx`, as one mesh. The plane outside the box splits into four disjoint regions
+/// (left and right of it at full height, above and below it between its sides); each is the photo
+/// clipped to that region and fanned into triangles. A non-finite corner dims nothing.
+pub(super) fn dim_outside_box(photo: [Pos2; 4], bx: Rect, color: Color32) -> egui::epaint::Mesh {
+    let mut mesh = egui::epaint::Mesh::default();
+    if !photo.iter().all(|q| q.x.is_finite() && q.y.is_finite()) || !bx.is_finite() {
+        return mesh;
     }
-    let (s, c) = angle.to_radians().sin_cos();
-    let (s, c) = (s as f32, c as f32);
-    let (hw, hh) = (r.width() / 2.0, r.height() / 2.0);
-    let (ex, ey) = (hw * c.abs() + hh * s.abs(), hw * s.abs() + hh * c.abs());
-    Rect::from_center_size(r.center(), vec2(ex * 2.0, ey * 2.0))
+    // Sutherland–Hodgman: the part of a convex polygon on the kept side of one axis-aligned line
+    // (`x` or `y` at `at`; `above` keeps the larger coordinates)
+    let clip = |poly: &[Pos2], x: bool, at: f32, above: bool| -> Vec<Pos2> {
+        let keep = |q: Pos2| {
+            let v = if x { q.x } else { q.y };
+            if above { v - at } else { at - v }
+        };
+        let mut out = Vec::with_capacity(poly.len() + 2);
+        for (k, &a) in poly.iter().enumerate() {
+            let b = poly[(k + 1) % poly.len()];
+            let (da, db) = (keep(a), keep(b));
+            if da >= 0.0 {
+                out.push(a);
+            }
+            if (da < 0.0) != (db < 0.0) && (da - db).abs() > f32::EPSILON {
+                out.push(a + (b - a) * (da / (da - db)));
+            }
+        }
+        out
+    };
+    let inf = f32::INFINITY;
+    // the four regions outside the box, as (x range, y range): disjoint, so nothing dims twice
+    let regions = [
+        ((-inf, bx.min.x), (-inf, inf)),
+        ((bx.max.x, inf), (-inf, inf)),
+        ((bx.min.x, bx.max.x), (-inf, bx.min.y)),
+        ((bx.min.x, bx.max.x), (bx.max.y, inf)),
+    ];
+    for ((x0, x1), (y0, y1)) in regions {
+        let mut poly = photo.to_vec();
+        for (x, at, above) in [(true, x0, true), (true, x1, false), (false, y0, true), (false, y1, false)] {
+            if poly.len() < 3 {
+                break;
+            }
+            if at.is_finite() {
+                poly = clip(&poly, x, at, above);
+            }
+        }
+        if poly.len() < 3 {
+            continue;
+        }
+        let base = mesh.vertices.len() as u32;
+        mesh.vertices.extend(poly.iter().map(|&pos| egui::epaint::Vertex { pos, uv: Pos2::ZERO, color }));
+        for k in 1..(poly.len() as u32).saturating_sub(1) {
+            mesh.indices.extend([base, base + k, base + k + 1]);
+        }
+    }
+    mesh
 }
 
 /// The photo's texture turned by `angle` about its centre (the Lightroom-style crop: the image

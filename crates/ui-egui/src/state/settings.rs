@@ -205,7 +205,7 @@ pub struct AppSettings {
     /// The crop tool's canvas interaction ("lightroom" | "photoshop"): Lightroom keeps the frame
     /// fixed and pans / rotates the image under it and draws a new box in the dimmed area;
     /// Photoshop moves the box over a still image (the tool's earlier behaviour). An unknown
-    /// saved value is Lightroom.
+    /// saved value keeps the Photoshop-style canvas.
     pub crop_interaction_style: String,
     /// File ▸ Import Lightroom Catalog…: ask whether the catalog merges into the open library or
     /// gets a new one, or always merge (issue #2672; the window's "Don't ask again" picks that).

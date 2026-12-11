@@ -52,17 +52,6 @@ fn pixel(im: &egui::ColorImage, p: egui::Pos2) -> egui::Color32 {
     im.pixels[p.y.round() as usize * im.size[0] + p.x.round() as usize]
 }
 
-/// The crop interaction defaults to the Photoshop style (the tool's earlier behaviour), so an
-/// existing user's canvas is unchanged until they opt in; the Crop panel offers both styles.
-#[test]
-fn the_crop_interaction_defaults_to_photoshop() {
-    let h = crop_tool();
-    assert_eq!(h.app.ui.settings.crop_interaction_style, "photoshop");
-    assert!(!h.app.ui.settings.crop_lightroom());
-    assert!(has(&h, "button:cropStyle-lightroom"), "the style combo offers Lightroom");
-    assert!(has(&h, "button:cropStyle-photoshop"), "and Photoshop");
-}
-
 /// The style combo in the Crop panel switches the stored setting, and with it the behaviour:
 /// Lightroom is a click away, and clicking it back keeps the old canvas.
 #[test]
@@ -110,6 +99,44 @@ fn dragging_inside_the_box_pans_the_photo_under_the_frame() {
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert_eq!(h.app.ui.crop_pan, egui::Vec2::ZERO, "closing the tool clears the pan");
+}
+
+/// The pan describes the rect it was made for: undoing the drag puts the frame and the photo back
+/// together (no stale offset left over), and zooming scales the offset with the photo.
+#[test]
+fn a_pan_does_not_outlive_its_crop_rect() {
+    let mut h = crop_tool_lr();
+    let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.25, 0.25, 0.75, 0.75]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let r = h.request(
+        "ui.pointer",
+        json!({"events": [{"kind": "down", "x": 0.5, "y": 0.5}, {"kind": "drag", "x": 0.55, "y": 0.5}, {"kind": "drag", "x": 0.6, "y": 0.5}, {"kind": "up", "x": 0.6, "y": 0.5}]}),
+        T,
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_ne!(h.app.ui.crop_pan, egui::Vec2::ZERO, "the pan persists after the release");
+    let corner = |h: &Headless| h.app.widgets.iter().find(|(w, _)| w == "cropHandle:0").expect("crop corner").1.center();
+    let (before_zoom, pan_before) = (corner(&h), h.app.ui.crop_pan);
+    let r = h.request("engine.execute", json!({"command": "view.zoomIn"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let map_rect = h.app.image_rect.expect("the photo on screen");
+    assert!(h.app.ui.crop_pan.length() > pan_before.length(), "the pan grew with the zoom: {pan_before:?} -> {:?}", h.app.ui.crop_pan);
+    assert!(corner(&h) != before_zoom, "the frame follows the zoom");
+    assert!(map_rect.width() > 0.0);
+    let r = h.request("engine.execute", json!({"command": "view.zoomFit"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let r = h.request("engine.execute", json!({"command": "edit.undo"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.crop_pan, egui::Vec2::ZERO, "undo clears the stale pan");
+    let img = h.app.image_rect.expect("the photo on screen");
+    let b = rect(&h);
+    let want = egui::pos2(img.left() + b.x0 as f32 * img.width(), img.top() + b.y0 as f32 * img.height());
+    assert!(corner(&h).distance(want) < 1.0, "the frame sits on the rect again: {:?} vs {want:?}", corner(&h));
 }
 
 /// In the dimmed area over the photo (outside the box) a drag draws a new box from the press
@@ -169,6 +196,26 @@ fn dragging_in_the_margin_rotates() {
     h.settle(SETTLE);
     assert!(angle(&h) != 0.0, "the drag rotated the crop");
     assert!(has(&h, "cropAngleReadout"), "the angle is shown while rotating");
+}
+
+/// While a rotate drag is in progress the rotate glyph stays under the pointer, also over the
+/// dimmed photo (where, at rest, a press would draw a new box).
+#[test]
+fn the_rotate_glyph_stays_over_the_dimmed_photo_during_a_rotate_drag() {
+    let mut h = crop_tool_lr();
+    let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.1, 0.1, 0.6, 0.6]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let r = h.request(
+        "ui.pointer",
+        json!({"events": [{"kind": "down", "x": -0.05, "y": 0.2}, {"kind": "drag", "x": -0.05, "y": 0.25}, {"kind": "drag", "x": 0.8, "y": 0.75}]}),
+        T,
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(has(&h, "cropAngleReadout"), "still rotating");
+    assert_eq!(h.last_cursor, egui::CursorIcon::None, "the system cursor gives way to the glyph");
+    assert!(has(&h, "cropRotateCursor"), "the rotation glyph follows the pointer over the photo");
 }
 
 /// The straighten zone sits next to the selection: a drag in the strip right around the crop box

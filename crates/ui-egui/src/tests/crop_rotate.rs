@@ -96,6 +96,32 @@ fn rotating_shows_the_angle() {
     assert!(!has(&h, "cropAngleReadout"), "and gone once released");
 }
 
+/// A single flip mirrors the screen, so the same margin drag turns the picture the same way on
+/// screen on a flipped photo: the stored angle takes the opposite sign (the straighten line does
+/// the same).
+#[test]
+fn rotating_a_flipped_photo_turns_the_way_the_pointer_goes() {
+    let drag = |flip: bool| {
+        let mut h = crop_tool();
+        if flip {
+            let r = h.request("engine.execute", json!({"command": "photo.flipHorizontal"}), T);
+            assert_eq!(r["ok"], true, "{r}");
+            h.settle(SETTLE);
+        }
+        let r = h.request(
+            "ui.pointer",
+            json!({"events": [{"kind": "down", "x": -0.05, "y": 0.2}, {"kind": "drag", "x": -0.05, "y": 0.25}, {"kind": "drag", "x": -0.05, "y": 0.3}, {"kind": "up", "x": -0.05, "y": 0.3}]}),
+            T,
+        );
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        angle(&h)
+    };
+    let (plain, flipped) = (drag(false), drag(true));
+    assert!(plain != 0.0 && flipped != 0.0, "both drags rotated: {plain} / {flipped}");
+    assert!(plain.signum() != flipped.signum(), "the flip mirrors the stored angle: {plain} / {flipped}");
+}
+
 /// The Straighten value takes an exact angle: click it, type, Enter.
 #[test]
 fn the_straighten_value_takes_an_exact_angle() {

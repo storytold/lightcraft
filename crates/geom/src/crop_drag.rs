@@ -327,7 +327,9 @@ fn clip_half_plane(poly: &[Vec2], n: Vec2, b: f64) -> Vec<Vec2> {
 /// follows the pointer (the Lightroom-style drag in the dimmed area). `aspect` is the locked
 /// width/height ratio in pixels, if any. The sides never go below [`MIN_CROP_FRACTION`] and the
 /// result stays inside the rotated image, shrunk about the anchor when it would run past the
-/// edge. Hostile input falls back to the largest crop of that aspect at that angle.
+/// edge. On an axis where the edge leaves no room for the minimum frame, the box turns round
+/// there at the minimum size instead of resetting to the whole photo. Hostile input falls back
+/// to the largest crop of that aspect at that angle.
 pub fn crop_box(anchor: Point, pointer: Point, angle: f64, w: f64, h: f64, aspect: Option<f64>) -> CropGeometry {
     let sane = |v: f64| v.is_finite();
     let bad = ![anchor.x, anchor.y, pointer.x, pointer.y, w, h, angle].iter().copied().all(sane)
@@ -358,9 +360,10 @@ pub fn crop_box(anchor: Point, pointer: Point, angle: f64, w: f64, h: f64, aspec
         nw = cap(nw, w).max(min_side);
         nh = cap(nh, h).max(min_side);
     }
-    let at = |t: f64| Rect::from_points(Point::new(ax, ay), Point::new(ax + sx * nw * t, ay + sy * nh * t));
-    let feasible = |t: f64| {
-        let r = at(t);
+    // a box of `bw × bh` from the anchor towards (`sx`, `sy`), scaled by `t`
+    let at = |(sx, sy, bw, bh): (f64, f64, f64, f64), t: f64| Rect::from_points(Point::new(ax, ay), Point::new(ax + sx * bw * t, ay + sy * bh * t));
+    let feasible = |c: (f64, f64, f64, f64), t: f64| {
+        let r = at(c, t);
         // unrotated, the frame must be exactly inside the image (`is_within_image` tolerates 1e-6,
         // which would leak out as a sliver past the edge)
         if angle == 0.0 {
@@ -369,26 +372,32 @@ pub fn crop_box(anchor: Point, pointer: Point, angle: f64, w: f64, h: f64, aspec
             CropGeometry { rect: r.scale(1.0 / w, 1.0 / h), angle }.is_within_image(w, h)
         }
     };
-    if !feasible(1.0) {
-        // the anchor itself off the turned photo leaves nothing to shrink towards
-        if !feasible(0.0) {
-            return crate::crop_fit_angle(w, h, angle, aspect);
-        }
-        let t = bisect(0.0, 1.0, feasible);
-        // grow back to the minimum frame when the edge leaves room for it
-        let (min_w, min_h) = match aspect {
-            Some(a) => (min_side.max(min_side * a), min_side.max(min_side / a)),
-            None => (min_side, min_side),
-        };
-        let floor = (min_w / nw).max(min_h / nh).min(1.0);
-        let t = if t < floor && feasible(floor) { floor } else { t };
-        if t < floor {
-            // no room for the minimum frame in this direction: never return a degenerate box
-            return crate::crop_fit_angle(w, h, angle, aspect);
-        }
-        return CropGeometry { rect: at(t).scale(1.0 / w, 1.0 / h), angle };
+    // the anchor itself off the turned photo leaves nothing to grow towards
+    if !feasible((sx, sy, nw, nh), 0.0) {
+        return crate::crop_fit_angle(w, h, angle, aspect);
     }
-    CropGeometry { rect: at(1.0).scale(1.0 / w, 1.0 / h), angle }
+    let (min_w, min_h) = match aspect {
+        Some(a) => (min_side.max(min_side * a), min_side.max(min_side / a)),
+        None => (min_side, min_side),
+    };
+    // the pointer's direction first. Where the edge leaves no room for the minimum frame there,
+    // the box turns round on that axis and takes only the minimum along it (a locked ratio then
+    // takes the minimum frame): on one axis, then the other, then both
+    let (fw, fh) = if aspect.is_some() { (min_w, min_h) } else { (min_w, nh) };
+    let (gw, gh) = if aspect.is_some() { (min_w, min_h) } else { (nw, min_h) };
+    let candidates = [(sx, sy, nw, nh), (-sx, sy, fw, fh), (sx, -sy, gw, gh), (-sx, -sy, min_w, min_h)];
+    for (i, c) in candidates.into_iter().enumerate() {
+        if i == 0 && feasible(c, 1.0) {
+            return CropGeometry { rect: at(c, 1.0).scale(1.0 / w, 1.0 / h), angle };
+        }
+        let floor = (min_w / c.2).max(min_h / c.3).min(1.0);
+        let t = bisect(0.0, 1.0, |t| feasible(c, t));
+        if t >= floor {
+            return CropGeometry { rect: at(c, t).scale(1.0 / w, 1.0 / h), angle };
+        }
+    }
+    // no direction has room for the minimum frame: never return a degenerate box
+    crate::crop_fit_angle(w, h, angle, aspect)
 }
 
 /// Which sides a handle moves: (left, right, top, bottom).

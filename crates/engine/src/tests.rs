@@ -1135,11 +1135,19 @@ fn crop_box_stops_at_the_image_edge_and_keeps_the_minimum() {
     let r = active_dev(&s).crop.geometry.rect;
     assert!((r.x0 - 0.9).abs() < 1e-9, "anchor moved: {r:?}");
     assert!(r.x1 <= 1.0 + 1e-9 && r.y1 <= 1.0 + 1e-9, "{r:?}");
-    assert!(r.width() * w >= 0.02 * w.min(h) - 1e-6 && r.height() * h >= 0.02 * w.min(h) - 1e-6, "{r:?}");
+    assert!(
+        r.width() * w >= lightcraft_geom::MIN_CROP_FRACTION * w.min(h) - 1e-6
+            && r.height() * h >= lightcraft_geom::MIN_CROP_FRACTION * w.min(h) - 1e-6,
+        "{r:?}"
+    );
     // a click makes the minimum frame, never an empty one
     s.execute("crop.box", &json!({"from": [0.5, 0.5], "to": [0.5, 0.5]})).unwrap();
     let r = active_dev(&s).crop.geometry.rect;
-    assert!((r.width() * w - 0.02 * w.min(h)).abs() < 1e-6 && (r.height() * h - 0.02 * w.min(h)).abs() < 1e-6, "{r:?}");
+    assert!(
+        (r.width() * w - lightcraft_geom::MIN_CROP_FRACTION * w.min(h)).abs() < 1e-6
+            && (r.height() * h - lightcraft_geom::MIN_CROP_FRACTION * w.min(h)).abs() < 1e-6,
+        "{r:?}"
+    );
 }
 
 #[test]

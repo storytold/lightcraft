@@ -237,6 +237,33 @@ fn box_with_the_anchor_on_the_edge_never_degenerates() {
 }
 
 #[test]
+fn box_near_an_edge_grows_away_from_it_instead_of_resetting() {
+    let min = MIN_CROP_FRACTION * W.min(H);
+    // diagonal drag out past the right edge: the box turns around, anchor stays a corner
+    let g = crop_box(p(0.995, 0.5), p(1.5, 0.6), 0.0, W, H, None);
+    assert!(near(g.rect.x1, 0.995) || near(g.rect.x0, 0.995), "{g:?}");
+    assert!(g.rect.width() * W >= min - EPS && g.rect.height() * H >= min - EPS, "{g:?}");
+    assert!(g.is_within_image(W, H), "{g:?}");
+    assert!(g.rect.width() < 0.5, "not the whole photo: {g:?}");
+    // a purely horizontal drag near the bottom edge
+    let g = crop_box(p(0.5, 0.995), p(0.7, 0.995), 0.0, W, H, None);
+    assert!(near(g.rect.x0, 0.5), "{g:?}");
+    assert!(near(g.rect.y1, 0.995) || near(g.rect.y0, 0.995), "{g:?}");
+    assert!(g.rect.height() * H >= min - EPS && g.rect.width() * W >= min - EPS, "{g:?}");
+    assert!(g.is_within_image(W, H), "{g:?}");
+    assert!(g.rect.height() < 0.5, "not the whole photo: {g:?}");
+    // turned photo: an anchor just inside the corner of the fitted crop, dragged outwards
+    let angle = 20.0;
+    let fit = crate::crop_fit_angle(W, H, angle, None);
+    let anchor = p(fit.rect.x1 - 0.005, fit.rect.y1 - 0.005);
+    let g = crop_box(anchor, p(anchor.x + 0.4, anchor.y + 0.4), angle, W, H, None);
+    assert!(g.is_within_image(W, H), "{g:?}");
+    let corners = [(g.rect.x0, g.rect.y0), (g.rect.x0, g.rect.y1), (g.rect.x1, g.rect.y0), (g.rect.x1, g.rect.y1)];
+    assert!(corners.iter().any(|&(x, y)| near(x, anchor.x) && near(y, anchor.y)), "{g:?}");
+    assert!(g.rect.width() * g.rect.height() < fit.rect.width() * fit.rect.height(), "{g:?} vs {fit:?}");
+}
+
+#[test]
 fn box_hostile_input_never_panics() {
     let g = crop_box(p(f64::NAN, 0.5), p(1.0, 1.0), 0.0, W, H, None);
     assert!(g.rect.x0.is_finite() && g.is_within_image(W, H));
