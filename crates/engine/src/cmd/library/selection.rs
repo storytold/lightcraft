@@ -3,7 +3,7 @@ use super::{AlbumId, Flag, Op, PhotoId, Result, Selection, Session, Value, bad, 
 /// The selection after photos left the view (deleted, or rated, flagged or labelled out of it).
 /// Its callers end an open edit (a slider drag) before their own change, as moving to the next
 /// photo does, so it is its own undo step and comes first.
-pub(super) fn select_after_deletion(s: &mut Session, before: &[PhotoId]) {
+pub(crate) fn select_after_deletion(s: &mut Session, before: &[PhotoId]) {
     let at = before.iter().position(|id| Some(*id) == s.selection.active);
     let remaining: std::collections::HashSet<_> = s.visible_cloned().into_iter().collect();
     s.selection.ids.retain(|id| remaining.contains(id));
@@ -254,12 +254,13 @@ pub(super) fn select_by(s: &mut Session, p: &Value) -> Result<Value> {
             && label.is_none_or(|l| ph.label == l)
     };
     let mut ids: Vec<PhotoId> = if bool_or(p, "add", false) { s.selection.ids.clone() } else { Vec::new() };
-    for id in s.visible_cloned() {
-        if !ids.contains(&id) && s.catalog.photo(id).is_some_and(|ph| matches(ph)) {
+    let mut selected: std::collections::HashSet<_> = ids.iter().copied().collect();
+    for &id in s.visible_shared().1.iter() {
+        if s.catalog.photo(id).is_some_and(|ph| matches(ph)) && selected.insert(id) {
             ids.push(id);
         }
     }
-    let active = s.selection.active.filter(|a| ids.contains(a)).or(ids.first().copied());
+    let active = s.selection.active.filter(|a| selected.contains(a)).or(ids.first().copied());
     let n = ids.len();
     s.selection = Selection { ids, active };
     Ok(json!({"selected": n}))
