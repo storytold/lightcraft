@@ -595,7 +595,7 @@ fn photo_model(s: &mut Session, p: &Value) -> Result<Value> {
     photo_info(s, &json!({"id": id.0}))
 }
 
-/// A per-photo switch, independent of the selection and Auto Sync. Turning on starts at 50%.
+/// A per-photo switch, carried by Auto Sync like any other develop setting. Turning on starts at 50%.
 fn toggle(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "denoise.toggle";
     let id = target_photo(s, p, C)?;
@@ -622,17 +622,31 @@ fn toggle(s: &mut Session, p: &Value) -> Result<Value> {
     // The switch is its own setting: the Amount stays where it is (0 included) when it is flipped, so flipping compares
     // with and without. A photo that never had an Amount starts at 50 the first time.
     let amount = if on && d.enhance.denoise_on.is_none() && d.enhance.denoise <= 0.0 { 50.0 } else { d.enhance.denoise };
-    if assign || d.enhance.denoise != amount || d.enhance.denoise_on != Some(on) {
+    let switch_changed = d.enhance.denoise != amount || d.enhance.denoise_on != Some(on);
+    if assign || switch_changed {
         s.end_interaction()?;
         d.enhance.denoise = amount;
         d.enhance.denoise_on = Some(on);
-        let op = s.develop_op(id, d, "AI Denoise").ok_or_else(|| bad(C, "no such photo"))?;
-        s.commit("AI Denoise", op)?;
+        // Turning the switch on carries this photo's Amount to the other selected photos even
+        // when the Amount itself did not change here (otherwise they would keep their own).
+        let carry = (on && switch_changed).then(|| json!({"enhance": {"denoise": amount}}));
+        s.set_develop_carrying(id, d, "AI Denoise", carry.as_ref())?;
     }
+    // The photos whose work this toggle should start or stop: the one named, plus the other
+    // selected photos when Auto Sync carried a change. Only raws can have a denoised picture made.
+    let mut affected = vec![id];
+    if switch_changed && s.auto_sync && s.active() == Some(id) && s.selection.ids.len() >= 2 {
+        affected.extend(s.selection.ids.iter().copied().filter(|x| *x != id));
+    }
+    affected.retain(|x| s.catalog.photo(*x).is_some_and(|p| crate::denoise::eligible(p)));
     if on {
         s.denoise_enqueue(&[id], true, false);
+        let rest: Vec<PhotoId> = affected.iter().copied().filter(|x| *x != id).collect();
+        s.denoise_enqueue(&rest, false, false);
     } else {
-        s.denoise_cancel(Some(id), false);
+        for x in &affected {
+            s.denoise_cancel(Some(*x), false);
+        }
     }
     Ok(json!({"id": id.0, "enabled": on, "amount": amount}))
 }
@@ -720,7 +734,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "AI Denoise",
             [],
             None,
-            "{id?: photoId, enabled?: bool} → {id, enabled, amount} — turn AI Denoise on (50% initially) or off for one raw photo, independent of selection and Auto Sync; remembers the current default on first use",
+            "{id?: photoId, enabled?: bool} → {id, enabled, amount} — turn AI Denoise on (50% initially) or off for one raw photo; Auto Sync carries the switch to the other selected photos; remembers the current default on first use",
             always,
             toggle
         ),

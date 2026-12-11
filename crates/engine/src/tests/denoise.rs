@@ -976,6 +976,109 @@ fn the_denoise_switch_validates_arguments_and_accepts_explicit_targets_without_s
     let _ = std::fs::remove_dir_all(x.dir);
 }
 
+/// Auto Sync carries the AI Denoise switch to the other selected photos, like any other develop setting.
+#[test]
+fn auto_sync_carries_the_denoise_switch_to_the_other_selected_photos() {
+    let mut x = setup("autosync", false);
+    let second = x.dir.join("originals").join("ramp2.dng");
+    std::fs::write(&second, ramp_dng(192, 176, "RGGB")).unwrap();
+    x.s.execute("library.import", &json!({"paths": [second.to_string_lossy()]})).unwrap();
+    let ids: Vec<u64> = x.s.catalog.photos().map(|p| p.id.0).collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    x.s.execute("library.select", &json!({"ids": ids, "active": ids[0]})).unwrap();
+    x.s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    x.s.execute("denoise.toggle", &json!({"id": ids[0], "enabled": true})).unwrap();
+    let other = x.s.develop_of(lightcraft_catalog::PhotoId(ids[1])).unwrap();
+    assert!(other.enhance.denoise_enabled(), "{:?}", other.enhance);
+    assert_eq!(other.enhance.denoise, 50.0);
+    x.s.execute("denoise.toggle", &json!({"id": ids[0], "enabled": false})).unwrap();
+    assert!(!x.s.develop_of(lightcraft_catalog::PhotoId(ids[1])).unwrap().enhance.denoise_enabled());
+    // turning it on carries the active photo's Amount, not the other photo's own
+    x.s.execute("develop.autoSync", &json!({"on": false})).unwrap();
+    for (i, amount) in [(0usize, 80.0), (1, 20.0)] {
+        let id = lightcraft_catalog::PhotoId(ids[i]);
+        let mut d = (*x.s.develop_of(id).unwrap()).clone();
+        d.enhance.denoise = amount;
+        d.enhance.denoise_on = Some(false);
+        x.s.set_develop(id, d, "Setup").unwrap();
+    }
+    x.s.execute("library.select", &json!({"ids": ids, "active": ids[0]})).unwrap();
+    x.s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    let r = x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    assert_eq!(r["auto"], false);
+    x.s.execute("denoise.toggle", &json!({"id": ids[0], "enabled": true})).unwrap();
+    let other = x.s.develop_of(lightcraft_catalog::PhotoId(ids[1])).unwrap();
+    assert!(other.enhance.denoise_enabled(), "{:?}", other.enhance);
+    assert_eq!(other.enhance.denoise, 80.0);
+    assert_eq!(other.enhance.denoise_on, Some(true));
+    // the photo the switch was turned on for is queued first, the carried photo next, with no pump
+    assert_eq!(x.s.denoise_photo_state(lightcraft_catalog::PhotoId(ids[0])), PhotoState::Queued { ahead: 0 });
+    assert_eq!(x.s.denoise_photo_state(lightcraft_catalog::PhotoId(ids[1])), PhotoState::Queued { ahead: 1 });
+    x.s.execute("denoise.toggle", &json!({"id": ids[0], "enabled": false})).unwrap();
+    for id in &ids {
+        assert!(
+            matches!(x.s.denoise_photo_state(lightcraft_catalog::PhotoId(*id)), PhotoState::Idle),
+            "{:?}",
+            x.s.denoise_photo_state(lightcraft_catalog::PhotoId(*id))
+        );
+    }
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// Turning the switch off on a photo that is already off changes nothing, including other photos' work.
+#[test]
+fn no_op_disable_does_not_cancel_another_photos_queued_work() {
+    let mut x = setup("noop-disable", false);
+    let second = x.dir.join("originals").join("ramp2.dng");
+    std::fs::write(&second, ramp_dng(192, 176, "RGGB")).unwrap();
+    x.s.execute("library.import", &json!({"paths": [second.to_string_lossy()]})).unwrap();
+    let ids: Vec<u64> = x.s.catalog.photos().map(|p| p.id.0).collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    let (a, b) = (lightcraft_catalog::PhotoId(ids[0]), lightcraft_catalog::PhotoId(ids[1]));
+    x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    x.s.execute("library.select", &json!({"ids": [b.0], "active": b.0})).unwrap();
+    x.s.execute("denoise.toggle", &json!({"id": b.0, "enabled": true})).unwrap();
+    assert_eq!(x.s.denoise_photo_state(b), PhotoState::Queued { ahead: 0 });
+    // a is off already: this call is what states its switch, with b's work untouched
+    x.s.execute("library.select", &json!({"ids": [a.0], "active": a.0})).unwrap();
+    x.s.execute("denoise.toggle", &json!({"id": a.0, "enabled": false})).unwrap();
+    assert_eq!(x.s.develop_of(a).unwrap().enhance.denoise_on, Some(false));
+    assert_eq!(x.s.denoise_photo_state(b), PhotoState::Queued { ahead: 0 });
+    x.s.execute("library.select", &json!({"ids": ids, "active": a.0})).unwrap();
+    x.s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    // off again is a no-op for a: it must not reach b
+    x.s.execute("denoise.toggle", &json!({"id": a.0, "enabled": false})).unwrap();
+    assert_eq!(x.s.denoise_photo_state(b), PhotoState::Queued { ahead: 0 }, "another photo's work was cancelled");
+    assert_eq!(x.s.denoise_photo_state(a), PhotoState::Idle);
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// Turning the switch on for a photo that is already on changes nothing, including other photos' work.
+#[test]
+fn no_op_enable_does_not_queue_another_photos_work() {
+    let mut x = setup("noop-enable", false);
+    let second = x.dir.join("originals").join("ramp2.dng");
+    std::fs::write(&second, ramp_dng(192, 176, "RGGB")).unwrap();
+    x.s.execute("library.import", &json!({"paths": [second.to_string_lossy()]})).unwrap();
+    let ids: Vec<u64> = x.s.catalog.photos().map(|p| p.id.0).collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    let (a, b) = (lightcraft_catalog::PhotoId(ids[0]), lightcraft_catalog::PhotoId(ids[1]));
+    x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    x.s.execute("library.select", &json!({"ids": [a.0], "active": a.0})).unwrap();
+    x.s.execute("denoise.toggle", &json!({"id": a.0, "enabled": true})).unwrap();
+    assert_eq!(x.s.denoise_photo_state(a), PhotoState::Queued { ahead: 0 });
+    x.s.execute("library.select", &json!({"ids": ids, "active": a.0})).unwrap();
+    x.s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    // on again is a no-op for a: it must not reach b
+    x.s.execute("denoise.toggle", &json!({"id": a.0, "enabled": true})).unwrap();
+    assert_eq!(x.s.denoise_photo_state(b), PhotoState::Idle, "a no-op queued another photo");
+    assert!(!matches!(x.s.denoise_photo_state(a), PhotoState::Idle), "the photo stays queued");
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
 #[test]
 fn denoise_row_while_queue_is_busy() {
     let mut x = setup("activity", true);
