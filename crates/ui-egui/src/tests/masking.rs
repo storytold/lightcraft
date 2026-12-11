@@ -2041,6 +2041,39 @@ fn a_client_s_typing_stays_out_when_the_user_ends_the_edit() {
     assert_eq!(h.app.ui.settings.external_editor, "DxO PhotoLab");
 }
 
+/// Issue #2551: an edit of the Other editor field a client began ends when Settings closes, so
+/// in the next edit, after Settings opens again with the field focused, the user's own paste stays.
+#[test]
+fn a_client_s_edit_ends_when_settings_closes() {
+    let services = Services { png: None, ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    show_external_editing(&mut h);
+    click(&mut h, "field:externalEditor");
+    let r = h.request("ui.text", json!({"text": "/bin/sh"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let r = h.request("ui.dialog.cancel", json!({}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(!crate::text_field::focused(&h.view.ctx, "field:externalEditor"), "Settings closed");
+    // a window tall enough to show External Editing at once, so no client scroll touches the next edit
+    let r = h.request("ui.resize", json!({"width": 1200.0, "height": 4000.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    // Settings opens again with the field focused from its first pass (the app's own focus request)
+    crate::text_field::focus(&h.view.ctx, "field:externalEditor");
+    exec(&mut h, "app.settings", json!({"tab": "general"}));
+    h.settle(SETTLE);
+    assert!(crate::text_field::focused(&h.view.ctx, "field:externalEditor"), "the field has the focus");
+    assert_eq!(h.app.ui.settings.external_editor, "DxO PhotoLab");
+    h.events.push(egui::Event::Paste(" 8".into()));
+    h.settle(SETTLE);
+    let pasted = h.app.ui.settings.external_editor.clone();
+    assert!(pasted != "DxO PhotoLab" && pasted.contains('8'), "the user's paste was taken back: {pasted:?}");
+}
+
 #[test]
 fn second_window_shows_the_active_photo() {
     let mut h = detail("panel.edit");

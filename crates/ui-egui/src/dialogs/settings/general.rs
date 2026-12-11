@@ -88,11 +88,14 @@ const PROGRAM_FIELDS: [&str; 2] = ["field:photocraftPath", "field:externalEditor
 fn program_field(app: &mut LightcraftApp, ui: &mut egui::Ui, widget: &str, hint: &str, value: fn(&mut crate::state::AppSettings) -> &mut String) {
     let id = crate::text_field::id(widget);
     let synthetic = app.synthetic_in_flight;
-    let client = synthetic || ui.data(|d| d.get_temp::<bool>(id.with("client"))).unwrap_or(false);
+    // what the last edit noted counts only while that edit goes on: one left when Settings closed
+    // or its tab changed is not this one's
+    let going_on = crate::text_field::was_editing(ui.ctx(), widget);
+    let client = synthetic || going_on && ui.data(|d| d.get_temp::<bool>(id.with("client"))).unwrap_or(false);
     let before = value(&mut app.ui.settings).clone();
     let r = field(ui, crate::text_field::TextField::singleline(widget, value(&mut app.ui.settings)).hint(hint).width(220.0));
     let live = super::controls::live(ui);
-    let began = ui.data(|d| d.get_temp::<String>(id.with("began"))).unwrap_or_else(|| before.clone());
+    let began = going_on.then(|| ui.data(|d| d.get_temp::<String>(id.with("began")))).flatten().unwrap_or_else(|| before.clone());
     if live {
         ui.data_mut(|d| {
             d.insert_temp(id.with("client"), client && r.editing);
