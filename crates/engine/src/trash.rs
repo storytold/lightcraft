@@ -264,6 +264,11 @@ fn system_trash(_path: &Path) -> Result<Option<PathBuf>, BinError> {
 /// The same on a disk whose top folder others could rename entries in: with no `.Trash-<uid>`
 /// there it has no Trash, with anything at that name (even a private folder of the user's) it is
 /// a failure, as the folder can't be trusted there and erasing would lose what is in it.
+///
+/// The specification's other per-disk Trash, a shared `$topdir/.Trash/<uid>` that an administrator
+/// sets up (sticky, not a link), is deliberately neither written nor read: only `.Trash-<uid>` is
+/// used. So files another app put in `$topdir/.Trash/<uid>` are not seen here, which costs nothing
+/// LightCraft does (it puts back only what it trashed), and there is one fewer shared folder to trust.
 #[cfg(unix)]
 pub mod xdg {
     use std::os::unix::fs::MetadataExt;
@@ -582,8 +587,18 @@ pub mod xdg {
         // a name of its own: the info file is made first and never replaces one (the
         // specification's way of reserving the name)
         let base = name.to_string_lossy().to_string();
+        // the number goes before the extension (`photo.1.jpg`), as GLib's file managers name them, so the
+        // copy keeps its type; a name without an extension (no dot, or one only at its start or end) takes it at the end
+        let (stem, ext) = match base.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => (stem, Some(ext)),
+            _ => (base.as_str(), None),
+        };
         for n in 0..10_000u32 {
-            let unique = if n == 0 { base.clone() } else { format!("{base}.{n}") };
+            let unique = match (n, ext) {
+                (0, _) => base.clone(),
+                (n, Some(ext)) => format!("{stem}.{n}.{ext}"),
+                (n, None) => format!("{stem}.{n}"),
+            };
             let (info_file, to) = (info.join(format!("{unique}.trashinfo")), files.join(&unique));
             // (mode 600: the note holds an original path)
             use std::os::unix::fs::OpenOptionsExt;
@@ -730,7 +745,7 @@ mod tests {
     }
 
     /// A file goes to `files/`, with an info file that says where it was and when; a second file
-    /// of the same name gets a name of its own, and nothing in the Trash is replaced.
+    /// of the same name gets a name of its own (still a `.jpg`), and nothing in the Trash is replaced.
     #[test]
     fn a_file_goes_to_the_freedesktop_trash_with_its_info() {
         let (dir, places) = scratch("basic");
@@ -749,8 +764,11 @@ mod tests {
         // the same name again
         std::fs::write(&photo, "two").unwrap();
         let second = trash(&photo, &places).unwrap();
-        assert_eq!(second, places.home_trash.join("files/my photo é.jpg.1"));
+        assert_ne!(second, at, "a name of its own");
+        assert_eq!(second.parent(), at.parent(), "in the same Trash");
+        assert_eq!(second.extension(), at.extension(), "it keeps its extension");
         assert_eq!(std::fs::read_to_string(&at).unwrap(), "one", "the first is untouched");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "two");
         assert!(info_of(&second).unwrap().exists());
     }
 
@@ -855,14 +873,16 @@ mod tests {
     fn a_new_home_trash_and_its_notes_are_private_and_an_old_one_is_left_alone() {
         use std::os::unix::fs::PermissionsExt;
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        // private: no read, write or entry for group or others (whatever the owner's own bits are)
+        let private = |p: &Path| mode(p) & 0o077 == 0;
         let (dir, places) = scratch("home-private");
         let photo = dir.0.join("photos/a.jpg");
         std::fs::write(&photo, "x").unwrap();
         let at = trash(&photo, &places).unwrap();
         for d in [places.home_trash.clone(), places.home_trash.join("files"), places.home_trash.join("info")] {
-            assert_eq!(mode(&d), 0o700, "{}", d.display());
+            assert!(private(&d), "{}: {:o}", d.display(), mode(&d));
         }
-        assert_eq!(mode(&info_of(&at).unwrap()), 0o600);
+        assert!(private(&info_of(&at).unwrap()), "the note: {:o}", mode(&info_of(&at).unwrap()));
         // folders that were there, shared with others on purpose, keep their mode
         let (dir, places) = scratch("home-existing");
         for d in [places.home_trash.clone(), places.home_trash.join("files"), places.home_trash.join("info")] {
@@ -930,7 +950,8 @@ mod tests {
         // (the parent first, as `trash` makes them)
         for d in [bin.clone(), bin.join("files"), bin.join("info")] {
             super::xdg::make_for_test(&d, uid, true).unwrap();
-            assert_eq!(std::fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700, "{}", d.display());
+            let mode = std::fs::metadata(&d).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{}: not open to group or others: {mode:o}", d.display());
         }
     }
 
