@@ -311,12 +311,70 @@ fn a_damaged_log_with_every_name_taken_is_refused_untouched() {
     let bad = damaged_at_record_three(&clean, "w");
     m.set(LOG, bad.clone());
     let Err(e) = Journal::open(Box::new(m.clone())) else { panic!("the library opened with every name taken") };
-    assert!(e.to_string().contains("100 damaged logs") && e.to_string().contains(&first), "{e}");
+    // it says which files to clear away: the first and the last name
+    let said = e.to_string();
+    assert!(said.contains("100 damaged logs") && said.contains(&first) && said.contains(&format!("{first}-100")), "{said}");
+    assert!(said.contains("Move those files out of the library folder"), "{said}");
     assert_eq!(m.get(LOG).unwrap(), bad, "the damaged log stays where it is");
     assert_eq!(m.get(&first).unwrap(), kept, "the first copy is untouched");
     for (name, bytes) in others {
         assert_eq!(m.get(&name).unwrap(), bytes, "{name} is untouched");
     }
+}
+
+/// A store that counts the reads of kept damaged logs, and says their lengths without reading them.
+struct CountsCopyReads {
+    files: MemStore,
+    reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Store for CountsCopyReads {
+    fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+        if name.starts_with("catalog.log.damaged-") {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.files.read(name)
+    }
+    fn len(&mut self, name: &str) -> std::io::Result<Option<u64>> {
+        self.files.len(name)
+    }
+    fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        self.files.write_atomic(name, data)
+    }
+    fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> std::io::Result<u64> {
+        self.files.write_new_with(name, fill)
+    }
+    fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        self.files.append(name, data)
+    }
+    fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
+        self.files.truncate(name, len)
+    }
+    fn describe(&self) -> String {
+        "counts copy reads".into()
+    }
+}
+
+/// Copies of another length than the damaged log are passed over without being read: only their
+/// lengths are asked for, so a folder of large kept logs costs no full reads.
+#[test]
+fn kept_copies_of_another_length_are_not_read() {
+    let (m, _, _) = sample_catalog_with_log();
+    let clean = m.get(LOG).unwrap();
+    m.set(LOG, damaged_at_record_three(&clean, "x"));
+    let (_, _, r) = open(&m);
+    let first = r.damaged.expect("damage reported");
+    // (`take_damaged_names` gives each copy a few bytes: never the damaged log's length)
+    take_damaged_names(&m, &first, 5);
+    let bad = damaged_at_record_three(&clean, "wider");
+    assert_ne!(bad.len(), m.get(&first).map_or(0, |b| b.len()), "the first copy has another length");
+    m.set(LOG, bad.clone());
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let store = CountsCopyReads { files: m.clone(), reads: reads.clone() };
+    let (_, _, r) = Journal::open(Box::new(store)).unwrap();
+    assert_eq!(r.damaged.as_deref(), Some(format!("{first}-6").as_str()));
+    assert_eq!(m.get(&format!("{first}-6")).unwrap(), bad);
+    assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 0, "no kept copy was read");
 }
 
 /// The last name, `-100`, is tried: with 2 to 99 taken the copy goes there.
@@ -370,11 +428,11 @@ impl Store for Copies {
         }
         self.files.write_atomic(name, data)
     }
-    fn write_new(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+    fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> std::io::Result<u64> {
         if self.damaged_unwritable && name.starts_with("catalog.log.damaged-") {
             return Err(std::io::Error::other("disk full"));
         }
-        self.files.write_new(name, data)
+        self.files.write_new_with(name, fill)
     }
     fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
         self.files.append(name, data)

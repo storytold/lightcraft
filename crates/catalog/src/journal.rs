@@ -527,24 +527,38 @@ const MAX_DAMAGED_COPIES: u32 = 100;
 /// already (an open whose snapshot then failed is retried at the next open): its name is
 /// returned and nothing is written.
 ///
-/// A name is claimed with [`Store::write_new`], which fails when the name is taken, so a copy
+/// A name is claimed with [`Store::write_new_with`], which fails when the name is taken, so a copy
 /// that appears between the read and the write (a second open of the same folder) is never
-/// replaced either: that name is read again and, if it holds other bytes, skipped.
+/// replaced either: that name is read again and, if it holds other bytes, skipped. A copy of
+/// another length is skipped without reading it ([`Store::len`]).
 fn keep_damaged_log(store: &mut dyn Store, seq: u64, log: &[u8]) -> std::io::Result<String> {
-    let read = |store: &mut dyn Store, name: &str| store.read(name).map_err(|e| std::io::Error::new(e.kind(), format!("can't read {name}: {e}")));
-    for copy in 1..=MAX_DAMAGED_COPIES {
-        let name = if copy == 1 { format!("{LOG}.damaged-{seq}") } else { format!("{LOG}.damaged-{seq}-{copy}") };
-        match read(store, &name)? {
-            Some(there) if there == log => return Ok(name),
-            Some(_) => continue,
-            None => {}
+    fn context(name: &str) -> impl FnOnce(std::io::Error) -> std::io::Error + '_ {
+        move |e| std::io::Error::new(e.kind(), format!("can't read {name}: {e}"))
+    }
+    // whether `name` holds a file with these very bytes, and whether it holds one at all
+    let holds_log = |store: &mut dyn Store, name: &str| -> std::io::Result<(bool, bool)> {
+        match store.len(name).map_err(context(name))? {
+            None => Ok((false, false)),
+            Some(n) if n != log.len() as u64 => Ok((false, true)),
+            Some(_) => Ok((store.read(name).map_err(context(name))?.is_some_and(|there| there == log), true)),
         }
-        match store.write_new(&name, log) {
-            Ok(()) => return Ok(name),
-            // taken since the read above: the same log copied by another open is the copy already
+    };
+    for copy in 1..=MAX_DAMAGED_COPIES {
+        let name = damaged_log_name(seq, copy);
+        match holds_log(store, &name)? {
+            (true, _) => return Ok(name),
+            (false, true) => continue,
+            (false, false) => {}
+        }
+        match store.write_new_with(&name, &mut |w| w.write_all(log)) {
+            Ok(_) => {
+                store.sync()?;
+                return Ok(name);
+            }
+            // taken since the check above: the same log copied by another open is the copy already
             // (a name that holds nothing readable, such as a dangling link, is taken too)
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if read(store, &name)?.is_some_and(|there| there == log) {
+                if holds_log(store, &name)?.0 {
                     return Ok(name);
                 }
             }
@@ -552,8 +566,16 @@ fn keep_damaged_log(store: &mut dyn Store, seq: u64, log: &[u8]) -> std::io::Res
         }
     }
     Err(std::io::Error::other(format!(
-        "{MAX_DAMAGED_COPIES} damaged logs kept as {LOG}.damaged-{seq} are already there; nothing was changed: remove some of them and open the library again"
+        "{MAX_DAMAGED_COPIES} damaged logs of change {seq} are already kept in the library folder ({} to {}), so this one can't be; \
+         nothing was changed. Move those files out of the library folder (keep them if you may want to recover from them) and open the library again",
+        damaged_log_name(seq, 1),
+        damaged_log_name(seq, MAX_DAMAGED_COPIES),
     )))
+}
+
+/// The name of the `copy`th kept damaged log of change `seq` (from 1).
+fn damaged_log_name(seq: u64, copy: u32) -> String {
+    if copy == 1 { format!("{LOG}.damaged-{seq}") } else { format!("{LOG}.damaged-{seq}-{copy}") }
 }
 
 /// Just the identification of `catalog.snap` (read before the catalog itself).

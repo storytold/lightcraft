@@ -218,9 +218,15 @@ impl Store for FilesStore {
         self.0.write(name, data);
         Ok(())
     }
-    fn write_new(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
+    fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {
         self.writable()?;
-        if self.0.create(name, data) { Ok(()) } else { Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{name} already exists"))) }
+        let mut data = Vec::new();
+        fill(&mut data)?;
+        if self.0.create(name, &data) {
+            Ok(data.len() as u64)
+        } else {
+            Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{name} already exists")))
+        }
     }
     fn append(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
         self.writable()?;
