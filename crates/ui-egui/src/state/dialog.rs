@@ -268,6 +268,9 @@ pub enum Dialog {
         preset_name: String,
         limit_kb: u32,
         dir: String,
+        /// Library and selected photos captured before checking a previous export folder.
+        #[serde(skip)]
+        photos: Option<(u64, Vec<lightcraft_catalog::PhotoId>)>,
     },
     /// Photo Merge (HDR / Panorama / HDR Panorama) options; the preview lives in the app.
     Merge {

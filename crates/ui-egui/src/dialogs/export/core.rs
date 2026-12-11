@@ -177,8 +177,8 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
     if craft::ui::runtime::measure::active(ui.ctx()) {
         ui.disable();
     }
-    let Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir } = dlg else { return };
-    let n = app.session.selection.ids.len().max(1);
+    let Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir, photos } = dlg else { return };
+    let n = photos.as_ref().map_or_else(|| app.session.selection.ids.len().max(1), |(_, ids)| ids.len());
     ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n)).color(t.text_dim));
     export_preset_row(app, ui, opts, full_size, resize, limit_kb);
     ui.add_space(4.0);
@@ -1025,6 +1025,7 @@ mod sdk_export_tests {
             preset_name: "Untouched".into(),
             limit_kb: 0,
             dir: "/fixture/unchanged".into(),
+            photos: None,
         };
         let before = draft.clone();
         let undo = app.session.undo.len();
