@@ -1842,7 +1842,13 @@ fn edit_in_starts_only_the_editor_set_in_settings() {
     // the configured editor and PhotoCraft may still be named, however spelled: what starts is
     // the editor as Settings and the app name it
     // an empty one names none, so it is the one Settings has
-    for (name, starts) in [("DxO PhotoLab", "DxO PhotoLab"), (" DxO PhotoLab ", "DxO PhotoLab"), (" photocraft", "PhotoCraft"), ("", "DxO PhotoLab"), (" ", "DxO PhotoLab")] {
+    for (name, starts) in [
+        ("DxO PhotoLab", "DxO PhotoLab"),
+        (" DxO PhotoLab ", "DxO PhotoLab"),
+        (" photocraft", "PhotoCraft"),
+        ("", "DxO PhotoLab"),
+        (" ", "DxO PhotoLab"),
+    ] {
         exec(&mut h, "photo.openOriginalInExternal", json!({"ids": [a.0], "app": name}));
         assert_eq!(batches.lock().unwrap().last().map(|b| b.1.as_str()), Some(starts), "{name:?}");
     }
@@ -2039,7 +2045,8 @@ fn a_client_s_pointer_move_gets_through_while_the_user_holds_a_key_in_the_editor
     h.events.push(button(false));
     h.settle(SETTLE);
     assert!(crate::text_field::focused(&h.view.ctx, "field:externalEditor"), "the user's click gave the field the focus");
-    let backspace = |pressed, repeat| egui::Event::Key { key: egui::Key::Backspace, physical_key: None, pressed, repeat, modifiers: Default::default() };
+    let backspace =
+        |pressed, repeat| egui::Event::Key { key: egui::Key::Backspace, physical_key: None, pressed, repeat, modifiers: Default::default() };
     h.events.push(backspace(true, false));
     h.step();
     let reply = h.send("ui.move", json!({"x": at.x + 1.0, "y": at.y})).unwrap();
