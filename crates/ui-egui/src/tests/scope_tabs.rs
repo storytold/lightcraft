@@ -118,8 +118,10 @@ fn two_scopes_make_tabs_and_one_makes_none() {
     settled(&mut h);
     let tabs = tab_nodes(&h);
     assert_eq!(tabs.len(), 2, "a tab per scope: {tabs:?}");
-    assert!(tabs[0].0.starts_with("Vectorscope") && tabs[1].0.starts_with("Waveform"), "in the order they were turned on: {tabs:?}");
-    assert_eq!((tabs[0].1, tabs[1].1), (Some(false), Some(true)), "the front one is selected: {tabs:?}");
+    let named = |label: &str| tabs.iter().find(|t| t.0.starts_with(label)).unwrap_or_else(|| panic!("no {label} tab: {tabs:?}"));
+    assert_eq!((named("Vectorscope").1, named("Waveform").1), (Some(false), Some(true)), "the front one is selected: {tabs:?}");
+    let (v, w) = (widget(&h, "scopeTab:vectorscope").expect("the vectorscope's tab"), widget(&h, "scopeTab:waveform").expect("the waveform's tab"));
+    assert!(v.left() < w.left(), "on screen, in the order they were turned on: {v:?} {w:?}");
     assert!(tree(&h).nodes.iter().any(|(_, n)| n.role() == Role::TabList && n.label() == Some("Scopes")), "the tabs are a list");
     let histogram = widget(&h, "histogram").expect("the histogram");
     let tab = widget(&h, "scopeTab:waveform").expect("the waveform's tab is on screen");
@@ -174,15 +176,25 @@ fn the_tabs_work_from_the_keyboard_and_do_not_trap_the_focus() {
     settled(&mut h);
     focus_strip(&mut h);
     let first = on_tab(&h).expect("on a tab");
-    key(&mut h, "ArrowRight");
+    let scope_of = |name: &str| if name.starts_with("Vectorscope") { Scope::Vectorscope } else { Scope::Waveform };
+    let front = h.app.ui.scopes.front();
+    // wherever the focus entered, and whichever tab is in front: move to the other tab, show it, and come back
+    let left = |h: &Headless, id: &str| widget(h, id).expect("a tab on screen").left();
+    let rightmost = if left(&h, "scopeTab:vectorscope") > left(&h, "scopeTab:waveform") { "Vectorscope" } else { "Waveform" };
+    let (toward, back) = if first.starts_with(rightmost) { ("ArrowLeft", "ArrowRight") } else { ("ArrowRight", "ArrowLeft") };
+    key(&mut h, toward);
     let second = on_tab(&h).expect("still on a tab");
     assert_ne!(first, second, "the arrow moved the focus to another tab");
-    assert_eq!(h.app.ui.scopes.front(), Some(Scope::Vectorscope), "moving the focus does not show the tab");
+    assert_eq!(h.app.ui.scopes.front(), front, "moving the focus does not show the tab");
     key(&mut h, "Enter");
-    assert_eq!(h.app.ui.scopes.front(), Some(Scope::Waveform), "Enter shows the tab the focus is on");
+    assert_eq!(h.app.ui.scopes.front(), Some(scope_of(&second)), "Enter shows the tab the focus is on");
+    key(&mut h, back);
+    assert_eq!(on_tab(&h), Some(first.clone()), "the opposite arrow moves the focus back");
+    key(&mut h, "Space");
+    assert_eq!(h.app.ui.scopes.front(), Some(scope_of(&first)), "Space shows the tab the focus is on");
     key(&mut h, "Tab");
     assert!(on_tab(&h).is_none(), "Tab leaves the strip: the focus is on {:?}", focus(&h));
-    assert_eq!(h.app.ui.scopes.front(), Some(Scope::Waveform), "leaving changes nothing");
+    assert_eq!(h.app.ui.scopes.front(), Some(scope_of(&first)), "leaving changes nothing");
 }
 
 /// A screen reader hears which scope came forward, in a polite live region, and a click on a tab does what the command does.
