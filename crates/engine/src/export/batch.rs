@@ -1,13 +1,18 @@
 use super::ExportOptions;
-use super::place::Placer;
+use super::place::{Disk, Placer};
 use super::prepare::{Destination, Exported, PreparedExport};
 
 /// Run prepared exports in order: pick each one's path, and hand the bytes (and sidecars) to
-/// `write`. `exists` tells whether a path is taken. The conflict policy applies to a file and its
-/// sidecars as one: with Unique both get the same free name, with Skip the photo is skipped when
-/// either is taken. A path that is a catalogued original (or its sidecar) is refused whatever the
-/// policy. `progress(done, next file)` is called before each photo; returning false cancels the
-/// rest. Returns one JSON object per photo: `{path, width, height, bytes, sidecars}`,
+/// `write`. `disk` tells whether a path is taken, and whether two paths are one file. The conflict
+/// policy applies to a file and its sidecars as one: with Unique both get the same free name, with
+/// Skip the photo is skipped when either is taken. Two photos of the batch with the same name both
+/// get written, the later one numbered, whatever the policy: Overwrite and Skip are for files that
+/// were already there. So are two names that differ only in letter case or Unicode form where
+/// `disk` says they are one file (`Sunset.jpg` and `sunset.jpg` on a disk that doesn't tell case
+/// apart, a composed and a decomposed `Café.jpg` on APFS). A
+/// path that is a catalogued original (or its sidecar) is refused whatever the policy.
+/// `progress(done, next file)` is called before each photo; returning false cancels the rest.
+/// Returns one JSON object per photo: `{path, width, height, bytes, sidecars}`,
 /// `{skipped: path}` or (unless `stop_on_error`) `{photo, file, error}`.
 ///
 /// Several photos render side by side ([`export_parallelism`], within the memory of
@@ -19,12 +24,12 @@ pub fn run_batch(
     o: &ExportOptions,
     to: &Destination,
     write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
-    exists: &dyn Fn(&str) -> bool,
+    disk: Disk<'_>,
     stop_on_error: bool,
     progress: &mut dyn FnMut(usize, &str) -> bool,
 ) -> Result<Vec<serde_json::Value>, String> {
     let lanes = export_parallelism(items.len());
-    run_batch_with(items, &mut Placer::new(o, to, write, exists, stop_on_error), progress, lanes)
+    run_batch_with(items, &mut Placer::new(o, to, write, disk, stop_on_error), progress, lanes)
 }
 
 /// How many photos of a batch of `n` render side by side. Each render already spreads its rows
@@ -51,12 +56,13 @@ pub(super) fn run_batch_with(
             if !progress(i, &item.file_name) {
                 break;
             }
-            let (photo, name, guard, source_dir) = (item.photo, item.file_name.clone(), item.guard.clone(), item.source_dir.clone());
-            placer.place(photo, name, source_dir.as_deref(), &guard, run_gated(item))?;
+            let (photo, name, guard, source_dir, subfolder) =
+                (item.photo, item.file_name.clone(), item.guard.clone(), item.source_dir.clone(), item.subfolder.clone());
+            placer.place(photo, name, source_dir.as_deref(), Some(&subfolder), &guard, run_gated(item))?;
         }
         return Ok(std::mem::take(&mut placer.out));
     }
-    let heads: Vec<_> = items.iter().map(|i| (i.photo, i.file_name.clone(), i.guard.clone(), i.source_dir.clone())).collect();
+    let heads: Vec<_> = items.iter().map(|i| (i.photo, i.file_name.clone(), i.guard.clone(), i.source_dir.clone(), i.subfolder.clone())).collect();
     let queue = Queue {
         lane: std::sync::Mutex::new(Lane { items: items.into_iter().map(Some).collect(), next: 0, placed: 0, stop: false, done: Default::default() }),
         cv: std::sync::Condvar::new(),
@@ -74,12 +80,12 @@ pub(super) fn run_batch_with(
             }
         }
         let placed = || {
-            for (i, (photo, name, guard, source_dir)) in heads.into_iter().enumerate() {
+            for (i, (photo, name, guard, source_dir, subfolder)) in heads.into_iter().enumerate() {
                 if !progress(i, &name) {
                     break;
                 }
                 let e = queue.result(i);
-                placer.place(photo, name, source_dir.as_deref(), &guard, e)?;
+                placer.place(photo, name, source_dir.as_deref(), Some(&subfolder), &guard, e)?;
             }
             Ok::<_, String>(())
         };
