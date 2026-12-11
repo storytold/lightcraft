@@ -367,7 +367,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 return started;
             }
             if id == "library.findMissing"
-                && params.get("found").is_none()
+                && !params.get("found").is_some_and(Value::is_array)
                 && let Some(folder) = params.get("folder").and_then(Value::as_str)
             {
                 // checks every photo's file and walks `folder`: on a worker thread, answered when it is done

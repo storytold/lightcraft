@@ -304,7 +304,7 @@ fn find_missing_in_a_folder_is_searched_off_the_ui_thread_and_answered_when_done
     std::fs::write(dir.join("IMG_0003.jpg"), b"jpg").unwrap();
     h.app.ui.find_missing_test_delay = Some(Duration::from_millis(500));
 
-    let rx = h.send("engine.execute", json!({"command": "library.findMissing", "params": {"folder": dir.to_string_lossy()}})).unwrap();
+    let rx = h.send("engine.execute", json!({"command": "library.findMissing", "params": {"folder": dir.to_string_lossy(), "found": null}})).unwrap();
     h.step();
     assert!(rx.try_recv().is_err(), "answered while the UI thread searched");
     assert!(h.app.tasks.is_running("Find Missing Photos"));
