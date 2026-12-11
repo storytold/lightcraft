@@ -1360,9 +1360,11 @@ pub struct LensBlur {
     pub enabled: bool,
     /// Blur of what is out of focus, 0..100 (100: a disc of 3.5 % of the long edge).
     pub amount: f64,
-    /// Reserved for a depth map (not rendered yet).
+    /// With [`LensBlur::depth`]: where the focal plane sits on the photo's depth, 0..100 (0 the
+    /// farthest the depth map holds, 100 the nearest).
     pub focal_distance: f64,
-    /// Reserved for a depth map (not rendered yet).
+    /// With [`LensBlur::depth`]: how much of the depth around the focal plane stays sharp, 0..100
+    /// (the share of the whole depth range).
     pub focal_range: f64,
     /// How much brighter the out-of-focus highlights turn into bokeh discs, 0..100. Omitted while
     /// 0, so settings without it keep their JSON (and hash).
@@ -1393,6 +1395,17 @@ pub struct LensBlur {
     /// the shape's preset, in the middle of the crop.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub area: Option<FocusArea>,
+    /// In focus by the photo's depth ([`LensBlur::depth_map`]): what lies within the focal range
+    /// around the focal distance stays sharp, and the blur grows with the depth beyond it. A photo
+    /// without a depth map keeps the subject (or the focus mask, or the shape) in focus as before.
+    /// Omitted while off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub depth: bool,
+    /// The photo's depth, stored with its settings (estimated by a model in the app, or depth the
+    /// file recorded), so renders and exports never need the model. Omitted while `None`, so
+    /// settings without it keep their JSON (and hash).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depth_map: Option<crate::DepthMap>,
 }
 
 /// A fixed focus shape on the photo: an upright ellipse.
@@ -1478,6 +1491,9 @@ impl FocusShape {
 impl LensBlur {
     /// [`LensBlur::transition`]'s default.
     pub const DEFAULT_TRANSITION: f64 = 50.0;
+    /// [`LensBlur::focal_range`] when focusing by depth is first switched on: a little of the depth
+    /// around the focal plane stays sharp, as a subject's own depth does.
+    pub const DEFAULT_FOCAL_RANGE: f64 = 10.0;
 
     /// Whether `v` is [`Self::DEFAULT_TRANSITION`], for skipping it in the JSON.
     fn is_default_transition(v: &f64) -> bool {
@@ -1500,6 +1516,8 @@ impl Default for LensBlur {
             transition: Self::DEFAULT_TRANSITION,
             shape: FocusShape::Auto,
             area: None,
+            depth: false,
+            depth_map: None,
         }
     }
 }

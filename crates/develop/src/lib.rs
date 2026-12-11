@@ -13,7 +13,7 @@ pub mod settings;
 
 pub use controls::{CONTROLS, ControlSpec, Section, Track};
 pub use presets::{Preset, SettingsGroup, apply_partial, extract_groups};
-pub use segmask::{SegMask, with_grid_interner};
+pub use segmask::{DepthMap, SegMask, with_grid_interner};
 pub use settings::*;
 
 use serde_json::Value;
@@ -39,10 +39,11 @@ impl DevelopSettings {
         serde_json::from_value(v.clone())
     }
 
-    /// [`Self::to_json`] with the defaults for Remove Hot Pixels, AI Denoise and AI Defringe
+    /// [`Self::to_json`] with the defaults for Remove Hot Pixels, AI Denoise, AI Defringe and Lens Blur's depth
     /// stated explicitly for copy / paste, presets and Auto Sync. A merge needs to see a
     /// default value when copying it must clear the target's setting. The stored JSON leaves
-    /// these defaults out so existing settings keep their hashes.
+    /// these defaults out so existing settings keep their hashes. The stored depth map is left
+    /// out: it stays with its own photo.
     pub fn to_json_for_merge(&self) -> Value {
         let mut v = self.to_json();
         if let Some(detail) = v.get_mut("detail").and_then(Value::as_object_mut) {
@@ -57,6 +58,12 @@ impl DevelopSettings {
         if let Some(optics) = v.get_mut("optics").and_then(Value::as_object_mut) {
             optics.insert("ai_defringe".into(), Value::from(self.optics.ai_defringe));
             optics.insert("ai_defringe_on".into(), serde_json::json!(self.optics.ai_defringe_on));
+        }
+        // Focusing by depth is left out while off too: a copy from a photo without it must switch it off. The depth map
+        // is never carried nor cleared: like spots, it belongs to the pixels of the photo it was made for
+        if let Some(lens_blur) = v.get_mut("lens_blur").and_then(Value::as_object_mut) {
+            lens_blur.insert("depth".into(), Value::Bool(self.lens_blur.depth));
+            lens_blur.remove("depth_map");
         }
         v
     }
@@ -575,6 +582,53 @@ mod tests {
         assert!(s.enhance.denoise_enabled());
         s.reset_section(Section::Detail);
         assert_eq!(s.enhance.denoise_on, None);
+    }
+
+    /// Focusing by a stored depth map is omitted while unused, so settings without it keep their
+    /// JSON (and hash); with it, the map round-trips.
+    #[test]
+    fn lens_blur_depth_is_omitted_while_unused() {
+        let original = DevelopSettings::default();
+        let saved = original.to_json();
+        let mut keys: Vec<&String> = saved["lens_blur"].as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["amount", "enabled", "focal_distance", "focal_range"]);
+        assert_eq!(DevelopSettings::from_json(&saved).unwrap().hash64(), original.hash64());
+
+        let mut with = original.clone();
+        with.lens_blur.depth = true;
+        with.lens_blur.depth_map = DepthMap::from_bytes(4, 3, &[0, 50, 100, 150, 200, 255, 0, 50, 100, 150, 200, 255]);
+        let back = DevelopSettings::from_json(&with.to_json()).unwrap();
+        assert_eq!(back.lens_blur, with.lens_blur);
+        assert_ne!(with.hash64(), original.hash64());
+    }
+
+    #[test]
+    fn copying_lens_blur_carries_depth_off_and_leaves_each_photos_own_map() {
+        let target_map = DepthMap::from_bytes(2, 2, &[0, 85, 170, 255]);
+        let mut target = DevelopSettings::default();
+        target.lens_blur.depth = true;
+        target.lens_blur.depth_map = target_map.clone();
+        let source = DevelopSettings::default();
+        let pasted = target.merged(&source.to_json_for_merge()).unwrap();
+        assert!(!pasted.lens_blur.depth);
+        assert_eq!(pasted.lens_blur.depth_map, target_map);
+        let copied = apply_partial(&target, &extract_groups(&source, &[SettingsGroup::LensBlur]), 1.0);
+        assert!(!copied.lens_blur.depth);
+        assert_eq!(copied.lens_blur.depth_map, target_map, "a photo without a map leaves the target's map");
+
+        // nor does a photo with a map spread it, by copy or by a preset
+        let mut mapped = DevelopSettings::default();
+        mapped.lens_blur.depth = true;
+        mapped.lens_blur.depth_map = DepthMap::from_bytes(2, 2, &[255, 170, 85, 0]);
+        let group = extract_groups(&mapped, &SettingsGroup::ALL);
+        assert!(group["lens_blur"].get("depth_map").is_none());
+        let copied = apply_partial(&source, &group, 1.0);
+        assert!(copied.lens_blur.depth);
+        assert!(copied.lens_blur.depth_map.is_none());
+        let preset = Preset::from_settings("p", "P", "User", &mapped, &[SettingsGroup::LensBlur]);
+        assert!(preset.settings["lens_blur"].get("depth_map").is_none());
+        assert_eq!(preset.apply_on(&target, &source, 1.0).lens_blur.depth_map, target_map);
     }
 
     #[test]

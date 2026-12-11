@@ -560,7 +560,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     None => {
                         let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad(C, e))?;
                         let info = s.source_info(id);
-                        let p = lightcraft_pipeline::lens_blur::subject_point(&src, &d, info.mattes.as_deref())
+                        let p = lightcraft_pipeline::lens_blur::subject_photo_point(&src, &d, info.mattes.as_deref())
                             .ok_or_else(|| bad(C, "the photo has no picture to look for a subject in"))?;
                         (p, "photo")
                     }
@@ -605,6 +605,116 @@ pub fn specs() -> Vec<CommandSpec> {
                     o.insert("from".into(), json!(from));
                 }
                 Ok(out)
+            }
+        ),
+        cmd!(
+            "lensBlur.setDepth",
+            "Set Lens Blur Depth",
+            [],
+            None,
+            "{map: {width, height, data} | null} — stores a depth map with the photo (over the uncropped, oriented photo, as an Object mask's `seg`: width × height bytes, 0 farthest .. 255 nearest, raw DEFLATE, base64; long side at most 1024), e.g. one a depth model estimated, so Lens Blur can focus by depth; `null` removes it; one undo step",
+            has_active,
+            |s, p| {
+                const C: &str = "lensBlur.setDepth";
+                let map: Option<lightcraft_develop::DepthMap> = match p.get("map") {
+                    None => return Err(bad(C, "missing `map`")),
+                    Some(Value::Null) => None,
+                    Some(v) => {
+                        let m: lightcraft_develop::DepthMap = serde_json::from_value(v.clone()).map_err(|e| bad(C, e.to_string()))?;
+                        if m.bytes().is_none() {
+                            return Err(bad(C, "`map` doesn't decode: width × height bytes, long side at most 1024, raw DEFLATE, base64"));
+                        }
+                        Some(m)
+                    }
+                };
+                edit(s, C, "Lens Blur Depth", |d| {
+                    d.lens_blur.depth_map = map;
+                    Ok(())
+                })
+            }
+        ),
+        cmd!(
+            "lensBlur.useDepth",
+            "Focus by Depth",
+            [],
+            None,
+            "{on?: bool (default true)} — Lens Blur keeps in focus what lies at the focal distance on the photo's stored depth map (`lensBlur.setDepth`) instead of the subject, a mask or a shape. Switching it on turns Lens Blur on and, the first time, focuses on the subject's depth with a little focal range; one undo step. An error for a photo without a depth map → {focalDistance}",
+            has_active,
+            |s, p| {
+                const C: &str = "lensBlur.useDepth";
+                let on = bool_or(p, "on", true);
+                let id = active(s, C)?;
+                let d = s.develop_of(id).unwrap_or_default();
+                if !on {
+                    edit(s, C, "Lens Blur Focus", |d| {
+                        d.lens_blur.depth = false;
+                        Ok(())
+                    })?;
+                    return Ok(json!({"focalDistance": d.lens_blur.focal_distance}));
+                }
+                if lightcraft_pipeline::lens_blur::depth_at(&d, Point::new(0.5, 0.5)).is_none() {
+                    return Err(bad(C, "this photo has no depth map (store one with lensBlur.setDepth)"));
+                }
+                let b = &d.lens_blur;
+                // the first time: the subject's depth (people mattes, else the saliency estimate)
+                let focal = if b.focal_distance > 0.0 || b.depth {
+                    b.focal_distance
+                } else {
+                    let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad(C, e))?;
+                    let info = s.source_info(id);
+                    let at = lightcraft_pipeline::lens_blur::subject_photo_point(&src, &d, info.mattes.as_deref()).unwrap_or(Point::new(0.5, 0.5));
+                    lightcraft_pipeline::lens_blur::depth_at(&d, at).map_or(50.0, |v| v * 100.0)
+                };
+                edit(s, C, "Lens Blur Focus", |d| {
+                    let b = &mut d.lens_blur;
+                    if b.amount <= 0.0 || !b.amount.is_finite() {
+                        b.amount = 50.0;
+                    }
+                    if b.focal_range <= 0.0 || !b.focal_range.is_finite() {
+                        b.focal_range = lightcraft_develop::LensBlur::DEFAULT_FOCAL_RANGE;
+                    }
+                    b.focal_distance = if focal.is_finite() { focal.clamp(0.0, 100.0) } else { 50.0 };
+                    b.depth = true;
+                    b.enabled = true;
+                    d.set_section_enabled("lensBlur", true);
+                    Ok(())
+                })?;
+                Ok(json!({"focalDistance": s.develop_of(id).unwrap_or_default().lens_blur.focal_distance}))
+            }
+        ),
+        cmd!(
+            "lensBlur.focusAt",
+            "Focus Here",
+            [],
+            None,
+            "{x, y} (normalized coordinates on the photo, as masks are placed) — sets Lens Blur's focal distance to the photo's stored depth at that point and focuses by depth (Lens Blur on); one undo step. An error for a photo without a depth map → {focalDistance}",
+            has_active,
+            |s, p| {
+                const C: &str = "lensBlur.focusAt";
+                let (x, y) = (f64_req(p, "x", C)?, f64_req(p, "y", C)?);
+                if !(x.is_finite() && y.is_finite()) {
+                    return Err(bad(C, "`x` and `y` must be numbers"));
+                }
+                let id = active(s, C)?;
+                let d = s.develop_of(id).unwrap_or_default();
+                let v = lightcraft_pipeline::lens_blur::depth_at(&d, Point::new(x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)))
+                    .ok_or_else(|| bad(C, "this photo has no depth map (store one with lensBlur.setDepth)"))?;
+                let focal = (v * 100.0).clamp(0.0, 100.0);
+                edit(s, C, "Lens Blur Focus", |d| {
+                    let b = &mut d.lens_blur;
+                    if b.amount <= 0.0 || !b.amount.is_finite() {
+                        b.amount = 50.0;
+                    }
+                    if b.focal_range <= 0.0 || !b.focal_range.is_finite() {
+                        b.focal_range = lightcraft_develop::LensBlur::DEFAULT_FOCAL_RANGE;
+                    }
+                    b.focal_distance = focal;
+                    b.depth = true;
+                    b.enabled = true;
+                    d.set_section_enabled("lensBlur", true);
+                    Ok(())
+                })?;
+                Ok(json!({"focalDistance": focal}))
             }
         ),
         cmd!(
