@@ -515,14 +515,19 @@ pub(crate) struct Seen {
 impl Seen {
     /// What the grid shows: the order and the date headers that lay it out.
     pub(crate) fn grid(app: &LightcraftApp) -> Self {
-        let (order, group) = arrangement(&app.session.sort, app.session.source, true);
-        Seen { active: app.session.selection.active, source: app.session.source, order, group, shown: resolve_group(group, app.ui.thumb_size) }
+        Self::of(&app.session.sort, app.session.source, app.session.selection.active, Some(app.ui.thumb_size))
     }
 
     /// What the filmstrip shows: the order (it has no date headers).
     pub(crate) fn strip(app: &LightcraftApp) -> Self {
-        let (order, group) = arrangement(&app.session.sort, app.session.source, false);
-        Seen { active: app.session.selection.active, source: app.session.source, order, group, shown: group }
+        Self::of(&app.session.sort, app.session.source, app.session.selection.active, None)
+    }
+
+    /// `thumb_size` is the grid's thumbnail size, which resolves its date grouping; `None` is the filmstrip.
+    fn of(sort: &lightcraft_catalog::Sort, source: lightcraft_engine::LibrarySource, active: Option<PhotoId>, thumb_size: Option<f32>) -> Self {
+        let (order, group) = arrangement(sort, source, thumb_size.is_some());
+        let shown = thumb_size.map_or(group, |size| resolve_group(group, size));
+        Seen { active, source, order, group, shown }
     }
 }
 
@@ -1794,20 +1799,17 @@ mod tests {
         let id = PhotoId(3);
         let all = lightcraft_engine::LibrarySource::All;
         let album = lightcraft_engine::LibrarySource::Album(lightcraft_catalog::AlbumId(9));
-        let seen = |source| Seen { active: Some(id), source, order: (SortKey::CaptureDate, false, 0), group: GroupBy::Auto, shown: GroupBy::Day };
+        let seen = |source| Seen::of(&lightcraft_catalog::Sort::default(), source, Some(id), Some(220.0));
         assert_eq!(follow_changed(seen(all), 4, seen(all), 5), Follow::Stay);
         assert_eq!(follow_changed(seen(all), 4, seen(album), 5), Follow::Active);
     }
 
     #[test]
     fn only_a_new_arrangement_is_a_new_order() {
-        use lightcraft_catalog::{GroupBy, Sort};
+        use lightcraft_catalog::Sort;
         use lightcraft_engine::LibrarySource;
-        let at = |sort: Sort, source: LibrarySource, grid: bool| {
-            let (order, group) = arrangement(&sort, source, grid);
-            // 220 points is the default thumbnail size: `Auto` comes to days there
-            Seen { active: None, source, order, group, shown: if grid { resolve_group(group, 220.0) } else { group } }
-        };
+        // 220 points is the default thumbnail size: `Auto` comes to days there
+        let at = |sort: Sort, source: LibrarySource, grid: bool| Seen::of(&sort, source, None, grid.then_some(220.0));
         let all = LibrarySource::All;
         let sort = Sort::default();
         let flipped = Sort { ascending: !sort.ascending, ..sort };
@@ -1824,7 +1826,7 @@ mod tests {
         assert_eq!(new_order(at(sort, all, true), at(Sort { group: GroupBy::Month, ..sort }, all, true)), Follow::NewOrder);
         // dragging the thumbnail-size slider moves what `Auto` comes to (days, then months) without choosing
         // anything else: the same choice is not another grouping
-        let resized = |size: f32| Seen { shown: resolve_group(sort.group, size), ..at(sort, all, true) };
+        let resized = |size: f32| Seen::of(&sort, all, None, Some(size));
         assert_ne!(resized(220.0).shown, resized(120.0).shown, "the slider changes what Auto comes to");
         assert_eq!(new_order(resized(220.0), resized(120.0)), Follow::Stay, "the thumbnail size alone is no new order");
         assert_eq!(new_order(at(sort, all, false), at(regrouped, all, false)), Follow::Stay, "the filmstrip has no date headers");
