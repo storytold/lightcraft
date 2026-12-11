@@ -607,3 +607,21 @@ fn zero_amount_preset_keeps_as_shot_mode_and_settings() {
     assert_eq!(after, before);
     assert_eq!(after.wb.mode, WbMode::AsShot);
 }
+
+/// Process V18's curves read the curve stage (before Saturation, Vibrance and grading): a targeted drag puts its
+/// point at that input, so the colour tools do not move it. Up to V17 the curves act on the output, and they do.
+#[test]
+fn targeted_curve_samples_where_the_process_applies_its_curves() {
+    use lightcraft_develop::Process;
+    let point_x = |process: Process, saturation: f64| {
+        let mut s = demo();
+        let merge = json!({"settings": {"process": process.version().0, "color": {"saturation": saturation}}});
+        s.execute("develop.merge", &merge).unwrap();
+        s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.5, "y": 0.1, "delta": 12.75})).unwrap();
+        active_dev(&s).curve.master[1].x
+    };
+    let (plain, saturated) = (point_x(Process::V18, 0.0), point_x(Process::V18, 100.0));
+    assert!((plain - saturated).abs() < 1.5 / 255.0, "V18: {plain} vs {saturated}");
+    let (plain, saturated) = (point_x(Process::V17, 0.0), point_x(Process::V17, 100.0));
+    assert!((plain - saturated).abs() > 1.5 / 255.0, "V17 samples the output: {plain} vs {saturated}");
+}

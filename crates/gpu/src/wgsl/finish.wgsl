@@ -127,6 +127,85 @@ fn light_ops(d: vec3<f32>) -> vec3<f32> {
     return mul3(PRO_TO_2020, p);
 }
 
+// A table of process V18's curve stage (`Lut1::eval`) at offset `o` in `aux`.
+fn stage_lut(o: u32, x: f32) -> f32 {
+    let f = clamp(x, 0.0, 1.0) * f32(CURVE_N - 1u);
+    let i = min(u32(f), CURVE_N - 2u);
+    let t = f - f32(i);
+    return aux[o + i] + (aux[o + i + 1u] - aux[o + i]) * t;
+}
+
+// `curve_stage::hue_preserving`: the table at `o` on the largest and smallest channel of `e`, the middle one keeping
+// its place between them in linear light (`pc`). Linear, in [0, 1].
+fn stage_hue_preserving(o: u32, e: vec3<f32>, pc: vec3<f32>, hi: u32, lo: u32) -> vec3<f32> {
+    let la = srgb_linear(stage_lut(o, e[hi]));
+    let lb = srgb_linear(stage_lut(o, e[lo]));
+    let pa = pc[hi];
+    let pb = pc[lo];
+    var out = vec3<f32>(0.0);
+    for (var k = 0u; k < 3u; k++) {
+        var t = 1.0;
+        if (pa > pb) {
+            t = (pc[k] - pb) / (pa - pb);
+        }
+        out[k] = clamp(lb + (la - lb) * t, 0.0, 1.0);
+    }
+    return out;
+}
+
+// `CurveStage::apply`: the base table on the largest and smallest channel of sRGB-encoded linear ProPhoto, the
+// middle one keeping its place between them in linear light, then the red, green and blue curves per channel. Above white
+// and below black each channel keeps slope 1.
+fn curve_stage(d: vec3<f32>) -> vec3<f32> {
+    let p = mul3(PRO_FROM_2020, d);
+    var pc = clamp(p, vec3<f32>(0.0), vec3<f32>(1.0));
+    var e = vec3<f32>(srgb_exact(pc.x), srgb_exact(pc.y), srgb_exact(pc.z));
+    var hi = 0u;
+    var lo = 0u;
+    for (var k = 1u; k < 3u; k++) {
+        if (e[k] > e[hi]) {
+            hi = k;
+        }
+        if (e[k] < e[lo]) {
+            lo = k;
+        }
+    }
+    let off = pu(F_STAGE_OFF);
+    let base = stage_hue_preserving(off + 3u * CURVE_N, e, pc, hi, lo);
+    var curved = vec3<f32>(0.0);
+    for (var k = 0u; k < 3u; k++) {
+        curved[k] = stage_lut(off + k * CURVE_N, srgb_exact(base[k]));
+    }
+    var q = vec3<f32>(0.0);
+    for (var k = 0u; k < 3u; k++) {
+        q[k] = srgb_linear(clamp(curved[k], 0.0, 1.0));
+    }
+    let rs = pf(F_STAGE_REFINE);
+    if (rs < 1.0) {
+        // the saturation back towards the input's after Whites, at the curves' luminance
+        var reference = e;
+        if (pu(F_STAGE_WHITES) != 0u) {
+            let w = stage_hue_preserving(off + 4u * CURVE_N, e, pc, hi, lo);
+            reference = vec3<f32>(srgb_exact(w.x), srgb_exact(w.y), srgb_exact(w.z));
+        }
+        let rr = refine_saturation(reference, curved, rs);
+        var r = vec3<f32>(0.0);
+        for (var k = 0u; k < 3u; k++) {
+            r[k] = srgb_linear(clamp(rr[k], 0.0, 1.0));
+        }
+        let yq = dot(q, PRO_Y);
+        let yr = dot(r, PRO_Y);
+        q = r;
+        if (yr > 1e-6) {
+            q = r * (yq / yr);
+        }
+    }
+    for (var k = 0u; k < 3u; k++) {
+        q[k] += max(p[k] - 1.0, 0.0) + min(p[k], 0.0);
+    }
+    return mul3(PRO_TO_2020, q);
+}
+
 // `proraw::tone_rgb`: the table at `o` on linear ProPhoto `p`, hue-preserving (the largest and
 // smallest channel go through it, the middle one keeps its relative position between them).
 fn tone_rgb_at(o: u32, p: vec3<f32>) -> vec3<f32> {
@@ -809,6 +888,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // --- process V4: calibrated Contrast, Blacks
     if (pu(F_LIGHT_OPS) != 0u) {
         d = light_ops(d);
+    }
+
+    // --- process V18: Whites and the tone curves
+    if (pu(F_STAGE) != 0u) {
+        d = curve_stage(d);
     }
 
     // --- colour
