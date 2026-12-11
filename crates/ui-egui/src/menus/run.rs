@@ -226,7 +226,7 @@ fn vectorscope_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
     Ok(scope_result(app, crate::state::Scope::Vectorscope, set))
 }
 
-/// `view.waveform {show?, color?, graticule?, clipping?, gain?: 0.25 | 0.5 | 1 | 2 | 4}`: shows or hides the waveform
+/// `view.waveform {show?, channels?: "luma" | "rgb" | "red" | "green" | "blue", color?, graticule?, clipping?, gain?: 0.25 | 0.5 | 1 | 2 | 4}`: shows or hides the waveform
 /// under the histogram and sets how it draws, as `view.vectorscope` does: with no params it toggles, a setting alone
 /// leaves it on or off as it is, and a bad value changes nothing. It and the vectorscope can be on together.
 fn waveform_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
@@ -238,6 +238,10 @@ fn waveform_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String>
             *field = on;
             changed = true;
         }
+    }
+    if let Some(c) = p.get("channels").filter(|v| !v.is_null()) {
+        set.channels = serde_json::from_value(c.clone()).map_err(|_| format!("{COMMAND}: `channels` must be luma, rgb, red, green or blue"))?;
+        changed = true;
     }
     if let Some(g) = p.get("gain").filter(|v| !v.is_null()) {
         set.gain = g
