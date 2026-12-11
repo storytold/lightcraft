@@ -1825,7 +1825,7 @@ fn edit_in_starts_only_the_editor_set_in_settings() {
     h.app.ui.settings.external_editor = "DxO PhotoLab".into();
     let refused = |r: &serde_json::Value| r["ok"] == false && r.to_string().contains("Settings ▸ External Editing");
 
-    for other in [json!("/bin/sh"), json!("cmd.exe"), json!(""), json!(42)] {
+    for other in [json!("/bin/sh"), json!("cmd.exe"), json!(42)] {
         let r = h.request("engine.execute", json!({"command": "photo.openOriginalInExternal", "params": {"ids": [a.0], "app": other}}), T);
         assert!(refused(&r), "{other}: {r}");
     }
@@ -1840,7 +1840,8 @@ fn edit_in_starts_only_the_editor_set_in_settings() {
 
     // the configured editor and PhotoCraft may still be named, however spelled: what starts is
     // the editor as Settings and the app name it
-    for (name, starts) in [("DxO PhotoLab", "DxO PhotoLab"), (" DxO PhotoLab ", "DxO PhotoLab"), (" photocraft", "PhotoCraft")] {
+    // an empty one names none, so it is the one Settings has
+    for (name, starts) in [("DxO PhotoLab", "DxO PhotoLab"), (" DxO PhotoLab ", "DxO PhotoLab"), (" photocraft", "PhotoCraft"), ("", "DxO PhotoLab"), (" ", "DxO PhotoLab")] {
         exec(&mut h, "photo.openOriginalInExternal", json!({"ids": [a.0], "app": name}));
         assert_eq!(batches.lock().unwrap().last().map(|b| b.1.as_str()), Some(starts), "{name:?}");
     }

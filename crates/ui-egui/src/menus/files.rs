@@ -199,11 +199,12 @@ fn photocraft(settings: &crate::state::AppSettings) -> String {
 /// The editor an Edit In command starts: the one set in Settings ▸ External Editing
 /// (`configured`). `p`'s `app` may name it again, or PhotoCraft (by name or where Settings has it),
 /// which then is the PhotoCraft Settings names; never another program: a control or MCP client
-/// must not choose what runs (#2551).
+/// must not choose what runs (#2551). An empty `app` names no editor, so it is the one set there.
 fn requested_editor(p: &Value, configured: String, settings: &crate::state::AppSettings) -> Result<String, String> {
     let photocraft = photocraft(settings);
     match p.get("app") {
         None | Some(Value::Null) => Ok(configured),
+        Some(Value::String(a)) if a.trim().is_empty() => Ok(configured),
         Some(Value::String(a)) if a.trim() == configured.trim() => Ok(configured),
         Some(Value::String(a)) if a.trim().eq_ignore_ascii_case(crate::state::PHOTOCRAFT) || a.trim() == photocraft => Ok(photocraft),
         Some(_) => Err("Edit In opens only the editor set in Settings ▸ External Editing, or PhotoCraft: choose another one there".into()),
