@@ -167,6 +167,37 @@ mod tests {
         assert!(binary as f64 > 0.99 * px.len() as f64, "{binary} of {}", px.len());
     }
 
+    /// Alt-drag on a Color Mixer slider on a profiled display: the band's range is classified from sRGB
+    /// values (its weights follow the mixer's hue bands), so, like the clipping views, it is drawn in
+    /// sRGB and converted for the display, not classified from the display's own primaries.
+    #[test]
+    fn a_colour_mixer_range_is_drawn_in_srgb_then_converted_for_the_display() {
+        use lightcraft_pipeline::Overlay;
+        // halfway between the Orange and Yellow bands (sRGB hue 45°), where the weights change fastest
+        // with hue, so reading the colour in the wrong primaries shows
+        let (w, h) = (24usize, 16usize);
+        let data = vec![[255, 191, 0, 255]; w * h];
+        let png =
+            lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&Rgba8 { width: w, height: h, data }), &Default::default()).unwrap();
+        let dir = std::env::temp_dir().join(format!("lc-mixer-display-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("amber.png");
+        std::fs::write(&path, png).unwrap();
+        let mut session = crate::Session::new().with_fs();
+        session.execute("library.import", &serde_json::json!({"paths": [path.to_string_lossy()]})).unwrap();
+        let id = session.visible_cloned()[0];
+        let d = std::sync::Arc::new(p3());
+        let overlay = Overlay::MixerBand { band: 1, sat: false };
+        let mut srgb = session.loupe_job(id, 24, 16, true).unwrap().with_overlay(overlay).run().rendered.unwrap().image;
+        let shown = session.loupe_job(id, 24, 16, true).unwrap().with_display(Some(d.clone())).with_overlay(overlay).run().rendered.unwrap().image;
+        let at = srgb.data[w * 8 + 12];
+        assert!(at[2] > 40 && at[2] < 200, "the overlay ran: the amber is part in colour, part grey: {at:?}");
+        d.profile.from_srgb(&mut srgb).unwrap();
+        let (a, b) = (srgb.data[w * 8 + 12], shown.data[w * 8 + 12]);
+        assert!((0..3).all(|c| a[c].abs_diff(b[c]) <= 2), "classified in sRGB, then converted: {a:?} vs {b:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn load_reports_and_rejects() {
         let dir = std::env::temp_dir().join(format!("lightcraft-display-{}", std::process::id()));
