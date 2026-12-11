@@ -1818,9 +1818,17 @@ impl Session {
                 _ => self.catalog.query(&f, &self.sort),
             };
             if exact {
-                let tally = lightcraft_catalog::tally::FilterTally::from_matching(self.catalog.revision, &visible);
-                self.total = Some(SourceTotal { key: self.total_key(), tally, minute: clocked.then(|| clock_minute(&now).to_owned()) });
-                self.total_from_view += 1;
+                let key = self.total_key();
+                let minute = clocked.then(|| clock_minute(&now).to_owned());
+                // (a new sort of the same source lists the same photos: the tally kept for them still holds)
+                let kept = self.total.as_ref().is_some_and(|total| {
+                    total.key == key && total.tally.revision() == self.catalog.revision && total.minute == minute
+                });
+                if !kept {
+                    let tally = lightcraft_catalog::tally::FilterTally::from_matching(self.catalog.revision, &visible);
+                    self.total = Some(SourceTotal { key, tally, minute });
+                    self.total_from_view += 1;
+                }
             }
             // what the view shows now is what the next edit is followed from, and what it holds until it is
             // refreshed (taken before stacks are arranged, so a photo folded into a stack is held with it)

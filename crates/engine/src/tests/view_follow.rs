@@ -543,7 +543,7 @@ fn more_edits(s: &mut Session, dice: &mut Dice, ids: &mut Vec<PhotoId>, album: u
 #[test]
 fn the_total_followed_through_edits_is_the_count_of_every_photo() {
     let (mut s, mut ids, album, smart) = library(240);
-    let mut dice = Dice(41);
+    let mut dice = Dice::new(41);
     let sources = [
         json!({"kind": "all"}),
         json!({"kind": "picks"}),
@@ -671,6 +671,18 @@ fn a_view_just_built_for_the_source_gives_its_pass_as_the_total() {
         assert_eq!(s.total_counted, counted, "{source}: followed, not counted");
         assert_eq!(s.total_followed, followed + follows, "{source}");
     }
+}
+
+#[test]
+fn a_new_sort_of_the_same_source_keeps_the_tally_it_has() {
+    let (mut s, _, _, _) = library(600);
+    let _ = s.visible_cloned();
+    let whole = s.source_total();
+    let (counted, from_view) = (s.total_counted, s.total_from_view);
+    s.execute("library.sort", &json!({"key": "fileName", "ascending": false})).unwrap();
+    let _ = s.visible_cloned();
+    assert_eq!(s.source_total(), whole);
+    assert_eq!((s.total_counted, s.total_from_view), (counted, from_view), "the same photos, not tallied again");
 }
 
 /// Recently Added reaches over the library (its cut-off moves with the newest photo), so its total is never followed
