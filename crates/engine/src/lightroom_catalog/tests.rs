@@ -84,6 +84,89 @@ fn a_catalog_original_that_is_not_a_photo_file_is_not_imported() {
     assert!(warnings.contains("image 4: not imported"), "the virtual copy of the refused original goes with it: {warnings}");
 }
 
+/// `sample()` (or its master alone) plus a photo `id` whose original is refused, and the
+/// import's report.
+fn import_with_refused(with_copy: bool, id: i64) -> (crate::Session, Value) {
+    let mut data = sample();
+    if !with_copy {
+        data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+        data.members.retain(|m| number(m, "image") != 2);
+    }
+    let mut far = data.photos[data.photos.len() - 1].clone();
+    far.source_id = id;
+    far.uuid = format!("image-{id}");
+    far.path = "//server/share/far.ARW".into();
+    far.image = row(json!({"id_local": id, "fileFormat": "ARW"}));
+    far.original = Original::Refused("it is on another computer".into());
+    data.photos.push(far);
+    let mut s = crate::Session::new();
+    let r = apply(&mut s, data, false).unwrap_or_else(|e| panic!("with_copy {with_copy}, refused id {id}: {e:?}"));
+    (s, r)
+}
+
+/// The sample's master (rating 5) has its catalog record, its virtual copy (rating 2) has one when
+/// `with_copy`, and no record is the refused photo's.
+fn assert_only_the_sample_imported(s: &crate::Session, r: &Value, with_copy: bool) {
+    let mut mapped: Vec<_> = r["mapping"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
+    mapped.sort();
+    let kept: &[&str] = if with_copy { &["1", "2"] } else { &["1"] };
+    assert_eq!(mapped, kept, "the sample's master (and its copy) are imported: {r}");
+    assert_eq!(s.catalog.len(), kept.len(), "{r}");
+    let master = s.catalog.photos().find(|p| p.copy_of.is_none()).unwrap_or_else(|| panic!("no master record: {r}"));
+    assert!(matches!(&master.source, Source::File { path } if path == "/missing/test.ARW"), "{:?}", master.source);
+    assert_eq!(master.rating, 5, "the master's catalog data arrived");
+    let copies: Vec<_> = s.catalog.photos().filter(|p| p.copy_of == Some(master.id)).map(|p| (p.copy_name.clone(), p.rating)).collect();
+    let expected = if with_copy { vec![(Some("Mono".to_string()), 2)] } else { Vec::new() };
+    assert_eq!(copies, expected, "{r}");
+    assert!(
+        s.catalog.photos().all(|p| !matches!(&p.source, Source::File { path } if path.ends_with("far.ARW"))),
+        "the refused photo became a record"
+    );
+}
+
+/// A refused photo whose id reads as 0 (a malformed catalog) refuses only itself: `masterImage`
+/// is 0 for every master, so every master was skipped with it and got no catalog record.
+#[test]
+fn a_refused_photo_with_id_zero_refuses_only_itself() {
+    let (s, r) = import_with_refused(false, 0);
+    assert_only_the_sample_imported(&s, &r, false);
+    assert!(r["missing"].as_array().is_some_and(|m| m.contains(&json!("//server/share/far.ARW"))), "the refused photo is listed as missing: {r}");
+}
+
+/// The same with a virtual copy: its master was skipped, so the copy failed the import with
+/// "virtual copy 2: missing master".
+#[test]
+fn a_refused_photo_with_id_zero_leaves_other_virtual_copies_their_master() {
+    let (s, r) = import_with_refused(true, 0);
+    assert_only_the_sample_imported(&s, &r, true);
+}
+
+/// A virtual copy of a refused original has no original of its own, so it is refused with it,
+/// even when the catalog gives the copy a path of its own that isn't refused.
+#[test]
+fn a_virtual_copy_of_a_refused_original_is_refused_with_it() {
+    let mut data = sample();
+    let mut far = data.photos[1].clone();
+    far.source_id = 3;
+    far.uuid = "image-3".into();
+    far.path = "//server/share/far.ARW".into();
+    far.image = row(json!({"id_local": 3, "fileFormat": "ARW"}));
+    far.original = Original::Refused("it is on another computer".into());
+    let mut far_copy = far.clone();
+    far_copy.source_id = 4;
+    far_copy.uuid = "image-4".into();
+    far_copy.image = row(json!({"id_local": 4, "masterImage": 3, "copyName": "Far copy"}));
+    far_copy.path = "/missing/far-copy.ARW".into();
+    far_copy.original = Original::Local;
+    // the copy comes before its master, as a catalog's table order may have it
+    data.photos.insert(0, far_copy);
+    data.photos.push(far);
+    let mut s = crate::Session::new();
+    let r = apply(&mut s, data, false).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_only_the_sample_imported(&s, &r, true);
+    assert!(s.catalog.photos().all(|p| p.copy_name.as_deref() != Some("Far copy")), "the refused original's copy became a record: {r}");
+}
+
 #[test]
 fn offline_local_master_and_copy_join_library_with_one_undo_step() {
     let mut s = crate::Session::new();
@@ -217,7 +300,9 @@ fn a_content_duplicate_of_a_trashed_photo_or_virtual_copy_is_a_new_live_photo() 
                     meta: lightcraft_catalog::Meta { camera: "Same Camera".into(), ..Default::default() },
                     captured: None,
                     orientation: None,
+                    stated_orientation: None,
                     sidecar: None,
+                    proraw_local_tone: false,
                 })),
             }],
             ..Default::default()
@@ -302,6 +387,52 @@ fn a_content_duplicate_raw_starts_from_its_camera_defaults() {
     assert_eq!(*new.develop, new.camera_defaults(), "{r}");
     assert_eq!((new.develop.wb.temp, new.develop.wb.tint), (5200.0, 4.0), "the file's as-shot white balance");
     assert!(new.develop.optics.lens_profile, "the file's embedded lens corrections are on");
+}
+/// A content duplicate takes whether its raw carries a gain table map from its own file's probe, not
+/// from the photo with the same bytes, which may have been imported before the flag was recorded: its
+/// defaults then turn the camera local tone mapping on.
+#[test]
+fn a_content_duplicate_takes_the_gain_table_map_from_its_own_file() {
+    let mut s = crate::Session::new();
+    let other = library_photo(&mut s, "/elsewhere/a.DNG", |p| {
+        p.format = "DNG".into();
+        p.kind = lightcraft_catalog::MediaKind::Raw;
+        p.as_shot_wb = Some((5200.0, 4.0));
+        // stored before the flag existed
+        p.proraw_local_tone = false;
+    });
+    let mut data = sample();
+    data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    data.photos[0].settings.clear();
+    let files = crate::import::ImportReport {
+        duplicates: vec![crate::import::Duplicate {
+            path: "/missing/test.ARW".into(),
+            existing: Some(other.0),
+            reason: "content",
+            existing_deleted: false,
+            file: Some(Box::new(crate::import::FileFacts { proraw_local_tone: true, ..Default::default() })),
+        }],
+        ..Default::default()
+    };
+    let undo0 = s.undo.len();
+    let r = apply_prepared(
+        &mut s,
+        data,
+        ApplyPrepared {
+            update_existing: false,
+            files,
+            index: &mut ImportIndex::default(),
+            archive_path: None,
+            missing_sources: &HashSet::new(),
+            undo0,
+        },
+    )
+    .unwrap()
+    .report;
+    let new = s.catalog.photo(PhotoId(r["mapping"]["1"].as_u64().unwrap())).unwrap();
+    assert!(new.proraw_local_tone, "{r}");
+    assert!(new.develop.profile.camera_local_tone, "the new record's defaults: {r}");
+    assert!(!s.catalog.photo(other).unwrap().proraw_local_tone, "the other photo is left as it was");
 }
 /// A content duplicate keeps the metadata its file carries (copyright, rights, creator) and the
 /// capture time its file gives it, as a file import of it would, when the catalog doesn't restate
@@ -924,6 +1055,23 @@ fn catalog_crops_without_has_crop_are_imported() {
         mapped_settings("s = { CropAngle = -1.5 }", crate::crs::Target::RawAbsolute, 1.5, Orientation::Normal, 1.5, Orientation::Normal).unwrap();
     assert_eq!(partial["crop"]["geometry"]["angle"], 1.5);
     assert!(!unknown.iter().any(|k| k.starts_with("CropAngle")), "{unknown:?}");
+    // a catalog that says the photo is uncropped (full frame, angle zero) clears an existing crop
+    let (partial, unknown) = mapped_settings(
+        "s = { CropLeft = 0, CropTop = 0, CropRight = 1, CropBottom = 1, CropAngle = 0 }",
+        crate::crs::Target::RawAbsolute,
+        1.5,
+        Orientation::Normal,
+        1.5,
+        Orientation::Normal,
+    )
+    .unwrap();
+    let crop = &partial["crop"]["geometry"];
+    assert_eq!(
+        (&crop["rect"]["x0"], &crop["rect"]["y0"], &crop["rect"]["x1"], &crop["rect"]["y1"]),
+        (&0.0.into(), &0.0.into(), &1.0.into(), &1.0.into())
+    );
+    assert_eq!(crop["angle"], 0.0);
+    assert!(!unknown.iter().any(|k| k.starts_with("Crop")), "{unknown:?}");
     // no crop fields: the crop stays untouched
     let (partial, _) =
         mapped_settings("s = { Exposure2012 = 0.5 }", crate::crs::Target::RawAbsolute, 1.5, Orientation::Normal, 1.5, Orientation::Normal).unwrap();
@@ -1047,6 +1195,20 @@ fn inverted_radial_mask_keeps_its_inversion_on_import() {
     assert!(c["invert"].as_bool().unwrap_or(false) || shape["invert"].as_bool().unwrap_or(false), "{c}");
 }
 
+#[test]
+fn inverted_radial_with_flipped_false_is_inverted_once_on_import() {
+    // #3592: Lightroom Classic 15.6 stores an inverted radial as `Inverted = true` with
+    // `Flipped = false`. The catalog's `Inverted` is the component's inversion (#3862), and reading
+    // `Flipped = false` as "outside" as well would cancel it out
+    let s = r#"s = { MaskGroupBasedCorrections = { { What = "Correction", CorrectionAmount = 1, LocalExposure2012 = 0.1, CorrectionMasks = {
+        { What = "Mask/CircularGradient", Left = 0.3, Right = 0.7, Top = 0.3, Bottom = 0.7, Feather = 38, Midpoint = 50, Roundness = 0, Version = 2, Flipped = false, Inverted = true } } } } }"#;
+    let (partial, _) = mapped_settings(s, crate::crs::Target::RawAbsolute, 1.5, Orientation::Normal, 1.5, Orientation::Normal).unwrap();
+    let c = &partial["masks"][0]["components"][0];
+    assert_eq!(c["shape"]["kind"], "radial", "{c}");
+    // the effect lands outside the ellipse: only the component is inverted, the radial is not
+    assert_eq!((c["invert"].as_bool(), c["shape"]["invert"].as_bool()), (Some(true), Some(false)), "{c}");
+}
+
 /// The `crs` corners and angle Lightroom would store for LightCraft crop `g` on a stored image
 /// of aspect `w` (height 1) shown with orientation `o`.
 fn lightroom_crop(g: CropGeometry, o: Orientation, w: f64) -> String {
@@ -1121,6 +1283,188 @@ fn imported_crops_use_the_catalog_orientation() {
     let g = s.catalog.photos().next().unwrap().develop.crop.geometry;
     let r = [g.rect.x0, g.rect.y0, g.rect.x1, g.rect.y1].map(|v| (v * 1e9).round() / 1e9);
     assert_eq!(r, [0.1, 0.1, 0.8, 0.6]);
+}
+
+/// Regions read as drawn on the photo as stored (the library's region-frame setting) turn by the catalog's orientation
+/// when the packet states none: a half turn (`CD`) puts the box where the upright photo has the face. With detection
+/// they stay as written.
+#[test]
+fn stored_frame_regions_turn_by_the_catalog_orientation_when_the_packet_has_none() {
+    let packet = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/" xmlns:stArea="http://ns.adobe.com/xmp/sType/Area#">
+<mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:RegionList><rdf:Bag><rdf:li rdf:parseType="Resource" mwg-rs:Name="Hannah" mwg-rs:Type="Face">
+<mwg-rs:Area rdf:parseType="Resource" stArea:x="0.25" stArea:y="0.4" stArea:w="0.1" stArea:h="0.15" stArea:unit="normalized"/>
+</rdf:li></rdf:Bag></mwg-rs:RegionList></mwg-rs:Regions>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    let rect_after = |frame| {
+        let mut data = sample();
+        data.photos.truncate(1);
+        data.photos[0].image.remove("masterImage");
+        data.photos[0].image.insert("orientation".into(), json!("CD"));
+        data.photos[0].xmp = packet.into();
+        let mut s = crate::Session::new();
+        s.xmp.region_frame = frame;
+        apply(&mut s, data, false).unwrap();
+        let regions = &s.catalog.photos().next().unwrap().meta.regions;
+        assert_eq!(regions.len(), 1);
+        let r = regions[0].rect;
+        [r.x0, r.y0, r.x1, r.y1]
+    };
+    let close = |got: [f64; 4], want: [f64; 4]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9);
+    let detect = rect_after(lightcraft_meta::RegionFrame::Detect);
+    assert!(close(detect, [0.2, 0.325, 0.3, 0.475]), "as written: {detect:?}");
+    let stored = rect_after(lightcraft_meta::RegionFrame::Stored);
+    assert!(close(stored, [0.7, 0.525, 0.8, 0.675]), "turned a half turn: {stored:?}");
+}
+
+/// Under the stored frame the catalog's orientation turns the boxes even when the packet states another one in
+/// `tiff:Orientation`: a half turn in the catalog (`CD`) with a packet saying normal turns them, and a normal photo
+/// (`AB`) with a packet saying a half turn leaves them as written, as a file import ignores an orientation only the XMP
+/// states.
+#[test]
+fn stored_frame_regions_turn_by_the_catalog_orientation_not_the_packets() {
+    let packet = |tiff_orientation: u8| {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:tiff="http://ns.adobe.com/tiff/1.0/" tiff:Orientation="{tiff_orientation}" xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/" xmlns:stArea="http://ns.adobe.com/xmp/sType/Area#">
+<mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:RegionList><rdf:Bag><rdf:li rdf:parseType="Resource" mwg-rs:Name="Hannah" mwg-rs:Type="Face">
+<mwg-rs:Area rdf:parseType="Resource" stArea:x="0.25" stArea:y="0.4" stArea:w="0.1" stArea:h="0.15" stArea:unit="normalized"/>
+</rdf:li></rdf:Bag></mwg-rs:RegionList></mwg-rs:Regions>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#
+        )
+    };
+    let rect_after = |catalog: &str, tiff_orientation: u8| {
+        let mut data = sample();
+        data.photos.truncate(1);
+        data.photos[0].image.remove("masterImage");
+        data.photos[0].image.insert("orientation".into(), json!(catalog));
+        data.photos[0].xmp = packet(tiff_orientation);
+        let mut s = crate::Session::new();
+        s.xmp.region_frame = lightcraft_meta::RegionFrame::Stored;
+        apply(&mut s, data, false).unwrap();
+        let regions = &s.catalog.photos().next().unwrap().meta.regions;
+        assert_eq!(regions.len(), 1);
+        regions[0].rect
+    };
+    let written = lightcraft_meta::Rect { x0: 0.2, y0: 0.325, x1: 0.3, y1: 0.475 };
+    let near =
+        |a: lightcraft_meta::Rect, b: lightcraft_meta::Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 1e-9);
+    let half_turned = rect_after("CD", 1);
+    assert!(near(half_turned, Orientation::Rotate180.map_norm_rect(written)), "the catalog's half turn: {half_turned:?}");
+    let upright = rect_after("AB", 3);
+    assert!(near(upright, written), "the catalog's normal photo, the packet's half turn ignored: {upright:?}");
+}
+
+/// A photo the catalog gives only a size for (its file is offline) is read as drawn on the stored photo exactly as the
+/// same photo already in the library, at its shown (upright) size, is: its `fileWidth` × `fileHeight` are the stored
+/// shape, not the upright one, so a quarter-turned photo's boxes turn in both cases (issue #4935).
+#[test]
+fn stored_frame_regions_of_an_offline_photo_turn_as_those_of_a_photo_in_the_library() {
+    let packet = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/" xmlns:stArea="http://ns.adobe.com/xmp/sType/Area#" xmlns:stDim="http://ns.adobe.com/xap/1.0/sType/Dimensions#">
+<mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:AppliedToDimensions rdf:parseType="Resource" stDim:w="20" stDim:h="10" stDim:unit="pixel"/><mwg-rs:RegionList><rdf:Bag><rdf:li rdf:parseType="Resource" mwg-rs:Name="Hannah" mwg-rs:Type="Face">
+<mwg-rs:Area rdf:parseType="Resource" stArea:x="0.25" stArea:y="0.4" stArea:w="0.1" stArea:h="0.15" stArea:unit="normalized"/>
+</rdf:li></rdf:Bag></mwg-rs:RegionList></mwg-rs:Regions>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    let rect_after = |shown_in_library: bool| {
+        let mut data = sample();
+        data.photos.truncate(1);
+        data.photos[0].image.remove("masterImage");
+        data.photos[0].image.insert("orientation".into(), json!("DA"));
+        data.photos[0].image.insert("fileWidth".into(), json!(20));
+        data.photos[0].image.insert("fileHeight".into(), json!(10));
+        data.photos[0].xmp = packet.into();
+        let mut s = crate::Session::new();
+        s.xmp.region_frame = lightcraft_meta::RegionFrame::Stored;
+        if shown_in_library {
+            let id = s.catalog.alloc_photo_id();
+            let shown = Photo::new(id, Source::File { path: "/missing/test.ARW".into() }, "test.ARW", "ARW", 10, 20, "before");
+            s.commit("Browse folder", Op::AddPhoto { photo: Box::new(shown) }).unwrap();
+        }
+        apply(&mut s, data, true).unwrap();
+        let regions = &s.catalog.photos().next().unwrap().meta.regions;
+        assert_eq!(regions.len(), 1);
+        let r = regions[0].rect;
+        [r.x0, r.y0, r.x1, r.y1]
+    };
+    let close = |a: [f64; 4], b: [f64; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9);
+    let offline = rect_after(false);
+    let in_library = rect_after(true);
+    assert!(close(offline, in_library), "offline {offline:?}, in the library {in_library:?}");
+    assert!(!close(offline, [0.2, 0.325, 0.3, 0.475]), "the boxes were turned: {offline:?}");
+}
+
+/// An offline photo imported again keeps its stored-frame boxes turned: the record the first import left still has the
+/// file's size as stored, which the second read must not take for an upright one (issue #4935).
+#[test]
+fn stored_frame_regions_of_an_offline_photo_turn_again_on_reimport() {
+    let packet = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/" xmlns:stArea="http://ns.adobe.com/xmp/sType/Area#" xmlns:stDim="http://ns.adobe.com/xap/1.0/sType/Dimensions#">
+<mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:AppliedToDimensions rdf:parseType="Resource" stDim:w="20" stDim:h="10" stDim:unit="pixel"/><mwg-rs:RegionList><rdf:Bag><rdf:li rdf:parseType="Resource" mwg-rs:Name="Hannah" mwg-rs:Type="Face">
+<mwg-rs:Area rdf:parseType="Resource" stArea:x="0.25" stArea:y="0.4" stArea:w="0.1" stArea:h="0.15" stArea:unit="normalized"/>
+</rdf:li></rdf:Bag></mwg-rs:RegionList></mwg-rs:Regions>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    let data = || {
+        let mut data = sample();
+        data.photos.truncate(1);
+        data.photos[0].image.remove("masterImage");
+        data.photos[0].image.insert("orientation".into(), json!("DA"));
+        data.photos[0].image.insert("fileWidth".into(), json!(20));
+        data.photos[0].image.insert("fileHeight".into(), json!(10));
+        data.photos[0].xmp = packet.into();
+        data
+    };
+    let mut s = crate::Session::new();
+    s.xmp.region_frame = lightcraft_meta::RegionFrame::Stored;
+    let rect = |s: &crate::Session| {
+        let regions = &s.catalog.photos().next().unwrap().meta.regions;
+        assert_eq!(regions.len(), 1);
+        let r = regions[0].rect;
+        [r.x0, r.y0, r.x1, r.y1]
+    };
+    apply(&mut s, data(), true).unwrap();
+    let first = rect(&s);
+    apply(&mut s, data(), true).unwrap();
+    let again = rect(&s);
+    assert!(first.iter().zip(again).all(|(a, b)| (a - b).abs() < 1e-9), "first {first:?}, reimport {again:?}");
+}
+
+/// Reading the boxes as drawn on the stored photo does not change the masks an offline photo gets: the radial is fitted
+/// to the same size by the mask step and by the merge (issue #4935).
+#[test]
+fn stored_frame_does_not_reshape_the_masks_of_an_offline_photo() {
+    let packet = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/" xmlns:stArea="http://ns.adobe.com/xmp/sType/Area#" xmlns:stDim="http://ns.adobe.com/xap/1.0/sType/Dimensions#">
+<mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:AppliedToDimensions rdf:parseType="Resource" stDim:w="20" stDim:h="10" stDim:unit="pixel"/><mwg-rs:RegionList><rdf:Bag><rdf:li rdf:parseType="Resource" mwg-rs:Name="Hannah" mwg-rs:Type="Face">
+<mwg-rs:Area rdf:parseType="Resource" stArea:x="0.25" stArea:y="0.4" stArea:w="0.1" stArea:h="0.15" stArea:unit="normalized"/>
+</rdf:li></rdf:Bag></mwg-rs:RegionList></mwg-rs:Regions>
+ <crs:MaskGroupBasedCorrections><rdf:Seq>
+  <rdf:li><rdf:Description crs:What="Correction" crs:CorrectionAmount="1" crs:LocalExposure2012="-0.25">
+   <crs:CorrectionMasks><rdf:Seq>
+    <rdf:li crs:What="Mask/CircularGradient" crs:Left="0.3" crs:Right="0.5" crs:Top="0.3" crs:Bottom="0.6" crs:Flipped="true" crs:Version="2"/>
+   </rdf:Seq></crs:CorrectionMasks>
+  </rdf:Description></rdf:li>
+ </rdf:Seq></crs:MaskGroupBasedCorrections>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    let radii_after = |frame: lightcraft_meta::RegionFrame| {
+        let mut data = sample();
+        data.photos.truncate(1);
+        data.photos[0].image.remove("masterImage");
+        data.photos[0].image.insert("orientation".into(), json!("DA"));
+        data.photos[0].image.insert("fileWidth".into(), json!(20));
+        data.photos[0].image.insert("fileHeight".into(), json!(10));
+        data.photos[0].settings = String::new();
+        data.photos[0].xmp = packet.into();
+        let mut s = crate::Session::new();
+        s.xmp.region_frame = frame;
+        apply(&mut s, data, false).unwrap();
+        let p = s.catalog.photos().next().unwrap();
+        let radial = serde_json::to_value(&p.develop.masks).unwrap()[0]["components"][0]["shape"].clone();
+        [&radial["rx"], &radial["ry"]].map(|v| (v.as_f64().unwrap() * 1e9).round() / 1e9)
+    };
+    let detect = radii_after(lightcraft_meta::RegionFrame::Detect);
+    let stored = radii_after(lightcraft_meta::RegionFrame::Stored);
+    assert_eq!(stored, detect, "the radial keeps its shape under the stored frame");
 }
 
 /// Masks only the catalog's XMP has (the develop row has none to replace them) are on the stored
@@ -1209,8 +1553,8 @@ fn deferred_auto_tone_sentinels_never_become_real_slider_values() {
     let mut data = sample();
     data.photos.truncate(1);
     data.photos[0].image.remove("masterImage");
-    data.photos[0].settings = "s = { AutoTone = true, Exposure2012 = -999999, Contrast2012 = -999999, Shadows2012 = 65, Temperature = 6150 }".into();
-    data.photos[0].xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="-999999" crs:Contrast2012="-999999" crs:Blacks2012="-22"/></rdf:RDF></x:xmpmeta>"#.into();
+    data.photos[0].settings = "s = { AutoTone = true, Exposure2012 = -999999, Contrast2012 = -999999, Shadows2012 = 65, Temperature = 6150, PostCropVignetteStyle = 2, PerspectiveUpright = 1 }".into();
+    data.photos[0].xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="-999999" crs:Contrast2012="-999999" crs:PostCropVignetteStyle="-999999" crs:PerspectiveUpright="-999999" crs:Blacks2012="-22"/></rdf:RDF></x:xmpmeta>"#.into();
     let mut s = crate::Session::new();
     let report = apply(&mut s, data, false).unwrap();
     let p = s.catalog.photos().next().unwrap();
@@ -1218,6 +1562,9 @@ fn deferred_auto_tone_sentinels_never_become_real_slider_values() {
     assert_eq!(p.develop.light.contrast, 0.0);
     assert_eq!(p.develop.light.shadows, 65.0);
     assert_eq!(p.develop.light.blacks, -22.0);
+    assert_eq!(p.develop.vignette.style, lightcraft_develop::VignetteStyle::ColorPriority);
+    // code 1 is Auto in every Lightroom numbering: any mode but Off shows the deferred XMP value did not replace it
+    assert_eq!(p.develop.geometry.upright, lightcraft_develop::Upright::Auto);
     assert!(report["unmapped"]["2"].as_array().unwrap().iter().any(|v| v.as_str().is_some_and(|v| v.contains("Deferred"))));
     let (partial, _) = mapped_settings(
         "s = { Exposure2012 = -5, Contrast2012 = -100 }",
@@ -1477,6 +1824,172 @@ fn two_catalogs_at_the_same_path_keep_their_own_albums() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A catalog whose original `Photos/test.ARW` is on disk below `photos`, with the collection “Keepers” holding it and,
+/// when given, the catalog's own id; written to `path`.
+fn catalog_with_original(path: &Path, photos: &Path, catalog_id: Option<&str>) {
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    let mut tables = one_row(photo_tables((photos.to_str().unwrap(), "")));
+    tables.push((
+        "AgLibraryCollection",
+        "id_local INTEGER PRIMARY KEY, creationId, name, parent, systemOnly",
+        vec![vec![N, T("com.adobe.ag.library.collection".into()), T("Keepers".into()), N, I(0)]],
+    ));
+    tables.push(("AgLibraryCollectionImage", "id_local INTEGER PRIMARY KEY, collection, image", vec![vec![N, I(1), I(1)]]));
+    if let Some(id) = catalog_id {
+        tables.push((
+            "Adobe_variablesTable",
+            "id_local INTEGER PRIMARY KEY, id_global, name, type, value",
+            vec![vec![N, T("v1".into()), T("Adobe_storeProviderID".into()), N, T(id.into())]],
+        ));
+    }
+    std::fs::create_dir_all(photos.join("Photos")).unwrap();
+    std::fs::write(photos.join("Photos/test.ARW"), photos.to_string_lossy().as_bytes()).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, native_catalog_rows(&tables, None)).unwrap();
+}
+
+/// What a library holds, to compare before and after an import: each photo's id, file, rating and flag, and each
+/// album's id, name and photos.
+fn library_state(s: &crate::Session) -> (Vec<(u64, String, u8, Flag)>, Vec<(u64, String, Vec<PhotoId>)>) {
+    let mut photos: Vec<_> = s.catalog.photos().map(|p| (p.id.0, source_path(p).unwrap_or_default().to_string(), p.rating, p.flag)).collect();
+    photos.sort_by_key(|p| p.0);
+    let mut albums: Vec<_> = s.catalog.albums().map(|a| (a.id.0, a.name.clone(), a.photos.clone())).collect();
+    albums.sort_by_key(|a| a.0);
+    (photos, albums)
+}
+
+/// An import that fails after it has added the catalog's originals takes them back: the library, its undo history,
+/// its file on disk and the import index are as they were, and the error still says why. The failure here is the
+/// collections' (a catalog without an id at a path an earlier catalog with one had); the originals are added before.
+#[test]
+fn a_failed_import_takes_back_the_originals_it_added() {
+    let root = std::env::temp_dir().join(format!("lightcraft-lrcat-failed-import-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let catalog = root.join("Lightroom").join("Cat.lrcat");
+    let lib = root.join("Library");
+    let mut s = crate::Session::new();
+    s.media.file_probe = Some(Arc::new(|_| Ok(crate::media::ProbeInfo { format: "ARW".into(), width: 20, height: 10, ..Default::default() })));
+    s.open_library(&lib, false).unwrap();
+    catalog_with_original(&catalog, &root.join("first"), Some("968AF29B-EEE2-481E-8AF9-55DD82965F49"));
+    s.execute("library.importLightroom", &json!({"path": catalog})).unwrap();
+    let before = library_state(&s);
+    assert_eq!((before.0.len(), before.1.len()), (1, 1), "{before:?}");
+    assert_eq!(s.undo.len(), 1, "an import that succeeds is one undo step, its originals' records with the rest");
+    let index = std::fs::read(lib.join("Interop/lightroom-index.json")).unwrap();
+    // the same path, now a catalog without an id whose original isn't in the library yet
+    catalog_with_original(&catalog, &root.join("second"), None);
+    let err = s.execute("library.importLightroom", &json!({"path": catalog})).unwrap_err().to_string();
+    assert!(err.contains("no stable identity"), "{err}");
+    assert_eq!(library_state(&s), before, "the original the import added is taken back");
+    assert_eq!(s.undo.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(), ["Import Lightroom Catalog"], "only the first import's step");
+    assert!(s.redo.is_empty());
+    assert_eq!(std::fs::read(lib.join("Interop/lightroom-index.json")).unwrap(), index);
+    assert!(root.join("second/Photos/test.ARW").is_file(), "the original stays where it was");
+    // and so is the library on disk (its log: closing would write a snapshot of the library in memory)
+    drop(s);
+    // (the log is JSON, which writes the `\` of a Windows path as `\\`)
+    let log = std::fs::read_to_string(lib.join(lightcraft_catalog::journal::LOG)).unwrap().replace("\\\\", "/");
+    assert!(log.contains("first/Photos/test.ARW"), "the log holds the first import");
+    // neither the records nor their removal: a write cut short can't keep one without the other
+    assert!(!log.contains("second/Photos/test.ARW"), "the failed import reached the log");
+    let mut reopened = crate::Session::new();
+    reopened.open_library(&lib, false).unwrap();
+    assert_eq!(library_state(&reopened), before);
+    reopened.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A catalog without an id of the files `names` below `photos/Photos/` (each written there), with the collection
+/// "Keepers" holding the first; written to `path`.
+fn catalog_with_files(path: &Path, photos: &Path, names: &[&str]) {
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    let rows = |row: fn(i64, &str) -> Vec<SqlValue>| names.iter().zip(1..).map(|(&name, i)| row(i, name)).collect();
+    let tables: Vec<(&str, &str, Vec<Vec<SqlValue>>)> = vec![
+        (
+            "AgLibraryRootFolder",
+            "id_local INTEGER PRIMARY KEY, absolutePath, name, relativePathFromCatalog",
+            vec![vec![N, T(photos.to_str().unwrap().into()), T("Photos".into()), T(String::new())]],
+        ),
+        ("AgLibraryFolder", "id_local INTEGER PRIMARY KEY, rootFolder, pathFromRoot", vec![vec![N, I(1), T("Photos/".into())]]),
+        ("AgLibraryFile", "id_local INTEGER PRIMARY KEY, folder, idx_filename", rows(|_, name| vec![N, I(1), T(name.into())])),
+        (
+            "Adobe_images",
+            "id_local INTEGER PRIMARY KEY, id_global, rootFile, fileFormat, fileWidth, fileHeight, rating, pick, captureTime",
+            rows(|i, name| vec![N, T(format!("image-{name}")), I(i), T("ARW".into()), I(20), I(10), I(4), I(1), T("2001-02-03T04:05:06".into())]),
+        ),
+        (
+            "AgLibraryCollection",
+            "id_local INTEGER PRIMARY KEY, creationId, name, parent, systemOnly",
+            vec![vec![N, T("com.adobe.ag.library.collection".into()), T("Keepers".into()), N, I(0)]],
+        ),
+        ("AgLibraryCollectionImage", "id_local INTEGER PRIMARY KEY, collection, image", vec![vec![N, I(1), I(1)]]),
+    ];
+    std::fs::create_dir_all(photos.join("Photos")).unwrap();
+    for name in names {
+        std::fs::write(photos.join("Photos").join(name), name.as_bytes()).unwrap();
+    }
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, native_catalog_rows(&tables, None)).unwrap();
+}
+
+/// A failed import leaves the photos its file step touched as they were: the one it added is gone, the one browsed in
+/// Local is Local again, the one already in the library is unchanged; the undo and redo history are too. The failure
+/// is the catalog step's refusal (a catalog without an id at a path an earlier catalog with one had), after the file
+/// step.
+#[test]
+fn a_failed_import_leaves_the_photos_that_were_there_as_they_were() {
+    let root = std::env::temp_dir().join(format!("lightcraft-lrcat-failed-capture-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let photos = root.join("photos");
+    let catalog = root.join("Lightroom").join("Cat.lrcat");
+    let lib = root.join("Library");
+    let file = |name: &str| photos.join("Photos").join(name).to_string_lossy().into_owned();
+    let mut s = crate::Session::new();
+    s.media.file_probe = Some(Arc::new(|_| Ok(crate::media::ProbeInfo { format: "ARW".into(), width: 20, height: 10, ..Default::default() })));
+    s.open_library(&lib, false).unwrap();
+    // an earlier catalog with an id at this path
+    catalog_with_original(&catalog, &root.join("first"), Some("3C1F5B7A-9D24-4E68-B0A1-72C4D8E96F13"));
+    s.execute("library.importLightroom", &json!({"path": catalog})).unwrap();
+    let add = |s: &mut crate::Session, name: &str, local: bool| {
+        let mut p = Photo::new(s.catalog.alloc_photo_id(), Source::File { path: file(name) }, name, "ARW", 20, 10, "before");
+        p.local = local;
+        p.rating = 2;
+        s.commit("Add", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    };
+    add(&mut s, "local.ARW", true);
+    add(&mut s, "there.ARW", false);
+    let there = s.catalog.photos().find(|p| p.file_name == "there.ARW").unwrap().id;
+    s.commit("Rating", Op::SetRating { id: there, rating: 5 }).unwrap();
+    s.undo_step().unwrap();
+    let photos_now = |s: &crate::Session| {
+        let mut all: Vec<_> = s.catalog.photos().map(|p| serde_json::to_value(&**p).unwrap()).collect();
+        all.sort_by_key(|p| p["id"].as_u64());
+        all
+    };
+    let before = photos_now(&s);
+    let undo: Vec<_> = s.undo.iter().map(|e| e.label.clone()).collect();
+    let redo: Vec<_> = s.redo.iter().map(|e| e.label.clone()).collect();
+    assert_eq!((before.len(), s.redo.len()), (3, 1), "the first import's photo, local and there");
+    // the same path, now a catalog without an id, with the two photos above and a new one
+    catalog_with_files(&catalog, &photos, &["local.ARW", "there.ARW", "new.ARW"]);
+    let err = s.execute("library.importLightroom", &json!({"path": catalog})).unwrap_err().to_string();
+    assert!(err.contains("no stable identity"), "{err}");
+    assert_eq!(photos_now(&s), before, "the added photo is gone and the others are as they were (the Local one still Local)");
+    assert!(s.catalog.photos().any(|p| p.file_name == "local.ARW" && p.local));
+    assert_eq!(s.undo.iter().map(|e| e.label.clone()).collect::<Vec<_>>(), undo);
+    assert_eq!(s.redo.iter().map(|e| e.label.clone()).collect::<Vec<_>>(), redo, "the redo history is kept");
+    s.redo_step().unwrap();
+    assert_eq!(s.catalog.photo(there).map(|p| p.rating), Some(5), "and can still be redone");
+    drop(s);
+    let mut reopened = crate::Session::new();
+    reopened.open_library(&lib, false).unwrap();
+    assert_eq!(reopened.catalog.len(), before.len());
+    assert!(reopened.catalog.photos().all(|p| p.file_name != "new.ARW"));
+    assert!(reopened.catalog.photos().any(|p| p.file_name == "local.ARW" && p.local), "still Local after reopening");
+    reopened.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Libraries imported by earlier releases (path keys) still find their albums.
 #[test]
 fn collections_imported_before_the_catalog_id_was_read_are_still_matched_by_path() {
@@ -1544,6 +2057,10 @@ fn record(values: &[SqlValue]) -> Vec<u8> {
                 body.extend(s.as_bytes());
                 13 + 2 * s.len() as u64
             }
+            SqlValue::Blob(b) => {
+                body.extend(b);
+                12 + 2 * b.len() as u64
+            }
             _ => panic!("unexpected SqlValue in a test record: {value:?}"),
         };
         header.extend(varint(serial));
@@ -1569,7 +2086,7 @@ fn leaf(page: &mut [u8], offset: usize, rows: &[Vec<SqlValue>]) {
     page[offset + 5..offset + 7].copy_from_slice(&(end as u16).to_be_bytes());
 }
 /// A one-row-per-table SQLite file: `(name, columns, row)` each.
-fn native_catalog(tables: &[(&str, &str, Vec<SqlValue>)]) -> Vec<u8> {
+pub(crate) fn native_catalog(tables: &[(&str, &str, Vec<SqlValue>)]) -> Vec<u8> {
     native_catalog_with_last_table_page(tables, None)
 }
 /// [`native_catalog`] whose last table claims `last_page` as its root page.
@@ -1579,7 +2096,7 @@ fn native_catalog_with_last_table_page(tables: &[(&str, &str, Vec<SqlValue>)], l
 }
 /// A SQLite file with one leaf page per table: `(name, columns, rows)` each. `last_page` overrides the last
 /// table's root page.
-fn native_catalog_rows(tables: &[(&str, &str, Vec<Vec<SqlValue>>)], last_page: Option<i64>) -> Vec<u8> {
+pub(crate) fn native_catalog_rows(tables: &[(&str, &str, Vec<Vec<SqlValue>>)], last_page: Option<i64>) -> Vec<u8> {
     use SqlValue::{Integer as I, Text as T};
     // the schema page, then one page per table (at least four: the photo tables)
     let pages = (tables.len() + 1).max(5);
@@ -1609,7 +2126,7 @@ fn native_catalog_rows(tables: &[(&str, &str, Vec<Vec<SqlValue>>)], last_page: O
     bytes
 }
 
-fn photo_tables(root: (&str, &str)) -> Vec<(&'static str, &'static str, Vec<SqlValue>)> {
+pub(crate) fn photo_tables(root: (&str, &str)) -> Vec<(&'static str, &'static str, Vec<SqlValue>)> {
     use SqlValue::{Integer as I, Null as N, Text as T};
     vec![
         (
@@ -2081,6 +2598,81 @@ fn a_keyword_rule_naming_one_keyword_in_two_spellings_is_refused() {
     assert!(smart_rules(&s, &twice, "Capture One", &mut warnings).is_some());
 }
 
+#[test]
+fn an_xmp_packet_past_the_per_image_cap_is_left_out_without_dropping_later_ones() {
+    use SqlValue::{Blob as B, Integer as I, Null as N};
+    let zip = |packet: &[u8]| {
+        let mut encoded = (packet.len() as u32).to_be_bytes().to_vec();
+        encoded.extend(miniz_oxide::deflate::compress_to_vec_zlib(packet, 6));
+        encoded
+    };
+    let small = b"<x:xmpmeta>example</x:xmpmeta>";
+    let big = vec![b'x'; 100];
+    // past the cap, a packet is not inflated at all: its body (not valid zlib) is never read
+    let mut unread = 100u32.to_be_bytes().to_vec();
+    unread.extend([0xff; 8]);
+    // small packets after the oversized ones: each is under the cap on its own, so all are kept
+    let mut rows = vec![vec![N, I(1), B(zip(small))], vec![N, I(2), B(zip(&big))], vec![N, I(3), B(unread)]];
+    rows.extend((4..11).map(|i| vec![N, I(i), B(zip(small))]));
+    let bytes = native_catalog_rows(&[("Adobe_AdditionalMetadata", "id_local INTEGER PRIMARY KEY, image, xmp", rows)], None);
+    let path = std::env::temp_dir().join(format!("lightcraft-xmp-total-{}.lrcat", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let db = Database::open_file_with_wal(FileSource::open(&path).unwrap(), &[]).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let reader = Reader { tables: db.live_tables().unwrap(), db };
+    let (rows, warnings) = reader.xmp_table_within(small.len() + 1).unwrap();
+    assert_eq!(rows.len(), 10);
+    assert_eq!(rows.iter().filter(|r| r.contains_key("xmp")).count(), 8, "only the two oversized packets are dropped");
+    assert!(!rows[1].contains_key("xmp") && !rows[2].contains_key("xmp") && rows[2]["image"] == 3);
+    assert_eq!(warnings.len(), 2);
+    assert!(warnings[0].starts_with("image 2:") && warnings[1].starts_with("image 3:") && warnings[1].contains("exceeds"), "{warnings:?}");
+}
+
+/// The row maps of a table are charged for each entry's column name, so a huge name (cloned into every row) or
+/// thousands of columns can't turn compact records into gigabytes; padded NULLs are no entries at all.
+#[test]
+fn row_entries_are_charged_against_a_per_table_budget() {
+    let mut used = 0;
+    let name = "x".repeat(100);
+    let each = name.len() + ROW_ENTRY_OVERHEAD;
+    assert!(charge_entry(&mut used, &name, 3 * each, "T").is_ok());
+    assert!(charge_entry(&mut used, &name, 3 * each, "T").is_ok());
+    assert!(charge_entry(&mut used, &name, 3 * each, "T").is_ok());
+    let err = charge_entry(&mut used, &name, 3 * each, "T").unwrap_err();
+    assert!(err.starts_with("T: "), "{err}");
+
+    use SqlValue::{Integer as I, Null as N};
+    let columns = (0..200).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", ");
+    let bytes = native_catalog_rows(&[("AgLibraryRootFolder", &format!("id_local INTEGER PRIMARY KEY, {columns}"), vec![vec![N, I(7)]])], None);
+    let path = std::env::temp_dir().join(format!("lightcraft-padded-{}.lrcat", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let db = Database::open_file_with_wal(FileSource::open(&path).unwrap(), &[]).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let reader = Reader { tables: db.live_tables().unwrap(), db };
+    let rows = reader.table("AgLibraryRootFolder", true, &mut Vec::new()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].len(), 2, "{:?}", rows[0]);
+}
+
+#[test]
+fn a_text_xmp_past_the_per_image_cap_is_left_out_alone() {
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    let rows = vec![
+        vec![N, I(1), T("<x:xmpmeta/>".into())],
+        vec![N, I(2), T("<x:xmpmeta>too long</x:xmpmeta>".into())],
+        vec![N, I(3), T("<x:xmpmeta/>".into())],
+    ];
+    let bytes = native_catalog_rows(&[("Adobe_AdditionalMetadata", "id_local INTEGER PRIMARY KEY, image, xmp", rows)], None);
+    let path = std::env::temp_dir().join(format!("lightcraft-xmp-text-{}.lrcat", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let db = Database::open_file_with_wal(FileSource::open(&path).unwrap(), &[]).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let reader = Reader { tables: db.live_tables().unwrap(), db };
+    let (rows, warnings) = reader.xmp_table_within(12).unwrap();
+    assert_eq!(rows.iter().filter(|r| r.contains_key("xmp")).count(), 2);
+    assert!(!rows[1].contains_key("xmp") && warnings.len() == 1 && warnings[0].starts_with("image 2:"), "{warnings:?}");
+}
+
 /// A catalog whose settings decode to more than the budget keeps every row, archives the settings that fit, and
 /// says once how many it left out, instead of allocating whatever its BLOBs inflate to.
 #[test]
@@ -2138,4 +2730,76 @@ fn settings_that_fail_to_decode_still_count_against_the_budget() {
         "the two damaged steps within 1 MiB are tried; the other two aren't"
     );
     let _ = std::fs::remove_dir_all(dir);
+}
+/// Lightroom stores `0000-00-00T00:00:00` for an "Unknown Date" photo. Importing it twice used to fail the whole
+/// batch on the second import, when `SetCaptured` refused the value (#5001); now the date is skipped with a warning.
+#[test]
+fn a_zeroed_capture_date_is_skipped_with_a_warning_instead_of_failing_the_import() {
+    const ZERO: &str = "0000-00-00T00:00:00";
+    let mut data = sample();
+    data.photos[1].image.insert("captureTime".into(), json!(ZERO));
+    let mut s = crate::Session::new();
+    let mut index = ImportIndex::default();
+    let first = import_indexed(&mut s, data.clone(), &mut index).unwrap();
+    // the second import finds the photos in the library and sets their capture time again
+    let second = import_indexed(&mut s, data, &mut index).unwrap();
+    assert_eq!(second["mapping"], first["mapping"], "{second}");
+    assert!(s.catalog.photos().count() >= 2);
+    assert!(s.catalog.photos().all(|p| p.captured.as_deref() != Some(ZERO)));
+    for r in [&first, &second] {
+        let warned = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).any(|w| w.contains(ZERO));
+        assert!(warned, "{r}");
+    }
+}
+
+/// A library record that an earlier release stored with the zeroed date (#5001) imports again: the
+/// unreadable date is cleared with a warning instead of `SetCaptured` refusing the whole batch.
+#[test]
+fn a_zeroed_capture_date_already_in_the_library_is_cleared_on_reimport() {
+    const ZERO: &str = "0000-00-00T00:00:00";
+    let mut data = sample();
+    let mut s = crate::Session::new();
+    let mut index = ImportIndex::default();
+    let first = import_indexed(&mut s, data.clone(), &mut index).unwrap();
+    // what an earlier release left: the zeroed value stored unchecked on the photo record
+    let id = s.catalog.photos().next().map(|p| p.id).unwrap();
+    let mut legacy = (**s.catalog.photo(id).unwrap()).clone();
+    legacy.captured = Some(ZERO.into());
+    s.commit("legacy record", Op::Batch { ops: vec![Op::RemovePhoto { id }, Op::AddPhoto { photo: Box::new(legacy) }] }).unwrap();
+    for photo in &mut data.photos {
+        photo.image.insert("captureTime".into(), json!(ZERO));
+    }
+    let second = import_indexed(&mut s, data, &mut index).unwrap();
+    assert_eq!(second["mapping"], first["mapping"], "{second}");
+    assert!(s.catalog.photo(id).is_some_and(|p| p.captured.is_none()), "the unreadable date is cleared");
+    assert!(s.catalog.photos().all(|p| p.captured.as_deref() != Some(ZERO)));
+    let warned = second["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).any(|w| w.contains("library capture time"));
+    assert!(warned, "{second}");
+}
+
+/// A new virtual copy of a library master that an earlier release stored with the zeroed date (#5001) is cloned
+/// from that master. The copy must not inherit the unreadable date: `AddPhoto` doesn't check dates, so it would
+/// be stored as is.
+#[test]
+fn a_new_virtual_copy_does_not_inherit_its_masters_zeroed_capture_date() {
+    const ZERO: &str = "0000-00-00T00:00:00";
+    let mut s = crate::Session::new();
+    let mut index = ImportIndex::default();
+    // the master alone is in the library first
+    let mut masters = sample();
+    masters.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    import_indexed(&mut s, masters, &mut index).unwrap();
+    let id = s.catalog.photos().next().map(|p| p.id).unwrap();
+    let mut legacy = (**s.catalog.photo(id).unwrap()).clone();
+    legacy.captured = Some(ZERO.into());
+    s.commit("legacy record", Op::Batch { ops: vec![Op::RemovePhoto { id }, Op::AddPhoto { photo: Box::new(legacy) }] }).unwrap();
+    // the catalog now also has a virtual copy; neither has a readable capture time
+    let mut data = sample();
+    for photo in &mut data.photos {
+        photo.image.insert("captureTime".into(), json!(ZERO));
+    }
+    let r = import_indexed(&mut s, data, &mut index).unwrap();
+    let copy = s.catalog.photos().find(|p| p.copy_of == Some(id)).expect("the virtual copy was imported");
+    assert_eq!(copy.captured, None, "the copy inherited the zeroed date: {r}");
+    assert!(s.catalog.photos().all(|p| p.captured.as_deref() != Some(ZERO)), "{r}");
 }

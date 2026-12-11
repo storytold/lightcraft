@@ -48,7 +48,7 @@ fn fixture_grid(count: usize, open: Rc<Cell<bool>>) -> (RenderFixture, Headless)
     // consume the wall-clock budget before the slideshow scheduling assertions begin.
     assert!(open.get(), "the native grid setup gate starts open");
     h.app.renderer.set_offload(Box::new(RenderGate::new(open)));
-    assert!(h.settle(super::ui_settle_timeout()), "the grid renders settle before controlling slide renders");
+    assert!(h.settle(SETTLE), "the grid renders settle before controlling slide renders");
     assert_eq!(h.app.session.catalog.len(), count, "the slideshow fixture photos");
     let id = h.app.session.active().expect("a photo is open");
     let photo = h.app.session.catalog.photo(id).expect("it is in the catalog");
@@ -241,7 +241,7 @@ fn a_manual_slideshow_waits_for_the_arrow_keys() {
     assert_eq!(r["settings"]["manual"], true, "{r}");
     // once the first two slides are rendered, and far longer than the slide duration: the first
     // photo stays up
-    assert!(h.step_until(super::ui_settle_timeout(), |h| has_slide(h, photos[0]) && has_slide(h, photos[1])), "the slides are rendered");
+    assert!(h.step_until(SETTLE, |h| has_slide(h, photos[0]) && has_slide(h, photos[1])), "the slides are rendered");
     for _ in 0..120 {
         h.step();
     }
@@ -456,7 +456,10 @@ fn pan_and_zoom_draws_every_frame_only_once_its_slide_is_ready() {
 /// beside it stays where it is and the photo still shows inside it.
 #[test]
 fn pan_and_zoom_moves_only_the_visible_photo_at_any_aspect() {
-    let mut h = grid();
+    // Keep even the thinnest crop above a source pixel, without rendering a demo catalog.
+    let library = SyntheticLibrary::with_dimensions("slideshow-crop-aspects", 1, [1500, 1000]);
+    let mut h = Headless::new(library.app(), [1000.0, 700.0], 1.0);
+    h.step();
     run(&mut h, "slideshow.layout", json!({"margins": 0.1, "backdropColor": "#ff0000"}));
     run(&mut h, "slideshow.playback", json!({"panAndZoom": true, "panAndZoomAmount": 1.0}));
     let id = h.app.session.visible_cloned()[0];
@@ -736,11 +739,24 @@ fn the_settings_page_does_not_move_when_the_slide_preview_finishes_rendering() {
 fn a_click_on_a_control_scrolled_out_of_the_settings_page_is_refused() {
     // A compact window leaves the lower controls of the Slideshow settings page outside the
     // scrolled page room, but they are still laid out and registered.
-    let mut h = grid_sized([1000.0, 560.0]);
+    let fixture = SyntheticLibrary::new("slideshow-clipped-control");
+    let mut h = Headless::new(fixture.app(), [1000.0, 560.0], 1.0);
+    let preview = h.app.session.active().expect("there is a photo for the real preview");
     run(&mut h, "view.slideshowOptions", json!({}));
-    assert!(h.settle(SETTLE), "the settings page settles");
-    let target = latest_widget_rect(&h, "check:settings.slideshowRandom").expect("the checkbox is registered");
-    let hit = crate::control::widget_hit(&h.app, "check:settings.slideshowRandom").expect("the checkbox has an egui hit owner");
+    let checkbox = "check:settings.slideshowRandom";
+    let ready = |h: &Headless| {
+        let renderer = &h.app.renderer;
+        renderer
+            .textures
+            .get(&Slot::SlidePreview)
+            .is_some_and(|texture| texture.photo == preview && Some(texture.key) == renderer.wanted(Slot::SlidePreview))
+            && !renderer.is_pending(Slot::SlidePreview)
+            && latest_widget_rect(h, checkbox).is_some()
+            && crate::control::widget_hit(&h.app, checkbox).is_some()
+    };
+    assert!(h.step_until(SETTLE, ready), "the preview and checkbox are laid out: {:?}", h.app.renderer.pending_slots());
+    let target = latest_widget_rect(&h, checkbox).expect("the checkbox is registered");
+    let hit = crate::control::widget_hit(&h.app, checkbox).expect("the checkbox has an egui hit owner");
     assert!(
         !crate::control::widget_target_visible(&h.view.ctx, Some(hit), target.center()),
         "the random-order checkbox is clipped out of the page: {target:?}"
@@ -766,7 +782,7 @@ fn a_photo_deleted_while_it_plays_does_not_stall_the_slideshow() {
     run(&mut h, "photo.delete", json!({"ids": [next.0]}));
     run(&mut h, "photo.deletePermanently", json!({"ids": [next.0]}));
     assert!(h.app.session.catalog.photo(next).is_none());
-    assert!(h.step_until(super::ui_settle_timeout(), |h| h.app.ui.slideshow.as_ref().is_some_and(|r| r.play.position().0 >= 3)), "it plays on");
+    assert!(h.step_until(SETTLE, |h| h.app.ui.slideshow.as_ref().is_some_and(|r| r.play.position().0 >= 3)), "it plays on");
     assert!(photos.len() > 3);
     h.settle(SETTLE);
 }
@@ -939,7 +955,7 @@ fn settings_shows_the_slide_layout_and_a_live_preview() {
         assert!(has(&h, w), "{w}");
     }
     // the preview is the composed slide, rendered off the UI thread
-    assert!(h.step_until(super::ui_settle_timeout(), |h| h.app.renderer.textures.get(&Slot::SlidePreview).is_some_and(|t| t.photo == first)));
+    assert!(h.step_until(SETTLE, |h| h.app.renderer.textures.get(&Slot::SlidePreview).is_some_and(|t| t.photo == first)));
     // a checkbox goes through slideshow.layout, and its controls appear (scrolled into view)
     reveal(&mut h, "check:settings.slideshowShadow");
     let r = h.request("ui.clickWidget", json!({"id": "check:settings.slideshowShadow"}), T);
@@ -950,7 +966,7 @@ fn settings_shows_the_slide_layout_and_a_live_preview() {
     // a changed layout renders the preview again (once it has settled)
     let before = h.app.renderer.textures.get(&Slot::SlidePreview).map(|t| t.key);
     run(&mut h, "slideshow.layout", json!({"margins": 0.2, "backdropColor": "#00ff00"}));
-    assert!(h.step_until(super::ui_settle_timeout(), |h| h.app.renderer.textures.get(&Slot::SlidePreview).map(|t| t.key) != before));
+    assert!(h.step_until(SETTLE, |h| h.app.renderer.textures.get(&Slot::SlidePreview).map(|t| t.key) != before));
     h.step();
     // (the preview is pinned above the page: in view already)
     reveal(&mut h, "slideshow:preview");

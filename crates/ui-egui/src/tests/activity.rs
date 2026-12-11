@@ -11,6 +11,7 @@ use crate::{LightcraftApp, Services};
 
 // generous: merges and renders run on worker threads that a busy machine (a full workspace test run) slows a lot
 const T: Duration = Duration::from_secs(60);
+const SETTLE: Duration = Duration::from_secs(120);
 
 /// Build a headless instance with the procedural demo library loaded.
 fn demo() -> Headless {
@@ -19,6 +20,14 @@ fn demo() -> Headless {
     // let the first renders finish: a render still running when the test binary exits can crash in the
     // GPU driver's teardown (the preview pool doesn't join its workers)
     h.settle(T);
+    h
+}
+
+/// Tests that start their own activity tasks do not need a catalog or initial photo renders.
+fn activity_only() -> Headless {
+    let app = LightcraftApp::new(lightcraft_engine::Session::new(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    assert!(h.step_until(T, |h| h.app.fonts_ready), "the activity fixture accepts input");
     h
 }
 
@@ -56,7 +65,7 @@ fn click(h: &mut Headless, id: &str) {
 
 #[test]
 fn rows_appear_after_half_a_second_and_cancel_by_click() {
-    let mut h = demo();
+    let mut h = activity_only();
     let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
     g.progress(2, 5);
     h.step();
@@ -74,7 +83,7 @@ fn rows_appear_after_half_a_second_and_cancel_by_click() {
 
 #[test]
 fn more_than_three_rows_overflow_and_expand() {
-    let mut h = demo();
+    let mut h = activity_only();
     let guards: Vec<_> = (0..5).map(|i| h.app.session.activity.start("export", &format!("Task {i}"), Cancel::Yes)).collect();
     wait_visible(&mut h);
     assert_eq!(rows(&h), 3);
@@ -94,7 +103,7 @@ fn more_than_three_rows_overflow_and_expand() {
 
 #[test]
 fn not_cancellable_rows_have_no_cross() {
-    let mut h = demo();
+    let mut h = activity_only();
     let g = h.app.session.activity.start("faces", "Finding faces", Cancel::No);
     wait_visible(&mut h);
     assert!(has(&h, &format!("activity:row:{}", g.id())));
@@ -129,7 +138,7 @@ fn count_text_by_unit() {
 
 #[test]
 fn stale_cancel_is_harmless() {
-    let mut h = demo();
+    let mut h = activity_only();
     let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
     wait_visible(&mut h);
     let id = g.id();
@@ -148,7 +157,7 @@ fn stale_cancel_is_harmless() {
 
 #[test]
 fn long_detail_stays_inside_the_stack() {
-    let mut h = demo();
+    let mut h = activity_only();
     let g = h.app.session.activity.start("export", "Exportieren", Cancel::Yes);
     g.detail(&"IMG_".repeat(75));
     wait_visible(&mut h);
@@ -158,7 +167,7 @@ fn long_detail_stays_inside_the_stack() {
 
 #[test]
 fn cross_sits_at_the_right_edge_of_its_row() {
-    let mut h = demo();
+    let mut h = activity_only();
     let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
     wait_visible(&mut h);
     let row = rect(&h, &format!("activity:row:{}", g.id()));
@@ -168,7 +177,7 @@ fn cross_sits_at_the_right_edge_of_its_row() {
 
 #[test]
 fn quit_with_a_running_task_asks_and_quit_anyway_cancels() {
-    let mut h = demo();
+    let mut h = activity_only();
     let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
     wait_visible(&mut h);
     assert!(!crate::panels::notices::may_close(&mut h.app));
@@ -210,7 +219,7 @@ fn quit_anyway_gives_up_files_waiting_to_be_imported() {
 
 #[test]
 fn quit_cancel_keeps_the_task_running() {
-    let mut h = demo();
+    let mut h = activity_only();
     let g = h.app.session.activity.start("import", "Importing", Cancel::Yes);
     assert!(!crate::panels::notices::may_close(&mut h.app));
     click(&mut h, "button:quitCancel");
@@ -219,7 +228,7 @@ fn quit_cancel_keeps_the_task_running() {
 
 #[test]
 fn cancelling_task_does_not_block_quit() {
-    let mut h = demo();
+    let mut h = activity_only();
     let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
     h.app.session.activity.cancel(g.id()).unwrap();
     let _f = h.app.session.activity.start("faces", "Finding faces", Cancel::No);
@@ -531,7 +540,7 @@ fn merge_dialog_retries_a_failed_preview_when_it_opens_again() {
     std::fs::rename(&file, &away).unwrap();
     crate::merge::open(&mut h.app, "merge.panorama").unwrap();
     h.step();
-    assert!(h.step_until(super::ui_settle_timeout(), |h| h.app.merge.preview_task.is_none()));
+    assert!(h.step_until(SETTLE, |h| h.app.merge.preview_task.is_none()));
     assert!(h.app.merge.error.is_some(), "the preview failed");
     h.app.ui.dialog = None;
     h.step();
@@ -543,7 +552,7 @@ fn merge_dialog_retries_a_failed_preview_when_it_opens_again() {
         h.app.merge.preview.is_some() || h.app.merge.preview_task.is_some() || h.app.merge.error.is_some(),
         "the dialog shows a preview, one being made, or why not"
     );
-    assert!(h.step_until(super::ui_settle_timeout(), |h| h.app.merge.preview_task.is_none()));
+    assert!(h.step_until(SETTLE, |h| h.app.merge.preview_task.is_none()));
     assert!(h.app.merge.preview.is_some(), "{:?}", h.app.merge.error);
     h.app.ui.dialog = None;
     h.step();
@@ -588,7 +597,7 @@ fn batch_merge_runs_each_set_in_turn() {
     let rows = h.app.session.activity.list();
     assert_eq!((rows.len(), rows.first().map(|r| r.kind)), (1, Some("merge")));
     // the first merge finishes and the second starts by itself
-    assert!(h.step_until(super::ui_settle_timeout(), |h| h.app.merge.batch.len() == 1 && h.app.merge.final_task.is_some()));
+    assert!(h.step_until(SETTLE, |h| h.app.merge.batch.len() == 1 && h.app.merge.final_task.is_some()));
     assert_eq!(h.app.session.catalog.len(), 10);
     // cancelling the second drops the third
     let rows = h.app.session.activity.list();
@@ -633,7 +642,7 @@ fn auto_import_listing_has_no_row() {
 
 #[test]
 fn rows_added_later_grow_the_stack() {
-    let mut h = demo();
+    let mut h = activity_only();
     let a = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
     a.progress(1, 24);
     a.detail("LC01347.jpg");
@@ -655,7 +664,7 @@ fn rows_added_later_grow_the_stack() {
 /// Verify that dragging the activity stack moves the panel across frames and respects viewport constraints.
 #[test]
 fn activity_stack_area_is_movable() {
-    let mut h = demo();
+    let mut h = activity_only();
     let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
     wait_visible(&mut h);
     let id = egui::Id::unique("activity-stack");
