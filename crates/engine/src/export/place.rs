@@ -29,6 +29,45 @@ pub fn write_file_new(path: &str, bytes: &[u8]) -> Result<(), String> {
     lightcraft_catalog::safe_file::write_new(p, bytes).map_err(|e| format!("{path}: {e}"))
 }
 
+/// What an export asks of the disk it writes to ([`run_batch`](super::run_batch)).
+#[derive(Clone, Copy)]
+pub struct Disk<'a> {
+    /// Whether a path is taken.
+    pub exists: &'a dyn Fn(&str) -> bool,
+    /// Whether two existing paths are one file: on a disk that doesn't tell letter case apart,
+    /// `sunset.jpg` is the `Sunset.jpg` written before; on one that doesn't tell Unicode forms
+    /// apart (APFS, HFS+), a decomposed `Café.jpg` is the composed one.
+    pub same_file: &'a dyn Fn(&str, &str) -> bool,
+}
+
+impl Disk<'static> {
+    /// The file system the native writers write to (app, CLI, MCP): [`std::path::Path::exists`],
+    /// and the files' identity on disk ([`lightcraft_catalog::safe_file::same_file_identity`]).
+    /// Where that can't be read (a volume without file indexes), resolved paths are compared
+    /// ([`lightcraft_catalog::safe_file::same_file`]).
+    pub fn native() -> Disk<'static> {
+        fn exists(path: &str) -> bool {
+            std::path::Path::new(path).exists()
+        }
+        fn same_file(a: &str, b: &str) -> bool {
+            use lightcraft_catalog::safe_file::{same_file, same_file_identity};
+            let (a, b) = (std::path::Path::new(a), std::path::Path::new(b));
+            same_file_identity(a, b).unwrap_or_else(|| same_file(a, b))
+        }
+        Disk { exists: &exists, same_file: &same_file }
+    }
+}
+
+impl<'a> Disk<'a> {
+    /// A disk that answers `exists` and on which no two paths are one file.
+    pub fn with_exists(exists: &'a dyn Fn(&str) -> bool) -> Disk<'a> {
+        fn never(_: &str, _: &str) -> bool {
+            false
+        }
+        Disk { exists, same_file: &never }
+    }
+}
+
 fn write_with(path: &str, bytes: &[u8], durable: bool) -> Result<(), String> {
     use lightcraft_catalog::safe_file::{write_atomic, write_atomic_nosync};
     let p = std::path::Path::new(path);
@@ -50,10 +89,26 @@ pub(super) struct Placer<'a> {
     to: &'a Destination,
     pub(super) single: bool,
     taken: std::collections::HashSet<String>,
+    /// [`Placer::taken`] by [`fold_key`]: the batch's files a name in another case or Unicode
+    /// form may be.
+    taken_folded: std::collections::HashMap<String, Vec<String>>,
     pub(super) out: Vec<serde_json::Value>,
     write: &'a mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
-    exists: &'a dyn Fn(&str) -> bool,
+    disk: Disk<'a>,
     stop_on_error: bool,
+}
+
+/// `path` in one case and one Unicode form, so names that differ only in letter case
+/// (`Sunset.jpg`, `sunset.jpg`) or in how their accents are encoded (`Café.jpg` with a composed
+/// `é` or with `e` and a combining accent, as names from macOS and from typed text can be) share
+/// it. Upper case: lower case tells the Greek final sigma apart (`Φως`, `ΦΩΣ` → `φως`, `φωσ`).
+/// Lower case first: some letters are upper case already and still fold to another one, as a
+/// disk folds them (`ϴ` and `θ`, `ẞ` and `ß`). Decomposed before the case change, so canonically
+/// equivalent names give one key. Wider than a disk's own folding, which only costs a
+/// [`Disk::same_file`] question.
+fn fold_key(path: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    path.nfd().collect::<String>().to_lowercase().to_uppercase().nfd().collect()
 }
 
 fn join_path(a: &str, b: &str) -> String {
@@ -168,10 +223,11 @@ impl<'a> Placer<'a> {
         o: &'a ExportOptions,
         to: &'a Destination,
         write: &'a mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
-        exists: &'a dyn Fn(&str) -> bool,
+        disk: Disk<'a>,
         stop_on_error: bool,
     ) -> Placer<'a> {
-        Placer { o, to, single: false, taken: Default::default(), out: Vec::new(), write, exists, stop_on_error }
+        let (taken, taken_folded) = Default::default();
+        Placer { o, to, single: false, taken, taken_folded, out: Vec::new(), write, disk, stop_on_error }
     }
 
     /// The folder photo `name` (its original in `source_dir`) is written to: the batch's folder or
@@ -186,7 +242,7 @@ impl<'a> Placer<'a> {
                         "{name}: the photo has no folder on disk (a demo photo or one in the browser's storage), so it can't be exported to the same folder as its original; choose a specific folder"
                     ));
                 };
-                if !(self.exists)(d) {
+                if !(self.disk.exists)(d) {
                     return Err(format!("{name}: the original's folder is missing ({d}); reconnect it or choose a specific folder"));
                 }
                 d.to_string()
@@ -210,7 +266,7 @@ impl<'a> Placer<'a> {
         use serde_json::json;
         // an exact file path needs no folder
         let dir = if self.to.exact.is_some() && self.single { Ok(String::new()) } else { self.folder_for(&name, source_dir, subfolder) };
-        let (o, exists) = (self.o, self.exists);
+        let (o, exists) = (self.o, self.disk.exists);
         let (dir, e) = match dir.and_then(|dir| e.map(|e| (dir, e))) {
             Ok(v) => v,
             Err(err) if self.stop_on_error => return Err(err),
@@ -226,8 +282,12 @@ impl<'a> Placer<'a> {
             Some(p) => Ok(p.to_string()),
             None => {
                 let path = join_path(dir, &e.file_name);
-                let taken = &self.taken;
-                let in_batch = |main: &str| group(main).iter().any(|p| taken.contains(p));
+                let (taken, folded, same_file) = (&self.taken, &self.taken_folded, self.disk.same_file);
+                // a name in another case or Unicode form is the batch's own file where the disk says
+                // it is that file (a disk that doesn't tell them apart); elsewhere it is another file
+                let in_batch = |main: &str| {
+                    group(main).iter().any(|p| taken.contains(p) || folded.get(&fold_key(p)).is_some_and(|ours| ours.iter().any(|f| same_file(f, p))))
+                };
                 let on_disk = |main: &str| group(main).iter().any(|p| exists(p));
                 // a name an earlier photo of this batch took gets a number whatever the policy
                 // (a raw and the JPEG beside it, both named `{name}`): Overwrite and Skip are
@@ -267,6 +327,9 @@ impl<'a> Placer<'a> {
         });
         match written {
             Ok((path, files, sidecars)) => {
+                for f in &files {
+                    self.taken_folded.entry(fold_key(f)).or_default().push(f.clone());
+                }
                 self.taken.extend(files);
                 let mut entry = json!({"path": path, "width": e.width, "height": e.height, "bytes": e.bytes.len(), "sidecars": sidecars});
                 if let Some(why) = &e.gpu_fallback {

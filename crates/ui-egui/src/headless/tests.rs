@@ -3694,6 +3694,166 @@ fn slider_values_can_be_typed() {
     assert_eq!(h.app.session.undo.len(), undo0 + 1);
 }
 
+#[test]
+fn arrow_keys_over_a_slider_value_separate_photo_navigation_and_edits() {
+    let mut h = demo([1300.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let ids = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids": [ids[0].0]})).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
+    h.settle(SETTLE);
+
+    // A previous click left the slider focused. Moving over its number doesn't start text entry.
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:light.exposure"}), t)["ok"], true);
+    assert_eq!(h.request("ui.hoverWidget", json!({"id": "sliderValue:light.exposure"}), t)["ok"], true);
+    assert!(crate::widgets::slider_has_focus(&h.view.ctx));
+    let first_exposure = h.app.session.develop_of(ids[0]).unwrap().light.exposure;
+    h.request("ui.key", json!({"key": "right"}), t);
+    assert_eq!(h.app.session.active(), Some(ids[1]));
+    assert_eq!(h.app.session.develop_of(ids[0]).unwrap().light.exposure, first_exposure, "the focused slider did not move");
+
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:light.exposure"}), t)["ok"], true);
+    assert_eq!(h.request("ui.hoverWidget", json!({"id": "sliderValue:light.contrast"}), t)["ok"], true);
+    assert!(crate::widgets::slider_has_focus(&h.view.ctx));
+    let light = |h: &Headless| h.app.session.develop_of(ids[1]).unwrap().light;
+    let before = light(&h);
+    let contrast_spec = lightcraft_develop::controls::find("light.contrast").unwrap();
+    let undo0 = h.app.session.undo.len();
+    h.request("ui.key", json!({"key": "up"}), t);
+    assert_eq!(h.app.session.active(), Some(ids[1]));
+    assert_eq!(light(&h).exposure, before.exposure);
+    assert_eq!(light(&h).contrast, crate::widgets::nudged(contrast_spec, before.contrast, 1.0));
+    assert_eq!(h.app.session.undo.len(), undo0 + 1, "one undo step per press");
+    h.request("ui.key", json!({"key": "down"}), t);
+    assert!((light(&h).contrast - before.contrast).abs() < 1e-9);
+    assert_eq!(h.app.session.undo.len(), undo0 + 2, "one undo step per press");
+
+    let contrast = |h: &Headless| h.app.session.develop_of(ids[1]).unwrap().light.contrast;
+    let before = contrast(&h);
+    let contrast_spec = lightcraft_develop::controls::find("light.contrast").unwrap();
+    for (key, repeat) in [(egui::Key::ArrowUp, true), (egui::Key::ArrowLeft, false)] {
+        h.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat, modifiers: egui::Modifiers::NONE });
+    }
+    h.step();
+    assert_eq!(h.app.session.active(), Some(ids[0]));
+    assert_eq!(contrast(&h), crate::widgets::nudged(contrast_spec, before, 1.0), "the vertical nudge still reaches the slider");
+}
+
+/// Shift+Up over a value is five nudges and one undo step; the focused slider does not also move.
+#[test]
+fn shift_up_over_a_slider_value_is_five_nudges_in_one_undo_step() {
+    let mut h = demo([1300.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let photo = h.app.session.visible_cloned()[0];
+    h.app.run("library.select", json!({"ids": [photo.0]})).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
+    h.settle(SETTLE);
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:light.exposure"}), t)["ok"], true);
+    assert_eq!(h.request("ui.hoverWidget", json!({"id": "sliderValue:light.contrast"}), t)["ok"], true);
+    let contrast_spec = lightcraft_develop::controls::find("light.contrast").unwrap();
+    let light = |h: &Headless| h.app.session.develop_of(photo).unwrap().light;
+    let before = light(&h);
+    let undo0 = h.app.session.undo.len();
+    h.events.push(egui::Event::Key {
+        key: egui::Key::ArrowUp,
+        physical_key: Some(egui::Key::ArrowUp),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::SHIFT,
+    });
+    h.step();
+    assert_eq!(light(&h).contrast, crate::widgets::nudged(contrast_spec, before.contrast, 5.0));
+    assert_eq!(light(&h).exposure, before.exposure);
+    assert_eq!(h.app.session.undo.len(), undo0 + 1);
+}
+
+/// With no value hovered, a selected slider keeps Left/Right: it changes and the photo does not.
+#[test]
+fn a_focused_slider_keeps_left_right_when_no_value_is_hovered() {
+    let mut h = demo([1300.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let ids = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids": [ids[0].0]})).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
+    h.settle(SETTLE);
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:light.exposure"}), t)["ok"], true);
+    let exposure = |h: &Headless| h.app.session.develop_of(ids[0]).unwrap().light.exposure;
+    let before = exposure(&h);
+    h.request("ui.key", json!({"key": "right"}), t);
+    assert_eq!(h.app.session.active(), Some(ids[0]));
+    assert!(exposure(&h) > before);
+}
+
+/// The hover targets of the frame that navigated still belong to the old photo; an Up in the very next frame (no repaint
+/// between) must nudge the new photo's value, not be lost on the old photo's row.
+#[test]
+fn up_over_a_slider_value_right_after_navigating_nudges_the_new_photo() {
+    let mut h = demo([1300.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let ids = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids": [ids[0].0]})).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
+    h.settle(SETTLE);
+    assert_eq!(h.request("ui.hoverWidget", json!({"id": "sliderValue:light.exposure"}), t)["ok"], true);
+    let key = |key| egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.events.push(key(egui::Key::ArrowUp));
+    h.events.push(key(egui::Key::ArrowRight));
+    h.step();
+    assert_eq!(h.app.session.active(), Some(ids[1]));
+    let exposure = |h: &Headless| h.app.session.develop_of(ids[1]).unwrap().light.exposure;
+    let before = exposure(&h);
+    h.events.push(key(egui::Key::ArrowUp));
+    h.step();
+    assert_eq!(h.app.session.active(), Some(ids[1]));
+    assert!(exposure(&h) > before, "the press right after the navigation reaches the new photo");
+}
+
+#[test]
+fn an_hdr_slider_value_is_nudged_before_navigation_to_an_sdr_photo() {
+    let mut h = demo([1300.0, 1200.0]);
+    let t = Duration::from_secs(10);
+    let ids = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids": [ids[1].0]})).unwrap();
+    h.app.run("develop.hdr", json!({"enabled": true})).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": "edit", "openSections": ["light"]}), t);
+    if !h.app.ui.flyout_open("sdrRendition") {
+        h.app.ui.toggle_flyout("sdrRendition");
+    }
+    h.settle(SETTLE);
+
+    assert_eq!(h.request("ui.hoverWidget", json!({"id": "sliderValue:hdr.sdrBrightness"}), t)["ok"], true);
+    let brightness = |h: &Headless| h.app.session.develop_of(ids[1]).unwrap().hdr.sdr_brightness;
+    let before = brightness(&h);
+    for (key, repeat) in [(egui::Key::ArrowUp, true), (egui::Key::ArrowLeft, false)] {
+        h.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat, modifiers: egui::Modifiers::NONE });
+    }
+    h.step();
+    assert_eq!(h.app.session.active(), Some(ids[0]));
+    assert!(brightness(&h) > before, "the HDR photo receives its brightness change before leaving it");
+    assert!(!h.app.session.develop_of(ids[0]).unwrap().hdr.enabled);
+}
+
+#[test]
+fn a_disabled_slider_value_does_not_capture_the_focused_sliders_arrow_key() {
+    let mut h = demo([1300.0, 1200.0]);
+    let t = Duration::from_secs(10);
+    let photo = h.app.session.visible_cloned()[0];
+    h.app.run("library.select", json!({"ids": [photo.0]})).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": "edit", "openSections": ["light", "lensBlur"]}), t);
+    h.settle(SETTLE);
+
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:light.exposure"}), t)["ok"], true);
+    assert_eq!(h.request("ui.hoverWidget", json!({"id": "sliderValue:lensBlur.amount"}), t)["ok"], true);
+    assert!(crate::widgets::slider_has_focus(&h.view.ctx));
+    let exposure = |h: &Headless| h.app.session.develop_of(photo).unwrap().light.exposure;
+    let before = exposure(&h);
+    let blur = |h: &Headless| h.app.session.develop_of(photo).unwrap().lens_blur.amount;
+    let blur_before = blur(&h);
+    h.request("ui.key", json!({"key": "up"}), t);
+    assert!(exposure(&h) > before, "a disabled readout leaves the focused slider in control");
+    assert_eq!(blur(&h), blur_before, "a disabled readout nudges nothing");
+}
+
 /// Reset takes precedence over the value being typed when its button is clicked.
 #[test]
 fn reset_button_wins_over_an_active_numeric_draft() {
@@ -5590,7 +5750,7 @@ fn trackpad_pinch_anchors_fractional_zoom_and_scroll_pans() {
     assert!((edge.left() - area.left()).abs() < 0.01 && (edge.bottom() - area.bottom()).abs() < 0.01, "{edge:?} vs {area:?}");
 
     h.request("ui.zoom", json!({"factor": 1e20}), t);
-    assert_eq!(h.app.ui.zoom, Zoom::Percent(800.0));
+    assert_eq!(h.app.ui.zoom, Zoom::Percent(crate::state::MAX_ZOOM));
     h.request("ui.zoom", json!({"factor": 0.000001}), t);
     assert_eq!(h.app.ui.zoom, Zoom::Fit);
     assert_eq!(h.app.ui.pan, (0.5, 0.5));
@@ -5704,6 +5864,15 @@ fn navigation_rejects_invalid_input_and_preserves_old_zoom_state() {
     assert_eq!(h.app.ui.zoom, Zoom::Percent(200.0));
     h.app.run("view.zoomOut", json!({})).unwrap();
     assert_eq!(h.app.ui.zoom, Zoom::Percent(100.0));
+    h.app.run("view.navigate", json!({"zoom": {"percent": 800.0}})).unwrap();
+    h.app.run("view.zoomIn", json!({})).unwrap();
+    assert_eq!(h.app.ui.zoom, Zoom::Percent(crate::state::MAX_ZOOM));
+    h.app.run("view.zoomIn", json!({})).unwrap();
+    assert_eq!(h.app.ui.zoom, Zoom::Percent(crate::state::MAX_ZOOM));
+    h.app.run("view.navigate", json!({"zoom": {"percent": crate::state::MAX_ZOOM}})).unwrap();
+    assert_eq!(h.app.ui.zoom, Zoom::Percent(crate::state::MAX_ZOOM));
+    assert!(h.app.run("view.navigate", json!({"zoom": {"percent": crate::state::MAX_ZOOM + 1.0}})).is_err());
+    assert_eq!(h.app.ui.zoom, Zoom::Percent(crate::state::MAX_ZOOM));
 
     let area = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(1000.0, 700.0));
     for pan in [(0.0, 0.0), (1.0, 1.0)] {

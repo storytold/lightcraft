@@ -9,6 +9,11 @@
 
 ## Unreleased
 
+### Zoom to 1600 %
+- The detail view now zooms to 1600 % instead of stopping at 800 %: zoom in, pinch, the wheel, the bottom bar's zoom
+  menu (which now offers 800 % and 1600 %) and `view.navigate` all reach it, so you can check single pixels
+  (issue #2652).
+
 ### Exports wait their turn
 - Starting an export while another is still running no longer fails with "an export is already running": the new
   one waits as a "Waiting to export" row in the activity stack and starts as soon as the one before it ends.
@@ -152,6 +157,11 @@
   (issue #4195, #613). New photos (and Reset) get it; photos you already edited keep their look until
   Photo ▸ Update to Current Process.
 - A source without the curve, including an older offline smart preview, keeps V16 rendering.
+
+### File names sort by their numbers
+- Sorting by File Name now reads the numbers in a name as numbers, so `IMG_2.jpg` comes before `IMG_10.jpg`
+  instead of after it. Letters still ignore case. The import list, Recently Added and Auto-Stack use the same
+  order (#4881).
 
 ### JPEG brackets merge in linear light
 - Photo ▸ Photo Merge ▸ HDR… now works out the tone curve the camera applied to JPEG brackets, from the bracket

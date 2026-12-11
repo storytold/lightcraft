@@ -35,6 +35,7 @@ fn available(app: &LightcraftApp) -> bool {
 /// Preserve LightCraft's hovered-or-focused Up/Down policy (Shift = five steps). This reads
 /// host input before SDK hooks; it queues only bounded deltas, never edits a photo in a hidden
 /// logic tick. SDK typing, pointer gestures, wheel and all other shortcuts stay untouched.
+/// Runs after `value_keys::prepare_keys` (see `edit::prepare_keys`), which has already taken the arrows of a hovered value readout.
 pub(crate) fn prepare_keys(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
     // A delta belongs to this one host pass. If Tools disappeared before its UI phase, never
     // replay the old key when the user opens it again (including Up+F8 in one input batch).
