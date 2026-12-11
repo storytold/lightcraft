@@ -9,6 +9,17 @@
 
 ## Unreleased
 
+### Library files are never read or locked through a link
+- Opening or checking a library no longer reads or locks a file through a symbolic link at a catalog file's name
+  (issues #2552, #2122). Links at `catalog.snap`, `catalog.log` and the settings files such as `prefs.json` are no
+  longer read, so a private file can't be copied into the library as a damaged settings file, and a link at
+  `catalog.lock` is no longer locked or, when dangling, created. Appending to `catalog.log` and cutting it back, which
+  already refused a link, now also refuse one put there while the file is being opened. A link, or anything else that
+  isn't a regular file, at a catalog file's name keeps the library from opening, with a message naming it, until it is
+  removed. At a settings file's name it is left alone and the defaults are used. At `catalog.lock` the library still
+  opens, but without its lock, so a second program could open it too until the entry is removed; a warning names the
+  file and says to remove it. A hard link is a regular file and is used as before.
+
 ### Untouched raws keep their camera's preview
 - A raw you haven't edited that was imported before its camera's white balance moved to Kelvin shows the camera's
   preview again, as its thumbnail and as the loupe's first picture, instead of a render of the whole raw
@@ -1282,15 +1293,6 @@
 - Opening a library no longer writes through a link left at the lock's owner note (`catalog.lock.owner`): the link
   is removed and a new note made in its place, so the file it pointed to is never changed (as for the catalog's
   temporary files, issue #1502).
-- Opening or checking a library no longer reads or locks a file through a symbolic link at a catalog file's name
-  (issues #2552, #2122). Links at `catalog.snap`, `catalog.log` and the settings files such as `prefs.json` are no
-  longer read, so a private file can't be copied into the library as a damaged settings file, and a link at
-  `catalog.lock` is no longer locked or, when dangling, created. Appending to `catalog.log` and cutting it back, which
-  already refused a link, now also refuse one put there while the file is being opened. A link, or anything else that
-  isn't a regular file, at a catalog file's name keeps the library from opening, with a message naming it, until it is
-  removed. At a settings file's name it is left alone and the defaults are used. At `catalog.lock` the library opens
-  without its lock, with a warning that names the file and says to remove it. A hard link is a regular file and is
-  used as before.
 
 ### Keys reach text fields and the shortcut editor on macOS
 - While a text field has focus, the native menu now lets go of the keys the field needs (`G`, the digits `0`–`9`,
