@@ -1711,6 +1711,31 @@ fn a_parent_that_stopped_leading_on_can_still_be_hidden_and_takes_no_room() {
     assert_eq!(h.app.ui.folder_parents.iter().collect::<Vec<_>>(), ["/Users"]);
 }
 
+/// With all 256 entries taken by folders that still lead on, Show Parent Folder on one more is
+/// refused: the toast says why and nothing changes (before, the refusal was dropped silently).
+#[test]
+fn show_parent_folder_at_the_limit_says_why_and_changes_nothing() {
+    let max = crate::state::MAX_FOLDER_PARENTS;
+    let mut paths: Vec<String> = (0..max).map(|i| format!("/Volumes/v{i}/a/b/p.jpg")).collect();
+    // (sorted first, so its row is drawn on screen)
+    paths.push("/Volumes/a0/a/b/p.jpg".into());
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let mut h = folders_app(&refs);
+    h.app.ui.folder_parents = (0..max).map(|i| format!("/Volumes/v{i}/a")).collect();
+    let before = h.app.ui.folder_parents.clone();
+    h.step();
+    h.step();
+    right_click(&mut h, "source:libfolder:/Volumes/a0/a/b");
+    click(&mut h, "folderShowParent");
+    assert!(
+        h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("parent folders are shown already")),
+        "{:?}",
+        h.app.ui.toast
+    );
+    assert_eq!(h.app.ui.folder_parents, before, "a refusal changes nothing");
+    assert!(!has(&h, "source:libfolder:/Volumes/a0/a"));
+}
+
 /// `view.folderParent` is the command behind both items: it shows, hides or flips a folder that
 /// only leads to the library's folders, and refuses any other folder, saying why.
 #[test]

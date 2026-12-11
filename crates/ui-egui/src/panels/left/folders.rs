@@ -227,7 +227,8 @@ fn folder_parent_items(app: &mut LightcraftApp, ui: &mut egui::Ui, n: &FolderNod
     if let Some(params) = run
         && let Err(e) = app.run("view.folderParent", params)
     {
-        // a refusal (the folder left the library meanwhile) says why
+        // a refusal (all 256 entries taken by folders that still lead on, or the folder left the
+        // library meanwhile) says why
         app.toast(ui.ctx(), e);
     }
     parents.above.is_some() || parents.asked_for
