@@ -82,6 +82,9 @@ pub struct Points {
     /// locations' revision they were found for: found again only when the points (a new
     /// [`Points`]) or the locations change, not every frame.
     inside: Option<(u64, std::collections::HashMap<u64, Vec<u64>>)>,
+    /// Each location folder's photos among [`Points::points`] (every location inside it, at any
+    /// depth, each photo once), found with [`Points::inside`] for the same revision.
+    folder_inside: std::collections::HashMap<u64, Vec<u64>>,
 }
 
 /// The current list's points (recomputed only when the list changed).
@@ -99,9 +102,11 @@ fn refresh_points(app: &mut LightcraftApp) {
         }
     }
     // the same photos at the same places (a rating or a label changed the list): what each saved
-    // location holds is still right, so it isn't counted again
-    let inside = if points == app.map_points.points { app.map_points.inside.take() } else { None };
-    app.map_points = Points { generation: Some(generation), points, without, inside };
+    // location and folder holds is still right, so it isn't counted again
+    let same = points == app.map_points.points;
+    let inside = if same { app.map_points.inside.take() } else { None };
+    let folder_inside = if same { std::mem::take(&mut app.map_points.folder_inside) } else { Default::default() };
+    app.map_points = Points { generation: Some(generation), points, without, inside, folder_inside };
 }
 
 /// The area the map shows now (`None` before it was first drawn): the whole world's width when the

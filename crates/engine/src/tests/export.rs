@@ -2015,3 +2015,141 @@ fn album_warning_names_the_destination_the_mode_writes_to() {
     assert!(!own.contains("export folder") && own.contains("original"), "{own}");
     assert_eq!(warn("deliveries/{album}", DestinationMode::SpecificFolder), warn("deliveries/{album}", DestinationMode::SameAsOriginal));
 }
+
+#[test]
+fn a_damaged_locations_file_takes_the_location_out_of_exports() {
+    // the saved locations are unknown while locations.json is damaged, so no photo keeps its GPS
+    let dir = temp_dir("export-damaged-locations");
+    std::fs::write(dir.join("locations.json"), br#"{"version": 1, "locations": [{"id": 1, "name": "Ho"#).unwrap();
+    let raw = dir.join("Raw.dng");
+    std::fs::write(&raw, synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, true).unwrap();
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let rid = s.catalog.photos().find(|p| p.file_name == "Raw.dng").unwrap().id;
+    s.execute("photo.setMeta", &json!({"ids": [rid.0], "gps": [48.85, 2.35], "city": "Paris"})).unwrap();
+    let opts = ExportOptions::from_json(&json!({"format": "dng", "removeLocation": false}));
+    let e = export_photo(&mut s, rid, &opts, 1).unwrap();
+    let m = lightcraft_meta::extract(&e.bytes);
+    assert!(m.gps.is_none() && m.city.is_none(), "{m:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// While the saved locations are unknown, a photo without a position is inside none of them: its
+/// place names stay, and its original isn't sent down the stricter remove-location path.
+#[test]
+fn a_photo_without_a_position_keeps_its_location_while_saved_locations_are_unknown() {
+    let dir = temp_dir("export-unknown-locations-no-gps");
+    std::fs::write(dir.join("locations.json"), br#"{"version": 1, "locations": [{"id": 1, "name": "Ho"#).unwrap();
+    let raw = dir.join("Raw.dng");
+    std::fs::write(&raw, synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, true).unwrap();
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let rid = s.catalog.photos().find(|p| p.file_name == "Raw.dng").unwrap().id;
+    s.execute("photo.setMeta", &json!({"ids": [rid.0], "city": "Paris"})).unwrap();
+    let e = export_photo(&mut s, rid, &ExportOptions::from_json(&json!({"format": "original", "removeLocation": false})), 1).unwrap();
+    let side = lightcraft_meta::parse_xmp(std::str::from_utf8(&e.sidecars[0].1).unwrap()).unwrap().metadata;
+    assert!(side.city.is_some(), "{side:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// After entries were left out of locations.json, keeping the list (`map.locations.confirm`) ends
+/// the protection, also after a reopen; before that, a refused original says why.
+#[test]
+fn keeping_the_saved_locations_list_lets_exports_keep_locations_again() {
+    let dir = temp_dir("export-confirm-locations");
+    let file = br#"{"version": 1, "locations": [{"id": 1, "name": "", "lat": 48.85, "lon": 2.35, "radius": 500, "private": true}]}"#;
+    std::fs::write(dir.join("locations.json"), file).unwrap();
+    let gps = lightcraft_meta::Metadata { gps: Some(lightcraft_meta::Gps { latitude: 10.0, longitude: 20.0, altitude: None }), ..Default::default() };
+    let raw = dir.join("Geo.dng");
+    std::fs::write(&raw, synthetic_dng_with(Some(&lightcraft_meta::write_xmp(&gps, None)), Default::default())).unwrap();
+    let opts = ExportOptions::from_json(&json!({"format": "original", "removeLocation": false}));
+    let open = || {
+        let mut s = Session::new().with_fs();
+        s.open_library(&dir, true).unwrap();
+        s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+        let rid = s.catalog.photos().find(|p| p.file_name == "Geo.dng").unwrap().id;
+        s.execute("photo.setMeta", &json!({"ids": [rid.0], "gps": [10.0, 20.0]})).unwrap();
+        (s, rid)
+    };
+    let (mut s, rid) = open();
+    assert_eq!(s.execute("map.locations", &json!({})).unwrap()["incomplete"], true);
+    let err = export_photo(&mut s, rid, &opts, 1).err().unwrap();
+    assert!(err.contains("saved locations"), "says why the location is removed: {err}");
+    s.execute("map.locations.confirm", &json!({})).unwrap();
+    assert_eq!(s.execute("map.locations", &json!({})).unwrap()["incomplete"], false);
+    assert!(export_photo(&mut s, rid, &opts, 1).is_ok());
+    drop(s);
+    let (mut s, rid) = open();
+    assert!(export_photo(&mut s, rid, &opts, 1).is_ok(), "kept after a reopen");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A locations.json that couldn't be read can't be kept as it is (map.locations.confirm refuses
+/// it): a refused original says to make the file readable and reopen, not to keep the list.
+#[test]
+fn an_original_refused_for_an_unreadable_locations_file_says_to_reopen() {
+    let dir = temp_dir("export-unreadable-locations");
+    // a folder where the file should be: reading fails
+    std::fs::create_dir_all(dir.join("locations.json")).unwrap();
+    let gps = lightcraft_meta::Metadata { gps: Some(lightcraft_meta::Gps { latitude: 10.0, longitude: 20.0, altitude: None }), ..Default::default() };
+    let raw = dir.join("Geo.dng");
+    std::fs::write(&raw, synthetic_dng_with(Some(&lightcraft_meta::write_xmp(&gps, None)), Default::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, true).unwrap();
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let rid = s.catalog.photos().find(|p| p.file_name == "Geo.dng").unwrap().id;
+    s.execute("photo.setMeta", &json!({"ids": [rid.0], "gps": [10.0, 20.0]})).unwrap();
+    assert!(s.execute("map.locations.confirm", &json!({})).is_err(), "the list can't be kept");
+    let opts = ExportOptions::from_json(&json!({"format": "original", "removeLocation": false}));
+    let err = export_photo(&mut s, rid, &opts, 1).err().unwrap();
+    assert!(err.contains("reopen the library") && !err.contains("Keep This List"), "{err}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_original_with_malformed_xmp_refused_for_unreadable_locations_says_to_reopen() {
+    let dir = temp_dir("export-unreadable-locations-xmp");
+    std::fs::create_dir_all(dir.join("locations.json")).unwrap();
+    let pixels = [96u8; 12];
+    let image = lightcraft_codecs::EncodeImage::new(2, 2, 3, lightcraft_codecs::Samples::U8(&pixels));
+    let encoded = lightcraft_codecs::EncodeMeta { xmp: Some("<x:xmpmeta><broken"), ..Default::default() };
+    let bytes = lightcraft_codecs::encode_jpeg(&image, 90, lightcraft_codecs::ChromaSubsampling::S444, &encoded).unwrap();
+    let path = dir.join("Broken.jpg");
+    std::fs::write(&path, bytes).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, true).unwrap();
+    s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().find(|p| p.file_name == "Broken.jpg").unwrap().id;
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "gps": [10.0, 20.0]})).unwrap();
+    let opts = ExportOptions::from_json(&json!({"format": "original", "removeLocation": false}));
+    let err = export_photo(&mut s, id, &opts, 1).err().unwrap();
+    assert!(err.contains("malformed embedded XMP") && err.contains("reopen the library"), "{err}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_location_dropped_from_locations_json_keeps_exports_protected_after_reopen() {
+    // the entry with no name is left out when the library opens and the file is written without
+    // it; the photo's GPS stays out of exports on that open and on every later one
+    let dir = temp_dir("export-dropped-location-reopen");
+    let file = br#"{"version": 1, "locations": [{"id": 1, "name": "", "lat": 48.85, "lon": 2.35, "radius": 500, "private": true}]}"#;
+    std::fs::write(dir.join("locations.json"), file).unwrap();
+    let raw = dir.join("Raw.dng");
+    std::fs::write(&raw, synthetic_dng_with(None, Default::default())).unwrap();
+    let opts = ExportOptions::from_json(&json!({"format": "dng", "removeLocation": false}));
+    for _ in 0..2 {
+        let mut s = Session::new().with_fs();
+        s.open_library(&dir, true).unwrap();
+        s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+        let rid = s.catalog.photos().find(|p| p.file_name == "Raw.dng").unwrap().id;
+        s.execute("photo.setMeta", &json!({"ids": [rid.0], "gps": [48.85, 2.35], "city": "Paris"})).unwrap();
+        let e = export_photo(&mut s, rid, &opts, 1).unwrap();
+        let m = lightcraft_meta::extract(&e.bytes);
+        assert!(m.gps.is_none() && m.city.is_none(), "{m:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
