@@ -197,6 +197,9 @@ pub struct WidgetHit {
     /// `Context::read_response` before the next pass: at that point `read_response` can still see
     /// the pass before the registry that was just published.
     pub interact_rect: Rect,
+    /// Whether the widget takes input. A disabled readout is still a valid automation target, but a
+    /// hover shortcut must not capture keys for it.
+    pub enabled: bool,
 }
 
 #[derive(Clone, Default)]
@@ -241,7 +244,7 @@ pub(crate) fn register_with_tooltip(ui: &egui::Ui, id: impl Into<String>, rect: 
         if let Some(hint) = hint {
             craft::ui::contract::tooltip::attach(&response, &hint.to_owned().into());
         }
-        WidgetHit { id, layer_id: response.layer_id, interact_rect: response.interact_rect }
+        WidgetHit { id, layer_id: response.layer_id, interact_rect: response.interact_rect, enabled: response.enabled() }
     });
     ctx.data_mut(|d| {
         let registry = d.get_temp_mut_or_default::<Registry>(registry);
@@ -257,7 +260,7 @@ pub(crate) fn register_with_tooltip(ui: &egui::Ui, id: impl Into<String>, rect: 
 /// geometry, and remains a valid automation target when disabled (`ui.clickWidget` on a disabled
 /// control is a successful no-op, which is the documented automation semantics).
 pub fn register_response(id: impl Into<String>, rect: Rect, response: &egui::Response) {
-    let hit = WidgetHit { id: response.id, layer_id: response.layer_id, interact_rect: response.interact_rect };
+    let hit = WidgetHit { id: response.id, layer_id: response.layer_id, interact_rect: response.interact_rect, enabled: response.enabled() };
     register_hit(&response.ctx, id, rect, hit);
 }
 
@@ -314,7 +317,10 @@ pub(crate) fn same_pass_click(response: &egui::Response) -> bool {
 pub(crate) fn add_hit(id: &str, response: &egui::Response) {
     response.ctx.data_mut(|d| {
         let registry = d.get_temp_mut_or_default::<Registry>(egui::Id::unique("lc-registry"));
-        registry.hits.push((id.to_owned(), WidgetHit { id: response.id, layer_id: response.layer_id, interact_rect: response.interact_rect }));
+        registry.hits.push((
+            id.to_owned(),
+            WidgetHit { id: response.id, layer_id: response.layer_id, interact_rect: response.interact_rect, enabled: response.enabled() },
+        ));
     });
 }
 
@@ -1062,7 +1068,9 @@ pub mod rating;
 mod slider;
 pub use hit_area::{HitArea, HitAreaOutput};
 pub use icon_button::IconButtonOutput;
-pub(crate) use slider::{Row as SliderRow, field as slider_field, slider_row, slider_salted};
+pub(crate) use slider::{
+    Row as SliderRow, drop_value_nudge, field as slider_field, queue_value_nudge, slider_row, slider_salted, value_nudge_pending,
+};
 pub use slider::{SliderOut, slider, slider_named};
 mod text_button;
 pub mod text_field;

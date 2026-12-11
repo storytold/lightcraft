@@ -866,6 +866,7 @@ impl LightcraftApp {
         crate::shortcuts::hold_alt_digits(self, &ctx);
         self.ui_pass(&ctx);
         self.draw_window(ui);
+        crate::shortcuts::finish_deferred(self, &ctx);
         self.capture_ui_completion(&ctx);
     }
 }
