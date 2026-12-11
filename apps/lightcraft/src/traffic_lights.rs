@@ -16,14 +16,16 @@ use objc2::{ClassType as _, MainThreadMarker};
 use objc2_app_kit::{NSApplication, NSPanel, NSView, NSWindowButton, NSWindowStyleMask};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
-use crate::traffic_layout::layout;
+use crate::traffic_layout::{layout, stock};
 
 /// Moves the buttons of every window with a full-size content view and visible buttons so their
-/// centre is the middle of a `bar_h` tall bar. Call it once per frame, on the main thread;
+/// centre is the middle of a `bar_h` tall bar, or, with no bar drawn (`None`, the full-screen
+/// photo preview), puts the container and buttons back to AppKit's own 28 pt layout so the strip
+/// where a drag moves the window is not taller than it was. Call it once per frame, on the main thread;
 /// anywhere else, or in full screen (the buttons are gone), it does nothing. LightCraft's root
 /// window is the only one built with a full-size content view (`with_fullsize_content_view` in
 /// `main.rs`; a file dialog or other panel is skipped), so `bar_h` is that window's bar.
-pub fn centre_on_bar(bar_h: f32) {
+pub fn centre_on_bar(bar_h: Option<f32>) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
@@ -58,7 +60,12 @@ pub fn centre_on_bar(bar_h: f32) {
         };
         // the view between the container and the buttons, when there is one
         let strip = container.subviews().to_vec().into_iter().find(|v| !is_button(v) && close.isDescendantOf(v));
-        let l = layout(frame_view.bounds().size.height as f32, bar_h, close.frame().size.height as f32, window.backingScaleFactor() as f32);
+        let window_h = frame_view.bounds().size.height as f32;
+        let button_h = close.frame().size.height as f32;
+        let l = match bar_h {
+            Some(bar_h) => layout(window_h, bar_h, button_h, window.backingScaleFactor() as f32),
+            None => stock(window_h, button_h),
+        };
         set_frame(&container, |f| {
             NSRect::new(NSPoint::new(f.origin.x, f64::from(l.container_y)), NSSize::new(f.size.width, f64::from(l.container_h)))
         });

@@ -27,9 +27,30 @@ pub fn layout(window_h: f32, bar_h: f32, button_h: f32, scale: f32) -> Layout {
     Layout { container_h, container_y: window_h - container_h, button_y }
 }
 
+/// AppKit's own title-bar height, in points.
+const STOCK_BAR_H: f32 = 28.0;
+/// How far below the window's top edge AppKit puts the buttons' centre, in points.
+const STOCK_CENTRE_FROM_TOP: f32 = 16.0;
+
+/// Where the container and the buttons go when no top bar is drawn (the full-screen photo
+/// preview): AppKit's own layout, so the strip where a drag moves the window stays as thin as it
+/// is without this module.
+pub fn stock(window_h: f32, button_h: f32) -> Layout {
+    Layout { container_h: STOCK_BAR_H, container_y: window_h - STOCK_BAR_H, button_y: STOCK_BAR_H - STOCK_CENTRE_FROM_TOP - button_h / 2.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Scenario: with no bar drawn the container is AppKit's 28 pt tall, with the buttons 16 pt down
+    #[test]
+    fn without_a_bar_the_layout_is_appkits_own() {
+        let l = stock(1000.0, 16.0);
+        assert_eq!(l.container_h, 28.0);
+        assert_eq!(l.container_y + l.container_h, 1000.0);
+        assert_eq!(centre_from_top(1000.0, 16.0, l), 16.0);
+    }
 
     /// How far below the window's top edge the buttons' centre is.
     fn centre_from_top(window_h: f32, button_h: f32, l: Layout) -> f32 {

@@ -216,12 +216,12 @@ impl eframe::App for App {
         // AppKit lays the traffic lights out for its own 28 pt title bar and resets that on resize,
         // full screen and appearance changes: keep them centred on our taller top bar, at the
         // height it was drawn at last frame (egui points; AppKit's are `zoom_factor` times as many).
-        // No bar drawn (the full-screen photo preview): leave them where they are.
+        // No bar drawn (the full-screen photo preview): AppKit's own layout, so the strip where a
+        // drag moves the window stays 28 pt tall.
         #[cfg(target_os = "macos")]
-        if self.0.integrated_titlebar
-            && let Some((_, bar)) = self.0.widgets.iter().find(|(id, _)| id == lightcraft_ui_egui::panels::topbar::TITLEBAR_REGION)
-        {
-            traffic_lights::centre_on_bar(bar.height() * ctx.zoom_factor());
+        if self.0.integrated_titlebar {
+            let bar = self.0.widgets.iter().find(|(id, _)| id == lightcraft_ui_egui::panels::topbar::TITLEBAR_REGION);
+            traffic_lights::centre_on_bar(bar.map(|(_, bar)| bar.height() * ctx.zoom_factor()));
         }
         self.1.tick(&mut self.0, ctx);
     }
