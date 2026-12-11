@@ -15,6 +15,8 @@ pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
     ..craft_update::suite::LIGHTCRAFT
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod agents;
 pub mod brush_live;
 pub mod canvas_keys;
 pub mod channel;
@@ -105,8 +107,8 @@ pub use clock::{monotonic_ms, now_ms};
 #[cfg(target_os = "linux")]
 pub use services::OpenModelFolderFn;
 pub use services::{
-    CheckEditorFn, HostAction, OpenAllWithFn, OpenUrlFn, OpenWithFn, PickFiles, PickFolder, PngEncode, RevealFn, SaveFile, ScreenProfileFn, Services,
-    SharedWrite, SystemReduceMotionFn, SystemThemeFn, WriteFn,
+    CheckEditorFn, HostAction, OpenAllWithFn, OpenUrlFn, OpenWithFn, PickFiles, PickFolder, PngEncode, RevealFn, RevealManyFn, Revealed, SaveFile,
+    ScreenProfileFn, Services, SharedWrite, SystemReduceMotionFn, SystemThemeFn, WriteFn,
 };
 use state::{GestureFrame, InjectedPress};
 
@@ -186,6 +188,9 @@ pub struct LightcraftApp {
     /// Quit Anyway was chosen: the window may close with unsaved changes.
     pub quit_confirmed: bool,
     control_rx: Option<Receiver<ControlRequest>>,
+    /// Agents in the open window through the ArtCraft Launcher's switch ([`agents`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub agents: agents::Agents,
     pending_screenshots: Vec<PendingShot>,
     /// Synthetic-input control requests waiting for a fresh layout and delivery (plan §4.5).
     pending_gestures: Vec<PendingGesture>,
@@ -279,11 +284,18 @@ pub struct LightcraftApp {
     font_language: i18n::Locale,
     /// Browser font loaded separately from WASM so the module stays below its host's size limit.
     chinese_font: Option<std::sync::Arc<egui::FontData>>,
+    /// Where the desktop host's on-demand fallback looks for faces the embedded ones lack: the
+    /// installed system fonts, or a fixed list in tests so they never depend on the machine.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) os_font_candidates: std::sync::Arc<dyn craft::ui::fonts::FontCandidates>,
     fonts_ready: bool,
     last_time: f64,
     /// Rect of the photo canvas and the displayed image (screen points) from the last frame.
     pub canvas_rect: Option<egui::Rect>,
     pub image_rect: Option<egui::Rect>,
+    /// Where the loupe shows the edited photo: the After pane of a side-by-side or stacked
+    /// Before/After, otherwise the canvas.
+    pub after_pane: Option<egui::Rect>,
     /// Scroll offsets (points) of the photo grid (vertical) and the filmstrip (horizontal) as
     /// drawn last (`ui.inspect` → `scroll`).
     pub grid_scroll: Option<f32>,
@@ -365,8 +377,12 @@ pub struct LightcraftApp {
     pub lightroom: Option<lightroom_import::LightroomTask>,
     /// Last terminal Lightroom result, exposed by the command's status/wait response.
     pub lightroom_last: Option<Value>,
-    /// A completed import result waiting for another modal dialog to close.
-    pub(crate) lightroom_result: Option<state::Dialog>,
+    /// File ▸ Import Lightroom Catalog… with several catalogs chosen and the first one's destination confirmed:
+    /// the ones still to import, bound to the import they follow ([`lightroom_import::Batch`]).
+    pub lightroom_queue: Option<lightroom_import::Batch>,
+    /// Completed import results waiting for another modal dialog to close, oldest first: each catalog of a
+    /// batch keeps its own.
+    pub(crate) lightroom_results: Vec<state::Dialog>,
     /// The import review of a finished scan, waiting for another dialog to close.
     pub(crate) review_pending: Option<state::Dialog>,
     /// The folders that review's scan listed; they become [`Self::review_listed`] when the review opens.
@@ -649,6 +665,10 @@ pub struct Caches {
     keyword_groups: Option<(u64, u64, std::sync::Arc<Vec<panels::keywording::Group>>)>,
     /// The Keyword List's tick boxes, by library revision and selection.
     keyword_ticks: Option<(u64, u64, std::sync::Arc<panels::keyword_list::Ticks>)>,
+    /// The Keyword List's keywords in order, by the keyword tree they come from.
+    keyword_flat: Option<(std::sync::Arc<Vec<lightcraft_catalog::KeywordNode>>, std::sync::Arc<panels::keyword_list::Flat>)>,
+    /// The Keyword List's rows, by its keywords in order, the filter and the open levels.
+    keyword_rows: Option<(std::sync::Arc<panels::keyword_list::Flat>, u64, std::sync::Arc<Vec<panels::keyword_list::Shown>>)>,
     folder_tree: Option<(u64, std::sync::Arc<Vec<lightcraft_catalog::FolderNode>>)>,
     people: Option<(u64, lightcraft_catalog::Filter, std::sync::Arc<Vec<lightcraft_catalog::Person>>)>,
     suggestions: Option<(u64, std::sync::Arc<Vec<String>>)>,

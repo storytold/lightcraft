@@ -39,7 +39,7 @@ impl DevelopSettings {
         serde_json::from_value(v.clone())
     }
 
-    /// [`Self::to_json`] with the defaults for Remove Hot Pixels, AI Denoise and AI Defringe
+    /// [`Self::to_json`] with the defaults for Remove Hot Pixels, AI Denoise, AI Defringe and Lens Blur
     /// stated explicitly for copy / paste, presets and Auto Sync. A merge needs to see a
     /// default value when copying it must clear the target's setting. The stored JSON leaves
     /// these defaults out so existing settings keep their hashes.
@@ -57,6 +57,18 @@ impl DevelopSettings {
         if let Some(optics) = v.get_mut("optics").and_then(Value::as_object_mut) {
             optics.insert("ai_defringe".into(), Value::from(self.optics.ai_defringe));
             optics.insert("ai_defringe_on".into(), serde_json::json!(self.optics.ai_defringe_on));
+        }
+        // Lens Blur leaves out its Boost, Transition, focus mask, brushes, fixed shape and focus area at their
+        // defaults: copying Lens Blur must bring those back to the source's values too
+        if let Some(lens_blur) = v.get_mut("lens_blur").and_then(Value::as_object_mut) {
+            let b = &self.lens_blur;
+            lens_blur.insert("boost".into(), Value::from(b.boost));
+            lens_blur.insert("transition".into(), Value::from(b.transition));
+            lens_blur.insert("focus_mask".into(), serde_json::json!(b.focus_mask));
+            lens_blur.insert("focus_strokes".into(), serde_json::json!(b.focus_strokes));
+            lens_blur.insert("blur_strokes".into(), serde_json::json!(b.blur_strokes));
+            lens_blur.insert("shape".into(), serde_json::json!(b.shape));
+            lens_blur.insert("area".into(), serde_json::json!(b.area));
         }
         v
     }
@@ -527,6 +539,23 @@ mod tests {
         let pasted = target.merged(&DevelopSettings::default().to_json_for_merge()).unwrap();
         assert_eq!((pasted.optics.ai_defringe, pasted.optics.ai_defringe_on), (0.0, None));
         assert!(!pasted.optics.ai_defringe_enabled());
+    }
+
+    #[test]
+    fn copying_lens_blur_brings_back_the_fields_left_out_at_their_defaults() {
+        let mut source = DevelopSettings::default();
+        source.lens_blur.enabled = true;
+        source.lens_blur.amount = 60.0;
+        let mut target = source.clone();
+        target.lens_blur.boost = 40.0;
+        target.lens_blur.transition = 90.0;
+        target.lens_blur.focus_mask = Some(3);
+        target.lens_blur.focus_strokes = vec![BrushStroke::default()];
+        target.lens_blur.blur_strokes = vec![BrushStroke::default()];
+        target.lens_blur.shape = FocusShape::Round;
+        target.lens_blur.area = Some(FocusArea { center: lightcraft_geom::Point::new(0.3, 0.4), rx: 0.1, ry: 0.1 });
+        let group = presets::extract_groups(&source, &[presets::SettingsGroup::LensBlur]);
+        assert_eq!(presets::apply_partial(&target, &group, 1.0).lens_blur, source.lens_blur);
     }
 
     #[test]

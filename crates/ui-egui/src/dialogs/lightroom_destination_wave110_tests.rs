@@ -33,6 +33,7 @@ fn fixture() -> (Headless, Arc<AtomicUsize>) {
         location: "/initial".into(),
         dont_ask: false,
         generation: app.session.library_generation(),
+        then: Vec::new(),
     });
     let mut h = Headless::new(app, [1400.0, 1000.0], 1.0);
     assert!(h.settle(T));

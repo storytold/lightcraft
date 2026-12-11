@@ -4,7 +4,7 @@ use std::ops::Deref;
 
 use craft::behavior::{Metrics, PressPhase, Sense};
 use craft::ui::contract::{Common, Component, Cx, NoValue, Outcome, PaintUi, Pointer as _, Props as _, Role, Show as _};
-use craft::ui::runtime::access::Access;
+use craft::ui::runtime::access::{Access, SetPosition};
 use craft::ui::style::{ComponentStyle, Flags, FocusLook, StyleCx};
 use egui::{Color32, Rect, Response, Shape, Stroke, StrokeKind, Ui, vec2};
 
@@ -13,10 +13,24 @@ use crate::theme::Tokens;
 
 #[derive(Clone, Copy)]
 pub(super) enum Face {
-    Row { selected: bool },
-    Disclosure { open: bool, can_fold: bool },
-    Check { state: Tick, inside: bool, on: bool },
-    Arrow { revealed: bool },
+    /// `place`: the row's place in the whole list, rows out of view and not built too, so screen
+    /// readers can say how long the list is.
+    Row {
+        selected: bool,
+        place: SetPosition,
+    },
+    Disclosure {
+        open: bool,
+        can_fold: bool,
+    },
+    Check {
+        state: Tick,
+        inside: bool,
+        on: bool,
+    },
+    Arrow {
+        revealed: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, ComponentStyle)]
@@ -61,7 +75,7 @@ impl Component for KeywordControl {
 
     fn flags(&self) -> Flags {
         match self.face {
-            Face::Row { selected: true } => Flags::SELECTED,
+            Face::Row { selected: true, .. } => Flags::SELECTED,
             Face::Check { state: Tick::All, .. } => Flags::CHECKED,
             Face::Check { state: Tick::Some, .. } => Flags::MIXED,
             _ => Flags::empty(),
@@ -70,8 +84,11 @@ impl Component for KeywordControl {
 
     fn access(&self, access: &mut Access, _: &Cx<'_, Self>) {
         match self.face {
-            Face::Row { .. } => {
-                access.role(Role::LIST_ITEM);
+            Face::Row { place, .. } => {
+                access.role(Role::LIST_ITEM).position(place);
+                if let Some(level) = place.level {
+                    access.level(level);
+                }
             }
             Face::Check { .. } => {
                 access.role(Role::CHECK_BOX);
@@ -90,7 +107,7 @@ impl Component for KeywordControl {
         let hover = cx.response.hovered();
         let mut shapes = Vec::with_capacity(3);
         match self.face {
-            Face::Row { selected } => {
+            Face::Row { selected, .. } => {
                 let inner = Rect::from_min_max(r.min + vec2(16.0, 0.0), r.max - vec2(16.0, 0.0));
                 if selected || hover {
                     shapes.push(Shape::rect_filled(inner, 4.0, if selected { ink(t.canvas) } else { ink(t.hover).gamma_multiply(0.6) }));
