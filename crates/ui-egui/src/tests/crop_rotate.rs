@@ -96,6 +96,32 @@ fn rotating_shows_the_angle() {
     assert!(!has(&h, "cropAngleReadout"), "and gone once released");
 }
 
+/// A single flip mirrors the screen, so the same margin drag turns the picture the same way on
+/// screen on a flipped photo: the stored angle takes the opposite sign (the straighten line does
+/// the same).
+#[test]
+fn rotating_a_flipped_photo_turns_the_way_the_pointer_goes() {
+    let drag = |flip: bool| {
+        let mut h = crop_tool();
+        if flip {
+            let r = h.request("engine.execute", json!({"command": "photo.flipHorizontal"}), T);
+            assert_eq!(r["ok"], true, "{r}");
+            h.settle(SETTLE);
+        }
+        let r = h.request(
+            "ui.pointer",
+            json!({"events": [{"kind": "down", "x": -0.05, "y": 0.2}, {"kind": "drag", "x": -0.05, "y": 0.25}, {"kind": "drag", "x": -0.05, "y": 0.3}, {"kind": "up", "x": -0.05, "y": 0.3}]}),
+            T,
+        );
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        angle(&h)
+    };
+    let (plain, flipped) = (drag(false), drag(true));
+    assert!(plain != 0.0 && flipped != 0.0, "both drags rotated: {plain} / {flipped}");
+    assert!(plain.signum() != flipped.signum(), "the flip mirrors the stored angle: {plain} / {flipped}");
+}
+
 /// The Straighten value takes an exact angle: click it, type, Enter.
 #[test]
 fn the_straighten_value_takes_an_exact_angle() {
@@ -393,16 +419,21 @@ fn the_angle_field_writes_the_angle_like_the_readout() {
     assert_eq!(field.map(String::as_str), Some("+2.50"), "{texts:?}");
 }
 
-/// Issue #731: the dimming outside a rotated crop box stays outside it. The photo is shown
-/// unrotated under the box, so a pixel inside the box at -45° looks exactly as it does at 0°,
-/// where the box is the whole photo and nothing is dimmed; the photo's corner, outside the
-/// box, is darker. (The dimming was four quads joining photo and box corners, which crossed the
+/// Issue #731: the dimming outside a rotated crop box stays outside it. In the Photoshop style the
+/// photo is shown unrotated under the box, so a pixel inside the box at -45° looks exactly as it
+/// does at 0°, where the box is the whole photo and nothing is dimmed; the photo's corner, outside
+/// the box, is darker. (The dimming was four quads joining photo and box corners, which crossed the
 /// box once rotated: dimmed wedges inside it, doubly dark ones outside, growing with the angle.)
 #[test]
 fn rotating_the_crop_dims_nothing_inside_the_box() {
     // a real file-backed photo: the regression is a screen-space overlay, not native-resolution detail
     let files = SyntheticLibrary::new("crop-dimming");
     let mut h = crop_tool_with(files.app());
+    // the Photoshop style: the photo stays unrotated under the turned box (the Lightroom style
+    // turns the photo instead, so the comparison with the 0° paint below would not hold)
+    let r = h.request("ui.set", json!({"settings": {"cropInteractionStyle": "photoshop"}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
     let plain = h.paint();
     let r = h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "crop.angle", "value": -45.0}}), T);
     assert_eq!(r["ok"], true, "{r}");

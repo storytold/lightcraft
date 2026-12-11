@@ -269,7 +269,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 if !open {
                     continue;
                 }
-                let (first, end) = rows_in_view(ui.cursor().top(), row_h, grp.items.len(), visible);
+                let (first, end) = crate::widgets::visible_rows(ui.cursor().top(), row_h, grp.items.len(), visible);
                 if first > 0 {
                     ui.allocate_space(vec2(ui.available_width(), first as f32 * row_h));
                 }
@@ -445,18 +445,6 @@ fn grouped(ctx: &egui::Context, presets: &PresetList) -> Arc<Vec<Group>> {
     let groups = Arc::new(favorites.into_iter().chain(by_name.into_values()).collect::<Vec<_>>());
     ctx.data_mut(|d| d.insert_temp(id, (presets.generation(), groups.clone())));
     groups
-}
-
-/// The rows `first..end` of a block of `n` rows `row_h` high starting at `top` that meet
-/// `visible`.
-fn rows_in_view(top: f32, row_h: f32, n: usize, visible: Rect) -> (usize, usize) {
-    if row_h <= 0.0 || !top.is_finite() {
-        return (0, n);
-    }
-    // `as usize` saturates (negative and NaN give 0)
-    let first = (((visible.top() - top) / row_h).floor() as usize).min(n);
-    let end = (((visible.bottom() - top) / row_h).ceil() as usize).clamp(first, n);
-    (first, end)
 }
 
 /// The part of a `size` image that covers `r` (centre crop), as texture coordinates.
