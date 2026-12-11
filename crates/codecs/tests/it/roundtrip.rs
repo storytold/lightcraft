@@ -827,7 +827,7 @@ fn pq_png_is_16_bit_rec2020_pq_with_cicp_and_content_light() {
         })
         .collect();
     let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"/>"#;
-    let bytes = encode_png_pq(w, h, &rgb, &EncodeMeta { xmp: Some(xmp), ppi: Some(240), ..Default::default() }).unwrap();
+    let bytes = encode_png_pq(w, h, &rgb, &EncodeMeta { xmp: Some(xmp), ppi: Some(240), ..Default::default() }, PngCompression::Fast).unwrap();
     let decoded = craft_image_codecs::decode_as(craft_image_codecs::Format::Png, &bytes).unwrap();
     let cicp_at = bytes.windows(4).position(|w| w == b"cICP").expect("cICP");
     assert_eq!((bytes[cicp_at + 4], bytes[cicp_at + 5]), (9, 16), "BT.2020, PQ");
@@ -860,18 +860,56 @@ fn pq_png_is_16_bit_rec2020_pq_with_cicp_and_content_light() {
     assert!(!bytes.windows(4).any(|w| w == b"iCCP"), "no ICC profile next to cICP");
 }
 
+/// An HDR PNG (PQ, tagged only by `cICP`, as LightCraft's own HDR export writes it) opens as the
+/// linear Rec. 2020 picture it holds, highlights above SDR white kept: not as untagged sRGB.
+#[test]
+fn pq_png_decodes_back_to_linear_rec2020() {
+    let (w, h) = (64u32, 2u32);
+    let rgb: Vec<f32> = (0..w * h)
+        .flat_map(|i| {
+            let v = 0.01 * 1.11f32.powi((i % w) as i32);
+            [v, v * 0.5, v * 0.25]
+        })
+        .collect();
+    let bytes = encode_png_pq(w, h, &rgb, &EncodeMeta::default(), PngCompression::Fast).unwrap();
+    let d = decode(&bytes, DecodeOptions::default()).unwrap();
+    assert_eq!(d.space.named, Some(NamedSpace::Rec2020), "{:?}", d.space);
+    assert_eq!(d.space.trc, Some([Trc::Linear, Trc::Linear, Trc::Linear]), "{:?}", d.space);
+    for x in [0usize, 20, 40, 63] {
+        let got = d.image.row(0)[x];
+        for c in 0..3 {
+            let want = rgb[x * 3 + c];
+            assert!((got[c] - want).abs() <= want * 0.02 + 0.002, "x {x} c {c}: {} vs {want}", got[c]);
+        }
+    }
+    assert!(d.image.row(0)[63][0] > 1.0, "highlights above SDR white are kept");
+}
+
 #[test]
 fn pq_png_rejects_short_buffers_and_survives_hostile_samples() {
-    assert!(encode_png_pq(4, 4, &[1.0; 3], &EncodeMeta::default()).is_err());
-    assert!(encode_png_pq(0, 4, &[], &EncodeMeta::default()).is_err());
-    assert!(encode_png_pq(u32::MAX, u32::MAX, &[], &EncodeMeta::default()).is_err());
+    assert!(encode_png_pq(4, 4, &[1.0; 3], &EncodeMeta::default(), PngCompression::Fast).is_err());
+    assert!(encode_png_pq(0, 4, &[], &EncodeMeta::default(), PngCompression::Fast).is_err());
+    assert!(encode_png_pq(u32::MAX, u32::MAX, &[], &EncodeMeta::default(), PngCompression::Fast).is_err());
     let hostile = [f32::NAN, f32::INFINITY, -5.0, 1e30, 0.5, 2.0];
-    assert!(encode_png_pq(2, 1, &hostile, &EncodeMeta::default()).is_ok());
+    assert!(encode_png_pq(2, 1, &hostile, &EncodeMeta::default(), PngCompression::Fast).is_ok());
 }
 
 /// Largest per-channel difference between two linear images.
+#[cfg(feature = "jxl")]
 fn max_diff(a: &lightcraft_raster::Rgb32f, b: &lightcraft_raster::Rgb32f) -> f32 {
     a.data.iter().zip(&b.data).flat_map(|(p, q)| (0..3).map(move |c| (p[c] - q[c]).abs())).fold(0.0, f32::max)
+}
+
+#[test]
+#[cfg(not(feature = "jxl"))]
+fn jpeg_xl_disabled_reports_unavailable_codec() {
+    let image = EncodeImage::new(1, 1, 3, Samples::U8(&[17, 23, 83]));
+    let result = encode_jxl(&image, &JxlOptions::default(), &EncodeMeta::default());
+    assert!(matches!(result, Err(Error::Encode(message)) if message.contains("JPEG XL encoding is not included")));
+
+    let jxl_prefix = b"\xff\x0a\0\0";
+    assert_eq!(sniff(jxl_prefix), Some(Format::Jxl));
+    assert!(matches!(decode(jxl_prefix, DecodeOptions::default()), Err(Error::Unsupported(Format::Jxl, _))));
 }
 
 #[test]
