@@ -23,7 +23,7 @@ fn opening_another_library_drops_the_old_librarys_cached_panels() {
 
     let mut app = LightcraftApp::new(session, Services::default());
     let (cat, caches, library) = (&app.session.catalog, &mut app.caches, app.session.library_generation());
-    assert!(caches.counts(cat, library).total > 0);
+    assert!(caches.counts(cat, library).is_some_and(|c| c.total > 0));
     assert!(!caches.keyword_tree(cat, library).is_empty());
     assert!(!caches.date_groups(cat, library).is_empty());
 
@@ -33,8 +33,8 @@ fn opening_another_library_drops_the_old_librarys_cached_panels() {
     app.run("app.openLibrary", json!({"path": b.to_string_lossy()})).unwrap();
     assert!(app.session.catalog.is_empty(), "library B is empty");
     let (cat, caches, library) = (&app.session.catalog, &mut app.caches, app.session.library_generation());
-    assert_eq!(caches.counts(cat, library).total, 0, "All Photos count");
-    assert_eq!(caches.counts(cat, library).picks, 0);
+    assert_eq!(caches.counts(cat, library).map(|c| c.total), Some(0), "All Photos count");
+    assert_eq!(caches.counts(cat, library).map(|c| c.picks), Some(0));
     assert!(caches.keyword_tree(cat, library).is_empty(), "keywords");
     assert!(caches.date_groups(cat, library).is_empty(), "By Date");
     assert!(app.session.visible().is_empty(), "grid");

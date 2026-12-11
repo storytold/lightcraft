@@ -74,7 +74,7 @@ fn a_batch_imported_into_a_large_library_is_counted_photo_by_photo_on_the_frame_
     h.step();
     assert_eq!(folder_count(&mut h, "Z"), Some(216), "the batch is in the sidebar at once");
     let library = h.app.session.library_generation();
-    assert_eq!(h.app.caches.counts(&h.app.session.catalog, library).total, 416);
+    assert_eq!(h.app.caches.counts(&h.app.session.catalog, library).map(|c| c.total), Some(416));
     assert_eq!(h.app.caches.library.whole_counts(), made, "no count of every photo, here or in the background");
     assert!(!h.app.caches.library.busy());
 }
@@ -325,6 +325,22 @@ fn show_in_folders_is_not_offered_while_the_first_count_of_a_large_library_runs(
     open.store(true, std::sync::atomic::Ordering::Release);
     assert!(h.settle(T));
     assert!(crate::menus::show_in_folders_enabled(&h.app, Some(id)), "counted: the folder has its row");
+}
+
+/// While a large library's first count runs, All Photos, Picks and Recently Deleted show that their numbers are
+/// still coming, not 0 as if the library were empty; the numbers come once the count is done.
+#[test]
+fn the_library_rows_say_their_counts_are_coming_while_the_first_count_runs() {
+    let (mut h, open) = app_counting_first_time(400);
+    h.step();
+    let shown = h.painted_text();
+    assert!(shown.iter().any(|s| s == "…"), "the count's column says a number is coming: {shown:?}");
+    assert!(!shown.iter().any(|s| s == "0"), "no row shows 0 as if it were final: {shown:?}");
+    open.store(true, std::sync::atomic::Ordering::Release);
+    assert!(h.settle(T));
+    let shown = h.painted_text();
+    assert!(shown.iter().any(|s| s == "400"), "All Photos shows its count once it is made: {shown:?}");
+    assert!(!shown.iter().any(|s| s == "…"), "{shown:?}");
 }
 
 /// The count of every photo of a large library is a task like any other: the activity stack lists it while it runs.

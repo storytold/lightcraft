@@ -246,9 +246,9 @@ impl Caches {
             }
         }
     }
-    /// All Photos / Picks / Recently Deleted counts (none before the library's first count).
-    pub fn counts(&mut self, cat: &lightcraft_catalog::Catalog, library: u64) -> lightcraft_catalog::library_tally::LibraryCounts {
-        self.library.current(cat, library).map(|t| t.counts()).unwrap_or_default()
+    /// All Photos / Picks / Recently Deleted counts; `None` before the library's first count is done.
+    pub fn counts(&mut self, cat: &lightcraft_catalog::Catalog, library: u64) -> Option<lightcraft_catalog::library_tally::LibraryCounts> {
+        self.library.current(cat, library).map(|t| t.counts())
     }
     /// Everyone named on a face in the library (for completing a name as it is typed).
     pub fn person_names(&mut self, cat: &lightcraft_catalog::Catalog) -> std::sync::Arc<Vec<String>> {

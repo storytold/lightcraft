@@ -57,7 +57,7 @@ fn fresh(a: &LightcraftApp) -> String {
         cat.keyword_tree(),
         cat.date_groups(),
         cat.people().into_iter().map(|p| p.name).collect::<Vec<_>>(),
-        counts
+        Some(counts)
     )
 }
 
@@ -156,4 +156,17 @@ fn a_rating_or_a_slider_keeps_every_tally_and_a_keyword_keeps_the_folders_and_da
     a.session.execute("album.create", &json!({"name": "Trip"})).unwrap();
     let after = look(&mut a);
     assert!(!Arc::ptr_eq(&before.0, &after.0));
+}
+
+/// A keyword made with no photo under it changes the keyword list and no photo: the Keywords tree, kept while only
+/// photos change, is made again and lists it.
+#[test]
+fn a_keyword_made_with_no_photos_shows_in_the_keyword_tree() {
+    let mut a = app();
+    let library = a.session.library_generation();
+    assert!(!a.caches.keyword_tree(&a.session.catalog, library).iter().any(|n| n.name == "zebras"));
+    a.session.execute("keyword.create", &json!({"name": "zebras"})).unwrap();
+    let tree = a.caches.keyword_tree(&a.session.catalog, library);
+    assert!(tree.iter().any(|n| n.name == "zebras"), "{tree:?}");
+    assert_eq!(shown(&mut a), fresh(&a));
 }

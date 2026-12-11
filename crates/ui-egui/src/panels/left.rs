@@ -50,6 +50,16 @@ pub(crate) fn sidebar_visible_right(ctx: &egui::Context) -> f32 {
 pub(crate) use sections::section_drop_before;
 use sections::{SECTION_GAP, missing_count, pinned_header, section, section_drag, sidebar_title};
 
+/// A Library row with its count, or, while the library's first count runs (`count` is `None`), a
+/// mark in the count's column that the number is still coming: not 0, which reads as final.
+fn library_count(row: SideRow, count: Option<usize>, show_counts: bool) -> SideRow {
+    match count {
+        Some(n) => row.count(Some(n)),
+        None if show_counts => row.note(Some("…".into())).tip(crate::i18n::tr("Counting library")),
+        None => row,
+    }
+}
+
 /// Draw the My Photos sidebar: title and open-library name, the scrollable sources, albums,
 /// folders and sections, with the section visibility menu on the title.
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
@@ -63,7 +73,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         // the title offers the sections' menu too: where hidden sections come back from
         sidebar_title(app, ui);
         let counts = app.caches.counts(&app.session.catalog, app.session.library_generation());
-        let (total, picks, deleted) = (counts.total, counts.picks, counts.deleted);
+        let (total, picks, deleted) = (counts.map(|c| c.total), counts.map(|c| c.picks), counts.map(|c| c.deleted));
+        let show_counts = app.ui.show_counts;
         egui::ScrollArea::both().id_salt("left-scroll").auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
             #[cfg(test)]
             ui.data_mut(|d| d.insert_temp(egui::Id::unique("left-scroll-test-clip"), ui.clip_rect()));
@@ -82,14 +93,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             // photos whose files can't be found (checked every few seconds, not every frame)
             let (missing, kde_mount) = missing_count(app, ui);
             let mut sources = vec![
-                SideRow::new("all", "image", crate::i18n::tr("All Photos")).count(Some(total)),
+                library_count(SideRow::new("all", "image", crate::i18n::tr("All Photos")), total, show_counts),
                 SideRow::new("recentlyAdded", "clock", crate::i18n::tr("Recently Added")),
-                SideRow::new("picks", "flag", crate::i18n::tr("Picks")).count(Some(picks)),
+                library_count(SideRow::new("picks", "flag", crate::i18n::tr("Picks")), picks, show_counts),
             ];
             if missing > 0 || src == LibrarySource::Missing {
                 sources.push(SideRow::new("missing", "folder", crate::i18n::tr("Missing Photos")).count(Some(missing)));
             }
-            sources.push(SideRow::new("recentlyDeleted", "trash", crate::i18n::tr("Recently Deleted")).count(Some(deleted)));
+            sources.push(library_count(SideRow::new("recentlyDeleted", "trash", crate::i18n::tr("Recently Deleted")), deleted, show_counts));
             let chosen = match src {
                 LibrarySource::All => Some("all"),
                 LibrarySource::RecentlyAdded => Some("recentlyAdded"),
