@@ -710,6 +710,73 @@ fn virtual_copies_share_their_originals_search() {
     assert_eq!(listed.iter().map(|m| m.id.0).collect::<Vec<_>>(), [1], "the original, listed once");
 }
 
+/// [`DB`] with two compacts: C1 has the lens alone and with a converter on its mount, C2 one profile.
+fn compacts() -> lightcraft_lensdb::LensDb {
+    lightcraft_lensdb::LensDb::parse(&DB.replace(
+        "</lensdatabase>",
+        r#"<camera><maker>Testcam</maker><model>Testcam Compact C1</model><mount>testcamC1</mount><cropfactor>2.7</cropfactor></camera>
+  <lens><maker>Testcam</maker><model>Testcam Compact C1 &amp; compatibles</model><mount>testcamC1</mount><cropfactor>2.7</cropfactor>
+    <calibration><distortion model="poly3" focal="8.8" k1="-0.03" /></calibration></lens>
+  <lens><maker>Testcam</maker><model>Testcam Compact C1 with tele converter</model><mount>testcamC1</mount><cropfactor>2.7</cropfactor>
+    <calibration><distortion model="poly3" focal="62" k1="0.01" /></calibration></lens>
+  <camera><maker>Testcam</maker><model>Compact C2</model><mount>testcamC2</mount><cropfactor>2.7</cropfactor></camera>
+  <lens><maker>Testcam</maker><model>Compact C2 &amp; compatibles</model><mount>testcamC2</mount><cropfactor>2.7</cropfactor>
+    <calibration><distortion model="poly3" focal="8.8" k1="-0.03" /></calibration></lens></lensdatabase>"#,
+    ))
+    .unwrap()
+}
+
+/// A raw of compact C1 that names no lens.
+fn compact(id: u64) -> Photo {
+    let mut p = raw(id, "", false);
+    p.meta.camera = "Testcam Compact C1".into();
+    p
+}
+
+/// A compact's raw that names no lens is looked up too, by its camera's built-in lens; a body's isn't, since any
+/// lens could have been on it (issue #3855). With the lens alone and with a converter on the compact's mount, the
+/// file's lens specification picks one when it is read, so the photo is listed.
+#[test]
+fn an_unnamed_lens_is_looked_up_when_the_camera_has_a_built_in_lens() {
+    let db = compacts();
+    let mut s = Session::new();
+    for p in [compact(1), raw(2, "", false), with_lens(compact(3), Some(lens(-0.03)), true)] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let listed = crate::cmd::lens_refresh::missing(&s.catalog, &db, None, false);
+    assert_eq!(listed.iter().map(|m| m.id.0).collect::<Vec<_>>(), [1], "the compact without a profile, not the body");
+    assert!(crate::lens_profiles::has_built_in_lens(&db, "Testcam Compact C1"));
+    // a make of several words, as the library joins EXIF make "Testcam Imaging" and model "Compact C2"
+    assert!(crate::lens_profiles::has_built_in_lens(&db, "Testcam Imaging Compact C2"));
+    // a file with no EXIF make: the library keeps the model alone
+    assert!(crate::lens_profiles::has_built_in_lens(&db, "Compact C2"));
+    assert!(!crate::lens_profiles::has_built_in_lens(&db, "Testcam TC-1") && !crate::lens_profiles::has_built_in_lens(&db, ""));
+}
+
+/// A compact's raw that names no lens and was read in vain is stamped like any other miss (#3767): the next start
+/// doesn't read it again, while the user asking, `all` and a changed database do.
+#[test]
+fn an_unnamed_compact_read_in_vain_is_not_read_at_every_start() {
+    use crate::cmd::lens_refresh::{Missing, apply, missing};
+    let ids = |v: &[Missing]| v.iter().map(|m| m.id.0).collect::<Vec<_>>();
+    let db = compacts();
+    let mut s = Session::new();
+    for p in [compact(1), compact(2)] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let listed = missing(&s.catalog, &db, None, false);
+    assert_eq!(ids(&listed), [1, 2]);
+    // photo 2's drive is offline
+    let results = listed.into_iter().map(|m| if m.id.0 == 2 { (m, Err("offline".into())) } else { (m, Ok(Default::default())) }).collect();
+    assert!(apply(&mut s, results).unwrap().is_empty());
+    assert_eq!(ids(&missing(&s.catalog, &db, None, false)), [2], "read in vain: not again; unread: tried again");
+    assert_eq!(ids(&missing(&s.catalog, &db, Some(&[PhotoId(1)]), false)), [1], "the user asked");
+    assert_eq!(ids(&missing(&s.catalog, &db, None, true)), [1, 2], "every photo");
+    let mut other = compacts();
+    other.extend(lightcraft_lensdb::LensDb::parse(DB).unwrap());
+    assert_eq!(ids(&missing(&s.catalog, &other, None, false)), [1, 2], "other data");
+}
+
 fn with_lens(mut p: Photo, l: Option<EmbeddedLens>, on: bool) -> Photo {
     p.embedded_lens = l.map(Box::new);
     let mut d = (*p.develop).clone();

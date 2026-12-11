@@ -180,6 +180,13 @@
   one under the pointer: the correction moves pixels, and the click wasn't moved back with them. Near the edges of a
   strongly corrected photo that was often the colour next to the one you clicked. It now samples the pixel you click.
 
+### Lens profiles for compact cameras that name no lens
+- Raws from compact cameras that record no lens name, such as the Canon PowerShot G7 X or the Sony RX100 II, now get
+  their lens profile when the lens database has one for that camera (issue #3855). The lens is built in, so the camera
+  tells which lens it is. Photos already in the library pick it up when Enable Lens Corrections is ticked or the
+  database is downloaded. A camera with interchangeable lenses whose file records neither a lens name nor a lens
+  specification still gets no profile, since any lens could have been on it.
+
 ## 2026-12-01
 
 ### LUT profiles move with their library
