@@ -103,7 +103,9 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
             Ok((out, info)) => {
                 let file_name = Path::new(&out).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 // Copies that read this file follow its conversion. Independently relinked copies keep their own source.
+                let mut relinked = Vec::new();
                 for c in s.catalog.photos().filter(|c| c.copy_of == Some(id) && shares_reload_source(c, &ph)).chain(std::iter::once(&ph)) {
+                    relinked.push(c.id);
                     ops.push(Op::Relink {
                         id: c.id,
                         file_name: file_name.clone(),
@@ -118,6 +120,9 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                         ops.push(Op::SetEmbeddedLens { id: c.id, lens: lens.map(Box::new) });
                     }
                 }
+                // the DNG is another file than the one a lens lookup remembered finding nothing in (the decode the
+                // lookup reads may differ): the photos pointed at it are looked up again
+                ops.extend(clear_lens_stamps(&s.catalog, relinked));
                 converted.push(json!({"id": id.0, "path": out, "original": path}));
             }
             Err(e) => skipped.push(json!([id.0, e])),
@@ -212,7 +217,7 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
         Ok(())
     };
     let to = crate::export::Destination { dir: dir.clone(), exact: None };
-    crate::export::export_batch(s, &[id], opts, &to, &mut write, &|path| Path::new(path).exists()).map_err(|e| bad(C, e))?;
+    crate::export::export_batch(s, &[id], opts, &to, &mut write, crate::export::Disk::native()).map_err(|e| bad(C, e))?;
     let ext = format!(".{}", opts.format.extension());
     let out = written.into_iter().find(|w| w.ends_with(&ext)).ok_or_else(|| bad(C, "nothing was written"))?;
     let r = s.execute("library.import", &json!({"paths": [out]}))?;
@@ -462,13 +467,14 @@ pub(crate) fn reload_ops(
     metadata_target: impl Fn(lightcraft_catalog::PhotoId) -> bool,
 ) {
     let Some(ph) = cat.photo(id) else { return };
-    // Only same-file family members share a probe; independently relinked copies keep their facts.
+    let mut lookup_changed = false;
+    let mut stamped = Vec::new();
+    // Only current same-file family members share a probe.
     for c in targets.into_iter().filter_map(|id| cat.photo(id)).filter(|c| !c.deleted && shares_reload_source(c, ph)) {
         let metadata = if metadata_target(c.id) {
             fill_missing_meta(c.id, c, info)
         } else {
-            // A fallback representative is still implicit: only repair recognizable legacy
-            // shutter values, without filling independent metadata from the shared file.
+            // Repair recognizable legacy shutter values without filling a copy's independent metadata.
             let mut meta = c.meta.clone();
             repair_legacy_shutter(&mut meta, &info.meta).then(|| Op::SetMeta { id: c.id, meta: Box::new(meta) }).into_iter().collect()
         };
@@ -481,12 +487,63 @@ pub(crate) fn reload_ops(
             })
             .unwrap_or(&c.meta.camera);
         let wb = reload_wb_op(c, info, camera, true);
+        let lens = lens_ops(c.id, c, info);
+        let lookup_metadata_changed = metadata
+            .iter()
+            .any(|op| matches!(op, Op::SetMeta { meta, .. } if meta.camera != c.meta.camera || meta.lens != c.meta.lens || meta.focal_mm != c.meta.focal_mm));
+        lookup_changed |= file_changed(c, info) || !lens.is_empty() || lookup_metadata_changed;
+        if !c.lens_checked.is_empty() {
+            stamped.push(c.id);
+        }
         let before = ops.len();
-        ops.extend(content_op(c.id, c, info).into_iter().chain(metadata).chain(lens_ops(c.id, c, info)).chain(wb));
+        ops.extend(content_op(c.id, c, info).into_iter().chain(metadata).chain(lens).chain(wb));
         if ops.len() != before {
             changed.push(c.id);
         }
     }
+    // A changed lookup input makes every remembered miss for this read's file stale.
+    // Clearing the stamp alone does not count as reloading a photo.
+    if lookup_changed {
+        ops.extend(stamped.into_iter().map(|id| Op::SetLensChecked { id, checked: String::new() }));
+    }
+}
+
+/// Photo `id` and the photos of its virtual-copy family (its original when it is a copy, and that original's copies)
+/// that refer to the same file as `id` does now. A copy relinked to a file of its own, or an original whose copy
+/// was, is not in it: that is another file.
+pub(crate) fn file_family(cat: &lightcraft_catalog::Catalog, id: lightcraft_catalog::PhotoId) -> Vec<lightcraft_catalog::PhotoId> {
+    let Some(ph) = cat.photo(id) else { return Vec::new() };
+    let root = ph.copy_of.unwrap_or(id);
+    std::iter::once(id)
+        .chain(
+            std::iter::once(root)
+                .chain(cat.photos().filter(|c| c.copy_of == Some(root)).map(|c| c.id))
+                .filter(|m| *m != id && cat.photo(*m).is_some_and(|m| m.source == ph.source)),
+        )
+        .collect()
+}
+
+/// Whether a fresh probe of a photo's file (`info`) shows another file than the catalog has for `ph`, in what a
+/// lens lookup reads: its content, size, dimensions, or whether its raw data decodes. Unlike [`content_op`] it
+/// leaves out [`lightcraft_catalog::Photo::preview_checked`] and the wording of a preview-only reason: those follow
+/// the app version that read the file (an update rechecks ORFs and undecodable raws), not the file.
+pub(crate) fn file_changed(ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> bool {
+    info.content_hash != ph.content_hash
+        || info.file_size != ph.file_size
+        || (info.width, info.height) != (ph.width, ph.height)
+        || info.preview_only.is_some() != ph.preview_only.is_some()
+}
+
+/// The ops that drop the remembered lens miss ([`lightcraft_catalog::Photo::lens_checked`]) of each photo of `ids`
+/// and of the photos that refer to the same file ([`file_family`]), for a step that points them at a file not
+/// confirmed to have the same content. Each photo once; photos without a stamp get none.
+pub(crate) fn clear_lens_stamps(cat: &lightcraft_catalog::Catalog, ids: impl IntoIterator<Item = lightcraft_catalog::PhotoId>) -> Vec<Op> {
+    let mut seen = std::collections::HashSet::new();
+    ids.into_iter()
+        .flat_map(|id| file_family(cat, id))
+        .filter(|m| cat.photo(*m).is_some_and(|p| !p.lens_checked.is_empty()) && seen.insert(*m))
+        .map(|id| Op::SetLensChecked { id, checked: String::new() })
+        .collect()
 }
 
 /// Copies share probe results only while both the family and the actual file agree.

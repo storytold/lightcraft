@@ -124,10 +124,13 @@ impl LightcraftApp {
             styled: false,
             font_language: i18n::Locale::En,
             chinese_font: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            os_font_candidates: std::sync::Arc::new(craft::ui::fonts::SystemCandidates),
             fonts_ready: false,
             last_time: 0.0,
             canvas_rect: None,
             image_rect: None,
+            after_pane: None,
             grid_scroll: None,
             film_scroll: None,
             map_drawn: Default::default(),
@@ -139,6 +142,7 @@ impl LightcraftApp {
             next_widgets: vec![],
             next_widget_hits: vec![],
             gesture: None,
+            crop_owner: None,
             space_hand: None,
             brush_live: None,
             loupe_shown: None,
@@ -641,7 +645,7 @@ impl LightcraftApp {
     /// Preparing photos in the background ([`lightcraft_engine::prep`]): the whole view's previews
     /// once the user is culling in the loupe, built from the photo on screen in the direction of travel.
     /// Advanced on every logic pass, the hidden ones too (a minimised window keeps preparing).
-    fn background_prep(&mut self, ctx: &egui::Context) {
+    pub(crate) fn background_prep(&mut self, ctx: &egui::Context) {
         #[cfg(test)]
         {
             self.prep_ticks += 1;
@@ -657,6 +661,15 @@ impl LightcraftApp {
         // a build that couldn't start tries again at its time, also when nothing else draws a frame
         if let Some(wait) = self.session.prep_retry_in() {
             ctx.request_repaint_after(wait);
+        }
+    }
+
+    /// The background preparation waiting for the library's denoise index (it was just opened):
+    /// run after this pass's denoise pump, it asks for the pass at the next pump, also when nothing
+    /// else draws a frame. Once the index is made, that pass looks at the view and the wait ends.
+    pub(crate) fn prep_index_wake(&self, ctx: &egui::Context, now: f64) {
+        if self.session.prep_waits_for_denoise_index() {
+            ctx.request_repaint_after(panels::denoise::next_pump_in(self, now));
         }
     }
 

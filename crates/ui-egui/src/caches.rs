@@ -95,6 +95,40 @@ impl Caches {
         self.keyword_tree = Some((cat.revision, t.clone()));
         t
     }
+    /// The Keyword List's keywords in the tree's order, with their counts: read again with each new
+    /// keyword tree, and laid out again only when the keywords themselves change.
+    pub(crate) fn keyword_flat(&mut self, cat: &lightcraft_catalog::Catalog) -> std::sync::Arc<panels::keyword_list::Flat> {
+        let tree = self.keyword_tree(cat);
+        match &self.keyword_flat {
+            Some((t, f)) if std::sync::Arc::ptr_eq(t, &tree) => f.clone(),
+            last => {
+                let f = std::sync::Arc::new(panels::keyword_list::Flat::after(last.as_ref().map(|(_, f)| f.as_ref()), &tree));
+                self.keyword_flat = Some((tree, f.clone()));
+                f
+            }
+        }
+    }
+    /// The Keyword List's rows for a `filter` and the `open` levels, worked out again only when
+    /// one of them or the keywords change (not every frame: a vocabulary can run to 200 000). While
+    /// a filter is set the open levels don't count: the filter opens the levels itself.
+    pub(crate) fn keyword_rows(
+        &mut self,
+        cat: &lightcraft_catalog::Catalog,
+        filter: &str,
+        open: &[String],
+    ) -> (std::sync::Arc<panels::keyword_list::Flat>, std::sync::Arc<Vec<panels::keyword_list::Shown>>) {
+        let flat = self.keyword_flat(cat);
+        let filter_key = filter.trim().to_lowercase();
+        let key = key_of((&filter_key, if filter_key.is_empty() { open } else { &[] }));
+        match &self.keyword_rows {
+            Some((f, k, rows)) if f.same_layout(&flat) && *k == key => (flat, rows.clone()),
+            _ => {
+                let rows = std::sync::Arc::new(flat.rows(filter, open));
+                self.keyword_rows = Some((flat.clone(), key, rows.clone()));
+                (flat, rows)
+            }
+        }
+    }
     /// The Keywording box's read-only names for the selection: what exported files carry
     /// (`export`), or the keywords with those containing them.
     pub(crate) fn keyword_names(

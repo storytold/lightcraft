@@ -240,7 +240,7 @@ impl Drop for Running {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get_or_insert_with(|| "the build stopped unexpectedly".to_string());
         }
-        self.state.finished.store(true, Ordering::Relaxed);
+        self.state.finished.store(true, Ordering::Release);
     }
 }
 
@@ -567,7 +567,7 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
         let _ = lanes;
         work();
     }
-    state.finished.store(true, Ordering::Relaxed);
+    state.finished.store(true, Ordering::Release);
 }
 
 /// The long edge a standard preview is built at: [`STANDARD_EDGE`], or what the loupe asks for
@@ -664,7 +664,7 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
         if let Err(e) = started {
             // never started: not left "running", which would hold every later build back, and the
             // build it was to replace carries on
-            state.finished.store(true, Ordering::Relaxed);
+            state.finished.store(true, Ordering::Release);
             s.preview_build = previous;
             return Err(bad(C, format!("could not start: {e}")));
         }
@@ -1032,7 +1032,7 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
                 log::warn!("{C}: {e}");
                 *run.state.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
             }
-            run.state.finished.store(true, Ordering::Relaxed);
+            run.state.finished.store(true, Ordering::Release);
         };
         #[cfg(test)]
         let started = if test_gate::take_fail_spawn() {
@@ -1046,7 +1046,7 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
         if let Err(e) = started {
             // never started: not left "running", and the background build it was to replace carries on
             // (CodeRabbit on #3077)
-            state.finished.store(true, Ordering::Relaxed);
+            state.finished.store(true, Ordering::Release);
             s.preview_build = previous;
             return Err(bad(C, format!("could not start: {e}")));
         }
@@ -1437,7 +1437,7 @@ mod tests {
         let s = Session::with_demo();
         let state = Arc::new(super::PreviewBuild::default());
         let run = super::Running { task: Some(super::task_for(&s, &state)), state: state.clone() };
-        state.finished.store(true, Ordering::Relaxed);
+        state.finished.store(true, Ordering::Release);
         drop(run);
         assert!(state.error().is_none());
     }
