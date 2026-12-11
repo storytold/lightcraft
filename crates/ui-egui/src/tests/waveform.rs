@@ -52,7 +52,7 @@ fn the_waveform_shows_under_the_histogram_only_when_asked_for() {
     h.step();
     h.step();
     let tree = h.view.accesskit.clone().expect("an accessibility tree");
-    let node = tree.nodes.iter().map(|(_, n)| n).find(|n| n.label().is_some_and(|l| l.starts_with("Waveform"))).expect("a Waveform node");
+    let node = tree.nodes.iter().map(|(_, n)| n).find(|n| n.label() == Some("Waveform")).expect("a Waveform node");
     assert!(node.supports_action(egui::accesskit::Action::Focus), "keyboard-focusable");
     assert_eq!(node.live(), Some(egui::accesskit::Live::Polite), "what the plot says is announced");
     assert!(node.value().is_some_and(|v| !v.is_empty()), "the plot says in words what it shows");
