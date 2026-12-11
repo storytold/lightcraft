@@ -330,7 +330,8 @@ impl WbScaleOf {
         let camera = model.and_then(|model| lightcraft_raw::spectral::find(meta.make.as_deref(), model));
         let presets = camera.is_none() && model.is_some_and(|model| lightcraft_raw::kelvin_presets::covers(meta.make.as_deref(), model));
         // samples already balanced (Sony M / S ARWs) carry unit multipliers; As Shot is the white they were balanced to
-        // (issue #4078: the unit multipliers read through the camera's matrices as a very warm, green white)
+        // (issue #4078: the unit multipliers read through the camera's matrices as a very warm, green white).
+        // Preparatory: the RAW converter still sets `balanced_with` to `None`, so decoded files don't take this path yet
         let as_shot = usable_balance(color).or(wb_multipliers);
         let scale_white = match camera {
             Some(c) => lightcraft_raw::spectral::as_shot_white_through(c, color, as_shot),
