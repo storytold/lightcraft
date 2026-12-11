@@ -770,6 +770,28 @@ fn a_move_into_a_folder_that_is_not_there_is_refused_and_creates_nothing() {
 }
 
 #[test]
+fn undoing_a_move_whose_old_place_was_removed_says_to_create_that_folder_again() {
+    let dir = Scratch::new("undo-gone-parent");
+    std::fs::create_dir_all(dir.0.join("Shoots/trip")).unwrap();
+    std::fs::create_dir_all(dir.0.join("Archive")).unwrap();
+    let mut s = Session::new();
+    let a = add_file(&mut s, &dir.path("Shoots/trip/a.jpg"), "A");
+    s.execute("folder.move", &json!({"path": dir.path("Shoots/trip"), "into": dir.path("Archive")})).unwrap();
+    // the folder it came from is removed since
+    std::fs::remove_dir(dir.0.join("Shoots")).unwrap();
+    let e = refusal(&mut s, "edit.undo", json!({}));
+    assert!(e.contains("“Shoots” isn't there any more") && e.contains("create a folder named “Shoots”"), "it says what to do: {e}");
+    assert!(!dir.0.join("Shoots").exists(), "undo creates nothing");
+    assert!(dir.0.join("Archive/trip/a.jpg").is_file());
+    assert_eq!(file_of(&s, a), dir.path("Archive/trip/a.jpg"), "the library still has it where it is");
+    // done as it says, the undo goes through
+    std::fs::create_dir(dir.0.join("Shoots")).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(dir.0.join("Shoots/trip/a.jpg").is_file());
+    assert_eq!(file_of(&s, a), dir.path("Shoots/trip/a.jpg"));
+}
+
+#[test]
 fn a_folder_that_is_not_there_is_not_called_offline() {
     let dir = Scratch::new("nosrc");
     let mut s = trip_session(&dir);

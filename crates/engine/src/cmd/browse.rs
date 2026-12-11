@@ -411,7 +411,9 @@ pub(crate) fn source_refusal(from: &str, probe: Probe) -> String {
 
 /// Why the folder `to` goes into can't hold it: its disk is offline, it isn't there or can't
 /// be looked at. Nothing is created: a move never makes the destination's folders itself.
-fn parent_refusal(parent: &Path) -> String {
+/// With `going_back` (undo and redo putting a folder back where a step had it), a folder that
+/// isn't there is one that was removed since: the person is told to create it again.
+fn parent_refusal(parent: &Path, going_back: bool) -> String {
     let parent_text = parent.to_string_lossy();
     if let Some(text) = offline_refusal(&parent_text, &real_probe) {
         return text;
@@ -424,7 +426,15 @@ fn parent_refusal(parent: &Path) -> String {
             }
         }
     }
-    // no "choose another folder": undo and redo refuse in these words too, and can't
+    if going_back {
+        let within =
+            parent.parent().filter(|g| !g.as_os_str().is_empty()).map(|g| format!(" in {}", quoted(&g.to_string_lossy()))).unwrap_or_default();
+        return format!(
+            "{} isn't there any more (moved or deleted, or is its disk connected?). Nothing was moved. To go on: create a folder named {}{within} again, or connect its disk, then try again.",
+            quoted(&parent_text),
+            quoted(&parent_text)
+        );
+    }
     format!(
         "{} isn't there (is its disk connected?). Nothing was moved. To go on: connect its disk or create the folder first, then try again.",
         quoted(&parent_text)
@@ -478,7 +488,7 @@ fn check_places(from: &str, to: &str) -> std::result::Result<(), String> {
         return Err(format!("{} can't be moved into itself. Nothing was moved.", quoted(from)));
     }
     match dst.parent().filter(|p| !p.as_os_str().is_empty()) {
-        Some(parent) if !parent.is_dir() => Err(parent_refusal(parent)),
+        Some(parent) if !parent.is_dir() => Err(parent_refusal(parent, false)),
         _ => Ok(()),
     }
 }
@@ -546,7 +556,17 @@ pub(crate) fn rename_folder_with(from: &str, to: &str, rename: &dyn Fn(&Path, &P
 /// empty folder `from`; with `from` empty, create the folder `to`. Never overwrites.
 pub(crate) fn folder_on_disk(from: &str, to: &str) -> std::result::Result<(), String> {
     match (from.is_empty(), to.is_empty()) {
-        (false, false) => rename_folder_on_disk(from, to),
+        (false, false) => {
+            // undo and redo never make the folder a step's folder goes back into: when it was removed since, say to
+            // create it again (a missing folder to move keeps its own refusal, from the rename)
+            if let Some(parent) = Path::new(to).parent().filter(|p| !p.as_os_str().is_empty())
+                && !parent.is_dir()
+                && Path::new(from).is_dir()
+            {
+                return Err(parent_refusal(parent, true));
+            }
+            rename_folder_on_disk(from, to)
+        }
         (false, true) => remove_empty_folder(from),
         (true, false) => {
             if Path::new(to).exists() {
