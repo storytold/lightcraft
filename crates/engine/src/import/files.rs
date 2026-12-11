@@ -703,7 +703,8 @@ mod prepared_tests {
         twin.content_hash = Some("abc123:dup5".into());
         s.commit("twin", Op::AddPhoto { photo: Box::new(twin) }).unwrap();
         let info = ProbeInfo { format: "JPG".into(), content_hash: Some("abc123".into()), ..ProbeInfo::default() };
-        let ready = ReadyFile { path: path.to_string_lossy().into(), stored: path.to_string_lossy().into(), info, sidecar: None, placed: None, backup: None };
+        let ready =
+            ReadyFile { path: path.to_string_lossy().into(), stored: path.to_string_lossy().into(), info, sidecar: None, placed: None, backup: None };
         let mut prepared = Prepared { scanned: 1, items: vec![PreparedItem::Ready(Box::new(ready))], ..Default::default() };
         prepared.revalidate_add(&s);
         assert!(matches!(prepared.items.first(), Some(PreparedItem::Duplicate { reason: "content", existing: Some(PhotoId(7)), .. })));

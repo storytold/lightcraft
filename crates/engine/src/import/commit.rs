@@ -262,6 +262,46 @@ impl Session {
     }
 }
 
+/// Which of `prepared`'s contents a photo of the library already has, when files whose content a
+/// photo already has are imported ([`ImportOptions::import_duplicates`]; empty otherwise).
+fn held_contents(s: &Session, opts: &ImportOptions, prepared: &Prepared) -> std::collections::HashSet<String> {
+    if !opts.import_duplicates {
+        return Default::default();
+    }
+    let batch: std::collections::HashSet<&str> = prepared
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            PreparedItem::Ready(r) => r.info.content_hash.as_deref(),
+            _ => None,
+        })
+        .collect();
+    let fresh = opts.on_deleted == OnDeleted::Fresh;
+    let mut held = std::collections::HashSet::new();
+    if !batch.is_empty() {
+        for p in s.catalog.photos().filter(|p| !p.local && !(fresh && p.deleted)) {
+            if let Some(h) = p.content_hash.as_deref().map(crate::sync::base_hash)
+                && batch.contains(h)
+            {
+                held.insert(h.to_string());
+            }
+        }
+    }
+    held
+}
+
+/// The photo of the library (not a copy only browsed in Local) that has each content, a Duplicate's
+/// `<hash>:dup<id>` key standing for its content too ([`note_content`]).
+fn library_by_content(s: &Session) -> HashMap<String, PhotoId> {
+    let mut index = HashMap::new();
+    for photo in s.catalog.photos().filter(|p| !p.local) {
+        if let Some(hash) = &photo.content_hash {
+            note_content(&mut index, hash, photo.id);
+        }
+    }
+    index.into_iter().map(|(h, (_, id))| (h, id)).collect()
+}
+
 /// The catalog half of an import: add the photos [`ImportJob::prepare`] readied (one undoable op;
 /// a Move's sources are removed once it is saved). On a failed commit a Move's placed files are
 /// taken back.
@@ -280,30 +320,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     // a key of its own. Only the batch's contents are kept (no table of the whole library: this runs
     // on the session's thread, batch after batch), and a trashed photo a Fresh import replaces holds
     // nothing.
-    let held: std::collections::HashSet<String> = if opts.import_duplicates {
-        let batch: std::collections::HashSet<&str> = prepared
-            .items
-            .iter()
-            .filter_map(|it| match it {
-                PreparedItem::Ready(r) => r.info.content_hash.as_deref(),
-                _ => None,
-            })
-            .collect();
-        let fresh = opts.on_deleted == OnDeleted::Fresh;
-        let mut held = std::collections::HashSet::new();
-        if !batch.is_empty() {
-            for p in s.catalog.photos().filter(|p| !p.local && !(fresh && p.deleted)) {
-                if let Some(h) = p.content_hash.as_deref().map(crate::sync::base_hash)
-                    && batch.contains(h)
-                {
-                    held.insert(h.to_string());
-                }
-            }
-        }
-        held
-    } else {
-        Default::default()
-    };
+    let held = held_contents(s, opts, &prepared);
     // Fresh: trashed photos a new import replaces (by content or by file), each removed once
     let mut trash_content: HashMap<String, (bool, PhotoId)> = HashMap::new();
     let mut trash_path: HashMap<String, PhotoId> = HashMap::new();
@@ -348,15 +365,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                     let h = hash?;
                     new_hash.get(&h).copied().or_else(|| {
                         // by content: a Duplicate's `<hash>:dup<id>` key stands for its content too
-                        let index = existing_by_hash.get_or_insert_with(|| {
-                            let mut index = HashMap::new();
-                            for photo in s.catalog.photos().filter(|p| !p.local) {
-                                if let Some(hash) = &photo.content_hash {
-                                    note_content(&mut index, hash, photo.id);
-                                }
-                            }
-                            index.into_iter().map(|(h, (_, id))| (h, id)).collect()
-                        });
+                        let index = existing_by_hash.get_or_insert_with(|| library_by_content(s));
                         index.get(&h).copied()
                     })
                 });
