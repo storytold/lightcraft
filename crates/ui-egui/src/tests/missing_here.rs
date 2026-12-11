@@ -1,0 +1,60 @@
+//! A folder browsed in Local holding files another app moved or copied there, whose photos My Photos is missing: the
+//! folder bar says how many, and its Relink runs Find Missing Photos on the folder. Nothing is relinked by browsing.
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::LightcraftApp;
+use crate::headless::Headless;
+use crate::state::ViewMode;
+
+const T: Duration = Duration::from_secs(20);
+const SETTLE: Duration = Duration::from_secs(120);
+
+fn exec(h: &mut Headless, command: &str, params: Value) -> Value {
+    let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+    assert_eq!(r["ok"], true, "{command} {params}: {r}");
+    h.settle(SETTLE);
+    r["result"].clone()
+}
+
+fn shows(h: &mut Headless, id: &str) -> bool {
+    h.request("ui.widgets", json!({}), T).to_string().contains(&format!("\"{id}\""))
+}
+
+#[test]
+fn a_folder_with_my_photos_missing_files_offers_to_relink_them() {
+    let services = crate::Services { png: None, ..Default::default() };
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new().with_fs(), services);
+    app.ui.view = ViewMode::PhotoGrid;
+    let mut h = Headless::new(app, [1300.0, 900.0], 1.0);
+    let dir = std::env::temp_dir().join(format!("lc-ui-missing-here-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (old, new) = (dir.join("old"), dir.join("new"));
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::create_dir_all(&new).unwrap();
+    let o = lightcraft_engine::export::ExportOptions { format: lightcraft_engine::export::ExportFormat::Png, ..Default::default() };
+    for i in 0..2u8 {
+        let img = lightcraft_raster::Rgba8::from_fn(24, 16, |x, y| [(x * 9) as u8, (y * 12) as u8, 90 * i, 255]);
+        std::fs::write(old.join(format!("p{i}.png")), lightcraft_engine::export::encode_image(&img, &o).unwrap()).unwrap();
+    }
+    exec(&mut h, "library.import", json!({"paths": [old.to_string_lossy()]}));
+    let a = h.app.session.catalog.photos().find(|p| p.file_name == "p0.png").map(|p| p.id).unwrap();
+    exec(&mut h, "photo.rate", json!({"ids": [a.0], "rating": 4}));
+    // another app moves one file and copies the other
+    std::fs::rename(old.join("p0.png"), new.join("p0.png")).unwrap();
+    std::fs::copy(old.join("p1.png"), new.join("p1.png")).unwrap();
+    exec(&mut h, "library.browse", json!({"path": new.to_string_lossy()}));
+    let at_new = |h: &Headless| matches!(&h.app.session.catalog.photo(a).unwrap().source, lightcraft_catalog::Source::File { path } if std::path::Path::new(path).starts_with(&new));
+    assert!(!at_new(&h), "browsing relinks nothing");
+    assert!(h.step_until(T, |h| h.app.widgets.iter().any(|(w, _)| w == "button:relinkMissingHere")), "the moved one is offered");
+    assert_eq!(exec(&mut h, "library.missingHere", json!({}))["photos"], 1, "the copied one's photo is not missing");
+    assert!(shows(&mut h, "grid:missingHere"));
+    let r = h.request("ui.clickWidget", json!({"id": "button:relinkMissingHere"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.step_until(T, |h| at_new(h)), "Relink finds it here");
+    assert_eq!(h.app.session.catalog.photo(a).map(|p| p.rating), Some(4), "with its rating");
+    assert!(h.step_until(T, |h| !h.app.widgets.iter().any(|(w, _)| w == "button:relinkMissingHere")), "and the offer goes");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -57,7 +57,6 @@ fn browse(s: &mut Session, p: &Value) -> Result<Value> {
         "subfolders": subfolders,
         "photos": shown,
         "new": report.imported.len(),
-        "relinked": report.relinked.len(),
         "failed": report.failed.len(),
         "forgotten": forgotten,
     }))
@@ -314,7 +313,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Browse Folder",
             [],
             None,
-            "{path, subfolders?: bool} — show a folder's photos without adding them to the library (they're read in place; edits go to XMP sidecars) → {path, photos, new, relinked} (relinked: photos whose file another app moved here, found by content, that follow it instead of showing twice)",
+            "{path, subfolders?: bool} — show a folder's photos without adding them to the library (they're read in place; edits go to XMP sidecars) → {path, photos, new}",
             always,
             browse
         ),
