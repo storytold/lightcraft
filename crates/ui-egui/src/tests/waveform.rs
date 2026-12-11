@@ -47,7 +47,7 @@ fn the_waveform_shows_under_the_histogram_only_when_asked_for() {
     let histogram = widget(&h, "histogram").expect("the histogram is on screen");
     assert!(scope.top() >= histogram.bottom(), "under the histogram: {scope:?} {histogram:?}");
     let measured = h.app.renderer.scope_measurement(Scope::Waveform).expect("measured");
-    assert!(measured.waveform().is_some_and(|w| w.total > 0));
+    assert!(measured.waveform().is_some_and(|w| w.luma.total > 0));
     h.view.ctx.enable_accesskit();
     h.step();
     h.step();

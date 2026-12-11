@@ -61,10 +61,13 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let mut clear = false;
     if let State::Measured(measured) = &state
         && let Some(scope) = measured.waveform()
-        && scope.columns > 0
+        && scope.luma.columns > 0
     {
         let ppp = ui.ctx().pixels_per_point();
-        let size = [((plot.width() * ppp).ceil() as usize).clamp(1, scope.columns), ((plot.height() * ppp).ceil() as usize).clamp(1, scope.levels)];
+        let size = [
+            ((plot.width() * ppp).ceil() as usize).clamp(1, scope.luma.columns),
+            ((plot.height() * ppp).ceil() as usize).clamp(1, scope.luma.levels),
+        ];
         let tex = density_texture(ui.ctx(), measured.key, scope, size, &t, set);
         p.image(tex.id(), plot, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         if set.clipping {
@@ -174,18 +177,18 @@ fn status(state: &State<'_>) -> Option<String> {
 
 /// The line under the plot that says, in words, what the clipping marks show; `None` when nothing is clipped.
 fn clipped_note(scope: &Waveform) -> Option<String> {
-    if scope.total == 0 || (scope.clipped_white == 0 && scope.clipped_black == 0) {
+    if scope.luma.total == 0 || (scope.luma.clipped_high == 0 && scope.luma.clipped_low == 0) {
         return None;
     }
     // (a few clipped pixels are not "0.0 %": the marks show them)
     let percent = |n: u32| {
-        let share = f64::from(n) * 100.0 / f64::from(scope.total);
+        let share = f64::from(n) * 100.0 / f64::from(scope.luma.total);
         if n > 0 && share < 0.05 { "<0.1".to_string() } else { format!("{share:.1}") }
     };
     Some(crate::i18n::tr_format!(
         "Clipped: {white} % white, {black} % black",
-        white = percent(scope.clipped_white),
-        black = percent(scope.clipped_black)
+        white = percent(scope.luma.clipped_high),
+        black = percent(scope.luma.clipped_low)
     ))
 }
 
@@ -210,14 +213,14 @@ fn paint_graticule(p: &egui::Painter, plot: Rect, t: &Tokens) {
 
 /// Bars above the columns that hold pure white pixels and below those that hold pure black ones.
 fn paint_clipping(p: &egui::Painter, plot: Rect, scope: &Waveform, t: &Tokens) {
-    let column = plot.width() / scope.columns as f32;
-    for col in 0..scope.columns {
+    let column = plot.width() / scope.luma.columns as f32;
+    for col in 0..scope.luma.columns {
         let x = plot.left() + col as f32 * column;
         let width = column.max(1.0);
-        if scope.clips_white(col) {
+        if scope.luma.clips_high(col) {
             p.rect_filled(Rect::from_min_size(pos2(x, plot.top() - 4.0), vec2(width, 3.0)), 0.0, t.caution);
         }
-        if scope.clips_black(col) {
+        if scope.luma.clips_low(col) {
             p.rect_filled(Rect::from_min_size(pos2(x, plot.bottom() + 1.0), vec2(width, 3.0)), 0.0, t.caution);
         }
     }
@@ -273,7 +276,7 @@ fn opacity(density: f32, gain: f32) -> f32 {
 /// a bin is as opaque as its busiest cell and has the mean colour of the pixels in it; an empty bin is clear.
 fn density_image(scope: &Waveform, size: [usize; 2], look: Look) -> egui::ColorImage {
     let Look { neutral, dark, color, gain } = look;
-    let (c, l) = (scope.columns, scope.levels);
+    let (c, l) = (scope.luma.columns, scope.luma.levels);
     if c == 0 || l == 0 {
         return egui::ColorImage { size: [0, 0], source_size: vec2(0.0, 0.0), pixels: Vec::new() };
     }
@@ -285,8 +288,8 @@ fn density_image(scope: &Waveform, size: [usize; 2], look: Look) -> egui::ColorI
             for row in oy * l / h..(oy + 1) * l / h {
                 for col in ox * c / w..(ox + 1) * c / w {
                     let i = row * c + col;
-                    density = density.max(scope.density(i));
-                    n += u64::from(scope.counts[i]);
+                    density = density.max(scope.luma.density(i));
+                    n += u64::from(scope.luma.counts[i]);
                     for (total, s) in sums.iter_mut().zip(scope.sums[i]) {
                         *total += u64::from(s);
                     }
@@ -332,12 +335,13 @@ mod tests {
     fn points_take_their_color_and_sit_at_their_brightness() {
         let img = Rgba8::from_fn(2, 4, |x, _| if x == 0 { [200, 30, 30, 255] } else { [20, 20, 20, 255] });
         let scope = Waveform::of_srgb8(&img);
-        let image = density_image(&scope, [scope.columns, scope.levels], look(1.0));
-        let row_of = |col: usize| (0..scope.levels).find(|&r| scope.counts[r * scope.columns + col] > 0).unwrap_or(0);
+        let image = density_image(&scope, [scope.luma.columns, scope.luma.levels], look(1.0));
+        let row_of = |col: usize| (0..scope.luma.levels).find(|&r| scope.luma.counts[r * scope.luma.columns + col] > 0).unwrap_or(0);
         assert!(row_of(1) > row_of(0), "the darker column is lower");
-        let red = image.pixels[row_of(0) * scope.columns];
+        let red = image.pixels[row_of(0) * scope.luma.columns];
         assert!(red.r() > red.g() + 40 && red.r() > red.b() + 40, "{red:?}");
-        let mono = density_image(&scope, [scope.columns, scope.levels], Look { color: false, ..look(1.0) }).pixels[row_of(0) * scope.columns];
+        let mono =
+            density_image(&scope, [scope.luma.columns, scope.luma.levels], Look { color: false, ..look(1.0) }).pixels[row_of(0) * scope.luma.columns];
         assert!(mono.r() == mono.g() && mono.g() == mono.b(), "{mono:?}");
         let empty = Waveform::of_srgb8(&Rgba8::from_fn(0, 0, |_, _| [0; 4]));
         assert!(density_image(&empty, [1, 1], look(1.0)).pixels.is_empty());
@@ -349,7 +353,7 @@ mod tests {
     fn binning_keeps_a_thin_trace() {
         let img = Rgba8::from_fn(64, 8, |_, _| [128, 128, 128, 255]);
         let scope = Waveform::of_srgb8(&img);
-        let image = density_image(&scope, [scope.columns, 40], look(1.0));
+        let image = density_image(&scope, [scope.luma.columns, 40], look(1.0));
         let [w, h] = image.size;
         assert!((0..w).all(|x| (0..h).any(|y| image.pixels[y * w + x].a() > 128)), "every column keeps its trace");
     }
