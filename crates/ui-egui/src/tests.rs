@@ -31,6 +31,7 @@ mod color_mixer;
 mod compare;
 mod copy_paste_dialogs;
 mod covered_escape;
+mod crop_blackout;
 mod crop_lr;
 mod crop_rotate;
 mod crop_tool;
