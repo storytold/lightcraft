@@ -1383,6 +1383,14 @@ fn an_original_that_is_not_a_photo_and_a_refused_path_never_become_records() {
     let warnings = report["warnings"].to_string();
     assert!(warnings.contains("payload.exe isn't one of the file types LightCraft reads"), "{warnings}");
     assert!(warnings.contains("/etc/passwd.jpg is not opened"), "{warnings}");
+    // the counts are of the photos imported: kept.jpg's pink tag and adjustments, not
+    // passwd.jpg's orange tag or the adjustments of the two left out
+    let notices: Vec<_> = report["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
+    assert!(notices.iter().any(|w| w.starts_with("1 photo(s) have Capture One adjustments")), "{warnings}");
+    assert!(
+        notices.iter().any(|w| w.starts_with("1 photo(s) have Capture One's orange or pink") && w.contains("“Capture One|Pink” finds")),
+        "{warnings}"
+    );
 }
 
 /// Opt-in: read a real catalog named by `LIGHTCRAFT_C1_CATALOG` and check what any catalog has

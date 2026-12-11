@@ -2,7 +2,9 @@
 //! pan) and **Survey** (the selected photos tiled). Rating, flag and label keys act on the active
 //! photo only here, and with Auto Advance on they move to the next candidate / photo.
 
-use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
+use craft::ui::contract::{Props as _, Show as _};
+use craft::ui::menu::MenuItem;
+use egui::{Align2, Color32, Rect, Stroke, pos2, vec2};
 use lightcraft_catalog::{Flag, PhotoId};
 use serde_json::{Value, json};
 
@@ -14,6 +16,10 @@ use crate::theme::Tokens;
 use crate::widgets::register;
 
 pub mod survey;
+
+#[cfg(test)]
+#[path = "compare_external155_tests.rs"]
+mod compare_external155_tests;
 
 /// Most photos a survey shows.
 pub const SURVEY_MAX: usize = 48;
@@ -209,10 +215,36 @@ fn request_tile_renders(app: &mut LightcraftApp, id: PhotoId, slot: Slot, want: 
 }
 
 /// Ask for the thumbnail a tile shows until its render is there.
-fn request_thumb(app: &mut LightcraftApp, id: PhotoId) {
+pub(crate) fn request_thumb(app: &mut LightcraftApp, id: PhotoId) {
+    let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
+    let bucket = lightcraft_engine::media::thumb_bucket(256);
+    // (a thumbnail already failed at this size is not asked again: asking would replace the filmstrip's failure with the same one)
+    if app.renderer.thumb_failed_as_is(&photo, bucket) {
+        return;
+    }
+    // A thumbnail already shown, or one on its way at another size (the filmstrip's, 512 px on a 2x
+    // display), is a stand-in good enough for the tile until its render is there. Asking for 256 px
+    // regardless replaced the filmstrip's request, which asked again once the 256 px one arrived,
+    // so both sizes were rendered every frame.
+    let shown = app.renderer.thumb(id).is_some();
+    if app.renderer.thumb_current(&photo, bucket, 30) || app.renderer.thumb_pending_other_bucket(&photo, bucket, if shown { 0 } else { 30 }) {
+        return;
+    }
     if let Some(job) = app.session.thumb_job(id, 256) {
+        // recorded as the grid records its own, so a failure here is held for this size like the grid's
+        app.renderer.remember_thumb(&photo, bucket, job.key, false, 30);
         app.renderer.request(Slot::Thumb(id), job, 30);
     }
+}
+
+/// Survey always fits; interactive panes use the mode after this frame's zoom gesture.
+fn tile_texture_zoom(app: &mut LightcraftApp, slot: Slot, zoom: Zoom) -> Zoom {
+    let zoom = if matches!(app.ui.view, ViewMode::Compare | ViewMode::Reference) { app.ui.zoom } else { zoom };
+    app.renderer.set_texture_zoom(slot, zoom);
+    if let Slot::Compare(i) = slot {
+        app.renderer.set_texture_zoom(Slot::CompareRegion(i), zoom);
+    }
+    zoom
 }
 
 /// The photo's frame as shown: cropped, rotated and lens-corrected.
@@ -236,11 +268,18 @@ fn photo_tile(
     area: Rect,
     label: &str,
     zoom: Zoom,
-) -> (Rect, Rect, egui::Response) {
+) -> (Rect, Rect, super::detail::host::HostOutput) {
     let t = Tokens::get(ui.ctx());
     let ppp = ui.ctx().pixels_per_point();
-    let resp = ui.interact(area, egui::Id::unique(("cull-tile", slot_index(slot), id.0)), Sense::click_and_drag());
-    crate::widgets::announce(&resp, app.session.catalog.photo(id).map(|p| p.file_name.clone()).unwrap_or_default());
+    // The pane is a control over a painted photo: it clicks (select, double-click zoom), drags (pan) and takes the
+    // menu. It is a Tab stop, as it was: a context menu opened from a target the keyboard cannot reach would not hand
+    // its Escape back to the menu.
+    let resp = super::detail::host::target(
+        ui,
+        ("cull-tile", slot_index(slot), id.0),
+        area,
+        super::detail::host::Target::new(app.session.catalog.photo(id).map(|p| p.file_name.clone()).unwrap_or_default()).drag(),
+    );
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return (area, area, resp) };
     let caption_h = 26.0;
     let img_area = Rect::from_min_max(area.min, pos2(area.right(), area.bottom() - caption_h));
@@ -258,6 +297,7 @@ fn photo_tile(
             super::detail::pan_image(app, img_area, img, resp.drag_delta());
         }
     }
+    let zoom = tile_texture_zoom(app, slot, zoom);
     let texture_side = super::detail::texture_side(ui.ctx());
     let want =
         (img.width().max(img.height()).min(img_area.width().max(img_area.height()) * 4.0) * ppp).min(2560.0_f32.min(texture_side as f32)) as usize;
@@ -525,6 +565,17 @@ fn slot_index(s: Slot) -> u8 {
     }
 }
 
+/// Keep automation on the actual SDK response; measuring a popup must not publish hits or act.
+fn compare_action(ui: &mut egui::Ui, id: &'static str, label: &'static str) -> bool {
+    let shown = MenuItem::new(crate::i18n::tr(label).to_owned()).id_salt(id).enabled(ui.is_enabled()).show(ui);
+    if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
+        return false;
+    }
+    crate::widgets::register_response(id, shown.response.rect, &shown.response);
+    // Running a row closes the SDK menu, by pointer or by key.
+    shown.ran
+}
+
 pub fn show_compare(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let canvas = area_and_filmstrip(app, ui);
     let Some((sel, cand)) = compare_pair(app) else {
@@ -549,14 +600,14 @@ pub fn show_compare(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         if resp.double_clicked() {
             app.ui.zoom = if app.ui.zoom == Zoom::Fit { Zoom::Percent(100.0) } else { Zoom::Fit };
         }
-        crate::widgets::context_menu(&resp, |ui| {
-            if ui.button(crate::i18n::tr("Swap")).clicked() {
+        super::detail::host::context_menu(ui, &resp, crate::i18n::tr("Compare"), |ui| {
+            if compare_action(ui, "compare:swap", "Swap") {
                 let _ = swap(app);
             }
-            if ui.button(crate::i18n::tr("Make Candidate the Select")).clicked() {
+            if compare_action(ui, "compare:makeSelect", "Make Candidate the Select") {
                 let _ = make_select(app);
             }
-            ui.separator();
+            craft::ui::display::Divider::horizontal().show(ui);
             super::grid::context_menu(app, ui, id);
         });
     }
@@ -606,15 +657,19 @@ pub fn show_survey(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         // the tile has lost its hover to the × (tied to `hovered()`, it vanished before a click landed)
         if resp.contains_pointer() && photos.len() > 1 {
             let xr = Rect::from_min_size(pos2(img.right() - 26.0, img.top() + 6.0), vec2(20.0, 20.0));
-            let xresp = ui.interact(xr, egui::Id::unique(("survey-x", id.0)), Sense::click()).on_hover_text(crate::i18n::tr("Remove from survey"));
-            crate::widgets::announce(&xresp, crate::i18n::tr("Remove from survey"));
+            let xresp = super::detail::host::target(
+                ui,
+                ("survey-x", id.0),
+                xr,
+                super::detail::host::Target::new(crate::i18n::tr("Remove from survey")).tooltip(crate::i18n::tr("Remove from survey")),
+            );
             ui.painter().circle_filled(xr.center(), 10.0, Color32::from_black_alpha(if xresp.hovered() { 230 } else { 160 }));
             paint(ui.painter(), xr.shrink(4.0), Icon::Close, t.text);
             if xresp.clicked() {
                 let _ = app.run("library.select", json!({"ids": [id.0], "mode": "toggle"}));
             }
         }
-        crate::widgets::context_menu(&resp, |ui| super::grid::context_menu(app, ui, *id));
+        super::detail::host::context_menu(ui, &resp, crate::i18n::tr("Photo"), |ui| super::grid::context_menu(app, ui, *id));
     }
     let n = photos.len();
     let msg = if app.session.selection.ids.len() > SURVEY_MAX {
@@ -644,8 +699,8 @@ pub fn show_reference(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let (_, _, lresp) = photo_tile(app, ui, r, Slot::Compare(0), left, "Reference", zoom);
     let (img, _, _) = photo_tile(app, ui, active, Slot::Compare(1), right, "Active", zoom);
     app.image_rect = Some(img);
-    crate::widgets::context_menu(&lresp, |ui| {
-        if ui.button(crate::i18n::tr("Clear Reference")).clicked() {
+    super::detail::host::context_menu(ui, &lresp, crate::i18n::tr("Reference"), |ui| {
+        if compare_action(ui, "compare:clearReference", "Clear Reference") {
             app.ui.reference = None;
             app.ui.view = ViewMode::Detail;
         }

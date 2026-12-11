@@ -14,7 +14,7 @@
 //! (`Meta::label_text`) and a keyword finds it. Each photo's row keeps what was read under
 //! `captureOne`, so the import's recovery archive has it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -64,49 +64,10 @@ fn to_import_until(catalog: CaptureOneCatalog, cancel: &AtomicBool) -> CatalogIm
     if catalog.trashed > 0 {
         warnings.push(Notice::new(notice::TRASHED).count("n", catalog.trashed));
     }
-    let count = |test: fn(&CatalogPhoto) -> bool| catalog.photos.iter().filter(|p| test(p)).count();
-    // the colours the library has no label for, each named with the keyword that finds it
-    let kept: Vec<&str> = [ColorTag::Orange, ColorTag::Pink]
-        .into_iter()
-        .filter(|tag| catalog.photos.iter().any(|p| p.color_tag == *tag))
-        .filter_map(kept_label)
-        .collect();
-    let unlabelled = count(|p| kept_label(p.color_tag).is_some());
-    if unlabelled > 0 {
-        let keyword = |name: &str| format!("{KEYWORD_PARENT}|{name}");
-        warnings.push(match kept.as_slice() {
-            [first, second, ..] => {
-                Notice::new(notice::KEPT_COLOURS).count("n", unlabelled).text_value("first", keyword(first)).text_value("second", keyword(second))
-            }
-            names => Notice::new(notice::KEPT_COLOUR).count("n", unlabelled).text_value("keyword", keyword(names.first().copied().unwrap_or(""))),
-        });
-    }
-    // adjustments beyond the geometry this import carries (all of them where it wasn't read)
-    let adjusted = count(|p| p.adjusted && p.geometry.as_ref().is_none_or(|g| g.other_adjustments));
-    if adjusted > 0 {
-        warnings.push(Notice::new(notice::ADJUSTED).count("n", adjusted));
-    }
     let developed: Vec<Option<geometry::Develop>> = catalog.photos.iter().map(geometry::develop).collect();
-    let mut left_out: Vec<(&'static str, usize)> = Vec::new();
-    for message in developed.iter().flatten().flat_map(|d| d.left_out.iter()) {
-        match left_out.iter_mut().find(|(m, _)| m == message) {
-            Some((_, n)) => *n = n.saturating_add(1),
-            None => left_out.push((message, 1)),
-        }
-    }
-    for (message, n) in left_out {
-        warnings.push(Notice::new(notice::GEOMETRY_LEFT_OUT).count("n", n).notice("setting", Notice::new(message)));
-    }
-    let mut shown_as_file: Vec<(&'static str, usize)> = Vec::new();
-    for message in developed.iter().flatten().filter_map(|d| d.shown_as_file) {
-        match shown_as_file.iter_mut().find(|(m, _)| *m == message) {
-            Some((_, n)) => *n = n.saturating_add(1),
-            None => shown_as_file.push((message, 1)),
-        }
-    }
-    for (message, n) in shown_as_file {
-        warnings.push(Notice::new(notice::GEOMETRY_NOT_IMPORTED).count("n", n).notice("setting", Notice::new(message)));
-    }
+    // (the counts of kept colours, adjustments and geometry left out go here once the refused
+    // photos are known)
+    let counts_at = warnings.len();
 
     // an image's first variant is the master of its further ones
     let mut masters: HashMap<i64, i64> = HashMap::new();
@@ -140,8 +101,11 @@ fn to_import_until(catalog: CaptureOneCatalog, cancel: &AtomicBool) -> CatalogIm
         warnings.push(Notice::new(notice::MORE_NOT_OPENED).count("n", refused - MAX_NAMED));
     }
 
-    // a smart album's count leaves out the photos the import refuses (not a type LightCraft reads)
+    // the counts, and a smart album's, leave out the photos the import refuses (not a type
+    // LightCraft reads) and their variants
     let refused = crate::lightroom_catalog::refused_sources(&photos);
+    let counts = imported_counts(&catalog.photos, &developed, &refused);
+    warnings.splice(counts_at..counts_at, counts);
     let selection = Selection { photos: &catalog.photos, columns: &catalog.metadata_columns, refused: &refused, cancel };
     let (collections, members) = collections(&catalog.collections, &selection, &mut warnings);
     CatalogImport {
@@ -161,6 +125,51 @@ fn to_import_until(catalog: CaptureOneCatalog, cancel: &AtomicBool) -> CatalogIm
             .map(|k| crate::lightroom_catalog::CatalogKeyword { path: k.path.clone(), include_on_export: k.exportable })
             .collect(),
     }
+}
+
+/// The notices that count the imported photos (not those in `refused`): those whose colour the
+/// library has no label for, each colour named with the keyword that finds it, those with
+/// Capture One adjustments beyond the geometry `developed` carries, and the geometry settings
+/// left out or not imported.
+fn imported_counts(photos: &[CatalogPhoto], developed: &[Option<geometry::Develop>], refused: &HashSet<i64>) -> Vec<Notice> {
+    let imported =
+        || photos.iter().zip(developed).enumerate().filter(|(at, _)| !refused.contains(&source_id(*at))).map(|(_, (p, d))| (p, d.as_ref()));
+    let mut notices = Vec::new();
+    let kept: Vec<&str> =
+        [ColorTag::Orange, ColorTag::Pink].into_iter().filter(|tag| imported().any(|(p, _)| p.color_tag == *tag)).filter_map(kept_label).collect();
+    let unlabelled = imported().filter(|(p, _)| kept_label(p.color_tag).is_some()).count();
+    if unlabelled > 0 {
+        let keyword = |name: &str| format!("{KEYWORD_PARENT}|{name}");
+        notices.push(match kept.as_slice() {
+            [first, second, ..] => {
+                Notice::new(notice::KEPT_COLOURS).count("n", unlabelled).text_value("first", keyword(first)).text_value("second", keyword(second))
+            }
+            names => Notice::new(notice::KEPT_COLOUR).count("n", unlabelled).text_value("keyword", keyword(names.first().copied().unwrap_or(""))),
+        });
+    }
+    // adjustments beyond the geometry this import carries (all of them where it wasn't read)
+    let adjusted = imported().filter(|(p, _)| p.adjusted && p.geometry.as_ref().is_none_or(|g| g.other_adjustments)).count();
+    if adjusted > 0 {
+        notices.push(Notice::new(notice::ADJUSTED).count("n", adjusted));
+    }
+    // each message once, with the number of photos it is about
+    let tally = |messages: &mut dyn Iterator<Item = &'static str>| {
+        let mut tally: Vec<(&'static str, usize)> = Vec::new();
+        for message in messages {
+            match tally.iter_mut().find(|(m, _)| *m == message) {
+                Some((_, n)) => *n = n.saturating_add(1),
+                None => tally.push((message, 1)),
+            }
+        }
+        tally
+    };
+    for (message, n) in tally(&mut imported().filter_map(|(_, d)| d).flat_map(|d| d.left_out.iter().copied())) {
+        notices.push(Notice::new(notice::GEOMETRY_LEFT_OUT).count("n", n).notice("setting", Notice::new(message)));
+    }
+    for (message, n) in tally(&mut imported().filter_map(|(_, d)| d?.shown_as_file)) {
+        notices.push(Notice::new(notice::GEOMETRY_NOT_IMPORTED).count("n", n).notice("setting", Notice::new(message)));
+    }
+    notices
 }
 
 /// A photo's id in the import: its place in the catalog, from 1 (0 means "no master").
