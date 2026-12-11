@@ -87,8 +87,8 @@ right-click menu there (or its filmstrip thumbnail's) make that photo the active
 alone; opening and closing the menu changes nothing. Auto Advance moves forward
 after an action, from the keys and from those menu rows alike; holding Shift with
 Auto Advance on still advances only once. The last photo stays selected. Text fields keep their
-keyboard input. With the Crop panel open `P` and `U` still pick and unflag (Auto Advance and the
-Compare / Survey rule apply), and `X` swaps the crop aspect instead of rejecting.
+keyboard input. With the Crop panel open (in Detail) `P` and `U` still pick and unflag, and Auto Advance
+moves on after them; there `X` swaps the crop aspect instead of rejecting.
 Shifted number keys also use the physical number key when the keyboard reports punctuation
 (for example, `Shift+1` as `!`). Letter shortcuts continue to follow the keyboard layout.
 

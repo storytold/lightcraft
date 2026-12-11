@@ -730,6 +730,30 @@ fn compare_context_menu_rates_and_flags_only_the_right_clicked_photo() {
     assert_eq!(selection(&h), (Some(c), vec![a, c]), "the next candidate is active, once");
 }
 
+/// A selection that still holds a photo gone from the library (an import that was undone) does not send a menu row to
+/// the photo that was active before: `library.select` refuses any id that is gone, so the right-clicked photo is made
+/// active with the live ids alone, and the row rates it.
+#[test]
+fn compare_context_menu_with_a_stale_selected_id_rates_the_right_clicked_photo() {
+    let mut h = demo();
+    let vis: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    let (a, b) = (vis[0], vis[1]);
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [a, b]}}), T);
+    blank_selection(&mut h);
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [a, b], "active": a}}), T);
+    let r = h.request("engine.execute", json!({"command": "view.compare"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.selection.active.map(|p| p.0), Some(b), "the candidate is active");
+    let gone = lightcraft_catalog::PhotoId(u64::MAX - 7);
+    assert!(h.app.session.catalog.photo(gone).is_none());
+    h.app.session.selection.ids.push(gone);
+    let rating = |h: &Headless, id: u64| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).map(|p| p.rating).unwrap();
+    context_choice(&mut h, a, "button:contextSetRating", "button:contextRate:4");
+    assert_eq!((rating(&h, a), rating(&h, b)), (4, 0), "the right-clicked photo is rated, not the one active before");
+    assert_eq!(h.app.session.selection.active.map(|p| p.0), Some(a), "it became active");
+}
+
 /// The same in Survey, where every tile can be right-clicked.
 #[test]
 fn survey_context_menu_rates_and_flags_only_the_right_clicked_photo() {

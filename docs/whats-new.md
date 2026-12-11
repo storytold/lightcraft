@@ -188,8 +188,8 @@
   the bottom bar and the Info panel judge the active photo. The three rows now go the way the Photo menu's rows do,
   so Auto Advance moves on after them, once, as it does after a key; in the grid they still change every selected
   photo.
-- With the Crop panel open, P (Pick) and U (Unflag) skipped the culling rules: Auto Advance did not move on and in
-  Compare both photos were flagged. They now behave as with the panel closed. X still swaps the crop's aspect there.
+- With the Crop panel open, P (Pick) and U (Unflag) skipped the culling rules in Detail: Auto Advance did
+  not move on. They now behave as with the panel closed. X still swaps the crop's aspect there.
 
 ## 2026-12-01
 

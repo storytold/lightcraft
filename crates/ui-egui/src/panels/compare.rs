@@ -560,12 +560,20 @@ pub fn menu_photo(app: &LightcraftApp, id: PhotoId) -> Option<PhotoId> {
 /// photo when it is selected, so the row judges the photo that was right-clicked and Auto Advance moves on from it.
 /// The selection stays and goes through `library.select`, as a click does (the active mask and spot of the old photo
 /// are dropped). Only a chosen row does this: opening the menu and closing it changes nothing.
-pub fn activate_for_menu(app: &mut LightcraftApp, id: PhotoId) {
-    if culling(app) && app.session.active() != Some(id) && app.session.selection.contains(id) {
-        let ids: Vec<u64> = app.session.selection.ids.iter().map(|p| p.0).collect();
-        // refusal expected: none; the selection it keeps already holds `id`, and the row's own command reports a refusal
-        let _ = app.session.execute("library.select", &json!({"ids": ids, "active": id.0}));
+///
+/// Returns whether the row may run: `false` when `id` could not be made active (the refusal is shown), so the row never
+/// judges the photo that was active before. Only ids still in the library are kept: `library.select` refuses the whole
+/// call for one that is gone (a selection can still hold the photos of an import that was undone).
+pub fn activate_for_menu(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) -> bool {
+    if !culling(app) || app.session.active() == Some(id) || !app.session.selection.contains(id) {
+        return true;
     }
+    let ids: Vec<u64> = app.session.selection.ids.iter().filter(|p| app.session.catalog.photo(**p).is_some()).map(|p| p.0).collect();
+    if let Err(e) = app.run("library.select", json!({"ids": ids, "active": id.0})) {
+        app.toast_error(ctx, e);
+        return false;
+    }
+    app.session.active() == Some(id)
 }
 
 /// Keep automation on the actual SDK response; measuring a popup must not publish hits or act.

@@ -892,6 +892,21 @@ fn pick_and_unflag_with_crop_open_auto_advance_once() {
     }
 }
 
+/// With Auto Advance off, P and U with the Crop panel open flag the active photo and stay on it.
+#[test]
+fn pick_and_unflag_with_crop_open_without_auto_advance_stay() {
+    use lightcraft_catalog::{Flag, PhotoId};
+    for (k, start, end) in [("P", "none", Flag::Pick), ("U", "pick", Flag::None)] {
+        let mut h = detail_with_crop_open();
+        h.app.ui.auto_advance = false;
+        h.app.session.execute("photo.flag", &json!({"flag": start})).unwrap();
+        key(&mut h, k, false);
+        assert_eq!(h.app.session.catalog.photo(PhotoId(1)).unwrap().flag, end, "{k}: the active photo");
+        assert_eq!(h.app.session.active(), Some(PhotoId(1)), "{k}: no advance");
+        assert_eq!(h.app.ui.right, crate::state::RightPanel::Crop, "{k}: Crop stays open");
+    }
+}
+
 /// X with the Crop panel open stays Swap Crop Aspect (#1866): it never rejects, and being no culling key it never
 /// advances either.
 #[test]

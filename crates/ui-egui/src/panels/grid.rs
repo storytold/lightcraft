@@ -1277,8 +1277,9 @@ pub fn toast_skipped(app: &mut LightcraftApp, ctx: &egui::Context, r: &serde_jso
 fn label_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let judged = crate::panels::compare::menu_photo(app, id);
     let current = judged.and_then(|id| app.session.catalog.photo(id)).and_then(|p| p.label);
-    if let Some(l) = label_items(app, ui, current, "photoLabel") {
-        crate::panels::compare::activate_for_menu(app, id);
+    if let Some(l) = label_items(app, ui, current, "photoLabel")
+        && crate::panels::compare::activate_for_menu(app, ui.ctx(), id)
+    {
         let _ = crate::menubar::run_item(app, "photo.label", json!({"label": label_param(l)}));
     }
 }
@@ -1484,8 +1485,7 @@ fn context_menu_rate(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let rating = Menu::submenu_row(ui, crate::i18n::tr("Set Rating"), |ui, _| {
         for r in 0..=5 {
             let row = Row::new(if r == 0 { crate::i18n::tr("No Stars").to_string() } else { "★".repeat(r) });
-            if row.named(format!("button:contextRate:{r}")).show(ui) {
-                crate::panels::compare::activate_for_menu(app, id);
+            if row.named(format!("button:contextRate:{r}")).show(ui) && crate::panels::compare::activate_for_menu(app, ui.ctx(), id) {
                 let _ = crate::menubar::run_item(app, "photo.rate", json!({"rating": r}));
             }
         }
@@ -1493,8 +1493,9 @@ fn context_menu_rate(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     publish(ui, "button:contextSetRating", &rating.response);
     let flag = Menu::submenu_row(ui, crate::i18n::tr("Set Flag"), |ui, _| {
         for (l, f) in [("Pick", "pick"), ("Reject", "reject"), ("Unflagged", "none")] {
-            if Row::new(crate::i18n::tr(l)).named(format!("button:contextFlag:{f}")).show(ui) {
-                crate::panels::compare::activate_for_menu(app, id);
+            if Row::new(crate::i18n::tr(l)).named(format!("button:contextFlag:{f}")).show(ui)
+                && crate::panels::compare::activate_for_menu(app, ui.ctx(), id)
+            {
                 let _ = crate::menubar::run_item(app, "photo.flag", json!({"flag": f}));
             }
         }
