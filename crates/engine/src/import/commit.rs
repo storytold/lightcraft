@@ -1,6 +1,7 @@
 use super::defaults::apply_import_defaults;
 use super::files::copy_into;
 use super::job::{Prepared, PreparedItem, ReadyFile};
+use super::scan::note_content;
 use super::types::{BackupCopy, Duplicate, FileFacts, ImportOptions, ImportReport, Kept, Moved, OnDeleted};
 use super::{HashMap, Op, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
@@ -261,6 +262,46 @@ impl Session {
     }
 }
 
+/// Which of `prepared`'s contents a photo of the library already has, when files whose content a
+/// photo already has are imported ([`ImportOptions::import_duplicates`]; empty otherwise).
+fn held_contents(s: &Session, opts: &ImportOptions, prepared: &Prepared) -> std::collections::HashSet<String> {
+    if !opts.import_duplicates {
+        return Default::default();
+    }
+    let batch: std::collections::HashSet<&str> = prepared
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            PreparedItem::Ready(r) => r.info.content_hash.as_deref(),
+            _ => None,
+        })
+        .collect();
+    let fresh = opts.on_deleted == OnDeleted::Fresh;
+    let mut held = std::collections::HashSet::new();
+    if !batch.is_empty() {
+        for p in s.catalog.photos().filter(|p| !p.local && !(fresh && p.deleted)) {
+            if let Some(h) = p.content_hash.as_deref().map(crate::sync::base_hash)
+                && batch.contains(h)
+            {
+                held.insert(h.to_string());
+            }
+        }
+    }
+    held
+}
+
+/// The photo of the library (not a copy only browsed in Local) that has each content, a Duplicate's
+/// `<hash>:dup<id>` key standing for its content too ([`note_content`]).
+fn library_by_content(s: &Session) -> HashMap<String, PhotoId> {
+    let mut index = HashMap::new();
+    for photo in s.catalog.photos().filter(|p| !p.local) {
+        if let Some(hash) = &photo.content_hash {
+            note_content(&mut index, hash, photo.id);
+        }
+    }
+    index.into_iter().map(|(h, (_, id))| (h, id)).collect()
+}
+
 /// The catalog half of an import: add the photos [`ImportJob::prepare`] readied (one undoable op;
 /// a Move's sources are removed once it is saved). On a failed commit a Move's placed files are
 /// taken back.
@@ -274,12 +315,19 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     let mut placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)> = Vec::new();
     // photos added by this batch, by content (a duplicate of a file earlier in the import names it)
     let mut new_hash: HashMap<String, PhotoId> = HashMap::new();
+    // which of this batch's contents a photo of the library already has, when files whose content a
+    // photo already has are imported ([`ImportOptions::import_duplicates`]): such a file's photo gets
+    // a key of its own. Only the batch's contents are kept (no table of the whole library: this runs
+    // on the session's thread, batch after batch), and a trashed photo a Fresh import replaces holds
+    // nothing.
+    let held = held_contents(s, opts, &prepared);
     // Fresh: trashed photos a new import replaces (by content or by file), each removed once
-    let (mut trash_hash, mut trash_path): (HashMap<String, PhotoId>, HashMap<String, PhotoId>) = Default::default();
+    let mut trash_content: HashMap<String, (bool, PhotoId)> = HashMap::new();
+    let mut trash_path: HashMap<String, PhotoId> = HashMap::new();
     if opts.on_deleted == OnDeleted::Fresh {
         for p in s.catalog.photos().filter(|p| p.deleted) {
             if let Some(h) = &p.content_hash {
-                trash_hash.insert(h.clone(), p.id);
+                note_content(&mut trash_content, h, p.id);
             }
             if let Source::File { path } = &p.source {
                 trash_path.insert(path.clone(), p.id);
@@ -289,7 +337,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     let mut purge: Vec<PhotoId> = Vec::new();
     let mut purged: std::collections::HashSet<PhotoId> = Default::default();
     let mut restored = std::collections::HashSet::new();
-    let mut existing_by_hash = None;
+    let mut existing_by_hash: Option<HashMap<String, PhotoId>> = None;
     let mut held_paths = None;
     for it in prepared.items {
         match it {
@@ -305,7 +353,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 // "Import as new": a trashed photo with the same content is replaced, as for a new file
                 let content =
                     fresh.as_ref().and_then(|i| i.content_hash.clone()).or_else(|| s.catalog.photo(id).and_then(|p| p.content_hash.clone()));
-                if let Some(old) = content.as_ref().and_then(|h| trash_hash.get(h))
+                if let Some((_, old)) = content.as_deref().and_then(|h| trash_content.get(crate::sync::base_hash(h)))
                     && purged.insert(*old)
                 {
                     purge.push(*old);
@@ -316,15 +364,8 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 let existing = existing.or_else(|| {
                     let h = hash?;
                     new_hash.get(&h).copied().or_else(|| {
-                        let index = existing_by_hash.get_or_insert_with(|| {
-                            let mut index = HashMap::new();
-                            for photo in s.catalog.photos().filter(|p| !p.local) {
-                                if let Some(hash) = &photo.content_hash {
-                                    index.entry(hash.clone()).or_insert(photo.id);
-                                }
-                            }
-                            index
-                        });
+                        // by content: a Duplicate's `<hash>:dup<id>` key stands for its content too
+                        let index = existing_by_hash.get_or_insert_with(|| library_by_content(s));
                         index.get(&h).copied()
                     })
                 });
@@ -369,12 +410,22 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 placed.extend(pl.map(|p| (p, backed_up)));
                 let id = s.catalog.alloc_photo_id();
                 if let Some(h) = &info.content_hash {
-                    new_hash.insert(h.clone(), id);
+                    new_hash.entry(h.clone()).or_insert(id);
                 }
-                for old in info.content_hash.as_ref().and_then(|h| trash_hash.get(h)).into_iter().chain(trash_path.get(&stored)) {
+                for old in info.content_hash.as_ref().and_then(|h| trash_content.get(h)).map(|(_, id)| id).into_iter().chain(trash_path.get(&stored))
+                {
                     if purged.insert(*old) {
                         purge.push(*old);
                     }
+                }
+                // imported although another photo has this content: a Duplicate's hash (`:dup<id>`),
+                // so the two photos can be told apart and neither is mistaken for the other
+                let mut hash = info.content_hash.clone();
+                if opts.import_duplicates
+                    && let Some(h) = &mut hash
+                    && (new_hash.get(h.as_str()).is_some_and(|first| *first != id) || held.contains(h.as_str()))
+                {
+                    *h = format!("{h}:dup{}", id.0);
                 }
                 // a copy is catalogued under its new name
                 let name = Path::new(&stored).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.clone());
@@ -382,7 +433,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 p.kind = info.kind;
                 p.file_size = info.file_size;
                 p.as_shot_wb = info.as_shot_wb;
-                p.content_hash = info.content_hash;
+                p.content_hash = hash;
                 p.embedded_lens = info.embedded_lens.map(Box::new);
                 p.proraw_local_tone = info.proraw_local_tone;
                 p.set_preview_only(info.preview_only.clone());

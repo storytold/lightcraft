@@ -67,6 +67,10 @@ pub struct ImportOptions {
     pub metadata_preset: Option<String>,
     /// Copy: raws are copied as DNG (Copy as DNG).
     pub convert_dng: bool,
+    /// Import files whose content the library already has as new photos (Lightroom's "Don't
+    /// Import Suspected Duplicates" unchecked). A file at a path the library already lists, or one
+    /// in Recently Deleted, is still handled as a duplicate.
+    pub import_duplicates: bool,
     /// Copy or Move: a backup folder. Each file the import copies or moves into the destination is
     /// copied here too, with the same folders and name as in the destination (a mirror of it, not a
     /// folder of its own), and verified as the main copy is. A file the import adds where it is
