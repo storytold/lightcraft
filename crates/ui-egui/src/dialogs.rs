@@ -2335,29 +2335,40 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
             ui.label(crate::i18n::tr_format!("Move {what} to Recently Deleted?", what = what));
             ui.label(egui::RichText::new(crate::i18n::tr("They can be restored from Recently Deleted until it is emptied.")).color(t.text_dim));
         }
-        Dialog::EmptyRecentlyDeleted { ids, files, .. } => {
+        Dialog::EmptyRecentlyDeleted { ids, files, paths, .. } => {
             let what = if ids.len() == 1 {
                 crate::i18n::tr("this photo").to_string()
             } else {
                 crate::i18n::tr_format!("these {count} photos", count = ids.len())
             };
             ui.label(crate::i18n::tr_format!("Remove {what} from the library?", what = what));
-            // On the web the originals live in the browser's storage, out of reach of a file manager.
-            let web = cfg!(target_arch = "wasm32");
-            let kept = match (*files, web) {
-                (0, _) => None,
-                (1, false) => Some(crate::i18n::tr("Its file stays on disk. Delete it in your file manager if you no longer need it.").to_string()),
-                (1, true) => Some(crate::i18n::tr("Its file stays in the browser's storage.").to_string()),
-                (n, false) => Some(crate::i18n::tr_format!(
-                    "Their {files} files stay on disk. Delete them in your file manager if you no longer need them.",
-                    files = n
-                )),
-                (n, true) => Some(crate::i18n::tr_format!("Their {files} files stay in the browser's storage.", files = n)),
-            };
-            if let Some(kept) = kept {
+            if *files > 0 {
+                let kept = if *files == 1 {
+                    crate::i18n::tr("There is one recorded file path. Emptying Recently Deleted does not delete the original file.").to_string()
+                } else {
+                    crate::i18n::tr_format!(
+                        "There are {files} recorded file paths. Emptying Recently Deleted does not delete the original files.",
+                        files = files
+                    )
+                };
                 ui.label(egui::RichText::new(kept).color(t.text_dim));
+                let location = if cfg!(target_arch = "wasm32") {
+                    crate::i18n::tr("The browser keeps originals in its own storage.")
+                } else {
+                    crate::i18n::tr("Use your file manager to delete any originals you no longer need.")
+                };
+                ui.label(egui::RichText::new(location).color(t.text_dim));
+                if !paths.is_empty() && dialog_button(ui, "button:copyKeptPaths", "Copy File Paths") {
+                    ui.ctx().copy_text(paths.join("\n"));
+                    let message = if paths.len() == 1 {
+                        crate::i18n::tr("Copied one file path").to_string()
+                    } else {
+                        crate::i18n::tr_format!("Copied {count} file paths", count = paths.len())
+                    };
+                    app.toast(ui.ctx(), message);
+                }
             }
-            ui.label(egui::RichText::new(crate::i18n::tr("Undo brings them back.")).color(t.text_dim));
+            ui.label(egui::RichText::new(crate::i18n::tr("Undo returns the photos to Recently Deleted.")).color(t.text_dim));
         }
         Dialog::MovePhotos { .. } => move_photos_body(ui, t, dlg),
         d @ Dialog::SynchronizeFolder { .. } => crate::sync::body(app, ui, d),

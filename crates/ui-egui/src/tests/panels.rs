@@ -3103,10 +3103,11 @@ fn delete_permanently_shows_the_key_only_when_it_would_do_that() {
 /// on disk. Cancel leaves them in Recently Deleted; confirming removes them.
 #[test]
 fn empty_recently_deleted_asks_first() {
-    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
+    let mut h = folders_app(&["/photos/b.jpg", "/photos/a.jpg"]);
     let all = h.app.session.visible_cloned();
     let photos = all[..2].to_vec();
     let ids: Vec<u64> = photos.iter().map(|p| p.0).collect();
+    exec(&mut h, "library.select", json!({"ids": ids}));
     exec(&mut h, "photo.delete", json!({"ids": ids}));
     exec(&mut h, "library.source", json!({"kind": "recentlyDeleted"}));
     h.settle(SETTLE);
@@ -3118,6 +3119,10 @@ fn empty_recently_deleted_asks_first() {
         panic!("the menu item asks: {:?}", h.app.ui.dialog)
     };
     assert_eq!(asked.len(), 2);
+    click(&mut h, "button:copyKeptPaths");
+    assert_eq!(h.view.clipboard, "/photos/a.jpg\n/photos/b.jpg");
+    let count = h.view.clipboard.lines().count().to_string();
+    assert!(h.app.ui.toast.as_ref().is_some_and(|(message, ..)| message.split_whitespace().any(|word| word == count)));
     assert!(in_trash(&h), "asking removes nothing");
     h.request("ui.dialog.cancel", json!({}), T);
     assert_eq!(h.app.ui.dialog, None);

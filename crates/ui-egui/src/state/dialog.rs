@@ -357,6 +357,9 @@ pub enum Dialog {
         /// the time it is answered, nothing is removed.
         ids: Vec<u64>,
         files: usize,
+        /// Snapshot behind the displayed count, shared by cloned dialog frames.
+        #[serde(default)]
+        paths: std::sync::Arc<[String]>,
         /// The library the question was asked in (`Session::library_generation`): ids are
         /// numbered per library, so in another one they name other photos.
         library: u64,
