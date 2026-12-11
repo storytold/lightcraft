@@ -122,8 +122,11 @@ fn micro(points: usize, pending: bool) {
                     histogram: None,
                     ms: 0.0,
                     quick: None,
+                    full_res: false,
+                    first_pixel: Some(egui::Color32::GRAY),
                     pixels: None,
                     native: None,
+                    slide_photo: None,
                 },
             );
         }
@@ -206,7 +209,7 @@ fn real() {
         p.kind = probe.kind;
         p.meta = probe.meta;
         p.as_shot_wb = probe.as_shot_wb;
-        p.embedded_lens = probe.embedded_lens;
+        p.embedded_lens = probe.embedded_lens.map(Box::new);
         p.content_hash = probe.content_hash;
         p.preview_only = probe.preview_only;
         lightcraft_engine::import::apply_import_defaults(&session, &mut p);

@@ -1,7 +1,9 @@
 //! Window regions and panels.
 
 pub mod activity;
+pub mod aidefringe;
 pub mod bottombar;
+pub mod bursts;
 pub mod chips;
 pub mod compare;
 pub mod crop_overlay;
@@ -17,21 +19,26 @@ pub mod keywording;
 pub mod layout_overlay;
 pub mod left;
 pub mod library_problem;
+pub mod map;
 pub mod mask_effects;
 pub mod masking;
 pub mod notices;
 pub mod people;
 pub mod person;
+pub mod pixel_values;
 pub mod presets;
 pub mod profiles;
 pub mod right;
+pub mod scopes;
+pub(crate) mod scroll_focus;
 pub mod second;
 pub mod slideshow;
+pub mod spot_outline;
 pub mod strip;
 pub mod topbar;
 pub mod unnamed;
 
-use egui::{Align2, Rect, pos2, vec2};
+use egui::{Rect, pos2, vec2};
 
 use crate::LightcraftApp;
 pub use crate::dialogs;
@@ -102,22 +109,41 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     let wrap = (canvas.width() - 80.0).clamp(200.0, 720.0);
     let (background, foreground) = label.map(crate::theme::label_toast_colors).unwrap_or((egui::Color32::from_black_alpha(200), t.text));
     let foreground = foreground.gamma_multiply(fade);
-    let galley = painter.layout(text, t.font(14.0), foreground, wrap);
+    let galley = painter.layout(text.clone(), t.font(14.0), foreground, wrap);
     let size = vec2(galley.size().x + 40.0, (galley.size().y + 22.0).max(40.0));
     // a slideshow's playback controls sit at the bottom: the toast goes to the top there, clear of them
     let y = if app.ui.slideshow.is_some() { canvas.top() + 60.0 } else { canvas.bottom() - 60.0 };
     let r = Rect::from_center_size(pos2(canvas.center().x, y), size);
     painter.rect_filled(r, 6.0, background.gamma_multiply(fade));
     painter.galley(r.center() - galley.size() / 2.0, galley, foreground);
+    // A new toast has a new expiry, but its live node stays the same during the fade.
+    // Unlike a focusable widget, the paint's accessible label does not intercept any input.
+    ctx.accesskit_node_builder(egui::Id::unique(("lc-toast", until.to_bits())), |node| {
+        node.set_role(egui::accesskit::Role::Label);
+        node.set_value(text);
+        node.set_live(egui::accesskit::Live::Polite);
+        node.set_bounds(egui::accesskit::Rect { x0: f64::from(r.min.x), y0: f64::from(r.min.y), x1: f64::from(r.max.x), y1: f64::from(r.max.y) });
+    });
     ctx.request_repaint_after(std::time::Duration::from_millis(30));
 }
 
-/// Paint a centred, dimmed message (empty states).
+/// Paint a centred, dimmed message (empty states). Each line wraps to the area, so a long one (a
+/// translation, an album named in it) is not cut off at its edges.
 pub fn empty_message(ui: &egui::Ui, rect: Rect, title: &str, body: &str) {
     let t = Tokens::get(ui.ctx());
     let p = ui.painter();
-    p.text(rect.center() - vec2(0.0, 12.0), Align2::CENTER_CENTER, crate::i18n::tr(title), t.semibold(18.0), t.text_label);
-    p.text(rect.center() + vec2(0.0, 14.0), Align2::CENTER_CENTER, crate::i18n::tr(body), t.font(13.0), t.text_dim);
+    let wrap = (rect.width() - 32.0).max(120.0);
+    let lay = |text: &str, font: egui::FontId, color: egui::Color32| {
+        let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, wrap);
+        job.halign = egui::Align::Center;
+        p.layout_job(job)
+    };
+    let title = lay(crate::i18n::tr(title), t.semibold(18.0), t.text_label);
+    let body = lay(crate::i18n::tr(body), t.font(13.0), t.text_dim);
+    // as one block, centred: one line each sits where the two lines always sat
+    let top = rect.center().y - (title.size().y + 8.0 + body.size().y) / 2.0;
+    p.galley(pos2(rect.center().x, top), title.clone(), t.text_label);
+    p.galley(pos2(rect.center().x, top + title.size().y + 8.0), body, t.text_dim);
 }
 
 /// A button under an empty state's message: the command it runs, its label, and the id it is
@@ -174,12 +200,16 @@ pub fn empty_state(ui: &mut egui::Ui, rect: Rect, title: &str, body: &str, actio
             let w = widths.iter().copied().fold(0.0, f32::max).min(wrap);
             Rect::from_min_size(pos2(rect.center().x - w / 2.0, buttons_top + i as f32 * (BUTTON_H + GAP)), vec2(w, BUTTON_H))
         };
-        let label = egui::RichText::new(crate::i18n::tr(a.label)).font(t.semibold(13.0));
-        let button =
-            if i == 0 { egui::Button::new(label.color(egui::Color32::WHITE)).fill(t.accent) } else { egui::Button::new(label.color(t.text)) };
-        let resp = ui.put(r, button);
-        crate::widgets::register(ui, a.widget, resp.rect);
-        if resp.clicked() {
+        use craft::ui::contract::{Props as _, Show as _};
+        let shown = craft::ui::buttons::Button::new(crate::i18n::tr(a.label))
+            .id_salt(("empty-state-action", a.widget))
+            .variant(if i == 0 { craft::theme::Variant::PRIMARY } else { craft::theme::Variant::SECONDARY })
+            .show_at(ui, r);
+        let measuring = ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx());
+        if !measuring {
+            crate::widgets::register_response(a.widget, shown.response.rect, &shown.response);
+        }
+        if !measuring && shown.clicked() {
             clicked = Some(a.command);
         }
     }
@@ -188,3 +218,6 @@ pub fn empty_state(ui: &mut egui::Ui, rect: Rect, title: &str, body: &str, actio
     }
     clicked
 }
+
+#[cfg(test)]
+mod empty_library_action_port_tests;
