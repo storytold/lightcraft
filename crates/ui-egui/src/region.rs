@@ -203,8 +203,9 @@ impl DragScale {
     /// drafts, each as its render plus the frame that uploaded and showed it, and gives up on full
     /// size when they are far over budget.
     pub fn observe(&mut self, key: u64, render_ms: f64, last_frame_ms: Option<f64>) {
-        let full = matches!(self.current, Some((_, s)) if s >= 1.0);
-        if !full {
+        // (a mask edit is never timed: it stays full size, so no verdict would be read)
+        let timed = matches!(&self.current, Some(((_, control), s)) if *s >= 1.0 && control != SHARP_DRAG);
+        if !timed {
             self.pending = None;
             return;
         }
@@ -215,8 +216,7 @@ impl DragScale {
             }
             if self.samples.len() > GIVE_UP_AFTER
                 && median_after_first(&self.samples).is_some_and(|m| m > DRAFT_BUDGET_MS * GIVE_UP_FACTOR)
-                && let Some(((_, control), s)) = self.current.as_mut()
-                && control != SHARP_DRAG
+                && let Some((_, s)) = self.current.as_mut()
             {
                 *s = CPU_DRAFT_SCALE;
                 return;

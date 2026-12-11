@@ -669,7 +669,10 @@ fn a_mask_edit_always_drafts_at_full_size() {
         d.observe(key, 400.0, None);
     }
     assert_eq!(d.scale(mask, true, None, 10.0), Some(1.0));
-    // a slider drag on the same photo still drafts small on the CPU
+    // and it is not timed: no sample, and no verdict left in the list shared with sliders
+    assert!(d.samples.is_empty());
     d.scale(None, true, None, 10.0);
+    assert!(d.verdicts.is_empty());
+    // a slider drag on the same photo still drafts small on the CPU
     assert_eq!(d.scale(Some((PhotoId(1), "Exposure")), false, None, 10.0), Some(CPU_DRAFT_SCALE));
 }
