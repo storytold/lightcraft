@@ -579,8 +579,11 @@ fn a_settled_record_stays_until_the_log_thread_has_written_the_move() {
         std::fs::write(lib.join(name), bytes).unwrap();
     }
     s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    // the thread says the write failed: what follows the move isn't on disk
+    assert!(s.flush_log().is_err());
     assert_eq!(records(), 1, "the record goes only once the log's thread has written what follows the move");
     s.persist_if_dirty();
+    assert!(s.flush_log().is_err());
     assert_eq!(records(), 1, "still nothing written");
     // the library's own folder is back: once the thread has written everything, the frame
     // loop's save removes the record
@@ -607,6 +610,13 @@ fn a_hung_drive_keeps_the_record_without_freezing_the_frame_loop() {
     // every write to the library's log blocks until the drive is let go
     let hung = Arc::new(AtomicBool::new(true));
     let h = Arc::clone(&hung);
+    // a failing assertion lets the drive go too: dropping the session joins the log's thread
+    struct LetGo(Arc<AtomicBool>);
+    impl Drop for LetGo {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
     lightcraft_catalog::fault::install(
         &dir.library(),
         Arc::new(move |_| {
@@ -616,6 +626,8 @@ fn a_hung_drive_keeps_the_record_without_freezing_the_frame_loop() {
             Ok(())
         }),
     );
+    // (declared after the session, so dropped before it)
+    let _let_go = LetGo(Arc::clone(&hung));
     s.settle_moves(Some(record));
     let started = std::time::Instant::now();
     s.execute("photo.rate", &json!({"rating": 4})).unwrap();
