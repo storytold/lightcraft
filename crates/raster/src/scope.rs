@@ -2,8 +2,9 @@
 //!
 //! The vectorscope plots each pixel's chroma on the BT.709 Cb/Cr plane, as video scopes do: grey at
 //! the centre, hue as the angle (Cb to the right, Cr up), saturation as the distance from the
-//! centre. The waveform plots brightness (BT.709 luma) against position across the photo. Other
-//! scopes (an RGB parade) are meant to live here too, each made from the same small sRGB render
+//! centre. The waveform plots brightness (BT.709 luma) against position across the photo; it also
+//! counts each of the red, green and blue channels' sRGB values the same way ([`ColumnGrid`]), for
+//! a waveform of one channel or of all three. Each scope is made from the same small sRGB render
 //! ([`Vectorscope::of_srgb8`], [`Waveform::of_srgb8`]).
 
 use serde::Serialize;
@@ -218,102 +219,80 @@ impl Vectorscope {
     }
 }
 
-/// How the photo's brightness is spread across its width: for each of [`Waveform::COLUMNS`] strips
-/// of columns, how many of its pixels have each BT.709 luma level of the sRGB-encoded values.
+/// How a measured value (luma, or one channel's sRGB value) is spread across the photo's width: for
+/// each of [`Waveform::COLUMNS`] strips of columns, how many of its pixels have each level.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Waveform {
-    /// Strips across the photo: [`Self::COLUMNS`], or one per pixel column of a narrower image.
+pub struct ColumnGrid {
+    /// Strips across the photo: [`Waveform::COLUMNS`], or one per pixel column of a narrower image.
     pub columns: usize,
-    /// Luma levels, 0 % at the bottom to 100 % at the top: [`Self::LEVELS`].
+    /// Levels, 0 % at the bottom to 100 % at the top: [`Waveform::LEVELS`].
     pub levels: usize,
     /// Pixel counts, `levels * columns`, row-major with row 0 at the top (100 %): `row * columns + column`.
     pub counts: Vec<u32>,
-    /// Each cell's pixels' sRGB values summed, per channel ([`Waveform::mean_color`]).
-    #[serde(skip)]
-    pub sums: Vec<[u32; 3]>,
     /// Pixels counted in each column. They differ when the width isn't a multiple of `columns`, so
-    /// a column is drawn against its own total ([`Waveform::density`]).
+    /// a column is drawn against its own total ([`ColumnGrid::density`]).
     pub column_pixels: Vec<u32>,
     /// Pixels counted (every cell's count summed).
     pub total: u32,
-    /// Pixels with all three channels at 255.
-    pub clipped_white: u32,
-    /// Pixels with all three channels at 0.
-    pub clipped_black: u32,
-    /// The darkest luma in each column, 0..1; `None` for a column with no pixels counted.
+    /// Pixels counted as clipped high: for luma all three channels at 255, for a channel that channel at 255.
+    pub clipped_high: u32,
+    /// Pixels counted as clipped low: for luma all three channels at 0, for a channel that channel at 0.
+    pub clipped_low: u32,
+    /// The lowest value in each column, 0..1; `None` for a column with no pixels counted.
     pub low: Vec<Option<f32>>,
-    /// The brightest luma in each column, 0..1; `None` for a column with no pixels counted.
+    /// The highest value in each column, 0..1; `None` for a column with no pixels counted.
     pub high: Vec<Option<f32>>,
-    /// Whether each column holds a pure white pixel, and a pure black one.
+    /// Whether each column holds a pixel clipped high, and one clipped low.
     #[serde(skip)]
-    pub white_columns: Vec<bool>,
+    pub high_columns: Vec<bool>,
     #[serde(skip)]
-    pub black_columns: Vec<bool>,
-    /// The share of a column that counts as a full-strength cell ([`Waveform::density`]).
+    pub low_columns: Vec<bool>,
+    /// The share of a column that counts as a full-strength cell ([`ColumnGrid::density`]).
     #[serde(skip)]
     reference: f32,
 }
 
-impl Waveform {
-    /// The most columns the plot has.
-    pub const COLUMNS: usize = 256;
-    /// Luma levels.
-    pub const LEVELS: usize = 256;
-
-    /// The waveform of an sRGB image, sampling at most ~1 MP of it (as [`Vectorscope::of_srgb8`]).
-    /// Transparent pixels aren't counted.
-    pub fn of_srgb8(img: &Rgba8) -> Waveform {
-        let (columns, levels) = (Self::COLUMNS.min(img.width), Self::LEVELS);
-        let mut w = Waveform {
+impl ColumnGrid {
+    fn new(columns: usize, levels: usize) -> ColumnGrid {
+        ColumnGrid {
             columns,
             levels,
             counts: vec![0; levels * columns],
-            sums: vec![[0; 3]; levels * columns],
             column_pixels: vec![0; columns],
             total: 0,
-            clipped_white: 0,
-            clipped_black: 0,
+            clipped_high: 0,
+            clipped_low: 0,
             low: vec![None; columns],
             high: vec![None; columns],
-            white_columns: vec![false; columns],
-            black_columns: vec![false; columns],
+            high_columns: vec![false; columns],
+            low_columns: vec![false; columns],
             reference: 1.0,
-        };
-        for_each_sample(img, |x, _, p| w.add(x, img.width, p));
-        w.reference = w.reference_share();
-        w
+        }
     }
 
-    /// Count the pixel `p` at column `x` of an image `width` wide (a transparent pixel is skipped).
-    fn add(&mut self, x: usize, width: usize, p: [u8; 4]) {
-        if p[3] == 0 || width == 0 {
-            return;
-        }
-        let rgb = [p[0], p[1], p[2]];
-        let col = ((x as u64 * self.columns as u64 / width as u64) as usize).min(self.columns.saturating_sub(1));
-        let y = luma(rgb);
-        let level = ((y * self.levels as f32) as usize).min(self.levels - 1);
+    /// Count a pixel with value `v` (0..1) in column `col`, flagged clipped high and/or low by the
+    /// caller. Returns the cell it fell in (index into `counts`).
+    fn add(&mut self, col: usize, v: f32, clipped_high: bool, clipped_low: bool) -> usize {
+        let level = ((v * self.levels as f32) as usize).min(self.levels - 1);
         let i = (self.levels - 1 - level) * self.columns + col;
-        if let (Some(n), Some(sum)) = (self.counts.get_mut(i), self.sums.get_mut(i)) {
+        if let Some(n) = self.counts.get_mut(i) {
             *n += 1;
-            for (s, c) in sum.iter_mut().zip(p) {
-                *s += u32::from(c);
-            }
         }
         self.column_pixels[col] += 1;
         self.total += 1;
         let (low, high) = (&mut self.low[col], &mut self.high[col]);
-        *low = Some(low.map_or(y, |l| l.min(y)));
-        *high = Some(high.map_or(y, |h| h.max(y)));
-        if rgb == [255; 3] {
-            self.clipped_white += 1;
-            self.white_columns[col] = true;
+        *low = Some(low.map_or(v, |l| l.min(v)));
+        *high = Some(high.map_or(v, |h| h.max(v)));
+        if clipped_high {
+            self.clipped_high += 1;
+            self.high_columns[col] = true;
         }
-        if rgb == [0; 3] {
-            self.clipped_black += 1;
-            self.black_columns[col] = true;
+        if clipped_low {
+            self.clipped_low += 1;
+            self.low_columns[col] = true;
         }
+        i
     }
 
     /// The share of its column a cell must hold to be drawn at full strength: the 98th percentile
@@ -338,29 +317,90 @@ impl Waveform {
         self.share(i).map_or(0.0, |s| (s / self.reference).clamp(0.0, 1.0))
     }
 
-    /// The mean sRGB colour of the pixels in cell `i`; `None` for an empty cell.
-    pub fn mean_color(&self, i: usize) -> Option<[u8; 3]> {
-        mean_of(*self.counts.get(i)?, *self.sums.get(i)?)
-    }
-
     /// The highest count of any cell.
     pub fn peak(&self) -> u32 {
         self.counts.iter().copied().max().unwrap_or(0)
     }
 
-    /// Whether column `col` holds a pure white pixel.
-    pub fn clips_white(&self, col: usize) -> bool {
-        self.white_columns.get(col).copied().unwrap_or(false)
+    /// Whether column `col` holds a pixel clipped high.
+    pub fn clips_high(&self, col: usize) -> bool {
+        self.high_columns.get(col).copied().unwrap_or(false)
     }
 
-    /// Whether column `col` holds a pure black pixel.
-    pub fn clips_black(&self, col: usize) -> bool {
-        self.black_columns.get(col).copied().unwrap_or(false)
+    /// Whether column `col` holds a pixel clipped low.
+    pub fn clips_low(&self, col: usize) -> bool {
+        self.low_columns.get(col).copied().unwrap_or(false)
     }
 
-    /// The column a point `fx` (0..=1) across the photo falls in; `None` for an empty waveform.
+    /// The column a point `fx` (0..=1) across the photo falls in; `None` for an empty grid.
     pub fn column_at(&self, fx: f32) -> Option<usize> {
         (self.columns > 0 && fx.is_finite()).then(|| ((fx.clamp(0.0, 1.0) * self.columns as f32) as usize).min(self.columns - 1))
+    }
+}
+
+/// How the photo's brightness and each colour channel are spread across its width: a [`ColumnGrid`]
+/// of the BT.709 luma of the sRGB-encoded values, and one of each of the red, green and blue values.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Waveform {
+    /// The luma grid; its clipped high/low are pixels with all three channels at 255 / at 0.
+    pub luma: ColumnGrid,
+    /// Each luma cell's pixels' sRGB values summed, per channel ([`Waveform::mean_color`]).
+    #[serde(skip)]
+    pub sums: Vec<[u32; 3]>,
+    /// The red channel's sRGB values; clipped high/low are pixels with red at 255 / at 0.
+    pub red: ColumnGrid,
+    /// The green channel's sRGB values.
+    pub green: ColumnGrid,
+    /// The blue channel's sRGB values.
+    pub blue: ColumnGrid,
+}
+
+impl Waveform {
+    /// The most columns the plot has.
+    pub const COLUMNS: usize = 256;
+    /// Levels.
+    pub const LEVELS: usize = 256;
+
+    /// The waveform of an sRGB image, sampling at most ~1 MP of it (as [`Vectorscope::of_srgb8`]).
+    /// Transparent pixels aren't counted.
+    pub fn of_srgb8(img: &Rgba8) -> Waveform {
+        let (columns, levels) = (Self::COLUMNS.min(img.width), Self::LEVELS);
+        let mut w = Waveform {
+            luma: ColumnGrid::new(columns, levels),
+            sums: vec![[0; 3]; levels * columns],
+            red: ColumnGrid::new(columns, levels),
+            green: ColumnGrid::new(columns, levels),
+            blue: ColumnGrid::new(columns, levels),
+        };
+        for_each_sample(img, |x, _, p| w.add(x, img.width, p));
+        for grid in [&mut w.luma, &mut w.red, &mut w.green, &mut w.blue] {
+            grid.reference = grid.reference_share();
+        }
+        w
+    }
+
+    /// Count the pixel `p` at column `x` of an image `width` wide (a transparent pixel is skipped).
+    fn add(&mut self, x: usize, width: usize, p: [u8; 4]) {
+        if p[3] == 0 || width == 0 {
+            return;
+        }
+        let rgb = [p[0], p[1], p[2]];
+        let col = ((x as u64 * self.luma.columns as u64 / width as u64) as usize).min(self.luma.columns.saturating_sub(1));
+        for (grid, c) in [&mut self.red, &mut self.green, &mut self.blue].into_iter().zip(rgb) {
+            grid.add(col, f32::from(c) / 255.0, c == 255, c == 0);
+        }
+        let i = self.luma.add(col, luma(rgb), rgb == [255; 3], rgb == [0; 3]);
+        if let Some(sum) = self.sums.get_mut(i) {
+            for (s, c) in sum.iter_mut().zip(p) {
+                *s += u32::from(c);
+            }
+        }
+    }
+
+    /// The mean sRGB colour of the pixels in luma cell `i`; `None` for an empty cell.
+    pub fn mean_color(&self, i: usize) -> Option<[u8; 3]> {
+        mean_of(*self.luma.counts.get(i)?, *self.sums.get(i)?)
     }
 }
 
@@ -552,7 +592,7 @@ mod tests {
 
     /// A busiest-row helper: the row with the most pixels in `col`.
     fn busiest_row(w: &Waveform, col: usize) -> usize {
-        (0..w.levels).max_by_key(|&r| (w.counts[r * w.columns + col], std::cmp::Reverse(r))).unwrap_or(0)
+        (0..w.luma.levels).max_by_key(|&r| (w.luma.counts[r * w.luma.columns + col], std::cmp::Reverse(r))).unwrap_or(0)
     }
 
     /// A ramp from black to white across the photo rises across the plot: each column's busiest
@@ -561,10 +601,10 @@ mod tests {
     fn a_ramp_rises_across_the_waveform() {
         let img = Rgba8::from_fn(64, 4, |x, _| [(x * 4) as u8, (x * 4) as u8, (x * 4) as u8, 255]);
         let w = Waveform::of_srgb8(&img);
-        assert_eq!(w.columns, img.width, "a narrow image has a column per pixel column");
-        let rows: Vec<usize> = (0..w.columns).map(|c| busiest_row(&w, c)).collect();
+        assert_eq!(w.luma.columns, img.width, "a narrow image has a column per pixel column");
+        let rows: Vec<usize> = (0..w.luma.columns).map(|c| busiest_row(&w, c)).collect();
         assert!(rows.windows(2).all(|p| p[1] < p[0]), "{rows:?}");
-        assert!(w.low.iter().zip(&w.high).all(|(l, h)| l == h), "one grey per column");
+        assert!(w.luma.low.iter().zip(&w.luma.high).all(|(l, h)| l == h), "one grey per column");
     }
 
     /// A flat grey is one row in every column, whatever the width, and every column is drawn at full
@@ -573,16 +613,16 @@ mod tests {
     fn a_flat_grey_is_one_row_in_every_column() {
         let img = Rgba8::from_fn(300, 5, |_, _| [100, 100, 100, 255]);
         let w = Waveform::of_srgb8(&img);
-        assert!(w.columns < img.width, "a wide image is binned into fewer columns");
-        assert!(w.column_pixels.iter().any(|&n| n != w.column_pixels[0]), "unequal columns: {:?}", w.column_pixels);
+        assert!(w.luma.columns < img.width, "a wide image is binned into fewer columns");
+        assert!(w.luma.column_pixels.iter().any(|&n| n != w.luma.column_pixels[0]), "unequal columns: {:?}", w.luma.column_pixels);
         let row = busiest_row(&w, 0);
-        for c in 0..w.columns {
+        for c in 0..w.luma.columns {
             assert_eq!(busiest_row(&w, c), row);
-            assert_eq!(w.counts[row * w.columns + c], w.column_pixels[c]);
-            assert!((w.density(row * w.columns + c) - 1.0).abs() < 1e-6);
+            assert_eq!(w.luma.counts[row * w.luma.columns + c], w.luma.column_pixels[c]);
+            assert!((w.luma.density(row * w.luma.columns + c) - 1.0).abs() < 1e-6);
         }
-        assert_eq!(w.counts.iter().sum::<u32>(), w.total);
-        assert_eq!(w.column_pixels.iter().sum::<u32>(), w.total);
+        assert_eq!(w.luma.counts.iter().sum::<u32>(), w.luma.total);
+        assert_eq!(w.luma.column_pixels.iter().sum::<u32>(), w.luma.total);
     }
 
     /// Pure white and pure black count as clipped, in their columns; a near-white doesn't.
@@ -595,10 +635,10 @@ mod tests {
             _ => [1, 0, 0, 255],
         });
         let w = Waveform::of_srgb8(&img);
-        assert_eq!((w.clipped_white, w.clipped_black), (1, 1));
-        assert!(w.clips_white(0) && !w.clips_white(2) && !w.clips_white(3));
-        assert!(w.clips_black(1) && !w.clips_black(3) && !w.clips_black(0));
-        assert!(!w.clips_white(usize::MAX) && !w.clips_black(usize::MAX));
+        assert_eq!((w.luma.clipped_high, w.luma.clipped_low), (1, 1));
+        assert!(w.luma.clips_high(0) && !w.luma.clips_high(2) && !w.luma.clips_high(3));
+        assert!(w.luma.clips_low(1) && !w.luma.clips_low(3) && !w.luma.clips_low(0));
+        assert!(!w.luma.clips_high(usize::MAX) && !w.luma.clips_low(usize::MAX));
     }
 
     /// Transparent pixels aren't counted, and a column of nothing but them has no range; a narrow
@@ -607,16 +647,16 @@ mod tests {
     fn transparent_pixels_and_empty_columns_are_left_out() {
         let img = Rgba8::from_fn(5, 2, |x, _| [90, 90, 90, if x == 2 { 0 } else { 255 }]);
         let w = Waveform::of_srgb8(&img);
-        assert_eq!(w.columns, img.width);
-        assert_eq!(w.total, 8);
-        assert_eq!((w.low[2], w.high[2]), (None, None));
-        assert_eq!(w.column_pixels[2], 0);
-        assert!((0..w.levels).all(|r| w.density(r * w.columns + 2) == 0.0), "an empty column has no density");
-        assert!((0..w.levels).any(|r| w.density(r * w.columns + 1) > 0.0), "an occupied column has");
-        assert!(w.low[1].is_some() && w.high[1].is_some());
+        assert_eq!(w.luma.columns, img.width);
+        assert_eq!(w.luma.total, 8);
+        assert_eq!((w.luma.low[2], w.luma.high[2]), (None, None));
+        assert_eq!(w.luma.column_pixels[2], 0);
+        assert!((0..w.luma.levels).all(|r| w.luma.density(r * w.luma.columns + 2) == 0.0), "an empty column has no density");
+        assert!((0..w.luma.levels).any(|r| w.luma.density(r * w.luma.columns + 1) > 0.0), "an occupied column has");
+        assert!(w.luma.low[1].is_some() && w.luma.high[1].is_some());
         let empty = Waveform::of_srgb8(&Rgba8::from_fn(0, 0, |_, _| [0; 4]));
-        assert_eq!((empty.columns, empty.total, empty.peak()), (0, 0, 0));
-        assert_eq!(empty.column_at(0.5), None);
+        assert_eq!((empty.luma.columns, empty.luma.total, empty.luma.peak()), (0, 0, 0));
+        assert_eq!(empty.luma.column_at(0.5), None);
     }
 
     /// A cell keeps the colour of its pixels, and a point across the photo reads its own column.
@@ -624,9 +664,48 @@ mod tests {
     fn cells_keep_their_color_and_points_find_their_column() {
         let img = Rgba8::from_fn(4, 1, |_, _| [200, 100, 50, 255]);
         let w = Waveform::of_srgb8(&img);
-        let cell = w.counts.iter().position(|&c| c > 0).unwrap_or(0);
+        let cell = w.luma.counts.iter().position(|&c| c > 0).unwrap_or(0);
         assert_eq!(w.mean_color(cell), Some([200, 100, 50]));
         assert_eq!(w.mean_color(usize::MAX), None);
-        assert_eq!((w.column_at(0.0), w.column_at(1.0), w.column_at(0.6)), (Some(0), Some(3), Some(2)));
+        assert_eq!((w.luma.column_at(0.0), w.luma.column_at(1.0), w.luma.column_at(0.6)), (Some(0), Some(3), Some(2)));
+    }
+
+    /// A pure red ramp rises across the red grid, while green and blue stay at level 0 throughout.
+    #[test]
+    fn a_red_ramp_rises_across_the_red_grid_only() {
+        let img = Rgba8::from_fn(64, 4, |x, _| [(x * 4) as u8, 0, 0, 255]);
+        let w = Waveform::of_srgb8(&img);
+        let highs: Vec<f32> = w.red.high.iter().map(|h| h.unwrap_or(f32::NAN)).collect();
+        assert!(highs.windows(2).all(|p| p[1] > p[0]), "{highs:?}");
+        for grid in [&w.green, &w.blue] {
+            assert!(grid.high.iter().all(|h| *h == Some(0.0)), "{:?}", grid.high);
+            // every pixel is in the bottom row
+            assert_eq!(grid.counts[(grid.levels - 1) * grid.columns..].iter().sum::<u32>(), grid.total);
+        }
+    }
+
+    /// A pixel clips in a channel on that channel alone: a red at 255 over lower green and blue clips
+    /// red, and the luma waveform sees no white.
+    #[test]
+    fn a_channel_clips_on_its_own() {
+        let img = Rgba8::from_fn(8, 2, |_, _| [255, 100, 100, 255]);
+        let w = Waveform::of_srgb8(&img);
+        assert!(w.red.clipped_high > 0 && w.red.clips_high(0));
+        assert_eq!((w.green.clipped_high, w.blue.clipped_high), (0, 0));
+        assert_eq!(w.luma.clipped_high, 0);
+        assert_eq!((w.red.clipped_low, w.green.clipped_low, w.blue.clipped_low), (0, 0, 0));
+    }
+
+    /// Transparent pixels aren't counted in the channel grids either.
+    #[test]
+    fn transparent_pixels_are_left_out_of_the_channel_grids() {
+        let img = Rgba8::from_fn(5, 2, |x, _| [90, 120, 150, if x == 2 { 0 } else { 255 }]);
+        let w = Waveform::of_srgb8(&img);
+        for grid in [&w.red, &w.green, &w.blue] {
+            assert_eq!(grid.total, w.luma.total);
+            assert_eq!(grid.column_pixels[2], 0);
+            assert_eq!(grid.high[2], None);
+            assert_eq!(grid.counts.iter().sum::<u32>(), grid.total);
+        }
     }
 }

@@ -1,9 +1,10 @@
-//! Diagnostic samples at the selected Tone Curve's input, in the preview's encoded domain.
+//! Diagnostic samples at the selected Tone Curve's input, where the photo's process applies its curves (the
+//! preview's encoded output up to V17, the curve stage from V18).
 //!
 //! The normal renderer is unchanged. A small, separate render shares its spatial stages and
 //! per-pixel code, stopping before the selected curve and everything that follows it.
 
-use lightcraft_develop::{DevelopSettings, ToneCurve};
+use lightcraft_develop::{DevelopSettings, Process, ToneCurve};
 use lightcraft_raster::{Histogram, Rgb32f, Rgba8};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -49,17 +50,31 @@ impl CurveInput {
         let mut s = settings.clone();
         s.curve = self.predecessors(&s.curve);
         s.grain = Default::default();
+        if s.process.process() >= lightcraft_develop::Process::V18 {
+            // sampled right after the curve stage: the colour tools and the vignette come later (review on #4076)
+            s.color = Default::default();
+            s.mixer = Default::default();
+            s.grading = Default::default();
+            s.vignette = Default::default();
+        }
         s.hash64()
     }
 }
 
 /// Sample the whole cropped frame, at most [`EDGE`] pixels per edge. A zoom window is deliberately
-/// ignored: panning does not change the photo's tonal distribution. Uses the request's rendition
-/// and output primaries (including display/proof transforms), with no diagnostic overlays.
+/// ignored: panning does not change the photo's tonal distribution. No diagnostic overlays.
 ///
-/// The image is a diagnostic view of the encoded input; its histogram is binned from floats,
-/// before quantization. For Master/Parametric, `luma` is an encoded luminance summary (the actual
-/// curves act on each RGB component). Values outside 0..1 and nonfinite values are not plotted.
+/// Where the sample is taken depends on the process. Up to V17 the curves act on the output: the
+/// sample uses the request's rendition and output primaries (including display/proof transforms),
+/// and `luma` weighs by the output's luminance (`out_luma`). From V18 they act at the curve stage:
+/// the sample is sRGB-encoded linear ProPhoto RGB right after it, before the colour tools, with no
+/// gamut map or display transform, and `luma` weighs by ProPhoto's luminance
+/// ([`crate::light_v3::PRO_Y`]). `Rendered::image` holds the same values as 8-bit pixels; read it as
+/// ProPhoto under V18 (the targeted Tone Curve tool does), never as a displayable picture.
+///
+/// The histogram is binned from floats, before quantization. For Master/Parametric, `luma` is a
+/// luminance summary (the actual curves act on each RGB component). Values outside 0..1 and
+/// nonfinite values are not plotted.
 /// An 8-bit preview request of an HDR edit uses its SDR rendition, like the main preview.
 ///
 /// Fails when a visible brush mask is over its dab budget at this diagnostic's own size and crop
@@ -107,7 +122,12 @@ pub(crate) fn finish(
     if let Some(display) = &request.display {
         fp.for_display(display, request.proof);
     }
-    fp.curves = crate::finish::curve_luts(&input.predecessors(&settings.curve));
+    // only the predecessors, wherever the process applies its curves (encoded output, or V18's curve stage)
+    let predecessors = DevelopSettings { curve: input.predecessors(&settings.curve), ..settings.clone() };
+    fp.curves = if settings.process.process() < Process::V18 { crate::finish::curve_luts(&predecessors.curve) } else { None };
+    fp.curve_stage = crate::finish::curve_stage_for(&predecessors, fp.proraw.is_some());
+    // V18's curves read sRGB-encoded linear ProPhoto after the tone map: sample there, not after the colour tools
+    fp.sample_at_curve_stage = settings.process.process() >= Process::V18;
     fp.refine_sat = 1.0;
     // the samples, and the 8-bit pixels as `finish` dithers them at the same place in the output
     let samples = crate::finish::finish_with(p, &fp, false, true, |x, y, e| {
@@ -115,7 +135,8 @@ pub(crate) fn finish(
         (e, [crate::finish::enc(e[0], d), crate::finish::enc(e[1], d), crate::finish::enc(e[2], d), 255])
     });
     let (samples, data): (Vec<[f32; 3]>, Vec<[u8; 4]>) = samples.into_iter().unzip();
-    let histogram = of_encoded(&samples, fp.out_luma);
+    let weights = if fp.sample_at_curve_stage { crate::light_v3::PRO_Y } else { fp.out_luma };
+    let histogram = of_encoded(&samples, weights);
     let image = Rgba8 { width: w, height: h, data };
     Rendered { image, histogram, deep: None }
 }
