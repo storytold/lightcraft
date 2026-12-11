@@ -106,7 +106,7 @@ fn load_bytes_now(
         };
         // single outlier photosites, replaced in the mosaic before anything is developed from it (#1345)
         if with.outliers {
-            let t = std::time::Instant::now();
+            let t = web_time::Instant::now();
             let n = raw.suppress_hot_pixels_with(super::hot_pixel_limit());
             if lightcraft_pipeline::profiling() {
                 eprintln!("[profile] raw outliers: {n} photosites replaced in {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
@@ -131,8 +131,9 @@ fn load_bytes_now(
             Some(p) if p.color.profile.tone_curve.is_none() => raw.color.profile.tone_curve.as_ref().and_then(dng_tone_curve).or_else(|| {
                 let own = raw.color.clone();
                 // the same proxy as the starting colour's fit below: the DNG's lens opcodes back in, no embedded lens
+                // (fitted with the file's baseline exposure on, as this profile's render keeps it: `applied_to` adds it)
                 let tone = with_dng_lens_ops(&mut raw, dng_lens_ops.as_ref(), lens.as_ref(), list3, |raw, embedded| {
-                    crate::camera_preview::starting_colour(raw, &bytes, lens_geometry.as_ref(), embedded)
+                    crate::camera_preview::starting_colour_at_file_gain(raw, &bytes, lens_geometry.as_ref(), embedded)
                 })
                 .2
                 .map(|look| look.tone);
@@ -289,9 +290,10 @@ fn load_bytes_now(
     }
     let d = lightcraft_codecs::decode(&bytes, fit_box(max_edge)).map_err(|e| e.to_string())?;
     drop(bytes);
-    let img = d.to_working();
+    let orientation = d.orientation;
+    let img = d.into_working();
     let img = if img.width.max(img.height) > max_edge { fit(&img, max_edge, max_edge, Filter::Mitchell) } else { img };
-    Ok((img.into_oriented(Orientation::from_exif(d.orientation)), None, SourceInfo::default(), false))
+    Ok((img.into_oriented(Orientation::from_exif(orientation)), None, SourceInfo::default(), false))
 }
 
 /// Which white-balance scale a raw is edited on, decided from the file alone, the way the catalog decides it from
