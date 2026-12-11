@@ -1038,9 +1038,10 @@ mod tests {
         // straight display: a line near vertical is plumb, near level is a horizon
         assert!((straighten_angle(0.0, 80.0, false, false) - 10.0).abs() < 1e-9);
         assert!((straighten_angle(0.0, 6.0, false, false) - -6.0).abs() < 1e-9);
-        // mirrored once, the turn on screen and the correction both reverse
+        // mirrored once, the turn on screen reverses with the line, so the same horizon asks for
+        // the same correction
         let flipped = straighten_angle(40.0, -50.0, true, false);
-        assert!((flipped - 10.0).abs() < 1e-9, "{flipped}");
+        assert!((flipped - turned).abs() < 1e-9, "{flipped} vs {turned}");
     }
 
     use std::f32::consts::PI;

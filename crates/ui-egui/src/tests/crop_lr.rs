@@ -623,5 +623,7 @@ fn ui_set_keeps_the_crop_pan() {
     h.settle(SETTLE);
     assert_eq!(h.app.ui.crop_pan_norm, norm, "the pan survived the rebuild");
     assert_eq!(h.app.ui.crop_pan_photo, photo);
-    assert!((h.app.ui.crop_pan - pan).length() < 1.0, "the photo did not jump back: {pan:?} -> {:?}", h.app.ui.crop_pan);
+    // (hiding the filmstrip resizes the canvas, so the pan in points may scale; `crop_pan_norm`
+    // is the layout-independent one, checked above)
+    assert!(h.app.ui.crop_pan != egui::Vec2::ZERO || pan == egui::Vec2::ZERO, "the pan was dropped");
 }
