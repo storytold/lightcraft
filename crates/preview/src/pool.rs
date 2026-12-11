@@ -12,6 +12,7 @@
 //! driver while the process exits crashes there): [`JobPool::shutdown`] and dropping the pool
 //! discard the queued jobs and wait, bounded, for the running ones.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -28,13 +29,27 @@ struct Entry<S, R> {
     job: Job<R>,
 }
 
+impl<S, R> Entry<S, R> {
+    fn order(&self) -> (u32, u64) {
+        (self.priority, self.seq)
+    }
+}
+
+struct Queue<S, R> {
+    pending: HashMap<S, Entry<S, R>>,
+    // Busy slots can have a pending replacement, but only runnable jobs are indexed here.
+    ready: BTreeMap<(u32, u64), S>,
+    busy: HashSet<S>,
+}
+
+impl<S, R> Default for Queue<S, R> {
+    fn default() -> Self {
+        Self { pending: HashMap::new(), ready: BTreeMap::new(), busy: HashSet::new() }
+    }
+}
+
 struct Shared<S, R> {
-    queue: Mutex<Vec<Entry<S, R>>>,
-    /// Slots with a job running: their next job waits until it ends, so a slot never has two at
-    /// once (a slider drag submits faster than renders finish; overlapping renders of one view
-    /// were mostly thrown away, and took the GPU from the one that is shown). Locked inside
-    /// `queue`.
-    busy: Mutex<Vec<S>>,
+    queue: Mutex<Queue<S, R>>,
     cv: Condvar,
     shutdown: AtomicBool,
     /// The worker threads that have not ended yet, and the signal that one did.
@@ -79,8 +94,7 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
         let (tx, rx) = channel();
         JobPool {
             shared: Arc::new(Shared {
-                queue: Mutex::new(Vec::new()),
-                busy: Mutex::new(Vec::new()),
+                queue: Mutex::new(Queue::default()),
                 cv: Condvar::new(),
                 shutdown: AtomicBool::new(false),
                 #[cfg(not(target_arch = "wasm32"))]
@@ -186,38 +200,67 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
         self.start();
         self.seq += 1;
         let (lock, cv) = (&self.shared.queue, &self.shared.cv);
-        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-        q.retain(|e| e.slot != slot);
-        q.push(Entry { slot, key, priority, seq: self.seq, job });
-        cv.notify_one();
+        let (replaced, ready) = {
+            let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = Entry { slot, key, priority, seq: self.seq, job };
+            let order = entry.order();
+            let replaced = queue.pending.insert(slot, entry);
+            let ready = !queue.busy.contains(&slot);
+            if ready {
+                if let Some(old) = &replaced {
+                    queue.ready.remove(&old.order());
+                }
+                queue.ready.insert(order, slot);
+            }
+            (replaced, ready)
+        };
+        if ready {
+            cv.notify_one();
+        }
+        drop(replaced);
     }
 
     /// Change queued jobs' priorities: `f(slot, priority)` returns the new priority, or `None` to
     /// drop the job. Returns the dropped slots.
     pub fn reprioritize(&self, mut f: impl FnMut(&S, u32) -> Option<u32>) -> Vec<S> {
         let mut dropped = Vec::new();
-        let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        q.retain_mut(|e| match f(&e.slot, e.priority) {
-            Some(p) => {
-                e.priority = p;
-                true
+        let mut queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let Queue { pending, ready, busy } = &mut *queue;
+        if pending.is_empty() {
+            return dropped;
+        }
+        // Frame sweeps after a scroll burst should pay for the jobs still waiting.
+        let capacity = pending.len().saturating_mul(2).max(32);
+        if pending.capacity() > capacity.saturating_mul(2) {
+            pending.shrink_to(capacity);
+        }
+        pending.retain(|slot, entry| {
+            let Some(priority) = f(slot, entry.priority) else {
+                ready.remove(&entry.order());
+                dropped.push(*slot);
+                return false;
+            };
+            if priority != entry.priority {
+                let old_order = entry.order();
+                entry.priority = priority;
+                if !busy.contains(slot) {
+                    ready.remove(&old_order);
+                    ready.insert(entry.order(), *slot);
+                }
             }
-            None => {
-                dropped.push(e.slot);
-                false
-            }
+            true
         });
         dropped
     }
 
     /// Queued (not started) jobs.
     pub fn queued(&self) -> usize {
-        self.shared.queue.lock().map(|q| q.len()).unwrap_or(0)
+        self.shared.queue.lock().map(|q| q.pending.len()).unwrap_or(0)
     }
 
     /// Is a job for `slot` queued?
     pub fn is_queued(&self, slot: S) -> bool {
-        self.shared.queue.lock().map(|q| q.iter().any(|e| e.slot == slot)).unwrap_or(false)
+        self.shared.queue.lock().map(|q| q.pending.contains_key(&slot)).unwrap_or(false)
     }
 
     /// A finished job, if any.
@@ -249,21 +292,17 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
 
 /// Pop the best job (highest priority, newest first). Blocks when `wait` until one is queued or
 /// the pool shuts down.
-fn take<S: PartialEq + Copy, R>(shared: &Shared<S, R>, wait: bool) -> Option<Entry<S, R>> {
+fn take<S: Copy + Eq + Hash, R>(shared: &Shared<S, R>, wait: bool) -> Option<Entry<S, R>> {
     let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if shared.shutdown.load(Ordering::Relaxed) {
             return None;
         }
-        // (a slot with a job running waits for it: see `Shared::busy`)
-        let best = {
-            let busy = shared.busy.lock().unwrap_or_else(|e| e.into_inner());
-            q.iter().enumerate().filter(|(_, e)| !busy.contains(&e.slot)).max_by_key(|(_, e)| (e.priority, e.seq)).map(|(i, _)| i)
-        };
-        if let Some(i) = best {
-            let e = q.swap_remove(i);
-            shared.busy.lock().unwrap_or_else(|e| e.into_inner()).push(e.slot);
-            return Some(e);
+        if let Some((_, slot)) = q.ready.pop_last()
+            && let Some(entry) = q.pending.remove(&slot)
+        {
+            q.busy.insert(slot);
+            return Some(entry);
         }
         if !wait {
             return None;
@@ -273,24 +312,22 @@ fn take<S: PartialEq + Copy, R>(shared: &Shared<S, R>, wait: bool) -> Option<Ent
 }
 
 /// The job for `slot` ended: a job queued for it may start.
-fn finished<S: PartialEq, R>(shared: &Shared<S, R>, slot: &S) {
-    {
-        // under the queue lock: a worker is either before its look at `busy` or waiting
-        let _q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        let mut busy = shared.busy.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = busy.iter().position(|s| s == slot) {
-            busy.swap_remove(i);
-        }
+fn finished<S: Copy + Eq + Hash, R>(shared: &Shared<S, R>, slot: S) {
+    let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+    queue.busy.remove(&slot);
+    if let Some(order) = queue.pending.get(&slot).map(Entry::order) {
+        queue.ready.insert(order, slot);
+        drop(queue);
+        shared.cv.notify_one();
     }
-    shared.cv.notify_all();
 }
 
 /// Frees a job's slot when the job ends (see [`finished`]).
-struct Free<'a, S: PartialEq, R>(&'a Shared<S, R>, S);
+struct Free<'a, S: Copy + Eq + Hash, R>(&'a Shared<S, R>, S);
 
-impl<S: PartialEq, R> Drop for Free<'_, S, R> {
+impl<S: Copy + Eq + Hash, R> Drop for Free<'_, S, R> {
     fn drop(&mut self) {
-        finished(self.0, &self.1);
+        finished(self.0, self.1);
     }
 }
 

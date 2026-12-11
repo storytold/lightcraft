@@ -108,15 +108,25 @@ fn err(e: impl std::fmt::Display) -> String {
 impl MergeJob {
     fn load(&self, orient: bool, progress: &ProgressFn, span: (f32, f32)) -> std::result::Result<Vec<Frame>, String> {
         use rayon::prelude::*;
-        let done = std::sync::atomic::AtomicUsize::new(0);
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+        let done = AtomicUsize::new(0);
+        // set once a progress call asked to cancel: the photos not yet read are then skipped
+        let stopped = AtomicBool::new(false);
         let n = self.sources.len();
+        let at = |k: usize| span.0 + (span.1 - span.0) * k as f32 / n as f32;
         let one = |(_, path): &(PhotoId, String)| {
+            if stopped.load(Relaxed) || !progress(at(done.load(Relaxed)), "Reading photos") {
+                stopped.store(true, Relaxed);
+                return Err("cancelled".to_string());
+            }
             let bytes = (self.read)(path)?;
             // a raw without colour matrices of its own starts from the colour it has when opened alone (#965)
             let f = lightcraft_merge::load_frame_with(&bytes, self.preview, orient, &crate::camera_preview::starting_colour_tags)
                 .map_err(|e| format!("{path}: {e}"));
-            let k = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            progress(span.0 + (span.1 - span.0) * k as f32 / n as f32, "Reading photos");
+            let k = done.fetch_add(1, Relaxed) + 1;
+            if !progress(at(k), "Reading photos") {
+                stopped.store(true, Relaxed);
+            }
             f
         };
         // Full-size photos are decoded one at a time (the demosaic is parallel inside): decoding several 60 MP raws at
@@ -144,6 +154,8 @@ impl MergeJob {
                 let info = json!({
                     "reference": self.sources[r.reference].0.0,
                     "ev": r.ev, "evExif": r.ev_exif,
+                    "responseCurve": r.response.is_some(),
+                    "linearReason": r.linear.map(lightcraft_merge::response::Linear::code),
                     "alignment": r.alignments.iter().map(|a| json!({"model": a.model, "inliers": a.inliers, "rmsPx": a.rms})).collect::<Vec<_>>(),
                 });
                 let ghost = (!r.ghost.data.is_empty()).then(|| r.ghost.oriented(r.orientation));
@@ -175,17 +187,21 @@ impl MergeJob {
                     return Err(format!("{} photos don't form brackets of {b} for at least two positions", frames.len()));
                 }
                 let groups = frames.len() / b;
-                let mut merged = Vec::new();
                 let mut it = frames.into_iter();
-                for g in 0..groups {
-                    let set: Vec<Frame> = it.by_ref().take(b).collect();
-                    let p = sub(0.2 + 0.4 * g as f32 / groups as f32, 0.2 + 0.4 * (g + 1) as f32 / groups as f32);
-                    let r = lightcraft_merge::merge_hdr(set, hdr, &p).map_err(err)?;
+                let brackets: Vec<Vec<Frame>> = (0..groups).map(|_| it.by_ref().take(b).collect()).collect();
+                let p = sub(0.2, 0.6);
+                let results = lightcraft_merge::merge_hdr_brackets(brackets, hdr, &p).map_err(err)?;
+                // every bracket had the same curve, or none
+                let response_curve = results.iter().any(|r| r.response.is_some());
+                let linear_reason = results.iter().find_map(|r| r.linear).map(lightcraft_merge::response::Linear::code);
+                let mut merged = Vec::new();
+                for r in results {
                     let mut f = Frame {
                         image: r.radiance,
                         clip: f32::INFINITY,
                         exposure: None,
                         raw: r.raw,
+                        display_referred: false,
                         color: r.color,
                         orientation: r.orientation,
                         metadata: r.metadata,
@@ -201,6 +217,8 @@ impl MergeJob {
                 let r = lightcraft_merge::stitch(merged, &fit, &p).map_err(err)?;
                 let mut info = pano_info(&r, &self.sources, b, pano, &fit);
                 info["bracket"] = json!(b);
+                info["responseCurve"] = json!(response_curve);
+                info["linearReason"] = json!(linear_reason);
                 (
                     r.image,
                     r.color,
