@@ -20,6 +20,147 @@ pub use view::{
     ToolOverlay, ViewMode, Zoom,
 };
 
+/// A scope the Edit panel can show under its histogram ([`crate::panels::scopes`]). One is shown at
+/// a time; an RGB parade is meant to join the vectorscope and the waveform here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Scope {
+    /// Chroma on the BT.709 Cb/Cr plane, with the skin tone range.
+    Vectorscope,
+    /// Luma against position across the photo.
+    Waveform,
+}
+
+/// How the vectorscope draws (its settings menu, `view.vectorscope`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct VectorscopeSettings {
+    /// The skin tone line and its band.
+    pub skin_tones: bool,
+    /// The dashed rings at fixed saturations (off unless asked for).
+    pub rings: bool,
+    /// The spoke to each colour's dot on the rim, with the box where 75 % of it lands.
+    pub targets: bool,
+    /// How many times the plot is magnified ([`VectorscopeSettings::ZOOMS`]), to spread out the
+    /// colours near grey; more saturated ones sit on the rim.
+    pub zoom: u8,
+    /// The points in the colours of their pixels; off, in one neutral tone.
+    pub color: bool,
+    /// An outline round the furthest each hue reaches.
+    pub extents: bool,
+    /// How strongly the points are drawn.
+    pub brightness: TraceBrightness,
+}
+
+impl VectorscopeSettings {
+    pub const ZOOMS: [u8; 3] = [1, 2, 4];
+
+    /// The magnification, 1 for a value that is none of [`Self::ZOOMS`] (a hand-edited settings file).
+    pub fn zoom_factor(&self) -> f32 {
+        if Self::ZOOMS.contains(&self.zoom) { f32::from(self.zoom) } else { 1.0 }
+    }
+}
+
+impl Default for VectorscopeSettings {
+    fn default() -> Self {
+        VectorscopeSettings {
+            skin_tones: true,
+            rings: false,
+            targets: true,
+            zoom: 1,
+            color: true,
+            extents: false,
+            brightness: TraceBrightness::Normal,
+        }
+    }
+}
+
+/// How the waveform draws (its settings menu, `view.waveform`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WaveformSettings {
+    /// The points in the colours of their pixels; off, in the theme's text colour.
+    pub color: bool,
+    /// Lines at 0, 25, 50, 75 and 100 %, labelled 0, 50 and 100.
+    pub graticule: bool,
+    /// Marks above the columns that hold pure white and below those that hold pure black.
+    pub clipping: bool,
+    /// How brightly the points are drawn ([`WaveformSettings::GAINS`]); the photo is unchanged.
+    pub gain: f32,
+}
+
+impl WaveformSettings {
+    /// The gains on offer: a quarter, half, 1, 2 and 4 times.
+    pub const GAINS: [f32; 5] = [0.25, 0.5, 1.0, 2.0, 4.0];
+
+    /// The gain, 1 for a value that is none of [`Self::GAINS`] (a hand-edited settings file).
+    pub fn gain_factor(&self) -> f32 {
+        if Self::GAINS.contains(&self.gain) { self.gain } else { 1.0 }
+    }
+}
+
+impl Default for WaveformSettings {
+    fn default() -> Self {
+        WaveformSettings { color: true, graticule: true, clipping: true, gain: 1.0 }
+    }
+}
+
+/// How strongly the vectorscope draws its points: lower to see where most of the photo is, higher
+/// to see the few pixels of a colour.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TraceBrightness {
+    Low,
+    #[default]
+    Normal,
+    High,
+}
+
+impl TraceBrightness {
+    pub const ALL: [TraceBrightness; 3] = [TraceBrightness::Low, TraceBrightness::Normal, TraceBrightness::High];
+
+    /// The name its menu row shows (English; translated where shown).
+    pub fn label(self) -> &'static str {
+        match self {
+            TraceBrightness::Low => "Dim",
+            TraceBrightness::Normal => "Normal",
+            TraceBrightness::High => "Bright",
+        }
+    }
+}
+
+/// How the pixel readout under the histogram writes a colour ([`crate::panels::pixel_values`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PixelFormat {
+    /// 0..255 per channel.
+    #[default]
+    Rgb,
+    /// 0..100 % per channel.
+    RgbPercent,
+    /// Hue, saturation, lightness.
+    Hsl,
+    /// Hue, saturation, brightness.
+    Hsb,
+    /// CIE L*a*b* (D65).
+    Lab,
+}
+
+impl PixelFormat {
+    pub const ALL: [PixelFormat; 5] = [PixelFormat::Rgb, PixelFormat::RgbPercent, PixelFormat::Hsl, PixelFormat::Hsb, PixelFormat::Lab];
+
+    /// The name the format's menu shows (English; translated where shown).
+    pub fn label(self) -> &'static str {
+        match self {
+            PixelFormat::Rgb => "RGB",
+            PixelFormat::RgbPercent => "RGB %",
+            PixelFormat::Hsl => "HSL",
+            PixelFormat::Hsb => "HSB",
+            PixelFormat::Lab => "Lab",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UiState {
@@ -107,6 +248,14 @@ pub struct UiState {
     /// opened painted after the update (#3888). The control channel still reads and sets them.
     pub show_clipping: bool,
     pub histogram: bool,
+    /// The scope shown under the histogram in the Edit panel, if any (Window ▸ Vectorscope).
+    pub scope: Option<Scope>,
+    pub vectorscope: VectorscopeSettings,
+    pub waveform: WaveformSettings,
+    /// The strip under the histogram with the values of the pixel under the pointer (Window ▸
+    /// Pixel Values), and how it writes them.
+    pub pixel_values: bool,
+    pub pixel_format: PixelFormat,
     /// Soft proofing (S in the loupe): render as `proof` would hold the photo.
     pub soft_proof: bool,
     pub proof: lightcraft_engine::pipeline::Proof,
@@ -590,6 +739,11 @@ impl Default for UiState {
             single_panel: false,
             show_clipping: false,
             histogram: true,
+            scope: None,
+            vectorscope: VectorscopeSettings::default(),
+            waveform: WaveformSettings::default(),
+            pixel_values: true,
+            pixel_format: PixelFormat::default(),
             soft_proof: false,
             proof: lightcraft_engine::pipeline::Proof { dest_warning: false, ..Default::default() },
             proof_profile: None,

@@ -14,6 +14,24 @@
   Click it to go back to that state; the later steps stay listed until the next edit, as with any History step. Photos
   that already have History keep their list as it is (issue #4203).
 
+### Untouched raws keep their camera's preview
+- A raw you haven't edited that was imported before its camera's white balance moved to Kelvin shows the camera's
+  preview again, as its thumbnail and as the loupe's first picture, instead of a render of the whole raw
+  (issue #4259).
+- A raw whose as-shot white balance LightCraft hasn't read from its file yet no longer counts as edited, and Reset
+  Edits gives it a raw's sharpening, colour noise reduction and Remove Hot Pixels.
+
+### The tool strip's buttons no longer overlap in a short window
+- In a short window or at a large interface zoom, Keywords and Info on the right-hand tool strip were drawn over More
+  and History & Activity, and More could disappear under the Keywords icon. When there isn't room for both groups,
+  Keywords and Info now follow More and the strip scrolls, so every button stays whole and clickable (issue #4711).
+
+### Synchronize Folder after resizing or removing a face box
+- Resizing or removing a face box the detector found, or undoing that, no longer lets Synchronize Folder act on an
+  older scan of the folder: what it does now matches what a fresh scan shows (issue #5160). A manual Detect Faces on
+  a photo of the folder also makes the saved scan out of date, so Synchronize Folder scans the folder again; faces
+  found in the background still leave it current.
+
 ### Show in File Manager selects the photos on Linux
 - On Linux, **Show in File Manager** now selects the photo, or every selected photo, in a file manager that offers
   the freedesktop `FileManager1` service, instead of opening only its folder. Without that service the active photo's
@@ -134,6 +152,12 @@
   Photo ▸ Update to Current Process.
 - A source without the curve, including an older offline smart preview, keeps V16 rendering.
 
+### JPEG brackets merge in linear light
+- Photo ▸ Photo Merge ▸ HDR… now works out the tone curve the camera applied to JPEG brackets, from the bracket
+  itself, and undoes it before merging, so the frames agree more closely about each part of the scene. It needs
+  the photos' exposure times and a bracket with a range of tones; when the curve can't be worked out, the bracket
+  merges as before and the dialog says why. An HDR panorama's brackets share one curve (#4853).
+
 ### Brush Feather works on strokes (process 16)
 - A brush stroke's edge now fades over the Feather you set. Overlapping dabs used to pile their soft edges up into an
   almost hard one: at Feather 100 and Flow 100, halfway out from a stroke's centre line was 90 % covered, and is
@@ -191,6 +215,10 @@
   could only select three stars and up (#3311).
 
 ## 0.22.0 (2026-11-28)
+
+### ISO for Panasonic and Leica raws
+- Panasonic and Leica raws (RW2, RWL and the older RAW files) now import with their ISO. Many bodies used to show
+  none (issue #3508). Photos imported earlier get it with Photo ▸ Reload from Disk.
 
 ### Brush Density
 - The brush has a Density slider beside Size, Feather and Flow, as in Lightroom: the most a stroke covers, however
@@ -405,6 +433,13 @@
   curve already reaches white at the sensor's white renders as before. This is rendering
   process 5: new photos (and Reset) get it, photos you already edited keep their look until you choose Photo ▸ Update
   to Current Process. See [process versions](process-versions.md).
+
+### No point added on top of another on the point curve
+- Clicking the point curve's graph level with a point, but away from it, added a second point at the same spot in the
+  input range, and the curve fell off a cliff between the two. A drag already kept a point at least 1 % of the graph
+  from its neighbours (neighbours less than 2 % apart, as in a curve stored before this change or read from a file,
+  leave no room: the dragged point stays midway between them); adding a point now keeps the same distance from every
+  point, so a click or a drag that begins that close to a point adds nothing.
 
 ### The targeted-adjustment button is a plain ring with a dot
 - The Tone Curve's targeted-adjustment button (and the label before the Color Mixer's Hue / Saturation / Luminance

@@ -416,6 +416,7 @@ impl Headless {
     /// queued input)?
     pub fn busy(&self) -> bool {
         self.app.renderer.in_flight() > 0
+            || self.app.renderer.measuring_scopes()
             || crate::panels::left::fs_cached_running(&self.view.ctx) > 0
             || self.app.caches.album_recount_running()
             || self.app.merge.busy()
