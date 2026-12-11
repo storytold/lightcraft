@@ -1504,7 +1504,7 @@ impl Session {
             Op::SetMeta { id, meta: Box::new(q.meta.clone()) },
         ];
         if q.captured != p.captured {
-            ops.push(Op::SetCaptured { id, captured: q.captured.clone() });
+            ops.push(Op::SetCaptured { id, captured: q.captured.clone(), manual: false });
         }
         if develop_changed {
             ops.extend(self.develop_op(id, (*q.develop).clone(), "Read Metadata from File"));
@@ -2165,12 +2165,12 @@ mod tests {
         assert_eq!(v, vec![PhotoId(1), PhotoId(3)]);
         // Edit Capture Time (and its undo), alone and in a batch
         let mut v = Vec::new();
-        op_photos(&Op::SetCaptured { id: PhotoId(4), captured: None }, &mut v);
+        op_photos(&Op::SetCaptured { id: PhotoId(4), captured: None, manual: true }, &mut v);
         op_photos(
             &Op::Batch {
                 ops: vec![
-                    Op::SetCaptured { id: PhotoId(5), captured: Some("1987-06-05T04:03:02".into()) },
-                    Op::SetCaptured { id: PhotoId(4), captured: Some("1987-06-05T04:03:02".into()) },
+                    Op::SetCaptured { id: PhotoId(5), captured: Some("1987-06-05T04:03:02".into()), manual: true },
+                    Op::SetCaptured { id: PhotoId(4), captured: Some("1987-06-05T04:03:02".into()), manual: true },
                 ],
             },
             &mut v,

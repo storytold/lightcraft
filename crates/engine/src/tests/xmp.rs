@@ -314,7 +314,7 @@ fn undoing_edit_capture_time_takes_it_out_of_the_sidecar_with_auto_write_on() {
     let id = only(&s);
     // a photo with no capture time (one from a Lightroom catalog, say: an import dates a file by
     // its modification time)
-    s.catalog.apply(lightcraft_catalog::Op::SetCaptured { id, captured: None }).unwrap();
+    s.catalog.apply(lightcraft_catalog::Op::SetCaptured { id, captured: None, manual: false }).unwrap();
     s.execute("photo.setCaptureTime", &json!({"ids": [id.0], "time": "1987-06-05T04:03:02"})).unwrap();
     let sidecar = src.join("scan.xmp");
     assert!(std::fs::read_to_string(&sidecar).unwrap().contains("1987-06-05"));
@@ -340,7 +340,7 @@ fn an_undone_capture_time_leaves_the_sidecar_after_a_reopen() {
     s.open_library(&lib, false).unwrap();
     s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
     let id = only(&s);
-    s.catalog.apply(lightcraft_catalog::Op::SetCaptured { id, captured: None }).unwrap();
+    s.catalog.apply(lightcraft_catalog::Op::SetCaptured { id, captured: None, manual: false }).unwrap();
     let sidecar = src.join("scan.xmp");
     s.execute("photo.setCaptureTime", &json!({"ids": [id.0], "time": "1987-06-05T04:03:02"})).unwrap();
     s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
@@ -2444,7 +2444,7 @@ fn sidecar_capture_time_fills_in_when_the_file_has_none() {
 
     // Read Metadata from File fills in a missing capture time too
     let id = sample.id;
-    s.catalog.apply(lightcraft_catalog::Op::SetCaptured { id, captured: None }).unwrap();
+    s.catalog.apply(lightcraft_catalog::Op::SetCaptured { id, captured: None, manual: false }).unwrap();
     std::fs::copy(src.join("sample.jpg.xmp"), format!("{path}.xmp")).unwrap();
     s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
     s.execute("photo.readMetadataFromFile", &json!({})).unwrap();
