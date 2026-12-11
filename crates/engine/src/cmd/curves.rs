@@ -101,7 +101,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Point Curve Presets",
             [],
             None,
-            "{path | paths: [file]} — .lccurve JSON files ({format, version, presets: [...]}, an array of presets, or one preset); same-named user presets are replaced → {imported: [name], failed: [[file, error]]}",
+            "{path | paths: [file]} — .lccurve JSON files ({format, version, presets: [...]}, an array of presets, or one preset); same-named user presets are replaced → {imported: [name], failed: [[file, error, presets over the limit?]]}",
             always,
             import_presets
         ),
@@ -357,7 +357,9 @@ fn import_presets(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 if refused > 0 {
                     let plural = if refused == 1 { "" } else { "s" };
-                    failed.push(json!([f, format!("{refused} point curve preset{plural} not imported: at most {MAX_CURVE_PRESETS} are kept")]));
+                    let why = format!("{refused} point curve preset{plural} not imported: at most {MAX_CURVE_PRESETS} are kept");
+                    // the third item sets these apart from files that could not be read
+                    failed.push(json!([f, why, refused]));
                 }
             }
             Err(e) => failed.push(json!([f, e])),
