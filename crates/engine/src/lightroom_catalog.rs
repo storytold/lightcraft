@@ -21,6 +21,21 @@ const MAX_FILE: u64 = 1 << 32;
 /// The longest XMP packet kept for one image (what a compressed one may expand to). The bound is per
 /// image, never a running total, so the size of a catalog alone cannot drop a packet.
 const MAX_XMP_PACKET: usize = 16 << 20;
+/// What the row maps of one table may hold, all together: each entry counts its column name (every row owns a copy)
+/// and [`ROW_ENTRY_OVERHEAD`]. Without it a table with a huge column name, or thousands of columns, would turn
+/// compact records into gigabytes of maps.
+const MAX_ROW_BYTES: usize = 2 << 30;
+/// What a map entry costs besides its column name (the key's `String`, the value and the tree node, roughly).
+const ROW_ENTRY_OVERHEAD: usize = 64;
+
+/// Charges one entry named `column` to `used`, which may not go past `limit`; `table` names the culprit.
+fn charge_entry(used: &mut usize, column: &str, limit: usize, table: &str) -> Result<(), String> {
+    *used = used.saturating_add(column.len()).saturating_add(ROW_ENTRY_OVERHEAD);
+    if *used > limit {
+        return Err(format!("{table}: the rows are too large to import (columns or column names too big)"));
+    }
+    Ok(())
+}
 /// Keyword paths kept for the photos of one catalog, all together (a million photos at ~1 KB of paths each still fit).
 const MAX_KEYWORD_BYTES: usize = 1 << 30;
 
@@ -89,13 +104,16 @@ impl Reader {
         let compressed = compressed_settings(name);
         let mut left = budget;
         let mut over_budget = 0usize;
+        let mut row_bytes = 0usize;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             let mut row = Row::new();
             let mut settings = None;
             for (column, value) in columns.iter().zip(r.values) {
                 let value = match value {
-                    SqlValue::Null => Value::Null,
+                    // a NULL (also what a record shorter than the schema is padded with) is the same as no entry
+                    // for every reader here, and costs nothing, however many columns the table has
+                    SqlValue::Null => continue,
                     SqlValue::Integer(n) => json!(n),
                     SqlValue::Real(n) => json!(n),
                     SqlValue::Text(s) => json!(s),
@@ -107,6 +125,7 @@ impl Reader {
                         continue;
                     }
                 };
+                charge_entry(&mut row_bytes, column, MAX_ROW_BYTES, name)?;
                 row.insert(column.clone(), value);
             }
             if let (Some((column, bytes)), Some((_, what, _))) = (settings, compressed) {
@@ -119,6 +138,7 @@ impl Reader {
                     left -= declared.unwrap_or(0);
                     match decode_compressed(&bytes, "settings") {
                         Ok(text) => {
+                            charge_entry(&mut row_bytes, column, MAX_ROW_BYTES, name)?;
                             row.insert(column.clone(), Value::String(text));
                         }
                         Err(why) => warnings.push(format!(
@@ -172,6 +192,7 @@ impl Reader {
             return Err("Adobe_AdditionalMetadata: more than one million records".into());
         }
         let mut warnings = Vec::new();
+        let mut row_bytes = 0usize;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let image = row
@@ -188,7 +209,8 @@ impl Reader {
             let mut mapped = Row::new();
             for (column, value) in columns.iter().zip(row.values) {
                 let value = match value {
-                    SqlValue::Null => Some(Value::Null),
+                    // as in `table_within`: a NULL (or padding) is no entry
+                    SqlValue::Null => None,
                     SqlValue::Integer(n) => Some(json!(n)),
                     SqlValue::Real(n) => Some(json!(n)),
                     SqlValue::Text(s) if column == "xmp" && s.len() > max_packet => {
@@ -216,6 +238,7 @@ impl Reader {
                     SqlValue::Blob(_) => None,
                 };
                 if let Some(value) = value {
+                    charge_entry(&mut row_bytes, column, MAX_ROW_BYTES, "Adobe_AdditionalMetadata")?;
                     mapped.insert(column.clone(), value);
                 }
             }
