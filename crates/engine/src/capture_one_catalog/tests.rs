@@ -1739,7 +1739,7 @@ fn a_smart_album_on_orientation_reads_how_capture_one_turns_each_photo() {
     tables.push(spec(
         "ZVARIANTLAYER",
         &["Z_ENT", "Z_PK", "ZVARIANT", "ZROTATION"],
-        vec![layer(10, 0.0), layer(12, 90.0), layer(22, 4.5), layer(30, 90.0)],
+        vec![layer(10, 0.0), layer(12, 90.0), layer(22, 4.5), layer(30, 90.0), layer(40, 0.0)],
     ));
     // file size keeps it from being a smart album, so the import says which photos it selects
     let tall = rule(true, &[("orientation", 0, "1"), ("IB_S_FILE_SIZE", 2, "20000000")]);
@@ -1763,7 +1763,9 @@ fn a_smart_album_on_orientation_reads_how_capture_one_turns_each_photo() {
     let mut plain = sample(&scratch.0);
     plain.push(spec("ZVARIANTLAYER", &["Z_ENT", "Z_PK", "ZVARIANT", "ZROTATION"], vec![layer(12, 90.0)]));
     let other = Scratch::new("unturned");
-    assert_eq!(read(&other.catalog(&plain)).unwrap().photos[0].turned, Some(true));
+    // a variant without layer rows isn't known to be turned or not
+    let turned: Vec<Option<bool>> = read(&other.catalog(&plain)).unwrap().photos.iter().map(|p| p.turned).collect();
+    assert_eq!(turned, [Some(true), None, None, None]);
 }
 
 #[test]

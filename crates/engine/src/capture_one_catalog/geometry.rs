@@ -193,7 +193,7 @@ pub(super) fn read(db: &Db, photos: &mut [CatalogPhoto], warnings: &mut Vec<Noti
         .collect();
     // the columns that hold an adjustment this import doesn't read, found once for the table
     let unread: Vec<&str> = layers.columns().filter(|c| !KNOWN.contains(c)).collect();
-    let mut of_variant: HashMap<i64, (Geometry, Option<f64>)> = HashMap::new();
+    let mut of_variant: HashMap<i64, (Geometry, Option<f64>, bool)> = HashMap::new();
     for variant in variants.rows() {
         let Some(id) = variant.id("Z_PK") else { continue };
         let row = |column: &str| variant.id(column).and_then(|layer| layer_of.get(&layer));
@@ -203,23 +203,24 @@ pub(super) fn read(db: &Db, photos: &mut [CatalogPhoto], warnings: &mut Vec<Noti
         // what Capture One shows: the combined layer's turn, else as combined from the two
         let shown_turn =
             row("ZCOMBINEDSETTINGS").and_then(|r| r.real("ZROTATION")).filter(|d| d.abs() <= MAX_ROTATION).or(adjusted.rotation).or(default.rotation);
+        // without any of its layer rows, how Capture One shows the variant isn't known
+        let layered = [row("ZCOMBINEDSETTINGS"), adjusted_row, row("ZDEFAULTLAYER")].iter().any(Option::is_some);
         let geometry = Geometry {
             canvas: pair(variant.text("ZCANVASSIZE")),
             other_adjustments: more_layers.contains(&id) || adjusted_row.is_some_and(|r| unread.iter().any(|c| r.is_set(c))),
             default,
             adjusted,
         };
-        of_variant.insert(id, (geometry, shown_turn));
+        of_variant.insert(id, (geometry, shown_turn, layered));
     }
     for photo in photos {
-        let Some((geometry, shown)) = photo.variant_id.and_then(|id| of_variant.remove(&id)) else {
-            photo.turned = Some(false);
-            continue;
-        };
+        // a photo without a variant row, or one without layer rows, keeps `turned` unknown (None),
+        // as in a catalog without the layer table
+        let Some((geometry, shown, layered)) = photo.variant_id.and_then(|id| of_variant.remove(&id)) else { continue };
         // quarter turns, nearest; a straightened photo (a few degrees) isn't turned
         let quarter = |rotation: Option<f64>| rotation.map_or(0.0, |degrees| (degrees / 90.0).round()).rem_euclid(2.0) == 1.0;
-        photo.turned = Some(quarter(shown));
-        photo.turned_by_hand = quarter(shown) != quarter(geometry.default.rotation);
+        photo.turned = layered.then(|| quarter(shown));
+        photo.turned_by_hand = layered && quarter(shown) != quarter(geometry.default.rotation);
         photo.geometry = Some(geometry);
     }
     Ok(())
