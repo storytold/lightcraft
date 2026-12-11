@@ -198,8 +198,6 @@ fn stage_lut(o: u32, x: f32) -> f32 {
     return aux[o + i] + (aux[o + i + 1u] - aux[o + i]) * t;
 }
 
-// `CurveStage::apply`: the base table on the largest and smallest channel of sRGB-encoded linear ProPhoto, the
-// middle one keeping its place between them in linear light, then the red, green and blue curves per channel.
 // `curve_stage::hue_preserving`: the table at `o` on the largest and smallest channel of `e`, the middle one keeping
 // its place between them in linear light (`pc`). Linear, in [0, 1].
 fn stage_hue_preserving(o: u32, e: vec3<f32>, pc: vec3<f32>, hi: u32, lo: u32) -> vec3<f32> {
@@ -218,6 +216,9 @@ fn stage_hue_preserving(o: u32, e: vec3<f32>, pc: vec3<f32>, hi: u32, lo: u32) -
     return out;
 }
 
+// `CurveStage::apply`: the base table on the largest and smallest channel of sRGB-encoded linear ProPhoto, the
+// middle one keeping its place between them in linear light, then the red, green and blue curves per channel. Above white
+// and below black each channel keeps slope 1.
 fn curve_stage(d: vec3<f32>) -> vec3<f32> {
     let p = mul3(PRO_FROM_2020, d);
     var pc = clamp(p, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -263,9 +264,7 @@ fn curve_stage(d: vec3<f32>) -> vec3<f32> {
         }
     }
     for (var k = 0u; k < 3u; k++) {
-        if (p[k] > 1.0) {
-            q[k] += p[k] - 1.0;
-        }
+        q[k] += max(p[k] - 1.0, 0.0) + min(p[k], 0.0);
     }
     return mul3(PRO_TO_2020, q);
 }
