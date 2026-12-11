@@ -10,7 +10,7 @@ workspace = true
 
 # downloads run natively only (the web build fetches no models)
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-craft-http-url = { git = "https://github.com/storytold/craft-libs", rev = "7d4eb36e44ea5ae5964795377ffae071eaa99765" }
+craft-http-url = { git = "https://github.com/storytold/craft-libs", rev = "e321f10670573ab167047ad279bd84cd2fb1644b" }
 log = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 rustls-rustcrypto = "0.0.2-alpha"
