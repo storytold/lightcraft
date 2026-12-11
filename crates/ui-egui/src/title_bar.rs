@@ -1,9 +1,8 @@
 //! A strip of the app's own UI as the window's title bar: its empty part moves the window when
 //! dragged and follows the system's title-bar double-click setting.
 //!
-//! craft-window's egui `title_bar` module moved into the framework's `AppShell`, which LightCraft does not draw its
-//! window with yet, so the strip keeps its behaviour here (from craft-window at b2d2a1e9). The macOS `movable` flag
-//! goes through `craft_window::mac::set_movable`.
+//! The framework moved craft-window's egui title bar into AppShell. Until LightCraft uses that
+//! shell, keep the existing LightCraft strip behavior from craft-window at b2d2a1e9.
 //!
 //! On macOS the full-size content view makes AppKit hand every click in the title-bar band to the
 //! app, and AppKit does not zoom the window. It does move the window when a drag starts anywhere in
@@ -65,7 +64,12 @@ fn prefetch() {
 /// has been read, and always zoom outside macOS.
 #[cfg(target_os = "macos")]
 fn double_click_command(maximized: bool) -> Option<egui::ViewportCommand> {
-    match ACTION.get().copied().unwrap_or(DoubleClick::Zoom) {
+    double_click_command_for(ACTION.get().copied().unwrap_or(DoubleClick::Zoom), maximized)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn double_click_command_for(action: DoubleClick, maximized: bool) -> Option<egui::ViewportCommand> {
+    match action {
         DoubleClick::Zoom => Some(egui::ViewportCommand::Maximized(!maximized)),
         DoubleClick::Minimize => Some(egui::ViewportCommand::Minimized(true)),
         DoubleClick::Nothing => None,
@@ -146,27 +150,150 @@ pub fn window_movable(ctx: &egui::Context) -> bool {
     }
 }
 
-/// Sets the key window's `movable` flag from this pass's [`window_movable`]. Call it once per frame,
-/// after the UI has run. `applied` holds the value last set, so AppKit is only called when it changes.
+/// Sets the movable flag of every full-size content window with visible traffic lights. The
+/// main window may not be the key window when LightCraft's Second Window or another app has
+/// focus. Apply after drawing, when the strip's pointer hit is known.
 #[cfg(target_os = "macos")]
 pub fn sync_movable(ctx: &egui::Context, applied: &mut Option<bool>) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSWindowButton, NSWindowStyleMask};
+
     let movable = window_movable(ctx);
-    if *applied != Some(movable) {
-        craft_window::mac::set_movable(movable, applied);
+    if *applied == Some(movable) {
+        return;
+    }
+    // eframe runs the app on the main thread; anywhere else AppKit is out of reach.
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let mut found = false;
+    for window in NSApplication::sharedApplication(mtm).windows().to_vec() {
+        let buttons = window.standardWindowButton(NSWindowButton::CloseButton).is_some_and(|close| !close.isHidden());
+        if window.styleMask().contains(NSWindowStyleMask::FullSizeContentView) && buttons {
+            window.setMovable(movable);
+            found = true;
+        }
+    }
+    // Before the window is on screen there is nothing to set yet; try again next frame.
+    if found {
+        *applied = Some(movable);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::{Context, Event, Order, PointerButton, Pos2, RawInput, Rect, ViewportCommand, ViewportId, pos2, vec2};
 
     #[test]
     fn parses_the_defaults_output() {
         assert_eq!(parse("Maximize\n"), DoubleClick::Zoom);
         assert_eq!(parse("Minimize\n"), DoubleClick::Minimize);
         assert_eq!(parse("None\n"), DoubleClick::Nothing);
-        for junk in ["", "Fill", "minimize", "1"] {
+        for junk in ["", "Fill", "minimize", "1", "The domain/default pair of (kCFPreferencesAnyApplication, X) does not exist"] {
             assert_eq!(parse(junk), DoubleClick::Zoom, "{junk:?}");
         }
+    }
+
+    #[test]
+    fn tab_skips_the_empty_area() {
+        let mut bar = Bar::new();
+        bar.frame(vec![]);
+        let tab = Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        bar.frame(vec![tab]);
+        bar.frame(vec![]);
+        let focused = bar.ctx.memory(|m| m.focused()).and_then(|id| bar.ctx.read_response(id)).map(|r| r.rect);
+        assert!(focused.is_some_and(|r| r.contains(BUTTON) && r.width() < 100.0), "the first Tab goes to the strip's button: {focused:?}");
+    }
+
+    #[test]
+    fn zoom_toggles_and_minimize_minimizes() {
+        use egui::ViewportCommand::{Maximized, Minimized};
+        assert_eq!(double_click_command_for(DoubleClick::Zoom, false), Some(Maximized(true)));
+        assert_eq!(double_click_command_for(DoubleClick::Zoom, true), Some(Maximized(false)));
+        assert_eq!(double_click_command_for(DoubleClick::Minimize, false), Some(Minimized(true)));
+        assert_eq!(double_click_command_for(DoubleClick::Nothing, true), None);
+    }
+
+    /// A 400×28 strip with a button at x 10..60, a `Middle` area at x 100..180 and a `Foreground`
+    /// area at x 200..280, all over the strip.
+    struct Bar {
+        ctx: Context,
+        time: f64,
+        fullscreen: bool,
+    }
+
+    const BUTTON: Pos2 = pos2(30.0, 14.0);
+    const EMPTY: Pos2 = pos2(350.0, 14.0);
+    const FLOAT: Pos2 = pos2(140.0, 14.0);
+    const OVERLAY: Pos2 = pos2(240.0, 14.0);
+
+    impl Bar {
+        fn new() -> Self {
+            Self { ctx: Context::default(), time: 0.0, fullscreen: false }
+        }
+
+        /// Runs one frame with `events`; returns the viewport commands it sent.
+        fn frame(&mut self, events: Vec<Event>) -> Vec<ViewportCommand> {
+            self.time += 1.0 / 60.0;
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
+                time: Some(self.time),
+                events,
+                ..RawInput::default()
+            };
+            input.viewports.entry(ViewportId::ROOT).or_default().fullscreen = Some(self.fullscreen);
+            let mut out = self.ctx.run_ui(input, |ui| {
+                empty_area(ui, Rect::from_min_size(Pos2::ZERO, vec2(400.0, 28.0)));
+                let _ = ui.put(Rect::from_min_max(pos2(10.0, 4.0), pos2(60.0, 24.0)), egui::Button::new("Menu"));
+                for (id, order, x) in [("float", Order::Middle, 100.0), ("overlay", Order::Foreground, 200.0)] {
+                    egui::Area::new(egui::Id::unique(id)).order(order).fixed_pos(pos2(x, 0.0)).show(ui.ctx(), |ui| {
+                        ui.allocate_exact_size(vec2(80.0, 28.0), egui::Sense::hover());
+                    });
+                }
+            });
+            // No renderer here to take the font atlas.
+            out.textures_delta.clear();
+            out.viewport_output.get(&ViewportId::ROOT).map(|v| v.commands.clone()).unwrap_or_default()
+        }
+
+        /// Moves the pointer to `p` and lets layers and hover settle.
+        fn hover(&mut self, p: Pos2) {
+            for _ in 0..3 {
+                self.frame(vec![Event::PointerMoved(p)]);
+            }
+        }
+
+        /// Presses at `p`, drags 30 points right and releases; returns how many `StartDrag`s it sent.
+        fn drag(&mut self, p: Pos2) -> usize {
+            self.hover(p);
+            let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            let mut commands = self.frame(vec![button(p, true)]);
+            for dx in [5.0, 10.0, 20.0, 30.0] {
+                commands.extend(self.frame(vec![Event::PointerMoved(p + vec2(dx, 0.0))]));
+            }
+            commands.extend(self.frame(vec![button(p + vec2(30.0, 0.0), false)]));
+            commands.iter().filter(|c| matches!(c, ViewportCommand::StartDrag)).count()
+        }
+    }
+
+    #[test]
+    fn only_the_empty_strip_moves_the_window() {
+        let mut bar = Bar::new();
+        bar.hover(EMPTY);
+        assert!(window_movable(&bar.ctx), "empty strip");
+        bar.hover(BUTTON);
+        assert!(!window_movable(&bar.ctx), "control on the strip");
+        bar.hover(FLOAT);
+        assert!(!window_movable(&bar.ctx), "Middle area over the strip");
+        bar.hover(OVERLAY);
+        assert!(window_movable(&bar.ctx), "Foreground area over the strip");
+
+        assert_eq!(bar.drag(EMPTY), 1, "drag on the empty strip");
+        assert_eq!(bar.drag(BUTTON), 0, "drag on a control");
+        assert_eq!(bar.drag(FLOAT), 0, "drag on a Middle area");
+
+        bar.fullscreen = true;
+        assert_eq!(bar.drag(EMPTY), 0, "drag in full screen");
     }
 }

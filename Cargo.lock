@@ -6151,7 +6151,6 @@ version = "0.22.0"
 dependencies = [
  "craft",
  "craft-update",
- "craft-window",
  "egui",
  "egui_extras",
  "egui_kittest",
@@ -6172,6 +6171,8 @@ dependencies = [
  "lightcraft-slideshow",
  "lightcraft-testkit",
  "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
  "pollster 1.0.1",
  "serde",
  "serde_json",

@@ -91,11 +91,19 @@ impl LightcraftApp {
     }
 }
 
+/// The SDK host cannot see LightCraft's separate modal stack. Leave it idle while a LightCraft
+/// dialog owns input rather than mounting two dialogs in the same stack position.
+#[cfg(not(target_arch = "wasm32"))]
+fn another_modal_open(app: &LightcraftApp) -> bool {
+    app.ui.dialog.is_some() || crate::panels::library_problem::blocks_dialog_input(app) || crate::panels::notices::blocks_input(app)
+}
+
 /// Modal update prompts and results own the keyboard; the installed-version notice stays modeless.
 pub(crate) fn blocks_input(app: &LightcraftApp) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
         !crate::channel::is_nightly()
+            && !another_modal_open(app)
             && (app.updates_rt.updater.prompt_open() || !matches!(app.updates_rt.updater.status(), Status::Idle | Status::Updated(_)))
     }
     #[cfg(target_arch = "wasm32")]
@@ -246,7 +254,7 @@ fn result_choices(status: &Status) -> Vec<(&'static str, &'static str, CheckResu
     }
     let mut choices = vec![(crate::i18n::tr("OK"), "button:updatesOk", CheckResultResponse::Close)];
     match status {
-        Status::Failed(_) | Status::InstallFailed(_) | Status::RateLimited => {
+        Status::Failed(_) | Status::InstallFailed(_) => {
             choices.push((crate::i18n::tr("Check Again"), "button:updatesCheckAgain", CheckResultResponse::CheckAgain))
         }
         Status::Ready => choices.push((crate::i18n::tr("Restart to Update"), "button:updatesRestart", CheckResultResponse::RestartToUpdate)),
@@ -309,9 +317,6 @@ fn result_body(ui: &mut egui::Ui, status: &Status) {
         Status::RateLimited => {
             Text::new(crate::i18n::tr("Could not check for updates: GitHub's request limit was reached. Try again later.").to_owned()).show(ui);
         }
-        Status::Off => {
-            Text::new(crate::i18n::tr("Update checks are turned off.").to_owned()).show(ui);
-        }
         _ => {}
     }
 }
@@ -324,6 +329,11 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         if crate::channel::is_nightly() {
+            return;
+        }
+        // The background updater still ticks while another dialog owns the UI. Wait until it
+        // clears before enqueuing an offer or consuming any input in the SDK host.
+        if another_modal_open(app) {
             return;
         }
         // The close for a ready update waits until nothing is unsaved.
@@ -433,7 +443,7 @@ mod tests {
 
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
-    fn startup_prompt_shows_and_closes() {
+    fn startup_prompt_waits_for_the_app_dialog_to_close() {
         let mut app = LightcraftApp::new(Session::new(), Default::default());
         let ctx = egui::Context::default();
         let release = craft_update::Release {
@@ -448,11 +458,31 @@ mod tests {
         app.updates_rt.updater = Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")).with_pins_path(no_pins);
         offer_and_wait(&mut app.updates_rt.updater, release);
 
+        app.ui.dialog = Some(crate::state::Dialog::About);
+        let mut blocked = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(!blocks_input(&app), "the active LightCraft dialog owns input");
+            show(&mut app, ui.ctx());
+        });
+        blocked.textures_delta.clear();
+        assert!(blocked.shapes.is_empty(), "the pending offer cannot mount over About");
+        assert!(app.updates_rt.updater.prompt_open(), "the offer is deferred, not discarded");
+
+        app.ui.dialog = None;
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(blocks_input(&app));
             show(&mut app, ui.ctx());
         });
         output.textures_delta.clear();
         assert!(app.updates_rt.updater.prompt_open());
+        assert!(!output.shapes.is_empty(), "the pending offer opens after the app dialog closes");
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_rate_limited_check_only_offers_dismissal() {
+        let choices = result_choices(&Status::RateLimited);
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].2, CheckResultResponse::Close);
     }
 
     #[test]

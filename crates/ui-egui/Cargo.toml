@@ -11,7 +11,6 @@ workspace = true
 
 [dependencies]
 craft = { workspace = true }
-craft-window = { workspace = true }
 lightcraft-geom = { workspace = true }
 lightcraft-meta = { workspace = true }
 lightcraft-color = { workspace = true }
@@ -56,3 +55,7 @@ toml = "1"
 craft-update = { workspace = true }
 # Agents in the open window: the agent link host and the Settings › AI Agents page.
 craft = { workspace = true, features = ["automation-agents"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { workspace = true }
+objc2-app-kit = { workspace = true, features = ["NSButton", "NSControl", "NSView"] }
