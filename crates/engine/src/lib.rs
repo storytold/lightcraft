@@ -896,9 +896,13 @@ impl Session {
         let mut pending = vec![&op];
         while let Some(op) = pending.pop() {
             match op {
-                Op::SetContent { id, .. } => {
+                Op::SetContent { id, content_hash, .. } => {
                     invalidated.push(*id);
-                    replaced.push(*id);
+                    // the same bytes on record (Convert to DNG keeps the raw's hash and records the DNG's size): the faces
+                    // made from them stay, and the photo isn't searched again
+                    if content_hash.is_none() || self.catalog.photo(*id).is_none_or(|p| p.content_hash != *content_hash) {
+                        replaced.push(*id);
+                    }
                 }
                 Op::SetDevelop { id, settings, .. }
                     if self.catalog.photo(*id).is_some_and(|p| p.develop.enhance.denoise_model != settings.enhance.denoise_model) =>
