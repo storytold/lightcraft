@@ -536,6 +536,27 @@ fn a_failed_thumbnail_in_compare_and_the_filmstrip_is_asked_once_each() {
     assert!(asked <= 4, "asked {asked} times in 30 frames");
 }
 
+/// A healthy photo shown by Compare (256 px) over the filmstrip (512 px on a 2x display) settles:
+/// once the 256 px thumbnail has arrived the filmstrip's request is no longer held, and Compare
+/// must not replace it with its own every frame.
+#[test]
+fn compare_and_the_filmstrip_settle_on_a_healthy_thumbnail() {
+    let (mut app, work, ctx) = fixture();
+    let id = PhotoId(1);
+    let mut asked = 0;
+    for _ in 0..30 {
+        crate::panels::grid::request_thumb(&mut app, id, 512, 8);
+        crate::panels::compare::request_thumb(&mut app, id);
+        let jobs = std::mem::take(&mut work.borrow_mut().jobs);
+        for (slot, job) in jobs {
+            asked += 1;
+            finish(&mut app, &work, &ctx, slot, job.run());
+        }
+    }
+    assert!(app.renderer.thumb(id).is_some(), "the tile shows a thumbnail");
+    assert!(asked <= 3, "asked {asked} times in 30 frames");
+}
+
 /// An unedited raw's thumbnail is its camera preview alone (no render behind it), so a missing
 /// file fails in the quick slot. Asked at two sizes, each size asks once, then neither again
 /// (`missing_or_failed_larger_embedded_preview_does_not_cover_a_smaller_cell`).
