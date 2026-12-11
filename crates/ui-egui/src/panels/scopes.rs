@@ -294,7 +294,7 @@ pub(super) fn space_rows(
 /// A polite live region whose text is the colour space the scopes measure in, so a screen reader says it when
 /// the choice changes (from either scope's menu, or `view.vectorscope` / `view.waveform` `space`) while the
 /// focus stays where it is. Text that stays the same is not read again.
-fn announce_space(ui: &egui::Ui, space: lightcraft_engine::pipeline::OutputSpace) {
+fn announce_space(ui: &mut egui::Ui, space: lightcraft_engine::pipeline::OutputSpace) {
     let text = crate::i18n::tr_format!("Scopes measure in {space}", space = crate::i18n::tr(space.label()));
     let says = ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover());
     says.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text.clone()));

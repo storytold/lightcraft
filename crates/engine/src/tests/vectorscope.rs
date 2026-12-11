@@ -71,7 +71,7 @@ fn a_scope_space_is_echoed_changes_the_plot_and_a_bad_one_is_refused() {
     let w = s.execute("photo.waveform", &json!({"size": 64, "space": "rec2020"})).unwrap();
     assert_eq!(w["space"], json!("rec2020"));
     // the same photo's pixels are the same colours, so the cells held in each space differ
-    let cells = |space: &str| s.execute("photo.vectorscope", &json!({"size": 128, "space": space, "cells": true})).unwrap()["counts"].clone();
+    let mut cells = |space: &str| s.execute("photo.vectorscope", &json!({"size": 128, "space": space, "cells": true})).unwrap()["counts"].clone();
     assert_ne!(cells("srgb"), cells("rec2020"));
     for bad in [json!({"space": "prophoto"}), json!({"space": 3}), json!({"space": "nonsense"})] {
         assert!(s.execute("photo.vectorscope", &bad).is_err(), "{bad}");

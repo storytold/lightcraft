@@ -38,7 +38,7 @@ fn widget(h: &Headless, id: &str) -> Option<egui::Rect> {
 #[test]
 fn the_space_is_shared_and_asked_for_with_the_proof() {
     let mut h = edit_panel();
-    let id = h.app.session.visible_cloned()[0].0;
+    let id = h.app.session.visible_cloned()[0];
     let r = run(&mut h, "view.vectorscope", json!({"show": true}));
     assert_eq!(r["result"]["space"], "srgb", "sRGB unless chosen: {r}");
     let r = run(&mut h, "view.vectorscope", json!({"space": "displayP3"}));
@@ -71,7 +71,7 @@ fn a_measurement_of_another_space_is_never_shown() {
     let mut h = edit_panel();
     run(&mut h, "view.vectorscope", json!({"show": true}));
     h.settle(SETTLE);
-    let id = h.app.session.visible_cloned()[0].0;
+    let id = h.app.session.visible_cloned()[0];
     assert!(crate::panels::scopes::measured_now(&h.app, id), "measured in sRGB");
     h.app.ui.scope_space = OutputSpace::Rec2020;
     assert!(!crate::panels::scopes::measured_now(&h.app, id), "the sRGB measurement is not one of Rec. 2020");
