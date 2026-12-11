@@ -16,7 +16,7 @@ fn owner(naming: SidecarNaming) -> SidecarLookup {
 fn listing(folders: &[(&str, &[(&str, crate::walk::EntryKind)], bool)]) -> Listing {
     let mut l = Listing::default();
     for (dir, names, complete) in folders {
-        l.note(Path::new(dir), names.iter().map(|(n, k)| (std::ffi::OsString::from(n), *k)).collect(), *complete);
+        l.note(Path::new(dir), names.iter().map(|(n, k)| (std::ffi::OsString::from(n), *k)).collect(), *complete, || false);
     }
     l
 }
@@ -29,14 +29,21 @@ fn the_listing_answers_only_what_it_is_sure_of() {
     let l = listing(&[
         (
             "/pics/trip",
-            &[("IMG_1.CR3", File), ("IMG_1.xmp", File), ("img_2.jpg", File), ("sub", Folder), ("link.jpg", Other), (".hidden.xmp", File)],
+            &[
+                ("IMG_1.CR3", File(None)),
+                ("IMG_1.xmp", File(None)),
+                ("img_2.jpg", File(None)),
+                ("sub", Folder),
+                ("link.jpg", Other),
+                (".hidden.xmp", File(None)),
+            ],
             true,
         ),
-        ("/pics/cut", &[("IMG_1.CR3", File)], false),
-        ("/pics/names", &[("IMG_1.CR3", File), ("Größe.JPG", File)], true),
+        ("/pics/cut", &[("IMG_1.CR3", File(None))], false),
+        ("/pics/names", &[("IMG_1.CR3", File(None)), ("Größe.JPG", File(None))], true),
         // (the capital sharp s, which a file system that folds case takes for `SS`)
-        ("/pics/sharp", &[("IMG_1.CR3", File), ("STRA\u{1e9e}E.jpg", File)], true),
-        ("/pics/devices", &[("aux.jpg", File), ("COM\u{b9}.jpg", File), ("IMG_1.CR3", File)], true),
+        ("/pics/sharp", &[("IMG_1.CR3", File(None)), ("STRA\u{1e9e}E.jpg", File(None))], true),
+        ("/pics/devices", &[("aux.jpg", File(None)), ("COM\u{b9}.jpg", File(None)), ("IMG_1.CR3", File(None))], true),
     ]);
     let (there, gone, ask) = (Some(true), Some(false), None);
     for (path, exists, is_file) in [
@@ -100,8 +107,9 @@ fn the_listing_answers_only_what_it_is_sure_of() {
         let mut l = Listing::default();
         l.note(
             Path::new("/pics/raw"),
-            vec![(std::ffi::OsString::from("IMG_1.CR3"), File), (std::ffi::OsString::from_vec(vec![0x66, 0xff, 0x6f]), File)],
+            vec![(std::ffi::OsString::from("IMG_1.CR3"), File(None)), (std::ffi::OsString::from_vec(vec![0x66, 0xff, 0x6f]), File(None))],
             true,
+            || false,
         );
         assert_eq!((l.exists(Path::new("/pics/raw/IMG_1.CR3")), l.exists(Path::new("/pics/raw/IMG_2.CR3"))), (there, ask));
     }
@@ -152,8 +160,7 @@ fn a_check_from_the_listing_is_the_check_from_the_disk() {
     // (`dir.jpg` is gone, though a sidecar of its name is there)
     let mut l = Listing::default();
     let walked = crate::walk::files_in_noting(&dir, None, crate::walk::Limits::default(), |_| true, &mut |d, names, complete, _| {
-        l.note(d, names, complete);
-        true
+        l.note(d, names, complete, || false)
     });
     assert_eq!(walked.files.len(), 12);
     let nothing = Listing::default();
@@ -175,8 +182,7 @@ fn a_check_from_the_listing_is_the_check_from_the_disk() {
     };
     let mut with = Listing::default();
     crate::walk::files_in_noting(&dir, None, crate::walk::Limits::default(), |_| true, &mut |d, names, complete, _| {
-        with.note(d, names, complete);
-        true
+        with.note(d, names, complete, || false)
     });
     let (with, without) = (asked(&with), asked(&Listing::default()));
     // (without: each photo's file, and the names of its sidecar up to the one that is there: 20 questions where
@@ -192,8 +198,7 @@ fn a_check_from_the_listing_is_the_check_from_the_disk() {
     let sub = dir.join("sub");
     let mut only_plain = Listing::default();
     crate::walk::files_in_noting(&sub, None, crate::walk::Limits::default(), |_| true, &mut |d, names, complete, _| {
-        only_plain.note(d, names, complete);
-        true
+        only_plain.note(d, names, complete, || false)
     });
     let mut c2 = Catalog::new();
     for (name, expected) in [("deep.jpg", Check::News), ("gone.jpg", Check::Missing), ("gone.jpg.xmp", Check::Missing)] {
@@ -202,4 +207,50 @@ fn a_check_from_the_listing_is_the_check_from_the_disk() {
     }
     assert_eq!(only_plain.asked.load(std::sync::atomic::Ordering::Relaxed), 0, "every answer came from the listing");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn recorded_sizes_survive_an_offline_folder_and_unknown_sizes_count_the_lookup() {
+    let dir = crate::tests_xmp::temp_dir("sync-offline-listing");
+    let contents = b"original photo";
+    // A dot-prefixed original also exercises a listing without hidden-attribute metadata on macOS and Windows.
+    for name in ["known.jpg", ".hidden.jpg"] {
+        std::fs::write(dir.join(name), contents).unwrap();
+    }
+    let folder = dir.to_string_lossy().into_owned();
+    let mut l = Listing::default();
+    crate::import::expand_noting(
+        std::slice::from_ref(&folder),
+        None,
+        crate::walk::Limits::default(),
+        Some(&mut |d, entries, complete, _| l.note(d, entries, complete, || false)),
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+    let recorded = contents.len() as u64;
+    for name in ["known.jpg", ".hidden.jpg"] {
+        let path = Path::new(&folder).join(name);
+        assert!(l.size_changed(&path, recorded - 1));
+        assert!(!l.size_changed(&path, recorded));
+    }
+    assert_eq!(l.asked.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+    let unknown = listing(&[(&folder, &[("unknown.jpg", File(None))], true)]);
+    assert!(!unknown.size_changed(&Path::new(&folder).join("unknown.jpg"), recorded));
+    assert_eq!(unknown.asked.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+#[test]
+fn cancelling_during_a_sync_listing_stops_before_the_folder_is_recorded() {
+    let dir = crate::tests_xmp::temp_dir("cancel-size-listing");
+    for name in ["a.jpg", "b.jpg", "c.jpg"] {
+        std::fs::write(dir.join(name), b"photo").unwrap();
+    }
+    let mut listing = Listing::default();
+    let mut checked_first = false;
+    let walked = crate::walk::files_in_noting(&dir, None, crate::walk::Limits::default(), |_| true, &mut |folder, entries, complete, _| {
+        listing.note(folder, entries, complete, || std::mem::replace(&mut checked_first, true))
+    });
+    assert!(walked.files.is_empty(), "the walk stops in the cancelled folder");
+    assert_eq!(listing.is_file(&dir.join("a.jpg")), None, "a partial listing cannot answer later checks");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

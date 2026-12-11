@@ -254,7 +254,11 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
             out.rating = Some(r.clamp(0, 5) as u8);
         }
     }
-    if let Some(f) = lc("flag").and_then(|f| Flag::parse(&f)) {
+    // LightCraft never writes `-1` beside an `lc:flag` other than `reject`: a `-1` there is a reject another app made
+    // after LightCraft's last save (keeping the `lc:` properties it doesn't know), which the older flag doesn't undo
+    if let Some(f) = lc("flag").and_then(|f| Flag::parse(&f))
+        && out.flag != Some(Flag::Reject)
+    {
         out.flag = Some(f);
     }
     if let Some(l) = &m.label {
@@ -818,7 +822,9 @@ pub fn sidecar_packet_with(
         artist: nz(&p.meta.creator),
         keywords: keywords.flat,
         hierarchical_keywords: keywords.hierarchical,
-        rating: Some(p.rating.min(5) as i8),
+        // a reject with no stars is `xmp:Rating="-1"`, the XMP convention other apps read (and the
+        // one a reject was read from); a rated reject keeps its stars, the reject in `lc:flag`
+        rating: Some(if p.flag == Flag::Reject && p.rating == 0 { -1 } else { p.rating.min(5) as i8 }),
         label: p.label.map(|l| cat.label_name(l)),
         capture_time: p.captured.as_deref().and_then(lightcraft_meta::DateTime::parse_iso),
         gps: p.meta.gps.map(|(latitude, longitude)| lightcraft_meta::Gps { latitude, longitude, altitude: None }),
@@ -878,6 +884,11 @@ pub const OWNED_IF_STATED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateC
 /// removed from the sidecar instead of the old value staying (ported from PR #810).
 pub const GPS_OWNED: &[&str] = &["exif:GPSLatitude", "exif:GPSLongitude", "exif:GPSAltitude", "exif:GPSAltitudeRef"];
 
+/// Capture-time properties (the ones LightCraft writes) added to [`OWNED`] for a photo whose
+/// capture time was edited in LightCraft ([`Session::captured_edited`]): an edit undone back to no
+/// capture time is removed from the sidecar, as [`GPS_OWNED`] does for the position.
+pub const CAPTURED_OWNED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCreated"];
+
 /// Write `data` to `path` atomically: a temp file next to it, synced, then renamed over it.
 fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     lightcraft_catalog::safe_file::write_atomic(path, data)
@@ -921,7 +932,13 @@ pub struct SidecarSaved {
 
 /// The new contents for the sidecar at `path`: `fresh` merged into the existing file, if any.
 /// Returns (contents, merged, backup).
-fn sidecar_contents(path: &Path, fresh: String, stamp: &str, gps_owned: bool) -> std::io::Result<(String, bool, Option<PathBuf>)> {
+fn sidecar_contents(
+    path: &Path,
+    fresh: String,
+    stamp: &str,
+    gps_owned: bool,
+    captured_owned: bool,
+) -> std::io::Result<(String, bool, Option<PathBuf>)> {
     let bytes = match crate::read_file::read_regular(path, SIDECAR_READ_MAX) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((fresh, false, None)),
@@ -931,7 +948,8 @@ fn sidecar_contents(path: &Path, fresh: String, stamp: &str, gps_owned: bool) ->
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok((fresh, false, None));
     }
-    let owned: Vec<&str> = OWNED.iter().chain(if gps_owned { GPS_OWNED } else { &[] }).copied().collect();
+    let owned: Vec<&str> =
+        OWNED.iter().chain(if gps_owned { GPS_OWNED } else { &[] }).chain(if captured_owned { CAPTURED_OWNED } else { &[] }).copied().collect();
     let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: OWNED_IF_STATED };
     let why = match std::str::from_utf8(&bytes) {
         Ok(old) => match lightcraft_meta::merge_xmp(old, &fresh, rules) {
@@ -1107,7 +1125,12 @@ fn read_jpeg_app1<T>(reader: &mut (impl Read + Seek), header_span: u64, marker_s
 /// Photo ids touched by an op (for auto-write).
 pub(crate) fn op_photos(op: &Op, out: &mut Vec<PhotoId>) {
     match op {
-        Op::SetRating { id, .. } | Op::SetFlag { id, .. } | Op::SetLabel { id, .. } | Op::SetDevelop { id, .. } | Op::SetMeta { id, .. }
+        Op::SetRating { id, .. }
+        | Op::SetFlag { id, .. }
+        | Op::SetLabel { id, .. }
+        | Op::SetDevelop { id, .. }
+        | Op::SetMeta { id, .. }
+        | Op::SetCaptured { id, .. }
             if !out.contains(id) =>
         {
             out.push(*id);
@@ -1121,6 +1144,9 @@ pub(crate) fn op_photos(op: &Op, out: &mut Vec<PhotoId>) {
 /// name in lower case, then the catalog id (a file an import is adding has no id yet, and ranks
 /// last among files of its kind and name: see [`ImportStems`]).
 type Rank = (bool, String, u64);
+
+/// Per stem key: the best of the library's files, and the best arriving file with its path.
+type StemBest<'a> = HashMap<String, (Option<Rank>, Option<(Rank, &'a str)>)>;
 
 /// The rank of the file at `path`, of kind `kind`, catalogued as `id`.
 fn rank_of(path: &str, kind: MediaKind, id: u64) -> Rank {
@@ -1214,6 +1240,31 @@ impl StemOwners {
     }
 }
 
+/// The files the files an import adds are ranked against for the stem sidecars, batch after batch
+/// ([`ImportStems::against`]): by stem key, each file's rank and its path as [`identity_of`].
+#[derive(Default)]
+pub(crate) struct StemRivals(HashMap<String, Vec<(Rank, String)>>);
+
+impl StemRivals {
+    /// The files of library `cat`, passed over once.
+    pub(crate) fn of_library(cat: &lightcraft_catalog::Catalog) -> StemRivals {
+        let mut rivals = StemRivals::default();
+        for p in cat.photos().filter(|p| p.copy_of.is_none()) {
+            if let Some(path) = file_path(p) {
+                rivals.0.entry(stem_key(path)).or_default().push((rank_of(path, p.kind, p.id.0), identity_of(path)));
+            }
+        }
+        rivals
+    }
+
+    /// Add the files a batch brought in (in the order they arrived): they rank after the library's.
+    pub(crate) fn add<'a>(&mut self, arrived: impl Iterator<Item = (&'a str, MediaKind)>) {
+        for (path, kind) in arrived {
+            self.0.entry(stem_key(path)).or_default().push((rank_of(path, kind, u64::MAX), identity_of(path)));
+        }
+    }
+}
+
 /// Which of the files an import is adding may read the shared stem sidecar (`IMG_0001.xmp`) of
 /// their stem, and which read their own `<file>.xmp` (`IMG_0001.TIF.xmp`) instead (issue #1905:
 /// before, a JPEG or a TIFF imported beside its raw read the raw's packet and took its rating,
@@ -1232,6 +1283,7 @@ impl ImportStems {
     /// library already looked over (a job prepared twice): there is nothing to rank against, so
     /// every arriving file reads as it did before. The library is passed over once, and only the
     /// stems the arriving files map to are looked at closer.
+    #[cfg(test)]
     pub(crate) fn for_import<'a>(cat: Option<&lightcraft_catalog::Catalog>, incoming: impl Iterator<Item = (&'a str, MediaKind)>) -> ImportStems {
         ImportStems::for_moves(cat, incoming, &HashSet::new())
     }
@@ -1243,18 +1295,7 @@ impl ImportStems {
         incoming: impl Iterator<Item = (&'a str, MediaKind)>,
         leaving: &HashSet<&str>,
     ) -> ImportStems {
-        // per stem: the best of the library's files, and the best arriving file with its path
-        let mut best: HashMap<String, (Option<Rank>, Option<(Rank, &'a str)>)> = HashMap::new();
-        // (the arriving paths as [`identity_of`]: a file's own record may spell them otherwise)
-        let mut arriving_paths: HashSet<String> = HashSet::new();
-        for (arriving, (path, kind)) in incoming.enumerate() {
-            arriving_paths.insert(identity_of(path));
-            let e = best.entry(stem_key(path)).or_default();
-            let rank = rank_of(path, kind, arriving as u64);
-            if e.1.as_ref().is_none_or(|(b, _)| rank < *b) {
-                e.1 = Some((rank, path));
-            }
-        }
+        let (mut best, arriving_paths) = Self::arriving(incoming);
         if let Some(cat) = cat {
             let mut key = String::new();
             for p in cat.photos().filter(|p| p.copy_of.is_none()) {
@@ -1273,6 +1314,41 @@ impl ImportStems {
                 }
             }
         }
+        Self::owners(best)
+    }
+
+    /// [`ImportStems::for_import`] for one batch of an import that prepares its files a few at a
+    /// time: ranked against `rivals`, the library as the import found it and the files its earlier
+    /// batches brought in. A JPEG arriving in a later batch than its raw, or beside a raw the
+    /// library has, never takes the raw's packet.
+    pub(crate) fn against<'a>(rivals: &StemRivals, incoming: impl Iterator<Item = (&'a str, MediaKind)>) -> ImportStems {
+        let (mut best, arriving_paths) = Self::arriving(incoming);
+        for (key, e) in &mut best {
+            // (the arriving file's own record, a trashed photo imported again, is not a rival)
+            let others = rivals.0.get(key).into_iter().flatten().filter(|(_, identity)| !arriving_paths.contains(identity));
+            e.0 = others.map(|(rank, _)| rank).min().cloned();
+        }
+        Self::owners(best)
+    }
+
+    /// Per stem the best arriving file with its path (the library's best left for the caller), and
+    /// the arriving paths as [`identity_of`] (a file's own record may spell them otherwise).
+    fn arriving<'a>(incoming: impl Iterator<Item = (&'a str, MediaKind)>) -> (StemBest<'a>, HashSet<String>) {
+        let mut best = StemBest::new();
+        let mut arriving_paths: HashSet<String> = HashSet::new();
+        for (arriving, (path, kind)) in incoming.enumerate() {
+            arriving_paths.insert(identity_of(path));
+            let e = best.entry(stem_key(path)).or_default();
+            let rank = rank_of(path, kind, arriving as u64);
+            if e.1.as_ref().is_none_or(|(b, _)| rank < *b) {
+                e.1 = Some((rank, path));
+            }
+        }
+        (best, arriving_paths)
+    }
+
+    /// The arriving files that beat the library's best at their stem.
+    fn owners(best: StemBest<'_>) -> ImportStems {
         let owners = best
             .into_values()
             .filter_map(|(in_library, arriving)| {
@@ -1385,8 +1461,9 @@ impl Session {
         self.validate_sidecar_packets_for_paths(std::slice::from_ref(&path), &crate::rename::RealFs)?;
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let err = |e: std::io::Error| EngineError::Other(format!("{}: {e}", path.display()));
+        let (gps_owned, captured_owned) = (self.gps_edited.contains(&id), self.captured_edited.contains(&id));
         let (data, merged, backup) =
-            sidecar_contents(&path, sidecar_packet(p, &self.catalog), &(self.clock)(), self.gps_edited.contains(&id)).map_err(err)?;
+            sidecar_contents(&path, sidecar_packet(p, &self.catalog), &(self.clock)(), gps_owned, captured_owned).map_err(err)?;
         write_atomic(&path, data.as_bytes()).map_err(err)?;
         self.note_sidecar_write(&path, data.as_bytes());
         Ok(SidecarSaved { path, merged, backup })
@@ -1870,7 +1947,7 @@ mod tests {
         let path = dir.join("a.xmp");
         std::fs::write(&path, &old).unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
-        assert!(super::sidecar_contents(&path, fresh, "t", false).is_err());
+        assert!(super::sidecar_contents(&path, fresh, "t", false, false).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no backup was made");
         std::fs::remove_dir_all(dir).unwrap();
@@ -1885,7 +1962,7 @@ mod tests {
         let path = dir.join("a.xmp");
         std::fs::write(&path, "not xml at all").unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
-        let (data, merged, backup) = super::sidecar_contents(&path, fresh.clone(), "t", false).unwrap();
+        let (data, merged, backup) = super::sidecar_contents(&path, fresh.clone(), "t", false, false).unwrap();
         assert!(!merged && data == fresh);
         assert!(backup.is_some_and(|b| std::fs::read_to_string(b).unwrap() == "not xml at all"));
         std::fs::remove_dir_all(dir).unwrap();
@@ -1905,7 +1982,7 @@ mod tests {
         let path = dir.join("a.xmp");
         std::fs::write(&path, &old).unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
-        assert!(super::sidecar_contents(&path, fresh, "t", false).is_err());
+        assert!(super::sidecar_contents(&path, fresh, "t", false, false).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no backup was made");
         std::fs::remove_dir_all(dir).unwrap();
@@ -2005,6 +2082,23 @@ mod tests {
         assert_eq!((plain.artist.as_deref(), plain.copyright.as_deref()), (Some("Ann Lee"), Some("© 2026 Me")));
     }
 
+    /// Another app rejects a photo in a sidecar LightCraft wrote (Bridge writes `xmp:Rating="-1"` and keeps the
+    /// `lc:` properties it doesn't know): the reject is read, not undone by the `lc:flag` LightCraft wrote before.
+    #[test]
+    fn a_reject_another_app_wrote_wins_over_an_older_lc_flag() {
+        let cat = lightcraft_catalog::Catalog::new();
+        for flag in [Flag::None, Flag::Pick] {
+            let mut p = photo();
+            p.flag = flag;
+            let ours = sidecar_packet(&p, &cat);
+            let rating = "<xmp:Rating>4</xmp:Rating>";
+            assert!(ours.contains(rating), "{ours}");
+            let theirs = ours.replace(rating, "<xmp:Rating>-1</xmp:Rating>");
+            let sc = parse_sidecar(&theirs, crate::crs::Target::RawAbsolute).unwrap();
+            assert_eq!((sc.rating, sc.flag), (Some(0), Some(Flag::Reject)), "lc:flag {flag:?}");
+        }
+    }
+
     #[test]
     fn foreign_sidecar_rating_reject_label_and_crs() {
         let x = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
@@ -2021,6 +2115,21 @@ mod tests {
         assert_eq!(p.meta.title, "Dune & sky", "fields the sidecar doesn't state are kept");
     }
 
+    /// A reject read from another app's `xmp:Rating="-1"` is written back as -1, so the photo is
+    /// still rejected in that app after LightCraft saves the sidecar; a rated reject keeps its stars.
+    #[test]
+    fn a_reject_is_written_as_rating_minus_one() {
+        let mut p = photo();
+        (p.rating, p.flag) = (0, Flag::Reject);
+        let x = sidecar_packet(&p, &lightcraft_catalog::Catalog::new());
+        assert_eq!(lightcraft_meta::parse_xmp(&x).unwrap().metadata.rating, Some(-1), "{x}");
+        let sc = parse_sidecar(&x, crate::crs::Target::Rendered).unwrap();
+        assert_eq!((sc.rating, sc.flag), (Some(0), Some(Flag::Reject)));
+        p.rating = 3;
+        let x = sidecar_packet(&p, &lightcraft_catalog::Catalog::new());
+        assert_eq!(lightcraft_meta::parse_xmp(&x).unwrap().metadata.rating, Some(3), "{x}");
+    }
+
     #[test]
     fn op_photo_collection() {
         let mut v = Vec::new();
@@ -2035,6 +2144,19 @@ mod tests {
             &mut v,
         );
         assert_eq!(v, vec![PhotoId(1), PhotoId(3)]);
+        // Edit Capture Time (and its undo), alone and in a batch
+        let mut v = Vec::new();
+        op_photos(&Op::SetCaptured { id: PhotoId(4), captured: None }, &mut v);
+        op_photos(
+            &Op::Batch {
+                ops: vec![
+                    Op::SetCaptured { id: PhotoId(5), captured: Some("1987-06-05T04:03:02".into()) },
+                    Op::SetCaptured { id: PhotoId(4), captured: Some("1987-06-05T04:03:02".into()) },
+                ],
+            },
+            &mut v,
+        );
+        assert_eq!(v, vec![PhotoId(4), PhotoId(5)]);
     }
 }
 

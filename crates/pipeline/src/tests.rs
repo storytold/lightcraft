@@ -298,6 +298,45 @@ fn stage_cache_matches_uncached_render_through_a_slider_session() {
 }
 
 #[test]
+fn stage_cache_does_not_keep_its_source_alive() {
+    use crate::{StageCache, render_cached};
+    use std::sync::Arc;
+    let src = Arc::new(scene());
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let cache = StageCache::default();
+    let req = RenderRequest::fit(200, 200);
+    render_cached(&src, &info, &typical_edits(), &req, &cache);
+    assert_eq!(cache.len(), 1);
+    let weak = Arc::downgrade(&src);
+    drop(src);
+    assert!(weak.upgrade().is_none(), "the stage cache kept an evicted source alive");
+    assert!(cache.is_empty(), "the dead source's stages waited for the next put");
+    // a new photo is cached on its own
+    let other = Arc::new(Rgb32f::filled(64, 48, [0.3, 0.3, 0.3]));
+    render_cached(&other, &info, &typical_edits(), &req, &cache);
+    assert_eq!(cache.len(), 1);
+}
+
+#[test]
+fn a_kept_source_keeps_its_stages_between_renders() {
+    use crate::{StageCache, render_cached};
+    use std::sync::Arc;
+    let derived = Arc::new(scene());
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let cache = StageCache::default();
+    cache.keep_source(Some(derived.clone()));
+    let req = RenderRequest::fit(200, 200);
+    render_cached(&derived, &info, &typical_edits(), &req, &cache);
+    let weak = Arc::downgrade(&derived);
+    drop(derived);
+    assert!(weak.upgrade().is_some(), "the view let go of the source it was asked to keep");
+    assert_eq!(cache.len(), 1, "the kept source's stages went, so the next render would miss them");
+    cache.keep_source(None);
+    assert!(cache.is_empty(), "the stages outlived their source");
+    assert!(weak.upgrade().is_none(), "the source outlived the view's hold on it");
+}
+
+#[test]
 fn drafts_keep_wide_planes_across_a_noise_reduction_change_and_full_renders_do_not() {
     use crate::{Quality, StageCache, render_cached};
     use std::sync::Arc;
