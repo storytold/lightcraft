@@ -63,7 +63,13 @@ pub fn worker_main(store: String) {
     wasm_bindgen_futures::spawn_local(async move {
         let backend = match store.as_str() {
             "memory" => None,
-            _ => Backend::open(store == "idb").await.map_err(|e| log::warn!("render worker: no storage ({e})")).ok(),
+            _ => match Backend::open(store == "idb").await {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    log::warn!("render worker: no storage ({e})");
+                    None
+                }
+            },
         };
         let s = scope.clone();
         let onmessage = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
@@ -94,7 +100,14 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
         if job.thumb_cached
             && let (Some(b), Some(key)) = (&backend, job.thumb_key())
         {
-            match b.read(&key).await.ok().flatten().and_then(|bytes| lightcraft_preview::decode_jpeg(&bytes)) {
+            let cached = match b.read(&key).await {
+                Ok(bytes) => bytes.and_then(|bytes| lightcraft_preview::decode_jpeg(&bytes)),
+                Err(e) => {
+                    log::warn!("render worker: reading {key}: {e}");
+                    None
+                }
+            };
+            match cached {
                 Some(image) => {
                     let histogram = Histogram::of_srgb8(&image);
                     return Ok((Rendered { image, histogram, deep: None }, 0));
@@ -207,6 +220,15 @@ impl Inner {
     }
 }
 
+/// The most workers started, whatever `?workers=` asks: more than this brings nothing to a
+/// render queue and a link can't make the page spawn workers (and their copies of the module)
+/// without end.
+pub const MAX_WORKERS: usize = 16;
+
+/// Worker constructions failing in a row after which the rest are not tried: a browser that
+/// refused this many refuses the next ones too.
+const MAX_FAILED_STARTS: usize = 3;
+
 /// The main thread's handle on the render workers.
 #[derive(Clone)]
 pub struct Workers(Rc<RefCell<Inner>>);
@@ -244,7 +266,12 @@ impl Workers {
             return w;
         }
         let mut slots = WorkerSlots::default();
-        for attempt in 0..n {
+        let mut failed = 0;
+        for attempt in 0..n.min(MAX_WORKERS) {
+            if failed >= MAX_FAILED_STARTS {
+                log::warn!("render workers: {failed} failed to start in a row; not trying the rest");
+                break;
+            }
             // The callbacks name their worker by its place in `workers`; a failed attempt takes none.
             let i = slots.peek();
             let opts = web_sys::WorkerOptions::new();
@@ -254,6 +281,7 @@ impl Workers {
                 Ok(x) => x,
                 Err(e) => {
                     log::warn!("render worker {attempt}: {e:?}");
+                    failed += 1;
                     continue;
                 }
             };
@@ -274,10 +302,12 @@ impl Workers {
                 worker.set_onmessage(None);
                 worker.set_onerror(None);
                 worker.terminate();
+                failed += 1;
                 continue;
             }
             w.0.borrow_mut().workers.push(W { worker, ready: false, dead: false, busy: None });
             slots.commit();
+            failed = 0;
         }
         w
     }
@@ -301,6 +331,8 @@ impl Workers {
                     loaded: None,
                     quick: None,
                     display: None,
+                    frame: None,
+                    slide_photo: None,
                 };
                 g.done.push((b.slot, r, 0.0));
             }
@@ -372,8 +404,10 @@ impl Workers {
             });
         }
         g.remote_done += 1;
+        let mut slide_photo = None;
         let rendered = match (rendered, &b.slide) {
             (Ok(mut r), Some(slide)) => {
+                slide_photo = Some([r.image.width, r.image.height]);
                 r.image = slide.compose(&r.image);
                 Ok(r)
             }
@@ -392,6 +426,8 @@ impl Workers {
                 loaded: None,
                 quick: None,
                 display: None,
+                frame: None,
+                slide_photo,
             },
             ms,
         ));
@@ -446,6 +482,8 @@ impl RenderOffload for Workers {
                 loaded: None,
                 quick: None,
                 display: None,
+                frame: None,
+                slide_photo: None,
             };
             g.done.push((slot, r, 0.0));
             return None;

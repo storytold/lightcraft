@@ -131,6 +131,9 @@ impl Server {
                     if let Some(reply) = self.handle_line(&line) {
                         wire.out.send(Some(reply)).map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "MCP output closed"))?;
                     }
+                    for notification in self.take_notifications() {
+                        wire.out.send(Some(notification)).map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "MCP output closed"))?;
+                    }
                 }
             })();
             self.wire = None;
