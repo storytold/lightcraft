@@ -121,7 +121,12 @@ pub(crate) fn sort(s: &Session, dir: &Path, ids: &[PhotoId], skip: &HashSet<u64>
     } else {
         HashSet::new()
     };
+    // a photo named twice counts once
+    let mut seen: HashSet<PhotoId> = HashSet::new();
     for &id in ids {
+        if !seen.insert(id) {
+            continue;
+        }
         // (no command named: `execute` puts in the one that was asked for)
         let ph = s.catalog.photo(id).ok_or_else(|| bad("", format!("no photo {}", id.0)))?;
         let asked = skip.contains(&id.0);
@@ -150,6 +155,7 @@ pub(crate) fn sort(s: &Session, dir: &Path, ids: &[PhotoId], skip: &HashSet<u64>
             continue;
         }
         let left_out = asked || skip_paths.contains(path);
+        // one look and one plan per file: a virtual copy takes the fate of its master's file
         let fate = match fates.get(path) {
             Some(f) => *f,
             None => {

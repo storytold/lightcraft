@@ -690,6 +690,33 @@ fn a_move_counts_photos_as_the_person_sees_them_not_files() {
 }
 
 #[test]
+fn a_master_with_its_virtual_copies_moves_its_file_once_and_a_repeated_id_counts_once() {
+    let dir = Scratch::new("move-dedupe");
+    std::fs::create_dir_all(dir.0.join("in")).unwrap();
+    std::fs::create_dir_all(dir.0.join("out")).unwrap();
+    let mut s = Session::new();
+    let a = add_file(&mut s, &dir.path("in/a.jpg"), "A");
+    let copies: Vec<lightcraft_catalog::PhotoId> = (0..2)
+        .map(|_| {
+            let vc = s.catalog.alloc_photo_id();
+            let p = Photo::new(vc, Source::File { path: dir.path("in/a.jpg") }, "a.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            vc
+        })
+        .collect();
+    let ids = json!([copies[0].0, a.0, copies[1].0, a.0]);
+    let sorted = crate::move_check::sort(&s, &dir.0.join("out"), &s.targets(&json!({"ids": ids})).unwrap(), &Default::default(), false).unwrap();
+    assert_eq!(sorted.plans.len(), 1, "one file, one plan: {sorted:?}");
+    assert!(sorted.problems.is_empty(), "the copies don't clash with their master: {sorted:?}");
+    let r = s.execute("photo.moveToFolder", &json!({"ids": ids, "folder": dir.path("out")})).unwrap();
+    assert_eq!(r["moved"], 3, "three photos, the repeated id once: {r}");
+    for id in [a, copies[0], copies[1]] {
+        assert_eq!(file_of(&s, id), dir.path("out/a.jpg"));
+    }
+    assert_eq!(std::fs::read_to_string(dir.path("out/a.jpg")).unwrap(), "A");
+}
+
+#[test]
 fn a_name_taken_in_the_destination_refuses_the_move_and_overwrites_nothing() {
     let dir = Scratch::new("move-clash");
     std::fs::create_dir_all(dir.0.join("in")).unwrap();
