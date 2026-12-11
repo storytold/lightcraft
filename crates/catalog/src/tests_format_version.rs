@@ -1,7 +1,7 @@
 //! Issue #102: catalog format versions. Older formats load and are upgraded; a newer format is
 //! refused with a clear error and left untouched (never read in part, truncated or set aside).
 
-use crate::journal::{LOG, SNAPSHOT, VERSION, encode_record};
+use crate::journal::{FORMATS, LOG, SNAPSHOT, VERSION, encode_record};
 use crate::*;
 
 fn photo(c: &mut Catalog) -> Op {
@@ -512,69 +512,30 @@ fn v14_denoiser_is_pinned_during_upgrade_and_only_once() {
 }
 
 #[test]
-fn pinned_ops_protect_a_library_until_its_current_snapshot_is_durable() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static FULL: AtomicBool = AtomicBool::new(true);
-    for old_library in [true, false] {
-        FULL.store(true, Ordering::SeqCst);
-        let files = MemStore::new();
-        let (base, old_log, _) = legacy_parts();
-        let old_snap = format!("{{\"format\":\"lightcraft-catalog\",\"version\":14,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot());
-        if old_library {
-            files.set(SNAPSHOT, old_snap.as_bytes().to_vec());
-            files.set(LOG, old_log.as_bytes().to_vec());
-        }
-        let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT && FULL.load(Ordering::SeqCst) };
-        let (mut journal, mut catalog, report) = Journal::open(Box::new(store)).unwrap();
-        assert_eq!(report.upgraded_from, None);
-        let seq = journal.seq();
-        let add = photo(&mut catalog);
-        catalog.apply(add.clone()).unwrap();
-        let id = catalog.photos().next().unwrap().id;
-        let rating = Op::SetRating { id, rating: 1 };
-        let mut develop = DevelopSettings::default();
-        develop.enhance.denoise_model = Some(DenoiseModelPin { id: "custom".into(), version: "2".into(), sha256: Some("a".repeat(64)) });
-        let develop = Arc::new(develop);
-        let pinned = Op::Batch { ops: vec![Op::SetDevelop { id, settings: develop.clone(), label: "Model".into(), edited: None }] };
-        catalog.apply(rating.clone()).unwrap();
-        catalog.apply(pinned.clone()).unwrap();
-        journal.append(&[add, rating.clone(), pinned.clone()]).unwrap();
-        let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
-        let mut tail = log.lines().rev();
-        let protected = tail.next().unwrap();
-        assert_eq!(tail.next().unwrap(), encode_record(seq + 2, &rating), "an ordinary edit stays readable");
-        assert_eq!(journal::decode_record(protected), Some((seq + 3, pinned.clone())));
-        // The v14 reader verifies the CRC, then deserializes the body directly as Op.
-        // A valid CRC with an unknown op is Newer, which refuses the library untouched.
-        let record: serde_json::Value = serde_json::from_str(protected).unwrap();
-        let body = protected.split_once(",\"op\":").unwrap().1.strip_suffix('}').unwrap();
-        assert_eq!(record["crc"].as_u64(), Some(u64::from(crc32fast::hash(body.as_bytes()))));
-        assert!(serde_json::from_str::<Op>(body).is_err());
-
-        // Reopening after a crash replays the tagged change from the log.
-        let crashed = MemStore::new();
-        if old_library {
-            crashed.set(SNAPSHOT, old_snap.as_bytes().to_vec());
-        }
-        crashed.set(LOG, log.into_bytes());
-        let (_, reopened, _) = Journal::open(Box::new(crashed)).unwrap();
-        assert_eq!(reopened.photo(id).unwrap().develop, develop);
-
-        FULL.store(false, Ordering::SeqCst);
-        journal.snapshot(&catalog).unwrap();
-        if old_library {
-            assert_eq!(files.get("catalog.snap.v14-3"), Some(old_snap.into_bytes()));
-            assert_eq!(files.get("catalog.log.v14-3"), Some(old_log.into_bytes()));
-        }
-        journal.append(std::slice::from_ref(&pinned)).unwrap();
-        assert_eq!(String::from_utf8(files.get(LOG).unwrap()).unwrap(), encode_record(seq + 4, &pinned) + "\n");
-    }
+fn pinned_ops_are_read_back_through_their_tag() {
+    // (The end-to-end form of this test — a library left behind at open, its pinned edits
+    // tagged in the log until its snapshot lands — has no case in this build: a new library
+    // whose first snapshot can't be written and a pre-compact library that can't be upgraded
+    // are both refused at open, and no format between compact records and this build's exists
+    // for a library to be left behind in. It comes back with the next format; until then the
+    // tag's reading is held here: a tagged record decodes to its op, and the same body is not
+    // a plain `Op` — a build that doesn't know the tag refuses it as newer, not silently
+    // dropping the pin.)
+    let mut c = Catalog::new();
+    let id = c.alloc_photo_id();
+    let mut develop = DevelopSettings::default();
+    develop.enhance.denoise_model = Some(DenoiseModelPin { id: "custom".into(), version: "2".into(), sha256: Some("a".repeat(64)) });
+    let pinned = Op::Batch { ops: vec![Op::SetDevelop { id, settings: Arc::new(develop), label: "Model".into(), edited: None }] };
+    let body = serde_json::json!({ "op": "pinnedDenoise", "change": serde_json::to_value(&pinned).unwrap() }).to_string();
+    let crc = crc32fast::hash(body.as_bytes());
+    let line = format!("{{\"seq\":7,\"crc\":{crc},\"op\":{body}}}");
+    assert_eq!(journal::decode_record(&line), Some((7, pinned.clone())));
+    assert!(serde_json::from_str::<Op>(&body).is_err(), "a reader without the tag sees an unknown op, not a silent drop");
 }
 
 /// Guard for the version rule (see `journal` → *Format versions*): adding an [`Op`] variant breaks
-/// this match. When it does, bump `journal::VERSION`, add a row to the format table, and add the
-/// variant here under the new version. A version that only adds serialized fields raises
-/// `NEWEST_FIELDS` instead.
+/// this match. When it does, add a row to `journal::FORMATS` (flagged `NEW_OP`) and the variant
+/// here under the new number. A format that only adds serialized fields is a `FIELDS` row instead.
 #[test]
 fn op_variants_are_versioned() {
     fn since(op: &Op) -> u32 {
@@ -618,20 +579,112 @@ fn op_variants_are_versioned() {
             Op::SetLensChecked { .. } => 16,
         }
     }
-    /// v16: `Photo.lens_checked` (v15: `Enhance.denoise_model`; v14: `Analysis.rank`; v13: Lens Blur; v12: `Catalog.grids` and
-    /// `SegMask.grid`; v11: `EmbeddedLens.source`; v10: `Mask.on_photo`; v9: `Photo.preview_checked` and
-    /// `Op::SetContent.preview_checked`).
-    const NEWEST_FIELDS: u32 = 16;
+    // (formats 9 to 15 added no op: they added fields; v16 added `Op::SetLensChecked`)
     let newest = since(&Op::SetLensChecked { id: PhotoId(1), checked: String::new() });
+    /// v17: compact records (v16: `Photo.lens_checked`; v15: `Enhance.denoise_model`; v14: `Analysis.rank`; v13: Lens Blur;
+    /// v12: `Catalog.grids` and `SegMask.grid`; v11: `EmbeddedLens.source`; v10: `Mask.on_photo`; v9: `Photo.preview_checked` and
+    /// `Op::SetContent.preview_checked`).
+    const NEWEST_FIELDS: u32 = 17;
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
+    // the newest format in this build that adds an op is the newest op's, and says so
+    let adds_an_op = crate::journal::newest_op_format(FORMATS).expect("a format adds an op");
+    assert_eq!(adds_an_op.version, newest, "the newest op's format is the newest row of FORMATS that adds one: {adds_an_op:?}");
+    assert!(adds_an_op.adds.contains("Op::SetLensChecked"), "{adds_an_op:?}");
+}
+
+/// A format that only adds a field may name the op that carries it ("`Op::SetContent`'s `preview_checked`", as #974
+/// does): which formats add an op is each row's own flag ([`crate::journal::Format::adds_op`]), never its wording.
+#[test]
+fn a_format_that_only_adds_a_field_may_name_an_op() {
+    use crate::journal::{Format, newest_op_format};
+    let row = |version, adds, adds_op| Format { version, written_by: "a build", adds, adds_op, here: true };
+    let formats = [row(1, "", false), row(2, "`Op::SetBrowsed`", true), row(3, "`Op::SetContent`'s `preview_checked`", false)];
+    assert_eq!(newest_op_format(&formats).map(|f| f.version), Some(2), "format 3 adds a field, whatever it names");
+}
+
+/// Given the list of catalog formats, then each row that says it adds an op names the op it adds: the flag and the
+/// words don't part.
+#[test]
+fn a_format_that_adds_an_op_names_it() {
+    for f in FORMATS.iter().filter(|f| f.adds_op) {
+        assert!(f.adds.contains("`Op::"), "format {} adds an op: its row names it ({:?})", f.version, f.adds);
+    }
+}
+
+/// The numbers below the one this build writes that a change not in this build yet has taken ([`Format::here`] false in
+/// their rows). None is taken: the number #3166 had asked for (13) was taken by Lens Blur on main instead.
+const SPOKEN_FOR: [u32; 0] = [];
+
+/// Given the list of catalog formats, then each number is there once, in order and without a
+/// gap, and what this build writes is the newest of them it has: it has every format up to that
+/// one but the ones in [`SPOKEN_FOR`] (a number spoken for by a change that is not here yet,
+/// [`Format::here`] false), and none after it: a number never means two formats.
+#[test]
+fn a_format_number_means_one_format() {
+    let numbers: Vec<u32> = FORMATS.iter().map(|f| f.version).collect();
+    assert_eq!(numbers, (1..=FORMATS.len() as u32).collect::<Vec<_>>());
+    let here: Vec<u32> = FORMATS.iter().filter(|f| f.here).map(|f| f.version).collect();
+    let expected: Vec<u32> = (1..=VERSION).filter(|n| !SPOKEN_FOR.contains(n)).collect();
+    assert_eq!(
+        here, expected,
+        "this build has every format up to the one it writes but the ones in SPOKEN_FOR (a number that is here now comes off the list), and none after"
+    );
+}
+
+/// The formats this build has that carry no fixture: 10 to 16 came with main, from builds whose libraries are not kept
+/// here (a fixture is what that build wrote, so none is made up).
+const WITHOUT_FIXTURE: [u32; 7] = [10, 11, 12, 13, 14, 15, 16];
+
+/// The library `fixtures/v<N>-catalog.*` holds, written by the build of format `N`.
+fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
+    match version {
+        6 => Some((include_str!("fixtures/v6-catalog.snap.json"), include_str!("fixtures/v6-catalog.log.jsonl"))),
+        7 => Some((include_str!("fixtures/v7-catalog.snap.json"), include_str!("fixtures/v7-catalog.log.jsonl"))),
+        8 => Some((include_str!("fixtures/v8-catalog.snap.json"), include_str!("fixtures/v8-catalog.log.jsonl"))),
+        9 => Some((include_str!("fixtures/v9-catalog.snap.json"), include_str!("fixtures/v9-catalog.log.jsonl"))),
+        17 => Some((include_str!("fixtures/v17-catalog.snap.json"), include_str!("fixtures/v17-catalog.log.jsonl"))),
+        _ => None,
+    }
+}
+
+/// Given a library written by the build of each format from 6 on (its fixture), when this build
+/// opens it, then it reads as that library and is left in this build's format. A format whose
+/// change is not in this build yet has no fixture here, nor do the ones in [`WITHOUT_FIXTURE`]; every other one must
+/// have its own.
+#[test]
+fn every_format_has_a_fixture_that_opens_as_it_was() {
+    for f in FORMATS.iter().filter(|f| f.version >= 6) {
+        let expected = crate::tests_stored::fixture_library(f.version);
+        let Some((snap, log)) = fixture(f.version) else {
+            assert!(
+                !f.here || WITHOUT_FIXTURE.contains(&f.version),
+                "format {} has no fixture (tests_stored::write_this_formats_fixture writes it)",
+                f.version
+            );
+            continue;
+        };
+        assert!(f.here, "format {} has a fixture: it is in this build", f.version);
+        assert!(snap.starts_with(&format!("{{\"format\":\"lightcraft-catalog\",\"version\":{},", f.version)), "v{}", f.version);
+        let m = MemStore::new();
+        m.set(SNAPSHOT, snap.as_bytes().to_vec());
+        m.set(LOG, log.as_bytes().to_vec());
+        let (_, mut loaded, r) = Journal::open(Box::new(m.clone())).unwrap();
+        loaded.revision = expected.revision;
+        assert_eq!(loaded, expected, "v{}", f.version);
+        assert_eq!((r.failed, r.upgraded_from), (0, (f.version != VERSION).then_some(f.version)), "v{}", f.version);
+        assert_eq!(snapshot_version(&m), u64::from(VERSION), "v{}", f.version);
+    }
+    for version in WITHOUT_FIXTURE {
+        assert!(fixture(version).is_none(), "format {version} is listed as having no fixture");
+    }
 }
 
 // ---- an upgrade keeps what it replaces
 
 /// A store whose writes of some files fail.
-struct Refusing {
-    files: MemStore,
-    refuse: fn(&str) -> bool,
+pub(crate) struct Refusing {
+    pub(crate) files: MemStore,
+    pub(crate) refuse: fn(&str) -> bool,
 }
 
 impl Store for Refusing {
@@ -655,14 +708,6 @@ impl Store for Refusing {
     }
     fn describe(&self) -> String {
         "refusing".into()
-    }
-}
-
-/// The library `fixtures/v<N>-catalog.*` holds, written by the build of format `N`.
-fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
-    match version {
-        6 => Some((include_str!("fixtures/v6-catalog.snap.json"), include_str!("fixtures/v6-catalog.log.jsonl"))),
-        _ => None,
     }
 }
 
@@ -726,14 +771,15 @@ fn an_upgrade_of_a_log_only_library_keeps_the_log() {
 }
 
 /// Given an older library whose files can't be kept (the disk is full), when it is opened, then
-/// it is not upgraded without its way back: it opens as it is, with its files as they were and
-/// nothing half kept, and is upgraded once there is room.
+/// it is refused, and says why: it is not upgraded without its way back, and it is not worked in
+/// as it is (it states no defaults for the records this build would add). Its files stay as they
+/// were, nothing half kept is left, and it opens once there is room.
 #[test]
-fn a_library_that_cannot_be_kept_is_not_upgraded() {
+fn a_library_that_cannot_be_kept_is_not_opened() {
     let (m, snap, log) = v6_library();
     let store = Refusing { files: m.clone(), refuse: |name| name.starts_with("catalog.log.v") };
-    let (_, c, r) = Journal::open(Box::new(store)).unwrap();
-    assert_eq!((c.photos().count(), r.upgraded_from, r.kept.len()), (3, None, 0));
+    let e = Journal::open(Box::new(store)).err().expect("refused");
+    assert!(matches!(&e, CatalogError::Io(why) if why.contains("older format (v6)") && why.contains("can't be kept")), "{e}");
     assert_eq!((m.get(SNAPSHOT), m.get(LOG)), (Some(snap), Some(log)));
     assert_eq!(m.files.lock().unwrap().keys().collect::<Vec<_>>(), [LOG, SNAPSHOT], "nothing half kept");
 
@@ -742,7 +788,7 @@ fn a_library_that_cannot_be_kept_is_not_upgraded() {
 }
 
 /// Given an older library on disk whose files can't be kept (the staging name of the second is taken by a directory,
-/// so the first was written and must be removed again), when it is opened, then it is not upgraded, and no copy or
+/// so the first was written and must be removed again), when it is opened, then it is refused, and no copy or
 /// half-written staging file of the files it tried to keep is left lying about in the library's folder.
 #[test]
 fn a_library_on_disk_that_cannot_be_kept_leaves_nothing_lying_about() {
@@ -753,8 +799,8 @@ fn a_library_on_disk_that_cannot_be_kept_leaves_nothing_lying_about() {
     std::fs::write(dir.join(SNAPSHOT), snap).unwrap();
     std::fs::write(dir.join(LOG), log).unwrap();
 
-    let (_, c, r) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
-    assert_eq!((c.photos().count(), r.upgraded_from, r.kept.len()), (3, None, 0));
+    let e = Journal::open(Box::new(FsStore::open(&dir).unwrap())).err().expect("refused");
+    assert!(matches!(&e, CatalogError::Io(why) if why.contains("older format (v6)") && why.contains("can't be kept")), "{e}");
     let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     names.sort();
     assert_eq!(names, [LOG, "catalog.log.v6-8.tmp", SNAPSHOT], "nothing but the library and the name that was taken");
@@ -762,14 +808,14 @@ fn a_library_on_disk_that_cannot_be_kept_leaves_nothing_lying_about() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Given an older library whose upgrade can't be written, when it is opened, then it opens as it
-/// was, with no copy of it left lying about: there is nothing to go back from.
+/// Given an older library whose upgrade can't be written, when it is opened, then it is refused
+/// and is as it was, with no copy of it left lying about: there is nothing to go back from.
 #[test]
 fn a_failed_upgrade_leaves_no_copy() {
     let (m, snap, log) = v6_library();
     let store = Refusing { files: m.clone(), refuse: |name| name == SNAPSHOT };
-    let (_, c, r) = Journal::open(Box::new(store)).unwrap();
-    assert_eq!((c.photos().count(), r.upgraded_from, r.kept.len()), (3, None, 0));
+    let e = Journal::open(Box::new(store)).err().expect("refused");
+    assert!(matches!(&e, CatalogError::Io(why) if why.contains("can't be upgraded")), "{e}");
     assert_eq!((m.get(SNAPSHOT), m.get(LOG)), (Some(snap), Some(log)));
     assert_eq!(m.files.lock().unwrap().keys().collect::<Vec<_>>(), [LOG, SNAPSHOT]);
 }
@@ -875,39 +921,6 @@ fn an_upgrade_that_cannot_be_checked_keeps_its_copies() {
     assert_eq!((m.get("catalog.snap.v6-8"), m.get("catalog.log.v6-8")), (Some(snap), Some(log)));
 }
 
-/// Given an older library that was not upgraded at open (its files can't be kept), when a later
-/// snapshot would upgrade it (a compaction, or closing), then that snapshot is not written: the
-/// library stays as it was, with nothing half kept, and is never upgraded without its way back.
-#[test]
-fn a_library_that_could_not_be_kept_is_not_upgraded_by_a_later_snapshot_either() {
-    let (m, snap, log) = v6_library();
-    let store = Refusing { files: m.clone(), refuse: |name| name.starts_with("catalog.log.v") };
-    let (mut j, c, r) = Journal::open(Box::new(store)).unwrap();
-    assert_eq!(r.upgraded_from, None);
-    assert!(j.snapshot(&c).is_err(), "closing");
-    assert!(j.snapshot_in_background(&c).is_err(), "a compaction");
-    assert_eq!((m.get(SNAPSHOT), m.get(LOG)), (Some(snap), Some(log)));
-    assert_eq!(m.files.lock().unwrap().keys().collect::<Vec<_>>(), [LOG, SNAPSHOT], "nothing half kept");
-}
-
-/// Given an older library whose upgrade could not be written at open (a full disk), when a later
-/// snapshot is written (the disk has room again), then the files it was are kept first, as the
-/// open would have kept them, and the library is upgraded.
-#[test]
-fn a_library_left_in_its_old_format_keeps_its_files_when_a_later_snapshot_upgrades_it() {
-    static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-    let (m, snap, log) = v6_library();
-    let store = Refusing { files: m.clone(), refuse: |name| name == SNAPSHOT && FULL.load(std::sync::atomic::Ordering::SeqCst) };
-    let (mut j, c, r) = Journal::open(Box::new(store)).unwrap();
-    assert_eq!((r.upgraded_from, r.kept.len()), (None, 0));
-    assert!(j.snapshot(&c).is_err(), "still full");
-    assert_eq!(m.files.lock().unwrap().keys().collect::<Vec<_>>(), [LOG, "catalog.log.v6-8", SNAPSHOT, "catalog.snap.v6-8"], "kept, not upgraded");
-    FULL.store(false, std::sync::atomic::Ordering::SeqCst);
-    j.snapshot(&c).unwrap();
-    assert_eq!((m.get("catalog.snap.v6-8"), m.get("catalog.log.v6-8")), (Some(snap), Some(log)));
-    assert_eq!(snapshot_version(&m), u64::from(VERSION));
-}
-
 /// Given an older library whose log is damaged and whose snapshot can't be kept, when it is
 /// opened, then it is refused and left as it was (it is not repaired without its way back).
 #[test]
@@ -923,132 +936,16 @@ fn a_damaged_older_library_whose_snapshot_cannot_be_kept_is_refused() {
     assert_eq!((m.get(SNAPSHOT), m.get(LOG)), (Some(snap), Some(damaged)));
 }
 
-/// Given an older library that was not upgraded at open (its files can't be kept), when a later
-/// snapshot upgrades it, then the files that snapshot kept are told once, after it is written
-/// (not before, not for a snapshot that failed, and the open's report has none).
+/// Given a place a new library can't be written to, when one is opened there, then it is
+/// refused and nothing is left: a library without its first snapshot would be a log that states
+/// no defaults for its records.
 #[test]
-fn the_files_a_later_snapshot_keeps_are_told_once_it_is_written() {
-    static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-    let (m, _, _) = v6_library();
-    let store = Refusing { files: m.clone(), refuse: |name| name == SNAPSHOT && FULL.load(std::sync::atomic::Ordering::SeqCst) };
-    let (mut j, c, r) = Journal::open(Box::new(store)).unwrap();
-    assert!(r.kept.is_empty());
-    assert!(j.snapshot(&c).is_err(), "still full");
-    assert!(j.take_kept().is_empty(), "kept for a snapshot that is not written: nothing to tell yet");
-    FULL.store(false, std::sync::atomic::Ordering::SeqCst);
-    j.snapshot(&c).unwrap();
-    assert_eq!(j.take_kept(), ["catalog.snap.v6-8", "catalog.log.v6-8"]);
-    assert!(j.take_kept().is_empty(), "once");
-}
-
-/// Given a library opened in its old format (its upgrade could not be written) that is then
-/// changed, in this build's ops, before any snapshot is tried, when a later snapshot upgrades it,
-/// then the files kept are the library as it was at open, under the names the open would have
-/// given them: not the log as it is now, and nothing piles up. (An older build can read them
-/// whatever was appended since.)
-#[test]
-fn files_kept_by_a_later_snapshot_are_the_library_as_it_was_at_open() {
-    static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-    let (m, snap, log) = v6_library();
-    let store = Refusing { files: m.clone(), refuse: |name| name == SNAPSHOT && FULL.load(std::sync::atomic::Ordering::SeqCst) };
-    let (mut j, c, _) = Journal::open(Box::new(store)).unwrap();
-    j.append(&[Op::SetLabelName { label: ColorLabel::ALL[0], name: Some("x".into()) }]).unwrap();
-    assert!(m.get(LOG).unwrap().len() > log.len(), "the log has grown");
-    assert!(j.snapshot(&c).is_err(), "still full");
-    FULL.store(false, std::sync::atomic::Ordering::SeqCst);
-    j.snapshot(&c).unwrap();
-    assert_eq!(j.take_kept(), ["catalog.snap.v6-8", "catalog.log.v6-8"]);
-    assert_eq!((m.get("catalog.snap.v6-8"), m.get("catalog.log.v6-8")), (Some(snap), Some(log)));
-    let files = m.files.lock().unwrap();
-    assert_eq!(files.keys().filter(|k| k.contains(".v6-")).count(), 2, "{:?}", files.keys());
-}
-
-/// Given a library left in its old format whose snapshot is in this build's format already (a
-/// write that landed and reported a failure, before anything was kept), when snapshots are
-/// written, then each of them works: the upgrade is done, with nothing to keep (the old files
-/// are gone from under that name), and nothing is refused until the library is reopened.
-#[test]
-fn a_snapshot_that_landed_is_the_upgrade_done() {
-    static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-    let (m, _, log) = v6_library();
-    let store = Refusing { files: m.clone(), refuse: |name| name == SNAPSHOT && FULL.load(std::sync::atomic::Ordering::SeqCst) };
-    let (mut j, c, _) = Journal::open(Box::new(store)).unwrap();
-    FULL.store(false, std::sync::atomic::Ordering::SeqCst);
-    m.set(SNAPSHOT, format!("{{\"format\":\"lightcraft-catalog\",\"version\":{VERSION},\"seq\":8,\"catalog\":{}}}\n", c.to_snapshot()).into_bytes());
-    j.snapshot(&c).unwrap();
-    j.snapshot(&c).unwrap();
-    assert!(j.take_kept().is_empty());
-    assert_eq!(snapshot_version(&m), u64::from(VERSION));
-    assert!(!m.files.lock().unwrap().keys().any(|k| k.contains(".v6-")), "nothing kept from a snapshot that is not the old one");
-    let _ = log;
-}
-
-/// Given a library left in its old format, when a snapshot lands after its files were kept but
-/// reports a failure, and the snapshot is tried again, then the retry goes through, and the files
-/// told are the old library, not the snapshot that is there now.
-#[test]
-fn a_snapshot_that_landed_after_its_files_were_kept_is_tried_again() {
-    static LAND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    struct Landing {
-        inner: Refusing,
-    }
-    impl Store for Landing {
-        fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
-            self.inner.read(name)
-        }
-        fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
-            use std::sync::atomic::Ordering::SeqCst;
-            if name == SNAPSHOT && LAND.load(SeqCst) == 1 {
-                // lands, and says it did not (the share dropped the answer)
-                self.inner.files.write_atomic(name, data)?;
-                LAND.store(2, SeqCst);
-                return Err(std::io::Error::other("the share went away"));
-            }
-            self.inner.write_atomic(name, data)
-        }
-        fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
-            self.inner.append(name, data)
-        }
-        fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
-            self.inner.truncate(name, len)
-        }
-        fn remove(&mut self, name: &str) -> std::io::Result<()> {
-            self.inner.remove(name)
-        }
-        fn describe(&self) -> String {
-            "landing".into()
-        }
-    }
-    let (m, snap, log) = v6_library();
-    let store =
-        Landing { inner: Refusing { files: m.clone(), refuse: |name| name == SNAPSHOT && LAND.load(std::sync::atomic::Ordering::SeqCst) == 0 } };
-    let (mut j, c, _) = Journal::open(Box::new(store)).unwrap();
-    LAND.store(1, std::sync::atomic::Ordering::SeqCst);
-    assert!(j.snapshot(&c).is_err(), "landed, and said it did not");
-    assert_eq!(snapshot_version(&m), u64::from(VERSION), "it did land");
-    // the upgrade landed: its way back is told now, not only after a later snapshot succeeds
-    assert_eq!(j.take_kept(), ["catalog.snap.v6-8", "catalog.log.v6-8"]);
-    j.snapshot(&c).unwrap();
-    assert_eq!((m.get("catalog.snap.v6-8"), m.get("catalog.log.v6-8")), (Some(snap), Some(log)), "the old library, not the snapshot that landed");
-    assert!(j.take_kept().is_empty(), "told once");
-}
-
-/// Given a library left in its old format whose snapshot failed after its files were kept, when
-/// the snapshot is tried again (a compaction retries as the log grows), then the files are not
-/// copied again: a large library is not written out in full at every retry.
-#[test]
-fn files_kept_for_a_failed_snapshot_are_not_written_again_on_a_retry() {
-    static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-    let (m, _, _) = v6_library();
-    let store = Refusing { files: m.clone(), refuse: |name| name == SNAPSHOT && FULL.load(std::sync::atomic::Ordering::SeqCst) };
-    let (mut j, c, _) = Journal::open(Box::new(store)).unwrap();
-    assert!(j.snapshot(&c).is_err());
-    m.set("catalog.snap.v6-8", b"marker".to_vec());
-    assert!(j.snapshot(&c).is_err(), "still full");
-    assert_eq!(m.get("catalog.snap.v6-8"), Some(b"marker".to_vec()), "not written again");
-    FULL.store(false, std::sync::atomic::Ordering::SeqCst);
-    j.snapshot(&c).unwrap();
-    assert_eq!(j.take_kept(), ["catalog.snap.v6-8", "catalog.log.v6-8"]);
+fn a_new_library_that_cannot_be_written_is_not_opened() {
+    let m = MemStore::new();
+    let store = Refusing { files: m.clone(), refuse: |name| name == SNAPSHOT };
+    let e = Journal::open(Box::new(store)).err().expect("refused");
+    assert!(matches!(&e, CatalogError::Io(why) if why.contains("new library")), "{e}");
+    assert!(m.files.lock().unwrap().is_empty());
 }
 
 /// Given a library restored from an older backup that reaches the same format and change as a set
@@ -1112,8 +1009,8 @@ fn an_upgrade_is_refused_when_a_hundred_kept_sets_are_in_the_way() {
         m.set(&format!("catalog.snap.v6-8-{copy}"), b"earlier".to_vec());
     }
     let before = m.files.lock().unwrap().clone();
-    let (_, _, r) = Journal::open(Box::new(m.clone())).unwrap();
-    assert_eq!((r.upgraded_from, r.kept.len()), (None, 0));
+    let e = Journal::open(Box::new(m.clone())).err().expect("refused");
+    assert!(matches!(&e, CatalogError::Io(why) if why.contains("100 sets")), "{e}");
     assert_eq!(*m.files.lock().unwrap(), before, "nothing written or removed");
     assert_eq!((m.get(SNAPSHOT), m.get(LOG)), (Some(snap), Some(log)));
 }
@@ -1126,8 +1023,8 @@ fn an_upgrade_that_is_not_written_removes_only_what_it_kept() {
     m.set("catalog.snap.v6-8", snap.clone());
     m.set("catalog.log.v6-8", log.clone());
     let store = Refusing { files: m.clone(), refuse: |name| name == SNAPSHOT };
-    let (_, _, r) = Journal::open(Box::new(store)).unwrap();
-    assert_eq!((r.upgraded_from, r.kept.len()), (None, 0));
+    let e = Journal::open(Box::new(store)).err().expect("refused");
+    assert!(matches!(&e, CatalogError::Io(why) if why.contains("can't be upgraded")), "{e}");
     assert_eq!((m.get("catalog.snap.v6-8"), m.get("catalog.log.v6-8")), (Some(snap), Some(log)), "kept before, and still there");
     assert_eq!(snapshot_version(&m), 6);
 
@@ -1136,8 +1033,8 @@ fn an_upgrade_that_is_not_written_removes_only_what_it_kept() {
     m.set("catalog.snap.v6-8", b"earlier".to_vec());
     m.set("catalog.log.v6-8", b"earlier".to_vec());
     let store = Refusing { files: m.clone(), refuse: |name| name.starts_with("catalog.log.v") };
-    let (_, _, r) = Journal::open(Box::new(store)).unwrap();
-    assert_eq!((r.upgraded_from, r.kept.len()), (None, 0));
+    let e = Journal::open(Box::new(store)).err().expect("refused");
+    assert!(matches!(&e, CatalogError::Io(why) if why.contains("can't be kept")), "{e}");
     assert_eq!((m.get("catalog.snap.v6-8"), m.get("catalog.log.v6-8")), (Some(b"earlier".to_vec()), Some(b"earlier".to_vec())));
     assert_eq!((m.get(SNAPSHOT), m.get(LOG)), (Some(snap), Some(log)));
     assert_eq!(m.files.lock().unwrap().keys().collect::<Vec<_>>(), [LOG, "catalog.log.v6-8", SNAPSHOT, "catalog.snap.v6-8"], "nothing half kept");
@@ -1173,8 +1070,8 @@ fn a_kept_file_that_landed_despite_an_error_is_removed() {
         }
     }
     let (m, snap, log) = v6_library();
-    let (_, c, r) = Journal::open(Box::new(Dropped(m.clone()))).unwrap();
-    assert_eq!((c.photos().count(), r.upgraded_from, r.kept.len()), (3, None, 0));
+    let e = Journal::open(Box::new(Dropped(m.clone()))).err().expect("refused");
+    assert!(matches!(&e, CatalogError::Io(why) if why.contains("can't be kept")), "{e}");
     assert_eq!((m.get(SNAPSHOT), m.get(LOG)), (Some(snap), Some(log)));
     assert_eq!(m.files.lock().unwrap().keys().collect::<Vec<_>>(), [LOG, SNAPSHOT], "nothing left of the kept set");
 }
