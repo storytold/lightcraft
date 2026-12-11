@@ -22,12 +22,17 @@ fn crop_checkbox(ui: &mut egui::Ui, id: &str, label: &str, value: &mut bool) -> 
 /// `crop.straighten` to `angle`. With `from`, the crop a drag began with, every step of the drag is
 /// measured against it rather than against the previous step's shrunken crop (issue #1794).
 fn straighten(app: &mut LightcraftApp, angle: f64, from: Option<lightcraft_geom::CropGeometry>) -> Result<serde_json::Value, String> {
-    match from {
+    let r = match from {
         Some(c) => {
             app.run("crop.straighten", json!({"angle": angle, "from": {"rect": [c.rect.x0, c.rect.y0, c.rect.x1, c.rect.y1], "angle": c.angle}}))
         }
         None => app.run("crop.straighten", json!({"angle": angle})),
+    };
+    // a turn the crop cannot make (it would shrink below the smallest crop) is refused: say so
+    if let Err(e) = &r {
+        app.ui.status.clone_from(e);
     }
+    r
 }
 
 /// The aspect presets of the Crop panel: (menu label, `crop.aspect` value).

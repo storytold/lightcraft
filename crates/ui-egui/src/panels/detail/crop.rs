@@ -348,10 +348,14 @@ impl CropView<'_> {
                 let shown = (ang * 100.0).round() / 100.0;
                 // `start_rect` is the drawn crop, not the last step's shrunken one: without it a
                 // centred crop comes back as the whole photo (issue #1794).
-                let _ = self.app.run(
+                // a turn the crop cannot make (it would shrink below the smallest crop) is refused:
+                // the crop stays at the last angle it could turn to, and the status says why
+                if let Err(e) = self.app.run(
                     "crop.straighten",
                     json!({"angle": shown, "from": {"rect": [start_rect.x0, start_rect.y0, start_rect.x1, start_rect.y1], "angle": start_angle}}),
-                );
+                ) {
+                    self.app.ui.status = e;
+                }
                 Some(shown)
             }
             _ => None,

@@ -1066,7 +1066,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Straighten",
             [],
             None,
-            "{angle: degrees -45..45, from?: {rect: [x0,y0,x1,y1] normalized in the straightened frame, angle: degrees}} — keeps the crop if it still fits, else shrinks it about its centre (the largest crop of its aspect stays the largest). `from` is the crop a drag began with, measured instead of the current one; a malformed `from` is an error, a `from.rect` below the smallest crop is not used (the crop as it stands is turned instead)",
+            "{angle: degrees -45..45, from?: {rect: [x0,y0,x1,y1] normalized in the straightened frame, angle: degrees}} — keeps the crop if it still fits, else shrinks it about its centre (the largest crop of its aspect stays the largest). `from` is the crop a drag began with, measured instead of the current one; a malformed `from` is an error, a `from.rect` below the smallest crop is not used (the crop as it stands is turned instead); a turn that would fit a crop of at least the smallest size to less than it is an error",
             has_active,
             |s, p| {
                 let id = active(s, "crop.straighten")?;
@@ -1083,12 +1083,27 @@ pub fn specs() -> Vec<CommandSpec> {
                 // not used. The drag then turns the crop as it stands, as without `from`: nothing is
                 // grown (which would change its aspect) and no step refuses or persists a sliver
                 let min_side = MIN_CROP_FRACTION * w.min(h) * (1.0 - 1e-9);
-                let from = from.filter(|c| c.rect.width() * w >= min_side && c.rect.height() * h >= min_side);
+                let above_min = |g: CropGeometry| g.rect.width() * w >= min_side && g.rect.height() * h >= min_side;
+                let from = from.filter(|c| above_min(*c));
                 edit(s, "crop.straighten", "Straighten", |d| {
-                    d.crop.geometry = match from {
+                    let fitted = match from {
                         Some(c) => d.crop.geometry.with_angle_from(c.rect, c.angle, angle, w, h),
                         None => d.crop.geometry.with_angle(angle, w, h),
                     };
+                    // fitting a turned crop inside the photo shrinks it: a crop that is at least the
+                    // smallest the tool can draw does not leave this call below it. Such a turn is
+                    // refused, and says so, rather than persisting a sliver. A crop that began under
+                    // the minimum (an import or `develop.merge` can store one) is turned as it is
+                    if above_min(from.unwrap_or(d.crop.geometry)) && !above_min(fitted) {
+                        return Err(bad(
+                            "crop.straighten",
+                            format!(
+                                "the crop cannot turn to {angle}° and stay inside the photo above the smallest crop ({} % of the shorter side)",
+                                MIN_CROP_FRACTION * 100.0
+                            ),
+                        ));
+                    }
+                    d.crop.geometry = fitted;
                     Ok(())
                 })
             }
