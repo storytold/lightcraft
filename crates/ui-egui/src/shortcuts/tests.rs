@@ -866,6 +866,61 @@ mod issue1771 {
     }
 }
 
+/// Detail with the Crop panel open (the only view that shows it as a tool: `tool_panel`) and Auto Advance on, photo 1
+/// active and photo 2 selected too.
+fn detail_with_crop_open() -> crate::headless::Headless {
+    let mut h = library();
+    h.app.session.execute("library.select", &json!({"ids": [1, 2], "active": 1})).unwrap();
+    h.app.ui.view = crate::state::ViewMode::Detail;
+    h.app.ui.right = crate::state::RightPanel::Crop;
+    h.app.ui.auto_advance = true;
+    h
+}
+
+/// With the Crop panel open P and U are still the culling keys: they flag the active photo and Auto Advance moves on
+/// once. (They skipped `cull`, so the plain command ran and the photo stayed.)
+#[test]
+fn pick_and_unflag_with_crop_open_auto_advance_once() {
+    use lightcraft_catalog::{Flag, PhotoId};
+    for (k, start, end) in [("P", "none", Flag::Pick), ("U", "pick", Flag::None)] {
+        let mut h = detail_with_crop_open();
+        h.app.session.execute("photo.flag", &json!({"flag": start})).unwrap();
+        key(&mut h, k, false);
+        assert_eq!(h.app.session.catalog.photo(PhotoId(1)).unwrap().flag, end, "{k}: the active photo");
+        assert_eq!(h.app.session.active(), Some(PhotoId(2)), "{k}: Auto Advance moves on once");
+        assert_eq!(h.app.ui.right, crate::state::RightPanel::Crop, "{k}: Crop stays open");
+    }
+}
+
+/// With Auto Advance off, P and U with the Crop panel open flag the active photo and stay on it.
+#[test]
+fn pick_and_unflag_with_crop_open_without_auto_advance_stay() {
+    use lightcraft_catalog::{Flag, PhotoId};
+    for (k, start, end) in [("P", "none", Flag::Pick), ("U", "pick", Flag::None)] {
+        let mut h = detail_with_crop_open();
+        h.app.ui.auto_advance = false;
+        h.app.session.execute("photo.flag", &json!({"flag": start})).unwrap();
+        key(&mut h, k, false);
+        assert_eq!(h.app.session.catalog.photo(PhotoId(1)).unwrap().flag, end, "{k}: the active photo");
+        assert_eq!(h.app.session.active(), Some(PhotoId(1)), "{k}: no advance");
+        assert_eq!(h.app.ui.right, crate::state::RightPanel::Crop, "{k}: Crop stays open");
+    }
+}
+
+/// X with the Crop panel open stays Swap Crop Aspect (#1866): it never rejects, and being no culling key it never
+/// advances either.
+#[test]
+fn reject_key_with_crop_open_is_not_a_culling_key() {
+    use lightcraft_catalog::{Flag, PhotoId};
+    let mut h = detail_with_crop_open();
+    let active = h.app.session.active();
+    key(&mut h, "X", false);
+    for id in [1, 2] {
+        assert_eq!(h.app.session.catalog.photo(PhotoId(id)).unwrap().flag, Flag::None, "photo {id} stays unflagged");
+    }
+    assert_eq!(h.app.session.active(), active, "no Auto Advance");
+}
+
 /// Space in the library grid opens the active photo in Detail, as in Lightroom Classic (issue #4417).
 mod issue4417 {
     use super::*;
