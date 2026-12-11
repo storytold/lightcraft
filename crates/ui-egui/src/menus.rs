@@ -80,6 +80,12 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
         "app.clearRecentLibraries" => !app.ui.settings.recent_libraries.is_empty(),
         "compare.swap" | "compare.makeSelect" | "compare.set" => app.ui.view == ViewMode::Compare,
         "slideshow.togglePause" | "slideshow.next" | "slideshow.previous" | "slideshow.end" => app.ui.slideshow.is_some(),
+        "dialog.mergeHdrBatch" => {
+            let ids = app.session.selected();
+            app.merge.final_task.is_none()
+                && (!cfg!(target_arch = "wasm32") || app.session.media.file_bytes.is_some())
+                && (ids.len() >= 2 || ids.first().is_some_and(|id| app.session.catalog.stack_of(*id).is_some()))
+        }
         s if s.starts_with("dialog.merge") || (s.starts_with("merge.") && s.ends_with("Last")) => {
             app.session.selected().len() >= 2 && app.merge.final_task.is_none()
         }

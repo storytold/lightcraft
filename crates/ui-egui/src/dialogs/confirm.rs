@@ -235,6 +235,13 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             app.run("app.export", p)
         }
         Dialog::Merge { opts } => crate::merge::start_final(app, opts),
+        Dialog::MergeHdrBatch { ids, sets, library, .. } => {
+            if *library != app.session.library_generation() {
+                return Err(crate::i18n::tr("Another library was opened. Review the bracket sets again.").to_string());
+            }
+            let sets: Vec<_> = sets.iter().filter(|set| set.included).map(|set| &set.photos).collect();
+            app.run("merge.hdrBatch", json!({"ids": ids, "sets": sets}))
+        }
         Dialog::Import { opts } => crate::import::start(app, opts),
         Dialog::ConfirmDelete { .. } => app.run("photo.delete", json!({})),
         Dialog::EmptyRecentlyDeleted { ids, library, .. } => {

@@ -273,6 +273,13 @@ pub enum Dialog {
     Merge {
         opts: crate::merge::MergeDialog,
     },
+    /// Review the detected HDR sets for a snapshot of the selection.
+    MergeHdrBatch {
+        ids: Vec<lightcraft_catalog::PhotoId>,
+        sets: Vec<crate::merge::ReviewedBracket>,
+        unmatched: usize,
+        library: u64,
+    },
     /// Settings (preferences): `tab` = general | import | performance | interface.
     Settings {
         tab: String,

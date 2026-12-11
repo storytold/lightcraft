@@ -11,17 +11,23 @@ All algorithms are our own implementations from published papers (cited in the m
   the merge at ≤ 1024 px and re-runs the preview when an option changes (the outdated preview stops at its next photo, and the new one starts once it has, so a slider drag runs one preview at a time); as in Lightroom, a click on the preview
   zooms in on that point (drag to pan, click again to fit), and it stays there while options change; *Merge* runs the full merge
   in the background (a row in the activity stack shows its progress, with ✕ to stop it). The result is written next to the first photo as
-  `<name>-HDR.dng`, `-Pano.dng` or `-HDR-Pano.dng`, imported and selected. *Photo Merge ▸ HDR for Each Bracket Set*
-  merges many brackets in one go with the last HDR options: one HDR per stack among the selected photos, then per
+  `<name>-HDR.dng`, `-Pano.dng` or `-HDR-Pano.dng`, imported and selected. *Photo Merge ▸ HDR for Each Bracket Set…*
+  shows the source frames in each proposed set and counts selected photos outside any set. Uncheck any set you want to
+  skip, then choose *Merge*. The batch uses the last HDR options: one HDR per stack among the selected photos, then per
   bracket (photos taken less than a second apart, after the shutter time, at exposures at least ½ EV apart; a burst at
-  one exposure is skipped), one after the other in the activity stack.
+  one exposure is skipped), one after the other in the activity stack. To change which photos belong together, close the
+  review, organize them using *Photo ▸ Stack*, and review again.
 - **Commands** (CLI, MCP, control channel):
   - `merge.hdr {ids?, align=true, deghost=none|low|medium|high, autoSettings=true, stack=false, preview=false, showOverlay=false, previewPath?}`
   - `merge.panorama {ids?, projection=auto|spherical|cylindrical|perspective, boundaryWarp=0..100, autoCrop=false, fillEdges=false, autoSettings=true, maxMegapixels (default: the photos' own resolution), preview, previewPath?}`
   - `merge.hdrPanorama {ids?, bracket=0 (from EXIF), …both sets of options}`
-  - `merge.hdrBatch {ids?, align, deghost, autoSettings, stack}` → `{merged: [{id, path, …}], failed: [{photos, error}]}`
+  - `merge.hdrBatchPlan {ids?}` → `{sets: [[{id, name, path}]], unmatched: [{id, name, path}]}` without merging.
+  - `merge.hdrBatch {ids?, sets?, align, deghost, autoSettings, stack}` → `{merged: [{id, path, …}], failed: [{photos, error}]}`.
+    To merge chosen sets only, pass the original `ids` and each chosen set's list of photo IDs in the reported order.
+    The command refuses a selection if any chosen set no longer matches the current plan.
 - **CLI:** `lightcraft-cli merge hdr|panorama|hdr-panorama|hdr-batch [options] FILES…` (`hdr-batch` finds the brackets
-  among the files, e.g. a whole folder);
+  among the files, e.g. a whole folder). Use `merge hdr-batch --list-sets FILES…` to review the sets without writing
+  any merged files, and `merge hdr FILES…` to merge the files of a single reviewed set.
   `lightcraft-cli synth-merge hdr|panorama -o DIR` writes synthetic inputs (procedural scene).
 
 ## Panorama inclusion diagnostics
