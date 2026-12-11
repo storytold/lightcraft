@@ -1793,6 +1793,69 @@ fn convert_to_dng_is_verified_and_atomic() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Issue #5392: a photo moved onto a DNG by Convert to DNG, or imported with Copy as DNG, records the DNG's size, so
+/// Scan Folder for Changes doesn't list it as changed on disk (it compared the DNG's length with the raw's).
+#[test]
+fn a_photo_converted_to_dng_is_not_reported_as_changed_on_disk() {
+    let changed = |s: &mut Session, dir: &Path| -> Vec<String> {
+        let r = s.execute("folder.scanChanges", &json!({"path": dir.to_string_lossy()})).unwrap();
+        r["changed"].as_array().unwrap().iter().map(|c| c["path"].as_str().unwrap_or_default().to_string()).collect()
+    };
+    // synthetic raws (stored as DNG), probed and catalogued as NEFs so Convert to DNG and Copy as DNG take them
+    let nef_session = || {
+        let mut s = Session::new().with_fs();
+        let real = s.media.file_probe.clone().unwrap();
+        s.media.file_probe = Some(std::sync::Arc::new(move |path: &str| {
+            let mut info = real(path)?;
+            if info.kind == lightcraft_catalog::MediaKind::Raw && !path.to_ascii_lowercase().ends_with(".dng") {
+                info.format = "NEF".into();
+            }
+            Ok(info)
+        }));
+        s
+    };
+    // Convert to DNG
+    let dir = temp_dir("todng-size");
+    let raw = dir.join("shot.nef");
+    std::fs::write(&raw, synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = nef_session();
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    assert_eq!(s.catalog.photo(id).unwrap().format, "NEF");
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let r = s.execute("photo.convertToDng", &json!({})).unwrap();
+    let out = r["converted"][0]["path"].as_str().unwrap().to_string();
+    assert_ne!(std::fs::metadata(&out).unwrap().len(), std::fs::metadata(&raw).unwrap().len(), "the DNG is another size than the raw");
+    assert_eq!(changed(&mut s, &dir), Vec::<String>::new(), "after Convert to DNG");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().file_size, std::fs::metadata(&raw).unwrap().len(), "undo gives the raw's size back");
+    assert_eq!(changed(&mut s, &dir), Vec::<String>::new(), "after undo");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Copy as DNG at import
+    let dir = temp_dir("copy-dng-size");
+    let card = dir.join("card");
+    std::fs::create_dir_all(&card).unwrap();
+    std::fs::write(card.join("DSC_1.nef"), synthetic_dng_with(None, Default::default())).unwrap();
+    let dest = dir.join("dest");
+    let mut s = nef_session();
+    let r = s
+        .execute(
+            "library.import",
+            &json!({"paths": [card.to_string_lossy()], "mode": "copy", "destination": dest.to_string_lossy(), "organize": "flat", "dng": true}),
+        )
+        .unwrap();
+    let id = PhotoId(r["imported"][0].as_u64().unwrap());
+    assert_eq!(s.catalog.photo(id).unwrap().file_name, "DSC_1.dng", "{r}");
+    assert_ne!(
+        std::fs::metadata(dest.join("DSC_1.dng")).unwrap().len(),
+        std::fs::metadata(card.join("DSC_1.nef")).unwrap().len(),
+        "the DNG is another size than the raw"
+    );
+    assert_eq!(changed(&mut s, &dest), Vec::<String>::new(), "after Copy as DNG");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Edit in External Editor (engine half): a 16-bit TIFF `-Edit` copy with the edits, next to
 /// the original, added and stacked on top of it; a second one doesn't overwrite the first.
 #[test]
@@ -2263,7 +2326,15 @@ fn dng_export_compression_choices() {
             out = b.to_vec();
             Ok(())
         };
-        crate::export::export_batch(&mut s, &[id], &o, &crate::export::Destination { dir: "x".into(), exact: None }, &mut write, &|_| false).unwrap();
+        crate::export::export_batch(
+            &mut s,
+            &[id],
+            &o,
+            &crate::export::Destination { dir: "x".into(), exact: None },
+            &mut write,
+            crate::export::Disk::with_exists(&|_| false),
+        )
+        .unwrap();
         let raw = lightcraft_raw::decode(&out).unwrap_or_else(|e| panic!("{c}: {e}"));
         assert!(raw.width > 1000, "{c}");
         sizes.push((c, out.len()));
@@ -2306,7 +2377,15 @@ fn dngs_of_raws_without_colour_matrices_carry_the_colour_they_open_with() {
             exported = b.to_vec();
             Ok(())
         };
-        crate::export::export_batch(&mut s, &[id], &o, &crate::export::Destination { dir: "x".into(), exact: None }, &mut write, &|_| false).unwrap();
+        crate::export::export_batch(
+            &mut s,
+            &[id],
+            &o,
+            &crate::export::Destination { dir: "x".into(), exact: None },
+            &mut write,
+            crate::export::Disk::with_exists(&|_| false),
+        )
+        .unwrap();
         let converted = crate::cmd::convert::write_dng_with(None, &path.to_string_lossy(), String::new()).unwrap();
         for (how, dng) in [("export", exported), ("convert", std::fs::read(&converted).unwrap())] {
             let back = lightcraft_raw::decode(&dng).unwrap();
