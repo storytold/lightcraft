@@ -319,8 +319,6 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // below what else lives in the canvas' top-left corner: the filter pill, the info overlay
     let pill_inset = if !fullscreen && filter_pill_shown(app) { FILTER_PILL_INSET + FILTER_PILL_HEIGHT } else { 0.0 };
     let badge_top_inset = pill_inset.max(info_overlay_extent(app, &p, &photo));
-    // what the Before pane of Side by Side or Top/Bottom drew
-    let mut before_pane_shown = None;
     if split {
         // each view stays in its pane: zoomed in, a photo reaches past it (and would cover the
         // other view's margins with its whole-frame render, magnified and blurred)
@@ -329,7 +327,6 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         // render's failure, or that it is rendering), as the loupe does without Before
         let before_shown = draw(Slot::Before, br, areas[0]);
         none_message(app, &p, &t, areas[0], id, Slot::Before, before_shown);
-        before_pane_shown = Some(before_shown);
         shown = draw(Slot::Main, img_rect, main_area);
         split_labels(&p, &t, [(br, areas[0]), (img_rect, main_area)]);
     } else if show_before {
@@ -396,14 +393,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let rendering = ui.ctx().data_mut(|d| rendering_overdue(d.get_temp_mut_or(egui::Id::unique("loupe-rendering"), None), keys, coming, now));
     // the render failed while a stand-in is up: what is on screen is all there will be (also while
     // a library change retries it)
-    // (Before alone shows the Before view's draw result; two panes, the After pane's)
-    let failed = failed_render(app, id, (if show_before && !split { Slot::Before } else { Slot::Main }, shown), !rendering);
+    let failed = failed_render(app, id, !rendering && (!show_before || split), shown);
     if rendering || failed.is_some() || crate::thumb::offline_original(app, &photo).is_some() {
         let over = if crop_tool { canvas } else { img_rect.intersect(if split { main_area } else { canvas }) };
         let over = if over.is_positive() { over } else { canvas };
         status_pill(ui, app, &photo, [canvas, over], nav, failed);
     }
-    before_pane_failed(ui, app, &photo, [canvas, before_img, areas[0]], nav, before_pane_shown.filter(|_| !rendering));
     if !fullscreen {
         photo.preview_only.as_deref().inspect(|why| preview_only_pill(ui, canvas, why));
     }
@@ -678,29 +673,10 @@ fn none_message(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, canvas: Rect
 
 /// The render failed while a stand-in is up: what is on screen is all there will be (also while a
 /// library change retries it).
-/// `slot` is the view whose draw result `shown` is: the After (`Slot::Main`) or the Before.
-fn failed_render<'a>(app: &'a LightcraftApp, id: PhotoId, (slot, shown): (Slot, &str), settled: bool) -> Option<&'a str> {
-    (settled && !matches!(shown, "render" | "none" | "hover") && (!app.renderer.is_pending(slot) || app.renderer.retrying(slot)))
-        .then(|| app.renderer.failure_of(slot, id))
+fn failed_render<'a>(app: &'a LightcraftApp, id: PhotoId, settled: bool, shown: &str) -> Option<&'a str> {
+    (settled && !matches!(shown, "render" | "none" | "hover") && (!app.renderer.is_pending(Slot::Main) || app.renderer.retrying(Slot::Main)))
+        .then(|| app.renderer.failure_of(Slot::Main, id))
         .flatten()
-}
-
-/// Side by Side and Top/Bottom: a Before render that failed behind its pane's stand-in says so in that pane, over
-/// the Before photo (`shown` is what the pane drew, `None` without a Before pane or while the loupe says it is
-/// rendering; an empty pane already says why itself).
-fn before_pane_failed(
-    ui: &egui::Ui,
-    app: &LightcraftApp,
-    photo: &lightcraft_catalog::Photo,
-    [canvas, before_img, pane]: [Rect; 3],
-    nav: Option<Rect>,
-    shown: Option<&str>,
-) {
-    if let Some(e) = shown.and_then(|s| failed_render(app, photo.id, (Slot::Before, s), true)) {
-        let over = before_img.intersect(pane);
-        let over = if over.is_positive() { over } else { pane };
-        failed_pill(ui, app, photo, canvas, over, nav, "loupe:beforeRenderFailed", e);
-    }
 }
 
 /// The pill over the photo (the After in two views; in the crop tool's wide margin, under it): the
