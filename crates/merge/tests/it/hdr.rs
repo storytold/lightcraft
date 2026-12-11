@@ -269,3 +269,254 @@ fn deghost_removes_a_bright_frames_ghost_in_a_dark_sky() {
     assert!(worst < 0.02, "the brightest frame's star is left as a ghost (peak {worst})");
     assert!(r.ghost.get(360, 210) > 0.5, "the overlay marks the ghost");
 }
+
+/// A camera's tone curve: lifts and compresses the highlights, darkens the deepest shadows; 1.0 and above is white.
+fn camera_curve(x: f32) -> f32 {
+    (1.18 * x / (x + 0.18)).clamp(0.0, 1.0).powf(1.3)
+}
+
+/// Photograph `t` at exposure `k` as a camera writing an 8-bit sRGB JPEG would: the tone curve `tone`, then the sRGB
+/// encoding in 256 levels; decoded back as the codecs do (the sRGB curve undone, the tone curve not).
+fn shoot_display(t: &Rgb32f, k: f32, tone: fn(f32) -> f32) -> Frame {
+    use lightcraft_color::transfer::{linear_to_srgb, srgb_to_linear};
+    let img = Rgb32f::from_fn(W, H, |x, y| t.get(x + M, y + M).map(|v| srgb_to_linear((linear_to_srgb(tone(v * k)) * 255.0).round() / 255.0)));
+    Frame { display_referred: true, ..Frame::from_linear_rec2020(img, Some((k as f64).log2())) }
+}
+
+/// Median log error of a merge against the truth once the merge's overall scale is taken out (a curve recovered from
+/// the bracket alone fixes radiance up to a factor), over the pixels the bracket exposes well somewhere.
+fn scaled_log_error(r: &Rgb32f, t: &Rgb32f) -> f32 {
+    let mut pairs = Vec::new();
+    for y in 0..H {
+        for x in 0..W {
+            let (got, want) = (r.get(x, y), t.get(x + M, y + M));
+            for c in 0..3 {
+                if (0.01..3.5).contains(&want[c]) && got[c] > 0.0 {
+                    pairs.push(got[c].ln() - want[c].ln());
+                }
+            }
+        }
+    }
+    let scale = pct(pairs.clone(), 0.5);
+    pct(pairs.iter().map(|d| (d - scale).abs()).collect(), 0.5)
+}
+
+const NO_ALIGN: HdrOptions = HdrOptions { align: false, deghost: Deghost::None };
+
+/// Gap 29 (#4853): JPEG brackets were merged as if their decoded values were linear light, so the camera's tone curve
+/// stayed in the radiance. The curve recovered from the bracket brings the merge far closer to the scene.
+#[test]
+fn a_jpeg_bracket_is_merged_in_linear_light_once_its_camera_curve_is_recovered() {
+    let t = truth();
+    let bracket = |display_referred: bool| -> Vec<Frame> {
+        [0.25f32, 1.0, 4.0].iter().map(|k| Frame { display_referred, ..shoot_display(&t, *k, camera_curve) }).collect()
+    };
+    let recovered = merge_hdr(bracket(true), &NO_ALIGN, &no_progress).unwrap();
+    let assumed_linear = merge_hdr(bracket(false), &NO_ALIGN, &no_progress).unwrap();
+    assert!(recovered.response.is_some(), "a curve is recovered");
+    assert!(assumed_linear.response.is_none());
+    let (with, without) = (scaled_log_error(&recovered.radiance, &t), scaled_log_error(&assumed_linear.radiance, &t));
+    eprintln!("median scaled log error: {with:.4} with the recovered curve, {without:.4} taken as linear");
+    assert!(with < 0.5 * without, "recovered curve {with}, linear assumption {without}");
+    // the middle level keeps the brightness the linear assumption gave it, so the merge opens about as bright as before
+    // (scaled at the top level instead, this one opened 1.4 EV darker)
+    let median = |r: &Rgb32f| pct(r.data.iter().map(|p| p[1]).collect(), 0.5);
+    let brightness = (median(&recovered.radiance) / median(&assumed_linear.radiance)).log2();
+    eprintln!("median brightness with the curve: {brightness:+.3} EV");
+    assert!(brightness.abs() < 0.5, "the merge opens {brightness:+.2} EV off the linear assumption's brightness");
+}
+
+/// A display-referred bracket that is already linear once its transfer function is undone (an sRGB PNG rendered from
+/// linear light) gets no curve: the fit can't explain it clearly better, and the merge is the one it was.
+#[test]
+fn a_bracket_that_is_already_linear_keeps_the_linear_assumption() {
+    let t = truth();
+    let frames: Vec<Frame> = [0.25f32, 1.0, 4.0].iter().map(|k| shoot_display(&t, *k, |x| x.clamp(0.0, 1.0))).collect();
+    let r = merge_hdr(frames, &NO_ALIGN, &no_progress).unwrap();
+    assert!(r.response.is_none(), "residual ratio {:?}", r.response.as_ref().map(|c| c.residual_ratio));
+}
+
+/// A bracket of flat patches gives thousands of samples that repeat a handful of levels: they don't constrain a curve
+/// over the rest of the range, so none is recovered (a smooth curve through those few levels fits them almost exactly
+/// and would replace the decode of every other level with a guess, CodeRabbit on #4854).
+#[test]
+fn a_bracket_of_a_few_flat_levels_recovers_no_curve() {
+    let patches = Rgb32f::from_fn(W + 2 * M, H + 2 * M, |x, y| match (x * 3 / (W + 2 * M), y * 2 / (H + 2 * M)) {
+        (0, 0) => [0.05; 3],
+        (1, 0) => [0.12; 3],
+        (2, 0) => [0.3; 3],
+        (0, _) => [0.08, 0.06, 0.05],
+        (1, _) => [0.2, 0.18, 0.15],
+        _ => [0.5, 0.45, 0.4],
+    });
+    let frames: Vec<Frame> = [0.25f32, 1.0, 4.0].iter().map(|k| shoot_display(&patches, *k, camera_curve)).collect();
+    let r = merge_hdr(frames, &NO_ALIGN, &no_progress).unwrap();
+    assert!(r.response.is_none(), "residual ratio {:?}", r.response.as_ref().map(|c| c.residual_ratio));
+}
+
+/// Undoing a recovered curve is a full-resolution pass per frame, so a cancel there is seen before the ratio pass and
+/// the deghost stage rather than after every frame is done (vangel76 on #4854).
+#[test]
+fn a_cancel_while_a_jpeg_bracket_is_linearised_stops_before_the_ratio_pass() {
+    let t = truth();
+    let frames: Vec<Frame> = [0.25f32, 1.0, 4.0].iter().map(|k| shoot_display(&t, *k, camera_curve)).collect();
+    let calls = std::sync::Mutex::new(Vec::<f32>::new());
+    // cancel at the first check after the one that opens the stage (0.45)
+    let progress = |f: f32, _: &str| {
+        let Ok(mut c) = calls.lock() else { return false };
+        let opened = c.iter().any(|&g| g >= 0.45);
+        c.push(f);
+        !(opened && f >= 0.45)
+    };
+    let r = merge_hdr(frames, &NO_ALIGN, &progress);
+    assert!(matches!(r, Err(lightcraft_merge::MergeError::Cancelled)), "the merge stops");
+    let last = calls.lock().map(|c| c.last().copied()).ok().flatten();
+    assert!(last.is_some_and(|f| f < 0.55), "cancel seen at {last:?}, before the deghost stage (0.55)");
+}
+
+/// An HDR AVIF (PQ or HLG) is integer-coded like a JPEG, but its decode is linear light with highlights above 1.0. It is
+/// not taken for a display encoding, so its bracket keeps the linear path and its highlights instead of having them
+/// clipped to the top level of a recovered curve (wanikhawar on #4854).
+#[test]
+fn an_hdr_avif_is_not_taken_for_a_display_encoding() {
+    let (w, h) = (32u32, 32u32);
+    let ramp: Vec<f32> = (0..w * h).flat_map(|i| [(i % w) as f32 / 8.0; 3]).collect();
+    for transfer in [lightcraft_codecs::HdrTransfer::Pq, lightcraft_codecs::HdrTransfer::Hlg] {
+        let hdr = lightcraft_codecs::encode_avif_hdr(w, h, &ramp, 95, 10, &Default::default(), transfer).unwrap();
+        let f = lightcraft_merge::load_frame(&hdr, None, false).unwrap();
+        assert!(f.image.data.iter().any(|p| p[0] > 1.0), "the {transfer:?} decode keeps its highlights");
+        assert!(!f.display_referred, "{transfer:?} is not a display encoding");
+    }
+    let bytes: Vec<u8> = (0..w * h).flat_map(|i| [(i % w * 8) as u8; 3]).collect();
+    let sdr =
+        lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::new(w, h, 3, lightcraft_codecs::Samples::U8(&bytes)), &Default::default())
+            .unwrap();
+    assert!(lightcraft_merge::load_frame(&sdr, None, false).unwrap().display_referred, "an 8-bit PNG is");
+}
+
+/// Each channel's curve was scaled so that its top level is 1.0, but no sample weighs the top level: it is extrapolated,
+/// and differently for a channel whose samples stop short of it. All channels are scaled at the middle level instead,
+/// so a neutral grey stays neutral (wanikhawar on #4854).
+#[test]
+fn a_neutral_grey_stays_neutral_when_one_channel_never_reaches_the_highlights() {
+    // left: a neutral ramp that stays below the highlights in every frame; right: an orange whose red and green reach
+    // them in the brighter frames while its blue stays dark
+    let (tw, th) = (W + 2 * M, H + 2 * M);
+    let scene = Rgb32f::from_fn(tw, th, |x, y| {
+        let t = y as f32 / th as f32;
+        if x < tw / 2 { [0.002 + 0.054 * t; 3] } else { [0.02 + 1.2 * t, 0.01 + 0.5 * t, 0.003] }
+    });
+    let bracket = |display_referred: bool| -> Vec<Frame> {
+        [0.25f32, 1.0, 4.0].iter().map(|k| Frame { display_referred, ..shoot_display(&scene, *k, camera_curve) }).collect()
+    };
+    let r = merge_hdr(bracket(true), &NO_ALIGN, &no_progress).unwrap();
+    assert!(r.response.is_some(), "a curve is recovered");
+    let cast: Vec<f32> = (0..H)
+        .flat_map(|y| (8..W / 2 - M - 8).map(move |x| (x, y)))
+        .map(|(x, y)| r.radiance.get(x, y))
+        .filter(|p| p[2] > 0.0)
+        .map(|p| (p[0] / p[2]).ln().abs())
+        .collect();
+    let cast = pct(cast, 0.5);
+    assert!(cast < 0.02, "a neutral grey comes out with a cast of {cast} (ln red/blue)");
+}
+
+/// [`shoot_display`] with JPEG-like noise: `sigma` levels of Gaussian noise on the 8-bit code values.
+fn shoot_noisy(t: &Rgb32f, k: f32, sigma: f32, seed: u64) -> Frame {
+    use lightcraft_color::transfer::{linear_to_srgb, srgb_to_linear};
+    let mut rng = Rng(seed * 0x9e37_79b9 + 11);
+    let mut img = t.clone();
+    for p in img.data.iter_mut() {
+        for v in p.iter_mut() {
+            *v = srgb_to_linear(((linear_to_srgb(camera_curve(*v * k)) * 255.0 + sigma * rng.gauss()).round().clamp(0.0, 255.0)) / 255.0);
+        }
+    }
+    Frame { display_referred: true, ..Frame::from_linear_rec2020(img, Some((k as f64).log2())) }
+}
+
+/// The merge dialog's preview runs on frames of at most 1,024 px, the final merge at full size. The curve is fitted on
+/// frames box-filtered to the same size in both, so JPEG noise can't pass the tests at one size and fail them at the
+/// other, leaving the written DNG tone-curved while the preview showed it linearised (wanikhawar on #4854).
+#[test]
+fn a_noisy_bracket_gets_the_same_curve_at_preview_size_and_at_full_size() {
+    use lightcraft_merge::response::{FIT_EDGE, recover};
+    use lightcraft_raster::resample::{Filter, fit};
+    let scene = lightcraft_scenes::demo_library().into_iter().find(|s| s.kind == lightcraft_scenes::Kind::OceanSunset).unwrap();
+    let img = scene.render(2 * FIT_EDGE, 4 * FIT_EDGE / 3);
+    let mut l: Vec<f32> = img.data.iter().map(|p| p[1]).collect();
+    l.sort_by(|a, b| a.total_cmp(b));
+    let s = 0.18 / l[l.len() / 2].max(1e-6);
+    let t = img.map(|p| p.map(|v| v * s));
+    let ks = [0.25f32, 1.0, 4.0];
+    let full: Vec<Frame> = ks.iter().zip(1..).map(|(k, seed)| shoot_noisy(&t, *k, 3.0, seed)).collect();
+    let preview: Vec<Frame> = full.iter().map(|f| Frame { image: fit(&f.image, FIT_EDGE, FIT_EDGE, Filter::Box), ..f.clone() }).collect();
+    let ln_dt: Vec<f64> = ks.iter().map(|k| f64::from(*k).ln()).collect();
+    let valid = vec![None; ks.len()];
+    let (at_full, at_preview) = (recover(&full, &valid, &ln_dt), recover(&preview, &valid, &ln_dt));
+    let (a, b) = (at_full.expect("a curve at full size"), at_preview.expect("a curve at preview size"));
+    let worst = (0..3).flat_map(|c| (32..224).map(move |z| (c, z))).map(|(c, z)| (a.levels[c][z] / b.levels[c][z]).ln().abs()).fold(0.0f32, f32::max);
+    assert!(worst < 0.05, "the two curves differ by up to {worst} (ln)");
+}
+
+/// An HDR panorama's brackets get one curve fitted from all of them. On its own, a position of flat patches (sky) gives
+/// none while its neighbours are linearised, which shows as seams; together they share one (wanikhawar on #4854).
+#[test]
+fn an_hdr_panoramas_brackets_share_one_curve() {
+    let t = truth();
+    let patches = Rgb32f::from_fn(W + 2 * M, H + 2 * M, |x, y| match (x * 3 / (W + 2 * M), y * 2 / (H + 2 * M)) {
+        (0, 0) => [0.05; 3],
+        (1, 0) => [0.12; 3],
+        (2, 0) => [0.3; 3],
+        (0, _) => [0.08, 0.06, 0.05],
+        (1, _) => [0.2, 0.18, 0.15],
+        _ => [0.5, 0.45, 0.4],
+    });
+    let bracket = |scene: &Rgb32f| -> Vec<Frame> { [0.25f32, 1.0, 4.0].iter().map(|k| shoot_display(scene, *k, camera_curve)).collect() };
+    let alone = merge_hdr(bracket(&patches), &NO_ALIGN, &no_progress).unwrap();
+    assert!(alone.response.is_none(), "on its own, the flat position gets no curve");
+    assert_eq!(alone.linear, Some(lightcraft_merge::response::Linear::TooFewLevels), "and says why");
+    let r = lightcraft_merge::merge_hdr_brackets(vec![bracket(&t), bracket(&patches)], &NO_ALIGN, &no_progress).unwrap();
+    let curves: Vec<_> = r.iter().map(|r| r.response.clone()).collect();
+    assert!(curves[0].is_some(), "the panorama gets a curve");
+    assert_eq!(curves[0], curves[1], "every position the same one");
+}
+
+/// EXIF exposure times are nominal (1/60 s for 1/64 s, a rounded auto ISO). The fit takes them as they are, so their
+/// errors could pass for curve shape and also inflate the linear assumption's residual, making the gain test easier to
+/// pass. With errors of a sixth of a stop, a curved bracket still gets its curve and a linear one still gets none
+/// (wanikhawar on #4854).
+#[test]
+fn rounded_exif_exposures_still_recover_a_curve_only_where_there_is_one() {
+    let t = truth();
+    // the frames' true exposures; EXIF says otherwise by up to a sixth of a stop
+    let shots = [(0.25f32, 0.16), (1.0, -0.1), (4.0, 0.12)];
+    let bracket = |tone: fn(f32) -> f32| -> Vec<Frame> {
+        shots.iter().map(|(k, off)| Frame { exposure: Some((*k as f64).log2() + off), ..shoot_display(&t, *k, tone) }).collect()
+    };
+    let curved = merge_hdr(bracket(camera_curve), &NO_ALIGN, &no_progress).unwrap();
+    assert!(curved.response.is_some(), "the camera curve is still recovered");
+    let linear = merge_hdr(bracket(|x| x.clamp(0.0, 1.0)), &NO_ALIGN, &no_progress).unwrap();
+    assert!(linear.response.is_none(), "a linear bracket still gets none: residual ratio {:?}", linear.response.map(|c| c.residual_ratio));
+    let assumed_linear =
+        merge_hdr(bracket(camera_curve).into_iter().map(|f| Frame { display_referred: false, ..f }).collect(), &NO_ALIGN, &no_progress).unwrap();
+    let (with, without) = (scaled_log_error(&curved.radiance, &t), scaled_log_error(&assumed_linear.radiance, &t));
+    assert!(with < 0.5 * without, "recovered curve {with}, linear assumption {without}");
+}
+
+/// Undoing a recovered curve goes through a table per channel rather than the sRGB encoding of every value of every
+/// frame (wanikhawar on #4854). The table gives the curve's own values, near black and at the clip as in between.
+#[test]
+fn a_frame_linearised_through_the_table_gets_the_curves_values() {
+    let t = truth();
+    let frames: Vec<Frame> = [0.25f32, 1.0, 4.0].iter().map(|k| shoot_display(&t, *k, camera_curve)).collect();
+    let curve = merge_hdr(frames, &NO_ALIGN, &no_progress).unwrap().response.expect("a curve is recovered");
+    let ramp: Vec<f32> = (0..=4000).map(|i| (i as f32 / 4000.0).powi(3) * 1.1).collect();
+    let mut f = Frame::from_linear_rec2020(Rgb32f::from_fn(ramp.len(), 1, |x, _| [ramp[x]; 3]), None);
+    curve.linearise(&mut f);
+    for (x, v) in ramp.iter().enumerate() {
+        for c in 0..3 {
+            let (got, want) = (f.image.get(x, 0)[c], curve.apply(c, *v));
+            assert!((got - want).abs() <= 2e-3 * want + 2e-5, "channel {c} at {v}: {got} through the table, {want} exact");
+        }
+    }
+}

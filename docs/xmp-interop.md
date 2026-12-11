@@ -9,15 +9,15 @@ other tools), and let LightCraft pick up edits made elsewhere.
 | | |
 |---|---|
 | Name | `<stem>.xmp` by default (`IMG_0001.CR3` → `IMG_0001.xmp`); `<file>.xmp` (`IMG_0001.CR3.xmp`) with `naming: "full"`. Reading accepts either (preferred first) and `.XMP`. With stem naming, files sharing a stem don't share a sidecar: see *Shared names* below. |
-| Write | `photo.saveMetadataToFile {ids?}` (Photo ▸ Save Metadata to File, ⌘S), or automatically after every change with `library.xmpPreferences {autoWrite: true}` (File ▸ Automatically Write Changes into XMP). Slider drags are written once, when the drag ends; undo/redo rewrite the sidecar. An existing sidecar is **merged into, never replaced** (see *Saving into an existing sidecar*). Written atomically (temp file, fsync, rename). The result lists `written`, `merged` and `backups`. |
+| Write | `photo.saveMetadataToFile {ids?}` (Photo ▸ Metadata ▸ Save Metadata to File, ⌘S), or automatically after every change with `library.xmpPreferences {autoWrite: true}` (File ▸ Automatically Write Changes into XMP). Slider drags are written once, when the drag ends; undo/redo rewrite the sidecar. An existing sidecar is **merged into, never replaced** (see *Saving into an existing sidecar*). Written atomically (temp file, fsync, rename). The result lists `written`, `merged` and `backups`. |
 | Read | On import (`library.import`, the report counts `sidecars`), and `photo.readMetadataFromFile {ids?}` (one undo step). Manual rereading uses embedded XMP in raw/DNG and JPEG files when no sidecar exists. A discovered sidecar that cannot be read or parsed is reported in `failed`, without applying embedded values. `photo.readMetadataFromFile` never writes the sidecar, even with auto-write on: writing back what it has just read would add `lc:settings`, which later reads prefer over another app's `crs:` edits (issue #934). A file arriving in an import is ranked as if it were catalogued already: it reads its own `<file>.xmp` when another file of its stem (a raw first) owns the shared stem sidecar (issue #1905). |
-| Preferences | `library.xmpPreferences {autoWrite?, naming?: stem\|full}`, stored in the library's `prefs.json`. |
+| Preferences | `library.xmpPreferences {autoWrite?, naming?: stem\|full, regionFrame?: detect\|stored}`, stored in the library's `prefs.json` (an older file without `regionFrame`, or one whose `regionFrame` isn't one of these, reads as `detect`; the other preferences still load). Every value given is checked first: an unknown value or a wrong type anywhere refuses the whole call, and nothing is changed. `regionFrame` is only about reading face regions: see *Orientation* under Face regions. |
 
 What we write (standard namespaces, so other tools can read the metadata):
 
 | Field | XMP property |
 |---|---|
-| Rating 0–5 | `xmp:Rating` |
+| Rating 0–5 | `xmp:Rating` (`-1` for a reject with no stars, the XMP convention other apps read) |
 | Colour label | `xmp:Label` (`Red`, `Yellow`, `Green`, `Blue`, `Purple`) |
 | Title / caption / copyright / creator | `dc:title` / `dc:description` / `dc:rights` / `dc:creator` |
 | Copyright status | `xmpRights:Marked` (`True` copyrighted, `False` public domain, absent = unknown) |
@@ -37,7 +37,8 @@ has no valid capture time, the sidecar's `exif:DateTimeOriginal`, else `photosho
 (ISO 8601) is used — on import (it then also files a copied photo in its date folder) and by
 `photo.readMetadataFromFile` (undoable). An incomplete or malformed XMP timestamp is not projected as a capture time,
 remains available in the raw property map, and does not prevent the next valid capture-time property from being used.
-`xmp:Rating="-1"` (the XMP convention for rejected) sets the reject flag. Develop settings come from
+`xmp:Rating="-1"` (the XMP convention for rejected) sets the reject flag, also when the sidecar still holds an `lc:flag`
+LightCraft wrote before another app rejected the photo. Develop settings come from
 `lc:settings` when present (exact); otherwise from the `crs:` fields below (approximate).
 
 When foreign `crs:` settings are only partly transferable, `library.import` includes per-photo `warnings` in its
@@ -112,6 +113,22 @@ An import ranks the files it is adding the same way, before they are catalogued:
 raw of its stem reads its own `<file>.xmp` and takes nothing from the raw's `IMG_0001.xmp`, whether it arrives
 with the raw or after it (issue #1905).
 
+Files share a stem whatever the case of their paths and whichever separator spells them: a Windows library can
+hold `S:\Photos\2025\P6650.DNG` beside `S:/Photos\2025\P6650.JPG` (one from an import, one from a folder
+synchronization), and the two are still a pair, so the JPEG writes `P6650.JPG.xmp` (issue #4466).
+
+Rename Photos, Move to Folder and their undo and redo follow the same ownership. The file that owns the stem sidecar
+takes it along; the other file takes only its own `<file>.xmp` and leaves the stem sidecar where it is, so no copy of
+its sibling's packet appears under its new name, and the file left behind never finds a copy of the owner's packet
+beside it either (issue #4713). Only a file that is the one file of its stem in the library copies a stem sidecar
+that another file on disk (not in the library) still shares, rather than taking it from that file (issue #92).
+A file that owns its stem sidecar, or is the one file of its stem in the library, renamed or moved to a name where
+another library file ranks first for the stem sidecar (by the same order: a raw first, otherwise the first by file
+name, so a TIFF renamed `IMG_0002.tif` beside `IMG_0002.jpg` as much as beside `IMG_0002.CR3`) takes its packet
+under its own `<file>.xmp` name instead, so it neither lands in that file's sidecar nor is left behind when the photo
+is renamed again (copied, not taken, when another file on disk still shares it); undo moves it back to the stem
+sidecar.
+
 ## Face regions (MWG)
 
 LightCraft reads face, pet, focus and barcode regions in the Metadata Working Group's region schema
@@ -126,10 +143,29 @@ write them, from sidecars and from XMP embedded in the file. Named faces become 
   that misses it entirely, or has a non-finite, zero or negative size, is skipped (the rest of the list is kept).
 - **Orientation**: regions are stored on the upright (EXIF-oriented) photo. A `mwg-rs:Rotation` of −π/2, +π/2 or ±π
   (how Lightroom marks a box given in the sensor's frame for Exif orientation 6, 8 or 3) is turned back into the
-  upright frame; MWG can't say "mirrored", so boxes on mirrored photos (orientations 2, 4, 5, 7) are taken as written.
-  Boxes follow LightCraft's own Rotate Left/Right and flips.
+  upright frame; MWG can't say "mirrored", so Lightroom's boxes on mirrored photos (orientations 2, 4, 5, 7) are
+  taken as written. Other applications mark boxes drawn on the photo as stored only by their size: when
+  `mwg-rs:AppliedToDimensions` has the shape of the photo as stored rather than upright (a photo that Exif orientation
+  5–8 turns a quarter turn, and no `mwg-rs:Rotation`), the boxes are turned with the file's own Exif orientation,
+  mirror included, when imported and when read again (#2674). The image's own pixel size decides, not a size the
+  metadata states, and the orientation is found wherever the file keeps its Exif (WebP after the image data, for
+  one). The exception is a raw with a sidecar that has no `mwg-rs:Regions`: its boxes come from the file and the size
+  its Exif states decides, and with no such size they are taken as written. A square photo or size looks the same both
+  ways and is taken as written. Boxes follow LightCraft's own Rotate Left/Right and flips.
+  The `regionFrame` setting (Settings ▸ Import ▸ Face regions in files are drawn on; `library.xmpPreferences`) decides
+  this for boxes without a `mwg-rs:Rotation`. **Detect** (the default) is the shape-based rule above. **Stored** reads
+  such boxes as drawn on the photo as stored, so they are turned by the orientation the photo is shown by for every
+  orientation but the normal one (including a half turn, a mirror, a square photo, and a sidecar without
+  `mwg-rs:AppliedToDimensions`), except that a quarter-turn photo whose `mwg-rs:AppliedToDimensions` has the upright
+  shape is still read as upright. That orientation is the file's own Exif orientation tag (a raw's decoder), never one
+  that only an XMP packet states (the sidecar's, the file's, or the one in the Exif's tag 700); on a Lightroom catalog
+  import it is the catalog's orientation, not the packet's `tiff:Orientation`. When any box in a packet has a
+  `mwg-rs:Rotation` (Lightroom's), none of the packet's boxes is turned by this rule under either setting. It applies
+  when a photo is imported (a Lightroom catalog import too) or its metadata is read from the file
+  (`photo.readMetadataFromFile`, Read Metadata from File, and a sync of a folder), and each of these takes the same
+  orientation; photos already in the library are not changed until then, and nothing is ever written.
 - **Re-reading**: a sidecar that has `mwg-rs:Regions` — even with an empty list — replaces the photo's regions, so
-  regions removed in another application go away here too. A sidecar without `mwg-rs:Regions` (an application that
+  regions removed in another application go away here too. The size the replaced regions were drawn on goes with them, so a replacement that states none is not turned by the earlier packet's. A sidecar without `mwg-rs:Regions` (an application that
   doesn't do regions) leaves the photo's regions as they are.
 
 ## Reading `crs:` develop fields
@@ -137,13 +173,20 @@ write them, from sidecars and from XMP embedded in the file. Named faces become 
 Many raw developers store edits as `crs:` properties (`http://ns.adobe.com/camera-raw-settings/1.0/`) in sidecars, in
 DNG files and in XMP presets. LightCraft reads the common ones and maps them to its own controls. We implemented this
 from the public XMP specification and by observing what each field does; no third-party code or preset files were used.
-Our pipeline renders differently, so **values carry over but the look is approximate**.
+Our pipeline renders differently, so **values carry over but the look is approximate**. One exception: on Apple
+ProRAW from process V17 the Light sliders (Exposure, Contrast, Highlights, Shadows, Whites, Blacks) run Lightroom
+Classic's own tone chain, fitted to its renders of a CC0 iPhone 12 Pro file ([process versions](process-versions.md)),
+so there their values give Lightroom's look closely.
 
 We read these fields; we never write them. Only fields in the packet are applied: the result is a partial settings
 object that gets merged like a preset, so everything else keeps its current or default value. Packets marked
-`crs:AlreadyApplied="True"` are skipped, because those pixels already contain the edit. Only process-version 2012+ field
-names are read (e.g. `Exposure2012`, not the older `Exposure`). `crs:ProcessVersion` itself numbers the other
-application's renderer and is ignored: the photo keeps LightCraft's own process, the latest for a newly imported photo
+`crs:AlreadyApplied="True"` are skipped, because those pixels already contain the edit. Lightroom keeps two sets of
+Light sliders, the process-version 2012+ ones (`Exposure2012` …) and the older ones (`Exposure`, `Contrast`, `FillLight`,
+`HighlightRecovery`, `Shadows`, `Brightness`, `Clarity`), and newer versions store both on every photo; it renders with
+the set of the photo's process version and ignores the other. So do we: under `crs:ProcessVersion` 6.6 and later the
+2012 fields are read, below it the older ones, approximated with today's sliders; a packet without a process version
+(such as a preset) is older when it has no `…2012` fields. Beyond that, `crs:ProcessVersion` numbers the other
+application's renderer and is not mapped: the photo keeps LightCraft's own process, the latest for a newly imported photo
 ([process-versions.md](process-versions.md)).
 
 | `crs:` field(s) | LightCraft control | Notes |
@@ -163,11 +206,12 @@ application's renderer and is ignored: the photo keeps LightCraft's own process,
 | `ParametricShadowSplit`, `ParametricMidtoneSplit`, `ParametricHighlightSplit` | `curve.split_shadows/split_mid/split_highlights` | |
 | `CurveRefineSaturation` | `curve.refine_saturation` | 0..100 (100 = curve saturation unchanged) |
 | `ToneCurvePV2012`, `ToneCurvePV2012Red/Green/Blue` | `curve.master/red/green/blue` | `"x, y"` points in 0..255 → 0..1; a straight 0→255 line = no curve; the red / green / blue curves are read only when `ToneCurvePV2012` and all three channel curves are present (Lightroom Classic ignores them otherwise: a master + red-only packet renders without the red curve) |
+| `ToneCurve` (older process versions) | `curve.master` | as `ToneCurvePV2012`, read only when the packet has no `ToneCurvePV2012`; on a raw, a curve named `Medium Contrast` (`ToneCurveName`) is the older process versions' untouched default, like their Contrast 25, Blacks 5 and Brightness 50, and comes in as no curve (see `Sharpness` for the other older default that isn't an edit), so an unedited raw keeps its import look (a rendered file's default was `Linear`, and a preset's curve is read as named) |
 | `SplitToningShadowHue/Saturation`, `SplitToningHighlightHue/Saturation` | `grading.shadows/highlights.hue/sat` | |
 | `ColorGradeShadowLum`, `ColorGradeHighlightLum` | `grading.shadows/highlights.lum` | |
 | `ColorGradeMidtoneHue/Sat/Lum`, `ColorGradeGlobalHue/Sat/Lum` | `grading.midtones/global.*` | |
 | `ColorGradeBlending`, `SplitToningBalance` | `grading.blending`, `grading.balance` | |
-| `Sharpness`, `SharpenRadius`, `SharpenDetail`, `SharpenEdgeMasking` | `detail.sharpen_*` | |
+| `Sharpness`, `SharpenRadius`, `SharpenDetail`, `SharpenEdgeMasking` | `detail.sharpen_*` | a raw's `Sharpness` of 25 under an older process version (`ProcessVersion` below 6.6, or with none, no `…2012` fields) is that version's untouched default and leaves our raw default in place; anywhere else 25 is read as written |
 | `LuminanceSmoothing`, `LuminanceNoiseReductionDetail`, `LuminanceNoiseReductionContrast` | `detail.nr_luminance/nr_detail/nr_contrast` | |
 | `ColorNoiseReduction`, `ColorNoiseReductionDetail`, `ColorNoiseReductionSmoothness` | `detail.nr_color/nr_color_detail/nr_color_smoothness` | |
 | `PostCropVignetteAmount/Midpoint/Roundness/Feather/HighlightContrast` | `vignette.amount/midpoint/roundness/feather/highlights` | |
@@ -197,7 +241,8 @@ References are resolved again whenever profiles are imported or deleted, so a pa
 either order. The look's embedded `Parameters` are not read.
 
 **Not mapped:** camera profiles (`CameraProfile`; we have our own profile set), red eye, lens blur,
-process-version 2010 field names, and AI features. Local adjustments and spot removal are read as described below.
+process-version 2010 field names, AI features, and the RGB channel mixer (Lightroom has none; it is kept in LightCraft's
+own settings). Local adjustments and spot removal are read as described below.
 
 ## Spot removal
 
@@ -280,7 +325,7 @@ mask's kind: the next brush / linear / radial / … mask starts with it (`mask.t
 |---|---|
 | Ours: `.lcpreset` | JSON `{"format": "lightcraft.preset", "version": 1, "presets": [{id, name, group, settings}]}`, where `settings` is a partial develop-settings object (only the groups the preset includes). A file can hold one preset or many, and every preset keeps its group. Import also accepts a bare preset object or an array of them. |
 | Export | `preset.export {path, ids?, group?}`: all user presets by default, or the given ids or one group. In the app: File ▸ Export Presets…, Presets panel ▸ ⋯ ▸ Export User Presets…, or right-click a group ▸ Export Group…. |
-| Import | `preset.import {paths, group?, dryRun?}`: files or folders (recursive): `.lcpreset`, `.xmp`, classic `.lrtemplate` (a Lua table: `value.settings` holds the same field names as `crs:`), photos that carry their edits in XMP ("DNG presets" from mobile apps; their crop, geometry and custom white balance are left out) and `.zip` bundles of any of these. Local adjustment (brush) presets — Lightroom Classic's `.lrtemplate` with `type = "LocalizedAdjustmentPreset"`, Camera Raw's local-correction `.xmp`, our `.lceffect`, also inside zips — become mask effects (`mask.effects`) instead (see *Local adjustment presets* below); the result lists them under `effects`, and divider presets under `effectDividers`. Presets in a folder (or a folder inside a zip) go to a group named after it, unless the file names its own group. The result lists, per preset, the settings that couldn't be carried over (`unmapped`, e.g. `CameraProfile`, a profile named by `Look` that isn't imported, local masks), and the app's toast names them; fields that only describe the preset or the photo (`Cluster`, `SortName`, `Description`, `SupportsAmount2`, `RequiresRGBTables`, `CropConstrainToWarp`, `OverrideLookVignette`, `AsShotTemperature` / `AsShotTint`, empty `PointColors` slots) aren't listed. Older (process version 2010) fields — `Exposure`, `Contrast`, `FillLight`, `HighlightRecovery`, `Shadows`, `Brightness`, `Clarity`, `ToneCurve` — are approximated with today's sliders when a preset has no 2012-era fields. Dropping preset files on the window imports them too. In the app: File ▸ Import Presets…, or Presets panel ▸ ⋯ ▸ Import Presets…. A preset that's already there (same name, group and settings) is skipped. If an id clashes, the import gets a fresh `user.*` id, and built-in presets are never replaced. |
+| Import | `preset.import {paths, group?, dryRun?}`: files or folders (recursive): `.lcpreset`, `.xmp`, classic `.lrtemplate` (a Lua table: `value.settings` holds the same field names as `crs:`), photos that carry their edits in XMP ("DNG presets" from mobile apps; their crop, geometry and custom white balance are left out) and `.zip` bundles of any of these. Local adjustment (brush) presets — Lightroom Classic's `.lrtemplate` with `type = "LocalizedAdjustmentPreset"`, Camera Raw's local-correction `.xmp`, our `.lceffect`, also inside zips — become mask effects (`mask.effects`) instead (see *Local adjustment presets* below); the result lists them under `effects`, and divider presets under `effectDividers`. Presets in a folder (or a folder inside a zip) go to a group named after it, unless the file names its own group. The result lists, per preset, the settings that couldn't be carried over (`unmapped`, e.g. `CameraProfile`, a profile named by `Look` that isn't imported, local masks), and the app's toast names them; fields that only describe the preset or the photo (`Cluster`, `SortName`, `Description`, `SupportsAmount2`, `RequiresRGBTables`, `CropConstrainToWarp`, `OverrideLookVignette`, `AsShotTemperature` / `AsShotTint`, empty `PointColors` slots) aren't listed. Older (process version 2010) fields — `Exposure`, `Contrast`, `FillLight`, `HighlightRecovery`, `Shadows`, `Brightness`, `Clarity` — are approximated with today's sliders when the preset's process version is older than 2012 (6.6), or, without one, when it has no 2012-era fields. The older `ToneCurve` is read when the preset has no `ToneCurvePV2012`, as for photos (see the curve rows above). Dropping preset files on the window imports them too. In the app: File ▸ Import Presets…, or Presets panel ▸ ⋯ ▸ Import Presets…. A preset that's already there (same name, group and settings) is skipped. If an id clashes, the import gets a fresh `user.*` id, and built-in presets are never replaced. |
 | XMP presets | Read with the `crs:` table above, with `crs:Name` as the name (falling back to the file name) and `crs:Group` as the group (falling back to "Imported Presets"). Only the fields the preset sets are included, so applying it leaves everything else alone and the Amount slider scales it like any other preset. We only read XMP presets; we don't write them. |
 
 LightCraft ships no third-party presets. Its built-in presets are its own values (`crates/engine/src/presets.rs`).
@@ -315,5 +360,20 @@ with a blend mode other than Normal or with a mask are reported, not applied. Bi
 or `.zip` bundles — as creative profiles: they appear in the profile browser under their folder's (or zip's) name and
 take the Amount slider (0–200 %) like the built-in looks. The LUT is applied to the finished, display-encoded colour
 (trilinear; `DOMAIN_MIN` / `DOMAIN_MAX` honoured; 1D LUTs are not supported); photos with a LUT profile render on the
-CPU. A library on disk keeps a copy of each file in its `Profiles/` folder. Adobe's own profile formats (`.dcp`, XMP
-camera/creative profiles with embedded tables) are deliberately not read.
+CPU. A library on disk keeps a copy of each file in its `Profiles/` folder. XMP camera/creative profiles with embedded
+tables are not read.
+
+## Profiles: camera profiles (`.dcp`)
+
+The same command (and File ▸ Import Profiles & Presets…, drag & drop) reads DNG Camera Profiles — the user's own `.dcp`
+files, e.g. made with a colour-checker tool — as camera profiles (`dcp:<camera>-<file>` ids, group *Camera Profiles*,
+listed by `profiles.camera`). Read per DNG specification chapter 6 (`crates/raw/src/dcp.rs`): `ProfileName`,
+`UniqueCameraModel`, `CalibrationIlluminant1/2`, `ColorMatrix1/2`, `ForwardMatrix1/2`, `ProfileHueSatMap*`,
+`ProfileLookTable*`, `ProfileToneCurve` and `BaselineExposureOffset`. Choosing one (`develop.profile {id}`) replaces a raw
+file's colour model when it is decoded — the file's own white balance, analog balance and baseline exposure stay, and a
+profile without a `ProfileToneCurve` (most chart-made ones) keeps the photo's own contrast: the DNG's tone curve, else the
+tone of the look fitted to its camera JPEG — so the
+photo's source is decoded again when its profile changes; rendered (non-raw) photos ignore it. Smart previews and the
+web build's render worker keep the file's own colour. A library on disk keeps a copy of each file in `Profiles/`;
+`profile.deleteCamera` (or `profile.deleteImported`) removes one. No profile ships with LightCraft, and the repository
+holds none: tests build theirs in memory (`lightcraft_raw::dcp::write_dcp`).

@@ -6,21 +6,57 @@ use super::{
     MAX_PENDING_SHOTS, MAX_SHOT_BYTES, MAX_SHOT_TOTAL_BYTES, MAX_TEXTURE_SIDE, PendingGesture, PendingShot, Perf, Receiver, SCREEN_PROFILE,
     SCREENSHOT_FALLBACK_MS, SCREENSHOT_SETTLE_MS, SHOT_FORCE_BUSY_MS, SHOT_SETTLE_FRAMES, SHOT_SETTLE_MS, Sender, Session, ShotGeometry,
     TOAST_SECONDS, UiState, Value, docking, drop_overlay, export_task, focus_scan, frame_rate, headless, i18n, import, lightroom_import, menus,
-    merge, model_setup, panels, pick, recheck, render, shortcuts, slideshow_export, state, sync, tasks, theme, updates_ui, widgets,
+    merge, panels, pick, recheck, render, shortcuts, slideshow_export, state, sync, tasks, theme, updates_ui, widgets,
 };
 
+mod completion;
 mod control;
 mod frame;
 mod input;
 mod prefs;
 mod screenshot;
+mod shell;
 
 #[cfg(test)]
 pub(crate) use frame::import_tick_allowed;
 #[cfg(test)]
 pub(crate) use screenshot::shot_ready;
 
+/// Installs the framework runtime on `ctx` (once; a second call is a no-op), with egui's wheel modifiers.
+pub(crate) fn install_runtime(ctx: &egui::Context) -> Result<(), String> {
+    let mut spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::default(), std::sync::Arc::new(craft::window::system::NoWindows));
+    ctx.options(|options| {
+        spec.wheel.zoom = options.input_options.zoom_modifier;
+        spec.wheel.sideways = options.input_options.horizontal_scroll_modifier;
+    });
+    // ahead of the runtime's own input hook, which takes the keys it routes out of egui's input
+    ctx.add_plugin(crate::panels::scroll_focus::FocusWalkKeys);
+    match craft::ui::install(ctx, spec) {
+        Ok(()) | Err(craft::ui::InstallError::AlreadyInstalled) => Ok(()),
+        Err(error) => Err(format!("Cannot install the LightCraft UI runtime: {error}")),
+    }
+}
+
 impl LightcraftApp {
+    /// Installs the framework runtime before this context's first pass and supplies the shell's
+    /// presentation values. It does not replace LightCraft's fonts, commands or saved workspace.
+    pub fn install_framework(&self, ctx: &egui::Context) {
+        // A host that cannot install the runtime cannot draw the app at all; `assert!` reports it,
+        // since the crate denies `expect` and `panic!`.
+        let installed = self.try_install_framework(ctx);
+        assert!(installed.is_ok(), "LightCraft requires the UI runtime before the first pass: {installed:?}");
+    }
+
+    /// A host must not report successful startup with an unsensed SDK shell or About dialog.
+    pub fn try_install_framework(&self, ctx: &egui::Context) -> Result<(), String> {
+        install_runtime(ctx)?;
+        // (before LightCraft's own fonts reach the context in its first pass)
+        theme::tell_framework_fonts(ctx);
+        completion::install(ctx);
+        shell::prepare(self, ctx);
+        Ok(())
+    }
+
     /// Build the app with default UI, renderer, cache and control state, and move AI segmentation
     /// to a worker so frames apply results instead of waiting.
     pub fn new(mut session: Session, services: Services) -> Self {
@@ -44,8 +80,11 @@ impl LightcraftApp {
             updates_rt: Default::default(),
             quit_prompt: None,
             notice_input: Default::default(),
+            smart_rules_refocus: Default::default(),
             quit_confirmed: false,
             control_rx: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            agents: Default::default(),
             pending_screenshots: vec![],
             pending_gestures: vec![],
             layout_epoch: 0,
@@ -56,6 +95,7 @@ impl LightcraftApp {
             max_texture_side: MAX_TEXTURE_SIDE,
             clock: AppClock::new(),
             accesskit_language: None,
+            selection_seen: (0, 0),
             slideshow_hidden_at: None,
             slideshow_auto_paused: false,
             dropped_files: vec![],
@@ -65,8 +105,12 @@ impl LightcraftApp {
             #[cfg(test)]
             library_passes: vec![],
             #[cfg(test)]
+            prep_ticks: 0,
+            #[cfg(test)]
             missing_count_test_delay: None,
             shadow: None,
+            drawing_offscreen: false,
+            drop_cancel_requested: false,
             synthetic: vec![],
             pointer_cleanup: false,
             drop_hover: vec![],
@@ -80,20 +124,31 @@ impl LightcraftApp {
             styled: false,
             font_language: i18n::Locale::En,
             chinese_font: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            os_font_candidates: std::sync::Arc::new(craft::ui::fonts::SystemCandidates),
             fonts_ready: false,
             last_time: 0.0,
             canvas_rect: None,
             image_rect: None,
+            after_pane: None,
             grid_scroll: None,
             film_scroll: None,
+            map_drawn: Default::default(),
+            map_points: Default::default(),
+            mini_map: None,
+            map_tracks: Default::default(),
             widgets: vec![],
             widget_hits: vec![],
             next_widgets: vec![],
             next_widget_hits: vec![],
             gesture: None,
+            crop_owner: None,
             space_hand: None,
             brush_live: None,
             loupe_shown: None,
+            loupe_timing: Default::default(),
+            prep_synced: false,
+            look_ahead: Default::default(),
             region_view: None,
             region_before_view: None,
             size_hold: Default::default(),
@@ -103,17 +158,22 @@ impl LightcraftApp {
             compare_windows: [None; 2],
             compare_tiles: Default::default(),
             compare_hold_until: f64::NEG_INFINITY,
+            survey_motion: Default::default(),
             merge: merge::MergeState::default(),
             import: None,
             scan: None,
+            scans_stopping: Default::default(),
             waiting_import: Default::default(),
+            review_listed: None,
             sync: None,
             sync_owns_changes: false,
             sync_run: None,
             lightroom: None,
             lightroom_last: None,
-            lightroom_result: None,
+            lightroom_queue: None,
+            lightroom_results: Vec::new(),
             review_pending: None,
+            review_pending_listed: None,
             shown_library: None,
             export: None,
             tasks: Default::default(),
@@ -123,17 +183,21 @@ impl LightcraftApp {
             window_is_fullscreen: false,
             gpu_applied: None,
             gpu_notice: false,
+            disk_space_notice: false,
+            disk_notice: None,
             memory_applied: None,
+            hot_pixels_applied: None,
             display_applied: None,
             display_error: None,
             screen_profile: None,
             screen_profile_read: None,
+            system_reduce_motion: None,
+            system_reduce_motion_read: None,
             library_problem: None,
             library_window_input: Default::default(),
             alt_asks_for_library: false,
             recent_checks: Default::default(),
             activity_expanded: false,
-            model_setup: Default::default(),
         }
     }
 
@@ -151,6 +215,19 @@ impl LightcraftApp {
         self.control_rx = Some(rx);
         // keep CPU copies of photo textures so `ui.screenshot {"headless": true}` can draw them
         self.renderer.keep_pixels = true;
+        self
+    }
+
+    /// Attach the agent link ([`crate::agents`]). With the suite's `AI-MCP` flag, keep CPU copies of
+    /// photo textures from the first render on, as `--control` does: an agent's
+    /// `ui.screenshot {"headless": true}` draws them, and a texture made without one isn't remade
+    /// when the launcher's switch turns on later.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_agents(mut self, agents: crate::agents::Agents) -> Self {
+        if agents.mcp_flag() {
+            self.renderer.keep_pixels = true;
+        }
+        self.agents = agents;
         self
     }
 
@@ -186,6 +263,19 @@ impl LightcraftApp {
         }
     }
 
+    /// End a Brush stroke being painted, if one is: what already went to the photo stays (its undo step is
+    /// closed), what didn't is dropped. The pointer still held paints nothing more until it is let go.
+    /// Other gestures are left alone.
+    pub(crate) fn cancel_brush_gesture(&mut self) {
+        let Some(crate::panels::detail::Gesture::Brush { live, .. }) = &self.gesture else { return };
+        let went_live = live.is_some();
+        self.gesture = None;
+        self.brush_live = None;
+        if went_live {
+            let _ = self.session.execute("develop.endInteraction", &serde_json::json!({}));
+        }
+    }
+
     /// Run a UI or engine command by id. The single entry point for every frontend path.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
         self.run_typed(id, params).map_err(|e| e.message)
@@ -194,10 +284,40 @@ impl LightcraftApp {
     /// [`LightcraftApp::run`], keeping what kind of error a refusal is: for code that decides on it
     /// (offer a model's download, treat a cancel as one) instead of reading the message.
     pub fn run_typed(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
-        if let Some(result) = model_setup::intercept(self, id, &params) {
-            return result.map_err(CommandError::from);
+        // a brush stroke being painted belongs to the mask and photo it started on: picking another (also by
+        // stepping through the photos with the arrow keys) ends it first, so its next live update or its release
+        // can't land on the one picked; so does Undo, which takes the live stroke away (the next update would
+        // otherwise replace the stroke before it)
+        if brush_stroke_ends_before(id) {
+            self.cancel_brush_gesture();
         }
+        // (seen before and after each command, so a selection changed and changed back between two
+        // UI passes still counts as changed)
+        self.selection_changes();
+        let r = self.run_command(id, params);
+        // the panel a command left on show is noted now, not at the next frame, success or not: the next command
+        // of the same frame (a script, queued shortcuts) sees it (Close Panel, B, Done = the column stays hidden)
+        self.ui.note_right();
+        self.selection_changes();
+        r
+    }
+
+    /// How many times the selection has been seen to change, counting a change to other photos and
+    /// back as two. Each command and each finished UI pass looks at the selection.
+    pub(crate) fn selection_changes(&mut self) -> u64 {
+        let s = &self.session.selection;
+        let key = if s.ids.is_empty() { crate::key_of(s.active.as_slice()) } else { crate::key_of(s.ids.as_slice()) };
+        if key != self.selection_seen.0 {
+            self.selection_seen = (key, self.selection_seen.1.wrapping_add(1));
+        }
+        self.selection_seen.1
+    }
+
+    fn run_command(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
         if let Some(r) = menus::run_ui_command(self, id, &params) {
+            // a panel this command showed drops Hide All Panels' snapshot at once, so a batch that
+            // shows and closes a panel within one frame doesn't leave it stale
+            self.ui.forget_hidden_panels_once_shown();
             if r.is_ok() {
                 docking::reveal_command(self, id)?;
             }
@@ -232,19 +352,22 @@ impl LightcraftApp {
             // menu), it must not keep a search that no longer applies (issue #1648)
             self.ui.search.clear();
         }
-        if r.is_ok() && id == "mask.addComponent" && params.get("kind").and_then(Value::as_str) != Some("colorRange") && self.ui.tool == "colorRange"
-        {
-            self.ui.tool.clear();
+        if r.is_ok() && id == "mask.addComponent" && matches!(self.ui.tool.as_str(), "colorRange" | "brush" | "object") {
+            // The eyedropper, the brush and the object tool take every press on the photo, so the
+            // handles of a gradient (or any other shape) added meanwhile would be dead: disarm them.
+            // A component of the tool's own kind keeps it (Pick → another colour range, Brush →
+            // Brush, Object → another object). An omitted kind is a brush, as in the engine.
+            let kind = params.get("kind").and_then(Value::as_str).unwrap_or("brush");
+            if kind != self.ui.tool {
+                self.ui.tool.clear();
+            }
         }
-        if r.is_ok() && id == "mask.adjust" {
-            // Judge local adjustments on the photo, without the selection overlay obscuring them.
-            // Keep it hidden after release; O / the overlay eye can show it again.
-            self.ui.mask_overlay = false;
-        }
-        if r.is_ok() && matches!(id, "mask.add" | "mask.addComponent" | "mask.duplicate" | "mask.select") {
-            // A new or newly picked mask shows its overlay again, as in Lightroom: hidden by a slider
-            // drag above, it stayed hidden while the Overlay menu still named a mode (issue #1800).
-            self.ui.mask_overlay = true;
+        // (a mask's sliders don't switch the overlay off, and creating or picking a mask doesn't
+        // switch it on: one rule decides when it shows, see `panels::detail::overlay_mask`)
+        if r.is_ok() && !self.ui.mask_overlay_hidden.is_empty() {
+            // a mask an undo, a history step or pasted settings took away frees its id for the next new
+            // mask: whether O hid its overlay goes with it
+            crate::panels::masking::forget_missing_overlays(self);
         }
         if r.is_ok() {
             // These commands finish synchronously, so their completion would otherwise
@@ -398,32 +521,50 @@ impl LightcraftApp {
         panels::slideshow::tick(self, ctx, now);
     }
 
-    /// Announce the end of a Build Previews run.
+    /// A task waiting in line whose lane freed while nothing was asked starts now (commands start them too); then the
+    /// run in progress is looked at, so that one started here is polled for its end from this frame on.
+    pub(crate) fn tick_preview_builds(&mut self, ctx: &egui::Context) {
+        self.session.start_waiting();
+        self.preview_build_status(ctx);
+    }
+
+    /// Announce the end of a Build Previews run, and of those a build waiting in line replaced before it was announced
+    /// (in one toast, oldest first). A build is announced once: its `reported` flag says so, not where it lives.
     fn preview_build_status(&mut self, ctx: &egui::Context) {
         use std::sync::atomic::Ordering;
-        let Some(b) = self.session.preview_build.clone() else { return };
-        let key = std::sync::Arc::as_ptr(&b) as usize;
-        if b.finished.load(Ordering::Relaxed) {
-            if self.ui.preview_build_seen != Some((key, true)) {
-                self.ui.preview_build_seen = Some((key, true));
-                let (done, failed) = (b.done.load(Ordering::Relaxed), b.failed.load(Ordering::Relaxed));
-                let plural = if done == 1 { "" } else { "s" };
-                let mut msg = match (b.error(), b.what) {
-                    (Some(e), what) => format!("{}: {e}", if what.is_empty() { "previews" } else { what }),
-                    (None, "") => crate::i18n::tr_format!("Previews ready for {done} photo{plural}", done = done, plural = plural),
-                    (None, what) => {
-                        crate::i18n::tr_format!("Done ({what}): {done} photo{plural}", done = done, plural = plural, what = crate::i18n::tr(what))
-                    }
-                };
-                if failed > 0 {
-                    msg.push_str(&crate::i18n::tr_format!(" · {failed} couldn't be rendered", failed = failed));
-                }
-                self.toast(ctx, msg);
+        let mut ended = self.session.take_unreported_builds();
+        match self.session.preview_build.clone() {
+            Some(b) if b.finished.load(Ordering::Relaxed) => ended.push(b),
+            Some(_) => {
+                // The activity stack shows the run while it works; poll for the end.
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
             }
-        } else {
-            // The activity stack shows the run while it works; poll for the end.
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            None => {}
         }
+        let msgs: Vec<String> = ended.iter().filter(|b| !b.reported.swap(true, Ordering::Relaxed)).map(|b| Self::build_message(b)).collect();
+        if !msgs.is_empty() {
+            // (what the build kept may be the thumbnail of a cell that showed the cloud)
+            self.renderer.retry_online_only(None);
+            self.toast(ctx, msgs.join("; "));
+        }
+    }
+
+    /// How a finished Build Previews run ended, as the toast words it.
+    fn build_message(b: &lightcraft_engine::cmd::previews::PreviewBuild) -> String {
+        use std::sync::atomic::Ordering;
+        let (done, failed) = (b.done.load(Ordering::Relaxed), b.failed.load(Ordering::Relaxed));
+        let plural = if done == 1 { "" } else { "s" };
+        let mut msg = match (b.error(), b.what) {
+            (Some(e), what) => format!("{}: {e}", if what.is_empty() { "previews" } else { what }),
+            (None, "") => crate::i18n::tr_format!("Previews ready for {done} photo{plural}", done = done, plural = plural),
+            (None, what) => {
+                crate::i18n::tr_format!("Done ({what}): {done} photo{plural}", done = done, plural = plural, what = crate::i18n::tr(what))
+            }
+        };
+        if failed > 0 {
+            msg.push_str(&crate::i18n::tr_format!(" · {failed} couldn't be rendered", failed = failed));
+        }
+        msg
     }
 
     /// Announce when saving the library starts failing (changes then live only in memory and are
@@ -488,6 +629,50 @@ impl LightcraftApp {
         }
     }
 
+    /// The app-wide background preparation settings live with the app settings (`ui.json`): taken
+    /// into the session once, then a change made through `prefs.setBackgroundPrep` is saved with
+    /// them. Run at the start of every logic pass, before any command of that pass (also before
+    /// the fonts are ready and the window is drawn).
+    fn sync_prep_settings(&mut self) {
+        if !self.prep_synced {
+            self.session.prep.app = self.ui.settings.background_prep.sanitized();
+            self.prep_synced = true;
+        } else if self.session.prep.app != self.ui.settings.background_prep {
+            self.ui.settings.background_prep = self.session.prep.app;
+        }
+    }
+
+    /// Preparing photos in the background ([`lightcraft_engine::prep`]): the whole view's previews
+    /// once the user is culling in the loupe, built from the photo on screen in the direction of travel.
+    /// Advanced on every logic pass, the hidden ones too (a minimised window keeps preparing).
+    pub(crate) fn background_prep(&mut self, ctx: &egui::Context) {
+        #[cfg(test)]
+        {
+            self.prep_ticks += 1;
+        }
+        let mode = panels::detail::prep_mode(self);
+        let loupe = self.ui.fullscreen || self.ui.view == state::ViewMode::Detail;
+        let at = if loupe { self.session.active() } else { None };
+        let backward = self.look_ahead.backward();
+        self.session.prep_tick(mode, at, backward);
+        if self.session.preview_build.as_ref().is_some_and(|b| b.running()) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
+        // a build that couldn't start tries again at its time, also when nothing else draws a frame
+        if let Some(wait) = self.session.prep_retry_in() {
+            ctx.request_repaint_after(wait);
+        }
+    }
+
+    /// The background preparation waiting for the library's denoise index (it was just opened):
+    /// run after this pass's denoise pump, it asks for the pass at the next pump, also when nothing
+    /// else draws a frame. Once the index is made, that pass looks at the view and the wait ends.
+    pub(crate) fn prep_index_wake(&self, ctx: &egui::Context, now: f64) {
+        if self.session.prep_waits_for_denoise_index() {
+            ctx.request_repaint_after(panels::denoise::next_pump_in(self, now));
+        }
+    }
+
     /// AI masks: apply finished background requests (clicks, descriptions, detail passes) and
     /// show their errors; start a zoomed-in detail pass once the clicking stops
     /// (`ui.detail_due`); watch the model download. Never waits for the model.
@@ -497,8 +682,8 @@ impl LightcraftApp {
             ctx.request_repaint();
         }
         if let Some(mask) = polled.refine {
-            // a new selection from a click or a description: show it, as `run` does for new masks
-            self.ui.mask_overlay = true;
+            // (a new selection from a click or a description shows by the overlay rule while its
+            // mask has no settings: `panels::detail::overlay_mask`)
             self.ui.detail_due = Some((now + 0.3, mask));
         }
         if let Some(e) = polled.messages.into_iter().last() {
@@ -567,8 +752,9 @@ impl LightcraftApp {
     /// inside the GPU driver when it does (issue #620: a render running on a worker thread while
     /// the process exits crashes in the driver). No GPU work starts from here on; the render
     /// workers get up to `timeout` to finish their jobs, and what is left of it goes to GPU work
-    /// on other threads (export, denoise, the device warm-up). `false`: the deadline passed first
-    /// (the host exits anyway). The app renders nothing afterwards.
+    /// on other threads (export, denoise). A device warm-up still inside the driver can't be given
+    /// up on, so it is waited for past `timeout`, up to [`WARM_UP_EXIT_WAIT`]. `false`: a deadline
+    /// passed first (the host exits anyway). The app renders nothing afterwards.
     pub fn shutdown(&mut self, timeout: std::time::Duration) -> bool {
         lightcraft_engine::gpu::begin_shutdown();
         #[cfg(not(target_arch = "wasm32"))]
@@ -577,6 +763,13 @@ impl LightcraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         let timeout = timeout.saturating_sub(t0.elapsed());
         let idle = lightcraft_engine::gpu::wait_idle(timeout);
+        // The device warm-up is not a render that can be given up on: it can't be called off once
+        // it is inside the driver, and a process that ends meanwhile blocks in the Vulkan loader's
+        // teardown until it leaves, then crashes there (issue #620: a quit while a slow device
+        // start-up was still loading the driver). So it gets the time it needs, past `timeout`
+        // (bounded), as dropping the app gives it when the process ends without this.
+        #[cfg(not(target_arch = "wasm32"))]
+        let idle = lightcraft_engine::gpu::wait_warm_up(WARM_UP_EXIT_WAIT) && idle;
         stopped && idle
     }
 
@@ -584,6 +777,8 @@ impl LightcraftApp {
     /// hidden, from `Context::run_logic`. It may read the refreshed viewport fields only: never
     /// `i.time`, events, keys or dropped files.
     pub fn logic(&mut self, ctx: &egui::Context) {
+        self.drain_ui_completions(ctx);
+        self.sync_prep_settings();
         i18n::set_language(self.ui.language);
         // The fork's AccessKit root language and bidi runs follow the locale; presentation only.
         // Compare against the cached string: `Context::language()` allocates on every call, and
@@ -614,6 +809,7 @@ impl LightcraftApp {
             frame_rate::forget(ctx);
         }
         panels::edit::wheel_pointer_frame_end(ctx);
+        panels::right::forget_stale_enter_keywords(self, ctx);
         ctx.output(|o| {
             for c in &o.commands {
                 if let egui::OutputCommand::CopyText(text) = c {
@@ -626,21 +822,74 @@ impl LightcraftApp {
         self.perf.max_update_ms = self.perf.max_update_ms.max(self.perf.update_ms);
     }
 
+    /// Ends drags that must not go on, before any panel or dialog sees the frame: Esc gives up a
+    /// drag and is taken, so a dialog open over it doesn't also close; and a drag outlives its
+    /// button in no layout (full screen and the slideshow don't run the panels that end it).
+    /// The frame a button is released in is left to the drop targets, except in full screen, which has none.
+    fn end_drags(&mut self, ctx: &egui::Context) {
+        if self.drawing_offscreen {
+            return;
+        }
+        let escape_requested = std::mem::take(&mut self.drop_cancel_requested);
+        if !self.ui.drag_active() {
+            return;
+        }
+        let (esc, down, released) = ctx.input(|i| (i.key_pressed(egui::Key::Escape), i.pointer.any_down(), i.pointer.any_released()));
+        let esc = escape_requested || esc;
+        // a release is left to the drop targets, except in full screen, where there are none: the
+        // drag ends on that frame, so an Esc on the next one can't find it still going
+        if !esc && (down || (released && !self.ui.fullscreen)) {
+            return;
+        }
+        if esc {
+            widgets::take_escape(ctx);
+        }
+        if self.ui.dragging_album.take().is_some() {
+            panels::left::forget_hover(self, ctx);
+        }
+        self.ui.dragging_photos = None;
+        self.ui.dragging_section = None;
+        self.ui.dragging_keyword = None;
+    }
+
     /// Lay out the whole window: input/setup for the known UI phase, then presentation, then the
     /// frame bookkeeping. A hidden `run_logic` never reaches this.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         i18n::set_language(self.ui.language);
         let ctx = ui.ctx().clone();
+        self.drain_ui_completions(&ctx);
         if !self.fonts_ready {
             ctx.request_repaint();
             return;
         }
         self.sync_theme(&ctx);
+        crate::shortcuts::hold_alt_digits(self, &ctx);
         self.ui_pass(&ctx);
         self.draw_window(ui);
-        self.finish_ui_pass(&ctx);
+        crate::shortcuts::finish_deferred(self, &ctx);
+        self.capture_ui_completion(&ctx);
     }
 }
+
+/// The app's first frame starts the GPU device warm-up (`app.gpu`), on a thread that loads the
+/// driver. A process that ends while it does crashes inside the driver (issue #620; in CI, tests
+/// killed by SIGSEGV after they had passed). The window ends through [`LightcraftApp::shutdown`],
+/// which decides that itself; any other end (a test returning, a headless run) passes through here
+/// first, so it waits for the warm-up, bounded. (Native only: there is no warm-up thread on the web,
+/// and the web host moves fields out of the app.)
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for LightcraftApp {
+    fn drop(&mut self) {
+        if !lightcraft_engine::gpu::shutting_down() {
+            let _ = lightcraft_engine::gpu::wait_warm_up(WARM_UP_EXIT_WAIT);
+        }
+    }
+}
+
+/// How long ending the process waits for a device warm-up still inside the driver
+/// ([`LightcraftApp::shutdown`], and dropping the app without it).
+#[cfg(not(target_arch = "wasm32"))]
+const WARM_UP_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// "Found 3 faces in 2 photos" for a `faces.detect` result.
 pub(crate) fn detect_summary(v: &Value) -> String {
@@ -667,4 +916,22 @@ pub(crate) fn sam_download_ended(download: &lightcraft_engine::segment::Download
         None if download.finished => Some((crate::i18n::tr("The SAM 3 model is installed: Object and Describe masks are ready.").to_string(), true)),
         None => None,
     }
+}
+
+/// Commands that end a Brush stroke being painted before they run ([`LightcraftApp::run_typed`]): the ones that pick
+/// another mask or photo, and Undo / Redo, which change the strokes under it.
+pub(crate) fn brush_stroke_ends_before(id: &str) -> bool {
+    matches!(
+        id,
+        "mask.select"
+            | "library.select"
+            | "library.next"
+            | "library.previous"
+            | "library.up"
+            | "library.down"
+            | "slideshow.next"
+            | "slideshow.previous"
+            | "edit.undo"
+            | "edit.redo"
+    )
 }

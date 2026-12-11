@@ -45,6 +45,13 @@ pub enum Slot {
     /// Background preparation of a neighbouring photo (no texture: its decoded source and view
     /// render are cached by the engine). 0 = next, 1 = previous.
     Prefetch(u8),
+    /// The loupe's stand-in for a photo the user is likely to step to next (the camera JPEG of an
+    /// unedited raw, or a cached render), made ahead in the direction of travel so a step shows it
+    /// at once: [`Renderer::request_quick`] takes the texture over into [`Slot::Preview`].
+    QuickAhead(u8),
+    /// The loupe zoomed in on an unedited raw: its camera JPEG at full size, drawn under the window
+    /// render until that arrives (a focus check at 100 % without waiting for the raw).
+    QuickFull,
     /// A variant thumbnail (profile / preset browsers), by its job key ([`Session::variant_job`]).
     /// Kept in a bounded LRU ([`VARIANT_TEXTURES`]).
     Variant(u64),
@@ -64,6 +71,62 @@ pub enum Slot {
     /// A slider drag's live HDR histogram: a small full-quality render of an HDR edit, beside the
     /// drafts (which have no HDR histogram), with no texture ([`Renderer::live_hdr_histogram`]).
     HdrHistogram,
+    /// Input of the selected Tone Curve. Strict request identity, no displayed texture.
+    CurveHistogram,
+    /// A small sRGB render of the loupe's photo that the scopes under the histogram measure
+    /// ([`Renderer::scope_frame`]); no texture. Never converted for the display profile: the
+    /// scopes read the photo's sRGB values.
+    Scopes,
+}
+
+/// The image the scopes measure ([`Slot::Scopes`]).
+pub struct ScopeFrame {
+    pub photo: PhotoId,
+    /// The render job's key: a new frame replaces the scopes' textures.
+    pub key: u64,
+    /// The photo, sRGB, small (its long edge about [`crate::panels::scopes::EDGE`]).
+    pub image: Arc<lightcraft_raster::Rgba8>,
+}
+
+/// What one scope made of a [`ScopeFrame`]: its vectorscope at each zoom of
+/// [`crate::state::VectorscopeSettings::ZOOMS`], or its waveform. Measured off the UI thread
+/// (several milliseconds a zoom), so it lags the frame while a newer one is measured and the plot
+/// keeps the last one. [`Renderer::scope_measurements`] keeps the last one of each scope.
+pub struct ScopeMeasurement {
+    pub photo: PhotoId,
+    /// The key of the frame it was measured on.
+    pub key: u64,
+    /// The scope it was measured for.
+    pub scope: crate::state::Scope,
+    vectorscopes: Vec<(u8, Arc<lightcraft_raster::scope::Vectorscope>)>,
+    waveform: Option<Arc<lightcraft_raster::scope::Waveform>>,
+}
+
+impl ScopeMeasurement {
+    fn of(photo: PhotoId, key: u64, scope: crate::state::Scope, image: &lightcraft_raster::Rgba8) -> Self {
+        use lightcraft_raster::scope::{Vectorscope, Waveform};
+        let (mut vectorscopes, mut waveform) = (Vec::new(), None);
+        match scope {
+            crate::state::Scope::Vectorscope => {
+                vectorscopes = crate::state::VectorscopeSettings::ZOOMS
+                    .iter()
+                    .map(|&z| (z, Arc::new(if z <= 1 { Vectorscope::of_srgb8(image) } else { Vectorscope::zoomed(image, f32::from(z)) })))
+                    .collect();
+            }
+            crate::state::Scope::Waveform => waveform = Some(Arc::new(Waveform::of_srgb8(image))),
+        }
+        Self { photo, key, scope, vectorscopes, waveform }
+    }
+
+    /// The vectorscope at `zoom`; unmagnified for a zoom it was not measured at.
+    pub fn vectorscope(&self, zoom: u8) -> Option<&Arc<lightcraft_raster::scope::Vectorscope>> {
+        self.vectorscopes.iter().find(|(z, _)| *z == zoom).or_else(|| self.vectorscopes.first()).map(|(_, v)| v)
+    }
+
+    /// The waveform, when the measurement was made for it.
+    pub fn waveform(&self) -> Option<&Arc<lightcraft_raster::scope::Waveform>> {
+        self.waveform.as_ref()
+    }
 }
 
 /// Settings that can change the rendered frame. Colour-only edits, including temporarily
@@ -91,8 +154,60 @@ pub struct Tex {
     pub ms: f64,
     /// Set for stand-ins: where the image came from.
     pub quick: Option<QuickSource>,
+    /// These pixels are a native-resolution photo render, not a stand-in or a reduced view.
+    pub full_res: bool,
+    /// One unchanged texel lets a sampler change avoid uploading the whole image.
+    pub first_pixel: Option<egui::Color32>,
     /// CPU copy of the pixels (only with [`Renderer::keep_pixels`]; for headless screenshots).
     pub pixels: Option<std::sync::Arc<egui::ColorImage>>,
+    /// Showing a render that stayed on the GPU ([`ScreenTextures`]): drawn by this id instead of `tex`.
+    pub native: Option<egui::TextureId>,
+    /// A composed slide's photo: the size of the render the slide was laid out with
+    /// ([`RenderResult::slide_photo`]).
+    pub slide_photo: Option<[usize; 2]>,
+}
+
+impl Tex {
+    /// Draw this slot from the GPU-resident texture `id` from now on. On the switch from pixels, the egui texture
+    /// (never drawn while `native` is set) drops its full-size image for a 1 × 1 placeholder, so a view slot on the
+    /// GPU path doesn't keep a second copy of the picture until it is released (review of PR #1065).
+    fn show_native(&mut self, id: egui::TextureId) {
+        if self.native.is_none() {
+            self.tex.set(egui::ColorImage::filled([1, 1], egui::Color32::BLACK), egui::TextureOptions::LINEAR);
+        }
+        self.native = Some(id);
+        self.pixels = None;
+    }
+
+    /// The texture to draw.
+    pub fn id(&self) -> egui::TextureId {
+        self.native.unwrap_or_else(|| egui::TextureHandle::id(&self.tex))
+    }
+}
+
+/// Draws renders that stayed on the GPU ([`lightcraft_engine::media::ScreenFrame`]): the window's
+/// renderer registers their textures. Installed by a host whose GPU renderer runs on the window's
+/// device (the desktop app); without one, every render comes back as pixels.
+pub trait ScreenTextures {
+    /// Show `frame` under `id` (one this returned before, updated in place) or a new id, sampled
+    /// with `options` (nearest magnification for a native-resolution photo zoomed past 100 %,
+    /// #2643); `None` when it can't be shown. Called again with the same frame and id when only
+    /// `options` changed (the zoom crossed 100 % while the render stays).
+    fn show(
+        &mut self,
+        frame: &lightcraft_engine::media::ScreenFrame,
+        id: Option<egui::TextureId>,
+        options: egui::TextureOptions,
+    ) -> Option<egui::TextureId>;
+    /// Release `id` (and the texture it shows).
+    fn free(&mut self, id: egui::TextureId);
+    /// The pixels `frame` holds, read back from the GPU: only for a headless screenshot of a view
+    /// that shows it ([`Renderer::cpu_textures`]). `None` when they can't be read (the view is
+    /// then left out of the picture).
+    fn read(&self, frame: &lightcraft_engine::media::ScreenFrame) -> Option<egui::ColorImage> {
+        let _ = frame;
+        None
+    }
 }
 
 /// Runs render jobs outside this thread's job pool (the browser build: Web Workers, each with its
@@ -112,6 +227,60 @@ struct Finished {
     look: Option<(u64, bool)>,
     result: RenderResult,
     color: Option<Arc<egui::ColorImage>>,
+    full_res: bool,
+}
+
+/// Sampling inputs travel with the job, including late drafts and offloaded renders.
+struct PhotoSampling {
+    settings: Arc<lightcraft_develop::DevelopSettings>,
+    request: lightcraft_pipeline::RenderRequest,
+    info: lightcraft_pipeline::SourceInfo,
+    source: Option<(usize, usize, bool)>,
+    photo: bool,
+}
+
+impl PhotoSampling {
+    fn new(job: &RenderJob) -> Self {
+        let source = match &job.source {
+            lightcraft_engine::media::SourceRef::Loaded(s) => Some((s.image.width, s.image.height, s.from_proxy || s.reduced)),
+            _ => None,
+        };
+        let info = match &job.source {
+            lightcraft_engine::media::SourceRef::Loaded(s) => s.info_or(job.info.clone()),
+            _ => job.info.clone(),
+        };
+        Self { settings: job.settings.clone(), request: job.request, info, source, photo: job.slide.is_none() && job.preview_cut.is_none() }
+    }
+
+    fn full_res(&self, r: &RenderResult) -> bool {
+        if !self.photo || r.quick.is_some() {
+            return false;
+        }
+        let source = r.loaded.as_ref();
+        let Some((w, h, proxy)) = source.map(|s| (s.image.width, s.image.height, s.from_proxy || s.reduced)).or(self.source) else { return false };
+        if proxy || w == 0 || h == 0 {
+            return false;
+        }
+        let info = source.map_or_else(|| self.info.clone(), |s| s.info_or(self.info.clone()));
+        // A small original can fit in Thumb or Preview without losing any pixels. The cache
+        // level alone is not proof of reduction; require its known native size at those levels.
+        if info.native_long.is_some_and(|n| n > w.max(h)) || (r.level != lightcraft_engine::SourceLevel::Full && info.native_long != Some(w.max(h))) {
+            return false;
+        }
+        let frame = lightcraft_pipeline::geometry::Frame::with_lens(w, h, &self.settings, self.request.apply_crop, info.lens.as_ref());
+        let (fw, fh) = frame.fit(self.request.max_w, self.request.max_h);
+        // Match the loupe's rounded long edge and aspect-derived short edge: rounding each
+        // fractional crop side independently can differ from the requested render by a pixel.
+        let [nw, nh] = crate::panels::detail::output_px(&frame);
+        let native = crate::panels::detail::render_size(nw.max(nh), frame.aspect() as f32);
+        let expected = self.request.window.map_or((fw, fh), |win| {
+            let win = win.clamped(fw, fh);
+            (win.w, win.h)
+        });
+        // a render that stayed on the GPU holds an empty image: its size is the frame's
+        let size = r.frame.as_ref().map(|f| (f.width, f.height)).or_else(|| r.rendered.as_ref().ok().map(|x| (x.image.width, x.image.height)));
+        (fw, fh) == native && r.rendered.is_ok() && size == Some(expected)
+    }
 }
 
 /// Immutable identity captured when a request is submitted, not when its result is collected.
@@ -196,6 +365,18 @@ pub(crate) fn stage_trim_order(sizes: &[(Slot, usize)], budget: usize) -> Vec<Sl
 /// engine's own caches do not count.
 const STAGE_BUDGET_SHARE: usize = 4;
 
+/// The share of the memory budget that finished import review thumbnails scrolled out of view may
+/// hold, as [`STAGE_BUDGET_SHARE`] is the stage caches': an eighth, so 192 MiB (about fifty of the
+/// largest, 1024 pixels, thousands of the smallest) at the default budget's 1.5 GiB cap, and 8 MiB
+/// at the smallest budget (64 MiB).
+const IMPORT_KEPT_SHARE: usize = 8;
+
+/// Bytes of finished import review thumbnails scrolled out of view kept under a memory budget of
+/// `budget` bytes ([`IMPORT_KEPT_SHARE`]).
+pub fn import_kept_bytes(budget: usize) -> usize {
+    budget / IMPORT_KEPT_SHARE
+}
+
 /// Variant thumbnails kept as textures (LRU), when nothing asks for more.
 pub const VARIANT_TEXTURES: usize = 96;
 /// The most a view can raise that to ([`Renderer::want_variants`]): a screenful of small faces is a few hundred pictures of
@@ -203,6 +384,14 @@ pub const VARIANT_TEXTURES: usize = 96;
 pub const MAX_VARIANT_TEXTURES: usize = 800;
 /// Priority of variant thumbnail jobs: below on-screen grid thumbnails and the loupe.
 const VARIANT_PRIORITY: u32 = 6;
+/// Native-resolution photo textures: shrinking blends, magnifying past 100 % shows each pixel as a block, so zooming in
+/// shows what the file holds instead of a bilinear blur (#2643).
+const PHOTO_TEXTURE: egui::TextureOptions = egui::TextureOptions { magnification: egui::TextureFilter::Nearest, ..egui::TextureOptions::LINEAR };
+
+/// The camera-preview edge a loupe stand-in is made at (0: one that doesn't depend on the size).
+fn quick_edge(job: &QuickJob) -> usize {
+    job.embedded.as_ref().map_or(0, |e| e.2)
+}
 
 pub struct Renderer {
     #[cfg(test)]
@@ -211,9 +400,12 @@ pub struct Renderer {
     pub(crate) import_jobs_built: usize,
     requests: HashMap<Slot, Requested>,
     /// Only jobs actually accepted by an offload: queued replacements retain identity in the job.
-    offload_looks: HashMap<u64, (u64, bool)>,
+    offload_looks: HashMap<u64, ((u64, bool), PhotoSampling)>,
     #[cfg(test)]
     failure_messages: Vec<String>,
+    /// The render decisions [`Self::decided`] logged.
+    #[cfg(test)]
+    decisions: Vec<String>,
     /// Request id of the pixels each interactive view (loupe, before, hover) shows: a draft that
     /// finishes after a newer request was made still replaces older pixels, so a long slider drag
     /// keeps updating the loupe instead of waiting for the drag to pause.
@@ -235,13 +427,39 @@ pub struct Renderer {
     /// Slot → (key, priority) of the request in flight (queued or running).
     pending: HashMap<Slot, (u64, u32)>,
     pub textures: HashMap<Slot, Tex>,
+    /// Each view owns its zoom; automatic Fit/Fill views default to linear.
+    texture_zoom: HashMap<Slot, crate::state::Zoom>,
     /// The last [`Slot::HdrHistogram`] result: (photo, job key, histogram).
     pub live_hdr_histogram: Option<(PhotoId, u64, Histogram)>,
+    /// Current curve diagnostic: photo, request key and unquantized input histogram.
+    pub curve_histogram: Option<(PhotoId, u64, Histogram)>,
+    /// The last [`Slot::Scopes`] result.
+    pub scope_frame: Option<ScopeFrame>,
+    /// The last measurement of each scope (at most one per scope, of any frame, so a scope brought to the
+    /// front shows its last plot while the new one is made), and the one being made on a worker thread
+    /// ([`Renderer::advance_scope_measurement`]).
+    pub scope_measurements: Vec<Arc<ScopeMeasurement>>,
+    scope_measuring: Option<(u64, crate::state::Scope, std::sync::mpsc::Receiver<Result<ScopeMeasurement, String>>)>,
+    /// The frame, and the scope, whose measurement failed (not tried again for that scope).
+    scope_measure_failed: Option<(u64, crate::state::Scope)>,
+    /// The scope in front, so its frames are worth measuring (the pixel readout alone reads
+    /// only the frame's pixels, and a scope behind a tab costs nothing); set every frame.
+    pub measure_scope: Option<crate::state::Scope>,
+    /// Last diagnostic job, so idle frames do not clone and hash the full edit again.
+    curve_input_request: Option<(u64, lightcraft_engine::pipeline::curve_input::CurveInput, RenderJob)>,
     pub last_main_ms: f64,
     /// Jobs finished since start (for inspect/perf).
     pub completed: u64,
     /// Finished jobs thrown away because a newer request for their slot had replaced them.
     pub discarded: u64,
+    /// Photos given a grid thumbnail since start (a render replacing a stand-in isn't counted again):
+    /// unlike [`Renderer::thumb_textures`] it never goes down when old thumbnails are evicted (for
+    /// benchmarks).
+    pub thumbs_made: u64,
+    /// The photos [`Self::thumbs_made`] counted, by library (a hash of its folder) and id: a
+    /// thumbnail made again after eviction, or after going to another library and back, is the
+    /// same photo (photo ids are a library's own). Never cleared.
+    thumbs_counted: std::collections::HashSet<(u64, PhotoId)>,
     /// Keep a CPU copy of every texture so the UI can be rasterized headlessly (set when the app
     /// is driven by the control channel).
     pub keep_pixels: bool,
@@ -249,6 +467,16 @@ pub struct Renderer {
     stages: HashMap<Slot, Arc<StageCache>>,
     /// Slot → key of the last quick job requested for it (each is tried once).
     quick_tried: HashMap<Slot, u64>,
+    /// The tick of the last [`Self::retry_online_only`]: an online-only answer to a request made before it is stale
+    /// (a build of previews or the loupe's download may have finished meanwhile) and is asked again, not remembered.
+    online_only_retried_at: u64,
+    /// Per photo, the tick of the last [`Self::retry_online_only`] for it, set even when no failure was recorded yet:
+    /// a quick thumbnail's online-only answer still in flight when the photo opened is as stale as a remembered one.
+    online_only_opened_at: HashMap<PhotoId, u64>,
+    /// The camera-preview edge each loupe stand-in ([`Slot::Preview`], [`Slot::QuickAhead`]) was
+    /// asked for (0: one that doesn't depend on the size): a stand-in made ahead for a smaller loupe
+    /// isn't taken over by a larger one.
+    quick_edge: HashMap<Slot, usize>,
     /// Jobs that failed (unreadable or missing file…), by slot and job key, with the error and
     /// the photo: not requested again until the key changes (an edit, another size) — the grid
     /// asks every frame.
@@ -271,22 +499,63 @@ pub struct Renderer {
     /// A budget other than the memory budget's share (tests).
     #[cfg(test)]
     pub(crate) stage_budget_override: Option<usize>,
+    /// Bytes of scrolled-away import thumbnails kept other than [`import_kept_bytes`] (tests).
+    #[cfg(test)]
+    pub(crate) import_kept_override: Option<usize>,
     /// The monitor profile textures are made for (`app.displayProfile`; `None`: sRGB).
     display: Option<Arc<lightcraft_engine::display::Display>>,
     /// Since when nothing has been pending, and whether the GPU pool was trimmed since.
     #[cfg(not(target_arch = "wasm32"))]
     idle: Option<(std::time::Instant, bool)>,
+    /// Draws GPU-resident renders; with it, interactive drafts of views stay on the GPU.
+    screen: Option<Box<dyn ScreenTextures>>,
+    /// The texture id each view slot shows GPU-resident renders under (one per slot, reused).
+    natives: HashMap<Slot, egui::TextureId>,
+    /// The GPU-resident render each of those shows, kept with [`Self::keep_pixels`]: a headless
+    /// screenshot reads it back ([`Self::cpu_textures`]) instead of finding no pixels (a white
+    /// photo, review of PR #1065).
+    native_frames: HashMap<Slot, lightcraft_engine::media::ScreenFrame>,
+    /// The GPU-resident render each view slot shows and the sampling it was shown with, so a zoom
+    /// that crosses 100 % re-registers it with the other sampler without a new render (#2643).
+    native_sampling: HashMap<Slot, (lightcraft_engine::media::ScreenFrame, egui::TextureOptions)>,
 }
+
+/// How many [`Slot::QuickAhead`] stand-ins the loupe keeps ready.
+pub const AHEAD_SLOTS: u8 = 6;
 
 /// After this long without renders the GPU renderer's pool of recycled buffers is freed.
 #[cfg(not(target_arch = "wasm32"))]
 const IDLE_TRIM: std::time::Duration = std::time::Duration::from_secs(3);
 
 impl Slot {
+    /// Only native photo-view renders expose original pixels. Thumbnails and stand-ins stay
+    /// linear even when a small original fits their cache entry without losing any pixels.
+    /// Fit and Fill also stay smooth: only explicit zoom past 100% exposes the pixel grid.
+    fn texture_options(self, full_res: bool, zoom: crate::state::Zoom) -> egui::TextureOptions {
+        if full_res
+            && matches!(zoom, crate::state::Zoom::Percent(p) if p > 100.0)
+            && matches!(
+                self,
+                Self::Main
+                    | Self::Before
+                    | Self::Region
+                    | Self::RegionBefore
+                    | Self::Hover
+                    | Self::Compare(_)
+                    | Self::CompareRegion(_)
+                    | Self::Second
+            )
+        {
+            PHOTO_TEXTURE
+        } else {
+            egui::TextureOptions::LINEAR
+        }
+    }
+
     /// An interactive view of the open photo: slider drags redo only the stages they feed, and a
     /// draft that finishes late still replaces older pixels.
     pub fn is_view(self) -> bool {
-        matches!(self, Slot::Main | Slot::Region | Slot::RegionBefore | Slot::Before | Slot::Hover | Slot::HdrHistogram)
+        matches!(self, Slot::Main | Slot::Region | Slot::RegionBefore | Slot::Before | Slot::Hover | Slot::HdrHistogram | Slot::Scopes)
     }
 }
 
@@ -329,6 +598,8 @@ impl Renderer {
             offload_looks: HashMap::new(),
             #[cfg(test)]
             failure_messages: Vec::new(),
+            #[cfg(test)]
+            decisions: Vec::new(),
             shown_ids: HashMap::new(),
             epoch: 0,
             preview_generation: None,
@@ -340,13 +611,26 @@ impl Renderer {
             seq: 0,
             pending: HashMap::new(),
             textures: HashMap::new(),
+            texture_zoom: HashMap::new(),
             live_hdr_histogram: None,
+            curve_histogram: None,
+            scope_frame: None,
+            scope_measurements: Vec::new(),
+            scope_measuring: None,
+            scope_measure_failed: None,
+            measure_scope: None,
+            curve_input_request: None,
             last_main_ms: 0.0,
             completed: 0,
             discarded: 0,
+            thumbs_made: 0,
+            thumbs_counted: Default::default(),
             keep_pixels: false,
             stages: HashMap::new(),
             quick_tried: HashMap::new(),
+            online_only_retried_at: 0,
+            online_only_opened_at: HashMap::new(),
+            quick_edge: HashMap::new(),
             failed: HashMap::new(),
             catalog_rev: 0,
             prefetched: HashMap::new(),
@@ -357,14 +641,60 @@ impl Renderer {
             stages_trimmed: 0,
             #[cfg(test)]
             stage_budget_override: None,
+            #[cfg(test)]
+            import_kept_override: None,
             display: None,
             #[cfg(not(target_arch = "wasm32"))]
             idle: None,
+            screen: None,
+            natives: HashMap::new(),
+            native_frames: HashMap::new(),
+            native_sampling: HashMap::new(),
         }
     }
 }
 
 impl Renderer {
+    /// The same choice drives uploads, retained samplers and software copies.
+    fn texture_options(&self, slot: Slot, full_res: bool) -> egui::TextureOptions {
+        slot.texture_options(full_res, self.texture_zoom.get(&slot).copied().unwrap_or_default())
+    }
+
+    /// Automatic Fit views can borrow Main while their own render is pending, but must not
+    /// enlarge its explicit-zoom nearest sampler. Shrinking it is still linear and safe.
+    pub fn main_for_fit(&self, photo: PhotoId, physical_bounds: [f32; 2]) -> Option<&Tex> {
+        self.textures.get(&Slot::Main).filter(|t| {
+            t.photo == photo
+                && (self.texture_options(Slot::Main, t.full_res) == egui::TextureOptions::LINEAR
+                    || physical_bounds[0] <= t.size[0] as f32
+                    || physical_bounds[1] <= t.size[1] as f32)
+        })
+    }
+
+    /// Refresh a view's sampler even while navigation keeps its existing render (SizeHold).
+    /// egui has no sampler-only delta. Rewriting one unchanged texel updates its sampler
+    /// without retaining or re-uploading a potentially large CPU image.
+    pub fn set_texture_zoom(&mut self, slot: Slot, zoom: crate::state::Zoom) {
+        let old = self.texture_zoom.insert(slot, zoom).unwrap_or_default();
+        if let Some(t) = self.textures.get_mut(&slot) {
+            let options = slot.texture_options(t.full_res, zoom);
+            if options == slot.texture_options(t.full_res, old) {
+                return;
+            }
+            if let Some(id) = t.native {
+                // drawn from the GPU: the host registers the same texture with the other sampler
+                if let (Some((frame, shown)), Some(screen)) = (self.native_sampling.get_mut(&slot), self.screen.as_mut())
+                    && *shown != options
+                    && screen.show(frame, Some(id), options).is_some()
+                {
+                    *shown = options;
+                }
+            } else if let Some(pixel) = t.first_pixel {
+                t.tex.set_partial([0, 0], egui::ColorImage::filled([1, 1], pixel), options);
+            }
+        }
+    }
+
     /// Would asking for this thumbnail again (at `priority`) change nothing?
     pub fn thumb_current(&self, photo: &Arc<lightcraft_catalog::Photo>, bucket: usize, priority: u32) -> bool {
         let Some(&(ref old, size, key, quick, _)) = self.thumb_inputs.get(&photo.id) else { return false };
@@ -515,13 +845,44 @@ impl Renderer {
                 | Slot::CompareRegion(_)
                 | Slot::Second
                 | Slot::Slide(_)
+                | Slot::CurveHistogram
         )
     }
 
     /// `job` as [`Self::request`] would run it for `slot` (its key included): views render for
     /// the display profile in use.
     pub fn job_for(&self, slot: Slot, job: RenderJob) -> RenderJob {
-        if Self::renders_for_display(slot) { job.with_display(self.display.clone()) } else { job }
+        if !Self::renders_for_display(slot) {
+            return job;
+        }
+        let job = job.with_display(self.display.clone());
+        // a drag's drafts are only drawn: they may stay on the GPU when the window can show them
+        if self.screen.is_some() && job.request.quality == lightcraft_pipeline::Quality::Draft { job.on_screen() } else { job }
+    }
+
+    /// Show GPU-resident renders through `screen` from now on (the desktop app, once its GPU
+    /// renderer runs on the window's device).
+    pub fn set_screen_textures(&mut self, screen: Box<dyn ScreenTextures>) {
+        self.screen = Some(screen);
+    }
+
+    /// Whether GPU-resident renders can be shown.
+    pub fn has_screen_textures(&self) -> bool {
+        self.screen.is_some()
+    }
+
+    pub fn curve_input_job(&mut self, job: RenderJob, input: lightcraft_engine::pipeline::curve_input::CurveInput) -> RenderJob {
+        if let Some((key, channel, prepared)) = &self.curve_input_request
+            && *key == job.key
+            && *channel == input
+            && prepared.origin == job.origin
+        {
+            return prepared.clone();
+        }
+        let key = job.key;
+        let prepared = job.with_curve_input(input);
+        self.curve_input_request = Some((key, input, prepared.clone()));
+        prepared
     }
 
     /// The display profile in use (id).
@@ -550,7 +911,7 @@ impl Renderer {
             lightcraft_engine::display::present(&mut r, d);
         }
         let color = r.rendered.as_ref().ok().map(|x| Arc::new(color_image(&x.image)));
-        Finished { look: None, result: r, color }
+        Finished { look: None, result: r, color, full_res: false }
     }
 
     fn request_needed(&self, slot: Slot, key: u64, priority: u32) -> bool {
@@ -558,15 +919,29 @@ impl Renderer {
         if let Some(&(k, p)) = self.pending.get(&slot) {
             return k != key || (p != priority && self.is_queued(slot));
         }
-        if self.textures.get(&slot).is_some_and(|t| t.key == key) || self.failed.get(&slot).is_some_and(|f| f.0 == key && f.2 == self.catalog_rev) {
-            return false;
-        }
-        true
+        !((slot == Slot::CurveHistogram && self.curve_histogram.as_ref().is_some_and(|h| h.1 == key))
+            || (slot == Slot::Scopes && self.scope_frame.as_ref().is_some_and(|f| f.key == key))
+            || self.textures.get(&slot).is_some_and(|t| t.key == key)
+            || self.failed.get(&slot).is_some_and(|f| f.0 == key && f.2 == self.catalog_rev))
     }
     /// Free a view slot's texture and stage cache (the view is no longer shown).
     pub fn release(&mut self, slot: Slot) {
         self.textures.remove(&slot);
         self.stages.remove(&slot);
+        // and its GPU-resident texture, which can be window-sized (review of PR #1065)
+        self.free_native(slot);
+    }
+
+    /// Let go of `slot`'s GPU-resident texture: its registration with the window, and the frame
+    /// kept for headless screenshots.
+    fn free_native(&mut self, slot: Slot) {
+        self.native_frames.remove(&slot);
+        self.native_sampling.remove(&slot);
+        if let Some(id) = self.natives.remove(&slot)
+            && let Some(screen) = self.screen.as_mut()
+        {
+            screen.free(id);
+        }
     }
 
     /// Run jobs through `offload` from now on (instead of the job pool / inline).
@@ -597,6 +972,7 @@ impl Renderer {
         if !self.request_needed(slot, job.key, priority) {
             return;
         }
+        self.note_request(slot, job.key, priority, "requested", || render_subject(slot, job.photo, Some(&job.origin)));
         self.pending.insert(slot, (job.key, priority));
         job.request_id = lightcraft_preview::next_tick();
         self.requests.insert(
@@ -604,7 +980,7 @@ impl Renderer {
             Requested { look: Some((geometry_look(&job.settings), job.request.apply_crop)), id: job.request_id, source: Some(job.origin.clone()) },
         );
         // (an offload keeps its own per-view stage caches; the flag tells it to)
-        let job = if slot.is_view() { job.with_stages(self.stages.entry(slot).or_default().clone()) } else { job };
+        let job = if slot.is_view() || slot == Slot::CurveHistogram { job.with_stages(self.stages.entry(slot).or_default().clone()) } else { job };
         if self.offload.is_some() {
             self.seq += 1;
             self.queue.retain(|q| q.slot != slot);
@@ -614,15 +990,19 @@ impl Renderer {
         }
         let key = job.key;
         let background = matches!(slot, Slot::Thumb(_) | Slot::ThumbQuick(_) | Slot::Prefetch(_));
-        let display = self.display.clone();
+        // (the scopes measure sRGB: their render is never converted to the display's values)
+        let display = if slot == Slot::Scopes { None } else { self.display.clone() };
         self.pool.submit(
             slot,
             key,
             priority,
             Box::new(move || {
                 let look = Some((geometry_look(&job.settings), job.request.apply_crop));
+                let sampling = PhotoSampling::new(&job);
                 let run = || if background { lightcraft_engine::memory::in_background(|| job.run()) } else { job.run() };
-                Finished { look, ..Self::run_for(run, &display) }
+                let mut done = Self::run_for(run, &display);
+                done.full_res = sampling.full_res(&done.result);
+                Finished { look, ..done }
             }),
         );
     }
@@ -635,7 +1015,9 @@ impl Renderer {
             return;
         }
         let key = lightcraft_engine::import::candidate_thumb_key(candidate, edge);
-        if self.quick_tried.get(&slot) == Some(&key) {
+        // (a source smaller than the bucket gives a smaller texture: it is still the one this bucket makes,
+        // also once its memo went with the tile scrolled away)
+        if self.quick_tried.get(&slot) == Some(&key) || self.textures.get(&slot).is_some_and(|tex| tex.key == key) {
             return;
         }
         #[cfg(test)]
@@ -647,7 +1029,9 @@ impl Renderer {
         }
     }
 
-    /// Request a stand-in for `slot` (once per job key).
+    /// Request a stand-in for `slot` (once per job key). The loupe's [`Slot::Preview`] takes over
+    /// a stand-in already made ahead for the same photo ([`Slot::QuickAhead`]) instead of making it
+    /// again: shown in this frame when it is ready, or as soon as that job finishes.
     pub fn request_quick(&mut self, slot: Slot, mut job: QuickJob, priority: u32) {
         if self.quick_tried.get(&slot) == Some(&job.key) {
             if self.pending.get(&slot).is_some_and(|p| p.0 == job.key && p.1 != priority) {
@@ -664,25 +1048,116 @@ impl Renderer {
                 });
                 if queued && let Some(p) = self.pending.get_mut(&slot) {
                     p.1 = priority;
+                    if logs_decisions() {
+                        let source = self.requests.get(&slot).and_then(|r| r.source.as_ref());
+                        let line = format!("{}: still waiting, moved to priority {priority}", render_subject(slot, job.photo, source));
+                        self.decided(|| line);
+                    }
                 }
             }
             return;
         }
         self.quick_tried.insert(slot, job.key);
-        self.pending.insert(slot, (job.key, priority));
-        job.request_id = lightcraft_preview::next_tick();
+        if matches!(slot, Slot::Preview | Slot::QuickAhead(_)) {
+            self.quick_edge.insert(slot, quick_edge(&job));
+        }
+        if slot == Slot::Preview && self.take_ahead(job.photo, job.key, quick_edge(&job)) {
+            self.pending.remove(&slot);
+            self.requests.remove(&slot);
+            return;
+        }
         let source = job
             .small
             .as_ref()
             .map(|job| job.origin.clone())
             .or_else(|| job.embedded.as_ref().map(|(path, _, _)| lightcraft_catalog::Source::File { path: path.clone() }));
+        self.note_request(slot, job.key, priority, "stand-in requested", || render_subject(slot, job.photo, source.as_ref()));
+        self.pending.insert(slot, (job.key, priority));
+        job.request_id = lightcraft_preview::next_tick();
         self.requests.insert(
             slot,
             Requested { look: job.small.as_ref().map(|j| (geometry_look(&j.settings), j.request.apply_crop)), id: job.request_id, source },
         );
         let key = job.key;
         let display = self.display.clone();
-        self.pool.submit(slot, key, priority, Box::new(move || Self::run_for(|| job.run(), &display)));
+        let background = matches!(slot, Slot::QuickAhead(_));
+        self.pool.submit(
+            slot,
+            key,
+            priority,
+            Box::new(move || {
+                let run = || if background { lightcraft_engine::memory::in_background(|| job.run()) } else { job.run() };
+                Self::run_for(run, &display)
+            }),
+        );
+    }
+
+    /// Whether the stand-in asked for in `slot` is at least `edge` pixels (see `quick_edge`).
+    fn ahead_covers(&self, slot: Slot, edge: usize) -> bool {
+        self.quick_edge.get(&slot).copied().unwrap_or(0) >= edge
+    }
+
+    /// Move a [`Slot::QuickAhead`] texture of `photo` made for `key`, at least `edge` pixels, into
+    /// [`Slot::Preview`].
+    fn take_ahead(&mut self, photo: PhotoId, key: u64, edge: usize) -> bool {
+        let Some(slot) = self
+            .textures
+            .iter()
+            .find(|(s, t)| matches!(s, Slot::QuickAhead(_)) && t.photo == photo && t.key == key && self.ahead_covers(**s, edge))
+            .map(|(s, _)| *s)
+        else {
+            return false;
+        };
+        let Some(tex) = self.textures.remove(&slot) else { return false };
+        self.quick_tried.remove(&slot);
+        self.textures.insert(Slot::Preview, tex);
+        true
+    }
+
+    /// Make the loupe's stand-ins for the photos it is likely to be stepped to next (see
+    /// [`Slot::QuickAhead`]), most likely first: `jobs[0]` gets `priority`, each next one less.
+    /// A slot keeps a photo for as long as the photo stays wanted (made or being made, it is not
+    /// made again when the user steps and the photos shift places); slots holding photos not
+    /// wanted any more are freed for the new ones, and their queued jobs dropped.
+    pub fn look_ahead(&mut self, jobs: Vec<QuickJob>, priority: u32) {
+        let slots: Vec<Slot> = (0..AHEAD_SLOTS).map(Slot::QuickAhead).collect();
+        let held = |r: &Self, s: Slot| r.textures.get(&s).map(|t| t.key).or_else(|| r.quick_tried.get(&s).copied());
+        // (a stand-in asked for at a smaller loupe size isn't kept for a larger one)
+        let wanted: HashMap<u64, usize> = jobs.iter().map(|j| (j.key, quick_edge(j))).collect();
+        let mut free = Vec::new();
+        for &s in &slots {
+            let key = held(self, s);
+            if key.is_none_or(|k| wanted.get(&k).is_none_or(|&edge| !self.ahead_covers(s, edge))) {
+                self.textures.remove(&s);
+                // a job already running: its result is thrown away when it arrives (not left as a
+                // hidden stand-in), unless the loupe is waiting for just that one (a step to the
+                // photo): then the slot stays reserved for it until it arrives
+                let preview_edge = self.quick_edge.get(&Slot::Preview).copied().unwrap_or(0);
+                let loupe_waits =
+                    key.is_some_and(|k| self.pending.get(&Slot::Preview).is_some_and(|p| p.0 == k)) && self.ahead_covers(s, preview_edge);
+                if !self.drop_queued(s) && loupe_waits {
+                    continue;
+                }
+                self.quick_tried.remove(&s);
+                self.pending.remove(&s);
+                self.requests.remove(&s);
+                free.push(s);
+            }
+        }
+        let have: HashMap<u64, Slot> = slots.iter().filter_map(|&s| held(self, s).map(|k| (k, s))).collect();
+        let mut free = free.into_iter();
+        for (rank, job) in jobs.into_iter().enumerate() {
+            let priority = priority.saturating_sub(rank as u32);
+            if let Some(&s) = have.get(&job.key) {
+                // kept: a job still queued moves to its new place in the order
+                if self.quick_tried.get(&s) == Some(&job.key) {
+                    self.request_quick(s, job, priority);
+                }
+                continue;
+            }
+            let Some(slot) = free.next() else { break };
+            self.request_quick(slot, job, priority);
+        }
     }
 
     /// Render a slideshow title screen into `slot` (once per screen key, like [`Self::request`]):
@@ -696,6 +1171,7 @@ impl Renderer {
         if !self.request_needed(slot, key, priority) {
             return;
         }
+        self.note_request(slot, key, priority, "title screen requested", || format!("render {slot:?}"));
         self.pending.insert(slot, (key, priority));
         let request_id = lightcraft_preview::next_tick();
         self.requests.insert(slot, Requested { look: None, id: request_id, source: None });
@@ -710,6 +1186,7 @@ impl Renderer {
             return;
         }
         self.prefetched.insert(slot, job.key);
+        self.note_request(slot, job.key, priority, "prefetch requested", || render_subject(slot, job.photo, Some(&job.origin)));
         self.pending.insert(slot, (job.key, priority));
         job.request_id = lightcraft_preview::next_tick();
         self.requests.insert(
@@ -721,8 +1198,23 @@ impl Renderer {
             slot,
             key,
             priority,
-            Box::new(move || Finished { look: None, result: lightcraft_engine::memory::in_background(|| job.run()), color: None }),
+            Box::new(move || Finished { look: None, result: lightcraft_engine::memory::in_background(|| job.run()), color: None, full_res: false }),
         );
+    }
+
+    /// Prepared-ahead jobs ([`Slot::Prefetch`]) queued or running.
+    pub fn prefetches_pending(&self) -> usize {
+        self.pending.keys().filter(|s| matches!(s, Slot::Prefetch(_))).count()
+    }
+
+    /// Prepared-ahead slots asked for since the renderer last forgot everything.
+    pub fn prefetch_slots_asked(&self) -> usize {
+        self.prefetched.keys().filter(|s| matches!(s, Slot::Prefetch(_))).count()
+    }
+
+    /// Whether `slot` was last asked for the job of `key` (queued, running or done).
+    pub fn prefetch_asked(&self, slot: Slot, key: u64) -> bool {
+        self.prefetched.get(&slot) == Some(&key)
     }
 
     /// Drop the slideshow slides other than `keep`: their textures and their requests that have
@@ -732,6 +1224,7 @@ impl Renderer {
             return;
         }
         let gone = |s: &Slot| matches!(s, Slot::Slide(id) if !keep.contains(id));
+        self.abandon_pending(gone, "no longer near the slide shown");
         self.textures.retain(|s, _| !gone(s));
         let _ = self.pool.reprioritize(|s, p| if gone(s) { None } else { Some(p) });
         self.queue.retain(|q| !gone(&q.slot));
@@ -745,6 +1238,7 @@ impl Renderer {
     /// Is a request for `slot` queued or running?
     /// Drop every texture and cached stage (another library was opened: photo ids changed meaning).
     pub fn forget_all(&mut self) {
+        self.abandon_pending(|_| true, "the renderer started over (another library, or the previews were cleared)");
         self.requests.clear();
         self.offload_looks.clear();
         self.shown_ids.clear();
@@ -752,13 +1246,39 @@ impl Renderer {
         self.preview_generation = None;
         self.pool.reprioritize(|_, _| None);
         self.thumb_inputs.clear();
+        self.embedded_thumbs.clear();
         self.textures.clear();
+        self.curve_histogram = None;
+        self.scope_frame = None;
+        self.scope_measurements.clear();
+        self.scope_measuring = None;
+        self.curve_input_request = None;
         self.stages.clear();
         self.quick_tried.clear();
         self.failed.clear();
         self.prefetched.clear();
         self.pending.clear();
         self.queue.clear();
+        self.free_natives();
+    }
+
+    /// Release every GPU-resident texture shown.
+    fn free_natives(&mut self) {
+        if let Some(screen) = self.screen.as_mut() {
+            for (_, id) in self.natives.drain() {
+                screen.free(id);
+            }
+        }
+        self.natives.clear();
+        self.native_frames.clear();
+        self.native_sampling.clear();
+        // a view drawn from a freed texture would show nothing: it is rendered again, as pixels
+        self.textures.retain(|_, t| t.native.is_none());
+    }
+
+    /// Changes when [`Self::forget_all`] drops every texture and request: what was asked for before is gone.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     pub fn is_pending(&self, slot: Slot) -> bool {
@@ -778,6 +1298,17 @@ impl Renderer {
         self.pool.live_workers()
     }
 
+    /// The size bucket this photo's thumbnail was last asked for at (rendered or through the camera's
+    /// embedded preview), while that thumbnail is here or on its way. A request that failed gives
+    /// none, so a caller asks at its own size rather than behind the failure.
+    pub fn thumb_bucket(&self, id: PhotoId) -> Option<usize> {
+        let held = self.thumb(id).is_some() || self.is_pending(Slot::Thumb(id)) || self.is_pending(Slot::ThumbQuick(id));
+        if !held {
+            return None;
+        }
+        self.thumb_inputs.get(&id).map(|e| e.1).or_else(|| self.embedded_thumbs.get(&id).map(|e| e.1))
+    }
+
     /// The texture to show for a grid/filmstrip thumbnail: the rendered one, else its stand-in.
     pub fn thumb(&self, id: PhotoId) -> Option<&Tex> {
         self.textures.get(&Slot::Thumb(id)).or_else(|| self.textures.get(&Slot::ThumbQuick(id)))
@@ -792,7 +1323,7 @@ impl Renderer {
         let Some(off) = self.offload.as_mut() else { return };
         while let Some(i) = self.queue.iter().enumerate().max_by_key(|(_, q)| (q.priority, q.seq)).map(|(i, _)| i) {
             let q = self.queue.swap_remove(i);
-            let identity = (q.job.request_id, (geometry_look(&q.job.settings), q.job.request.apply_crop));
+            let identity = (q.job.request_id, ((geometry_look(&q.job.settings), q.job.request.apply_crop), PhotoSampling::new(&q.job)));
             if let Some(job) = off.try_start(q.slot, q.job) {
                 self.queue.push(Queued { job, ..q });
                 break;
@@ -836,6 +1367,13 @@ impl Renderer {
         self.failed.get(&slot).map(|f| f.1.as_str())
     }
 
+    /// Why a grid/filmstrip cell has no thumbnail: that its original is online only (an unedited raw is asked only for its
+    /// quick thumbnail, whose one answer that says so wins over an older error), else the thumbnail's own failure.
+    pub fn thumb_failure(&self, id: PhotoId) -> Option<&str> {
+        // (a current online-only answer of the quick slot wins over an older error of the regular one)
+        self.failure_of(Slot::ThumbQuick(id), id).filter(|e| *e == lightcraft_engine::media::ONLINE_ONLY).or_else(|| self.failure(Slot::Thumb(id)))
+    }
+
     /// Why the last render of `photo` for `slot` failed: a view slot shows one photo after
     /// another, and another photo's error isn't this one's.
     pub fn failure_of(&self, slot: Slot, photo: PhotoId) -> Option<&str> {
@@ -852,6 +1390,8 @@ impl Renderer {
     /// only the photos the ops since the last poll touched are tried again, and every photo when
     /// the catalog can't say which. So faces found or metadata written for other photos don't
     /// send each undecodable file back to the decoder (issue #2682: 37 tries each in 154 s idle).
+    /// A quick thumbnail's online-only failure that goes stale here is asked for again (its
+    /// `quick_tried` mark is dropped), as the full-size slots are by `request_needed`.
     /// A file `files` knows to be missing (its drive unplugged) is still tried at every change, so
     /// its photo comes back with the drive, as before.
     fn follow_catalog(&mut self, catalog: &lightcraft_catalog::Catalog, files: &lightcraft_engine::availability::Availability) {
@@ -859,13 +1399,23 @@ impl Renderer {
         if rev == self.catalog_rev {
             return;
         }
-        if let Some(touched) = catalog.touched_since(self.catalog_rev) {
-            let missing =
-                |id| matches!(catalog.photo(id).map(|p| &p.source), Some(lightcraft_catalog::Source::File { path }) if files.is_offline(path));
-            for f in self.failed.values_mut() {
-                if f.2 == self.catalog_rev && touched.binary_search(&f.3).is_err() && !missing(f.3) {
-                    f.2 = rev;
-                }
+        let old = self.catalog_rev;
+        let touched = catalog.touched_since(old);
+        let missing = |id| matches!(catalog.photo(id).map(|p| &p.source), Some(lightcraft_catalog::Source::File { path }) if files.is_offline(path));
+        let mut retry = Vec::new();
+        for (slot, f) in self.failed.iter_mut() {
+            if f.2 != old {
+                continue;
+            }
+            if touched.as_ref().is_some_and(|t| t.binary_search(&f.3).is_err() && !missing(f.3)) {
+                f.2 = rev;
+            } else if matches!(slot, Slot::ThumbQuick(_)) && f.1 == lightcraft_engine::media::ONLINE_ONLY {
+                retry.push(*slot);
+            }
+        }
+        for slot in retry {
+            if !self.pending.contains_key(&slot) {
+                self.quick_tried.remove(&slot);
             }
         }
         self.catalog_rev = rev;
@@ -979,7 +1529,7 @@ impl Renderer {
         };
         #[cfg(not(target_arch = "wasm32"))]
         let inline_ms = 0.0;
-        let changed = self.collect(ctx, session, inline_ms);
+        let changed = self.collect(ctx, session, inline_ms) | self.advance_scope_measurement(ctx);
         self.evict_variants();
         #[cfg(not(target_arch = "wasm32"))]
         self.trim_when_idle(ctx);
@@ -1008,24 +1558,256 @@ impl Renderer {
         }
     }
 
-    /// Turn finished jobs into textures. Returns true if anything changed.
-    fn collect(&mut self, ctx: &egui::Context, session: &mut Session, inline_ms: f64) -> bool {
+    /// The jobs the pool and the offload finished: (slot, result, texture pixels, look, native
+    /// resolution, ms).
+    #[allow(clippy::type_complexity)]
+    fn take_finished(&mut self, inline_ms: f64) -> Vec<(Slot, RenderResult, Option<Arc<egui::ColorImage>>, Option<(u64, bool)>, bool, f64)> {
         let mut finished = Vec::new();
         while let Some(done) = self.pool.try_recv() {
-            finished.push((done.slot, done.result.result, done.result.color, done.result.look, if done.ms > 0.0 { done.ms } else { inline_ms }));
+            finished.push((
+                done.slot,
+                done.result.result,
+                done.result.color,
+                done.result.look,
+                done.result.full_res,
+                if done.ms > 0.0 { done.ms } else { inline_ms },
+            ));
         }
         if let Some(off) = self.offload.as_mut() {
             finished.extend(off.finished().into_iter().map(|(slot, r, ms)| {
-                let look = self.offload_looks.remove(&r.request_id);
-                (slot, r, None, look, ms)
+                let identity = self.offload_looks.remove(&r.request_id);
+                let full_res = identity.as_ref().is_some_and(|(_, sampling)| sampling.full_res(&r));
+                let look = identity.map(|(look, _)| look);
+                (slot, r, None, look, full_res, ms)
             }));
         }
+        finished
+    }
+
+    /// Keep the result of a slot that measures the photo instead of showing it
+    /// ([`Slot::CurveHistogram`], [`Slot::HdrHistogram`], [`Slot::Scopes`]); whether it changed
+    /// anything.
+    fn keep_measurement(&mut self, slot: Slot, photo: PhotoId, key: u64, rendered: lightcraft_pipeline::Rendered) -> bool {
+        if slot != Slot::Scopes {
+            return self.keep_histogram(slot, photo, key, rendered.histogram);
+        }
+        // (measured off the UI thread: [`Self::advance_scope_measurement`])
+        self.scope_frame = Some(ScopeFrame { photo, key, image: Arc::new(rendered.image) });
+        true
+    }
+
+    /// The last measurement of `scope`, of whichever frame.
+    pub fn scope_measurement(&self, scope: crate::state::Scope) -> Option<&Arc<ScopeMeasurement>> {
+        self.scope_measurements.iter().find(|m| m.scope == scope)
+    }
+
+    /// Keep `m` as the last measurement of its scope.
+    fn keep_scope_measurement(&mut self, m: ScopeMeasurement) {
+        self.scope_measurements.retain(|old| old.scope != m.scope);
+        self.scope_measurements.push(Arc::new(m));
+    }
+
+    /// Whether a scope frame is being measured on a worker thread.
+    pub fn measuring_scopes(&self) -> bool {
+        self.scope_measuring.is_some()
+    }
+
+    /// Whether measuring the newest scope frame for the scope in front failed.
+    pub fn scope_measure_failed(&self) -> bool {
+        self.scope_frame.as_ref().zip(self.measure_scope).is_some_and(|(f, scope)| self.scope_measure_failed == Some((f.key, scope)))
+    }
+
+    /// Take a finished scope measurement, and start measuring the newest scope frame when
+    /// a scope is in front, the frame has no measurement for it yet and nothing else is being measured: one worker at a time, which skips the frames
+    /// that came while it worked. Whether a measurement arrived.
+    fn advance_scope_measurement(&mut self, ctx: &egui::Context) -> bool {
+        let mut arrived = false;
+        if let Some((measuring, scope, done)) = &self.scope_measuring {
+            let measuring = (*measuring, *scope);
+            match done.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.scope_measuring = None,
+                Ok(result) => {
+                    self.scope_measuring = None;
+                    match result {
+                        Ok(m) => {
+                            self.keep_scope_measurement(m);
+                            arrived = true;
+                        }
+                        Err(e) => {
+                            self.scope_measure_failed = Some(measuring);
+                            log::warn!("scopes: {e}");
+                        }
+                    }
+                }
+            }
+        }
+        let Some(scope) = self.measure_scope else { return arrived };
+        let Some(frame) = self.scope_frame.as_ref() else { return arrived };
+        // (the measurement of this frame for the scope in front: an older frame's plot is shown meanwhile)
+        let measured = self.scope_measurement(scope).is_some_and(|m| m.photo == frame.photo && m.key == frame.key);
+        if measured || self.scope_measure_failed == Some((frame.key, scope)) {
+            return arrived;
+        }
+        let (photo, key, image) = (frame.photo, frame.key, frame.image.clone());
+        let measure = move || lightcraft_engine::guard::catch("Measuring the scopes", || ScopeMeasurement::of(photo, key, scope, &image));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = ctx.clone();
+            let measure = measure.clone();
+            let spawned = std::thread::Builder::new().name("lc-scopes".into()).spawn(move || {
+                let _ = tx.send(measure());
+                ctx.request_repaint();
+            });
+            match spawned {
+                Ok(_) => {
+                    self.scope_measuring = Some((key, scope, rx));
+                    return arrived;
+                }
+                Err(e) => log::warn!("scopes: can't start a thread ({e}); measuring here"),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = ctx;
+        match measure() {
+            Ok(m) => self.keep_scope_measurement(m),
+            Err(_) => self.scope_measure_failed = Some((key, scope)),
+        }
+        true
+    }
+
+    /// Keep the result of a histogram-only slot ([`Slot::CurveHistogram`], [`Slot::HdrHistogram`]);
+    /// whether it changed anything.
+    fn keep_histogram(&mut self, slot: Slot, photo: PhotoId, key: u64, histogram: Histogram) -> bool {
+        if slot == Slot::CurveHistogram {
+            self.curve_histogram = Some((photo, key, histogram));
+            return true;
+        }
+        // (an HDR histogram slot whose render has no HDR histogram changes nothing)
+        let hdr = histogram.hdr.is_some();
+        if hdr {
+            self.live_hdr_histogram = Some((photo, key, histogram));
+        }
+        hdr
+    }
+
+    /// The slot a finished job goes to. Made ahead for the photo the loupe is now waiting for, it is
+    /// the loupe's stand-in (the loupe's own request for it, if one was started, is dropped when it
+    /// arrives); also when the loupe's own request failed and it still wants that photo: the
+    /// stand-in made ahead still shows, but never over another photo's request.
+    fn stand_in_slot(&mut self, slot: Slot, r: &RenderResult) -> Slot {
+        let waiting = self.pending.get(&Slot::Preview).is_some_and(|p| p.0 == r.key);
+        let failed = !self.pending.contains_key(&Slot::Preview)
+            && self.quick_tried.get(&Slot::Preview) == Some(&r.key)
+            && self.failed.get(&Slot::Preview).is_some_and(|f| f.0 == r.key && f.3 == r.photo);
+        if !matches!(slot, Slot::QuickAhead(_))
+            || r.rendered.is_err()
+            || !(waiting || failed)
+            || !self.ahead_covers(slot, self.quick_edge.get(&Slot::Preview).copied().unwrap_or(0))
+        {
+            return slot;
+        }
+        self.pending.remove(&Slot::Preview);
+        self.requests.remove(&Slot::Preview);
+        self.quick_tried.remove(&slot);
+        Slot::Preview
+    }
+
+    /// A superseded result an interactive view still takes: a draft newer than what it shows.
+    fn is_newer_draft(&self, slot: Slot, r: &RenderResult) -> bool {
+        slot.is_view()
+            && self.requests.contains_key(&slot)
+            && r.request_id >= self.epoch
+            && self.shown_ids.get(&slot).is_none_or(|shown| r.request_id > *shown)
+            && r.rendered.is_ok()
+    }
+
+    /// Convert `slot`'s result `r` to the display profile in use; whether that changed it. The
+    /// scopes' render stays sRGB: they measure the photo's values, not the display's.
+    fn convert_for_display(&self, slot: Slot, r: &mut RenderResult) -> bool {
+        let Some(d) = self.display.as_ref().filter(|_| slot != Slot::Scopes) else { return false };
+        let before = r.display;
+        lightcraft_engine::display::present(r, d);
+        r.display != before
+    }
+
+    /// Show a render that stayed on the GPU (`r.frame`) in `slot`; whether it could be. When it
+    /// can't, views come back as pixels from then on. `full_res` picks the sampler as for pixels:
+    /// the host registers the texture with nearest magnification past 100 % (#2643).
+    fn show_frame(&mut self, ctx: &egui::Context, slot: Slot, r: &RenderResult, look: Option<(u64, bool)>, full_res: bool, ms: f64) -> bool {
+        let (Some(frame), Ok(rendered)) = (r.frame.as_ref(), r.rendered.as_ref()) else { return false };
+        self.failed.remove(&slot);
+        let options = self.texture_options(slot, full_res);
+        let shown = self.screen.as_mut().and_then(|s| s.show(frame, self.natives.get(&slot).copied(), options));
+        let Some(id) = shown else {
+            // can't be shown: from now on views come back as pixels
+            log::warn!("render {slot:?}: a GPU-resident render can't be shown; rendering pixels");
+            self.free_natives();
+            self.screen = None;
+            return false;
+        };
+        self.natives.insert(slot, id);
+        self.native_sampling.insert(slot, (frame.clone(), options));
+        if self.keep_pixels {
+            self.native_frames.insert(slot, frame.clone());
+        }
+        let (size, histogram) = ([frame.width, frame.height], rendered.histogram.clone());
+        match self.textures.get_mut(&slot) {
+            Some(t) => {
+                t.show_native(id);
+                t.full_res = full_res;
+                t.first_pixel = None;
+                t.look = look;
+                t.key = r.key;
+                t.photo = r.photo;
+                t.size = size;
+                t.histogram = Some(histogram);
+                t.ms = ms;
+                t.quick = None;
+                t.slide_photo = r.slide_photo;
+            }
+            None => {
+                // (`tex` is never drawn while `native` is set)
+                let blank = egui::ColorImage::filled([1, 1], egui::Color32::BLACK);
+                let tex = ctx.load_texture(format!("{slot:?}"), blank, egui::TextureOptions::LINEAR);
+                let t = Tex {
+                    look,
+                    key: r.key,
+                    photo: r.photo,
+                    tex,
+                    size,
+                    histogram: Some(histogram),
+                    ms,
+                    quick: None,
+                    full_res,
+                    first_pixel: None,
+                    pixels: None,
+                    native: Some(id),
+                    slide_photo: r.slide_photo,
+                };
+                self.textures.insert(slot, t);
+            }
+        }
+        if slot == Slot::Main {
+            self.last_main_ms = ms;
+        }
+        true
+    }
+
+    /// Turn finished jobs into textures. Returns true if anything changed.
+    fn collect(&mut self, ctx: &egui::Context, session: &mut Session, inline_ms: f64) -> bool {
+        let finished = self.take_finished(inline_ms);
         self.dispatch();
         let mut changed = false;
-        for (mut slot, mut r, mut color, completed_look, ms) in finished {
+        for (mut slot, mut r, mut color, completed_look, full_res, ms) in finished {
             self.completed += 1;
             // made for another display profile than the one in use: obsolete
             if r.display.is_some_and(|id| Some(id) != self.display_id()) {
+                self.decided(|| {
+                    let source = session.catalog.photo(r.photo).map(|p| &p.source);
+                    format!("{}: abandoned, made for another display profile", render_subject(slot, r.photo, source))
+                });
                 continue;
             }
             // Ignore obsolete pixels, failures and decoded sources, even for the same render key;
@@ -1033,13 +1815,14 @@ impl Renderer {
             // shows, and the source it decoded: a drag supersedes every request before it
             // finishes, and a source thrown away with them is decoded again for every tick.
             let (source, look) = if self.requests.get(&slot).map(|request| request.id) != Some(r.request_id) {
-                let newer_draft = slot.is_view()
-                    && self.requests.contains_key(&slot)
-                    && r.request_id >= self.epoch
-                    && self.shown_ids.get(&slot).is_none_or(|shown| r.request_id > *shown)
-                    && r.rendered.is_ok();
-                if !newer_draft {
+                if !self.is_newer_draft(slot, &r) {
                     self.discarded += 1;
+                    let replaced = self.requests.contains_key(&slot);
+                    self.decided(|| {
+                        let why = if replaced { "a newer request replaced it" } else { "no longer wanted when it finished" };
+                        let source = session.catalog.photo(r.photo).map(|p| &p.source);
+                        format!("{}: abandoned, {why}", render_subject(slot, r.photo, source))
+                    });
                     continue;
                 }
                 session.accept(&r);
@@ -1055,28 +1838,61 @@ impl Renderer {
                 self.shown_ids.insert(slot, r.request_id);
             }
             // (results from an offload, which doesn't know the display profile: converted here)
-            if let Some(d) = &self.display {
-                let before = r.display;
-                lightcraft_engine::display::present(&mut r, d);
-                if r.display != before {
-                    color = None; // converted after the worker made its texture pixels
-                }
+            if self.convert_for_display(slot, &mut r) {
+                color = None; // converted after the worker made its texture pixels
             }
             if self.pending.get(&slot).is_some_and(|p| p.0 == r.key) {
                 self.pending.remove(&slot);
             }
+            slot = self.stand_in_slot(slot, &r);
+            if slot == Slot::Main && r.rendered.is_ok() {
+                // (opening a photo downloads an online-only original: its grid cell can have its thumbnail now)
+                self.retry_online_only(Some(r.photo));
+            }
+            // a render that stayed on the GPU: drawn from its texture
+            if r.frame.is_some() && r.rendered.is_ok() {
+                changed |= self.show_frame(ctx, slot, &r, look, full_res, ms);
+                continue;
+            }
             let rendered = match r.rendered {
                 Ok(x) => {
                     self.failed.remove(&slot);
+                    // (a stand-in that comes back after the thumbnail itself is thrown away below)
+                    let unused = matches!(slot, Slot::ThumbQuick(id) if self.textures.contains_key(&Slot::Thumb(id)));
+                    self.decided(|| {
+                        let source = source.as_ref().or_else(|| session.catalog.photo(r.photo).map(|p| &p.source));
+                        let subject = render_subject(slot, r.photo, source);
+                        if unused {
+                            format!("{subject}: abandoned, the thumbnail itself came first")
+                        } else {
+                            format!("{subject}: produced in {ms:.0} ms")
+                        }
+                    });
                     x
                 }
+                Err(e) if e == lightcraft_engine::media::ONLINE_ONLY && self.online_only_is_stale(r.photo, r.request_id) => {
+                    // asked before the original was fetched or its previews built: the grid asks again
+                    self.decided(|| {
+                        format!("{}: online only, but asked before it changed; asking again", render_subject(slot, r.photo, source.as_ref()))
+                    });
+                    self.failed.remove(&slot);
+                    self.quick_tried.remove(&slot);
+                    continue;
+                }
                 Err(e) => {
-                    if !matches!(slot, Slot::Prefetch(_)) {
+                    if !matches!(slot, Slot::Prefetch(_) | Slot::QuickAhead(_)) {
                         let message = render_failure_message(slot, r.photo, source.as_ref(), &e);
                         #[cfg(test)]
                         self.failure_messages.push(message.clone());
                         log::warn!("{message}");
+                        // (the newest answer wins: an older online-only quick one no longer hides this error)
+                        if let Slot::Thumb(id) = slot {
+                            self.failed.remove(&Slot::ThumbQuick(id));
+                        }
                         self.failed.insert(slot, (r.key, e, self.catalog_rev, r.photo));
+                    } else {
+                        // (a prefetch only prepares: its failure is no warning, but the trace says how it ended)
+                        self.decided(|| format!("{}: prefetch failed: {e}", render_subject(slot, r.photo, source.as_ref())));
                     }
                     continue;
                 }
@@ -1084,11 +1900,8 @@ impl Renderer {
             if matches!(slot, Slot::Prefetch(_)) {
                 continue;
             }
-            if slot == Slot::HdrHistogram {
-                if rendered.histogram.hdr.is_some() {
-                    self.live_hdr_histogram = Some((r.photo, r.key, rendered.histogram));
-                    changed = true;
-                }
+            if matches!(slot, Slot::CurveHistogram | Slot::HdrHistogram | Slot::Scopes) {
+                changed |= self.keep_measurement(slot, r.photo, r.key, rendered);
                 continue;
             }
             if let Slot::ThumbQuick(id) = slot {
@@ -1100,6 +1913,11 @@ impl Renderer {
                     slot = Slot::Thumb(id);
                 }
             }
+            // (a photo's first thumbnail: not a render replacing its stand-in, nor one made again)
+            let first_thumb = match slot {
+                Slot::Thumb(id) | Slot::ThumbQuick(id) => self.thumbs_counted.insert((library_key(session), id)),
+                _ => false,
+            };
             if let Slot::Thumb(id) = slot {
                 self.textures.remove(&Slot::ThumbQuick(id));
             }
@@ -1107,9 +1925,16 @@ impl Renderer {
             let color = color.unwrap_or_else(|| Arc::new(color_image(img)));
             let pixels = self.keep_pixels.then(|| color.clone());
             let name = format!("{slot:?}");
+            let options = self.texture_options(slot, full_res);
+            let first_pixel = color.pixels.first().copied();
+            // pixels again: the slot's GPU-resident texture is let go
+            self.free_native(slot);
             match self.textures.get_mut(&slot) {
                 Some(t) => {
-                    t.tex.set(color, egui::TextureOptions::LINEAR);
+                    t.tex.set(color, options);
+                    t.native = None;
+                    t.full_res = full_res;
+                    t.first_pixel = first_pixel;
                     t.pixels = pixels;
                     t.look = look;
                     t.key = r.key;
@@ -1118,9 +1943,10 @@ impl Renderer {
                     t.histogram = Some(rendered.histogram);
                     t.ms = ms;
                     t.quick = r.quick;
+                    t.slide_photo = r.slide_photo;
                 }
                 None => {
-                    let tex = ctx.load_texture(name, color, egui::TextureOptions::LINEAR);
+                    let tex = ctx.load_texture(name, color, options);
                     self.textures.insert(
                         slot,
                         Tex {
@@ -1132,12 +1958,20 @@ impl Renderer {
                             histogram: Some(rendered.histogram),
                             ms,
                             quick: r.quick,
+                            full_res,
+                            first_pixel,
                             pixels,
+                            native: None,
+                            slide_photo: r.slide_photo,
                         },
                     );
                 }
             }
-            if slot == Slot::Main {
+            if first_thumb {
+                self.thumbs_made += 1;
+            }
+            // (a preview taken from the cache says nothing about how long a render takes)
+            if slot == Slot::Main && r.quick.is_none() {
                 self.last_main_ms = ms;
             }
             changed = true;
@@ -1202,27 +2036,139 @@ impl Renderer {
         })
     }
 
-    /// CPU copies of the current textures by id (see [`Self::keep_pixels`]).
+    /// CPU copies of the current textures by id (see [`Self::keep_pixels`]); a view drawn straight
+    /// from the GPU is read back from it (only here: drawing it never does).
     pub fn cpu_textures(&self) -> HashMap<egui::TextureId, crate::softpaint::CpuTexture> {
-        self.textures.values().filter_map(|t| Some((t.tex.id(), crate::softpaint::CpuTexture::linear(t.pixels.clone()?)))).collect()
+        self.textures
+            .iter()
+            .filter_map(|(slot, t)| {
+                let pixels = match (&t.pixels, t.native, self.native_frames.get(slot), self.screen.as_ref()) {
+                    (Some(p), ..) => p.clone(),
+                    (None, Some(_), Some(frame), Some(screen)) => Arc::new(screen.read(frame)?),
+                    _ => return None,
+                };
+                let options = self.texture_options(*slot, t.full_res);
+                Some((
+                    t.id(),
+                    crate::softpaint::CpuTexture { image: pixels, magnification: options.magnification, minification: options.minification },
+                ))
+            })
+            .collect()
+    }
+
+    /// Forget everything about `slot`: its texture, its queued job, and that its stand-in was asked
+    /// for (so asking again makes it again).
+    pub fn forget(&mut self, slot: Slot) {
+        self.drop_queued(slot);
+        self.pending.remove(&slot);
+        self.requests.remove(&slot);
+        self.quick_tried.remove(&slot);
+        self.release(slot);
+    }
+
+    /// Drop `slot`'s job if it is still queued (a running one finishes). Returns whether one was.
+    pub fn drop_queued(&mut self, slot: Slot) -> bool {
+        let dropped = self.pool.reprioritize(|s, p| if *s == slot { None } else { Some(p) });
+        let before = self.queue.len();
+        self.queue.retain(|q| q.slot != slot);
+        let any = !dropped.is_empty() || self.queue.len() != before;
+        if any {
+            self.pending.remove(&slot);
+            self.requests.remove(&slot);
+        }
+        any
+    }
+
+    /// Ask again for the thumbnails whose last answer was only that the original is online only and no picture of it
+    /// was kept ([`lightcraft_engine::media::ONLINE_ONLY`]): a build of previews fills the thumbnail cache without
+    /// changing the catalog, so the failure remembered for the unchanged catalog would keep the cell on its cloud.
+    /// `photo`: only that photo's (it was just opened, so downloaded); `None`: every photo's.
+    pub fn retry_online_only(&mut self, photo: Option<PhotoId>) {
+        let slots: Vec<Slot> = self
+            .failed
+            .iter()
+            .filter(|(_, f)| f.1 == lightcraft_engine::media::ONLINE_ONLY && photo.is_none_or(|p| f.3 == p))
+            .map(|(s, _)| *s)
+            .collect();
+        match photo {
+            None => self.online_only_retried_at = lightcraft_preview::next_tick(),
+            Some(p) => {
+                self.online_only_opened_at.insert(p, lightcraft_preview::next_tick());
+            }
+        }
+        for slot in slots {
+            self.failed.remove(&slot);
+            self.quick_tried.remove(&slot);
+            if let Slot::Thumb(id) = slot {
+                let quick = Slot::ThumbQuick(id);
+                if !self.pending.contains_key(&quick) {
+                    self.quick_tried.remove(&quick);
+                }
+            }
+        }
+    }
+
+    /// Whether an online-only answer to request `request_id` for `photo` predates the last retry that covers it.
+    fn online_only_is_stale(&self, photo: PhotoId, request_id: u64) -> bool {
+        request_id < self.online_only_retried_at.max(self.online_only_opened_at.get(&photo).copied().unwrap_or(0))
     }
 
     /// Drop the import review thumbnails (a new review, or the dialog closed).
     pub fn forget_imports(&mut self) {
-        self.retain_imports(&Default::default());
+        self.retain_import_tiles(&Default::default(), 0);
     }
 
-    /// Keep only the import tiles near the viewport, including queued work. Large thumbnails
-    /// must not accumulate for every candidate while scrolling through a whole card.
+    /// Keep the work for the import tiles near the viewport only, and the finished thumbnails of
+    /// the tiles scrolled away while they fit [`import_kept_bytes`], nearest first: scrolling back
+    /// shows them again instead of reading every file again, and a whole card's large thumbnails
+    /// still don't accumulate.
     pub fn retain_imports(&mut self, keep: &std::collections::HashSet<u32>) {
+        #[cfg(test)]
+        let kept = self.import_kept_override.unwrap_or_else(|| import_kept_bytes(lightcraft_engine::memory::budget()));
+        #[cfg(not(test))]
+        let kept = import_kept_bytes(lightcraft_engine::memory::budget());
+        self.retain_import_tiles(keep, kept);
+    }
+
+    fn retain_import_tiles(&mut self, keep: &std::collections::HashSet<u32>, kept: usize) {
         let retained = |s: &Slot| !matches!(s, Slot::Import(i) if !keep.contains(i));
         self.pool.reprioritize(|s, p| retained(s).then_some(p));
         self.queue.retain(|q| retained(&q.slot));
         self.pending.retain(|s, _| retained(s));
         self.requests.retain(|s, _| retained(s));
-        self.textures.retain(|s, _| retained(s));
         self.quick_tried.retain(|s, _| retained(s));
         self.failed.retain(|s, _| retained(s));
+        // the tiles in view are a contiguous run of the grid (body.rs adds the tiles near the view as
+        // one run of indices), so a tile's distance is how far it is from that run; were they ever
+        // two runs, the tiles between them would count as in view (distance 0) and go last. Tiles at
+        // the same distance on either side of the run go in no particular order (`sort_unstable`).
+        let (first, last) = (keep.iter().min().copied(), keep.iter().max().copied());
+        let distance = |i: u32| match (first, last) {
+            (Some(first), _) if i < first => first - i,
+            (_, Some(last)) if i > last => i - last,
+            (Some(_), _) => 0,
+            _ => u32::MAX,
+        };
+        let bytes = |t: &Tex| t.size[0].saturating_mul(t.size[1]).saturating_mul(4);
+        let mut away: Vec<(u32, Slot, usize)> = self
+            .textures
+            .iter()
+            .filter_map(|(s, t)| match s {
+                Slot::Import(i) if !keep.contains(i) => Some((distance(*i), *s, bytes(t))),
+                _ => None,
+            })
+            .collect();
+        if away.iter().map(|a| a.2).fold(0usize, usize::saturating_add) <= kept {
+            return;
+        }
+        away.sort_unstable_by_key(|a| a.0);
+        let mut held = 0usize;
+        for (_, slot, size) in away {
+            held = held.saturating_add(size);
+            if held > kept {
+                self.textures.remove(&slot);
+            }
+        }
     }
 
     /// Drop thumbnails that aren't in `keep` (bounded memory for huge libraries), and queued
@@ -1235,19 +2181,24 @@ impl Renderer {
         });
         for s in dropped {
             self.pending.remove(&s);
-            self.requests.remove(&s);
+            let request = self.requests.remove(&s);
             self.quick_tried.remove(&s);
+            self.decided(|| abandoned_line(s, request.as_ref(), "scrolled out of view before it started"));
         }
+        let mut gone = Vec::new();
         let requests = &mut self.requests;
         let pending = &mut self.pending;
         self.queue.retain(|q| match q.slot {
             Slot::Thumb(id) if !keep.contains(&id) && q.priority <= 10 => {
                 pending.remove(&q.slot);
-                requests.remove(&q.slot);
+                gone.push((q.slot, requests.remove(&q.slot)));
                 false
             }
             _ => true,
         });
+        for (s, request) in gone {
+            self.decided(|| abandoned_line(s, request.as_ref(), "scrolled out of view before it started"));
+        }
         let thumbs = self.thumb_textures();
         if thumbs <= max {
             return;
@@ -1255,15 +2206,91 @@ impl Renderer {
         self.textures.retain(|s, _| !matches!(s, Slot::Thumb(id) | Slot::ThumbQuick(id) if !keep.contains(id)));
         self.quick_tried.retain(|s, _| !matches!(s, Slot::ThumbQuick(id) if !keep.contains(id)));
     }
+
+    /// Log a render decision at debug level: each request, and how it ended when it ended without
+    /// a picture or a failure (failures stay warnings). One "requested" line per request tells a
+    /// file asked for 37 times from one asked once and failing inside (issue #2682). `line` is only
+    /// built when the log takes debug lines (`LIGHTCRAFT_LOG=debug`, or
+    /// `RUST_LOG=lightcraft_ui_egui::render=debug`), so the grid's requests cost nothing more otherwise.
+    fn decided(&mut self, line: impl FnOnce() -> String) {
+        if !logs_decisions() {
+            return;
+        }
+        let line = line();
+        log::debug!("{line}");
+        #[cfg(test)]
+        self.decisions.push(line);
+    }
+
+    /// Log a new request for `slot`, and first what becomes of the one it replaces while that one
+    /// still waits: a queue holds one job per slot, so a newer render drops it, and the same render
+    /// is only moved to the new priority. One already running says so when its result comes back.
+    fn note_request(&mut self, slot: Slot, key: u64, priority: u32, what: &str, subject: impl FnOnce() -> String) {
+        if !logs_decisions() {
+            return;
+        }
+        let waiting = self.pending.get(&slot).map(|p| p.0).filter(|_| self.is_queued(slot));
+        if waiting == Some(key) {
+            let line = format!("{}: still waiting, moved to priority {priority}", subject());
+            self.decided(|| line);
+            return;
+        }
+        if waiting.is_some() {
+            let line = abandoned_line(slot, self.requests.get(&slot), "a newer request replaced it before it started");
+            self.decided(|| line);
+        }
+        let again = if self.failed.get(&slot).is_some_and(|f| f.0 == key) { " again after a failure" } else { "" };
+        let line = format!("{}: {what}{again}", subject());
+        self.decided(|| line);
+    }
+
+    /// Log each request in `which` that still waits in a queue as abandoned (`why`), before they are
+    /// dropped. One already running says so once, when its result comes back unclaimed.
+    fn abandon_pending(&mut self, which: impl Fn(&Slot) -> bool, why: &str) {
+        if !logs_decisions() {
+            return;
+        }
+        let mut slots: Vec<Slot> = self.pending.keys().copied().filter(|s| which(s) && self.is_queued(*s)).collect();
+        slots.sort_by_key(|s| format!("{s:?}"));
+        for s in slots {
+            let line = abandoned_line(s, self.requests.get(&s), why);
+            self.decided(|| line);
+        }
+    }
 }
 
-/// Include the source identity in diagnostics for every catalog-backed render slot (#1890).
-/// Debug-format paths so whitespace/control characters cannot forge another log entry.
-fn render_failure_message(slot: Slot, photo: PhotoId, source: Option<&lightcraft_catalog::Source>, error: &str) -> String {
+/// Whether render decisions are logged ([`Renderer::decided`]): the log takes debug lines from this
+/// module, or a test is looking.
+fn logs_decisions() -> bool {
+    cfg!(test) || log::log_enabled!(log::Level::Debug)
+}
+
+/// How the log names a render: its slot, its photo and that photo's source, for every
+/// catalog-backed render slot (#1890). Debug-format paths so whitespace/control characters cannot
+/// forge another log entry.
+fn render_subject(slot: Slot, photo: PhotoId, source: Option<&lightcraft_catalog::Source>) -> String {
     match source {
-        Some(lightcraft_catalog::Source::File { path }) => format!("render {slot:?}, {photo:?}, file {path:?}: {error}"),
-        Some(lightcraft_catalog::Source::Demo { scene }) => format!("render {slot:?}, {photo:?}, demo scene {scene}: {error}"),
-        None => format!("render {slot:?}, {photo:?}, source unavailable: {error}"),
+        Some(lightcraft_catalog::Source::File { path }) => format!("render {slot:?}, {photo:?}, file {path:?}"),
+        Some(lightcraft_catalog::Source::Demo { scene }) => format!("render {slot:?}, {photo:?}, demo scene {scene}"),
+        None => format!("render {slot:?}, {photo:?}, source unavailable"),
+    }
+}
+
+/// Include the source identity in diagnostics ([`render_subject`]).
+fn render_failure_message(slot: Slot, photo: PhotoId, source: Option<&lightcraft_catalog::Source>, error: &str) -> String {
+    format!("{}: {error}", render_subject(slot, photo, source))
+}
+
+/// The log line for a request dropped before its result came back, named by the source it was
+/// requested from. A grid slot names its photo; a view or slide slot shows whichever photo is open,
+/// so its file names it.
+fn abandoned_line(slot: Slot, request: Option<&Requested>, why: &str) -> String {
+    let source = request.and_then(|r| r.source.as_ref());
+    match (slot, source) {
+        (Slot::Thumb(id) | Slot::ThumbQuick(id), _) => format!("{}: abandoned, {why}", render_subject(slot, id, source)),
+        (_, Some(lightcraft_catalog::Source::File { path })) => format!("render {slot:?}, file {path:?}: abandoned, {why}"),
+        (_, Some(lightcraft_catalog::Source::Demo { scene })) => format!("render {slot:?}, demo scene {scene}: abandoned, {why}"),
+        (_, None) => format!("render {slot:?}: abandoned, {why}"),
     }
 }
 
@@ -1286,7 +2313,21 @@ mod stage_budget_tests {
         let tex = ctx.load_texture("window", egui::ColorImage::new([1, 1], vec![egui::Color32::BLACK]), Default::default());
         r.textures.insert(
             Slot::Region,
-            Tex { look: None, key: 1, photo: PhotoId(1), tex, size: [1, 1], histogram: None, ms: 0.0, quick: None, pixels: None },
+            Tex {
+                look: None,
+                key: 1,
+                photo: PhotoId(1),
+                tex,
+                native: None,
+                size: [1, 1],
+                histogram: None,
+                ms: 0.0,
+                quick: None,
+                full_res: false,
+                first_pixel: None,
+                pixels: None,
+                slide_photo: None,
+            },
         );
         let long_ago = std::time::Instant::now().checked_sub(IDLE_TRIM * 2).unwrap();
         r.idle = Some((long_ago, false));
@@ -1296,6 +2337,65 @@ mod stage_budget_tests {
         r.idle = Some((long_ago, false));
         r.trim_when_idle(&ctx);
         assert_eq!(r.idle, Some((long_ago, true)), "trimmed once the window is gone");
+    }
+
+    // Given views drawn from GPU-resident frames, freeing those frames (the screen can't show one any more) drops
+    // the views that point at them, so they are rendered again as pixels; a view held as pixels stays
+    #[test]
+    fn freeing_gpu_frames_drops_the_views_drawn_from_them() {
+        let ctx = egui::Context::default();
+        let mut r = Renderer::default();
+        let tex = |name: &str| ctx.load_texture(name, egui::ColorImage::new([1, 1], vec![egui::Color32::BLACK]), Default::default());
+        let view = |tex, native| Tex {
+            look: None,
+            key: 1,
+            photo: PhotoId(1),
+            tex,
+            native,
+            size: [64, 48],
+            histogram: None,
+            ms: 0.0,
+            quick: None,
+            full_res: false,
+            first_pixel: None,
+            pixels: None,
+            slide_photo: None,
+        };
+        r.textures.insert(Slot::Before, view(tex("before"), Some(egui::TextureId::User(7))));
+        r.textures.insert(Slot::Compare(0), view(tex("compare"), Some(egui::TextureId::User(8))));
+        r.textures.insert(Slot::Main, view(tex("main"), None));
+        r.free_natives();
+        assert!(!r.textures.contains_key(&Slot::Before), "its frame is gone");
+        assert!(!r.textures.contains_key(&Slot::Compare(0)), "its frame is gone");
+        assert!(r.textures.contains_key(&Slot::Main), "pixels stay");
+    }
+
+    /// A view slot switching from pixels to a GPU-resident texture lets go of its pixel image (it is never drawn
+    /// while the native texture is set): before, the full-size image stayed in egui's texture manager.
+    #[test]
+    fn a_view_switching_to_a_gpu_texture_drops_its_pixel_image() {
+        let ctx = egui::Context::default();
+        let image = egui::ColorImage::new([64, 48], vec![egui::Color32::GRAY; 64 * 48]);
+        let mut t = Tex {
+            look: None,
+            key: 1,
+            photo: PhotoId(1),
+            tex: ctx.load_texture("main", image, Default::default()),
+            native: None,
+            size: [64, 48],
+            histogram: None,
+            ms: 0.0,
+            quick: None,
+            full_res: false,
+            first_pixel: None,
+            pixels: Some(std::sync::Arc::new(egui::ColorImage::new([1, 1], vec![egui::Color32::BLACK]))),
+            slide_photo: None,
+        };
+        t.show_native(egui::TextureId::User(7));
+        assert_eq!(t.tex.size(), [1, 1], "the pixel image is released");
+        assert_eq!((t.native, t.pixels.is_none()), (Some(egui::TextureId::User(7)), true));
+        t.show_native(egui::TextureId::User(8));
+        assert_eq!((t.native, t.tex.size()), (Some(egui::TextureId::User(8)), [1, 1]));
     }
 
     // Given stage caches within the budget, nothing is cleared
@@ -1340,6 +2440,17 @@ mod stage_budget_tests {
     #[test]
     fn empty_caches_are_left_alone() {
         assert_eq!(stage_trim_order(&[(Slot::Hover, 0), (Slot::Second, 900 * MB)], 100 * MB), vec![Slot::Second]);
+    }
+
+    /// The scrolled-away import thumbnails kept are a share of the memory budget, as the stage
+    /// caches' are: a small budget (down to `memory::set_budget`'s 64 MiB, or WASM's) keeps few.
+    #[test]
+    fn import_thumbnails_kept_follow_the_memory_budget() {
+        for budget in [64usize << 20, 256 << 20, 3 << 29] {
+            let kept = import_kept_bytes(budget);
+            assert!(kept <= budget / 8, "{kept} bytes kept under a budget of {budget}");
+            assert!(kept >= budget / 16, "{kept} bytes kept under a budget of {budget}");
+        }
     }
 
     // Given real stage caches over the budget, the renderer clears them (the open photo's last)
@@ -1418,6 +2529,8 @@ mod color_image_tests {
             loaded: None,
             quick: None,
             display: None,
+            frame: None,
+            slide_photo: None,
         };
         let histogram = Histogram::of_srgb8(&image);
         let ok = Renderer::run_for(|| result(Ok(lightcraft_pipeline::Rendered { image: image.clone(), histogram, deep: None })), &None);
@@ -1431,4 +2544,14 @@ mod color_image_tests {
         let img = lightcraft_raster::Rgba8::new(0, 0);
         assert!(color_image(&img).pixels.is_empty());
     }
+}
+
+/// Which library `session` has open, for [`Renderer::thumbs_made`]: a hash of its folder (the same
+/// library opened again is the same), 0 with none.
+fn library_key(session: &Session) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let Some(lib) = session.library.as_ref() else { return 0 };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    lib.dir.hash(&mut h);
+    h.finish()
 }
