@@ -680,7 +680,7 @@ fn context_choice_on(h: &mut Headless, name: &str, submenu: &str, item: &str) {
     h.app.synthetic.push(egui::Event::PointerButton { pos, button, pressed: true, modifiers });
     h.app.synthetic.push(egui::Event::PointerButton { pos, button, pressed: false, modifiers });
     h.settle(SETTLE);
-    assert!(menu_open(&h), "the tile's menu is open");
+    assert!(menu_open(h), "the tile's menu is open");
     for widget in [submenu, item] {
         let r = h.request("ui.clickWidget", json!({"id": widget}), T);
         assert_eq!(r["ok"], true, "{widget}: {r}");
@@ -774,6 +774,26 @@ fn grid_context_menu_rates_the_whole_selection() {
     context_choice(&mut h, a, "button:contextSetRating", "button:contextRate:5");
     assert_eq!([rating(&h, a), rating(&h, b), rating(&h, c)], [5, 5, 0], "the whole selection again");
     assert_eq!(h.app.session.active().map(|p| p.0), Some(b), "one step on");
+}
+
+/// A right-click on a grid cell outside the selection selects that photo as its menu opens, and only then: after a row
+/// with Auto Advance has moved the selection on, the closing menu does not select the right-clicked photo again.
+#[test]
+fn grid_context_menu_selects_an_unselected_photo_only_as_it_opens() {
+    use lightcraft_catalog::Flag;
+    let mut h = demo();
+    let vis: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    let (a, b, c) = (vis[0], vis[1], vis[2]);
+    blank_selection(&mut h);
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [a, b], "active": a}}), T);
+    h.app.ui.view = crate::state::ViewMode::PhotoGrid;
+    h.app.ui.auto_advance = true;
+    h.settle(SETTLE);
+    context_choice(&mut h, c, "button:contextSetFlag", "button:contextFlag:pick");
+    let flag = |h: &Headless, id: u64| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).map(|p| p.flag).unwrap();
+    assert_eq!([flag(&h, a), flag(&h, b), flag(&h, c)], [Flag::None, Flag::None, Flag::Pick], "the right-clicked photo alone");
+    h.settle(SETTLE);
+    assert_ne!(h.app.session.active().map(|p| p.0), Some(c), "Auto Advance moved on and the closed menu left it there");
 }
 
 /// The filmstrip's menu in Compare and Survey judges the right-clicked thumbnail's photo too, as the tiles' menus do.
@@ -916,7 +936,8 @@ fn right_click_on_a_compare_tile_while_carrying_photos_activates_nothing() {
     h.step();
     assert!(!menu_open(&h), "no menu opens while photos are carried");
     assert_eq!(active(&h), Some(b), "the right-clicked photo did not become active");
-    // drop them: the same right-click now opens the menu on the photo, which is the active one
+    // drop them: the same right-click now opens the menu on the photo; opening it is not an action, so the active
+    // photo stays until a row is chosen
     press(&mut h, over, Primary, false);
     h.step();
     assert_eq!(h.app.ui.dragging_photos, None, "dropped");
@@ -924,7 +945,7 @@ fn right_click_on_a_compare_tile_while_carrying_photos_activates_nothing() {
     press(&mut h, over, Secondary, false);
     h.step();
     assert!(menu_open(&h), "the menu opens");
-    assert_eq!(active(&h), Some(a), "and the right-clicked photo is active");
+    assert_eq!(active(&h), Some(b), "opening the menu does not make the right-clicked photo active");
 }
 
 /// Issue #3640: ↑ / ↓ in Survey step through its photos like → / ←; they used to run the grid's

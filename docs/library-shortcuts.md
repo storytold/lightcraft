@@ -82,9 +82,9 @@ when you gave the same key to a command in Help → Keyboard Shortcuts, where th
 Fixed keys.
 
 Grid actions apply to all selected photos and support Undo / Redo. In Compare and Survey, culling
-actions apply to the active photo; a right-click on a selected photo there (or on its filmstrip
-thumbnail) makes it the active one, so the rating, flag and colour label rows of its menu act on
-that photo alone. Auto Advance moves forward
+actions apply to the active photo; the rating, flag and colour label rows of a selected photo's
+right-click menu there (or its filmstrip thumbnail's) make that photo the active one and act on it
+alone; opening and closing the menu changes nothing. Auto Advance moves forward
 after an action, from the keys and from those menu rows alike; holding Shift with
 Auto Advance on still advances only once. The last photo stays selected. Text fields keep their
 keyboard input. With the Crop panel open `P` and `U` still pick and unflag (Auto Advance and the

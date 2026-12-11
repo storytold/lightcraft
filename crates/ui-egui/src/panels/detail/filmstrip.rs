@@ -195,7 +195,6 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
                 }
                 // the same photo actions as the grid and loupe (Restore / Delete Permanently in Recently Deleted); in
                 // Compare and Survey the right-clicked photo is the one the rating rows judge
-                crate::panels::compare::activate_on_right_click(app, &resp, *id);
                 host::context_menu_with_badge(ui, &resp, badge.as_ref(), crate::i18n::tr("Photo"), |ui| {
                     crate::panels::grid::context_menu(app, ui, *id);
                 });

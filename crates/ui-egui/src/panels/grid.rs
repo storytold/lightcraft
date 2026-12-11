@@ -1271,12 +1271,14 @@ pub fn toast_skipped(app: &mut LightcraftApp, ctx: &egui::Context, r: &serde_jso
     }
 }
 
-/// "Set Color Label" items for the active photo, shared by context menus. Choosing one runs the command and the
-/// framework closes the menu. Like the rating and flag rows it runs as the Photo menu's rows do
-/// (`menubar::run_item`): the active photo only in Compare and Survey, then Auto Advance.
-pub fn label_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    let current = app.session.active().and_then(|id| app.session.catalog.photo(id)).and_then(|p| p.label);
+/// "Set Color Label" items of photo `id`'s menu. Choosing one runs the command and the framework closes the menu.
+/// Like the rating and flag rows it runs as the Photo menu's rows do (`menubar::run_item`): in Compare and Survey on
+/// the right-clicked photo only, made active first (`compare::activate_for_menu`), then Auto Advance.
+fn label_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    let judged = crate::panels::compare::menu_photo(app, id);
+    let current = judged.and_then(|id| app.session.catalog.photo(id)).and_then(|p| p.label);
     if let Some(l) = label_items(app, ui, current, "photoLabel") {
+        crate::panels::compare::activate_for_menu(app, id);
         let _ = crate::menubar::run_item(app, "photo.label", json!({"label": label_param(l)}));
     }
 }
@@ -1326,6 +1328,20 @@ fn measuring(ui: &egui::Ui) -> bool {
 /// its menu closed (it publishes nothing and changes nothing).
 fn menu_current(ui: &egui::Ui) -> bool {
     !measuring(ui) && egui::AreaState::load(ui.ctx(), ui.layer_id().id).is_none_or(|state| state.interactable)
+}
+
+/// Whether the live menu layer `ui` draws in shows its body for the first time in a run of passes: it did not show it
+/// in the pass before. Its closing pass after a chosen row follows a pass that showed it.
+fn menu_opens_now(ui: &egui::Ui) -> bool {
+    let key = ui.layer_id().id.with("lc-photo-menu-pass");
+    let now = ui.ctx().cumulative_pass_nr();
+    let last: Option<u64> = ui.ctx().data_mut(|d| {
+        let last = d.get_temp(key);
+        d.insert_temp(key, now);
+        last
+    });
+    // the same pass again (a discard pass repeating the frame) is not a new opening either
+    last.is_none_or(|l| l.saturating_add(1) < now)
 }
 
 /// A divider between rows of the photo menu.
@@ -1412,7 +1428,7 @@ impl Row {
 /// body (see `detail::host::context_menu`).
 pub fn context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     context_menu_open_and_edit(app, ui, id);
-    context_menu_rate(app, ui);
+    context_menu_rate(app, ui, id);
     context_menu_albums(app, ui, id);
     context_menu_file_actions(app, ui);
     context_menu_stack_and_edits(app, ui, id);
@@ -1421,8 +1437,9 @@ pub fn context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
 }
 
 fn context_menu_open_and_edit(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
-    // the menu acts on the selection, which holds the photo it was opened on
-    if menu_current(ui) && !app.session.selection.contains(id) {
+    // the menu acts on the selection, which holds the photo it was opened on; only in the pass it opens: a row that
+    // moves the selection on (Auto Advance) must not have the menu's closing pass select the photo again
+    if menu_current(ui) && menu_opens_now(ui) && !app.session.selection.contains(id) {
         let _ = app.run("library.select", json!({"ids": [id.0]}));
     }
     if Row::new(crate::i18n::tr("Open in Detail")).show(ui) {
@@ -1463,11 +1480,12 @@ fn context_menu_open_and_edit(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Ph
     divider(ui);
 }
 
-fn context_menu_rate(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+fn context_menu_rate(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let rating = Menu::submenu_row(ui, crate::i18n::tr("Set Rating"), |ui, _| {
         for r in 0..=5 {
             let row = Row::new(if r == 0 { crate::i18n::tr("No Stars").to_string() } else { "★".repeat(r) });
             if row.named(format!("button:contextRate:{r}")).show(ui) {
+                crate::panels::compare::activate_for_menu(app, id);
                 let _ = crate::menubar::run_item(app, "photo.rate", json!({"rating": r}));
             }
         }
@@ -1476,12 +1494,13 @@ fn context_menu_rate(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let flag = Menu::submenu_row(ui, crate::i18n::tr("Set Flag"), |ui, _| {
         for (l, f) in [("Pick", "pick"), ("Reject", "reject"), ("Unflagged", "none")] {
             if Row::new(crate::i18n::tr(l)).named(format!("button:contextFlag:{f}")).show(ui) {
+                crate::panels::compare::activate_for_menu(app, id);
                 let _ = crate::menubar::run_item(app, "photo.flag", json!({"flag": f}));
             }
         }
     });
     publish(ui, "button:contextSetFlag", &flag.response);
-    let label = Menu::submenu_row(ui, crate::i18n::tr("Set Color Label"), |ui, _| label_menu(app, ui));
+    let label = Menu::submenu_row(ui, crate::i18n::tr("Set Color Label"), |ui, _| label_menu(app, ui, id));
     publish(ui, "button:contextSetLabel", &label.response);
     // the keyword shortcut (Set Keyword Shortcut…), given to the selected photos
     let keywords = app.session.catalog.keyword_shortcut();
