@@ -195,9 +195,12 @@ fn settled(had: Option<Accelerator>, want: Option<Accelerator>, native_call_work
 /// The key a chosen row hands to the shortcuts editor instead of running: while a row records, a
 /// row that kept its key (macOS cannot drop a Help row's key, see `Item::swappable`) still takes
 /// that key from the window, so the press is the recording's. A click on such a row records its
-/// key too: AppKit reports both the same way.
-fn recorded_key(recording: bool, macos: bool, swappable: bool, shortcut: Option<&str>) -> Option<&str> {
-    if recording && macos && !swappable { shortcut } else { None }
+/// key too: AppKit reports both the same way. Only a key the native row really has and the menu
+/// receives (`has_accel`, [`menu_delivers`]) counts; any other already reaches the window's recorder.
+/// `runs`: the shared policy lets a native command act now (no quit prompt or blocking library
+/// window owns input, whose keys the window's recorder can't see either).
+fn recorded_key(recording: bool, runs: bool, macos: bool, swappable: bool, has_accel: bool, shortcut: Option<&str>) -> Option<&str> {
+    if recording && runs && macos && !swappable && has_accel { shortcut.filter(|sc| menu_delivers(sc)) } else { None }
 }
 
 /// Whether the per-frame accelerator sync has to run: the focus or recording state changed, or an
@@ -603,8 +606,15 @@ impl NativeMenu {
             let (cmd, params) = if key == QUIT || key == "app.about" || key == SETTINGS {
                 (key, serde_json::json!({}))
             } else if let Some(it) = self.items.get(&key) {
-                if let Some(sc) = recorded_key(app.recording_shortcut.is_some(), cfg!(target_os = "macos"), it.swappable, it.shortcut.as_deref())
-                    && lightcraft_ui_egui::dialogs::keymap::record_menu_key(app, ctx, sc)
+                let runs = lightcraft_ui_egui::menubar::native_command_policy(app, &it.cmd) == lightcraft_ui_egui::menubar::NativeCommand::Run;
+                if let Some(sc) = recorded_key(
+                    app.recording_shortcut.is_some(),
+                    runs,
+                    cfg!(target_os = "macos"),
+                    it.swappable,
+                    it.accel.is_some(),
+                    it.shortcut.as_deref(),
+                ) && lightcraft_ui_egui::dialogs::keymap::record_menu_key(app, ctx, sc)
                 {
                     continue;
                 }
@@ -804,11 +814,14 @@ mod tests {
     #[test]
     fn a_help_key_taken_while_recording_is_recorded() {
         let help = Some("Cmd+Shift+/");
-        assert_eq!(recorded_key(true, true, false, help), help, "a Help row's key goes to the recording");
-        assert_eq!(recorded_key(false, true, false, help), None, "not recording: Help opens");
-        assert_eq!(recorded_key(true, true, true, help), None, "a swappable row dropped its key: a click runs it");
-        assert_eq!(recorded_key(true, false, false, help), None, "elsewhere the key was dropped: a click runs it");
-        assert_eq!(recorded_key(true, true, false, None), None, "a row without a key runs");
+        assert_eq!(recorded_key(true, true, true, false, true, help), help, "a Help row's key goes to the recording");
+        assert_eq!(recorded_key(false, true, true, false, true, help), None, "not recording: Help opens");
+        assert_eq!(recorded_key(true, false, true, false, true, help), None, "a quit prompt or blocking window owns input: nothing recorded");
+        assert_eq!(recorded_key(true, true, true, true, true, help), None, "a swappable row dropped its key: a click runs it");
+        assert_eq!(recorded_key(true, true, false, false, true, help), None, "elsewhere the key was dropped: a click runs it");
+        assert_eq!(recorded_key(true, true, true, false, true, None), None, "a row without a key runs");
+        assert_eq!(recorded_key(true, true, true, false, false, help), None, "no native accelerator: the key reaches the window");
+        assert_eq!(recorded_key(true, true, true, false, true, Some("W")), None, "a bare key never reaches the menu");
     }
 
     #[test]
