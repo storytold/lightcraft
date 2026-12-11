@@ -64,7 +64,10 @@ fn to_import_until(catalog: CaptureOneCatalog, cancel: &AtomicBool) -> CatalogIm
     if catalog.trashed > 0 {
         warnings.push(Notice::new(notice::TRASHED).count("n", catalog.trashed));
     }
-    let developed: Vec<Option<geometry::Develop>> = catalog.photos.iter().map(geometry::develop).collect();
+    // a keystone is fitted by a search: a cancel is looked at photo by photo (the import then
+    // ends as cancelled)
+    let developed: Vec<Option<geometry::Develop>> =
+        catalog.photos.iter().map(|p| if cancel.load(Ordering::Relaxed) { None } else { geometry::develop(p) }).collect();
     // (the counts of kept colours, adjustments and geometry left out go here once the refused
     // photos are known)
     let counts_at = warnings.len();
