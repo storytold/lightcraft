@@ -164,9 +164,14 @@ pub fn instance_flags(flags: wgpu::InstanceFlags, env: Option<&str>) -> wgpu::In
     }
 }
 
-/// [`instance_flags`] with `WGPU_VALIDATION_INDIRECT_CALL` read from the environment.
+/// [`instance_flags`] with wgpu's environment variables applied to `flags` (`WGPU_VALIDATION`,
+/// `WGPU_DEBUG`, `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER`…, see `wgpu::InstanceFlags::with_env`)
+/// and `WGPU_VALIDATION_INDIRECT_CALL` read from the environment. The compute devices pass wgpu's
+/// defaults here, so this is where those variables reach them: a Vulkan driver that reports no
+/// conformance version, like Mesa's Dozen (the only one on WSL2), is listed only with
+/// `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1`.
 pub fn instance_flags_from_env(flags: wgpu::InstanceFlags) -> wgpu::InstanceFlags {
-    instance_flags(flags, std::env::var("WGPU_VALIDATION_INDIRECT_CALL").ok().as_deref())
+    instance_flags(flags.with_env(), std::env::var("WGPU_VALIDATION_INDIRECT_CALL").ok().as_deref())
 }
 
 /// The graphics card `LIGHTCRAFT_GPU_ADAPTER` asks for: (part of) its name, trimmed and in lower
@@ -476,8 +481,10 @@ pub fn forced_window_renderer(app: Option<&str>, wgpu: Option<&str>) -> Option<W
 
 /// The order in which the window's renderers are tried on `os`: the forced one (environment)
 /// first, then the one remembered from the last good start, then the platform chain — on Windows
-/// DX12, Vulkan, GL, then glow. DX12 stays first: with Vulkan loaded, a broken Vulkan driver can
-/// crash the process uncatchably (issue #136), so Vulkan is touched only after DX12 failed.
+/// DX12, GL, then glow. On Windows Vulkan is used only when the environment asks for it: with
+/// Vulkan loaded, a broken Vulkan driver can crash the process uncatchably (issue #136), so it is
+/// never in the automatic chain, and the renderer remembered from the last run cannot put it
+/// first either.
 /// `failed` (the renderer the last start died in) goes last, as a last resort only. Backends not
 /// in `compiled`, and glow without `glow`, are left out; the list is never empty.
 pub fn window_renderer_order(
@@ -489,7 +496,8 @@ pub fn window_renderer_order(
     glow: bool,
 ) -> Vec<WindowRenderer> {
     let platform = match os {
-        "windows" => vec![Backends::DX12, Backends::VULKAN, Backends::GL],
+        // no Vulkan on Windows: its driver can crash the process uncatchably (issue #136)
+        "windows" => vec![Backends::DX12, Backends::GL],
         "macos" | "ios" => vec![Backends::METAL],
         _ => vec![Backends::VULKAN, Backends::GL],
     };
@@ -499,7 +507,15 @@ pub fn window_renderer_order(
         WindowRenderer::Wgpu(b) => !b.is_empty() && compiled.contains(*b),
     };
     let not_failed = |r: &WindowRenderer| Some(*r) != failed;
-    let candidates = forced.into_iter().chain(remembered.filter(not_failed)).chain(chain.filter(not_failed)).chain(failed);
+    // On Windows the Vulkan driver is loaded only when the environment asks for it (the forced
+    // renderer): a broken one crashes the process uncatchably (issue #136). So neither the
+    // renderer remembered from the last run nor the one the last start died in can bring it back.
+    let no_vulkan = |r: &WindowRenderer| os != "windows" || !matches!(r, WindowRenderer::Wgpu(b) if b.contains(Backends::VULKAN));
+    let candidates = forced
+        .into_iter()
+        .chain(remembered.filter(|r| not_failed(r) && no_vulkan(r)))
+        .chain(chain.filter(not_failed))
+        .chain(failed.filter(no_vulkan));
     let mut out: Vec<WindowRenderer> = Vec::new();
     for r in candidates {
         if usable(&r) && !out.contains(&r) {
@@ -525,6 +541,30 @@ mod tests {
         assert_eq!(instance_flags(base, Some("0")), F::DEBUG);
         assert_eq!(instance_flags(F::empty(), Some("1")), F::VALIDATION_INDIRECT_CALL);
         assert_eq!(instance_flags(F::empty(), None), F::empty());
+    }
+
+    /// #3636: the compute devices start from wgpu's default flags, so `instance_flags_from_env` applies
+    /// wgpu's own variables. Run in a child process, which has them set.
+    #[test]
+    fn instance_flags_from_env_reads_wgpu_variables() {
+        use wgpu::InstanceFlags as F;
+        const CHILD: &str = "LIGHTCRAFT_TEST_WGPU_FLAGS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "backend::tests::instance_flags_from_env_reads_wgpu_variables", "--nocapture"])
+                .env(CHILD, "1")
+                .env("WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER", "1")
+                .env("WGPU_VALIDATION", "0")
+                .env_remove("WGPU_VALIDATION_INDIRECT_CALL")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let flags = instance_flags_from_env(F::VALIDATION | F::VALIDATION_INDIRECT_CALL);
+        assert!(flags.contains(F::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER), "{flags:?}");
+        assert!(!flags.intersects(F::VALIDATION | F::VALIDATION_INDIRECT_CALL), "{flags:?}");
     }
     use super::*;
 
@@ -722,27 +762,51 @@ mod tests {
     }
 
     /// The window's renderer fallback: forced, remembered, the platform chain, the failed one last.
+    /// On Windows Vulkan is not in the chain (issue #136) — see
+    /// `windows_never_uses_vulkan_unless_it_is_asked_for`.
     #[test]
     fn window_renderer_fallback_order() {
         use WindowRenderer::{Glow, Wgpu};
         let all = Backends::DX12 | Backends::VULKAN | Backends::GL | Backends::METAL;
         let (dx, vk, gl) = (Wgpu(Backends::DX12), Wgpu(Backends::VULKAN), Wgpu(Backends::GL));
-        assert_eq!(window_renderer_order(None, None, None, "windows", all, true), [dx, vk, gl, Glow]);
-        assert_eq!(window_renderer_order(None, None, None, "windows", all, false), [dx, vk, gl]);
+        assert_eq!(window_renderer_order(None, None, None, "windows", all, true), [dx, gl, Glow]);
+        assert_eq!(window_renderer_order(None, None, None, "windows", all, false), [dx, gl]);
         // a build without GL
-        assert_eq!(window_renderer_order(None, None, None, "windows", Backends::DX12 | Backends::VULKAN, true), [dx, vk, Glow]);
+        assert_eq!(window_renderer_order(None, None, None, "windows", Backends::DX12 | Backends::VULKAN, true), [dx, Glow]);
         // remembered from the last good start goes first
-        assert_eq!(window_renderer_order(None, Some(vk), None, "windows", all, true), [vk, dx, gl, Glow]);
+        assert_eq!(window_renderer_order(None, Some(gl), None, "windows", all, true), [gl, dx, Glow]);
         // the environment wins over the remembered one
-        assert_eq!(window_renderer_order(Some(gl), Some(vk), None, "windows", all, true), [gl, vk, dx, Glow]);
+        assert_eq!(window_renderer_order(Some(gl), Some(dx), None, "windows", all, true), [gl, dx, Glow]);
         assert_eq!(window_renderer_order(Some(Glow), None, None, "windows", all, true)[0], Glow);
         // the last start died in DX12: tried last only (also when it was remembered)
-        assert_eq!(window_renderer_order(None, Some(dx), Some(dx), "windows", all, true), [vk, gl, Glow, dx]);
+        assert_eq!(window_renderer_order(None, Some(dx), Some(dx), "windows", all, true), [gl, Glow, dx]);
         // a forced backend that is not in the build is skipped
         assert_eq!(window_renderer_order(Some(Wgpu(Backends::METAL)), None, None, "windows", Backends::DX12, false), [dx]);
         // never empty
         assert!(!window_renderer_order(None, None, None, "windows", Backends::empty(), false).is_empty());
         assert_eq!(window_renderer_order(None, None, None, "macos", all, true), [Wgpu(Backends::METAL), Glow]);
+        // Vulkan is asked for on Windows: it is used
+        assert_eq!(window_renderer_order(Some(vk), None, None, "windows", all, true), [vk, dx, gl, Glow]);
+    }
+
+    /// Issue #136: on Windows the Vulkan driver is never loaded unless it is asked for — a
+    /// broken one crashes the process uncatchably. The renderer remembered from the last run
+    /// must not put Vulkan before DX12 either.
+    #[test]
+    fn windows_never_uses_vulkan_unless_it_is_asked_for() {
+        let all = Backends::DX12 | Backends::VULKAN | Backends::GL | Backends::METAL;
+        let dx = WindowRenderer::Wgpu(Backends::DX12);
+        let vk = WindowRenderer::Wgpu(Backends::VULKAN);
+        // the automatic chain: DX12 first, no Vulkan in it
+        let automatic = window_renderer_order(None, None, None, "windows", all, true);
+        assert!(!automatic.contains(&vk), "the automatic Windows chain must not contain Vulkan: {automatic:?}");
+        assert_eq!(automatic.first(), Some(&dx));
+        // the renderer remembered from the last run does not put Vulkan first either
+        let remembered = window_renderer_order(None, Some(vk), None, "windows", all, true);
+        assert!(!remembered.contains(&vk), "a remembered Vulkan must not be tried: {remembered:?}");
+        assert_eq!(remembered.first(), Some(&dx));
+        // asked for explicitly (the environment), Vulkan is used
+        assert_eq!(window_renderer_order(Some(vk), None, None, "windows", all, true).first(), Some(&vk));
     }
 
     #[test]
@@ -797,6 +861,31 @@ mod tests {
         let r = std::panic::catch_unwind(|| with_marker_on(Some(m.clone()), &active, "kernel compilation", || panic!("compile")));
         assert!(r.is_err());
         assert!(!m.exists(), "the process survived, so nothing is left to report");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_panicking_scope_keeps_other_active_work_marked() {
+        let dir = std::env::temp_dir().join(format!("lc-gpu-overlap-panic-{}", std::process::id()));
+        let m = dir.join("gpu-init.marker");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let active = Mutex::new(0);
+        let observed = Mutex::new(0);
+        with_marker_on(Some(m.clone()), &active, "device creation", || {
+            let r = std::panic::catch_unwind(|| {
+                with_marker_on(Some(m.clone()), &active, "kernel compilation", || {
+                    *observed.lock().unwrap() = *active.lock().unwrap();
+                    panic!("compile");
+                })
+            });
+            assert!(r.is_err());
+            assert_eq!(*observed.lock().unwrap(), 2);
+            assert!(m.exists(), "other driver work is still active after the inner panic");
+            assert_eq!(*active.lock().unwrap(), 1);
+        });
+        assert!(!m.exists(), "the last surviving scope removes the marker");
+        assert_eq!(*active.lock().unwrap(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

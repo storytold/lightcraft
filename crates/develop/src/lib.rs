@@ -13,7 +13,7 @@ pub mod settings;
 
 pub use controls::{CONTROLS, ControlSpec, Section, Track};
 pub use presets::{Preset, SettingsGroup, apply_partial, extract_groups};
-pub use segmask::SegMask;
+pub use segmask::{SegMask, with_grid_interner};
 pub use settings::*;
 
 use serde_json::Value;
@@ -39,14 +39,41 @@ impl DevelopSettings {
         serde_json::from_value(v.clone())
     }
 
-    /// [`Self::to_json`] with Remove Hot Pixels (`detail.nr_outliers`) stated even when off, for JSON that is copied,
-    /// merged, scaled or compared key by key (copy / paste, presets, Auto Sync). The stored JSON leaves it out when
-    /// off, so settings saved before it keep their hash; a merge needs the `false`, or copying Detail would not turn
-    /// the box off and a preset applied at an amount would not find its base value.
+    /// [`Self::to_json`] with the defaults it leaves out stated explicitly, for JSON that is copied, merged, scaled
+    /// or compared key by key (copy / paste, presets, Auto Sync): Remove Hot Pixels, AI Denoise, AI Defringe, Lens
+    /// Blur, and the channel mixer when it is the identity. A merge needs to see a default value when copying it must
+    /// clear the target's setting, and a partial `channel_mixer` would otherwise zero the coefficients it doesn't name,
+    /// a mix returning to the identity would not sync, and a preset applied at an amount would not find its base value
+    /// (issue #2158). The stored JSON leaves these defaults out so existing settings keep their hashes.
     pub fn to_json_for_merge(&self) -> Value {
         let mut v = self.to_json();
         if let Some(detail) = v.get_mut("detail").and_then(Value::as_object_mut) {
             detail.insert("nr_outliers".into(), Value::Bool(self.detail.nr_outliers));
+        }
+        if let Some(enhance) = v.get_mut("enhance").and_then(Value::as_object_mut) {
+            enhance.entry("denoise_on").or_insert(Value::Null);
+            enhance.entry("denoise_model").or_insert(Value::Null);
+        }
+        // AI Defringe's Amount and switch are left out at their defaults too: a paste from a photo without it must
+        // switch it off
+        if let Some(optics) = v.get_mut("optics").and_then(Value::as_object_mut) {
+            optics.insert("ai_defringe".into(), Value::from(self.optics.ai_defringe));
+            optics.insert("ai_defringe_on".into(), serde_json::json!(self.optics.ai_defringe_on));
+        }
+        // Lens Blur leaves out its Boost, Transition, focus mask, brushes, fixed shape and focus area at their
+        // defaults: copying Lens Blur must bring those back to the source's values too
+        if let Some(lens_blur) = v.get_mut("lens_blur").and_then(Value::as_object_mut) {
+            let b = &self.lens_blur;
+            lens_blur.insert("boost".into(), Value::from(b.boost));
+            lens_blur.insert("transition".into(), Value::from(b.transition));
+            lens_blur.insert("focus_mask".into(), serde_json::json!(b.focus_mask));
+            lens_blur.insert("focus_strokes".into(), serde_json::json!(b.focus_strokes));
+            lens_blur.insert("blur_strokes".into(), serde_json::json!(b.blur_strokes));
+            lens_blur.insert("shape".into(), serde_json::json!(b.shape));
+            lens_blur.insert("area".into(), serde_json::json!(b.area));
+        }
+        if let (Some(o), Ok(m)) = (v.as_object_mut(), serde_json::to_value(self.channel_mixer)) {
+            o.entry("channel_mixer").or_insert(m);
         }
         v
     }
@@ -62,10 +89,19 @@ impl DevelopSettings {
     /// Merge a partial JSON object into these settings (fields not mentioned are kept). A white balance that
     /// names no [`WbScale`] keeps the meaning it always had (`Legacy`), whatever scale these settings were on: a
     /// partial from before the scale existed, or one that never said, must not become Kelvin by landing on
-    /// Kelvin settings. Out-of-range values are brought back into range ([`DevelopSettings::keep_in_range`]).
+    /// Kelvin settings. The base states what stored JSON leaves out ([`Self::to_json_for_merge`]), so a partial
+    /// `channel_mixer` names single coefficients, not zero-filled rows. Out-of-range values are brought back
+    /// into range ([`DevelopSettings::keep_in_range`]).
     pub fn merged(&self, partial: &Value) -> Result<DevelopSettings, serde_json::Error> {
-        let mut v = self.to_json();
+        let mut v = self.to_json_for_merge();
         presets::deep_merge(&mut v, partial);
+        // An exact model identity is a single choice; a partial must never retain the
+        // previous model's SHA when the new identity has no SHA.
+        if let Some(model) = partial.get("enhance").and_then(|e| e.get("denoise_model"))
+            && let Some(enhance) = v.get_mut("enhance").and_then(Value::as_object_mut)
+        {
+            enhance.insert("denoise_model".into(), model.clone());
+        }
         let mut out = DevelopSettings::from_json(&v)?;
         if let Some(wb) = partial.get("wb").and_then(Value::as_object)
             && (wb.contains_key("temp") || wb.contains_key("tint"))
@@ -114,14 +150,23 @@ impl DevelopSettings {
         h
     }
 
-    /// True if nothing differs from a fresh default (ignoring white balance "as shot" values, and
-    /// the rendering process: that is not an edit).
+    /// True if nothing differs from a fresh default, ignoring as-shot white balance, the
+    /// rendering process and a denoiser choice on its own.
     pub fn is_unedited(&self) -> bool {
         let mut a = self.clone();
         let d = DevelopSettings::default();
         a.wb = d.wb;
         a.process = d.process;
+        a.enhance.denoise_model = None;
         a == d
+    }
+
+    /// Compare to a photo's default look, ignoring only the remembered model when AI Denoise contributes nothing.
+    pub fn matches_default_look(&self, mut defaults: Self) -> bool {
+        if self.enhance.denoise_model != defaults.enhance.denoise_model && self.denoise_amount() == 0.0 {
+            defaults.enhance.denoise_model.clone_from(&self.enhance.denoise_model);
+        }
+        self == &defaults
     }
 
     pub fn section_enabled(&self, section: &str) -> bool {
@@ -167,6 +212,12 @@ impl DevelopSettings {
         if a.is_finite() && self.enhance.denoise_enabled() && self.section_enabled("detail") { (a / 100.0).clamp(0.0, 1.0) as f32 } else { 0.0 }
     }
 
+    /// How much of AI Defringe's correction a render uses, 0..1 (0 when it is off or Optics is disabled).
+    pub fn ai_defringe_amount(&self) -> f32 {
+        let a = self.optics.ai_defringe;
+        if a.is_finite() && self.optics.ai_defringe_enabled() && self.section_enabled("optics") { (a / 100.0).clamp(0.0, 1.0) as f32 } else { 0.0 }
+    }
+
     pub fn set_section_enabled(&mut self, section: &str, on: bool) {
         self.disabled_sections.retain(|s| s != section);
         if !on {
@@ -186,8 +237,10 @@ impl DevelopSettings {
                 self.curve = d;
             }
             Section::Color => self.wb.mode = WbMode::AsShot,
+            Section::Optics => self.optics.ai_defringe_on = None,
             Section::Detail => {
                 self.enhance.denoise_on = None;
+                self.enhance.denoise_model = None;
                 // not a slider: reset like them, to the general default (off)
                 self.detail.nr_outliers = false;
             }
@@ -198,6 +251,14 @@ impl DevelopSettings {
             }
             _ => {}
         }
+    }
+
+    /// The middle of the crop, in normalized photo coordinates (the photo's middle when the crop
+    /// isn't a usable rectangle).
+    pub fn crop_center(&self) -> lightcraft_geom::Point {
+        let r = self.crop.geometry.rect;
+        let (x, y) = ((r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0);
+        if x.is_finite() && y.is_finite() { lightcraft_geom::Point::new(x, y) } else { lightcraft_geom::Point::new(0.5, 0.5) }
     }
 
     /// Next free mask id: one past the highest, or, when that is `u32::MAX` (ids come from files,
@@ -281,6 +342,49 @@ mod tests {
         let back = DevelopSettings::from_json(&v).unwrap();
         assert_eq!(back, s);
         assert_ne!(back.hash64(), DevelopSettings::default().hash64());
+    }
+
+    /// Issue #2158: an untouched channel mixer adds nothing to the settings (so every saved edit and cached preview
+    /// keeps its JSON and hash), a touched one round-trips, and the section resets to the identity.
+    #[test]
+    fn channel_mixer_is_invisible_until_used() {
+        let s = DevelopSettings::default();
+        assert!(s.to_json().get("channel_mixer").is_none());
+        let mut m = s.clone();
+        assert!(controls::set(&mut m, "channelMixer.red.blue", 100.0));
+        assert!(controls::set(&mut m, "channelMixer.red.red", 0.0));
+        assert_eq!(controls::get(&m, "channelMixer.red.blue"), Some(100.0));
+        assert_eq!(m.to_json()["channel_mixer"]["red"], json!({"red": 0.0, "green": 0.0, "blue": 100.0}));
+        assert_eq!(DevelopSettings::from_json(&m.to_json()).unwrap(), m);
+        assert_ne!(m.hash64(), s.hash64());
+        assert!(!m.is_unedited());
+        // out of range clamps through the control spec
+        assert!(controls::set(&mut m, "channelMixer.green.red", 900.0));
+        assert_eq!(m.channel_mixer.green.red, 200.0);
+        m.reset_section(Section::ChannelMixer);
+        assert!(m.channel_mixer.is_identity());
+        assert_eq!(m.hash64(), s.hash64());
+        // settings saved before the mixer existed read as the identity
+        let old = json!({"version": SCHEMA_VERSION, "light": {"exposure": 0.5}});
+        assert!(DevelopSettings::from_json(&old).unwrap().channel_mixer.is_identity());
+    }
+
+    /// A partial `channel_mixer` merged onto identity settings names single coefficients: the ones it
+    /// doesn't mention keep the identity, because `to_json` leaves an identity mixer out and serde would
+    /// otherwise fill the missing `MixRow` fields with zero (issue #2158 review).
+    #[test]
+    fn merged_partial_channel_mixer_keeps_the_unmentioned_coefficients() {
+        let s = DevelopSettings::default();
+        let m = s.merged(&json!({"channel_mixer": {"red": {"blue": 100.0}}})).unwrap();
+        assert_eq!(m.channel_mixer.red, MixRow { red: 100.0, green: 0.0, blue: 100.0 }, "red keeps its own 100 %");
+        assert_eq!(m.channel_mixer.green, MixRow { green: 100.0, ..MixRow::default() });
+        assert_eq!(m.channel_mixer.blue, MixRow { blue: 100.0, ..MixRow::default() });
+        // the same partial over a stored mix keeps the stored coefficients it doesn't name
+        let mut mixed = s.clone();
+        controls::set(&mut mixed, "channelMixer.green.green", 50.0);
+        let m = mixed.merged(&json!({"channel_mixer": {"red": {"blue": 100.0}}})).unwrap();
+        assert_eq!(m.channel_mixer.red, MixRow { red: 100.0, green: 0.0, blue: 100.0 });
+        assert_eq!(m.channel_mixer.green, MixRow { green: 50.0, ..MixRow::default() });
     }
 
     #[test]
@@ -466,6 +570,45 @@ mod tests {
     }
 
     #[test]
+    fn resetting_optics_clears_the_ai_defringe_switch() {
+        // switched off by hand, then Optics reset: a later Amount turns it on, as on a fresh photo
+        let mut s = DevelopSettings::default();
+        s.optics.ai_defringe = 60.0;
+        s.optics.ai_defringe_on = Some(false);
+        s.reset_section(Section::Optics);
+        assert_eq!((s.optics.ai_defringe, s.optics.ai_defringe_on), (0.0, None));
+        s.optics.ai_defringe = 30.0;
+        assert!(s.optics.ai_defringe_enabled());
+    }
+
+    #[test]
+    fn pasting_from_a_photo_without_ai_defringe_switches_it_off() {
+        let mut target = DevelopSettings::default();
+        target.optics.ai_defringe = 60.0;
+        target.optics.ai_defringe_on = Some(true);
+        let pasted = target.merged(&DevelopSettings::default().to_json_for_merge()).unwrap();
+        assert_eq!((pasted.optics.ai_defringe, pasted.optics.ai_defringe_on), (0.0, None));
+        assert!(!pasted.optics.ai_defringe_enabled());
+    }
+
+    #[test]
+    fn copying_lens_blur_brings_back_the_fields_left_out_at_their_defaults() {
+        let mut source = DevelopSettings::default();
+        source.lens_blur.enabled = true;
+        source.lens_blur.amount = 60.0;
+        let mut target = source.clone();
+        target.lens_blur.boost = 40.0;
+        target.lens_blur.transition = 90.0;
+        target.lens_blur.focus_mask = Some(3);
+        target.lens_blur.focus_strokes = vec![BrushStroke::default()];
+        target.lens_blur.blur_strokes = vec![BrushStroke::default()];
+        target.lens_blur.shape = FocusShape::Round;
+        target.lens_blur.area = Some(FocusArea { center: lightcraft_geom::Point::new(0.3, 0.4), rx: 0.1, ry: 0.1 });
+        let group = presets::extract_groups(&source, &[presets::SettingsGroup::LensBlur]);
+        assert_eq!(presets::apply_partial(&target, &group, 1.0).lens_blur, source.lens_blur);
+    }
+
+    #[test]
     fn section_toggles() {
         let mut s = DevelopSettings::default();
         assert!(s.section_enabled("effects"));
@@ -511,6 +654,35 @@ mod tests {
         assert!(s.enhance.denoise_enabled());
         s.reset_section(Section::Detail);
         assert_eq!(s.enhance.denoise_on, None);
+    }
+
+    #[test]
+    fn detail_copies_the_entire_denoiser_identity_or_clears_it() {
+        let original = DevelopSettings::default();
+        let saved = original.to_json();
+        assert!(saved["enhance"].get("denoise_model").is_none());
+        assert_eq!(DevelopSettings::from_json(&saved).unwrap().hash64(), original.hash64());
+
+        let mut target = original.clone();
+        target.enhance.denoise_model = Some(DenoiseModelPin { id: "external".into(), version: "1".into(), sha256: Some("a".repeat(64)) });
+        assert!(target.is_unedited());
+        assert_ne!(target.hash64(), original.hash64());
+        target.enhance.denoise_on = Some(false);
+
+        let mut picked = original.clone();
+        picked.enhance.denoise_model = Some(DenoiseModelPin { id: "builtin".into(), version: "5".into(), sha256: None });
+        let groups = &[SettingsGroup::Detail];
+        let patch = extract_groups(&picked, groups);
+        assert_eq!(apply_partial(&target, &patch, 0.25).enhance.denoise_model, target.enhance.denoise_model);
+        for amount in [0.5, 1.0] {
+            let applied = apply_partial(&target, &patch, amount);
+            assert_eq!(applied.enhance.denoise_model, picked.enhance.denoise_model);
+            assert!(applied.enhance.denoise_on.is_none());
+        }
+        let cleared = apply_partial(&target, &extract_groups(&original, groups), 1.0);
+        assert_eq!(cleared.enhance, original.enhance);
+        picked.reset_section(Section::Detail);
+        assert!(picked.enhance.denoise_model.is_none());
     }
 
     #[test]

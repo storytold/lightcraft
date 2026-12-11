@@ -211,7 +211,7 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
             }
         };
         let _ = resolved_tx.send(root.clone());
-        // (never the library's own folder, which the import would otherwise read as photos)
+        // (never the library's data folders, whose thumbnails the import would otherwise read as photos)
         let files = match lightcraft_engine::import::browse_files(&input, &root, subfolders) {
             Ok(files) => files,
             Err(e) => {
@@ -239,7 +239,16 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
         let candidates =
             queue.iter().cloned().map(|path| lightcraft_engine::import::ImportCandidate { path, ..Default::default() }).chain(known).collect();
         // the probes of earlier scans go back to the session with the result, for the import that follows
-        let _ = tx.send(ScanEnd::Done(lightcraft_engine::import::ScanOutput { candidates, probes: input.take_probes() }));
+        // (a browse imports nothing from a review, so no folder listing goes with it)
+        let listed = lightcraft_engine::import::ListedFolders::default();
+        let _ = tx.send(ScanEnd::Done(lightcraft_engine::import::ScanOutput {
+            candidates,
+            probes: input.take_probes(),
+            truncated: false,
+            unreadable: 0,
+            unsupported: 0,
+            listed,
+        }));
     };
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(job);
@@ -350,7 +359,7 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
         }
         // what the library doesn't know yet joins the Local view
         let queue: Vec<String> =
-            out.candidates.iter().filter(|c| c.duplicate != Some("path".into()) && c.error.is_none()).map(|c| c.path.clone()).collect();
+            out.candidates.iter().filter(|c| c.duplicate != Some("path".into()) && !c.local && c.error.is_none()).map(|c| c.path.clone()).collect();
         if !queue.is_empty() {
             let undo0 = app.session.undo.len();
             let total = queue.len();
@@ -360,11 +369,19 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
         return;
     }
     if out.candidates.is_empty() {
-        app.toast(ctx, crate::i18n::tr("No photos found"));
+        // (what the scan left out is said here too: a scan that found no photos may have had folders it
+        // could not read, or files that are not photos, and the note is the same one the review shows)
+        let left_out = ImportDialog { scan_limited: out.truncated, unreadable: out.unreadable, unsupported: out.unsupported, ..Default::default() };
+        let text = match super::scan_note(&left_out) {
+            Some(note) => format!("{} · {note}", crate::i18n::tr("No photos found")),
+            None => crate::i18n::tr("No photos found").to_string(),
+        };
+        app.toast(ctx, text);
         return;
     }
     app.renderer.forget_imports();
     let mut d = ImportDialog::new(out.candidates);
+    (d.scan_limited, d.unreadable, d.unsupported) = (out.truncated, out.unreadable, out.unsupported);
     let trashed = d
         .candidates
         .iter()
@@ -374,11 +391,12 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
         })
         .collect();
     d.set_trashed(trashed);
-    d.copy = task.copy;
+    d.set_transfer(task.copy, false);
     // only an album the review offers (it may have been deleted while the scan ran)
     d.album = task.album.filter(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(*id)).is_some_and(|a| !a.folder && !a.is_smart()));
     d.sources = task.sources;
     d.library = Some(app.session.library_generation());
+    app.review_pending_listed = Some(out.listed);
     app.review_pending = Some(crate::state::Dialog::Import { opts: Box::new(d) });
     show_pending_review(app, ctx);
 }
@@ -394,10 +412,12 @@ fn show_pending_review(app: &mut LightcraftApp, ctx: &egui::Context) {
         && !opts.in_library(app)
     {
         app.review_pending = None;
+        app.review_pending_listed = None;
         return;
     }
     if app.ui.dialog.is_none() {
         app.ui.dialog = app.review_pending.take();
+        app.review_listed = app.review_pending_listed.take();
     } else {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
