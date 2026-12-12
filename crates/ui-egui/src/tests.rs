@@ -87,6 +87,7 @@ mod map_keys;
 mod map_locations;
 mod map_tracks;
 mod mask_effects;
+mod mask_export;
 mod masking;
 mod masking_layout;
 mod menubar;

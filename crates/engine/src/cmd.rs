@@ -33,7 +33,7 @@ pub mod manage;
 pub mod map;
 pub mod mask_effect_files;
 pub mod mask_effects;
-mod masks;
+pub mod masks;
 mod merge;
 pub mod metadata;
 pub mod missing;
