@@ -103,16 +103,48 @@ fn same_dng_image(a: &lightcraft_raw::RawImage, b: &lightcraft_raw::RawImage) ->
     same_raw_samples(a, b) && a.black == b.black && a.white == b.white && a.linearized == b.linearized && tags(a) == tags(b)
 }
 
-/// Does `path` have a `.dng` extension (ASCII case ignored)? Only such a file can be a DNG this command picked, so
-/// the others are not looked up on disk by [`same_dng_path`].
-fn is_dng_path(path: &str) -> bool {
-    Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("dng"))
+/// A DNG path and its size, read once, so that comparing many paths with one costs one stat each and only paths of
+/// the same size are compared as files.
+struct DngRef {
+    path: String,
+    len: Option<u64>,
 }
 
-/// Do two paths name the same DNG: the same text, or the same file on disk (a case-insensitive volume, a folder
-/// reached through a symlink or `..`, a hard link)? Paths that do not both end in `.dng` are not looked up.
-fn same_dng_path(a: &str, b: &str) -> bool {
-    a == b || (is_dng_path(a) && is_dng_path(b) && lightcraft_catalog::safe_file::same_file(Path::new(a), Path::new(b)))
+impl DngRef {
+    fn new(path: &str) -> Self {
+        Self { path: path.to_string(), len: std::fs::metadata(path).ok().map(|m| m.len()) }
+    }
+
+    /// Do the two name the same DNG: the same text, or the same file on disk (a case-insensitive volume, a folder
+    /// reached through a symlink or `..`, a hard link)? Files that can't be read, or differ in size, are not.
+    fn same_file_as(&self, other: &DngRef) -> bool {
+        self.path == other.path
+            || (self.len.is_some()
+                && self.len == other.len
+                && lightcraft_catalog::safe_file::same_file(Path::new(&self.path), Path::new(&other.path)))
+    }
+}
+
+/// A catalog photo that is on a DNG.
+struct DngHolder {
+    id: lightcraft_catalog::PhotoId,
+    copy_of: Option<lightcraft_catalog::PhotoId>,
+    local: bool,
+    deleted: bool,
+    dng: DngRef,
+}
+
+/// Every catalog photo on a `.dng` file (ASCII case ignored); only such a file can be a DNG this command picked.
+fn dng_holders(catalog: &lightcraft_catalog::Catalog) -> Vec<DngHolder> {
+    catalog
+        .photos()
+        .filter_map(|o| match &o.source {
+            Source::File { path } if Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("dng")) => {
+                Some(DngHolder { id: o.id, copy_of: o.copy_of, local: o.local, deleted: o.deleted, dng: DngRef::new(path) })
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// The first DNG next to `path` (not `path` itself) that decodes to the same image as `dng` ([`same_dng_image`]) and
@@ -182,6 +214,11 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     let ids: Vec<_> = s.targets(p)?.into_iter().filter(|id| seen.insert(*id)).collect();
     let mut ops = Vec::new();
     let mut converted = Vec::new();
+    // the DNGs converted to so far in this batch
+    let mut batch: Vec<DngRef> = Vec::new();
+    // the catalog's photos on DNGs, listed (and their sizes read) once, when a DNG is first reused; the catalog does
+    // not change until the batch is committed
+    let holders = std::cell::OnceCell::new();
     let mut skipped = Vec::new();
     for id in ids {
         let Some(ph) = s.catalog.photo(id).cloned() else { continue };
@@ -205,26 +242,28 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         let packet = crate::sidecar::sidecar_packet(&ph, &s.catalog);
         // A record of any photo in the library, a deleted one too (restoring it must not leave two photos on one
         // file), other than this photo and its virtual copies, that is on the DNG.
-        let held_in_library = |dng: &str| {
-            s.catalog
-                .photos()
-                .any(|o| !o.local && o.id != id && o.copy_of != Some(id) && matches!(&o.source, Source::File { path } if same_dng_path(path, dng)))
+        let held_in_library = |dng: &DngRef| {
+            holders.get_or_init(|| dng_holders(&s.catalog)).iter().any(|o| !o.local && o.id != id && o.copy_of != Some(id) && o.dng.same_file_as(dng))
         };
         // earlier in this batch (nothing is committed yet)
-        let held_in_batch = |dng: &str| converted.iter().any(|c: &Value| c["path"].as_str().is_some_and(|p| same_dng_path(p, dng)));
-        match write_or_find_dng_for(s, path, packet, &|dng| held_in_library(dng) || held_in_batch(dng)) {
+        let held_in_batch = |dng: &DngRef| batch.iter().any(|b| b.same_file_as(dng));
+        match write_or_find_dng_for(s, path, packet, &|dng| {
+            let dng = DngRef::new(dng);
+            held_in_library(&dng) || held_in_batch(&dng)
+        }) {
             Ok(file) => {
                 let (out, reused) = match file {
                     DngFile::Written(out) => (out, false),
                     DngFile::Existing(out) => (out, true),
                 };
                 let file_name = Path::new(&out).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let out_ref = DngRef::new(&out);
                 // another photo uses it already
-                if reused && held_in_library(&out) {
+                if reused && held_in_library(&out_ref) {
                     skipped.push(json!([id.0, format!("its DNG {file_name} is already in the library")]));
                     continue;
                 }
-                if reused && held_in_batch(&out) {
+                if reused && held_in_batch(&out_ref) {
                     skipped.push(json!([id.0, format!("its DNG {file_name} is already taken by another photo in this batch")]));
                     continue;
                 }
@@ -232,14 +271,11 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                 // this batch, so undo brings it back; one that holds something of the person's (a rating, an edit, a
                 // place in an album) is kept, and then the DNG is not taken: two records would save to one sidecar.
                 if reused {
-                    let browsed: std::collections::HashSet<String> = s
-                        .catalog
-                        .photos()
-                        .filter(|o| o.local && !o.deleted && o.id != id && o.copy_of != Some(id))
-                        .filter_map(|o| match &o.source {
-                            Source::File { path } if same_dng_path(path, &out) => Some(path.clone()),
-                            _ => None,
-                        })
+                    let browsed: std::collections::HashSet<String> = holders
+                        .get_or_init(|| dng_holders(&s.catalog))
+                        .iter()
+                        .filter(|o| o.local && !o.deleted && o.id != id && o.copy_of != Some(id) && o.dng.same_file_as(&out_ref))
+                        .map(|o| o.dng.path.clone())
                         .collect();
                     let local = s.catalog.local_records_of(&browsed);
                     if !local.kept.is_empty() {
@@ -268,6 +304,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                 // lookup reads may differ): the photos pointed at it are looked up again
                 ops.extend(clear_lens_stamps(&s.catalog, relinked));
                 converted.push(json!({"id": id.0, "path": out, "original": path, "reused": reused}));
+                batch.push(out_ref);
             }
             Err(e) => skipped.push(json!([id.0, e])),
         }
