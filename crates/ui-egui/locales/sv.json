@@ -4082,5 +4082,6 @@
   "Shift+F10 or the context-menu key opens the scope menu": "Shift+F10 eller snabbmenytangenten öppnar mätarmenyn",
   "Undo brings them back.": "Du kan ta tillbaka dem med Ångra.",
   "Waveform": "Vågform",
-  "Waveform settings": "Inställningar för vågform"
+  "Waveform settings": "Inställningar för vågform",
+  "Color Space": "Färgrymd"
 }

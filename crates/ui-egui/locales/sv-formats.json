@@ -395,5 +395,7 @@
   "Their {files} files stay on disk. Delete them in your file manager if you no longer need them.": "Deras {files} filer ligger kvar på disken. Radera dem i filhanteraren om du inte längre behöver dem.",
   "{channel} {percent} % high": "{channel} {percent} % högdagrar",
   "{channel} {percent} % low": "{channel} {percent} % skuggor",
-  "{name} wasn't applied: {why}": "{name} användes inte: {why}"
+  "{name} wasn't applied: {why}": "{name} användes inte: {why}",
+  "Scopes measure in {space}": "Mätarna mäter i {space}",
+  "{values} in {space}": "{values} i {space}"
 }
