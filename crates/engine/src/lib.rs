@@ -59,6 +59,7 @@ pub mod lightroom_backup;
 pub mod lightroom_catalog;
 pub mod lightroom_folder;
 pub mod lightroom_job;
+pub mod lightroom_previews;
 mod lightroom_sqlite;
 pub mod locations;
 pub mod logging;
