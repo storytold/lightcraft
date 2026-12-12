@@ -723,7 +723,8 @@ impl crate::Session {
         let photo = self.catalog.photo(id);
         let header = photo.map(|p| source_info(p)).unwrap_or_default();
         let profile = photo.and_then(|p| self.media.camera_profile_of(p)).map(|(tag, _)| tag);
-        self.media.source_facts(id, header, profile.as_deref())
+        let lens = photo.and_then(|p| super::cache::chosen_lens(p));
+        self.media.source_facts(id, header, profile.as_deref(), lens.as_deref())
     }
 
     /// The source proxy for pixel-statistics commands (auto tone/WB), loading synchronously.

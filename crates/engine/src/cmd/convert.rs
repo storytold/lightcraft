@@ -2,7 +2,7 @@
 //! embedded as XMP) next to it, and the photo is relinked to the DNG. The original stays on
 //! disk; undo relinks the photo to it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use lightcraft_catalog::{MediaKind, Op, Source};
 use serde_json::{Value, json};
@@ -18,6 +18,39 @@ fn dng_names(path: &str) -> impl Iterator<Item = std::path::PathBuf> {
     (1u64..).map(move |n| if n == 1 { dir.join(format!("{stem}.dng")) } else { dir.join(format!("{stem}-{n}.dng")) })
 }
 
+/// The DNGs already next to `path` under a name [`dng_names`] gives, whatever numbers are missing between them, in
+/// number order and with the names they have on disk (ASCII case ignored). Empty when the folder can't be listed.
+fn existing_dng_names(path: &str) -> Vec<PathBuf> {
+    let p = Path::new(path);
+    let dir = p.parent().unwrap_or(Path::new(""));
+    let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "photo".into());
+    let Ok(entries) = std::fs::read_dir(if dir.as_os_str().is_empty() { Path::new(".") } else { dir }) else { return Vec::new() };
+    let mut found: Vec<(u64, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let text = name.to_string_lossy();
+            let (base, ext) = text.rsplit_once('.')?;
+            if !ext.eq_ignore_ascii_case("dng") || !base.get(..stem.len())?.eq_ignore_ascii_case(&stem) {
+                return None;
+            }
+            let rest = base.get(stem.len()..)?;
+            let n = if rest.is_empty() {
+                1
+            } else {
+                let digits = rest.strip_prefix('-')?;
+                if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                digits.parse::<u64>().ok().filter(|n| *n >= 2)?
+            };
+            Some((n, dir.join(&name)))
+        })
+        .collect();
+    found.sort();
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
 /// Write the DNG for raw file `path` (develop settings in `packet`) next to it under a free name;
 /// returns the new path. An empty `packet` writes no XMP.
 ///
@@ -25,12 +58,130 @@ fn dng_names(path: &str) -> impl Iterator<Item = std::path::PathBuf> {
 /// DNG deletes the raw copy): the encoded file must decode to the same raw data, and it is
 /// written to a temp file, synced, read back identical and only then given its name — never
 /// replacing an existing file. On any failure no DNG is left behind and the raw stays in use.
-pub(crate) fn write_dng_for(s: &Session, path: &str, packet: String) -> std::result::Result<String, String> {
-    write_dng_with(s.media.file_bytes.as_ref(), path, packet)
+///
+/// Takes the file reader instead of the session so imports can convert on a worker thread.
+pub(crate) fn write_dng_with(file_bytes: Option<&crate::merge::ByteReader>, path: &str, packet: String) -> std::result::Result<String, String> {
+    match write_dng(file_bytes, path, packet, None)? {
+        DngFile::Written(out) | DngFile::Existing(out) => Ok(out),
+    }
 }
 
-/// [`write_dng_for`] without the session (imports convert on a worker thread).
-pub(crate) fn write_dng_with(file_bytes: Option<&crate::merge::ByteReader>, path: &str, packet: String) -> std::result::Result<String, String> {
+/// Where a raw's DNG came from.
+pub(crate) enum DngFile {
+    /// Newly written under a free name.
+    Written(String),
+    /// A DNG next to the raw that already holds the same raw data and sensor/colour tags; nothing was written.
+    Existing(String),
+}
+
+/// [`write_dng_with`], except that a DNG next to the raw (`<stem>.dng`, `<stem>-2.dng`…) holding the same raw data and
+/// sensor/colour tags as the one that would be written is reused instead of writing another one. Its embedded settings
+/// may be older than `packet`: the catalog is authoritative and an existing file is never replaced.
+///
+/// A matching DNG for which `taken` is false is preferred; when every match is taken, the first one is returned
+/// anyway (the caller decides what to do with it) and nothing is written.
+pub(crate) fn write_or_find_dng_for(s: &Session, path: &str, packet: String, taken: &dyn Fn(&str) -> bool) -> std::result::Result<DngFile, String> {
+    write_dng(s.media.file_bytes.as_ref(), path, packet, Some(taken))
+}
+
+/// Do two decoded rasters hold the same raw data (dimensions, channels and every sample)?
+fn same_raw_samples(a: &lightcraft_raw::RawImage, b: &lightcraft_raw::RawImage) -> bool {
+    (a.width, a.height, a.cpp) == (b.width, b.height, b.cpp)
+        && match (&a.data, &b.data) {
+            (lightcraft_raw::RawData::U16(a), lightcraft_raw::RawData::U16(b)) => a == b,
+            (lightcraft_raw::RawData::F32(a), lightcraft_raw::RawData::F32(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+            }
+            _ => false,
+        }
+}
+
+/// Would two decoded DNGs develop the same: the same raw data, levels and sensor/colour tags? The metadata (and the
+/// develop settings in it) is not compared.
+fn same_dng_image(a: &lightcraft_raw::RawImage, b: &lightcraft_raw::RawImage) -> bool {
+    let tags = |r: &lightcraft_raw::RawImage| lightcraft_raw::RawInfo { metadata: Default::default(), ..r.info() };
+    same_raw_samples(a, b) && a.black == b.black && a.white == b.white && a.linearized == b.linearized && tags(a) == tags(b)
+}
+
+/// A DNG path and its size, read once, so that comparing many paths with one costs one stat each and only paths of
+/// the same size are compared as files.
+struct DngRef {
+    path: String,
+    len: Option<u64>,
+}
+
+impl DngRef {
+    fn new(path: &str) -> Self {
+        Self { path: path.to_string(), len: std::fs::metadata(path).ok().map(|m| m.len()) }
+    }
+
+    /// Do the two name the same DNG: the same text, or the same file on disk (a case-insensitive volume, a folder
+    /// reached through a symlink or `..`, a hard link)? Files that can't be read, or differ in size, are not.
+    fn same_file_as(&self, other: &DngRef) -> bool {
+        self.path == other.path
+            || (self.len.is_some()
+                && self.len == other.len
+                && lightcraft_catalog::safe_file::same_file(Path::new(&self.path), Path::new(&other.path)))
+    }
+}
+
+/// A catalog photo that is on a DNG.
+struct DngHolder {
+    id: lightcraft_catalog::PhotoId,
+    copy_of: Option<lightcraft_catalog::PhotoId>,
+    local: bool,
+    deleted: bool,
+    dng: DngRef,
+}
+
+/// Every catalog photo on a `.dng` file (ASCII case ignored); only such a file can be a DNG this command picked.
+fn dng_holders(catalog: &lightcraft_catalog::Catalog) -> Vec<DngHolder> {
+    catalog
+        .photos()
+        .filter_map(|o| match &o.source {
+            Source::File { path } if Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("dng")) => {
+                Some(DngHolder { id: o.id, copy_of: o.copy_of, local: o.local, deleted: o.deleted, dng: DngRef::new(path) })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The first DNG next to `path` (not `path` itself) that decodes to the same image as `dng` ([`same_dng_image`]) and
+/// is not `taken`; when every match is taken, the first of them.
+fn find_same_dng(
+    file_bytes: Option<&crate::merge::ByteReader>,
+    path: &str,
+    dng: &lightcraft_raw::RawImage,
+    taken: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    let mut first_taken = None;
+    for cand in existing_dng_names(path) {
+        let cand = cand.to_string_lossy().to_string();
+        if Path::new(&cand) == Path::new(path) {
+            continue;
+        }
+        let bytes = match file_bytes {
+            Some(r) => r(&cand).ok(),
+            None => std::fs::read(&cand).ok(),
+        };
+        let Some(other) = bytes.and_then(|b| lightcraft_raw::decode(&b).ok()) else { continue };
+        if same_dng_image(&other, dng) {
+            if !taken(&cand) {
+                return Some(cand);
+            }
+            first_taken.get_or_insert(cand);
+        }
+    }
+    first_taken
+}
+
+fn write_dng(
+    file_bytes: Option<&crate::merge::ByteReader>,
+    path: &str,
+    packet: String,
+    reuse: Option<&dyn Fn(&str) -> bool>,
+) -> std::result::Result<DngFile, String> {
     let bytes = match file_bytes {
         Some(r) => r(path)?,
         None => std::fs::read(path).map_err(|e| format!("{path}: {e}"))?,
@@ -41,27 +192,33 @@ pub(crate) fn write_dng_with(file_bytes: Option<&crate::merge::ByteReader>, path
     let dng = lightcraft_raw::write_dng(&raw, &lightcraft_raw::DngWriteOptions { xmp: (!packet.is_empty()).then_some(packet), ..Default::default() })
         .map_err(|e| e.to_string())?;
     let back = lightcraft_raw::decode(&dng).map_err(|e| format!("{path}: the DNG written for it doesn't decode ({e}); the raw is kept"))?;
-    let same = match (&back.data, &raw.data) {
-        (lightcraft_raw::RawData::U16(a), lightcraft_raw::RawData::U16(b)) => a == b,
-        (lightcraft_raw::RawData::F32(a), lightcraft_raw::RawData::F32(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
-        }
-        _ => false,
-    };
-    if (back.width, back.height, back.cpp) != (raw.width, raw.height, raw.cpp) || !same {
+    if !same_raw_samples(&back, &raw) {
         return Err(format!("{path}: the DNG written for it doesn't hold the same raw data; the raw is kept"));
     }
-    drop((raw, back));
+    drop(raw);
+    // compared with what would be written, not with the raw: writing a DNG may restate its tags
+    if let Some(taken) = reuse
+        && let Some(existing) = find_same_dng(file_bytes, path, &back, taken)
+    {
+        return Ok(DngFile::Existing(existing));
+    }
+    drop(back);
     let out = lightcraft_catalog::safe_file::write_new_unique(&mut dng_names(path), &dng)
         .map_err(|e| format!("{path}: could not write its DNG ({e}); the raw is kept"))?;
-    Ok(out.to_string_lossy().to_string())
+    Ok(DngFile::Written(out.to_string_lossy().to_string()))
 }
 
 fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.convertToDng";
-    let ids = s.targets(p)?;
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<_> = s.targets(p)?.into_iter().filter(|id| seen.insert(*id)).collect();
     let mut ops = Vec::new();
     let mut converted = Vec::new();
+    // the DNGs converted to so far in this batch
+    let mut batch: Vec<DngRef> = Vec::new();
+    // the catalog's photos on DNGs, listed (and their sizes read) once, when a DNG is first reused; the catalog does
+    // not change until the batch is committed
+    let holders = std::cell::OnceCell::new();
     let mut skipped = Vec::new();
     for id in ids {
         let Some(ph) = s.catalog.photo(id).cloned() else { continue };
@@ -83,9 +240,59 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         let packet = crate::sidecar::sidecar_packet(&ph, &s.catalog);
-        match write_dng_for(s, path, packet) {
-            Ok(out) => {
+        // A record of any photo in the library, a deleted one too (restoring it must not leave two photos on one
+        // file), or a deleted record of only having browsed it in Local (restoring that one would do the same),
+        // other than this photo and its virtual copies, that is on the DNG.
+        let held_in_library = |dng: &DngRef| {
+            holders
+                .get_or_init(|| dng_holders(&s.catalog))
+                .iter()
+                .any(|o| (!o.local || o.deleted) && o.id != id && o.copy_of != Some(id) && o.dng.same_file_as(dng))
+        };
+        // earlier in this batch (nothing is committed yet)
+        let held_in_batch = |dng: &DngRef| batch.iter().any(|b| b.same_file_as(dng));
+        match write_or_find_dng_for(s, path, packet, &|dng| {
+            let dng = DngRef::new(dng);
+            held_in_library(&dng) || held_in_batch(&dng)
+        }) {
+            Ok(file) => {
+                let (out, reused) = match file {
+                    DngFile::Written(out) => (out, false),
+                    DngFile::Existing(out) => (out, true),
+                };
                 let file_name = Path::new(&out).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let out_ref = DngRef::new(&out);
+                // another photo uses it already
+                if reused && held_in_library(&out_ref) {
+                    skipped.push(json!([id.0, format!("its DNG {file_name} is already in the library")]));
+                    continue;
+                }
+                if reused && held_in_batch(&out_ref) {
+                    skipped.push(json!([id.0, format!("its DNG {file_name} is already taken by another photo in this batch")]));
+                    continue;
+                }
+                // A record of only having browsed the DNG (Local) gives way to the photo that comes to its file, in
+                // this batch, so undo brings it back; one that holds something of the person's (a rating, an edit, a
+                // place in an album) is kept, and then the DNG is not taken: two records would save to one sidecar.
+                if reused {
+                    let browsed: std::collections::HashSet<String> = holders
+                        .get_or_init(|| dng_holders(&s.catalog))
+                        .iter()
+                        .filter(|o| o.local && !o.deleted && o.id != id && o.copy_of != Some(id) && o.dng.same_file_as(&out_ref))
+                        .map(|o| o.dng.path.clone())
+                        .collect();
+                    let local = s.catalog.local_records_of(&browsed);
+                    if !local.kept.is_empty() {
+                        skipped.push(json!([
+                            id.0,
+                            format!("its DNG {file_name} was rated, edited or put in an album while browsing it in Local: it was not taken")
+                        ]));
+                        continue;
+                    }
+                    ops.extend(local.untouched.into_iter().map(|id| Op::RemovePhoto { id }));
+                }
+                // the DNG's length, not the raw's, is on record: a folder scan compares the file on disk with it
+                let dng_size = std::fs::metadata(&out).map(|m| m.len()).ok();
                 // virtual copies of this photo follow it to the DNG
                 let mut relinked = Vec::new();
                 for c in s.catalog.photos().filter(|c| c.copy_of == Some(id)) {
@@ -96,13 +303,16 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                         source: Source::File { path: out.clone() },
                         format: Some("DNG".into()),
                     });
+                    ops.extend(dng_size.and_then(|n| size_op(c, n)));
                 }
                 ops.push(Op::Relink { id, file_name, source: Source::File { path: out.clone() }, format: Some("DNG".into()) });
+                ops.extend(dng_size.and_then(|n| size_op(&ph, n)));
                 relinked.push(id);
                 // the DNG is another file than the one a lens lookup remembered finding nothing in (the decode the
                 // lookup reads may differ): the photos pointed at it are looked up again
                 ops.extend(clear_lens_stamps(&s.catalog, relinked));
-                converted.push(json!({"id": id.0, "path": out, "original": path}));
+                converted.push(json!({"id": id.0, "path": out, "original": path, "reused": reused}));
+                batch.push(out_ref);
             }
             Err(e) => skipped.push(json!([id.0, e])),
         }
@@ -120,7 +330,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Convert to DNG",
         ["Photo"],
         None,
-        "{ids?} — write each raw photo as a lossless DNG next to it (settings embedded) and relink the photo to it; originals are kept → {converted: [{id, path, original}], skipped}",
+        "{ids?} — write each raw photo as a lossless DNG next to it (settings embedded) and relink the photo to it; originals are kept. A DNG next to it that holds the same raw data and sensor/colour tags is reused instead of writing another (`reused`); a reused DNG keeps the settings it was written with, which may be older than the library's, and Local browse records of it that hold nothing of the person's are removed; a photo whose DNG another photo already uses (a deleted one too) is skipped → {converted: [{id, path, original, reused}], skipped}",
         has_selection,
         convert
     )]
@@ -196,7 +406,7 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
         Ok(())
     };
     let to = crate::export::Destination { dir: dir.clone(), exact: None };
-    crate::export::export_batch(s, &[id], opts, &to, &mut write, &|path| Path::new(path).exists()).map_err(|e| bad(C, e))?;
+    crate::export::export_batch(s, &[id], opts, &to, &mut write, crate::export::Disk::native()).map_err(|e| bad(C, e))?;
     let ext = format!(".{}", opts.format.extension());
     let out = written.into_iter().find(|w| w.ends_with(&ext)).ok_or_else(|| bad(C, "nothing was written"))?;
     let r = s.execute("library.import", &json!({"paths": [out]}))?;
@@ -252,6 +462,20 @@ fn is_edit_copy_name(original_name: &str, dir: &str, copy: &str) -> bool {
 /// Stack an edit copy on top of its original, expanded so both show.
 fn stack_on_top(s: &mut Session, copy: u64, original: u64) {
     let _ = s.execute("stack.group", &json!({"ids": [copy, original], "top": copy, "collapsed": false}));
+}
+
+/// The op that records `file_size` as `ph`'s file's length, everything else about its content kept, or `None` when it
+/// already is.
+fn size_op(ph: &lightcraft_catalog::Photo, file_size: u64) -> Option<Op> {
+    (ph.file_size != file_size).then(|| Op::SetContent {
+        id: ph.id,
+        width: ph.width,
+        height: ph.height,
+        file_size,
+        content_hash: ph.content_hash.clone(),
+        preview_only: ph.preview_only.clone(),
+        preview_checked: ph.preview_checked.clone(),
+    })
 }
 
 /// The op that brings a photo up to date with what its file is now (`info`, a fresh probe), or
@@ -348,7 +572,10 @@ fn legacy_shutter_text(t: f64) -> Option<String> {
 /// what import gave it, the lens correction is turned on as import would; an edited photo keeps
 /// its settings.
 pub(crate) fn lens_ops(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> Vec<Op> {
-    if info.embedded_lens.as_ref() == ph.embedded_lens.as_deref() {
+    // a profile the user chose stays whatever the file says (issue #1049)
+    if info.embedded_lens.as_ref() == ph.embedded_lens.as_deref()
+        || ph.embedded_lens.as_ref().is_some_and(|l| l.source == lightcraft_develop::LensSource::Chosen)
+    {
         return Vec::new();
     }
     let mut ops = vec![Op::SetEmbeddedLens { id, lens: info.embedded_lens.map(Box::new) }];

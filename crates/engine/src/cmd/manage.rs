@@ -254,7 +254,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let n = ops.len();
                 if n > 0 {
+                    let changed: Vec<_> = ops.iter().filter_map(|op| if let Op::SetCaptured { id, .. } = op { Some(*id) } else { None }).collect();
                     s.commit("Edit Capture Time", Op::Batch { ops })?;
+                    // once it landed: the sidecars, written after the command, and an undo follow
+                    // LightCraft's capture time (Session::captured_edited)
+                    s.own_captured(changed);
                 }
                 Ok(json!({"changed": n, "captured": out, "unreadable": unreadable}))
             }

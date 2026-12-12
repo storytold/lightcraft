@@ -5,7 +5,7 @@
 use lightcraft_merge::frame::Frame;
 use lightcraft_merge::linalg::{self, M3};
 use lightcraft_merge::no_progress;
-use lightcraft_merge::pano::{PanoOptions, Projection, stitch};
+use lightcraft_merge::pano::{PanoOptions, Projection, stitch, stitch_with};
 use lightcraft_raster::Rgb32f;
 
 const THETA: f64 = 200.0; // degrees of longitude covered by the environment map
@@ -305,6 +305,30 @@ fn panoramas_keep_the_photos_resolution_unless_asked() {
     assert!(k > 0.9 && k <= 1.02, "a quarter of the size asked: {} MP", mp(&quarter));
     let nan = run(&shots, 800.0, &opts(f64::NAN)).0;
     assert_eq!((nan.image.width, nan.image.height), (full.image.width, full.image.height));
+}
+
+/// Issue #3708: a caller that holds a panorama to its memory needs its real size, which overlapping
+/// photos make smaller than the sum of their pixels. `stitch_with` reports it before any photo is
+/// projected, and its refusal ends the stitch.
+#[test]
+fn the_canvas_size_is_reported_before_the_stitch_and_a_refusal_ends_it() {
+    let e = env();
+    let shots = [(-8.0, 0.5, 0.3), (0.0, -0.4, 0.0), (8.0, 0.8, -0.4)];
+    let frames = || -> Vec<Frame> { shots.iter().map(|&(y, p, r)| shoot(&e, &rot(y, p, r), 800.0, 800, 600, 1.0)).collect() };
+    let opts = PanoOptions { projection: Projection::Perspective, ..Default::default() };
+    let sum = 3.0 * 800.0 * 600.0 / 1e6;
+    let seen = std::sync::Mutex::new(Vec::new());
+    let res = stitch_with(frames(), &opts, &no_progress, &|mp| {
+        seen.lock().unwrap().push(mp);
+        Ok(())
+    })
+    .unwrap();
+    let seen = seen.into_inner().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0] < sum, "overlapping photos: a canvas of {} MP under their {sum} MP", seen[0]);
+    assert!((seen[0] / res.native_megapixels - 1.0).abs() < 1e-6, "{} MP vs {}", seen[0], res.native_megapixels);
+    let err = stitch_with(frames(), &opts, &no_progress, &|_| Err("too big".into())).unwrap_err();
+    assert_eq!(err, lightcraft_merge::MergeError::Refused("too big".into()));
 }
 
 /// Issue #2320: a few wide frames can settle the fitted focal length below the lens's, and a canvas
