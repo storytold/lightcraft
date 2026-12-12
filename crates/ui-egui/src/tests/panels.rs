@@ -3103,10 +3103,11 @@ fn delete_permanently_shows_the_key_only_when_it_would_do_that() {
 /// on disk. Cancel leaves them in Recently Deleted; confirming removes them.
 #[test]
 fn empty_recently_deleted_asks_first() {
-    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
+    let mut h = folders_app(&["/photos/b.jpg", "/photos/a.jpg"]);
     let all = h.app.session.visible_cloned();
     let photos = all[..2].to_vec();
     let ids: Vec<u64> = photos.iter().map(|p| p.0).collect();
+    exec(&mut h, "library.select", json!({"ids": ids}));
     exec(&mut h, "photo.delete", json!({"ids": ids}));
     exec(&mut h, "library.source", json!({"kind": "recentlyDeleted"}));
     h.settle(SETTLE);
@@ -3118,6 +3119,10 @@ fn empty_recently_deleted_asks_first() {
         panic!("the menu item asks: {:?}", h.app.ui.dialog)
     };
     assert_eq!(asked.len(), 2);
+    click(&mut h, "button:copyKeptPaths");
+    assert_eq!(h.view.clipboard, "/photos/a.jpg\n/photos/b.jpg");
+    let count = h.view.clipboard.lines().count().to_string();
+    assert!(h.app.ui.toast.as_ref().is_some_and(|(message, ..)| message.split_whitespace().any(|word| word == count)));
     assert!(in_trash(&h), "asking removes nothing");
     h.request("ui.dialog.cancel", json!({}), T);
     assert_eq!(h.app.ui.dialog, None);
@@ -3129,6 +3134,46 @@ fn empty_recently_deleted_asks_first() {
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert!(photos.iter().all(|p| h.app.session.catalog.photo(*p).is_none()), "confirming removes them from the library");
+}
+
+/// A host may refuse clipboard access. The same dialog still lets the user save the exact list.
+#[test]
+fn empty_recently_deleted_can_save_paths_without_clipboard_access() {
+    let saved = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let output = saved.clone();
+    let mut h = folders_app(&["/photos/b.jpg", "/photos/a.jpg"]);
+    let expected = ["/photos/a.jpg", "/photos/b.jpg"];
+    let reply = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let pending = reply.clone();
+    h.app.services.copy_file_paths = Some(Box::new(move |paths, finished| {
+        assert_eq!(paths, expected);
+        *pending.borrow_mut() = Some(finished);
+    }));
+    h.app.services.write = Some(Box::new(move |_, bytes| {
+        *output.borrow_mut() = bytes.to_vec();
+        Ok(())
+    }));
+    let ids = h.app.session.visible_cloned();
+    exec(&mut h, "library.select", json!({"ids": ids}));
+    exec(&mut h, "photo.delete", json!({"ids": ids}));
+    crate::menubar::run_item(&mut h.app, "library.emptyRecentlyDeleted", json!({})).unwrap();
+    h.settle(SETTLE);
+    h.app.ui.toast = None;
+    click(&mut h, "button:copyKeptPaths");
+    assert!(h.app.ui.toast.is_none(), "only the host knows whether the copy succeeded");
+    assert!(reply.borrow().is_some() && h.view.clipboard.is_empty());
+    let confirm = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(confirm["ok"], false, "Empty must wait for the clipboard outcome");
+    assert!(h.app.ui.dialog.is_some());
+    reply.borrow_mut().take().unwrap()(false);
+    h.settle(SETTLE);
+    assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("Save Path List")));
+    click(&mut h, "button:saveKeptPaths");
+    assert_eq!(&*saved.borrow(), b"/photos/a.jpg\n/photos/b.jpg");
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().deleted));
+    let confirm = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(confirm["ok"], true);
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).is_none()));
 }
 
 /// A photo trashed while the question is open (an agent, a command) was never asked about, so

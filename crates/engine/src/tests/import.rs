@@ -2882,6 +2882,7 @@ fn empty_recently_deleted_counts_a_shared_file_once() {
     s.execute("photo.delete", &json!({"ids": ids})).unwrap();
     let r = s.execute("library.emptyRecentlyDeleted", &json!({})).unwrap();
     assert!(r["deleted"].as_u64().unwrap() > r["filesKept"].as_u64().unwrap(), "{r}");
+    assert_eq!(r["keptPaths"], json!([src.join("a.png")]));
     let _ = std::fs::remove_dir_all(&src);
 }
 

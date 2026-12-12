@@ -504,16 +504,17 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 }
                 // the import review, the rule editor and the one-line prompts stay open on an error, as with their buttons
                 if (r.is_err()
-                    && matches!(
-                        d,
-                        crate::state::Dialog::Import { .. }
-                            | crate::state::Dialog::SamModel { .. }
-                            | crate::state::Dialog::SmartRules { .. }
-                            | crate::state::Dialog::SaveEffect { .. }
-                            | crate::state::Dialog::CaptureTime { .. }
-                            | crate::state::Dialog::LensDatabase { .. }
-                            | crate::state::Dialog::TextPrompt { .. }
-                    ))
+                    && (d.waits_for_path_copy()
+                        || matches!(
+                            d,
+                            crate::state::Dialog::Import { .. }
+                                | crate::state::Dialog::SamModel { .. }
+                                | crate::state::Dialog::SmartRules { .. }
+                                | crate::state::Dialog::SaveEffect { .. }
+                                | crate::state::Dialog::CaptureTime { .. }
+                                | crate::state::Dialog::LensDatabase { .. }
+                                | crate::state::Dialog::TextPrompt { .. }
+                        )))
                     || (r.is_ok() && crate::panels::dialogs::keeps_open(app, &d))
                     || (r.is_err() && crate::lightroom_destination::keeps_open_on_error(app, &d))
                 {
