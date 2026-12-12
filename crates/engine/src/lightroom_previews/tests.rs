@@ -281,3 +281,37 @@ fn a_thumbnail_the_disk_cannot_keep_is_not_counted_as_seeded() {
     seed.generation = seed.cache.generation();
     assert_eq!(seed.run(&AtomicBool::new(false), None), SeedReport { seeded: 0, failed: 1 });
 }
+
+/// A library that imported its catalog before Lightroom's previews were used (or whose thumbnails went since) gets
+/// them without importing again: `library.useLightroomPreviews` finds the catalog in the library's index, and puts the
+/// previews of its online-only photos in the thumbnail cache. A photo edited in LightCraft since is left out.
+#[test]
+fn a_library_that_imported_the_catalog_gets_its_previews_later() {
+    let (dir, source) = catalog_with_settings("library", true, Some("s = { Exposure2012 = 0.5 }"));
+    let mut s = crate::Session::new().with_fs();
+    s.open_library(dir.join("Library"), false).unwrap();
+    counting_probe(&mut s);
+    let mut job = crate::lightroom_job::LightroomJob::new(&mut s, source.clone(), false).unwrap().with_placeholder_check(|_| true);
+    let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
+    // the import's own previews are not used: as an import made before they were
+    let completion = crate::lightroom_job::commit_prepared(&mut s, prepared).unwrap();
+    completion.finalization.finish().unwrap();
+    let id = PhotoId(completion.report["mapping"]["1"].as_u64().unwrap());
+    let (cache, key) = s.thumb_job(id, 128).unwrap().cache.unwrap();
+    assert!(cache.stored_dims(key).is_none());
+
+    assert_eq!(catalogs_of(&s).unwrap(), vec![source.clone()]);
+    let later = |s: &mut crate::Session| find(&source, |_| true, &AtomicBool::new(false)).unwrap().plan(s).unwrap();
+    let (seed, report) = later(&mut s);
+    assert_eq!((report["previews"].as_u64(), report["edited"].as_u64()), (Some(1), Some(0)), "{report}");
+    assert_eq!(seed.unwrap().run(&AtomicBool::new(false), None).seeded, 1);
+    assert!(cache.stored_dims(key).is_some(), "the grid thumbnail is kept");
+
+    let mut settings = (*s.catalog.photo(id).unwrap().develop).clone();
+    settings.light.exposure += 0.75;
+    let op = lightcraft_catalog::Op::SetDevelop { id, settings: Arc::new(settings), label: "Personal edit".into(), edited: Some("2999-01-01T00:00:00".into()) };
+    s.catalog.apply(op).unwrap();
+    let (seed, report) = later(&mut s);
+    assert_eq!((report["previews"].as_u64(), report["edited"].as_u64()), (Some(0), Some(1)), "{report}");
+    assert!(seed.is_none());
+}

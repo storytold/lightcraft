@@ -1,7 +1,7 @@
 //! Direct, read-only Lightroom Classic catalog import. SQLite pages are read in Rust;
 //! Lightroom, Python and a C SQLite runtime are not needed. Original paths stay in place.
 //! Raw settings are archived before mutation; mapped edits are approximations, not Adobe renders.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -343,6 +343,28 @@ pub(crate) struct ImportIndex {
     /// the same path. Keys without an owner (earlier releases, catalogs without an id) match any.
     #[serde(default)]
     pub(crate) collection_owners: BTreeMap<String, String>,
+    /// The catalogs imported into the library (paths as [`key`] spells them; a backup's is the catalog it was made
+    /// from): where their Lightroom previews are found later ([`crate::lightroom_previews::catalogs_of`]).
+    #[serde(default)]
+    pub(crate) catalogs: BTreeSet<String>,
+}
+
+impl ImportIndex {
+    /// The catalogs this library imported: the ones recorded, and for an index written before they were, the ones its
+    /// collection keys (`<catalog path>:<id>`) name.
+    pub(crate) fn catalogs(&self) -> BTreeSet<String> {
+        let named = self.collections.keys().filter_map(|k| k.rsplit_once(':').map(|(path, _)| path.to_string()));
+        self.catalogs.iter().cloned().chain(named).collect()
+    }
+
+    /// The library photo catalog photo `src` became in an earlier import, while it still has the same original.
+    pub(crate) fn photo(&self, s: &crate::Session, data: &CatalogImport, src: &CatalogPhoto) -> Option<PhotoId> {
+        self.photos
+            .get(&identity(data, src))
+            .copied()
+            .map(PhotoId)
+            .filter(|id| s.catalog.photo(*id).is_some_and(|p| source_path(p).is_some_and(|path| key(path) == key(&src.path))))
+    }
 }
 
 pub(crate) fn load_index(path: Option<&Path>) -> crate::Result<ImportIndex> {
@@ -374,16 +396,26 @@ pub(crate) struct AppliedImport {
     /// Each catalog image (`Adobe_images.id_local`) and the library photo it became or matched.
     pub(crate) ids: HashMap<i64, PhotoId>,
     /// The catalog images whose library photo kept settings other than the ones this catalog gives it (`update_existing`
-    /// off; see `shows_lightroom_settings`): Lightroom's rendering of them is not what the photo looks like.
+    /// off; see [`shows_catalog_look`]): Lightroom's rendering of them is not what the photo looks like.
     pub(crate) edited_here: HashSet<i64>,
 }
 
-/// Whether `p`'s settings are what this catalog gives it: Lightroom's settings (`partial`, the catalog's mapped
-/// settings) would change none of them. A photo the catalog gives no settings to is not compared: it kept settings
-/// made in LightCraft. (Settings Lightroom's do not name are not compared either: an edit made only to one of those
-/// isn't seen.)
-fn shows_lightroom_settings(p: &Photo, partial: Option<&Value>) -> bool {
-    partial.is_some_and(|partial| p.develop_matches(lightcraft_develop::apply_partial(&p.develop, partial, 1.0)))
+/// Whether `p`'s settings are what catalog photo `src` gives it, so that Lightroom's rendering of `src` shows the
+/// photo: applying the catalog's settings again would change none of them. A photo the catalog gives no settings to
+/// shows it while it was never edited. (Compared by the settings, not by when they were set: a re-import with Update
+/// existing on moves `edited` on without an edit, and an edit can land in the same second as the import. Settings the
+/// catalog does not name are not compared: an edit made only to one of those isn't seen.)
+pub(crate) fn shows_catalog_look(p: &Photo, src: &CatalogPhoto) -> bool {
+    if src.settings.is_empty() {
+        return p.edited.is_none();
+    }
+    let orientation = lightroom_orientation(text(&src.image, "orientation")).unwrap_or_default();
+    let stored_aspect = number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64;
+    let aspect = p.width.max(1) as f64 / p.height.max(1) as f64;
+    match mapped_settings(&src.settings, crate::crs::Target::for_photo(p), aspect, orientation, stored_aspect, p.develop.orientation) {
+        Ok((partial, _)) => p.develop_matches(lightcraft_develop::apply_partial(&p.develop, &partial, 1.0)),
+        Err(_) => false,
+    }
 }
 
 fn identity(data: &CatalogImport, photo: &CatalogPhoto) -> String {
@@ -1409,6 +1441,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let refused: HashSet<_> = data.photos.iter().filter(|p| matches!(p.original, Original::Refused(_))).map(|p| p.source_id).collect();
     let mut planned: HashMap<PhotoId, Photo> = HashMap::new();
     let mut default_denoiser = None;
+    index.catalogs.insert(key(data.catalog_path.as_deref().unwrap_or(&data.source)));
     for src in photos {
         let master = number(&src.image, "masterImage");
         if master == 0 && missing_sources.contains(&key(&src.path)) {
@@ -1420,12 +1453,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if refused.contains(&src.source_id) || (master != 0 && refused.contains(&master)) {
             continue;
         }
-        let indexed = index
-            .photos
-            .get(&identity(&data, src))
-            .copied()
-            .map(PhotoId)
-            .filter(|id| s.catalog.photo(*id).is_some_and(|p| source_path(p).is_some_and(|path| key(path) == key(&src.path))));
+        let indexed = index.photo(s, &data, src);
         let existing_id = indexed.or_else(|| if master == 0 { by_path.get(&key(&src.path)).copied() } else { None });
         // (set when the record is made from the catalog's own row alone: its size is the file's, as stored)
         let mut offline = false;
@@ -1558,23 +1586,20 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if !src.keywords.is_empty() {
             p.meta.keywords = src.keywords.clone();
         }
-        let mapped = (!src.settings.is_empty()).then(|| {
-            mapped_settings(
+        if !src.settings.is_empty() && !keep_develop {
+            match mapped_settings(
                 &src.settings,
                 crate::crs::Target::for_photo(&p),
                 p.width.max(1) as f64 / p.height.max(1) as f64,
                 orientation,
                 stored_aspect,
                 p.develop.orientation,
-            )
-        });
-        if let Some(mapped) = mapped.as_ref().filter(|_| !keep_develop) {
-            match mapped {
+            ) {
                 Ok((partial, unknown)) => {
-                    p.develop = Arc::new(lightcraft_develop::apply_partial(&p.develop, partial, 1.0));
+                    p.develop = Arc::new(lightcraft_develop::apply_partial(&p.develop, &partial, 1.0));
                     p.edited = Some(now.clone());
                     if !unknown.is_empty() {
-                        unmapped.insert(src.source_id, unknown.clone());
+                        unmapped.insert(src.source_id, unknown);
                     }
                 }
                 Err(e) => warnings.push(format!("image {} settings: {e}", src.source_id)),
@@ -1583,11 +1608,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if keep_develop {
             (p.develop, p.edited) = previous_develop;
             // Lightroom's rendering shows the photo only while its settings are what the catalog gives it now: an edit
-            // in LightCraft, or an earlier import's Lightroom edit the catalog has since changed, makes them differ.
-            // (Compared by the settings, not by when they were set: a re-import with Update existing on moves `edited`
-            // on without an edit, and an edit can land in the same second as the import.)
-            let partial = mapped.as_ref().and_then(|m| m.as_ref().ok()).map(|(partial, _)| partial);
-            if !shows_lightroom_settings(&p, partial) {
+            // in LightCraft, or an earlier import's Lightroom edit the catalog has since changed, makes them differ
+            if !shows_catalog_look(&p, src) {
                 edited_here.insert(src.source_id);
             }
         }

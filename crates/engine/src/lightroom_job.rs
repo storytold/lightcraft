@@ -325,25 +325,35 @@ impl LightroomJob {
 }
 
 impl LightroomJob {
-    /// Lightroom's previews (beside the catalog) of the images whose originals are not read: online
-    /// only or missing. Best effort: a store that is missing or can't be read gives none.
     fn stand_ins(&self, data: &CatalogImport, missing: &HashSet<String>, cloud_only: &HashSet<String>, cancel: &AtomicBool) -> HashMap<i64, StandIn> {
-        let Some(store) = crate::lightroom_previews::store_of(&self.path) else { return HashMap::new() };
-        let wanted: HashSet<i64> = data
-            .photos
-            .iter()
-            .filter(|p| {
-                let key = normalize(&p.path);
-                missing.contains(&key) || cloud_only.contains(&key)
-            })
-            .map(|p| p.source_id)
-            .collect();
-        match crate::lightroom_previews::read(&store, &wanted, cancel) {
-            Ok(found) => found,
-            Err(e) => {
-                log::warn!("Lightroom previews in {}: {e}", store.display());
-                HashMap::new()
-            }
+        stand_ins(&self.path, data, missing, cloud_only, cancel)
+    }
+}
+
+/// Lightroom's previews (beside `catalog`) of the images whose originals are not read: online only or missing. Best
+/// effort: a store that is missing or can't be read gives none.
+pub(crate) fn stand_ins(
+    catalog: &Path,
+    data: &CatalogImport,
+    missing: &HashSet<String>,
+    cloud_only: &HashSet<String>,
+    cancel: &AtomicBool,
+) -> HashMap<i64, StandIn> {
+    let Some(store) = crate::lightroom_previews::store_of(catalog) else { return HashMap::new() };
+    let wanted: HashSet<i64> = data
+        .photos
+        .iter()
+        .filter(|p| {
+            let key = normalize(&p.path);
+            missing.contains(&key) || cloud_only.contains(&key)
+        })
+        .map(|p| p.source_id)
+        .collect();
+    match crate::lightroom_previews::read(&store, &wanted, cancel) {
+        Ok(found) => found,
+        Err(e) => {
+            log::warn!("Lightroom previews in {}: {e}", store.display());
+            HashMap::new()
         }
     }
 }
@@ -431,16 +441,16 @@ pub fn commit_prepared(s: &mut crate::Session, mut prepared: PreparedLightroom) 
 }
 
 /// The catalog's originals by what the import does with them.
-struct Originals {
+pub(crate) struct Originals {
     /// Read (probed) as a file import reads them.
     read: Vec<String>,
     /// Not there: offline records.
-    missing: HashSet<String>,
+    pub(crate) missing: HashSet<String>,
     /// There, but online-only placeholders: not read, so a cloud client downloads nothing.
-    cloud_only: HashSet<String>,
+    pub(crate) cloud_only: HashSet<String>,
 }
 
-fn original_paths(data: &CatalogImport, placeholder: fn(&Path) -> bool, cancel: &AtomicBool) -> crate::Result<Originals> {
+pub(crate) fn original_paths(data: &CatalogImport, placeholder: fn(&Path) -> bool, cancel: &AtomicBool) -> crate::Result<Originals> {
     let mut paths = Vec::new();
     let mut missing = HashSet::new();
     let mut cloud_only = HashSet::new();

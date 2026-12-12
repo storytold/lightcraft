@@ -288,5 +288,88 @@ impl PreviewSeed {
     }
 }
 
+// ---- a library that imported the catalog before
+
+/// Lightroom's previews read for a library that imported `catalog` earlier ([`find`], on a worker): the previews of
+/// the catalog's photos whose originals are online only or missing.
+pub struct Found {
+    catalog: PathBuf,
+    data: crate::lightroom_catalog::CatalogImport,
+    stand_ins: HashMap<i64, StandIn>,
+}
+
+/// Where the open library keeps its Lightroom import index (`None`: a library in memory, which keeps none).
+fn index_path(s: &crate::Session) -> Option<PathBuf> {
+    s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join("Interop/lightroom-index.json"))
+}
+
+/// The catalogs the open library imported (its Lightroom import index) that have a preview store beside them.
+pub fn catalogs_of(s: &crate::Session) -> crate::Result<Vec<PathBuf>> {
+    let index = crate::lightroom_catalog::load_index(index_path(s).as_deref())?;
+    Ok(index.catalogs().into_iter().map(PathBuf::from).filter(|c| store_of(c).is_some()).collect())
+}
+
+/// Read `catalog` and its preview store, on a worker (a large catalog takes a while): the previews of the photos
+/// whose originals are online only (`placeholder`) or missing. Nothing is downloaded or changed.
+pub fn find(catalog: &Path, placeholder: fn(&Path) -> bool, cancel: &AtomicBool) -> Result<Found, String> {
+    if store_of(catalog).is_none() {
+        return Err(format!("{}: no Lightroom previews beside it", catalog.display()));
+    }
+    let (total, done) = Default::default();
+    let data = crate::lightroom_catalog::read_source(catalog, None, cancel, &total, &done)?;
+    let originals = crate::lightroom_job::original_paths(&data, placeholder, cancel).map_err(|e| e.to_string())?;
+    let stand_ins = crate::lightroom_job::stand_ins(catalog, &data, &originals.missing, &originals.cloud_only, cancel);
+    Ok(Found { catalog: catalog.to_path_buf(), data, stand_ins })
+}
+
+impl Found {
+    /// On the owner thread: the seed of the library photos the previews show, and what was found →
+    /// `{catalog, previews, edited, seeding}`. A preview shows a photo the catalog's photo became in an import, with
+    /// the same original, whose settings are still the catalog's (`edited` counts the others).
+    pub fn plan(mut self, s: &mut crate::Session) -> crate::Result<(Option<PreviewSeed>, serde_json::Value)> {
+        let index = crate::lightroom_catalog::load_index(index_path(s).as_deref())?;
+        let (mut photos, mut edited) = (Vec::new(), 0);
+        for src in &self.data.photos {
+            let Some(stand_in) = self.stand_ins.remove(&src.source_id) else { continue };
+            let Some(p) = index.photo(s, &self.data, src).and_then(|id| s.catalog.photo(id)) else { continue };
+            if !crate::lightroom_catalog::shows_catalog_look(p, src) {
+                edited += 1;
+                continue;
+            }
+            photos.push((p.id, stand_in));
+        }
+        let previews = photos.len();
+        let seed = PreviewSeed::plan(s, photos);
+        let seeding = seed.as_ref().map_or(0, PreviewSeed::len);
+        let report = serde_json::json!({"catalog": self.catalog.to_string_lossy(), "previews": previews, "edited": edited, "seeding": seeding});
+        Ok((seed, report))
+    }
+}
+
+/// `library.useLightroomPreviews` without the app: Lightroom's previews of `catalog` (`None`: every catalog the open
+/// library imported) go into the thumbnail cache, here and now → `{catalogs: [{catalog, previews, edited, seeding,
+/// used, failed}]}`.
+pub fn use_for_library(s: &mut crate::Session, catalog: Option<&Path>) -> crate::Result<serde_json::Value> {
+    let catalogs = match catalog {
+        Some(c) => vec![c.to_path_buf()],
+        None => catalogs_of(s)?,
+    };
+    if catalogs.is_empty() {
+        return Err(crate::EngineError::Other("the library imported no Lightroom catalog with previews beside it".into()));
+    }
+    let task = s.activity.start("lightroom", "Using Lightroom previews", crate::activity::Cancel::Yes);
+    let cancel = task.cancel_flag().unwrap_or_default();
+    let mut out = Vec::new();
+    for catalog in catalogs {
+        let found = find(&catalog, crate::cloud_files::path_is_placeholder, &cancel).map_err(crate::EngineError::Other)?;
+        let (seed, mut report) = found.plan(s)?;
+        let done = seed.map(|seed| seed.run(&cancel, Some(&task))).unwrap_or_default();
+        report["used"] = done.seeded.into();
+        report["failed"] = done.failed.into();
+        out.push(report);
+    }
+    Ok(serde_json::json!({"catalogs": out}))
+}
+
 #[cfg(test)]
 mod tests;
