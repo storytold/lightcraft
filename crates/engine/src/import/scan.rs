@@ -53,7 +53,7 @@ pub(super) fn library_files(library: &lightcraft_catalog::Catalog, files: &[Stri
 /// Which photo of the library has each of the contents `hashes` (the later one where several
 /// have it; a copy that was only browsed in Local isn't in the library). One pass over the library, and an entry only for a content that was asked about.
 pub(super) fn library_hashes<'a>(library: &lightcraft_catalog::Catalog, hashes: impl Iterator<Item = &'a str>) -> HashMap<String, PhotoId> {
-    let wanted: std::collections::HashSet<&str> = hashes.collect();
+    let wanted: std::collections::HashSet<&str> = hashes.map(crate::sync::base_hash).collect();
     let mut by_hash = HashMap::new();
     if wanted.is_empty() {
         return by_hash;
@@ -61,9 +61,9 @@ pub(super) fn library_hashes<'a>(library: &lightcraft_catalog::Catalog, hashes: 
     for p in library.photos() {
         if !p.local
             && let Some(h) = &p.content_hash
-            && wanted.contains(h.as_str())
+            && wanted.contains(crate::sync::base_hash(h))
         {
-            by_hash.insert(h.clone(), p.id);
+            index_hash(&mut by_hash, h, p.id);
         }
     }
     by_hash
@@ -91,6 +91,17 @@ pub struct ScanOutput {
     pub unsupported: usize,
     /// The folders the scan listed (kept with the probes, for the import that follows).
     pub listed: ListedFolders,
+}
+
+/// Remember `hash` (a Duplicate's carries a `:dup<id>` suffix) under its content, the original
+/// winning.
+pub(super) fn index_hash<V>(map: &mut HashMap<String, V>, hash: &str, v: V) {
+    let base = crate::sync::base_hash(hash);
+    if base.len() == hash.len() {
+        map.insert(base.to_string(), v);
+    } else {
+        map.entry(base.to_string()).or_insert(v);
+    }
 }
 
 impl ScanInput {
@@ -385,8 +396,8 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
         .filter_map(|info| info.content_hash.as_deref())
         // (and the browsed files the library has by path: they are offered unless it has the content too)
         .chain(by_path.values().filter(|(_, c, _)| c.local).filter_map(|(_, _, h)| h.as_deref()));
-    let mut seen_hash: HashMap<String, Option<u64>> =
-        library_hashes(&input.library, probed_hashes).into_iter().map(|(h, id)| (h, Some(id.0))).collect();
+    let mut seen_hash: HashMap<String, (Option<u64>, Option<String>)> =
+        library_hashes(&input.library, probed_hashes).into_iter().map(|(h, id)| (h, (Some(id.0), None))).collect();
     let mut out = Vec::with_capacity(files.len());
     let mut kept = HashMap::new();
     // (a content's browsed first copy: its path, until the first file of its own with that content stands in for it)
@@ -396,19 +407,21 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
             let mut c = c.clone();
             c.name = Path::new(&f).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| f.clone());
             // a browsed file the library has the content of (or an earlier file here promotes) is a duplicate
+            // (a browsed Duplicate's own `:dup<id>` hash: a photo of its own, never a copy of another)
             if c.local
-                && let Some(h) = hash
+                && let Some(h) = hash.as_deref().filter(|h| crate::sync::base_hash(h).len() == h.len())
             {
                 match seen_hash.get(h) {
-                    Some(existing) => {
+                    Some((existing, earlier)) => {
+                        c.earlier = earlier.clone();
                         c.duplicate = Some("content".into());
                         c.existing = *existing;
                     }
                     None => {
                         // (the library doesn't have it: a browsed record isn't a library photo, and
                         // the import looks the library up when it runs)
-                        seen_hash.insert(h.clone(), None);
-                        browsed_first.insert(h.clone(), f.clone());
+                        seen_hash.insert(h.to_owned(), (None, Some(f.clone())));
+                        browsed_first.insert(h.to_owned(), f.clone());
                     }
                 }
             }
@@ -426,9 +439,10 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
                 c.preview_only = info.preview_only.clone();
                 if let Some(h) = &info.content_hash {
                     match seen_hash.get(h) {
-                        Some(existing) => {
+                        Some((existing, earlier)) => {
                             c.duplicate = Some("content".into());
                             c.existing = *existing;
+                            c.earlier = earlier.clone();
                             // (the first copy of a browsed photo that is a file of its own stands in for it when
                             // copying leaves the browsed one out: said once per content; a browsed file doesn't)
                             if existing.is_none() && !replaced.contains_key(Path::new(&f)) {
@@ -436,7 +450,7 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
                             }
                         }
                         None => {
-                            seen_hash.insert(h.clone(), None);
+                            seen_hash.insert(h.clone(), (None, Some(f.clone())));
                         }
                     }
                 }

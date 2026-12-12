@@ -199,16 +199,25 @@ fn preset_entries(app: &LightcraftApp, ui: &egui::Ui) -> std::sync::Arc<Vec<craf
 fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
     let t = Tokens::get(ui.ctx());
     let n = d.candidates.len();
-    let (dups, in_source, trashed) = dup_counts(d);
+    let (_, _, trashed) = dup_counts(d);
+    // files of photos in Recently Deleted are not "already in the library": they are counted apart
+    let mut dups = lightcraft_engine::import::DuplicateCounts::of(
+        d.candidates.iter().enumerate().filter(|(i, _)| !d.is_trashed(*i) && !d.is_copy_twin(*i)).map(|(_, c)| c),
+    );
+    if d.copy {
+        dups.in_library += (0..n).filter(|&i| d.is_browsed(i)).count();
+    }
     let sel = d.selected_paths().len();
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} found · {sel} selected", n = n, sel = sel)).color(t.text));
-        if dups > 0 {
-            ui.label(egui::RichText::new(crate::i18n::tr_format!("· {dups} already in the library", dups = dups)).color(t.text_dim));
+        if dups.in_library > 0 {
+            ui.label(egui::RichText::new(crate::i18n::tr_format!("· {dups} already in the library", dups = dups.in_library)).color(t.text_dim));
         }
-        if in_source > 0 {
-            ui.label(egui::RichText::new(crate::i18n::tr_format!("· {in_source} identical copies", in_source = in_source)).color(t.text_dim))
-                .on_hover_text(crate::i18n::tr("Files with the same content as another file in this import: only the first is imported."));
+        if dups.copies > 0 {
+            ui.label(egui::RichText::new(crate::i18n::tr_format!("· {n} copies of library photos", n = dups.copies)).color(t.text_dim));
+        }
+        if dups.repeated > 0 {
+            ui.label(egui::RichText::new(crate::i18n::tr_format!("· {n} repeated in this import", n = dups.repeated)).color(t.text_dim));
         }
         if trashed > 0 {
             ui.label(egui::RichText::new(crate::i18n::tr_format!("· {trashed} in Recently Deleted", trashed = trashed)).color(t.text_dim));
@@ -722,6 +731,19 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
     let ok = d.importable(i);
     let img = Rect::from_min_size(rect.min, vec2(rect.width(), rect.width()));
     let tip = candidate_tip(&c);
+    // A duplicate by content says what it matches.
+    let matches = match (c.duplicate.as_deref(), &c.earlier, c.existing) {
+        (Some("content"), Some(earlier), _) => Some(crate::i18n::tr_format!("Same file as {path} earlier in this import", path = earlier)),
+        (Some("content"), None, Some(id)) => match app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).map(|p| &p.source) {
+            Some(lightcraft_catalog::Source::File { path }) => Some(crate::i18n::tr_format!("Same content as {path} in the library", path = path)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let tip = match matches {
+        Some(m) => format!("{m}\n{tip}"),
+        None => tip,
+    };
     let on = d.checked.get(i).copied().unwrap_or(false) && ok;
     // The cell is host-painted; the framework senses it (click, tooltip, its accessible node), no Tab stop as before;
     // none in speculative layout.

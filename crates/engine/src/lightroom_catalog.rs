@@ -1444,7 +1444,9 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             p.file_size = duplicate.file_size;
             p.duration = duplicate.duration;
             p.as_shot_wb = duplicate.as_shot_wb;
-            p.content_hash = duplicate.content_hash.clone();
+            // a separate original with the same bytes: its own copy key, as a file imported anyway gets, never the
+            // matched photo's (whose suffix names that photo)
+            p.content_hash = duplicate.content_hash.as_deref().map(|h| format!("{}:dup{}", crate::sync::base_hash(h), p.id.0));
             p.embedded_lens = duplicate.embedded_lens.clone();
             // what the file's own probe says when it was read: the other photo may predate the flag
             p.proraw_local_tone = file.map_or(duplicate.proraw_local_tone, |f| f.proraw_local_tone);
