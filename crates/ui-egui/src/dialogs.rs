@@ -1421,6 +1421,32 @@ fn lightroom_result_body(ui: &mut egui::Ui, dlg: &mut Dialog) {
     }
 }
 
+/// The browser can confirm or reject a copy asynchronously and can offer the same paths as a file.
+fn kept_path_buttons(app: &mut LightcraftApp, ui: &mut egui::Ui, paths: &[String]) {
+    if dialog_button(ui, "button:copyKeptPaths", "Copy File Paths") {
+        if let Some(copy) = &app.services.copy_file_paths {
+            copy(paths);
+        } else {
+            ui.ctx().copy_text(paths.join("\n"));
+            let message = if paths.len() == 1 {
+                crate::i18n::tr("Copy requested for one file path").to_owned()
+            } else {
+                crate::i18n::tr_format!("Copy requested for {count} file paths", count = paths.len())
+            };
+            app.toast(ui.ctx(), message);
+        }
+    }
+    if app.services.copy_file_paths.is_some()
+        && let Some(write) = &mut app.services.write
+        && dialog_button(ui, "button:saveKeptPaths", "Save Path List")
+    {
+        match write("recently-deleted-paths.txt", paths.join("\n").as_bytes()) {
+            Ok(()) => app.toast(ui.ctx(), crate::i18n::tr("Path list sent for saving")),
+            Err(error) => app.toast_error(ui.ctx(), crate::i18n::tr_format!("Could not save the path list: {error}", error = error)),
+        }
+    }
+}
+
 /// The body of the SystemInfo dialog.
 fn system_info_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     let Dialog::SystemInfo { rows } = dlg else { return };
@@ -2358,14 +2384,8 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
                     crate::i18n::tr("Use your file manager to delete any originals you no longer need.")
                 };
                 ui.label(egui::RichText::new(location).color(t.text_dim));
-                if !paths.is_empty() && dialog_button(ui, "button:copyKeptPaths", "Copy File Paths") {
-                    ui.ctx().copy_text(paths.join("\n"));
-                    let message = if paths.len() == 1 {
-                        crate::i18n::tr("Copied one file path").to_string()
-                    } else {
-                        crate::i18n::tr_format!("Copied {count} file paths", count = paths.len())
-                    };
-                    app.toast(ui.ctx(), message);
+                if !paths.is_empty() {
+                    kept_path_buttons(app, ui, paths);
                 }
             }
             ui.label(egui::RichText::new(crate::i18n::tr("Undo returns the photos to Recently Deleted.")).color(t.text_dim));
