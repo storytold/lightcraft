@@ -628,3 +628,40 @@ fn crop_aspect_edit_list_tabs_in_reading_order() {
     assert_eq!(rect(&f, "button:cropAspectDelete-0").right(), rect(&f, "button:cropAspectDelete-1").right(), "Delete ends each row");
     assert_eq!(rect(&f, "button:cropAspectDown-0").right(), rect(&f, "button:cropAspectUp-1").right(), "beside Delete in each row");
 }
+
+/// Review of #3762: the focus goes with the ratio an Edit List button moved or deleted, not with its row. Enter on Story's
+/// ↑ twice moves Story to the top (its ↑ gone there, its ↓ is focused); Delete focuses the next ratio's Delete, the one
+/// before it at the end, then Done.
+#[test]
+fn crop_aspect_edit_list_focus_follows_the_ratio() {
+    let mut f = Fixture::new(Presentation::AspectLeaf);
+    for name in ["Portrait", "Print", "Story"] {
+        f.app.run("crop.customAspect.save", json!({"name": name, "aspect": [4, 5]})).unwrap();
+    }
+    let saved = |f: &Fixture| f.app.session.crop_aspects.custom.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+    let focused = |f: &Fixture, id: &str| craft::ui::runtime::focus::focused_rec(&f.ctx).is_some_and(|r| r.stop.id == f.hit(id).id);
+    f.frame(vec![]);
+    f.tab_to(OPEN);
+    f.key(Key::Enter);
+    f.tab_to("button:cropAspectEdit");
+    f.key(Key::Enter);
+    f.tab_to("button:cropAspectUp-2");
+    f.key(Key::Enter);
+    assert_eq!(saved(&f), ["Portrait", "Story", "Print"]);
+    assert!(focused(&f, "button:cropAspectUp-1"), "Story's ↑ in its new row");
+    f.key(Key::Enter);
+    assert_eq!(saved(&f), ["Story", "Portrait", "Print"], "the second Enter moves Story again");
+    assert!(focused(&f, "button:cropAspectDown-0"), "at the top Story has no ↑: its ↓");
+    f.tab_to("button:cropAspectDelete-0");
+    f.key(Key::Enter);
+    assert_eq!(saved(&f), ["Portrait", "Print"]);
+    assert!(focused(&f, "button:cropAspectDelete-0"), "the next ratio's Delete");
+    f.tab_to("button:cropAspectDelete-1");
+    f.key(Key::Enter);
+    assert_eq!(saved(&f), ["Portrait"]);
+    assert!(focused(&f, "button:cropAspectDelete-0"), "the last one deleted: the one before it");
+    f.key(Key::Enter);
+    assert!(saved(&f).is_empty());
+    assert!(focused(&f, "button:cropAspectEdit"), "the list empty: Done");
+    assert!(f.menu_open(), "editing the list keeps the menu open");
+}

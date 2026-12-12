@@ -194,7 +194,8 @@ fn custom_save(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, can: 
 
 /// The aspect menu's Edit List mode: which built-in ratios the menu shows (Free and Original always), and the saved
 /// ones to reorder and delete. The menu stays open for it.
-fn edit_list(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, can: bool) {
+/// Returns whether Done takes the focus (the last saved ratio was deleted).
+fn edit_list(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, can: bool) -> bool {
     // room for a name beside its ↑ ↓ Delete buttons
     ui.set_min_width(260.0);
     for (label, key) in ASPECT_PRESETS {
@@ -218,13 +219,24 @@ fn edit_list(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, can: bo
         ui.separator();
     }
     let last = custom.len().saturating_sub(1);
+    // the button a move or delete sends the focus to (set the frame it ran, used once the list is drawn again): a
+    // ratio's buttons are found by its row, so without this the focus would stay on the row and act on another ratio
+    let focus_key = egui::Id::unique(("crop-aspect-edit-focus", owner.0));
+    // (a measuring pass only looks: it leaves the target for the pass that draws)
+    let want = if aspect_real(ui) { ui.data_mut(|d| d.get_temp::<EditFocus>(focus_key).inspect(|_| d.remove::<EditFocus>(focus_key))) } else { None };
+    let mut next = None;
     for (i, a) in custom.iter().enumerate() {
         ui.horizontal(|ui| {
             ui.label(&a.name);
             let run = |app: &mut LightcraftApp, ui: &egui::Ui, command: &str, params: serde_json::Value| {
-                if can && let Err(e) = app.run(command, params) {
-                    app.toast_error(ui.ctx(), e);
+                if !can {
+                    return false;
                 }
+                let r = app.run(command, params);
+                if let Err(e) = &r {
+                    app.toast_error(ui.ctx(), e.clone());
+                }
+                r.is_ok()
             };
             // at the row's right end, but added left to right so Tab reaches them in the order they are read
             let buttons: Vec<&str> = [(i > 0).then_some("↑"), (i < last).then_some("↓"), Some("Delete")].into_iter().flatten().collect();
@@ -234,23 +246,75 @@ fn edit_list(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, can: bo
             if room.is_finite() && room > 0.0 {
                 ui.add_space(room);
             }
+            // the button of this row that takes the focus: the one asked for, or the row's other move button when it
+            // has none (moved to the top or the bottom), else its Delete
+            let focus = match &want {
+                Some(EditFocus::Row(name, kind)) if *name == a.name => Some(match kind {
+                    EditButton::Up if i == 0 && i < last => EditButton::Down,
+                    EditButton::Down if i == last && i > 0 => EditButton::Up,
+                    EditButton::Up if i == 0 => EditButton::Delete,
+                    EditButton::Down if i == last => EditButton::Delete,
+                    kind => *kind,
+                }),
+                _ => None,
+            };
             // every row has the same buttons: each is named with the ratio it acts on ("Delete Client A", "Move Client A
             // up"), Delete's visible label first, as one phrase a translation can order its own way
             let name = &a.name;
-            let up = crate::i18n::tr_format!("Move {name} up", name = name);
-            if i > 0 && text_button_named(ui, &format!("cropAspectUp-{i}"), "↑", &up, false).clicked() {
-                run(app, ui, "crop.customAspect.move", json!({"name": a.name, "to": i - 1}));
+            if i > 0 {
+                let up = crate::i18n::tr_format!("Move {name} up", name = name);
+                let b = text_button_named(ui, &format!("cropAspectUp-{i}"), "↑", &up, false);
+                if focus == Some(EditButton::Up) {
+                    b.response.request_focus();
+                }
+                if b.clicked() && run(app, ui, "crop.customAspect.move", json!({"name": a.name, "to": i - 1})) {
+                    next = Some(EditFocus::Row(a.name.clone(), EditButton::Up));
+                }
             }
-            let down = crate::i18n::tr_format!("Move {name} down", name = name);
-            if i < last && text_button_named(ui, &format!("cropAspectDown-{i}"), "↓", &down, false).clicked() {
-                run(app, ui, "crop.customAspect.move", json!({"name": a.name, "to": i + 1}));
+            if i < last {
+                let down = crate::i18n::tr_format!("Move {name} down", name = name);
+                let b = text_button_named(ui, &format!("cropAspectDown-{i}"), "↓", &down, false);
+                if focus == Some(EditButton::Down) {
+                    b.response.request_focus();
+                }
+                if b.clicked() && run(app, ui, "crop.customAspect.move", json!({"name": a.name, "to": i + 1})) {
+                    next = Some(EditFocus::Row(a.name.clone(), EditButton::Down));
+                }
             }
             let delete = crate::i18n::tr_format!("Delete {name}", name = name);
-            if text_button_named(ui, &format!("cropAspectDelete-{i}"), "Delete", &delete, false).clicked() {
-                run(app, ui, "crop.customAspect.delete", json!({"name": a.name}));
+            let b = text_button_named(ui, &format!("cropAspectDelete-{i}"), "Delete", &delete, false);
+            if focus == Some(EditButton::Delete) {
+                b.response.request_focus();
+            }
+            if b.clicked() && run(app, ui, "crop.customAspect.delete", json!({"name": a.name})) {
+                // the next ratio's Delete takes its place, else the one before it, else Done
+                next = Some(match custom.get(i + 1).or_else(|| i.checked_sub(1).and_then(|p| custom.get(p))) {
+                    Some(other) => EditFocus::Row(other.name.clone(), EditButton::Delete),
+                    None => EditFocus::Done,
+                });
             }
         });
     }
+    if let Some(next) = next {
+        ui.data_mut(|d| d.insert_temp(focus_key, next));
+    }
+    matches!(want, Some(EditFocus::Done))
+}
+
+/// Which of a saved ratio's Edit List buttons takes the focus after a move or a delete.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditButton {
+    Up,
+    Down,
+    Delete,
+}
+
+/// Where the focus goes after an Edit List move or delete: a button of the named ratio's row, or Done once the list is
+/// empty.
+#[derive(Clone, PartialEq, Eq)]
+enum EditFocus {
+    Row(String, EditButton),
+    Done,
 }
 
 /// The actual preset/custom popup used by the Crop panel. All commands retain their active
@@ -319,11 +383,12 @@ fn aspect_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, ori
             // Save, Edit List and its rows act in the menu itself: only where a pick could
             let can = aspect_real(ui) && ui.is_enabled() && enabled && app.session.active() == Some(owner);
             let custom = app.session.crop_aspects.custom.clone();
+            let mut focus_done = false;
             // many saved ratios scroll rather than run off the window; Custom and Edit List stay below them
             let max = (ui.ctx().content_rect().bottom() - ui.max_rect().top() - 160.0).max(120.0);
             egui::ScrollArea::vertical().max_height(max).auto_shrink([true, true]).show(ui, |ui| {
                 if editing {
-                    edit_list(app, ui, owner, can);
+                    focus_done = edit_list(app, ui, owner, can);
                     return;
                 }
                 Menu::inline(crate::i18n::tr("Aspect Ratio")).id_salt(("crop-aspect-presets", owner.0)).values().show(ui, |ui, _| {
@@ -375,7 +440,11 @@ fn aspect_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, ori
                 saved = custom_save(app, ui, owner, can);
                 ui.separator();
             }
-            if text_button(ui, "cropAspectEdit", if editing { "Done" } else { "Edit List" }, editing).clicked() && can {
+            let edit = text_button(ui, "cropAspectEdit", if editing { "Done" } else { "Edit List" }, editing);
+            if focus_done {
+                edit.response.request_focus();
+            }
+            if edit.clicked() && can {
                 ui.data_mut(|d| d.insert_temp(editing_key, !editing));
             }
             if picked.is_some() || saved {
