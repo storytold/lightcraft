@@ -267,7 +267,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let name = str_param(p, "name").map(str::to_string);
                 if let Later::Text(text) = &later {
                     let id = s.active().ok_or_else(|| bad("mask.add", "no active photo"))?;
-                    segment(s, |s| s.segment_text_later(id, None, "add", name, text))?;
+                    segment(s, |s| s.segment_text_later(id, None, "add", false, name, text))?;
                     return Ok(json!({"pending": true}));
                 }
                 let next = s.active().and_then(|id| s.develop_of(id)).map(|d| d.next_mask_id()).unwrap_or(1);
@@ -308,7 +308,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 let later = resolve_ai(s, &mut shape, "mask.addComponent")?;
                 if let Later::Text(text) = &later {
                     let op = p.get("op").and_then(Value::as_str).unwrap_or("add");
-                    segment(s, |s| s.segment_text_later(id, Some(mid), op, None, text))?;
+                    let invert = bool_or(p, "invert", false);
+                    segment(s, |s| s.segment_text_later(id, Some(mid), op, invert, None, text))?;
                     return Ok(json!({"pending": true}));
                 }
                 let mut comp = 0;

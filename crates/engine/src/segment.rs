@@ -60,8 +60,9 @@ pub(crate) enum Tag {
     Prepare,
     /// Object clicks on component `comp` of mask `mask`.
     Clicks { photo: PhotoId, mask: u32, comp: usize, hint: Vec<Point>, exclude: Vec<Point> },
-    /// A Describe selection: a new mask (`mask: None`) or a component combined by `op`.
-    NewPrompt { photo: PhotoId, mask: Option<u32>, op: String, name: Option<String>, text: String },
+    /// A Describe selection: a new mask (`mask: None`) or a component combined by `op`, inverted
+    /// when `invert` (as `mask.addComponent` asked).
+    NewPrompt { photo: PhotoId, mask: Option<u32>, op: String, invert: bool, name: Option<String>, text: String },
     /// A zoomed-in pass for a component, computed from `shape` (without its detail).
     Detail { photo: PhotoId, mask: u32, comp: usize, shape: MaskShape },
     /// Find Subject for component `comp` of mask `mask` (an Object waiting for it): the people /
@@ -654,8 +655,17 @@ impl Session {
     }
 
     /// Background mode: queue a Describe selection; the mask (or component, combined by `op`
-    /// into mask `mask`) is created by [`Session::segment_poll`] when something matches.
-    pub(crate) fn segment_text_later(&mut self, id: PhotoId, mask: Option<u32>, op: &str, name: Option<String>, text: &str) -> Result<(), String> {
+    /// into mask `mask`, inverted when `invert`) is created by [`Session::segment_poll`] when
+    /// something matches.
+    pub(crate) fn segment_text_later(
+        &mut self,
+        id: PhotoId,
+        mask: Option<u32>,
+        op: &str,
+        invert: bool,
+        name: Option<String>,
+        text: &str,
+    ) -> Result<(), String> {
         self.segmenter.model_dir()?;
         let text = text.trim();
         if text.is_empty() {
@@ -663,12 +673,12 @@ impl Session {
         }
         #[cfg(feature = "sam")]
         {
-            let tag = Tag::NewPrompt { photo: id, mask, op: op.to_string(), name, text: text.to_string() };
+            let tag = Tag::NewPrompt { photo: id, mask, op: op.to_string(), invert, name, text: text.to_string() };
             self.segment_queue(id, worker::Kind::Text(text.to_string()), tag, None)
         }
         #[cfg(not(feature = "sam"))]
         {
-            let _ = (id, mask, op, name);
+            let _ = (id, mask, op, invert, name);
             Err("AI masks are not available in this build".into())
         }
     }
@@ -805,7 +815,7 @@ impl Session {
                     Err(e) => polled.messages.push(e.to_string()),
                 }
             }
-            Tag::NewPrompt { photo, mask, op, name, text } => {
+            Tag::NewPrompt { photo, mask, op, invert, name, text } => {
                 let seg = match o.result {
                     Ok(Some(seg)) => seg,
                     Ok(None) => return polled.messages.push(format!("Nothing matching “{text}” was found in this photo.")),
@@ -827,6 +837,7 @@ impl Session {
                         }
                         self.active_mask = Some(m);
                         p["op"] = serde_json::json!(op);
+                        p["invert"] = serde_json::json!(invert);
                         self.execute("mask.addComponent", &p)
                     }
                 };
@@ -963,6 +974,37 @@ mod tests {
         assert_eq!(shape(&s), before);
         // an error reaches the user
         assert_eq!(send(&mut s, Err("boom".into())).messages, vec!["boom".to_string()]);
+    }
+
+    /// A deferred Describe component keeps the `invert` its `mask.addComponent` asked for.
+    #[cfg(feature = "sam")]
+    #[test]
+    fn a_deferred_prompt_component_keeps_its_inversion() {
+        use lightcraft_develop::{Mask, MaskComponent, MaskOp};
+        let mut s = Session::with_demo();
+        let id = s.active().unwrap();
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        let brush = MaskShape::Brush { strokes: vec![] };
+        d.masks.push(Mask {
+            id: 3,
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: brush }],
+            ..Default::default()
+        });
+        s.set_develop(id, d, "test").unwrap();
+        for invert in [true, false] {
+            let tag = Tag::NewPrompt { photo: id, mask: Some(3), op: "add".into(), invert, name: None, text: "sky".into() };
+            s.segmenter
+                .results
+                .0
+                .send(worker::Outcome { tag, result: Ok(Some(seg_box(20, 5, 5, 15, 15))), superseded: false, notice: None })
+                .unwrap();
+            let polled = s.segment_poll();
+            assert!(polled.changed, "{:?}", polled.messages);
+            let comps = &s.develop_of(id).unwrap().masks[0].components;
+            let last = comps.last().unwrap();
+            assert!(matches!(last.shape, MaskShape::Prompt { .. }), "{:?}", last.shape);
+            assert_eq!(last.invert, invert);
+        }
     }
 
     fn seg_box(side: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> SegMask {
