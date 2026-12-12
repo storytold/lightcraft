@@ -181,8 +181,8 @@ authoritative. Partials naming both fields mean the same as before.
 
 Image navigation is also available directly as the UI command `view.navigate`, with
 `{zoom?: "fit" | "fill" | {"percent": number}, pan?: [x, y]}`. Percentage zoom accepts fractional
-values greater than 0 and at most 800; pan is the normalized image centre, with coordinates from 0 to 1.
-Pinching keeps the image point under the pointer steady and zooms between Fit and 800%; two-finger
+values greater than 0 and at most 1600; pan is the normalized image centre, with coordinates from 0 to 1.
+Pinching keeps the image point under the pointer steady and zooms between Fit and 1600%; two-finger
 scrolling pans in both axes and respects the operating system's scrolling direction and momentum.
 These gestures work in Detail (including editing tools and full-screen preview), Compare and Reference
 views, and only apply over their image areas. Panning stops at the image edges.
@@ -215,6 +215,13 @@ painting on the current mask. `{"new": true}` creates a separate brush mask; `{"
 `{"op": "subtract"}` appends a brush component to the selected mask. Creating either starts in
 paint mode with the overlay visible. Brush Erase (or Alt while painting) removes strokes' coverage
 within that brush component; it is distinct from subtracting the component from the whole mask.
+`tool.linear` and `tool.radial` place a gradient at once and reply with `mask.add`'s result (`activeMask`), as
+before. With `{"draw": true}` they instead pick the gradient for drawing, as a click on its tile in Create New
+Mask does: nothing is made until a drag on the photo draws it (from the press to the release), and `{"draw": true,
+"op": "add" | "subtract" | "intersect"}` draws a component of the selected mask (refused when none is selected;
+selecting another mask puts it down). A `draw` that is not `true` or `false`, and an `op` without `{"draw": true}`,
+are refused. Esc puts the picked gradient down. `mask.add` and `mask.addComponent` with a `kind` of `linear` or
+`radial` place one without a drag.
 
 ### When the library can't be saved
 

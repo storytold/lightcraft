@@ -9,6 +9,26 @@
 
 ## Unreleased
 
+### The loupe stays smooth in a big library
+- Opening the loupe and stepping through photos no longer freezes the window for seconds in a library of many photos
+  (about 2.4 s at 100,000 photos). The filmstrip and the photos prepared ahead used to copy and search the whole
+  view on every frame, and the first steps started the background preparation (Settings ▸ Performance), which planned
+  every photo in view in one go. They now work on what the filmstrip shows, and the preparation plans a few hundred
+  photos per frame (LRC-PERF-PREP). The "Preparing photos in the background" row shows while they are planned, with no
+  count until the photos are planned and the build starts, and its ✕ stops the planning.
+
+### Broader Whites and parametric curve, hue-preserving tone curves (process 18)
+- Whites now reaches into the upper midtones, and the Highlights, Lights, Darks and Shadows regions of the
+  parametric curve are broader, overlap and add up when several are set. A contrast curve no longer turns orange
+  towards red: the point curve keeps colours' hue, and the red, green and blue curves act on their channel after it.
+  This is rendering process 18: new photos (and Reset) get it, photos you already edited keep their look until you
+  choose Photo ▸ Update to Current Process. See [Whites and the tone curves](curve-stage.md).
+
+### Zoom to 1600 %
+- The detail view now zooms to 1600 % instead of stopping at 800 %: zoom in, pinch, the wheel, the bottom bar's zoom
+  menu (which now offers 800 % and 1600 %) and `view.navigate` all reach it, so you can check single pixels
+  (issue #2652).
+
 ### Untouched raws keep their camera's preview
 - A raw you haven't edited that was imported before its camera's white balance moved to Kelvin shows the camera's
   preview again, as its thumbnail and as the loupe's first picture, instead of a render of the whole raw
@@ -57,6 +77,14 @@
   with the map off, the curve alone closed the shadows and midtones, and recent iPhones' ProRAW (JPEG XL compressed)
   opened about 1.5 stops too dark. Lightroom's default look for ProRAW applies the map as well. Photos already in
   your library keep their settings: turn the option on in the Profile panel.
+
+### Gradients go where you drag
+- Picking Linear or Radial with the pointer, under Create New Mask or in a mask's Add, Subtract and Intersect menus,
+  no longer drops a gradient at a fixed spot (issue #2311). You drag on the photo, as in Lightroom: a linear gradient
+  runs from the press to the release, a radial one is centred on the press. ⇧ keeps a linear gradient horizontal or
+  vertical and makes a radial one a circle, and ⌥ (Alt) draws a linear one out both ways or a radial one from a
+  corner. Esc puts the tool down, and one Undo removes the drawn gradient. By keyboard, and with L and R, a gradient
+  is still placed at once.
 
 ### Rights metadata per export
 - Exports from the command line, automation and saved presets can set the creator, copyright notice and status, usage
@@ -147,6 +175,11 @@
   Photo ▸ Update to Current Process.
 - A source without the curve, including an older offline smart preview, keeps V16 rendering.
 
+### File names sort by their numbers
+- Sorting by File Name now reads the numbers in a name as numbers, so `IMG_2.jpg` comes before `IMG_10.jpg`
+  instead of after it. Letters still ignore case. The import list, Recently Added and Auto-Stack use the same
+  order (#4881).
+
 ### JPEG brackets merge in linear light
 - Photo ▸ Photo Merge ▸ HDR… now works out the tone curve the camera applied to JPEG brackets, from the bracket
   itself, and undoes it before merging, so the frames agree more closely about each part of the scene. It needs
@@ -169,6 +202,12 @@
 - With lens or perspective correction on, the White Balance Selector read the photo's colour at another spot than the
   one under the pointer: the correction moves pixels, and the click wasn't moved back with them. Near the edges of a
   strongly corrected photo that was often the colour next to the one you clicked. It now samples the pixel you click.
+
+### Choose a lens profile by hand
+- When LightCraft finds no lens profile for a raw (the file names no lens, or names it in a way the lens database
+  doesn't know), pick it yourself: Optics ▸ Lens Profile lists the lenses that fit your camera's mount, and typing
+  narrows the list. The photo's Lens field takes the profile's name, and the choice stays when the file is read
+  again (issue #1049).
 
 ## 2026-12-01
 
@@ -324,6 +363,21 @@
   the other exports do, and writes the file atomically. It used to write the presets over whatever file it was given,
   and a failed write (a full disk) could leave a cut-off file where an earlier export was.
 
+### A Channel Mixer in the Edit panel
+- The Edit panel has a new Channel Mixer section, above Calibration: three output rows — Red, Green and Blue — each with
+  three sliders saying in per cent how much of each colour goes into it (−200 to +200). It starts neutral, each row taking
+  only its own colour, so existing photos render exactly as before until you move a slider. It is mainly for infrared
+  photography: swap red and blue, or pull down a channel that white balance can't reach (issue #2158). For the usual
+  infrared workflow, click the section's eyedropper and then click foliage — the photo turns neutral there — and press
+  Swap Red and Blue beside it for the classic false-colour look. The spot you click keeps the brightness it has with no
+  mix, whatever mix you start from, and the eyedropper never changes Exposure: when a mix has to be scaled down to fit
+  the sliders, it tells you how much darker the photo came out instead. A spot it can't use (too dark or too
+  saturated) leaves the eyedropper on, so you can click another one straight away. Lightroom has no
+  channel mixer, so these settings travel only with LightCraft.
+- Channel Mixer is its own entry in Copy Settings, Sync Settings and Create Preset, separate from Color Mixer: copying
+  the Color Mixer onto an infrared photo leaves its swap alone. With Auto Sync on, the other selected photos get the
+  whole mixer, never a part of it.
+
 ### Film grain that looks like film (process V7)
 - Grain now comes from a simulated emulsion of crystal layers (after Aurélien Pierre's model): dense, soft and cloudy
   rather than dots on top of the photo. It fades out towards black and white as on a print, so shadows keep their depth
@@ -449,7 +503,7 @@
   selection controls and a face's right-click **Ignore face** action. Ignored faces stay out of recognition suggestions
   across launches; their photos, face boxes and names are retained. **Ignored faces…** in People lets you review and
   restore them, without a recognition model. Each ignore or restore batch is one Undo step and does not write XMP.
-  Existing libraries upgrade to catalog format 17, retaining lens lookup stamps, per-photo denoiser settings and manually arranged culling bursts;
+  Existing libraries upgrade to catalog format 18, retaining chosen lens profiles, lens lookup stamps, per-photo denoiser settings and manually arranged culling bursts;
   older builds cannot open an upgraded library.
 
 ## 2026-11-02

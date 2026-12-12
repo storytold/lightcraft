@@ -633,9 +633,9 @@ fn v13_analysis_loads_unarranged_and_is_upgraded() {
 }
 
 #[test]
-fn v15_and_v16_upgrades_preserve_denoiser_choices_and_prior_ignored_faces() {
-    // Include an intentionally unpinned denoise edit: v15 and v16 already migrated the old global
-    // model, so opening either must not ask for it or pin the edit to it.
+fn upgrades_from_v15_through_v17_preserve_denoiser_choices_and_prior_ignored_faces() {
+    // Include an intentionally unpinned denoise edit: these earlier builds already migrated the
+    // old global model, so opening their catalogs must not ask for it or pin the edit to it.
     let body = r#"{"photos":{
         "1":{"id":1,"source":{"type":"demo","scene":1},"file_name":"pinned.jpg","format":"JPEG","width":4,"height":3,"imported":"2026-01-01",
              "develop":{"enhance":{"denoise":25,"denoise_model":{"id":"custom","version":"2"}}},
@@ -643,13 +643,13 @@ fn v15_and_v16_upgrades_preserve_denoiser_choices_and_prior_ignored_faces() {
         "2":{"id":2,"source":{"type":"demo","scene":2},"file_name":"default.jpg","format":"JPEG","width":4,"height":3,"imported":"2026-01-01",
              "develop":{"enhance":{"denoise":40}}}
     },"albums":{},"next_photo":3,"next_album":1}"#;
-    // The v16 log exercises the upstream lens lookup stamp alongside the prior feature's ignored region.
+    // Formats 16 and 17 can have a lens lookup stamp alongside an earlier feature build's ignored region.
     let lens_record = r#"{"op":"setLensChecked","id":2,"checked":"1:00000000000000ff"}"#;
-    for version in [15, 16] {
+    for version in [15, 16, 17] {
         let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":0,\"catalog\":{body}}}").into_bytes();
         let store = MemStore::new();
         store.set(SNAPSHOT, snapshot.clone());
-        if version == 16 {
+        if version >= 16 {
             let crc = crc32fast::hash(lens_record.as_bytes());
             store.set(LOG, format!("{{\"seq\":1,\"crc\":{crc},\"op\":{lens_record}}}\n").into_bytes());
         }
@@ -665,7 +665,7 @@ fn v15_and_v16_upgrades_preserve_denoiser_choices_and_prior_ignored_faces() {
         let default = catalog.photo(PhotoId(2)).unwrap();
         assert_eq!(default.develop.enhance.denoise, 40.0);
         assert!(default.develop.enhance.denoise_model.is_none());
-        if version == 16 {
+        if version >= 16 {
             assert_eq!(report.replayed, 1);
             assert_eq!(default.lens_checked, "1:00000000000000ff");
         }
@@ -674,6 +674,37 @@ fn v15_and_v16_upgrades_preserve_denoiser_choices_and_prior_ignored_faces() {
         let (_, reopened, _) = Journal::open(Box::new(store)).unwrap();
         assert_eq!(reopened.to_snapshot(), catalog.to_snapshot());
     }
+}
+
+#[test]
+fn a_v17_chosen_lens_survives_upgrade_and_compaction() {
+    // Synthetic input in the format-17 snapshot and journal layout used by the lens picker.
+    let snapshot = br#"{"format":"lightcraft-catalog","version":17,"seq":0,"catalog":{"photos":{
+        "1":{"id":1,"source":{"type":"demo","scene":1},"file_name":"chosen.jpg","format":"JPEG","width":4,"height":3,"imported":"2026-01-01","develop":{}}
+    },"albums":{},"next_photo":2,"next_album":1}}"#;
+    let lens_record =
+        r#"{"op":"setEmbeddedLens","id":1,"lens":{"source":"chosen","vignette":{"k":[0.25,0,0,0,0],"center":{"x":0.5,"y":0.5},"radius":1}}}"#;
+    let crc = crc32fast::hash(lens_record.as_bytes());
+    let log = format!("{{\"seq\":1,\"crc\":{crc},\"op\":{lens_record}}}\n").into_bytes();
+    let store = MemStore::new();
+    store.set(SNAPSHOT, snapshot.to_vec());
+    store.set(LOG, log.clone());
+    let (mut journal, catalog, report) = Journal::open(Box::new(store.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(17));
+    assert_eq!(report.replayed, 1);
+    assert_eq!(snapshot_version(&store), u64::from(VERSION));
+    let preserved: Vec<_> = report.kept.iter().filter_map(|path| store.get(path)).collect();
+    assert!(preserved.iter().any(|bytes| bytes == snapshot));
+    assert!(preserved.contains(&log));
+
+    let id = PhotoId(1);
+    let lens = catalog.photo(id).unwrap().embedded_lens.as_deref().copied().unwrap();
+    assert_eq!(lens.source, lightcraft_develop::LensSource::Chosen);
+    assert!(lens.vignette.is_some_and(|v| v.k[0] > 0.0));
+    journal.snapshot(&catalog).unwrap();
+    drop(journal);
+    let (_, reopened, _) = Journal::open(Box::new(store)).unwrap();
+    assert_eq!(reopened.photo(id).unwrap().embedded_lens.as_deref(), Some(&lens));
 }
 
 #[test]
@@ -846,11 +877,11 @@ fn op_variants_are_versioned() {
             Op::SetLensChecked { .. } => 16,
         }
     }
-    /// v17: `RegionKind::IgnoredFace` (v16: `Photo.lens_checked`; v15: `Enhance.denoise_model`;
-    /// v14: `Analysis.rank`; v13: Lens Blur; v12: `Catalog.grids` and
-    /// `SegMask.grid`; v11: `EmbeddedLens.source`; v10: `Mask.on_photo`; v9: `Photo.preview_checked` and
-    /// `Op::SetContent.preview_checked`).
-    const NEWEST_FIELDS: u32 = 17;
+    /// v18: `RegionKind::IgnoredFace` (v17: `EmbeddedLens.source = chosen`; v16: `Photo.lens_checked`;
+    /// v15: `Enhance.denoise_model`; v14: `Analysis.rank`; v13: Lens Blur; v12: `Catalog.grids` and
+    /// `SegMask.grid`; v11: `EmbeddedLens.source`; v10: `Mask.on_photo`; v9: `Photo.preview_checked`
+    /// and `Op::SetContent.preview_checked`).
+    const NEWEST_FIELDS: u32 = 18;
     let newest = since(&Op::SetLensChecked { id: PhotoId(1), checked: String::new() });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -1439,4 +1470,28 @@ fn the_report_says_whether_the_store_keeps_files() {
     let (m, _, _) = v6_library();
     let (_, _, r) = Journal::open(Box::new(m)).unwrap();
     assert!(r.kept_files);
+}
+
+/// A lens profile chosen by hand (#1049) is a value of `EmbeddedLens.source` that builds before format 17 can't read:
+/// a library from one is upgraded (its files kept, so the older build refuses the new one as newer instead of
+/// misreading it), and the chosen profile is there when the library is opened again.
+#[test]
+fn a_library_before_chosen_lens_profiles_is_upgraded() {
+    use lightcraft_develop::{EmbeddedLens, LensSource};
+    for older in [15, 16] {
+        let (base, _, _) = legacy_parts();
+        let m = MemStore::new();
+        m.set(
+            SNAPSHOT,
+            format!("{{\"format\":\"lightcraft-catalog\",\"version\":{older},\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes(),
+        );
+        let (mut j, c, r) = Journal::open(Box::new(m.clone())).unwrap();
+        assert_eq!(r.upgraded_from, Some(older), "v{older}");
+        assert!(!r.kept.is_empty(), "v{older}: the files it was are kept");
+        let id = c.photos().next().unwrap().id;
+        j.append(&[Op::SetEmbeddedLens { id, lens: Some(Box::new(EmbeddedLens { source: LensSource::Chosen, ..Default::default() })) }]).unwrap();
+        drop(j);
+        let (_, c, _) = Journal::open(Box::new(m)).unwrap();
+        assert_eq!(c.photo(id).unwrap().embedded_lens.as_ref().map(|l| l.source), Some(LensSource::Chosen), "v{older}");
+    }
 }
