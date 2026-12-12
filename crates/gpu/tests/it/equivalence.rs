@@ -130,6 +130,41 @@ fn signed_raw_colour_noise_reduction_matches_cpu_and_window() {
     }
 }
 
+/// Luminance noise reduction on V19's signed samples (#2598 review): the device's guide is the clamped
+/// pixel's log luminance and a pixel whose signed luminance is at or below zero keeps a gain of 1, as on
+/// the CPU, so a deep-shadow pixel with negative luminance and positive blue stays as dark as its own
+/// blue instead of becoming a bright speck.
+#[test]
+fn signed_raw_luminance_nr_matches_cpu_without_specks() {
+    if !gpu() {
+        return;
+    }
+    let src = Arc::new(Rgb32f::from_fn(128, 128, |x, y| {
+        if (x, y) == (64, 64) {
+            return [-0.002, -0.001, 0.004];
+        }
+        let n = |k: usize| if (x * 7 + y * 13 + k * 5).is_multiple_of(3) { -1.0 } else { 0.5 };
+        std::array::from_fn(|c| 0.003 + 0.0005 * n(c))
+    }));
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let mut s = DevelopSettings { process: Process::V19.version(), ..Default::default() };
+    s.light.exposure = 4.0;
+    s.detail.nr_luminance = 100.0;
+    s.detail.nr_color = 100.0;
+    s.detail.sharpen_amount = 0.0;
+    let req = RenderRequest::fit(128, 128);
+    assert!(lightcraft_pipeline::plan(&src, &info, &s, &req).signed_nr);
+    let cpu = render(&src, &info, &s, &req).image;
+    let gpu = lightcraft_gpu::try_render(&src, &info, &s, &req, None).expect("GPU render without fallback").image;
+    let clamped_first = render(&src, &info, &DevelopSettings { process: Process::V18.version(), ..s.clone() }, &req).image;
+    let at = |img: &Rgba8| img.data[64 * img.width + 64];
+    let (c, g, v18) = (at(&cpu), at(&gpu), at(&clamped_first));
+    assert!(c.into_iter().zip(g).all(|(a, b)| a.abs_diff(b) <= MAX_LSB), "CPU {c:?}, GPU {g:?}");
+    assert!(g[2] <= v18[2], "GPU blue {g:?}, the clamp-first order {v18:?}");
+    let (mean, max, _) = diff(&cpu, &gpu);
+    assert!(mean < MEAN_LSB && max <= MAX_LSB, "mean {mean:.3}, max {max}");
+}
+
 /// Defringe, spots (Clone, Heal, Remove on the device kernels and the pinned heal) and red eye on the
 /// signed samples V19 keeps through RAW joint colour noise reduction: the GPU renders them as the
 /// CPU does.

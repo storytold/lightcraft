@@ -206,3 +206,51 @@ fn one_outlier_does_not_move_the_heal() {
         assert!((ma[c] - mb[c]).abs() < 2e-4, "one sample moved the heal: {ma:?} vs {mb:?}");
     }
 }
+
+/// Luminance noise reduction on V19's signed samples (#2598 review). A deep-shadow pixel whose
+/// signed luminance is below zero but whose blue is positive read as about 21 stops below black
+/// in the filter's guide; the filter pulled it toward its neighbours and the gain multiplied its
+/// blue into a speck brighter than the clamp-first order gave (0.0185 against 0.0100 at Luminance
+/// 100). The guide is now the clamped pixel's, and that pixel keeps a gain of 1.
+#[test]
+fn luminance_nr_on_signed_shadows_makes_no_specks() {
+    for (base, sd) in [(0.003f32, 0.0005f32), (0.01, 0.002)] {
+        let rng = std::cell::RefCell::new(Rng(7));
+        let mut src = Rgb32f::from_fn(N, N, |_, _| [base; 3].map(|v| v + sd * rng.borrow_mut().normal()));
+        let odd = [-0.002, -0.001, 0.004];
+        src.set(176, 176, odd);
+        for (lum, contrast, col) in [(100.0, 0.0, 100.0), (100.0, 0.0, 25.0), (100.0, 50.0, 100.0), (50.0, 0.0, 100.0)] {
+            let mut s = settings();
+            s.detail.nr_luminance = lum;
+            s.detail.nr_contrast = contrast;
+            s.detail.nr_color = col;
+            let (_, signed) = linear(&src, &s, true);
+            let (_, before) = linear(&src, &s, false);
+            let at = signed.get(176, 176);
+            let case = format!("shadow {base} ± {sd}, Luminance {lum}, Contrast {contrast}, Color {col}");
+            assert!(signed.data.iter().flatten().all(|v| v.is_finite() && *v >= 0.0), "{case}");
+            assert!(at.iter().zip(odd).all(|(a, o)| *a <= o.max(0.0) + 1e-4), "{case}: {odd:?} became {at:?}");
+            let top = |img: &Rgb32f| img.data.iter().flatten().fold(0f32, |m, v| m.max(*v));
+            assert!(top(&signed) <= top(&before) + 1e-5, "{case}: brightest {} against {} with the clamp first", top(&signed), top(&before));
+        }
+    }
+}
+
+/// On nonnegative pixels (every process before V19) luminance noise reduction is the shared
+/// developer's filter, bit for bit, whatever the guide's clamp and the gain's sign test.
+#[test]
+fn luminance_nr_on_nonnegative_pixels_is_unchanged() {
+    let rng = std::cell::RefCell::new(Rng(11));
+    let src = Rgb32f::from_fn(N, N, |x, _| [0.02 + 0.3 * (x as f32 / N as f32); 3].map(|v| (v + 0.01 * rng.borrow_mut().normal()).max(0.0)));
+    for lum in [10.0, 60.0, 100.0] {
+        let mut s = DevelopSettings { process: Process::V18.version(), ..Default::default() };
+        s.detail.nr_luminance = lum;
+        let (nr, _) = local::nr_params(&s, 1.0);
+        let mut ours = src.clone();
+        local::apply_luminance_nr(&mut ours, nr, 0.0);
+        let mut shared = src.clone();
+        local::apply_nr(&mut shared, nr, None);
+        assert!(nr.is_some());
+        assert!(ours.data == shared.data, "Luminance {lum}: the filter changed on nonnegative pixels");
+    }
+}

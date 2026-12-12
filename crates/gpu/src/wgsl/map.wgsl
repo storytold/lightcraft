@@ -22,6 +22,16 @@ fn log_lum_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroup
     dst[i] = log_lum(rgb_a(i));
 }
 
+// The guide of luminance NR (`local::apply_luminance`): `log_lum` of the pixel clamped to black.
+@compute @workgroup_size(256)
+fn log_lum_pos_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let i = lin_index(g, nw);
+    if (i >= pu(0u)) {
+        return;
+    }
+    dst[i] = log_lum(max(rgb_a(i), vec3<f32>(0.0)));
+}
+
 // `dark_of`: the dark channel (dehaze).
 @compute @workgroup_size(256)
 fn dark_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
@@ -167,8 +177,9 @@ fn clamp_rgb_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgro
     }
 }
 
-// Luminance NR (`local::nr_lum_keep`): scale by 2^((f − l)·k·keep).
-// a: image, b: log luminance l, c: filtered f. P[1] = k, P[2] = contrast in 0..=1.
+// Luminance NR (`local::apply_luminance`, `local::nr_lum_keep`): scale by 2^((f − l)·k·keep).
+// a: image, b: log luminance of the clamped pixel l (`log_lum_pos_k`), c: filtered f.
+// P[1] = k, P[2] = contrast in 0..=1.
 // Contrast 0 keeps the whole residual. At 1 the knee is 0.04 stops and a residual past
 // about 0.08 stops is left alone.
 @compute @workgroup_size(256)
@@ -185,7 +196,9 @@ fn nr_lum(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) 
         keep = 1.0 - clamp((abs(delta) - knee) / knee, 0.0, 1.0);
     }
     let d = delta * pf(1u) * keep;
-    put_rgb(i, rgb_a(i) * exp2(d));
+    // (no gain where the signed luminance is at or below zero: process V19's signed samples)
+    let c0 = rgb_a(i);
+    put_rgb(i, select(c0, c0 * exp2(d), lum2020(c0) > 0.0));
 }
 
 // Chromaticity rgb / Y.

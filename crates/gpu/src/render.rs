@@ -1280,7 +1280,8 @@ fn denoise(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, colour_noise: Option<&Joi
     let mut img = img;
     if let Some(nr) = lum {
         let l = cx.gpu.buffer(n);
-        map(cx, "log_lum_k", n, &[], [Some(&img), None, None], &l);
+        // (the guide of the clamped pixel: `local::apply_luminance`)
+        map(cx, "log_lum_pos_k", n, &[], [Some(&img), None, None], &l);
         let f = guided(cx, &l, w, h, nr.sigma, nr.eps);
         let out = cx.gpu.buffer(n * 3);
         let contrast = local::nr_contrast_weight(&plan.settings);
