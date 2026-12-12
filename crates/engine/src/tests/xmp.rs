@@ -1485,6 +1485,27 @@ fn write_jpeg_xmp(path: &Path, packet: &str) -> Vec<u8> {
     bytes
 }
 
+/// Read Metadata from File on a JPEG that can't be read reports why, not "no XMP sidecar or embedded XMP" (#5535). A
+/// folder in the JPEG's place opens on unix and fails at its first read: the header walk's read error, not the open's.
+#[test]
+fn reading_metadata_from_an_unreadable_jpeg_reports_the_read_error() {
+    let src = temp_dir("jpeg-xmp-unreadable");
+    let file = src.join("photo.jpg");
+    write_jpeg_xmp(&file, &jpeg_xmp_packet(3, "Readable"));
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(read["failed"], json!([]), "the embedded XMP reads: {read}");
+
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let r = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    let error = r["failed"][0]["error"].as_str().unwrap_or_default();
+    assert!(error.contains("photo.jpg") && !error.contains("no XMP"), "{r}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 #[test]
 fn embedded_jpeg_xmp_reread_refreshes_metadata_and_undoes_once() {
     let src = temp_dir("jpeg-xmp-refresh");

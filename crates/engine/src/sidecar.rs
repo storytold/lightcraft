@@ -595,7 +595,8 @@ fn late_orientation(file: &mut (impl Read + Seek), head: &[u8], xmp_counts: bool
                 }
                 None
             });
-            exif.or(xmp.flatten())
+            // orientation is best effort: a walk cut short by a read error keeps what it found before it
+            exif.ok().flatten().or(xmp.flatten())
         }
         b"II*\0" | b"MM\0*" => tiff_orientation(file, 0, len, xmp_counts),
         b"8BPS" => psd_orientation(file, xmp_counts),
@@ -1055,7 +1056,8 @@ pub fn read_packet(original: &str, kind: MediaKind, lookup: SidecarLookup) -> st
     }
     if kind == MediaKind::Image {
         let mut file = std::fs::File::open(original).map_err(|e| failed(Path::new(original), e))?;
-        return Ok(read_jpeg_xmp(&mut file, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS).map(|x| (x, PathBuf::from(original))));
+        let xmp = read_jpeg_xmp(&mut file, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS).map_err(|e| failed(Path::new(original), e))?;
+        return Ok(xmp.map(|x| (x, PathBuf::from(original))));
     }
     Ok(None)
 }
@@ -1070,57 +1072,78 @@ const JPEG_XMP_HEADER_STEPS: usize = 4096;
 /// The span includes SOI, segment headers and skipped payloads; each marker/fill step after SOI
 /// consumes one iteration. Only a complete APP1 payload (at most 65533 bytes) reaches the shared
 /// parser, in a single SOI+APP1 wrapper (at most 65539 bytes). This does not validate the whole JPEG.
-fn read_jpeg_xmp(reader: &mut (impl Read + Seek), header_span: u64, marker_steps: usize) -> Option<String> {
+/// `Ok(None)` when there is none, including a header that ends early; a read or seek that fails is an error.
+fn read_jpeg_xmp(reader: &mut (impl Read + Seek), header_span: u64, marker_steps: usize) -> std::io::Result<Option<String>> {
     read_jpeg_app1(reader, header_span, marker_steps, |segment| lightcraft_meta::jpeg_segments(segment).xmp)
 }
 
 /// Like [`read_jpeg_xmp`], stopping at the first APP1 segment (in its SOI+APP1 wrapper) that `pick` finds something in.
-fn read_jpeg_app1<T>(reader: &mut (impl Read + Seek), header_span: u64, marker_steps: usize, mut pick: impl FnMut(&[u8]) -> Option<T>) -> Option<T> {
+fn read_jpeg_app1<T>(
+    reader: &mut (impl Read + Seek),
+    header_span: u64,
+    marker_steps: usize,
+    mut pick: impl FnMut(&[u8]) -> Option<T>,
+) -> std::io::Result<Option<T>> {
     let mut header = reader.take(header_span);
     let mut soi = [0; 2];
-    header.read_exact(&mut soi).ok()?;
-    if soi != [0xff, 0xd8] {
-        return None;
+    if !read_all(&mut header, &mut soi)? || soi != [0xff, 0xd8] {
+        return Ok(None);
     }
     let mut filled = false;
     for _ in 0..marker_steps {
         if !filled {
             let mut prefix = [0];
-            header.read_exact(&mut prefix).ok()?;
-            if prefix != [0xff] {
-                return None;
+            if !read_all(&mut header, &mut prefix)? || prefix != [0xff] {
+                return Ok(None);
             }
         }
         let mut code = [0];
-        header.read_exact(&mut code).ok()?;
+        if !read_all(&mut header, &mut code)? {
+            return Ok(None);
+        }
         let [marker] = code;
         filled = marker == 0xff;
         match marker {
             0xff | 0xd8 | 0xd0..=0xd7 | 0x01 => continue,
-            0xd9 | 0xda => return None,
+            0xd9 | 0xda => return Ok(None),
             _ => {}
         }
         let mut length = [0; 2];
-        header.read_exact(&mut length).ok()?;
-        let payload_len = u16::from_be_bytes(length).checked_sub(2)?;
-        let remaining = header.limit().checked_sub(u64::from(payload_len))?;
+        if !read_all(&mut header, &mut length)? {
+            return Ok(None);
+        }
+        let Some(payload_len) = u16::from_be_bytes(length).checked_sub(2) else { return Ok(None) };
+        let Some(remaining) = header.limit().checked_sub(u64::from(payload_len)) else { return Ok(None) };
         if marker != 0xe1 {
             // Seeking must spend the same span budget as reading, before the seek is attempted.
             header.set_limit(remaining);
-            header.get_mut().seek(SeekFrom::Current(i64::from(payload_len))).ok()?;
+            header.get_mut().seek(SeekFrom::Current(i64::from(payload_len)))?;
             continue;
         }
-        let segment_len = 6usize.checked_add(usize::from(payload_len))?;
+        let Some(segment_len) = 6usize.checked_add(usize::from(payload_len)) else { return Ok(None) };
         let [hi, lo] = length;
         let mut segment = Vec::with_capacity(segment_len);
         segment.extend_from_slice(&[0xff, 0xd8, 0xff, 0xe1, hi, lo]);
         segment.resize(segment_len, 0);
-        header.read_exact(segment.get_mut(6..)?).ok()?;
+        let Some(payload) = segment.get_mut(6..) else { return Ok(None) };
+        if !read_all(&mut header, payload)? {
+            return Ok(None);
+        }
         if let Some(found) = pick(&segment) {
-            return Some(found);
+            return Ok(Some(found));
         }
     }
-    None
+    Ok(None)
+}
+
+/// Fills `buf`: `false` when the reader ends first (a short file, or the header span spent), an error when a read
+/// fails.
+fn read_all(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<bool> {
+    match reader.read_exact(buf) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Photo ids touched by an op (for auto-write).
@@ -2282,7 +2305,7 @@ mod jpeg_header_tests {
         bytes.extend_from_slice(&[3; 128]);
         let mut reader = CountedReader::new(bytes);
         reader.read_error_at = Some(end as u64);
-        assert_eq!(read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS), Some(first));
+        assert_eq!(read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS).unwrap(), Some(first));
         assert_eq!(reader.cursor.position(), end as u64, "later packets and image bytes are not read");
         assert_eq!(reader.bytes_read, end - 17, "APP0 payload is skipped, not buffered");
         assert_eq!(reader.seeks, 1);
@@ -2296,7 +2319,7 @@ mod jpeg_header_tests {
             bytes.extend(xmp_segment(&packet(3)));
             let mut reader = CountedReader::new(bytes);
             reader.read_error_at = Some(4);
-            assert_eq!(read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS), None);
+            assert_eq!(read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS).unwrap(), None);
             assert_eq!((reader.bytes_read, reader.cursor.position(), reader.seeks), (4, 4, 0));
         }
     }
@@ -2312,7 +2335,7 @@ mod jpeg_header_tests {
         assert_eq!(super::parse_sidecar(&partial, crate::crs::Target::Rendered).unwrap().rating, Some(4));
         let len = bytes.len();
         let mut reader = CountedReader::new(bytes);
-        assert_eq!(read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS), None);
+        assert_eq!(read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS).unwrap(), None);
         assert_eq!(reader.bytes_read, len);
     }
 
@@ -2324,11 +2347,11 @@ mod jpeg_header_tests {
         bytes.extend(xmp_segment(&expected));
         let end = bytes.len();
         let mut exact = CountedReader::new(bytes.clone());
-        assert_eq!(read_jpeg_xmp(&mut exact, end as u64, JPEG_XMP_HEADER_STEPS), Some(expected));
+        assert_eq!(read_jpeg_xmp(&mut exact, end as u64, JPEG_XMP_HEADER_STEPS).unwrap(), Some(expected));
         assert_eq!(exact.cursor.position(), end as u64, "a complete early APP1 does not require EOI");
         assert_eq!(exact.bytes_read, end - 23);
         let mut short = CountedReader::new(bytes);
-        assert_eq!(read_jpeg_xmp(&mut short, (end - 1) as u64, JPEG_XMP_HEADER_STEPS), None);
+        assert_eq!(read_jpeg_xmp(&mut short, (end - 1) as u64, JPEG_XMP_HEADER_STEPS).unwrap(), None);
         assert_eq!((short.bytes_read, short.cursor.position(), short.seeks), (10, 33, 1), "reject before APP1 payload read");
         assert_eq!(short.largest_read, 2);
     }
@@ -2339,7 +2362,7 @@ mod jpeg_header_tests {
         bytes.extend(segment(0xe0, &[8; 18]));
         bytes.extend(xmp_segment(&packet(1)));
         let mut reader = CountedReader::new(bytes);
-        assert_eq!(read_jpeg_xmp(&mut reader, 6, JPEG_XMP_HEADER_STEPS), None);
+        assert_eq!(read_jpeg_xmp(&mut reader, 6, JPEG_XMP_HEADER_STEPS).unwrap(), None);
         assert_eq!((reader.bytes_read, reader.cursor.position(), reader.seeks), (6, 6, 0));
     }
 
@@ -2351,11 +2374,11 @@ mod jpeg_header_tests {
         bytes.extend(xmp_segment(&expected));
         for (steps, end) in [(0, 2), (5, 10)] {
             let mut reader = CountedReader::new(bytes.clone());
-            assert_eq!(read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, steps), None);
+            assert_eq!(read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, steps).unwrap(), None);
             assert_eq!((reader.bytes_read, reader.cursor.position()), (end, end as u64));
         }
         let mut reader = CountedReader::new(bytes);
-        assert_eq!(read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, 6), Some(expected));
+        assert_eq!(read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, 6).unwrap(), Some(expected));
     }
 
     #[test]
@@ -2372,7 +2395,7 @@ mod jpeg_header_tests {
         ] {
             let len = bytes.len();
             let mut reader = CountedReader::new(bytes);
-            assert_eq!(read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS), None);
+            assert_eq!(read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS).unwrap(), None);
             assert!(reader.bytes_read <= len);
         }
     }
@@ -2382,7 +2405,8 @@ mod jpeg_header_tests {
         for at in [0, 6] {
             let mut reader = CountedReader::new(jpeg(&packet(4)));
             reader.read_error_at = Some(at);
-            assert_eq!(read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS), None);
+            let err = read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Other, "a failed read is an error, not \"no XMP\": {err}");
             assert_eq!(reader.bytes_read as u64, at);
         }
         let mut bytes = vec![0xff, 0xd8];
@@ -2390,7 +2414,8 @@ mod jpeg_header_tests {
         bytes.extend(xmp_segment(&packet(4)));
         let mut reader = CountedReader::new(bytes);
         reader.seek_error = true;
-        assert_eq!(read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS), None);
+        let err = read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other, "a failed seek is an error, not \"no XMP\": {err}");
         assert_eq!((reader.bytes_read, reader.seeks), (6, 1));
     }
 
@@ -2401,12 +2426,12 @@ mod jpeg_header_tests {
         let end = bytes.len();
         let mut exact = CountedReader::new(bytes.clone());
         exact.chunk = 1;
-        assert_eq!(read_jpeg_xmp(&mut exact, end as u64, JPEG_XMP_HEADER_STEPS), Some(expected));
+        assert_eq!(read_jpeg_xmp(&mut exact, end as u64, JPEG_XMP_HEADER_STEPS).unwrap(), Some(expected));
         assert_eq!(exact.bytes_read, end);
         for (span, read) in [(0, 0), (1, 1), (end - 1, 6)] {
             let mut reader = CountedReader::new(bytes.clone());
             reader.chunk = 1;
-            assert_eq!(read_jpeg_xmp(&mut reader, span as u64, JPEG_XMP_HEADER_STEPS), None);
+            assert_eq!(read_jpeg_xmp(&mut reader, span as u64, JPEG_XMP_HEADER_STEPS).unwrap(), None);
             assert_eq!(reader.bytes_read, read);
             assert!(reader.cursor.position() <= span as u64);
         }
