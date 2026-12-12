@@ -4,7 +4,8 @@
 
 // Horizontal. P: sw, h, dw, nc.
 @compute @workgroup_size(16, 16)
-fn resize_h(@builtin(global_invocation_id) g: vec3<u32>) {
+fn resize_h(@builtin(global_invocation_id) id: vec3<u32>) {
+    let g = grid_pixel(id, pu(4u));
     let sw = pu(0u);
     let h = pu(1u);
     let dw = pu(2u);
@@ -28,7 +29,8 @@ fn resize_h(@builtin(global_invocation_id) g: vec3<u32>) {
 
 // Vertical. P: w, sh, dh, nc.
 @compute @workgroup_size(16, 16)
-fn resize_v(@builtin(global_invocation_id) g: vec3<u32>) {
+fn resize_v(@builtin(global_invocation_id) id: vec3<u32>) {
+    let g = grid_pixel(id, pu(4u));
     let w = pu(0u);
     let sh = pu(1u);
     let dh = pu(2u);

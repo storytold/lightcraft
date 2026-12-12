@@ -274,10 +274,18 @@ doesn't) without the error reaching wgpu. wgpu also reports a lost device only t
 device-lost callback, which was not set. So a GPU render now refuses to hand back anything it
 cannot vouch for:
 
-- **Short submissions.** A render submits after every stage and every 16 M kernel invocations
-  (`FLUSH_INVOCATIONS`); the per-pixel stage runs in bands of ~4 MP. Every submission on a slow
-  iGPU stays short enough to be preempted and never trips a watchdog (Windows TDR ~2 s, i915).
+- **Short submissions.** Each stage submits separately. The renderer flushes before another dispatch
+  would cross the 16 M invocation budget (`FLUSH_INVOCATIONS`). Orientation, resizing, crop and warp,
+  white balance and finish run in bands of about 4 MP to keep individual dispatches short on slow GPUs.
   Buffers released by earlier stages are reused by later ones, lowering peak device memory.
+- **Incomplete geometry (#3037).** Each 16×16 resampling group and each contiguous 256-pixel white
+  balance group increments a counter once. Finish compares the device count with the number requested across all
+  bands. A mismatch leaves the output unwritten, so the existing completeness check rejects it before
+  the view can cache it or an export can encode it. Checking finish alone would accept missing input
+  rows as opaque black. This detects missing workgroups. It cannot verify individual writes or
+  identify the driver operation behind the reports. The renderer also checks that the source holds
+  its declared pixel count before sampling. A dispatch exceeding a per-axis device limit falls back
+  for that render alone, even when the image fits in a storage buffer.
 - **Error scopes.** Each render runs inside out-of-memory, validation and internal error scopes
   (thread-local in wgpu): errors fail that render instead of disappearing into the uncaptured
   handler. The device-lost callback and the uncaptured handler (other threads) stop GPU use.

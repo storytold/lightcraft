@@ -700,6 +700,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let h = pu(F_H);
     let x = gid.x;
     let y = gid.y + pu(F_Y0);
+    // Leave the output unwritten on incomplete geometry. The same check then
+    // rejects a display texture, an 8-bit readback and a float export.
+    if (pu(F_GRID_DONE) != pu(F_GRID_GROUPS)) {
+        return;
+    }
     if (x >= w || y >= h) {
         return;
     }

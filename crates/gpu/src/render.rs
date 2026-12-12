@@ -144,6 +144,10 @@ pub(crate) struct Cx<'a> {
     enc: Option<wgpu::CommandEncoder>,
     /// Kernel invocations recorded since the last submit.
     pending: u64,
+    /// Geometry and resampling workgroups expected, and the counter they update on the device.
+    grid_groups: u32,
+    completed: Option<Buf>,
+    partial_crop: bool,
     /// Buffers shared with other renders that recorded commands read from (the resident grain
     /// tables): kept until those commands are submitted. Declared after `enc`, so an unsubmitted
     /// encoder is dropped before them.
@@ -154,23 +158,70 @@ pub(crate) struct Cx<'a> {
 /// 24 MP export, several passes over a preview): no single submission runs long.
 const FLUSH_INVOCATIONS: u64 = 16 << 20;
 
-/// Pixels per dispatch of the per-pixel stage (the heaviest kernel).
+/// Target pixels per dispatch of the resampling and finish stages.
 const BAND_PIXELS: usize = 4 << 20;
 
 impl<'a> Cx<'a> {
     pub fn new(gpu: &'a Gpu) -> Cx<'a> {
-        Cx { gpu, enc: Some(gpu.encoder()), pending: 0, held: Vec::new() }
+        Cx { gpu, enc: Some(gpu.encoder()), pending: 0, grid_groups: 0, completed: None, partial_crop: false, held: Vec::new() }
     }
 
     /// Record kernel `name` (see [`Gpu::run`]).
     pub fn run(&mut self, name: &str, p: &[u32], bufs: &[Option<&Buf>], groups: [u32; 3]) {
+        // A thin image can fit the buffer limit and still need more groups along
+        // one axis than the device supports. A validation error would disable
+        // the GPU for every later photo, even those well inside the limits.
+        let limit = self.gpu.device.limits().max_compute_workgroups_per_dimension;
+        if groups.iter().any(|&n| n > limit) {
+            fail(FailKind::Limit, format!("{name} dispatch {groups:?} exceeds the device limit of {limit} groups per axis"));
+            return;
+        }
+        let invocations = groups.iter().map(|g| *g as u64).product::<u64>() * 256;
+        if self.pending > 0 && self.pending + invocations > FLUSH_INVOCATIONS {
+            self.flush();
+        }
         let enc = self.enc.get_or_insert_with(|| self.gpu.encoder());
-        self.gpu.run(enc, name, p, bufs, groups);
+        let completed = self.completed.as_ref().filter(|_| name == "main");
+        self.gpu.run(enc, name, p, bufs, groups, completed);
         // every kernel runs 256 invocations per workgroup
-        self.pending += groups.iter().map(|g| *g as u64).product::<u64>() * 256;
+        self.pending += invocations;
         if self.pending >= FLUSH_INVOCATIONS {
             self.flush();
         }
+    }
+
+    /// Issue #3037: a single full-resolution resample can exceed the submission budget
+    /// before `run` gets a chance to flush. Keep each dispatch short and count its tiles:
+    /// the finish pass alone cannot tell missing RGB rows from real black pixels.
+    fn grid(&mut self, name: &str, params: &[u32], inputs: [Option<&Buf>; 3], (w, h): (usize, usize)) {
+        let completed = self.completed.take().unwrap_or_else(|| self.zeroed(1));
+        let [nx, ny, _] = groups2(w, h, [16, 16]);
+        self.grid_groups += nx * ny;
+        let rows = (BAND_PIXELS as u32 / 256 / nx).max(1);
+        let mut p = params.to_vec();
+        p.push(0);
+        // Fault injection: the tail of the dispatch silently disappears.
+        let end = if self.partial_crop && name == "sample_affine" { ny * 2 / 3 } else { ny };
+        for y in (0..end).step_by(rows as usize) {
+            p[params.len()] = y * 16;
+            self.run(name, &p, &[inputs[0], inputs[1], inputs[2], Some(&completed)], [nx, rows.min(end - y), 1]);
+        }
+        self.completed = Some(completed);
+    }
+
+    // White balance has no neighbours. Keep each workgroup on 256 contiguous
+    // pixels, including across row boundaries, and count it like a grid tile.
+    fn white_balance(&mut self, n: usize, matrix: Option<[[f32; 3]; 3]>, src: &Buf, dst: &Buf) {
+        let completed = self.completed.take().unwrap_or_else(|| self.zeroed(1));
+        self.grid_groups += n.div_ceil(256) as u32;
+        let mut p = vec![n as u32, matrix.is_some() as u32];
+        p.extend(matrix.unwrap_or_default().iter().flatten().map(|v| v.to_bits()));
+        for start in (0..n).step_by(BAND_PIXELS) {
+            p.push(start as u32);
+            self.run("wb_k", &p, &[Some(src), Some(dst), None, Some(&completed)], groups1(BAND_PIXELS.min(n - start)));
+            p.pop();
+        }
+        self.completed = Some(completed);
     }
 
     /// The finish kernel's `aux` buffer: `aux`, then the crystal grain's tables when it has them
@@ -406,10 +457,10 @@ pub(crate) fn resize(cx: &mut Cx<'_>, src: &Buf, (sw, sh): (usize, usize), (dw, 
     }
     let tx = cx.gpu.upload(&taps(sw, dw, filter));
     let tmp = cx.gpu.buffer(dw * sh * nc);
-    cx.run("resize_h", &[sw as u32, sh as u32, dw as u32, nc as u32], &[Some(src), Some(&tx), Some(&tmp)], groups2(dw, sh, [16, 16]));
+    cx.grid("resize_h", &[sw as u32, sh as u32, dw as u32, nc as u32], [Some(src), Some(&tx), Some(&tmp)], (dw, sh));
     let ty = cx.gpu.upload(&taps(sh, dh, filter));
     let out = cx.gpu.buffer(dw * dh * nc);
-    cx.run("resize_v", &[dw as u32, sh as u32, dh as u32, nc as u32], &[Some(&tmp), Some(&ty), Some(&out)], groups2(dw, dh, [16, 16]));
+    cx.grid("resize_v", &[dw as u32, sh as u32, dh as u32, nc as u32], [Some(&tmp), Some(&ty), Some(&out)], (dw, dh));
     out
 }
 
@@ -673,7 +724,7 @@ fn sample(cx: &mut Cx<'_>, src: &Arc<Rgb32f>, src_buf: Arc<Buf>, plan: &Plan<'_>
         let out = cx.gpu.buffer(sp.ow * sp.oh * 3);
         let mut p = vec![src.width as u32, src.height as u32, sp.ow as u32, sp.oh as u32];
         p.extend(orient_map(fr.orient, src.width, src.height).map(|v| v as u32));
-        cx.run("orient", &p, &[Some(&src_buf), Some(&out), None], groups2(sp.ow, sp.oh, [16, 16]));
+        cx.grid("orient", &p, [Some(&src_buf), Some(&out), None], (sp.ow, sp.oh));
         Arc::new(out)
     };
     let (base, (bw, bh)) = match sp.prefilter {
@@ -681,10 +732,10 @@ fn sample(cx: &mut Cx<'_>, src: &Arc<Rgb32f>, src_buf: Arc<Buf>, plan: &Plan<'_>
         None => (oriented, (sp.ow, sp.oh)),
     };
     let mut affine = |xf: &lightcraft_geom::Affine| {
-        let out = cx.gpu.buffer(w * h * 3);
+        let out = if cx.partial_crop { cx.zeroed(w * h * 3) } else { cx.gpu.buffer(w * h * 3) };
         let mut p = vec![bw as u32, bh as u32, w as u32, h as u32];
         p.extend(affine_bits(xf));
-        cx.run("sample_affine", &p, &[Some(&base), Some(&out), None], groups2(w, h, [16, 16]));
+        cx.grid("sample_affine", &p, [Some(&base), Some(&out), None], (w, h));
         Arc::new(out)
     };
     match (&sp.mode, fr.warp.as_ref()) {
@@ -698,7 +749,7 @@ fn sample(cx: &mut Cx<'_>, src: &Arc<Rgb32f>, src_buf: Arc<Buf>, plan: &Plan<'_>
             // f32 rounding can cross a source edge. Keep the reference f64
             // framing decision in a bit mask; color sampling stays on the GPU.
             let coverage = cx.gpu.upload(&coverage_mask(wp, o2t, w, h));
-            cx.run("sample_warp", &p, &[Some(&base), Some(&out), Some(&coverage)], groups2(w, h, [16, 16]));
+            cx.grid("sample_warp", &p, [Some(&base), Some(&out), Some(&coverage)], (w, h));
             Arc::new(out)
         }
     }
@@ -771,6 +822,13 @@ pub fn render(
         }
         None => cx.flush(),
     };
+    // A complete dispatch cannot detect missing source rows: out-of-bounds
+    // storage reads can return zeros. Validate the raster before planning,
+    // which can itself sample the image on the CPU.
+    if src.width == 0 || src.height == 0 || src.width.checked_mul(src.height) != Some(src.data.len()) {
+        fail(FailKind::Limit, format!("invalid {}×{} source with {} pixels", src.width, src.height, src.data.len()));
+        return None;
+    }
     let plan = lightcraft_pipeline::plan(src, info, s, req);
     let (w, h) = (plan.w, plan.h);
     let Some(n) = w.checked_mul(h).filter(|n| n.checked_mul(12).is_some()) else {
@@ -792,6 +850,7 @@ pub fn render(
     let cached = stages.and_then(|c| c.get(src, plan.geo));
     let mut host = Host::default();
     let mut cx = Cx::new(gpu);
+    cx.partial_crop = fault == Some(crate::Fault::PartialCrop);
     lap("plan", &mut t, &mut cx);
 
     // 1. geometry (on the CPU when the source exceeds the device's buffer limit)
@@ -842,9 +901,15 @@ pub fn render(
         prep.air = a;
     }
     lap("planes", &mut t, &mut cx);
-    if let Some(c) = stages {
-        c.put(Entry { src: Arc::downgrade(src), geo: plan.geo, sampled, lin: Some((plan.lin_key, lin.clone())), colour_noise, planes });
-    }
+    // A concurrent view must not reuse these stages before finish verifies their workgroup count.
+    let entry =
+        stages.map(|c| (c, Entry { src: Arc::downgrade(src), geo: plan.geo, sampled, lin: Some((plan.lin_key, lin.clone())), colour_noise, planes }));
+    let verified = |output| {
+        if let Some((cache, entry)) = entry {
+            cache.put(entry);
+        }
+        output
+    };
 
     // 4. masks
     let (masks, terms) = masks(&mut cx, &lin, &prep, &plan, &mut host);
@@ -887,7 +952,7 @@ pub fn render(
         (Some(b), None) | (None, Some(b)) => Some(b.clone()),
         (None, None) => None,
     };
-    let (p, aux) = finish_block(&fp, &terms, &present, deep);
+    let (p, aux) = finish_block(&fp, &terms, &present, deep, cx.grid_groups);
     if crate::ctx::failed() {
         return None; // a malformed parameter block failed the render: the CPU fallback redoes it
     }
@@ -895,8 +960,10 @@ pub fn render(
     // cleared, so that work which never ran cannot pass for an image (see the check below)
     let out = cx.zeroed(if deep { 3 * n } else { n });
     if fault == Some(crate::Fault::Validation) {
-        // a dispatch the device rejects (too many workgroups)
-        cx.run("box_h", &[0; 5], &[Some(&aux), Some(&out)], [gpu.device.limits().max_compute_workgroups_per_dimension + 1, 1, 1]);
+        // Bypass the dispatch preflight to exercise the device error scope.
+        let enc = cx.enc.get_or_insert_with(|| gpu.encoder());
+        let groups = [gpu.device.limits().max_compute_workgroups_per_dimension + 1, 1, 1];
+        gpu.run(enc, "box_h", &[0; 5], &[Some(&aux), Some(&out)], groups, None);
     }
     // in bands of rows: each dispatch (and submission) stays short on a slow GPU
     let rows = (BAND_PIXELS / w.max(1) / 16 * 16).max(16); // whole workgroups: bands never overlap
@@ -924,10 +991,10 @@ pub fn render(
     if deep {
         let rendered = read_deep(&mut cx, &out, &plan, req);
         lap("finish + readback (deep)", &mut t, &mut cx);
-        return rendered.map(Output::Image);
+        return rendered.map(Output::Image).map(verified);
     }
     if display && can_display(gpu, &plan, req) {
-        return to_texture(&mut cx, &out, w, h).map(|(frame, histogram)| Output::Display { frame, histogram });
+        return to_texture(&mut cx, &out, w, h).map(|(frame, histogram)| Output::Display { frame, histogram }).map(verified);
     }
     // the alpha a mask overlay shows: copied out before the readback below submits
     let overlay_mask = req.overlay.mask(s).map(|m| {
@@ -1005,7 +1072,7 @@ pub fn render(
     if let Some(k) = plan.keep {
         image = image.crop(k.x, k.y, k.w, k.h);
     }
-    Some(Output::Image(Rendered { image, histogram, deep: None }))
+    Some(verified(Output::Image(Rendered { image, histogram, deep: None })))
 }
 
 /// The finished float output `out` (three words per pixel) read back as the CPU's float render
@@ -1106,10 +1173,8 @@ fn linear(cx: &mut Cx<'_>, sampled: &Buf, info: &SourceInfo, plan: &Plan<'_>, ho
     } else {
         // `lin_cpu`'s order: white balance, defringe, spots, red eye
         let m = local::wb_matrix_for(info, s);
-        let mut p = vec![m.is_some() as u32];
-        p.extend(m.unwrap_or_default().iter().flatten().map(|v| v.to_bits()));
         let out = cx.gpu.buffer(n * 3);
-        map(cx, "wb_k", n, &p, [Some(sampled), None, None], &out);
+        cx.white_balance(n, m, sampled, &out);
         let out = defringe(cx, out, plan);
         let out = spots(cx, out, plan);
         if plan.eyes.is_empty() {
