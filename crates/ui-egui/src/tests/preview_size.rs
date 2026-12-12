@@ -197,12 +197,13 @@ fn preview_size_tiny_detail_textures_fill_the_painted_frame() {
                 continue;
             }
             let tex = h.app.renderer.textures.get(&slot).unwrap();
+            // Wipes draw a full image clipped at the divider. Check the part actually visible.
             let painted = h
                 .view
-                .painted_shapes()
-                .into_iter()
-                .find_map(|shape| match shape {
-                    egui::epaint::Shape::Mesh(mesh) if mesh.texture_id == tex.tex.id() => Some(mesh.calc_bounds()),
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Mesh(mesh) if mesh.texture_id == tex.tex.id() => Some(mesh.calc_bounds().intersect(shape.clip_rect)),
                     _ => None,
                 })
                 .unwrap();
