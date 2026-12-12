@@ -641,7 +641,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         local_tone::enabled(info, s),
         src_long,
         // and the lens blur (after noise reduction, but a draft must not reuse planes without it)
-        lens_blur::key(s),
+        lens_blur::key(s, masks::max_masks(&frame, w, h)),
     ));
     let lin_key = hash_of((
         pre_nr_key,
