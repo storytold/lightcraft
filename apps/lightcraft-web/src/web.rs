@@ -157,21 +157,15 @@ fn open_picker(originals: Originals, backend: Option<Backend>, ctx: egui::Contex
 }
 
 /// Start the write in the button gesture. Only the resolved promise confirms a clipboard change.
-fn copy_file_paths(paths: &[String]) {
-    let failed = lightcraft_ui_egui::i18n::tr("The browser could not copy the paths. Use Save Path List to keep a text file.").to_owned();
+fn copy_file_paths(paths: &[String], finished: Box<dyn FnOnce(bool)>) {
     let clipboard = window().filter(|w| w.is_secure_context()).map(|w| w.navigator().clipboard());
     let Some(clipboard) = clipboard.filter(|c| !c.is_null() && !c.is_undefined()) else {
-        notice(failed);
+        finished(false);
         return;
     };
     let write = clipboard.write_text(&paths.join("\n"));
-    let count = paths.len();
     wasm_bindgen_futures::spawn_local(async move {
-        if wasm_bindgen_futures::JsFuture::from(write).await.is_ok() {
-            notice(lightcraft_ui_egui::i18n::copied_file_paths(count));
-        } else {
-            notice(failed);
-        }
+        finished(wasm_bindgen_futures::JsFuture::from(write).await.is_ok());
     });
 }
 

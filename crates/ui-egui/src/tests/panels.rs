@@ -3143,11 +3143,11 @@ fn empty_recently_deleted_can_save_paths_without_clipboard_access() {
     let output = saved.clone();
     let mut h = folders_app(&["/photos/b.jpg", "/photos/a.jpg"]);
     let expected = ["/photos/a.jpg", "/photos/b.jpg"];
-    let requested = std::rc::Rc::new(std::cell::Cell::new(false));
-    let observed = requested.clone();
-    h.app.services.copy_file_paths = Some(Box::new(move |paths| {
+    let reply = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let pending = reply.clone();
+    h.app.services.copy_file_paths = Some(Box::new(move |paths, finished| {
         assert_eq!(paths, expected);
-        observed.set(true);
+        *pending.borrow_mut() = Some(finished);
     }));
     h.app.services.write = Some(Box::new(move |_, bytes| {
         *output.borrow_mut() = bytes.to_vec();
@@ -3161,10 +3161,19 @@ fn empty_recently_deleted_can_save_paths_without_clipboard_access() {
     h.app.ui.toast = None;
     click(&mut h, "button:copyKeptPaths");
     assert!(h.app.ui.toast.is_none(), "only the host knows whether the copy succeeded");
-    assert!(requested.get() && h.view.clipboard.is_empty());
+    assert!(reply.borrow().is_some() && h.view.clipboard.is_empty());
+    let confirm = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(confirm["ok"], false, "Empty must wait for the clipboard outcome");
+    assert!(h.app.ui.dialog.is_some());
+    reply.borrow_mut().take().unwrap()(false);
+    h.settle(SETTLE);
+    assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("Save Path List")));
     click(&mut h, "button:saveKeptPaths");
     assert_eq!(&*saved.borrow(), b"/photos/a.jpg\n/photos/b.jpg");
     assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().deleted));
+    let confirm = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(confirm["ok"], true);
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).is_none()));
 }
 
 /// A photo trashed while the question is open (an agent, a command) was never asked about, so

@@ -2,8 +2,8 @@ use super::{Session, Value, pick};
 
 pub type PickFiles = Box<dyn FnMut() -> Vec<String>>;
 
-/// Copy the list on a host that reports the asynchronous clipboard result to the user.
-pub type CopyFilePaths = Box<dyn Fn(&[String])>;
+/// Start the clipboard write on the button gesture and report its outcome to the dialog.
+pub type CopyFilePaths = Box<dyn Fn(&[String], Box<dyn FnOnce(bool)>)>;
 
 /// A save dialog: suggested file name → chosen path (`None` = cancelled).
 pub type SaveFile = Box<dyn FnMut(&str) -> Option<String>>;

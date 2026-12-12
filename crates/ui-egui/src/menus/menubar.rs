@@ -1187,7 +1187,7 @@ pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Valu
         if !ids.is_empty() {
             let ids = ids.into_iter().map(|p| p.0).collect();
             let library = app.session.library_generation();
-            app.ui.dialog = Some(Dialog::EmptyRecentlyDeleted { ids, files: paths.len(), paths: paths.into(), library });
+            app.ui.dialog = Some(Dialog::EmptyRecentlyDeleted { ids, files: paths.len(), paths: paths.into(), copy_result: None, library });
             return Ok(Value::Null);
         }
     }
