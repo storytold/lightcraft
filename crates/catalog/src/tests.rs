@@ -951,6 +951,62 @@ fn cmp_name_ignores_case_without_allocating() {
     assert_eq!(cmp_name("a", "ab"), Less);
 }
 
+/// The `FileName` branch of `query_keeping` (cached lower-case keys) gives the order `Sort::order`
+/// gives, ascending and descending, with duplicate names so the id tie-break decides. Ids are
+/// scrambled against insertion order so an order that leaned on insertion order would show.
+#[test]
+fn file_name_sort_through_query_keeping_matches_sort_order() {
+    use std::collections::HashSet;
+
+    let names = [
+        "IMG_0001.dng",
+        "img_0001.DNG",
+        "IMG_0001.dng",
+        "img_0002.dng",
+        "Ärger.jpg",
+        "ärger.jpg",
+        "Ärger.jpg",
+        "Zoë.png",
+        "İstanbul.jpg",
+        "istanbul.jpg",
+        "ΣΑΣ.jpg",
+        "σας.jpg",
+        "σασ.jpg",
+        "ς.jpg",
+        "",
+        "a b",
+        "a_b",
+        "a_b",
+        "日本.jpg",
+        "日本.jpg",
+    ];
+    let mut c = Catalog::new();
+    for (i, &name) in names.iter().enumerate() {
+        // 7 and 31 are coprime: unique ids 1..=31, in an order unrelated to the names
+        let id = PhotoId(((i * 7) % 31) as u64 + 1);
+        let p = Photo::new(id, Source::Demo { scene: 1 }, name, "JPEG", 10, 10, "2026-10-10T09:00:00");
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+
+    let mut expected_asc = Vec::new();
+    for ascending in [true, false] {
+        let sort = Sort { key: SortKey::FileName, ascending, ..Default::default() };
+        let mut photos: Vec<&Photo> = c.photos().map(|p| p.as_ref()).collect();
+        photos.sort_by(|a, b| sort.order(a, b));
+        let expected: Vec<PhotoId> = photos.into_iter().map(|p| p.id).collect();
+
+        let actual = c.query_keeping(&Filter::default(), &sort, &HashSet::new(), &Filter::default());
+        assert_eq!(actual, expected, "ascending = {ascending}");
+        assert_eq!(actual, c.query(&Filter::default(), &sort), "query is query_keeping with nothing kept");
+
+        if ascending {
+            expected_asc = expected;
+        } else {
+            expected_asc.reverse();
+            assert_eq!(actual, expected_asc, "descending is the exact reverse, ids included");
+        }
+    }
+}
 /// Sorted by file name, numbered files follow their numbers, not their characters: `example2` comes
 /// before `example10` (#4881), in both directions.
 #[test]
@@ -999,8 +1055,9 @@ proptest::proptest! {
     /// arguments reverses the answer, and it is transitive, on names mixing case, padding and digits.
     #[test]
     fn cmp_name_is_a_total_order(a in "[aB0-9_.]{0,8}", b in "[aB0-9_.]{0,8}", c in "[aB0-9_.]{0,8}") {
-        use crate::query::cmp_name;
+        use crate::query::{cmp_name, NameKey};
         proptest::prop_assert_eq!(cmp_name(&a, &b), cmp_name(&b, &a).reverse());
+        proptest::prop_assert_eq!(NameKey::new(&a).cmp(&NameKey::new(&b)), cmp_name(&a, &b));
         if cmp_name(&a, &b).is_le() && cmp_name(&b, &c).is_le() {
             proptest::prop_assert!(cmp_name(&a, &c).is_le(), "{a} <= {b} <= {c}");
         }
