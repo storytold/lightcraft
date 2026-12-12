@@ -42,11 +42,27 @@ fn flatten(ui: &egui::Ui, nodes: &[KeywordNode], depth: usize, rows: &mut Vec<Si
 /// "Keywords": the library's keyword tree with photo counts (`a|b|c` keywords nest). A click
 /// filters the grid by the keyword (children included), the triangle opens a level, and the
 /// context menu renames, merges or deletes the keyword across the library.
-pub(super) fn keyword_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[KeywordNode]) {
+pub(super) fn keyword_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, tree: &std::sync::Arc<Vec<KeywordNode>>) {
     let chosen = app.session.filter.keyword.clone();
-    let mut rows = Vec::new();
-    let mut paths = HashMap::new();
-    flatten(ui, nodes, 0, &mut rows, &mut paths, None);
+    // the flattened rows change only when the tree or an open level changes, not every frame. One
+    // slot keyed by the tree pointer, retaining the Arc so a freed tree's address cannot be reused
+    // (ABA) and the slot never grows without bound.
+    let epoch = super::rows::open_epoch(ui);
+    let mkey = egui::Id::NULL.with(("kw-flatten",));
+    type Flat = (u64, std::sync::Arc<Vec<KeywordNode>>, std::sync::Arc<Vec<SideRow>>, std::sync::Arc<HashMap<String, String>>);
+    let (rows, paths) = match ui.data(|d| d.get_temp::<Flat>(mkey)) {
+        Some((e, arc, rows, paths)) if e == epoch && std::sync::Arc::ptr_eq(&arc, tree) => (rows, paths),
+        _ => {
+            let mut rows = Vec::new();
+            let mut paths = HashMap::new();
+            flatten(ui, tree, 0, &mut rows, &mut paths, None);
+            let rows = std::sync::Arc::new(rows);
+            let paths = std::sync::Arc::new(paths);
+            ui.data_mut(|d| d.insert_temp(mkey, (epoch, std::sync::Arc::clone(tree), std::sync::Arc::clone(&rows), std::sync::Arc::clone(&paths))));
+            (rows, paths)
+        }
+    };
+    let rows: Vec<SideRow> = rows.as_ref().clone();
     // the chosen keyword's row, however its path is cased
     let selected = rows
         .iter()
