@@ -69,6 +69,10 @@ pub enum WgpuError {
     #[error("The window's surface couldn't be configured: {0}")]
     ConfigureSurface(wgpu::Error),
 
+    #[cfg(feature = "winit")]
+    #[error("The window's GPU device was lost during surface configuration.")]
+    DeviceLost,
+
     /// The device rejected renderer resources before the app was created.
     #[cfg(feature = "winit")]
     #[error("The egui renderer couldn't be created: {0}")]
@@ -296,6 +300,9 @@ impl RenderState {
             }) => (instance, adapter, device, queue),
         };
 
+        #[cfg(feature = "winit")]
+        config.watch_device(&device);
+
         log_adapter_info(&adapter.get_info());
 
         let capabilities = {
@@ -436,6 +443,11 @@ pub struct WgpuConfiguration {
     /// If painting stops, requests stay queued until the next paint or surface removal.
     /// Set this to the host's fallback interval. By default, requests wait until recovery.
     pub deferred_capture_timeout: Option<web_time::Duration>,
+
+    /// Opt into a device-lost callback for the native painter. Supply a fresh flag per
+    /// device. If the host replaces the callback it must also set this flag on loss.
+    /// The default leaves any callback on a supplied device untouched.
+    pub device_lost: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 // Compile-time check that `WgpuConfiguration` is `Send + Sync`.
@@ -462,12 +474,14 @@ impl core::fmt::Debug for WgpuConfiguration {
             on_surface_status: _,
             prefer_hdr,
             deferred_capture_timeout,
+            device_lost,
         } = self;
         f.debug_struct("WgpuConfiguration")
             .field("surface", &surface)
             .field("wgpu_setup", &wgpu_setup)
             .field("prefer_hdr", &prefer_hdr)
             .field("deferred_capture_timeout", &deferred_capture_timeout)
+            .field("device_lost", &device_lost)
             .finish_non_exhaustive()
     }
 }
@@ -513,6 +527,7 @@ impl Default for WgpuConfiguration {
             }),
             prefer_hdr: false,
             deferred_capture_timeout: None,
+            device_lost: None,
         }
     }
 }

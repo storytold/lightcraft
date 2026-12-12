@@ -560,7 +560,10 @@ impl Gpu {
         }));
         // wgpu reports a lost device (driver reset, GPU hang, watchdog) only here — never as an
         // error — so without this callback a lost device went unnoticed.
-        device.set_device_lost_callback(|reason, msg| {
+        device.set_device_lost_callback(move |reason, msg| {
+            if window {
+                crate::window_device_loss().store(true, Ordering::Release);
+            }
             DEVICE_LOST.store(true, Ordering::Relaxed);
             log::error!("gpu: device lost ({reason:?}): {msg}");
             crate::mark_broken(&format!("device lost ({reason:?}): {msg}"));

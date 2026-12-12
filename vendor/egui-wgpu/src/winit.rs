@@ -11,6 +11,36 @@ use std::sync::Arc;
 
 pub(crate) mod hdr;
 
+impl WgpuConfiguration {
+    pub(crate) fn watch_device(&self, device: &wgpu::Device) {
+        if let Some(lost) = self.device_lost.clone() {
+            device.set_device_lost_callback(move |reason, message| {
+                lost.store(true, std::sync::atomic::Ordering::Release);
+                log::error!("Window device lost ({reason:?}): {message}");
+            });
+        }
+    }
+
+    // wgpu reports device loss to the callback, outside the error scopes in both
+    // the ordinary and the Wayland configuration paths.
+    fn configure_if_live<T>(
+        &self,
+        configure: impl FnOnce() -> Result<T, crate::WgpuError>,
+    ) -> Result<T, crate::WgpuError> {
+        let Some(lost) = &self.device_lost else {
+            return configure();
+        };
+        if lost.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(crate::WgpuError::DeviceLost);
+        }
+        let output = configure()?;
+        if lost.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(crate::WgpuError::DeviceLost);
+        }
+        Ok(output)
+    }
+}
+
 struct SurfaceState {
     hdr: hdr::WindowHdr,
     output: Option<SurfaceOutput>,
@@ -355,14 +385,15 @@ impl Painter {
         viewport: ViewportId,
         state: &mut SurfaceState,
         render: &RenderState,
-        config: &SurfaceConfig,
+        config: &WgpuConfiguration,
     ) -> Result<(), crate::WgpuError> {
         // A resize can arrive before paint replaces a lost surface. The replacement
         // will use the latest dimensions and configuration.
         if state.recreate_after.is_some() {
             return Ok(());
         }
-        let result = Self::configure_output(viewport, state, render, config);
+        let result = config
+            .configure_if_live(|| Self::configure_output(viewport, state, render, &config.surface));
         let next = result.as_ref().ok().copied().flatten();
         if state.output != next {
             // Windows measurements and Wayland surface feedback survive swapchain changes.
@@ -749,12 +780,7 @@ impl Painter {
                     .create_view(&wgpu::TextureViewDescriptor::default()),
             );
         }
-        Self::configure_surface(
-            viewport_id,
-            surface_state,
-            render_state,
-            &self.config.surface,
-        )
+        Self::configure_surface(viewport_id, surface_state, render_state, &self.config)
     }
 
     /// Handles changes of the resizing state.
@@ -793,7 +819,7 @@ impl Painter {
         if let Some(render_state) = self.render_state.as_ref()
             && state.apply_metal_resize_state()
         {
-            let _ = Self::configure_surface(viewport_id, state, render_state, &self.config.surface);
+            let _ = Self::configure_surface(viewport_id, state, render_state, &self.config);
         }
     }
 
@@ -965,12 +991,7 @@ impl Painter {
                     != surface_state.output;
         }
         if surface_state.needs_reconfigure && surface_state.recreate_after.is_none() {
-            let _ = Self::configure_surface(
-                viewport_id,
-                surface_state,
-                render_state,
-                &self.config.surface,
-            );
+            let _ = Self::configure_surface(viewport_id, surface_state, render_state, &self.config);
         }
 
         if !capture_data.is_empty() || !surface_state.pending_captures.is_empty() {
@@ -1294,6 +1315,35 @@ impl Painter {
 #[cfg(test)]
 mod tests {
     use super::surface_fit;
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_lost_device_cannot_publish_a_surface() {
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            eprintln!("No GPU available for device loss test");
+            return;
+        };
+        let (device, _queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let config = super::WgpuConfiguration {
+            device_lost: Some(Default::default()),
+            ..Default::default()
+        };
+        config.watch_device(&device);
+        let format = wgpu::TextureFormat::Rgba16Float;
+        assert_eq!(config.configure_if_live(|| Ok(format)).unwrap(), format);
+        let result = config.configure_if_live(|| {
+            device.destroy();
+            device.poll(wgpu::PollType::Poll).unwrap();
+            Ok(format)
+        });
+        assert!(matches!(result, Err(crate::WgpuError::DeviceLost)));
+        assert!(matches!(
+            config.configure_if_live::<()>(|| panic!("configured a lost device")),
+            Err(crate::WgpuError::DeviceLost)
+        ));
+    }
 
     #[test]
     fn only_live_screenshots_survive_surface_recovery() {

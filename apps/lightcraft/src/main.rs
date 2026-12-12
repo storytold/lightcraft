@@ -621,6 +621,7 @@ fn main() -> eframe::Result {
     let hdr_display =
         hdr_override.unwrap_or_else(|| prefs.as_ref().map_or(lightcraft_ui_egui::state::HDR_DISPLAY_DEFAULT, |u| u.settings.hdr_display));
     wgpu_options.prefer_hdr = hdr_display;
+    wgpu_options.device_lost = Some(lightcraft_engine::gpu::window_device_loss());
     wgpu_options.deferred_capture_timeout = Some(lightcraft_ui_egui::SCREENSHOT_FALLBACK);
     win_files.arm(window_renderer);
     let win_files_app = win_files.clone();
