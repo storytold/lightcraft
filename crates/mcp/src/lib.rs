@@ -22,6 +22,7 @@
 
 mod backend;
 mod base64;
+mod command_params;
 mod headless;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod live;
