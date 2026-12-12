@@ -93,6 +93,8 @@ pub struct HeadlessView {
     pub clipboard: String,
     /// Events the host owes the next frame (a paste request's paste, as a desktop host sends it).
     pub(crate) owed: Vec<egui::Event>,
+    #[cfg(test)]
+    pub(crate) cursor_image: Option<egui::CustomCursorImage>,
     /// The last frame's AccessKit tree, once a test has turned AccessKit on (`ctx.enable_accesskit()`).
     #[cfg(test)]
     pub(crate) accesskit: Option<egui::accesskit::TreeUpdate>,
@@ -124,6 +126,8 @@ impl HeadlessView {
             owed: vec![],
             #[cfg(test)]
             accesskit: None,
+            #[cfg(test)]
+            cursor_image: None,
         }
     }
 
@@ -173,6 +177,7 @@ impl HeadlessView {
         #[cfg(test)]
         {
             self.accesskit = out.platform_output.accesskit_update.take();
+            self.cursor_image = out.platform_output.cursor_image.take();
         }
         for c in &out.platform_output.commands {
             if let egui::OutputCommand::CopyText(text) = c {

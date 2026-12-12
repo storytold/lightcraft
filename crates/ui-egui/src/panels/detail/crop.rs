@@ -1,3 +1,5 @@
+mod cursor;
+
 use super::geometry::CanvasMap;
 use super::{
     Affine, Color32, DevelopSettings, Frame, Gesture, LightcraftApp, PhotoId, Point, Pos2, Rect, Stroke, Tokens, json, pos2, register, vec2,
@@ -635,8 +637,6 @@ fn top_painter(ui: &egui::Ui, name: &'static str) -> egui::Painter {
 /// Let the window move the pointer between photo redraws (#1643). Headless captures have
 /// no window cursor, so keep drawing the arrow into those frames.
 fn rotate_cursor(ui: &egui::Ui, at: Pos2, turn: f32, headless: bool) -> egui::CursorIcon {
-    use craft::behavior::{Cursor, CursorPriority, PaintedCursor};
-
     let r = Rect::from_center_size(at, vec2(22.0, 22.0));
     register(ui, "cropRotateCursor", r);
     if headless {
@@ -646,13 +646,7 @@ fn rotate_cursor(ui: &egui::Ui, at: Pos2, turn: f32, headless: bool) -> egui::Cu
         return egui::CursorIcon::None;
     }
 
-    // Quantise only the artwork so tiny changes along an edge reuse the cached cursor.
-    // The arc bends toward the box (down at turn zero).
-    const STEP: f32 = std::f32::consts::TAU / 64.0;
-    let (sin, cos) = ((turn / STEP).round() * STEP).sin_cos();
-    let arrow = PaintedCursor::turn(vec2(-sin, cos));
-    craft::ui::runtime::cursor::request(ui.ctx(), Cursor::Painted(arrow), CursorPriority::Tool);
-    egui::CursorIcon::Crosshair
+    cursor::request(ui.ctx(), turn)
 }
 
 /// Screen-space centre of the crop overlay (mean of its four corners).

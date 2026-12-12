@@ -381,34 +381,27 @@ fn rotation_hands_the_window_a_reusable_cursor_only_in_the_rotate_zone() {
     h.app.headless_host = false;
     let img = h.app.image_rect.expect("the photo on screen");
     let left = egui::pos2(img.left() - 24.0, img.center().y);
-    // The runtime settles requests after the UI pass. Inspect what reaches the window.
-    let bitmap = |h: &mut Headless| {
-        let mut raw = crate::headless::HeadlessView::raw_input(h.size, h.pixels_per_point, h.time(), vec![]);
-        h.app.raw_input_hook(&h.view.ctx, &mut raw);
-        h.view
-            .ctx
-            .run_ui(raw, |ui| {
-                h.app.logic(ui.ctx());
-                h.app.ui(ui);
-            })
-            .platform_output
-            .cursor_image
-    };
-
     hover(&mut h, left);
     assert!(has(&h, "cropRotateCursor"));
-    let first = bitmap(&mut h).expect("rotation reaches the window as a native image");
+    let first = h.view.cursor_image.clone().expect("rotation reaches the window as a native image");
     assert_eq!(first.hotspot, first.size.map(|n| n / 2));
     assert!(first.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
     hover(&mut h, left + egui::vec2(0.0, 3.0));
-    let next = bitmap(&mut h).expect("still rotating");
+    let next = h.view.cursor_image.clone().expect("still rotating");
     assert!(std::sync::Arc::ptr_eq(&first.rgba, &next.rgba), "reuse along the same edge");
 
     hover(&mut h, egui::pos2(img.right() + 24.0, img.center().y));
-    assert!(bitmap(&mut h).is_some_and(|other| other.rgba != first.rgba), "opposite edge turns the arrow");
+    assert!(h.view.cursor_image.as_ref().is_some_and(|other| other.rgba != first.rgba), "opposite edge turns the arrow");
     hover(&mut h, img.center());
-    assert!(bitmap(&mut h).is_none());
+    assert!(h.view.cursor_image.is_none());
     assert_eq!(h.last_cursor, egui::CursorIcon::Move);
+
+    hover(&mut h, left);
+    assert!(h.view.cursor_image.is_some());
+    let done = h.request("engine.execute", json!({"command": "tool.done"}), T);
+    assert_eq!(done["ok"], true, "{done}");
+    h.step();
+    assert!(h.view.cursor_image.is_none());
 }
 
 /// Dragging outside the box rotates, and the angle is shown next to the pointer while it moves.
