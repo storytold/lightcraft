@@ -318,7 +318,6 @@ fn compare_zoom_window_tracks_the_zoomed_pane() {
     let r = h.request("engine.execute", json!({"command": "view.compare"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.app.ui.zoom = Zoom::Percent(100.0);
-
     let candidate = vis[1];
     // exactly what is read below: the candidate pane's window, and its window and whole-frame
     // textures, rendered for the current request (thumbnails elsewhere may still be rendering)
