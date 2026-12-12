@@ -45,6 +45,24 @@ fn crw_samples_match_the_earlier_in_tree_decoder() {
         let RawData::U16(samples) = &raw.data else { panic!("{name}: integer sensor data expected") };
         assert_eq!(fnv1a(samples), hash, "{name}: sensor samples differ from the earlier decoder");
         assert!(raw.white_at(0) > raw.black.mean() && raw.black.mean() > 0.0, "{name}: invalid black/white levels");
+        assert_eq!(lightcraft_raw::probe_info(&bytes).unwrap(), raw.info(), "{name}: import gains and provenance");
+        // Independent neutral measurements on reduced camera previews.
+        let expected = match name {
+            "crw-canon-eos-d30.crw" => Some([1.117, 2.272]),
+            "crw-canon-powershot-g1.crw" => Some([0.875, 1.161]),
+            "crw-canon-powershot-g6.crw" => Some([1.953, 1.452]),
+            _ => None,
+        };
+        let [r, g, b] = raw.wb_multipliers.expect("CRW gains");
+        assert_eq!(raw.color.wb_estimated, expected.is_some(), "{name}");
+        let recorded = craft_raw::probe_info(&bytes).unwrap().wb_multipliers;
+        if let Some([red, blue]) = expected {
+            assert_eq!(recorded, None, "{name}");
+            assert_eq!(g, 1.);
+            assert!((r - red).abs() < 0.04 && (b - blue).abs() < 0.04, "{name}: {r}, {b}");
+        } else {
+            assert_eq!(raw.wb_multipliers, recorded, "{name}: recorded gains changed");
+        }
         seen += 1;
     }
     if seen == 0 {
@@ -68,4 +86,8 @@ fn a_damaged_real_crw_is_an_error() {
     let mid = garbled.len() / 2;
     garbled[mid..mid + 4096].fill(0xff);
     assert!(matches!(decode(&garbled), Err(RawError::Corrupt(_))), "{:?}", decode(&garbled).err());
+    // Import must still succeed without reading the damaged sensor stream.
+    let recorded = lightcraft_raw::probe_info(&bytes).unwrap();
+    assert!(recorded.wb_multipliers.is_some() && !recorded.color.wb_estimated);
+    assert_eq!(lightcraft_raw::probe_info(&garbled).unwrap(), recorded);
 }

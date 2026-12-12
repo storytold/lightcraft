@@ -43,6 +43,7 @@ impl DcpProfile {
             baseline_sharpness: color.baseline_sharpness,
             profile: crate::profile::ProfileLook { gain_table_map: color.profile.gain_table_map.clone(), ..self.color.profile.clone() },
             kelvin_presets: color.kelvin_presets.clone(),
+            wb_estimated: color.wb_estimated,
         }
     }
 }
@@ -226,8 +227,9 @@ mod tests {
     #[test]
     fn applying_keeps_the_shot_and_replaces_the_look() {
         let p = parse_dcp(&synthetic_dcp(true, true)).unwrap();
-        let file = ColorData { as_shot_neutral: Some([0.5, 1.0, 0.7]), baseline_exposure: 0.25, ..Default::default() };
+        let file = ColorData { wb_estimated: true, as_shot_neutral: Some([0.5, 1.0, 0.7]), baseline_exposure: 0.25, ..Default::default() };
         let c = p.applied_to(&file);
+        assert!(c.wb_estimated);
         assert_eq!(c.as_shot_neutral, Some([0.5, 1.0, 0.7]));
         assert_eq!(c.color_matrix, p.color.color_matrix);
         assert!(c.profile.hue_sat_map[0].is_some());
