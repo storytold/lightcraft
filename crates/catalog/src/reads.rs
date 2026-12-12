@@ -30,6 +30,8 @@ const FIELDS_WITHOUT_DEVELOP: &[&str] = &[
     "kind",
     "format",
     "duration",
+    // whether another photo has the same file content (content hash; copies, deleted and Local photos have none)
+    "sameContent",
     "captureDate",
     "importDate",
     "keywords",
@@ -56,6 +58,9 @@ const FIELDS_WITHOUT_DEVELOP: &[&str] = &[
     "state",
     "country",
     "hasGps",
+    // a GPS position inside an area or a circle
+    "gpsArea",
+    "gpsRadius",
     "sharpness",
     "bestOfGroup",
 ];
@@ -234,7 +239,7 @@ mod tests {
             // don't
             rating: _, rating_op: _, flag: _, label: _, only: _, only_none: _, labels: _, kind: _, deleted: _, date: _,
             library_folder: _, keyword: _, person: _, camera: _, lens: _, date_from: _, date_to: _, imported: _,
-            imported_from: _, merged: _, folder: _, subfolders: _, flags: _,
+            imported_from: _, merged: _, folder: _, subfolders: _, flags: _, unlabeled: _, virtual_copy: _,
         } = Filter::default();
     }
 
