@@ -1462,6 +1462,12 @@ impl Renderer {
         self.pool.wait(timeout)
     }
 
+    /// Test seam: the grid thumbnail of `id` answered that its original is online only and no picture of it is kept.
+    #[cfg(test)]
+    pub(crate) fn online_only_for_test(&mut self, id: PhotoId) {
+        self.failed.insert(Slot::Thumb(id), (0, lightcraft_engine::media::ONLINE_ONLY.into(), self.catalog_rev, id));
+    }
+
     /// Test seam: make the renderer look busy without starting a job (capture deadlines).
     #[cfg(test)]
     pub(crate) fn force_in_flight_for_test(&mut self, count: usize) {
