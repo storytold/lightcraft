@@ -162,7 +162,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                         }
                     }
                     Divider::horizontal().show(ui);
-                    let import = MenuItem::new(crate::i18n::tr("Import Presets…")).id_salt("preset-options-import").show(ui);
+                    let import = MenuItem::new(crate::i18n::tr_ctx(crate::i18n::DEVELOP_PRESETS_CONTEXT, "Import Presets…"))
+                        .id_salt("preset-options-import")
+                        .show(ui);
                     if !measuring {
                         if crate::widgets::on_live_layer(&import.response) {
                             crate::widgets::register_response("presetMenu:import", import.response.rect, &import.response);
@@ -345,10 +347,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                                 }
                             }
                             if MenuItem::new(crate::i18n::tr("Rename…")).show(ui).ran {
+                                // in the develop presets' own wording; a translated title or hint is no
+                                // catalog key, so the prompt's own `tr` leaves it as it is
+                                let context = crate::i18n::DEVELOP_PRESETS_CONTEXT;
                                 crate::panels::dialogs::prompt(
                                     app,
-                                    "Rename Preset",
-                                    "Preset name",
+                                    crate::i18n::tr_ctx(context, "Rename Preset"),
+                                    crate::i18n::tr_ctx(context, "Preset name"),
                                     &name,
                                     "preset.rename",
                                     json!({"id": pid}),
