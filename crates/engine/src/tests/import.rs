@@ -1050,6 +1050,87 @@ fn find_missing_planned_on_a_worker_matches_the_command() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A second copy of A has the name B is missing. With A located elsewhere the
+/// worker can only offer it to B. Undo makes A a contender again (#5539).
+#[test]
+fn find_missing_undo_restores_a_content_claim_before_a_name_only_relink() {
+    use crate::cmd::missing::{find_candidates, plan_find_missing};
+    use lightcraft_catalog::{Op, Photo, Source};
+
+    let dir = temp_dir("missing-undo-content");
+    let folder = dir.join("found");
+    std::fs::create_dir_all(&folder).unwrap();
+    let bytes = b"original A";
+    let present = dir.join("located.png");
+    std::fs::write(&present, bytes).unwrap();
+    std::fs::copy(&present, folder.join("b.png")).unwrap();
+    let mut s = Session::new();
+    let mut add = |name: &str, hash| {
+        let id = s.catalog.alloc_photo_id();
+        let source = Source::File { path: dir.join(name).to_string_lossy().into_owned() };
+        let mut p = Photo::new(id, source, name, "PNG", 48, 32, CLOCK);
+        p.content_hash = hash;
+        p.file_size = bytes.len() as u64;
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    };
+    let a = add("a.png", Some(lightcraft_preview::hash_bytes(bytes).to_string()));
+    let b = add("b.png", None);
+    s.execute("photo.relink", &json!({"id": a.0, "path": present})).unwrap();
+    let search = |s: &Session| plan_find_missing(&find_candidates(&s.catalog), &folder.to_string_lossy()).unwrap();
+    let plan = search(&s);
+    assert_eq!(plan.found.len(), 1);
+    assert_eq!(plan.found[0].id, b);
+    assert!(!plan.found[0].verified);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let revision = s.catalog.revision;
+    let result = s.execute("library.findMissing", &plan.to_json()).unwrap();
+    assert_eq!(result["found"], json!([]), "the stale name match took A's file: {result}");
+    assert_eq!(result["missing"], 1);
+    assert_eq!(s.catalog.revision, revision, "a skipped plan does not create an undo step");
+    let retry = search(&s);
+    assert_eq!(retry.found.len(), 1);
+    assert_eq!(retry.found[0].id, a);
+    assert!(retry.found[0].verified);
+    assert_eq!(retry.missing, 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A same-name hit can be content-verified. Keep that distinction across
+/// the worker's JSON handoff, and ignore ratings when validating the snapshot.
+#[test]
+fn find_missing_rechecks_only_unverified_matches_after_file_changes() {
+    use crate::cmd::missing::{find_candidates, plan_find_missing};
+    use lightcraft_catalog::Op;
+
+    let (dir, mut s) = renamed_and_ambiguous_scene("missing-revision");
+    let moved = dir.join("moved");
+    std::fs::rename(moved.join("Trip-001.png"), moved.join("a.png")).unwrap();
+    std::fs::remove_file(moved.join("real/c.png")).unwrap();
+    let search = |s: &Session| plan_find_missing(&find_candidates(&s.catalog), &moved.to_string_lossy()).unwrap();
+    let plan = search(&s);
+    let a = plan.found.iter().find(|f| f.from.ends_with("a.png")).unwrap();
+    let b = plan.found.iter().find(|f| f.from.ends_with("b.png")).unwrap();
+    let c = plan.found.iter().find(|f| f.from.ends_with("c.png")).unwrap();
+    assert!(a.verified && !c.verified);
+    s.commit("Rating", Op::SetRating { id: c.id, rating: 3 }).unwrap();
+    let r = s.execute("library.findMissing", &plan.to_json()).unwrap();
+    assert_eq!(r["found"].as_array().unwrap().len(), 3, "{r}");
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    let plan = search(&s);
+    s.execute("photo.relink", &json!({"id": b.id.0, "path": b.to})).unwrap();
+    let r = s.execute("library.findMissing", &plan.to_json()).unwrap();
+    assert_eq!(r["found"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["found"][0]["id"], a.id.0, "{r}");
+    assert_eq!(r["missing"], 1, "{r}");
+    assert_eq!(s.catalog.photo(c.id).unwrap().library_file(), Some(c.from.as_str()));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(a.id).unwrap().library_file(), Some(a.from.as_str()));
+    assert_eq!(s.catalog.photo(b.id).unwrap().library_file(), Some(b.to.as_str()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Issue #104: a plan made on a worker is re-checked when it is applied: a photo relinked
 /// meanwhile is left alone, and a file that is now another photo's original isn't used.
 #[test]

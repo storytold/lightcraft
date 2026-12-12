@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use lightcraft_catalog::{Catalog, Op, Photo, PhotoId, Source};
+use lightcraft_catalog::{Aspects, Catalog, Op, Photo, PhotoId, Source};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, str_param};
@@ -256,7 +256,7 @@ mod tests {
             size: bytes.len() as u64,
             hash: Some(lightcraft_preview::hash_bytes(bytes).to_string()),
         };
-        let plan = plan_find_missing(&[old, new], dir.0.join("moved").to_str().unwrap()).unwrap();
+        let plan = plan_find_missing(&FindSnapshot { revision: 0, photos: vec![old, new] }, dir.0.join("moved").to_str().unwrap()).unwrap();
         let found: Vec<(PhotoId, bool)> = plan.found.iter().map(|f| (f.id, f.verified)).collect();
         assert_eq!(found, vec![(PhotoId(2), true)], "{plan:?}");
         assert_eq!(plan.missing, 1, "the old photo stays missing: {plan:?}");
@@ -273,15 +273,31 @@ pub struct FindCandidate {
     pub hash: Option<String>,
 }
 
+/// The photos and catalog revision at the start of one search. Even photos
+/// that are present then can become missing before the plan is applied.
+pub struct FindSnapshot {
+    revision: u64,
+    photos: Vec<FindCandidate>,
+}
+
+impl FindSnapshot {
+    /// Restrict the search to a folder without losing the snapshot revision.
+    pub fn retain(&mut self, keep: impl FnMut(&FindCandidate) -> bool) {
+        self.photos.retain(keep);
+    }
+}
+
 /// Every in-scope photo, for [`plan_find_missing`]: the missing ones are looked for, and no
 /// photo's file is used for another. No file-system calls, so the app takes this snapshot on the
 /// UI thread and plans on a worker without holding the session.
-pub fn find_candidates(cat: &Catalog) -> Vec<FindCandidate> {
-    cat.photos()
+pub fn find_candidates(cat: &Catalog) -> FindSnapshot {
+    let photos = cat
+        .photos()
         .filter_map(|p| {
             p.library_file().map(|f| FindCandidate { id: p.id, path: f.to_string(), size: p.file_size, hash: stored_hash(p).map(str::to_string) })
         })
-        .collect()
+        .collect();
+    FindSnapshot { revision: cat.revision, photos }
 }
 
 /// How a missing photo's file was recognised.
@@ -326,6 +342,9 @@ pub struct AmbiguousFile {
 /// What Find Missing Photos found ([`plan_find_missing`]), before relinking.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FindPlan {
+    /// Only worker plans carry a revision. Command results and explicit
+    /// relink lists from older callers have none.
+    pub snapshot_revision: Option<u64>,
     pub found: Vec<FoundFile>,
     /// In-scope photos that stay missing (the ambiguous ones included).
     pub missing: usize,
@@ -334,12 +353,16 @@ pub struct FindPlan {
 
 impl FindPlan {
     /// `{found: [{id, from, to, by, verified}], missing, ambiguous: [{id, from, candidates}]}` — the
-    /// command's result, and what `library.findMissing {found, …}` takes back.
+    /// command's result. A pending plan also sends `snapshotRevision` to the commit.
     pub fn to_json(&self) -> Value {
         let found: Vec<Value> =
             self.found.iter().map(|f| json!({"id": f.id.0, "from": f.from, "to": f.to, "by": f.by.as_str(), "verified": f.verified})).collect();
         let ambiguous: Vec<Value> = self.ambiguous.iter().map(|a| json!({"id": a.id.0, "from": a.from, "candidates": a.candidates})).collect();
-        json!({"found": found, "missing": self.missing, "ambiguous": ambiguous})
+        let mut result = json!({"found": found, "missing": self.missing, "ambiguous": ambiguous});
+        if let Some(revision) = self.snapshot_revision {
+            result["snapshotRevision"] = json!(revision);
+        }
+        result
     }
 
     /// The inverse of [`FindPlan::to_json`] (entries it can't read are dropped).
@@ -367,7 +390,7 @@ impl FindPlan {
             })
             .collect();
         let missing = v.get("missing").and_then(Value::as_u64).map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
-        FindPlan { found, missing, ambiguous }
+        FindPlan { snapshot_revision: v.get("snapshotRevision").and_then(Value::as_u64), found, missing, ambiguous }
     }
 }
 
@@ -399,13 +422,14 @@ fn name_key(path: &str) -> String {
 /// photo's, even when another photo with the same name and no size or hash on record comes first
 /// (camera file counters wrap, so an old and a new photo can share a name). Files that are already
 /// some photo's original, or that another photo was just matched with, are not used.
-pub fn plan_find_missing(candidates: &[FindCandidate], folder: &str) -> std::result::Result<FindPlan, String> {
+pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::Result<FindPlan, String> {
     if !Path::new(folder).is_dir() {
         return Err(format!("{folder}: not a folder"));
     }
     if cfg!(target_arch = "wasm32") {
         return Ok(FindPlan::default());
     }
+    let candidates = &snapshot.photos;
     let lost: Vec<&FindCandidate> = candidates.iter().filter(|c| !Path::new(&c.path).exists()).collect();
     if lost.is_empty() {
         return Ok(FindPlan::default());
@@ -462,7 +486,7 @@ pub fn plan_find_missing(candidates: &[FindCandidate], folder: &str) -> std::res
         }
         *slot = hit;
     }
-    let mut plan = FindPlan::default();
+    let mut plan = FindPlan { snapshot_revision: Some(snapshot.revision), ..FindPlan::default() };
     for (c, confirmed) in lost.iter().zip(confirmed) {
         // (1 and 2 read the file's content and found the library's)
         let verified = confirmed.is_some();
@@ -500,6 +524,14 @@ pub fn plan_find_missing(candidates: &[FindCandidate], folder: &str) -> std::res
 /// among the photos the plan names.
 fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
     let still_at = |cat: &Catalog, id: PhotoId, from: &str| cat.photo(id).and_then(|p| p.library_file()) == Some(from);
+    // A fallback depends on *every* missing photo having had first pick by
+    // content. Undo can restore another photo's missing path without changing
+    // either endpoint of this match. If that pass may be stale, leave the
+    // fallback for a new search. Never re-read files on the session thread.
+    let stale = plan.snapshot_revision.is_some_and(|revision| {
+        revision != s.catalog.revision
+            && s.catalog.aspects_since(revision).is_none_or(|changes| changes.any_of(Aspects::FILE.with(Aspects::PRESENCE)))
+    });
     let mut in_use: HashSet<String> = candidates(&s.catalog).into_iter().collect();
     let mut found = Vec::new();
     let mut missing = plan.missing;
@@ -507,8 +539,8 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
         if !still_at(&s.catalog, f.id, &f.from) {
             continue;
         }
-        if in_use.contains(&f.to) {
-            missing += 1;
+        if (stale && !f.verified) || in_use.contains(&f.to) {
+            missing = missing.saturating_add(1);
             continue;
         }
         in_use.insert(f.to.clone());
@@ -528,7 +560,7 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
             s.media.forget(f.id);
         }
     }
-    Ok(FindPlan { found, missing, ambiguous }.to_json())
+    Ok(FindPlan { snapshot_revision: None, found, missing, ambiguous }.to_json())
 }
 
 /// Search `folder` (recursively) for each missing photo's file ([`plan_find_missing`]) and
