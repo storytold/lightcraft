@@ -473,7 +473,7 @@ fn v14_denoiser_is_pinned_during_upgrade_and_only_once() {
 
     let mut step = DevelopSettings::default();
     step.enhance.denoise_on = Some(true);
-    let op = Op::PushHistory { id: id2, step: HistoryStep { label: "Denoise".into(), settings: Arc::new(step) } };
+    let op = Op::PushHistory { id: id2, step: HistoryStep { label: "Denoise".into(), settings: Arc::new(step), start: false } };
     let m = MemStore::new();
     let old = format!("{{\"format\":\"lightcraft-catalog\",\"version\":14,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes();
     m.set(SNAPSHOT, old.clone());
@@ -618,10 +618,11 @@ fn op_variants_are_versioned() {
             Op::SetLensChecked { .. } => 16,
         }
     }
-    /// v17: `EmbeddedLens.source = chosen` (v16: `Photo.lens_checked`; v15: `Enhance.denoise_model`; v14: `Analysis.rank`;
-    /// v13: Lens Blur; v12: `Catalog.grids` and `SegMask.grid`; v11: `EmbeddedLens.source`; v10: `Mask.on_photo`; v9:
+    /// v18: `HistoryStep.start` (v17: `EmbeddedLens.source = chosen`; v16: `Photo.lens_checked`; v15:
+    /// `Enhance.denoise_model`; v14: `Analysis.rank`; v13: Lens Blur; v12: `Catalog.grids` and `SegMask.grid`; v11:
+    /// `EmbeddedLens.source`; v10: `Mask.on_photo`; v9:
     /// `Photo.preview_checked` and `Op::SetContent.preview_checked`).
-    const NEWEST_FIELDS: u32 = 17;
+    const NEWEST_FIELDS: u32 = 18;
     let newest = since(&Op::SetLensChecked { id: PhotoId(1), checked: String::new() });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }

@@ -207,3 +207,127 @@ fn fractional_history_restore_preserves_the_cursor() {
     assert_eq!(after, before);
     assert_eq!(exposure(&s), 3.0);
 }
+
+/// Issue #4203: a photo's first edit also lists where it started, as an "Import" step at the bottom of History;
+/// going to it brings back the photo's settings before that edit. Later edits add no second one.
+#[test]
+fn the_first_edit_lists_an_import_step_to_go_back_to() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let start = s.develop_of(id).unwrap();
+    assert!(s.catalog.photo(id).unwrap().history.is_empty(), "a demo photo starts with no History");
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 2.0})).unwrap();
+    let labels: Vec<String> = s.catalog.photo(id).unwrap().history.iter().map(|h| h.label.clone()).collect();
+    assert_eq!(labels.len(), 3, "Import and the two edits: {labels:?}");
+    assert_eq!(labels[0], "Import");
+    s.execute("history.restore", &json!({"index": 0})).unwrap();
+    assert_eq!(s.develop_of(id).unwrap(), start, "the Import step is the photo before its first edit");
+}
+
+/// Undoing a photo's first edit takes its Import step away with it.
+#[test]
+fn undoing_the_first_edit_removes_its_import_step() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().history.len(), 2);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.photo(id).unwrap().history.is_empty(), "back to no History");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().history.len(), 2, "redo brings both back");
+}
+
+/// Review of #4216: past the History limit the oldest edits go, not the Import step, so the photo's settings before
+/// its first edit in History are still there to go back to. Clear History still clears everything.
+#[test]
+fn the_import_step_outlives_the_history_limit() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let start = s.develop_of(id).unwrap();
+    for i in 0..lightcraft_catalog::HISTORY_LIMIT + 20 {
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": (i % 40) as f64 / 10.0 - 2.0 + 0.05})).unwrap();
+    }
+    let history = &s.catalog.photo(id).unwrap().history;
+    assert_eq!(history.len(), lightcraft_catalog::HISTORY_LIMIT, "the limit holds");
+    assert_eq!(history[0].label, lightcraft_catalog::IMPORT_STEP, "the Import step is still at the bottom");
+    s.execute("history.restore", &json!({"index": 0})).unwrap();
+    assert_eq!(s.develop_of(id).unwrap(), start, "and still brings back the photo before its first edit");
+    s.execute("history.clear", &json!({})).unwrap();
+    let history = &s.catalog.photo(id).unwrap().history;
+    assert!(history.iter().all(|h| h.label != lightcraft_catalog::IMPORT_STEP), "Clear History clears it, the Import step included");
+}
+
+/// Review of #4216: History tells the Import step by its label, so an edit can't take that label: it would be dropped
+/// as a second Import step. A call naming it is refused and changes nothing.
+#[test]
+fn an_edit_cannot_take_the_import_label() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+    let steps = s.catalog.photo(id).unwrap().history.len();
+    let settings = s.develop_of(id).unwrap();
+    let merge = |label: &str| json!({"settings": {"light": {"exposure": 2.0}}, "label": label});
+    assert!(s.execute("develop.merge", &merge(lightcraft_catalog::IMPORT_STEP)).is_err(), "the label is refused");
+    assert_eq!(s.catalog.photo(id).unwrap().history.len(), steps, "no step was added");
+    assert_eq!(s.develop_of(id).unwrap(), settings, "and the settings are unchanged");
+    assert!(s.execute("develop.beginInteraction", &json!({"label": lightcraft_catalog::IMPORT_STEP})).is_err());
+    assert!(s.interaction.is_none(), "no interaction began");
+    s.execute("develop.merge", &merge("Exposure")).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().history.len(), steps + 1, "another label adds its step");
+}
+
+/// Review of #4216: a batch that names the same untouched photo twice prepares both edits from the same empty
+/// History, yet the photo still gets one Import step, at the bottom, holding the photo before the batch. Undo and redo
+/// keep it that way.
+#[test]
+fn a_photo_named_twice_in_one_batch_gets_one_import_step() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let start = s.develop_of(id).unwrap();
+    assert!(s.catalog.photo(id).unwrap().history.is_empty(), "a demo photo starts with no History");
+    s.execute("develop.set", &json!({"ids": [id.0, id.0], "control": "light.exposure", "value": 1.0})).unwrap();
+    let imports = |s: &Session| -> Vec<usize> {
+        let history = &s.catalog.photo(id).unwrap().history;
+        history.iter().enumerate().filter(|(_, h)| h.label == lightcraft_catalog::IMPORT_STEP).map(|(i, _)| i).collect()
+    };
+    assert_eq!(imports(&s), [0], "one Import step, at the bottom");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.photo(id).unwrap().history.is_empty(), "undo takes the whole batch back");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(imports(&s), [0], "redo brings back one Import step");
+    s.execute("history.restore", &json!({"index": 0})).unwrap();
+    assert_eq!(s.develop_of(id).unwrap(), start, "it is the photo before the batch");
+    // an edit that changes nothing still gets one Import step: the second one holds the same settings as the photo
+    let other = s.catalog.photos().map(|p| p.id).find(|&p| p != id).unwrap();
+    assert!(s.catalog.photo(other).unwrap().history.is_empty());
+    let value = s.develop_of(other).unwrap().light.exposure;
+    s.execute("develop.set", &json!({"ids": [other.0, other.0], "control": "light.exposure", "value": value})).unwrap();
+    let history = &s.catalog.photo(other).unwrap().history;
+    let labels: Vec<_> = history.iter().filter(|h| h.label == lightcraft_catalog::IMPORT_STEP).collect();
+    assert_eq!(labels.len(), 1, "one Import step for a no-op edit too");
+    assert_eq!(history[0].label, lightcraft_catalog::IMPORT_STEP);
+}
+
+/// Review of #4216: a slider drag is the usual first edit. Its Import step holds the photo from before the drag, not a
+/// value the drag passed through, and going back to it restores that.
+#[test]
+fn a_first_drag_lists_the_photo_before_it_as_the_import_step() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let start = s.develop_of(id).unwrap();
+    assert!(s.catalog.photo(id).unwrap().history.is_empty(), "a demo photo starts with no History");
+    s.begin_interaction("Exposure").unwrap();
+    for v in [0.5, 1.0, 1.5] {
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        d.light.exposure = v;
+        s.set_develop(id, d, "Exposure").unwrap();
+    }
+    s.end_interaction().unwrap();
+    let history = &s.catalog.photo(id).unwrap().history;
+    assert_eq!(history.iter().map(|h| h.label.as_str()).collect::<Vec<_>>(), [lightcraft_catalog::IMPORT_STEP, "Exposure"]);
+    assert_eq!(*history[0].settings, *start, "the Import step is the photo before the drag");
+    assert_eq!(history[1].settings.light.exposure, 1.5, "the drag's step is where it ended");
+    s.execute("history.restore", &json!({"index": 0})).unwrap();
+    assert_eq!(s.develop_of(id).unwrap(), start, "going back to it restores the photo before the drag");
+}

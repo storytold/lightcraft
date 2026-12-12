@@ -149,7 +149,9 @@ fn crop_checkboxes_external155_constrain_pointer_keyboard_and_single_undo() {
     h.release(pos);
     assert_eq!(h.app.session.undo.len(), undo + 1, "one release is one edit");
     assert_eq!(h.app.session.undo.last().unwrap().label, "Constrain Crop");
-    assert_eq!(h.app.session.catalog.photo(h.photo).unwrap().history.len(), history + 1);
+    // the demo photo has no History, so this first edit adds its step over an Import step
+    assert_eq!(history, 0);
+    assert_eq!(h.app.session.catalog.photo(h.photo).unwrap().history.len(), 2);
     let mut expected = (*before).clone();
     expected.geometry.constrain_crop = !before.geometry.constrain_crop;
     assert_eq!(h.app.session.develop_of(h.photo).unwrap().as_ref(), &expected, "only the requested setting changed");

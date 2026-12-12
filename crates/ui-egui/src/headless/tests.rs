@@ -1423,10 +1423,11 @@ fn profile_browser_previews_on_hover_and_applies_on_click() {
     h.request("ui.move", json!({"x": 5, "y": 500}), t);
     h.step();
     assert!(h.app.hover_preview.is_none());
-    // click applies (one history step); the star toggles the favourite
+    // click applies (the photo had no History: its step goes over an Import step); the star toggles the favourite
+    assert!(before.history.is_empty());
     h.request("ui.clickWidget", json!({"id": "profileCell:lc.vivid"}), t);
     assert_eq!(photo(&h).develop.profile.id, "lc.vivid");
-    assert_eq!(photo(&h).history.len(), before.history.len() + 1);
+    assert_eq!(photo(&h).history.len(), 2);
     h.request("ui.clickWidget", json!({"id": "profileStar:lc.portrait"}), t);
     assert_eq!(h.app.session.profile_favorites, ["lc.portrait"]);
     assert_eq!(photo(&h).develop.profile.id, "lc.vivid", "the star doesn't apply");

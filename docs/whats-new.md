@@ -9,6 +9,11 @@
 
 ## Unreleased
 
+### Go back to where a photo's History starts
+- A photo's first edit in History now also lists an **Import** step at the bottom: the photo's settings before that
+  edit. Click it to go back to them; the later steps stay listed until the next edit, as with any History step. Photos
+  that already have History keep their list as it is (issue #4203).
+
 ### The loupe stays smooth in a big library
 - Opening the loupe and stepping through photos no longer freezes the window for seconds in a library of many photos
   (about 2.4 s at 100,000 photos). The filmstrip and the photos prepared ahead used to copy and search the whole

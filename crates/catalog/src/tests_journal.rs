@@ -43,7 +43,7 @@ fn op_for(c: &mut Catalog, kind: u8, a: u8, b: u8) -> Op {
             Op::Batch {
                 ops: vec![
                     Op::SetDevelop { id: pid, settings: settings.clone(), label: "Exposure".into(), edited: Some(format!("t{b}")) },
-                    Op::PushHistory { id: pid, step: HistoryStep { label: "Exposure".into(), settings } },
+                    Op::PushHistory { id: pid, step: HistoryStep { label: "Exposure".into(), settings, start: false } },
                 ],
             }
         }
@@ -249,7 +249,7 @@ fn push_history_is_bounded_and_invertible() {
     let mut c = Catalog::new();
     let id = c.alloc_photo_id();
     c.apply(Op::AddPhoto { photo: Box::new(Photo::new(id, Source::Demo { scene: 1 }, "a", "JPEG", 1, 1, "t")) }).unwrap();
-    let step = |i: usize| HistoryStep { label: format!("s{i}"), settings: Arc::new(DevelopSettings::default()) };
+    let step = |i: usize| HistoryStep { label: format!("s{i}"), settings: Arc::new(DevelopSettings::default()), start: false };
     for i in 0..HISTORY_LIMIT + 5 {
         c.apply(Op::PushHistory { id, step: step(i) }).unwrap();
     }
@@ -268,7 +268,7 @@ fn push_history_is_bounded_and_invertible() {
 fn add_photo_and_set_history_are_bounded_and_invertible() {
     let mut c = Catalog::new();
     let id = c.alloc_photo_id();
-    let step = |i: usize| HistoryStep { label: format!("s{i}"), settings: Arc::new(DevelopSettings::default()) };
+    let step = |i: usize| HistoryStep { label: format!("s{i}"), settings: Arc::new(DevelopSettings::default()), start: false };
     let mut p = Photo::new(id, Source::Demo { scene: 1 }, "a", "JPEG", 1, 1, "t");
     p.history = (0..HISTORY_LIMIT + 5).map(step).collect();
     p.history_cursor = Some(10);
@@ -285,6 +285,204 @@ fn add_photo_and_set_history_are_bounded_and_invertible() {
     assert_eq!(p.history_cursor, Some(0), "its step was dropped: the oldest one kept");
     c.apply(inv).unwrap();
     assert_eq!(c.to_snapshot(), before);
+}
+
+/// An Import step at the bottom stays when a whole History is trimmed to the limit (#4203); a cursor on a dropped step
+/// goes to the oldest step kept after it.
+#[test]
+fn trimming_keeps_the_import_step_and_moves_the_cursor_past_it() {
+    let mut c = Catalog::new();
+    let step = |i: usize| HistoryStep { label: format!("s{i}"), settings: Arc::new(DevelopSettings::default()), start: false };
+    let import = || HistoryStep { label: IMPORT_STEP.into(), settings: Arc::new(DevelopSettings::default()), start: true };
+    let mut add = |cursor: usize| {
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::Demo { scene: 1 }, "a", "JPEG", 1, 1, "t");
+        p.history = std::iter::once(import()).chain((0..HISTORY_LIMIT + 5).map(step)).collect();
+        let label = p.history[cursor].label.clone();
+        p.history_cursor = Some(cursor);
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        (id, label)
+    };
+    let (on_import, import_label) = add(0);
+    let (on_dropped, dropped_label) = add(3);
+    let (on_kept, kept_label) = add(50);
+    for id in [on_import, on_dropped, on_kept] {
+        let p = c.photo(id).unwrap();
+        assert_eq!(p.history.len(), HISTORY_LIMIT);
+        assert_eq!(p.history[0].label, IMPORT_STEP, "the Import step stays at the bottom");
+    }
+    let cursor = |id| {
+        let p = c.photo(id).unwrap();
+        p.history_cursor.map(|i| (i, p.history[i].label.clone()))
+    };
+    assert_eq!(cursor(on_import), Some((0, import_label)), "a cursor on the Import step stays on it");
+    let (i, label) = cursor(on_dropped).unwrap();
+    assert_ne!(label, dropped_label, "its step was dropped");
+    assert_eq!(i, 1, "the cursor goes to the oldest step kept after the Import step");
+    let (_, label) = cursor(on_kept).unwrap();
+    assert_eq!(label, kept_label, "a cursor on a kept step stays on it");
+}
+
+/// An older version let a caller label an edit Import. Its journal still replays that edit onto a photo that already
+/// has History as an ordinary step: listed, with the steps after the cursor dropped and the cursor back at the newest
+/// step (#4203).
+#[test]
+fn an_old_import_labelled_edit_replays_onto_existing_history() {
+    let m = MemStore::new();
+    let (mut j, mut c, _) = open(&m);
+    let id = c.alloc_photo_id();
+    let exposure = |ev: f64| {
+        let mut d = DevelopSettings::default();
+        d.light.exposure = ev;
+        Arc::new(d)
+    };
+    let edit = |label: &str, ev: f64| {
+        let settings = exposure(ev);
+        Op::Batch {
+            ops: vec![
+                Op::SetDevelop { id, settings: settings.clone(), label: label.into(), edited: None },
+                Op::PushHistory { id, step: HistoryStep { label: label.into(), settings, start: false } },
+            ],
+        }
+    };
+    // what an older version logged; nothing here is applied live, so the reopen below replays all of it
+    j.append(&[
+        Op::AddPhoto { photo: Box::new(Photo::new(id, Source::Demo { scene: 1 }, "a", "JPEG", 1, 1, "t")) },
+        edit("Exposure", 0.5),
+        edit("Exposure", 1.0),
+        Op::SetHistoryCursor { id, cursor: Some(0) },
+        edit(IMPORT_STEP, 1.5),
+    ])
+    .unwrap();
+    drop(j);
+    let (_, c, _) = open(&m);
+    let p = c.photo(id).unwrap();
+    let steps: Vec<(&str, f64)> = p.history.iter().map(|s| (s.label.as_str(), s.settings.light.exposure)).collect();
+    assert_eq!(steps, [("Exposure", 0.5), (IMPORT_STEP, 1.5)], "the edit is listed after the step the cursor was on");
+    assert_eq!(p.history_cursor, None, "the cursor is back at the newest step");
+    assert_eq!(p.develop.light.exposure, 1.5);
+}
+
+/// An older version also let a caller label a photo's first edit Import, so its History can start with a step that
+/// looks like the Import step. A later Import-labelled edit back to those settings is still an edit and replays as one,
+/// whether the cursor had moved back or was at the newest step (#4203).
+#[test]
+fn an_old_import_labelled_edit_back_to_an_old_import_labelled_first_edit_replays() {
+    let m = MemStore::new();
+    let (mut j, mut c, _) = open(&m);
+    let moved = c.alloc_photo_id();
+    let newest = c.alloc_photo_id();
+    let exposure = |ev: f64| {
+        let mut d = DevelopSettings::default();
+        d.light.exposure = ev;
+        Arc::new(d)
+    };
+    let edit = |id: PhotoId, label: &str, ev: f64| {
+        let settings = exposure(ev);
+        Op::Batch {
+            ops: vec![
+                Op::SetDevelop { id, settings: settings.clone(), label: label.into(), edited: None },
+                Op::PushHistory { id, step: HistoryStep { label: label.into(), settings, start: false } },
+            ],
+        }
+    };
+    let add = |id: PhotoId| Op::AddPhoto { photo: Box::new(Photo::new(id, Source::Demo { scene: 1 }, "a", "JPEG", 1, 1, "t")) };
+    // what an older version logged; nothing here is applied live, so the reopen below replays all of it
+    j.append(&[
+        add(moved),
+        edit(moved, IMPORT_STEP, 0.5),
+        edit(moved, "Exposure", 1.0),
+        edit(moved, "Exposure", 0.5),
+        Op::SetHistoryCursor { id: moved, cursor: Some(1) },
+        edit(moved, IMPORT_STEP, 0.5),
+        add(newest),
+        edit(newest, IMPORT_STEP, 0.5),
+        edit(newest, "Exposure", 1.0),
+        edit(newest, IMPORT_STEP, 0.5),
+    ])
+    .unwrap();
+    drop(j);
+    let (_, c, _) = open(&m);
+    let steps = |id| {
+        let p = c.photo(id).unwrap();
+        (p.history.iter().map(|s| (s.label.clone(), s.settings.light.exposure)).collect::<Vec<_>>(), p.history_cursor)
+    };
+    let (moved_steps, moved_cursor) = steps(moved);
+    assert_eq!(moved_steps.len(), 3, "the edit replaces the step after the cursor: {moved_steps:?}");
+    assert_eq!(moved_steps.last(), Some(&(IMPORT_STEP.to_string(), 0.5)));
+    assert_eq!(moved_cursor, None, "the cursor is back at the newest step");
+    let (newest_steps, newest_cursor) = steps(newest);
+    assert_eq!(newest_steps.len(), 3, "the edit is listed after the others: {newest_steps:?}");
+    assert_eq!(newest_steps.last(), Some(&(IMPORT_STEP.to_string(), 0.5)));
+    assert_eq!(newest_cursor, None);
+}
+
+/// A full History an older version kept can start with an ordinary edit a caller labelled Import. Its journal replays
+/// with the trimming that version applied: the next edit drops that oldest step, so a later jump to the first step
+/// lands on the step that version listed there and its settings (#4203).
+#[test]
+fn an_old_full_history_starting_with_an_import_labelled_edit_replays_its_trimming() {
+    let m = MemStore::new();
+    let (mut j, mut c, _) = open(&m);
+    let id = c.alloc_photo_id();
+    let exposure = |i: usize| {
+        let mut d = DevelopSettings::default();
+        d.light.exposure = i as f64 / 100.0;
+        d
+    };
+    // a step as an older version saved it, with no field beyond its label and settings
+    let old_step =
+        |label: &str, i: usize| -> HistoryStep { serde_json::from_value(serde_json::json!({ "label": label, "settings": exposure(i) })).unwrap() };
+    let mut p = Photo::new(id, Source::Demo { scene: 1 }, "a", "JPEG", 1, 1, "t");
+    p.history = std::iter::once(old_step(IMPORT_STEP, 0)).chain((1..HISTORY_LIMIT).map(|i| old_step("Exposure", i))).collect();
+    p.develop = p.history[HISTORY_LIMIT - 1].settings.clone();
+    let newest = Arc::new(exposure(HISTORY_LIMIT));
+    // what that version logged: one more edit, then a jump to the step it then listed first (the second edit)
+    j.append(&[
+        Op::AddPhoto { photo: Box::new(p) },
+        Op::Batch {
+            ops: vec![
+                Op::SetDevelop { id, settings: newest.clone(), label: "Exposure".into(), edited: None },
+                Op::PushHistory { id, step: old_step("Exposure", HISTORY_LIMIT) },
+            ],
+        },
+        Op::Batch {
+            ops: vec![
+                Op::SetDevelop { id, settings: Arc::new(exposure(1)), label: "History: Exposure".into(), edited: None },
+                Op::SetHistoryCursor { id, cursor: Some(0) },
+            ],
+        },
+    ])
+    .unwrap();
+    drop(j);
+    let (_, c, _) = open(&m);
+    let p = c.photo(id).unwrap();
+    let at = p.history_cursor.and_then(|i| p.history.get(i)).expect("the cursor is on a step");
+    assert_eq!(*at.settings, *p.develop, "the step under the cursor holds the photo's settings");
+    assert!(p.history.iter().all(|s| s.label != IMPORT_STEP), "the oldest step was dropped, as that version did");
+    assert_eq!(p.history.last().map(|s| *s.settings == *newest), Some(true), "the newest edit is listed last");
+}
+
+/// The Import step History adds stays marked through a snapshot, so a full History reopened from one still keeps it at
+/// the bottom when the next edit drops the oldest (#4203).
+#[test]
+fn the_import_step_stays_at_the_bottom_after_a_reopen() {
+    let m = MemStore::new();
+    let (mut j, mut c, _) = open(&m);
+    let id = c.alloc_photo_id();
+    let step = |i: usize| HistoryStep { label: format!("s{i}"), settings: Arc::new(DevelopSettings::default()), start: false };
+    let mut p = Photo::new(id, Source::Demo { scene: 1 }, "a", "JPEG", 1, 1, "t");
+    p.history = std::iter::once(HistoryStep { label: IMPORT_STEP.into(), settings: Arc::new(DevelopSettings::default()), start: true })
+        .chain((1..HISTORY_LIMIT).map(step))
+        .collect();
+    c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    j.snapshot(&c).unwrap();
+    drop(j);
+    let (_, mut c, _) = open(&m);
+    c.apply(Op::PushHistory { id, step: step(HISTORY_LIMIT) }).unwrap();
+    let h = &c.photo(id).unwrap().history;
+    assert!(h[0].start && h[0].label == IMPORT_STEP, "the Import step is still at the bottom");
+    assert!(h.iter().all(|s| s.label != "s1"), "the oldest edit was dropped instead");
 }
 
 #[test]
