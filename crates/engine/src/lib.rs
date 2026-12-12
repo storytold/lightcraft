@@ -296,13 +296,59 @@ static LIBRARY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// Copied develop settings (Copy Edit Settings). The copied photo's settings are kept whole, so
 /// Paste Selected Settings can paste any group, also one the copy left out (crop, Remove, …; issue
 /// #3056); a plain Paste applies [`Session::copy_groups`].
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+///
+/// Made once per Copy, so it carries a hash of its contents made then: the bottom bar hashes the
+/// clipboard every frame, and must not serialize the whole settings (masks, strokes, …) to do it.
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct SettingsClipboard {
     /// The copied photo's settings, every group.
-    pub settings: Arc<DevelopSettings>,
+    settings: Arc<DevelopSettings>,
     /// The copied photo's size as oriented, to refit a pasted crop to a photo of another shape;
     /// `None` when unknown (the crop is then pasted as it is).
-    pub dims: Option<(f64, f64)>,
+    dims: Option<(f64, f64)>,
+    /// FNV-1a over the settings' JSON ([`DevelopSettings::hash64`]) and then over `dims`' bits:
+    /// the same contents give the same hash in any session, unlike a counter.
+    #[serde(skip)]
+    hash: u64,
+}
+
+impl SettingsClipboard {
+    pub fn new(settings: Arc<DevelopSettings>, dims: Option<(f64, f64)>) -> Self {
+        // continue the settings' FNV-1a over the size: a tag byte for `None` / `Some`, then both bits
+        let size = dims.map_or([0u8; 17], |(w, h)| {
+            let mut b = [1u8; 17];
+            b[1..9].copy_from_slice(&w.to_bits().to_le_bytes());
+            b[9..].copy_from_slice(&h.to_bits().to_le_bytes());
+            b
+        });
+        let hash = size.iter().fold(settings.hash64(), |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
+        Self { settings, dims, hash }
+    }
+
+    /// The copied photo's settings, every group.
+    pub fn settings(&self) -> &Arc<DevelopSettings> {
+        &self.settings
+    }
+
+    /// The copied photo's size as oriented; `None` when unknown.
+    pub fn dims(&self) -> Option<(f64, f64)> {
+        self.dims
+    }
+}
+
+/// Equal contents: the same hash (so equal clipboards hash alike, as [`Hash`] needs), then the
+/// same settings and size.
+impl PartialEq for SettingsClipboard {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.dims == other.dims && self.settings == other.settings
+    }
+}
+
+/// Hashes the hash made at Copy: O(1), however large the copied settings are.
+impl std::hash::Hash for SettingsClipboard {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
 }
 
 pub struct Session {

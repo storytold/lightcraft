@@ -1306,6 +1306,28 @@ fn paste_selected_settings_pastes_any_chosen_group_of_the_copied_photo() {
     assert_eq!(d.detail.sharpen_amount, base.detail.sharpen_amount, "a plain paste leaves out what the copy left out");
 }
 
+/// The bottom bar keys a held Copy / Paste press by the clipboard's hash, made once at Copy: the
+/// same contents hash alike wherever they were copied, and a change to the settings or the size
+/// is a different clipboard.
+#[test]
+fn settings_clipboards_hash_by_their_contents() {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    use std::sync::Arc;
+    let hash = |c: &crate::SettingsClipboard| BuildHasherDefault::<DefaultHasher>::default().hash_one(c);
+    let mut settings = lightcraft_develop::DevelopSettings::default();
+    settings.light.exposure = 1.0;
+    let clip = |d: &lightcraft_develop::DevelopSettings, dims| crate::SettingsClipboard::new(Arc::new(d.clone()), dims);
+    let a = clip(&settings, Some((6000.0, 4000.0)));
+    let b = clip(&settings, Some((6000.0, 4000.0)));
+    assert_eq!((&a, hash(&a)), (&b, hash(&b)), "copied twice, the same clipboard");
+    let mut brighter = settings.clone();
+    brighter.light.exposure = 1.5;
+    for other in [clip(&brighter, Some((6000.0, 4000.0))), clip(&settings, Some((4000.0, 6000.0))), clip(&settings, None)] {
+        assert_ne!(a, other);
+        assert_ne!(hash(&a), hash(&other), "{other:?}");
+    }
+}
+
 /// Two demo photos of the same shape and one of the other (landscape / portrait).
 fn photos_by_shape(s: &mut Session) -> (lightcraft_catalog::PhotoId, lightcraft_catalog::PhotoId, lightcraft_catalog::PhotoId) {
     let vis = s.visible_cloned();

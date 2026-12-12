@@ -456,7 +456,7 @@ impl Review {
         assert_eq!(self.app.session.selected(), ids.iter().copied().map(PhotoId).collect::<Vec<_>>());
         let clip = self.app.session.clipboard.as_ref().unwrap();
         // a plain Paste applies the groups chosen when copying
-        let clip = lightcraft_develop::extract_groups(&clip.settings, &self.app.session.copy_groups);
+        let clip = lightcraft_develop::extract_groups(clip.settings(), &self.app.session.copy_groups);
         let mut catalog = self.app.session.catalog.clone();
         let ops = ids
             .iter()
