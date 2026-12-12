@@ -365,42 +365,43 @@ pub fn specs() -> Vec<CommandSpec> {
                         }
                     };
                     let m = &mut masks[i];
-                    if let Some(MaskComponent { shape: MaskShape::Brush { strokes }, .. }) =
-                        m.components.iter_mut().rev().find(|c| matches!(c.shape, MaskShape::Brush { .. }))
-                    {
-                        // the previous stroke's end and its brush values (not its points)
-                        let anchor = strokes.last().filter(|_| connect).and_then(|l| {
-                            Some((
-                                *l.points.last()?,
-                                BrushStroke {
-                                    points: Vec::new(),
-                                    size: l.size,
-                                    feather: l.feather,
-                                    flow: l.flow,
-                                    // the pressure the last dab was painted with, when the stroke recorded any
-                                    pressure: if l.pressure.is_empty() { Vec::new() } else { vec![l.pressure_at(l.points.len().saturating_sub(1))] },
-                                    ..BrushStroke::default()
-                                },
-                            ))
-                        });
-                        match anchor {
-                            Some((from, last)) => {
-                                strokes.extend(connected_strokes(from, &last, stroke));
-                                connected = true;
-                            }
-                            // the stroke being painted, sent again as it grew: it replaces itself
-                            None => match strokes.last_mut() {
-                                Some(last) if again => *last = stroke,
-                                _ => strokes.push(stroke),
+                    // the previous stroke's end and its brush values (not its points), also from a brush
+                    // before an inversion: the line starts where the last stroke ended
+                    let anchor = m.last_brush_stroke().filter(|_| connect).and_then(|l| {
+                        Some((
+                            *l.points.last()?,
+                            BrushStroke {
+                                points: Vec::new(),
+                                size: l.size,
+                                feather: l.feather,
+                                flow: l.flow,
+                                // the pressure the last dab was painted with, when the stroke recorded any
+                                pressure: if l.pressure.is_empty() { Vec::new() } else { vec![l.pressure_at(l.points.len().saturating_sub(1))] },
+                                ..BrushStroke::default()
                             },
+                        ))
+                    });
+                    // paint goes into the visible selection: a brush under an inversion would take it away
+                    match (m.visible_brush_mut(), anchor) {
+                        (Some(strokes), Some((from, last))) => {
+                            strokes.extend(connected_strokes(from, &last, stroke));
+                            connected = true;
                         }
-                    } else {
-                        m.append_component(MaskComponent {
-                            name: None,
-                            op: MaskOp::Add,
-                            invert: false,
-                            shape: MaskShape::Brush { strokes: vec![stroke] },
-                        });
+                        // the stroke being painted, sent again as it grew: it replaces itself
+                        (Some(strokes), None) => match strokes.last_mut() {
+                            Some(last) if again => *last = stroke,
+                            _ => strokes.push(stroke),
+                        },
+                        (None, anchor) => {
+                            let strokes = match anchor {
+                                Some((from, last)) => {
+                                    connected = true;
+                                    connected_strokes(from, &last, stroke)
+                                }
+                                None => vec![stroke],
+                            };
+                            m.append_component(MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes } });
+                        }
                     }
                     Ok(())
                 })?;

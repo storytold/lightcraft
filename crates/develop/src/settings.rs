@@ -1517,6 +1517,33 @@ impl Mask {
         self.components.push(component);
     }
 
+    /// The first component a change to the visible selection may extend: the ones before the last
+    /// inversion between components sit under it, so growing one of them shrinks what is shown
+    /// selected. (A whole-mask [`Mask::invert`] is shown on the Invert button and stays last.)
+    pub fn visible_group_start(&self) -> usize {
+        self.inverted_prefixes.range(..=self.components.len()).next_back().copied().unwrap_or(0)
+    }
+
+    /// The Brush component new paint goes into: the last one at or after
+    /// [`Mask::visible_group_start`]. `None` when painting must append a new brush instead.
+    pub fn visible_brush_mut(&mut self) -> Option<&mut Vec<BrushStroke>> {
+        let start = self.visible_group_start();
+        self.components.iter_mut().skip(start).rev().find_map(|c| match &mut c.shape {
+            MaskShape::Brush { strokes } => Some(strokes),
+            _ => None,
+        })
+    }
+
+    /// The last stroke of the mask's last Brush component, before an inversion or not (where a
+    /// ⇧-click line starts).
+    pub fn last_brush_stroke(&self) -> Option<&BrushStroke> {
+        let strokes = self.components.iter().rev().find_map(|c| match &c.shape {
+            MaskShape::Brush { strokes } => Some(strokes),
+            _ => None,
+        });
+        strokes?.last()
+    }
+
     /// A duplicate joins the same group, before any inversion following the original.
     pub fn duplicate_component(&mut self, index: usize) {
         let Some(copy) = self.components.get(index).cloned() else { return };

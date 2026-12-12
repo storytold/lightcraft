@@ -322,6 +322,15 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     divider(ui);
     egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 8, bottom: 8 }).show(ui, |ui| {
         for (i, c) in m.components.iter().enumerate() {
+            // where Invert turned the selection built so far into its complement before this shape was combined
+            if m.inverted_prefixes.contains(&i) {
+                let text = crate::i18n::tr("Inverted above");
+                let font = egui::TextStyle::Small.resolve(ui.style());
+                let galley = one_line(ui.painter(), text, font, t.text_label, ui.available_width().max(0.0));
+                let (_, rect) = ui.allocate_space(galley.size());
+                ui.painter().galley(rect.min, galley, t.text_label);
+                register(ui, format!("componentInversion:{i}"), rect);
+            }
             let (kind, icon) = kind_label(&c.shape);
             let label = c.name.clone().unwrap_or_else(|| match &c.shape {
                 MaskShape::Prompt { text, .. } => format!("“{text}”"),

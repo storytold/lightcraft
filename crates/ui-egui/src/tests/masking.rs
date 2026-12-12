@@ -3666,3 +3666,25 @@ fn the_wheel_scrolls_the_mask_settings_to_the_lens_blur_sliders() {
     let last = h.app.widgets.iter().find(|(w, _)| w == "slider:lens_blur_transition").map(|(_, r)| *r).expect("the Transition slider is drawn");
     assert!(panel.contains_rect(last), "the Transition slider {last:?} is out of the right panel {panel:?}");
 }
+
+/// The component list marks where an Invert sits between components: the shapes above it were complemented before
+/// the next one was combined, which the Invert button (off again) no longer shows (#5582).
+#[test]
+fn the_component_list_marks_an_inversion_between_components() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.brushStroke", json!({"points": [[0.2, 0.2]]}));
+    h.settle(SETTLE);
+    assert!(!h.app.widgets.iter().any(|(w, _)| w.starts_with("componentInversion:")), "no inversion yet");
+    exec(&mut h, "mask.invert", json!({}));
+    h.settle(SETTLE);
+    assert!(!h.app.widgets.iter().any(|(w, _)| w.starts_with("componentInversion:")), "the whole mask's Invert shows on its button");
+    exec(&mut h, "mask.addComponent", json!({"kind": "linear", "start": [0.0, 0.0], "end": [0.0, 0.1]}));
+    h.settle(SETTLE);
+    let mut marks: Vec<_> = h.app.widgets.iter().filter(|(w, _)| w.starts_with("componentInversion:")).map(|(w, r)| (w.clone(), *r)).collect();
+    marks.dedup_by(|a, b| a.0 == b.0);
+    assert_eq!(marks.iter().map(|(w, _)| w.as_str()).collect::<Vec<_>>(), ["componentInversion:1"], "between the brush and the gradient");
+    let row = |id: &str| h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r).expect(id);
+    let (above, below) = (row("component:0"), row("component:1"));
+    assert!(above.center().y < marks[0].1.center().y && marks[0].1.center().y < below.center().y, "{above:?} {:?} {below:?}", marks[0].1);
+    assert!(h.painted_text().iter().any(|t| t.contains("Inverted above")), "{:?}", h.painted_text());
+}

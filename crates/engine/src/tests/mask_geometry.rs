@@ -657,3 +657,52 @@ fn an_unmoved_lens_blur_shape_follows_a_quarter_turn_and_a_pasted_shape_stays() 
     assert_eq!(db.orientation, da.orientation);
     assert_eq!(db.lens_blur.shape, FocusShape::Wide);
 }
+
+/// Painting after an inversion boundary adds to the visible selection: a brush that sits before the boundary
+/// is complemented, so strokes added to it would shrink what is selected while Invert shows off (#5582).
+#[test]
+fn painting_after_an_inversion_boundary_never_shrinks_the_selection() {
+    use lightcraft_pipeline::{geometry::Frame, masks::evaluate_one};
+    use lightcraft_raster::{Plane, Rgb32f};
+    let frame = Frame::new(20, 20, &Default::default(), true);
+    let alpha = |s: &Session| {
+        let mask = active_dev(s).masks.remove(0);
+        evaluate_one(&mask, &frame, 20, 20, &Rgb32f::new(20, 20), &Plane::new(20, 20), 0.0, None).data
+    };
+    let stroke = |at: [f64; 2]| json!({"points": [at], "size": 0.15, "feather": 0});
+    let mut s = Session::with_demo();
+    s.execute("mask.brushStroke", &stroke([0.2, 0.2])).unwrap();
+    s.execute("mask.invert", &json!({})).unwrap();
+    s.execute("mask.addComponent", &json!({"kind": "linear", "start": [0.0, 0.0], "end": [0.0, 0.1]})).unwrap();
+    let mask = active_dev(&s).masks.remove(0);
+    assert!(!mask.invert && mask.inverted_prefixes.contains(&1), "the inversion is now a boundary: {mask:?}");
+    // the first stroke's spot, unselected after Invert, and a spot already selected
+    for (at, px) in [([0.2, 0.2], 4 * 20 + 4), ([0.8, 0.8], 16 * 20 + 16)] {
+        let before = alpha(&s);
+        let r = s.execute("mask.brushStroke", &json!({"points": [at], "size": 0.15, "feather": 0, "connect": true})).unwrap();
+        assert_eq!(r["connected"], json!(true), "⇧-click still starts where the last stroke ended");
+        let after = alpha(&s);
+        for (i, (b, a)) in before.iter().zip(&after).enumerate() {
+            assert!(*a >= *b - 1e-6, "painting at {at:?} shrank pixel {i}: {b} → {a}");
+        }
+        assert!(after[px] > 0.99, "the painted spot {at:?} is selected: {}", after[px]);
+        let mask = active_dev(&s).masks.remove(0);
+        assert!(!mask.invert, "Invert still shows off");
+        let brushes: Vec<usize> =
+            mask.components.iter().enumerate().filter(|(_, c)| matches!(c.shape, MaskShape::Brush { .. })).map(|(i, _)| i).collect();
+        assert_eq!(brushes, [0, 2], "one Add brush after the boundary takes the new strokes");
+        assert_eq!(mask.components[2].op, MaskOp::Add);
+    }
+    // a stroke sent again while it is painted replaces itself in that brush, not in the one before the boundary
+    let first = json!({"points": [[0.5, 0.8]], "size": 0.15});
+    s.execute("mask.brushStroke", &first).unwrap();
+    let grown = json!({"points": [[0.5, 0.8], [0.6, 0.8]], "size": 0.15, "continue": true});
+    s.execute("mask.brushStroke", &grown).unwrap();
+    let mask = active_dev(&s).masks.remove(0);
+    let strokes = |k: usize| match &mask.components[k].shape {
+        MaskShape::Brush { strokes } => strokes.clone(),
+        other => panic!("component {k} is {other:?}"),
+    };
+    assert_eq!(strokes(0).len(), 1, "the brush before the boundary is untouched");
+    assert_eq!(strokes(2).last().map(|l| l.points.len()), Some(2));
+}
