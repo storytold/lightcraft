@@ -491,7 +491,7 @@ fn an_empty_before_view_says_it_is_rendering() {
 /// Review of #3993: in Side by Side and Top/Bottom, a Before render that fails while the After one succeeds shows
 /// its error in the Before pane, and no edited stand-in takes its place; in the Split and Top/Bottom wipes, on the
 /// Before side of the line, which the After view no longer covers. There and in the Before view alone, the photo
-/// opens fine, so the error comes without the "can't be opened" heading.
+/// opens fine, so the error comes without the "can't be opened" heading, with how to try again under it.
 #[test]
 fn a_failed_before_render_says_so_in_its_pane() {
     use crate::render::RenderOffload;
@@ -517,6 +517,7 @@ fn a_failed_before_render_says_so_in_its_pane() {
     for mode in modes {
         let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
         let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+        h.view.ctx.enable_accesskit();
         let id = h.app.session.visible_cloned()[2];
         assert_eq!(h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0], "active": id.0}}), T)["ok"], true);
         assert_eq!(
@@ -534,6 +535,15 @@ fn a_failed_before_render_says_so_in_its_pane() {
         h.step();
         // (the pane paints its message only when it drew nothing: no edited stand-in took its place)
         assert!(text(&h, "the test's Before render fails"), "{mode:?}: the Before pane shows its error");
+        // …and where to go from there, which a screen reader reads with the error (review of #3993)
+        let hint = crate::thumb::failure_hint(false).replace('▸', "→");
+        assert!(text(&h, &hint), "{mode:?}: the Before pane says how to try again");
+        let tree = h.view.accesskit.as_ref().expect("an accessibility tree");
+        assert!(
+            // (egui gives a label's text as the node's value)
+            tree.nodes.iter().any(|(_, n)| n.value().is_some_and(|l| l.contains("the test's Before render fails") && l.contains(&hint))),
+            "{mode:?}: the error and the hint are in the accessibility tree"
+        );
         assert!(!text(&h, crate::i18n::tr("This photo can't be opened")), "{mode:?}: no \"can't be opened\" for a photo that opens");
     }
 }

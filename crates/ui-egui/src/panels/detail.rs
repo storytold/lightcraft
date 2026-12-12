@@ -345,13 +345,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         // an edited photo has no stand-in for Before (#2248): an empty Before pane says why (its own
         // render's failure, or that it is rendering), as the loupe does without Before
         let before_shown = draw(Slot::Before, br, areas[0]);
-        none_message(app, &p, &t, areas[0], id, Slot::Before, before_shown);
+        none_message(app, ui, &p, areas[0], id, Slot::Before, before_shown);
         shown = draw(Slot::Main, img_rect, main_area);
         split_labels(&p, &t, [(br, areas[0]), (img_rect, main_area)]);
     } else if show_before {
         shown = draw(Slot::Before, img_rect, canvas);
         // an edited photo has no stand-in for Before (#2248): say why the view is empty
-        none_message(app, &p, &t, canvas, id, Slot::Before, shown);
+        none_message(app, ui, &p, canvas, id, Slot::Before, shown);
         // on the photo itself, so it gets the hover label's dark pill to stay readable over light
         // pictures; painted after the window renders below, which would cover it zoomed in
         let g = p.layout_no_wrap(crate::i18n::tr("Before").to_string(), t.font(12.0), Color32::WHITE);
@@ -370,11 +370,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         // a wipe draws the After view only on its side of the line: the Before side is the Before view's (#2248)
         let after_side = wipe.after_clip(app.ui.before_after);
         shown = draw(Slot::Main, img_rect, after_side);
-        none_message(app, &p, &t, after_side, id, Slot::Main, shown);
+        none_message(app, ui, &p, after_side, id, Slot::Main, shown);
     }
     // a wipe shows the Before whole-frame render on its side of the line…
     let line = crate::region::wipe_line(wipe.cut, canvas);
-    draw_wipe_before(app, &p, &t, id, ppp, &wipe, show_before);
+    draw_wipe_before(app, ui, &p, id, ppp, &wipe, show_before);
     let camera_full_drawn = camera_full && draw_camera_full(app, &p, id, img_rect, display_aspect, window_cover(&windows));
     // …and the window renders go over the whole-frame ones, all of them, where they belong in the
     // frame (clipped to their pane, or their side of the line).
@@ -597,14 +597,14 @@ fn wipe_cut(app: &LightcraftApp, id: PhotoId, turn: Option<(egui::Vec2, f64)>, [
 /// the edits with that look. With `\` held, the Before view covers the canvas and there is no
 /// side to draw. A Before picture drawn unlike the After view ([`Wipe::agrees`]) would not meet it at the line: the
 /// side stays empty until its render agrees.
-fn draw_wipe_before(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, id: PhotoId, ppp: f32, w: &Wipe, show_before: bool) {
+fn draw_wipe_before(app: &LightcraftApp, ui: &egui::Ui, p: &egui::Painter, id: PhotoId, ppp: f32, w: &Wipe, show_before: bool) {
     if show_before || !matches!(app.ui.before_after, BeforeAfter::Split | BeforeAfter::SplitTopBottom) {
         return;
     }
     let side = crate::region::window_clip(app.ui.before_after, true, w.canvas, w.canvas, w.cut);
     let shown =
         if w.agrees { draw_slot(app, p, id, ppp, &SlotDraw { slot: Slot::Before, r: w.img, clip: side, turn: w.before_turn }) } else { "none" };
-    none_message(app, p, t, side, id, Slot::Before, shown);
+    none_message(app, ui, p, side, id, Slot::Before, shown);
 }
 
 /// Once a photo is on screen, prepare its neighbours in filmstrip order (source decoded and kept,
@@ -750,15 +750,15 @@ fn window_views(mode: ViewMode, v: &Views) -> Vec<WindowView> {
 
 /// What the canvas says when `slot` drew nothing (`shown` is "none"): why its render failed, or
 /// that it is rendering. A failed Before render shows only its error: the photo itself may open
-/// fine (the After pane beside it can show it), so the "can't be opened" heading is for Main.
-fn none_message(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, canvas: Rect, id: PhotoId, slot: Slot, shown: &str) {
+/// fine (the After pane beside it can show it), so the "can't be opened" heading is for Main; under
+/// the error, where to go from there, and both for screen readers.
+fn none_message(app: &LightcraftApp, ui: &egui::Ui, p: &egui::Painter, canvas: Rect, id: PhotoId, slot: Slot, shown: &str) {
     if shown != "none" {
         return;
     }
+    let t = Tokens::get(ui.ctx());
     match app.renderer.failure_of(slot, id) {
-        Some(e) if slot == Slot::Before => {
-            p.text(canvas.center(), Align2::CENTER_CENTER, e, t.font(12.0), t.text_dim);
-        }
+        Some(e) if slot == Slot::Before => before_failed(app, ui, p, canvas, id, e),
         Some(e) => {
             p.text(canvas.center() - vec2(0.0, 10.0), Align2::CENTER_CENTER, crate::i18n::tr("This photo can't be opened"), t.semibold(14.0), t.text);
             p.text(canvas.center() + vec2(0.0, 12.0), Align2::CENTER_CENTER, e, t.font(12.0), t.text_dim);
@@ -768,6 +768,37 @@ fn none_message(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, canvas: Rect
         }
         None => {}
     }
+}
+
+/// A failed Before render's message in its empty view, pane or wipe side: the error and where to go from there
+/// ([`crate::thumb::failure_hint`]), wrapped and clipped to `canvas` (a narrow wipe side), one label for screen
+/// readers that is read out when it appears.
+fn before_failed(app: &LightcraftApp, ui: &egui::Ui, p: &egui::Painter, canvas: Rect, id: PhotoId, error: &str) {
+    let t = Tokens::get(ui.ctx());
+    let offline = app.session.catalog.photo(id).is_some_and(|ph| crate::thumb::offline_original(app, ph).is_some());
+    // (no UI font has ▸, issue #1950: it reads as →, as in the translations)
+    let hint = crate::thumb::failure_hint(offline).replace('▸', "→");
+    let wrap = (canvas.width() - 24.0).max(1.0);
+    let lines = [error, hint.as_str()].map(|s| {
+        let mut job = egui::text::LayoutJob::simple(s.to_string(), t.font(12.0), t.text_dim, wrap);
+        job.halign = Align2::CENTER_CENTER.x();
+        p.layout_job(job)
+    });
+    let gap = 6.0;
+    let height = lines[0].size().y + gap + lines[1].size().y;
+    let p = p.with_clip_rect(canvas.intersect(p.clip_rect()));
+    let mut y = canvas.center().y - height / 2.0;
+    let mut r = Rect::NOTHING;
+    for g in lines {
+        let at = pos2(canvas.center().x, y);
+        r = r.union(Rect::from_min_size(pos2(at.x - g.size().x / 2.0, y), g.size()));
+        y += g.size().y + gap;
+        p.galley(at, g, t.text_dim);
+    }
+    let said = format!("{error}\n{hint}");
+    let resp = ui.interact(r.intersect(canvas), egui::Id::unique(("loupe-before-failed", id.0)), egui::Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, said.clone()));
+    crate::widgets::announce_live(&resp);
 }
 
 /// The render failed while a stand-in is up: what is on screen is all there will be (also while a

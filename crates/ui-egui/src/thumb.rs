@@ -383,12 +383,18 @@ pub(crate) fn failure_text(offline: bool, error: &str) -> String {
         let hint = crate::i18n::tr("Open the photo to download it, or build its previews.");
         return format!("{head}\n{hint}");
     }
-    let (head, hint) = if offline {
-        (crate::i18n::tr("Original offline · no smart preview"), crate::i18n::tr("Right-click ▸ Locate Missing File… to find it again."))
+    let head = crate::i18n::tr(if offline { "Original offline · no smart preview" } else { "This photo can't be opened" });
+    format!("{head}\n{}\n{error}", failure_hint(offline))
+}
+
+/// Where to go from a failed render, in the photo's context menu (the grid's and the loupe's): find
+/// an offline original again, else read the file again.
+pub(crate) fn failure_hint(offline: bool) -> &'static str {
+    crate::i18n::tr(if offline {
+        "Right-click ▸ Locate Missing File… to find it again."
     } else {
-        (crate::i18n::tr("This photo can't be opened"), crate::i18n::tr("Right-click ▸ Reload from Disk to try again."))
-    };
-    format!("{head}\n{hint}\n{error}")
+        "Right-click ▸ Reload from Disk to try again."
+    })
 }
 
 fn stack_tip(collapsed: bool) -> &'static str {
