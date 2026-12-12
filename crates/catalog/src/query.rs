@@ -730,8 +730,7 @@ impl Ord for NameKey {
                     zeros_tie = zeros_tie.then(za.cmp(zb));
                 }
                 _ => {
-                    let ca = self.first_char(i).unwrap();
-                    let cb = other.first_char(i).unwrap();
+                    let (Some(ca), Some(cb)) = (self.first_char(i), other.first_char(i)) else { continue; };
                     if ca != cb {
                         return ca.cmp(&cb);
                     }
