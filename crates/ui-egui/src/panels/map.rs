@@ -494,11 +494,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         return;
     }
     // the filmstrip takes the bottom, unless the window is too short to leave a map above it
-    let show_film = app.ui.filmstrip && !app.ui.fullscreen && full.height() - t.film_h >= 2.0 * TOOLBAR_H;
-    let film_h = if show_film { t.film_h } else { 0.0 };
+    let want_h = crate::state::film_height(app.ui.film_height, full.height());
+    let show_film = app.ui.filmstrip && !app.ui.fullscreen && full.height() - want_h >= 2.0 * TOOLBAR_H;
+    let film_h = if show_film { want_h } else { 0.0 };
     let rect = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - film_h));
     if show_film {
-        crate::panels::detail::filmstrip(app, ui, Rect::from_min_max(pos2(full.left(), rect.bottom()), full.max));
+        crate::panels::detail::filmstrip(app, ui, Rect::from_min_max(pos2(full.left(), rect.bottom()), full.max), full.height());
     }
     app.map_drawn.filmstrip = show_film;
 

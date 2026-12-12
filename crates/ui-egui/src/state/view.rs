@@ -345,6 +345,23 @@ impl LightsOut {
 /// Click-zoom ratios offered (percent): 1:1, 2:1, 3:1, 4:1, 8:1.
 pub const CLICK_ZOOMS: [u32; 5] = [100, 200, 300, 400, 800];
 
+/// The filmstrip's height (points): what it always was, the smallest it goes (issue #4110).
+pub const FILM_HEIGHT_MIN: f32 = 142.0;
+/// The tallest the filmstrip can be dragged (points); a short window caps it lower ([`film_height`]).
+pub const FILM_HEIGHT_MAX: f32 = 360.0;
+/// One Up / Down press on the filmstrip's focused top edge makes it this much taller / shorter (points).
+pub const FILM_HEIGHT_STEP: f32 = 20.0;
+
+/// The filmstrip's height for a stored `want` in a view `full_h` points tall: between
+/// [`FILM_HEIGHT_MIN`] and [`FILM_HEIGHT_MAX`], and at most 40 % of the view, so the photo keeps most
+/// of a short window (never below the minimum: that is the strip as it always was). A stored value that
+/// is not a number gives the minimum.
+pub fn film_height(want: f32, full_h: f32) -> f32 {
+    let want = if want.is_finite() { want } else { FILM_HEIGHT_MIN };
+    let cap = if full_h.is_finite() { (full_h * 0.4).max(FILM_HEIGHT_MIN) } else { FILM_HEIGHT_MAX };
+    want.clamp(FILM_HEIGHT_MIN, FILM_HEIGHT_MAX.min(cap))
+}
+
 /// Highest detail zoom (percent): zoom in, pinch and the wheel stop here. The window is rendered at 100 % and the
 /// GPU magnifies it, so a closer zoom costs nothing more.
 pub const MAX_ZOOM: f32 = 1600.0;
