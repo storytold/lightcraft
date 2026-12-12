@@ -61,10 +61,13 @@ fn f16_bits(v: f32) -> u16 {
         if exp < -10 {
             return 0;
         }
-        let m = (mant | 0x80_0000) >> (1 - exp);
-        let half = m >> 13;
-        let rest = m & 0x1fff;
-        let round = u32::from(rest > 0x1000 || (rest == 0x1000 && half & 1 == 1));
+        // Include every discarded bit when the hidden leading one shifts into the fraction.
+        let significand = mant | 0x80_0000;
+        let shift = 14 - exp;
+        let half = significand >> shift;
+        let rest = significand & ((1 << shift) - 1);
+        let halfway = 1 << (shift - 1);
+        let round = u32::from(rest > halfway || (rest == halfway && half & 1 == 1));
         return (half + round) as u16;
     }
     let half = ((exp as u32) << 10) | (mant >> 13);
@@ -138,6 +141,11 @@ mod tests {
         assert_eq!(f16_bits(1e9), 0x7bff);
         assert_eq!(f16_bits(f32::INFINITY), 0x7bff);
         assert_eq!(f16_bits(1e-12), 0);
+        // Check both tie directions and the adjacent f32 values.
+        for (midpoint, expected) in [(0x3300_0000, [0, 0, 1]), (0x33c0_0000, [1, 2, 2])] {
+            let samples = [midpoint - 1, midpoint, midpoint + 1];
+            assert_eq!(samples.map(|bits| f16_bits(f32::from_bits(bits))), expected);
+        }
     }
 
     #[test]
