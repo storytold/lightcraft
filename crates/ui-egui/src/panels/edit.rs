@@ -8,7 +8,7 @@ use egui::{Align2, Color32, Pos2, Rect, RichText, Sense, Stroke, pos2, vec2};
 use lightcraft_catalog::PhotoId;
 use lightcraft_develop::{ControlSpec, DevelopSettings, Section, Track, WbMode, controls};
 use lightcraft_geom::Point;
-use lightcraft_pipeline::{PARAM_AMOUNTS, ParametricCurve};
+use lightcraft_pipeline::{PARAM_AMOUNTS, ParametricGraph};
 use lightcraft_raster::Histogram;
 use serde_json::{Value, json};
 
@@ -26,6 +26,7 @@ mod grading;
 mod hdr_flow;
 mod histogram;
 mod lens_blur;
+mod lens_profile_picker;
 mod light_controls;
 mod mixer;
 mod sliders;
@@ -475,6 +476,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                     let r = ui.label(egui::RichText::new(text).size(11.0).color(Tokens::get(ui.ctx()).text_dim));
                     crate::widgets::register(ui, "optics:lensProfile", r.rect);
                 }
+                lens_profile_choice(app, ui, id, &p);
             }
         });
         if d.optics.lens_profile {
@@ -569,6 +571,44 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     // A pending numeric edit commits on blur before the explicit Reset takes precedence.
     if reset_clicked {
         let _ = app.run("develop.reset", json!({}));
+    }
+}
+
+/// Optics ▸ Lens Profile: pick the photo's profile from the lens database by hand, for a lens its file doesn't name or
+/// the database doesn't recognise (issue #1049). The list is the camera's mount's lenses, narrowed by what is typed.
+fn lens_profile_choice(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, p: &lightcraft_catalog::Photo) {
+    if !p.develops_raw() || lightcraft_engine::lens_profiles::database().is_none() {
+        return;
+    }
+    let chosen = p.embedded_lens.as_ref().is_some_and(|l| l.source == lightcraft_develop::LensSource::Chosen).then(|| p.meta.lens.trim());
+    // the list changes with the photo, its camera and the lens database in use, and is asked for only then
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        (id.0, &p.meta.make, &p.meta.camera, lightcraft_engine::lens_profiles::generation()).hash(&mut h);
+        h.finish()
+    };
+    let picked = ui
+        .vertical(|ui| {
+            lens_profile_picker::show(ui, key, chosen, || {
+                app.run("lens.profiles", json!({"id": id.0}))
+                    .ok()
+                    .and_then(|v| v["profiles"].as_array().map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect()))
+                    .unwrap_or_default()
+            })
+        })
+        .inner;
+    let Some(name) = picked else { return };
+    // the photo the panel shows, as the other Optics controls: never the rest of the selection
+    match app.run("photo.chooseLensProfile", json!({"ids": [id.0], "lens": name})) {
+        // the photo couldn't be given it: say why (its file isn't there, a zoom needs a focal length…; the engine's
+        // reason is in English)
+        Ok(r) => {
+            if let Some(why) = r["skipped"].as_array().and_then(|a| a.first()).and_then(|s| s["why"].as_str()) {
+                app.ui.status = crate::i18n::tr_format!("{name} wasn't applied: {why}", name = name, why = why);
+            }
+        }
+        Err(e) => app.ui.status = e,
     }
 }
 

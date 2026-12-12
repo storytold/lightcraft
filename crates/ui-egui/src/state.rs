@@ -21,7 +21,7 @@ pub use view::{
 };
 
 /// A scope the Edit panel can show under its histogram ([`crate::panels::scopes`]). Several can be on at
-/// once ([`ScopeStack`]); an RGB parade is meant to join the vectorscope and the waveform here.
+/// once ([`ScopeStack`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Scope {
@@ -155,10 +155,26 @@ impl Default for VectorscopeSettings {
     }
 }
 
+/// Which values the waveform plots ([`WaveformSettings::channels`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WaveformChannels {
+    /// The photo's brightness.
+    #[default]
+    Luma,
+    /// The red, green and blue values, drawn together on one plot.
+    Rgb,
+    Red,
+    Green,
+    Blue,
+}
+
 /// How the waveform draws (its settings menu, `view.waveform`).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct WaveformSettings {
+    /// Which values are plotted: the brightness, the three channels together, or one channel alone.
+    pub channels: WaveformChannels,
     /// The points in the colours of their pixels; off, in the theme's text colour.
     pub color: bool,
     /// Lines at 0, 25, 50, 75 and 100 %, labelled 0, 50 and 100.
@@ -181,7 +197,7 @@ impl WaveformSettings {
 
 impl Default for WaveformSettings {
     fn default() -> Self {
-        WaveformSettings { color: true, graticule: true, clipping: true, gain: 1.0 }
+        WaveformSettings { channels: WaveformChannels::Luma, color: true, graticule: true, clipping: true, gain: 1.0 }
     }
 }
 
@@ -555,6 +571,8 @@ pub struct UiState {
     pub grading_hidden: Option<(lightcraft_catalog::PhotoId, [bool; 3])>,
     /// Active on-canvas tool: "", "brush", "linear", "radial", "wbPicker", "mixerPicker", "straighten", "remove",
     /// "lensBlurFocus" / "lensBlurBlur" (Lens Blur Brush Refinement, in the Edit panel).
+    /// "draw:linear" / "draw:radial": picked, the next drag on the photo draws one ("draw:linear:subtract",
+    /// …: as a component of the selected mask).
     pub tool: String,
     /// Guided Upright: the selected guide (photo id + index) while the tool is open. A Delete /
     /// Backspace on it removes that guide alone; a click away or leaving the tool clears it.

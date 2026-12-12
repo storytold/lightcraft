@@ -127,12 +127,17 @@ pub enum Process {
     /// V16, with Apple ProRAW's tone sliders running in Lightroom's fitted tone chain
     /// (`lightcraft_pipeline::proraw`).
     V17,
+    /// V17, with Whites and the parametric curve from a fitted model, and the tone curves applied
+    /// hue-preserving: Whites, the parametric and point curve in linear ProPhoto RGB, then the red, green and
+    /// blue curves per channel, before the colour stage (`lightcraft_pipeline::curve_stage`,
+    /// `docs/curve-stage.md`).
+    V18,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10).
-    pub const ALL: [Process; 14] = [
+    pub const ALL: [Process; 15] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -147,8 +152,9 @@ impl Process {
         Process::V15,
         Process::V16,
         Process::V17,
+        Process::V18,
     ];
-    pub const LATEST: Process = Process::V17;
+    pub const LATEST: Process = Process::V18;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -166,6 +172,7 @@ impl Process {
             Process::V15 => ProcessVersion(15),
             Process::V16 => ProcessVersion(16),
             Process::V17 => ProcessVersion(17),
+            Process::V18 => ProcessVersion(18),
         }
     }
 }
@@ -878,11 +885,19 @@ pub enum LensSource {
     File,
     /// A profile from a lensfun-format lens database, matched by the lens named in the file.
     Database,
+    /// A lens database profile the user chose for the photo (issue #1049): kept when the file is read again or the
+    /// database is looked up again, and preferred to the file's own correction.
+    Chosen,
 }
 
 impl LensSource {
     pub fn is_file(&self) -> bool {
         *self == LensSource::File
+    }
+
+    /// A profile the catalog holds for the photo (looked up in or chosen from a lens database), not the file's own.
+    pub fn from_database(&self) -> bool {
+        matches!(self, LensSource::Database | LensSource::Chosen)
     }
 }
 
