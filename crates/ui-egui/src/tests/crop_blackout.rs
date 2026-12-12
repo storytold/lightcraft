@@ -34,7 +34,7 @@ fn crop_tool(lr: bool) -> Headless {
         let r = h.request("ui.clickWidget", json!({"id": "button:cropStyle-lightroom"}), T);
         assert_eq!(r["ok"], true, "{r}");
     }
-    h.settled(SETTLE, "after clicking button:cropStyle-lightroom");
+    h.settled(SETTLE, "after opening the crop tool");
     h
 }
 

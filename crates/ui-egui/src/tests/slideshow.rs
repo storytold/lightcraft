@@ -522,7 +522,7 @@ fn pan_and_zoom_moves_only_the_visible_photo_at_any_aspect() {
         }
         run(&mut h, "slideshow.end", json!({}));
     }
-    h.settled(SETTLE, "after library.select");
+    h.settled(SETTLE, "after slideshow.end");
 }
 
 /// A crop so narrow (aspect 0.001) or so wide (aspect 1000) that the photo's render is 1 px
@@ -575,7 +575,7 @@ fn pan_and_zoom_moves_the_composed_strip_of_an_extreme_crop() {
         }
         run(&mut h, "slideshow.end", json!({}));
     }
-    h.settled(SETTLE, "after library.select");
+    h.settled(SETTLE, "after slideshow.end");
 }
 
 /// The amount set on the Low to High slider is saved with the library: the slider writes the
