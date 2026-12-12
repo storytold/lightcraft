@@ -2076,6 +2076,39 @@ fn the_user_sets_the_editor_by_assistive_technology_while_a_client_s_input_waits
     assert_eq!(h.app.ui.settings.external_editor, "Affinity Photo", "the user's value was taken back, or the client's text stayed");
 }
 
+/// Issue #2551: the same goes for a value the user's assistive technology sets in the Other
+/// editor field without giving it the focus first (it sets the whole value of the field it names).
+#[test]
+fn the_user_sets_the_unfocused_editor_by_assistive_technology_while_a_client_s_input_waits() {
+    let services = Services { png: None, ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    h.view.ctx.enable_accesskit();
+    show_external_editing(&mut h);
+    assert!(!crate::dialogs::settings::program_field_focused(&h.view.ctx), "the field has no focus");
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("AccessKit is on");
+    let node = tree
+        .update()
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == egui::accesskit::Role::TextInput && n.value().is_some_and(|v| v == "DxO PhotoLab"))
+        .map(|(id, _)| *id)
+        .expect("the field's AccessKit node");
+    let reply = h.send("ui.text", json!({"text": "/bin/sh"})).unwrap();
+    assert!(h.step_until(SETTLE, |h| !h.app.synthetic.is_empty()), "the client's text is queued");
+    h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::SetValue,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: node,
+        data: Some(egui::accesskit::ActionData::Value("Affinity Photo".into())),
+    }));
+    h.step();
+    h.settle(SETTLE);
+    assert_eq!(reply.try_recv().map(|r| r["ok"] == true), Ok(true), "the client's text was delivered");
+    assert_eq!(h.app.ui.settings.external_editor, "Affinity Photo", "the user's value was taken back");
+}
+
 /// Issue #2551: while the user holds a key in the Other editor field, a client's pointer move
 /// still gets through (it edits nothing, so it need not wait for the key's release), every repeat
 /// of the user's key stays, and so does the user's paste later in that edit.

@@ -136,6 +136,16 @@ pub(crate) fn program_field_focused(ctx: &egui::Context) -> bool {
     PROGRAM_FIELDS.iter().any(|w| crate::text_field::focused(ctx, w))
 }
 
+/// `event` is an assistive technology's request to a field naming a program Edit In starts
+/// ([`program_field`]): it sets that field's value without giving it the focus first.
+pub(crate) fn program_field_targeted(event: &egui::Event) -> bool {
+    let egui::Event::AccessKitActionRequest(request) = event else { return false };
+    PROGRAM_FIELDS.iter().any(|w| {
+        let id = crate::text_field::id(w);
+        [id, crate::text_field::text_id(id)].iter().any(|id| id.accesskit_id() == request.target_node)
+    })
+}
+
 /// The live General Library/launch section. Host UI state still owns the launch preference.
 fn library_launch_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     heading(ui, t, "Library");

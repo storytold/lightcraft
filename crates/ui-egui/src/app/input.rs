@@ -223,22 +223,23 @@ impl LightcraftApp {
         // such a batch: it waits for the next one. A batch that only moves the pointer, scrolls or
         // zooms, with no modifier of the client's held, edits nothing and goes ahead. An assistive
         // technology's request (set the value, replace the selection) is the user's too: clients
-        // cannot send those.
+        // cannot send those. One naming such a field sets it without its focus.
         let edits = self.synthetic_mods != egui::Modifiers::NONE
             || !self.synthetic[..n].iter().all(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseWheel { .. } | egui::Event::Zoom(_)));
         let user_edits_a_program = || {
-            crate::dialogs::settings::program_field_focused(ctx)
-                && raw.events.iter().any(|e| {
-                    matches!(
-                        e,
-                        egui::Event::Text(_)
-                            | egui::Event::Paste(_)
-                            | egui::Event::Cut
-                            | egui::Event::Ime(_)
-                            | egui::Event::AccessKitActionRequest(_)
-                            | egui::Event::Key { pressed: true, .. }
-                    )
-                })
+            raw.events.iter().any(crate::dialogs::settings::program_field_targeted)
+                || crate::dialogs::settings::program_field_focused(ctx)
+                    && raw.events.iter().any(|e| {
+                        matches!(
+                            e,
+                            egui::Event::Text(_)
+                                | egui::Event::Paste(_)
+                                | egui::Event::Cut
+                                | egui::Event::Ime(_)
+                                | egui::Event::AccessKitActionRequest(_)
+                                | egui::Event::Key { pressed: true, .. }
+                        )
+                    })
         };
         if edits && user_edits_a_program() {
             ctx.request_repaint();
