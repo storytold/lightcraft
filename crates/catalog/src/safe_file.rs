@@ -27,6 +27,9 @@
 //! - [`same_file`] tells whether two paths name the same file on disk (device + inode on Unix,
 //!   volume serial number + file index on Windows,
 //!   resolved paths elsewhere), for "is this target an original?" checks.
+//! - [`open_regular`] / [`open_or_create_regular`] open a library file in place (to read, append
+//!   or cut it), never through a link planted at its name, nor a FIFO or a device (issue #2552).
+//!   The replacing writes above are safe already: a rename replaces a link, it doesn't follow it.
 
 use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
@@ -37,8 +40,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// The whole of the regular file at `path`, at most `max` bytes: a link to a device, a FIFO or a
 /// file that grows while it is read is refused, never read to EOF.
 pub fn read_regular(path: impl AsRef<Path>, max: u64) -> io::Result<Vec<u8>> {
+    read_capped(File::open(path)?, max)
+}
+
+/// The whole of the opened file `file`, at most `max` bytes, refused unless it is a regular file,
+/// as [`read_regular`] reads it.
+pub fn read_capped(file: File, max: u64) -> io::Result<Vec<u8>> {
     use std::io::Read;
-    let file = File::open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
@@ -358,6 +366,112 @@ fn compare_files(a: &Path, b: &Path, strict: bool) -> io::Result<bool> {
     }
 }
 
+/// Open the regular file `path` in place with `opts`, never through a link at that name: a library
+/// folder may come from a share, a sync or an archive, and a link planted there would have a write
+/// land in, or a read take, a file elsewhere (issue #2552). A link, a FIFO (whose plain open would wait),
+/// a device or a folder at the name is refused with a message saying what to do; nothing there is
+/// `None`. `opts` must not create or truncate: [`open_or_create_regular`] makes a missing file. "Link" means
+/// a symbolic link (on Windows, a symbolic link or a junction): a hard link is a regular file and is opened
+/// like one. On Windows other reparse points, such as cloud-file placeholders, count as regular files and are
+/// opened as the reparse point itself; that is a known follow-up.
+///
+/// On Unix the opened file is checked to be the one looked at (same device and inode) before
+/// anything is read or written through it, so a link swapped in meanwhile is refused too.
+pub fn open_regular(path: &Path, opts: &OpenOptions) -> io::Result<Option<File>> {
+    let not_regular = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} is a link or not a regular file; LightCraft won't read or write a library file through one. Remove it or put the real file there.",
+                path.display()
+            ),
+        )
+    };
+    // looked at first, so that a FIFO (whose plain open would wait) or a device is never opened
+    let before = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !before.file_type().is_file() {
+        return Err(not_regular());
+    }
+    // the open itself never follows a link put there since (review of #2637): it fails on Unix, and on
+    // Windows it opens the link, which the check of the handle below refuses
+    let f = match no_follow(opts).open(path) {
+        Ok(f) => f,
+        // removed since it was looked at
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if refused_by_the_open(&e) => return Err(not_regular()),
+        Err(e) => return Err(e),
+    };
+    // what was opened, by its handle: a regular file, nothing else, before anything is read or written through it
+    let after = f.metadata()?;
+    if !after.file_type().is_file() {
+        return Err(not_regular());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (after.dev(), after.ino()) != (before.dev(), before.ino()) {
+            return Err(io::Error::other(format!("{} changed while it was being opened; try again", path.display())));
+        }
+    }
+    Ok(Some(f))
+}
+
+/// `opts` with the system's own no-follow open: `O_NOFOLLOW` on Unix (an open of a link fails with `ELOOP`), with
+/// `O_NONBLOCK` so that a FIFO put there since the look never makes the open wait (a regular file ignores it; a FIFO
+/// opened to write with no reader fails with `ENXIO`), and on Windows `FILE_FLAG_OPEN_REPARSE_POINT` (the link
+/// itself is opened, not what it points to; its handle is no regular file). `opts` itself is left as it is.
+fn no_follow(opts: &OpenOptions) -> OpenOptions {
+    let o = opts.clone();
+    #[cfg(unix)]
+    let o = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut o = o;
+        o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        o
+    };
+    #[cfg(windows)]
+    let o = {
+        use std::os::windows::fs::OpenOptionsExt;
+        /// winbase.h's `FILE_FLAG_OPEN_REPARSE_POINT`.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let mut o = o;
+        o.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        o
+    };
+    o
+}
+
+/// The open failed because a link is at the name (`O_NOFOLLOW`'s `ELOOP` on Unix) or a FIFO no one reads
+/// (`O_NONBLOCK`'s `ENXIO`).
+fn refused_by_the_open(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    return matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENXIO));
+    #[cfg(not(unix))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+/// [`open_regular`], or, when nothing is at `path`, a new file made exclusively (`create_new`),
+/// which neither follows a link planted there meanwhile nor creates its target. `true` when this
+/// call made the file.
+pub fn open_or_create_regular(path: &Path, opts: &OpenOptions) -> io::Result<(File, bool)> {
+    if let Some(f) = open_regular(path, opts)? {
+        return Ok((f, false));
+    }
+    match no_follow(opts).create_new(true).open(path) {
+        Ok(f) => Ok((f, true)),
+        // made by another program since: opened by the same rules
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => open_regular(path, opts)?.map(|f| (f, false)).ok_or(e),
+        Err(e) => Err(e),
+    }
+}
+
 /// Whether `a` and `b` are one file by their identity on disk alone: the device and inode, or on
 /// Windows the volume serial number and file index. Unlike [`same_file`], whose Windows fallback
 /// compares resolved paths in lower case, two files a folder that tells letter case apart holds
@@ -399,6 +513,19 @@ fn same_file_id(a: (u64, u64), b: (u64, u64), strict: bool) -> io::Result<bool> 
         return Err(io::Error::other("file identity is unavailable"));
     }
     Ok(a.1 != 0 && b.1 != 0 && a == b)
+}
+
+/// A file link at `link` to `target`, for the tests of links planted in a library folder.
+#[cfg(all(test, unix))]
+pub(crate) fn plant_link(target: &Path, link: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+/// A file link at `link` to `target`, for the tests of links planted in a library folder. It needs the
+/// symbolic-link privilege or developer mode; without them the test skips.
+#[cfg(all(test, windows))]
+pub(crate) fn plant_link(target: &Path, link: &Path) -> io::Result<()> {
+    std::os::windows::fs::symlink_file(target, link)
 }
 
 #[cfg(test)]
@@ -532,6 +659,63 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// Review of #2637: the open itself is the system's no-follow open, so a link put at the name after it was looked
+    /// at never gives a handle to the file it points to. On Unix the open fails (`O_NOFOLLOW`); on Windows it opens
+    /// the link itself (`FILE_FLAG_OPEN_REPARSE_POINT`), and that handle is no regular file.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn the_open_itself_does_not_follow_a_link() {
+        let d = temp("no-follow");
+        let target = d.join("target.txt");
+        fs::write(&target, b"x").unwrap();
+        let link = d.join("link.txt");
+        if let Err(e) = super::plant_link(&target, &link) {
+            lightcraft_testkit::skip!(System, "can't make a file link here: {e}");
+            let _ = fs::remove_dir_all(&d);
+            return;
+        }
+        let opened = super::no_follow(fs::OpenOptions::new().read(true)).open(&link);
+        #[cfg(unix)]
+        {
+            let e = opened.unwrap_err();
+            assert!(super::refused_by_the_open(&e), "{e}");
+        }
+        #[cfg(windows)]
+        {
+            let f = opened.unwrap();
+            assert!(!f.metadata().unwrap().file_type().is_file(), "the open went through the link to its target");
+        }
+        assert!(super::no_follow(fs::OpenOptions::new().read(true)).open(&target).is_ok(), "a regular file opens");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Review of #2637: a FIFO put at the name after the look never makes the open wait for a writer or a reader. The
+    /// open to read returns a handle that isn't a regular file, which `open_regular` then refuses, and the open to write
+    /// fails as refused. Without `O_NONBLOCK` both opens would wait for the other end forever.
+    #[cfg(unix)]
+    #[test]
+    fn the_open_itself_never_waits_on_a_fifo() {
+        let d = temp("no-wait");
+        let fifo = d.join("fifo.log");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let read = super::no_follow(fs::OpenOptions::new().read(true)).open(&path).map(|f| f.metadata().unwrap().file_type().is_file());
+            let append = super::no_follow(fs::OpenOptions::new().append(true)).open(&path).map(drop);
+            let _ = tx.send((read, append));
+        });
+        let Ok((read, append)) = rx.recv_timeout(std::time::Duration::from_secs(10)) else {
+            // both ends opened here, so that the waiting open returns and the thread ends
+            let _ends = fs::OpenOptions::new().read(true).write(true).open(&fifo);
+            panic!("the open waited on a FIFO");
+        };
+        assert!(!read.unwrap(), "a FIFO opened to read is no regular file");
+        let e = append.unwrap_err();
+        assert!(super::refused_by_the_open(&e), "{e}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn same_file_sees_a_hard_link_under_another_name() {
         let d = temp("same-link");
@@ -568,6 +752,41 @@ mod tests {
         assert!(same_file(&p, &d.join("sub/../x.jpg")));
         assert!(!same_file(&p, &d.join("y.jpg")));
         assert!(!same_file(&p, &d.join("missing.jpg")));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Issue #2552: only a regular file is opened in place. A link (even to a regular file), a
+    /// folder, a FIFO or a device at the name is refused without being opened, and a missing file
+    /// is `None` until `open_or_create_regular` makes it. The FIFO and the device are Unix-only.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn only_regular_files_are_opened_in_place() {
+        let d = temp("regular");
+        let p = d.join("catalog.log");
+        assert!(open_regular(&p, OpenOptions::new().read(true)).unwrap().is_none());
+        assert!(open_or_create_regular(&p, OpenOptions::new().append(true)).unwrap().1, "a missing file is made");
+        assert!(!open_or_create_regular(&p, OpenOptions::new().append(true)).unwrap().1, "an existing one is opened");
+        assert!(open_regular(&p, OpenOptions::new().read(true)).unwrap().is_some());
+        if let Err(e) = super::plant_link(&p, &d.join("link.log")) {
+            lightcraft_testkit::skip!(System, "can't make a file link here: {e}");
+            let _ = fs::remove_dir_all(&d);
+            return;
+        }
+        fs::create_dir_all(d.join("folder.log")).unwrap();
+        // the FIFO and the device are Unix-only
+        #[cfg(unix)]
+        let unix_only = {
+            let fifo = d.join("fifo.log");
+            assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+            [fifo, PathBuf::from("/dev/null")]
+        };
+        #[cfg(not(unix))]
+        let unix_only: [PathBuf; 0] = [];
+        for refused in [d.join("link.log"), d.join("folder.log")].into_iter().chain(unix_only) {
+            let e = open_regular(&refused, OpenOptions::new().read(true)).unwrap_err();
+            assert!(e.to_string().contains("is a link or not a regular file"), "{}: {e}", refused.display());
+            assert!(open_or_create_regular(&refused, OpenOptions::new().append(true)).is_err(), "{}", refused.display());
+        }
         let _ = fs::remove_dir_all(&d);
     }
 
