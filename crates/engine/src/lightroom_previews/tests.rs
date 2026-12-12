@@ -309,7 +309,12 @@ fn a_library_that_imported_the_catalog_gets_its_previews_later() {
 
     let mut settings = (*s.catalog.photo(id).unwrap().develop).clone();
     settings.light.exposure += 0.75;
-    let op = lightcraft_catalog::Op::SetDevelop { id, settings: Arc::new(settings), label: "Personal edit".into(), edited: Some("2999-01-01T00:00:00".into()) };
+    let op = lightcraft_catalog::Op::SetDevelop {
+        id,
+        settings: Arc::new(settings),
+        label: "Personal edit".into(),
+        edited: Some("2999-01-01T00:00:00".into()),
+    };
     s.catalog.apply(op).unwrap();
     let (seed, report) = later(&mut s);
     assert_eq!((report["previews"].as_u64(), report["edited"].as_u64()), (Some(0), Some(1)), "{report}");
@@ -333,7 +338,11 @@ fn a_library_that_names_the_folder_through_a_link_gets_the_previews() {
     std::os::unix::fs::symlink(&*dir, &alias).unwrap();
     let mut tables = photo_tables((alias.to_str().unwrap(), ""));
     use crate::lightroom_sqlite::Value::{Integer, Null, Text};
-    tables.push(("Adobe_imageDevelopSettings", "id_local INTEGER PRIMARY KEY, image, text", vec![Null, Integer(1), Text("s = { Exposure2012 = 0.5 }".into())]));
+    tables.push((
+        "Adobe_imageDevelopSettings",
+        "id_local INTEGER PRIMARY KEY, image, text",
+        vec![Null, Integer(1), Text("s = { Exposure2012 = 0.5 }".into())],
+    ));
     std::fs::write(&source, native_catalog(&tables)).unwrap();
     let (seed, report) = find(&source, |_| true, &AtomicBool::new(false)).unwrap().plan(&mut s).unwrap();
     assert_eq!(report["previews"].as_u64(), Some(1), "{report}");
