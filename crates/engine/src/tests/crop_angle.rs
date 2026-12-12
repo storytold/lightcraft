@@ -262,21 +262,22 @@ fn an_undersized_from_is_not_used() {
     s.execute("crop.straighten", &json!({"angle": 5.0, "from": {"rect": [r.x0, r.y0, r.x1, r.y1], "angle": 5.0}})).unwrap();
 }
 
-/// A crop at or just above the smallest the tool can draw is not fitted below it by a turn: a strip
-/// along the photo's top edge cannot stay inside the turned photo without shrinking to a sliver, so
-/// the turn is refused, with or without `from`, and the crop is left as it was (PR #1876 review).
+/// A crop at or just above the smallest the tool can draw is not fitted below it by a turn: a
+/// full-height strip down the photo's left edge cannot stay inside the photo turned by 45° without
+/// shrinking to a sliver, so the turn is refused, with or without `from`, and the crop is left as it
+/// was. A small turn of the same strip still fits, and is made (PR #1876 review).
 #[test]
 fn a_turn_does_not_fit_a_crop_below_the_smallest_crop() {
     let mut s = Session::with_demo();
     let (w, h) = dims(&s);
     let min = lightcraft_geom::MIN_CROP_FRACTION * w.min(h);
-    let thin = 1.01 * min / h;
-    s.execute("crop.set", &json!({"rect": [0.0, 0.0, 1.0, thin]})).unwrap();
+    let thin = 1.01 * min / w;
+    s.execute("crop.set", &json!({"rect": [0.0, 0.0, thin, 1.0]})).unwrap();
     let before = geometry(&s);
-    assert!(before.rect.height() * h >= min, "the strip is a crop the tool can draw: {before:?}");
+    assert!(before.rect.width() * w >= min, "the strip is a crop the tool can draw: {before:?}");
     let r = before.rect;
     for from in [None, Some(json!({"rect": [r.x0, r.y0, r.x1, r.y1], "angle": 0.0}))] {
-        let mut p = json!({"angle": 10.0});
+        let mut p = json!({"angle": 45.0});
         if let Some(f) = from.clone() {
             p["from"] = f;
         }
@@ -284,6 +285,10 @@ fn a_turn_does_not_fit_a_crop_below_the_smallest_crop() {
         assert!(err.to_string().contains("smallest crop"), "{from:?}: {err}");
         assert!(close(geometry(&s), before), "{from:?}: a refused turn changes nothing, got {:?}", geometry(&s));
     }
+    // a small turn of the same strip fits above the smallest crop, and is not refused
+    s.execute("crop.straighten", &json!({"angle": 10.0})).unwrap();
+    let turned = geometry(&s);
+    assert!(turned.rect.width() * w >= min && turned.rect.height() * h >= min, "{turned:?}");
 }
 
 #[test]
