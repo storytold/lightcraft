@@ -214,19 +214,36 @@ impl Caches {
             }
         }
     }
-    /// The people named on faces among the photos the filter lets through (its own `person` aside),
-    /// with photo counts.
-    pub fn people(
-        &mut self,
-        cat: &lightcraft_catalog::Catalog,
-        filter: &lightcraft_catalog::Filter,
-    ) -> std::sync::Arc<Vec<lightcraft_catalog::Person>> {
-        let key = lightcraft_catalog::Filter { person: None, ..filter.clone() };
-        match &self.people {
-            Some((r, f, t)) if *r == cat.revision && *f == key => t.clone(),
+    /// What the People view lists people and unnamed faces from, as a cache key: the source, the folder it shows, the
+    /// filter bar (its person aside) and, when an "in the last…" rule is among them, the session clock's minute. Whether
+    /// such a rule is there is worked out again only when the rest of the key or the library changes.
+    pub(crate) fn people_scope(&mut self, s: &lightcraft_engine::Session) -> String {
+        let filter = lightcraft_catalog::Filter { person: None, ..s.filter.clone() };
+        let base = format!("{:?}|{:?}|{:?}|{filter:?}", s.source, s.browse, s.library_folder);
+        let clocked = match &self.people_clocked {
+            Some((r, b, c)) if *r == s.catalog.revision && *b == base => *c,
             _ => {
-                let t = std::sync::Arc::new(cat.people_in(&key));
-                self.people = Some((cat.revision, key, t.clone()));
+                let c = s.people_depends_on_clock();
+                self.people_clocked = Some((s.catalog.revision, base.clone(), c));
+                c
+            }
+        };
+        if !clocked {
+            return base;
+        }
+        let now = (s.clock)();
+        format!("{base}|{}", now.get(..16).unwrap_or(&now))
+    }
+    /// The people named on faces among the photos the view shows (its source and filter bar, the
+    /// filter's own `person` aside: [`lightcraft_engine::Session::people_filter`]), with photo counts.
+    pub fn people(&mut self, s: &lightcraft_engine::Session) -> std::sync::Arc<Vec<lightcraft_catalog::Person>> {
+        let key = self.people_scope(s);
+        match &self.people {
+            Some((r, k, t)) if *r == s.catalog.revision && *k == key => t.clone(),
+            _ => {
+                // (asked only when something changed: Recently Added looks through the library for its start)
+                let t = std::sync::Arc::new(s.people_in_view());
+                self.people = Some((s.catalog.revision, key, t.clone()));
                 t
             }
         }

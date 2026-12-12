@@ -673,7 +673,10 @@ pub struct Caches {
     /// The Keyword List's rows, by its keywords in order, the filter and the open levels.
     keyword_rows: Option<(std::sync::Arc<panels::keyword_list::Flat>, u64, std::sync::Arc<Vec<panels::keyword_list::Shown>>)>,
     folder_tree: Option<(u64, std::sync::Arc<Vec<lightcraft_catalog::FolderNode>>)>,
-    people: Option<(u64, lightcraft_catalog::Filter, std::sync::Arc<Vec<lightcraft_catalog::Person>>)>,
+    /// The People view's cards, by library revision and what the view shows ([`Caches::people_scope`]).
+    people: Option<(u64, String, std::sync::Arc<Vec<lightcraft_catalog::Person>>)>,
+    /// Whether the People view's photos change with the clock, by library revision and scope ([`Caches::people_scope`]).
+    people_clocked: Option<(u64, String, bool)>,
     suggestions: Option<(u64, std::sync::Arc<Vec<String>>)>,
     /// What the Add keyword box offers for the text typed in it, by library revision, the
     /// selection's keywords and that text.
@@ -725,8 +728,9 @@ pub struct Caches {
     pub face_hints: Option<(u64, u64, u64, std::sync::Arc<panels::faces::Hints>)>,
     /// The open person page: (name, catalog revision, faces indexed, when it was asked for, the page).
     pub person_page: Option<(String, u64, u64, f64, std::sync::Arc<panels::person::PersonPage>)>,
-    /// The unnamed faces: (catalog revision, faces indexed, when it was asked for, the list).
-    pub unnamed: Option<(u64, u64, f64, std::sync::Arc<panels::unnamed::Unnamed>)>,
+    /// The unnamed faces: (catalog revision, what the view shows ([`Caches::people_scope`]), faces indexed, when it was
+    /// asked for, the list).
+    pub unnamed: Option<(u64, String, u64, f64, std::sync::Arc<panels::unnamed::Unnamed>)>,
     /// The most photos the face scan has had left at once since it last finished (the progress bar's whole).
     pub faces_peak: u64,
     person_names: Option<(u64, std::sync::Arc<Vec<String>>)>,

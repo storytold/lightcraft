@@ -572,6 +572,83 @@ fn unnamed_faces_come_with_look_alikes_together_and_the_name_the_named_ones_sugg
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// `scope: "view"` lists the unnamed faces of the photos the view shows (here an album, the person filter aside), as
+/// the People view does (#2516); without it every unnamed face in the library. Recently Deleted shows photos out of
+/// the library, so there it is the library's faces. An unknown scope is an error.
+#[test]
+fn unnamed_faces_can_be_those_of_the_photos_the_view_shows() {
+    let mut s = Session::with_demo();
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, None)]);
+    set_regions(&mut s, b, vec![region(0.1, None), region(0.4, None), region(0.7, Some("Ann"))]);
+    let album = s.execute("album.create", &json!({"name": "Shoot"})).unwrap()["id"].clone();
+    s.execute("album.addPhotos", &json!({"id": album, "ids": [a.0]})).unwrap();
+    s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+    s.execute("library.filter", &json!({"person": "Ann"})).unwrap();
+    let unnamed = |s: &mut Session, p: Value| {
+        let r = s.execute("faces.unnamed", &p).unwrap();
+        let faces: Vec<u64> = r["faces"].as_array().unwrap().iter().map(|f| f["photo"].as_u64().unwrap()).collect();
+        (r["total"].as_u64().unwrap(), faces)
+    };
+    assert_eq!(unnamed(&mut s, json!({"scope": "view"})), (1, vec![a.0]), "the album's unnamed face");
+    assert_eq!(unnamed(&mut s, json!({})).0, 3, "every unnamed face in the library");
+    assert_eq!(unnamed(&mut s, json!({"scope": null})).0, 3);
+    s.execute("library.source", &json!({"kind": "recentlyDeleted"})).unwrap();
+    assert_eq!(unnamed(&mut s, json!({"scope": "view"})).0, 3, "Recently Deleted: the library's faces");
+    for odd in [json!({"scope": "nope"}), json!({"scope": "visible"}), json!({"scope": 5})] {
+        assert!(s.execute("faces.unnamed", &odd).is_err(), "{odd}");
+    }
+}
+
+/// The People view's photos follow the session clock when they are chosen by "the last N days" (the filter bar, a smart
+/// album shown, or one inside it), as the grid's do: once a photo falls out of that span its unnamed faces leave the
+/// scoped list and its people the cards, even when the clock "in the last…" rules read was last set earlier on this
+/// thread. Cards or unnamed faces asked first, each binds the clock itself.
+#[test]
+fn the_people_view_follows_the_clock_of_an_in_the_last_rule() {
+    let recent = json!({"ruleSet": {"rules": [{"field": "captureDate", "op": "inLast", "value": 1}]}});
+    for by in ["filter", "album", "nested"] {
+        for cards_first in [false, true] {
+            let mut s = Session::with_demo();
+            let (a, _) = two_photos(&s);
+            set_regions(&mut s, a, vec![region(0.1, None), region(0.4, Some("Ann"))]);
+            let captured = s.catalog.photo(a).unwrap().captured.clone().unwrap();
+            let at = |hours: i64| lightcraft_catalog::dates::shift_iso(&captured, hours * 3600).unwrap();
+            let now = std::sync::Arc::new(std::sync::Mutex::new(at(23)));
+            let clock = now.clone();
+            s.clock = Box::new(move || clock.lock().unwrap().clone());
+            assert!(!s.people_depends_on_clock(), "no rule asks about the clock");
+            if by == "filter" {
+                s.execute("library.filter", &recent).unwrap();
+            } else {
+                let mut album = s.execute("album.createSmart", &json!({"name": "Recent", "rules": recent})).unwrap()["id"].clone();
+                if by == "nested" {
+                    let rules = json!({"ruleSet": {"rules": [{"field": "album", "op": "is", "value": album}]}});
+                    album = s.execute("album.createSmart", &json!({"name": "In Recent", "rules": rules})).unwrap()["id"].clone();
+                }
+                s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+            }
+            assert!(s.people_depends_on_clock(), "{by}: the People view's photos change with the clock");
+            let unnamed = |s: &mut Session| s.execute("faces.unnamed", &json!({"scope": "view"})).unwrap()["total"].as_u64().unwrap();
+            let names = |s: &Session| s.people_in_view().into_iter().map(|p| p.name).collect::<Vec<_>>();
+            // within the day: the photo is shown, and its faces are the People view's
+            assert!(s.visible_cloned().contains(&a), "{by}");
+            assert_eq!(unnamed(&mut s), 1, "{by}");
+            assert_eq!(names(&s), ["Ann"], "{by}");
+            // a day and more later, with nothing asked since the clock those rules read was last set
+            *now.lock().unwrap() = at(25);
+            if cards_first {
+                assert!(names(&s).is_empty(), "{by}: the person on the photo left with it");
+                assert_eq!(unnamed(&mut s), 0, "{by}: and so did its unnamed face");
+            } else {
+                assert_eq!(unnamed(&mut s), 0, "{by}: the photo's unnamed face left with it");
+                assert!(names(&s).is_empty(), "{by}: and so did the person on it");
+            }
+            assert!(!s.visible_cloned().contains(&a), "{by}: as it left the grid");
+        }
+    }
+}
+
 #[test]
 fn every_scanned_face_is_shown_by_the_same_kind_of_box() {
     let d = temp("view");
