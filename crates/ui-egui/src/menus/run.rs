@@ -850,8 +850,41 @@ fn ui_commands_3(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
 }
 
 /// Part 4 of 12 of the UI commands; `None` means the id is not one of this part's.
-fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Value) -> Option<Result<Value, String>> {
+fn ui_commands_4(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    // (only the other computers' panel and window use it, and the browser build has neither)
+    #[cfg(target_arch = "wasm32")]
+    let _ = ctx;
     let r: Result<Value, String> = match id {
+        #[cfg(not(target_arch = "wasm32"))]
+        "panel.computers" => {
+            egui::Popup::toggle_id(ctx, crate::panels::computers::popover_id());
+            Ok(Value::Null)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        "dialog.pairComputer" => {
+            // what came before this window isn't its own: finished pairings and earlier failures
+            let info = app.session.execute("peer.info", &json!({})).map_err(|e| e.to_string());
+            let info = match info {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let after = info["pairing"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|p| !p["outcome"].is_null())
+                .filter_map(|p| p["id"].as_u64())
+                .max()
+                .unwrap_or(0);
+            let errors = info["pairErrorCount"].as_u64().unwrap_or(0);
+            if let Err(e) = app.session.execute("peer.visible", &json!({"on": true})) {
+                return Some(Err(e.to_string()));
+            }
+            ctx.data_mut(|d| d.remove::<String>(egui::Id::unique("computers-connecting")));
+            egui::Popup::close_id(ctx, crate::panels::computers::popover_id());
+            app.ui.dialog = Some(Dialog::PairComputer { after, errors });
+            Ok(Value::Null)
+        }
         "app.settings" => {
             let tab = p.get("tab").and_then(Value::as_str).unwrap_or("general");
             if !crate::panels::settings::TABS.iter().any(|(id, _)| *id == tab) {
@@ -1859,6 +1892,8 @@ fn ui_commands_11(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
         "file.importPresets" => file_import_presets_command(app, ctx, id, p),
         "file.importKeywords" => file_import_keywords_command(app, ctx, id, p),
         "file.exportKeywords" => file_export_keywords_command(app, ctx, id, p),
+        "file.exportChanges" => file_export_changes_command(app, ctx, id, p),
+        "file.importChanges" => file_import_changes_command(app, ctx, id, p),
         "dialog.saveMaskEffect" => {
             if app.session.active_mask.is_none() {
                 return Some(Err("select a mask first".into()));
@@ -2590,6 +2625,95 @@ fn file_export_keywords_command(app: &mut LightcraftApp, ctx: &egui::Context, id
             ));
         }
         app.toast(ctx, msg);
+    }
+    r
+}
+
+/// The `file.exportChanges` command: what changed in this library, written to a file for a copy of it
+/// elsewhere (`library.exportChanges`).
+fn file_export_changes_command(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Value) -> Result<Value, String> {
+    let path = match p.get("path").and_then(Value::as_str) {
+        Some(x) => x.to_string(),
+        None => {
+            let name = "Library changes.lcchanges";
+            let req = PickRequest::save(crate::i18n::tr("Export Changes"), crate::i18n::tr("LightCraft Changes"), &["lcchanges"], name);
+            match crate::pick::ask(app, id, p, "path", req, |_| None) {
+                Picked::Now(v) => match v.into_iter().next() {
+                    Some(x) => x,
+                    None => return Ok(Value::Null),
+                },
+                Picked::Later => return Ok(Value::Null),
+                Picked::Unavailable => return Err("no file dialog on this platform".into()),
+            }
+        }
+    };
+    let mut params = json!({"path": path});
+    if let Some(to) = p.get("for").filter(|v| !v.is_null()) {
+        params["for"] = to.clone();
+    }
+    let r = app.session.execute("library.exportChanges", &params).map_err(|e| e.to_string());
+    match &r {
+        Ok(v) => {
+            let (photos, albums) = (v["photos"].as_u64().unwrap_or(0), v["albums"].as_u64().unwrap_or(0));
+            let mut msg = crate::i18n::tr_format!("Wrote the changes of {photos} photos and {albums} albums", photos = photos, albums = albums);
+            let left: Vec<&str> = v["leftOut"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            if !left.is_empty() {
+                msg.push_str(&crate::i18n::tr_format!(
+                    " — not in the file: {names}",
+                    names = left.iter().take(3).copied().collect::<Vec<_>>().join(" · ")
+                ));
+            }
+            app.toast(ctx, msg);
+        }
+        Err(e) => app.toast(ctx, e.clone()),
+    }
+    r
+}
+
+/// The `file.importChanges` command: a changes file from a copy of this library read into it, as one
+/// undo step (`library.importChanges`); the toast says what it did, and what it couldn't.
+fn file_import_changes_command(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Value) -> Result<Value, String> {
+    let path = match p.get("path").and_then(Value::as_str) {
+        Some(x) => x.to_string(),
+        None => {
+            let req = PickRequest::file(crate::i18n::tr("Import Changes"), crate::i18n::tr("LightCraft Changes"), &["lcchanges"]);
+            match crate::pick::ask(app, id, p, "path", req, |_| None) {
+                Picked::Now(v) => match v.into_iter().next() {
+                    Some(x) => x,
+                    None => return Ok(Value::Null),
+                },
+                Picked::Later => return Ok(Value::Null),
+                Picked::Unavailable => return Err("no file dialog on this platform".into()),
+            }
+        }
+    };
+    let r = app.session.execute("library.importChanges", &json!({"path": path})).map_err(|e| e.to_string());
+    match &r {
+        Ok(v) => {
+            let n = |k: &str| v[k].as_u64().unwrap_or(0);
+            let from = v["from"].as_str().unwrap_or_default();
+            let mut msg = crate::i18n::tr_format!(
+                "Changes from {from}: {created} added, {updated} updated, {removed} removed",
+                from = from,
+                created = n("created"),
+                updated = n("updated"),
+                removed = n("removed")
+            );
+            if n("keptInHistory") > 0 {
+                msg.push_str(&crate::i18n::tr_format!(" — {n} photos' own edits are a step back in their History", n = n("keptInHistory")));
+            }
+            if n("failed") > 0 {
+                msg.push_str(&crate::i18n::tr_format!(" — {n} could not be applied: import the file again later", n = n("failed")));
+            }
+            if v["behind"].as_bool() == Some(true) {
+                msg.push_str(&crate::i18n::tr_format!(
+                    " — the file was written for another library: export one from {from} for this library",
+                    from = from
+                ));
+            }
+            app.toast(ctx, msg);
+        }
+        Err(e) => app.toast(ctx, e.clone()),
     }
     r
 }

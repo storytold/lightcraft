@@ -37,6 +37,14 @@ pub struct NameEdit {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Dialog {
+    /// Pair a Computer (the top bar's two-screens panel, `dialog.pairComputer`): step by step. Pairings and
+    /// failures numbered up to `after` / `errors` came before the window opened, and aren't its own.
+    PairComputer {
+        #[serde(default)]
+        after: u64,
+        #[serde(default)]
+        errors: u64,
+    },
     /// A Lightroom import result stays readable after its activity row disappears.
     LightroomResult {
         summary: String,

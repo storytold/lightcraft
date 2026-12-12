@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc edeb45b5b79b8510eb8b4d4063b2f459cbebc5f8f641497d3a0518df3993b204 # shrinks to acts = [Album(0, 2, true), Remove(1, 2), Album(1, 3, true)]
+cc df73f34b78a16337dd242d6c6cb3176aa905b608510b510b39e8b404d7be7c21 # shrinks to acts = [Share(2, 1, true), Meet(0, 2), Move(0, 5, false)]
+cc f16db7df54fddf2ebdfc09ec0840a306eef606e2ebd900391f37d902783c6b19 # shrinks to acts = [Share(2, 1, true), Meet(0, 2), Share(2, 1, false), Meet(2, 1)]
+cc 5173f39ecd88a2af9ed72fc85b4a42929715e354d1b42abb1045456f70a21da9 # shrinks to acts = [Share(0, 1, true), Move(1, 2, true), Share(1, 2, true), Meet(2, 0), Meet(1, 2), Share(2, 6, true)]
+cc 4ebdc7745a6155da9e484f0d76bad4494fbfca05fd086c7aeebeeae749ed21ca # shrinks to acts = [Share(0, 1, true), Meet(0, 2), Member(2, 5, 4, false), Meet(1, 2)]

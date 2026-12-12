@@ -65,6 +65,7 @@ pub const TABS: &[(&str, &str)] = &[
     ("denoise", "AI Denoise"),
     ("aidefringe", "AI Defringe"),
     ("agents", "AI Agents"),
+    ("computers", "Other Computers"),
 ];
 
 /// Preview cache sizes offered (MB; 0 = automatic: room for every photo of the library).
@@ -86,6 +87,10 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &str) {
         "denoise" => crate::panels::denoise::settings_tab(app, ui, &t),
         "aidefringe" => crate::panels::aidefringe::settings_tab(app, ui, &t),
         "agents" => agents_tab(app, ui, &t),
+        #[cfg(not(target_arch = "wasm32"))]
+        "computers" => crate::panels::computers::settings_tab(app, ui, &t),
+        #[cfg(target_arch = "wasm32")]
+        "computers" => hint(ui, &t, "Syncing with other computers needs the desktop app."),
         _ => general_tab(app, ui, &t),
     }
 }

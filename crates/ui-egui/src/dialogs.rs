@@ -270,6 +270,7 @@ fn dialog_width(dlg: &Dialog) -> f32 {
         Dialog::WhatsNew => 560.0,
         Dialog::LensDatabase { .. } => 440.0,
         Dialog::ManageEffects { .. } => 560.0,
+        Dialog::PairComputer { .. } => 460.0,
         // Keep Export wide for the sliders, watermark preview and folder path even with compact dropdowns.
         Dialog::Export { .. } => 599.2,
         _ => 380.0,
@@ -891,6 +892,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::About => "About LightCraft",
         Dialog::Shortcuts => "Keyboard Shortcuts",
         Dialog::ViewOptions => "View Options",
+        Dialog::PairComputer { .. } => "Pair a Computer",
     }
     .to_string()
 }
@@ -1021,6 +1023,7 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         | Dialog::ManageEffects { .. }
         | Dialog::ViewOptions
         | Dialog::MergeResult { .. }
+        | Dialog::PairComputer { .. }
         | Dialog::LightroomResult { .. }
         | Dialog::DenoiseModel { .. }
         | Dialog::FaceModel { .. } => "Close",
@@ -2371,6 +2374,10 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
         Dialog::About => {}
         Dialog::Shortcuts => crate::panels::keymap::body(app, ui, t),
         Dialog::ViewOptions => crate::panels::settings::view_options(app, ui, t),
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::PairComputer { after, errors } => crate::panels::computers::pair_dialog(app, ui, t, after, errors, close),
+        #[cfg(target_arch = "wasm32")]
+        Dialog::PairComputer { .. } => crate::panels::settings::hint(ui, t, "Syncing with other computers needs the desktop app."),
         Dialog::Print => *close |= crate::print_view::body(app, ui, t),
     }
 }

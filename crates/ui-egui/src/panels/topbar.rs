@@ -222,8 +222,27 @@ fn right_icons(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, full: Rec
         Some(sc) => format!("{} ({})", crate::i18n::tr("Import Photos…"), crate::menubar::shortcut_text(sc, mac)),
         None => crate::i18n::tr("Import Photos…").to_string(),
     };
+    // network sync: syncing now, a pairing code waiting for its owner, changes not synced yet (the browser
+    // build has none)
+    #[cfg(not(target_arch = "wasm32"))]
+    let (syncing, asking, unsynced) = {
+        let b = app.session.peer_badge();
+        (b.syncing, b.asking, b.unsynced)
+    };
+    #[cfg(target_arch = "wasm32")]
+    let (syncing, asking, unsynced) = (false, false, false);
+    let computers_tip = if asking {
+        "Other Computers — a computer asks to pair: compare the code"
+    } else if syncing {
+        "Other Computers — syncing"
+    } else if unsynced {
+        "Other Computers — changes not synced yet"
+    } else {
+        "Other Computers"
+    };
     for (id, icon, tip, cmd) in [
         ("discord", Icon::Chat, "Join the ArtCraft community on Discord", "app.discord"),
+        ("computers", Icon::Computers, computers_tip, "panel.computers"),
         ("cloud", Icon::Cloud, cloud_tip, ""),
         ("help", Icon::Help, "Keyboard shortcuts", "app.shortcuts"),
         ("share", Icon::Share, "Export", "dialog.export"),
@@ -231,7 +250,7 @@ fn right_icons(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, full: Rec
         ("bell", Icon::Bell, "Activity", "panel.activity"),
     ] {
         let warn = id == "cloud" && unsaved.is_some();
-        if id == "cloud" && !warn {
+        if (id == "cloud" && !warn) || (id == "computers" && cfg!(target_arch = "wasm32")) {
             continue;
         }
         let r = Rect::from_center_size(pos2(x, full.center().y), vec2(28.0, 28.0));
@@ -242,6 +261,43 @@ fn right_icons(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, full: Rec
             ui.painter().circle_filled(c, 6.0, t.reject);
             ui.painter().text(c, Align2::CENTER_CENTER, "!", t.semibold(9.5), t.canvas);
             register(ui, "indicator:unsaved", r);
+        }
+        // (a "!" while a pairing code waits; a moving bar under the icon while a sync runs; a dot under it while
+        // changes wait to be synced: the tooltip and the name say which)
+        if id == "computers" && live {
+            if asking {
+                let c = r.right_top() + vec2(-5.0, 6.0);
+                ui.painter().circle_filled(c, 6.0, t.caution);
+                ui.painter().text(c, Align2::CENTER_CENTER, "!", t.semibold(9.5), t.canvas);
+                register(ui, "indicator:pairing", r);
+            }
+            if syncing {
+                let track = Rect::from_center_size(pos2(r.center().x, r.bottom() + 1.0), vec2(18.0, 3.0));
+                ui.painter().rect_filled(track, 1.5, t.field_border);
+                let phase = (ui.input(|i| i.time) % 1.2 / 1.2) as f32;
+                let x0 = track.left() + (track.width() + 8.0) * phase - 8.0;
+                let moving = Rect::from_min_max(pos2(x0.max(track.left()), track.top()), pos2((x0 + 8.0).min(track.right()), track.bottom()));
+                if moving.width() > 0.0 {
+                    ui.painter().rect_filled(moving, 1.5, t.accent);
+                }
+                ui.ctx().request_repaint();
+                register(ui, "indicator:syncing", r);
+            } else if unsynced {
+                ui.painter().circle_filled(pos2(r.center().x, r.bottom() + 1.0), 2.0, t.accent);
+                register(ui, "indicator:unsynced", r);
+            }
+            // the panel the icon opens, under it
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(resp) = &resp {
+                egui::Popup::from_response(resp)
+                    .id(crate::panels::computers::popover_id())
+                    // (open as `panel.computers` left it: a popup is open whatever it is told by default)
+                    .open_memory(None)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .align(egui::RectAlign::BOTTOM_END)
+                    .accessible_name(crate::i18n::tr("Other Computers"))
+                    .show(|ui| crate::panels::computers::popover(app, ui, t));
+            }
         }
         // a refusal says why (Import while a Lightroom catalog is coming in)
         if resp.is_some_and(|resp| craft::ui::contract::clicked(&resp))

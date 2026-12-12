@@ -36,7 +36,8 @@ impl Default for Headless {
             .with_default_map_cache()
             .with_system_clock()
             .with_default_face_models()
-            .with_default_lens_database();
+            .with_default_lens_database()
+            .with_default_sync_device();
         Self::new(session.with_default_sam3_model().with_default_slide_templates())
     }
 }

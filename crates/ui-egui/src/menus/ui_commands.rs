@@ -287,6 +287,13 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("file.exportMaskEffects", "Export Effect Presets…", None, ""),
     ("file.importKeywords", "Import Keywords…", None, "File"),
     ("file.exportKeywords", "Export Keywords…", None, "File"),
+    // library sync by file: what changed here, for a copy of this library elsewhere, and back
+    ("file.exportChanges", "Export Changes…", None, "File"),
+    ("file.importChanges", "Import Changes…", None, "File"),
+    // the top bar's two-screens icon: its panel (this library, the paired computers, the network, how sync
+    // stands), and the Pair a Computer window it opens
+    ("panel.computers", "Other Computers", None, ""),
+    ("dialog.pairComputer", "Pair a Computer…", None, ""),
     // Edit panel ▸ Curve ▸ Point Curve dropdown
     ("file.importCurvePresets", "Import Point Curve Presets…", None, ""),
     ("file.exportCurvePresets", "Export Point Curve Presets…", None, ""),
