@@ -1256,9 +1256,14 @@ impl Catalog {
                     self.index.file_changed(id, file_path(&p.source), file_path(&source));
                 }
                 let p = self.photo_mut(id)?;
+                // (a file of another format is another file, not the same one in another place)
+                let moved = format.is_none() && p.only_moves_untouched(&file_name);
                 let old_name = std::mem::replace(&mut p.file_name, file_name);
                 let old_format = format.map(|f| std::mem::replace(&mut p.format, f));
                 let old = Op::Relink { id, file_name: old_name, source: std::mem::replace(&mut p.source, source), format: old_format };
+                if moved {
+                    p.set_local_baseline();
+                }
                 self.index.text_changed(id, self.photos.get(&id).map(|p| &**p));
                 old
             }
@@ -1297,8 +1302,12 @@ impl Catalog {
                     self.index.file_changed(id, file_path(&p.source), file_path(&source));
                 }
                 let p = self.photo_mut(id)?;
+                let moved = p.only_moves_untouched(&file_name);
                 let old_name = std::mem::replace(&mut p.file_name, file_name);
                 let old = Op::SetFile { id, file_name: old_name, source: std::mem::replace(&mut p.source, source) };
+                if moved {
+                    p.set_local_baseline();
+                }
                 self.index.text_changed(id, self.photos.get(&id).map(|p| &**p));
                 old
             }

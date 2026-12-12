@@ -210,16 +210,18 @@ fn a_drag_after_selecting_with_a_repeated_id_carries_each_photo_once() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-#[test]
-fn local_photos_are_refused_with_the_reason() {
-    let (root, trip, home) = folders("local");
-    // the garden photo imported; the beach one only looked at under Local, where the grid shows it
-    let mut h = app(&[(home.join("garden.png"), false)]);
-    let r = h.request(
-        "engine.execute",
-        json!({"command": "library.browse", "params": {"path": trip.to_string_lossy()}}),
-        std::time::Duration::from_secs(10),
-    );
+/// Drop the beach photo, only browsed in Local, on the row `row` finds with `section` as the only sidebar section.
+fn drop_local_beach_on(tag: &str, section: &str, row: impl Fn(&Headless, &Path) -> Option<Rect>) {
+    let (root, trip, home) = folders(tag);
+    let place = home.to_string_lossy().to_string();
+    let mut h = app_prepared(&[(home.join("garden.png"), false)], |app| {
+        app.services.local_places = Some(vec![("Home".into(), place)]);
+        app.ui.settings.ask_before_move = false;
+    });
+    let wait = std::time::Duration::from_secs(10);
+    let r = h.request("ui.set", json!({"sidebar": [section]}), wait);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("engine.execute", json!({"command": "library.browse", "params": {"path": trip.to_string_lossy()}}), wait);
     assert_eq!(r["ok"], true, "{r}");
     // (the folder is read in the background)
     let shown = |h: &Headless| {
@@ -227,17 +229,25 @@ fn local_photos_are_refused_with_the_reason() {
     };
     h.step_until(std::time::Duration::from_secs(20), |h| shown(h));
     let beach = id_of(&h, "beach.png");
-    assert!(h.app.session.catalog.photo(lightcraft_catalog::PhotoId(beach)).unwrap().local);
-    let target = folder_row(&h, &home).expect("the imported folder");
+    let target = row(&h, &home).expect("the folder's row");
     let from = widget(&h, &format!("thumb:{beach}")).unwrap().center();
     press(&mut h, from);
     glide(&mut h, from, target.center());
-    // Then the row says it can't take them, and a release says why
-    assert_eq!(hint(&h).as_deref(), Some("Can't be moved here"));
+    assert!(hint(&h).is_some_and(|t| t.starts_with("Move 1 file to")), "{:?}", hint(&h));
     release(&mut h, target.center());
-    assert!(trip.join("beach.png").is_file() && !home.join("beach.png").exists(), "stays");
-    assert!(toast(&h).contains("Add to My Photos"), "{}", toast(&h));
+    assert!(home.join("beach.png").is_file() && !trip.join("beach.png").exists(), "moved: {}", toast(&h));
+    assert!(h.app.session.catalog.photo(lightcraft_catalog::PhotoId(beach)).unwrap().local, "not added to the library");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_local_photo_dropped_on_a_folders_row_moves_and_stays_local() {
+    drop_local_beach_on("local-folders", "folders", folder_row);
+}
+
+#[test]
+fn a_local_photo_dropped_on_a_local_row_moves_and_stays_local() {
+    drop_local_beach_on("local-local", "local", |h, dir| widget(h, &format!("source:local:{}", dir.to_string_lossy())));
 }
 
 #[test]

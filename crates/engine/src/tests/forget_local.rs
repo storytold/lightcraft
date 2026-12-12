@@ -314,3 +314,37 @@ fn opening_on_missing_photos_checks_no_originals() {
     assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 0, "opening a full Missing view checked originals");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A Local photo moves to another folder like a library one and stays Local; moving it isn't an edit, so
+/// its record still goes once the folder it went to is no longer browsed.
+#[test]
+fn a_local_photo_moves_stays_local_and_is_still_forgotten() {
+    let root = temp_dir("move");
+    let (from, to) = (root.join("from"), root.join("to"));
+    png(&from.join("a.png"), 1);
+    png(&from.join("b.png"), 2);
+    std::fs::create_dir_all(&to).unwrap();
+    let clock = Arc::new(Mutex::new("2026-10-01T10:00:00".to_string()));
+    let mut s = open(&root.join("lib"), &clock);
+    s.execute("library.browse", &json!({"path": from.to_string_lossy()})).unwrap();
+    let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+    s.execute("photo.rate", &json!({"ids": [ids[1]], "rating": 4})).unwrap();
+    let r = s.execute("photo.moveToFolder", &json!({"ids": ids, "folder": to.to_string_lossy()})).unwrap();
+    assert_eq!(r["moved"], 2);
+    assert!(to.join("a.png").is_file() && to.join("b.png").is_file() && !from.join("a.png").exists());
+    assert_eq!(local_paths(&s).len(), 2, "moving doesn't add them to the library");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(from.join("a.png").is_file() && !to.join("a.png").exists(), "undo moves them back");
+    s.execute("edit.redo", &json!({})).unwrap();
+
+    // the folder they went to shows those records, not new ones
+    let r = s.execute("library.browse", &json!({"path": to.to_string_lossy()})).unwrap();
+    assert_eq!((r["photos"].as_u64(), r["new"].as_u64()), (Some(2), Some(0)), "{r}");
+    look_elsewhere(&mut s);
+    set(&clock, "2026-12-01T10:00:00");
+    s.execute("library.forgetLocal", &json!({"days": 30})).unwrap();
+    let left: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+    assert_eq!(left, [ids[1]], "only the rated one is kept");
+    let _ = std::fs::remove_dir_all(&root);
+}

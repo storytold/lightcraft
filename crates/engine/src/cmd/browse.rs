@@ -296,7 +296,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move to Folder",
             [],
             None,
-            "{folder, ids?} — move the photos' files (default: the selection) with their XMP sidecars into `folder` on disk and relink them; virtual copies follow their master; across volumes the file is copied, verified and only then removed; never overwrites (a name taken in `folder` refuses the whole move); missing/offline and Local photos are refused; one undo step (undo moves them back) → {moved, folder}",
+            "{folder, ids?} — move the photos' files (default: the selection) with their XMP sidecars into `folder` on disk and relink them; virtual copies follow their master; across volumes the file is copied, verified and only then removed; never overwrites (a name taken in `folder` refuses the whole move); missing/offline photos are refused; Local photos move too and stay Local (not added to the library); one undo step (undo moves them back) → {moved, folder}",
             always,
             move_to_folder
         ),
@@ -472,7 +472,8 @@ impl Clashes {
 }
 
 /// `photo.moveToFolder`: move the photos' files (with their sidecars) into `folder` and relink
-/// them, as one undo step. Virtual copies follow their master's file. Never overwrites: a name
+/// them, as one undo step. Virtual copies follow their master's file. Local photos move like any
+/// other and stay Local: moving a file doesn't add it to the library. Never overwrites: a name
 /// already taken in `folder` refuses the whole move.
 fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.moveToFolder";
@@ -492,9 +493,6 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     let mut clashes = Clashes::default();
     for id in ids {
         let ph = s.catalog.photo(id).ok_or_else(|| bad(C, format!("no photo {}", id.0)))?;
-        if ph.local {
-            return Err(bad(C, format!("{} is not in the library (Local): add it first", ph.file_name)));
-        }
         let lightcraft_catalog::Source::File { path } = &ph.source else {
             return Err(bad(C, format!("{} has no file on disk", ph.file_name)));
         };

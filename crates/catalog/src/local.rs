@@ -19,7 +19,9 @@
 //! that moment ([`Photo::local_baseline`]). It is untouched while its state still hashes to that
 //! fingerprint, i.e. *any* change since — develop settings or history, versions, rating, flag,
 //! label, any metadata (title, caption, keywords, location, copyright…), capture time, crop,
-//! rename or relink, culling scores, file content — keeps it. Records without a fingerprint
+//! rename, culling scores, file content — keeps it. Where the file is says nothing about the
+//! photo: a record whose file moves to another folder under its own name gets a new fingerprint
+//! if it was untouched, and so does the undo of the move. Records without a fingerprint
 //! (browsed before fingerprints existed) are judged by their data alone and kept unless every
 //! user-editable field is still empty / default: no rating, flag or label; develop settings equal
 //! to the import defaults (Remove Hot Pixels on or off, #4255) with no history, versions or edit
@@ -101,6 +103,12 @@ impl Photo {
     pub fn set_local_baseline(&mut self) {
         self.local_baseline = None;
         self.local_baseline = Some(self.fingerprint());
+    }
+
+    /// Whether pointing this record at a file called `file_name` only moves an untouched Local record's file to
+    /// another folder: its baseline then has to follow (see the module docs). Asked before the change.
+    pub(crate) fn only_moves_untouched(&self, file_name: &str) -> bool {
+        self.local && self.file_name == file_name && self.local_baseline.is_some_and(|b| b == self.fingerprint())
     }
 
     /// A Local record nothing was changed on since it was browsed (see the module docs). Says

@@ -172,6 +172,31 @@ fn any_user_change_keeps_a_record() {
     assert_eq!(plan(&c, 30).evict, vec![id]);
 }
 
+/// Where a file is says nothing about the photo: an untouched record moved to another folder (a photo move's
+/// `SetFile`, a folder move's `Relink`) can still be forgotten, also after the undo; an edited one is still kept.
+#[test]
+fn moving_a_file_neither_touches_a_record_nor_hides_an_edit() {
+    let to = |i: u32| (format!("IMG_{i}.JPG"), Source::File { path: format!("/pics/new/IMG_{i}.JPG") });
+    let mut c = Catalog::new();
+    let ids: Vec<_> = (0..4).map(|i| local(&mut c, "old", i)).collect();
+    c.apply(Op::SetRating { id: ids[2], rating: 3 }).unwrap();
+    let mut undo = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        let (mut file_name, source) = to(i as u32);
+        if i == 3 {
+            file_name = "renamed.JPG".into();
+        }
+        let op = if i == 1 { Op::Relink { id: *id, file_name, source, format: None } } else { Op::SetFile { id: *id, file_name, source } };
+        undo.push(c.apply(op).unwrap());
+    }
+    assert_eq!(c.forgettable_local(&ids), ids[..2], "the rated and the renamed one are kept");
+    for op in undo {
+        c.apply(op).unwrap();
+    }
+    assert!(c.forgettable_local(&ids).starts_with(&ids[..2]), "moved back");
+    assert!(!c.forgettable_local(&ids).contains(&ids[2]), "the rating still counts");
+}
+
 /// Catalogs from before last-browsed times (and baselines): nothing is forgotten on the first
 /// run — the folders are stamped now — and baseline-less records are judged by their data.
 #[test]
