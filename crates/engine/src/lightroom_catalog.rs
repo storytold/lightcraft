@@ -1536,6 +1536,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     // distinct originals with identical bytes, and virtual copies.
     let mut imported = files.imported.len();
     let mut promoted = HashSet::new();
+    let mut replaced = HashSet::new();
     let mut unmapped = BTreeMap::new();
     let mut preserved = 0;
     // Library photos in Recently Deleted that a catalog photo matched: they stay there (only an
@@ -1745,11 +1746,11 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             planned.insert(photo_id, p.clone());
         }
         if let Some(old) = s.catalog.photo(p.id) {
-            if old.kind != p.kind {
-                // Repair older imports with existing reversible operations. Removing just the
-                // record leaves album/stack membership intact; the enclosing batch is atomic.
-                let mut repaired = (**old).clone();
-                repaired.kind = p.kind;
+            // (once: a second catalog row for the same file would replace it with the record as it was before this
+            // batch, losing what the first row set)
+            if let Some(repaired) = repaired_record(old, p.kind)
+                && replaced.insert(p.id)
+            {
                 ops.extend([Op::RemovePhoto { id: p.id }, Op::AddPhoto { photo: Box::new(repaired) }]);
             }
             if was_local && promoted.insert(p.id) {
@@ -1780,6 +1781,24 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         report: json!({"source":data.source,"photos":ids.len(),"imported":imported,"library":s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy()),"collections":album_count,"preservedExistingEdits":preserved,"inRecentlyDeleted":in_trash.len(),"missing":missing,"failed":files.failed,"warnings":warnings,"skipped":data.skipped,"unmapped":unmapped,"archive":archive_path,"mapping":ids}),
         index: index.clone(),
     })
+}
+
+/// The record a library photo is replaced with before this import sets its values on it, if it needs one: an older
+/// import gave it another media kind, or an earlier release stored a capture time that isn't a date (#5001).
+/// `SetCaptured` refuses such a time, so an import that set any time over it couldn't be undone; the replacement has
+/// none, and undoing it (`RemovePhoto`, then `AddPhoto`, both reversible) puts the record back as it was. Removing just
+/// the record leaves album and stack membership intact; the enclosing batch is atomic.
+fn repaired_record(old: &Photo, kind: lightcraft_catalog::MediaKind) -> Option<Photo> {
+    let bad_captured = old.captured.as_deref().is_some_and(|c| lightcraft_catalog::dates::normalize_iso(c).is_none());
+    if old.kind == kind && !bad_captured {
+        return None;
+    }
+    let mut repaired = old.clone();
+    repaired.kind = kind;
+    if bad_captured {
+        repaired.captured = None;
+    }
+    Some(repaired)
 }
 
 /// The collection set a Lightroom collection's album goes into (`None`: the top level), and whether that isn't its
