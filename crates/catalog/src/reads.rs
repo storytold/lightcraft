@@ -133,6 +133,12 @@ impl Catalog {
         filter.reads_develop() || self.albums_read_develop(filter.albums_tested())
     }
 
+    /// Whether which photos `rules` match can change with a develop edit: the rules themselves, and those of every
+    /// smart album they test ([`Catalog::filter_reads_develop`] for rules on their own, such as a view's narrowing).
+    pub fn rules_read_develop(&self, rules: &RuleSet) -> bool {
+        rules.reads_develop() || self.albums_read_develop(rules.albums_tested())
+    }
+
     /// Whether what album `id` holds can change with a develop edit (a smart album whose rules, or those of the
     /// smart albums they test, read develop state). Plain albums never do.
     pub fn album_reads_develop(&self, id: AlbumId) -> bool {

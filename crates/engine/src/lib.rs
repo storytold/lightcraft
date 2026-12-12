@@ -338,10 +338,11 @@ pub struct Session {
     /// It is not part of `filter` (never saved, not shown as filter chips, not in smart albums made
     /// from the view); the view that sets it clears it when it is left. Ported from PR #819.
     pub narrow: Option<lightcraft_catalog::RuleSet>,
-    /// The narrowed list, its generation, and what it was narrowed from (base generation, rules).
+    /// The narrowed list, its generation, and what it was narrowed from (base generation, the catalog's revision
+    /// when the rules read more than the base list does, rules).
     narrowed: Arc<[PhotoId]>,
     narrowed_gen: u64,
-    narrow_key: Option<(u64, String)>,
+    narrow_key: Option<(u64, Option<u64>, String)>,
     /// Photos in the current source with no filter on (cached like `visible`).
     total: Option<(ViewKey, usize, Option<String>)>,
     pub undo: Vec<UndoEntry>,
@@ -1702,10 +1703,17 @@ impl Session {
     pub fn visible(&mut self) -> &[PhotoId] {
         self.visible_unnarrowed();
         let Some(rules) = &self.narrow else { return &self.visible };
-        let key = (self.visible_gen, format!("{rules:?}"));
+        // The base list is kept through an edit that changed nothing it reads (a slider tick in a view that reads no
+        // develop state). Rules that read develop state (theirs, or a smart album's they test) or the clock are asked
+        // again after every edit; the others (the Map view's Has GPS and GPS Area) read no more than the base list
+        // and are kept with it.
+        let cat = &self.catalog;
+        let follows = cat.rules_read_develop(rules)
+            || rules.depends_on_now()
+            || (!rules.albums_tested().is_empty() && cat.albums().any(|al| al.smart.as_deref().is_some_and(Filter::depends_on_now)));
+        let key = (self.visible_gen, follows.then_some(cat.revision), format!("{rules:?}"));
         if self.narrow_key.as_ref() != Some(&key) {
             lightcraft_catalog::rules::set_now(Some((self.clock)()));
-            let cat = &self.catalog;
             self.narrowed =
                 self.visible.iter().copied().filter(|id| cat.photo(*id).is_some_and(|p| rules.matches(p, cat))).collect::<Vec<_>>().into();
             self.narrowed_gen = VISIBLE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
