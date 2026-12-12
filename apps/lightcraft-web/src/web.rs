@@ -131,7 +131,13 @@ async fn read_file(originals: Originals, backend: Option<Backend>, file: web_sys
 /// Show the browser's open dialog; picked files are imported asynchronously.
 fn open_picker(originals: Originals, backend: Option<Backend>, ctx: egui::Context) {
     let Some(doc) = window().and_then(|w| w.document()) else { return };
-    let Ok(input) = doc.create_element("input").map(|e| e.unchecked_into::<web_sys::HtmlInputElement>()) else { return };
+    let input = match doc.create_element("input") {
+        Ok(e) => e.unchecked_into::<web_sys::HtmlInputElement>(),
+        Err(e) => {
+            log::warn!("creating the file input: {e:?}");
+            return;
+        }
+    };
     input.set_type("file");
     input.set_multiple(true);
     input.set_accept(&accept_list());
@@ -249,6 +255,7 @@ fn services(
         picker: None,
         pick_display_profile: None,
         screen_profile: None,
+        system_reduce_motion: None,
         backup_library: Some(Box::new(move |session: &mut Session| {
             let Some(b) = backup_backend.clone() else { return Err("nothing is stored in this browser session (?store=memory)".into()) };
             if let Some(why) = crate::backup::unsaved_refusal(session.unsaved()) {
@@ -323,6 +330,7 @@ fn services(
             lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(img), &lightcraft_codecs::EncodeMeta::default()).unwrap_or_default()
         })),
         reveal: None,
+        reveal_many: None,
         log_file: None,
         open_with: None,
         open_all_with: None,
@@ -430,12 +438,20 @@ async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
             // not knowing which library is in use, any library opened could be the wrong one
             Err(e) => load_error = Some(format!("couldn't read which library is in use from browser storage ({e})")),
         }
+        // A `segments` folder beside the library files is a layout this version doesn't read
+        // (#3962): `preload_start_up` notes it on the mirror, so the catalog store's
+        // `has_folder` check refuses the library before anything is written, as the native
+        // store does. Only a folder counts — a regular file named `segments` is not one, on
+        // either backend. A file that couldn't be read or a probe that couldn't be made stops
+        // start-up rather than risk overwriting the library (#1507). Not knowing which library
+        // is in use, neither is read.
         if load_error.is_none() {
             let mut reads = Vec::new();
             for name in LIBRARY_FILES {
                 reads.push((name, b.read(&library_key(&lib_dir, name)).await));
             }
-            if let Err(e) = crate::files::preload_library(&files, reads) {
+            let segments = b.is_folder(&format!("{lib_dir}/segments")).await;
+            if let Err(e) = crate::files::preload_start_up(&files, reads, segments) {
                 log::error!("{e}");
                 load_error = Some(e);
             }
@@ -450,7 +466,7 @@ async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
             if !granted {
                 notice(
                     "This browser may delete LightCraft's library when it runs short of space (persistent storage wasn't granted). \
-                     Keep your original photos elsewhere and use File ▸ Back Up Library… now and then.",
+                     Keep your original photos elsewhere and use File → Back Up Library… now and then.",
                 );
             }
         });
@@ -460,7 +476,10 @@ async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
         let known: std::collections::HashSet<String> = b
             .list("thumbs")
             .await
-            .unwrap_or_default()
+            .unwrap_or_else(|e| {
+                log::warn!("listing cached thumbnails: {e}");
+                Vec::new()
+            })
             .into_iter()
             .filter(|n| n.ends_with(".jpg"))
             .map(|n| n.trim_end_matches(".jpg").to_string())
@@ -537,7 +556,7 @@ impl WebApp {
     /// Construct the web app from the boot options: install originals and open the library from
     /// browser storage (a read failure starts an empty session and a blocking `LibraryProblem`),
     /// load the stored UI state, start render workers and the optional benchmark.
-    fn new(cc: &eframe::CreationContext<'_>, boot: Boot, chinese_font: Vec<u8>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, boot: Boot, chinese_font: Vec<u8>) -> Result<Self, String> {
         let Boot { opts, backend, files, index, lib_dir, bridge, load_error } = boot;
         let originals = Originals::default();
         let t = perf_now();
@@ -586,7 +605,7 @@ impl WebApp {
         if backend.is_some() {
             notice(
                 "LightCraft in the browser is experimental. Your library is kept in this browser's storage: keep your original photos \
-                 elsewhere and back up with File ▸ Back Up Library….",
+                 elsewhere and back up with File → Back Up Library….",
             );
         }
         // previews are large (≤ 2560 px, f32): keep few in a 32-bit address space
@@ -595,9 +614,17 @@ impl WebApp {
         let frozen = Rc::new(Cell::new(read_failed));
         let services = services(originals.clone(), backend.clone(), files.clone(), frozen.clone(), cc.egui_ctx.clone(), bridge.clone());
         let mut app = LightcraftApp::new(session, services).with_chinese_font(chinese_font);
+        app.try_install_framework(&cc.egui_ctx)?;
         let ui_written = files.get("ui.json").unwrap_or_default();
         // an arrangement from an older docking version starts again from the default
-        let mut saved = serde_json::from_slice::<serde_json::Value>(&ui_written).unwrap_or_default();
+        let mut saved = if ui_written.is_empty() {
+            serde_json::Value::default()
+        } else {
+            serde_json::from_slice::<serde_json::Value>(&ui_written).unwrap_or_else(|e| {
+                log::warn!("ui.json is unreadable, using the default arrangement: {e}");
+                serde_json::Value::default()
+            })
+        };
         if let Some(fields) = saved.as_object_mut() {
             lightcraft_ui_egui::docking::drop_outdated(fields);
             // a stored ui.json means an installation that has been run: due What's New, never
@@ -638,7 +665,7 @@ impl WebApp {
             }
         }
         let origin = lightcraft_ui_egui::monotonic_ms();
-        WebApp {
+        Ok(WebApp {
             app,
             originals,
             files,
@@ -654,7 +681,7 @@ impl WebApp {
             last_save: 0.0,
             ui_written,
             bridge,
-        }
+        })
     }
 
     /// What the page framing LightCraft sent since the last frame: photos to add (as if dropped
@@ -937,7 +964,13 @@ impl eframe::App for WebApp {
 /// (as in [`crate::safety::acquire_tab_lock`]): without a usable navigator Auto stays English,
 /// as before.
 fn install_browser_language() {
-    let Ok(navigator) = js_sys::Reflect::get(&js_sys::global(), &"navigator".into()) else { return };
+    let navigator = match js_sys::Reflect::get(&js_sys::global(), &"navigator".into()) {
+        Ok(navigator) => navigator,
+        Err(e) => {
+            log::warn!("reading navigator: {e:?}");
+            return;
+        }
+    };
     let mut tags: Vec<String> = Vec::new();
     if let Ok(languages) = js_sys::Reflect::get(&navigator, &"languages".into())
         && let Some(languages) = languages.dyn_ref::<js_sys::Array>()
@@ -1007,7 +1040,7 @@ pub fn start(chinese_font: Vec<u8>) {
         };
         let boot = boot(opts, bridge.clone()).await;
         let runner = eframe::WebRunner::new();
-        let r = runner.start(canvas, eframe::WebOptions::default(), Box::new(move |cc| Ok(Box::new(WebApp::new(cc, boot, chinese_font))))).await;
+        let r = runner.start(canvas, eframe::WebOptions::default(), Box::new(move |cc| Ok(Box::new(WebApp::new(cc, boot, chinese_font)?)))).await;
         match r {
             Ok(()) => {
                 if let Some(el) = window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("lightcraft_loading")) {

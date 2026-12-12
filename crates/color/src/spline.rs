@@ -177,10 +177,15 @@ impl PointCurve {
         y.clamp(0.0, 1.0)
     }
 
-    /// Sample into a LUT of `n` entries (at least 2) over `0..1`.
+    /// Sample into a LUT of `n` entries (2 to [`MAX_LUT`]) over `0..1`.
     pub fn to_lut(&self, n: usize) -> Lut1 {
-        let n = n.max(2);
+        let n = n.clamp(2, MAX_LUT);
         Lut1 { v: (0..n).map(|i| self.eval(i as f64 / (n - 1) as f64) as f32).collect() }
+    }
+
+    /// The control points the curve is built on.
+    pub fn points(&self) -> Vec<(f64, f64)> {
+        self.xs.iter().copied().zip(self.ys.iter().copied()).collect()
     }
 }
 

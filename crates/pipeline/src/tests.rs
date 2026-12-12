@@ -1,4 +1,4 @@
-use lightcraft_develop::{DevelopSettings, controls};
+use lightcraft_develop::{DevelopSettings, Process, controls};
 use lightcraft_raster::Rgb32f;
 
 use crate::{RenderRequest, SourceInfo, render};
@@ -105,6 +105,27 @@ fn dehaze_does_not_crush_dark_regions_next_to_bright_ones() {
             }
         }
     }
+}
+
+/// An export's sharp downscale (#2970) keeps more of the fine detail a smaller output can hold
+/// than a preview's smooth one, and changes nothing when the output is the source's own size.
+#[test]
+fn sharp_downscale_keeps_detail() {
+    use crate::Downscale;
+    // fine stripes: a period of 5 source pixels, 3 output pixels at 600 → 360
+    let src = Rgb32f::from_fn(600, 400, |x, _| [0.18 * (1.0 + 0.8 * (x as f32 * std::f32::consts::TAU / 5.0).sin()); 3]);
+    let swing = |down: Downscale, edge: usize| {
+        let r =
+            render(&src, &SourceInfo::default(), &DevelopSettings::default(), &RenderRequest { downscale: down, ..RenderRequest::fit(edge, edge) });
+        let row: Vec<f32> = (40..r.image.width - 40).map(|x| r.image.data[(r.image.height / 2) * r.image.width + x][1] as f32).collect();
+        let m = row.iter().sum::<f32>() / row.len() as f32;
+        (row.iter().map(|v| (v - m).abs()).sum::<f32>() / row.len() as f32, r.image)
+    };
+    let ((smooth, _), (sharp, _)) = (swing(Downscale::Smooth, 360), swing(Downscale::Sharp, 360));
+    assert!(sharp > smooth * 1.25, "sharp {sharp} vs smooth {smooth}");
+    let ((_, a), (_, b)) = (swing(Downscale::Smooth, 600), swing(Downscale::Sharp, 600));
+    assert_eq!((b.width, b.height), (600, 400));
+    assert_eq!(a.data, b.data, "no resize, no difference");
 }
 
 #[test]
@@ -274,6 +295,45 @@ fn stage_cache_matches_uncached_render_through_a_slider_session() {
     // a different source buffer never hits another source's entries
     let other = Arc::new(Rgb32f::filled(src.width, src.height, [0.3, 0.3, 0.3]));
     assert_eq!(render_cached(&other, &info, &s, &full, &cache).image, render(&other, &info, &s, &full).image);
+}
+
+#[test]
+fn stage_cache_does_not_keep_its_source_alive() {
+    use crate::{StageCache, render_cached};
+    use std::sync::Arc;
+    let src = Arc::new(scene());
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let cache = StageCache::default();
+    let req = RenderRequest::fit(200, 200);
+    render_cached(&src, &info, &typical_edits(), &req, &cache);
+    assert_eq!(cache.len(), 1);
+    let weak = Arc::downgrade(&src);
+    drop(src);
+    assert!(weak.upgrade().is_none(), "the stage cache kept an evicted source alive");
+    assert!(cache.is_empty(), "the dead source's stages waited for the next put");
+    // a new photo is cached on its own
+    let other = Arc::new(Rgb32f::filled(64, 48, [0.3, 0.3, 0.3]));
+    render_cached(&other, &info, &typical_edits(), &req, &cache);
+    assert_eq!(cache.len(), 1);
+}
+
+#[test]
+fn a_kept_source_keeps_its_stages_between_renders() {
+    use crate::{StageCache, render_cached};
+    use std::sync::Arc;
+    let derived = Arc::new(scene());
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let cache = StageCache::default();
+    cache.keep_source(Some(derived.clone()));
+    let req = RenderRequest::fit(200, 200);
+    render_cached(&derived, &info, &typical_edits(), &req, &cache);
+    let weak = Arc::downgrade(&derived);
+    drop(derived);
+    assert!(weak.upgrade().is_some(), "the view let go of the source it was asked to keep");
+    assert_eq!(cache.len(), 1, "the kept source's stages went, so the next render would miss them");
+    cache.keep_source(None);
+    assert!(cache.is_empty(), "the stages outlived their source");
+    assert!(weak.upgrade().is_none(), "the source outlived the view's hold on it");
 }
 
 #[test]
@@ -456,20 +516,26 @@ fn point_curve_is_a_cubic_spline_that_swings_past_its_points_and_is_cut_off() {
     let pts = [(0.0, 0.0), (63.0, 63.0), (133.0, 144.0), (137.0, 90.0), (255.0, 255.0)].map(|(x, y)| (x / 255.0, y / 255.0));
     let mut s = DevelopSettings::default();
     s.curve.master = pts.iter().map(|&(x, y)| Point::new(x, y)).collect();
-    let out = level_ramp(&s);
     let spline = lightcraft_color::spline::PointCurve::new(&pts);
-    for (k, &v) in out.iter().enumerate() {
-        let want = (spline.eval(k as f64 / 255.0) * 255.0).round() as i32;
-        assert!((v as i32 - want).abs() <= 1, "level {k}: {v}, the spline gives {want}");
-    }
+    // the curves run on the output up to V17 and in the curve stage from V18: the same shape on grey
+    let [out, _] = [Process::V17, Process::V18].map(|process| {
+        s.process = process.version();
+        let out = level_ramp(&s);
+        for (k, &v) in out.iter().enumerate() {
+            let want = (spline.eval(k as f64 / 255.0) * 255.0).round() as i32;
+            assert!((v as i32 - want).abs() <= 1, "{process:?}, level {k}: {v}, the spline gives {want}");
+        }
+        out
+    });
     assert!(out[100..=118].iter().all(|&v| v == 255), "cut off at white: {:?}", &out[95..125]);
     assert!(out[8..=40].iter().all(|&v| v == 0) && out[150..=220].iter().all(|&v| v == 0), "cut off at black");
     // the same curve on one channel alone (red, green, blue) moves that channel only, with the same
-    // shape: a swap of two channels' curves would show here
+    // shape: a swap of two channels' curves would show here. Up to V17 only: from V18 the channels are ProPhoto's,
+    // not the output's (`curve_stage::tests::a_channel_curve_moves_its_prophoto_channel_only`)
     let src = Rgb32f::from_fn(256, 1, |x, _| [lightcraft_color::transfer::srgb_to_linear(x as f32 / 255.0); 3]);
     for channel in 0..3 {
         let curve: Vec<Point> = pts.iter().map(|&(x, y)| Point::new(x, y)).collect();
-        let mut s = DevelopSettings::default();
+        let mut s = DevelopSettings { process: Process::V17.version(), ..Default::default() };
         match channel {
             0 => s.curve.red = curve,
             1 => s.curve.green = curve,
@@ -499,13 +565,23 @@ fn refine_saturation_tames_a_contrast_curve() {
         lightcraft_geom::Point::new(0.7, 0.85),
         lightcraft_geom::Point::new(1.0, 1.0),
     ];
-    let full = render(&src, &info, &s, &req).image.data[0];
+    let curved = s.clone();
     s.curve.refine_saturation = 0.0;
-    let refined = render(&src, &info, &s, &req).image.data[0];
-    assert!(sat(full) > sat(refined), "{flat:?} {full:?} {refined:?}");
-    // the curve's tone change stays
-    let y = |p: [u8; 4]| 0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32;
-    assert!((y(full) - y(refined)).abs() < 2.0);
+    let y = |p: [u8; 4], lin: bool| {
+        let c = |v: u8| if lin { lightcraft_color::transfer::srgb_to_linear(v as f32 / 255.0) } else { v as f32 };
+        0.2126 * c(p[0]) + 0.7152 * c(p[1]) + 0.0722 * c(p[2])
+    };
+    for process in [Process::V7, Process::V18] {
+        let on = |s: &DevelopSettings| render(&src, &info, &DevelopSettings { process: process.version(), ..s.clone() }, &req).image.data[0];
+        let (full, refined) = (on(&curved), on(&s));
+        assert!(sat(full) > sat(refined), "{process:?}: {flat:?} {full:?} {refined:?}");
+        // the curve's tone change stays: up to V17 the encoded luma, from V18 the luminance
+        if process < Process::V18 {
+            assert!((y(full, false) - y(refined, false)).abs() < 2.0, "{process:?}: {full:?} {refined:?}");
+        } else {
+            assert!((y(full, true) / y(refined, true) - 1.0).abs() < 0.03, "{process:?}: {full:?} {refined:?}");
+        }
+    }
 }
 
 #[test]
@@ -1020,6 +1096,72 @@ fn sliver_crops_render_quickly_with_wide_stages_on() {
     }
 }
 
+/// A raw's linear Rec.2020 as decoding leaves it since it stopped clamping channels at zero: a dark ramp with
+/// sensor noise through a saturating camera matrix (a NIKON D780 profile's), so near black many channels are
+/// negative, and a few strongly out-of-gamut pixels.
+fn negative_noise() -> Rgb32f {
+    let m = [[3.48f32, -2.41, -0.06], [-0.41, 1.57, -0.16], [0.32, -1.86, 2.58]];
+    // ±0.004 of noise per channel, a hash of the position
+    let noise = |x: usize, y: usize, c: usize| {
+        let h = ((x * 7919 + y * 104_729 + c * 1_299_709) as u32).wrapping_mul(2_654_435_761);
+        (h >> 8) as f32 / (1u32 << 24) as f32 * 0.008 - 0.004
+    };
+    Rgb32f::from_fn(48, 32, |x, y| {
+        if (x + y) % 37 == 0 {
+            return [-0.05, 0.01, -0.02];
+        }
+        let g = 0.0005 * 1.15f32.powi(x as i32);
+        let cam: [f32; 3] = std::array::from_fn(|c| g + noise(x, y, c));
+        std::array::from_fn(|i| m[i][0] * cam[0] + m[i][1] * cam[1] + m[i][2] * cam[2])
+    })
+}
+
+/// Negative channels from decoding reach every stage after it: every slider at its ends, at every output depth
+/// (HDR on and off), and the auto settings give finite values only.
+#[test]
+fn negative_channels_render_finite_everywhere() {
+    use crate::{DeepSamples, OutputDepth, auto};
+    let src = negative_noise();
+    assert!(src.data.iter().flatten().filter(|v| **v < 0.0).count() > src.data.len() / 4, "the source has few negatives");
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let finite = |s: &DevelopSettings, depth: OutputDepth, what: &str| {
+        let r = render(&src, &info, s, &RenderRequest { depth, ..RenderRequest::fit(48, 48) });
+        assert!(r.histogram.total > 0, "{what}");
+        match (depth, r.deep.map(|d| d.samples)) {
+            (OutputDepth::U8, None) | (OutputDepth::U16, Some(DeepSamples::U16(_))) => {}
+            (OutputDepth::F32Linear | OutputDepth::F32Hdr, Some(DeepSamples::F32(v))) => {
+                assert!(v.iter().all(|v| v.is_finite()), "{what} {depth:?}: non-finite output");
+            }
+            _ => panic!("{what} {depth:?}: missing or wrong deep samples"),
+        }
+    };
+    let mut pushed = DevelopSettings::default();
+    pushed.light.exposure = 4.0;
+    pushed.light.shadows = 100.0;
+    pushed.light.blacks = 100.0;
+    for hdr in [false, true] {
+        let mut s = pushed.clone();
+        s.hdr.enabled = hdr;
+        for depth in [OutputDepth::U8, OutputDepth::U16, OutputDepth::F32Linear, OutputDepth::F32Hdr] {
+            finite(&s, depth, &format!("pushed, hdr {hdr}"));
+        }
+    }
+    for c in controls::CONTROLS {
+        for v in [c.min, c.max] {
+            let mut s = pushed.clone();
+            controls::set(&mut s, c.id, v);
+            finite(&s, OutputDepth::F32Linear, &format!("{} = {v}", c.id));
+        }
+    }
+    let tone = auto::auto_tone(&src, &info, &pushed);
+    let t = [tone.exposure, tone.contrast, tone.highlights, tone.shadows, tone.whites, tone.blacks, tone.vibrance, tone.saturation];
+    assert!(t.iter().all(|v| v.is_finite()), "auto tone {t:?}");
+    assert!(auto::auto_bw_mix(&src, &info, &pushed).iter().all(|v| v.is_finite()));
+    let (t, k) = auto::auto_wb(&src, &info);
+    assert!(t.is_finite() && k.is_finite(), "auto WB {t} {k}");
+    assert!(auto::scene_log_mean(&src, &info, &pushed).is_none_or(f64::is_finite));
+}
+
 // Given a cached render with one process, a change to a process with another colour filter (Update
 // to Current Process, undo) renders like a fresh render, not the cached denoised image
 #[test]
@@ -1076,4 +1218,63 @@ fn zero_width_crop_with_grain_renders_finite_pixels() {
     {
         assert!(v.iter().all(|x| x.is_finite()), "non-finite sample in a zero-width crop with grain");
     }
+}
+
+#[test]
+fn overlay_alphas_all_caps_masks_and_reuses_or_evaluates_planes() {
+    use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape};
+    use lightcraft_geom::Point;
+    use lightcraft_raster::{Plane, Rgba8};
+    use std::borrow::Cow;
+    use std::sync::Arc;
+
+    let src = Rgb32f::from_fn(4, 4, |_, _| [0.2; 3]);
+    let info = SourceInfo::default();
+    let shape = MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(1.0, 0.0) };
+    let mut s = DevelopSettings::default();
+    s.masks.push(Mask {
+        id: 100,
+        visible: false,
+        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
+        ..Default::default()
+    });
+    s.masks.push(Mask { id: 101, visible: true, components: Vec::new(), ..Default::default() });
+    for id in 1..=18u32 {
+        s.masks.push(Mask {
+            id,
+            visible: true,
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
+            ..Default::default()
+        });
+    }
+    let req = RenderRequest { window: Some(crate::PixelWindow { x: 0, y: 0, w: 4, h: 4 }), ..RenderRequest::fit(13_000, 13_000) };
+    let p = crate::plan(&src, &info, &s, &req);
+    let sampled = Arc::new(p.frame.sample(&src, p.w, p.h));
+    let mut planes = crate::local::Planes::default();
+    let mut prep = crate::local::prepare(sampled, &p, req.quality, &mut planes);
+    assert_eq!(prep.masks.len(), 3);
+    assert!(crate::overlay_alphas_all(crate::Overlay::None, &p, &prep).is_none());
+
+    let o = crate::Overlay::AllMasks { view: crate::MaskView::WhiteOnBlack, color: [255, 0, 0], opacity: 100 };
+    let alphas = crate::overlay_alphas_all(o, &p, &prep).unwrap();
+    assert_eq!(alphas.len(), 3);
+    assert!(alphas.iter().all(|a| matches!(a, Cow::Borrowed(_))));
+
+    // Removing one prepared mask exercises the owned fallback evaluation path.
+    prep.masks.pop();
+    let mixed = crate::overlay_alphas_all(o, &p, &prep).unwrap();
+    assert_eq!(mixed.len(), 3);
+    assert!(matches!(mixed[0], Cow::Borrowed(_)));
+    assert!(matches!(mixed[2], Cow::Owned(_)));
+
+    // Exercise the owned-slice `visualize::apply` wrapper as well as `apply_borrowed`.
+    let mut img = Rgba8 { width: 4, height: 4, data: vec![[0, 0, 0, 255]; 16] };
+    let mut a = Plane::new(4, 4);
+    a.data[0] = 1.0;
+    let mut b = Plane::new(4, 4);
+    b.data[15] = 1.0;
+    crate::visualize::apply(&mut img, o, &p, None, Some(&[a, b]));
+    assert_eq!(img.data[0], [255; 4]);
+    assert_eq!(img.data[15], [255; 4]);
+    assert_eq!(img.data[5], [0, 0, 0, 255]);
 }
