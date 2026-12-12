@@ -812,8 +812,8 @@ Latin stays upright. Advanced Japanese composition remains open. Regression cove
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-11 | patch | LR-LIB-DELETE — Empty Recently Deleted can copy the sorted recorded file paths and returns them in `keptPaths` (#5269). |
 | 2026-12-11 | minor | LR-VIEW-SCOPES: the waveform's Channels setting (`view.waveform {channels}`): luma, RGB (the three channels added on one plot), or red, green or blue alone (#5359); status unchanged (✅), so no completion numbers change |
+| 2026-12-11 | patch | LR-LIB-DELETE — Empty Recently Deleted can copy the sorted recorded file paths and returns them in `keptPaths` (#5269). |
 | 2026-12-10 | minor | LR-VIEW-SCOPES: Window ▸ Waveform, a luma waveform under the histogram beside the vectorscope (`view.waveform`, `photo.waveform` for scripts; #5358); status unchanged (✅), so no completion numbers change |
 | 2026-12-09 | minor | LR-LIB-PEOPLE: a regionFrame setting reads face boxes without mwg-rs:Rotation as drawn on the stored photo (#4935); status unchanged |
 | 2026-12-08 | patch | KEY-DELETE, LR-LIB-DELETE: in Recently Deleted the Delete key deletes the selected photos permanently (`photo.deletePermanently`) and a toast says how many; the menus show the key on Delete Permanently there when every selected photo is in it and no tool takes the key; status unchanged |
