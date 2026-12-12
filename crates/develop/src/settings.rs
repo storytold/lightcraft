@@ -132,12 +132,14 @@ pub enum Process {
     /// blue curves per channel, before the colour stage (`lightcraft_pipeline::curve_stage`,
     /// `docs/curve-stage.md`).
     V18,
+    /// V18 with Whites also shaping HDR luminance between SDR white and the render peak.
+    V21,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
-    /// render as V10).
-    pub const ALL: [Process; 15] = [
+    /// render as V10; 19 and 20 fall back to V18 until implemented).
+    pub const ALL: [Process; 16] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -153,8 +155,9 @@ impl Process {
         Process::V16,
         Process::V17,
         Process::V18,
+        Process::V21,
     ];
-    pub const LATEST: Process = Process::V18;
+    pub const LATEST: Process = Process::V21;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -173,6 +176,7 @@ impl Process {
             Process::V16 => ProcessVersion(16),
             Process::V17 => ProcessVersion(17),
             Process::V18 => ProcessVersion(18),
+            Process::V21 => ProcessVersion(21),
         }
     }
 }

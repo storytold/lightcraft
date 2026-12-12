@@ -810,6 +810,11 @@ Latin stays upright. Advanced Japanese composition remains open. Regression cove
 
 ## Revision history
 
+2026-12-12 — LR-EDIT-LIGHT-WHITES and LRC-DEV-PROCESS. [V21](process-versions.md) extends Whites
+to HDR highlights between SDR white and the render peak. The response is a design choice.
+`crates/pipeline/src/tests_hdr.rs` checks synthetic renders and `crates/gpu/tests/it/equivalence.rs`
+compares float output on CPU and GPU. The parity status stays partial.
+
 | Date | Change | Summary |
 |---|---|---|
 | 2026-12-12 | minor | LR-VIEW-SCOPES: the scopes and the pixel readout can measure in Display P3, Adobe RGB or Rec. 2020 as well as sRGB (settings menus, `space` on `view.vectorscope` / `view.waveform`; #5362); status unchanged (✅), so no completion numbers change |

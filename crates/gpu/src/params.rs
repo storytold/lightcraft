@@ -119,6 +119,7 @@ const FIELDS: &[(&str, usize)] = &[
     ("LIGHT_OFF", 1),
     // the render's peak over SDR white (`FinishParams::peak`; above 1: an HDR render)
     ("PEAK", 1),
+    ("HDR_WHITES", 1),
     // Apple ProRAW's tone in Lightroom's chain (`FinishParams::proraw`, `proraw::ProRawMap`): on
     // (its table on greys is the tone LUT), then its stages (`proraw::ToneStages`, Whites / Blacks
     // set): on, the stage tables' offsets in `aux` and the Blacks / Whites luminance-gain share
@@ -356,6 +357,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
     }
     p.fs("LIGHT_W", &light.iter().map(|op| op.weight).collect::<Vec<f32>>());
     p.f("PEAK", fp.peak);
+    p.f("HDR_WHITES", fp.hdr_whites);
     p.b("DEEP", deep);
     p.u("W", fp.w as u32);
     p.u("H", fp.h as u32);
