@@ -1793,6 +1793,281 @@ fn convert_to_dng_is_verified_and_atomic() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Issue #5251: Convert, Undo, Convert again (or the raw coming back as a new photo) wrote `shot-2.dng`,
+/// `shot-3.dng`… each holding the raw data `shot.dng` already has. A DNG next to the raw with the same raw data is
+/// reused; one with other data is not; a DNG another photo already uses is not taken a second time.
+#[test]
+fn converting_again_reuses_the_dng_already_written() {
+    let dir = temp_dir("todng-reuse");
+    let raw = dir.join("shot.nef");
+    std::fs::write(&raw, synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let relink = |s: &mut Session, id: lightcraft_catalog::PhotoId, name: &str, path: &Path| {
+        s.catalog
+            .apply(lightcraft_catalog::Op::Relink {
+                id,
+                file_name: name.into(),
+                source: lightcraft_catalog::Source::File { path: path.to_string_lossy().to_string() },
+                format: Some("NEF".into()),
+            })
+            .unwrap();
+    };
+    relink(&mut s, id, "shot.nef", &raw);
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let names = || {
+        let mut v: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        v.sort();
+        v
+    };
+    let on = |s: &Session, id| s.catalog.photo(id).unwrap().source.clone();
+    let file = |p: &Path| lightcraft_catalog::Source::File { path: p.to_string_lossy().to_string() };
+
+    let r = s.execute("photo.convertToDng", &json!({})).unwrap();
+    assert_eq!(r["converted"][0]["reused"], false, "{r}");
+    assert_eq!(on(&s, id), file(&dir.join("shot.dng")));
+    // undo: back on the raw, the DNG stays on disk; converting again reuses it
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(on(&s, id), file(&raw));
+    let r = s.execute("photo.convertToDng", &json!({})).unwrap();
+    assert_eq!(r["converted"][0]["reused"], true, "{r}");
+    assert_eq!(on(&s, id), file(&dir.join("shot.dng")), "{r}");
+    assert_eq!(names(), ["shot.dng", "shot.nef"], "no second DNG");
+
+    // the raw comes back as another photo while the first is on the DNG: that DNG is not taken twice
+    let other = dir.join("other.nef");
+    std::fs::write(&other, synthetic_dng_of(32, 24, "RGGB", vec![900; 32 * 24], None, Default::default())).unwrap();
+    s.execute("library.import", &json!({"paths": [other.to_string_lossy()]})).unwrap();
+    let id2 = s.catalog.photos().find(|p| p.file_name == "other.nef").unwrap().id;
+    relink(&mut s, id2, "shot.nef", &raw);
+    s.execute("library.select", &json!({"ids": [id2.0]})).unwrap();
+    let r = s.execute("photo.convertToDng", &json!({})).unwrap();
+    assert_eq!(r["converted"].as_array().unwrap().len(), 0, "{r}");
+    assert!(r["skipped"][0][1].as_str().unwrap().contains("already in the library"), "{r}");
+    assert_eq!(on(&s, id2), file(&raw), "not relinked");
+    assert!(!names().contains(&"shot-2.dng".to_string()), "{:?}", names());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A DNG held by a photo in Recently Deleted is not taken by another photo, a repeated id is converted once, and a
+/// free identical DNG further on is used when the first one is held.
+#[test]
+fn converting_reuse_respects_deleted_holders_duplicates_and_later_candidates() {
+    let dir = temp_dir("todng-holders");
+    let raw = dir.join("shot.nef");
+    std::fs::write(&raw, synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let relink = |s: &mut Session, id: lightcraft_catalog::PhotoId, name: &str, path: &Path| {
+        s.catalog
+            .apply(lightcraft_catalog::Op::Relink {
+                id,
+                file_name: name.into(),
+                source: lightcraft_catalog::Source::File { path: path.to_string_lossy().to_string() },
+                format: Some("NEF".into()),
+            })
+            .unwrap();
+    };
+    relink(&mut s, id, "shot.nef", &raw);
+    // a repeated id is converted once and not also skipped
+    let r = s.execute("photo.convertToDng", &json!({"ids": [id.0, id.0]})).unwrap();
+    assert_eq!(r["converted"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["skipped"].as_array().unwrap().len(), 0, "{r}");
+
+    // the photo on shot.dng goes to Recently Deleted; another photo on the same raw does not take that DNG
+    s.execute("photo.delete", &json!({"ids": [id.0]})).unwrap();
+    let other = dir.join("other.nef");
+    std::fs::write(&other, synthetic_dng_of(32, 24, "RGGB", vec![900; 32 * 24], None, Default::default())).unwrap();
+    s.execute("library.import", &json!({"paths": [other.to_string_lossy()]})).unwrap();
+    let id2 = s.catalog.photos().find(|p| p.file_name == "other.nef").unwrap().id;
+    relink(&mut s, id2, "shot.nef", &raw);
+    let r = s.execute("photo.convertToDng", &json!({"ids": [id2.0]})).unwrap();
+    assert_eq!(r["converted"].as_array().unwrap().len(), 0, "{r}");
+    assert!(r["skipped"][0][1].as_str().unwrap().contains("already in the library"), "{r}");
+
+    // a byte-identical DNG further on that nobody holds is used instead
+    std::fs::copy(dir.join("shot.dng"), dir.join("shot-2.dng")).unwrap();
+    let r = s.execute("photo.convertToDng", &json!({"ids": [id2.0]})).unwrap();
+    assert_eq!(r["converted"][0]["reused"], true, "{r}");
+    assert!(r["converted"][0]["path"].as_str().unwrap().ends_with("shot-2.dng"), "{r}");
+    assert!(!dir.join("shot-3.dng").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A same-named DNG with different raw data is not reused.
+#[test]
+fn converting_does_not_reuse_a_dng_with_other_raw_data() {
+    let dir = temp_dir("todng-other");
+    let raw = dir.join("shot.nef");
+    std::fs::write(&raw, synthetic_dng_with(None, Default::default())).unwrap();
+    std::fs::write(dir.join("shot.dng"), synthetic_dng_of(32, 24, "RGGB", vec![900; 32 * 24], None, Default::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().find(|p| p.file_name == "shot.nef").unwrap().id;
+    s.catalog
+        .apply(lightcraft_catalog::Op::Relink {
+            id,
+            file_name: "shot.nef".into(),
+            source: lightcraft_catalog::Source::File { path: raw.to_string_lossy().to_string() },
+            format: Some("NEF".into()),
+        })
+        .unwrap();
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let r = s.execute("photo.convertToDng", &json!({})).unwrap();
+    assert_eq!(r["converted"][0]["reused"], false, "{r}");
+    assert!(dir.join("shot-2.dng").exists(), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A session whose one photo is `<dir>/shot.nef` as a NEF, selected (the bytes there are a synthetic DNG).
+fn shot_nef_session(dir: &Path) -> (Session, PhotoId) {
+    let raw = dir.join("shot.nef");
+    std::fs::write(&raw, synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    s.catalog
+        .apply(lightcraft_catalog::Op::Relink {
+            id,
+            file_name: "shot.nef".into(),
+            source: lightcraft_catalog::Source::File { path: raw.to_string_lossy().to_string() },
+            format: Some("NEF".into()),
+        })
+        .unwrap();
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    (s, id)
+}
+
+/// A matching DNG is found past a number nothing has.
+#[test]
+fn converting_reuses_a_matching_dng_past_a_missing_number() {
+    let dir = temp_dir("todng-gap");
+    std::fs::write(dir.join("shot.dng"), synthetic_dng_of(32, 24, "RGGB", vec![900; 32 * 24], None, Default::default())).unwrap();
+    let (mut s, id) = shot_nef_session(&dir);
+    s.execute("photo.convertToDng", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    std::fs::rename(dir.join("shot-2.dng"), dir.join("shot-3.dng")).unwrap();
+    let r = s.execute("photo.convertToDng", &json!({})).unwrap();
+    assert_eq!(r["converted"][0]["reused"], true, "{r}");
+    let want = lightcraft_catalog::Source::File { path: dir.join("shot-3.dng").to_string_lossy().to_string() };
+    assert_eq!(s.catalog.photo(id).unwrap().source, want, "{r}");
+    assert!(!dir.join("shot-2.dng").exists(), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A same-named DNG with the same samples but other black levels is not reused: it would develop differently.
+#[test]
+fn converting_does_not_reuse_a_dng_with_other_sensor_levels() {
+    let dir = temp_dir("todng-levels");
+    let mut other = lightcraft_raw::decode(&synthetic_dng_with(None, Default::default())).unwrap();
+    other.black = lightcraft_raw::BlackLevel::uniform(0.0);
+    std::fs::write(dir.join("shot.dng"), lightcraft_raw::write_dng(&other, &Default::default()).unwrap()).unwrap();
+    let (mut s, _) = shot_nef_session(&dir);
+    let r = s.execute("photo.convertToDng", &json!({})).unwrap();
+    assert_eq!(r["converted"][0]["reused"], false, "{r}");
+    assert!(dir.join("shot-2.dng").exists(), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A DNG another photo uses under another name for the same file (here a hard link) is not taken a second time.
+#[test]
+fn converting_skips_a_dng_another_photo_uses_under_another_name() {
+    let dir = temp_dir("todng-alias");
+    let (mut s, id) = shot_nef_session(&dir);
+    s.execute("photo.convertToDng", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let other = dir.join("other.nef");
+    std::fs::write(&other, synthetic_dng_of(32, 24, "RGGB", vec![900; 32 * 24], None, Default::default())).unwrap();
+    s.execute("library.import", &json!({"paths": [other.to_string_lossy()]})).unwrap();
+    let id2 = s.catalog.photos().find(|p| p.file_name == "other.nef").unwrap().id;
+    let alias = dir.join("alias.dng");
+    std::fs::hard_link(dir.join("shot.dng"), &alias).unwrap();
+    s.catalog
+        .apply(lightcraft_catalog::Op::Relink {
+            id: id2,
+            file_name: "alias.dng".into(),
+            source: lightcraft_catalog::Source::File { path: alias.to_string_lossy().to_string() },
+            format: Some("DNG".into()),
+        })
+        .unwrap();
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let r = s.execute("photo.convertToDng", &json!({})).unwrap();
+    assert_eq!(r["converted"].as_array().unwrap().len(), 0, "{r}");
+    assert!(r["skipped"][0][1].as_str().unwrap().contains("already in the library"), "{r}");
+    let want = lightcraft_catalog::Source::File { path: dir.join("shot.nef").to_string_lossy().to_string() };
+    assert_eq!(s.catalog.photo(id).unwrap().source, want, "not relinked");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Browsing the folder after Convert then Undo records the DNG as a Local photo: that is not the library using it.
+#[test]
+fn converting_reuses_a_dng_that_was_only_browsed() {
+    let dir = temp_dir("todng-browsed");
+    let (mut s, id) = shot_nef_session(&dir);
+    s.execute("photo.convertToDng", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("library.browse", &json!({"path": dir.to_string_lossy()})).unwrap();
+    assert!(s.catalog.photos().any(|p| p.local && p.file_name == "shot.dng"), "browsing records the DNG");
+    s.execute("library.source", &json!({"kind": "all"})).unwrap();
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let r = s.execute("photo.convertToDng", &json!({})).unwrap();
+    assert_eq!(r["converted"][0]["reused"], true, "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The browsed record of the DNG gives way when its file is reused, in the conversion's undo step: no file has two
+/// records. One the person rated while browsing keeps the DNG from being taken.
+#[test]
+fn converting_reuses_a_browsed_dng_without_leaving_two_records() {
+    let dir = temp_dir("todng-browsed-gone");
+    let (mut s, id) = shot_nef_session(&dir);
+    s.execute("photo.convertToDng", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("library.browse", &json!({"path": dir.to_string_lossy()})).unwrap();
+    s.execute("library.source", &json!({"kind": "all"})).unwrap();
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let on_dng = |s: &Session| {
+        s.catalog.photos().filter(|p| matches!(&p.source, lightcraft_catalog::Source::File { path } if path.ends_with("shot.dng"))).count()
+    };
+    assert_eq!(on_dng(&s), 1, "the browsed record");
+    let r = s.execute("photo.convertToDng", &json!({})).unwrap();
+    assert_eq!(r["converted"][0]["reused"], true, "{r}");
+    assert_eq!(on_dng(&s), 1, "only the converted photo");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(on_dng(&s), 1, "undo brings the browsed record back, and the photo is on its raw");
+    // rated while browsing: it holds something of the person's, so the DNG is not taken
+    let browsed = s.catalog.photos().find(|p| p.local && p.file_name == "shot.dng").unwrap().id;
+    s.execute("library.select", &json!({"ids": [browsed.0]})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let r = s.execute("photo.convertToDng", &json!({})).unwrap();
+    assert_eq!(r["converted"].as_array().unwrap().len(), 0, "{r}");
+    assert_eq!(on_dng(&s), 1, "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A browsed record of the DNG that is in Recently Deleted keeps the DNG from being taken: restoring it would leave two
+/// live records on one file.
+#[test]
+fn converting_does_not_reuse_a_dng_whose_browsed_record_is_deleted() {
+    let dir = temp_dir("todng-browsed-deleted");
+    let (mut s, id) = shot_nef_session(&dir);
+    s.execute("photo.convertToDng", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("library.browse", &json!({"path": dir.to_string_lossy()})).unwrap();
+    let browsed = s.catalog.photos().find(|p| p.local && p.file_name == "shot.dng").unwrap().id;
+    s.execute("photo.delete", &json!({"ids": [browsed.0]})).unwrap();
+    s.execute("library.source", &json!({"kind": "all"})).unwrap();
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let r = s.execute("photo.convertToDng", &json!({})).unwrap();
+    assert_eq!(r["converted"].as_array().unwrap().len(), 0, "{r}");
+    let want = lightcraft_catalog::Source::File { path: dir.join("shot.nef").to_string_lossy().to_string() };
+    assert_eq!(s.catalog.photo(id).unwrap().source, want, "not relinked");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Issue #5392: a photo moved onto a DNG by Convert to DNG, or imported with Copy as DNG, records the DNG's size, so
 /// Scan Folder for Changes doesn't list it as changed on disk (it compared the DNG's length with the raw's).
 #[test]
