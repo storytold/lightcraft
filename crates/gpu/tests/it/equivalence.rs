@@ -96,6 +96,26 @@ fn warm_green_wb_zero_crossing_gpu_matches_cpu_on_v10() {
     }
 }
 
+/// Process V19 weighs Highlights at the level Shadows lifted the base plane to (#5439 review): global
+/// Highlights −100 with global and masked Shadows +100 on low-key ramps, the highlight ramp shifted
+/// onto Shadows' by about 2 to 6 EV, renders on the device as on the CPU.
+#[test]
+fn v19_highlights_after_shadows_matches_cpu() {
+    if !gpu() {
+        return;
+    }
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let mut s = DevelopSettings { process: Process::V19.version(), ..DevelopSettings::default() };
+    (s.light.highlights, s.light.shadows) = (-100.0, 100.0);
+    let shape = MaskShape::Linear { start: Point::new(1.5, 0.5), end: Point::new(1.6, 0.5) };
+    let adjust = lightcraft_develop::LocalAdjustments { shadows: 100.0, ..Default::default() };
+    s.masks.push(Mask { id: 1, components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }], adjust, ..Default::default() });
+    for under in [3.2f32, 5.2, 7.2] {
+        let ramp = Arc::new(Rgb32f::from_fn(480, 160, |x, _| [0.0002 * 1.0175f32.powi(x as i32) * (-under).exp2(); 3]));
+        check(&format!("V19 highlights after shadows, {under} stops down"), &ramp, &info, &s, &RenderRequest::fit(480, 160));
+    }
+}
+
 #[test]
 fn tone_curves_1024_lut_gpu_matches_cpu_without_fallback() {
     if !gpu() {

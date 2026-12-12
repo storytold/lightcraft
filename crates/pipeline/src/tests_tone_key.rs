@@ -167,6 +167,10 @@ fn v19_highlights_move_a_dark_frames_own_highlights() {
             let moved = |p: Process, hl: f64| bright_mean(&base, &at(p, hl)) - bright_mean(&base, &base);
             let (v18_down, v18_up) = (moved(Process::V18, -100.0), moved(Process::V18, 100.0));
             let (down, half_down, up) = (moved(Process::V19, -100.0), moved(Process::V19, -50.0), moved(Process::V19, 100.0));
+            eprintln!(
+                "camera={} ev {ev}: bright-tone luma moved by V18 {v18_down:.2} / {v18_up:.2}, V19 {down:.2} / {half_down:.2} / {up:.2} (Highlights -100 / -50 / +100)",
+                info.camera_tone.is_some()
+            );
             assert!(v18_down.abs() < 1.0 && v18_up.abs() < 1.0, "V18 barely moves them: {v18_down} {v18_up}");
             assert!(down < -3.0 && up > 3.0, "V19 moves them: {down} {up} (ev {ev})");
             assert!(down < half_down && half_down < 0.0, "in order: {down} {half_down}");
@@ -218,6 +222,45 @@ fn v19_highlights_and_whites_together_keep_tones_in_order() {
             assert!(worst > -64, "a brighter input renders darker at Highlights {hl}, Whites {wh}: 6 px step {worst} of 65535");
         }
     }
+}
+
+/// Highlights −100 with global Shadows +100 and a mask's Shadows +100 on low-key frames (#5439
+/// review): the frame-keyed ramp moves Highlights down onto Shadows' ramp. Added at the same level
+/// their slopes reached −1.45 in log luminance (an inversion); V19 weighs Highlights at the level
+/// Shadows lifted the base to, and the ramp renders in order whatever the shift.
+#[test]
+fn v19_highlights_over_global_and_masked_shadows_keep_tones_in_order() {
+    let req = RenderRequest { depth: OutputDepth::U16, ..RenderRequest::fit(480, 480) };
+    for info in [raw(), camera_look()] {
+        // (brightest tones about 1, 2, 3, 4 and 5 stops under grey: shifts of about 2 to 6 EV)
+        for under in [3.2f32, 4.2, 5.2, 6.2, 7.2] {
+            let ramp = Rgb32f::from_fn(480, 320, |x, _| [0.0002 * 1.0175f32.powi(x as i32) * (-under).exp2(); 3]);
+            let mut s = settings(Process::V19, &[("light.highlights", -100.0), ("light.shadows", 100.0)]);
+            let shape =
+                lightcraft_develop::MaskShape::Linear { start: lightcraft_geom::Point::new(1.5, 0.5), end: lightcraft_geom::Point::new(1.6, 0.5) };
+            let component = lightcraft_develop::MaskComponent { name: None, op: lightcraft_develop::MaskOp::Add, invert: false, shape };
+            let adjust = lightcraft_develop::LocalAdjustments { shadows: 100.0, ..Default::default() };
+            s.masks.push(lightcraft_develop::Mask { id: 1, components: vec![component], adjust, ..Default::default() });
+            let deep = render(&ramp, &info, &s, &req).deep.unwrap();
+            let DeepSamples::U16(v) = deep.samples else { panic!("16-bit samples") };
+            let g: Vec<i32> = (0..deep.width).map(|x| i32::from(v[(160 * deep.width + x) * 3 + 1])).collect();
+            let worst = g.windows(7).map(|w| w[6] - w[0]).min().unwrap();
+            assert!(
+                worst > -64,
+                "camera={} ramp {under} stops down: a brighter input renders darker, 6 px step {worst} of 65535",
+                info.camera_tone.is_some()
+            );
+        }
+    }
+}
+
+/// The same settings swept through the tone delta of a flat region (base plane = pixel): the slope of
+/// the output's log luminance against the input's stays above zero in V19 for every frame key.
+#[test]
+fn v19_highlights_and_shadows_compose_monotonically() {
+    let (out, v18) = crate::finish::hs_sweep_min_slope();
+    eprintln!("lowest slope of base + delta: V19 {out:.3}, V18 order with the V19 ramp {v18:.3}");
+    assert!(out > 0.0, "V19 inverts tones: slope {out}");
 }
 
 /// The bright key is measured on the same proxy whatever the output size and downscale filter, so

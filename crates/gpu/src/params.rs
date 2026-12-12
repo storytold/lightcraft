@@ -35,6 +35,7 @@ const FIELDS: &[(&str, usize)] = &[
     ("SH", 1),
     ("HL_LO", 1),
     ("HL_HI", 1),
+    ("HL_AFTER_SH", 1),
     ("CLAR", 1),
     ("TEX", 1),
     ("DEHAZE", 1),
@@ -379,6 +380,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
     p.f("SH", fp.sh);
     p.f("HL_LO", fp.hl_ramp[0]);
     p.f("HL_HI", fp.hl_ramp[1]);
+    p.b("HL_AFTER_SH", fp.hl_after_sh);
     p.f("CLAR", fp.clar);
     p.f("TEX", fp.tex);
     p.f("DEHAZE", fp.dehaze);

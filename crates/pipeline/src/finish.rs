@@ -309,6 +309,9 @@ pub struct FinishParams {
     /// Where Highlights (global and local) take hold: the smoothstep in the base plane's log2
     /// luminance over grey (Exposure included) from no effect to full.
     pub hl_ramp: [f32; 2],
+    /// Highlights weighs the base plane after Shadows has lifted it (process V19, [`hl_after_shadows`]),
+    /// not the base plane itself.
+    pub hl_after_sh: bool,
     pub clar: f32,
     pub tex: f32,
     pub dehaze: f32,
@@ -403,6 +406,7 @@ impl FinishParams {
             hl: if proraw.is_some() { 0.0 } else { (s.light.highlights / 100.0) as f32 },
             sh: if proraw.is_some() { 0.0 } else { tone_slider(s.light.shadows, SHADOWS_EASE, s.process.process()) },
             hl_ramp: highlight_ramp(s, bright_key, ev),
+            hl_after_sh: hl_after_shadows(s),
             proraw,
             lr_hs,
             clar,
@@ -461,6 +465,15 @@ pub(crate) fn highlight_ramp(s: &DevelopSettings, bright_key: Option<f32>, ev: f
     }
     let shift = bright_key.map_or(0.0, |k| bright_shift(k + ev));
     HL_RAMP.map(|e| e - shift)
+}
+
+/// Process V19 weighs Highlights at the level Shadows has lifted the base plane to: Shadows, then
+/// Highlights, each a monotone map of the base plane's log luminance, so their composition is one
+/// too. V18 adds the two at the same level: the frame-keyed ramp ([`highlight_ramp`]) can move
+/// Highlights down onto Shadows' ramp, and there the two slopes added up to an inversion (−1.45 in
+/// log luminance at Highlights −100 with global and masked Shadows +100, a 3 EV shift).
+pub(crate) fn hl_after_shadows(s: &DevelopSettings) -> bool {
+    s.process.process() >= Process::V19
 }
 
 pub(crate) fn bright_shift(key: f32) -> f32 {
@@ -972,14 +985,59 @@ fn proraw_tone(map: &crate::proraw::ProRawMap, lr_hs: Option<&crate::proraw::LrH
     map.apply_hdr(c, map.apply_contrast_rgb(d))
 }
 
+/// For the tests: the lowest slope of `base + hs_delta` over the base plane's log luminance at
+/// Highlights −100 with global Shadows +100 and a mask's Shadows +100 (a local term of 1), the
+/// highlight ramp shifted 0 to 6 EV: as rendered (V19), and with Highlights read at the base itself.
+#[cfg(test)]
+pub(crate) fn hs_sweep_min_slope() -> (f32, f32) {
+    let mut s = DevelopSettings { process: Process::V19.version(), ..Default::default() };
+    s.light.highlights = -100.0;
+    let sh = tone_slider(100.0, SHADOWS_EASE, Process::V19) + 1.0;
+    let mut worst = (f32::MAX, f32::MAX);
+    for tenth in 0..=60 {
+        let shift = tenth as f32 / 10.0;
+        let frame = crate::geometry::Frame::new(64, 8, &s, false);
+        let info = SourceInfo { raw: true, ..Default::default() };
+        let mut fp = FinishParams::new(FinishParamsInput {
+            settings: &s,
+            frame: &frame,
+            info: &info,
+            image_size: (64, 8),
+            px_per_long: 64.0,
+            air_pre: 0.0,
+            bright_key: Some(BRIGHT_KEY_REF - shift),
+            space: OutputSpace::Srgb,
+            draft: false,
+        });
+        assert!(fp.hl_after_sh);
+        for after in [true, false] {
+            fp.hl_after_sh = after;
+            let fp = &fp;
+            let f = |b: f32| b + hs_delta(fp, fp.hl, sh, b);
+            let step = 0.005;
+            let slope = (0..4000).map(|i| -14.0 + i as f32 * step).map(|b| (f(b + step) - f(b)) / step).fold(f32::MAX, f32::min);
+            let w = if after { &mut worst.0 } else { &mut worst.1 };
+            *w = w.min(slope);
+        }
+    }
+    worst
+}
+
+/// Highlights and Shadows (global plus local) in log luminance at the base plane's level `base`.
+fn hs_delta(fp: &FinishParams, highlights: f32, shadows: f32, base: f32) -> f32 {
+    let shadow_weight = 1.0 - smooth(-4.8, 0.3, base);
+    let lift = shadows * 1.7 * shadow_weight * shadow_weight.sqrt();
+    let at = if fp.hl_after_sh { base + lift } else { base };
+    let highlight_weight = smooth(fp.hl_ramp[0], fp.hl_ramp[1], at);
+    lift + highlights * 1.7 * highlight_weight
+}
+
 fn local_tone_delta(p: &Prepared, fp: &FinishParams, index: usize, base: f32, l1: f32, local: &PixelLocalTerms) -> f32 {
     let [_, _, _, l_con, l_hl, l_sh, l_wh, l_bl, l_tex, l_clar, _, _, _, l_sharp, l_noise, _, _] = local.values;
     let mut delta = 0.0;
     let (highlights, shadows) = (fp.hl + l_hl, fp.sh + l_sh);
     if highlights != 0.0 || shadows != 0.0 {
-        let shadow_weight = 1.0 - smooth(-4.8, 0.3, base);
-        let highlight_weight = smooth(fp.hl_ramp[0], fp.hl_ramp[1], base);
-        delta += shadows * 1.7 * shadow_weight * shadow_weight.sqrt() + highlights * 1.7 * highlight_weight;
+        delta += hs_delta(fp, highlights, shadows, base);
     }
     if l_wh != 0.0 {
         delta += l_wh * 0.8 * smooth(0.5, 3.0, l1);
