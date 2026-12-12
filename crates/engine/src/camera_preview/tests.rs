@@ -2818,6 +2818,47 @@ fn colourfulness_ratio(look: &CameraLook, sensor: &Rgb32f, reference: &Rgb32f, c
     rendered / camera
 }
 
+/// A warm surface with little variation in hue, plus one white reflection too bright to
+/// enter the matrix fit. The midtones alone admit a matrix that turns grey into cyan.
+#[test]
+fn a_white_reflection_stays_neutral_in_a_warm_scene() {
+    let mut sensor = Rgb32f::new(64, 64);
+    let mut reference = sensor.clone();
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        let t = (i % 37) as f32 / 36.0;
+        let y = 0.65 - 0.6 * t;
+        let raw = [1.08 + 0.09 * t, 0.99 + 0.002 * (i % 11) as f32, 0.75 - 0.08 * t];
+        let jpeg = [1.15 + 0.38 * t, 1.0 - 0.16 * t, 0.65 - 0.34 * t];
+        *src = raw.map(|v| v * y * 0.4 / luminance_2020(raw));
+        *dst = jpeg.map(|v| v * y / luminance_2020(jpeg));
+    }
+    sensor.data[0] = [1.0; 3];
+    reference.data[0] = [0.95; 3];
+    let mut clipped = vec![false; sensor.data.len()];
+    clipped[0] = true;
+    let look = fit_look(&sensor, &reference, &clipped, None).expect("a full look on the warm midtones");
+    let [red, green, blue] = look.matrix.apply([1.0; 3]);
+    assert!((red - green).abs().max((blue - green).abs()) < 0.05, "reflection {red} {green} {blue}");
+    // Just below clipping the raw pipeline applies the look without rebuilding white.
+    let p = look.matrix.apply([0.35; 3]);
+    let correction = look.hue_sat.as_ref().and_then(HueSat::new);
+    let rgb = correction.as_ref().map_or(p, |c| c.apply(p.map(|v| v as f32)).map(f64::from));
+    let [r, g, b] = displayed(rgb, &ToneMap::camera(&look.tone, 0.0, 0.0, 0.0));
+    assert!(g > 0.5 && (r - g).abs().max((b - g).abs()) < 0.05, "edge {r} {g} {b}");
+    let [r, g, b] = look.matrix.apply_f32(sensor.data[36]);
+    assert!(r > g && g > b, "the surface keeps its warm colour");
+
+    // A genuinely cyan light or a blown-out JPEG supplies no evidence for a neutral retry.
+    let midtones = without_clipped(&sensor, &clipped).unwrap();
+    let original = fit_pairs(&midtones, &reference).unwrap();
+    assert_ne!(original.matrix, look.matrix);
+    for highlight in [[0.64, 0.96, 0.96], [1.0; 3]] {
+        reference.data[0] = highlight;
+        let other = fit_look(&sensor, &reference, &clipped, None).unwrap();
+        assert_eq!(other.matrix, original.matrix);
+    }
+}
+
 /// Clipped sensor pixels are left out of the look's training pairs: a clipped white sky no longer
 /// dulls the colour matrix or makes the chroma curve remove colour at the sky's brightness.
 #[test]
