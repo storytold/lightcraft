@@ -15,6 +15,14 @@
   Settings ▸ External Editing, or PhotoCraft. Automation can't change those two settings either: `ui.set` refuses
   them, and nothing it types or pastes into their fields stays. Type your editor there yourself, as before.
 
+### The loupe stays smooth in a big library
+- Opening the loupe and stepping through photos no longer freezes the window for seconds in a library of many photos
+  (about 2.4 s at 100,000 photos). The filmstrip and the photos prepared ahead used to copy and search the whole
+  view on every frame, and the first steps started the background preparation (Settings ▸ Performance), which planned
+  every photo in view in one go. They now work on what the filmstrip shows, and the preparation plans a few hundred
+  photos per frame (LRC-PERF-PREP). The "Preparing photos in the background" row shows while they are planned, with no
+  count until the photos are planned and the build starts, and its ✕ stops the planning.
+
 ### Broader Whites and parametric curve, hue-preserving tone curves (process 18)
 - Whites now reaches into the upper midtones, and the Highlights, Lights, Darks and Shadows regions of the
   parametric curve are broader, overlap and add up when several are set. A contrast curve no longer turns orange
