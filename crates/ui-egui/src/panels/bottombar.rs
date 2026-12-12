@@ -23,6 +23,19 @@ const VIEW_MODES: &[(&str, Icon, ViewMode, &str)] = &[
     ("compare", Icon::Compare, ViewMode::Compare, "Compare (Shift+C)"),
     ("survey", Icon::Survey, ViewMode::Survey, "Survey (N)"),
     ("people", Icon::Subject, ViewMode::People, "People"),
+    ("map", Icon::MapPin, ViewMode::Map, "Map (Ctrl+Alt+3)"),
+];
+
+/// The bottom bar's zoom dropdown, up to the detail view's 1600 % ceiling (`state::MAX_ZOOM`).
+const ZOOM_MENU: &[(&str, Zoom)] = &[
+    ("Fit", Zoom::Fit),
+    ("Fill", Zoom::Fill),
+    ("50%", Zoom::Percent(50.0)),
+    ("100%", Zoom::Percent(100.0)),
+    ("200%", Zoom::Percent(200.0)),
+    ("400%", Zoom::Percent(400.0)),
+    ("800%", Zoom::Percent(800.0)),
+    ("1600%", Zoom::Percent(1600.0)),
 ];
 
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
@@ -279,6 +292,12 @@ fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, compact_zo
     }
     if app.ui.view == ViewMode::Survey {
         // no zoom or thumbnail size in Survey
+    } else if app.ui.view == ViewMode::Map {
+        // the map has its own zoom; the grid's thumbnail size means nothing here, the filmstrip
+        // under the map (to drag photos onto it) does
+        if icon_button(&mut child, "filmstrip", Icon::Filmstrip, vec2(30.0, 30.0), app.ui.filmstrip, true, "Filmstrip (/)").clicked() {
+            let _ = app.run("view.filmstrip", json!({}));
+        }
     } else if matches!(app.ui.view, ViewMode::Detail | ViewMode::Compare) {
         if icon_button(&mut child, "beforeAfter", Icon::BeforeAfter, vec2(30.0, 30.0), app.ui.before_after.is_layout(), true, "Before/After (Y)")
             .clicked()
@@ -303,14 +322,7 @@ fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, compact_zo
         let mut zoom_pick = None;
         if !measuring(&child) {
             Menu::new(crate::i18n::tr("Zoom")).id_salt("zoom-menu").values().opened_by(&zr, Trigger::Click).show(&mut child, |ui, _| {
-                for (label, z) in [
-                    ("Fit", Zoom::Fit),
-                    ("Fill", Zoom::Fill),
-                    ("50%", Zoom::Percent(50.0)),
-                    ("100%", Zoom::Percent(100.0)),
-                    ("200%", Zoom::Percent(200.0)),
-                    ("400%", Zoom::Percent(400.0)),
-                ] {
+                for &(label, z) in ZOOM_MENU {
                     if value_row(ui, ("zoom", label), crate::i18n::tr(label), app.ui.zoom == z) {
                         zoom_pick = Some(z);
                     }
@@ -686,6 +698,19 @@ mod tests {
     use super::*;
     use crate::Services;
     use crate::headless::HeadlessView;
+
+    #[test]
+    fn zoom_menu_reaches_the_zoom_ceiling() {
+        let percents: Vec<f32> = ZOOM_MENU.iter().filter_map(|(_, z)| if let Zoom::Percent(p) = z { Some(*p) } else { None }).collect();
+        assert!(percents.windows(2).all(|w| w[0] < w[1]), "the entries climb: {percents:?}");
+        assert!(percents.iter().all(|&p| p <= crate::state::MAX_ZOOM), "no entry past the zoom ceiling: {percents:?}");
+        assert_eq!(percents.last().copied(), Some(crate::state::MAX_ZOOM), "the dropdown tops out at the zoom ceiling");
+        for (label, z) in ZOOM_MENU {
+            if let Zoom::Percent(p) = z {
+                assert_eq!(*label, format!("{p:.0}%"), "the entry's label matches the bar's zoom readout");
+            }
+        }
+    }
 
     #[test]
     fn rating_and_flag_buttons_keep_padding_inside_the_pill() {

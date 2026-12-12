@@ -684,10 +684,21 @@ fn pick_actual_frozen_native_focus_order_with_only_pick_insertion() {
                 "icon:compare",
                 "icon:survey",
                 "icon:people",
+                "icon:map",
                 "icon:sort",
             ]
         } else {
-            vec!["slider:thumbSize", "icon:photoGrid", "icon:squareGrid", "icon:detail", "icon:compare", "icon:survey", "icon:people", "icon:sort"]
+            vec![
+                "slider:thumbSize",
+                "icon:photoGrid",
+                "icon:squareGrid",
+                "icon:detail",
+                "icon:compare",
+                "icon:survey",
+                "icon:people",
+                "icon:map",
+                "icon:sort",
+            ]
         };
         // The rating pill's stars are one framework stop (the focused star) between Sort and the flags.
         let mut expected = native.clone();

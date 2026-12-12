@@ -14,6 +14,8 @@ OPTIONS:
   --memory         throwaway in-memory session (alias --demo); nothing is saved
   --control PORT   serve the JSON-lines control channel on 127.0.0.1:PORT (env LIGHTCRAFT_CONTROL_PORT;
                    see docs/control-protocol.md)
+  --no-update-check
+                   skip the Stable release check at startup for this run; manual checks still work
   --version, --help
 
 ENVIRONMENT:

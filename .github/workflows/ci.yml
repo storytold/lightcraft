@@ -1,7 +1,10 @@
 name: CI
 
-# Quality gates for every push to main and every pull request (`cargo xtask ci`), through the
-# suite's shared gate workflow in craft-common-actions.
+# Quality gates for every push to main and every pull request, through the suite's shared gate
+# workflow in craft-common-actions: a lint leg runs `cargo xtask ci --lint` and four test legs run
+# `cargo xtask ci --shard k/4`, which together are `cargo xtask ci`. The lint leg is its own check
+# (`gate / lint (ubuntu-24.04)`), next to `gate / gate (ubuntu-24.04)` for the shards; the nightly
+# candidate policy requires both (.github/nightly-signing-policy.json).
 on:
   push:
     branches: [main]
@@ -23,14 +26,23 @@ jobs:
     with:
       # Same craft-fonts commit as release.yml.
       craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
-      timeout-minutes: 150
-      # Measured on the same runner kind: main takes 32-49 min; the UI port's suite takes about 100 min (2 920
-      # UI tests, 8 of them heavy photo-rendering journeys worth ~21 min, against main's 1 982), so a hung test is
-      # stopped at 140 min. Splitting the UI suite across shard legs is the follow-up (work item: shard the gate);
-      # this ceiling is recorded, not guessed, and CI's report names each step's seconds so a further regression shows.
-      gate-timeout-minutes: 140
+      # The lint checks (fmt, clippy, heif, parity, layers, assets, roots, wasm) on their own leg, beside the tests.
+      lint-command: cargo xtask ci --lint
+      # The lint leg also runs gate.yml's unreached-Rust-files check: a PR fails when it adds a .rs file no mod,
+      # #[path] or include! reaches. `diff` (gate.yml's default) checks only the files the PR adds.
+      unreached-rs-mode: diff
+      # The tests in 4 shards: each runs the module paths xtask/shard-map.json gives it, and shard 4 runs every test
+      # the map doesn't list, so a new test always runs (xtask/src/shard.rs). Shard 1 also runs the doctests, the
+      # GPU probe and the translation-gaps report, which the map doesn't count. Measured on #5096's first run (cold
+      # lint cache): shards 20 / 30 / 23 / 22 min, of which 10-13 compiling; lint 28 min. Rebalance with
+      # `cargo xtask shard-map` when one shard's tests take over 1.5x the others' (allow for shard 1's extra work).
+      test-shards: 4
       # Keep memory headroom: locally the full UI suite peaked at 14.61 GiB with four threads and 12.10 GiB with two.
-      command: RUST_TEST_THREADS=2 cargo xtask ci
+      shard-command: RUST_TEST_THREADS=2 cargo xtask ci --shard "$GATE_SHARD/$GATE_SHARDS"
+      # The slowest leg took 30 min on #5096's first run, with a cold lint cache (28 min); a hung test is stopped
+      # at 50 min instead of the unsharded gate's 140.
+      timeout-minutes: 60
+      gate-timeout-minutes: 50
       # xtask ci runs cargo test: the demo scene cache is per process, so nextest is slower here.
       tools: ""
       packages: >-

@@ -1,18 +1,20 @@
 use std::collections::HashMap;
 use std::hash::{Hash as _, Hasher as _};
+use std::sync::{Arc, LazyLock};
 
 use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, IconId, ItemSource, PartKey, Selection, SizeHint};
 use craft::ui::contract::overlay::Anchor;
 use craft::ui::contract::{
-    ActivateOn, Bind, CollectionEvent, CollectionResponse, ColumnAlign, ColumnSpec, ListDrag, Props as _, SelectMode, Show as _, ShowCollection as _,
-    ShowContainer as _,
+    ActivateOn, Bind, CollectionEvent, CollectionResponse, ColumnAlign, ColumnSpec, ListDrag, Pad, Props as _, SelectMode, Show as _,
+    ShowCollection as _, ShowContainer as _,
 };
 use craft::ui::display::Divider;
+use craft::ui::layout_components::Stack;
 use craft::ui::list::{List, ListRow, TreeIndent, TreeLeaves};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::IconSpec;
-use craft::ui::runtime::env::with_env;
-use craft::ui::style::TypeRole;
+use craft::ui::runtime::env::{Env, ThemeScope, with_env};
+use craft::ui::style::{StyleCx, TypeRole};
 use egui::{Pos2, Rect};
 
 use super::{SidebarSection, Tokens, pos2, register, vec2};
@@ -25,8 +27,8 @@ pub(super) const SCROLL_TO_ROW: &str = "left-scroll-to-row";
 /// removed, they open again.
 pub(super) const LIBFOLDER_REVEALED: &str = "libfolder-revealed";
 
-/// Height a sidebar row is taken to have until the list has shown one (and for the room an empty
-/// section's note takes).
+/// Keep the Library’s pre-port 29 pt row rhythm, intentionally one point below Comfortable’s
+/// default 30 pt slot. The 13 pt body line and 18 pt icon still fit; this also sizes empty hints.
 pub(super) const ROW_HEIGHT: f32 = 29.0;
 
 /// The deepest a tree of folders is followed: a catalog or a disk that loops must not run away.
@@ -149,21 +151,15 @@ const STEPS: [f32; 4] = [16.0, 14.0, 12.0, 10.0];
 /// past it the sidebar scrolls sideways instead.
 pub(crate) const MIN_INDENT_STEP: f32 = 12.0;
 
-/// What a row has before its name: the triangle's column and the icon.
-const LABEL_LEAD: f32 = 42.0;
-
 /// The most a row asks for its name: a longer one is cut with an ellipsis.
 const MAX_NAME_NEED: f32 = 140.0;
 
-/// The count's column, at the end of a row.
-const COUNT_WIDTH: f32 = 40.0;
+/// Retain the former column width for small counts; widen it when the live font needs more room.
+const MIN_COUNT_WIDTH: f32 = 40.0;
 
 /// What a row keeps for its name when the step is chosen: the deepest row's name is not cut to
 /// less than this while a narrower step would still keep it.
 const MIN_NAME_ROOM: f32 = 80.0;
-
-/// What a row needs besides its levels: the icon and triangle, a name's share, the count.
-const ROW_ROOM: f32 = LABEL_LEAD + MAX_NAME_NEED + COUNT_WIDTH;
 
 /// The room a count keeps at the right of the visible edge it is pinned to.
 const COUNT_EDGE_ROOM: f32 = 18.0;
@@ -173,19 +169,107 @@ const COUNT_EDGE_ROOM: f32 = 18.0;
 const MIN_COUNT_NAME_ROOM: f32 = 36.0;
 const NAME_GAP: f32 = 8.0;
 
-/// The room a count's cell keeps around its text: the framework insets a cell's text at each side
-/// (`control.pad_x`), and a cell narrower than its text would cut a digit off.
-const COUNT_CELL_PAD: f32 = 14.0;
+/// Only the Library's source lists take this roomier type and quieter selection. Keep the
+/// window's theme, section/title rows, and the SDK's high-contrast palette and focus ring.
+fn library_row_scope(ctx: &egui::Context) -> ThemeScope {
+    use crate::theme::{ThemeKind, current, framework_theme};
+    use craft::theme::{ColorToken, Contrast, Size, ThemeDef};
 
-/// How wide `text` lays out in `font`: how a row's name and its count are measured.
-fn text_width(ctx: &egui::Context, text: &str, font: egui::FontId) -> f32 {
-    ctx.fonts_mut(|fonts| fonts.layout(text.to_owned(), font, egui::Color32::PLACEHOLDER, f32::INFINITY).size().x)
+    static THEMES: LazyLock<[Option<Arc<ThemeDef>>; ThemeKind::ALL.len()]> = LazyLock::new(|| {
+        ThemeKind::ALL.map(|kind| {
+            let mut theme = (*framework_theme(kind)?).clone();
+            let t = Tokens::for_kind(kind);
+            let pins = if kind.is_dark() { &mut theme.pins.dark } else { &mut theme.pins.light };
+            let (selected, selected_hover, ink) = library_selection(kind, &t);
+            for (token, color) in
+                [(ColorToken::StateSelected, selected), (ColorToken::StateSelectedHover, selected_hover), (ColorToken::TextOnSelected, ink)]
+            {
+                pins.refs.remove(&token);
+                pins.colors.insert(token, color);
+            }
+            Some(Arc::new(theme))
+        })
+    });
+    let scope = ThemeScope::new().density(Size::Comfortable);
+    if StyleCx::with_root(ctx, |cx| cx.contrast() == Contrast::High) {
+        return scope;
+    }
+    let theme = current(ctx).and_then(|kind| ThemeKind::ALL.iter().position(|&k| k == kind)).and_then(|at| THEMES[at].clone());
+    match theme {
+        Some(theme) => scope.theme(theme),
+        None => scope,
+    }
 }
 
-/// Where a row's name starts, from the row's start: the triangle's column and the icon, then one
-/// step for each level.
-fn labels_start(ctx: &egui::Context, item: &SideRow) -> f32 {
-    LABEL_LEAD + indent_x(ctx, item.steps())
+/// Reuse the app’s light grid selection fill, with a slightly darker selected-hover state.
+/// Dark themes retain the original quiet fills and both families keep the SDK’s square shape.
+fn library_selection(kind: crate::theme::ThemeKind, t: &Tokens) -> (craft::theme::Rgba, craft::theme::Rgba, craft::theme::Rgba) {
+    let (selected, hover) = if kind.is_dark() { (t.canvas, t.inset) } else { (t.cell_selected, t.cell_selected.lerp_to_gamma(t.text, 0.06)) };
+    (selected.into(), hover.into(), t.text.into())
+}
+
+#[cfg(test)]
+#[test]
+fn quiet_library_selection_text_keeps_contrast() {
+    use craft::theme::contrast_ratio;
+
+    for kind in crate::theme::ThemeKind::ALL {
+        let t = Tokens::for_kind(kind);
+        let (selected, hover, ink) = library_selection(kind, &t);
+        for fill in [selected, hover] {
+            assert!(contrast_ratio(ink, fill) >= 4.5, "{kind:?}: selected text against row");
+        }
+    }
+}
+
+/// The leading slots the SDK places before the name: pad, disclosure and/or icon + gap.
+fn label_lead(style: &StyleCx<'_>, disclosure: bool, icon: bool) -> f32 {
+    let control = style.control();
+    control.pad_x + if disclosure { control.icon } else { 0.0 } + if icon { control.icon + control.gap } else { 0.0 }
+}
+
+/// The leading edge of a top-level icon label in a Library tree (also where its empty hint sits).
+pub(super) fn tree_label_lead(ctx: &egui::Context) -> f32 {
+    StyleCx::with_root_scoped(ctx, &library_row_scope(ctx), |style| label_lead(style, true, true))
+}
+
+/// Align a Compact section disclosure with a Comfortable source-row disclosure, without changing
+/// the section’s text role, vertical target, or scoped palette.
+pub(super) fn heading_gutter(ui: &egui::Ui) -> f32 {
+    let center = |style: &StyleCx<'_>| {
+        let c = style.control();
+        c.pad_x + 0.5 * c.icon
+    };
+    let env = Env::of(ui);
+    let heading = center(&StyleCx::of_env(ui.ctx(), &env));
+    let list = StyleCx::with_root_scoped(ui.ctx(), &library_row_scope(ui.ctx()), center);
+    (list - heading).max(0.0)
+}
+
+/// The exact laid-out target, passed to the outer ScrollArea only once its children have drawn.
+pub(super) const REVEAL_RECT: &str = "left-reveal-rect";
+
+/// Width of a count column after SDK cell padding. Measure each distinct text in its fixed role,
+/// or both body weights for source rows that change weight with selection.
+pub(super) fn count_width(style: &StyleCx<'_>, texts: impl IntoIterator<Item = (String, Option<TypeRole>)>) -> f32 {
+    let mut seen = std::collections::HashSet::new();
+    let ink = texts
+        .into_iter()
+        .filter(|value| seen.insert(value.clone()))
+        .map(|(text, role)| match role {
+            Some(role) => style.text_width(role, &text),
+            None => style.text_width(TypeRole::Body, &text).max(style.text_width(TypeRole::BodyStrong, &text)),
+        })
+        .fold(0.0, f32::max);
+    (ink.ceil() + 2.0 * style.control().pad_x).max(MIN_COUNT_WIDTH)
+}
+
+/// Retain the largest section’s trailing slots for the next layout pass, even when input is blocked.
+pub(super) fn note_count_room(ui: &egui::Ui, width: f32) {
+    ui.data_mut(|d| {
+        let room = d.get_temp_mut_or_insert_with::<f32>(egui::Id::unique("left-count-room"), || 0.0);
+        *room = room.max(width);
+    });
 }
 
 /// How wide the sidebar's content needs to be, from the deepest row of the last frame: the panel's
@@ -208,11 +292,11 @@ fn note_steps(ui: &egui::Ui, steps: usize) {
 /// indent deep keeps [`MIN_NAME_ROOM`] for its name and room for its count in a panel `panel_w`
 /// wide. In steps rather than continuously, so a row does not slide about at every point the panel
 /// is dragged; when even the narrowest does not fit, the sidebar scrolls sideways as before.
-pub(crate) fn step_for(panel_w: f32, steps: usize) -> f32 {
+pub(crate) fn step_for(panel_w: f32, steps: usize, lead: f32, count_room: f32) -> f32 {
     if steps < 2 {
         return INDENT_STEP;
     }
-    let room = panel_w - LABEL_LEAD - MIN_NAME_ROOM - GAP_PLAIN - COUNT_WIDTH;
+    let room = panel_w - lead - MIN_NAME_ROOM - count_room;
     // (a rung below the floor is never drawn: the ladder above it is all there is, then the scroll)
     STEPS.into_iter().find(|step| *step >= MIN_INDENT_STEP && steps as f32 * *step <= room).unwrap_or(MIN_INDENT_STEP)
 }
@@ -232,12 +316,14 @@ fn indent_x(ctx: &egui::Context, steps: usize) -> f32 {
 /// asks for, become next frame's. Returns whether either changed.
 pub(super) fn settle_layout(ctx: &egui::Context, panel: f32) -> bool {
     let deepest = ctx.data_mut(|d| d.remove_temp::<usize>(egui::Id::unique("left-deepest-steps"))).unwrap_or(0);
-    let step = step_for(panel, deepest);
+    let lead = tree_label_lead(ctx);
+    let count_room = ctx.data_mut(|d| d.remove_temp::<f32>(egui::Id::unique("left-count-room"))).unwrap_or(0.0);
+    let step = step_for(panel, deepest, lead, count_room);
     let step_changed = (step - indent_step(ctx)).abs() > 0.01;
     if step_changed {
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("left-indent-step"), step));
     }
-    let wide = (deepest as f32 * step + ROW_ROOM).max(panel);
+    let wide = (deepest as f32 * step + lead + MAX_NAME_NEED + count_room).max(panel);
     let width_changed = (wide - content_width(ctx)).abs() > 0.5;
     if width_changed {
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("left-content-width"), wide));
@@ -377,6 +463,10 @@ impl SideRow {
         self
     }
 
+    fn label_role(&self) -> TypeRole {
+        if self.strong { self.role.unwrap_or(TypeRole::BodyStrong) } else { TypeRole::Body }
+    }
+
     /// How many levels of indent the framework gives this row: a group steps in by its depth, a
     /// leaf inside a group one more, past its parent's disclosure column (`tree_steps`).
     pub(super) fn steps(&self) -> usize {
@@ -390,6 +480,7 @@ impl SideRow {
 struct Counts {
     shown: bool,
     column: bool,
+    tree: bool,
 }
 
 impl Counts {
@@ -424,10 +515,12 @@ struct Pinned {
 impl Pinned {
     /// The row `item` in `rect` with the cells `cells` the list laid out for it, and what its
     /// count column shows (`counts`).
-    fn of(ctx: &egui::Context, rect: Rect, cells: &[(ColumnKey, Rect)], item: &SideRow, counts: Counts) -> Self {
-        let font = Tokens::get(ctx).font(13.5);
-        let measure = |text: &str| text_width(ctx, text, font.clone());
-        let lead = labels_start(ctx, item);
+    fn of(style: &StyleCx<'_>, rect: Rect, cells: &[(ColumnKey, Rect)], item: &SideRow, counts: Counts) -> Self {
+        let ctx = style.frame_ctx();
+        let measure = |text: &str| style.text_width(item.label_role(), text);
+        let disclosure = item.group || (counts.tree && item.depth == 0);
+        let indent = if counts.tree { indent_x(ctx, item.steps()) } else { 0.0 };
+        let lead = label_lead(style, disclosure, item.icon.is_some()) + indent;
         let count_text = counts.text(item);
         let name_at = cells.iter().position(|(column, _)| *column == NAME);
         let count_at = cells.iter().position(|(column, _)| *column == COUNT);
@@ -473,7 +566,8 @@ impl Pinned {
             // the count's cell is as wide as its text and the room its text keeps at each side
             if let (Some(at), Some(text)) = (count_at, count_text.as_deref()) {
                 let width = measure(text);
-                let (left, right) = (count_left - COUNT_CELL_PAD, count_left + width + COUNT_CELL_PAD);
+                let pad = style.control().pad_x;
+                let (left, right) = (count_left - pad, count_left + width + pad);
                 cells[at].1 = Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.bottom()));
             }
         }
@@ -546,6 +640,7 @@ impl ItemSource<String> for SideRows {
     fn size_hint(&self, at: usize) -> SizeHint {
         match self.rows[at].fill {
             Some(height) => SizeHint::Height(height as f32),
+            None if self.rows[at].register && self.rows[at].detail.is_none() => SizeHint::Height(ROW_HEIGHT),
             None => SizeHint::Auto,
         }
     }
@@ -748,7 +843,7 @@ fn list_row(item: &SideRow, pinned: &Pinned, tree: bool, show_counts: bool) -> L
         row = row.depth(item.depth);
     }
     if item.strong {
-        row = row.strong(true).role(item.role.unwrap_or(TypeRole::BodyStrong));
+        row = row.strong(true).role(item.label_role());
     }
     if let Some(detail) = &item.detail {
         row = row.detail(detail.clone());
@@ -791,23 +886,96 @@ fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Vec<SideRow>) -> 
     if rows.is_empty() {
         return SideOut::default();
     }
-    let SideSpec { salt, name, selected, show_counts, tree, build_all, focus_on_press, section_drag, album_drag } = spec;
+    let SideSpec { salt, build_all, tree, .. } = spec;
     let want = scroll_target(ui);
-    let (rows, above, below) = if !build_all && rows.len() > WINDOW_FROM { built_rows(ui, rows, salt, want.as_ref()) } else { (rows, 0.0, 0.0) };
-    let has_notes = rows.iter().any(|row| row.note.is_some());
-    let has_marks = rows.iter().any(|row| row.mark.is_some());
+    let (mut rows, above, below) = if !build_all && rows.len() > WINDOW_FROM { built_rows(ui, rows, salt, want.as_ref()) } else { (rows, 0.0, 0.0) };
+    // Distinguish the selected source without a new paint or hit owner. Change its text
+    // role before constructing SideRows so both the count pin and the real row agree.
+    if let Some(selected) = spec.selected
+        && let Some(row) = rows.iter_mut().find(|row| row.register && row.key == selected)
+    {
+        row.strong = true;
+    }
     if tree && let Some(deepest) = rows.iter().map(SideRow::steps).max() {
         note_steps(ui, deepest);
     }
     let source = SideRows::new(rows);
+    // Keep virtual rows outside the framework container. Including their spacers in its
+    // measured height can pass the size guard even though the visible rows themselves fit.
+    if above > 0.0 {
+        ui.add_space(above);
+    }
+    let draw = |ui: &mut egui::Ui| show_side_list(ui, &spec, &source);
+    // Headers and the title do not register source rows and keep their original List style.
+    let out = if source.rows.iter().any(|row| row.register) {
+        let origin = ui.cursor().min;
+        let width = ui.available_width();
+        let rows_high = source.rows.len() as f32 * ROW_HEIGHT;
+        let out = library_rows(ui, salt, vec2(width, rows_high), draw).unwrap_or_default();
+        if !measuring(ui)
+            && let Some(at) = want.and_then(|want| source.rows.iter().position(|row| row.id.to_lowercase() == want))
+        {
+            // Source rows have real fixed slots even when the SDK culls their paint. Use the actual slot
+            // if it was published, otherwise the same allocation that places it when scrolled into view.
+            let row = out
+                .rect_of(&source.rows[at].key)
+                .unwrap_or_else(|| Rect::from_min_size(origin + vec2(0.0, at as f32 * ROW_HEIGHT), vec2(width, ROW_HEIGHT)));
+            ui.data_mut(|d| d.insert_temp(egui::Id::unique(REVEAL_RECT), Some(row)));
+        }
+        out
+    } else {
+        draw(ui)
+    };
+    if below > 0.0 {
+        ui.add_space(below);
+    }
+    out
+}
+
+/// Install the Library density and row palette without creating another input or AX owner.
+/// Keep virtual-list spacers outside this container. SDK layers opened from the rows, such as
+/// their tooltips and drag ghosts, deliberately keep the row’s scoped style.
+pub(super) fn library_rows<R>(ui: &mut egui::Ui, salt: &str, size: egui::Vec2, mut draw: impl FnMut(&mut egui::Ui) -> R) -> Option<R> {
+    let scope = library_row_scope(ui.ctx());
+    let mut out = None;
+    // Closing a scope to its measured child can clip the live list when scrolling exposes rows
+    // beyond its last measurement. Reserve the actual built slots while the outer area scrolls.
+    let rect = Rect::from_min_size(ui.cursor().min, size);
+    Stack::new().id_salt(("sidebar-row-theme", salt)).pad(Pad::None).theme(scope).show_at_taking_room(ui, rect, |ui, _| {
+        let shown = draw(ui);
+        if !measuring(ui) {
+            out = Some(shown);
+        }
+    });
+    out
+}
+
+fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> SideOut {
+    let SideSpec { salt, name, selected, show_counts, tree, focus_on_press, section_drag, album_drag, .. } = *spec;
+    let has_notes = source.rows.iter().any(|row| row.note.is_some());
+    let has_marks = source.rows.iter().any(|row| row.mark.is_some());
+    let ctx = ui.ctx().clone();
+    let env = Env::of(ui);
+    let style = StyleCx::of_env(&ctx, &env);
     const DISCLOSURE: PartKey = PartKey::new("disclosure");
     let mut columns = vec![ColumnSpec::new(NAME, "", ColumnWidth::fill(1.0))];
     // (the pin moves both cells row by row: the column's own rect only decides what a row that
     // fits the panel shows, and right-aligned counts keep one end where the pin holds them)
-    let counts = Counts { shown: show_counts, column: show_counts || has_notes };
-    if counts.column {
-        columns.push(ColumnSpec::new(GAP, "", ColumnWidth::Fixed(if has_marks { GAP_MARK } else { GAP_PLAIN })));
-        columns.push(ColumnSpec::new(COUNT, "", ColumnWidth::Fixed(40.0)).align(ColumnAlign::End));
+    let counts = Counts { shown: show_counts, column: show_counts || has_notes, tree };
+    let gap = if has_marks { GAP_MARK } else { GAP_PLAIN };
+    let width = if counts.column {
+        let width = count_width(
+            &style,
+            source.rows.iter().filter_map(|item| counts.text(item).map(|text| (text, (!item.register).then(|| item.label_role())))),
+        );
+        columns.push(ColumnSpec::new(GAP, "", ColumnWidth::Fixed(gap)));
+        columns.push(ColumnSpec::new(COUNT, "", ColumnWidth::Fixed(width)).align(ColumnAlign::End));
+        width + gap
+    } else {
+        0.0
+    };
+    if source.rows.iter().any(|row| row.register) {
+        note_count_room(ui, width);
     }
     // The collection's lead is transient navigation, not the sidebar's choice: only its real
     // Activate event runs the row's command.
@@ -831,16 +999,12 @@ fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Vec<SideRow>) -> 
     if album_drag {
         list = list.drag_payload(|drag: &ListDrag<String>| drag.grabbed.rsplit(':').next().and_then(|id| id.parse::<u64>().ok()).map(AlbumDrag));
     }
-    if above > 0.0 {
-        ui.add_space(above);
-    }
-    let ctx = ui.ctx().clone();
-    let out = list.show_items(ui, &source, &mut |key, icx| {
+    let out = list.show_items(ui, source, &mut |key, icx| {
         let item = &source.rows[source.index[key]];
         if item.fill.is_some() {
             return ListRow::spacer();
         }
-        let pinned = Pinned::of(&ctx, icx.rect, icx.cells(), item, counts);
+        let pinned = Pinned::of(&style, icx.rect, icx.cells(), item, counts);
         if item.group {
             // Public ItemCx/CollectionResponse opener API returns the real
             // declared disclosure-part response; no invented hit geometry.
@@ -860,9 +1024,6 @@ fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Vec<SideRow>) -> 
         }
         list_row(item, &pinned, tree, show_counts)
     });
-    if below > 0.0 {
-        ui.add_space(below);
-    }
     let live = !measuring(ui) && ui.is_enabled() && ui.is_visible() && out.response.enabled();
     if !live {
         return SideOut::default();
@@ -870,8 +1031,8 @@ fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Vec<SideRow>) -> 
     if let Some(first) = out.shown.iter().find(|row| source.rows[source.index[&row.key]].fill.is_none()) {
         note_row_height(ui, salt, first.rect.height());
     }
-    let shown = list_shown(ui, &out, &source, selected, want.as_ref(), counts);
-    let mut events = list_events(&out, &source);
+    let shown = list_shown(ui, &out, source, selected, counts, &style);
+    let mut events = list_events(&out, source);
     // the menu opens from a row's triangle too (the list reports a request for the row itself only)
     let secondary = ui.input(|i| if i.pointer.button_clicked(egui::PointerButton::Secondary) { i.pointer.interact_pos() } else { None });
     if let Some(at) = secondary {
@@ -891,10 +1052,9 @@ fn list_shown<E>(
     out: &CollectionResponse<String, E>,
     source: &SideRows,
     selected: Option<&str>,
-    want: Option<&String>,
     counts: Counts,
+    style: &StyleCx<'_>,
 ) -> Vec<SideShown> {
-    let ctx = ui.ctx().clone();
     let mut shown = Vec::new();
     for row in &out.shown {
         let item = &source.rows[source.index[&row.key]];
@@ -902,7 +1062,7 @@ fn list_shown<E>(
             continue;
         }
         // the row's cells as the item closure placed them: the same pin, from the same numbers
-        let pinned = Pinned::of(&ctx, row.rect, &row.cells, item, counts);
+        let pinned = Pinned::of(style, row.rect, &row.cells, item, counts);
         if item.register {
             register_row(ui, item, row.rect, &pinned, selected == Some(item.key.as_str()));
         }
@@ -910,9 +1070,6 @@ fn list_shown<E>(
             for (_, response) in &row.openers {
                 crate::widgets::register_response(toggle.clone(), response.rect, response);
             }
-        }
-        if want.is_some_and(|want| item.id.to_lowercase() == *want) {
-            ui.scroll_to_rect_animation(row.rect, None, egui::style::ScrollAnimation::none());
         }
         shown.push(SideShown { key: row.key.clone(), rect: row.rect, count: pinned.count });
     }
@@ -925,7 +1082,9 @@ fn register_row(ui: &egui::Ui, item: &SideRow, rect: Rect, pinned: &Pinned, chos
     let id = &item.id;
     // what is visible of the row: a press on the centre of a row that reaches past the panel's edge
     // (the sidebar scrolls sideways) must land on the panel
-    let visible = rect.intersect(ui.clip_rect());
+    let mut clip = ui.clip_rect();
+    clip.max.x = clip.max.x.min(super::sections::visible_right(ui));
+    let visible = rect.intersect(clip);
     let visible = if visible.is_positive() { visible } else { rect };
     register(ui, format!("source:{id}"), visible);
     if chosen {

@@ -163,6 +163,22 @@ fn counts(h: &Headless) -> crate::state::SyncCounts {
 }
 
 #[test]
+fn the_dialog_keeps_its_changed_paths_when_automation_rescans_the_same_folder() {
+    let dir = Scratch::new("changed-paths");
+    let (a, b) = (dir.path("trip/a.png"), dir.path("trip/b.png"));
+    let mut h = imported_folder(&dir, || std::fs::write(&a, b"replacement A").unwrap());
+    open_and_scan(&mut h, &dir.path("trip"));
+    write_png(&a, 1);
+    std::fs::write(&b, b"replacement B").unwrap();
+    let later = h.app.session.execute("folder.scanChanges", &json!({"path":dir.path("trip")})).unwrap();
+    assert_eq!(std::path::Path::new(later["changed"][0]["path"].as_str().unwrap()), std::path::Path::new(&b));
+    h.step();
+    let text = h.painted_text();
+    let displays = |path: &str| text.iter().any(|label| std::path::Path::new(label) == std::path::Path::new(path));
+    assert!(displays(&a) && !displays(&b), "{text:?}");
+}
+
+#[test]
 fn the_dialog_says_what_changed_in_the_folder() {
     let dir = Scratch::new("counts");
     let mut h = changed_folder(&dir);
@@ -349,7 +365,9 @@ fn the_folders_scan_shows_a_row_and_its_cross_closes_the_dialog() {
     let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let g = gate.clone();
     h.app.session.media.file_probe = Some(std::sync::Arc::new(move |_: &str| {
-        while !g.load(std::sync::atomic::Ordering::Relaxed) {
+        // bounded, so a test that fails before opening the gate doesn't leave the scan spinning
+        let end = std::time::Instant::now() + Duration::from_secs(60);
+        while !g.load(std::sync::atomic::Ordering::Relaxed) && std::time::Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
         Ok(lightcraft_engine::media::ProbeInfo { format: "PNG".into(), ..Default::default() })

@@ -17,6 +17,7 @@ use crate::cpu::NetRunner;
 use crate::net::{Net, NetError};
 use crate::run::{Error, TileRunner};
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Side of a tile, in pixels (the network takes half of it).
@@ -80,6 +81,18 @@ impl Model {
         progress: &(dyn Fn(usize, usize) + Sync),
         cancel: &AtomicBool,
     ) -> Result<Vec<(u32, [f32; 3])>, Error> {
+        Self::correct_with_runner(&self.runner, rgb, clip, w, h, progress, cancel)
+    }
+
+    fn correct_with_runner(
+        runner: &impl TileRunner,
+        rgb: &[[f32; 3]],
+        clip: &[bool],
+        w: usize,
+        h: usize,
+        progress: &(dyn Fn(usize, usize) + Sync),
+        cancel: &AtomicBool,
+    ) -> Result<Vec<(u32, [f32; 3])>, Error> {
         let n = w.checked_mul(h).filter(|&n| n > 0 && u32::try_from(n).is_ok());
         if n.is_none_or(|n| rgb.len() != n || clip.len() != n) {
             return Err(Error::Input("the picture and its clip mask don't match its size".into()));
@@ -94,32 +107,34 @@ impl Model {
         let xs = grid(pic.w);
         let tiles: Vec<(usize, usize)> = ys.iter().flat_map(|&y| xs.iter().map(move |&x| (y, x))).collect();
         let wanted: Vec<bool> = tiles.par_iter().map(|&(y, x)| pic.has_edge(y, x)).collect();
-        let bands: Vec<(usize, usize, usize, usize)> = (0..h)
-            .step_by(BAND)
-            .map(|r0| {
-                let r1 = (r0 + BAND).min(h);
-                (r0, r1, r0.saturating_sub(HALO), (r1 + HALO).min(h))
-            })
-            .collect();
-        let runs = |e0: usize, e1: usize| -> Vec<(usize, usize)> {
-            tiles.iter().zip(&wanted).filter(|(t, on)| **on && t.0 < e1 && t.0 + TILE > e0).map(|(t, _)| *t).collect()
-        };
-        let total: usize = bands.iter().map(|b| runs(b.2, b.3).len()).sum::<usize>().max(1);
+        let tiles: Vec<_> = tiles.into_iter().zip(wanted).filter_map(|(tile, on)| on.then_some(tile)).collect();
+        let total = tiles.len().max(1);
         let mut done = 0;
         progress(0, total);
         let ramp = ramp();
         let mut changed = Vec::new();
-        for &(r0, r1, e0, e1) in &bands {
+        let mut retained = HashMap::new();
+        for r0 in (0..h).step_by(BAND) {
             stop()?;
+            let r1 = (r0 + BAND).min(h);
+            let e0 = r0.saturating_sub(HALO);
+            let e1 = (r1 + HALO).min(h);
+            let next_band_start = r1.saturating_sub(HALO);
             let rows = e1 - e0;
             let mut acc = vec![[0f32; 3]; rows * w];
             let mut wsum = vec![0f32; rows * w];
-            for batch in runs(e0, e1).chunks(BATCH) {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(Error::Cancelled);
-                }
-                let outs: Vec<Vec<f32>> = batch.par_iter().map(|&(y, x)| self.runner.run(&pic.tile_input(y, x))).collect::<Result<_, _>>()?;
-                for (&(ty, tx), out) in batch.iter().zip(&outs) {
+            // The tiles are in grid order, so each band reads a contiguous slice and blends them in that order.
+            let first = tiles.partition_point(|&(y, _)| y + TILE <= e0);
+            let last = tiles.partition_point(|&(y, _)| y < e1);
+            for batch in tiles[first..last].chunks(BATCH) {
+                stop()?;
+                let inputs: Vec<_> = batch.iter().map(|&tile| (tile, retained.remove(&tile))).collect();
+                let fresh = inputs.iter().filter(|(_, out)| out.is_none()).count();
+                let outs: Vec<Vec<f32>> = inputs
+                    .into_par_iter()
+                    .map(|((y, x), out)| out.map_or_else(|| runner.run(&pic.tile_input(y, x)), Ok))
+                    .collect::<Result<_, _>>()?;
+                for (&(ty, tx), out) in batch.iter().zip(outs) {
                     if out.len() != 3 * TILE * TILE {
                         return Err(Error::Model("planes of the wrong size".into()));
                     }
@@ -135,8 +150,12 @@ impl Model {
                             wsum[i] += wt;
                         }
                     }
+                    // Keep the output only if another band's halo reads it.
+                    if r1 < h && ty + TILE > next_band_start {
+                        retained.insert((ty, tx), out);
+                    }
                 }
-                done += batch.len();
+                done += fresh;
                 progress(done, total);
             }
             let raw: Vec<[f32; 3]> =
@@ -198,8 +217,8 @@ impl<'a> Padded<'a> {
         let (y1, x1) = ((ty + TILE + 3).min(self.h), (tx + TILE + 3).min(self.w));
         let (ww, hh) = (x1 - x0, y1 - y0);
         let l: Vec<f32> = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (y, x))).map(|(y, x)| oklab(self.rgb[y * self.w + x])[0]).collect();
-        let (hi, lo) = (max_filter(&l, ww, hh, 3), max_filter(&l.iter().map(|v| -v).collect::<Vec<_>>(), ww, hh, 3));
-        (ty - y0..ty - y0 + TILE).any(|y| (tx - x0..tx - x0 + TILE).any(|x| hi[y * ww + x] + lo[y * ww + x] >= EDGE))
+        let (hi, lo) = (max_filter(&l, ww, hh, 3), min_filter(&l, ww, hh, 3));
+        (ty - y0..ty - y0 + TILE).any(|y| (tx - x0..tx - x0 + TILE).any(|x| hi[y * ww + x] - lo[y * ww + x] >= EDGE))
     }
 
     /// The network's input for the tile at (`ty`, `tx`): its five planes folded 2 × 2 into 20 channels.
@@ -232,7 +251,7 @@ fn band(rgb: &[[f32; 3]], w: usize, h: usize, (r0, r1, e0, e1): (usize, usize, u
     let lp: Vec<f32> = lab.iter().map(|p| p[0]).collect();
     let chroma: Vec<f32> = lab.iter().map(|p| (p[1] * p[1] + p[2] * p[2] + 1e-12).sqrt()).collect();
     let l_hi = max_filter(&lp, w, lrows, 3);
-    let l_lo = max_filter(&lp.iter().map(|v| -v).collect::<Vec<_>>(), w, lrows, 3);
+    let l_lo = min_filter(&lp, w, lrows, 3);
     let c_hi = max_filter(&chroma, w, lrows, 3);
     let rows = e1 - e0;
     // the guarded change, for rows e0..e1
@@ -246,7 +265,7 @@ fn band(rgb: &[[f32; 3]], w: usize, h: usize, (r0, r1, e0, e1): (usize, usize, u
         .into_par_iter()
         .map(|i| {
             let j = (i / w + e0 - l0) * w + i % w;
-            compose(ab[i], chroma[j], l_hi[j] + l_lo[j], c_hi[j], raw[i])
+            compose(ab[i], chroma[j], l_hi[j] - l_lo[j], c_hi[j], raw[i])
         })
         .collect();
     let moved: Vec<f32> = ab.iter().zip(&new).map(|(a, n)| f32::from(u8::from(dist(*a, *n) > 1e-4))).collect();
@@ -347,19 +366,32 @@ fn compose(ab: [f32; 2], c: f32, range: f32, c_hi: f32, raw: [f32; 3]) -> [f32; 
 
 /// The largest value within `r` pixels (a (2r + 1)² square, inside the picture) of each pixel of a `w × h` plane.
 fn max_filter(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    square_filter(v, w, h, r, f32::NEG_INFINITY, f32::max)
+}
+
+/// The smallest value within `r` pixels (a (2r + 1)² square, inside the picture) of each pixel of a `w × h` plane.
+fn min_filter(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    square_filter(v, w, h, r, f32::INFINITY, f32::min)
+}
+
+/// `pick` folded from `start` over the (2r + 1)² square (inside the picture) around each pixel of a `w × h` plane:
+/// along each row, then down each column of the row results, rows in parallel.
+fn square_filter(v: &[f32], w: usize, h: usize, r: usize, start: f32, pick: impl Fn(f32, f32) -> f32 + Sync) -> Vec<f32> {
+    let line_len = w.max(1);
     let mut rows = vec![0f32; w * h];
-    for y in 0..h {
-        let line = &v[y * w..(y + 1) * w];
-        for x in 0..w {
-            rows[y * w + x] = line[x.saturating_sub(r)..(x + r + 1).min(w)].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    rows.par_chunks_mut(line_len).zip(v.par_chunks(line_len)).for_each(|(out, line)| {
+        for (x, o) in out.iter_mut().enumerate() {
+            *o = line[x.saturating_sub(r)..(x + r + 1).min(w)].iter().copied().fold(start, &pick);
         }
-    }
-    let mut out = vec![0f32; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            out[y * w + x] = (y.saturating_sub(r)..(y + r + 1).min(h)).map(|yy| rows[yy * w + x]).fold(f32::NEG_INFINITY, f32::max);
+    });
+    let mut out = vec![start; w * h];
+    out.par_chunks_mut(line_len).enumerate().for_each(|(y, out)| {
+        for yy in y.saturating_sub(r)..(y + r + 1).min(h) {
+            for (o, &v) in out.iter_mut().zip(&rows[yy * w..(yy + 1) * w]) {
+                *o = pick(*o, v);
+            }
         }
-    }
+    });
     out
 }
 

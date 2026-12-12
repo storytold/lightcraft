@@ -7,8 +7,16 @@ impl LightcraftApp {
     /// wants it, and reply directly or admit its screenshot/gesture to a later completed pass.
     /// Requests abandoned by their sender are skipped rather than executed late.
     pub(super) fn drain_control(&mut self, ctx: &egui::Context) {
-        let Some(rx) = self.control_rx.take() else { return };
-        while let Ok(req) = rx.try_recv() {
+        // the agent link's requests (Settings › AI Agents) run through the same methods as `--control`'s
+        #[cfg(not(target_arch = "wasm32"))]
+        let from_agents = self.agents.sync(ctx);
+        #[cfg(target_arch = "wasm32")]
+        let from_agents: Vec<control::ControlRequest> = Vec::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.end_agents_page_refusal();
+        let rx = self.control_rx.take();
+        let queued = rx.iter().flat_map(|rx| rx.try_iter()).collect::<Vec<_>>();
+        for req in from_agents.into_iter().chain(queued) {
             // a request its sender gave up on (the window drew nothing for a while) is not run
             // late: it would happen twice once the sender retries (issue #718)
             if !req.take() {
@@ -32,7 +40,16 @@ impl LightcraftApp {
                 }
             }
         }
-        self.control_rx = Some(rx);
+        self.control_rx = rx;
+    }
+
+    /// Settings is closed: control input that reached Settings › AI Agents while it was open no
+    /// longer keeps the person's own changes there from being saved.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn end_agents_page_refusal(&mut self) {
+        if !matches!(self.ui.dialog, Some(crate::state::Dialog::Settings { .. })) {
+            self.agents.page_by_control = false;
+        }
     }
 
     /// The navigation/document/modal/panel state that decides what an automation id means.

@@ -188,6 +188,10 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
     if opts.format.is_rendered() {
         export_size(ui, full_size, resize, &mut opts.ppi);
         export_output_rows(app, ui, opts, *full_size, *resize);
+    } else {
+        // an original, or a DNG of it, still leaves its location out when this is on (and is refused
+        // when its file holds one): the setting stays in view, so it can be seen and turned off
+        check(ui, "check:exportRemoveLocation", "Remove location info", &mut opts.remove_location);
     }
     ui.add_space(4.0);
     export_naming_rows(ui, opts);
@@ -495,6 +499,16 @@ fn export_watermark(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut Expor
 /// Export dialog: compression and the file name.
 fn export_naming_rows(ui: &mut egui::Ui, opts: &mut ExportOptions) {
     use lightcraft_engine::export::ExportFormat as F;
+    if opts.format == F::Png {
+        use lightcraft_engine::export::PngCompression as Z;
+        choices(
+            ui,
+            "Compression",
+            "exportPngCompression",
+            &[(Z::None, "None"), (Z::Fast, "Fast"), (Z::Default, "Normal"), (Z::Best, "Smallest")],
+            &mut opts.png_compression,
+        );
+    }
     if opts.format == F::Tiff {
         use lightcraft_engine::export::TiffCompression as Z;
         choices(ui, "Compression", "exportTiffCompression", &[(Z::None, "None"), (Z::Lzw, "LZW"), (Z::Deflate, "ZIP")], &mut opts.tiff_compression);
@@ -622,9 +636,36 @@ fn export_destination_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Token
             );
         });
     });
+    export_subfolder_warning_row(app, ui, t, opts);
     use lightcraft_engine::export::Conflict as K;
     choices(ui, "If file exists", "exportConflict", &[(K::Unique, "Add number"), (K::Overwrite, "Overwrite"), (K::Skip, "Skip")], &mut opts.conflict);
     export_apple_photos_rows(ui, t, opts);
+}
+
+/// Export dialog: `{album}` outside an album view expands to nothing, so say so rather than write there silently.
+/// While a subfolder is entered the row is held, as tall as the longest warning, so completing `{album}` or changing
+/// Export to doesn't move the rows below. With no subfolder there is no row.
+fn export_subfolder_warning_row(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, opts: &ExportOptions) {
+    if opts.subfolder.trim().is_empty() {
+        return;
+    }
+    let warning = lightcraft_engine::export::subfolder_album_warning(&app.session, opts, None, 0);
+    let warning = warning.as_deref().map(crate::i18n::tr).unwrap_or_default();
+    let width = ui.available_width();
+    let font = egui::FontSelection::Default.resolve(ui.style());
+    let tallest = lightcraft_engine::export::SUBFOLDER_ALBUM_WARNINGS
+        .iter()
+        .map(|w| ui.painter().layout(crate::i18n::tr(w).to_string(), font.clone(), t.caution, width).size().y)
+        .fold(0.0, f32::max);
+    ui.allocate_ui(egui::vec2(width, tallest), |ui| {
+        ui.set_min_height(tallest);
+        // an empty label takes no clicks: it would be an unnamed control to a screen reader
+        let label = egui::Label::new(egui::RichText::new(warning).color(t.caution)).wrap().selectable(!warning.is_empty());
+        let shown = ui.add(label);
+        if crate::panels::detail::host::live(ui) {
+            crate::widgets::announce_live(&shown);
+        }
+    });
 }
 
 /// Export dialog, after export: Apple Photos imports the files written (macOS only).

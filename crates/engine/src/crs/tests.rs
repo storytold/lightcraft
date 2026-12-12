@@ -35,6 +35,139 @@ fn props(x: &str) -> Props {
 }
 
 #[test]
+fn deferred_numbers_are_dropped_before_mapping() {
+    // Synthetic values: exercise direct sliders, legacy arithmetic, enum conversion, relative
+    // white balance and curve normalization, all before catalog-only sentinel stripping.
+    for sentinel in ["-999999", "-999999.0", "-9.99999e5", "-999999/1"] {
+        let x = format!(
+            r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+                xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+                crs:Exposure="{sentinel}" crs:Contrast="{sentinel}" crs:IncrementalTemperature="{sentinel}"
+                crs:PerspectiveUpright="{sentinel}" crs:PostCropVignetteStyle="{sentinel}" crs:Sharpness="{sentinel}"
+                crs:Vibrance="-20">
+                <crs:ToneCurvePV2012><rdf:Seq><rdf:li>0, 0</rdf:li><rdf:li>255, {sentinel}</rdf:li></rdf:Seq></crs:ToneCurvePV2012>
+            </rdf:Description>"#
+        );
+        let (partial, skipped) = to_partial_report(&props(&x), None, Target::Rendered, 1.5);
+        assert_eq!(partial, json!({"color": {"vibrance": -20.0}}), "{sentinel}");
+        assert_eq!(
+            skipped,
+            ["Contrast", "Exposure", "IncrementalTemperature", "PerspectiveUpright", "PostCropVignetteStyle", "Sharpness", "ToneCurvePV2012"]
+        );
+    }
+    // Modern fields and absolute white balance must also preserve existing settings.
+    let x = r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+        xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="-999999" crs:Temperature="-999999" crs:Tint="-999999"/>"#;
+    assert_eq!(to_partial(&props(x), Target::RawAbsolute), json!({}));
+    let legacy = r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+        xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Contrast="-999999" crs:HighlightRecovery="-999999" crs:Saturation="-10"/>"#;
+    assert_eq!(to_partial(&props(legacy), Target::Any), json!({"color": {"saturation": -10.0}}));
+}
+
+#[test]
+fn identity_crop_without_has_crop_is_read() {
+    let x = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description
+        xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+        crs:CropLeft="0" crs:CropTop="0" crs:CropRight="1" crs:CropBottom="1" crs:CropAngle="0"/></rdf:RDF>"#;
+    let (partial, skipped) = to_partial_report(&props(x), None, Target::RawAbsolute, 1.5);
+    assert!(skipped.is_empty(), "{skipped:?}");
+    let s = apply_partial(&DevelopSettings::default(), &partial, 1.0);
+    assert_eq!(s.crop.geometry, lightcraft_geom::CropGeometry::default());
+    // merged over a photo that has a crop, it states none, so the photo keeps its crop
+    let cropped = apply_partial(&DevelopSettings::default(), &to_partial(&props(SIDECAR), Target::RawAbsolute), 1.0);
+    assert_ne!(cropped.crop.geometry, lightcraft_geom::CropGeometry::default());
+    assert_eq!(apply_partial(&cropped, &partial, 1.0).crop.geometry, cropped.crop.geometry);
+}
+
+#[test]
+fn missing_crop_edges_are_the_frame_edges() {
+    // Sidecars follow the catalog rule: an edge left out is the frame's own edge.
+    for (missing, expected) in [
+        ("CropLeft", (0.0, 0.1, 0.8, 0.9)),
+        ("CropTop", (0.05, 0.0, 0.8, 0.9)),
+        ("CropRight", (0.05, 0.1, 1.0, 0.9)),
+        ("CropBottom", (0.05, 0.1, 0.8, 1.0)),
+    ] {
+        for has_crop in [false, true] {
+            let mut p = props(SIDECAR);
+            p.remove(&format!("crs:{missing}"));
+            if !has_crop {
+                p.remove("crs:HasCrop");
+            }
+            let (partial, skipped) = to_partial_report(&p, None, Target::RawAbsolute, 1.5);
+            let c = apply_partial(&DevelopSettings::default(), &partial, 1.0).crop.geometry;
+            assert_eq!((c.rect.x0, c.rect.y0, c.rect.x1, c.rect.y1), expected, "{missing}, {has_crop}");
+            assert_eq!(c.angle, 1.5, "{missing}, {has_crop}");
+            assert!(!skipped.iter().any(|k| k.starts_with("Crop")), "{missing}, {has_crop}: {skipped:?}");
+        }
+    }
+}
+
+#[test]
+fn has_crop_false_clears_even_nontrivial_crop_fields() {
+    let existing = apply_partial(&DevelopSettings::default(), &to_partial(&props(SIDECAR), Target::RawAbsolute), 1.0);
+    for x in [
+        SIDECAR.replace("HasCrop=\"True\"", "HasCrop=\"False\""),
+        SIDECAR.replace("HasCrop=\"True\"", "HasCrop=\"False\"").replace("CropLeft=\"0.05\"", "CropLeft=\"invalid\""),
+    ] {
+        let partial = to_partial(&props(&x), Target::RawAbsolute);
+        assert_eq!(apply_partial(&existing, &partial, 1.0).crop.geometry, lightcraft_geom::CropGeometry::default());
+    }
+}
+
+#[test]
+fn nontrivial_crop_without_has_crop_is_imported() {
+    let x = SIDECAR.replace("crs:HasCrop=\"True\"", "");
+    let (partial, skipped) = to_partial_report(&props(&x), None, Target::RawAbsolute, 1.5);
+    let s = apply_partial(&DevelopSettings::for_raw(5000.0, 0.0), &partial, 1.0);
+    let c = s.crop.geometry;
+    assert_eq!((c.rect.x0, c.rect.y0, c.rect.x1, c.rect.y1, c.angle), (0.05, 0.1, 0.8, 0.9, 1.5));
+    assert!(!skipped.iter().any(|k| k.starts_with("Crop")), "{skipped:?}");
+}
+
+#[test]
+fn empty_crop_field_preserves_existing_crop() {
+    for value in ["", "NaN", "inf", "invalid"] {
+        for has_crop in [false, true] {
+            assert_invalid_crop_preserves_existing("CropLeft", value, has_crop);
+        }
+    }
+}
+
+#[test]
+fn deferred_crop_angle_without_has_crop_preserves_existing_crop() {
+    assert_invalid_crop_preserves_existing("CropAngle", "-999999", false);
+}
+
+#[test]
+fn deferred_crop_angle_with_has_crop_preserves_existing_crop() {
+    assert_invalid_crop_preserves_existing("CropAngle", "-999999", true);
+}
+
+fn assert_invalid_crop_preserves_existing(field: &str, value: &str, has_crop: bool) {
+    let x = format!(
+        r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+        xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:{field}="{value}" {}/>"#,
+        if has_crop { r#"crs:HasCrop="True""# } else { "" }
+    );
+    let existing = apply_partial(&DevelopSettings::default(), &to_partial(&props(SIDECAR), Target::RawAbsolute), 1.0);
+    // A valid companion field must not make an invalid crop safe to apply either.
+    for extra in ["", r#"crs:CropBottom="0.9""#] {
+        let p = props(&x.replace("/>", &format!("{extra}/>")));
+        let (partial, skipped) = to_partial_report(&p, None, Target::RawAbsolute, 1.5);
+        let merged = apply_partial(&existing, &partial, 1.0);
+        assert_eq!(merged.crop.geometry, existing.crop.geometry, "{partial}");
+        assert!(partial.get("crop").is_none(), "{partial}");
+        let mut expected = vec![field];
+        if !extra.is_empty() {
+            expected.push("CropBottom");
+        }
+        expected.sort_unstable();
+        assert_eq!(skipped, expected);
+    }
+}
+
+#[test]
 fn maps_common_fields() {
     let p = props(SIDECAR);
     let partial = to_partial(&p, Target::RawAbsolute);
@@ -327,6 +460,88 @@ fn channel_curves_need_the_master_and_all_channel_curves() {
     // all four: read
     let all = partial(&[master, red, green, blue]);
     assert!(["/curve/master", "/curve/red", "/curve/green", "/curve/blue"].iter().all(|p| all.pointer(p).is_some()), "{all}");
+}
+
+/// An older-process packet (written for this test, as old DNGs, sidecars and catalogs carry it) of
+/// a photo nobody edited: its sliders and raw sharpening at their old defaults and its curve named
+/// as the old default one. `extra`: more attributes.
+fn old_process_packet(curve_name: &str, sharpness: &str, extra: &str) -> String {
+    format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+          <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+             crs:Exposure="0.00" crs:HighlightRecovery="0" crs:FillLight="0" crs:Shadows="5" crs:Brightness="+50"
+             crs:Contrast="+25" crs:Sharpness="{sharpness}" crs:ToneCurveName="{curve_name}" {extra}>
+            <crs:ToneCurve><rdf:Seq><rdf:li>0, 0</rdf:li><rdf:li>70, 58</rdf:li><rdf:li>180, 190</rdf:li><rdf:li>255, 255</rdf:li></rdf:Seq></crs:ToneCurve>
+          </rdf:Description></rdf:RDF></x:xmpmeta>"#
+    )
+}
+
+/// An untouched raw from an older process version keeps the look it is imported with (so it isn't
+/// taken for an edited one, whose thumbnails need the whole raw decoded); what was changed there
+/// still comes in, and so does a sharpening of 25 where it isn't that version's raw default.
+#[test]
+fn the_older_process_defaults_are_no_edit() {
+    let raw = DevelopSettings::for_raw(5000.0, 0.0);
+    let read = |base: &DevelopSettings, packet: String, target| apply_partial(base, &to_partial(&props(&packet), target), 1.0);
+    let untouched = old_process_packet("Medium Contrast", "25", "");
+    assert_eq!(read(&raw, untouched.clone(), Target::RawAbsolute), raw, "an untouched older-process raw is unchanged");
+    assert_eq!(read(&raw, untouched, Target::RawRelative), raw);
+    for changed in ["Custom", "Strong Contrast"] {
+        assert!(!read(&raw, old_process_packet(changed, "25", ""), Target::RawAbsolute).curve.master.is_empty(), "{changed}: the curve is read");
+    }
+    let sharpening = |packet: String, base: &DevelopSettings, target| read(base, packet, target).detail.sharpen_amount;
+    assert_eq!(sharpening(old_process_packet("Medium Contrast", "50", ""), &raw, Target::RawAbsolute), 50.0, "a changed amount is read");
+    let current = old_process_packet("Medium Contrast", "25", r#"crs:ProcessVersion="11.0" crs:Contrast2012="0""#);
+    assert_eq!(sharpening(current, &raw, Target::RawAbsolute), 25.0, "25 under the 2012 process is a choice");
+    let sparse = old_process_packet("Medium Contrast", "25", r#"crs:ProcessVersion="11.0""#);
+    assert_eq!(sharpening(sparse, &raw, Target::RawAbsolute), 25.0, "an explicit 2012 process version decides");
+    let older = old_process_packet("Medium Contrast", "25", r#"crs:ProcessVersion="5.7""#);
+    assert_eq!(sharpening(older, &raw, Target::RawAbsolute), raw.detail.sharpen_amount, "and so does an older one");
+    let rendered = DevelopSettings::default();
+    assert_eq!(sharpening(old_process_packet("Medium Contrast", "25", ""), &rendered, Target::Rendered), 25.0, "a rendered file's old default was 0");
+    // a rendered file's old default curve was Linear, and a preset sets what it names
+    for target in [Target::Rendered, Target::Any] {
+        assert!(
+            !read(&rendered, old_process_packet("Medium Contrast", "25", ""), target).curve.master.is_empty(),
+            "{target:?}: the curve is a choice"
+        );
+    }
+}
+
+/// A packet with both Light slider sets, as newer Lightroom versions store them on every photo.
+fn both_slider_sets(process: &str, older: &str, current: &str) -> String {
+    format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+          <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" {process} {older} {current}/>
+          </rdf:RDF></x:xmpmeta>"#
+    )
+}
+
+/// Lightroom renders a photo with the Light sliders of its process version and ignores the other
+/// set, which newer versions store too: on an older-process photo the `…2012` ones at 0, on a
+/// photo moved to the 2012 process the older ones it had before (#5088). Without a process
+/// version, the `…2012` fields' presence decides.
+#[test]
+fn the_process_version_decides_which_light_sliders_are_read() {
+    let older = r#"crs:Exposure="+0.45" crs:Contrast="+28" crs:HighlightRecovery="58" crs:FillLight="49" crs:Shadows="7" crs:Brightness="+60" crs:Clarity="+20""#;
+    let zeros = r#"crs:Exposure2012="0" crs:Contrast2012="0" crs:Highlights2012="0" crs:Shadows2012="0" crs:Whites2012="0" crs:Blacks2012="0" crs:Clarity2012="0""#;
+    let current = r#"crs:Exposure2012="-0.60" crs:Contrast2012="+25" crs:Highlights2012="0" crs:Shadows2012="0" crs:Whites2012="-26" crs:Blacks2012="-1" crs:Clarity2012="0""#;
+    let light = |packet: String| {
+        let p = to_partial(&props(&packet), Target::RawAbsolute);
+        let at = |path: &str| p.pointer(path).and_then(serde_json::Value::as_f64);
+        (at("/light/exposure"), at("/light/shadows"), at("/light/whites"), at("/effects/clarity"))
+    };
+    let edited_older = light(both_slider_sets(r#"crs:ProcessVersion="5.7""#, older, zeros));
+    assert_eq!(edited_older.0, Some(0.45), "an older process reads its own sliders, not the 2012 zeros: {edited_older:?}");
+    assert_eq!(edited_older.1, Some(49.0), "Fill Light");
+    assert!(edited_older.2.is_some_and(|w| w > 0.0), "Brightness");
+    assert_eq!(edited_older.3, Some(20.0), "Clarity");
+    let ignored = unmapped(&both_slider_sets(r#"crs:ProcessVersion="5.7""#, older, zeros));
+    assert!(ignored.is_empty(), "the set Lightroom ignores is no gap: {ignored:?}");
+    let moved = light(both_slider_sets(r#"crs:ProcessVersion="15.4""#, older, current));
+    assert_eq!(moved, (Some(-0.6), Some(0.0), Some(-26.0), Some(0.0)), "a 2012 photo ignores the older sliders it kept");
+    assert_eq!(light(both_slider_sets("", older, "")).0, Some(0.45), "no process version and no 2012 fields: older");
+    assert_eq!(light(both_slider_sets("", older, current)).0, Some(-0.6), "no process version, 2012 fields: 2012");
 }
 
 fn unmapped(x: &str) -> Vec<String> {

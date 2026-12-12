@@ -172,6 +172,7 @@ fn make_builtin_gpu(marker: &Path) -> Result<BuiltinGpu, String> {
         ));
     }
     let adapter = gpu.adapter();
+    log::info!("denoise: {adapter} runs a tile in {card_ms:.0} ms, the CPU in {cpu_ms:.0} ms");
     Ok(BuiltinGpu { gpu, adapter, card_ms, cpu_ms })
 }
 

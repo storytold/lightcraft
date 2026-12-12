@@ -37,11 +37,15 @@ fn label_names(filter: &lightcraft_catalog::Filter, catalog: &lightcraft_catalog
     use crate::i18n::tr;
     let shown = filter.labels_shown().unwrap_or_default();
     let name = |label: &lightcraft_catalog::ColorLabel| crate::i18n::color_label(catalog, *label);
-    let or = |labels: &[lightcraft_catalog::ColorLabel]| labels.iter().map(name).collect::<Vec<_>>().join(&format!(" {} ", tr("or")));
-    if !shown.is_empty() {
-        return or(&shown);
+    // the colours, then "No label" when the photos without one pass too
+    let or = |labels: &[lightcraft_catalog::ColorLabel], none: bool| {
+        labels.iter().map(name).chain(none.then(|| tr("No label").to_string())).collect::<Vec<_>>().join(&format!(" {} ", tr("or")))
+    };
+    if !shown.is_empty() || filter.unlabeled_shown() {
+        return or(&shown, filter.unlabeled_shown());
     }
-    let plural = if filter.labels.len() > 1 { format!("({})", or(&filter.labels)) } else { or(&filter.labels) };
+    let n = filter.labels.len() + usize::from(filter.unlabeled);
+    let plural = if n > 1 { format!("({})", or(&filter.labels, filter.unlabeled)) } else { or(&filter.labels, filter.unlabeled) };
     format!("{} {} {plural}", filter.label.as_ref().map(name).unwrap_or_default(), tr("and"))
 }
 

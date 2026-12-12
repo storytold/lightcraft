@@ -229,7 +229,7 @@ impl Review {
         json!({"catalog":s.catalog,"undo":format!("{:?}",s.undo),"redo":format!("{:?}",s.redo),"commits":s.commits(),
             "selection":format!("{:?}",s.selection),"activeMask":s.active_mask,"toolEffects":s.mask_tool_effects,
             "settings":self.app.ui.settings,"uiTool":self.app.ui.tool,
-            "brush":[json!(self.app.ui.brush_size),json!(self.app.ui.brush_feather),json!(self.app.ui.brush_flow),json!(self.app.ui.brush_auto_mask)],
+            "brush":[json!(self.app.ui.brush_size),json!(self.app.ui.brush_feather),json!(self.app.ui.brush_flow),json!(self.app.ui.brush_density),json!(self.app.ui.brush_auto_mask)],
             "lastMerge":s.last_merge,"imports":s.import_defaults,"xmp":s.xmp,"lastExport":s.last_export,
             "presets":s.presets.iter().cloned().collect::<Vec<_>>(),"print":s.print,"printTemplates":s.print_templates})
     }
@@ -589,11 +589,11 @@ impl Review {
                 size: f64::from(self.app.ui.brush_size),
                 feather: f64::from(self.app.ui.brush_feather),
                 flow: f64::from(self.app.ui.brush_flow),
-                density: 100.0,
+                density: f64::from(self.app.ui.brush_density),
                 auto_mask: self.app.ui.brush_auto_mask,
             };
             expected.brush = Some(brush);
-            params["brush"] = json!({"size":self.app.ui.brush_size,"feather":self.app.ui.brush_feather,"flow":self.app.ui.brush_flow,"auto_mask":self.app.ui.brush_auto_mask});
+            params["brush"] = json!({"size":self.app.ui.brush_size,"feather":self.app.ui.brush_feather,"flow":self.app.ui.brush_flow,"density":self.app.ui.brush_density,"auto_mask":self.app.ui.brush_auto_mask});
         } else {
             expected.adjust.amount = 100.0;
         }

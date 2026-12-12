@@ -330,11 +330,7 @@ fn before(s: &Session) -> Before {
 /// Save the preferences after a change to the templates or folders; if that fails, both go back
 /// to `before`, so the list matches what is saved and a retry does the same thing.
 fn save_templates(s: &mut Session, before: Before) -> Result<()> {
-    if let Err(e) = s.save_prefs() {
-        (s.print_templates, s.print_template_folders) = before;
-        return Err(e);
-    }
-    Ok(())
+    s.save_prefs_or_undo(|s| (s.print_templates, s.print_template_folders) = before)
 }
 
 fn template_save(s: &mut Session, p: &Value) -> Result<Value> {
@@ -529,7 +525,7 @@ fn template_import(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "print.get", "Print Settings", [], None,
+        cmd!(read "print.get", "Print Settings", [], None,
             "{ids?} → {settings: {layout, image, page, guides, job}, papers, pageWidth, pageHeight, printable, pageCount, cellsPerPage, gridCells?, overlaps}; lengths are inches",
             always, get),
         cmd!(query "print.set", "Set Print Settings", [], None,
@@ -552,7 +548,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "print.exportPdf", "Print to PDF", [], None,
             "{path, ids?: photo ids (default selection)} → {path, pages, photos, bytes}; prints the current print.get settings; replaces an existing output, never an original",
             always, export_pdf),
-        cmd!(query "print.template.list", "Print Templates", [], None,
+        cmd!(read "print.template.list", "Print Templates", [], None,
             "{} → {folders: [{name, default, templates: count}] (\"User Templates\" first, then the others by name), templates: [{name, folder, style, settings}]}",
             always, |s, _| Ok(template_list(s))),
         cmd!(query "print.template.save", "Save Print Template", [], None,
