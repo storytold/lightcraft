@@ -174,8 +174,34 @@ opt-level = 2
 debug = false
 
 [profile.dev]
-opt-level = 1
+opt-level = 0
 debug = "line-tables-only"
+
+# Keep CPU denoise and engine crates at opt-level = 1 so denoise cache tests stay within their 30s timeout.
+[profile.dev.package.lightcraft-denoise]
+opt-level = 1
+
+[profile.dev.package.lightcraft-denoise-core]
+opt-level = 1
+
+[profile.dev.package.lightcraft-engine]
+opt-level = 1
+
+# Keep core image/tile pipeline crates at opt-level = 1 so UI tile-rendering tests stay fast.
+[profile.dev.package.lightcraft-pipeline]
+opt-level = 1
+
+[profile.dev.package.lightcraft-raster]
+opt-level = 1
+
+[profile.dev.package.lightcraft-color]
+opt-level = 1
+
+[profile.dev.package.lightcraft-develop]
+opt-level = 1
+
+[profile.dev.package.lightcraft-raw]
+opt-level = 1
 
 [profile.release]
 debug = "line-tables-only"
