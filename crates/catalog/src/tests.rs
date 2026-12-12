@@ -1055,8 +1055,9 @@ proptest::proptest! {
     /// arguments reverses the answer, and it is transitive, on names mixing case, padding and digits.
     #[test]
     fn cmp_name_is_a_total_order(a in "[aB0-9_.]{0,8}", b in "[aB0-9_.]{0,8}", c in "[aB0-9_.]{0,8}") {
-        use crate::query::cmp_name;
+        use crate::query::{cmp_name, NameKey};
         proptest::prop_assert_eq!(cmp_name(&a, &b), cmp_name(&b, &a).reverse());
+        proptest::prop_assert_eq!(NameKey::new(&a).cmp(&NameKey::new(&b)), cmp_name(&a, &b));
         if cmp_name(&a, &b).is_le() && cmp_name(&b, &c).is_le() {
             proptest::prop_assert!(cmp_name(&a, &c).is_le(), "{a} <= {b} <= {c}");
         }

@@ -663,6 +663,91 @@ fn cmp_number(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NamePart {
+    Char(char),
+    Num { digits: String, zeros: usize },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NameKey(Vec<NamePart>);
+
+impl NameKey {
+    pub(crate) fn new(s: &str) -> Self {
+        let mut parts = Vec::new();
+        let mut it = s.chars().flat_map(char::to_lowercase).peekable();
+        while let Some(&c) = it.peek() {
+            if c.is_ascii_digit() {
+                let mut zeros = 0;
+                while it.next_if_eq(&'0').is_some() {
+                    zeros += 1;
+                }
+                let mut digits = String::new();
+                while let Some(d) = it.next_if(char::is_ascii_digit) {
+                    digits.push(d);
+                }
+                parts.push(NamePart::Num { digits, zeros });
+            } else {
+                parts.push(NamePart::Char(c));
+                it.next();
+            }
+        }
+        Self(parts)
+    }
+
+    fn first_char(&self, idx: usize) -> Option<char> {
+        match self.0.get(idx)? {
+            NamePart::Char(c) => Some(*c),
+            NamePart::Num { zeros, digits } => {
+                if *zeros > 0 {
+                    Some('0')
+                } else {
+                    digits.chars().next()
+                }
+            }
+        }
+    }
+}
+
+impl Ord for NameKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let mut zeros_tie = Equal;
+        let len = self.0.len().max(other.0.len());
+        for i in 0..len {
+            match (self.0.get(i), other.0.get(i)) {
+                (None, None) => return zeros_tie,
+                (None, Some(_)) => return Less,
+                (Some(_), None) => return Greater,
+                (
+                    Some(NamePart::Num { digits: da, zeros: za }),
+                    Some(NamePart::Num { digits: db, zeros: zb }),
+                ) => {
+                    let by_val = da.len().cmp(&db.len()).then_with(|| da.cmp(db));
+                    if by_val != Equal {
+                        return by_val;
+                    }
+                    zeros_tie = zeros_tie.then(za.cmp(zb));
+                }
+                _ => {
+                    let ca = self.first_char(i).unwrap();
+                    let cb = other.first_char(i).unwrap();
+                    if ca != cb {
+                        return ca.cmp(&cb);
+                    }
+                }
+            }
+        }
+        zeros_tie
+    }
+}
+
+impl PartialOrd for NameKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 impl Catalog {
     /// Photos matching `filter`, in `sort` order (ties broken by file name, then id).
     pub fn query(&self, filter: &Filter, sort: &Sort) -> Vec<PhotoId> {
@@ -683,8 +768,12 @@ impl Catalog {
             .filter(|p| filter.matches_in(p, self, &prepared) || (keep.contains(&p.id) && within.matches_in(p, self, &within_prepared)))
             .collect();
         if sort.key == SortKey::FileName {
-            // `Sort::order` for `FileName` already applies `sort.ascending` (`cmp_name`, id).
-            v.sort_by(|a, b| sort.order(a, b));
+            // `Sort::order` for `FileName` is (`cmp_name`, id), reversed when descending. Ids are
+            // unique, so that order is total and descending is exactly the reverse of ascending.
+            v.sort_by_cached_key(|p| (NameKey::new(&p.file_name), p.id));
+            if !sort.ascending {
+                v.reverse();
+            }
         } else {
             v.sort_by(|a, b| sort.order(a, b));
         }
