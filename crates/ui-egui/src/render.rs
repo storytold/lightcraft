@@ -1392,6 +1392,18 @@ impl Renderer {
         self.textures.get(&Slot::Thumb(id)).or_else(|| self.textures.get(&Slot::ThumbQuick(id)))
     }
 
+    /// The rendered thumbnail of `photo` only when its pixels are a render of the photo as it is now: the last
+    /// thumbnail job remembered for this photo was built from this very `Photo` (an edit, undo or reload moves it to
+    /// a new allocation, see [`Self::thumb_current`]) and the texture is that job's result. Never a quick or
+    /// embedded stand-in, nor a thumbnail kept from an older state of the photo.
+    pub fn thumb_of_current(&self, photo: &Arc<lightcraft_catalog::Photo>) -> Option<&Tex> {
+        let (old, _, key, _, _) = self.thumb_inputs.get(&photo.id)?;
+        if old.as_ptr() != Arc::as_ptr(photo) {
+            return None;
+        }
+        self.textures.get(&Slot::Thumb(photo.id)).filter(|t| t.key == *key && t.quick.is_none())
+    }
+
     pub fn queued(&self) -> usize {
         self.pool.queued() + self.queue.len()
     }

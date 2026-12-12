@@ -389,3 +389,277 @@ fn show_original_does_not_light_the_before_after_button() {
     assert_eq!(h.request("ui.clickWidget", json!({"id": "icon:beforeAfter"}), T)["ok"], true);
     assert_eq!(h.app.ui.before_after, BeforeAfter::Off, "a second click closes it");
 }
+
+/// #2248 and review of #3993: until the Before render of a photo arrives, only pixels known to be a render of its
+/// before settings stand in for it. A thumbnail rendered from the photo as it is stands in while its settings are its
+/// before settings. An edited photo gets no stand-in, so switching photos with Before on no longer flashes the edits
+/// first, and neither does a thumbnail kept from an older state of the photo once its settings match the before
+/// settings again (Before set to the edited state, or the edit taken back). The After view keeps its stand-ins. Each
+/// case runs twice: edited in the grid, which asks for the new thumbnail at once, and in the loupe with the filmstrip
+/// hidden, where nothing asks for it again and only the photo the thumbnail was rendered from tells its pixels are older.
+#[test]
+fn the_before_view_stands_in_only_pixels_of_its_settings() {
+    let set = |h: &mut Headless, command: &str, params: serde_json::Value| {
+        assert_eq!(h.request("engine.execute", json!({"command": command, "params": params}), T)["ok"], true, "{command}");
+    };
+    let exposure = json!({"control": "light.exposure", "value": 1.5});
+    let cases = ["unedited", "edited", "Before set to the edited state", "edit taken back"];
+    for (case, in_loupe) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
+        let at = if in_loupe { format!("{case}, in the loupe") } else { case.to_string() };
+        let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+        let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+        let id = h.app.session.visible_cloned()[2];
+        set(&mut h, "library.select", json!({"ids": [id.0], "active": id.0}));
+        let unedited = h.app.session.catalog.photo(id).unwrap().develop.light.exposure;
+        if case == "edit taken back" {
+            set(&mut h, "develop.set", exposure.clone());
+        }
+        // the grid renders the thumbnail of the photo as it is now
+        h.app.ui.view = ViewMode::PhotoGrid;
+        assert!(
+            h.step_until(SETTLE, |h| h.app.session.catalog.photo(id).is_some_and(|p| h.app.renderer.thumb_of_current(p).is_some())),
+            "{at}: the thumbnail of the photo as it is"
+        );
+        // every render is held back from here on: the thumbnail stays as it was
+        h.app.renderer.set_offload(Box::new(RenderGate::new(std::rc::Rc::new(std::cell::Cell::new(false)))));
+        if in_loupe {
+            // nothing on screen asks for the thumbnail again: its remembered job stays the one of its pixels
+            h.app.ui.filmstrip = false;
+            h.app.ui.view = ViewMode::Detail;
+            h.step();
+        }
+        match case {
+            "edited" => set(&mut h, "develop.set", exposure.clone()),
+            "Before set to the edited state" => {
+                set(&mut h, "develop.set", exposure.clone());
+                set(&mut h, "beforeAfter.setBefore", json!({"source": "current"}));
+            }
+            "edit taken back" => set(&mut h, "develop.set", json!({"control": "light.exposure", "value": unedited})),
+            _ => {}
+        }
+        let ph = h.app.session.catalog.photo(id).unwrap().clone();
+        let matches_before = *ph.develop == h.app.session.before_settings(&ph);
+        assert_eq!(matches_before, case != "edited", "{at}: the photo's settings against its before settings");
+        assert!(h.app.renderer.thumb(id).is_some(), "{at}: a thumbnail is there that could stand in");
+        h.app.ui.view = ViewMode::Detail;
+        h.app.ui.before_after = BeforeAfter::Original;
+        for _ in 0..5 {
+            h.step();
+        }
+        assert!(h.app.renderer.textures.get(&Slot::Before).is_none_or(|t| t.photo != id), "{at}: no Before render of the photo yet");
+        let shown = h.app.loupe_shown.filter(|s| s.0 == id).map(|s| s.1);
+        if case == "unedited" {
+            assert!(shown.is_some_and(|s| s != "none"), "{at}: a stand-in shows for Before, got {shown:?}");
+        } else {
+            assert_eq!(shown, Some("none"), "{at}: no stand-in for Before");
+        }
+        h.app.ui.before_after = BeforeAfter::Off;
+        h.step();
+        assert_ne!(h.app.loupe_shown.filter(|s| s.0 == id).map(|s| s.1), Some("none"), "{at}: the After view keeps a stand-in");
+    }
+}
+
+/// With no stand-in for an edited photo's Before view (#2248), the view says why it is empty while
+/// its render is on its way, as the After view does, instead of a blank frame.
+#[test]
+fn an_empty_before_view_says_it_is_rendering() {
+    use std::{cell::Cell, rc::Rc};
+    let says = |h: &Headless| {
+        h.view.shapes.iter().any(|c| matches!(&c.shape, egui::epaint::Shape::Text(t) if t.galley.text() == crate::i18n::tr("Rendering…")))
+    };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    h.app.ui.settings.loupe_messages = true;
+    let id = h.app.session.visible_cloned()[2];
+    assert_eq!(h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0], "active": id.0}}), T)["ok"], true);
+    assert_eq!(h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "light.exposure", "value": 1.5}}), T)["ok"], true);
+    h.settle(SETTLE);
+    // the Before render is held back: nothing of its own to draw, and no stand-in for an edited photo
+    let open = Rc::new(Cell::new(false));
+    h.app.renderer.set_offload(Box::new(RenderGate::new(open.clone())));
+    h.app.ui.view = ViewMode::Detail;
+    h.app.ui.before_after = BeforeAfter::Original;
+    for _ in 0..5 {
+        h.step();
+    }
+    assert!(h.app.renderer.textures.get(&Slot::Before).is_none_or(|t| t.photo != id), "no Before render of the photo yet");
+    assert!(says(&h), "the empty Before view says it is rendering");
+    open.set(true);
+    assert!(h.step_until(SETTLE, |h| !says(h)), "gone once the render lands");
+}
+
+/// Review of #3993: in Side by Side and Top/Bottom, a Before render that fails while the After one succeeds shows
+/// its error in the Before pane, and no edited stand-in takes its place; in the Split and Top/Bottom wipes, on the
+/// Before side of the line, which the After view no longer covers. There and in the Before view alone, the photo
+/// opens fine, so the error comes without the "can't be opened" heading, with how to try again under it.
+#[test]
+fn a_failed_before_render_says_so_in_its_pane() {
+    use crate::render::RenderOffload;
+    use lightcraft_engine::RenderJob;
+    use lightcraft_engine::media::RenderResult;
+    /// Runs every job, except that a Before render fails.
+    struct BeforeFails(Vec<(Slot, RenderResult, f64)>);
+    impl RenderOffload for BeforeFails {
+        fn try_start(&mut self, slot: Slot, job: RenderJob) -> Option<RenderJob> {
+            let mut r = job.run();
+            if slot == Slot::Before {
+                r.rendered = Err("the test's Before render fails".into());
+            }
+            self.0.push((slot, r, 0.0));
+            None
+        }
+        fn finished(&mut self) -> Vec<(Slot, RenderResult, f64)> {
+            std::mem::take(&mut self.0)
+        }
+    }
+    let text = |h: &Headless, want: &str| h.view.shapes.iter().any(|c| matches!(&c.shape, egui::epaint::Shape::Text(t) if t.galley.text() == want));
+    let modes = [BeforeAfter::SideBySide, BeforeAfter::TopBottom, BeforeAfter::Split, BeforeAfter::SplitTopBottom, BeforeAfter::Original];
+    for mode in modes {
+        let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+        let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+        h.view.ctx.enable_accesskit();
+        let id = h.app.session.visible_cloned()[2];
+        assert_eq!(h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0], "active": id.0}}), T)["ok"], true);
+        assert_eq!(
+            h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "light.exposure", "value": 1.5}}), T)["ok"],
+            true
+        );
+        h.app.renderer.set_offload(Box::new(BeforeFails(Vec::new())));
+        h.app.ui.view = ViewMode::Detail;
+        h.app.ui.before_after = mode;
+        assert!(
+            h.step_until(SETTLE, |h| h.app.renderer.failure_of(Slot::Before, id).is_some()
+                && h.app.renderer.textures.get(&Slot::Main).is_some_and(|t| t.photo == id)),
+            "{mode:?}: the Before render failed and the After one landed"
+        );
+        h.step();
+        // (the pane paints its message only when it drew nothing: no edited stand-in took its place)
+        assert!(text(&h, "the test's Before render fails"), "{mode:?}: the Before pane shows its error");
+        // …and where to go from there, which a screen reader reads with the error (review of #3993)
+        let hint = crate::thumb::failure_hint(false).replace('▸', "→");
+        assert!(text(&h, &hint), "{mode:?}: the Before pane says how to try again");
+        let tree = h.view.accesskit.as_ref().expect("an accessibility tree");
+        assert!(
+            // (egui gives a label's text as the node's value)
+            tree.nodes.iter().any(|(_, n)| n.value().is_some_and(|l| l.contains("the test's Before render fails") && l.contains(&hint))),
+            "{mode:?}: the error and the hint are in the accessibility tree"
+        );
+        assert!(!text(&h, crate::i18n::tr("This photo can't be opened")), "{mode:?}: no \"can't be opened\" for a photo that opens");
+    }
+}
+
+/// Review of #3993: a wipe (Split, Top/Bottom wipe) drew the edited After view across the whole canvas and covered
+/// its Before side only once the Before render was there, so the edits showed on the Before side until then. The
+/// After view now stays on its side of the line, and the Before side follows the Before view's rule: with the Before
+/// render of an edited photo on its way, it shows no pixels and says it is rendering, until the render lands there.
+#[test]
+fn a_wipe_shows_no_edits_on_its_before_side() {
+    use std::{cell::Cell, rc::Rc};
+    for mode in [BeforeAfter::Split, BeforeAfter::SplitTopBottom] {
+        let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+        let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+        h.app.ui.settings.loupe_messages = true;
+        let id = h.app.session.visible_cloned()[2];
+        assert_eq!(h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0], "active": id.0}}), T)["ok"], true);
+        assert_eq!(
+            h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "light.exposure", "value": 1.5}}), T)["ok"],
+            true
+        );
+        h.app.ui.view = ViewMode::Detail;
+        assert!(h.settle(SETTLE), "{mode:?}: the edited photo's render settles");
+        assert!(h.app.renderer.textures.get(&Slot::Main).is_some_and(|t| t.photo == id), "{mode:?}: the After view has its render");
+        // the Before render is held back
+        let open = Rc::new(Cell::new(false));
+        h.app.renderer.set_offload(Box::new(RenderGate::new(open.clone())));
+        h.app.ui.before_after = mode;
+        for _ in 0..5 {
+            h.step();
+        }
+        assert!(h.app.renderer.textures.get(&Slot::Before).is_none_or(|t| t.photo != id), "{mode:?}: no Before render of the photo yet");
+        let (img, canvas) = (h.app.image_rect.expect("image"), h.app.canvas_rect.expect("canvas"));
+        let side = crate::region::window_clip(mode, true, canvas, canvas, img);
+        assert!(side.is_positive() && side.width() * side.height() < canvas.width() * canvas.height(), "{mode:?}: the Before side {side:?}");
+        // where each texture of the renderer shows on the Before side
+        let on_side = |h: &Headless, slots: &dyn Fn(&Slot) -> bool| -> Vec<egui::Rect> {
+            let ids: Vec<egui::TextureId> = h.app.renderer.textures.iter().filter(|(s, _)| slots(s)).map(|(_, t)| t.id()).collect();
+            h.view
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::epaint::Shape::Mesh(m) if ids.contains(&m.texture_id) => Some(m.calc_bounds().intersect(c.clip_rect).intersect(side)),
+                    _ => None,
+                })
+                .filter(|r| r.width() > 0.5 && r.height() > 0.5)
+                .collect()
+        };
+        let not_before = |s: &Slot| !matches!(s, Slot::Before | Slot::RegionBefore);
+        assert_eq!(on_side(&h, &not_before), Vec::<egui::Rect>::new(), "{mode:?}: no edited pixels on the Before side");
+        let says = |h: &Headless| {
+            h.view.shapes.iter().any(|c| {
+                matches!(&c.shape, egui::epaint::Shape::Text(t)
+                    if t.galley.text() == crate::i18n::tr("Rendering…") && side.contains(t.visual_bounding_rect().center()))
+            })
+        };
+        assert!(says(&h), "{mode:?}: the Before side says it is rendering");
+        open.set(true);
+        assert!(
+            h.step_until(SETTLE, |h| h.app.renderer.textures.get(&Slot::Before).is_some_and(|t| t.photo == id)),
+            "{mode:?}: the Before render lands"
+        );
+        h.step();
+        assert!(!on_side(&h, &|s| *s == Slot::Before).is_empty(), "{mode:?}: the Before render shows on its side");
+        assert!(!says(&h), "{mode:?}: and the Before side no longer says it is rendering");
+    }
+}
+
+/// Review of #3993: hovering a look in the Profile browser drew it (the edits with that look) across the whole
+/// canvas of a wipe, and the Before side said nothing while its render was on its way, so the edits showed there.
+/// The hovered look now stays on the After side, as the After view does, and the Before side says it is rendering.
+#[test]
+fn a_wipe_keeps_a_hovered_look_off_its_before_side() {
+    use std::{cell::Cell, rc::Rc};
+    for mode in [BeforeAfter::Split, BeforeAfter::SplitTopBottom] {
+        let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+        let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+        h.app.ui.settings.loupe_messages = true;
+        let id = h.app.session.visible_cloned()[2];
+        assert_eq!(h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0], "active": id.0}}), T)["ok"], true);
+        assert_eq!(
+            h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "light.exposure", "value": 1.5}}), T)["ok"],
+            true
+        );
+        h.app.ui.view = ViewMode::Detail;
+        assert_eq!(h.request("engine.execute", json!({"command": "panel.profiles"}), T)["ok"], true);
+        assert!(h.settle(SETTLE), "{mode:?}: the edited photo's render settles");
+        // only the Before render is held back: the hovered look renders
+        let open = Rc::new(Cell::new(false));
+        h.app.renderer.set_offload(Box::new(RenderGate::holding(open.clone(), |s| s == Slot::Before)));
+        h.app.ui.before_after = mode;
+        assert_eq!(h.request("ui.hoverWidget", json!({"id": "profileCell:lc.vivid"}), T)["ok"], true);
+        assert!(
+            h.step_until(SETTLE, |h| h.app.loupe_shown.is_some_and(|(p, shown)| p == id && shown == "hover")),
+            "{mode:?}: the hovered look is on screen"
+        );
+        h.step();
+        assert!(h.app.renderer.textures.get(&Slot::Before).is_none_or(|t| t.photo != id), "{mode:?}: no Before render of the photo yet");
+        let (img, canvas) = (h.app.image_rect.expect("image"), h.app.canvas_rect.expect("canvas"));
+        let side = crate::region::window_clip(mode, true, canvas, canvas, img);
+        let hover = h.app.renderer.textures[&Slot::Hover].tex.id();
+        let on_side: Vec<egui::Rect> = h
+            .view
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::epaint::Shape::Mesh(m) if m.texture_id == hover => Some(m.calc_bounds().intersect(c.clip_rect).intersect(side)),
+                _ => None,
+            })
+            .filter(|r| r.width() > 0.5 && r.height() > 0.5)
+            .collect();
+        assert_eq!(on_side, Vec::<egui::Rect>::new(), "{mode:?}: the hovered look stays off the Before side");
+        let says = h.view.shapes.iter().any(|c| {
+            matches!(&c.shape, egui::epaint::Shape::Text(t)
+                if t.galley.text() == crate::i18n::tr("Rendering…") && side.contains(t.visual_bounding_rect().center()))
+        });
+        assert!(says, "{mode:?}: the Before side says it is rendering");
+    }
+}

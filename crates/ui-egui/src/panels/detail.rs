@@ -339,15 +339,21 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // below what else lives in the canvas' top-left corner: the filter pill, the info overlay
     let pill_inset = if !fullscreen && filter_pill_shown(app) { FILTER_PILL_INSET + FILTER_PILL_HEIGHT } else { 0.0 };
     let badge_top_inset = pill_inset.max(info_overlay_extent(app, &p, &photo));
+    let wipe = wipe_cut(app, id, turn, [img_rect, canvas]);
     if split {
         // each view stays in its pane: zoomed in, a photo reaches past it (and would cover the
         // other view's margins with its whole-frame render, magnified and blurred)
         let br = before_img;
-        draw(Slot::Before, br, areas[0]);
+        // an edited photo has no stand-in for Before (#2248): an empty Before pane says why (its own
+        // render's failure, or that it is rendering), as the loupe does without Before
+        let before_shown = draw(Slot::Before, br, areas[0]);
+        none_message(app, ui, &p, areas[0], id, Slot::Before, before_shown);
         shown = draw(Slot::Main, img_rect, main_area);
         split_labels(&p, &t, [(br, areas[0]), (img_rect, main_area)]);
     } else if show_before {
         shown = draw(Slot::Before, img_rect, canvas);
+        // an edited photo has no stand-in for Before (#2248): say why the view is empty
+        none_message(app, ui, &p, canvas, id, Slot::Before, shown);
         // on the photo itself, so it gets the hover label's dark pill to stay readable over light
         // pictures; painted after the window renders below, which would cover it zoomed in
         let g = p.layout_no_wrap(crate::i18n::tr("Before").to_string(), t.font(12.0), Color32::WHITE);
@@ -355,24 +361,22 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     } else if let Some((_key, label)) = &hover_key
         && let Some(tex) = app.renderer.textures.get(&Slot::Hover).filter(|t| t.photo == id)
     {
-        draw(Slot::Hover, img_rect, canvas);
+        // the hovered look is the edits with it, so a wipe keeps it on the After side too (#2248), with its label
+        let after_side = wipe.after_clip(app.ui.before_after);
+        draw(Slot::Hover, img_rect, after_side);
         let g = p.layout_no_wrap(label.to_string(), t.font(12.0), Color32::WHITE);
-        let bg = label_badge_rect(fit_texture_rect(img_rect, tex.size), canvas, g.size(), badge_top_inset);
+        let bg = label_badge_rect(fit_texture_rect(img_rect, tex.size), after_side, g.size(), badge_top_inset);
         paint_badge(&p, bg, g);
         shown = "hover";
     } else {
-        shown = draw(Slot::Main, img_rect, canvas);
-        if shown == "none" {
-            none_message(app, &p, &t, canvas, id);
-        }
+        // a wipe draws the After view only on its side of the line: the Before side is the Before view's (#2248)
+        let after_side = wipe.after_clip(app.ui.before_after);
+        shown = draw(Slot::Main, img_rect, after_side);
+        none_message(app, ui, &p, after_side, id, Slot::Main, shown);
     }
     // a wipe shows the Before whole-frame render on its side of the line…
-    // (a turned or panned photo is cut where it is seen, not where it would sit unturned; and only
-    // as far as it is drawn turned: renders that already hold the crop are drawn straight)
-    let main_turn = drawn_turn(app, id, Slot::Main, turn);
-    let wipe_img = wipe_rect(img_rect, canvas, main_turn);
-    let line = crate::region::wipe_line(wipe_img, canvas);
-    let wipe_agrees = draw_wipe_before(app, &p, id, ppp, [img_rect, canvas, wipe_img], turn);
+    let line = crate::region::wipe_line(wipe.cut, canvas);
+    draw_wipe_before(app, ui, &p, id, ppp, &wipe, show_before);
     let camera_full_drawn = camera_full && draw_camera_full(app, &p, id, img_rect, display_aspect, window_cover(&windows));
     // …and the window renders go over the whole-frame ones, all of them, where they belong in the
     // frame (clipped to their pane, or their side of the line).
@@ -391,7 +395,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         register(ui, "canvas:beforeLabel", bg);
     }
     // the line of a wipe over both
-    draw_wipe_line(app.ui.before_after, &p, turned_corners(img_rect, main_turn), line, wipe_agrees);
+    draw_wipe_line(app.ui.before_after, &p, turned_corners(img_rect, wipe.main_turn), line);
     let over = OverPhoto { photo: &photo, d: &d, map: &map, canvas, img_rect, fullscreen, crop_tool, crop_transformed: transformed };
     photo_overlays(app, ui, &p, &over);
     // Cursor selection must also run on gesture frames, when tool input is suppressed.
@@ -553,28 +557,56 @@ fn face_boxes(
     }
 }
 
-/// Draw the Before image with the photo's transform, then clip it at the on-screen divider. The two
-/// sides drawn differently (one turned, the other a render that already holds the crop) do not meet
-/// at a line: the wipe then waits for the renders to agree, and the photo alone shows. False then.
-fn draw_wipe_before(
-    app: &LightcraftApp,
-    p: &egui::Painter,
-    id: PhotoId,
-    ppp: f32,
-    [img_rect, canvas, wipe_img]: [Rect; 3],
-    turn: Option<(egui::Vec2, f64)>,
-) -> bool {
-    let before_turn = drawn_turn(app, id, Slot::Before, turn);
-    if before_turn != drawn_turn(app, id, Slot::Main, turn) {
-        return false;
+/// How a wipe (Split, Top/Bottom) cuts the photo this frame.
+struct Wipe {
+    /// the fitted image rect and the canvas
+    img: Rect,
+    canvas: Rect,
+    /// what the line divides: the photo as it is seen ([`wipe_rect`])
+    cut: Rect,
+    /// the turns the After view and the Before side are drawn with ([`drawn_turn`])
+    main_turn: Option<(egui::Vec2, f64)>,
+    before_turn: Option<(egui::Vec2, f64)>,
+    /// The Before side's picture meets the After view at the line: both are drawn alike (both turned, or both
+    /// straight). One drawn differently (one turned, the other a render that already holds the crop) would not, so
+    /// the Before side then draws nothing and says it is rendering until its render agrees.
+    agrees: bool,
+}
+
+impl Wipe {
+    /// Where the After view is drawn: in a wipe, always only its side of the line, so the Before side is the Before
+    /// view's (#2248); else the canvas.
+    fn after_clip(&self, mode: BeforeAfter) -> Rect {
+        crate::region::window_clip(mode, false, self.canvas, self.canvas, self.cut)
     }
-    if matches!(app.ui.before_after, BeforeAfter::Split | BeforeAfter::SplitTopBottom)
-        && app.renderer.textures.get(&Slot::Before).is_some_and(|t| t.photo == id)
-    {
-        let clip = crate::region::window_clip(app.ui.before_after, true, canvas, canvas, wipe_img);
-        draw_slot(app, p, id, ppp, &SlotDraw { slot: Slot::Before, r: img_rect, clip, turn: before_turn });
+}
+
+/// How a wipe cuts the photo this frame (a turned or panned photo is cut where it is seen, not where it would sit
+/// unturned; and only as far as it is drawn turned: renders that already hold the crop are drawn straight).
+/// Outside a wipe, the Before side isn't looked at: its stand-in compares settings ([`before_stand_in`]).
+fn wipe_cut(app: &LightcraftApp, id: PhotoId, turn: Option<(egui::Vec2, f64)>, [img, canvas]: [Rect; 2]) -> Wipe {
+    let main_turn = drawn_turn(app, id, Slot::Main, turn);
+    let wipe = matches!(app.ui.before_after, BeforeAfter::Split | BeforeAfter::SplitTopBottom);
+    let before = if wipe { slot_texture(app, id, Slot::Before) } else { None };
+    let before_turn = before.and_then(|(tex, what)| turn.filter(|_| turns_texture(what, tex.look)));
+    Wipe { img, canvas, cut: wipe_rect(img, canvas, main_turn), main_turn, before_turn, agrees: before_turn == main_turn }
+}
+
+/// The Before side of a wipe, drawn as the Before view alone is: its own whole-frame render with the photo's
+/// transform, else only a stand-in of its before settings, else why it is empty (its render's failure, or that it
+/// is rendering), clipped at the on-screen divider. Never the edited After view, which stays on its side of the
+/// line, so the edits don't show on the Before side while its render comes (#2248); nor does a hovered look, which is
+/// the edits with that look. With `\` held, the Before view covers the canvas and there is no
+/// side to draw. A Before picture drawn unlike the After view ([`Wipe::agrees`]) would not meet it at the line: the
+/// side stays empty until its render agrees.
+fn draw_wipe_before(app: &LightcraftApp, ui: &egui::Ui, p: &egui::Painter, id: PhotoId, ppp: f32, w: &Wipe, show_before: bool) {
+    if show_before || !matches!(app.ui.before_after, BeforeAfter::Split | BeforeAfter::SplitTopBottom) {
+        return;
     }
-    true
+    let side = crate::region::window_clip(app.ui.before_after, true, w.canvas, w.canvas, w.cut);
+    let shown =
+        if w.agrees { draw_slot(app, p, id, ppp, &SlotDraw { slot: Slot::Before, r: w.img, clip: side, turn: w.before_turn }) } else { "none" };
+    none_message(app, ui, p, side, id, Slot::Before, shown);
 }
 
 /// Once a photo is on screen, prepare its neighbours in filmstrip order (source decoded and kept,
@@ -718,9 +750,17 @@ fn window_views(mode: ViewMode, v: &Views) -> Vec<WindowView> {
     out
 }
 
-/// What the canvas says when nothing could be drawn: why the photo failed, or that it is rendering.
-fn none_message(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, canvas: Rect, id: PhotoId) {
-    match app.renderer.failure_of(Slot::Main, id) {
+/// What the canvas says when `slot` drew nothing (`shown` is "none"): why its render failed, or
+/// that it is rendering. A failed Before render shows only its error: the photo itself may open
+/// fine (the After pane beside it can show it), so the "can't be opened" heading is for Main; under
+/// the error, where to go from there, and both for screen readers.
+fn none_message(app: &LightcraftApp, ui: &egui::Ui, p: &egui::Painter, canvas: Rect, id: PhotoId, slot: Slot, shown: &str) {
+    if shown != "none" {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    match app.renderer.failure_of(slot, id) {
+        Some(e) if slot == Slot::Before => before_failed(app, ui, p, canvas, id, e),
         Some(e) => {
             p.text(canvas.center() - vec2(0.0, 10.0), Align2::CENTER_CENTER, crate::i18n::tr("This photo can't be opened"), t.semibold(14.0), t.text);
             p.text(canvas.center() + vec2(0.0, 12.0), Align2::CENTER_CENTER, e, t.font(12.0), t.text_dim);
@@ -730,6 +770,37 @@ fn none_message(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, canvas: Rect
         }
         None => {}
     }
+}
+
+/// A failed Before render's message in its empty view, pane or wipe side: the error and where to go from there
+/// ([`crate::thumb::failure_hint`]), wrapped and clipped to `canvas` (a narrow wipe side), one label for screen
+/// readers that is read out when it appears.
+fn before_failed(app: &LightcraftApp, ui: &egui::Ui, p: &egui::Painter, canvas: Rect, id: PhotoId, error: &str) {
+    let t = Tokens::get(ui.ctx());
+    let offline = app.session.catalog.photo(id).is_some_and(|ph| crate::thumb::offline_original(app, ph).is_some());
+    // (no UI font has ▸, issue #1950: it reads as →, as in the translations)
+    let hint = crate::thumb::failure_hint(offline).replace('▸', "→");
+    let wrap = (canvas.width() - 24.0).max(1.0);
+    let lines = [error, hint.as_str()].map(|s| {
+        let mut job = egui::text::LayoutJob::simple(s.to_string(), t.font(12.0), t.text_dim, wrap);
+        job.halign = Align2::CENTER_CENTER.x();
+        p.layout_job(job)
+    });
+    let gap = 6.0;
+    let height = lines[0].size().y + gap + lines[1].size().y;
+    let p = p.with_clip_rect(canvas.intersect(p.clip_rect()));
+    let mut y = canvas.center().y - height / 2.0;
+    let mut r = Rect::NOTHING;
+    for g in lines {
+        let at = pos2(canvas.center().x, y);
+        r = r.union(Rect::from_min_size(pos2(at.x - g.size().x / 2.0, y), g.size()));
+        y += g.size().y + gap;
+        p.galley(at, g, t.text_dim);
+    }
+    let said = format!("{error}\n{hint}");
+    let resp = ui.interact(r.intersect(canvas), egui::Id::unique(("loupe-before-failed", id.0)), egui::Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, said.clone()));
+    crate::widgets::announce_live(&resp);
 }
 
 /// The render failed while a stand-in is up: what is on screen is all there will be (also while a
@@ -822,10 +893,9 @@ fn gpu_draws_view(app: &LightcraftApp, overlay: lightcraft_pipeline::Overlay) ->
         && lightcraft_engine::gpu::available()
 }
 
-/// The line of a wipe, over the photo as it is seen: `photo` is its (possibly turned) outline. None
-/// while the two sides do not agree (`shown` false, see [`draw_wipe_before`]).
-fn draw_wipe_line(mode: BeforeAfter, p: &egui::Painter, photo: [Pos2; 4], line: Pos2, shown: bool) {
-    if shown && let Some(segment) = wipe_segment(mode, &photo, line) {
+/// The line of a wipe, over the photo as it is seen: `photo` is its (possibly turned) outline.
+fn draw_wipe_line(mode: BeforeAfter, p: &egui::Painter, photo: [Pos2; 4], line: Pos2) {
+    if let Some(segment) = wipe_segment(mode, &photo, line) {
         p.line_segment(segment, Stroke::new(1.5, Color32::WHITE));
     }
 }
@@ -1136,11 +1206,15 @@ fn request_before(app: &mut LightcraftApp, a: &LoupeAsk, [sw, sh]: [usize; 2]) {
 }
 
 /// What a slot shows and what to call it: its own render of this photo, else the stand-ins (no
-/// blank frame between photos, and the full render replaces them in place).
+/// blank frame between photos, and the full render replaces them in place). Before takes only a
+/// stand-in shown to be a render of its settings ([`before_stand_in`]), else shows nothing.
 fn slot_texture(app: &LightcraftApp, id: PhotoId, slot: Slot) -> Option<(&crate::render::Tex, &'static str)> {
     let mine = |s: Slot| app.renderer.textures.get(&s).filter(|t| t.photo == id);
     if let Some(t) = mine(slot) {
         Some((t, "render"))
+    } else if slot == Slot::Before {
+        // (only once there is no Before render: the loaded path compares no settings)
+        before_stand_in(app, id).map(|t| (t, "thumb"))
     } else if let Some(t) = mine(Slot::Preview) {
         Some((t, t.quick.map(quick_name).unwrap_or("preview")))
     } else {
@@ -1171,6 +1245,16 @@ fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, v: &
         }
     }
     what
+}
+
+/// What may stand in for the Before view of `id` until its own render arrives: only a thumbnail whose pixels are a
+/// render of the photo's current settings ([`crate::render::Renderer::thumb_of_current`]), and only while those are its
+/// before settings. The loupe preview and quick or embedded stand-ins can't be traced to the settings they show, and an
+/// edited photo would flash its edits before the Before render replaces them (#2248), so the view stays empty instead.
+fn before_stand_in(app: &LightcraftApp, id: PhotoId) -> Option<&crate::render::Tex> {
+    let ph = app.session.catalog.photo(id)?;
+    // (the settings comparison clones a custom Before state: only once a candidate exists)
+    app.renderer.thumb_of_current(ph).filter(|_| *ph.develop == app.session.before_settings(ph))
 }
 
 /// The outline of the photo as it is seen: `r` moved by the pan and turned by the angle (degrees)
