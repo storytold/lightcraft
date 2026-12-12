@@ -98,6 +98,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("map.zoomOut", "Zoom Out on Map", None, ""),
     ("view.person", "Show Person", None, ""),
     ("view.faceBoxes", "Face Boxes", None, "View>Loupe Overlay"),
+    ("photo.addFaceBox", "Add Face Box", None, "Photo>Metadata"),
     ("view.focusPoint", "Focus Point", Some("Alt+F"), "View>Loupe Overlay"),
     ("view.zoomToFocus", "Zoom to Focus Point", None, "View>Loupe Overlay"),
     ("view.reduceMotion", "Reduce Motion", None, ""),

@@ -104,6 +104,63 @@ fn remove_brush(app: &mut LightcraftApp) {
     }
 }
 
+/// `photo.addFaceBox {id?}`: a face the detector missed gets a box by hand. A square box, a fifth of the photo's
+/// short edge, goes in the middle of photo `id`, else the active photo (through `faces.add`, one undo step); the
+/// loupe shows it with the face boxes on, ready to be moved and resized onto the face, with its name box open. A
+/// photo other than the active one is selected once the box is added, so the loupe shows it and its name box; when it
+/// can't be selected the box is taken back. A refused box changes nothing.
+fn add_face_box(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
+    const C: &str = "photo.addFaceBox";
+    // only an absent (or null) `id` means the active photo; any other non-id is refused
+    let id = match p.get("id").filter(|v| !v.is_null()) {
+        Some(v) => v.as_u64().map(lightcraft_catalog::PhotoId).ok_or_else(|| format!("{C}: `id` must be a photo id, not {v}"))?,
+        None => app.session.active().ok_or_else(|| format!("{C}: no photo"))?,
+    };
+    let photo = app.session.catalog.photo(id).ok_or_else(|| format!("{C}: no such photo"))?;
+    // regions live on the upright photo, so its pixel size gives the box its shape
+    let (w, h) = (f64::from(photo.width.max(1)), f64::from(photo.height.max(1)));
+    let side = w.min(h) / 5.0;
+    let (bw, bh) = (side / w, side / h);
+    // in the middle, or, when a face box is already there (one added and not yet moved), stepped down and to the
+    // right, round within the photo, to the first spot no face box has: `faces.add` refuses a second face with the
+    // same box
+    let taken = |x: f64, y: f64| {
+        let near = |a: f64, b: f64| (a - b).abs() <= 1e-6;
+        photo.meta.regions.iter().any(|r| {
+            r.kind == lightcraft_meta::RegionKind::Face
+                && near(r.rect.x0, x)
+                && near(r.rect.y0, y)
+                && near(r.rect.x1, x + bw)
+                && near(r.rect.y1, y + bh)
+        })
+    };
+    let (x0, y0) = (0.5 - bw / 2.0, 0.5 - bh / 2.0);
+    let (x, y) = (0..64u32)
+        .map(|k| {
+            let k = f64::from(k);
+            ((x0 + k * bw / 4.0).rem_euclid((1.0 - bw).max(f64::EPSILON)), (y0 + k * bh / 4.0).rem_euclid((1.0 - bh).max(f64::EPSILON)))
+        })
+        .find(|&(x, y)| !taken(x, y))
+        .unwrap_or((x0, y0));
+    // add first: a refused box leaves the selection as it was
+    let r = app.session.execute("faces.add", &json!({"id": id.0, "rect": [x, y, bw, bh]})).map_err(|e| e.to_string())?;
+    let index = r.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()).ok_or_else(|| format!("{C}: no index"))?;
+    if app.session.active() != Some(id)
+        && let Err(e) = app.run("library.select", json!({"ids": [id.0], "active": id.0}))
+    {
+        // the loupe can't show the box, so it is not left behind
+        let _ = app.session.undo_step();
+        return Err(format!("{C}: {e}"));
+    }
+    app.ui.view = ViewMode::Detail;
+    app.ui.face_boxes = true;
+    // the name box waits until the box has been put on a face
+    app.ui.name_edit = None;
+    let rect = app.session.catalog.photo(id).and_then(|p| p.meta.regions.get(index)).map(|r| r.rect).ok_or_else(|| format!("{C}: no box"))?;
+    app.ui.placing_face = Some(crate::state::PlacingFace { photo: id.0, index, rect });
+    Ok(json!({"id": id.0, "index": index}))
+}
+
 /// `[` / `]` (size ×`k`) and ⇧`[` / ⇧`]` (feather +`df`) for the brush in use: the Remove tool's
 /// (and its selected spot's) or the Masking brush's.
 pub(crate) fn adjust_brush(app: &mut LightcraftApp, k: f32, df: f32) -> Value {
@@ -602,6 +659,7 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.settings.reduce_motion = if follow == Some(true) { None } else { Some(on.unwrap_or(!app.reduce_motion())) };
             Ok(json!({"on": app.reduce_motion(), "followsSystem": app.ui.settings.reduce_motion.is_none()}))
         }
+        "photo.addFaceBox" => add_face_box(app, p),
         "view.faceBoxes" => {
             app.ui.face_boxes = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.face_boxes);
             Ok(json!({"show": app.ui.face_boxes}))

@@ -505,6 +505,12 @@ fn loupe_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::R
                 }
             }
         });
+        // a face the detector missed: a box to move onto it and name
+        if craft::ui::menu::MenuItem::new(crate::i18n::tr("Add Face Box")).show(ui).ran
+            && let Err(e) = app.run("photo.addFaceBox", json!({"id": id.0}))
+        {
+            app.toast(ui.ctx(), e);
+        }
         craft::ui::display::Divider::horizontal().show(ui);
         super::grid::context_menu(app, ui, id);
     });
@@ -541,6 +547,22 @@ fn face_boxes(
     if app.ui.name_edit.as_ref().is_some_and(|e| e.photo != id.0) {
         app.ui.name_edit = None;
     }
+    // the box being placed is found by its box, unnamed, wherever a change to the list (by any command) put it; one
+    // on another photo, gone, named, moved, or not the only such box is let go
+    if let Some(pf) = app.ui.placing_face {
+        let waiting = |r: &lightcraft_meta::Region| r.kind == lightcraft_meta::RegionKind::Face && r.name.is_none() && r.rect == pf.rect;
+        app.ui.placing_face = if pf.photo != id.0 {
+            None
+        } else if photo.meta.regions.get(pf.index).is_some_and(waiting) {
+            Some(pf)
+        } else {
+            let mut found = photo.meta.regions.iter().enumerate().filter(|(_, r)| waiting(r)).map(|(i, _)| i);
+            match (found.next(), found.next()) {
+                (Some(index), None) => Some(crate::state::PlacingFace { index, ..pf }),
+                _ => None,
+            }
+        };
+    }
     let hints = super::faces::hints_for(app, id.0);
     let people = if app.ui.name_edit.is_some() { app.caches.person_names(&app.session.catalog) } else { Default::default() };
     // while the name box is open and recognition is not set up, the box offers the next step
@@ -553,6 +575,7 @@ fn face_boxes(
             super::faces::take_step(app, ui.ctx(), setup);
         }
         Some(RegionEdit::Remove(index)) => {
+            // (the box being placed is found again by its box on the next frame)
             let _ = app.run("photo.removeRegion", json!({"id": id.0, "index": index}));
         }
         Some(RegionEdit::Name(index, name)) => {
@@ -560,9 +583,18 @@ fn face_boxes(
             let _ = app.run("faces.setName", json!({"id": id.0, "index": index, "name": name}));
         }
         Some(RegionEdit::Resize(index, r)) => {
-            let _ = app.run("photo.setRegion", json!({"id": id.0, "index": index, "rect": {"x0": r.x0, "y0": r.y0, "x1": r.x1, "y1": r.y1}}));
+            let moved = app.run("photo.setRegion", json!({"id": id.0, "index": index, "rect": {"x0": r.x0, "y0": r.y0, "x1": r.x1, "y1": r.y1}}));
+            // a box added by hand asks for its name once it has been put on a face
+            if moved.is_ok() && app.ui.placing_face.is_some_and(|pf| pf.photo == id.0 && pf.index == index) {
+                app.ui.placing_face = None;
+                app.ui.name_edit = Some(crate::state::NameEdit { photo: id.0, index, text: String::new(), fresh: true });
+            }
         }
         None => {}
+    }
+    // a name box opened another way (a click on the box's label) ends the placing too
+    if app.ui.name_edit.is_some() {
+        app.ui.placing_face = None;
     }
 }
 
