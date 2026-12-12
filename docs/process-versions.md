@@ -31,7 +31,9 @@ stronger Light sliders, issue #196) without changing a single photo someone has 
 
 V20 keeps V18's tone curve and the eight chroma scales stored with the camera look. It changes
 how the CPU and GPU interpret those scales. This also works with an offline smart preview.
-V1 through V18 still use the original interpolation. V19 is reserved for pending work.
+V1 through V18 still use the original interpolation. V19 is reserved for pending work. This build preserves a stored 19 and renders it as V18
+until the user upgrades the photo. The new process applies only when a camera chroma
+correction is present. A curve of all ones takes the original path.
 
 On a fixed scene RGB ray, let `o` be display luminance and `r = RGB/Y − 1`. The old camera
 operator returns `o + r q(o)` with `q(o) = o k(o)` for linearly interpolated scale `k`.
@@ -41,7 +43,9 @@ A steep loss of saturation can darken a channel above it.
 
 V20 bounds the slope of `q` separately for each ray, using the most positive and most negative
 components of `r` in working and destination RGB. Write those extremes as `b` and `−a`.
-Every channel is nondecreasing precisely when all secant slopes lie in `[−1/b, 1/a]`.
+For a non-neutral ray and a transform that maps white to white, each channel changes by
+`Δo + r Δq`. All channels are nondecreasing precisely when every secant slope of chroma
+lies in `[−1/b, 1/a]`. On a neutral ray every channel equals `o`.
 For each `t`, draw the two lines through `q(t)` with slope `−1/b` to the left and `1/a` to
 the right. Take their lower envelope, including the constraint that chroma reaches zero
 at the display peak. Each bound obeys the slope limits, so their minimum does too.
@@ -49,7 +53,14 @@ Any admissible curve that never increases the fitted chroma lies below every bou
 This gives the closest such curve at every brightness and leaves feasible colours alone.
 See `finish::monotone_chroma` for the continuous minimum between nodes.
 
-The guarantee applies to this operator with a nondecreasing tone map. It does not extend
+Within each knot interval the fit is quadratic in luminance. The search checks the two
+endpoints, the pixel and any interior minimum. Beyond SDR white the scale stays constant.
+The implementation uses nonnegative interpolation weights so that a tiny final scale
+survives a steep fall at SDR white. The fast path skips the search when the derivatives
+at every interval endpoint and the HDR continuation already satisfy both bounds.
+
+The guarantee applies to this operator with a nondecreasing tone map, up to floating-point
+rounding. It does not extend
 through arbitrary subsequent edits. The destination primaries now affect how far saturated
 colours can extend before those edits.
 

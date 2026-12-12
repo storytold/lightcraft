@@ -47,7 +47,11 @@ fn monotone_chroma(ray: vec3<f32>, o: f32, peak: f32) -> vec3<f32> {
     let fall = 1.0 / max(max(hi.x, max(hi.y, hi.z)), 1e-9);
     let n = f32(CHROMA_N - 1u);
     let x = o * n;
-    var q = min(x * chroma_scale(o), (peak - o) * n * fall);
+    // Preserve small endpoint scales, including the constant HDR extension.
+    let i = min(u32(min(x, n)), CHROMA_N - 2u);
+    let f = min(x, n) - f32(i);
+    let scale = (1.0 - f) * aux[TONE_N + i] + f * aux[TONE_N + i + 1u];
+    var q = min(x * scale, (peak - o) * n * fall);
     if (rise >= pf(F_CHROMA_SLOPES) && fall >= pf(F_CHROMA_SLOPES + 1u)) {
         return vec3<f32>(o) + ray * (q / n);
     }

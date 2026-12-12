@@ -906,7 +906,7 @@ fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 
 /// are at the two ends. Compute them once to skip the search on safe rays.
 /// Past the last knot the slope is the final scale itself.
 fn chroma_slopes(tone: &ToneMap) -> [f32; 2] {
-    let mut rise = tone.chroma_scale(1.0);
+    let mut rise = tone.chroma_lut()[crate::tone::CHROMA_N - 1];
     let mut fall = 0.0f32;
     for (i, k) in tone.chroma_lut().windows(2).enumerate() {
         let delta = k[1] - k[0];
@@ -942,7 +942,13 @@ fn monotone_chroma(tone: &ToneMap, slopes: [f32; 2], ray: [f32; 3], o: f32, peak
     let fall = 1.0 / hi.max(1e-9);
     let n = (crate::tone::CHROMA_N - 1) as f32;
     let x = o * n;
-    let mut q = (x * tone.chroma_scale(o)).min((peak - o) * n * fall);
+    // Nonnegative weights preserve even a tiny last knot at and above SDR
+    // white. The legacy a + (b - a) * t can round it to zero at t = 1.
+    let knots = tone.chroma_lut();
+    let i = (x as usize).min(crate::tone::CHROMA_N - 2);
+    let f = x.min(n) - i as f32;
+    let scale = (1.0 - f) * knots[i] + f * knots[i + 1];
+    let mut q = (x * scale).min((peak - o) * n * fall);
     if rise >= slopes[0] && fall >= slopes[1] {
         return ray.map(|r| o + r * (q / n));
     }
@@ -1153,6 +1159,31 @@ mod tests {
     /// Every process before V13, which renders global Shadows, negative Texture and the Global wheel as before.
     fn before_v13() -> impl Iterator<Item = Process> {
         Process::ALL.into_iter().filter(|p| *p < Process::V13)
+    }
+
+    #[test]
+    fn hdr_chroma_keeps_a_small_last_scale_on_saturated_rays() {
+        let knots = std::array::from_fn(|i| [(i + 1) as f32 / 33.0; 2]);
+        let mut k = [4.0; 8];
+        k[7] = 1e-7;
+        let curve = crate::tone::CameraTone::new(knots).unwrap().with_chroma(k).unwrap();
+        let tone = ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, 4.0);
+        // Signed wide-gamut RGB with very little luminance. At the final knot,
+        // 4 + (1e-7 - 4) rounds to zero and loses the red contribution.
+        let ray = [1e6, -1e6 * (0.2627 / 0.678), 0.0];
+        for space in OutputSpace::ALL {
+            let m = space.from_working();
+            let at = |o| monotone_chroma(&tone, chroma_slopes(&tone), ray, o, 4.0, &m);
+            let mut prev = at(0.75);
+            for i in 1..=256 {
+                let c = at(0.75 + i as f32 / 512.0);
+                for (a, b) in [(prev, c), (mul3(&m, prev), mul3(&m, c))] {
+                    assert!(a.iter().zip(b).all(|(a, b)| b >= a - 2e-6), "{space:?} {i}: {a:?} to {b:?}");
+                }
+                prev = c;
+            }
+            assert!((at(1.0)[0] - 1.1).abs() < 1e-6);
+        }
     }
 
     #[test]

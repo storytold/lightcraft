@@ -182,6 +182,43 @@ fn camera_tone_and_relative_wb() {
     }
 }
 
+#[test]
+fn camera_chroma_ramps_stay_in_order_on_gpu() {
+    use lightcraft_pipeline::{DeepSamples, OutputDepth, tone::CameraTone};
+
+    if !gpu() {
+        return;
+    }
+    let curve = CameraTone::new(std::array::from_fn(|i| [(i + 1) as f32 / 33.0; 2])).unwrap();
+    // All nonblack combinations of three levels per primary, including the
+    // gamut edges. Equal luminance steps on each ray, independent of hue.
+    let (w, h) = (512, 26);
+    let src = Arc::new(Rgb32f::from_fn(w, h, |x, y| {
+        let n = y + 1;
+        let c = [n % 3, n / 3 % 3, n / 9].map(|v| v as f32);
+        let lum = lightcraft_color::luminance_2020(c);
+        c.map(|v| (v / lum) * (x as f32 / 128.0))
+    }));
+    let req = RenderRequest { depth: OutputDepth::F32Hdr, ..RenderRequest::fit(w, h) };
+    for k in [[0.0, 4.0, 0.0, 4.0, 0.0, 4.0, 0.0, 4.0], [4.0, 0.0, 4.0, 0.0, 4.0, 0.0, 4.0, 1e-7]] {
+        let info = SourceInfo { raw: true, camera_tone: curve.with_chroma(k), ..Default::default() };
+        let mut s = DevelopSettings { process: Process::V20.version(), ..Default::default() };
+        s.detail.sharpen_amount = 0.0;
+        s.detail.nr_color = 0.0;
+        for hdr in [false, true] {
+            s.hdr.enabled = hdr;
+            let result = lightcraft_gpu::try_render(&src, &info, &s, &req, None).unwrap();
+            let DeepSamples::F32(samples) = result.deep.unwrap().samples else { panic!("float samples") };
+            for (y, row) in samples.chunks_exact(3 * w).enumerate() {
+                assert!(row[3 * w - 3..].iter().any(|&v| v > 0.5));
+                for (a, b) in row.iter().zip(&row[3..]) {
+                    assert!(b + 1e-5 * s.hdr.peak() >= *a, "row {y}, {k:?}, HDR {hdr}: {a} to {b}");
+                }
+            }
+        }
+    }
+}
+
 /// An Apple ProRAW-like profile tone curve for Lightroom's chain (`lightcraft_pipeline::proraw`).
 fn proraw_tone() -> Arc<lightcraft_pipeline::proraw::ProRawTone> {
     let n = lightcraft_pipeline::proraw::PRORAW_TONE_KNOTS;
