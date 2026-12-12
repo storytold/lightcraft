@@ -432,7 +432,8 @@ pub struct WgpuConfiguration {
     /// Defaults to `false`.
     pub prefer_hdr: bool,
 
-    /// How long the native painter may retain a screenshot request during surface recovery.
+    /// On each paint, drop deferred screenshot requests at least this old without a callback.
+    /// If painting stops, requests stay queued until the next paint or surface removal.
     /// Set this to the host's fallback interval. By default, requests wait until recovery.
     pub deferred_capture_timeout: Option<web_time::Duration>,
 }

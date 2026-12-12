@@ -818,12 +818,11 @@ impl Painter {
         }
     }
 
-    /// Returns two things:
+    /// Returns the approximate number of seconds spent waiting for vsync.
     ///
-    /// The approximate number of seconds spent on vsync-waiting (if any),
-    /// and the captures captured screenshot if it was requested.
-    ///
-    /// If `capture_data` isn't empty, a screenshot will be captured.
+    /// The painter defers screenshot callbacks during surface recovery. On each paint it
+    /// drops expired requests without a callback. Hosts that set
+    /// [`crate::WgpuConfiguration::deferred_capture_timeout`] must provide their own fallback.
     #[expect(clippy::too_many_arguments)]
     pub fn paint_and_update_textures(
         &mut self,

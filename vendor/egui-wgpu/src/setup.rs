@@ -98,7 +98,10 @@ impl WgpuSetup {
             Self::CreateNew(create_new) => {
                 // wgpu probes navigator.gpu in both windows and workers and falls back when unavailable.
                 let desc = &create_new.instance_descriptor;
-                log::debug!("Creating wgpu instance with requested backends {:?}", desc.backends);
+                log::debug!(
+                    "Creating wgpu instance with requested backends {:?}",
+                    desc.backends
+                );
                 let descriptor = wgpu::InstanceDescriptor {
                     backends: desc.backends,
                     flags: desc.flags,
