@@ -280,6 +280,9 @@ fn old_relative_white_balance_on_a_kelvin_camera_keeps_its_look_and_learns_the_a
     };
     let undo_before = s.undo.len();
     let request = job.request;
+    let mut concurrent = job.clone();
+    concurrent.level = SourceLevel::Full;
+    let concurrent = concurrent.run();
     let r = job.run();
     let new = r.rendered.as_ref().unwrap().image.data.clone();
     // the old pipeline: the same settings against the relative-scale source facts of an older build
@@ -289,6 +292,8 @@ fn old_relative_white_balance_on_a_kelvin_camera_keeps_its_look_and_learns_the_a
     assert_ne!(new, lightcraft_pipeline::render(&pixels, &decoded, &lightcraft_develop::DevelopSettings::for_raw(4986.0, -2.0), &request).image.data);
     // accepting the result records the as-shot white, journaled but not undoable, and the settings are untouched
     s.accept(&r);
+    s.accept(&concurrent);
+    assert!(s.media.has_source(id, SourceLevel::Full), "learning as-shot WB leaves a concurrent decode current");
     let p = s.catalog.photo(id).unwrap();
     assert_eq!(p.as_shot_wb, Some((4986.0, -2.0)));
     assert_eq!(*p.develop, d);
@@ -308,6 +313,37 @@ fn old_relative_white_balance_on_a_kelvin_camera_keeps_its_look_and_learns_the_a
     // a catalog-only (proxy) render of the same settings before the decode gave the same pixels too
     let proxy = lightcraft_pipeline::render(&pixels, &header, &d, &request).image.data;
     assert_eq!(proxy, old, "a smart preview of an existing edit changed");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_smart_preview_fallback_does_not_replace_the_original_render_cache() {
+    let dir = crate::tests::TestDir::new("proxy-fallback-cache");
+    let mut s = crate::Session::with_demo();
+    let id = s.active().unwrap();
+    let path = crate::smart::PreviewPath::new(&dir, s.catalog.photo(id).unwrap());
+    std::fs::create_dir_all(path.write_path().parent().unwrap()).unwrap();
+    let image = Rgb32f::new(64, 64);
+    std::fs::write(path.write_path(), crate::smart::encode(&image, None).unwrap()).unwrap();
+    let mut job = s.loupe_job(id, 64, 64, true).unwrap();
+    job.cache = s.thumb_job(id, 64).unwrap().cache;
+    job.source = SourceRef::File {
+        path: dir.join("offline.raw").to_string_lossy().into(),
+        max_edge: 64,
+        loader: None,
+        fallback: Some(path),
+        denoise: None,
+        camera_profile: None,
+        outliers: false,
+        reduced: None,
+    };
+    let (thumb_cache, thumb_key) = job.cache.clone().unwrap();
+    let (view_cache, view_key) = job.view_cache.clone().unwrap();
+    let result = job.run();
+    assert!(result.rendered.is_ok());
+    assert!(result.loaded.unwrap().from_proxy);
+    assert!(thumb_cache.get(thumb_key).is_none());
+    assert!(view_cache.get(view_key).is_none());
 }
 
 #[test]
