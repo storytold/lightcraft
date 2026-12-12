@@ -431,6 +431,10 @@ pub struct WgpuConfiguration {
     /// Window screenshots use SDR sRGB and clip highlights above white.
     /// Defaults to `false`.
     pub prefer_hdr: bool,
+
+    /// How long the native painter may retain a screenshot request during surface recovery.
+    /// Set this to the host's fallback interval. By default, requests wait until recovery.
+    pub deferred_capture_timeout: Option<web_time::Duration>,
 }
 
 // Compile-time check that `WgpuConfiguration` is `Send + Sync`.
@@ -456,11 +460,13 @@ impl core::fmt::Debug for WgpuConfiguration {
             wgpu_setup,
             on_surface_status: _,
             prefer_hdr,
+            deferred_capture_timeout,
         } = self;
         f.debug_struct("WgpuConfiguration")
             .field("surface", &surface)
             .field("wgpu_setup", &wgpu_setup)
             .field("prefer_hdr", &prefer_hdr)
+            .field("deferred_capture_timeout", &deferred_capture_timeout)
             .finish_non_exhaustive()
     }
 }
@@ -505,6 +511,7 @@ impl Default for WgpuConfiguration {
                 }
             }),
             prefer_hdr: false,
+            deferred_capture_timeout: None,
         }
     }
 }

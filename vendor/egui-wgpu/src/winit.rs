@@ -15,7 +15,7 @@ struct SurfaceState {
     hdr: hdr::WindowHdr,
     output: Option<SurfaceOutput>,
     capture: Option<CaptureState>,
-    pending_captures: Vec<egui::ScreenshotCallback>,
+    pending_captures: Vec<(web_time::Instant, egui::ScreenshotCallback)>,
     #[cfg(not(target_arch = "wasm32"))]
     capture_wake: Option<Arc<web_time::Instant>>,
     checked_output: Option<web_time::Instant>,
@@ -35,6 +35,20 @@ struct SurfaceState {
     resizing: bool,
     needs_reconfigure: bool,
     recreate_after: Option<web_time::Instant>,
+}
+
+// egui's one-shot callback does not expose cancellation. Expire each deferred request
+// separately, so a new request cannot prolong the lifetime of an older one.
+fn queue_captures(
+    pending: &mut Vec<(web_time::Instant, egui::ScreenshotCallback)>,
+    new: Vec<egui::ScreenshotCallback>,
+    timeout: Option<web_time::Duration>,
+    now: web_time::Instant,
+) {
+    if let Some(limit) = timeout {
+        pending.retain(|(queued, _)| now.saturating_duration_since(*queued) < limit);
+    }
+    pending.extend(new.into_iter().map(|callback| (now, callback)));
 }
 
 impl SurfaceState {
@@ -960,7 +974,18 @@ impl Painter {
             );
         }
 
-        surface_state.pending_captures.extend(capture_data);
+        if !capture_data.is_empty() || !surface_state.pending_captures.is_empty() {
+            queue_captures(
+                &mut surface_state.pending_captures,
+                capture_data,
+                self.config.deferred_capture_timeout,
+                web_time::Instant::now(),
+            );
+            #[cfg(not(target_arch = "wasm32"))]
+            if surface_state.pending_captures.is_empty() {
+                surface_state.capture_wake = None;
+            }
+        }
         #[cfg(windows)]
         let new_levels = false;
         #[cfg(not(windows))]
@@ -1059,7 +1084,10 @@ impl Painter {
         {
             surface_state.capture_wake = None;
         }
-        let capture_data = std::mem::take(&mut surface_state.pending_captures);
+        let capture_data = std::mem::take(&mut surface_state.pending_captures)
+            .into_iter()
+            .map(|(_, callback)| callback)
+            .collect();
         let user_cmd_bufs = render_state.renderer.write().update_buffers(
             &render_state.device,
             &render_state.queue,
@@ -1267,6 +1295,37 @@ impl Painter {
 #[cfg(test)]
 mod tests {
     use super::surface_fit;
+
+    #[test]
+    fn only_live_screenshots_survive_surface_recovery() {
+        use super::queue_captures;
+        use egui::ScreenshotCallback;
+        use web_time::{Duration, Instant};
+
+        let now = Instant::now();
+        let limit = Duration::from_secs(2);
+        let old = ScreenshotCallback::new(|_| {});
+        let live = ScreenshotCallback::new(|_| {});
+        let mut pending = Vec::new();
+        queue_captures(
+            &mut pending,
+            vec![old, ScreenshotCallback::new(|_| {})],
+            Some(limit),
+            now,
+        );
+        queue_captures(
+            &mut pending,
+            vec![live.clone()],
+            Some(limit),
+            now + limit / 2,
+        );
+        assert_eq!(pending.len(), 3);
+        queue_captures(&mut pending, vec![], Some(limit), now + limit);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].1, live);
+        queue_captures(&mut pending, vec![], Some(limit), now + limit * 2);
+        assert!(pending.is_empty());
+    }
 
     #[test]
     fn a_float_scene_follows_the_formats_of_each_monitor() {

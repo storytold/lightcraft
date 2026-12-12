@@ -460,7 +460,8 @@ pub struct LightcraftApp {
 /// headless fallback's settle budget).
 const SCREENSHOT_SETTLE_MS: f64 = 3000.0;
 /// How long a windowed screenshot waits for the compositor before falling back to headless.
-const SCREENSHOT_FALLBACK_MS: f64 = 2000.0;
+pub const SCREENSHOT_FALLBACK: std::time::Duration = std::time::Duration::from_secs(2);
+const SCREENSHOT_FALLBACK_MS: f64 = SCREENSHOT_FALLBACK.as_millis() as f64;
 /// Screenshots admitted at once (queued, issued and completed-but-undrained).
 const MAX_PENDING_SHOTS: usize = 4;
 /// Bytes one screenshot image may use.
