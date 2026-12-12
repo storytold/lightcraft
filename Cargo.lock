@@ -6007,6 +6007,7 @@ dependencies = [
  "lightcraft-engine",
  "lightcraft-raster",
  "log",
+ "serde",
  "serde_json",
 ]
 

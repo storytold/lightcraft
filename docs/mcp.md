@@ -138,6 +138,16 @@ computer when available) and exits. If the client shows only a failed handshake,
 check its server stderr log or the library's `catalog.lock.owner` for clues.
 Close the owning session normally. Do not delete the lock files.
 
+On a failed library open, the CLI writes the diagnostic to stderr and exits
+with status 1. For piped stdio it also makes a best-effort JSON-RPC error
+reply (code `-32000`) to the first complete `initialize` request with a
+string or integer ID, echoing that ID. Notifications, responses, null IDs and
+other methods do not get a startup reply. The CLI reads at most 1 MiB in
+total and waits up to two seconds for the newline-delimited request and
+the reply together. An incomplete request or a stalled pipe can leave the
+client with only the stderr diagnostic. These limits apply only to failed
+startup, not normal sessions.
+
 For concurrent connections, use the loopback example above. Open the intended
 library once in the desktop app with `--control 7980` and replace the headless
 registration with `mcp --connect 127.0.0.1:7980` for every connection. The desktop
