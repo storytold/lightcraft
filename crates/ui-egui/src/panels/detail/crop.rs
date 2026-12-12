@@ -247,8 +247,11 @@ impl CropView<'_> {
         }
         let d = self.app.session.develop_of(self.id).unwrap_or_default();
         let rotate = || {
-            let c = self.map.screen(Point::new(0.5, 0.5)) + self.pan;
-            Gesture::CropRotate { start_angle: d.crop.geometry.angle, a0: (q - c).angle() }
+            // Lightroom turns the photo, about its own centre; Photoshop turns the box, and the
+            // pointer's angle is measured about the box's centre, not the photo's (an off-centre
+            // box would otherwise turn by however much is left over)
+            let c = if self.lr { self.map.screen(Point::new(0.5, 0.5)) + self.pan } else { crop_overlay_centre(&self.pts) };
+            Gesture::CropRotate { start_angle: d.crop.geometry.angle, last: (q - c).angle(), turn: 0.0, pivot: c, start_rect: d.crop.geometry.rect }
         };
         let gesture = match self.handles.iter().position(|h| h.distance(q) < 12.0) {
             Some(handle) => Gesture::CropHandle { handle: handle as u8, start: d.crop.geometry.rect, angle: d.crop.geometry.angle },
@@ -327,14 +330,32 @@ impl CropView<'_> {
                 }
                 None
             }
-            Some(Gesture::CropRotate { start_angle, a0 }) => {
-                let c = self.map.screen(Point::new(0.5, 0.5)) + self.pan;
-                let a = (q - c).angle();
-                let delta = shortest_arc(a - a0).to_degrees() as f64;
-                let delta = display_angle(delta, self.frame.flip_h, self.frame.flip_v);
-                let ang = (start_angle + delta).clamp(-45.0, 45.0);
+            Some(Gesture::CropRotate { start_angle, last, turn, pivot, start_rect }) => {
+                let a = (q - pivot).angle();
+                // `a` is atan2 in (-π, π]: dragging down the left of the box crosses ±π, so a
+                // difference from the press angle jumps by ~2π and the ±45° clamp snaps the crop to
+                // the stop. Each frame's step is the shortest arc from the last frame's angle
+                // (always under a half turn between frames), and the steps are summed, so neither
+                // the cut on the left nor a sweep past the point opposite the press flips the sign.
+                let turn = turn + shortest_arc(a - last);
+                self.app.gesture = Some(Gesture::CropRotate { start_angle, last: a, turn, pivot, start_rect });
+                // a single-axis flip mirrors the turn on screen
+                let delta = display_angle(turn.to_degrees() as f64, self.frame.flip_h, self.frame.flip_v);
+                // Lightroom turns the photo under the frame, so it follows the pointer; Photoshop
+                // turns the box over the photo, and the straighten angle is the correction, so it
+                // runs against the pointer's turn (issue #1794)
+                let ang = (if self.lr { start_angle + delta } else { start_angle - delta }).clamp(-45.0, 45.0);
                 let shown = (ang * 100.0).round() / 100.0;
-                let _ = self.app.run("crop.straighten", json!({"angle": shown}));
+                // `start_rect` is the drawn crop, not the last step's shrunken one: without it a
+                // centred crop comes back as the whole photo (issue #1794).
+                // a turn the crop cannot make (it would shrink below the smallest crop) is refused:
+                // the crop stays at the last angle it could turn to, and the status says why
+                if let Err(e) = self.app.run(
+                    "crop.straighten",
+                    json!({"angle": shown, "from": {"rect": [start_rect.x0, start_rect.y0, start_rect.x1, start_rect.y1], "angle": start_angle}}),
+                ) {
+                    self.app.ui.status = e;
+                }
                 Some(shown)
             }
             _ => None,
@@ -496,7 +517,7 @@ pub(super) fn drop_foreign_crop_gesture(app: &mut LightcraftApp, id: PhotoId) ->
 
 /// The signed shortest arc (radians, in (-pi, pi]) that turns direction `a0` into `a`: the pointer
 /// crossing the back of the dial is a small step, not a near full turn.
-fn shortest_arc(d: f32) -> f32 {
+pub(super) fn shortest_arc(d: f32) -> f32 {
     let tau = std::f32::consts::TAU;
     let r = d.rem_euclid(tau);
     if r > std::f32::consts::PI { r - tau } else { r }
@@ -625,6 +646,12 @@ fn rotate_cursor(ui: &egui::Ui, at: Pos2, turn: f32) {
     p.circle_filled(at, 12.0, Color32::from_black_alpha(150));
     crate::icons::paint_turned(&p, r.shrink(2.0), crate::icons::Icon::RotateDrag, Color32::WHITE, turn);
     register(ui, "cropRotateCursor", r);
+}
+
+/// Screen-space centre of the crop overlay (mean of its four corners).
+pub(super) fn crop_overlay_centre(pts: &[Pos2]) -> Pos2 {
+    let n = pts.len().max(1) as f32;
+    pos2(pts.iter().map(|p| p.x).sum::<f32>() / n, pts.iter().map(|p| p.y).sum::<f32>() / n)
 }
 
 /// How far to turn the rotation pointer (radians, clockwise) so its arc, drawn bulging up, bulges

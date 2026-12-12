@@ -5,7 +5,7 @@ use lightcraft_develop::{DevelopSettings, Preset, ProcessVersion, Section, Setti
 use lightcraft_geom::{CropGeometry, CropHandle, MIN_CROP_FRACTION, Point, Rect, crop_box, crop_fit_angle, drag_crop};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, bad, bool_or, cmd, f64_or, f64_req, has_active, has_clipboard, has_selection, index_req, ok, str_param};
+use super::{CommandSpec, always, bad, bool_or, cmd, f64_or, f64_req, has_active, has_clipboard, has_selection, index_req, ok, opt_crop, str_param};
 use crate::{Result, Session, media::SourceLevel};
 
 /// Strokes one Lens Blur refinement brush keeps (a document can't grow without bound).
@@ -1066,15 +1066,44 @@ pub fn specs() -> Vec<CommandSpec> {
             "Straighten",
             [],
             None,
-            "{angle: degrees -45..45} — keeps the crop if it still fits, else shrinks it about its centre (the largest crop of its aspect stays the largest)",
+            "{angle: degrees -45..45, from?: {rect: [x0,y0,x1,y1] normalized in the straightened frame, angle: degrees}} — keeps the crop if it still fits, else shrinks it about its centre (the largest crop of its aspect stays the largest). `from` is the crop a drag began with, measured instead of the current one; a malformed `from` is an error, a `from.rect` below the smallest crop is not used (the crop as it stands is turned instead); a turn that would fit a crop of at least the smallest size to less than it is an error",
             has_active,
             |s, p| {
                 let id = active(s, "crop.straighten")?;
                 let (w, h) = crop_dims(s, id);
                 let angle = f64_req(p, "angle", "crop.straighten")?.clamp(-45.0, 45.0);
+                // `from` is the crop the drag started from — where it was, and at what angle, when
+                // the drag began. A rotate drag re-enters here on every pointer move, and shrinking
+                // the last step's crop loses the drawn one (issue #1794). The angle comes with it
+                // because whether that crop was the largest of its aspect is a property of the crop
+                // the user drew, not of the step being applied (PR #1876 review)
+                let from = opt_crop(p, "from").map_err(|e| bad("crop.straighten", e))?;
+                // a drag's starting crop is still a crop: one under the smallest the tool can draw (an
+                // import or `develop.merge` can store one) is not a crop to grow back to, so it is
+                // not used. The drag then turns the crop as it stands, as without `from`: nothing is
+                // grown (which would change its aspect) and no step refuses or persists a sliver
+                let min_side = MIN_CROP_FRACTION * w.min(h) * (1.0 - 1e-9);
+                let above_min = |g: CropGeometry| g.rect.width() * w >= min_side && g.rect.height() * h >= min_side;
+                let from = from.filter(|c| above_min(*c));
                 edit(s, "crop.straighten", "Straighten", |d| {
-                    // keep the current crop if it still fits, else shrink it about its centre until it does
-                    d.crop.geometry = d.crop.geometry.with_angle(angle, w, h);
+                    let fitted = match from {
+                        Some(c) => d.crop.geometry.with_angle_from(c.rect, c.angle, angle, w, h),
+                        None => d.crop.geometry.with_angle(angle, w, h),
+                    };
+                    // fitting a turned crop inside the photo shrinks it: a crop that is at least the
+                    // smallest the tool can draw does not leave this call below it. Such a turn is
+                    // refused, and says so, rather than persisting a sliver. A crop that began under
+                    // the minimum (an import or `develop.merge` can store one) is turned as it is
+                    if above_min(from.unwrap_or(d.crop.geometry)) && !above_min(fitted) {
+                        return Err(bad(
+                            "crop.straighten",
+                            format!(
+                                "the crop cannot turn to {angle}° and stay inside the photo above the smallest crop ({} % of the shorter side)",
+                                MIN_CROP_FRACTION * 100.0
+                            ),
+                        ));
+                    }
+                    d.crop.geometry = fitted;
                     Ok(())
                 })
             }
