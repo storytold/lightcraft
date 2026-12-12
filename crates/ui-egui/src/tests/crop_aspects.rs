@@ -282,6 +282,27 @@ fn a_built_in_picked_over_a_saved_ratio_of_its_shape_stays_picked() {
     assert!(!shows(&h, "Client A"));
 }
 
+/// Review of #3762: a built-in applied by automation (`crop.aspect "4x5"`) is that built-in, as in the menu: the button
+/// shows 4 × 5, not a saved 4:5 ratio picked before it.
+#[test]
+fn a_built_in_applied_by_automation_shows_its_own_label() {
+    let mut h = crop_panel();
+    let id = h.app.session.active().expect("a photo");
+    let (w, hh) = h.app.session.catalog.photo(id).map(|p| (p.width, p.height)).unwrap();
+    assert_ne!(u64::from(w) * 5, u64::from(hh) * 4, "the photo is not 4:5 itself, so Original can't claim it");
+    assert_ne!(u64::from(w) * 4, u64::from(hh) * 5);
+    exec(&mut h, "crop.customAspect.save", json!({"name": "Client A", "aspect": [4, 5]}));
+    let shows = |h: &Headless, text: &str| h.view.shapes.iter().any(|c| matches!(&c.shape, egui::epaint::Shape::Text(t) if t.galley.text() == text));
+    open_menu(&mut h);
+    click(&mut h, "button:cropAspectSaved-0");
+    h.settle(SETTLE);
+    assert!(shows(&h, "Client A"), "the saved ratio picked first is on the button");
+    exec(&mut h, "crop.aspect", json!({"aspect": "4x5"}));
+    h.settle(SETTLE);
+    assert!(shows(&h, crate::i18n::tr("4 × 5 / 8 × 10")), "the built-in applied is on the button");
+    assert!(!shows(&h, "Client A"), "not the saved ratio of the same shape");
+}
+
 /// Review of #3762: Custom → Save makes the ratio just saved the one picked. With Client A picked, saving Client B of
 /// the same shape shows Client B; a Save the engine refuses leaves Client A picked.
 #[test]
