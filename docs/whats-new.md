@@ -141,8 +141,8 @@
   when the database changes (a download or update), when Enable Lens Corrections is ticked on it, when an agent asks
   for every photo (`library.refreshLensProfiles` with `all`), or when its file changed or was replaced (Reload from
   Disk, relinking, Find Missing Photos, Locate Folder, Convert to DNG).
-- The catalog format is now version 16 (`Photo.lens_checked`, `Op::SetLensChecked`). Once this version has opened a
-  library, older versions refuse it, as with every format change.
+- Lens lookup stamps were introduced in catalog format 16 (`Photo.lens_checked`, `Op::SetLensChecked`).
+  Builds that predate a catalog's format refuse to open it.
 
 ### Renaming one photo of a pair no longer gives it the other's metadata
 - When two photos in the library share a name apart from the extension (a raw and its JPEG, or `IMG_0001.jpg` and
@@ -503,6 +503,16 @@
   tabs) drew a ring with a pair of arrows jammed against it, which looked like one blob and sat off-centre in its
   button. It is now a ring with a dot, centred, as the tool looks in Lightroom Classic. The tooltip and the message
   shown when the tool is on still say to drag up or down on the photo.
+
+## 2026-11-04
+
+### Keep unwanted faces out of People
+- Select one or several faces in Unnamed faces and choose **Ignore selected faces**. A person's page also offers
+  selection controls and a face's right-click **Ignore face** action. Ignored faces stay out of recognition suggestions
+  across launches; their photos, face boxes and names are retained. **Ignored faces…** in People lets you review and
+  restore them, without a recognition model. Each ignore or restore batch is one Undo step and does not write XMP.
+  Existing libraries upgrade to catalog format 18, retaining chosen lens profiles, lens lookup stamps, per-photo denoiser settings and manually arranged culling bursts;
+  older builds cannot open an upgraded library.
 
 ## 2026-11-02
 

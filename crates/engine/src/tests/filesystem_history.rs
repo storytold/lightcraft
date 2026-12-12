@@ -586,6 +586,7 @@ fn a_partly_applied_step_whose_files_cannot_be_moved_back_keeps_what_is_left_of_
         let entry = crate::UndoEntry {
             label: "Broken".into(),
             op: step,
+            sidecar_photos: None,
             folder: None,
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
@@ -640,6 +641,7 @@ fn what_is_left_of_a_rollback_moves_no_file_that_is_already_back() {
         let entry = crate::UndoEntry {
             label: "Broken".into(),
             op: step,
+            sidecar_photos: None,
             folder: None,
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
@@ -746,6 +748,7 @@ fn three_photos_whose_old_names_are_empty(redo: bool, through_rename: bool) {
         let entry = crate::UndoEntry {
             label: "Broken".into(),
             op: step,
+            sidecar_photos: None,
             folder: None,
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
