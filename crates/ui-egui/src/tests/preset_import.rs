@@ -87,3 +87,19 @@ fn a_broken_cube_says_why() {
     assert!(t.contains("1 profile") && t.contains("Broken"), "{t}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #5410: presets past the library's limit are reported as such, not as an unreadable file.
+#[test]
+fn curve_presets_over_the_limit_are_not_called_unreadable() {
+    let dir = temp_dir("curve-limit");
+    let file = dir.join("many.lccurve");
+    let presets: Vec<_> = (0..1100).map(|i| json!({"name": format!("p{i}")})).collect();
+    std::fs::write(&file, serde_json::to_vec(&presets).unwrap()).unwrap();
+    let mut h = app();
+    let r = h.request("engine.execute", json!({"command": "file.importCurvePresets", "params": {"paths": [file.to_string_lossy()]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let t = toast(&h);
+    assert!(t.contains("limit"), "{t}");
+    assert!(!t.contains("not readable"), "{t}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

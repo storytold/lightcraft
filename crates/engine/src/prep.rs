@@ -150,27 +150,26 @@ impl PrepSettings {
     /// Apply the fields of `patch` (a partial object, as `prefs.setBackgroundPrep` takes it).
     pub fn patched(&self, patch: &Value) -> Result<PrepSettings, String> {
         let mut v = serde_json::to_value(self).map_err(|e| e.to_string())?;
-        merge(&mut v, patch, 0);
+        merge(&mut v, patch, 0)?;
         let p: PrepSettings = serde_json::from_value(v).map_err(|e| format!("background preparation settings: {e}"))?;
         Ok(p.sanitized())
     }
 }
 
 /// `patch` merged into `into`, objects field by field (two levels deep: mode → field).
-fn merge(into: &mut Value, patch: &Value, depth: usize) {
+fn merge(into: &mut Value, patch: &Value, depth: usize) -> Result<(), String> {
     match (into, patch) {
         (Value::Object(a), Value::Object(b)) if depth < 3 => {
             for (k, v) in b {
                 match a.get_mut(k) {
-                    Some(old) => merge(old, v, depth + 1),
-                    None => {
-                        a.insert(k.clone(), v.clone());
-                    }
+                    Some(old) => merge(old, v, depth + 1)?,
+                    None => return Err(format!("unknown background preparation setting `{k}`")),
                 }
             }
         }
         (a, b) => *a = b.clone(),
     }
+    Ok(())
 }
 
 /// What the user is doing, as far as preparation goes.
@@ -225,8 +224,75 @@ pub struct PrepState {
     pub(crate) fail_starts: usize,
     /// The view the steps were counted in, the photo last seen, and the steps.
     steps_in: Option<u64>,
+    signature_cache: Option<((u64, usize, Scope, u64), u64)>,
     last_at: Option<PhotoId>,
     steps: usize,
+    /// The library this state is of ([`Session::library_generation`]): another one open (opened, or opened again)
+    /// starts it afresh ([`Session::follow_library`]), though its view may look the same (the same photo ids, as
+    /// many photos).
+    library_gen: Option<u64>,
+    /// The build whose photos are being planned a slice at a time, and whether the last slice left
+    /// photos to plan (the app draws another frame for the next).
+    plan: Option<Planning>,
+    advancing: bool,
+    /// Tests: signatures worked out, photos planned, and the photos a slice plans.
+    #[cfg(test)]
+    pub(crate) signatures: usize,
+    #[cfg(test)]
+    pub(crate) planned: usize,
+    #[cfg(test)]
+    pub(crate) slice: Option<usize>,
+    /// The views whose previews a finished build left all there ([`Prepared`]), the latest first, at
+    /// most [`MAX_PREPARED`]; kept in the library's `prefs.json`, so opening the library again
+    /// doesn't go over its photos.
+    pub prepared: Vec<Prepared>,
+    /// What the running build records if it ends cleanly, with the library it was started in:
+    /// (library generation, what it prepares).
+    pending: Option<(u64, Prepared)>,
+    /// The view (its signature) and preview edge last looked for among [`Self::prepared`]: a plan begun again for
+    /// the same view and edge (an edit while its photos are planned) doesn't go over the whole view again for it.
+    checked_for: Option<(u64, usize)>,
+    /// Tests: the passes over a whole view for its [`prepared_marker`].
+    #[cfg(test)]
+    pub(crate) markers: usize,
+    /// The last tick would have looked at the view but for the library's denoise index, which
+    /// isn't made yet ([`Session::prep_waits_for_denoise_index`]).
+    index_wait: bool,
+}
+
+/// A background build whose photos are being planned ([`crate::cmd::previews::BuildPlan`]): the
+/// view it is for (its signature), the plan, and what the jobs planned so far were made against: the
+/// library's preview cache (as it was: its `generation`) and the catalog at `revision` (as of the last tick that found
+/// the plan current).
+/// A plan that no longer matches them ([`Session::plan_outdated`]) is planned again.
+struct Planning {
+    sig: u64,
+    plan: crate::cmd::previews::BuildPlan,
+    cache: Arc<lightcraft_preview::PreviewCache>,
+    generation: u64,
+    revision: u64,
+    /// The edge of the [`Prepared`] the build records if it ends cleanly ([`PrepState::pending`]); its view
+    /// is hashed photo by photo as the plan goes ([`ViewMarker`], in the plan).
+    standard: usize,
+}
+
+#[cfg(test)]
+impl PrepState {
+    /// Tests: the preview edge the plan under way was made for.
+    pub(crate) fn plan_edge(&self) -> Option<usize> {
+        self.plan.as_ref().and_then(|p| p.plan.edge())
+    }
+}
+
+/// A view a background build finished on, as `prefs.json` keeps it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Prepared {
+    /// The view's photos and what their previews are made from ([`prepared_marker`]): an edit, or
+    /// another profile, denoised picture or renderer, is another value.
+    pub view: u64,
+    /// The long edge the view's previews were made at: they serve a request no larger.
+    pub edge: usize,
 }
 
 impl std::fmt::Debug for PrepState {
@@ -235,7 +301,24 @@ impl std::fmt::Debug for PrepState {
     }
 }
 
+/// How many prepared views are remembered: a build on another view (an album, a folder, a filter)
+/// doesn't make the library forget the big view.
+pub const MAX_PREPARED: usize = 8;
+
 impl PrepState {
+    /// Whether previews at least `marker.edge` large were left all there for `marker.view`.
+    pub(crate) fn is_prepared(&self, marker: Prepared) -> bool {
+        self.prepared.iter().any(|p| p.view == marker.view && p.edge >= marker.edge)
+    }
+
+    /// Remember `marker` as the latest: its view's earlier entry goes, and the oldest entry past
+    /// [`MAX_PREPARED`].
+    pub(crate) fn remember(&mut self, marker: Prepared) {
+        self.prepared.retain(|p| p.view != marker.view);
+        self.prepared.insert(0, marker);
+        self.prepared.truncate(MAX_PREPARED);
+    }
+
     /// The settings in use.
     pub fn settings(&self) -> PrepSettings {
         self.library.unwrap_or(self.app)
@@ -329,12 +412,106 @@ fn signature(ids: &[PhotoId], s: &Session, scope: Scope) -> u64 {
     h.finish().0 as u64
 }
 
+/// What a build of the view `sig` over the photos `ids` (its scope) is remembered under: the view,
+/// and each photo's view-preview key, which holds everything its preview is made from (its develop
+/// settings, camera and lens profiles, denoised picture, decoder and renderer). A photo edited, or
+/// rendered differently, since the build gives another value, so the view is gone over again.
+/// Worked out when a build would start (once per view), from what the photos are then. AI Defringe
+/// counts by the correction a photo uses (its model, content and lens profile), not by whether it
+/// is in memory now as the renderer's key does: a correction let go of from memory isn't a change.
+pub(crate) fn prepared_marker(s: &Session, sig: u64, ids: &[u64]) -> u64 {
+    let mut m = ViewMarker::new(sig);
+    for id in ids {
+        m.add(s, PhotoId(*id));
+    }
+    m.finish()
+}
+
+/// [`prepared_marker`] worked out a photo at a time: a plan adds each photo of its view as it plans it
+/// (in the view's order), so no frame goes over the whole view for it.
+pub(crate) struct ViewMarker {
+    h: lightcraft_preview::Hasher128,
+    /// Most photos share their settings: each shared value is hashed once, by its address. (The settings are held,
+    /// so their address isn't reused by other settings while the marker is worked out; an address, not a pointer, so
+    /// the plan can be sent with the session.)
+    settings: std::collections::HashMap<usize, (Arc<lightcraft_develop::DevelopSettings>, u64)>,
+}
+
+impl ViewMarker {
+    pub(crate) fn new(sig: u64) -> Self {
+        let mut h = lightcraft_preview::Hasher128::new();
+        h.u64(sig);
+        ViewMarker { h, settings: std::collections::HashMap::new() }
+    }
+
+    pub(crate) fn add(&mut self, s: &Session, id: PhotoId) {
+        self.h.u64(id.0);
+        let Some(p) = s.catalog.photo(id) else { return };
+        let hash = self
+            .settings
+            .entry(Arc::as_ptr(&p.develop).addr())
+            .or_insert_with(|| (p.develop.clone(), p.develop.hash64() ^ crate::files::hot_pixel_key(&p.develop)))
+            .1;
+        let key = s.view_key_defringed(p, true, hash, s.aidefringe_identity(p));
+        self.h.u64(key.0 as u64).u64((key.0 >> 64) as u64);
+    }
+
+    pub(crate) fn finish(&self) -> u64 {
+        self.h.finish().0 as u64
+    }
+}
+
+/// How many photos of a view remembered as prepared are looked at before it is trusted again.
+// (tests: a small library is sampled, not gone over whole)
+const SPOT_CHECKS: usize = if cfg!(test) { 4 } else { 48 };
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the photos [`still_prepared`] looked at, in order (the tick runs on the calling thread).
+    pub(crate) static SPOT_CHECKED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether the previews of `ids` (a view remembered as prepared) are still there: a spread of at
+/// most [`SPOT_CHECKS`] of them, and the photo on screen when it is one of them, is looked at, so a
+/// cache that was pruned or cleared since starts the build again.
+fn still_prepared(s: &mut Session, ids: &[u64], at: Option<PhotoId>) -> bool {
+    let edge = Some(crate::cmd::previews::standard_edge(s));
+    let step = ids.len().div_ceil(SPOT_CHECKS).max(1);
+    let spread: Vec<u64> = ids.iter().copied().step_by(step).collect();
+    let on_screen = at.map(|a| a.0).filter(|a| ids.contains(a) && !spread.contains(a));
+    let sample = spread.into_iter().chain(on_screen);
+    sample.into_iter().all(|id| {
+        #[cfg(test)]
+        SPOT_CHECKED.with(|c| c.borrow_mut().push(id));
+        let jobs = crate::cmd::previews::jobs_for(s, PhotoId(id), edge);
+        // (a photo that has nothing to build says nothing)
+        jobs.is_empty() || crate::cmd::previews::already_built(&jobs)
+    })
+}
+
 /// Whether `id` is a pick, or has stars or a colour label (the [`Scope::Marked`] photos).
 pub fn marked(s: &Session, id: PhotoId) -> bool {
     s.catalog.photo(id).is_some_and(|p| p.flag == lightcraft_catalog::Flag::Pick || p.rating > 0 || p.label.is_some())
 }
 
 impl Session {
+    fn prep_signature(&mut self, generation: u64, ids: &[PhotoId], scope: Scope) -> u64 {
+        let revision = if scope == Scope::Marked { self.catalog.revision } else { 0 };
+        let key = (generation, self.catalog.len(), scope, revision);
+        if let Some((cached, value)) = self.prep.signature_cache
+            && cached == key
+        {
+            return value;
+        }
+        let value = signature(ids, self, scope);
+        self.prep.signature_cache = Some((key, value));
+        #[cfg(test)]
+        {
+            self.prep.signatures += 1;
+        }
+        value
+    }
+
     /// How long until a view whose build couldn't start tries again ([`RETRY_AFTER`]), while one
     /// waits: the app asks for a frame then, so the retry doesn't wait for the next input
     /// (CodeRabbit on #3077/#3080). `None` once the time has come.
@@ -346,6 +523,14 @@ impl Session {
         (!wait.is_zero()).then_some(wait)
     }
 
+    /// Whether the last [`Self::prep_tick`] would have looked at the view but waited for the
+    /// library's denoise index (made by the next `denoise.pump`): the app asks for a pass after
+    /// that pump, so an idle window doesn't leave the view waiting for the next input. `false`
+    /// once the view was looked at, and without a library.
+    pub fn prep_waits_for_denoise_index(&self) -> bool {
+        self.prep.index_wait && self.library.is_some()
+    }
+
     /// The background preparation settings in use (this library's own, else the app-wide ones).
     pub fn prep_settings(&self) -> PrepSettings {
         self.prep.settings()
@@ -354,6 +539,12 @@ impl Session {
     /// Advance the background preparation (cheap; call every frame). `mode`: what the user is doing;
     /// `at`: the photo in the loupe (`None` in the grid), `backward`: stepping back.
     pub fn prep_tick(&mut self, mode: Mode, at: Option<PhotoId>, backward: bool) {
+        self.follow_library();
+        // the ✕ of the row the plan holds: its photos are not planned any further, nor that view again
+        if self.prep.plan.as_ref().is_some_and(|p| p.plan.cancelled()) {
+            self.decline_plan();
+        }
+        self.prep.index_wait = false;
         let settings = self.prep.settings();
         let want = settings.mode(mode);
         // the whole view's build follows its own row (Culling, or Library also while editing): its
@@ -364,7 +555,7 @@ impl Session {
             if b.running() {
                 if !wanted {
                     b.cancel.store(true, Ordering::Relaxed);
-                } else if self.prep.started_for.is_some_and(|sig| sig != signature(&self.visible_cloned(), self, want.scope)) {
+                } else if self.prep.started_for.is_some_and(|sig| sig != self.view_signature(want.scope).0) {
                     // another view (a folder, a filter, another library): this build's photos are
                     // not the ones shown; stopped, and the view now shown is prepared in its place
                     // (not counted as stopped by the user)
@@ -376,7 +567,33 @@ impl Session {
                 return;
             }
             self.prep.build = None;
+            // (taken whatever the end was, so it never reaches a later build)
+            let pending = self.prep.pending.take();
             let mine = self.preview_build.as_ref().is_some_and(|p| Arc::ptr_eq(p, &b));
+            // run to the end with nothing failed, in the library it was started in: this view's
+            // previews are all made, and it isn't gone over again when the library is next opened
+            if mine
+                && wanted
+                // (`finished` first, with Acquire: it is stored after the lanes are joined, so their
+                // `failed` counts are seen)
+                && b.finished.load(Ordering::Acquire)
+                && !b.cancel.load(Ordering::Relaxed)
+                && b.failed.load(Ordering::Relaxed) == 0
+                && b.error().is_none()
+                && let Some((generation, marker)) = pending
+                && generation == self.library_generation()
+                && self.prep.prepared.first() != Some(&marker)
+            {
+                let previous = self.prep.prepared.clone();
+                self.prep.remember(marker);
+                // (not saved: not remembered either, and nothing is left unsaved for it, since the
+                // library only goes over its photos again)
+                if self.library.as_ref().is_some_and(|l| l.on_disk)
+                    && let Err(e) = self.save_prefs_or_undo(|s| s.prep.prepared = previous)
+                {
+                    log::warn!("background preparation: {e}");
+                }
+            }
             if b.cancel.load(Ordering::Relaxed) {
                 if mine && wanted {
                     // stopped from its row: not again for this view
@@ -388,23 +605,61 @@ impl Session {
             }
         }
         if !wanted {
+            self.drop_plan();
             return;
         }
-        let Some(at) = at else { return };
-        let ids = self.visible_cloned();
-        let sig = signature(&ids, self, want.scope);
-        if self.prep.steps_in != Some(sig) {
-            self.prep.steps_in = Some(sig);
-            self.prep.steps = 0;
-            self.prep.last_at = None;
+        // a view whose build failed to start (its plan may have ended in the grid) is tried again where it is, once its
+        // wait is over (CodeRabbit on #3936); which view that is gets checked below
+        let retry_due = self.prep.retry_at.is_some_and(|(_, at)| web_time::Instant::now() >= at);
+        if at.is_none() && self.prep.plan.is_none() && !retry_due {
+            // (the grid: no photo to build from, and no frame wanted for it)
+            self.prep.advancing = false;
+            return;
         }
-        if self.prep.last_at != Some(at) {
-            self.prep.last_at = Some(at);
-            self.prep.steps = self.prep.steps.saturating_add(1);
+        let (sig, ids) = self.view_signature(want.scope);
+        if self.prep.plan.as_ref().is_some_and(|p| p.sig != sig || self.plan_outdated(p)) {
+            // the view changed while its photos were being planned (or the library, its preview cache or what a
+            // photo is rendered from did): the plan is of another view, or its jobs are out of date
+            self.drop_plan();
         }
-        let busy = self.preview_build.as_ref().is_some_and(|b| b.running());
+        // (a plan that is still current is current as of this catalog: the next tick looks only at what changes from
+        // here, so many unrelated changes over a long plan never outrun what the catalog remembers photo by photo)
+        let revision = self.catalog.revision;
+        if let Some(p) = self.prep.plan.as_mut() {
+            p.revision = revision;
+        }
+        if let Some(at) = at {
+            if self.prep.steps_in != Some(sig) {
+                self.prep.steps_in = Some(sig);
+                self.prep.steps = 0;
+                self.prep.last_at = None;
+            }
+            if self.prep.last_at != Some(at) {
+                self.prep.last_at = Some(at);
+                self.prep.steps = self.prep.steps.saturating_add(1);
+            }
+        }
+        // a build that runs, or one waiting in line for the previews lane: the plan's row would hold that lane (the
+        // one waiting would wait for the whole plan, then the plan's build be refused for it), so the plan gives way
+        let busy = self.preview_build.as_ref().is_some_and(|b| b.running()) || self.activity.lane_waiting(crate::activity::Lane::Previews);
+        if self.prep.plan.is_some() {
+            if busy {
+                // a build that was asked for began, or waits to: this one starts over once it is done
+                self.drop_plan();
+            } else {
+                // (in the grid too: a plan goes on to its build as a build that runs goes on, its row advancing; a
+                // plan held there would show a preparation that never moves, @vangel76 on #3936)
+                self.advance_plan(at, backward);
+            }
+            return;
+        }
+        // the grid starts only the retry of the view whose start failed (no photo there to count steps by)
+        if at.is_none() && self.prep.retry_at.is_none_or(|(view, _)| view != sig) {
+            self.prep.advancing = false;
+            return;
+        }
         if busy
-            || self.prep.steps < STEPS_BEFORE_BUILD
+            || (at.is_some() && self.prep.steps < STEPS_BEFORE_BUILD)
             || self.prep.started_for == Some(sig)
             || self.prep.declined_for == Some(sig)
             || self.prep.retry_at.is_some_and(|(view, at)| view == sig && web_time::Instant::now() < at)
@@ -412,28 +667,178 @@ impl Session {
         {
             return;
         }
-        let ids: Vec<u64> = match want.scope {
-            Scope::Marked => ids.into_iter().filter(|id| marked(self, *id)).map(|id| id.0).collect(),
-            _ => ids.into_iter().map(|id| id.0).collect(),
-        };
+        // the library's denoised pictures not indexed yet (it was just opened): every key would be
+        // worked out without them, so a prepared view would look changed and be built again for
+        // nothing; looked at again once the denoise pump has indexed them (a flag: nothing is gone
+        // over meanwhile). The app asks for a pass then, as nothing else may draw a frame.
+        if self.denoise_index_pending() {
+            self.prep.index_wait = true;
+            return;
+        }
         self.prep.started_for = Some(sig);
         if ids.is_empty() {
             return;
         }
-        let p = json!({"ids": ids, "background": true, "from": at.0, "backward": backward});
-        // (tests: a start made to fail, as a build thread that can't be spawned fails)
+        let standard = crate::cmd::previews::standard_edge(self);
+        // (the installed defringe model read first, as a render would: a session that hasn't
+        // looked yet doesn't take the photos' corrections for changed)
+        self.aidefringe_refresh(false);
+        // a view a build finished on in an earlier session, whose previews are still there: nothing to go over (issue
+        // #5138). Its marker goes over every photo of the view in one frame, so it is worked out only when a view
+        // prepared at this size or larger is remembered, and once per view and size: a plan begun again (an edit while
+        // the photos are planned, as a slider dragged makes on every frame) doesn't go over the view again. (A view
+        // found not prepared is then planned as such: an edit undone back to a prepared look plans a build that skips
+        // the previews already there.) The marker the build records is worked out as the plan goes, a photo at a time
+        // ([`ViewMarker`]).
+        if self.prep.checked_for != Some((sig, standard)) && self.prep.prepared.iter().any(|p| p.edge >= standard) {
+            self.prep.checked_for = Some((sig, standard));
+            #[cfg(test)]
+            {
+                self.prep.markers += 1;
+            }
+            let listed: Vec<u64> = match want.scope {
+                Scope::Marked => ids.iter().copied().filter(|id| marked(self, *id)).map(|id| id.0).collect(),
+                _ => ids.iter().map(|id| id.0).collect(),
+            };
+            if listed.is_empty() {
+                return;
+            }
+            let marker = Prepared { view: prepared_marker(self, sig, &listed), edge: standard };
+            // (a photo outside the scope isn't looked at: the build wouldn't make its preview)
+            let focus = at.filter(|at| want.scope != Scope::Marked || marked(self, *at));
+            if self.prep.is_prepared(marker) && still_prepared(self, &listed, focus) {
+                return;
+            }
+        }
+        let plan = crate::cmd::previews::BuildPlan::new(self, ids, want.scope == Scope::Marked, Some(standard), sig);
+        let (cache, revision) = (self.media.rendered.clone(), self.catalog.revision);
+        let generation = cache.generation();
+        self.prep.plan = Some(Planning { sig, plan, cache, generation, revision, standard });
+        self.advance_plan(at, backward);
+    }
+
+    /// Whether the build's photos are still being planned: the app asks for another frame to go on.
+    pub fn prep_planning(&self) -> bool {
+        self.prep.advancing
+    }
+
+    /// The view's identity ([`signature`]) with its photos. Worked out once per generation of the
+    /// visible list, not on every call: a frame asks every time, a whole view hashed each time
+    /// is what a big library can't afford.
+    fn view_signature(&mut self, scope: Scope) -> (u64, Arc<[PhotoId]>) {
+        let (generation, ids) = self.visible_shared();
+        let sig = self.prep_signature(generation, &ids, scope);
+        (sig, ids)
+    }
+
+    /// Whether the jobs `p` has planned are out of date: another library's preview cache is in use (the plan is of
+    /// the library before, though its view looks the same), the cache was cleared (the jobs would save into the
+    /// cache as it was and fail), or a photo's settings, file or presence changed since the plan was last found
+    /// current (its jobs would render, and be keyed, as it was). A rating, a keyword or a photo's analysis (which no
+    /// job reads) changes none of them. (A catalog the library has just loaded doesn't know what changed since its
+    /// revision, but nothing has when the revision is the same.) The standard preview edge changing (the loupe's size)
+    /// outdates every job.
+    fn plan_outdated(&self, p: &Planning) -> bool {
+        const RENDERED_FROM: lightcraft_catalog::Aspects =
+            lightcraft_catalog::Aspects::DEVELOP.with(lightcraft_catalog::Aspects::FILE).with(lightcraft_catalog::Aspects::PRESENCE);
+        // (the loupe's size changed the standard edge: the jobs would make previews of the old size; CodeRabbit on #3936)
+        p.plan.edge() != Some(crate::cmd::previews::standard_edge(self))
+            || !Arc::ptr_eq(&p.cache, &self.media.rendered)
+            || p.cache.generation() != p.generation
+            || (self.catalog.revision != p.revision && self.catalog.aspects_since(p.revision).is_none_or(|changed| changed.any_of(RENDERED_FROM)))
+    }
+
+    /// Another library than the one the preparation state is of is open: what it holds is of the library before and
+    /// its view may look the same as this one's (the same photo ids and as many photos), so it must not stand for it.
+    /// The build that runs is stopped (it renders for a preview cache that is gone), the plan is dropped, and the
+    /// views that were started, stopped by the user or that failed to start are tried afresh, with the steps counted
+    /// again.
+    fn follow_library(&mut self) {
+        if self.prep.library_gen == Some(self.library_generation()) {
+            return;
+        }
+        self.prep.library_gen = Some(self.library_generation());
+        if let Some(b) = self.prep.build.as_ref().filter(|b| b.running()) {
+            b.cancel.store(true, Ordering::Relaxed);
+        }
+        self.drop_plan();
+        let p = &mut self.prep;
+        (p.started_for, p.declined_for, p.retry_at, p.checked_for) = (None, None, None, None);
+        (p.steps_in, p.last_at, p.steps) = (None, None, 0);
+    }
+
+    /// Give up the plan under way; its view is prepared afresh when it is next due.
+    fn drop_plan(&mut self) {
+        if self.prep.plan.take().is_some() {
+            self.prep.started_for = None;
+        }
+        self.prep.advancing = false;
+    }
+
+    /// `library.cancelPreviews` while the photos of a build are being planned (nothing runs yet to cancel): the plan
+    /// is ended like its row's ✕ ends it ([`Self::decline_plan`]). A build that is running is the one cancelled instead.
+    pub(crate) fn cancel_prep_plan(&mut self) {
+        if self.preview_build.as_ref().is_some_and(|b| b.running()) {
+            return;
+        }
+        self.decline_plan();
+    }
+
+    /// The plan under way is dropped, and its view not prepared again, as if its build had been stopped from its row.
+    fn decline_plan(&mut self) {
+        if let Some(p) = &self.prep.plan {
+            self.prep.declined_for = Some(p.sig);
+        }
+        self.drop_plan();
+    }
+
+    /// Plan one more slice of the build's photos; once all are planned, start the build, from `at` (the photo in the
+    /// loupe) when there is one.
+    fn advance_plan(&mut self, at: Option<PhotoId>, backward: bool) {
+        let Some(Planning { sig, mut plan, cache, generation, revision, standard }) = self.prep.plan.take() else { return };
         #[cfg(test)]
-        let fail = self.prep.fail_starts.checked_sub(1).map(|left| self.prep.fail_starts = left).is_some();
+        let slice = self.prep.slice.unwrap_or(crate::cmd::previews::PLAN_SLICE);
         #[cfg(not(test))]
-        let fail = false;
-        let started = if fail {
-            Err(crate::EngineError::Disabled("library.buildPreviews".into(), "test: the build couldn't start".into()))
-        } else {
-            self.execute("library.buildPreviews", &p)
+        let slice = crate::cmd::previews::PLAN_SLICE;
+        let done = crate::guard::catch("preparing photos", || plan.advance(self, slice));
+        self.prep.advancing = matches!(done, Ok(false));
+        // (what the build records if it ends cleanly: worked out once every photo is planned)
+        let mut marker = None;
+        let started = match done {
+            Ok(false) => {
+                self.prep.plan = Some(Planning { sig, plan, cache, generation, revision, standard });
+                return;
+            }
+            Ok(true) if plan.selected == 0 => return,
+            Ok(true) => {
+                marker = Some(Prepared { view: plan.view_marker(), edge: standard });
+                let launch = crate::cmd::previews::Launch {
+                    edge: plan.edge(),
+                    background: true,
+                    force: false,
+                    row: true,
+                    wait: cfg!(target_arch = "wasm32"),
+                    from: at.map(|at| (at, backward)),
+                    #[cfg(test)]
+                    gate: crate::cmd::previews::test_gate::take(),
+                };
+                // (tests: a start made to fail, as a build thread that can't be spawned fails)
+                #[cfg(test)]
+                let fail = self.prep.fail_starts.checked_sub(1).map(|left| self.prep.fail_starts = left).is_some();
+                #[cfg(not(test))]
+                let fail = false;
+                if fail {
+                    Err(crate::EngineError::Disabled("library.buildPreviews".into(), "test: the build couldn't start".into()))
+                } else {
+                    self.execute_fn("library.buildPreviews", |s| crate::cmd::previews::start_planned(s, plan, launch))
+                }
+            }
+            Err(e) => Err(crate::EngineError::Other(e)),
         };
         match started {
             Ok(_) => {
                 self.prep.build = self.preview_build.clone();
+                self.prep.pending = marker.map(|m| (self.library_generation(), m));
                 self.prep.retry_at = None;
             }
             Err(e) => {
@@ -456,11 +861,7 @@ impl Session {
         } else {
             let previous = self.prep.app;
             self.prep.app = settings;
-            let saved = self.save_prefs();
-            if saved.is_err() {
-                self.prep.app = previous;
-            }
-            saved
+            self.save_prefs_or_undo(|s| s.prep.app = previous)
         }
     }
 
@@ -474,11 +875,7 @@ impl Session {
     /// Save this library's preparation settings; when that fails, `previous` is put back, so the
     /// session doesn't go on with settings the command reported as not changed (CodeRabbit on #3544).
     fn save_library_prep(&mut self, previous: Option<PrepSettings>) -> crate::Result<()> {
-        let saved = self.save_prefs();
-        if saved.is_err() {
-            self.prep.library = previous;
-        }
-        saved
+        self.save_prefs_or_undo(|s| s.prep.library = previous)
     }
 
     pub(crate) fn prep_json(&self) -> Value {
@@ -505,6 +902,22 @@ mod tests {
         assert_eq!(p.develop.scope, Scope::OnScreen);
         assert_eq!(p.ahead(Mode::Develop), 0);
         assert!(PrepSettings::default().patched(&json!({"culling": {"scope": "sometimes"}})).is_err());
+        assert!(PrepSettings::default().patched(&json!({"library": {"previews": false, "unknown": true}})).is_err());
+    }
+
+    #[test]
+    fn a_patch_with_an_unknown_field_is_rejected_at_every_level() {
+        let original = PrepSettings::default().patched(&json!({"culling": {"ahead": 3}, "develop": {"ahead": 1}})).unwrap();
+        let before = original;
+        for patch in [
+            json!({"unknown": true}),
+            json!({"culling": {"ahead": 4}, "unknown": true}),
+            json!({"culling": {"previews": false, "unknown": true}}),
+            json!({"develop": {"ahead": 0, "unknown": true}}),
+        ] {
+            assert!(original.patched(&patch).is_err(), "{patch}");
+            assert_eq!(original, before, "{patch} leaves the settings as they were");
+        }
     }
 
     /// Tests side by side: one test's release doesn't free the build another test holds (CodeRabbit on #3077).
