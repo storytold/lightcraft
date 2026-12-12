@@ -58,6 +58,16 @@ pub struct Tokens {
     pub ring_selected: Color32,
     pub divider: Color32,
     pub inset: Color32,
+    /// The scopes' plot surface: dark in every theme, so the traces keep the contrast they were chosen for.
+    pub scope_plot: Color32,
+    /// A scope's graticule lines on [`Tokens::scope_plot`]: 3:1 or more against it.
+    pub scope_grid: Color32,
+    /// The red channel's trace on [`Tokens::scope_plot`]: 3:1 or more against it.
+    pub scope_red: Color32,
+    /// The green channel's trace: 3:1 or more against [`Tokens::scope_plot`]; the three summed come out near neutral.
+    pub scope_green: Color32,
+    /// The blue channel's trace: 3:1 or more against [`Tokens::scope_plot`].
+    pub scope_blue: Color32,
     pub field: Color32,
     pub field_border: Color32,
     pub button: Color32,
@@ -170,6 +180,11 @@ impl Default for Tokens {
             ring_selected: Color32::from_rgb(0xc0, 0xc0, 0xc0),
             divider: Color32::from_rgb(0x1c, 0x1c, 0x1c),
             inset: Color32::from_rgb(0x23, 0x23, 0x23),
+            scope_plot: Color32::from_rgb(0x10, 0x12, 0x17),
+            scope_grid: Color32::from_rgb(0x7a, 0x7e, 0x88),
+            scope_red: Color32::from_rgb(255, 70, 56),
+            scope_green: Color32::from_rgb(52, 224, 84),
+            scope_blue: Color32::from_rgb(60, 96, 255),
             field: Color32::from_rgb(0x22, 0x22, 0x22),
             field_border: Color32::from_rgb(0x3c, 0x3c, 0x3c),
             button: Color32::from_rgb(0x24, 0x24, 0x24),

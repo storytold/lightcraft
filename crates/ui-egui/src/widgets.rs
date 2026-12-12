@@ -1083,7 +1083,7 @@ mod slider;
 pub use hit_area::{HitArea, HitAreaOutput};
 pub use icon_button::IconButtonOutput;
 pub(crate) use slider::{
-    Row as SliderRow, drop_value_nudge, field as slider_field, queue_value_nudge, slider_row, slider_salted, value_nudge_pending,
+    Row as SliderRow, drop_value_nudge, field as slider_field, queue_value_nudge, slider_row, slider_salted, slider_short, value_nudge_pending,
 };
 pub use slider::{SliderOut, slider, slider_named};
 mod text_button;
@@ -1093,6 +1093,10 @@ pub use text_button::TextButtonOutput;
 #[cfg(test)]
 #[path = "widgets/tests_slider_reset.rs"]
 mod slider_reset_tests;
+
+#[cfg(test)]
+#[path = "widgets/tests_slider_name.rs"]
+mod slider_name_tests;
 
 fn focused_slider_key() -> egui::Id {
     egui::Id::unique("lightcraft-focused-slider")

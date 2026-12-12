@@ -2,6 +2,12 @@ use super::files::{edit_in, open_log_folder, open_original_in, show_in_finder, s
 use super::ui_commands::{UI_COMMANDS, language_from_command};
 use super::{BeforeAfter, Dialog, LightcraftApp, PickRequest, Picked, RightPanel, Value, ViewMode, Zoom, json, thumb_size_view};
 
+/// A picker tool armed from the Edit panel that outlives panel switches (one click on the photo, then
+/// it ends): closing or switching a panel must not end it.
+fn picker_alive(tool: &str) -> bool {
+    matches!(tool, "wbPicker" | "mixerPicker")
+}
+
 fn panel(app: &mut LightcraftApp, ctx: &egui::Context, p: RightPanel, name: &str) {
     // toggled off: back to exactly what the right column showed before (in the same frame: no flash, no jump),
     // closed when it was closed (note 21)
@@ -18,7 +24,7 @@ fn panel(app: &mut LightcraftApp, ctx: &egui::Context, p: RightPanel, name: &str
             app.ui.view = ViewMode::Detail;
         }
     }
-    if !tool_restored && p != RightPanel::Masking && app.ui.tool != "wbPicker" {
+    if !tool_restored && p != RightPanel::Masking && !picker_alive(&app.ui.tool) {
         app.ui.tool.clear();
     }
     app.ui.note_right();
@@ -55,9 +61,9 @@ fn color_mixer_layout(app: &mut LightcraftApp, p: &Value) -> Result<Value, Strin
         app.ui.mixer_mode = v;
     }
     // coming from another panel puts its tool down (Masking's colour picker would keep taking the photo's clicks),
-    // as the panel switch does; the White Balance picker and the mixer's own tools stay
+    // as the panel switch does; the White Balance picker, the Channel Mixer's eyedropper and the mixer's own tools stay
     let mixer_tool = matches!(app.ui.tool.as_str(), "pointColor" | "tat:hue" | "tat:sat" | "tat:lum");
-    if app.ui.right != RightPanel::Edit && app.ui.tool != "wbPicker" && !mixer_tool {
+    if app.ui.right != RightPanel::Edit && !picker_alive(&app.ui.tool) && !mixer_tool {
         app.ui.tool.clear();
     }
     crate::panels::edit::drop_hidden_mixer_tool(app);
@@ -220,7 +226,7 @@ fn vectorscope_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
     Ok(scope_result(app, crate::state::Scope::Vectorscope, set))
 }
 
-/// `view.waveform {show?, color?, graticule?, clipping?, gain?: 0.25 | 0.5 | 1 | 2 | 4}`: shows or hides the waveform
+/// `view.waveform {show?, channels?: "luma" | "rgb" | "red" | "green" | "blue", color?, graticule?, clipping?, gain?: 0.25 | 0.5 | 1 | 2 | 4}`: shows or hides the waveform
 /// under the histogram and sets how it draws, as `view.vectorscope` does: with no params it toggles, a setting alone
 /// leaves it on or off as it is, and a bad value changes nothing. It and the vectorscope can be on together.
 fn waveform_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
@@ -232,6 +238,10 @@ fn waveform_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String>
             *field = on;
             changed = true;
         }
+    }
+    if let Some(c) = p.get("channels").filter(|v| !v.is_null()) {
+        set.channels = serde_json::from_value(c.clone()).map_err(|_| format!("{COMMAND}: `channels` must be luma, rgb, red, green or blue"))?;
+        changed = true;
     }
     if let Some(g) = p.get("gain").filter(|v| !v.is_null()) {
         set.gain = g
@@ -444,7 +454,7 @@ fn ui_commands_1(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 }
                 if k.is_empty() {
                     app.ui.right = RightPanel::Keywords;
-                    if app.ui.tool != "wbPicker" {
+                    if !picker_alive(&app.ui.tool) {
                         app.ui.tool.clear();
                     }
                     let _ = app.session.end_interaction();
@@ -1513,6 +1523,11 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     app.ui.right = RightPanel::Edit;
                     app.ui.view = ViewMode::Detail;
                     app.ui.tool = "wbPicker".into();
+                }
+                "mixerPicker" => {
+                    app.ui.right = RightPanel::Edit;
+                    app.ui.view = ViewMode::Detail;
+                    app.ui.tool = "mixerPicker".into();
                 }
                 other => return Some(Err(format!("unknown tool `{other}`"))),
             }
@@ -2734,7 +2749,7 @@ fn hide_right_panel(app: &mut LightcraftApp) {
     // noted now, not at the frame's end: a command after it in the same frame (a batch of control
     // requests) opens a tool on the hidden column, not on the panel F8 hid
     app.ui.note_right();
-    if app.ui.tool != "wbPicker" {
+    if !picker_alive(&app.ui.tool) {
         app.ui.tool.clear();
     }
     let _ = app.session.end_interaction();

@@ -351,6 +351,16 @@ pub enum Dialog {
     ConfirmDelete {
         count: usize,
     },
+    /// Confirm Empty Recently Deleted: the photos leave the library, their files stay on disk.
+    EmptyRecentlyDeleted {
+        /// What Recently Deleted held when the question was asked: if it holds anything else by
+        /// the time it is answered, nothing is removed.
+        ids: Vec<u64>,
+        files: usize,
+        /// The library the question was asked in (`Session::library_generation`): ids are
+        /// numbered per library, so in another one they name other photos.
+        library: u64,
+    },
     /// Confirm moving photos dropped on a Folders row into that folder on disk
     /// (`photo.moveToFolder`). `name`: the folder's name, as the question says it.
     MovePhotos {
