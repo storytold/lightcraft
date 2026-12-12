@@ -831,6 +831,10 @@ fn mask_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, id: u32, name: &str, vi
     if menu_run(ui, id, "delete", "Delete Mask", true) {
         delete_mask(app, Some(id));
     }
+    // (the same edit path as Delete Mask: one Undo step brings every mask back)
+    if menu_run(ui, id, "deleteAll", "Delete All Masks", true) {
+        delete_all_masks(app);
+    }
 }
 
 /// Overlay colours offered as swatches (the colour of the selected one is used for the tint).
@@ -1945,6 +1949,17 @@ pub(crate) fn delete_mask(app: &mut LightcraftApp, id: Option<u32>) {
     }
 }
 
+/// Deletes every mask of the active photo, in one Undo step. The IDs are free for the next new masks,
+/// so whether O hid their overlays goes with them (as for [`delete_mask`]).
+pub(crate) fn delete_all_masks(app: &mut LightcraftApp) {
+    let photo = app.session.active();
+    if app.run("mask.deleteAll", json!({})).is_ok()
+        && let Some(photo) = photo
+    {
+        app.ui.mask_overlay_hidden.retain(|(p, _)| *p != photo);
+    }
+}
+
 /// Forgets that O hid the overlay of a mask that no longer exists (undone, stepped back in the history, replaced by
 /// pasted settings): its id goes to the next new mask, which must not start hidden.
 pub(crate) fn forget_missing_overlays(app: &mut LightcraftApp) {
@@ -2023,6 +2038,10 @@ mod tests {
 #[cfg(test)]
 #[path = "mask_component_actions_flow_tests.rs"]
 mod mask_component_actions_flow_tests;
+
+#[cfg(test)]
+#[path = "mask_delete_all_flow_tests.rs"]
+mod mask_delete_all_flow_tests;
 
 #[cfg(test)]
 #[path = "mask_local_consumer_flow_tests.rs"]

@@ -41,6 +41,11 @@
   and History & Activity, and More could disappear under the Keywords icon. When there isn't room for both groups,
   Keywords and Info now follow More and the strip scrolls, so every button stays whole and clickable (issue #4711).
 
+### Delete All Masks in the Masks panel
+- Right-click a mask in the Masks panel and choose **Delete All Masks** (right under Delete Mask) to remove every mask
+  of the photo at once, for example after trying several AI masks. It is one undo step, so Undo brings all of them
+  back (issue #2466).
+
 ### Synchronize Folder after resizing or removing a face box
 - Resizing or removing a face box the detector found, or undoing that, no longer lets Synchronize Folder act on an
   older scan of the folder: what it does now matches what a fresh scan shows (issue #5160). A manual Detect Faces on
