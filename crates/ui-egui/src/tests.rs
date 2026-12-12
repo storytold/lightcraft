@@ -46,6 +46,7 @@ mod export_dropdowns;
 mod filmstrip;
 mod filmstrip_drag;
 mod find_similar;
+mod flickr;
 mod focus_point;
 mod folder_drop;
 mod gpu_warm_up;

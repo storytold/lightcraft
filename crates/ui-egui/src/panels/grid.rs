@@ -1658,6 +1658,7 @@ fn context_menu_locate_and_export(app: &mut LightcraftApp, ui: &mut egui::Ui, id
             }
         }
     });
+    context_menu_share(app, ui);
     divider(ui);
 }
 
@@ -1679,6 +1680,20 @@ pub(crate) fn preset_export_done(app: &mut LightcraftApp, ctx: &egui::Context, r
         }
         Err(e) => app.toast(ctx, e),
     }
+}
+
+/// Share ▸ the places photos can be shared to, as File ▸ Share and the top bar's share icon offer:
+/// in the grid, the filmstrip and the loupe (Develop), without going through the menu bar.
+fn context_menu_share(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let share = Menu::submenu_row(ui, crate::i18n::tr("Share"), |ui, _| {
+        let enabled = crate::menus::ui_enabled(app, "dialog.flickrUpload");
+        if Row::new(crate::i18n::tr("Share to Flickr…")).enabled(enabled).named("menu:contextShareFlickr").show(ui)
+            && let Err(e) = app.run("dialog.flickrUpload", json!({}))
+        {
+            app.toast(ui.ctx(), e);
+        }
+    });
+    publish(ui, "menu:contextShare", &share.response);
 }
 
 fn context_menu_delete(app: &mut LightcraftApp, ui: &mut egui::Ui) {
