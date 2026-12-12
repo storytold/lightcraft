@@ -179,3 +179,30 @@ fn a_press_on_the_toast_dismisses_it() {
     assert_eq!(toast(&h), "", "the press on the toast dismissed it");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A single photo's warning is capped like the counted lines: many fields still fit the
+/// toast (#3050).
+#[test]
+fn a_single_photo_warning_is_capped_too() {
+    let attrs = (1..=10).map(|i| format!("crs:G{i:02}=\"{i}\"")).collect::<Vec<_>>().join(" ");
+    let (h, dir, text) = import_with("cap-one", std::slice::from_ref(&attrs));
+    assert_eq!(h.app.session.catalog.len(), 1, "the photo imported");
+    assert!(text.contains("Import warnings (1):"), "{text}");
+    assert!(text.contains("G08") && text.contains("+2 more"), "eight fields and a count: {text}");
+    assert!(!text.contains("G09") && !text.contains("G10"), "the overflow is not listed: {text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Geometry warnings that read the same are one counted line, whichever unsupported mode each had.
+#[test]
+fn upright_lines_that_say_the_same_are_one_counted_line() {
+    let (h, dir, text) = import_with(
+        "upright-same",
+        &["crs:PerspectiveUpright=\"0\" crs:UprightTransform_1=\"a{i}\"", "crs:PerspectiveUpright=\"5\" crs:UprightTransform_1=\"b{i}\""],
+    );
+    assert_eq!(h.app.session.catalog.len(), 2, "both photos imported");
+    assert!(text.contains("Import warnings (2):"), "{text}");
+    assert!(text.contains("for 2 photos"), "{text}");
+    assert!(!text.contains("img0.png") && !text.contains("img1.png"), "the counted line carries no paths: {text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

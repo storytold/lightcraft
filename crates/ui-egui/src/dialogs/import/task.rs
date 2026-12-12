@@ -451,7 +451,7 @@ fn xmp_warning_text(warning: &ImportWarning) -> String {
             }
         },
         ImportWarningCode::UnmappedXmp => {
-            crate::i18n::tr_format!("XMP adjustments were not imported for {path}: {fields}.", path = path, fields = warning.fields.join(", "),)
+            crate::i18n::tr_format!("XMP adjustments were not imported for {path}: {fields}.", path = path, fields = field_list(&warning.fields),)
         }
     }
 }
@@ -460,7 +460,7 @@ fn xmp_warning_text(warning: &ImportWarning) -> String {
 /// must not grow with the import.
 const MAX_WARNING_LINES: usize = 6;
 
-/// The most field names one grouped line lists before a "+N more" line.
+/// The most field names one warning line lists before "+N more", for one photo or several.
 const MAX_WARNING_FIELDS: usize = 8;
 
 /// Warnings that say the same thing about different photos, one entry per distinct message in
@@ -498,6 +498,19 @@ fn grouped_warnings(warnings: &[ImportWarning]) -> Vec<(&ImportWarning, usize)> 
     groups
 }
 
+/// The field names one warning line lists: in the grouping key's canonical order, capped with
+/// "+N more" (#3050).
+fn field_list(fields: &[String]) -> String {
+    let mut fields = fields.to_vec();
+    fields.sort_unstable();
+    let mut list = fields.iter().take(MAX_WARNING_FIELDS).map(String::as_str).collect::<Vec<_>>().join(", ");
+    if fields.len() > MAX_WARNING_FIELDS {
+        list.push_str(", ");
+        list.push_str(&crate::i18n::tr_format!("+{n} more", n = fields.len() - MAX_WARNING_FIELDS));
+    }
+    list
+}
+
 /// One line for a group of `n` photos the same warning covers: a single photo keeps the detailed
 /// per-photo message with its path; several collapse into the count instead of repeating (#3050).
 fn warning_line(w: &ImportWarning, n: usize) -> String {
@@ -528,15 +541,7 @@ fn warning_line(w: &ImportWarning, n: usize) -> String {
             }
         }
         ImportWarningCode::UnmappedXmp => {
-            // the grouping key is the sorted set: the line shows the same canonical order
-            let mut fields = w.fields.clone();
-            fields.sort_unstable();
-            let mut list = fields.iter().take(MAX_WARNING_FIELDS).map(String::as_str).collect::<Vec<_>>().join(", ");
-            if fields.len() > MAX_WARNING_FIELDS {
-                list.push_str(", ");
-                list.push_str(&crate::i18n::tr_format!("+{n} more", n = fields.len() - MAX_WARNING_FIELDS));
-            }
-            crate::i18n::tr_format!("XMP adjustments were not imported for {n} photos: {fields}.", n = n, fields = list,)
+            crate::i18n::tr_format!("XMP adjustments were not imported for {n} photos: {fields}.", n = n, fields = field_list(&w.fields),)
         }
     }
 }
