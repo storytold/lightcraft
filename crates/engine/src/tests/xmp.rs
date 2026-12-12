@@ -1185,6 +1185,29 @@ pub(crate) fn synthetic_dng_of(w: usize, h: usize, cfa: &str, data: Vec<u16>, xm
     write_dng(&raw, &DngWriteOptions { xmp: xmp.map(str::to_string), ..Default::default() }).unwrap()
 }
 
+/// Read Metadata from File on a raw that can't be read reports why, not "no XMP sidecar or embedded XMP" (#5535).
+#[test]
+fn reading_metadata_from_an_unreadable_raw_reports_the_read_error() {
+    let src = temp_dir("dng-unreadable");
+    let x = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+      <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="2"/></rdf:RDF></x:xmpmeta>"#;
+    let file = src.join("synth.dng");
+    std::fs::write(&file, synthetic_dng(x)).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(read["failed"], json!([]), "the embedded XMP reads: {read}");
+
+    // the original is now something that can't be read as a file
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let r = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    let error = r["failed"][0]["error"].as_str().unwrap_or_default();
+    assert!(error.contains("synth.dng") && !error.contains("no XMP"), "{r}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 #[test]
 fn dng_embedded_crs_settings_are_read_on_import() {
     let src = temp_dir("dng");
@@ -1460,6 +1483,27 @@ fn write_jpeg_xmp(path: &Path, packet: &str) -> Vec<u8> {
     assert_eq!(lightcraft_meta::embedded(&bytes).xmp.as_deref(), Some(packet), "the procedural JPEG carries the requested packet");
     std::fs::write(path, &bytes).unwrap();
     bytes
+}
+
+/// Read Metadata from File on a JPEG that can't be read reports why, not "no XMP sidecar or embedded XMP" (#5535). A
+/// folder in the JPEG's place opens on unix and fails at its first read: the header walk's read error, not the open's.
+#[test]
+fn reading_metadata_from_an_unreadable_jpeg_reports_the_read_error() {
+    let src = temp_dir("jpeg-xmp-unreadable");
+    let file = src.join("photo.jpg");
+    write_jpeg_xmp(&file, &jpeg_xmp_packet(3, "Readable"));
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(read["failed"], json!([]), "the embedded XMP reads: {read}");
+
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let r = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    let error = r["failed"][0]["error"].as_str().unwrap_or_default();
+    assert!(error.contains("photo.jpg") && !error.contains("no XMP"), "{r}");
+    let _ = std::fs::remove_dir_all(&src);
 }
 
 #[test]

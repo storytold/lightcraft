@@ -72,11 +72,40 @@ pub(crate) fn read_open(file: std::fs::File, max: u64) -> io::Result<Vec<u8>> {
 
 /// An empty buffer with room for `len` bytes, or an error when memory can't hold them: a failed allocation is the
 /// one file's failure, not an abort of the whole process (a large video on a 32-bit build, say).
-fn buffer_for(len: u64) -> io::Result<Vec<u8>> {
-    let too_big = || io::Error::new(io::ErrorKind::OutOfMemory, format!("{len} bytes don't fit in memory"));
-    let n = usize::try_from(len).map_err(|_| too_big())?;
+pub(crate) fn buffer_for(len: u64) -> io::Result<Vec<u8>> {
+    let n = memory_len(len)?;
     let mut bytes = Vec::new();
-    bytes.try_reserve_exact(n).map_err(|_| too_big())?;
+    bytes.try_reserve_exact(n).map_err(|_| too_big(len))?;
+    Ok(bytes)
+}
+
+fn too_big(len: u64) -> io::Error {
+    io::Error::new(io::ErrorKind::OutOfMemory, format!("{len} bytes don't fit in memory"))
+}
+
+/// `len` as an in-memory length, or the error [`buffer_for`] gives for it.
+fn memory_len(len: u64) -> io::Result<usize> {
+    usize::try_from(len).map_err(|_| too_big(len))
+}
+
+/// `len` zero bytes, or an error when memory can't hold them. `vec![0; len]` leaves the pages nobody writes
+/// untouched, which a reserve-then-fill would not (it writes every page), but it aborts when the allocation fails, and
+/// std has no stable fallible zeroed allocation. So the same length is reserved first and released: a length the
+/// allocator can't give (a 32-bit address space, a huge length) fails here. Memory taken by another thread between
+/// the two can still abort below; the check catches the size that can never fit, not a race.
+pub(crate) fn zeroed(len: u64) -> io::Result<Vec<u8>> {
+    drop(buffer_for(len)?);
+    Ok(vec![0u8; memory_len(len)?])
+}
+
+/// Exactly `len` bytes of `reader`, read into a buffer reserved fallibly ([`buffer_for`]) and never zero-filled
+/// first; a reader that ends early is an `UnexpectedEof` error.
+pub(crate) fn read_exactly(reader: impl Read, len: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = buffer_for(len)?;
+    reader.take(len).read_to_end(&mut bytes)?;
+    if (bytes.len() as u64) < len {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("{} of {len} bytes read", bytes.len())));
+    }
     Ok(bytes)
 }
 
@@ -107,6 +136,14 @@ mod tests {
         let err = buffer_for(u64::MAX).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::OutOfMemory, "{err}");
         assert!(buffer_for(4).unwrap().capacity() >= 4);
+    }
+
+    /// The preview planner's zeroed buffer of a file's length fails like [`buffer_for`] does, not by aborting (#5535).
+    #[test]
+    fn a_zeroed_buffer_memory_cannot_hold_is_an_error_not_an_abort() {
+        let err = zeroed(u64::MAX).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory, "{err}");
+        assert_eq!(zeroed(3).unwrap(), [0, 0, 0]);
     }
 
     /// A FIFO with no writer is refused, not waited on forever in `open`.
