@@ -129,20 +129,50 @@ impl Session {
         for repair in self.pending_sidecar_repairs.iter().chain(self.undo.iter().chain(&self.redo).flat_map(|e| &e.retry_sidecars)) {
             repair.validate_repair(fs).map_err(EngineError::Other)?;
         }
-        retry_sidecars(fs, &mut self.pending_sidecar_repairs).map_err(EngineError::Other)?;
+        let targets = self.sidecar_repair_targets();
+        let mut done = retry_sidecars(fs, &mut self.pending_sidecar_repairs).map_err(EngineError::Other);
         for entry in self.undo.iter_mut().chain(self.redo.iter_mut()) {
-            retry_sidecars(fs, &mut entry.retry_sidecars).map_err(EngineError::Other)?;
+            if done.is_ok() {
+                done = retry_sidecars(fs, &mut entry.retry_sidecars).map_err(EngineError::Other);
+            }
         }
-        Ok(())
+        let remaining = self.sidecar_repair_targets();
+        self.note_repaired_sidecars(targets, &remaining);
+        done
     }
 
     pub(crate) fn repair_sidecars_for_paths(&mut self, paths: &[PathBuf], fs: &dyn MoveFs) -> Result<()> {
         self.validate_sidecar_packets_for_paths(paths, fs)?;
-        retry_sidecars_for_paths(fs, &mut self.pending_sidecar_repairs, paths).map_err(EngineError::Other)?;
+        let targets = self.sidecar_repair_targets();
+        let mut done = retry_sidecars_for_paths(fs, &mut self.pending_sidecar_repairs, paths).map_err(EngineError::Other);
         for entry in self.undo.iter_mut().chain(self.redo.iter_mut()) {
-            retry_sidecars_for_paths(fs, &mut entry.retry_sidecars, paths).map_err(EngineError::Other)?;
+            if done.is_ok() {
+                done = retry_sidecars_for_paths(fs, &mut entry.retry_sidecars, paths).map_err(EngineError::Other);
+            }
         }
-        Ok(())
+        let remaining = self.sidecar_repair_targets();
+        self.note_repaired_sidecars(targets, &remaining);
+        done
+    }
+
+    /// Where the retained sidecar repairs are headed.
+    fn sidecar_repair_targets(&self) -> Vec<PathBuf> {
+        self.pending_sidecar_repairs.iter().chain(self.undo.iter().chain(&self.redo).flat_map(|e| &e.retry_sidecars)).map(|r| r.to.clone()).collect()
+    }
+
+    /// A repair that completed put a sidecar of LightCraft's own at its target: the watch must not read it as
+    /// another app's change ([`Session::note_own_sidecar`]). `before` and `after` are the targets of the repairs
+    /// retained before and after the retry; only the ones that left the queue were applied. (A repair that is still
+    /// waiting, or that a path-scoped retry skipped, put nothing there: another app's file may be at its target.)
+    pub(crate) fn note_repaired_sidecars(&mut self, mut before: Vec<PathBuf>, after: &[PathBuf]) {
+        for t in after {
+            if let Some(i) = before.iter().position(|b| b == t) {
+                before.swap_remove(i);
+            }
+        }
+        for t in &before {
+            self.note_own_sidecar(t);
+        }
     }
 
     /// A healthy shared packet may be saved while another photo's repair is unavailable.
@@ -216,7 +246,10 @@ impl Session {
         let shares = self.stem_shares(fs, &moves);
         let steps = self.commits();
         if let Err(e) = move_all_shared(fs, &moves, &shares) {
+            // the sidecars of the files that stayed moved went with them: LightCraft's own work, not another app's change
+            let stuck: Vec<String> = e.stuck.iter().map(|m| m.1.clone()).collect();
             let message = self.follow_stuck(&op, e, true).0;
+            self.note_own_sidecars_of(stuck.iter().map(String::as_str));
             self.keep_stem_shares(steps, shares);
             return Err(EngineError::Other(message));
         }
@@ -252,6 +285,8 @@ impl Session {
             return Err(err);
         }
         self.keep_stem_shares(steps, shares);
+        // the moved sidecars are LightCraft's own work, not another app's change
+        self.note_own_sidecars_of(moves.iter().map(|m| m.1.as_str()));
         Ok(n)
     }
 

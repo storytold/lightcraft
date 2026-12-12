@@ -800,6 +800,8 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
         return Err(format!("{e}{back}"));
     }
     follow_folder(s, &from, &to);
+    // the sidecars went along with their photos: LightCraft's own work, not another app's change
+    s.note_own_sidecars_under(&to);
     Ok(n)
 }
 
