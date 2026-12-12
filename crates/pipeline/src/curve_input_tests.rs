@@ -308,3 +308,19 @@ fn proraw_whites_moves_the_input_histogram_once() {
     assert!(moved_out > 1.0, "Whites brightens the ProRAW render: {o0} -> {o1}");
     assert!(moved_in < 1.15 * moved_out, "the input histogram moves {moved_in} bins for the render's {moved_out}");
 }
+
+#[test]
+fn v19_curve_input_sees_keyed_highlights_and_keeps_fitted_whites() {
+    let mut s = DevelopSettings { process: Process::V18.version(), ..Default::default() };
+    s.light.exposure = -3.0;
+    s.light.whites = 60.0;
+    s.curve.lights = 30.0;
+    let master = |s: &DevelopSettings| sample(s, CurveInput::Master).histogram;
+    let fitted = master(&s);
+    s.process = Process::V19.version();
+    assert_eq!(master(&s), fitted);
+    s.light.highlights = -100.0;
+    let keyed = master(&s);
+    s.process = Process::V18.version();
+    assert_ne!(keyed, master(&s));
+}

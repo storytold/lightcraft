@@ -806,7 +806,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ss = pf(F_SH) + lt[5];
     if (hh != 0.0 || ss != 0.0) {
         let ws = 1.0 - sstep(-4.8, 0.3, base);
-        let wh = sstep(-1.0, 2.8, base);
+        let wh = sstep(pf(F_HL_LO), pf(F_HL_HI), base);
         delta += ss * 1.7 * ws * sqrt(ws) + hh * 1.7 * wh;
     }
     if (lt[6] != 0.0) {

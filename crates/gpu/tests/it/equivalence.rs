@@ -147,6 +147,25 @@ fn camera_tone_and_relative_wb() {
         lifted.light.exposure = 2.0;
         check(&format!("camera tone {p:?} exposure +2"), &src, &info, &lifted, &RenderRequest::fit(320, 240));
     }
+    // process V19 (issue #1371): Highlights keyed to the frame's bright tones (a dark frame moves its
+    // ramp), fitted Whites on the camera curve, both signs
+    let dark = Arc::new(Rgb32f::from_fn(src.width, src.height, |x, y| src.data[y * src.width + x].map(|v| v / 16.0)));
+    for (hl, wh) in [(-80.0, 0.0), (70.0, 0.0), (0.0, -90.0), (0.0, 80.0), (-50.0, 60.0)] {
+        let mut v19 = DevelopSettings { process: Process::V19.version(), ..DevelopSettings::default() };
+        (v19.light.highlights, v19.light.whites, v19.light.exposure) = (hl, wh, -1.0);
+        for (name, img) in [("bright", &src), ("dark", &dark)] {
+            check(&format!("camera tone V19 {name} highlights {hl} whites {wh}"), img, &info, &v19, &RenderRequest::fit(320, 240));
+        }
+    }
+    for blacks in [-25.0, 50.0] {
+        let mut v19 = DevelopSettings { process: Process::V19.version(), ..DevelopSettings::default() };
+        v19.light.blacks = blacks;
+        v19.light.contrast = 30.0;
+        v19.light.whites = 45.0;
+        for raw in [&info, &SourceInfo { camera_tone: None, ..info.clone() }] {
+            check(&format!("V19 Blacks {blacks} camera={}", raw.camera_tone.is_some()), &dark, raw, &v19, &RenderRequest::fit(320, 240));
+        }
+    }
     // Apple ProRAW's profile tone curve in Lightroom's chain: per channel, hue-preserving
     let proraw = SourceInfo { proraw: Some(proraw_tone()), relative_wb: false, ..info.clone() };
     let mut lr = DevelopSettings { process: Process::V17.version(), ..s.clone() };

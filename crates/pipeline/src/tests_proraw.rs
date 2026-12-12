@@ -83,6 +83,7 @@ fn v18_leaves_proraw_whites_to_the_chain() {
     let mut s = DevelopSettings::for_raw(5200.0, 4.0);
     controls::set(&mut s, "light.whites", 40.0);
     let at = |p: Process| deep(&info, &DevelopSettings { process: p.version(), ..s.clone() });
+    assert!(at(Process::V19) == at(Process::V18), "V19 keeps ProRAW Whites");
     assert!(at(Process::V18) == at(Process::V17), "Whites applies once");
     assert!(at(Process::V17) != deep(&info, &DevelopSettings { process: Process::V17.version(), ..DevelopSettings::for_raw(5200.0, 4.0) }));
 }
