@@ -536,6 +536,20 @@ impl crate::Session {
         })
     }
 
+    /// A second window with its own display profile cannot reuse the grid's GPU texture.
+    /// Try the same cached pictures, largest first, before reading a possibly offline file.
+    pub fn second_preview_job(&mut self, id: PhotoId, max_edge: usize) -> Option<QuickJob> {
+        let mut job = self.quick_view_job(id, max_edge, true)?;
+        let largest = job.small.as_ref()?.cache.clone();
+        for (cache, key) in largest.into_iter().chain(THUMB_SIZES.into_iter().rev().skip(1).filter_map(|edge| self.thumb_job(id, edge)?.cache)) {
+            job.cached.push((cache.clone(), key));
+            if job.embedded.is_some() {
+                job.cached.push((cache, embedded_thumb_key(key)));
+            }
+        }
+        Some(job)
+    }
+
     /// The camera's embedded JPEG of an unedited raw at up to `max_edge` pixels (its full size for
     /// a camera that stores one), for the loupe zoomed to 100 % while LightCraft renders the window
     /// on screen: a focus check needs the pixels at once, and a 45 MP render of the window takes

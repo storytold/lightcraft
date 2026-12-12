@@ -56,7 +56,7 @@ fn body(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         Some(tex)
     } else if app.renderer.second_needs_own_preview() {
         // A texture prepared for the HDR window would bypass the selected ICC profile here.
-        if let Some(job) = app.session.quick_view_job(id, w.max(h), true) {
+        if let Some(job) = app.session.second_preview_job(id, w.max(h)) {
             app.renderer.request_quick(Slot::SecondPreview, job, 96);
         }
         app.renderer.textures.get(&Slot::SecondPreview).filter(|t| t.photo == id)

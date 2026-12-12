@@ -141,7 +141,7 @@ fn an_hdr_window_sets_the_monitor_profile_aside() {
     h.app.renderer.request(Slot::Second, job, 95);
     assert!(h.step_until(SETTLE, |h| h.app.renderer.textures.get(&Slot::Second).is_some_and(|tex| tex.key == native.key)));
     assert!(h.app.renderer.second_needs_own_preview());
-    let preview = h.app.session.quick_view_job(id, 320, true).unwrap();
+    let preview = h.app.session.second_preview_job(id, 320).unwrap();
     h.app.renderer.request_quick(Slot::SecondPreview, preview, 96);
     assert!(h.step_until(SETTLE, |h| h.app.renderer.textures.contains_key(&Slot::SecondPreview)));
     // Changing the profile while the main window stays HDR invalidates both secondary textures.
