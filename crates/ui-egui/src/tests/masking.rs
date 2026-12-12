@@ -3072,3 +3072,30 @@ fn a_masks_lens_blur_block_picks_the_side_and_switches_off() {
     assert!(!h.app.ui.section_folded("maskLensBlur"));
     h.settle(SETTLE);
 }
+
+// Given a selected mask, the mouse wheel scrolls its settings to the end, so the Lens Blur block's last slider
+// comes into view: a measuring pass that saw the slider rows shorter held the scroll above it (#5391)
+#[test]
+fn the_wheel_scrolls_the_mask_settings_to_the_lens_blur_sliders() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "linear", "start": [0.5, 0.2], "end": [0.5, 0.7]}));
+    h.settle(T);
+    assert!(!h.app.ui.section_folded("maskLensBlur"), "the Lens Blur block starts open");
+    let panel = h.app.widgets.iter().find(|(w, _)| w == "panel:right_panel").map(|(_, r)| *r).expect("the right panel is laid out");
+    h.events.push(egui::Event::PointerMoved(panel.center()));
+    h.step();
+    for _ in 0..80 {
+        h.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -3.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+    }
+    h.settle(T);
+    let panel = h.app.widgets.iter().find(|(w, _)| w == "panel:right_panel").map(|(_, r)| *r).expect("the right panel is laid out");
+    let last = h.app.widgets.iter().find(|(w, _)| w == "slider:lens_blur_transition").map(|(_, r)| *r).expect("the Transition slider is drawn");
+    assert!(panel.contains_rect(last), "the Transition slider {last:?} is out of the right panel {panel:?}");
+}

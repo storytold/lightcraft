@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::LightcraftApp;
 use crate::menus::MenuEntry;
-use crate::state::{RightPanel, ViewMode};
+use crate::state::{Dialog, RightPanel, ViewMode};
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -1180,6 +1180,16 @@ pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Valu
     }
     if id == "photo.delete" && crate::menus::confirm_delete(app) {
         return Ok(Value::Null);
+    }
+    // Empty Recently Deleted always asks: the photos leave the library and their files stay on disk
+    if id == "library.emptyRecentlyDeleted" {
+        let (ids, files) = lightcraft_engine::cmd::library::recently_deleted_files(&app.session.catalog);
+        if !ids.is_empty() {
+            let ids = ids.into_iter().map(|p| p.0).collect();
+            let library = app.session.library_generation();
+            app.ui.dialog = Some(Dialog::EmptyRecentlyDeleted { ids, files, library });
+            return Ok(Value::Null);
+        }
     }
     // a Set Color Label item takes the label off the active photo's colour, as its key does (#3081)
     if id == "photo.label"

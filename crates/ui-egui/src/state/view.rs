@@ -362,6 +362,10 @@ pub fn film_height(want: f32, full_h: f32) -> f32 {
     want.clamp(FILM_HEIGHT_MIN, FILM_HEIGHT_MAX.min(cap))
 }
 
+/// Highest detail zoom (percent): zoom in, pinch and the wheel stop here. The window is rendered at 100 % and the
+/// GPU magnifies it, so a closer zoom costs nothing more.
+pub const MAX_ZOOM: f32 = 1600.0;
+
 /// Grid thumbnail size (points): the bottom-bar slider's range, and the `=` / `-` keys' step
 /// (`view.thumbSizeUp` / `view.thumbSizeDown`), about a thirteenth of the range.
 pub const THUMB_SIZE_MIN: f32 = 90.0;

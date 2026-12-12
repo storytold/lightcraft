@@ -100,7 +100,8 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
         Some(HeightKey::Tallest) => app.ui.film_height = tallest,
         None => {}
     }
-    let (_, ids) = app.session.visible_shared();
+    // the shared list, not a copy: a frame must not cost what the view holds (a library of millions)
+    let (visible_gen, ids) = app.session.visible_shared();
     let active = app.session.selection.active;
     // the cells grow with the strip, so a taller strip shows bigger thumbnails (the usual height: 120)
     let cell_w = 120.0 * (r.height() / crate::state::FILM_HEIGHT_MIN).max(1.0);
@@ -129,7 +130,7 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
     if let Some((was_w, left, width)) = ui.ctx().data(|d| d.get_temp::<(f32, f32, f32)>(last_cells))
         && was_w != cell_w
     {
-        let active_x = active.and_then(|id| ids.iter().position(|p| *p == id)).map(|i| (i as f32 + 0.5) * was_w);
+        let active_x = active.and_then(|id| app.look_ahead.position(&ids, visible_gen, id)).map(|i| (i as f32 + 0.5) * was_w);
         let anchor = active_x.filter(|x| (left..=left + width).contains(x)).unwrap_or(left + width / 2.0);
         area = area.horizontal_scroll_offset((anchor * cell_w / was_w - (anchor - left)).max(0.0));
     }
@@ -141,7 +142,7 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
         let (area, _) = ui.allocate_exact_size(vec2(ids.len() as f32 * cell_w, r.height() - 16.0), Sense::hover());
         app.film_scroll = Some(vp.left());
         let cell = |i: usize| Rect::from_min_size(pos2(area.left() + i as f32 * cell_w, area.top()), vec2(cell_w, area.height()));
-        if follow && let Some(i) = active.and_then(|id| ids.iter().position(|p| *p == id)) {
+        if follow && let Some(i) = active.and_then(|id| app.look_ahead.position(&ids, visible_gen, id)) {
             let left = i as f32 * cell_w;
             if left < vp.left() || left + cell_w > vp.right() {
                 ui.scroll_to_rect(cell(i), Some(egui::Align::Center));
