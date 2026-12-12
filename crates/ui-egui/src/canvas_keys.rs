@@ -20,6 +20,12 @@ pub fn id(key: &str) -> Id {
     Id::unique("lc-canvas-handle").with(key)
 }
 
+/// Mark `id`, which has the focus this frame, as a stand-in on a canvas: [`has_focus`] then holds,
+/// so the app's shortcuts leave it the arrows, Return and Space.
+pub fn mark_focused(ctx: &egui::Context, id: Id) {
+    ctx.data_mut(|d| d.insert_temp(focused_key(), id));
+}
+
 /// Whether a canvas handle holds the keyboard focus: it keeps the arrow keys and Return from the
 /// app's shortcuts (next photo, and so on).
 pub fn has_focus(ctx: &egui::Context) -> bool {
@@ -58,7 +64,7 @@ pub fn handle(ui: &mut Ui, key: &str, name: &str, value: String, at: Pos2) -> Ha
     if !resp.has_focus() {
         return out;
     }
-    ui.data_mut(|d| d.insert_temp(focused_key(), id));
+    mark_focused(ui.ctx(), id);
     // a ring shows where the focus is
     ui.painter().circle_stroke(at, 9.0, egui::Stroke::new(2.0, ui.visuals().selection.stroke.color));
     ui.painter().circle_stroke(at, 11.0, egui::Stroke::new(1.0, egui::Color32::BLACK));

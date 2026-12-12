@@ -14,6 +14,7 @@ mod ico;
 mod layers;
 mod parity;
 mod roots;
+mod shard;
 mod stats;
 mod version;
 mod web;
@@ -63,6 +64,15 @@ commands:
                   break: clippy, the changed packages' tests, and heif / parity / wasm when they apply.
                   One ci runs at a time per machine; others wait (LIGHTCRAFT_CI_SLOTS=N for N at once,
                   LIGHTCRAFT_CI_LOCK=off to skip the lock)
+  ci --lint       the gate's lint leg: skips the workspace tests and doctests but keeps the feature-enabled
+                  HEIF tests (fmt, clippy, heif, parity, layers, assets, roots, wasm)
+  ci --shard K/N  the gate's test shard K of N: the test modules xtask/shard-map.json gives shard K (shard N
+                  runs every module it doesn't list); shard 1 also runs the doctests, the GPU probe and the
+                  translation gaps report. Prints how many tests each binary lists (includes ignored tests)
+  shard-map [--shards N] [--fresh] | --check
+                  time test module paths (RUST_TEST_THREADS=2; target/shard-times.json caches unchanged binaries;
+                  --fresh retimes everything), split oversized modules, and write xtask/shard-map.json,
+                  balanced over N shards (default: the map's count); --check: every test runs in some shard
   corpus [--download]
                   show where test corpora live; --download fetches PngSuite and CC0 raw samples (raw.pixls.us) into corpus/ and checks their sha256
   stats [--exact] count tests and lines per crate (--exact: ask the test harness via `-- --list`)
@@ -87,6 +97,7 @@ fn main() -> ExitCode {
         Some("wasm") => cmd_wasm(),
         Some("web") => web::run(&rest),
         Some("ci") => cmd_ci(&rest),
+        Some("shard-map") => shard::cmd_shard_map(&rest),
         Some("corpus") => cmd_corpus(rest.contains(&"--download")),
         Some("stats") => stats::run(&root(), rest.contains(&"--exact")),
         Some("raw-frame") => cmd_raw_frame(&rest),
@@ -169,6 +180,14 @@ pub fn run(mut cmd: Command, what: &str) -> Result<(), String> {
     eprintln!("$ {what}");
     let status = cmd.status().map_err(|e| format!("{what}: failed to spawn: {e}"))?;
     if status.success() { Ok(()) } else { Err(format!("{what}: exited with {status}")) }
+}
+
+fn file_sha256(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash).map_err(|e| format!("read {}: {e}", path.display()))?;
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 pub fn metadata() -> Result<serde_json::Value, String> {

@@ -86,24 +86,23 @@ fn the_selected_mask_shows_a_header_with_an_eye_per_section() {
     }
 }
 
+/// A mask's own Point Color is a setting, as its sliders are: with a sample the mask shows its effect, not its
+/// overlay, and so it does while its section eye is switched (`panels::detail::overlay_mask` has the rule).
 #[test]
-fn a_header_eye_hides_the_selection_overlay() {
-    // the eye is for judging the section's effect on the photo, which the overlay would cover
+fn a_mask_with_only_a_point_color_sample_shows_its_effect_not_its_overlay() {
+    use crate::panels::detail::{overlay_mask, view_overlay};
+    use lightcraft_pipeline::Overlay;
     let mut h = mask_panel();
-    assert!(h.app.ui.mask_overlay, "a new mask shows its overlay");
-    click_eye(&mut h, "tone");
-    assert!(!h.app.ui.mask_overlay, "the eye hides the overlay, as a slider does");
-    // with every mask's overlay on (Ctrl+Shift+O), which paints the selected mask too, the eye and a slider hide it
     let d = |h: &Headless| (*h.app.session.develop_of(h.app.session.active().unwrap()).unwrap()).clone();
-    for (command, params) in
-        [("mask.sectionEnabled", json!({"section": "tone", "enabled": true})), ("mask.adjust", json!({"values": {"exposure": 0.5}}))]
-    {
-        exec(&mut h, "view.maskOverlayAll", json!({}));
-        assert!(h.app.ui.mask_overlay_all);
-        assert!(matches!(crate::panels::detail::view_overlay(&h.app, &d(&h)), lightcraft_pipeline::Overlay::AllMasks { .. }), "{command}");
-        exec(&mut h, command, params);
-        assert!(!h.app.ui.mask_overlay_all, "{command} hides every mask's overlay");
-        assert!(matches!(crate::panels::detail::view_overlay(&h.app, &d(&h)), lightcraft_pipeline::Overlay::None), "{command}: the photo alone");
+    assert!(overlay_mask(&h.app, &d(&h)).is_some(), "a mask without settings shows what it selects");
+    exec(&mut h, "mask.pointColor.pick", json!({"x": 0.5, "y": 0.5}));
+    assert_eq!(mask(&h).point_colors.len(), 1);
+    (h.app.ui.mask_hover, h.app.ui.mask_hover_prev) = (None, None);
+    assert_eq!(view_overlay(&h.app, &d(&h)), Overlay::None);
+    for _ in 0..2 {
+        click_eye(&mut h, "pointColor");
+        (h.app.ui.mask_hover, h.app.ui.mask_hover_prev) = (None, None);
+        assert_eq!(view_overlay(&h.app, &d(&h)), Overlay::None);
     }
 }
 
