@@ -167,6 +167,25 @@ fn facts_and_mattes_travel_with_the_proxy() {
 }
 
 #[test]
+fn proxy_keeps_source_facts_at_its_matte_limit_and_refuses_more() {
+    let img = lightcraft_scenes::demo_library()[0].render(32, 20);
+    let info = |count| {
+        let mut mattes = Mattes::default();
+        for _ in 0..count {
+            mattes.push(MatteKind::Person, Image { width: 1, height: 1, data: vec![255] });
+        }
+        SourceInfo { raw: true, as_shot_temp: 4200.0, mattes: Some(std::sync::Arc::new(mattes)), ..Default::default() }
+    };
+    let bytes = encode(&img, Some(&info(MAX_STORED_MATTES))).unwrap();
+    let (_, _, stored) = decode(&bytes).unwrap();
+    let stored = stored.expect("a proxy at the limit retains its source facts");
+    assert_eq!(stored.as_shot_temp, 4200.0);
+    assert_eq!(stored.mattes.unwrap().iter().count(), MAX_STORED_MATTES);
+    let error = encode(&img, Some(&info(MAX_STORED_MATTES + 1))).unwrap_err();
+    assert!(error.contains("semantic mattes"), "{error}");
+}
+
+#[test]
 fn roundtrip_keeps_the_picture() {
     let img = lightcraft_scenes::demo_library()[0].render(160, 100);
     let (back, tone, _) = decode(&encode(&img, None).unwrap()).unwrap();

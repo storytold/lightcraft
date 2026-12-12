@@ -191,6 +191,10 @@ pub fn encode(img: &Rgb32f, info: Option<&SourceInfo>) -> Result<Vec<u8>, String
 /// Encode pixels with the database identity captured by their producer, rather than a later
 /// database that may have replaced it while the image was decoded or encoded.
 pub(crate) fn encode_with_lens_key(img: &Rgb32f, info: Option<&SourceInfo>, lens_key: u64) -> Result<Vec<u8>, String> {
+    // Refuse an unrepresentable tail rather than writing a proxy that loses all of its source facts.
+    if info.and_then(|i| i.mattes.as_deref()).is_some_and(|mattes| mattes.iter().take(MAX_STORED_MATTES + 1).count() > MAX_STORED_MATTES) {
+        return Err(format!("smart preview can store at most {MAX_STORED_MATTES} semantic mattes"));
+    }
     // scale so all but the brightest 0.05 % fit into 0..1
     let mut lum: Vec<f32> = img.data.iter().map(|c| c[0].max(c[1]).max(c[2])).filter(|v| v.is_finite()).collect();
     let scale = if lum.is_empty() {
