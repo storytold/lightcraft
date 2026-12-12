@@ -655,8 +655,8 @@ fn narrowed(workspace: &Workspace, room: f32) -> Workspace {
 fn fits_at_minimum(workspace: &Workspace, room: f32) -> bool {
     let (docked, docks) = docked_columns(workspace);
     let columns: f32 = docked.iter().map(|column| column.min + COLUMN_CHROME).sum();
-    // (negated so a NaN room counts as fitting)
-    !(columns + docks as f32 * DOCK_GAP + crate::state::MIN_PHOTO_WIDTH > room)
+    // (a NaN room counts as fitting; written without a negated comparison, which clippy rejects on floats)
+    room.is_nan() || columns + docks as f32 * DOCK_GAP + crate::state::MIN_PHOTO_WIDTH <= room
 }
 
 /// `workspace` with the photo-side column of one dock that has two or more merged into the column outside it, its
