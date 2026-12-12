@@ -272,7 +272,8 @@ pub(crate) fn move_photos(app: &mut LightcraftApp, ids: Option<&[u64]>, path: &s
     }
     let r = app.run("photo.moveToFolder", params)?;
     keep_selection_visible(app);
-    Ok(r["moved"].as_u64().unwrap_or(0))
+    // files, as the question counts them: a master and its virtual copies are one
+    Ok(r["files"].as_u64().unwrap_or(0))
 }
 
 /// After a move: the photos no longer in the view leave the selection, and the active photo
