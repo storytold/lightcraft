@@ -331,6 +331,11 @@ pub struct HistoryStep {
     pub label: String,
     #[serde(deserialize_with = "crate::shared::deserialize")]
     pub settings: Arc<DevelopSettings>,
+    /// Whether History added this step below a photo's first edit, holding the photo's settings before it (the
+    /// [`IMPORT_STEP`](crate::IMPORT_STEP), #4203). Older catalogs have no such step: an edit they labelled Import is
+    /// an ordinary step, trimmed like the others.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -495,7 +500,7 @@ pub fn preview_stamp(preview_only: &Option<String>) -> String {
 
 impl Photo {
     /// Keep the newest [`HISTORY_LIMIT`](crate::HISTORY_LIMIT) History steps, plus an Import step
-    /// ([`IMPORT_STEP`](crate::IMPORT_STEP)) at the bottom; the cursor moves with its step, or to the oldest step
+    /// ([`HistoryStep::start`]) at the bottom; the cursor moves with its step, or to the oldest step
     /// kept after the Import step when its own is dropped. Returns how many were dropped.
     pub fn trim_history(&mut self) -> usize {
         let drop = crate::history_overflow(&self.history);

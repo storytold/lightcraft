@@ -90,16 +90,17 @@ pub type Result<T> = std::result::Result<T, CatalogError>;
 pub const HISTORY_LIMIT: usize = 200;
 
 /// The label of the History step a photo's first edit in History adds at the bottom: the photo's settings before that
-/// edit, to go back to (#4203). Trimming to [`HISTORY_LIMIT`] keeps it and drops the oldest edits after it. The
-/// engine refuses this label for an edit, so History can tell the step by it; only a journal from an older version
-/// can still hold an edit labelled this way, which [`Op::PushHistory`] replays as an ordinary step.
+/// edit, to go back to (#4203), marked [`HistoryStep::start`]. Trimming to [`HISTORY_LIMIT`] keeps it and drops the
+/// oldest edits after it. The engine refuses this label for an edit; an older version did not, so its catalogs and
+/// journals can hold an ordinary edit labelled this way, unmarked, which History keeps and trims as an edit.
 pub const IMPORT_STEP: &str = "Import";
 
-/// The History steps to drop so that `history` keeps [`HISTORY_LIMIT`]: the oldest, except an [`IMPORT_STEP`] at the
-/// bottom, which stays (with a limit of at least two, there is always an edit to drop instead).
+/// The History steps to drop so that `history` keeps [`HISTORY_LIMIT`]: the oldest, except a starting step
+/// ([`HistoryStep::start`]) at the bottom, which stays (with a limit of at least two, there is always an edit to drop
+/// instead).
 pub(crate) fn history_overflow(history: &[HistoryStep]) -> std::ops::Range<usize> {
     let n = history.len().saturating_sub(HISTORY_LIMIT);
-    let from = usize::from(n > 0 && history.first().is_some_and(|s| s.label == IMPORT_STEP));
+    let from = usize::from(n > 0 && history.first().is_some_and(|s| s.start));
     from..from + n
 }
 
@@ -1111,11 +1112,11 @@ impl Catalog {
                 // Import step repeats the first one, and would hold a state the photo no longer had: skip it. That
                 // happens right after the batch's first edit, so the cursor is at the newest step, and the photo has
                 // moved on from the Import step unless the edit changed nothing, when the newest step holds it too.
-                // Any other step is kept, such as an edit an older version let a caller label Import, replayed from
-                // its journal: its step always holds the settings it has just set
-                let repeats_import = step.label == IMPORT_STEP
+                // Any other step is kept, such as an edit an older version let a caller label Import (unmarked),
+                // replayed from its journal
+                let repeats_import = step.start
                     && p.history_cursor.is_none()
-                    && p.history.first().is_some_and(|first| first.label == IMPORT_STEP && *first.settings == *step.settings)
+                    && p.history.first().is_some_and(|first| first.start && *first.settings == *step.settings)
                     && (*p.develop != *step.settings || p.history.last().is_some_and(|last| *last.settings == *step.settings));
                 if repeats_import {
                     return Ok(Op::SetHistory { id, history: p.history.clone() });

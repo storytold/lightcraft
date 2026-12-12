@@ -124,7 +124,7 @@ impl Review {
             }
             photo.develop = Arc::new(d);
             photo.edited = Some(format!("2026-11-20T10:00:0{}", id - 100));
-            photo.history = vec![HistoryStep { label: format!("Existing {id}"), settings: photo.develop.clone() }];
+            photo.history = vec![HistoryStep { label: format!("Existing {id}"), settings: photo.develop.clone(), start: false }];
             photo.versions = vec![Version { name: format!("Saved {id}"), created: CLOCK.into(), settings: photo.develop.clone(), auto: false }];
             initial.insert(id, photo.clone());
             session.commit("Quick Develop fixture", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
@@ -547,7 +547,7 @@ impl Review {
                 Op::Batch {
                     ops: vec![
                         Op::SetDevelop { id: *id, settings: settings.clone(), label: label.clone(), edited: Some(CLOCK.into()) },
-                        Op::PushHistory { id: *id, step: HistoryStep { label: label.clone(), settings } },
+                        Op::PushHistory { id: *id, step: HistoryStep { label: label.clone(), settings, start: false } },
                     ],
                 }
             })

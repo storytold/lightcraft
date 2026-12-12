@@ -32,7 +32,7 @@ fn model() -> LightcraftApp {
         p.meta.title = format!("Title {index}");
         p.meta.caption = format!("Caption {index}");
         p.meta.keywords = vec![format!("keep-{index}")];
-        p.history = vec![HistoryStep { label: format!("Old {index}"), settings: p.develop.clone() }];
+        p.history = vec![HistoryStep { label: format!("Old {index}"), settings: p.develop.clone(), start: false }];
         p.versions = vec![Version { name: format!("Saved {index}"), created: CLOCK.into(), settings: p.develop.clone(), auto: false }];
         session.commit("Fixture", Op::AddPhoto { photo: Box::new(p) }).unwrap();
     }
