@@ -214,6 +214,16 @@ setting the catalog does not name (one Lightroom has no counterpart for) is not 
 standard previews (mostly 1024 px) are smaller than it draws. A store that is missing, unreadable or
 laid out otherwise gives no thumbnails and changes nothing else.
 
+A library that imported its catalog before (or whose thumbnails have left the cache since) gets the
+previews without importing again: File ▸ Use Lightroom Previews (`library.useLightroomPreviews`, with
+`path` for one catalog) reads every catalog the library imported, and puts the previews of the
+online-only or missing photos whose settings are still the catalog's in the thumbnail cache, as an
+import does. Nothing is imported, downloaded or changed. The library's Lightroom index records the
+catalogs it imported; an index written before it did names them in its collection keys. A photo whose
+folder the library names through a link (`~/Dropbox` for `~/Library/CloudStorage/Dropbox`) is matched
+by resolving both paths, without opening the file. In the app, the cells that showed the cloud are
+asked again when the previews are in.
+
 ## Catalog backups
 
 Lightroom Classic backs a catalog up as `<catalog folder>/Backups/YYYY-MM-DD HHMM/<name>.zip`: one `.lrcat` (plus,
