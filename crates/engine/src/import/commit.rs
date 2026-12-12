@@ -1,6 +1,6 @@
 use super::defaults::apply_import_defaults;
 use super::files::copy_into;
-use super::job::{Prepared, PreparedItem, ReadyFile};
+use super::job::{Prepared, PreparedItem, ReadyFile, trashed_file_is_gone};
 use super::types::{BackupCopy, Duplicate, FileFacts, ImportOptions, ImportReport, Kept, Moved, OnDeleted};
 use super::{HashMap, Op, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
@@ -32,6 +32,8 @@ pub(super) struct Transfer {
     pub(super) dng: bool,
     /// [`ImportOptions::backup`]: (the destination root `dir` is inside, the backup folder).
     pub(super) backup: Option<(PathBuf, PathBuf)>,
+    /// A Recently Deleted photo whose missing file this copy replaces (see [`ReadyFile::restores`]).
+    pub(super) restore: Option<PhotoId>,
 }
 
 pub(super) enum How {
@@ -142,8 +144,9 @@ pub(super) fn run_transfers(
 
 /// Copy or move one planned file (and Copy as DNG); its item.
 fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> PreparedItem {
-    let Transfer { path, mut info, sidecar, dir, how, dng, backup } = t;
+    let Transfer { path, mut info, sidecar, dir, how, dng, backup, restore } = t;
     let mut placed = None;
+    let mut copied = false;
     let mut converted = false;
     let mut stored = match how {
         How::Place { name, owns_stem } => match crate::import_move::place(Path::new(&path), &dir, &name, owns_stem) {
@@ -155,7 +158,10 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
             Err(e) => return PreparedItem::Failed(path, e),
         },
         How::Copy { name } => match copy_into(&dir, &path, name.as_deref(), info.content_hash.as_deref()) {
-            Ok(p) => p,
+            Ok(p) => {
+                copied = true;
+                p
+            }
             Err(e) => return PreparedItem::Failed(path, e),
         },
     };
@@ -177,9 +183,14 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
             Err(e) => log::warn!("import {path}: copy as DNG: {e}"),
         }
     }
-    let backup =
-        backup.map(|(root, to)| back_up(&path, &stored, placed.as_ref(), &root, &to, if converted { None } else { info.content_hash.as_deref() }));
-    PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup }))
+    let (backup, created_backups) = match backup {
+        Some((root, to)) => {
+            let (backup, created) = back_up(&path, &stored, placed.as_ref(), &root, &to, if converted { None } else { info.content_hash.as_deref() });
+            (Some(backup), created)
+        }
+        None => (None, Vec::new()),
+    };
+    PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, copied, backup, created_backups, restores: restore }))
 }
 
 /// The backup copy of a file an import put at `stored` inside `root` — with a Move's sidecars beside
@@ -195,7 +206,7 @@ fn back_up(
     root: &Path,
     to: &Path,
     probe_hash: Option<&str>,
-) -> Result<String, String> {
+) -> (Result<String, String>, Vec<String>) {
     let expect = probe_hash.and_then(lightcraft_preview::Hash128::parse);
     let same = |a: &Path, b: &Path| crate::import_move::compare_key(a) == crate::import_move::compare_key(b);
     let is_source = |p: &Path| {
@@ -204,27 +215,27 @@ fn back_up(
             || placed.is_some_and(|pl| pl.sidecars.iter().any(|sc| same(p, &sc.src) || same(p, &sc.dst)))
     };
     let refuse = |p: &Path| format!("the backup's place {} is the file being imported or its copy: no backup copy was made", p.display());
-    let copy = crate::import_move::backup_copy(Path::new(stored), root, to, expect)?;
-    if is_source(&copy) {
-        return Err(refuse(&copy));
-    }
-    for sc in placed.map(|p| p.sidecars.as_slice()).unwrap_or_default() {
-        let c = crate::import_move::backup_copy(&sc.dst, root, to, None)?;
-        if is_source(&c) {
-            return Err(refuse(&c));
+    let mut created = Vec::new();
+    let result = (|| {
+        let copy = crate::import_move::backup_copy(Path::new(stored), root, to, expect)?;
+        if copy.created {
+            created.push(copy.path.to_string_lossy().to_string());
         }
-    }
-    Ok(copy.to_string_lossy().to_string())
-}
-
-/// A trashed photo's file is not where the library had it (never on the web, where paths are
-/// storage keys, not files).
-fn trashed_file_is_gone(cat: &lightcraft_catalog::Catalog, id: PhotoId) -> bool {
-    !cfg!(target_arch = "wasm32")
-        && match cat.photo(id).map(|p| &p.source) {
-            Some(Source::File { path }) => !Path::new(path).exists(),
-            _ => false,
+        if is_source(&copy.path) {
+            return Err(refuse(&copy.path));
         }
+        for sc in placed.map(|p| p.sidecars.as_slice()).unwrap_or_default() {
+            let c = crate::import_move::backup_copy(&sc.dst, root, to, None)?;
+            if c.created {
+                created.push(c.path.to_string_lossy().to_string());
+            }
+            if is_source(&c.path) {
+                return Err(refuse(&c.path));
+            }
+        }
+        Ok(copy.path.to_string_lossy().to_string())
+    })();
+    (result, created)
 }
 
 /// What a new record takes from its file, as a file import gives it: the file's metadata and
@@ -265,6 +276,7 @@ impl Session {
 /// a Move's sources are removed once it is saved). On a failed commit a Move's placed files are
 /// taken back.
 pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepared: Prepared) -> crate::Result<ImportReport> {
+    let claim_owner = prepared.owner();
     let now = now.to_string();
     let mut report = ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, ..Default::default() };
     let mut default_denoiser = None;
@@ -364,7 +376,31 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
             PreparedItem::Failed(path, e) => report.failed.push((path, e)),
             PreparedItem::Kept(k) => report.kept.push(k),
             PreparedItem::Ready(r) => {
-                let ReadyFile { path, stored, info, sidecar, placed: pl, backup } = *r;
+                let ReadyFile { path, stored, info, sidecar, placed: pl, backup, restores, .. } = *r;
+                // This copy was made only to give a Recently Deleted photo with a missing file a
+                // durable library file (an Immich download's staging copy is removed after the
+                // commit). Restore the record onto it instead of creating a new photo.
+                if let Some(id) = restores {
+                    match s.catalog.photo(id) {
+                        Some(p) if p.deleted => {
+                            // Later duplicates of this batch must not relink the record again
+                            // (the download's staging path is not durable).
+                            if restored.insert(id) {
+                                ops.push(Op::SetDeleted { id, deleted: false });
+                                ops.push(crate::cmd::missing::relink_op(id, &stored));
+                                report.restored.push(id.0);
+                            }
+                            continue;
+                        }
+                        Some(_) => {
+                            // Another import restored it first; this copy has no record to serve.
+                            report.duplicates.push(Duplicate { path, existing: Some(id.0), reason: "content", existing_deleted: false, file: None });
+                            continue;
+                        }
+                        // The trashed record was permanently deleted: import the copy as a photo.
+                        None => {}
+                    }
+                }
                 let backed_up = note_backup(&mut report, &path, &stored, backup);
                 placed.extend(pl.map(|p| (p, backed_up)));
                 let id = s.catalog.alloc_photo_id();
@@ -405,35 +441,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                         warning
                     }));
                 }
-                if let Some(mp) = opts.metadata_preset.as_ref().and_then(|n| s.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(n))) {
-                    crate::cmd::metadata::apply_to(&mut p.meta, &mp.fields);
-                }
-                for k in &opts.keywords {
-                    let k = lightcraft_catalog::keywords::clean(k);
-                    if !k.is_empty() && !p.meta.keywords.iter().any(|x| x.eq_ignore_ascii_case(&k)) {
-                        p.meta.keywords.push(k);
-                    }
-                }
-                if let Some(preset) = &opts.preset {
-                    let d = std::sync::Arc::new(crate::presets::apply_preset_to_photo(preset, &p.develop, None, 1.0, &crate::media::source_info(&p)));
-                    let label = format!("Preset: {}", preset.name);
-                    p.develop = d.clone();
-                    p.edited = Some(now.clone());
-                    p.history.push(lightcraft_catalog::HistoryStep { label, settings: d });
-                }
-                // the batch-edit recipe goes on top of everything above (sidecar, camera default,
-                // preset): only the controls it names change, through the same specs the sliders use
-                if !opts.recipe.is_empty() {
-                    let mut d = (*p.develop).clone();
-                    for (id, v) in &opts.recipe {
-                        // (`ImportJob::new` refused any id `set` would not write, and `set` clamps to the range)
-                        lightcraft_develop::controls::set(&mut d, id, *v);
-                    }
-                    let d = std::sync::Arc::new(d);
-                    p.develop = d.clone();
-                    p.edited = Some(now.clone());
-                    p.history.push(lightcraft_catalog::HistoryStep { label: "Import adjustments".into(), settings: d });
-                }
+                apply_import_choices(s, opts, &now, &mut p);
                 report.imported.push(id.0);
                 s.pin_import_denoisers(&mut p, &mut default_denoiser);
                 p.local = opts.local;
@@ -458,14 +466,52 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     if !ops.is_empty()
         && let Err(e) = s.commit(&format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }), Op::Batch { ops })
     {
-        // nothing was catalogued: take the moves back (their sources were never touched)
-        placed.iter().for_each(|(p, _)| crate::import_move::rollback(p));
+        // nothing was catalogued: take the moves back (their sources were never touched), except
+        // a destination another live prepared import has claimed
+        let catalog = super::job::CatalogPathSet::new(s);
+        for (p, _) in &placed {
+            super::job::rollback_failed_commit(s, &catalog, p, claim_owner);
+        }
         return Err(e);
     }
     if !placed.is_empty() {
         finish_moves(s, placed, log0, &mut report);
     }
     Ok(report)
+}
+
+/// The choices an import applies to each new photo, in order: the metadata preset, keywords, the
+/// develop preset, then the batch-edit recipe on top of everything above (sidecar, camera default,
+/// preset).
+fn apply_import_choices(s: &Session, opts: &ImportOptions, now: &str, p: &mut Photo) {
+    if let Some(mp) = opts.metadata_preset.as_ref().and_then(|n| s.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(n))) {
+        crate::cmd::metadata::apply_to(&mut p.meta, &mp.fields);
+    }
+    for k in &opts.keywords {
+        let k = lightcraft_catalog::keywords::clean(k);
+        if !k.is_empty() && !p.meta.keywords.iter().any(|x| x.eq_ignore_ascii_case(&k)) {
+            p.meta.keywords.push(k);
+        }
+    }
+    if let Some(preset) = &opts.preset {
+        let d = std::sync::Arc::new(crate::presets::apply_preset_to_photo(preset, &p.develop, None, 1.0, &crate::media::source_info(p)));
+        let label = format!("Preset: {}", preset.name);
+        p.develop = d.clone();
+        p.edited = Some(now.to_string());
+        p.history.push(lightcraft_catalog::HistoryStep { label, settings: d });
+    }
+    // only the controls the recipe names change, through the same specs the sliders use
+    if !opts.recipe.is_empty() {
+        let mut d = (*p.develop).clone();
+        for (id, v) in &opts.recipe {
+            // (`ImportJob::new` refused any id `set` would not write, and `set` clamps to the range)
+            lightcraft_develop::controls::set(&mut d, id, *v);
+        }
+        let d = std::sync::Arc::new(d);
+        p.develop = d.clone();
+        p.edited = Some(now.to_string());
+        p.history.push(lightcraft_catalog::HistoryStep { label: "Import adjustments".into(), settings: d });
+    }
 }
 
 /// A file's backup outcome into the report; the outcome again, for a Move to check before it removes

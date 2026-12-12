@@ -15,6 +15,25 @@ pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
     ..craft_update::suite::LIGHTCRAFT
 };
 
+/// An invisible suffix Auto Import puts on its undo labels between batches, so its finish can
+/// tell its own commits from other callers' commits made in the same window.
+const AUTO_IMPORT_UNDO_TAG: &str = "\u{200b}lightcraft-auto-import:";
+
+pub(crate) fn auto_import_undo_tag(group: u64) -> String {
+    format!("{AUTO_IMPORT_UNDO_TAG}{group}\u{200b}")
+}
+
+/// The label without Auto Import's in-progress tag (for the Undo menu while an import runs).
+pub(crate) fn undo_label_text(label: &str) -> &str {
+    label.find(AUTO_IMPORT_UNDO_TAG).map_or(label, |at| &label[..at])
+}
+
+pub(crate) fn strip_auto_import_undo_tag(label: &mut String) {
+    if let Some(at) = label.find(AUTO_IMPORT_UNDO_TAG) {
+        label.truncate(at);
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
 pub mod brush_live;
@@ -33,6 +52,8 @@ mod frame_rate;
 pub mod headless;
 pub mod i18n;
 pub mod icons;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod immich;
 pub mod lens_db;
 pub mod lightroom_import;
 pub mod links;
@@ -65,6 +86,7 @@ mod test_budget;
 mod tests;
 #[cfg(test)]
 use tests::panels as tests_panels;
+#[cfg(test)]
 #[cfg(test)]
 use tests::{fixtures as tests_fixtures, render_fixtures as tests_render_fixtures};
 
@@ -187,6 +209,9 @@ pub struct LightcraftApp {
     smart_rules_refocus: dialogs::rules_editor::rules_reorder::Refocus,
     /// Quit Anyway was chosen: the window may close with unsaved changes.
     pub quit_confirmed: bool,
+    /// This quit sequence already had its running-tasks warning accepted: an unsaved-data retry
+    /// must not ask about the same tasks again.
+    pub quit_tasks_confirmed: bool,
     control_rx: Option<Receiver<ControlRequest>>,
     /// Agents in the open window through the ArtCraft Launcher's switch ([`agents`]).
     #[cfg(not(target_arch = "wasm32"))]
@@ -376,6 +401,13 @@ pub struct LightcraftApp {
     pub sync_owns_changes: bool,
     /// A Synchronize Folder at work in the background.
     pub sync_run: Option<sync::SyncRun>,
+    /// In-flight Immich thumbnail requests across the app. Successive dialogs share it, so closing
+    /// and reopening cannot multiply the budget while the old workers are still exiting.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) immich_thumb_busy: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The Immich import dialog's workers (native only; the dialog state travels with `ui.dialog`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub immich_task: Option<immich::ImmichTask>,
     /// A Lightroom catalog inspect/import in progress.
     pub lightroom: Option<lightroom_import::LightroomTask>,
     /// Last terminal Lightroom result, exposed by the command's status/wait response.
@@ -449,7 +481,7 @@ pub struct LightcraftApp {
 }
 
 /// How long a screenshot waits for in-flight renders before it is captured anyway (and the
-/// headless fallback's settle budget).
+/// headless fallback's settle budge
 const SCREENSHOT_SETTLE_MS: f64 = 3000.0;
 /// How long a windowed screenshot waits for the compositor before falling back to headless.
 const SCREENSHOT_FALLBACK_MS: f64 = 2000.0;

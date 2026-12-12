@@ -21,11 +21,12 @@ pub use confirm::confirm_dialog;
 pub use cull::{MAX_BURST_GAP, clamp_cull_burst, cull_params, fmt_gap, parse_gap};
 use export::group_checklist;
 pub(crate) use export::preset_lzw_note;
+pub(crate) use frame::field;
 pub(crate) use frame::field_escape_closes;
 pub use frame::{ConfirmStyle, confirm_style, list_height, prompt};
 use frame::{
-    DIALOG_CHROME_GUESS, DIALOG_MIN_BODY, DIALOG_SCREEN_MARGIN, clicked_backdrop, dialog_field, escaped_field, field, fit_lists, just_opened,
-    only_shows, return_confirms,
+    DIALOG_CHROME_GUESS, DIALOG_MIN_BODY, DIALOG_SCREEN_MARGIN, clicked_backdrop, dialog_field, escaped_field, fit_lists, just_opened, only_shows,
+    return_confirms,
 };
 use rename::{person_rename_plan, rename_body, rename_keyword_body, rename_person_body};
 pub(crate) use sam_model::show_model_folder;
@@ -259,6 +260,8 @@ pub(crate) fn prepare(app: &LightcraftApp, ui: &mut egui::Ui) {
 fn dialog_width(dlg: &Dialog) -> f32 {
     match dlg {
         Dialog::Import { .. } => crate::import::DIALOG_SIZE[0],
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::Immich { .. } => 780.0,
         Dialog::SmartRules { .. } => 680.0,
         Dialog::AllMetadata { .. } => 620.0,
         Dialog::Print => 1100.0,
@@ -435,7 +438,7 @@ impl Footer {
         let primary = !informational && confirm_style(dlg) == ConfirmStyle::Primary;
         let mut footer = Footer { buttons: Vec::new(), ok: None, informational, primary };
         if !informational {
-            let label = crate::i18n::tr(cancel_label(dlg, &sam)).to_string();
+            let label = crate::i18n::tr(cancel_label(app, dlg, &sam)).to_string();
             footer.buttons.push(FooterSpec { label, name: "button:dialogCancel".into(), enabled: true, primary: false });
         }
         let ok = ok_label(app, dlg, informational, &sam);
@@ -721,6 +724,14 @@ struct Closing<'a> {
     picked: Option<usize>,
 }
 
+/// Stop the Immich dialog's own active import without closing it: no new transfers start, and
+/// the downloads that already finished still join the library. `false` when the dialog does not
+/// own an active import (an automation run is not its to stop).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn cancel_immich_import(app: &mut LightcraftApp) -> bool {
+    crate::immich::cancel_owned_import(app)
+}
+
 /// Applies a pass's input to the open dialog — a backdrop click, Esc, Return or the footer — and
 /// leaves `app.ui.dialog` as it ends: closed, or the draft the body wrote. A dialog opened from
 /// inside this one keeps its place.
@@ -770,6 +781,13 @@ fn settle_dialog(app: &mut LightcraftApp, ctx: &egui::Context, mut dlg: Dialog, 
     if confirm {
         close |= confirmed(app, ctx, &mut dlg);
     }
+    // The Immich footer's Cancel (like Esc or the backdrop) must not throw away downloads that
+    // are still joining the library: stop the run and keep the dialog until it finishes.
+    #[cfg(not(target_arch = "wasm32"))]
+    if close && matches!(dlg, Dialog::Immich { .. }) && cancel_immich_import(app) {
+        close = false;
+        ctx.request_repaint();
+    }
     // a dialog opened from inside this one (a button in Settings that shows a licence) takes its place
     if app.ui.dialog.as_ref().is_some_and(|now| *now != *at_start) {
         return;
@@ -781,6 +799,11 @@ fn settle_dialog(app: &mut LightcraftApp, ctx: &egui::Context, mut dlg: Dialog, 
     if close && import {
         app.renderer.forget_imports();
         app.review_listed = None;
+    }
+    // closing the Immich dialog stops a running import first (completed batches stay imported)
+    #[cfg(not(target_arch = "wasm32"))]
+    if close && matches!(dlg, Dialog::Immich { .. }) {
+        crate::immich::close(app);
     }
     app.ui.dialog = if close { None } else { Some(dlg) };
 }
@@ -839,6 +862,8 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::RenameAlbum { .. } => "Rename Album",
         Dialog::Rename { .. } => "Rename Photos",
         Dialog::Import { .. } => "Import Photos",
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::Immich { .. } => "Import from Photo Server",
         Dialog::LightroomResult { .. } => "Lightroom Catalog Import",
         Dialog::LabelNames { .. } => "Edit Color Label Names",
         Dialog::CaptureTime { .. } => "Edit Capture Time",
@@ -924,11 +949,14 @@ impl SamState {
 }
 
 /// The label of a dialog's cancel button.
-fn cancel_label(dlg: &Dialog, sam: &SamState) -> &'static str {
+fn cancel_label(app: &LightcraftApp, dlg: &Dialog, sam: &SamState) -> &'static str {
     match dlg {
         Dialog::SamModel { .. } if sam.running || sam.installed || sam.by_hand => "Close",
         Dialog::SamModel { .. } | Dialog::LensDatabase { .. } => "Not Now",
         Dialog::LightroomResult { .. } => "Close",
+        // the Immich dialog's left button closes it once its import has run its course
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::Immich { .. } if app.immich_task.as_ref().is_some_and(|t| t.import_done) => "Close",
         _ => "Cancel",
     }
 }
@@ -939,6 +967,9 @@ fn ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool, sam: &SamSta
         Dialog::Import { opts } => import_ok_label(opts),
         Dialog::Export { .. } => photos_ok_label("Export", app.session.selection.ids.len().max(1)),
         Dialog::SamModel { .. } => sam_ok_label(dlg, sam).to_string(),
+        // the Immich dialog carries its own Import button (its grid selection is its input)
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::Immich { .. } => String::new(),
         _ => fixed_ok_label(app, dlg, informational).to_string(),
     }
 }
@@ -969,6 +1000,9 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
     match dlg {
         // worded with a count or by the SAM state: `ok_label` builds them
         Dialog::Import { .. } | Dialog::Export { .. } | Dialog::SamModel { .. } => "",
+        // the Immich dialog's confirm label is its own Import button (`ok_label` says "")
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::Immich { .. } => "",
         Dialog::LightroomResult { first: Some(_), .. } => "Show in Library",
         Dialog::ContactSheet { .. } => "Choose PDF…",
         Dialog::SlideshowExport { .. } => "Export…",
@@ -1096,6 +1130,9 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
         {
             app.toast(ctx, e)
         }
+        // the Immich dialog stays open too — the reason goes to its own error line as well
+        #[cfg(not(target_arch = "wasm32"))]
+        Err(e) if matches!(dlg, Dialog::Immich { .. }) => app.toast(ctx, e),
         // the SAM 3 dialog stays open to show the download (or why it can't start)
         Err(e) if matches!(dlg, Dialog::SamModel { .. }) => {
             if let Dialog::SamModel { error, .. } = dlg {
@@ -1166,9 +1203,12 @@ fn prompt_verb(command: &str) -> &'static str {
 }
 
 /// Whether a dialog stays open after its action succeeded (the SAM 3 dialog while the model
-/// downloads).
+/// downloads; the Immich dialog, which becomes a progress window).
 pub fn keeps_open(app: &LightcraftApp, dlg: &Dialog) -> bool {
-    matches!(dlg, Dialog::SamModel { .. }) && !app.session.segmenter.installed()
+    let keep = matches!(dlg, Dialog::SamModel { .. }) && !app.session.segmenter.installed();
+    #[cfg(not(target_arch = "wasm32"))]
+    let keep = keep || matches!(dlg, Dialog::Immich { .. });
+    keep
 }
 
 /// The body of the AutoStack dialog.
@@ -2313,6 +2353,8 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
         Dialog::Merge { opts } => crate::merge::body(app, ui, opts),
         Dialog::MergeResult { summary, omitted } => crate::merge::result_body(ui, summary, omitted),
         Dialog::Import { opts } => crate::import::body(app, ui, opts),
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::Immich { opts } => crate::immich::body(app, ui, opts),
         // (Settings is never taller than `body_max`, so the scroll area round it never
         // scrolls: its tab bar stays put and its pages scroll by themselves)
         Dialog::Settings { tab } => crate::panels::settings::window(app, ui, tab, body_max),

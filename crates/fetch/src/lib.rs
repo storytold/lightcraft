@@ -568,7 +568,7 @@ fn http_fail(e: HttpError) -> Fail {
     match e {
         HttpError::Cancelled => Fail::Cancelled,
         HttpError::Stalled | HttpError::TooSlow | HttpError::Io(_) | HttpError::Protocol(_) => Fail::Retry(e.to_string()),
-        HttpError::BadUrl(_) | HttpError::Connect(_) | HttpError::Tls(_) => Fail::NextMirror(e.to_string()),
+        HttpError::BadUrl(_) | HttpError::Connect(_) | HttpError::TlsCertificate(_) | HttpError::Tls(_) => Fail::NextMirror(e.to_string()),
     }
 }
 

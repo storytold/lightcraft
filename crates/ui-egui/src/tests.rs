@@ -56,6 +56,8 @@ mod grid_drag;
 mod guided_guides;
 mod histogram_drag;
 mod histogram_menu;
+#[cfg(not(target_arch = "wasm32"))]
+mod immich;
 mod import_recipe;
 mod import_scan_note;
 mod import_thumbnails;

@@ -61,7 +61,7 @@ pub(super) fn show_root(app: &mut LightcraftApp, root: &mut egui::Ui, blocked: b
             // at the dialog's right edge, as every other dialog's.
             let buttons = [
                 super::FooterSpec {
-                    label: crate::i18n::tr(super::cancel_label(&footer_dialog, &sam)).to_owned(),
+                    label: crate::i18n::tr(super::cancel_label(app, &footer_dialog, &sam)).to_owned(),
                     name: "button:dialogCancel".into(),
                     enabled: true,
                     primary: false,

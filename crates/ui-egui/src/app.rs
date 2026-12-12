@@ -93,6 +93,7 @@ impl LightcraftApp {
             notice_input: Default::default(),
             smart_rules_refocus: Default::default(),
             quit_confirmed: false,
+            quit_tasks_confirmed: false,
             control_rx: None,
             #[cfg(not(target_arch = "wasm32"))]
             agents: Default::default(),
@@ -179,6 +180,10 @@ impl LightcraftApp {
             sync: None,
             sync_owns_changes: false,
             sync_run: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            immich_thumb_busy: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(not(target_arch = "wasm32"))]
+            immich_task: None,
             lightroom: None,
             lightroom_last: None,
             lightroom_queue: None,

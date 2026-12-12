@@ -5883,6 +5883,7 @@ dependencies = [
  "lightcraft-geocode",
  "lightcraft-geom",
  "lightcraft-gpu",
+ "lightcraft-immich",
  "lightcraft-lensdb",
  "lightcraft-merge",
  "lightcraft-meta",
@@ -5927,10 +5928,13 @@ version = "0.22.0"
 dependencies = [
  "craft-http-url",
  "log",
+ "p256",
+ "rand_core 0.6.4",
  "rustls",
  "rustls-rustcrypto",
  "sha2",
  "webpki-roots",
+ "x509-cert",
 ]
 
 [[package]]
@@ -5977,6 +5981,17 @@ dependencies = [
  "log",
  "pollster 1.0.1",
  "wgpu",
+]
+
+[[package]]
+name = "lightcraft-immich"
+version = "0.22.0"
+dependencies = [
+ "lightcraft-fetch",
+ "lightcraft-testkit",
+ "log",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -6179,6 +6194,7 @@ dependencies = [
  "lightcraft-faces",
  "lightcraft-geom",
  "lightcraft-gpu",
+ "lightcraft-immich",
  "lightcraft-merge",
  "lightcraft-meta",
  "lightcraft-pipeline",

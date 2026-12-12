@@ -1,5 +1,5 @@
 //! The Settings dialog (⌘,): General, Import, Performance (incl. where AI masks run), Display,
-//! Interface, Slideshow, Map, Faces, AI Denoise, AI Defringe, AI Agents.
+//! Interface, Integrations, Slideshow, Map, Faces, AI Denoise, AI Defringe, AI Agents.
 //!
 //! Changes apply immediately (no OK/Cancel). Where they are stored:
 //! - **app settings** ([`crate::state::AppSettings`]: startup view, delete confirmation, GPU,
@@ -59,6 +59,7 @@ pub const TABS: &[(&str, &str)] = &[
     ("performance", "Performance"),
     ("display", "Display"),
     ("interface", "Interface"),
+    ("integrations", "Integrations"),
     ("slideshow", "Slideshow"),
     ("map", "Map"),
     ("faces", "Faces"),
@@ -80,6 +81,13 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &str) {
         "performance" => performance_tab(app, ui, &t),
         "display" => display_tab(app, ui, &t),
         "interface" => interface_tab(app, ui, &t),
+        "integrations" => {
+            // the Immich client and its workers are native-only; the web build says so
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::immich::settings_tab(app, ui, &t);
+            #[cfg(target_arch = "wasm32")]
+            ui.label(crate::i18n::tr("Immich import is available in the desktop app."));
+        }
         "slideshow" => slideshow_tab(app, ui, &t, true),
         "map" => map_tab(app, ui, &t),
         "faces" => crate::panels::faces::settings_tab(app, ui, &t),

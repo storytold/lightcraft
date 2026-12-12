@@ -556,6 +556,29 @@ fn recursive_import_with_duplicates() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_native_library_without_disk_storage_rejects_copy_and_move() {
+    let mut s = Session::new();
+    s.open_library_in(
+        crate::library::LibraryStores {
+            dir: "memory-library".into(),
+            catalog: Box::new(lightcraft_catalog::MemStore::new()),
+            files: Box::new(lightcraft_catalog::MemStore::new()),
+            on_disk: false,
+        },
+        false,
+    )
+    .unwrap();
+    for mode in [crate::import::ImportMode::Copy, crate::import::ImportMode::Move] {
+        let e = crate::import::ImportJob::new(&mut s, crate::import::ImportOptions { mode, ..Default::default() })
+            .err()
+            .expect("a native library without Originals/ storage must not silently add")
+            .to_string();
+        assert!(e.contains("disk") && e.contains("storage"), "{mode:?}: {e}");
+    }
+}
+
 #[test]
 fn copy_into_library_and_persist() {
     let src = temp_dir("copysrc");

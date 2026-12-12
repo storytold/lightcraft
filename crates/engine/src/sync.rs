@@ -736,7 +736,7 @@ pub struct SyncCommit {
 /// A piece of work done, for [`SyncCommit::apply`].
 pub enum SyncStep {
     /// A batch of new files, readied for the catalog.
-    Import(crate::import::Prepared),
+    Import(Box<crate::import::Prepared>),
     /// Moved photos whose file is still at its new place (photo, new path).
     Relink(Vec<(PhotoId, String)>),
     /// Missing photos whose file is still gone.
@@ -815,7 +815,7 @@ impl SyncWork {
                 let prepared = job.prepare_files(chunk.to_vec(), cancel);
                 step(chunk.len());
                 // (the files are added in place: a batch nobody takes leaves nothing behind on disk)
-                if !send(SyncStep::Import(prepared)) {
+                if !send(SyncStep::Import(Box::new(prepared))) {
                     return;
                 }
             }
@@ -888,7 +888,7 @@ impl SyncCommit {
     fn apply_step(&mut self, s: &mut Session, step: SyncStep) {
         let report = &mut self.report;
         match step {
-            SyncStep::Import(prepared) => match crate::import::commit_prepared(s, &self.opts, &self.now, prepared) {
+            SyncStep::Import(prepared) => match crate::import::commit_prepared(s, &self.opts, &self.now, *prepared) {
                 Ok(r) => {
                     report.imported += r.imported.len();
                     report.failed.extend(r.failed);
