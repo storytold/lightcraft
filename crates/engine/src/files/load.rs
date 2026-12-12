@@ -256,12 +256,10 @@ fn load_bytes_now(
                 let tags = lightcraft_raw::ColorData { profile: Default::default(), ..raw.color.clone() };
                 Arc::new(lightcraft_pipeline::CameraColor { tags, developed_for: xy })
             });
-        let camera_tone = camera_tone_of(
-            dcp.is_some(),
-            camera_look.as_ref().map(|p| p.tone),
-            raw.color.profile.tone_curve.as_ref().and_then(dng_tone_curve),
-            kept_tone,
-        );
+        let profile_curve = raw.color.profile.tone_curve.as_ref().and_then(dng_tone_curve);
+        // an imported profile's own curve is applied per channel, as Adobe applies it (issue #5147)
+        let camera_tone_rgb = dcp.is_some() && profile_curve.is_some();
+        let camera_tone = camera_tone_of(dcp.is_some(), camera_look.as_ref().map(|p| p.tone), profile_curve, kept_tone);
         // Apple ProRAW's own profile curve renders in Lightroom's chain from process V17, whose
         // Contrast adapts to the image as decoded (at its own exposure, before any edit)
         let proraw =
@@ -280,6 +278,7 @@ fn load_bytes_now(
                 legacy_relative_wb: scale.legacy_relative,
                 camera_color,
                 camera_tone,
+                camera_tone_rgb,
                 mattes,
                 local_tone,
                 proraw,

@@ -124,6 +124,10 @@ struct SmartFacts {
     /// The semantic mattes whose bytes follow the facts, in this order.
     #[serde(default)]
     mattes: Vec<StoredMatte>,
+    /// The stored camera tone is an imported profile's curve, applied per channel
+    /// ([`lightcraft_pipeline::SourceInfo::camera_tone_rgb`]; absent in older proxies: on luminance).
+    #[serde(default)]
+    camera_tone_rgb: bool,
 }
 
 /// Deserialize an optional ProRAW curve leniently so a damaged or incompatible curve is ignored
@@ -255,6 +259,7 @@ pub(crate) fn encode_with_lens_key(img: &Rgb32f, info: Option<&SourceInfo>, lens
             local_tone: i.local_tone.as_deref().cloned(),
             proraw: i.proraw.as_deref().cloned(),
             mattes: matte_list,
+            camera_tone_rgb: i.camera_tone_rgb,
         };
         let facts = serde_json::to_vec(&facts).map_err(|e| e.to_string())?;
         let n = u32::try_from(facts.len()).map_err(|_| "smart preview facts too large")?;
@@ -302,6 +307,7 @@ pub fn decode(bytes: &[u8]) -> Result<(Rgb32f, Option<CameraTone>, Option<Source
         lens: f.lens,
         camera_color: f.camera_color.map(Arc::new),
         camera_tone: tone,
+        camera_tone_rgb: f.camera_tone_rgb,
         mattes: (!mattes.is_empty()).then(|| Arc::new(mattes)),
         local_tone: f.local_tone.map(Arc::new),
         proraw: f.proraw.map(Arc::new),

@@ -869,10 +869,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (pu(F_TONE_RGB) != 0u) {
         d = proraw_tone(c, base);
     } else {
-        let yl = lum2020(c);
-        let o = tone_apply(yl);
-        if (yl > 1e-9) {
-            d = c * o / yl;
+        var o = 0.0;
+        if (pu(F_TONE_PROFILE_RGB) != 0u) {
+            // `finish::profile_rgb_tone`: an imported profile's curve per channel, as Adobe applies it
+            d = mul3(PRO_TO_2020, tone_rgb_at(0u, mul3(PRO_FROM_2020, c)));
+            o = lum2020(d);
+        } else {
+            let yl = lum2020(c);
+            o = tone_apply(yl);
+            if (yl > 1e-9) {
+                d = c * o / yl;
+            }
         }
         let k = chroma_scale(o);
         if (k != 1.0) {
