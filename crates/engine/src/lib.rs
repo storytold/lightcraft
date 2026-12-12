@@ -1326,9 +1326,9 @@ impl Session {
         let moves = self.file_moves(op);
         // The step's own decisions first; a move it has none for (an older step, or one merged
         // from several renames of a photo) is decided by the library as it is now.
-        let mut shares = self.stem_shares(fs, &moves);
+        let (mut shares, displaces) = self.stem_shares(fs, &moves);
         rename::overlay_shares(&mut shares, &entry.stem_shares);
-        if let Err(mut e) = rename::move_all_shared(fs, &moves, &shares) {
+        if let Err(mut e) = rename::move_all_guarded(fs, &moves, &shares, &displaces) {
             entry.retry_sidecars.append(&mut e.pending_sidecars);
             if e.stuck.is_empty() {
                 undo_folder();
