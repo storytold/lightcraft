@@ -394,7 +394,10 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
             for k in v["backupFailed"].as_array().into_iter().flatten() {
                 log::warn!("import: no backup copy of {}: {}", k["path"].as_str().unwrap_or(""), k["reason"].as_str().unwrap_or(""));
             }
-            task.warnings.extend(v["warnings"].as_array().into_iter().flatten().filter_map(|warning| serde_json::from_value(warning.clone()).ok()));
+            let warnings: Vec<ImportWarning> =
+                v["warnings"].as_array().into_iter().flatten().filter_map(|warning| serde_json::from_value(warning.clone()).ok()).collect();
+            log_warnings(&warnings);
+            task.warnings.extend(warnings);
             for k in v["kept"].as_array().into_iter().flatten() {
                 log::warn!("import: kept {}: {}", k["path"].as_str().unwrap_or(""), k["reason"].as_str().unwrap_or(""));
             }
@@ -406,6 +409,14 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
             log::warn!("import: {e}");
             task.failed += n;
         }
+    }
+}
+
+/// Every XMP warning in the log with its photo (#3050): the toast counts photos without naming them
+/// and caps its lines and fields, so the log (Help ▸ Open Log Folder) keeps the whole list.
+fn log_warnings(warnings: &[ImportWarning]) {
+    for w in warnings {
+        log::warn!("import: XMP warning {:?} for {}: profile {:?}, mode {:?}, fields {:?}", w.code, w.path, w.profile, w.mode, w.fields);
     }
 }
 
