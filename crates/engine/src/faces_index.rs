@@ -59,6 +59,9 @@ pub(crate) struct Index {
     file_matches: bool,
     /// Records were dropped ([`Index::forget_photo`]): the cache file is written fresh at the next save.
     rewrite: bool,
+    /// The mismatched cache could not be moved aside (the directory is unwritable); saves retry the move
+    /// before writing and report the failure instead of silently dropping the records.
+    archival_blocked: bool,
     pub path: Option<PathBuf>,
 }
 
@@ -131,9 +134,93 @@ impl Index {
         self.skipped.clear();
         self.file_matches = false;
         self.rewrite = false;
+        self.archival_blocked = false;
         if let Some(p) = self.path.clone() {
+            // a cache written for another model (or another hash of this one) is moved aside, not
+            // overwritten, so switching never destroys the embeddings already made. The header is read
+            // bounded (not the whole file) and a failed rename is logged, not swallowed.
+            if let Some(old) = Self::read_cache_tag(&p).filter(|old| old.as_slice() != tag.as_bytes()) {
+                let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                // never replace an existing archive: pick the first free destination
+                let mut aside = p.with_file_name(format!("{stem}.{:016x}.bin", Self::tag_hash(&old)));
+                for n in 1u32.. {
+                    if !aside.exists() {
+                        break;
+                    }
+                    aside = p.with_file_name(format!("{stem}.{:016x}.{n}.bin", Self::tag_hash(&old)));
+                }
+                match std::fs::rename(&p, &aside) {
+                    Ok(()) => log::info!("moved aside a faces cache written for another model: {}", aside.display()),
+                    Err(e) => {
+                        // the original still holds the old model's embeddings; do not let a later
+                        // save overwrite them. Keep the path so a retry can move it once the directory
+                        // is writable again, and report the failure instead of dropping records.
+                        log::warn!("could not move aside a mismatched faces cache {}; keeping it in place: {e}", p.display());
+                        self.archival_blocked = true;
+                    }
+                }
+            }
             self.load(&p);
         }
+    }
+
+    /// Read just the cache header (bounded, not the whole file) and return its model tag.
+    fn read_cache_tag(path: &Path) -> Option<Vec<u8>> {
+        use std::io::Read;
+        let mut f = std::fs::File::open(path).ok()?;
+        let mut buf = [0u8; 512];
+        let n = f.read(&mut buf).ok()?;
+        Self::cache_tag(&buf[..n])
+    }
+
+    /// A stable hash of a model tag, used to name a cache moved aside.
+    fn tag_hash(tag: &[u8]) -> u64 {
+        let mut h = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(tag, &mut h);
+        std::hash::Hasher::finish(&h)
+    }
+
+    /// Retry moving a mismatched cache aside after a failed archival. On success the path is writable
+    /// again and the index is no longer blocked; the failure is returned otherwise so the caller keeps the
+    /// pending records.
+    fn retry_archival(&mut self) -> std::io::Result<()> {
+        let Some(p) = self.path.clone() else {
+            return Ok(());
+        };
+        let old = Self::read_cache_tag(&p).unwrap_or_else(|| self.tag.as_bytes().to_vec());
+        let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let mut aside = p.with_file_name(format!("{stem}.{:016x}.bin", Self::tag_hash(&old)));
+        for n in 1u32.. {
+            if !aside.exists() {
+                break;
+            }
+            aside = p.with_file_name(format!("{stem}.{:016x}.{n}.bin", Self::tag_hash(&old)));
+        }
+        match std::fs::rename(&p, &aside) {
+            Ok(()) => {
+                self.archival_blocked = false;
+                Ok(())
+            }
+            // the cache is gone, so there is nothing to archive: let the fresh write proceed
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.archival_blocked = false;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The model tag a cache file was written for, or `None` when it is not a cache of this format.
+    fn cache_tag(bytes: &[u8]) -> Option<Vec<u8>> {
+        let rest = bytes.strip_prefix(MAGIC)?;
+        let (v, rest) = rest.split_first()?;
+        if *v != VERSION {
+            return None;
+        }
+        let (l, rest) = rest.split_at_checked(2)?;
+        let taglen = usize::from(u16::from_le_bytes([l[0], l[1]]));
+        let (tag, _) = rest.split_at_checked(taglen)?;
+        Some(tag.to_vec())
     }
 
     fn load(&mut self, path: &Path) {
@@ -197,6 +284,11 @@ impl Index {
     /// records were dropped) the whole index is written fresh (atomically). A failure is returned, the records stay
     /// pending.
     pub fn save(&mut self) -> std::io::Result<()> {
+        // a blocked archival is retried before writing; the failure is returned so the pending records
+        // are kept rather than dropped
+        if self.archival_blocked {
+            self.retry_archival()?;
+        }
         let Some(path) = self.path.clone() else {
             self.unsaved.clear();
             self.rewrite = false;
@@ -431,11 +523,12 @@ mod tests {
         let mut again = Index::default();
         again.reset("n@def", 4, Some(path.clone()));
         assert_eq!(again.len(), 1);
+        // capture the bytes before the switch moves the old model's file aside
+        let bytes = std::fs::read(&path).unwrap();
         let mut old = Index::default();
         old.reset("m@abc", 3, Some(path.clone()));
         assert_eq!(old.len(), 0, "the old model's records are gone");
         // a torn last record loses only that record
-        let bytes = std::fs::read(&path).unwrap();
         std::fs::write(&path, &bytes[..bytes.len() - 5]).unwrap();
         let mut torn = Index::default();
         torn.reset("n@def", 4, Some(path.clone()));
