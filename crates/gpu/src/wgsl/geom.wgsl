@@ -72,7 +72,7 @@ fn sample_affine(@builtin(global_invocation_id) g: vec3<u32>) {
 // P layout (see `geom_warp_params`): 0 bw, 1 bh, 2 w, 3 h, 4..10 output → transformed affine,
 // 10 sx, 11 sy, 12 W, 13 H, 14 persp?, 15..24 persp_inv, 24 k1, 25..28 ca, 28 lens_dist,
 // 29 warp?, 30..48 warp planes (3 × 6), 48 warp centre x, 49 y, 50 warp radius, 51 vig_stops,
-// 52 vig_power, 53 lens_vig, 54 vignette?, 55..60 vignette k, 60 vignette centre x, 61 y,
+// 52 vig_power, 53 lens_vig, 54 vignette (0 off, 1 gain, 2 attenuation), 55..60 vignette k, 60 vignette centre x, 61 y,
 // 62 vignette radius, 63 per-channel?, 64 gain?
 const WP_N: u32 = 65u;
 
@@ -155,6 +155,9 @@ fn warp_gain(s: vec2<f32>) -> f32 {
         for (var k = 0u; k < 5u; k++) {
             vg += pf(55u + k) * rp;
             rp *= r2;
+        }
+        if (pu(54u) == 2u) {
+            vg = 1.0 / max(0.05, vg); // EmbeddedVignette::MIN_ATTENUATION
         }
         g *= 1.0 + (vg - 1.0) * lv;
     }

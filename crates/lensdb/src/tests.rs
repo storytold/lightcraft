@@ -206,7 +206,7 @@ fn vignetting_interpolates_in_aperture_and_focal() {
     assert!((at(47.0, 2.8) - 0.625).abs() < 1e-9);
     // the gain undoes the falloff at the corner
     let v = l.correction(&shot(24.0)).unwrap().vignette.unwrap();
-    let g: f64 = 1.0 + v.k.iter().enumerate().map(|(i, k)| k * 1f64.powi(2 * (i as i32 + 1))).sum::<f64>();
+    let g: f64 = 1.0 + v.k.coefficients().iter().enumerate().map(|(i, k)| k * 1f64.powi(2 * (i as i32 + 1))).sum::<f64>();
     assert!((g * 0.55 - 1.0).abs() < 0.01, "{g}");
 }
 
@@ -524,7 +524,8 @@ fn hostile_numbers_give_finite_corrections_or_none() {
                                 let Some(c) = p.correction(&shot) else { continue };
                                 let planes =
                                     c.warp.iter().flat_map(|wp| wp.planes.iter().flatten().copied().chain([wp.radius, wp.center.x, wp.center.y]));
-                                let vig = c.vignette.iter().flat_map(|vg| vg.k.iter().copied().chain([vg.radius, vg.center.x, vg.center.y]));
+                                let vig =
+                                    c.vignette.iter().flat_map(|vg| vg.k.coefficients().into_iter().chain([vg.radius, vg.center.x, vg.center.y]));
                                 assert!(planes.chain(vig).all(f64::is_finite), "{v}: focal {focal} {w}x{h} {aperture:?} {crop:?}");
                             }
                         }
@@ -636,4 +637,44 @@ fn teleconverter_combo_does_not_inherit_base_profile() {
         db.find_lens(Some("Nikon"), "NIKKOR Z 400mm f/4.5 VR S Z TC-1.4x", None).is_none(),
         "teleconverter combos do not inherit the base profile",
     );
+}
+
+/// Original synthetic calibration with the steep wide-end curves seen on superzooms.
+#[test]
+fn wide_zoom_keeps_distortion_and_shading_at_both_apertures() {
+    let db = LensDb::parse(
+        r#"<lensdatabase><lens><maker>Testcam</maker><model>Wide zoom</model>
+        <cropfactor>1</cropfactor><calibration>
+        <distortion model="ptlens" focal="24" a="0.03" b="-0.12" c="0.10"/>
+        <tca model="linear" focal="24" kr="1.0003" kb="0.9997"/>
+        <vignetting model="pa" focal="24" aperture="4" k1="-0.8" k2="-0.3" k3="0.05"/>
+        <vignetting model="pa" focal="24" aperture="8" k1="-0.25" k2="-0.35" k3="-0.5"/>
+        </calibration></lens></lensdatabase>"#,
+    )
+    .unwrap();
+    let profile = db.find_lens(None, "Wide zoom", None).unwrap();
+    for aperture in [4.0, 5.6, 8.0] {
+        let shot = Shot { aperture: Some(aperture), ..shot(24.0) };
+        let lens = profile.correction(&shot).expect("both wide-end corrections were lost");
+        let vignette = lens.vignette.expect("wide-end shading");
+        for i in 0..=1024 {
+            let r = f64::from(i) / 1024.0;
+            let attenuation = profile.vignetting_attenuation(shot.focal, shot.aperture, None, r).unwrap();
+            let expected = 1.0 / attenuation.max(0.05);
+            assert!((vignette.gain_at_radius_squared(r * r) / expected - 1.0).abs() <= MAX_VIGNETTE_ERROR);
+        }
+        let warp = lens.warp.expect("wide-end distortion and lateral CA");
+        for ch in 0..3 {
+            for i in 0..=1024 {
+                let r = f64::from(i) / 1024.0;
+                let rl = r * 3.25_f64.sqrt();
+                let d = profile.distortion_ratio(shot.focal, rl);
+                let expected = r * d * profile.tca_ratio(shot.focal, ch, rl * d);
+                let [k0, k1, k2, k3, ..] = warp.planes[ch];
+                let r2 = r * r;
+                let actual = r * (k0 + r2 * (k1 + r2 * (k2 + r2 * k3)));
+                assert!((expected - actual).abs() <= MAX_WARP_ERROR);
+            }
+        }
+    }
 }

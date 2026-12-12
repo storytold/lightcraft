@@ -904,7 +904,7 @@ fn embedded_lens_perspective_edges_match() {
             center: Point::new(0.52, 0.48),
             radius: 0.6,
         }),
-        vignette: Some(EmbeddedVignette { k: [0.4, -0.1, 0.02, 0.0, 0.0], center: Point::new(0.5, 0.5), radius: 0.6 }),
+        vignette: Some(EmbeddedVignette { k: [0.4, -0.1, 0.02, 0.0, 0.0].into(), center: Point::new(0.5, 0.5), radius: 0.6 }),
         stages: Default::default(),
         source: Default::default(),
     };
@@ -916,6 +916,25 @@ fn embedded_lens_perspective_edges_match() {
     check("embedded lens + perspective", &src, &info, &s, &RenderRequest::fit(700, 700));
     s.orientation = Orientation::Rotate270;
     check("embedded lens rotated", &src, &info, &s, &RenderRequest::fit(700, 700));
+}
+
+#[test]
+fn steep_database_shading_matches_cpu_through_the_gain_cap() {
+    if !gpu() {
+        return;
+    }
+    use lightcraft_develop::{EmbeddedLens, EmbeddedVignette};
+    let src = scene(2, 600, 400);
+    let vignette = EmbeddedVignette {
+        k: lightcraft_develop::VignettePolynomial::Attenuation { attenuation: [-0.8, -0.3, 0.05] },
+        center: Point::new(0.5, 0.5),
+        radius: 0.6,
+    };
+    let info = SourceInfo { raw: true, lens: Some(EmbeddedLens { vignette: Some(vignette), ..Default::default() }), ..Default::default() };
+    let mut s = DevelopSettings::default();
+    s.optics.lens_profile = true;
+    s.light.exposure = -3.0;
+    check("wide-end shading", &src, &info, &s, &RenderRequest::fit(600, 400));
 }
 
 #[test]

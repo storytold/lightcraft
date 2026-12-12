@@ -569,9 +569,13 @@ fn warp_params(
     p.extend([f(w.center.x), f(w.center.y), f(w.radius)]);
     p.extend([f(wp.vig_stops), f(wp.vig_power), f(wp.lens_vig)]);
     let vig = wp.lens.and_then(|l| l.vignette);
-    p.push(vig.is_some() as u32);
+    p.push(match vig.map(|v| v.k) {
+        None => 0,
+        Some(lightcraft_develop::VignettePolynomial::Gain(_)) => 1,
+        Some(lightcraft_develop::VignettePolynomial::Attenuation { .. }) => 2,
+    });
     let v = vig.unwrap_or_default();
-    p.extend(v.k.map(f));
+    p.extend(v.k.coefficients().map(f));
     p.extend([f(v.center.x), f(v.center.y), f(v.radius)]);
     p.push(wp.per_channel() as u32);
     p.push(wp.has_gain() as u32);

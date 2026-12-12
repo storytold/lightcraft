@@ -61,6 +61,11 @@ pub struct Vignetting {
 }
 
 impl Vignetting {
+    pub(crate) fn lerp(self, other: Self, t: f64) -> Self {
+        let mix = |a, b| (1.0 - t) * a + t * b;
+        Self { k1: mix(self.k1, other.k1), k2: mix(self.k2, other.k2), k3: mix(self.k3, other.k3) }
+    }
+
     pub fn attenuation(&self, r: f64) -> f64 {
         let r2 = r * r;
         1.0 + r2 * (self.k1 + r2 * (self.k2 + r2 * self.k3))
@@ -116,7 +121,59 @@ pub fn fit_even4(ratio: impl Fn(f64) -> f64) -> Option<([f64; 4], f64)> {
             ([r, r * r2, r * r2 * r2, r * r2 * r2 * r2], r * ratio(r))
         })
         .collect();
-    let k = least_squares(&samples)?;
+    let mut k = least_squares(&samples)?;
+    let (mut err, monotonic) = warp_error(&pts, &ratio, &k);
+    if !monotonic {
+        return None;
+    }
+    if err > crate::MAX_WARP_ERROR {
+        // Least squares minimizes total error. One Lawson reweighting step gives the
+        // largest radial displacements more weight before testing the same error limit.
+        let weighted: Vec<_> = samples
+            .iter()
+            .map(|(basis, target)| {
+                let fit: f64 = basis.iter().zip(k).map(|(b, k)| b * k).sum();
+                let weight = ((fit - target).abs() / err).sqrt();
+                (basis.map(|b| b * weight), target * weight)
+            })
+            .collect();
+        if let Some(candidate) = least_squares(&weighted)
+            && let Some(candidate_err) = refit_error(&ratio, candidate)
+            && candidate_err < err
+        {
+            k = candidate;
+            err = candidate_err;
+        }
+    }
+    err.is_finite().then_some((k, err))
+}
+
+/// Check the reweighted fit between the radii used to obtain its coefficients.
+fn refit_error(ratio: &impl Fn(f64) -> f64, [k0, k1, k2, k3]: [f64; 4]) -> Option<f64> {
+    // The derivative of r·fit(r) is a cubic in u = r². On each interval its
+    // four Bernstein coefficients bound its entire range, including the corners.
+    let slope = |u: f64| k0 + u * (3.0 * k1 + u * (5.0 * k2 + u * 7.0 * k3));
+    let slope_prime = |u: f64| 3.0 * k1 + u * (10.0 * k2 + u * 21.0 * k3);
+    for i in 0..4 {
+        let lo = f64::from(i) / 4.0;
+        let hi = lo + 0.25;
+        let left = slope(lo);
+        let right = slope(hi);
+        let bounds = [left, left + slope_prime(lo) / 12.0, right - slope_prime(hi) / 12.0, right];
+        if !bounds.iter().all(|v| v.is_finite() && *v > 0.0) {
+            return None;
+        }
+    }
+    (0..=8 * SAMPLES).try_fold(0.0_f64, |max_err, i| {
+        let r = i as f64 / (8 * SAMPLES) as f64;
+        let u = r * r;
+        let fit = k0 + u * (k1 + u * (k2 + u * k3));
+        let err = (r * (fit - ratio(r))).abs();
+        err.is_finite().then_some(max_err.max(err))
+    })
+}
+
+fn warp_error(pts: &[f64], ratio: &impl Fn(f64) -> f64, k: &[f64; 4]) -> (f64, bool) {
     let eval = |r: f64| {
         let r2 = r * r;
         k[0] + r2 * (k[1] + r2 * (k[2] + r2 * k[3]))
@@ -124,7 +181,7 @@ pub fn fit_even4(ratio: impl Fn(f64) -> f64) -> Option<([f64; 4], f64)> {
     let err = pts.iter().map(|&r| (r * (eval(r) - ratio(r))).abs()).fold(0.0, f64::max);
     // the warp must stay monotonic (no folding): r·fit(r) increasing
     let mono = pts.windows(2).all(|w| w[1] * eval(w[1]) > w[0] * eval(w[0]));
-    (err.is_finite() && mono).then_some((k, err))
+    (err, mono)
 }
 
 /// Fit `gain(r) ≈ 1 + k0·r² + … + k4·r¹⁰` over `r ∈ [0, 1]` (the DNG `FixVignetteRadial` form).
@@ -170,6 +227,21 @@ mod tests {
         assert!((k[0] - 1.0).abs() < 1e-9 && (k[1] + 0.05).abs() < 1e-9 && (k[2] - 0.01).abs() < 1e-9);
         let (_, err) = fit_even4(|r| Distortion::PtLens { a: 0.01, b: -0.03, c: 0.0 }.ratio(r)).unwrap();
         assert!(err < 2e-4, "{err}");
+    }
+
+    // Checking only the fit samples misses folds and error peaks between them.
+    #[test]
+    fn reweighted_fit_rejects_a_fold_at_the_corner() {
+        let lens = Distortion::PtLens { a: 0.03, b: -0.2263, c: 0.10 };
+        let result = fit_even4(|r| lens.ratio(r * 3.25_f64.sqrt()));
+        assert!(result.is_none_or(|(_, err)| err > crate::MAX_WARP_ERROR));
+    }
+
+    #[test]
+    fn reweighted_fit_checks_peak_error_between_samples() {
+        let lens = Distortion::PtLens { a: 0.030561, b: -0.12, c: 0.10187 };
+        let (_, err) = fit_even4(|r| lens.ratio(r * 3.25_f64.sqrt())).unwrap();
+        assert!(err > crate::MAX_WARP_ERROR, "error crosses the acceptance limit between fit samples: {err}");
     }
 
     #[test]
