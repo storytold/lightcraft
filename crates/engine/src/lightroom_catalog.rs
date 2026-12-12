@@ -365,6 +365,16 @@ impl ImportIndex {
             .map(PhotoId)
             .filter(|id| s.catalog.photo(*id).is_some_and(|p| source_path(p).is_some_and(|path| key(path) == key(&src.path))))
     }
+
+    /// [`Self::photo`], also when the library spells the original's path another way than the catalog does, through a
+    /// link (`~/Dropbox` for `~/Library/CloudStorage/Dropbox`): both name the same file. Only the paths are resolved;
+    /// no file is opened.
+    pub(crate) fn photo_of_file(&self, s: &crate::Session, data: &CatalogImport, src: &CatalogPhoto) -> Option<PhotoId> {
+        let id = self.photos.get(&identity(data, src)).copied().map(PhotoId)?;
+        let path = source_path(s.catalog.photo(id)?)?;
+        let same = |a: &str, b: &str| matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b);
+        (key(path) == key(&src.path) || same(path, &src.path)).then_some(id)
+    }
 }
 
 pub(crate) fn load_index(path: Option<&Path>) -> crate::Result<ImportIndex> {

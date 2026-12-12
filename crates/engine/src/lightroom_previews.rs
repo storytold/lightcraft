@@ -331,7 +331,7 @@ impl Found {
         let (mut photos, mut edited) = (Vec::new(), 0);
         for src in &self.data.photos {
             let Some(stand_in) = self.stand_ins.remove(&src.source_id) else { continue };
-            let Some(p) = index.photo(s, &self.data, src).and_then(|id| s.catalog.photo(id)) else { continue };
+            let Some(p) = index.photo_of_file(s, &self.data, src).and_then(|id| s.catalog.photo(id)) else { continue };
             if !crate::lightroom_catalog::shows_catalog_look(p, src) {
                 edited += 1;
                 continue;
