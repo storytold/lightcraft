@@ -10,6 +10,41 @@ fn test_image() -> Rgba8 {
     img
 }
 
+#[test]
+fn export_subfolders_keep_literal_components_and_sanitize_expanded_values() {
+    let mut photo = crate::rename::sample_photo();
+    photo.meta.title = "Client/Proof".into();
+    let literal = ExportOptions::from_json(&json!({"subfolder": ".archive/{draft}"}));
+    assert_eq!(literal.subfolder_for(&photo, 1, None, None), ".archive/{draft}");
+
+    let mixed = ExportOptions::from_json(&json!({"subfolder": ".archive/{draft}/{TITLE}/{N:02}"}));
+    assert_eq!(mixed.subfolder_for(&photo, 7, None, None), ".archive/{draft}/Client-Proof/07");
+
+    let date = ExportOptions::from_json(&json!({"subfolder": "Exports/{date:%Y/%m}/{N:02}"}));
+    assert_eq!(date.subfolder_for(&photo, 7, None, None), "Exports/2026-01/07");
+
+    let unclosed = ExportOptions::from_json(&json!({"subfolder": ".archive{draft/{date:%Y}"}));
+    assert_eq!(unclosed.subfolder_for(&photo, 1, None, None), ".archive{draft/2026");
+}
+
+#[test]
+fn export_subfolder_literal_text_keeps_its_folder_rules_beside_tokens() {
+    let mut photo = crate::rename::sample_photo();
+    photo.meta.title = "A:B".into();
+    let o = ExportOptions::from_json(&json!({"subfolder": "Client: {album}*/{title}"}));
+    assert_eq!(o.subfolder_for(&photo, 1, Some("Vacation"), None), "Client_ Vacation*/A-B");
+}
+
+#[test]
+fn export_subfolder_creator_token_uses_the_creator_override() {
+    let mut photo = crate::rename::sample_photo();
+    photo.meta.creator = "Catalog Ann".into();
+    let plain = ExportOptions::from_json(&json!({"subfolder": "{creator}/{date:%Y}"}));
+    assert_eq!(plain.subfolder_for(&photo, 1, None, None), "Catalog Ann/2026");
+    let over = ExportOptions { rights: Some(Box::new(RightsOverride { creator: Some("Studio|X".into()), ..Default::default() })), ..plain };
+    assert_eq!(over.subfolder_for(&photo, 1, None, None), "Studio-X/2026");
+}
+
 /// Issue #1670: removing a redundant alpha channel preserves samples and metadata.
 #[test]
 fn opaque_eight_bit_exports_are_rgb() {

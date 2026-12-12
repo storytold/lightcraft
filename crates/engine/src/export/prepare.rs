@@ -192,7 +192,7 @@ fn prepare_guarded(
     let p = session.catalog.photo(id).ok_or("no such photo")?;
     let file_name = o.file_name_for(p, seq);
     let source_dir = original_folder(&p.source);
-    let subfolder = super::place::expand_subfolder(&o.subfolder, album, now);
+    let subfolder = o.subfolder_for(p, seq, album, now);
     // HDR output only for photos edited in HDR; the rest of the batch exports as usual
     let sdr_opts;
     let o = if o.hdr && !p.develop.hdr.enabled {

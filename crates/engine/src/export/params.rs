@@ -485,7 +485,10 @@ impl ExportOptions {
             naming: s("naming").map_or(d.naming, str::to_string),
             start_number: u("startNumber").map_or(d.start_number, |v| v.min(999_999) as u32),
             destination_mode: s("destinationMode").and_then(DestinationMode::parse).unwrap_or(d.destination_mode),
-            subfolder: s("subfolder").map_or(d.subfolder, clean_subfolder),
+            subfolder: s("subfolder").map_or(d.subfolder, |s| {
+                // Keep arguments like :%Y in a template until the photo's tokens are expanded.
+                if s.contains('{') { s.to_string() } else { clean_subfolder(s) }
+            }),
             conflict: s("conflict").and_then(Conflict::parse).unwrap_or(d.conflict),
             tiff_compression: match s("tiffCompression").map(str::to_ascii_lowercase).as_deref() {
                 Some("none") => TiffCompression::None,
@@ -675,14 +678,8 @@ impl ExportOptions {
     /// extension is kept for [`ExportFormat::Original`]).
     pub fn file_name_for(&self, p: &lightcraft_catalog::Photo, seq: usize) -> String {
         let base = if self.naming.trim().is_empty() { "{name}" } else { self.naming.as_str() };
-        let n = seq + self.start_number.max(1) as usize - 1;
-        // a creator override feeds `{creator}` too; blank leaves it empty
-        let overridden = self.rights.as_ref().and_then(|r| r.creator.as_deref()).map(|c| {
-            let mut q = p.clone();
-            q.meta.creator = crate::rename::replace_reserved(c.trim()).trim().to_string();
-            q
-        });
-        let name = crate::rename::expand_tokens(base, overridden.as_ref().unwrap_or(p), n, 3);
+        let n = self.sequence_number(seq);
+        let name = crate::rename::expand_tokens(base, &self.with_creator_override(p), n, 3);
         // the catalog's own file name is cleaned the same way: a name from a supplied catalog may hold separators
         let clean = |s: &str| -> String { s.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '\0') { '_' } else { c }).collect() };
         let mut name = clean(&name);
@@ -700,5 +697,77 @@ impl ExportOptions {
         } else {
             format!("{name}.{}", self.format.extension())
         }
+    }
+
+    pub(super) fn subfolder_for(&self, p: &lightcraft_catalog::Photo, seq: usize, album: Option<&str>, now: Option<chrono::NaiveDateTime>) -> String {
+        if !self.subfolder.contains('{') {
+            return clean_subfolder(&self.subfolder);
+        }
+
+        // Only slashes outside complete tokens open new folder levels.
+        let mut levels = Vec::new();
+        let (mut start, mut token_end) = (0, 0);
+        for (i, ch) in self.subfolder.char_indices() {
+            if i < token_end {
+                continue;
+            }
+            if ch == '{' {
+                if let Some((offset, '}')) = self.subfolder[i + 1..].char_indices().find(|(_, c)| matches!(c, '{' | '}')) {
+                    token_end = i + 2 + offset;
+                }
+            } else if ch == '/' {
+                levels.push(&self.subfolder[start..i]);
+                start = i + 1;
+            }
+        }
+        levels.push(&self.subfolder[start..]);
+
+        let seq = self.sequence_number(seq);
+        let photo = self.with_creator_override(p);
+        let extra = |name: &str, arg: Option<&str>, _: &str| match (name, arg) {
+            ("album" | "date" | "hour", None) => Some(super::place::expand_subfolder(&format!("{{{name}}}"), album, now)),
+            _ => None,
+        };
+        let expanded = levels
+            .into_iter()
+            .map(|level| {
+                // Literal text stays as typed; only a recognized token's value is made safe.
+                let mut out = String::new();
+                let mut rest = level;
+                while let Some(i) = rest.find('{') {
+                    let Some(j) = rest[i..].find('}') else { break };
+                    out.push_str(&rest[..i]);
+                    let token = &rest[i..=i + j];
+                    let value = crate::rename::expand_tokens_with(token, &photo, seq, 1, &extra);
+                    if value == token {
+                        out.push_str(token);
+                    } else {
+                        out.push_str(&crate::rename::replace_reserved(&value));
+                    }
+                    rest = &rest[i + j + 1..];
+                }
+                out.push_str(rest);
+                out
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        clean_subfolder(&expanded)
+    }
+
+    /// `p`, or a copy whose creator is the export's creator override (which `{creator}` expands to).
+    fn with_creator_override<'a>(&self, p: &'a lightcraft_catalog::Photo) -> std::borrow::Cow<'a, lightcraft_catalog::Photo> {
+        // a creator override feeds `{creator}` too; blank leaves it empty
+        match self.rights.as_ref().and_then(|r| r.creator.as_deref()) {
+            Some(c) => {
+                let mut q = p.clone();
+                q.meta.creator = crate::rename::replace_reserved(c.trim()).trim().to_string();
+                std::borrow::Cow::Owned(q)
+            }
+            None => std::borrow::Cow::Borrowed(p),
+        }
+    }
+
+    fn sequence_number(&self, seq: usize) -> usize {
+        seq + self.start_number.max(1) as usize - 1
     }
 }
