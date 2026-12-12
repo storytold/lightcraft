@@ -591,16 +591,15 @@ fn prefetch_neighbours(app: &mut LightcraftApp, id: PhotoId, main_area: Rect, pp
     if ahead == 0 {
         return;
     }
-    let (_, ids) = app.session.visible_shared();
-    let Some(i) = ids.iter().position(|p| *p == id) else { return };
-    let mut targets = app.look_ahead.targets_n(&ids, i, ahead, BEHIND);
+    let (visible_gen, ids) = app.session.visible_shared();
+    let Some(i) = app.look_ahead.position(&ids, visible_gen, id) else { return };
+    let mut targets = app.look_ahead.targets_at(&ids, i, ahead, BEHIND);
     if prep.scope(mode) == lightcraft_engine::prep::Scope::Marked {
-        targets.retain(|t| lightcraft_engine::prep::marked(&app.session, *t));
+        targets.retain(|(_, t)| lightcraft_engine::prep::marked(&app.session, *t));
     }
     // a few at a time, nearest first (the pool keeps workers free for the photo the user goes to)
     let mut room = PREFETCH_AT_ONCE.saturating_sub(app.renderer.prefetches_pending());
-    let todo: Vec<(usize, PhotoId)> = targets.into_iter().filter_map(|nid| ids.iter().position(|p| *p == nid).map(|at| (at, nid))).collect();
-    for (at, nid) in todo {
+    for (at, nid) in targets {
         if room == 0 {
             break;
         }
@@ -1528,7 +1527,7 @@ fn general_cursor(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Response, img
         return;
     }
     let cursor = match app.ui.tool.as_str() {
-        "wbPicker" | "colorRange" | "pointColor" => egui::CursorIcon::Crosshair,
+        "wbPicker" | "mixerPicker" | "colorRange" | "pointColor" => egui::CursorIcon::Crosshair,
         tool if tool.starts_with("tat:") => egui::CursorIcon::ResizeVertical,
         _ if img.width() > canvas.width() + 1.0 || img.height() > canvas.height() + 1.0 => {
             if resp.dragged() {
@@ -1564,6 +1563,55 @@ fn general_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::
             let n = map.photo_point(q);
             let _ = app.run("develop.wbPick", json!({"x": n.x, "y": n.y}));
             app.ui.tool.clear();
+        }
+        return;
+    }
+    if app.ui.tool == "mixerPicker" {
+        if resp.clicked()
+            && let Some(q) = resp.interact_pointer_pos()
+        {
+            // the pick samples the photo's own pixels, so the point clicked goes back through lens
+            // and perspective correction to the pixel shown under the pointer
+            let n = map.photo_point(q);
+            // a spot the maths refuses (too dark, too saturated) says why; a mixer scaled down to
+            // fit the sliders left the photo darker, and says by how much (Exposure is the
+            // photographer's: the picker never changes it)
+            let mut pick_again = false;
+            match app.run_typed("develop.mixerNeutralPick", json!({"x": n.x, "y": n.y})) {
+                Ok(r) => {
+                    let darker = r["darker"].as_f64().unwrap_or(0.0);
+                    if darker >= 0.05 {
+                        app.toast(
+                            ui.ctx(),
+                            crate::i18n::tr_format!("Darker by {ev:.1} EV to fit the mix in range: raise Exposure if needed", ev = darker),
+                        );
+                    }
+                }
+                Err(e) => {
+                    // the maths' refusals (bad parameters) show the picker's advice — a mixer no
+                    // spot can fix its own, spot-dependent one the plain advice; anything else (a
+                    // source that could not be loaded) says its own message
+                    if e.kind == lightcraft_engine::ErrorKind::BadParams {
+                        if e.message.contains(lightcraft_engine::pipeline::colorops::MIXER_IMPOSSIBLE_ERROR) {
+                            app.toast_error(
+                                ui.ctx(),
+                                crate::i18n::tr(
+                                    "The Channel Mixer's current mix can't be made neutral at any spot: change or reset the mixer, then pick again",
+                                ),
+                            );
+                        } else {
+                            app.toast_error(ui.ctx(), crate::i18n::tr("This spot can't be made neutral: pick a brighter, less saturated area"));
+                            // the advice is to pick another spot: the eyedropper stays armed for it
+                            pick_again = true;
+                        }
+                    } else {
+                        app.toast_error(ui.ctx(), e.message);
+                    }
+                }
+            }
+            if !pick_again {
+                app.ui.tool.clear();
+            }
         }
         return;
     }
