@@ -2,16 +2,13 @@
 //! (`develop.targeted`: a vertical drag on the photo raises/lowers the tone-curve region or the
 //! colour-mixer bands under the pointer; the UI sends one call per drag step inside an interaction).
 //!
-//! Sampling renders a small proxy with every stage *after* the sampled one neutralized, so the
-//! picked colour is the one the adjustment will see (e.g. Point Color samples after the colour
-//! mixer, before vibrance, grading and vignette). Curves precede the mixer from V18 on.
+//! The mixer and Point Color sample working-space pixels at their own stage.
+//! Tone curve probes use the encoding of the selected process.
 
-use lightcraft_color::perceptual::{lab_to_lch, oklab_from_2020};
 use lightcraft_color::spline::MonotoneCurve;
-use lightcraft_color::transfer::srgb_to_linear;
-use lightcraft_color::{REC2020, SRGB};
 use lightcraft_develop::{DevelopSettings, MAX_POINT_COLORS, MIXER_BANDS, PointColor, ToneCurve, Treatment, controls};
 use lightcraft_geom::Point;
+use lightcraft_pipeline::colorops::ColorInput;
 use lightcraft_pipeline::curve_input::{self, CurveInput};
 use lightcraft_pipeline::{RenderRequest, SourceInfo};
 use lightcraft_raster::{Rgb32f, Rgba8};
@@ -66,26 +63,12 @@ fn probe_with(
     Ok(acc.map(|v| v / n))
 }
 
-/// sRGB-encoded → OkLCh (lightness, chroma, hue in radians) via linear Rec.2020.
-pub(crate) fn encoded_to_oklch(e: [f32; 3]) -> [f32; 3] {
-    let lin = SRGB.to_space(&REC2020).apply_f32(e.map(srgb_to_linear));
-    lab_to_lch(oklab_from_2020(lin))
-}
-
-/// Everything after the colour mixer, neutralized (the colour Point Color sees).
-pub(crate) fn after_mixer_neutral(d: &mut DevelopSettings) {
-    d.color.vibrance = 0.0;
-    d.color.saturation = 0.0;
-    d.point_colors.clear();
-    d.treatment = Treatment::Color;
-    d.grading = Default::default();
-    d.vignette.amount = 0.0;
-    d.grain.amount = 0.0;
-    // Only the legacy output curves follow the mixer. From V18 the curve stage
-    // feeds both the mixer and Point Color, so its edits belong in the sample.
-    if d.process.process() < lightcraft_develop::Process::V18 {
-        d.curve = Default::default();
-    }
+fn color_sample(s: &mut Session, c: &str, x: f64, y: f64, input: ColorInput) -> Result<[f32; 3]> {
+    let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
+    let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad(c, e))?;
+    let d = s.develop_of(id).unwrap_or_default();
+    let pos = Point::new(x.clamp(0., 1.), y.clamp(0., 1.));
+    lightcraft_pipeline::colorops::sample(&src, &s.source_info(id), &d, pos, input).map_err(|e| bad(c, e))
 }
 
 /// The targeted adjustment tool: the controls (and their new values) a vertical drag of `delta`
@@ -177,22 +160,7 @@ fn targeted(s: &mut Session, p: &Value) -> Result<Value> {
         "hue" | "sat" | "lum" => {
             // (a B&W profile, as the Color Mixer panel shows it: its B&W mix)
             let bw = d.treatment == Treatment::Bw || d.profile.id == "lc.mono" || d.profile.id.starts_with("lc.bw.");
-            // the hue the colour mixer sees there (the mixer and everything after it neutralized); the B&W mix
-            // comes after the mixer, so for it the mixer's own adjustments stay
-            let e = probe(s, c, x, y, |d| {
-                if !bw {
-                    d.mixer = Default::default();
-                }
-                // (a B&W profile turns the render grey again: sample the source colour, with the profile's own
-                // adjustments before the mixer, its contrast say, and its other options kept)
-                if d.profile.id == "lc.mono" || d.profile.id.starts_with("lc.bw.") {
-                    *d = lightcraft_pipeline::profiles::effective(d).into_owned();
-                    d.profile.id = "lc.color".into();
-                }
-                d.bw_mix = Default::default();
-                after_mixer_neutral(d);
-            })?;
-            let [_, _, h] = encoded_to_oklch(e);
+            let [_, _, h] = color_sample(s, c, x, y, if bw { ColorInput::Bw } else { ColorInput::Mixer })?;
             let w = lightcraft_pipeline::colorops::band_weights(h);
             let top = w.iter().cloned().fold(0.0f32, f32::max).max(1e-6);
             label = if bw { "B&W Mix" } else { "Color Mixer" };
@@ -231,7 +199,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 if s.develop_of(id).is_some_and(|d| d.point_colors.len() >= MAX_POINT_COLORS) {
                     return Err(bad(c, format!("at most {MAX_POINT_COLORS} point colours")));
                 }
-                let [l, ch, h] = encoded_to_oklch(probe(s, c, x, y, after_mixer_neutral)?);
+                let [l, ch, h] = color_sample(s, c, x, y, ColorInput::Point)?;
                 let sample = PointColor { lum: l as f64, chroma: ch as f64, hue: (h as f64).to_degrees().rem_euclid(360.0), ..Default::default() };
                 let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
                 d.point_colors.push(sample);
