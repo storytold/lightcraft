@@ -9,6 +9,17 @@
 
 ## Unreleased
 
+### A Lightroom catalog's develop settings win over the XMP it keeps
+- A Lightroom Classic catalog keeps an XMP copy of each photo's settings next to the settings themselves, and the
+  copy can be older. Lightroom leaves a setting at zero (Clarity, Texture, Luminance noise reduction…) out of a
+  photo's settings, so when the copy still held an older value, such as Clarity +30, the import showed +30 where
+  Lightroom shows 0; a photo already in the library that the import updated kept its own value the same way. The
+  catalog's settings now decide every setting they can carry, and one they leave out is at its default, for every
+  photo whose settings the import applies; that includes its masks, so masks only the copy has are no longer
+  added. The copy still gives the photo its title, caption and other metadata,
+  and its heal and clone spots, which LightCraft can't read from the settings yet. A photo the catalog has no
+  readable settings for still takes them from the copy.
+
 ### A Lightroom catalog's edits win over the settings saved in its raws
 - Importing a Lightroom Classic catalog gives every photo it adds, and every photo only browsed and not changed
   since, the catalog's develop settings. Before, a photo whose file held XMP settings (embedded in a DNG, or in a
@@ -469,17 +480,6 @@
   switching only Remove Hot Pixels on or off isn't an edit, unless the raw has a recorded import look (a default
   preset records one only when it changes the settings, so a raw imported with a preset that leaves the camera
   defaults has none).
-
-### A Lightroom catalog's develop settings win over the XMP it keeps
-- A Lightroom Classic catalog keeps an XMP copy of each photo's settings next to the settings themselves, and the
-  copy can be older. Lightroom leaves a setting at zero (Clarity, Texture, Luminance noise reduction…) out of a
-  photo's settings, so when the copy still held an older value, such as Clarity +30, the import showed +30 where
-  Lightroom shows 0; a photo already in the library that the import updated kept its own value the same way. The
-  catalog's settings now decide every setting they can carry, and one they leave out is at its default, for every
-  photo whose settings the import applies; that includes its masks, so masks only the copy has are no longer
-  added. The copy still gives the photo its title, caption and other metadata,
-  and its heal and clone spots, which LightCraft can't read from the settings yet. A photo the catalog has no
-  readable settings for still takes them from the copy.
 
 ### Raising Exposure keeps raw highlights (process 5)
 - Raising Exposure on a raw no longer turns the brightest tones the sensor recorded white (issue #1632). The tone
