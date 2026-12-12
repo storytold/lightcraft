@@ -58,6 +58,9 @@ fn linear_blacks(amount: f64) -> Option<Operator> {
     let mut fit = FITS[1].unpack()?;
     let t = (amount.abs() / 100.0).min(1.0);
     fit.d_neg = fit.d_neg.map(|d| t * d.min(0.16));
+    // The first fitted drop is nearly zero. Extend the capped toe to black
+    // so the clipping point moves even before it reaches the second knot.
+    fit.d_neg[0] = fit.d_neg[1];
     fit.d_pos = fit.d_pos.map(|d| t * d);
     // Evaluate at full strength to bypass the fitted amount law.
     let mut lut = Box::new([0.0; LUT_N]);
@@ -84,5 +87,26 @@ impl Deref for PreviewOps {
 impl PreviewOps {
     pub(crate) fn new(exact: &LightOps, encode: &impl Fn(f32) -> f32) -> Option<Self> {
         craft_develop::light_v3::PreviewOps::new(&exact.0, encode).map(PreviewOps)
+    }
+}
+
+#[test]
+fn blacks_clipping_advances_evenly_from_zero() {
+    // Count clipped inputs in the encoded table, including small moves near neutral.
+    let clipped = [-5., -10., -15., -20.].map(|a| linear_blacks(a).unwrap().lut.partition_point(|&y| y == 0.0));
+    let [a, b, c, d] = clipped;
+    for step in [a, b - a, c - b, d - c] {
+        assert!(step.abs_diff(d / 4) <= 1, "uneven clipping: {clipped:?}");
+    }
+}
+
+#[test]
+fn blacks_preserve_tone_and_slider_order() {
+    let mut previous = [0.0; LUT_N];
+    for amount in -100..=100 {
+        let op = linear_blacks(f64::from(amount)).unwrap();
+        assert!(op.lut.windows(2).all(|w| w[0] <= w[1]), "tone reversal at {amount}");
+        assert!(op.lut.iter().zip(previous).all(|(&y, old)| y >= old), "slider reversal at {amount}");
+        previous = *op.lut;
     }
 }

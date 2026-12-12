@@ -31,7 +31,8 @@ stronger Light sliders, issue #196) without changing a single photo someone has 
 In V19, global raw Blacks follows the tone map and Contrast and precedes fitted Whites.
 CPU and GPU share the same table on camera and generic raws. Each quarter step scales
 the fitted displacement by another quarter in sRGB-encoded ProPhoto. Negative drops
-are capped at 0.16 before scaling. Local Blacks, rendered images and the dedicated
+are capped at 0.16 before scaling, with the same drop at the first two knots so the
+black point advances by about ten 8-bit levels per quarter. Local Blacks, rendered images and the dedicated
 Apple ProRAW chain keep their V18 behaviour.
 
 ## The rule
