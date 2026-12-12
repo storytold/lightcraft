@@ -114,11 +114,20 @@ pub struct Shot {
     pub height: f64,
 }
 
+/// A lensfun `<mount>` record: lenses made for one of the `compat` mounts also fit a camera on mount `name` (by an
+/// adapter, or because the mount takes the older one's lenses: a Canon EF-S body takes Canon EF lenses).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mount {
+    pub name: String,
+    pub compat: Vec<String>,
+}
+
 /// A set of lens and camera profiles.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LensDb {
     pub cameras: Vec<Camera>,
     pub lenses: Vec<Profile>,
+    pub mounts: Vec<Mount>,
 }
 
 impl LensDb {
@@ -154,12 +163,28 @@ impl LensDb {
         let cameras = root.children("camera").filter_map(camera).collect();
         let mut budget = MAX_PROFILE_COPY_BYTES;
         let lenses = root.children("lens").flat_map(|n| lens(n, &mut budget)).collect();
-        Ok(LensDb { cameras, lenses })
+        let mounts = root.children("mount").filter_map(mount).collect();
+        Ok(LensDb { cameras, lenses, mounts })
     }
 
     pub fn extend(&mut self, other: LensDb) {
         self.cameras.extend(other.cameras);
         self.lenses.extend(other.lenses);
+        self.mounts.extend(other.mounts);
+    }
+
+    /// The mounts whose lenses fit a camera on `mount`: `mount` itself, then the ones its `<mount>` records list as
+    /// compatible (the records may be in any file of the database), each once.
+    pub fn mounts_fitting<'a>(&'a self, mount: &'a str) -> Vec<&'a str> {
+        let mut out = vec![mount];
+        for m in self.mounts.iter().filter(|m| m.name.eq_ignore_ascii_case(mount)) {
+            for c in &m.compat {
+                if !out.iter().any(|o| o.eq_ignore_ascii_case(c)) {
+                    out.push(c);
+                }
+            }
+        }
+        out
     }
 
     pub fn is_empty(&self) -> bool {
@@ -391,6 +416,11 @@ fn camera(n: &xml::Node) -> Option<Camera> {
         mount: xml::kid_text(n, "mount").unwrap_or_default(),
         crop_factor: crop_of(xml::kid_text(n, "cropfactor").as_deref()),
     })
+}
+
+fn mount(n: &xml::Node) -> Option<Mount> {
+    let compat = n.children("compat").map(|c| c.text().trim().to_string()).filter(|c| !c.is_empty()).collect();
+    Some(Mount { name: xml::kid_text(n, "name")?, compat })
 }
 
 fn crop_of(s: Option<&str>) -> Option<f64> {

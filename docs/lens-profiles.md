@@ -113,10 +113,36 @@ calibration crop factor are not applied. An explicit crop factor of 1 still mean
 On exact lookup-score ties, both named and built-in fixed-lens matching prefer a known calibration crop; a higher
 match score still wins even when its crop is unknown.
 
+## Choosing a profile by hand
+
+When the file names no lens, or names it in a way the database doesn't recognise (an old or adapted lens), choose the
+profile yourself: with **Enable Lens Corrections** ticked, Optics ▸ **Lens Profile** lists the database's lenses for the
+camera's mount and for the mounts the database lists as fitting it (EF lenses on an EF-S body, adapted M42 lenses;
+every lens when the database doesn't know the camera); type part of a name to narrow the list, and click the lens or
+reach it with the arrow keys and press Enter (issue #1049). Esc closes the list without a choice. The arrow keys and the
+wheel on the closed field don't step through the lenses: each step would change the photo. `lens.profiles` lists the same names and
+`photo.chooseLensProfile {ids?, lens}` applies one to the selected raws.
+
+The profile is read for each photo's own focal length and aperture (a photo that records no focal length can take a
+prime, not a zoom), and the photo's **Lens** field takes the profile's name, so the Optics panel ("Profile: … (chosen)"),
+the Lens column and the Lens filter say which lens it is. A chosen profile is kept when the file is read again (Reload
+from Disk) or the database is looked up again, and it is used even over the file's own correction. Choosing is one undo
+step. It isn't written to XMP yet. A photo and its virtual copies that share its file share the choice: choosing on any
+of them gives it to all.
+
+The camera look (the tone and colour fitted to the camera's JPEG) is fitted with the chosen profile, as with one the
+database found, so its vignetting isn't counted twice. A file with its own correction keeps that one for the fit, as it
+is what the camera's JPEG shows. The colour written into a DNG (Photo Merge, Export as DNG, Convert or Copy as DNG)
+and a camera profile made from raws still line the raw up with its JPEG by the profile found automatically.
+
+Only Undo takes a choice back: there is no entry yet that returns the photo to automatic matching or to its file's own
+correction, and the lens name the file recorded is replaced by the profile's (Reload from Disk doesn't restore it).
+Choosing another profile replaces the first.
+
 ## Limits
 
 - Only raws: rendered images (JPEG, HEIF, TIFF) are often already corrected in camera.
 - The focus distance is not read from maker notes yet: vignetting uses the farthest calibrated distance.
-- No manual make / model picker and no choice between sources (in the file, lens database, an own calibration)
-  yet; matching is automatic, the file's own correction wins.
+- A profile can be chosen by hand (above), but there is no picker for the camera or for an own calibration yet;
+  otherwise matching is automatic and the file's own correction wins.
 - Automated tests use synthetic profiles and grids. Historical validation of the fixed-mount fallback and its use for colour correspondences covered five private G7 X II photographs; it was not rerun on the subsequently synchronized source and does not establish geometric accuracy across other cameras or profiles.
