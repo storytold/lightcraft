@@ -1118,6 +1118,33 @@ fn a_library_open_in_another_process_is_refused() {
     assert!(stderr.contains("already open in lightcraft-cli") && stderr.contains(&format!("process {}", holder.id())), "{stderr}");
     assert!(stderr.contains("mcp --connect"), "{stderr}");
 
+    // A second stdio connection from the same client may never display stderr (#579).
+    // Keep its input open until it replies, just like a client waiting for initialization.
+    let mut second = Command::new(binary())
+        .args(["mcp", "--library", lib_s, "--compact"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = second.stdin.take().unwrap();
+    let init = json!({"jsonrpc":"2.0","method":"initialize","id":"chat-B","params":{
+        "protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"cli-test","version":"1"}
+    }});
+    writeln!(input, "{init}").unwrap();
+    assert!(!super::mcp_shutdown::wait_with_open_input(&mut second).success());
+    let out = second.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(&format!("process {}", holder.id())), "{stderr}");
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("no initialization error: {e}, stderr: {stderr}"));
+    assert_eq!(reply["jsonrpc"], "2.0");
+    assert_eq!(reply["id"], "chat-B");
+    assert!(reply["error"]["code"].is_i64() && reply.get("result").is_none(), "{reply}");
+    let why = reply["error"]["message"].as_str().unwrap();
+    assert!(why.contains("lightcraft-cli") && why.contains(&format!("process {}", holder.id())), "{why}");
+    assert!(why.contains("mcp --connect") && why.contains("--library"), "{why}");
+    assert!(!run_cli(&["--library", lib_s, "library.info"], None).0, "the first process must still own the library");
+
     drop(holder.stdin.take()); // EOF: the server exits and lets go of the library
     assert!(holder.wait().unwrap().success());
     let (ok, lines, stderr) = run_cli(&["--library", lib_s, "library.info"], None);

@@ -2,7 +2,7 @@
 //! serving thread; only stdin and stdout move to transport threads. Other calls wait in order.
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{Server, response};
+use super::{Server, error, response};
 use crate::backend::ProgressHook;
 
 enum Input {
@@ -46,14 +46,55 @@ fn read_input(input: impl BufRead, tx: Sender<Input>) {
     }
 }
 
+// Both normal service and a failed startup own process stdin until exit.
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Only answer a handshake request. In particular, never send an unsolicited
+/// error with a guessed id or reply to a notification.
+fn initialization_id(input: impl BufRead) -> Option<Value> {
+    for line in input.take(1024 * 1024).lines() {
+        let line = line.ok()?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let msg: Value = serde_json::from_str(&line).ok()?;
+        let Some(id) = msg.get("id") else { continue };
+        if msg["jsonrpc"] == "2.0" && msg["method"] == "initialize" && (id.is_string() || id.is_number()) {
+            return Some(id.clone());
+        }
+        return None;
+    }
+    None
+}
+
 impl Server {
+    /// Best-effort initialization error when the backend could not be opened.
+    /// Like `serve_stdio`, call only just before process exit. A client may
+    /// never send a complete line, so bound both the read and the wait.
+    pub fn reject_stdio(message: &str) {
+        let stdin = std::io::stdin();
+        if stdin.is_terminal() || STARTED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::Builder::new().name("mcp-initialize".into()).spawn(move || {
+            if let Some(id) = initialization_id(stdin.lock()) {
+                let _ = tx.send(id);
+            }
+        });
+        if reader.is_ok()
+            && let Ok(id) = rx.recv_timeout(Duration::from_secs(2))
+        {
+            let _ = writeln!(std::io::stdout().lock(), "{}", error(id, -32000, message));
+        }
+    }
+
     /// Serve process stdin once, writing replies to `output` (normally stdout).
     ///
     /// The caller must finish the process after this returns. On output failure, the single
     /// stdin worker can remain blocked until process exit; it owns no backend or borrowed data.
     /// Further calls are refused, including after EOF, so blocked readers cannot accumulate.
     pub fn serve_stdio(&mut self, output: impl Write + Send) -> std::io::Result<()> {
-        static STARTED: AtomicBool = AtomicBool::new(false);
         if STARTED.swap(true, Ordering::AcqRel) {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "MCP stdin already claimed"));
         }
@@ -230,6 +271,16 @@ mod shutdown_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_startup_only_answers_an_initialization_request() {
+        let notification = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        let request = r#"{"jsonrpc":"2.0","method":"initialize","id":0}"#;
+        assert_eq!(initialization_id(format!("\n{notification}\n{request}\n").as_bytes()), Some(json!(0)));
+        for line in [notification, r#"{"jsonrpc":"2.0","method":"initialize","id":null}"#, r#"{"jsonrpc":"2.0","method":"tools/list","id":1}"#, "{"] {
+            assert_eq!(initialization_id(line.as_bytes()), None);
+        }
+    }
 
     #[test]
     fn transport_lock_recovers_after_panic() {
