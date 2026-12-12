@@ -16,7 +16,13 @@ The probe and full decode mark successful estimates with
 `ColorData::wb_estimated`. Files with recorded gains keep the fast
 header path. For large previews the estimator bins both images on a
 common grid so each bin spans at least a Bayer cell. A full-size G6
-JPEG pixel alone would correspond to a single colour.
+JPEG pixel alone would correspond to a single colour. Every preview
+pixel in a candidate bin must be neutral and unclipped, since averaging
+complementary colours can create a false neutral. If fewer than 64 bins
+qualify, grey world is withheld when over 90% of visible preview pixels
+have saturation above 50% (at least 64 pixels with a maximum channel
+of 30 or more on an 8-bit scale). Without a usable colour preview,
+grey world still assumes an approximately neutral scene average.
 
 ## Geometry validation scope
 

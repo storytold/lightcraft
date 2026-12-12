@@ -55,9 +55,13 @@ fn crw_samples_match_the_earlier_in_tree_decoder() {
         };
         let [r, g, b] = raw.wb_multipliers.expect("CRW gains");
         assert_eq!(raw.color.wb_estimated, expected.is_some(), "{name}");
+        let recorded = craft_raw::probe_info(&bytes).unwrap().wb_multipliers;
         if let Some([red, blue]) = expected {
+            assert_eq!(recorded, None, "{name}");
             assert_eq!(g, 1.);
             assert!((r - red).abs() < 0.04 && (b - blue).abs() < 0.04, "{name}: {r}, {b}");
+        } else {
+            assert_eq!(raw.wb_multipliers, recorded, "{name}: recorded gains changed");
         }
         seen += 1;
     }
@@ -82,4 +86,8 @@ fn a_damaged_real_crw_is_an_error() {
     let mid = garbled.len() / 2;
     garbled[mid..mid + 4096].fill(0xff);
     assert!(matches!(decode(&garbled), Err(RawError::Corrupt(_))), "{:?}", decode(&garbled).err());
+    // Import must still succeed without reading the damaged sensor stream.
+    let recorded = lightcraft_raw::probe_info(&bytes).unwrap();
+    assert!(recorded.wb_multipliers.is_some() && !recorded.color.wb_estimated);
+    assert_eq!(lightcraft_raw::probe_info(&garbled).unwrap(), recorded);
 }

@@ -98,7 +98,8 @@ pub(crate) const ENCODE_VERSION: u64 = 4;
 /// 0: no field (before it existed); 1: raws that don't bin at preview size (`files::bin_factor` is `None`: Bayer
 /// sensors under about 4600 px on the long side, X-Trans under about 5760 px) demosaic the white-balanced mosaic with
 /// the clip mask (#1328).
-pub const SOURCE_VERSION: u32 = 1;
+/// 2: revised white balance for raws missing as-shot gains (#1273).
+pub const SOURCE_VERSION: u32 = 2;
 
 /// The header field that records [`SOURCE_VERSION`].
 const SOURCE_FIELD: &str = "source_version";

@@ -15,21 +15,23 @@ use lightcraft_meta::{DateTime, Metadata};
 
 use crate::{ColorData, Mat3, Mode, Orientation, RawFormat, RawImage, Rect, Result};
 
-pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
-    if mode == Mode::Header {
+pub(crate) fn decode(bytes: &[u8], mode: Mode, format: RawFormat) -> Result<RawImage> {
+    // ERF and MEF supply no gains. Their shared header readers already
+    // unpack the mosaic and discard it, so keep it on the first pass.
+    if mode == Mode::Header && !matches!(format, RawFormat::Erf | RawFormat::Mef) {
         let info = craft_raw::probe_info(bytes)?;
-        if !needs_estimate(info.format, info.wb_multipliers) {
+        if !needs_estimate(info.format, info.wb_multipliers, &info.color) {
             let metadata = metadata(bytes, info.format, &info.camera, info.developed_size());
             let mut img = header_image(info, metadata);
             finish(&mut img);
             return Ok(img);
         }
     }
-    // Only missing gains in these formats require sensor data on import.
     let raw = craft_raw::decode(bytes)?;
     let metadata = metadata(bytes, raw.format, &raw.camera, raw.info().developed_size());
+    let estimate = needs_estimate(raw.format, raw.wb_multipliers, &raw.color);
     let mut img = image(raw, metadata);
-    if needs_estimate(img.format, img.wb_multipliers) {
+    if estimate {
         img.wb_multipliers = estimated_wb(bytes, &img);
         img.color.wb_estimated = img.wb_multipliers.is_some();
     }
@@ -40,8 +42,11 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     Ok(img)
 }
 
-fn needs_estimate(format: RawFormat, wb: Option<[f32; 3]>) -> bool {
-    wb.is_none() && matches!(format, RawFormat::Erf | RawFormat::Mef | RawFormat::Crw)
+fn needs_estimate(format: RawFormat, wb: Option<[f32; 3]>, color: &craft_raw::ColorData) -> bool {
+    wb.is_none()
+        && color.as_shot_neutral.is_none()
+        && color.as_shot_white_xy.is_none()
+        && matches!(format, RawFormat::Erf | RawFormat::Mef | RawFormat::Crw)
 }
 
 pub(crate) fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<RawImage>> {
@@ -244,11 +249,17 @@ mod tests {
 
     #[test]
     fn only_missing_gains_in_supported_containers_need_samples() {
+        let mut color = craft_raw::ColorData::default();
         for format in [RawFormat::Erf, RawFormat::Mef, RawFormat::Crw] {
-            assert!(needs_estimate(format, None));
-            assert!(!needs_estimate(format, Some([1.5, 1., 2.])));
+            assert!(needs_estimate(format, None, &color));
+            assert!(!needs_estimate(format, Some([1.5, 1., 2.]), &color));
         }
-        assert!(!needs_estimate(RawFormat::Nef, None));
+        assert!(!needs_estimate(RawFormat::Cr2, None, &color));
+        color.as_shot_neutral = Some([0.5, 1.0, 0.6]);
+        assert!(!needs_estimate(RawFormat::Crw, None, &color));
+        color.as_shot_neutral = None;
+        color.as_shot_white_xy = Some([0.33, 0.34]);
+        assert!(!needs_estimate(RawFormat::Crw, None, &color));
     }
 
     #[test]

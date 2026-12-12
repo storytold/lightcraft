@@ -132,10 +132,8 @@ pub(crate) enum Mode {
 }
 
 fn decode_with(bytes: &[u8], mode: Mode) -> Result<RawImage> {
-    if probe(bytes).is_none() {
-        return Err(RawError::NotRaw);
-    }
-    convert::decode(bytes, mode)
+    let format = probe(bytes).ok_or(RawError::NotRaw)?;
+    convert::decode(bytes, mode, format)
 }
 
 /// A raw file's description without its samples (see [`probe_info`]).
