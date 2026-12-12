@@ -219,6 +219,30 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     if let Some(why) = app.caches.aidefringe.rejected.clone() {
         hint(ui, t, &why);
     }
+    manifest_help(ui, t);
+}
+
+const MANIFEST_EXAMPLE: &str = r#"{
+  "id": "my-defringe",
+  "name": "My defringe model",
+  "version": "1",
+  "licence": "Replace with the model's licence",
+  "file": "my-defringe.onnx",
+  "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "contract": "lightcraftDefringe1"
+}"#;
+
+fn manifest_help(ui: &mut egui::Ui, t: &Tokens) {
+    let help = egui::CollapsingHeader::new(tr("Model manifest help")).id_salt("defringeManifestHelp").show(ui, |ui| {
+        hint(ui, t, "You can install a compatible ONNX file on its own. To supply its name, version and licence, save defringe-model.json beside it.");
+        hint(ui, t, "Required: id, name, version, licence, file, sha256 and contract. Optional: notice and url. Use letters (A–Z, a–z), digits, dots, underscores or hyphens for id. Keep contract set to lightcraftDefringe1.");
+        hint(ui, t, "In the example, replace file with the exact ONNX filename, sha256 with its SHA-256 hash (64 hexadecimal digits), and licence with the terms stated by the model author. A manifest cannot make an incompatible ONNX model compatible.");
+        ui.add(egui::Label::new(RichText::new(MANIFEST_EXAMPLE).monospace()).wrap());
+        if crate::button::Button::new("Copy JSON example").widget("aidefringe:copyManifestExample").show(ui).clicked() {
+            ui.ctx().copy_text(MANIFEST_EXAMPLE.to_owned());
+        }
+    });
+    register(ui, "aidefringe:manifestHelp", help.header_response.rect);
 }
 
 /// What an engine error says, without the command it came from.
