@@ -6,7 +6,7 @@ use super::pairs::{
     rank_correlation_ties,
 };
 use super::proxy::LensGeometry;
-use super::tone::{HighlightCheck, ToneFit, fit_tone, highlights, highlights_hold};
+use super::tone::{HighlightCheck, ToneFit, fit_tone, highlights, highlights_hold, keeps_local_contrast};
 use super::{CameraLook, CameraTransform, D50, D65, HsvTable, Mat3, PROPHOTO, REC2020, RawImage, Rgb32f, ToneMap, bradford, luminance_2020};
 
 /// A camera JPEG pixel's channels may differ by this much (linear) and still count as grey.
@@ -70,7 +70,8 @@ pub(super) fn monochrome_look(
 /// the luminances, on all pixels and then away from edges, and used only when the JPEG shows the same picture
 /// ([`PARTIAL_MIN_RANK_CORRELATION`]) and the look cuts the held-out squared luminance error to below
 /// [`MIN_IMPROVEMENT`] of the default curve's, in linear and in gamma-encoded display values. A curve narrower than
-/// [`NARROW_TONE_RANGE`] must also keep the JPEG's bright areas ([`highlights_hold`], by luminance).
+/// [`NARROW_TONE_RANGE`] must also keep the JPEG's bright areas ([`highlights_hold`], by luminance). With a camera
+/// profile's `colour` the curve stands in for a full look that was refused, so it must also [`keeps_local_contrast`].
 pub(super) fn fit_tone_only_with(
     sensor: &Rgb32f,
     reference: &Rgb32f,
@@ -209,7 +210,8 @@ fn fit_tone_only_pairs(
     }
     let better =
         after.is_finite() && after_encoded.is_finite() && after < before * MIN_IMPROVEMENT && after_encoded < before_encoded * MIN_IMPROVEMENT;
-    (samples > 0 && better).then_some(look)
+    // with a profile's colour this stands in for a refused full look: don't bring its flattening curve back
+    (samples > 0 && better && (colour.is_none() || keeps_local_contrast(&look.tone, sensor, reference, coloured))).then_some(look)
 }
 
 /// Linear Rec.2020 D65 → linear ProPhoto RGB D50, the space DNG hue/saturation tables work in.

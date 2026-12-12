@@ -313,8 +313,9 @@ pub(super) fn fit_attempt(
 
 /// One [`fit_attempt`]: the full look fitted on the pairs of all pixels, or of those away from edges with `edge_limit`,
 /// with the given colour (else the photo's own matrix, with and without a hue/saturation table) and `tone_fit`. `None`
-/// when it misses a gate: the bright areas ([`highlights_hold`]), the held-out error against the neutral fallback
-/// ([`MIN_IMPROVEMENT`], [`MAX_HOLDOUT_RMS`]), or, for a quantile curve, [`keeps_local_contrast`].
+/// when it misses a gate: the bright areas ([`highlights_hold`]) or, for a quantile curve, [`keeps_local_contrast`]
+/// (each candidate on its own), or the held-out error against the neutral fallback ([`MIN_IMPROVEMENT`],
+/// [`MAX_HOLDOUT_RMS`]).
 fn fit_pairs_on(
     sensor: &Rgb32f,
     reference: &Rgb32f,
@@ -353,6 +354,11 @@ fn fit_pairs_on(
         if !highlights_hold(&look.tone, highlights, colour) {
             continue;
         }
+        // a quantile curve that learned the camera's local or spatial processing instead of its tone (the
+        // conditional-median fallback's flat runs are bounded by its pooling limit instead)
+        if tone_fit == ToneFit::Quantile && !keeps_local_contrast(&look.tone, sensor, reference, colour) {
+            continue;
+        }
         let (mut linear, mut perceptual, mut samples) = (0.0, 0.0, 0);
         for (x, target) in pairs.iter().step_by(3) {
             let corrected = displayed(colour(*x), &tone);
@@ -386,16 +392,6 @@ fn fit_pairs_on(
         );
     }
     if samples == 0 || after >= before * MIN_IMPROVEMENT || after / samples as f64 > MAX_HOLDOUT_RMS.powi(2) {
-        return None;
-    }
-    // a quantile curve that learned the camera's local or spatial processing instead of its tone (the conditional-median
-    // fallback's flat runs are bounded by its pooling limit instead)
-    let correction = look.hue_sat.as_ref().and_then(HueSat::new);
-    let colour = |x: [f64; 3]| {
-        let p = look.matrix.apply(x);
-        correction.as_ref().map_or(p, |c| c.apply(p.map(|v| v as f32)).map(f64::from))
-    };
-    if tone_fit == ToneFit::Quantile && !keeps_local_contrast(&look.tone, sensor, reference, colour) {
         return None;
     }
     Some(look)

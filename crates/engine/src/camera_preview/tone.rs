@@ -122,10 +122,8 @@ const FLAT_SLOPE: f64 = 0.5;
 const KEPT_TEXTURE: f64 = 2.5;
 
 /// See [`KEPT_TEXTURE`]. Capped by the curve's own slope, so a segment whose JPEG agrees with a curve this flat (a
-/// strong highlight shoulder) does not count. On the burst behind [`MAX_FLATTENED_SEGMENTS`], the two refused corpus
-/// files (Canon PowerShot G3 X, Samsung NX20) and the synthetic sheet test, every segment counted here has a JPEG
-/// slope below the curve's (JPEG 0.25 at most, curve 0.2–0.48), so the cap changes no count; counting only a falling
-/// JPEG (under 0) would drop the NX20 from 3 to 0 and the synthetic sheet from 5 to 1.
+/// strong highlight shoulder) does not count. Counting only a falling JPEG (under 0) would miss most segments of the
+/// burst behind [`MAX_FLATTENED_SEGMENTS`], whose JPEG slopes are positive but well below the curve's.
 const AGAINST_SCENE: f64 = 0.25;
 
 /// Fewest neighbouring pairs a segment needs before its local slope counts.
@@ -138,7 +136,8 @@ const MIN_NEIGHBOURS: usize = 40;
 /// over the sheet while the JPEG keeps the sheet's folds at 1.1–1.4, and above the sheet's middle the JPEG falls as the
 /// scene rises (local slope down to −0.5). The sheet rendered with 13–16 grey levels in a 400 px patch, against 23–27
 /// with the model's spectral matrices. 18 well-exposed frames of the same body (highlight shoulders at slope 0.11–0.43)
-/// have 0–1.
+/// have 0–1. These counts were measured without the body's embedded distortion correction: with it, the burst lines up
+/// with its JPEG and counts 0.
 pub(super) const MAX_FLATTENED_SEGMENTS: usize = 3;
 
 /// How many segments of `tone` are flat ([`FLAT_SLOPE`]) where the camera JPEG is not ([`KEPT_TEXTURE`],
@@ -180,7 +179,8 @@ pub(super) fn flattened_segments(tone: &CameraTone, sensor: &Rgb32f, reference: 
             if mid < f64::from(knots[0][0]) {
                 continue;
             }
-            let Some(sum) = (0..31).find(|&k| mid < f64::from(knots[k + 1][0])).and_then(|k| sums.get_mut(k)) else { continue };
+            // the first segment ending above `mid`; past the last knot there is none
+            let Some(sum) = sums.get_mut(knots[1..].partition_point(|knot| f64::from(knot[0]) <= mid)) else { continue };
             sum.0 += du * dv;
             sum.1 += du * du;
             sum.2 += 1;

@@ -124,11 +124,11 @@
   darker and cooler than their camera JPEG. Thumbnails and smart previews of affected raws are redrawn.
 
 ### Unedited raws keep the texture their camera JPEG keeps
-- When the camera brightens or darkens parts of the frame on its own (Sony's DRO, shading compensation), the starting
-  look could learn that as a tone curve that flattened a large bright area, such as a white sheet filling half the
-  frame, into a few grey levels while the camera JPEG kept its folds. Such a curve is no longer used: those frames
-  start with the camera's measured colour instead, smoother though darker and cooler than the camera JPEG. Other
-  frames keep their look. Thumbnails and smart previews of affected raws are redrawn.
+- When the camera brightens or darkens parts of the frame on its own (DRO, shading compensation), the starting look
+  of a raw could learn that as a tone curve that flattens a large bright area into a few grey levels, while the
+  camera JPEG keeps its detail. Such a curve is no longer used: the raw starts with another look fitted to its JPEG,
+  or else the camera's measured colour or a neutral starting colour. Thumbnails and smart previews of raws are
+  redrawn.
 
 ### Lens profiles are no longer looked up again at every start
 - Opening a library ran "Looking up lens profiles" over the same raws every time, reading every file again (minutes

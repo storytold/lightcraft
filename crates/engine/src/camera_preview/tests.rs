@@ -4260,8 +4260,8 @@ fn a_tone_curve_flat_where_the_camera_jpeg_keeps_texture_is_refused() {
         sensor.data.iter().zip(&reference.data).map(|(x, y)| (f64::from(luminance_2020(*x)), f64::from(luminance_2020(*y)))).collect()
     };
     let (sensor, reference) = edge_brightened_sheet_with(1.6, 0.0);
-    let look = fit_pairs_ordered(&sensor, &reference, None, &[ToneFit::Quantile]).expect("an even camera JPEG keeps its look");
-    assert_eq!(flattened_segments(&look.tone, &sensor, &reference, |x| look.matrix.apply(x)), 0);
+    let look_of_even_sheet = fit_pairs_ordered(&sensor, &reference, None, &[ToneFit::Quantile]).expect("an even camera JPEG keeps its look");
+    assert_eq!(flattened_segments(&look_of_even_sheet.tone, &sensor, &reference, |x| look_of_even_sheet.matrix.apply(x)), 0);
 
     let (sensor, reference) = edge_brightened_sheet_with(1.6, 2.0);
     let tone = fit_tone(luminances(&sensor, &reference)).expect("a quantile curve");
@@ -4271,6 +4271,14 @@ fn a_tone_curve_flat_where_the_camera_jpeg_keeps_texture_is_refused() {
     assert!(look.is_none(), "no full look from a flattening curve: {:?}", look.map(|l| *l.tone.knots()));
     let check = HighlightCheck { pairs: highlights(&sensor, &reference), dro: false, grey: false };
     assert!(fit_partial(&sensor, &reference, &check).is_none(), "nor a partial one");
+
+    // nor the tone curve alone on a camera profile's colour, which stands in when the full look is refused
+    let profile = Some((look_of_even_sheet.matrix, None));
+    // milder edges than above: every other check of the tone-only fit passes this curve
+    let (sensor, reference) = edge_brightened_sheet_with(1.6, 0.9);
+    assert!(fit_tone_only(&sensor, &reference, profile.clone()).is_none(), "nor a tone curve on the profile's colour");
+    let (sensor, reference) = edge_brightened_sheet_with(1.6, 0.0);
+    assert!(fit_tone_only(&sensor, &reference, profile).is_some(), "an even camera JPEG keeps that too");
 }
 
 /// #3973 / #3452: a fitted matrix whose row is led by another channel's input is refused, so a
