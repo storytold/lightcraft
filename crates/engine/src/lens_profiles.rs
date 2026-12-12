@@ -186,9 +186,15 @@ fn spec_of(lens: &str) -> Option<[f64; 4]> {
 pub fn profile_name(db: &LensDb, camera: &str, lens: &str) -> Option<String> {
     let cam = camera_named(db, camera);
     let lens = lens.trim();
-    let p = match lens {
-        "" => db.find_built_in_lens("", cam?)?,
-        _ => db.find_lens(None, lens, cam).or_else(|| db.find_built_in_lens(&lightcraft_lensdb::spec_name(spec_of(lens)?), cam?))?,
+    let p = match (lens, spec_of(lens)) {
+        ("", _) => db.find_built_in_lens("", cam?)?,
+        // a compact's lens named by its specification: what `lookup` takes (a profile named exactly by it, else the
+        // built-in lens), not another maker's lens of that specification on another mount, which scores high by name
+        (_, Some(spec)) if cam.is_some_and(|c| c.mount.starts_with(char::is_lowercase)) => {
+            let name = lightcraft_lensdb::spec_name(spec);
+            db.find_lens_named(None, &name, cam).or_else(|| db.find_built_in_lens(&name, cam?)).or_else(|| db.find_lens(None, lens, cam))?
+        }
+        (_, spec) => db.find_lens(None, lens, cam).or_else(|| db.find_built_in_lens(&lightcraft_lensdb::spec_name(spec?), cam?))?,
     };
     let model = p.models.first()?;
     Some(if model.to_lowercase().starts_with(&p.maker.to_lowercase()) || p.maker.is_empty() { model.clone() } else { format!("{} {model}", p.maker) })
@@ -578,6 +584,35 @@ mod tests {
         assert_eq!(two.lenses.len(), 3);
         assert_eq!(at(&two, &with_spec), at(&db, &with_spec));
         assert!(at(&two, &compact).is_none());
+    }
+
+    /// A compact's raw that records only its lens's specification ("28 mm f/2.8") gets its built-in lens. Another
+    /// maker's 28mm f/2.8 on another mount scores high by name, but the Optics panel names the profile the file got.
+    #[test]
+    fn a_compacts_specification_names_its_built_in_lens_not_another_makers() {
+        const DB2: &str = r#"<lensdatabase>
+          <camera><maker>Testcam</maker><model>Compact C2</model><mount>testcamC2</mount><cropfactor>2.7</cropfactor></camera>
+          <lens><maker>Otherco</maker><model>Otherco 28mm f/2.8</model><mount>Otherco X</mount><cropfactor>1</cropfactor>
+            <calibration><distortion model="poly3" focal="28" k1="0.02" /></calibration></lens>
+          <lens><maker>Testcam</maker><model>Compact C2 &amp; compatibles</model><mount>testcamC2</mount><cropfactor>2.7</cropfactor>
+            <calibration><distortion model="poly3" focal="28" k1="-0.03" /></calibration></lens></lensdatabase>"#;
+        let db = LensDb::parse(DB2).unwrap();
+        let spec = [28.0, 28.0, 2.8, 2.8];
+        let name = lightcraft_meta::lens_spec_name(spec).unwrap();
+        let file = lightcraft_meta::Metadata {
+            make: Some("Testcam".into()),
+            model: Some("Compact C2".into()),
+            lens_spec: Some(spec),
+            focal_length: Some(28.0),
+            f_number: Some(2.8),
+            ..Default::default()
+        };
+        let mut built_in_only = db.clone();
+        built_in_only.lenses.retain(|l| l.maker != "Otherco");
+        let applied = lookup(&db, &file, 6000.0, 4000.0, Orientation::Normal);
+        assert!(applied.is_some());
+        assert_eq!(applied, lookup(&built_in_only, &file, 6000.0, 4000.0, Orientation::Normal), "the file gets the built-in lens");
+        assert_eq!(profile_name(&db, "Testcam Compact C2", &name).as_deref(), Some("Testcam Compact C2 & compatibles"));
     }
 
     /// A Sony RX100 II ARW names no lens model; lensfun files its lens under the camera's own mount
