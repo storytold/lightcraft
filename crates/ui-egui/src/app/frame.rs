@@ -312,6 +312,8 @@ impl LightcraftApp {
         if self.fonts_ready && !updates_ui::blocks_input(self) {
             shortcuts::handle(self, ctx);
         }
+        // the side buttons' presses are for this pass's shortcuts only: a second pass in the frame must not step again
+        self.side_button_presses.clear();
         panels::edit::color_frame_begin(self, ctx);
     }
 

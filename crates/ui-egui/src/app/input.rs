@@ -1,5 +1,8 @@
 use super::{GESTURE_TIMEOUT_MS, InjectedDrop, InjectedPress, LightcraftApp, drop_overlay, import, panels};
 
+/// The buttons that hold a drag: a side button press while one is down is ignored ([`LightcraftApp::take_side_buttons`]).
+const HELD_BUTTONS: [egui::PointerButton; 3] = [egui::PointerButton::Primary, egui::PointerButton::Secondary, egui::PointerButton::Middle];
+
 impl LightcraftApp {
     /// Preserve the currently queued handles while a prompt or blocking library window owns
     /// drops. Hosts call this in their UI phase even if the app is not ready to draw yet.
@@ -125,8 +128,13 @@ impl LightcraftApp {
     /// The hook also runs before a hidden logic-only tick, so it injects at most one batch and
     /// keeps that batch in flight until a completed UI pass consumed it. It never injects while
     /// the fonts are not installed (the pass would draw nothing and the events would be lost).
+    ///
+    /// Then the mouse's Back / Forward buttons are taken out of the input, the host's and the
+    /// injected ones alike ([`Self::take_side_buttons`]).
     pub fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.prepare_raw_input(ctx, raw);
+        let held = ctx.input(|i| HELD_BUTTONS.map(|b| i.pointer.button_down(b)));
+        self.take_side_buttons(raw, held);
         // The framework routes Escape to its captured press or focused control and removes it
         // from egui input. The app's drop targets must see that cancellation too, before a
         // primary release in the same pass can commit a drop. Keep the key for the framework.
@@ -138,7 +146,40 @@ impl LightcraftApp {
         crate::shortcuts::note_clipboard(ctx, raw);
     }
 
-    /// [`Self::raw_input_hook`] up to the clipboard events the shortcuts keep.
+    /// Take the mouse's Back / Forward button events (`Extra1` / `Extra2`) out of `raw` and keep
+    /// their presses for this host frame's UI pass's shortcuts (issue #3303). egui treats any pressed
+    /// button as the start of a click or drag: left in, Back pressed over a slider would set it
+    /// to the pointer, on the photo navigation is about to switch to. A press is kept only when no
+    /// other button (primary, secondary or middle) was down at that point of the batch (`held` is
+    /// their state before the batch): a press made mid-drag is ignored even when the drag's release
+    /// follows it in the same batch. `PointerGone` leaves that state as it is, as egui does: a
+    /// slider held while the pointer leaves the window keeps dragging until the release.
+    ///
+    /// Presses an earlier call kept are dropped first: no UI pass took them, because the host ran a
+    /// hidden logic-only tick (the window minimized or occluded). The host hands that tick's other
+    /// input to the next visible pass, but a press made while the photo could not be seen must not
+    /// step it once the window is back.
+    fn take_side_buttons(&mut self, raw: &mut egui::RawInput, mut held: [bool; 3]) {
+        self.side_button_presses.clear();
+        raw.events.retain(|event| match event {
+            egui::Event::PointerButton { button: button @ (egui::PointerButton::Extra1 | egui::PointerButton::Extra2), pressed, .. } => {
+                if *pressed && !held.contains(&true) {
+                    self.side_button_presses.push(*button);
+                }
+                false
+            }
+            egui::Event::PointerButton { button, pressed, .. } => {
+                if let Some(slot) = HELD_BUTTONS.iter().position(|b| b == button) {
+                    held[slot] = *pressed;
+                }
+                true
+            }
+            _ => true,
+        });
+    }
+
+    /// [`Self::raw_input_hook`] up to the Back / Forward buttons and the clipboard events the
+    /// shortcuts keep.
     fn prepare_raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         super::shell::prepare(self, ctx);
         let file = |p: &String| (!p.is_empty()).then(|| std::path::PathBuf::from(p));

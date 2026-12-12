@@ -722,11 +722,14 @@ fn pressed_commands(
 fn popup_open(app: &LightcraftApp, ctx: &egui::Context) -> bool {
     // an open popup (a menu, a date picker's calendar) closes on Esc itself
     // (the in-window menu bar's menus are the framework's, not egui popups)
-    let popup_open = egui::Popup::is_any_open(ctx)
+    let menu_open = egui::Popup::is_any_open(ctx)
         || craft::ui::menu::bar::is_open(ctx)
         || craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Keys);
+    // the mouse's Back / Forward buttons are ignored while a menu is open (its actions are for the photo it
+    // was opened on) and while photos, an album or a keyword are carried
+    let side_buttons_ignored = menu_open || app.ui.drag_active();
     // Esc that just took a text field's focus away (it gives back the field's text) does nothing else
-    let popup_open = popup_open || app.text_focus;
+    let popup_open = menu_open || app.text_focus;
     // a drag in progress: Esc gives it up (`LightcraftApp::end_drags`) and does nothing else, even when no
     // button is down any more (a hidden pass can take the release before `end_drags` sees it)
     popup_open || app.ui.drag_active()
@@ -797,6 +800,14 @@ fn pressed_in(
             }
         }
         fixed_photo_keys(i, &native, &taken, grid_navigation, &mut fire);
+        // the mouse's Back / Forward buttons always run Previous / Next Photo, one step per press in the
+        // order pressed (issue #3303); not while a button is down (a slider, handle or pan drag would go
+        // on with the next photo) or `side_buttons_ignored`
+        if !side_buttons_ignored && !i.pointer.any_down() {
+            for button in &app.side_button_presses {
+                fire.push(if *button == egui::PointerButton::Extra1 { "library.previous" } else { "library.next" }.to_string());
+            }
+        }
         h_press = matches(i, Modifiers::NONE, Key::H) && !native("H") && !taken.contains(&(Modifiers::NONE, Key::H));
     }
     (fire, aliased, h_press)
