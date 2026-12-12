@@ -1,7 +1,7 @@
 //! The Waveform: the photo's values against its width. A point's place across is its place across the
 //! photo, its height the value (0 % at the bottom, 100 % at the top), and how bright it is drawn is how
 //! many pixels of that column have that value. Which values are plotted is the Channels setting: the
-//! brightness (BT.709 luma of the sRGB values, in the pixels' own colours), the red, green and blue values
+//! brightness (luma of the values in the colour space the scopes measure in: BT.709 for sRGB, in the pixels' own colours), the red, green and blue values
 //! drawn together on one plot (added, so equal channels come out white and a colour cast shows as coloured
 //! fringes), or one channel alone in its colour. The measurement holds every grid, so switching between
 //! them measures nothing again.
@@ -12,7 +12,8 @@
 //!
 //! Its settings menu (the header's button, or `view.waveform`) sets the channels, turns the points' own
 //! colours (brightness only), the graticule and the clipping marks off and on, and sets how brightly the
-//! points are drawn (gain).
+//! points are drawn (gain), and chooses the colour space (shared with the vectorscope and the pixel readout;
+//! the header names it when it isn't sRGB).
 //!
 //! The layout follows the usual video-scope conventions; the drawing, glyphs and colours are our own.
 
@@ -23,7 +24,7 @@ use craft::ui::display::Divider;
 use craft::ui::menu::{Menu, MenuItem};
 use egui::{Align2, Color32, Rect, Sense, Shape, Stroke, pos2, vec2};
 use lightcraft_catalog::PhotoId;
-use lightcraft_raster::scope::{ColumnGrid, Waveform, luma};
+use lightcraft_raster::scope::{ColumnGrid, ScopeSpace, Waveform, luma_in};
 use serde_json::json;
 
 use super::State;
@@ -89,6 +90,11 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let plot_w = (ui.available_width() - GUTTER - RIGHT).max(40.0);
     let plot_h = (plot_w * ASPECT).clamp(MIN_HEIGHT, MAX_HEIGHT);
     let set = app.ui.waveform;
+    let width = GUTTER + plot_w + RIGHT;
+    // the header's labels, and the colour space's name on a line of its own when it doesn't fit beside them
+    let labels = header_labels(set);
+    let wraps = super::space_wraps(ui, &t, width, &labels, app.ui.scope_space);
+    let header_h = HEADER + if wraps { super::SPACE_LINE } else { 0.0 };
     // the clipping note, wrapped to the card's width: the card grows to hold however many lines it takes
     let note = match &super::state(app, id) {
         State::Measured(measured) if set.clipping => {
@@ -98,13 +104,15 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     };
     let note_galley = note.as_ref().map(|text| ui.painter().layout(text.clone(), t.font(11.0), t.text_dim, plot_w + RIGHT));
     let note_h = note_galley.as_ref().map_or(NOTE, |g| NOTE.max(g.size().y + 4.0));
-    let (r, _) = ui.allocate_exact_size(vec2(GUTTER + plot_w + RIGHT, HEADER + MARK + plot_h + MARK + note_h), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(width, header_h + MARK + plot_h + MARK + note_h), Sense::hover());
     let p = ui.painter().clone();
     p.rect_filled(r, 0.0, t.button);
     // a hairline between it and the histogram above
     p.line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, t.divider));
-    header(app, ui, r, &t, set);
-    let plot = Rect::from_min_size(pos2(r.left() + GUTTER, r.top() + HEADER + MARK), vec2(plot_w, plot_h));
+    header(app, ui, r, &t, set, &labels, wraps);
+    // (read after the header: its menu may have chosen another space in this pass)
+    let space = app.ui.scope_space.scope_space();
+    let plot = Rect::from_min_size(pos2(r.left() + GUTTER, r.top() + header_h + MARK), vec2(plot_w, plot_h));
     p.rect_filled(plot, 0.0, t.scope_plot);
     let state = super::state(app, id);
     let mut clear = false;
@@ -117,7 +125,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             ((plot.width() * ppp).ceil() as usize).clamp(1, scope.luma.columns),
             ((plot.height() * ppp).ceil() as usize).clamp(1, scope.luma.levels),
         ];
-        let tex = density_texture(ui.ctx(), measured.key, scope, size, &t, set);
+        let tex = density_texture(ui.ctx(), measured.key, scope, size, &t, set, &measured.space.scope_space());
         p.image(tex.id(), plot, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         if set.clipping {
             paint_clipping(&p, plot, scope, set.channels, &t);
@@ -130,8 +138,10 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         paint_graticule(&p, plot, &t);
     }
     // the pixel under the pointer, while it is over the photo
-    if let (Some(rgb), Some([fx, _])) = (super::hovered_color(app, ui.ctx(), id), super::hovered_point(app, ui.ctx())) {
-        paint_marker(&p, plot, fx, rgb, set.channels, &t);
+    // (of a frame in the space being shown: a frame of another one is never put on this plot)
+    let hovered = super::hovered_color(app, ui.ctx(), id).filter(|(_, of)| *of == app.ui.scope_space);
+    if let (Some((rgb, _)), Some([fx, _])) = (hovered, super::hovered_point(app, ui.ctx())) {
+        paint_marker(&p, plot, fx, rgb, set.channels, &t, &space);
     }
     if let Some(g) = note_galley {
         p.galley(pos2(plot.left(), plot.bottom() + MARK + (note_h - g.size().y) / 2.0), g, t.text_dim);
@@ -148,21 +158,26 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     }
 }
 
-/// The name over the plot, the channels when they aren't the brightness and the gain when it isn't 1 (said
-/// in words, not only by the plot), and the settings menu at the other end.
-fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, t: &Tokens, set: WaveformSettings) {
-    let p = ui.painter().clone();
-    let y = r.top() + HEADER / 2.0 + 2.0;
-    let name = p.text(pos2(r.left() + 12.0, y), Align2::LEFT_CENTER, crate::i18n::tr("Waveform"), t.font(12.5), t.text_label);
-    let mut right = name.right();
+/// The header's labels before the colour space: its name, the channels when they aren't the brightness and the gain
+/// when it isn't 1.
+fn header_labels(set: WaveformSettings) -> Vec<String> {
+    let mut labels = vec![crate::i18n::tr("Waveform").to_owned()];
     if set.channels != WaveformChannels::Luma {
-        let mode = p.text(pos2(right + 6.0, y), Align2::LEFT_CENTER, crate::i18n::tr(mode_label(set.channels)), t.font(12.5), t.text_dim);
-        right = mode.right();
+        labels.push(crate::i18n::tr(mode_label(set.channels)).to_owned());
     }
     if set.gain_factor() != 1.0 {
         let label = WaveformSettings::GAINS.iter().zip(GAIN_LABELS).find(|(g, _)| **g == set.gain_factor()).map_or("", |(_, l)| l);
-        p.text(pos2(right + 6.0, y), Align2::LEFT_CENTER, crate::i18n::tr(label), t.font(12.5), t.text_dim);
+        labels.push(crate::i18n::tr(label).to_owned());
     }
+    labels
+}
+
+/// The name over the plot, the channels when they aren't the brightness, the gain when it isn't 1 and the colour space
+/// when it isn't sRGB (said in words, not only by the plot), and the settings menu at the other end.
+fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, t: &Tokens, set: WaveformSettings, labels: &[String], wraps: bool) {
+    let p = ui.painter().clone();
+    let y = r.top() + HEADER / 2.0 + 2.0;
+    super::paint_header_labels(&p, pos2(r.left() + 12.0, y), t, labels, app.ui.scope_space, wraps);
     let at = Rect::from_center_size(pos2(r.right() - 18.0, y), vec2(24.0, 20.0));
     let face =
         Button::icon_only(Icon::More, "Waveform settings").ghost().widget("button:waveformSettings").id_salt("waveform-settings").show_at(ui, at);
@@ -170,7 +185,7 @@ fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, t: &Tokens, set: 
     Menu::new(crate::i18n::tr("Waveform settings").to_owned())
         .id_salt("waveform-settings-menu")
         .opened_by(&face.response, Trigger::Click)
-        .show(ui, |ui, _| settings_menu(ui, set, &mut picked));
+        .show(ui, |ui, _| settings_menu(ui, set, app.ui.scope_space, &mut picked));
     if crate::panels::detail::host::live(ui)
         && let Some(params) = picked
     {
@@ -183,7 +198,7 @@ const GAIN_LABELS: [&str; 5] = ["¼×", "½×", "1×", "2×", "4×"];
 
 /// The settings menu's rows; the one chosen leaves its `view.waveform` params in `picked`. The menu stays
 /// open, so the plot changes behind it as each is chosen.
-fn settings_menu(ui: &mut egui::Ui, set: WaveformSettings, picked: &mut Option<serde_json::Value>) {
+fn settings_menu(ui: &mut egui::Ui, set: WaveformSettings, space: lightcraft_engine::pipeline::OutputSpace, picked: &mut Option<serde_json::Value>) {
     let mut row = |ui: &mut egui::Ui, label: &str, checked: bool, params: serde_json::Value| {
         let shown =
             MenuItem::new(crate::i18n::tr(label).to_owned()).id_salt(("waveform-setting", label)).entry_checked(checked).keep_open(true).show(ui);
@@ -209,6 +224,8 @@ fn settings_menu(ui: &mut egui::Ui, set: WaveformSettings, picked: &mut Option<s
     for (g, label) in WaveformSettings::GAINS.into_iter().zip(GAIN_LABELS) {
         row(ui, label, set.gain_factor() == g, json!({"gain": g}));
     }
+    Divider::horizontal().show(ui);
+    super::space_rows(ui, "waveformSpace", "waveform-space", space, picked);
 }
 
 /// What the plot shows, in words, for its description (English; translated where shown).
@@ -353,7 +370,7 @@ fn paint_clipping(p: &egui::Painter, plot: Rect, scope: &Waveform, mode: Wavefor
 /// The pixel under the pointer: a line down its column and a dot at its value (one per channel in RGB, one for
 /// the channel alone), filled with its colour, in two strokes so it stands out over dark and light points alike.
 /// `fx` is its place across the photo (0..1).
-fn paint_marker(p: &egui::Painter, plot: Rect, fx: f32, rgb: [u8; 3], mode: WaveformChannels, t: &Tokens) {
+fn paint_marker(p: &egui::Painter, plot: Rect, fx: f32, rgb: [u8; 3], mode: WaveformChannels, t: &Tokens, space: &ScopeSpace) {
     let x = plot.left() + fx.clamp(0.0, 1.0) * plot.width();
     p.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], Stroke::new(1.0, plot_ink(t).gamma_multiply(0.7)));
     let tones = channel_tones(t);
@@ -365,7 +382,10 @@ fn paint_marker(p: &egui::Painter, plot: Rect, fx: f32, rgb: [u8; 3], mode: Wave
     };
     let value = |c: usize| f32::from(rgb[c]) / 255.0;
     match mode {
-        WaveformChannels::Luma => dot(luma(rgb), Color32::from_rgb(rgb[0], rgb[1], rgb[2])),
+        WaveformChannels::Luma => {
+            let [r, g, b] = space.to_srgb8(rgb);
+            dot(luma_in(rgb, space), Color32::from_rgb(r, g, b));
+        }
         WaveformChannels::Rgb => (0..3).for_each(|c| dot(value(c), tones[c])),
         WaveformChannels::Red => dot(value(0), tones[0]),
         WaveformChannels::Green => dot(value(1), tones[1]),
@@ -378,7 +398,15 @@ fn paint_marker(p: &egui::Painter, plot: Rect, fx: f32, rgb: [u8; 3], mode: Wave
 /// mode, the channel's own), more opaque the larger its share of its column (the gain lifts the sparse cells
 /// or dims them). The image is binned to `size` (the plot's physical pixels, at most the scope's cells), as a
 /// texture drawn smaller than it is would otherwise lose its thin traces to the sampler.
-fn density_texture(ctx: &egui::Context, key: u64, scope: &Arc<Waveform>, size: [usize; 2], t: &Tokens, set: WaveformSettings) -> egui::TextureHandle {
+fn density_texture(
+    ctx: &egui::Context,
+    key: u64,
+    scope: &Arc<Waveform>,
+    size: [usize; 2],
+    t: &Tokens,
+    set: WaveformSettings,
+    space: &ScopeSpace,
+) -> egui::TextureHandle {
     let id = egui::Id::unique("waveform-texture");
     let tones = channel_tones(t);
     let made_for = (key, size, plot_ink(t), t.scope_plot, set.color, set.gain_factor().to_bits(), set.channels, tones);
@@ -388,7 +416,15 @@ fn density_texture(ctx: &egui::Context, key: u64, scope: &Arc<Waveform>, size: [
     {
         return tex;
     }
-    let look = Look { neutral: plot_ink(t), dark: is_dark(t.scope_plot), color: set.color, gain: set.gain_factor(), channels: set.channels, tones };
+    let look = Look {
+        neutral: plot_ink(t),
+        dark: is_dark(t.scope_plot),
+        color: set.color,
+        gain: set.gain_factor(),
+        channels: set.channels,
+        tones,
+        space: *space,
+    };
     let tex = ctx.load_texture("waveform", density_image(scope, size, look), egui::TextureOptions::LINEAR);
     ctx.data_mut(|d| d.insert_temp(id, (made_for, tex.clone())));
     tex
@@ -404,6 +440,8 @@ struct Look {
     gain: f32,
     channels: WaveformChannels,
     tones: [Color32; 3],
+    /// The space the pixels' colours are encoded in.
+    space: ScopeSpace,
 }
 
 /// How opaque a cell is for `density` (0..1): the gain lifts the sparse cells (above 1) or dims them (below).
@@ -413,7 +451,7 @@ fn opacity(density: f32, gain: f32) -> f32 {
 
 /// The colour of one bin made of the scope's cells `cells` (indices into the grids): clear when it holds none.
 fn bin_color(scope: &Waveform, look: Look, cells: &mut dyn Iterator<Item = usize>) -> Color32 {
-    let Look { neutral, dark, color, gain, channels, tones } = look;
+    let Look { neutral, dark, color, gain, channels, tones, space } = look;
     match channels {
         WaveformChannels::Luma => {
             let (mut density, mut n, mut sums) = (0.0f32, 0u64, [0u64; 3]);
@@ -428,7 +466,7 @@ fn bin_color(scope: &Waveform, look: Look, cells: &mut dyn Iterator<Item = usize
                 return Color32::TRANSPARENT;
             }
             let mean = |s: u64| ((s + n / 2) / n).min(255) as u8;
-            let [r, g, b] = trace_color([mean(sums[0]), mean(sums[1]), mean(sums[2])], neutral, dark, color);
+            let [r, g, b] = trace_color([mean(sums[0]), mean(sums[1]), mean(sums[2])], &space, neutral, dark, color);
             Color32::from_rgba_unmultiplied(r, g, b, (opacity(density, gain) * 255.0) as u8)
         }
         WaveformChannels::Rgb => {
@@ -496,6 +534,7 @@ mod tests {
             gain,
             channels: WaveformChannels::Luma,
             tones: [Color32::from_rgb(255, 70, 56), Color32::from_rgb(52, 224, 84), Color32::from_rgb(60, 96, 255)],
+            space: ScopeSpace::SRGB,
         }
     }
 
