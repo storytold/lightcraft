@@ -29,6 +29,11 @@
   menu (which now offers 800 % and 1600 %) and `view.navigate` all reach it, so you can check single pixels
   (issue #2652).
 
+### Captions from a Lightroom catalog
+- A Lightroom catalog import now also reads captions from Lightroom's own IPTC table, so a photo whose cached XMP
+  lacks the caption Lightroom shows gets it. Before, captions came only from the XMP Lightroom caches inside the
+  catalog, which often doesn't have them (issue #4043).
+
 ### Untouched raws keep their camera's preview
 - A raw you haven't edited that was imported before its camera's white balance moved to Kelvin shows the camera's
   preview again, as its thumbnail and as the loupe's first picture, instead of a render of the whole raw
