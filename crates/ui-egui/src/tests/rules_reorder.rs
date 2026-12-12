@@ -8,8 +8,8 @@ use egui::{Event, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 use lightcraft_catalog::{Rule, RuleSet};
 use serde_json::{Value, json};
 
+use crate::dialogs::rules_editor::rules_reorder::grip_id;
 use crate::headless::Headless;
-use crate::panels::rules_reorder::grip_id;
 use crate::{LightcraftApp, Services};
 
 const T: Duration = Duration::from_secs(20);
@@ -174,7 +174,8 @@ fn key(h: &mut Headless, key: &str) {
 }
 
 fn focus(h: &mut Headless, salt: &str) {
-    h.view.ctx.memory_mut(|m| m.request_focus(grip_id(salt)));
+    use craft::ui::runtime::focus::{self, FocusTarget};
+    assert!(focus::request(&h.view.ctx, FocusTarget::Id(grip_id(salt))));
     h.settle(SETTLE);
 }
 
@@ -501,9 +502,10 @@ fn spoken(rules: Vec<Value>) -> Vec<String> {
     let mut rs: RuleSet = serde_json::from_value(json!({"rules": rules})).unwrap();
     let env = crate::panels::rules_editor::Env::default();
     let mut found = Vec::new();
+    let mut refocus = crate::dialogs::rules_editor::rules_reorder::Refocus::default();
     for _ in 0..3 {
         let raw = crate::headless::HeadlessView::raw_input(vec2(900.0, 700.0), 1.0, 0.0, vec![]);
-        let mut out = view.ctx.run_ui(raw, |ui| crate::panels::rules_editor::edit(ui, &mut rs, "rules", 0, &[], &env));
+        let mut out = view.ctx.run_ui(raw, |ui| crate::panels::rules_editor::edit(ui, &mut rs, &env, &mut refocus));
         out.textures_delta.clear();
         if let Some(update) = out.platform_output.accesskit_update.take() {
             found = update

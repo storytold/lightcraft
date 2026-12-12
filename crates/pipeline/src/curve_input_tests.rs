@@ -55,9 +55,11 @@ fn input_follows_exposure_but_not_its_own_curve_or_later_curves() {
     assert_ne!(a.image, b.image);
 }
 
+/// Up to V17 the curves act on the encoded output, so a curve's input is the output of its predecessors. (V18:
+/// `v18_samples_where_the_curve_stage_reads_not_after_the_colour_tools`.)
 #[test]
 fn each_curve_sees_exactly_its_predecessors_including_profile_contributions() {
-    let mut s = DevelopSettings::default();
+    let mut s = DevelopSettings { process: lightcraft_develop::Process::V17.version(), ..DevelopSettings::default() };
     s.profile.id = "lc.film.golden-hour".into();
     s.curve.shadows = 45.0;
     s.curve.master = bent();
@@ -171,7 +173,8 @@ fn diagnostic_and_normal_renders_share_spatial_cache_without_changing_pixels() {
 fn input_uses_the_display_primaries_and_effective_edit() {
     let src = source();
     let info = SourceInfo::default();
-    let mut s = DevelopSettings::default();
+    // up to V17 the curves act on the encoded output, in the display's primaries (V18's read ProPhoto)
+    let mut s = DevelopSettings { process: lightcraft_develop::Process::V17.version(), ..DevelopSettings::default() };
     s.light.exposure = 1.0;
     s.curve.lights = 55.0;
     s.curve.master = bent();
@@ -181,7 +184,7 @@ fn input_uses_the_display_primaries_and_effective_edit() {
     let mut effective = s.effective().into_owned();
     effective.curve = CurveInput::Red.predecessors(&effective.curve);
     assert_eq!(disabled.image, crate::render(&src, &info, &effective, &req).image);
-    let mut previous = DevelopSettings::default();
+    let mut previous = DevelopSettings { process: lightcraft_develop::Process::V17.version(), ..DevelopSettings::default() };
     previous.curve.lights = 45.0;
     let srgb = render(&src, &info, &previous, &req, None, CurveInput::Red).unwrap();
     for space in [OutputSpace::DisplayP3, OutputSpace::Rec2020] {
@@ -219,4 +222,89 @@ fn an_over_budget_brush_mask_fails_the_sample_instead_of_dropping_strokes() {
     let mut s = DevelopSettings::default();
     s.masks.push(brush(vec![stroke(0.2, 0.6)]));
     assert!(render(&source(), &SourceInfo::default(), &s, &full_size, None, CurveInput::Master).is_ok());
+}
+
+/// Under V18 the curves read the colour where the curve stage runs, after the tone map and before the colour tools:
+/// Saturation, which comes after them, leaves every curve's input alone; on V17 it is part of it (review on #4076).
+#[test]
+fn v18_samples_where_the_curve_stage_reads_not_after_the_colour_tools() {
+    use lightcraft_develop::Process;
+    for ch in [CurveInput::Parametric, CurveInput::Master, CurveInput::Red] {
+        let on = |p: Process, saturation: f64| {
+            let mut s = DevelopSettings { process: p.version(), ..DevelopSettings::default() };
+            s.color.saturation = saturation;
+            sample(&s, ch).histogram
+        };
+        assert_eq!(on(Process::V18, -100.0), on(Process::V18, 0.0), "V18 {ch:?}: Saturation is after the curves");
+        assert_ne!(on(Process::V17, -100.0), on(Process::V17, 0.0), "V17 {ch:?}: the curves read the encoded output");
+    }
+}
+
+/// Under V18 the colour tools and the vignette, which come after the curve stage, change neither the sample nor its
+/// key, so a colour-slider drag does not re-render the curve editor's input; up to V17 they change both (review on
+/// #4076).
+#[test]
+fn v18_key_leaves_out_the_tools_after_the_curve_stage() {
+    use lightcraft_develop::Process;
+    for ch in [CurveInput::Parametric, CurveInput::Master, CurveInput::Red] {
+        for p in [Process::V17, Process::V18] {
+            let base = DevelopSettings { process: p.version(), ..DevelopSettings::default() };
+            let mut later = base.clone();
+            later.color.vibrance = 60.0;
+            later.color.saturation = -40.0;
+            later.mixer.orange.sat = 70.0;
+            later.grading.shadows.hue = 220.0;
+            later.grading.shadows.sat = 60.0;
+            later.vignette.amount = -80.0;
+            let same_key = ch.settings_key(&base) == ch.settings_key(&later);
+            let same_sample = sample(&base, ch).histogram == sample(&later, ch).histogram;
+            if p == Process::V18 {
+                assert!(same_key && same_sample, "{ch:?}: key {same_key}, sample {same_sample}");
+            } else {
+                assert!(!same_key && !same_sample, "{ch:?}: key {same_key}, sample {same_sample}");
+            }
+        }
+    }
+}
+
+/// On Apple ProRAW the chain applies Whites, so the curve stage the sample is built with leaves it out, as the render's
+/// does: Whites alone gives no stage, a curve a stage of its own (review on #4076).
+#[test]
+fn proraw_curve_input_applies_whites_once() {
+    use lightcraft_develop::Process;
+    let mut s = DevelopSettings { process: Process::V18.version(), ..DevelopSettings::default() };
+    s.light.whites = 40.0;
+    assert!(crate::finish::curve_stage_for(&s, false).is_some(), "elsewhere the stage applies Whites");
+    assert!(crate::finish::curve_stage_for(&s, true).is_none(), "on ProRAW the chain does");
+    s.curve.master = bent();
+    let with_curve = crate::finish::curve_stage_for(&s, true).expect("the curve");
+    let mut alone = s.clone();
+    alone.light.whites = 0.0;
+    let curve_only = crate::finish::curve_stage_for(&alone, false).expect("the curve");
+    assert_eq!(with_curve.base.v, curve_only.base.v, "the ProRAW stage is the curve without Whites");
+}
+
+/// On Apple ProRAW under V18, Whites moves the curve editor's input histogram as far as it moves the render, not
+/// twice as far: the sample's stage leaves Whites to the ProRAW chain as the render's does (review on #4076).
+#[test]
+fn proraw_whites_moves_the_input_histogram_once() {
+    use lightcraft_develop::Process;
+    let info = crate::tests_proraw::proraw_info();
+    let src = Arc::new(lightcraft_scenes::demo_library()[0].render(160, 106));
+    let req = RenderRequest::fit(160, 106);
+    let mean = |h: &crate::Histogram| {
+        let n: u64 = h.luma.iter().map(|&c| u64::from(c)).sum();
+        h.luma.iter().enumerate().map(|(i, &c)| i as f64 * f64::from(c)).sum::<f64>() / n.max(1) as f64
+    };
+    let at = |whites: f64| {
+        let mut s = DevelopSettings { process: Process::V18.version(), ..DevelopSettings::for_raw(5200.0, 4.0) };
+        s.light.whites = whites;
+        let input = render(&src, &info, &s, &req, None, CurveInput::Parametric).unwrap().histogram;
+        let output = crate::render(&src, &info, &s, &req).histogram;
+        (mean(&input), mean(&output))
+    };
+    let ((i0, o0), (i1, o1)) = (at(0.0), at(60.0));
+    let (moved_in, moved_out) = (i1 - i0, o1 - o0);
+    assert!(moved_out > 1.0, "Whites brightens the ProRAW render: {o0} -> {o1}");
+    assert!(moved_in < 1.15 * moved_out, "the input histogram moves {moved_in} bins for the render's {moved_out}");
 }

@@ -548,6 +548,12 @@ impl Located {
         if relinked == 0 {
             return Err(invalid(format!("{from} holds no photo any more: the library changed meanwhile")));
         }
+        // the files at the new place are told by their size, rarely by their content: none is known to be the one
+        // a lens lookup remembered finding nothing in ([`lightcraft_catalog::Photo::lens_checked`]), so the photos
+        // that refer to them are looked up again
+        let mut ids: Vec<PhotoId> = moving.iter().copied().collect();
+        ids.sort();
+        ops.extend(crate::cmd::convert::clear_lens_stamps(&s.catalog, ids));
         // the library may have changed while the files were looked for (a folder browsed, a photo
         // imported or relinked): what is at the new place is asked of it as it is now
         let replaced = giving_way(&s.catalog, &moving, &places, &to).map_err(invalid)?;

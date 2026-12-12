@@ -18,6 +18,16 @@ pub struct Session {
     previous_unclean: bool,
 }
 
+#[cfg(target_os = "linux")]
+impl Drop for Session {
+    fn drop(&mut self) {
+        // A child forked before exec can still share this file description. Closing our
+        // descriptor alone would leave the flock held until that child closes its copy.
+        // Session teardown no longer needs the lease; release it before closing the file.
+        let _ = self._lease.unlock();
+    }
+}
+
 fn regular_or_missing(path: &Path) -> io::Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_file() && !metadata.file_type().is_symlink() => Ok(true),
@@ -212,6 +222,26 @@ mod tests {
         let clean = Session::begin(Some(&fixture.0), "clean", None).unwrap().unwrap();
         assert!(!clean.previous_unclean());
         clean.finish(false).unwrap();
+        assert!(!fixture.0.join(RECORD).exists());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_childs_copy_of_the_lease_does_not_block_a_retry_after_finish() {
+        let fixture = Fixture::new();
+        drop(Session::begin(Some(&fixture.0), "interrupted", None).unwrap().unwrap());
+        let failed = Session::begin(Some(&fixture.0), "renderer-failed", None).unwrap().unwrap();
+        assert!(failed.previous_unclean());
+        // Like a forked child before exec, a duplicate shares the owner's open file description.
+        // Keep it open across the hand-off without depending on subprocess timing.
+        let inherited = failed._lease.try_clone().unwrap();
+        assert!(Session::begin(Some(&fixture.0), "still-busy", None).unwrap().is_none());
+        failed.finish(false).unwrap();
+        let retry = Session::begin(Some(&fixture.0), "retry", None).unwrap().expect("the old owner released the lease before its last copy closed");
+        assert!(retry.previous_unclean(), "the failed renderer did not show the notice");
+        drop(inherited);
+        assert!(Session::begin(Some(&fixture.0), "retry-still-busy", None).unwrap().is_none());
+        retry.finish(true).unwrap();
         assert!(!fixture.0.join(RECORD).exists());
     }
 

@@ -14,8 +14,9 @@
 //!    still there with the same size. A source that can't be removed (a read-only card, a
 //!    locked file) stays and is reported; the photo is then imported from the copy.
 //!
-//! A `IMG_1.xmp` sidecar is shared by `IMG_1.CR3` and `IMG_1.JPG`: it is copied along with each,
-//! and removed from the source only once no photo with that name is left beside it.
+//! A `IMG_1.xmp` sidecar is shared by `IMG_1.CR3` and `IMG_1.JPG`: it goes along with the one
+//! that owns it (the raw, [`crate::sidecar::ImportStems`]), never under the JPEG's new name, and is
+//! removed from the source only once no photo with that name is left beside it.
 //!
 //! (Not `std::fs::rename`: it would remove the source before the catalog knows the new place,
 //! and on Unix it silently replaces an existing destination.)
@@ -84,6 +85,13 @@ pub(crate) fn injected_fault() -> Fault {
 /// The threads copies made under [`Fault::Slow`] ran on (tests only).
 #[cfg(test)]
 static COPY_THREADS: std::sync::Mutex<Vec<std::thread::ThreadId>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+thread_local! {
+    /// How many copies the calling thread made through [`copy_in_chunks`] (tests only), to see
+    /// that a caller copies with it, not with `io::copy`'s 8 KiB writes.
+    pub(crate) static CHUNKED_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 pub(crate) fn copy_threads() -> Vec<std::thread::ThreadId> {
@@ -202,8 +210,10 @@ pub(crate) fn sidecars_of(src: &Path) -> Vec<(PathBuf, bool)> {
 }
 
 /// Put `src` into `dir` as `name` (-1, -2… when taken) with its sidecars, leaving the source
-/// untouched. On failure nothing is left at the destination.
-pub(crate) fn place(src: &Path, dir: &Path, name: &str) -> Result<Placed, String> {
+/// untouched. On failure nothing is left at the destination. The shared stem sidecar goes along
+/// only when `owns_stem`: a file whose sibling owns it (a JPEG beside its raw, issue #4713) never
+/// takes a copy of the sibling's packet under its own new name; the owner takes it.
+pub(crate) fn place(src: &Path, dir: &Path, name: &str, owns_stem: bool) -> Result<Placed, String> {
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
@@ -223,7 +233,7 @@ pub(crate) fn place(src: &Path, dir: &Path, name: &str) -> Result<Placed, String
     }
     let Some(dst) = dst else { return Err(format!("move {}: no free name in {}", src.display(), dir.display())) };
     let mut placed = Placed { src: src.to_path_buf(), dst, sidecars: Vec::new() };
-    for (sc, stem_named) in sidecars_of(src) {
+    for (sc, stem_named) in sidecars_of(src).into_iter().filter(|(_, stem_named)| owns_stem || !stem_named) {
         let sc_ext = sc.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "xmp".into());
         let sc_dst =
             if stem_named { placed.dst.with_extension(&sc_ext) } else { PathBuf::from(format!("{}.{sc_ext}", placed.dst.to_string_lossy())) };
@@ -417,7 +427,7 @@ pub(crate) fn copy_verified(src: &Path, dst: &Path, expect: Option<lightcraft_pr
             out.write_all(b"partial")?;
             return Err(io::Error::other("write failed (injected)"));
         }
-        io::copy(&mut inp, &mut out)?;
+        copy_in_chunks(&mut inp, &mut out)?;
         #[cfg(test)]
         if injected(Fault::Slow) {
             COPY_THREADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(std::thread::current().id());
@@ -444,6 +454,26 @@ pub(crate) fn copy_verified(src: &Path, dst: &Path, expect: Option<lightcraft_pr
         let _ = fs::remove_file(dst);
     }
     r
+}
+
+/// Largest write of [`copy_in_chunks`] (a file's last write is what is left). `io::copy` from one
+/// `File` to another writes 8 KiB at a time on Windows, and on a network share every write waits
+/// for the server: 1.9 MB/s on gigabit SMB, against 17 MB/s in 1 MiB writes (issue #3561).
+pub(crate) const COPY_CHUNK: usize = 1 << 20;
+
+/// Copy `from` into `to` in writes of about [`COPY_CHUNK`], however little each read returns.
+/// Returns the number of bytes copied. Still `io::copy`, through a [`io::BufWriter`] of that
+/// capacity: on Linux std sees through the `BufWriter` to the files and copies in the kernel
+/// (`copy_file_range`, `sendfile`), and where the kernel declines, std's fallback loop fills the
+/// buffer, so the writes stay large. Flushes `to` before returning but doesn't sync it: a caller
+/// that needs the copy on disk calls `sync_all` itself.
+pub(crate) fn copy_in_chunks<W: Write>(from: &mut impl Read, to: &mut W) -> io::Result<u64> {
+    #[cfg(test)]
+    CHUNKED_COPIES.with(|c| c.set(c.get() + 1));
+    let mut out = io::BufWriter::with_capacity(COPY_CHUNK, to);
+    let n = io::copy(from, &mut out)?;
+    out.flush()?;
+    Ok(n)
 }
 
 /// [`lightcraft_preview::hash_bytes`] of a file's content, read in chunks.
