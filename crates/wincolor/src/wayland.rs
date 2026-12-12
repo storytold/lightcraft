@@ -4,6 +4,7 @@
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy as _, QueueHandle, WEnum,
     protocol::{wl_registry, wl_surface},
@@ -91,6 +92,7 @@ struct State {
     parametric: bool,
     windows_scrgb: bool,
     subscription: Option<WpColorManagementSurfaceFeedbackV1>,
+    retry_after: Option<Instant>,
     description: Option<WpImageDescriptionV1>,
     info: Option<WpImageDescriptionInfoV1>,
     incoming: Luminance,
@@ -99,6 +101,7 @@ struct State {
 
 impl State {
     fn clear_subscription(&mut self) {
+        self.retry_after = None;
         if let Some(desc) = self.description.take() {
             desc.destroy();
         }
@@ -112,8 +115,10 @@ impl State {
     fn subscribe(&mut self, surface: &wl_surface::WlSurface, qh: &QueueHandle<Self>) {
         if self.manager_ready
             && self.subscription.is_none()
+            && self.retry_after.is_none_or(|at| Instant::now() >= at)
             && let Some((_, manager)) = &self.manager
         {
+            self.retry_after = None;
             let subscription = manager.get_surface_feedback(surface, qh, ());
             self.request_preferred(&subscription, qh);
             self.subscription = Some(subscription);
@@ -212,6 +217,9 @@ impl Dispatch<WpImageDescriptionV1, ()> for State {
                     && let Some(output) = s.subscription.take()
                 {
                     output.destroy();
+                    // Match the renderer's one-second display probe interval. The event queue
+                    // continues to dispatch on each draw, including a replacement manager.
+                    s.retry_after = Some(Instant::now() + Duration::from_secs(1));
                 }
             }
             _ => return,
