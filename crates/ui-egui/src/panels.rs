@@ -186,6 +186,10 @@ fn toast_dismissed(ctx: &egui::Context, rect: Rect) -> bool {
         .id(toast_close_id())
         .show_at(&mut ui, close);
     crate::widgets::register_response("toast:close", close, &shown.response);
+    // egui also moves focus with the arrows: a canvas handle's must not land on a toast that just appeared
+    if crate::canvas_keys::has_focus(ctx) {
+        ctx.memory_mut(|m| m.ignore_focus(toast_close_id()));
+    }
     surface.is_pointer_button_down_on() || shown.clicked()
 }
 
