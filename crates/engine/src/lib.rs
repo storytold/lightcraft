@@ -845,8 +845,13 @@ impl Session {
     /// it is journaled all the same (replaying it leaves the same changes), and what is left of its rollback is the
     /// undo step: undoing it finishes the rollback. The error still reaches the caller.
     pub fn commit(&mut self, label: &str, op: Op) -> Result<()> {
+        self.commit_with_read_invalidation(label, op, true)
+    }
+
+    /// A completed source read must leave newer pending reads usable.
+    pub(crate) fn commit_with_read_invalidation(&mut self, label: &str, op: Op, invalidate_reads: bool) -> Result<()> {
         let fwd = op.clone();
-        let (inv, failure) = match self.apply_through(op, Catalog::apply_new) {
+        let (inv, failure) = match self.apply_through(op, Catalog::apply_new, invalidate_reads) {
             Ok(inv) => (inv, None),
             Err(EngineError::Catalog(CatalogError::PartlyApplied { cause, remaining })) => {
                 let remaining = *remaining;
@@ -854,17 +859,8 @@ impl Session {
             }
             Err(e) => return Err(e),
         };
-        // A committed edit of the photo a drag is previewing comes after the drag's snapshot: what
-        // it leaves is where the interaction comes back to, and the drag's own previews from then
-        // on are drawn on top of it (CodeRabbit #4750).
         let changed = if failure.is_some() { &inv } else { &fwd };
-        if let Some(id) = self.interaction.as_ref().filter(|i| sets_develop(changed, i.photo)).map(|i| i.photo) {
-            let after = self.develop_of(id);
-            let edited = self.catalog.photo(id).and_then(|photo| photo.edited.clone());
-            if let (Some(after), Some(i)) = (after, self.interaction.as_mut()) {
-                i.superseded = Some((after, edited));
-            }
-        }
+        self.remember_committed_develop(changed);
         self.pending_log.push(fwd);
         self.undo.push(UndoEntry {
             label: label.to_string(),
@@ -885,18 +881,28 @@ impl Session {
         failure.map_or(Ok(()), Err)
     }
 
+    /// Keep the latest committed settings as the base for any later previews during the drag.
+    fn remember_committed_develop(&mut self, op: &Op) {
+        if let Some(interaction) = self.interaction.as_mut().filter(|i| sets_develop(op, i.photo))
+            && let Some(photo) = self.catalog.photo(interaction.photo)
+        {
+            interaction.superseded = Some((photo.develop.clone(), photo.edited.clone()));
+        }
+    }
+
     /// [`Catalog::apply`] for what brings back what was (an undo or a redo).
     fn apply_catalog(&mut self, op: Op) -> Result<Op> {
-        self.apply_through(op, Catalog::apply)
+        self.apply_through(op, Catalog::apply, true)
     }
 
     /// Apply `op` with `apply` (the catalog's way in for a new edit or for bringing back what
     /// was), then forget what the session cached of the photos it replaced.
-    fn apply_through(&mut self, op: Op, apply: fn(&mut Catalog, Op) -> std::result::Result<Op, lightcraft_catalog::CatalogError>) -> Result<Op> {
-        // Retain only cache IDs while the catalog consumes the operation. Cloning an import
-        // batch here also cloned every photo, although commit already keeps the journal copy.
+    fn apply_through(&mut self, op: Op, apply: fn(&mut Catalog, Op) -> std::result::Result<Op, CatalogError>, invalidate_reads: bool) -> Result<Op> {
+        // Retain only the affected IDs while the catalog consumes the operation. Cloning an
+        // import batch here would clone every photo, although commit already keeps the journal copy.
         let mut invalidated = Vec::new();
         let mut denoise_changed = Vec::new();
+        let mut reads_only = Vec::new();
         // photos whose file was replaced: the faces made from the old pixels go too (issue #1524)
         let mut replaced = Vec::new();
         // whether a photo's detector-made regions are replaced by different ones (they are not compared again after the apply)
@@ -905,7 +911,7 @@ impl Session {
         while let Some(op) = pending.pop() {
             match op {
                 Op::SetContent { id, content_hash, .. } => {
-                    invalidated.push(*id);
+                    invalidated.push((*id, true));
                     // the same bytes on record (Convert to DNG keeps the raw's hash and records the DNG's size): the faces
                     // made from them stay, and the photo isn't searched again
                     if content_hash.is_none() || self.catalog.photo(*id).is_none_or(|p| p.content_hash != *content_hash) {
@@ -917,17 +923,36 @@ impl Session {
                 {
                     denoise_changed.push(*id);
                 }
-                Op::SetFile { id, .. } | Op::Relink { id, .. } | Op::RemovePhoto { id } => invalidated.push(*id),
-                Op::AddPhoto { photo } => invalidated.push(photo.id),
-                Op::SetMeta { id, meta } => {
-                    use cmd::face_detect::detector_made;
-                    if self
-                        .catalog
-                        .photo(*id)
-                        .is_some_and(|p| !p.meta.regions.iter().filter(|r| detector_made(r)).eq(meta.regions.iter().filter(|r| detector_made(r))))
+                Op::Relink { id, kind, .. } => {
+                    invalidated.push((*id, true));
+                    if let Some(kind) = kind
+                        && self.catalog.photo(*id).is_some_and(|p| p.kind != *kind)
                     {
-                        detector_regions_changed.push(*id);
+                        replaced.push(*id);
                     }
+                }
+                Op::SetFile { id, .. } | Op::SetEmbeddedLens { id, .. } => invalidated.push((*id, true)),
+                // Removing or restoring a photo does not change its file. Pending reads re-check
+                // membership at completion, so a restored same-file copy can use the result.
+                Op::RemovePhoto { id } => invalidated.push((*id, false)),
+                Op::AddPhoto { photo } => invalidated.push((photo.id, false)),
+                // Original decodes supply their own WB. User edits and Undo still supersede pending probes.
+                Op::SetAsShotWb { id, .. } | Op::SetSourceWb { id, .. } if invalidate_reads => reads_only.push(*id),
+                Op::SetMeta { id, meta } => {
+                    if let Some(photo) = self.catalog.photo(*id) {
+                        use cmd::face_detect::detector_made;
+                        if !photo.meta.regions.iter().filter(|r| detector_made(r)).eq(meta.regions.iter().filter(|r| detector_made(r))) {
+                            detector_regions_changed.push(*id);
+                        }
+                        if cmd::convert::render_metadata_changed(&photo.meta, meta) {
+                            invalidated.push((*id, true));
+                        } else if invalidate_reads && photo.meta.gps != meta.gps {
+                            reads_only.push(*id);
+                        }
+                    }
+                }
+                Op::SetCaptured { id, captured } if self.catalog.photo(*id).is_some_and(|p| p.captured != *captured) => {
+                    invalidated.push((*id, true));
                 }
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
@@ -944,7 +969,13 @@ impl Session {
         for id in denoise_changed {
             self.denoise_photo_changed(id);
         }
-        for id in invalidated {
+        for id in reads_only {
+            self.reload_tickets.invalidate(id);
+        }
+        for (id, source_changed) in invalidated {
+            if source_changed && invalidate_reads {
+                self.reload_tickets.invalidate(id);
+            }
             self.media.forget(id);
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -985,13 +1016,16 @@ impl Session {
     /// an undo step, and it leaves the redo stack alone.
     pub(crate) fn apply_system(&mut self, op: Op) -> Result<()> {
         let fwd = op.clone();
-        let applied = self.catalog.apply(op);
-        if applied.is_ok() || matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
-            // (a batch only partly taken back changed the catalog all the same: the journal has to say so)
-            self.pending_log.push(fwd);
-        }
-        applied?;
-        Ok(())
+        let applied = self.apply_through(op, Catalog::apply, false);
+        let changed = match &applied {
+            Ok(_) => &fwd,
+            Err(EngineError::Catalog(CatalogError::PartlyApplied { remaining, .. })) => remaining,
+            Err(_) => return applied.map(|_| ()),
+        };
+        // A batch only partly taken back changed the catalog all the same.
+        self.remember_committed_develop(changed);
+        self.pending_log.push(fwd);
+        applied.map(|_| ())
     }
 
     /// Leaving photo `id` after editing it: keep its settings as an automatic version (when they
@@ -1342,6 +1376,7 @@ impl Session {
         }
         match self.apply_catalog(op.clone()) {
             Ok(inv) => {
+                self.remember_committed_develop(op);
                 match folder {
                     Some(f) if f.on_disk => cmd::browse::follow_folder(self, &f.from, &f.to),
                     Some(f) => relocate::follow_located(self, &f.from, &f.to),
@@ -1359,8 +1394,9 @@ impl Session {
                 }
             }
             Err(e) => {
-                if matches!(e, EngineError::Catalog(CatalogError::PartlyApplied { .. })) {
+                if let EngineError::Catalog(CatalogError::PartlyApplied { remaining, .. }) = &e {
                     // the step changed the catalog in part: the journal has to say so
+                    self.remember_committed_develop(remaining);
                     self.pending_log.push(entry.op.clone());
                 }
                 let back: Vec<(String, String)> = moves.iter().rev().map(|(a, b)| (b.clone(), a.clone())).collect();

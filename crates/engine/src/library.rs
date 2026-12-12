@@ -32,11 +32,11 @@
 
 use std::path::{Path, PathBuf};
 
-use lightcraft_catalog::{FsStore, Journal, LibraryLock, LoadReport, OpenedFolder, Store};
+use lightcraft_catalog::{Catalog, FsStore, Journal, LibraryLock, LoadReport, Op, OpenedFolder, Store};
 use lightcraft_develop::Preset;
 use serde::{Deserialize, Serialize};
 
-use crate::{EngineError, LibrarySource, Result, Selection, Session};
+use crate::{EngineError, Interaction, LibrarySource, Result, Selection, Session};
 
 /// Library directory name inside the user's Pictures folder.
 pub const DEFAULT_NAME: &str = "LightCraft Library";
@@ -454,6 +454,30 @@ fn presets_json(s: &Session) -> String {
     serde_json::to_string_pretty(&f).unwrap_or_default()
 }
 
+/// Write a format upgrade with the changes that cannot be appended to the old journal.
+fn snapshot_for_upgrade(
+    journal: &mut Journal,
+    catalog: &Catalog,
+    unlogged: u64,
+    interaction: Option<&Interaction>,
+) -> lightcraft_catalog::Result<()> {
+    let Some(interaction) = interaction.filter(|i| catalog.photo(i.photo).is_some()) else {
+        return journal.snapshot_with_unlogged(catalog, unlogged);
+    };
+    // The upgrade must save queued changes even during a drag. Use the committed settings
+    // on disk and keep the live catalog's preview in memory.
+    let (settings, edited) =
+        interaction.superseded.as_ref().map_or((&interaction.original, &interaction.original_edited), |(settings, edited)| (settings, edited));
+    let mut committed = catalog.clone();
+    committed.apply(Op::SetDevelop {
+        id: interaction.photo,
+        settings: settings.clone(),
+        label: interaction.label.clone(),
+        edited: edited.clone(),
+    })?;
+    journal.snapshot_with_unlogged(&committed, unlogged)
+}
+
 /// Finish a background compaction that is done (cheap otherwise). A failed one lost nothing (the
 /// log is kept whole) and is retried later; it is reported like other persistence errors.
 fn poll_compaction(lib: &mut Library) {
@@ -862,20 +886,14 @@ impl Session {
         }
     }
 
-    /// Open `stores`; the new library takes `lock` once nothing can fail any more. `folder` is the
-    /// folder they write to, when they write to one: the thumbnail cache asks it too.
-    fn open_stores(&mut self, stores: LibraryStores, seed_demo: bool, lock: &mut Option<LibraryLock>, folder: Option<OpenedFolder>) -> Result<()> {
-        let LibraryStores { dir, catalog, mut files, on_disk } = stores;
-        // changes the log couldn't take yet are cleared with the library below: written first, or it stays open
-        if !self.pending_log.is_empty()
-            && let Err(e) = self.persist()
-        {
-            return Err(EngineError::NotSaved(format!("the open library's changes aren't on disk yet, so it stays open: {e}")));
-        }
+    fn save_before_switch(&mut self) -> Result<()> {
         // the current library may be these same files: let its background snapshot land first, and
         // what its log's thread was handed reach the file before the new journal reads it. When
         // that can't be written, the open fails and the current library stays open with what its
         // thread holds (retried): read now, the files would miss it (review of #3557).
+        if self.library.is_some() && !self.pending_log.is_empty() {
+            self.persist()?;
+        }
         if let Some(old) = self.library.as_mut() {
             if let Err(e) = old.journal.wait() {
                 log::error!("library: {e}");
@@ -889,7 +907,14 @@ impl Session {
                 log::error!("library: {e} (every change is in its snapshot)");
             }
         }
-        self.save_settings_before_switch()?;
+        self.save_settings_before_switch()
+    }
+
+    /// Open `stores`; the new library takes `lock` once nothing can fail any more. `folder` is the
+    /// folder they write to, when they write to one: the thumbnail cache asks it too.
+    fn open_stores(&mut self, stores: LibraryStores, seed_demo: bool, lock: &mut Option<LibraryLock>, folder: Option<OpenedFolder>) -> Result<()> {
+        let LibraryStores { dir, catalog, mut files, on_disk } = stores;
+        self.save_before_switch()?;
         let (mut journal, mut catalog, report) = Journal::open_with_legacy_denoise(catalog, || {
             crate::denoise::capture_legacy_pin(self.denoise.models_dir.as_deref()).map_err(lightcraft_catalog::CatalogError::Io)
         })?;
@@ -915,6 +940,7 @@ impl Session {
         // (nothing of the list the last library showed is this one's)
         self.refresh_view();
         self.library_generation = crate::LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.reload_tickets = Default::default();
         for entry in self.undo.iter_mut().chain(self.redo.iter_mut()) {
             self.pending_sidecar_repairs.append(&mut entry.retry_sidecars);
         }
@@ -1180,7 +1206,21 @@ impl Session {
     pub fn persist(&mut self) -> Result<()> {
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         if !self.pending_log.is_empty() {
-            if let Err(e) = lib.journal.append(&self.pending_log) {
+            let saved = if lib.journal.needs_snapshot_for(&self.pending_log) {
+                let unlogged = self.pending_log.len() as u64;
+                let before = lib.journal.seq();
+                let result = snapshot_for_upgrade(&mut lib.journal, &self.catalog, unlogged, self.interaction.as_ref());
+                match result {
+                    Err(e) if lib.journal.seq() > before => {
+                        log::warn!("library: the format upgrade saved the changes, but could not reset the log: {e}");
+                        Ok(())
+                    }
+                    result => result,
+                }
+            } else {
+                lib.journal.append(&self.pending_log)
+            };
+            if let Err(e) = saved {
                 // the ops stay queued (and applied in memory): the next persist retries them
                 let reason = e.to_string();
                 log::error!("library: {} change(s) not written to disk: {reason}", self.pending_log.len());

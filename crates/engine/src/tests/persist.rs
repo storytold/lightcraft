@@ -115,6 +115,120 @@ fn failed_append_fails_the_command_and_is_retried() {
     assert_eq!((p.rating, p.flag), (4, Flag::Pick));
 }
 
+#[test]
+fn switching_libraries_retries_the_queue_and_preserves_it_if_the_save_fails() {
+    let store = Flaky::default();
+    let mut s = open(&store, true);
+    let id = s.selection.active.unwrap();
+    let generation = s.library_generation();
+    store.set_failing(true);
+    assert!(matches!(s.execute("photo.rate", &json!({"rating": 4})), Err(EngineError::NotSaved(_))));
+    let other = MemStore::new();
+    let other_stores = || LibraryStores { dir: "other".into(), catalog: Box::new(other.clone()), files: Box::new(MemStore::new()), on_disk: false };
+    assert!(matches!(s.open_library_in(other_stores(), false), Err(EngineError::NotSaved(_))));
+    assert_eq!(s.library_generation(), generation);
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 4);
+    assert_eq!(s.unsaved().map(|(count, _)| count), Some(1));
+    assert!(other.get("catalog.snap").is_none());
+    store.set_failing(false);
+    s.open_library_in(other_stores(), false).unwrap();
+    assert_ne!(s.library_generation(), generation);
+    assert!(s.catalog.is_empty());
+    assert_eq!(open(&store, false).catalog.photo(id).unwrap().rating, 4);
+}
+
+#[test]
+fn source_fact_upgrade_saves_the_committed_catalog_during_an_interaction() {
+    use lightcraft_catalog::{Catalog, MediaKind, Op, Photo, Source};
+
+    let store = Flaky { snapshots_only: true, ..Default::default() };
+    let mut catalog = Catalog::new();
+    let id = catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: "old.png".into() }, "old.png", "PNG", 4, 3, "");
+    catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":15,\"seq\":0,\"catalog\":{}}}\n", catalog.to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false);
+    s.execute("library.select", &json!({ "ids": [id.0] })).unwrap();
+
+    let original = s.develop_of(id).unwrap();
+    let mut first = (*original).clone();
+    first.light.exposure = 0.5;
+    s.set_develop(id, first, "Exposure").unwrap();
+    s.persist().unwrap();
+    s.begin_interaction("Exposure").unwrap();
+    s.undo_step().unwrap();
+    s.persist().unwrap();
+    let committed = s.catalog.photo(id).unwrap().clone();
+    assert_eq!(committed.develop, original);
+
+    let mut preview = (*original).clone();
+    preview.light.exposure = 1.0;
+    s.set_develop(id, preview, "Exposure").unwrap();
+    assert!(s.interaction.is_some());
+    let editing = s.catalog.photo(id).unwrap().clone();
+    assert_ne!(editing.develop, committed.develop);
+
+    let classify = Op::Relink {
+        id,
+        file_name: "new.dng".into(),
+        source: Source::File { path: "new.dng".into() },
+        format: Some("DNG".into()),
+        kind: Some(MediaKind::Raw),
+    };
+    assert!(s.library.as_mut().unwrap().journal_mut().needs_snapshot_for(std::slice::from_ref(&classify)));
+    store.set_failing(false);
+    s.execute_fn("photo.reload", |s| {
+        s.commit("Refresh classification", classify)?;
+        Ok(json!({}))
+    })
+    .unwrap();
+    assert_eq!(s.develop_of(id).unwrap(), editing.develop, "the preview stays visible");
+    let reopened = open(&store.crash_copy(), false);
+    let saved = reopened.catalog.photo(id).unwrap();
+    assert_eq!(saved.kind, MediaKind::Raw);
+    assert_eq!((&saved.develop, &saved.edited), (&committed.develop, &committed.edited), "only committed settings reached disk");
+
+    s.end_interaction().unwrap();
+    s.persist().unwrap();
+    assert_eq!(open(&store.crash_copy(), false).develop_of(id).unwrap(), editing.develop);
+}
+
+#[test]
+fn reload_whose_save_fails_still_supersedes_an_older_read() {
+    use crate::{cmd::reload, media::ProbeInfo};
+    use lightcraft_catalog::{MediaKind, Op, Photo, Source};
+
+    let store = Flaky::default();
+    let mut s = open(&store, false);
+    let id = s.catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: "image.png".into() }, "image.png", "PNG", 4, 3, "");
+    s.commit("Import", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.persist().unwrap();
+    let older = reload::plan(&mut s, &json!({ "id": id.0 })).unwrap();
+    let newer = reload::plan(&mut s, &json!({ "id": id.0 })).unwrap();
+    let info = |hash: &str| ProbeInfo {
+        kind: MediaKind::Image,
+        format: "PNG".into(),
+        width: 4,
+        height: 3,
+        content_hash: Some(hash.into()),
+        ..Default::default()
+    };
+
+    store.set_failing(true);
+    let result = s.execute_fn("photo.reload", |s| Ok(reload::apply(s, newer, vec![Ok(info("current"))])?.to_json()));
+    assert!(matches!(result, Err(EngineError::NotSaved(_))), "{result:?}");
+    assert_eq!(s.catalog.photo(id).unwrap().content_hash.as_deref(), Some("current"));
+    let stale = reload::apply(&mut s, older, vec![Ok(info("old"))]).unwrap();
+    assert!(stale.reloaded.is_empty());
+
+    store.set_failing(false);
+    s.persist().unwrap();
+    assert_eq!(open(&store, false).catalog.photo(id).unwrap().content_hash.as_deref(), Some("current"));
+}
+
 /// Undo is a command like any other: a failed write of its op is reported, and retried.
 #[test]
 fn failed_append_of_undo_is_reported_and_retried() {
