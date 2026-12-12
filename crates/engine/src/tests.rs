@@ -1003,6 +1003,25 @@ fn before_of_an_older_raw_leaves_remove_hot_pixels_off() {
     assert!(!s.develop_of(PhotoId(1)).unwrap().detail.nr_outliers);
 }
 
+/// #4256: a raw imported now whose Remove Hot Pixels the user switches off keeps it on in Before, and Copy Before to
+/// After turns it back on.
+#[test]
+fn before_of_a_new_raw_keeps_remove_hot_pixels_on_after_the_user_turns_it_off() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut s = Session::new();
+    let mut raw = Photo::new(PhotoId(1), Source::File { path: "a.arw".into() }, "a.arw", "ARW", 6000, 4000, "2026-10-01");
+    raw.kind = MediaKind::Raw;
+    raw.develop = std::sync::Arc::new(raw.camera_defaults());
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    s.execute("library.select", &json!({"ids": [1]})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"detail": {"nr_outliers": false}}, "label": "Remove Hot Pixels"})).unwrap();
+    assert!(!s.develop_of(PhotoId(1)).unwrap().detail.nr_outliers, "the premise: the box is off now");
+    let photo = s.catalog.photo(PhotoId(1)).unwrap();
+    assert!(s.before_settings(photo).detail.nr_outliers);
+    s.execute("beforeAfter.copyBeforeToAfter", &json!({})).unwrap();
+    assert!(s.develop_of(PhotoId(1)).unwrap().detail.nr_outliers);
+}
+
 #[test]
 fn presets_versions_history_and_select_by() {
     let mut s = demo();
