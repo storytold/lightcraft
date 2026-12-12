@@ -35,6 +35,7 @@ mod hold_view;
 mod ids_params;
 mod import;
 mod import_move;
+mod interaction;
 mod keyword_list;
 mod lens_choice;
 mod lens_refresh;
