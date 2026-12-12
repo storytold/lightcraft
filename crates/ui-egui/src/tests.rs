@@ -60,6 +60,7 @@ mod import_recipe;
 mod import_scan_note;
 mod import_thumbnails;
 mod import_tooltip;
+mod import_warnings;
 mod info_dialogs;
 mod info_reveal;
 mod keymap;
