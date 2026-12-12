@@ -241,9 +241,13 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let packet = crate::sidecar::sidecar_packet(&ph, &s.catalog);
         // A record of any photo in the library, a deleted one too (restoring it must not leave two photos on one
-        // file), other than this photo and its virtual copies, that is on the DNG.
+        // file), or a deleted record of only having browsed it in Local (restoring that one would do the same),
+        // other than this photo and its virtual copies, that is on the DNG.
         let held_in_library = |dng: &DngRef| {
-            holders.get_or_init(|| dng_holders(&s.catalog)).iter().any(|o| !o.local && o.id != id && o.copy_of != Some(id) && o.dng.same_file_as(dng))
+            holders
+                .get_or_init(|| dng_holders(&s.catalog))
+                .iter()
+                .any(|o| (!o.local || o.deleted) && o.id != id && o.copy_of != Some(id) && o.dng.same_file_as(dng))
         };
         // earlier in this batch (nothing is committed yet)
         let held_in_batch = |dng: &DngRef| batch.iter().any(|b| b.same_file_as(dng));

@@ -2048,6 +2048,26 @@ fn converting_reuses_a_browsed_dng_without_leaving_two_records() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A browsed record of the DNG that is in Recently Deleted keeps the DNG from being taken: restoring it would leave two
+/// live records on one file.
+#[test]
+fn converting_does_not_reuse_a_dng_whose_browsed_record_is_deleted() {
+    let dir = temp_dir("todng-browsed-deleted");
+    let (mut s, id) = shot_nef_session(&dir);
+    s.execute("photo.convertToDng", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("library.browse", &json!({"path": dir.to_string_lossy()})).unwrap();
+    let browsed = s.catalog.photos().find(|p| p.local && p.file_name == "shot.dng").unwrap().id;
+    s.execute("photo.delete", &json!({"ids": [browsed.0]})).unwrap();
+    s.execute("library.source", &json!({"kind": "all"})).unwrap();
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let r = s.execute("photo.convertToDng", &json!({})).unwrap();
+    assert_eq!(r["converted"].as_array().unwrap().len(), 0, "{r}");
+    let want = lightcraft_catalog::Source::File { path: dir.join("shot.nef").to_string_lossy().to_string() };
+    assert_eq!(s.catalog.photo(id).unwrap().source, want, "not relinked");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Issue #5392: a photo moved onto a DNG by Convert to DNG, or imported with Copy as DNG, records the DNG's size, so
 /// Scan Folder for Changes doesn't list it as changed on disk (it compared the DNG's length with the raw's).
 #[test]
