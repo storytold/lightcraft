@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+/// How many track logs Recent Tracklogs keeps.
+pub const RECENT_TRACKS: usize = 5;
+
 /// State for the Map module (viewport center, zoom, locked, filters). The tile source is a
 /// library preference in the engine (`map.tileSource`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -20,6 +23,9 @@ pub struct MapUi {
     /// The photo pins are shown (H in the Map view, `map.showPins`); hidden pins can't be clicked,
     /// hovered or dragged, and saved locations and track logs stay.
     pub show_pins: bool,
+    /// The track logs loaded last (paths, newest first, at most [`RECENT_TRACKS`]): the Tracklog
+    /// menu's Recent Tracklogs. Saved with the window state (`ui.json`), not with a library.
+    pub recent_tracks: Vec<String>,
     /// The view was set (fitted, moved, zoomed) this session: the first showing fits the photos
     /// only while this is false. Not saved.
     #[serde(skip)]
@@ -30,9 +36,21 @@ pub struct MapUi {
     /// A single photo's pin being dragged to a new place. Not saved.
     #[serde(skip)]
     pub pin_drag: Option<crate::panels::map::PinDrag>,
-    /// The photos of the pin whose right-click menu is open. Not saved.
+    /// The photos of the pin whose right-click menu is open (none: the menu of the empty map). Not saved.
     #[serde(skip)]
     pub menu_for: Vec<u64>,
+    /// Where on the map (lat, lon) the right-click menu was opened; `None` when no menu is open. Not saved.
+    #[serde(skip)]
+    pub menu_at: Option<(f64, f64)>,
+    /// Where an Alt-drag zoom box started (screen point), while it is drawn. Not saved.
+    #[serde(skip)]
+    pub zoom_box: Option<egui::Pos2>,
+    /// The zoom box's rectangle this frame, drawn by `show` over the tiles and pins. Not saved.
+    #[serde(skip)]
+    pub zoom_rect: Option<egui::Rect>,
+    /// The position Copy Coordinates took (lat, lon), for Paste Coordinates. Not saved.
+    #[serde(skip)]
+    pub copied_gps: Option<(f64, f64)>,
     /// The area Visible on Map narrows the photos to (the view's, once it rested). Not saved.
     #[serde(skip)]
     pub applied_area: Option<lightcraft_catalog::rules::GpsArea>,
@@ -98,10 +116,15 @@ impl Default for MapUi {
             legend_open: true,
             navigator_open: true,
             show_pins: true,
+            recent_tracks: Vec::new(),
             fitted: false,
             last_canvas: None,
             pin_drag: None,
             menu_for: Vec::new(),
+            menu_at: None,
+            zoom_box: None,
+            zoom_rect: None,
+            copied_gps: None,
             applied_area: None,
             seen_area: None,
             active_location: None,

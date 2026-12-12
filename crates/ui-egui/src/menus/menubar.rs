@@ -280,6 +280,8 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "photo.showInMap",
             "dialog.rename",
             "photo.removeGps",
+            "map.copyCoordinates",
+            "map.pasteCoordinates",
             "photo.reload",
             "tool.enablePainting",
             "---",
@@ -1034,6 +1036,8 @@ fn node(app: &LightcraftApp, e: &MenuEntry) -> MenuNode {
         "album.removePhotos" => delete_key,
         "photo.deletePermanently" if crate::shortcuts::delete_key_deletes_permanently(app) => shortcut.or(delete_key),
         "photo.delete" if matches!(app.session.source, lightcraft_engine::LibrarySource::Album(_)) => None,
+        // a key the Map view uses for its own command (Cmd+1: a map style) isn't this item's there
+        _ if shortcut.is_some_and(|sc| crate::shortcuts::map_view_takes(app, &e.id, sc)) => None,
         _ => shortcut,
     };
     item(&e.id, Value::Null, live_label(app, &e.id, &e.label), shortcut, e.enabled, checked(app, &e.id))

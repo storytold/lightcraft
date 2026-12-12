@@ -48,6 +48,9 @@ pub struct TrackState {
     /// Fit the track again once the Map view has stored this frame's view: a track picked or fitted
     /// from the Tracklog menu moved the view that the frame's copy then replaces.
     pub fit_pending: bool,
+    /// Whether each recent tracklog's file is there, checked once as Recent Tracklogs opens. Not
+    /// checked every frame: a dropped network share would stall each call.
+    recent_there: Option<Vec<bool>>,
     /// The selected photos' positions on the track, and what for (generation, catalog revision,
     /// selection).
     ticks: Vec<(u64, LatLon)>,
@@ -97,10 +100,62 @@ pub fn load(app: &mut LightcraftApp, path: String) -> Result<Value, String> {
     }
     #[cfg(target_arch = "wasm32")]
     {
+        // not remembered: a browser file doesn't survive a reload, so Recent Tracklogs couldn't reopen it
         let t = lightcraft_engine::tracklog::prepare_file(&path, &AtomicBool::new(false))?;
         let r = lightcraft_engine::tracklog::install(&mut app.session, t);
         fit(app);
         Ok(r)
+    }
+}
+
+/// A track log that loaded goes first in Recent Tracklogs (once; the oldest past the limit drops).
+fn remember(app: &mut LightcraftApp, path: String) {
+    // the cached availability is by position: a new list is checked again
+    app.map_tracks.recent_there = None;
+    let recent = &mut app.ui.map.recent_tracks;
+    recent.retain(|p| *p != path);
+    recent.insert(0, path);
+    recent.truncate(crate::state::RECENT_TRACKS);
+}
+
+/// Recent Tracklogs ▸: the logs loaded last (a file that is gone greyed, its path on hover), then
+/// Clear Recent Tracklogs.
+fn recent_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    if app.ui.map.recent_tracks.is_empty() {
+        return;
+    }
+    let mut load = None;
+    let mut clear = false;
+    let menu = ui.menu_button(crate::i18n::tr("Recent Tracklogs"), |ui| {
+        let there = app.map_tracks.recent_there.get_or_insert_with(|| {
+            app.ui.map.recent_tracks.iter().map(|path| cfg!(target_arch = "wasm32") || std::path::Path::new(path).is_file()).collect()
+        });
+        for (i, path) in app.ui.map.recent_tracks.iter().enumerate() {
+            let name = std::path::Path::new(path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+            let b = ui.add_enabled(there.get(i).copied().unwrap_or(false), egui::Button::new(name)).on_hover_text(path.as_str());
+            register(ui, format!("map:tracklog:recent:{i}"), b.rect);
+            if b.clicked() {
+                load = Some(path.clone());
+            }
+        }
+        ui.separator();
+        let c = ui.button(crate::i18n::tr("Clear Recent Tracklogs"));
+        register(ui, "map:tracklog:recentClear", c.rect);
+        clear = c.clicked();
+    });
+    register(ui, "map:tracklog:recent", menu.response.rect);
+    // checked again the next time the menu opens
+    if menu.inner.is_none() {
+        app.map_tracks.recent_there = None;
+    }
+    if let Some(path) = load {
+        if let Err(e) = app.run("map.loadTrackLog", json!({"path": path})) {
+            app.toast(ui.ctx(), e);
+        }
+        ui.close();
+    } else if clear {
+        app.ui.map.recent_tracks.clear();
+        ui.close();
     }
 }
 
@@ -110,7 +165,9 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     let Some((rx, _, _)) = app.map_tracks.pending.as_ref() else { return };
     match rx.try_recv() {
         Ok(Ok(t)) => {
-            app.map_tracks.pending = None;
+            if let Some((_, path, _)) = app.map_tracks.pending.take() {
+                remember(app, path);
+            }
             lightcraft_engine::tracklog::install(&mut app.session, t);
             fit(app);
             ctx.request_repaint();
@@ -320,6 +377,7 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Value) {
         if item(ui, "load", can_load, crate::i18n::tr("Load Tracklog…")).clicked() {
             run(app, ui, "map.loadTrackLog", json!({}));
         }
+        recent_menu(app, ui);
         return;
     }
     let dim = |s: String| egui::RichText::new(s).font(t.font(11.5)).color(t.text_label);
@@ -395,6 +453,7 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Value) {
     if item(ui, "load", can_load, crate::i18n::tr("Load Another Tracklog…")).clicked() {
         run(app, ui, "map.loadTrackLog", json!({}));
     }
+    recent_menu(app, ui);
     if item(ui, "clear", true, crate::i18n::tr("Clear Tracklog")).clicked() {
         run(app, ui, "map.trackLog", json!({"clear": true}));
     }

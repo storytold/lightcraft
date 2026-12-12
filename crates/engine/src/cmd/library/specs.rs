@@ -950,7 +950,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Album",
             ["File"],
             None,
-            "{name, parent?: folderId, folder?: bool, addSelected?: bool} → {id, skipped} (skipped: Local photos of the selection, which albums can't hold)",
+            "{name, parent?: folderId, folder?: bool, addSelected?: bool, ids?: photo ids (instead of the selection)} → {id, skipped} (skipped: Local photos of the selection, which albums can't hold)",
             always,
             |s, p| {
                 let name = str_param(p, "name").unwrap_or("Untitled Album").trim().to_string();
@@ -959,7 +959,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let folder = bool_or(p, "folder", false);
                 let parent = p.get("parent").and_then(Value::as_u64).map(AlbumId);
-                let (photos, skipped) = if !folder && bool_or(p, "addSelected", false) { album_targets(s, s.selected()) } else { (vec![], 0) };
+                let (photos, skipped) = if folder {
+                    (vec![], 0)
+                } else if let Some(ids) = crate::cmd::photo_ids(p, "album.create")? {
+                    album_targets(s, ids)
+                } else if bool_or(p, "addSelected", false) {
+                    album_targets(s, s.selected())
+                } else {
+                    (vec![], 0)
+                };
                 let id = s.catalog.alloc_album_id();
                 let cover = photos.first().copied();
                 s.commit(

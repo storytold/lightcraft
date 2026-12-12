@@ -444,6 +444,9 @@ pub struct Session {
     /// confirms them. `false` when `locations.json` was damaged: the list written then doesn't hold
     /// them, and they stay in `prefs.json`.
     pub(crate) legacy_in_locations: bool,
+    /// The saved-location list may lack locations that `locations.json` holds (it was damaged, or
+    /// some entries are invalid): export then treats every photo's location as unknown.
+    pub(crate) locations_incomplete: bool,
     /// The map's tile source (persisted in prefs.json), tile cache folder and tile service.
     pub map: map::MapState,
     /// The Template Browser's folders besides [`print::template::DEFAULT_FOLDER`], sorted by name
@@ -658,6 +661,7 @@ impl Session {
             print_templates: Vec::new(),
             legacy_locations: Vec::new(),
             legacy_in_locations: false,
+            locations_incomplete: false,
             map: map::MapState::default(),
             print_template_folders: Vec::new(),
             metadata_presets: Vec::new(),
