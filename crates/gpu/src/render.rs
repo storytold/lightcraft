@@ -168,6 +168,14 @@ impl<'a> Cx<'a> {
 
     /// Record kernel `name` (see [`Gpu::run`]).
     pub fn run(&mut self, name: &str, p: &[u32], bufs: &[Option<&Buf>], groups: [u32; 3]) {
+        // A thin image can fit the buffer limit and still need more groups along
+        // one axis than the device supports. A validation error would disable
+        // the GPU for every later photo, even those well inside the limits.
+        let limit = self.gpu.device.limits().max_compute_workgroups_per_dimension;
+        if groups.iter().any(|&n| n > limit) {
+            fail(FailKind::Limit, format!("{name} dispatch {groups:?} exceeds the device limit of {limit} groups per axis"));
+            return;
+        }
         let invocations = groups.iter().map(|g| *g as u64).product::<u64>() * 256;
         if self.pending > 0 && self.pending + invocations > FLUSH_INVOCATIONS {
             self.flush();
@@ -799,6 +807,13 @@ pub fn render(
         }
         None => cx.flush(),
     };
+    // A complete dispatch cannot detect missing source rows: out-of-bounds
+    // storage reads can return zeros. Validate the raster before planning,
+    // which can itself sample the image on the CPU.
+    if src.width == 0 || src.height == 0 || src.width.checked_mul(src.height) != Some(src.data.len()) {
+        fail(FailKind::Limit, format!("invalid {}×{} source with {} pixels", src.width, src.height, src.data.len()));
+        return None;
+    }
     let plan = lightcraft_pipeline::plan(src, info, s, req);
     let (w, h) = (plan.w, plan.h);
     let Some(n) = w.checked_mul(h).filter(|n| n.checked_mul(12).is_some()) else {
@@ -930,8 +945,10 @@ pub fn render(
     // cleared, so that work which never ran cannot pass for an image (see the check below)
     let out = cx.zeroed(if deep { 3 * n } else { n });
     if fault == Some(crate::Fault::Validation) {
-        // a dispatch the device rejects (too many workgroups)
-        cx.run("box_h", &[0; 5], &[Some(&aux), Some(&out)], [gpu.device.limits().max_compute_workgroups_per_dimension + 1, 1, 1]);
+        // Bypass the dispatch preflight to exercise the device error scope.
+        let enc = cx.enc.get_or_insert_with(|| gpu.encoder());
+        let groups = [gpu.device.limits().max_compute_workgroups_per_dimension + 1, 1, 1];
+        gpu.run(enc, "box_h", &[0; 5], &[Some(&aux), Some(&out)], groups, None);
     }
     // in bands of rows: each dispatch (and submission) stays short on a slow GPU
     let rows = (BAND_PIXELS / w.max(1) / 16 * 16).max(16); // whole workgroups: bands never overlap

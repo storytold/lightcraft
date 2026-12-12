@@ -282,7 +282,10 @@ cannot vouch for:
   increments a counter once. Finish compares the device count with the number requested across all
   bands. A mismatch leaves the output unwritten, so the existing completeness check rejects it before
   the view can cache it or an export can encode it. Checking finish alone would accept missing input
-  rows as opaque black.
+  rows as opaque black. This detects missing workgroups. It cannot verify individual writes or
+  identify the driver operation behind the reports. The renderer also checks that the source holds
+  its declared pixel count before sampling. A dispatch exceeding a per-axis device limit falls back
+  for that render alone, even when the image fits in a storage buffer.
 - **Error scopes.** Each render runs inside out-of-memory, validation and internal error scopes
   (thread-local in wgpu): errors fail that render instead of disappearing into the uncaptured
   handler. The device-lost callback and the uncaptured handler (other threads) stop GPU use.
