@@ -189,8 +189,7 @@ impl CropView<'_> {
         self.resp.hover_pos().or_else(|| if self.rotating() { self.ui.input(|i| i.pointer.latest_pos()) } else { None })
     }
 
-    /// The cursor at `q`: a resize on a handle, a move inside the box, a crosshair for a new box
-    /// (Lightroom style), else the rotate glyph (which no system cursor shows, so it is drawn).
+    /// Resize on a handle, move inside the box, crosshair for a new box, otherwise rotate.
     fn set_cursor(&mut self, q: Pos2) {
         let held = match self.app.gesture {
             Some(Gesture::CropHandle { handle, .. }) => Some(usize::from(handle)),
@@ -206,16 +205,11 @@ impl CropView<'_> {
             handle_cursor(handle)
         } else if inside && !rotating {
             egui::CursorIcon::Move
-        } else if self.lr && dist_to_quad(&self.pts, q) < ROTATE_BAND {
-            // Lightroom style: the strip around the box is the straighten zone (a drag rotates)
-            rotate_cursor(self.ui, q, rotate_cursor_turn(&self.pts, q, inside));
-            egui::CursorIcon::None
-        } else if self.lr && !rotating && self.on_photo(q) {
-            // Lightroom style, in the dimmed area over the image: a drag draws a new box
+        } else if self.lr && !rotating && self.on_photo(q) && dist_to_quad(&self.pts, q) >= ROTATE_BAND {
+            // Beyond the straighten strip a drag on the dimmed photo draws a new box.
             egui::CursorIcon::Crosshair
         } else {
-            rotate_cursor(self.ui, q, rotate_cursor_turn(&self.pts, q, inside));
-            egui::CursorIcon::None
+            rotate_cursor(self.ui, q, rotate_cursor_turn(&self.pts, q, inside), self.app.headless_host)
         };
         self.ui.ctx().set_cursor_icon(cursor);
     }
@@ -638,14 +632,27 @@ fn top_painter(ui: &egui::Ui, name: &'static str) -> egui::Painter {
     ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique(name)))
 }
 
-/// The rotation pointer: a curved double arrow on a dark disc, so it reads over any photo,
-/// turned `turn` radians clockwise ([`rotate_cursor_turn`]).
-fn rotate_cursor(ui: &egui::Ui, at: Pos2, turn: f32) {
-    let p = top_painter(ui, "crop-rotate-cursor");
+/// Let the window move the pointer between photo redraws (#1643). Headless captures have
+/// no window cursor, so keep drawing the arrow into those frames.
+fn rotate_cursor(ui: &egui::Ui, at: Pos2, turn: f32, headless: bool) -> egui::CursorIcon {
+    use craft::behavior::{Cursor, CursorPriority, PaintedCursor};
+
     let r = Rect::from_center_size(at, vec2(22.0, 22.0));
-    p.circle_filled(at, 12.0, Color32::from_black_alpha(150));
-    crate::icons::paint_turned(&p, r.shrink(2.0), crate::icons::Icon::RotateDrag, Color32::WHITE, turn);
     register(ui, "cropRotateCursor", r);
+    if headless {
+        let p = top_painter(ui, "crop-rotate-cursor");
+        p.circle_filled(at, 12.0, Color32::from_black_alpha(150));
+        crate::icons::paint_turned(&p, r.shrink(2.0), crate::icons::Icon::RotateDrag, Color32::WHITE, turn);
+        return egui::CursorIcon::None;
+    }
+
+    // Quantise only the artwork so tiny changes along an edge reuse the cached cursor.
+    // The arc bends toward the box (down at turn zero).
+    const STEP: f32 = std::f32::consts::TAU / 64.0;
+    let (sin, cos) = ((turn / STEP).round() * STEP).sin_cos();
+    let arrow = PaintedCursor::turn(vec2(-sin, cos));
+    craft::ui::runtime::cursor::request(ui.ctx(), Cursor::Painted(arrow), CursorPriority::Tool);
+    egui::CursorIcon::Crosshair
 }
 
 /// Screen-space centre of the crop overlay (mean of its four corners).
