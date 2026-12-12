@@ -170,20 +170,32 @@ fn waveform(s: &mut Session, p: &Value) -> crate::Result<Value> {
     let ScopeQuery { image, at, cells } = scope_query(s, p, CMD)?;
     let scope = Waveform::of_srgb8(&image);
     let mut out = json!({
-        "total": scope.total,
-        "peak": scope.peak(),
-        "clippedWhite": scope.clipped_white,
-        "clippedBlack": scope.clipped_black,
-        "columns": scope.columns,
-        "levels": scope.levels,
-        "low": scope.low,
-        "high": scope.high,
+        "total": scope.luma.total,
+        "peak": scope.luma.peak(),
+        "clippedWhite": scope.luma.clipped_high,
+        "clippedBlack": scope.luma.clipped_low,
+        "columns": scope.luma.columns,
+        "levels": scope.luma.levels,
+        "low": scope.luma.low,
+        "high": scope.luma.high,
     });
     if let Some(at) = at {
         out["at"] = color_at(&image, at).map_or(Value::Null, |rgb| json!({"rgb": rgb, "luma": luma(rgb)}));
     }
+    for (name, grid) in [("red", &scope.red), ("green", &scope.green), ("blue", &scope.blue)] {
+        out[name] = json!({
+            "peak": grid.peak(),
+            "clippedHigh": grid.clipped_high,
+            "clippedLow": grid.clipped_low,
+            "low": grid.low,
+            "high": grid.high,
+        });
+        if cells {
+            out[name]["counts"] = json!(grid.counts);
+        }
+    }
     if cells {
-        out["counts"] = json!(scope.counts);
+        out["counts"] = json!(scope.luma.counts);
     }
     Ok(out)
 }
@@ -283,7 +295,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Waveform",
             [],
             None,
-            "{id?, size?: 512, at?: [x, y], cells?: false} → {total, peak, clippedWhite, clippedBlack, columns, levels, low, high, at?: {rgb, luma}, counts?} — the photo's brightness against position across it, as the Waveform under the Histogram plots it: BT.709 luma of the sRGB values (0..1, 0 dark), counted in `columns` strips across the cropped photo (256, or one per pixel column of a narrower render) and `levels` (256) brightness levels, measured on an sRGB render whose long edge is `size` (64..=2048). The render has the photo's stored edits: unlike the panel, it does not follow soft proofing or grading wheels hidden for a moment, and `at` reads this render. `total` is the pixels counted, `peak` the highest count of any cell, `clippedWhite` and `clippedBlack` the pixels that are pure white (all channels 255) and pure black (all 0). `low` and `high` are each column's darkest and brightest luma (null for a column with no pixels). `at` (0..1 across and down the cropped photo) reads the color there, as hovering the photo shows it: `rgb` 0..255 and its `luma` 0..1. `cells: true` adds `counts`, `levels` × `columns` of them, row 0 at the top (luma 1) and row `levels - 1` at the bottom, row-major",
+            "{id?, size?: 512, at?: [x, y], cells?: false} → {total, peak, clippedWhite, clippedBlack, columns, levels, low, high, red, green, blue: {peak, clippedHigh, clippedLow, low, high, counts?}, at?: {rgb, luma}, counts?} — the photo's brightness against position across it, as the Waveform under the Histogram plots it: BT.709 luma of the sRGB values (0..1, 0 dark), counted in `columns` strips across the cropped photo (256, or one per pixel column of a narrower render) and `levels` (256) brightness levels, measured on an sRGB render whose long edge is `size` (64..=2048). The render has the photo's stored edits: unlike the panel, it does not follow soft proofing or grading wheels hidden for a moment, and `at` reads this render. `total` is the pixels counted, `peak` the highest count of any cell, `clippedWhite` and `clippedBlack` the pixels that are pure white (all channels 255) and pure black (all 0). `low` and `high` are each column's darkest and brightest luma (null for a column with no pixels). `red`, `green` and `blue` count each channel's sRGB value (0..1) the same way, in the same strips and levels: `clippedHigh` is the pixels with that channel at 255 and `clippedLow` those at 0, whatever the other channels hold; `peak`, `low` and `high` are as above. `at` (0..1 across and down the cropped photo) reads the color there, as hovering the photo shows it: `rgb` 0..255 and its `luma` 0..1. `cells: true` adds `counts`, `levels` × `columns` of them, row 0 at the top (luma 1) and row `levels - 1` at the bottom, row-major (and each channel's own `counts` the same way)",
             always,
             waveform
         ),
