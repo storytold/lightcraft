@@ -615,6 +615,7 @@ impl WebApp {
         let services = services(originals.clone(), backend.clone(), files.clone(), frozen.clone(), cc.egui_ctx.clone(), bridge.clone());
         let mut app = LightcraftApp::new(session, services).with_chinese_font(chinese_font);
         app.try_install_framework(&cc.egui_ctx)?;
+        app = app.with_control(crate::api::install(cc.egui_ctx.clone()));
         let ui_written = files.get("ui.json").unwrap_or_default();
         // an arrangement from an older docking version starts again from the default
         let mut saved = if ui_written.is_empty() {
