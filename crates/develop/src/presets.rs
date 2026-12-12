@@ -363,6 +363,27 @@ impl Preset {
     pub fn from_settings(id: &str, name: &str, group: &str, s: &DevelopSettings, groups: &[SettingsGroup]) -> Preset {
         Preset { id: id.into(), name: name.into(), group: group.into(), settings: extract_groups(s, groups), favorite: false, builtin: false }
     }
+    /// Create a preset containing only the selected numeric `light.*` controls.
+    /// Unknown paths and paths outside `light` are ignored.
+    pub fn from_light_fields(id: &str, name: &str, group: &str, s: &DevelopSettings, fields: &[&str]) -> Preset {
+        let full = s.to_json_for_merge();
+        let mut light = Map::new();
+        if let Some(source) = full.get("light").and_then(Value::as_object) {
+            for field in fields {
+                if let Some(key) = field.strip_prefix("light.") {
+                    if let Some(value) = source.get(key).filter(|value| value.is_number()) {
+                        light.insert(key.to_owned(), value.clone());
+                    }
+                }
+            }
+        }
+        let mut settings = Map::new();
+        if !light.is_empty() {
+            settings.insert("light".into(), Value::Object(light));
+        }
+        Preset { id: id.into(), name: name.into(), group: group.into(), settings: Value::Object(settings), favorite: false, builtin: false }
+    }
+
     /// Apply at `amount` (1.0 = 100 %), with `s` as both the photo's current and its original
     /// settings (see [`Preset::apply_on`]): right for the import default preset and for scratch
     /// bases. Masks in the preset are added to the photo's own (ones it already has are skipped),
@@ -488,6 +509,29 @@ mod tests {
         assert_eq!(b.light.exposure, 1.0);
         assert_eq!(b.effects.clarity, 30.0);
         assert_eq!(b.crop.geometry.angle, 0.0);
+    }
+
+    #[test]
+    fn selected_light_fields_roundtrip_without_replacing_other_settings() {
+        let mut source = DevelopSettings::default();
+        source.light.exposure = 1.0;
+        source.light.shadows = 25.0;
+        source.light.highlights = -35.0;
+        source.light.blacks = -15.0;
+        let preset = Preset::from_light_fields("p", "P", "User", &source, &["light.shadows", "light.highlights"]);
+        let saved = serde_json::to_string(&preset).unwrap();
+        let loaded: Preset = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.settings, json!({"light": {"shadows": 25.0, "highlights": -35.0}}));
+
+        let mut target = DevelopSettings::default();
+        target.light.exposure = -0.5;
+        target.light.blacks = 10.0;
+        target.hdr.enabled = true;
+        target.hdr.sdr_contrast = 20.0;
+        let mut expected = target.clone();
+        expected.light.shadows = source.light.shadows;
+        expected.light.highlights = source.light.highlights;
+        assert_eq!(loaded.apply(&target, 1.0), expected);
     }
 
     #[test]
