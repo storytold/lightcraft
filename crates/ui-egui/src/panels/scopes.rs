@@ -214,7 +214,8 @@ fn frame(app: &LightcraftApp, id: PhotoId) -> Option<&ScopeFrame> {
 /// What the scope in front can say about its photo: measured (the last measurement while the next is made, also
 /// one of an older frame of a scope that has just come forward),
 /// still on its way, or not to be had. A measurement in another colour space than the one now chosen is
-/// not one: it is never drawn against this space's graticule, so the scope says it is measuring.
+/// not one: it is never drawn against this space's graticule, so the scope says it is measuring, or that it
+/// can't be had when the render in this space failed.
 enum State<'a> {
     Measured(&'a ScopeMeasurement),
     Measuring,
@@ -226,10 +227,14 @@ fn state(app: &LightcraftApp, id: PhotoId) -> State<'_> {
     if let Some(m) = measured {
         return State::Measured(m);
     }
+    // the last render of this photo for the scopes failed, and none is on its way
+    let failed = app.renderer.failure_of(Slot::Scopes, id).is_some() && !app.renderer.is_pending(Slot::Scopes);
     match frame(app, id) {
         Some(_) if app.renderer.scope_measure_failed() => State::Unavailable,
+        // a frame of another space is never measured for this one: only the render in this space could be
+        Some(f) if f.space != app.ui.scope_space && failed => State::Unavailable,
         Some(_) => State::Measuring,
-        None if app.renderer.failure_of(Slot::Scopes, id).is_some() && !app.renderer.is_pending(Slot::Scopes) => State::Unavailable,
+        None if failed => State::Unavailable,
         // a video has no render to measure
         None if app.session.catalog.photo(id).is_some_and(|p| p.is_video()) => State::Unavailable,
         None => State::Measuring,
@@ -258,6 +263,53 @@ pub(crate) fn space_short(space: lightcraft_engine::pipeline::OutputSpace) -> &'
     match space {
         OutputSpace::AdobeRgb => "Adobe RGB (1998)",
         other => other.label(),
+    }
+}
+
+/// What a scope header grows by when its colour space's name takes a line of its own under its other labels
+/// ([`space_wraps`]).
+pub(super) const SPACE_LINE: f32 = 16.0;
+/// The room between a scope header's labels, and before the settings button at its right end.
+const LABEL_GAP: f32 = 6.0;
+
+/// Whether the colour space's name goes on a line of its own under a scope header `width` points wide whose other
+/// labels are `labels` (its name first): when the space isn't sRGB (whose name isn't shown) and the name would
+/// otherwise run under the settings button at the header's right end. It is never cut or shortened.
+pub(super) fn space_wraps(
+    ui: &egui::Ui,
+    t: &crate::theme::Tokens,
+    width: f32,
+    labels: &[String],
+    space: lightcraft_engine::pipeline::OutputSpace,
+) -> bool {
+    if space == lightcraft_engine::pipeline::OutputSpace::Srgb {
+        return false;
+    }
+    let wide = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), t.font(12.5), t.text_dim).size().x;
+    let used: f32 = labels.iter().map(|label| wide(label) + LABEL_GAP).sum();
+    // (12 in from the left; the settings button takes the 30 at the right end, and a gap stays before it)
+    12.0 + used + wide(crate::i18n::tr(space_short(space))) > width - 30.0 - LABEL_GAP
+}
+
+/// Paint a scope header's labels along its first line from `at` (its left end, the line's middle): its name
+/// (`labels[0]`), then what it says of its settings, dimmed; and the colour space's name when it isn't sRGB (said in
+/// words, not only by the plot), after them or, when `wraps` ([`space_wraps`]), on the line under them.
+pub(super) fn paint_header_labels(
+    p: &egui::Painter,
+    at: Pos2,
+    t: &crate::theme::Tokens,
+    labels: &[String],
+    space: lightcraft_engine::pipeline::OutputSpace,
+    wraps: bool,
+) {
+    let mut right = at.x - LABEL_GAP;
+    for (i, label) in labels.iter().enumerate() {
+        let color = if i == 0 { t.text_label } else { t.text_dim };
+        right = p.text(egui::pos2(right + LABEL_GAP, at.y), egui::Align2::LEFT_CENTER, label, t.font(12.5), color).right();
+    }
+    if space != lightcraft_engine::pipeline::OutputSpace::Srgb {
+        let to = if wraps { egui::pos2(at.x, at.y + SPACE_LINE) } else { egui::pos2(right + LABEL_GAP, at.y) };
+        p.text(to, egui::Align2::LEFT_CENTER, crate::i18n::tr(space_short(space)), t.font(12.5), t.text_dim);
     }
 }
 

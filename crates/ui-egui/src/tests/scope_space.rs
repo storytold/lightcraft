@@ -179,3 +179,79 @@ fn the_space_rows_work_by_keyboard_and_report_which_is_checked() {
     assert!(!menu_open(&h), "Escape closes the menu");
     assert_eq!(focused(&h), Some(button), "the focus is back on the settings button");
 }
+
+/// When the render in a newly chosen space fails, the scope says it can't be had instead of measuring for ever, and
+/// still doesn't draw the old space's plot.
+#[test]
+fn a_failed_render_in_the_new_space_is_reported() {
+    use std::{cell::Cell, rc::Rc};
+
+    use crate::headless::RenderGate;
+    use crate::render::Slot;
+    let mut h = edit_panel();
+    run(&mut h, "view.vectorscope", json!({"show": true}));
+    h.settle(SETTLE);
+    let id = h.app.session.visible_cloned()[0];
+    assert!(crate::panels::scopes::measured_now(&h.app, id), "measured in sRGB");
+    h.app.renderer.set_offload(Box::new(RenderGate::failing(Rc::new(Cell::new(true)), |s| s == Slot::Scopes)));
+    run(&mut h, "view.vectorscope", json!({"space": "displayP3"}));
+    h.settle(SETTLE);
+    assert!(h.app.renderer.scope_frame.as_ref().is_some_and(|f| f.space == OutputSpace::Srgb), "only the sRGB frame is kept");
+    assert!(!crate::panels::scopes::measured_now(&h.app, id), "its plot is not drawn against Display P3");
+    let painted = h.painted_text();
+    assert!(painted.iter().any(|t| t == "No vectorscope for this photo"), "the failure is said: {painted:?}");
+    assert!(!painted.iter().any(|t| t == "Measuring…"), "{painted:?}");
+}
+
+/// The texts one scope's card paints, drawn alone `width` points wide after `command` `params`, and the widgets it
+/// registers.
+fn scope_card(width: f32, command: &str, params: serde_json::Value) -> (Vec<egui::epaint::TextShape>, Vec<(String, egui::Rect)>) {
+    fn texts(shape: &egui::Shape, out: &mut Vec<egui::epaint::TextShape>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.clone()),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| texts(s, out)),
+            egui::Shape::PaintChunk(chunk) => chunk.iter().for_each(|clipped| texts(&clipped.shape, out)),
+            _ => {}
+        }
+    }
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+    app.run(command, params).unwrap();
+    let photo = app.session.active().unwrap();
+    let ctx = egui::Context::default();
+    crate::theme::install_fonts(&ctx);
+    crate::theme::apply(&ctx);
+    let (mut painted, mut widgets) = (Vec::new(), Vec::new());
+    for frame in 0..3 {
+        let raw = crate::headless::HeadlessView::raw_input(egui::vec2(width, 800.0), 1.0, f64::from(frame) / 60.0, vec![]);
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| crate::panels::scopes::show(&mut app, ui, photo));
+        });
+        out.textures_delta.clear();
+        painted.clear();
+        out.shapes.iter().for_each(|s| texts(&s.shape, &mut painted));
+        widgets = crate::widgets::take_registry(&ctx);
+    }
+    (painted, widgets)
+}
+
+/// A colour space's name in a scope's header is never cut, shortened or run under its settings button, also beside
+/// the most the header says (4× zoom; RGB at 4× gain), at the panel's narrowest and below.
+#[test]
+fn the_space_name_in_a_scope_header_stays_whole_and_clear_of_the_settings_button() {
+    for (command, params, button) in [
+        ("view.vectorscope", json!({"show": true, "zoom": 4, "space": "adobeRgb"}), "button:vectorscopeSettings"),
+        ("view.waveform", json!({"show": true, "channels": "rgb", "gain": 4, "space": "adobeRgb"}), "button:waveformSettings"),
+    ] {
+        for width in [200.0, 230.0, 250.0, 270.0] {
+            let (texts, widgets) = scope_card(width, command, params.clone());
+            let name = texts.iter().find(|t| t.galley.job.text == "Adobe RGB (1998)");
+            let name = name.unwrap_or_else(|| panic!("{command} at {width}: the space is named in full"));
+            assert!(!name.galley.elided, "{command} at {width}: not shortened");
+            let settings = widgets.iter().rev().find(|(w, _)| w == button).map(|(_, r)| *r);
+            let settings = settings.unwrap_or_else(|| panic!("{command} at {width}: no settings button"));
+            let at = name.visual_bounding_rect();
+            assert!(!at.intersects(settings), "{command} at {width}: {at:?} runs under the settings button {settings:?}");
+            assert!(at.right() <= width, "{command} at {width}: {at:?} is cut off at the card's edge");
+        }
+    }
+}

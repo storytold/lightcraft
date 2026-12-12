@@ -50,15 +50,20 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
     let side = (w - 24.0).clamp(MIN_SIDE, MAX_SIDE);
-    let (r, _) = ui.allocate_exact_size(vec2(w, HEADER + side + FOOTER), Sense::hover());
+    let set = app.ui.vectorscope;
+    // the header's labels, and the colour space's name on a line of its own when it doesn't fit beside them
+    let labels = header_labels(set);
+    let wraps = super::space_wraps(ui, &t, w, &labels, app.ui.scope_space);
+    let header_h = HEADER + if wraps { super::SPACE_LINE } else { 0.0 };
+    let (r, _) = ui.allocate_exact_size(vec2(w, header_h + side + FOOTER), Sense::hover());
     let p = ui.painter().clone();
     p.rect_filled(r, 0.0, t.button);
     // a hairline between it and the histogram above
     p.line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, t.divider));
-    let set = app.ui.vectorscope;
+    header(app, ui, r, &t, set, &labels, wraps);
+    // (read after the header: its menu may have chosen another space in this pass)
     let space = app.ui.scope_space.scope_space();
-    header(app, ui, r, &t, set);
-    let outer = Rect::from_center_size(pos2(r.center().x, r.top() + HEADER + side / 2.0), vec2(side, side));
+    let outer = Rect::from_center_size(pos2(r.center().x, r.top() + header_h + side / 2.0), vec2(side, side));
     // the data inside the rim; the rim's dots and badge reach into the margin
     let plot = outer.shrink(MARGIN);
     let reach = Vectorscope::REACH / set.zoom_factor();
@@ -67,7 +72,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     if let State::Measured(measured) = &state
         && let Some(scope) = measured.vectorscope(set.zoom)
     {
-        let tex = density_texture(ui.ctx(), measured.key, scope, &t, set, &space);
+        let tex = density_texture(ui.ctx(), measured.key, scope, &t, set, &measured.space.scope_space());
         p.image(tex.id(), plot, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         if set.extents {
             paint_extents(&p, plot, scope, &t);
@@ -88,20 +93,21 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     }
 }
 
+/// The header's labels before the colour space: its name, and its zoom when it is magnified.
+fn header_labels(set: VectorscopeSettings) -> Vec<String> {
+    let mut labels = vec![crate::i18n::tr("Vectorscope").to_owned()];
+    if set.zoom_factor() > 1.0 {
+        labels.push(format!("{}×", set.zoom));
+    }
+    labels
+}
+
 /// The name over the plot, its zoom when it is magnified and the colour space when it isn't sRGB (said in words,
 /// not only by the plot), and the settings menu at the other end.
-fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, t: &Tokens, set: VectorscopeSettings) {
+fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, t: &Tokens, set: VectorscopeSettings, labels: &[String], wraps: bool) {
     let p = ui.painter().clone();
     let y = r.top() + HEADER / 2.0 + 2.0;
-    let name = p.text(pos2(r.left() + 12.0, y), Align2::LEFT_CENTER, crate::i18n::tr("Vectorscope"), t.font(12.5), t.text_label);
-    let mut right = name.right();
-    if set.zoom_factor() > 1.0 {
-        right = p.text(pos2(right + 6.0, y), Align2::LEFT_CENTER, format!("{}×", set.zoom), t.font(12.5), t.text_dim).right();
-    }
-    // the colour space, when it isn't sRGB (said in words, not only by the plot)
-    if !app.ui.scope_space.scope_space().is_srgb() {
-        p.text(pos2(right + 6.0, y), Align2::LEFT_CENTER, crate::i18n::tr(super::space_short(app.ui.scope_space)), t.font(12.5), t.text_dim);
-    }
+    super::paint_header_labels(&p, pos2(r.left() + 12.0, y), t, labels, app.ui.scope_space, wraps);
     let at = Rect::from_center_size(pos2(r.right() - 18.0, y), vec2(24.0, 20.0));
     let face = Button::icon_only(Icon::More, "Vectorscope settings")
         .ghost()
@@ -280,7 +286,7 @@ const GAMUT_BINS: usize = 180;
 /// A dashed closed outline of the furthest sRGB's gamut reaches in each direction of `space`'s plane, so a
 /// colour past it is known to be out of sRGB. Past the rim (zoomed in), it follows the rim.
 fn paint_srgb_gamut(p: &egui::Painter, plot: Rect, t: &Tokens, reach: f32, space: &ScopeSpace) {
-    let outline = srgb_outline(space, GAMUT_BINS);
+    let outline = srgb_outline_cached(p.ctx(), space);
     let n = outline.len().max(1) as f32;
     let mut points: Vec<Pos2> =
         outline.iter().enumerate().map(|(i, &e)| at_angle(plot, (i as f32 + 0.5) / n * 360.0, (e / reach).min(1.0) * plot.width() / 2.0)).collect();
@@ -288,6 +294,22 @@ fn paint_srgb_gamut(p: &egui::Painter, plot: Rect, t: &Tokens, reach: f32, space
         points.push(first);
         p.extend(Shape::dashed_line(&points, Stroke::new(1.0, t.text_dim), 4.0, 3.0));
     }
+}
+
+/// [`srgb_outline`] of `space` at [`GAMUT_BINS`], made again only for another space or bin count (it samples the
+/// sRGB cube's surface: thousands of colours).
+fn srgb_outline_cached(ctx: &egui::Context, space: &ScopeSpace) -> Arc<[f32]> {
+    type Made = (ScopeSpace, usize, Arc<[f32]>);
+    let id = egui::Id::unique("vectorscope-srgb-outline");
+    if let Some((s, bins, outline)) = ctx.data(|d| d.get_temp::<Made>(id))
+        && s == *space
+        && bins == GAMUT_BINS
+    {
+        return outline;
+    }
+    let outline: Arc<[f32]> = srgb_outline(space, GAMUT_BINS).into();
+    ctx.data_mut(|d| d.insert_temp(id, (*space, GAMUT_BINS, outline.clone())));
+    outline
 }
 
 /// Dashed rings at fixed saturations.

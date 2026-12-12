@@ -21,11 +21,21 @@ use crate::state::PixelFormat;
 use crate::theme::Tokens;
 
 const HEIGHT: f32 = 30.0;
+/// The line under the values that names their colour space when it isn't sRGB: what the strip grows by.
+const SPACE_LINE: f32 = 16.0;
 
 pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
-    let (r, _) = ui.allocate_exact_size(vec2(w, HEIGHT), Sense::hover());
+    // the colour under the pointer, encoded in the space of the scopes' frame
+    let color = crate::panels::scopes::hovered_color(app, ui.ctx(), id);
+    // (a space other than sRGB is named whole on a line of its own under the values, so the panel's edge never cuts
+    // it off; the strip keeps that height while such a space is chosen, so it doesn't jump as the pointer moves)
+    let srgb = lightcraft_engine::pipeline::OutputSpace::Srgb;
+    let named = app.ui.scope_space != srgb || color.is_some_and(|(_, of)| of != srgb);
+    let (r, _) = ui.allocate_exact_size(vec2(w, HEIGHT + if named { SPACE_LINE } else { 0.0 }), Sense::hover());
+    // the middle of the first line
+    let line = r.top() + HEIGHT / 2.0;
     let p = ui.painter().clone();
     p.rect_filled(r, 0.0, t.button);
     p.line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, t.divider));
@@ -35,7 +45,7 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let mut face = face(format);
     let ctx = ui.ctx().clone();
     let width = craft::ui::runtime::measure::run(&ctx, || face.measure_in(ui, craft::behavior::Proposal::Ideal)).x;
-    let face_rect = Rect::from_min_size(pos2(r.left() + 8.0, r.center().y - 11.0), vec2(width, 22.0));
+    let face_rect = Rect::from_min_size(pos2(r.left() + 8.0, line - 11.0), vec2(width, 22.0));
     let face = face.show_at(ui, face_rect);
     if live {
         crate::widgets::register_response("dropdown:pixelFormat", face_rect, &face.response);
@@ -59,24 +69,27 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         let _ = app.run("view.pixelValues", json!({"format": f}));
     }
     // the swatch and the values, or what to do to get some
-    let color = crate::panels::scopes::hovered_color(app, ui.ctx(), id);
     let x = face_rect.right() + 12.0;
     let text = match color {
         Some((rgb, of)) => {
             let space = of.scope_space();
-            let swatch = Rect::from_center_size(pos2(x + 6.0, r.center().y), vec2(12.0, 12.0));
+            let swatch = Rect::from_center_size(pos2(x + 6.0, line), vec2(12.0, 12.0));
             let [sr, sg, sb] = space.to_srgb8(rgb);
             p.rect_filled(swatch, 2.0, Color32::from_rgb(sr, sg, sb));
             p.rect_stroke(swatch, 2.0, Stroke::new(1.0, t.text_dim), egui::StrokeKind::Outside);
             let text = values_in(format, rgb, &space);
-            // (in another space than sRGB, which one: the values mean nothing without it)
-            let shown = if space.is_srgb() { text.clone() } else { format!("{}  ({})", text, crate::i18n::tr(super::scopes::space_short(of))) };
-            p.text(pos2(swatch.right() + 8.0, r.center().y), Align2::LEFT_CENTER, &shown, t.font(12.5), t.text);
-            if space.is_srgb() { text } else { crate::i18n::tr_format!("{values} in {space}", values = text, space = crate::i18n::tr(of.label())) }
+            p.text(pos2(swatch.right() + 8.0, line), Align2::LEFT_CENTER, &text, t.font(12.5), t.text);
+            if space.is_srgb() {
+                text
+            } else {
+                // (which space, under the values: they mean nothing without it)
+                p.text(pos2(x, line + SPACE_LINE), Align2::LEFT_CENTER, crate::i18n::tr(super::scopes::space_short(of)), t.font(12.5), t.text_dim);
+                crate::i18n::tr_format!("{values} in {space}", values = text, space = crate::i18n::tr(of.label()))
+            }
         }
         None => {
             let hint = crate::i18n::tr("Point at the photo").to_string();
-            p.text(pos2(x, r.center().y), Align2::LEFT_CENTER, &hint, t.font(12.5), t.text_dim);
+            p.text(pos2(x, line), Align2::LEFT_CENTER, &hint, t.font(12.5), t.text_dim);
             hint
         }
     };

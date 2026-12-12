@@ -1622,8 +1622,9 @@ impl Renderer {
         if slot != Slot::Scopes {
             return self.keep_histogram(slot, photo, key, rendered.histogram);
         }
-        // (measured off the UI thread: [`Self::advance_scope_measurement`])
-        let space = self.scope_spaces.iter().rev().find(|(k, _)| *k == key).map_or(lightcraft_engine::pipeline::OutputSpace::Srgb, |(_, s)| *s);
+        // (measured off the UI thread: [`Self::advance_scope_measurement`]; in the space it was asked in. A result too
+        // old for that to be known is dropped, never guessed to be sRGB: the newest request's key is always known)
+        let Some(space) = self.scope_spaces.iter().rev().find(|(k, _)| *k == key).map(|(_, s)| *s) else { return false };
         self.scope_frame = Some(ScopeFrame { photo, key, space, image: Arc::new(rendered.image) });
         true
     }

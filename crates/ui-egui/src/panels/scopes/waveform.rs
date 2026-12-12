@@ -90,7 +90,11 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let plot_w = (ui.available_width() - GUTTER - RIGHT).max(40.0);
     let plot_h = (plot_w * ASPECT).clamp(MIN_HEIGHT, MAX_HEIGHT);
     let set = app.ui.waveform;
-    let space = app.ui.scope_space.scope_space();
+    let width = GUTTER + plot_w + RIGHT;
+    // the header's labels, and the colour space's name on a line of its own when it doesn't fit beside them
+    let labels = header_labels(set);
+    let wraps = super::space_wraps(ui, &t, width, &labels, app.ui.scope_space);
+    let header_h = HEADER + if wraps { super::SPACE_LINE } else { 0.0 };
     // the clipping note, wrapped to the card's width: the card grows to hold however many lines it takes
     let note = match &super::state(app, id) {
         State::Measured(measured) if set.clipping => {
@@ -100,13 +104,15 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     };
     let note_galley = note.as_ref().map(|text| ui.painter().layout(text.clone(), t.font(11.0), t.text_dim, plot_w + RIGHT));
     let note_h = note_galley.as_ref().map_or(NOTE, |g| NOTE.max(g.size().y + 4.0));
-    let (r, _) = ui.allocate_exact_size(vec2(GUTTER + plot_w + RIGHT, HEADER + MARK + plot_h + MARK + note_h), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(width, header_h + MARK + plot_h + MARK + note_h), Sense::hover());
     let p = ui.painter().clone();
     p.rect_filled(r, 0.0, t.button);
     // a hairline between it and the histogram above
     p.line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, t.divider));
-    header(app, ui, r, &t, set);
-    let plot = Rect::from_min_size(pos2(r.left() + GUTTER, r.top() + HEADER + MARK), vec2(plot_w, plot_h));
+    header(app, ui, r, &t, set, &labels, wraps);
+    // (read after the header: its menu may have chosen another space in this pass)
+    let space = app.ui.scope_space.scope_space();
+    let plot = Rect::from_min_size(pos2(r.left() + GUTTER, r.top() + header_h + MARK), vec2(plot_w, plot_h));
     p.rect_filled(plot, 0.0, t.scope_plot);
     let state = super::state(app, id);
     let mut clear = false;
@@ -119,7 +125,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             ((plot.width() * ppp).ceil() as usize).clamp(1, scope.luma.columns),
             ((plot.height() * ppp).ceil() as usize).clamp(1, scope.luma.levels),
         ];
-        let tex = density_texture(ui.ctx(), measured.key, scope, size, &t, set, &space);
+        let tex = density_texture(ui.ctx(), measured.key, scope, size, &t, set, &measured.space.scope_space());
         p.image(tex.id(), plot, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         if set.clipping {
             paint_clipping(&p, plot, scope, set.channels, &t);
@@ -152,25 +158,26 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     }
 }
 
-/// The name over the plot, the channels when they aren't the brightness, the gain when it isn't 1 and the colour space
-/// when it isn't sRGB (said in words, not only by the plot), and the settings menu at the other end.
-fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, t: &Tokens, set: WaveformSettings) {
-    let p = ui.painter().clone();
-    let y = r.top() + HEADER / 2.0 + 2.0;
-    let name = p.text(pos2(r.left() + 12.0, y), Align2::LEFT_CENTER, crate::i18n::tr("Waveform"), t.font(12.5), t.text_label);
-    let mut right = name.right();
+/// The header's labels before the colour space: its name, the channels when they aren't the brightness and the gain
+/// when it isn't 1.
+fn header_labels(set: WaveformSettings) -> Vec<String> {
+    let mut labels = vec![crate::i18n::tr("Waveform").to_owned()];
     if set.channels != WaveformChannels::Luma {
-        let mode = p.text(pos2(right + 6.0, y), Align2::LEFT_CENTER, crate::i18n::tr(mode_label(set.channels)), t.font(12.5), t.text_dim);
-        right = mode.right();
+        labels.push(crate::i18n::tr(mode_label(set.channels)).to_owned());
     }
     if set.gain_factor() != 1.0 {
         let label = WaveformSettings::GAINS.iter().zip(GAIN_LABELS).find(|(g, _)| **g == set.gain_factor()).map_or("", |(_, l)| l);
-        right = p.text(pos2(right + 6.0, y), Align2::LEFT_CENTER, crate::i18n::tr(label), t.font(12.5), t.text_dim).right();
+        labels.push(crate::i18n::tr(label).to_owned());
     }
-    // the colour space, when it isn't sRGB (said in words, not only by the plot)
-    if !app.ui.scope_space.scope_space().is_srgb() {
-        p.text(pos2(right + 6.0, y), Align2::LEFT_CENTER, crate::i18n::tr(super::space_short(app.ui.scope_space)), t.font(12.5), t.text_dim);
-    }
+    labels
+}
+
+/// The name over the plot, the channels when they aren't the brightness, the gain when it isn't 1 and the colour space
+/// when it isn't sRGB (said in words, not only by the plot), and the settings menu at the other end.
+fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, t: &Tokens, set: WaveformSettings, labels: &[String], wraps: bool) {
+    let p = ui.painter().clone();
+    let y = r.top() + HEADER / 2.0 + 2.0;
+    super::paint_header_labels(&p, pos2(r.left() + 12.0, y), t, labels, app.ui.scope_space, wraps);
     let at = Rect::from_center_size(pos2(r.right() - 18.0, y), vec2(24.0, 20.0));
     let face =
         Button::icon_only(Icon::More, "Waveform settings").ghost().widget("button:waveformSettings").id_salt("waveform-settings").show_at(ui, at);
