@@ -1826,7 +1826,7 @@ fn edit_in_starts_only_the_editor_set_in_settings() {
     // what is refused starts nothing and makes no copy, which the checks after each refusal see
     let refused = |r: &serde_json::Value| r["ok"] == false;
 
-    for other in [json!("/bin/sh"), json!("cmd.exe"), json!(42)] {
+    for other in [json!("/bin/sh"), json!("cmd.exe"), json!(42), json!(null)] {
         let r = h.request("engine.execute", json!({"command": "photo.openOriginalInExternal", "params": {"ids": [a.0], "app": other}}), T);
         assert!(refused(&r), "{other}: {r}");
     }
