@@ -169,6 +169,10 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
                 stored = dng;
                 converted = true;
                 info.format = "DNG".into();
+                // the photo records the DNG's length, not the raw's: a folder scan compares the file on disk with it
+                if let Ok(m) = std::fs::metadata(&stored) {
+                    info.file_size = m.len();
+                }
             }
             Err(e) => log::warn!("import {path}: copy as DNG: {e}"),
         }

@@ -10,8 +10,9 @@
 //! 2. scene-linear — white balance, exposure, dehaze, local tone (highlights/shadows), texture,
 //!    clarity, local adjustments (masks)
 //! 3. tone map — contrast / whites / blacks filmic curve on luminance, highlight desaturation
-//! 4. colour — vibrance, saturation, colour mixer, colour grading, B&W (OkLCh)
+//! 4. colour — colour mixer, Point Color, vibrance, saturation, local hue, B&W, colour grading (OkLCh)
 //! 5. display — gamut map to the output space (sRGB unless [`RenderRequest::space`] says otherwise), encode, tone curves (parametric + point), vignette, grain
+//!    (from process V18 the tone curves and Whites run between 3 and 4 instead: [`curve_stage`])
 //!
 //! Spatial parameters are specified relative to the image's long edge, so a 400 px preview and a
 //! 60 MP export look alike.
@@ -31,6 +32,9 @@ pub mod crystal;
 pub mod cull;
 pub mod curve;
 pub mod curve_input;
+pub mod curve_stage;
+#[rustfmt::skip]
+mod curve_stage_model;
 pub mod dust;
 pub mod finish;
 pub mod geometry;
@@ -58,13 +62,14 @@ pub mod upright;
 pub mod visualize;
 
 pub use curve::{PARAM_AMOUNTS, PARAM_LUT, ParametricCurve};
+pub use curve_stage::ParametricGraph;
 pub use output::{DeepImage, DeepSamples, DisplaySpace, OutputDepth, OutputSpace, OutputTrc, Proof, ProofLut, proof_profile, register_proof_profile};
 pub use visualize::{MaskView, Overlay};
 
 use lightcraft_develop::DevelopSettings;
 use std::any::Any;
 use std::borrow::Cow;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use lightcraft_raster::{Histogram, Plane, Rgb32f, Rgba8, par_rows};
 
@@ -371,11 +376,15 @@ pub struct StageCache {
     capacity: usize,
     /// Another renderer's per-view state (the GPU renderer keeps its device-resident stages here).
     ext: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
+    /// A source made for this view's renders that nothing else keeps (AI Defringe's corrected
+    /// picture): held here so the view's renders keep finding their stages; counted by
+    /// [`Self::bytes`], dropped by [`Self::clear`].
+    kept: Mutex<Option<Arc<Rgb32f>>>,
 }
 
 impl Default for StageCache {
     fn default() -> Self {
-        StageCache { entries: Mutex::new(Vec::new()), capacity: 2, ext: Mutex::new(None) }
+        StageCache { entries: Mutex::new(Vec::new()), capacity: 2, ext: Mutex::new(None), kept: Mutex::new(None) }
     }
 }
 
@@ -384,6 +393,13 @@ impl StageCache {
     pub fn clear(&self) {
         self.lock().clear();
         *self.ext.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.kept.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Keep `source` alive with this view (replacing the one kept before), or keep none. For a
+    /// source made per render that only weak memos point at, so it lives as long as the view shows it.
+    pub fn keep_source(&self, source: Option<Arc<Rgb32f>>) {
+        *self.kept.lock().unwrap_or_else(|e| e.into_inner()) = source;
     }
 
     /// Per-view state of type `T` kept alongside this cache (created on first use). Lets another
@@ -405,8 +421,8 @@ impl StageCache {
         self.ext.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|e| e.clone().downcast::<T>().ok())
     }
 
-    /// Bytes of the intermediate images held (each buffer counted once; the sources they were
-    /// made from belong to their owner and are not counted).
+    /// Bytes of the intermediate images held (each buffer counted once). The sources they were
+    /// made from are not held, so they are not counted, except one kept with [`Self::keep_source`].
     pub fn bytes(&self) -> usize {
         fn size<T>(i: &lightcraft_raster::Image<T>) -> usize {
             i.data.len() * std::mem::size_of::<T>()
@@ -419,6 +435,9 @@ impl StageCache {
                 total += n;
             }
         };
+        if let Some(k) = self.kept.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            add(Arc::as_ptr(k) as usize, size(k));
+        }
         for e in self.lock().iter() {
             add(Arc::as_ptr(&e.sampled) as usize, size(&e.sampled));
             if let Some((_, l)) = &e.lin {
@@ -443,16 +462,18 @@ impl StageCache {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<CacheEntry>> {
-        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+        let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|e| e.src.strong_count() > 0); // entries of a freed source can never hit
+        g
     }
 
     fn get(&self, src: &Arc<Rgb32f>, geo: u64) -> Option<CacheEntry> {
-        self.lock().iter().find(|e| e.geo == geo && Arc::ptr_eq(&e.src, src)).cloned()
+        self.lock().iter().find(|e| e.geo == geo && std::ptr::eq(e.src.as_ptr(), Arc::as_ptr(src))).cloned()
     }
 
     fn put(&self, e: CacheEntry) {
         let mut v = self.lock();
-        v.retain(|o| !(o.geo == e.geo && Arc::ptr_eq(&o.src, &e.src)));
+        v.retain(|o| !(o.geo == e.geo && std::ptr::eq(o.src.as_ptr(), e.src.as_ptr())));
         v.push(e);
         while v.len() > self.capacity {
             v.remove(0);
@@ -462,7 +483,8 @@ impl StageCache {
 
 #[derive(Clone)]
 struct CacheEntry {
-    src: Arc<Rgb32f>,
+    /// Identifies the source without keeping it alive (a source its owner evicted is freed, and its entries go the next time the cache is looked at).
+    src: Weak<Rgb32f>,
     geo: u64,
     sampled: Arc<Rgb32f>,
     lin: Option<(u64, Arc<Rgb32f>)>,
@@ -619,7 +641,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         local_tone::enabled(info, s),
         src_long,
         // and the lens blur (after noise reduction, but a draft must not reuse planes without it)
-        lens_blur::key(s),
+        lens_blur::key(s, masks::max_masks(&frame, w, h)),
     ));
     let lin_key = hash_of((
         pre_nr_key,
@@ -781,15 +803,7 @@ pub fn hdr_histogram(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: 
     };
     let deep = render(src, info, s, &hreq).deep?;
     let DeepSamples::F32(v) = &deep.samples else { return None };
-    let shared = craft_develop::raster::Histogram::of_hdr(v.as_chunks::<3>().0, lightcraft_develop::Hdr::MAX_EV_LIMIT as f32);
-    Some(Histogram {
-        r: shared.r,
-        g: shared.g,
-        b: shared.b,
-        luma: shared.luma,
-        total: shared.total,
-        hdr: shared.hdr.map(|bins| lightcraft_raster::HdrBins { from: bins.from, stops: bins.stops }),
-    })
+    Some(Histogram::of_hdr(v.as_chunks::<3>().0, lightcraft_develop::Hdr::MAX_EV_LIMIT as f32))
 }
 
 /// Render `src` with settings `s`.
@@ -808,6 +822,82 @@ enum Src<'a> {
     Shared(&'a Arc<Rgb32f>),
 }
 
+impl Src<'_> {
+    fn image(&self) -> &Rgb32f {
+        match self {
+            Src::Borrowed(r) => r,
+            Src::Shared(a) => a,
+        }
+    }
+}
+
+// `Instant::now()` panics on wasm32-unknown-unknown: only read the clock when profiling.
+fn lap(what: &str, t: &mut Option<std::time::Instant>) {
+    if let Some(t) = t {
+        eprintln!("  {what}: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        *t = std::time::Instant::now();
+    }
+}
+
+fn prepare_cpu(
+    src: &Src<'_>,
+    info: &SourceInfo,
+    plan: &Plan<'_>,
+    req: &RenderRequest,
+    cache: Option<&StageCache>,
+    t: &mut Option<std::time::Instant>,
+) -> Prepared {
+    let src_img = src.image();
+    let Plan { ref frame, w, h, px_per_long, detail_scale, geo, lin_key, .. } = *plan;
+    let s = &*plan.settings;
+
+    let shared = match (src, cache) {
+        (Src::Shared(a), Some(c)) => Some((*a, c)),
+        _ => None,
+    };
+    let cached = shared.and_then(|(a, c)| c.get(a, geo));
+    let sampled = match &cached {
+        Some(e) => e.sampled.clone(),
+        None => Arc::new(frame.sample(src_img, w, h)),
+    };
+    lap("sample", t);
+
+    let mut colour_noise = cached.as_ref().and_then(|e| e.colour_noise).filter(|(k, _)| *k == plan.noise_key);
+    let lin = match cached.as_ref().and_then(|e| e.lin.clone()).filter(|(k, _)| *k == lin_key) {
+        Some((_, img)) => img,
+        None => {
+            // Without a cache the resampled buffer is ours: work on it in place.
+            let mut img = if shared.is_some() { (*sampled).clone() } else { Arc::unwrap_or_clone(sampled.clone()) };
+            lin_cpu(&mut img, info, plan);
+            if colour_noise.is_none() {
+                colour_noise = self::colour_noise(src_img, info, plan).map(|n| (plan.noise_key, n));
+            }
+            local::denoise(&mut img, s, detail_scale, colour_noise.as_ref().map(|c| &c.1));
+            lens_blur::apply_with(&mut img, s, frame, px_per_long, plan.mattes.as_deref(), plan.lens_subject.as_deref());
+            Arc::new(img)
+        }
+    };
+    lap("wb/spots/nr", t);
+    let mut planes = match cached.map(|e| e.planes) {
+        Some(p) if p.key == lin_key => p,
+        // A draft while noise reduction changes (a slider drag): the wide, edge-aware planes of the
+        // image before the change stand in (noise reduction barely moves a blur that wide); the
+        // per-pixel log luminance and the fine texture band are redone. Keyed so a full-quality
+        // render never takes them.
+        Some(p) if req.quality == Quality::Draft && p.pre_nr == plan.pre_nr_key => p.for_other_nr(),
+        _ => local::Planes { key: lin_key, pre_nr: plan.pre_nr_key, ..Default::default() },
+    };
+    let mut prep = local::prepare(lin.clone(), plan, req.quality, &mut planes);
+    if let Some(a) = plan.fixed_air {
+        prep.air = a;
+    }
+    lap("prepare", t);
+    if let Some((a, c)) = shared {
+        c.put(CacheEntry { src: Arc::downgrade(a), geo, sampled, lin: Some((lin_key, lin)), colour_noise, planes });
+    }
+    prep
+}
+
 fn render_impl(
     src: Src<'_>,
     info: &SourceInfo,
@@ -821,66 +911,12 @@ fn render_impl(
     let edit: &DevelopSettings = &effective;
     let rendition = settings_for(edit, req);
     let s: &DevelopSettings = &rendition;
-    // `Instant::now()` panics on wasm32-unknown-unknown: only read the clock when profiling.
-    let lap = |what: &str, t: &mut Option<std::time::Instant>| {
-        if let Some(t) = t {
-            eprintln!("  {what}: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
-            *t = std::time::Instant::now();
-        }
-    };
     let mut t = profiling().then(std::time::Instant::now);
-    let src_img: &Rgb32f = match &src {
-        Src::Borrowed(r) => r,
-        Src::Shared(a) => a,
-    };
+    let src_img = src.image();
     let plan = plan(src_img, info, s, req);
-    let Plan { ref frame, w, h, px_per_long, detail_scale, geo, lin_key, .. } = plan;
+    let prep = prepare_cpu(&src, info, &plan, req, cache, &mut t);
+    let frame = &plan.frame;
     let s = &*plan.settings;
-
-    let shared = match (&src, cache) {
-        (Src::Shared(a), Some(c)) => Some((*a, c)),
-        _ => None,
-    };
-    let cached = shared.and_then(|(a, c)| c.get(a, geo));
-    let sampled = match &cached {
-        Some(e) => e.sampled.clone(),
-        None => Arc::new(frame.sample(src_img, w, h)),
-    };
-    lap("sample", &mut t);
-
-    let mut colour_noise = cached.as_ref().and_then(|e| e.colour_noise).filter(|(k, _)| *k == plan.noise_key);
-    let lin = match cached.as_ref().and_then(|e| e.lin.clone()).filter(|(k, _)| *k == lin_key) {
-        Some((_, img)) => img,
-        None => {
-            // Without a cache the resampled buffer is ours: work on it in place.
-            let mut img = if shared.is_some() { (*sampled).clone() } else { Arc::unwrap_or_clone(sampled.clone()) };
-            lin_cpu(&mut img, info, &plan);
-            if colour_noise.is_none() {
-                colour_noise = self::colour_noise(src_img, info, &plan).map(|n| (plan.noise_key, n));
-            }
-            local::denoise(&mut img, s, detail_scale, colour_noise.as_ref().map(|c| &c.1));
-            lens_blur::apply_with(&mut img, s, frame, px_per_long, plan.mattes.as_deref(), plan.lens_subject.as_deref());
-            Arc::new(img)
-        }
-    };
-    lap("wb/spots/nr", &mut t);
-    let mut planes = match cached.map(|e| e.planes) {
-        Some(p) if p.key == lin_key => p,
-        // A draft while noise reduction changes (a slider drag): the wide, edge-aware planes of the
-        // image before the change stand in (noise reduction barely moves a blur that wide); the
-        // per-pixel log luminance and the fine texture band are redone. Keyed so a full-quality
-        // render never takes them.
-        Some(p) if req.quality == Quality::Draft && p.pre_nr == plan.pre_nr_key => p.for_other_nr(),
-        _ => local::Planes { key: lin_key, pre_nr: plan.pre_nr_key, ..Default::default() },
-    };
-    let mut prep = local::prepare(lin.clone(), &plan, req.quality, &mut planes);
-    if let Some(a) = plan.fixed_air {
-        prep.air = a;
-    }
-    lap("prepare", &mut t);
-    if let Some((a, c)) = shared {
-        c.put(CacheEntry { src: a.clone(), geo, sampled, lin: Some((lin_key, lin)), colour_noise, planes });
-    }
     if let Some(input) = input {
         return curve_input::finish(&prep, s, frame, info, req, input);
     }
@@ -909,7 +945,8 @@ fn render_impl(
     let mut image = image;
     let mask = overlay_alpha(req.overlay, &plan, &prep);
     let masks = overlay_alphas_all(req.overlay, &plan, &prep);
-    visualize::apply(&mut image, req.overlay, &plan, mask.as_ref(), masks.as_deref());
+    let refs: Option<Vec<&Plane>> = masks.as_ref().map(|m| m.iter().map(|c| c.as_ref()).collect());
+    visualize::apply_borrowed(&mut image, req.overlay, &plan, mask.as_ref(), refs.as_deref());
     let mut image = if plan.keep.is_some() { cut(&image) } else { image };
     if req.overlay == Overlay::HdrRange && edit.hdr.enabled {
         // the HDR rendition of the same request says how far above SDR white each pixel goes
@@ -970,18 +1007,19 @@ fn overlay_alpha(o: Overlay, plan: &Plan<'_>, prep: &Prepared) -> Option<Plane> 
 }
 
 /// The alpha planes an `Overlay::AllMasks` shows: one per visible mask that has components,
-/// reusing the render's own evaluation where available (a fresh evaluation otherwise).
-fn overlay_alphas_all(o: Overlay, plan: &Plan<'_>, prep: &Prepared) -> Option<Vec<Plane>> {
+/// borrowing the render's own evaluation where available (a fresh evaluation otherwise), so no plane is copied twice.
+fn overlay_alphas_all<'a>(o: Overlay, plan: &Plan<'_>, prep: &'a Prepared) -> Option<Vec<Cow<'a, Plane>>> {
     if !matches!(o, Overlay::AllMasks { .. }) {
         return None;
     }
     let ev = plan.settings.light.exposure as f32;
     let mut out = Vec::new();
-    for m in plan.settings.masks.iter().filter(|m| m.visible && !m.components.is_empty()) {
+    // the same first `max_masks` the render evaluates, so an over-cap document shows the same masks on every backend
+    for m in masks::evaluated(&plan.settings.masks, &plan.frame, prep.img.width, prep.img.height) {
         if let Some(e) = prep.masks.iter().find(|e| e.id == m.id) {
-            out.push(e.alpha.clone());
+            out.push(Cow::Borrowed(&e.alpha));
         } else {
-            out.push(masks::evaluate_one(m, &plan.frame, plan.w, plan.h, &prep.img, &prep.log_l, ev, plan.mattes.as_deref()));
+            out.push(Cow::Owned(masks::evaluate_one(m, &plan.frame, plan.w, plan.h, &prep.img, &prep.log_l, ev, plan.mattes.as_deref())));
         }
     }
     Some(out)

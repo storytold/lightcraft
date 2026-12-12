@@ -1053,6 +1053,23 @@ fn catalog_crops_without_has_crop_are_imported() {
         mapped_settings("s = { CropAngle = -1.5 }", crate::crs::Target::RawAbsolute, 1.5, Orientation::Normal, 1.5, Orientation::Normal).unwrap();
     assert_eq!(partial["crop"]["geometry"]["angle"], 1.5);
     assert!(!unknown.iter().any(|k| k.starts_with("CropAngle")), "{unknown:?}");
+    // a catalog that says the photo is uncropped (full frame, angle zero) clears an existing crop
+    let (partial, unknown) = mapped_settings(
+        "s = { CropLeft = 0, CropTop = 0, CropRight = 1, CropBottom = 1, CropAngle = 0 }",
+        crate::crs::Target::RawAbsolute,
+        1.5,
+        Orientation::Normal,
+        1.5,
+        Orientation::Normal,
+    )
+    .unwrap();
+    let crop = &partial["crop"]["geometry"];
+    assert_eq!(
+        (&crop["rect"]["x0"], &crop["rect"]["y0"], &crop["rect"]["x1"], &crop["rect"]["y1"]),
+        (&0.0.into(), &0.0.into(), &1.0.into(), &1.0.into())
+    );
+    assert_eq!(crop["angle"], 0.0);
+    assert!(!unknown.iter().any(|k| k.starts_with("Crop")), "{unknown:?}");
     // no crop fields: the crop stays untouched
     let (partial, _) =
         mapped_settings("s = { Exposure2012 = 0.5 }", crate::crs::Target::RawAbsolute, 1.5, Orientation::Normal, 1.5, Orientation::Normal).unwrap();
@@ -1174,6 +1191,20 @@ fn inverted_radial_mask_keeps_its_inversion_on_import() {
     assert!(close(&shape["center"]["x"], 0.8) && close(&shape["center"]["y"], 0.1), "{shape}");
     // but the effect stays outside the ellipse
     assert!(c["invert"].as_bool().unwrap_or(false) || shape["invert"].as_bool().unwrap_or(false), "{c}");
+}
+
+#[test]
+fn inverted_radial_with_flipped_false_is_inverted_once_on_import() {
+    // #3592: Lightroom Classic 15.6 stores an inverted radial as `Inverted = true` with
+    // `Flipped = false`. The catalog's `Inverted` is the component's inversion (#3862), and reading
+    // `Flipped = false` as "outside" as well would cancel it out
+    let s = r#"s = { MaskGroupBasedCorrections = { { What = "Correction", CorrectionAmount = 1, LocalExposure2012 = 0.1, CorrectionMasks = {
+        { What = "Mask/CircularGradient", Left = 0.3, Right = 0.7, Top = 0.3, Bottom = 0.7, Feather = 38, Midpoint = 50, Roundness = 0, Version = 2, Flipped = false, Inverted = true } } } } }"#;
+    let (partial, _) = mapped_settings(s, crate::crs::Target::RawAbsolute, 1.5, Orientation::Normal, 1.5, Orientation::Normal).unwrap();
+    let c = &partial["masks"][0]["components"][0];
+    assert_eq!(c["shape"]["kind"], "radial", "{c}");
+    // the effect lands outside the ellipse: only the component is inverted, the radial is not
+    assert_eq!((c["invert"].as_bool(), c["shape"]["invert"].as_bool()), (Some(true), Some(false)), "{c}");
 }
 
 /// The `crs` corners and angle Lightroom would store for LightCraft crop `g` on a stored image
@@ -1520,8 +1551,8 @@ fn deferred_auto_tone_sentinels_never_become_real_slider_values() {
     let mut data = sample();
     data.photos.truncate(1);
     data.photos[0].image.remove("masterImage");
-    data.photos[0].settings = "s = { AutoTone = true, Exposure2012 = -999999, Contrast2012 = -999999, Shadows2012 = 65, Temperature = 6150 }".into();
-    data.photos[0].xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="-999999" crs:Contrast2012="-999999" crs:Blacks2012="-22"/></rdf:RDF></x:xmpmeta>"#.into();
+    data.photos[0].settings = "s = { AutoTone = true, Exposure2012 = -999999, Contrast2012 = -999999, Shadows2012 = 65, Temperature = 6150, PostCropVignetteStyle = 2, PerspectiveUpright = 1 }".into();
+    data.photos[0].xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="-999999" crs:Contrast2012="-999999" crs:PostCropVignetteStyle="-999999" crs:PerspectiveUpright="-999999" crs:Blacks2012="-22"/></rdf:RDF></x:xmpmeta>"#.into();
     let mut s = crate::Session::new();
     let report = apply(&mut s, data, false).unwrap();
     let p = s.catalog.photos().next().unwrap();
@@ -1529,6 +1560,9 @@ fn deferred_auto_tone_sentinels_never_become_real_slider_values() {
     assert_eq!(p.develop.light.contrast, 0.0);
     assert_eq!(p.develop.light.shadows, 65.0);
     assert_eq!(p.develop.light.blacks, -22.0);
+    assert_eq!(p.develop.vignette.style, lightcraft_develop::VignetteStyle::ColorPriority);
+    // code 1 is Auto in every Lightroom numbering: any mode but Off shows the deferred XMP value did not replace it
+    assert_eq!(p.develop.geometry.upright, lightcraft_develop::Upright::Auto);
     assert!(report["unmapped"]["2"].as_array().unwrap().iter().any(|v| v.as_str().is_some_and(|v| v.contains("Deferred"))));
     let (partial, _) = mapped_settings(
         "s = { Exposure2012 = -5, Contrast2012 = -100 }",
@@ -2021,6 +2055,10 @@ fn record(values: &[SqlValue]) -> Vec<u8> {
                 body.extend(s.as_bytes());
                 13 + 2 * s.len() as u64
             }
+            SqlValue::Blob(b) => {
+                body.extend(b);
+                12 + 2 * b.len() as u64
+            }
             _ => panic!("unexpected SqlValue in a test record: {value:?}"),
         };
         header.extend(varint(serial));
@@ -2490,6 +2528,81 @@ fn oversized_optional_table_warns_and_is_skipped() {
     let rows = reader.optional_table("optional_history", &mut warnings).unwrap();
     assert!(rows.is_empty());
     assert!(warnings.iter().any(|warning| warning.contains("optional_history")));
+}
+
+#[test]
+fn an_xmp_packet_past_the_per_image_cap_is_left_out_without_dropping_later_ones() {
+    use SqlValue::{Blob as B, Integer as I, Null as N};
+    let zip = |packet: &[u8]| {
+        let mut encoded = (packet.len() as u32).to_be_bytes().to_vec();
+        encoded.extend(miniz_oxide::deflate::compress_to_vec_zlib(packet, 6));
+        encoded
+    };
+    let small = b"<x:xmpmeta>example</x:xmpmeta>";
+    let big = vec![b'x'; 100];
+    // past the cap, a packet is not inflated at all: its body (not valid zlib) is never read
+    let mut unread = 100u32.to_be_bytes().to_vec();
+    unread.extend([0xff; 8]);
+    // small packets after the oversized ones: each is under the cap on its own, so all are kept
+    let mut rows = vec![vec![N, I(1), B(zip(small))], vec![N, I(2), B(zip(&big))], vec![N, I(3), B(unread)]];
+    rows.extend((4..11).map(|i| vec![N, I(i), B(zip(small))]));
+    let bytes = native_catalog_rows(&[("Adobe_AdditionalMetadata", "id_local INTEGER PRIMARY KEY, image, xmp", rows)], None);
+    let path = std::env::temp_dir().join(format!("lightcraft-xmp-total-{}.lrcat", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let db = Database::open_file_with_wal(FileSource::open(&path).unwrap(), &[]).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let reader = Reader { tables: db.live_tables().unwrap(), db };
+    let (rows, warnings) = reader.xmp_table_within(small.len() + 1).unwrap();
+    assert_eq!(rows.len(), 10);
+    assert_eq!(rows.iter().filter(|r| r.contains_key("xmp")).count(), 8, "only the two oversized packets are dropped");
+    assert!(!rows[1].contains_key("xmp") && !rows[2].contains_key("xmp") && rows[2]["image"] == 3);
+    assert_eq!(warnings.len(), 2);
+    assert!(warnings[0].starts_with("image 2:") && warnings[1].starts_with("image 3:") && warnings[1].contains("exceeds"), "{warnings:?}");
+}
+
+/// The row maps of a table are charged for each entry's column name, so a huge name (cloned into every row) or
+/// thousands of columns can't turn compact records into gigabytes; padded NULLs are no entries at all.
+#[test]
+fn row_entries_are_charged_against_a_per_table_budget() {
+    let mut used = 0;
+    let name = "x".repeat(100);
+    let each = name.len() + ROW_ENTRY_OVERHEAD;
+    assert!(charge_entry(&mut used, &name, 3 * each, "T").is_ok());
+    assert!(charge_entry(&mut used, &name, 3 * each, "T").is_ok());
+    assert!(charge_entry(&mut used, &name, 3 * each, "T").is_ok());
+    let err = charge_entry(&mut used, &name, 3 * each, "T").unwrap_err();
+    assert!(err.starts_with("T: "), "{err}");
+
+    use SqlValue::{Integer as I, Null as N};
+    let columns = (0..200).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", ");
+    let bytes = native_catalog_rows(&[("AgLibraryRootFolder", &format!("id_local INTEGER PRIMARY KEY, {columns}"), vec![vec![N, I(7)]])], None);
+    let path = std::env::temp_dir().join(format!("lightcraft-padded-{}.lrcat", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let db = Database::open_file_with_wal(FileSource::open(&path).unwrap(), &[]).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let reader = Reader { tables: db.live_tables().unwrap(), db };
+    let rows = reader.table("AgLibraryRootFolder", true, &mut Vec::new()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].len(), 2, "{:?}", rows[0]);
+}
+
+#[test]
+fn a_text_xmp_past_the_per_image_cap_is_left_out_alone() {
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    let rows = vec![
+        vec![N, I(1), T("<x:xmpmeta/>".into())],
+        vec![N, I(2), T("<x:xmpmeta>too long</x:xmpmeta>".into())],
+        vec![N, I(3), T("<x:xmpmeta/>".into())],
+    ];
+    let bytes = native_catalog_rows(&[("Adobe_AdditionalMetadata", "id_local INTEGER PRIMARY KEY, image, xmp", rows)], None);
+    let path = std::env::temp_dir().join(format!("lightcraft-xmp-text-{}.lrcat", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let db = Database::open_file_with_wal(FileSource::open(&path).unwrap(), &[]).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let reader = Reader { tables: db.live_tables().unwrap(), db };
+    let (rows, warnings) = reader.xmp_table_within(12).unwrap();
+    assert_eq!(rows.iter().filter(|r| r.contains_key("xmp")).count(), 2);
+    assert!(!rows[1].contains_key("xmp") && warnings.len() == 1 && warnings[0].starts_with("image 2:"), "{warnings:?}");
 }
 
 /// A catalog whose settings decode to more than the budget keeps every row, archives the settings that fit, and

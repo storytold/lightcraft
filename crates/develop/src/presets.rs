@@ -45,11 +45,14 @@ pub enum SettingsGroup {
     Spots,
     RedEye,
     LensBlur,
+    /// The RGB channel mixer: its own group, as it is its own section, so copying the Color Mixer (HSL) onto
+    /// an infrared photo leaves that photo's red/blue swap and picked gains alone (issue #2158).
+    ChannelMixer,
     Calibration,
 }
 
 impl SettingsGroup {
-    pub const ALL: [SettingsGroup; 20] = [
+    pub const ALL: [SettingsGroup; 21] = [
         SettingsGroup::Profile,
         SettingsGroup::Treatment,
         SettingsGroup::WhiteBalance,
@@ -69,14 +72,18 @@ impl SettingsGroup {
         SettingsGroup::Spots,
         SettingsGroup::RedEye,
         SettingsGroup::LensBlur,
+        SettingsGroup::ChannelMixer,
         SettingsGroup::Calibration,
     ];
 
-    /// Groups included by default when copying (Lightroom excludes crop, masks and spots by default).
+    /// Groups included by default when copying (Lightroom excludes crop, masks and spots by default). Lens Blur is
+    /// left out too: its focus area, brushes and focus mask belong to the photo they were set on.
     pub fn default_copy() -> Vec<SettingsGroup> {
         SettingsGroup::ALL
             .into_iter()
-            .filter(|g| !matches!(g, SettingsGroup::Crop | SettingsGroup::Masks | SettingsGroup::Spots | SettingsGroup::RedEye))
+            .filter(|g| {
+                !matches!(g, SettingsGroup::Crop | SettingsGroup::Masks | SettingsGroup::Spots | SettingsGroup::RedEye | SettingsGroup::LensBlur)
+            })
             .collect()
     }
 
@@ -101,6 +108,7 @@ impl SettingsGroup {
             SettingsGroup::Spots => "Remove",
             SettingsGroup::RedEye => "Red Eye",
             SettingsGroup::LensBlur => "Lens Blur",
+            SettingsGroup::ChannelMixer => "Channel Mixer",
             SettingsGroup::Calibration => "Calibration",
         }
     }
@@ -127,6 +135,7 @@ impl SettingsGroup {
             SettingsGroup::Spots => &["spots"],
             SettingsGroup::RedEye => &["red_eye"],
             SettingsGroup::LensBlur => &["lens_blur"],
+            SettingsGroup::ChannelMixer => &["channel_mixer"],
             SettingsGroup::Calibration => &["calibration"],
         }
     }
@@ -182,7 +191,8 @@ pub fn apply_partial(s: &DevelopSettings, partial: &Value, amount: f64) -> Devel
 }
 
 /// `s` as the base an amount blends from: every group written out, also the ones serialization
-/// leaves out while at their defaults (HDR), so their numbers blend from `s`'s values too.
+/// leaves out while at their defaults (HDR, and through [`DevelopSettings::to_json_for_merge`] an
+/// identity channel mixer), so their numbers blend from `s`'s values too.
 fn blend_base(s: &DevelopSettings) -> Value {
     let mut v = s.to_json_for_merge();
     if let (Some(o), Ok(hdr)) = (v.as_object_mut(), serde_json::to_value(s.hdr)) {
@@ -429,6 +439,42 @@ fn add_masks(out: &mut DevelopSettings, masks: &[Value], amount: f64) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Copying the Channel Mixer group carries the channel mixer, and pasting an untouched one resets a mixed photo,
+    /// though the identity isn't otherwise written (issue #2158).
+    #[test]
+    fn channel_mixer_group_carries_and_resets_the_channel_mixer() {
+        let mut mixed = DevelopSettings::default();
+        mixed.channel_mixer.red.red = 0.0;
+        mixed.channel_mixer.red.blue = 100.0;
+        let plain = DevelopSettings::default();
+        let copied = extract_groups(&mixed, &[SettingsGroup::ChannelMixer]);
+        assert_eq!(apply_partial(&plain, &copied, 1.0).channel_mixer, mixed.channel_mixer);
+        let untouched = extract_groups(&plain, &[SettingsGroup::ChannelMixer]);
+        assert!(untouched.get("channel_mixer").is_some());
+        assert!(apply_partial(&mixed, &untouched, 1.0).channel_mixer.is_identity());
+        // at half strength the mix blends halfway (both sides are numbers, so the preset isn't dropped)
+        let half = apply_partial(&plain, &copied, 0.5);
+        assert_eq!((half.channel_mixer.red.red, half.channel_mixer.red.blue), (50.0, 50.0));
+    }
+
+    /// The channel mixer is in its own group and no other. A copied group always states the mixer (so an untouched
+    /// one can reset), so in the Color Mixer group, copying HSL changes from a normal photo onto an infrared one
+    /// undid its red/blue swap (issue #2158).
+    #[test]
+    fn only_the_channel_mixer_group_carries_the_channel_mixer() {
+        let mut mixed = DevelopSettings::default();
+        mixed.channel_mixer.red.red = 0.0;
+        mixed.channel_mixer.red.blue = 100.0;
+        let plain = DevelopSettings::default();
+        for g in SettingsGroup::ALL.into_iter().filter(|g| *g != SettingsGroup::ChannelMixer) {
+            let copied = extract_groups(&plain, &[g]);
+            assert!(copied.get("channel_mixer").is_none(), "{g:?} carries the channel mixer");
+            assert_eq!(apply_partial(&mixed, &copied, 1.0).channel_mixer, mixed.channel_mixer, "{g:?} changed the channel mixer");
+        }
+        // a plain Copy (the default groups) still takes it along
+        assert!(SettingsGroup::default_copy().contains(&SettingsGroup::ChannelMixer));
+    }
 
     #[test]
     fn extract_and_apply_roundtrip() {
@@ -688,7 +734,8 @@ mod tests {
         a.vignette.amount = -25.0;
         a.lens_blur = crate::LensBlur { enabled: true, amount: 60.0, focal_distance: 30.0, focal_range: 20.0, ..Default::default() };
         a.optics.remove_ca = true;
-        let p = Preset::from_settings("p", "P", "User", &a, &SettingsGroup::default_copy());
+        let groups = [SettingsGroup::default_copy(), vec![SettingsGroup::LensBlur]].concat();
+        let p = Preset::from_settings("p", "P", "User", &a, &groups);
         let mut original = DevelopSettings::default();
         original.curve.master = pts(&[(0.0, 0.1), (0.5, 0.45), (1.0, 1.0)]);
         original.light.exposure = -0.4;
@@ -743,6 +790,40 @@ mod tests {
         assert_eq!(out.light.exposure, 2.0, "a setting the preset doesn't name keeps the photo's value");
         assert_eq!(out.light.blacks, -30.0, "a setting in the same group, not named, keeps the photo's value");
         assert_eq!(out.effects.clarity, 30.0, "a group the preset doesn't name is untouched");
+    }
+
+    /// A merge now starts from [`DevelopSettings::to_json_for_merge`] (for the channel mixer, issue #2158), which
+    /// also states Remove Hot Pixels (#2207), AI Denoise and AI Defringe. Pasting, presets and merges still treat
+    /// those as before: a paste that carries them sets them either way, and one that doesn't name them leaves the
+    /// photo's own, on or off.
+    #[test]
+    fn merging_from_the_stated_base_keeps_hot_pixels_denoise_and_defringe() {
+        let mut on = DevelopSettings::for_raw(5500.0, 10.0);
+        on.enhance.denoise_on = Some(true);
+        on.optics.ai_defringe = 40.0;
+        let mut off = on.clone();
+        off.detail.nr_outliers = false;
+        off.enhance.denoise_on = Some(false);
+        off.optics.ai_defringe = 0.0;
+        off.optics.ai_defringe_on = Some(false);
+        let marks = |s: &DevelopSettings| (s.detail.nr_outliers, s.enhance.denoise_on, s.optics.ai_defringe, s.optics.ai_defringe_on);
+        let detail = |s: &DevelopSettings| extract_groups(s, &[SettingsGroup::Detail, SettingsGroup::Optics]);
+        // a paste that carries them sets them, either way
+        assert_eq!(marks(&apply_partial(&on, &detail(&off), 1.0)), marks(&off));
+        assert_eq!(marks(&apply_partial(&off, &detail(&on), 1.0)), marks(&on));
+        // one that doesn't name them, or names only a neighbour, leaves the photo's own
+        let unnamed =
+            [json!({}), json!({"light": {"exposure": 0.5}}), json!({"detail": {"sharpen_amount": 20.0}}), json!({"enhance": {"denoise": 30.0}})];
+        for photo in [&on, &off] {
+            for partial in &unnamed {
+                assert_eq!(marks(&photo.merged(partial).unwrap()), marks(photo), "merging {partial}");
+                assert_eq!(marks(&apply_partial(photo, partial, 1.0)), marks(photo), "pasting {partial}");
+                let p = Preset { id: "p".into(), name: "P".into(), group: "G".into(), settings: partial.clone(), favorite: false, builtin: false };
+                for amount in [0.5, 1.0] {
+                    assert_eq!(marks(&p.apply_on(photo, photo, amount)), marks(photo), "{partial} at {amount}");
+                }
+            }
+        }
     }
 
     /// A partial preset that names one colour of the mixer leaves the other colours, and the
@@ -848,6 +929,30 @@ mod tests {
         };
         let out = p.apply_on(&current, &original, 0.5);
         assert!((out.light.exposure - 0.225).abs() < 1e-9, "{}", out.light.exposure);
+    }
+
+    /// Issue #2158: an original with the identity mixer (which stored JSON leaves out) is still the
+    /// base an infrared swap scales from, so 30 % moves each named coefficient 30 % of the way, and
+    /// 70 % doesn't jump to the full swap.
+    #[test]
+    fn apply_on_scales_a_mixer_from_the_identity() {
+        let original = DevelopSettings::default();
+        assert!(original.channel_mixer.is_identity() && original.to_json().get("channel_mixer").is_none());
+        let p = Preset {
+            id: "swap".into(),
+            name: "Swap".into(),
+            group: "G".into(),
+            settings: json!({"channel_mixer": {"red": {"red": 0.0, "blue": 100.0}, "blue": {"red": 100.0, "blue": 0.0}}}),
+            favorite: false,
+            builtin: false,
+        };
+        for (amount, own, swapped) in [(0.3, 70.0, 30.0), (0.7, 30.0, 70.0)] {
+            let m = p.apply_on(&original, &original, amount).channel_mixer;
+            for (got, want) in [(m.red.red, own), (m.red.blue, swapped), (m.blue.red, swapped), (m.blue.blue, own)] {
+                assert!((got - want).abs() < 1e-9, "at {amount}: {m:?}");
+            }
+            assert_eq!(m.green.green, 100.0, "a row it doesn't name keeps its value");
+        }
     }
 
     /// Pixel repairs are the photo's own: a preset's are patched in, and one without them never

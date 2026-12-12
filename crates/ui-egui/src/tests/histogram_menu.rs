@@ -111,7 +111,7 @@ fn the_row_toggles_the_scope_and_the_window_menu_agrees() {
         click(&mut h, at, PointerButton::Secondary);
         let row = center(&h, ROW);
         click(&mut h, row, PointerButton::Primary);
-        assert_eq!(h.app.ui.scope.is_some(), expect);
+        assert_eq!(!h.app.ui.scopes.is_empty(), expect);
         assert_eq!(crate::panels::scopes::command_checked(&h.app.ui, "view.vectorscope"), Some(expect), "the Window menu agrees");
         let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
         assert!(toast.contains("Vectorscope"), "the choice is announced: {toast:?}");
@@ -120,7 +120,7 @@ fn the_row_toggles_the_scope_and_the_window_menu_agrees() {
     }
 }
 
-/// The menu offers a Waveform row too, which shows the waveform in place of the vectorscope.
+/// The menu offers a Waveform row too, which turns the waveform on.
 #[test]
 fn the_menu_offers_the_waveform() {
     let mut h = edit_panel();
@@ -128,7 +128,7 @@ fn the_menu_offers_the_waveform() {
     click(&mut h, at, PointerButton::Secondary);
     let row = center(&h, "histogramMenu:waveform");
     click(&mut h, row, PointerButton::Primary);
-    assert_eq!(h.app.ui.scope, Some(crate::state::Scope::Waveform));
+    assert_eq!(h.app.ui.scopes.front(), Some(crate::state::Scope::Waveform));
     assert_eq!(crate::panels::scopes::command_checked(&h.app.ui, "view.waveform"), Some(true));
     let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
     assert!(toast.contains("Waveform"), "the choice is announced: {toast:?}");

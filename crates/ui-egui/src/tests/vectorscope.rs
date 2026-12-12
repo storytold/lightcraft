@@ -8,6 +8,7 @@ use serde_json::json;
 
 use crate::headless::Headless;
 use crate::render::Slot;
+use crate::state::Scope;
 use crate::{LightcraftApp, Services};
 
 const T: Duration = Duration::from_secs(20);
@@ -47,7 +48,7 @@ fn the_vectorscope_shows_under_the_histogram_only_when_asked_for() {
     let frame = h.app.renderer.scope_frame.as_ref().expect("rendered");
     assert_eq!(Some(frame.photo), active);
     // measured off the UI thread, on that frame
-    let measured = h.app.renderer.scope_measurement.as_ref().expect("measured");
+    let measured = h.app.renderer.scope_measurement(Scope::Vectorscope).expect("measured");
     assert_eq!((measured.photo, measured.key), (frame.photo, frame.key));
     assert!(measured.vectorscope(1).is_some_and(|v| v.total > 0));
     // a screen reader finds it by its visible name, as a Tab stop
@@ -73,14 +74,14 @@ fn the_measurement_catches_up_with_the_newest_frame() {
     let mut h = edit_panel();
     h.request("engine.execute", json!({"command": "view.vectorscope", "params": {"show": true}}), T);
     h.settle(SETTLE);
-    let first = h.app.renderer.scope_measurement.clone().expect("measured");
+    let first = h.app.renderer.scope_measurement(Scope::Vectorscope).cloned().expect("measured");
     for value in [20, 40, 60] {
         h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "color.saturation", "value": value}}), T);
         h.step();
     }
     h.settle(SETTLE);
     let frame = h.app.renderer.scope_frame.as_ref().map(|f| f.key).expect("rendered");
-    let last = h.app.renderer.scope_measurement.clone().expect("measured");
+    let last = h.app.renderer.scope_measurement(Scope::Vectorscope).cloned().expect("measured");
     assert_ne!(last.key, first.key, "measured again after the edits");
     assert_eq!(last.key, frame, "on the newest frame");
 }
@@ -139,10 +140,10 @@ fn the_pixel_readout_reads_the_point_under_the_pointer() {
     let id = h.app.session.active().expect("a photo");
     assert!(crate::panels::scopes::hovered_color(&h.app, &h.view.ctx, id).is_some(), "a color under the pointer");
     // the readout reads the frame's pixels only: with the vectorscope hidden, nothing measures it
-    assert!(h.app.renderer.scope_measurement.is_none() && !h.app.renderer.measuring_scopes(), "not measured while the scope is hidden");
+    assert!(h.app.renderer.scope_measurements.is_empty() && !h.app.renderer.measuring_scopes(), "not measured while the scope is hidden");
     h.request("engine.execute", json!({"command": "view.vectorscope", "params": {"show": true}}), T);
     h.settle(SETTLE);
-    assert!(h.app.renderer.scope_measurement.is_some(), "measured once the scope is shown");
+    assert!(!h.app.renderer.scope_measurements.is_empty(), "measured once the scope is shown");
     h.request("engine.execute", json!({"command": "view.vectorscope", "params": {"show": false}}), T);
     let r = h.request("engine.execute", json!({"command": "view.pixelValues", "params": {"format": "lab"}}), T);
     assert_eq!(r["result"]["format"], "lab", "{r}");
@@ -177,7 +178,7 @@ fn the_settings_change_the_scope_and_nothing_else() {
         assert_eq!(r["ok"], false, "{bad} refused: {r}");
         assert_eq!(h.app.ui.vectorscope, before, "{bad} changed nothing");
     }
-    assert_eq!(h.app.ui.scope, Some(crate::state::Scope::Vectorscope));
+    assert_eq!(h.app.ui.scopes.front(), Some(crate::state::Scope::Vectorscope));
     // the colour targets' boxes say what they mark, and go with the targets
     h.request("engine.execute", json!({"command": "view.vectorscope", "params": {"zoom": 1}}), T);
     h.settle(SETTLE);
