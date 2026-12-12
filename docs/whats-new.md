@@ -9,6 +9,12 @@
 
 ## Unreleased
 
+### Only you choose the program Edit In starts
+- A control-channel or MCP client can no longer make LightCraft start a program of its choosing (issue #2551). Edit In
+  and Open Original in Other Editor accept an editor named by automation only when it is the one set in
+  Settings ▸ External Editing, or PhotoCraft. Automation can't change those two settings either: `ui.set` refuses
+  them, and nothing it types or pastes into their fields stays. Type your editor there yourself, as before.
+
 ### The loupe stays smooth in a big library
 - Opening the loupe and stepping through photos no longer freezes the window for seconds in a library of many photos
   (about 2.4 s at 100,000 photos). The filmstrip and the photos prepared ahead used to copy and search the whole

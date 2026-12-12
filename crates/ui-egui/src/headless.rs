@@ -164,6 +164,8 @@ impl HeadlessView {
                 }
             }
         }
+        // [`Headless::step`] has already moved `owed` into its input, before the app's hook; this
+        // is for a plain HeadlessView run
         raw.events.splice(0..0, std::mem::take(&mut self.owed));
         let mut out = self.ctx.run_ui(raw, run_ui);
         self.frames += 1;
@@ -388,6 +390,8 @@ impl Headless {
     pub fn step(&mut self) {
         (self.size, self.pixels_per_point) = bounded_viewport(self.size, self.pixels_per_point);
         let mut raw = HeadlessView::raw_input(self.size, self.pixels_per_point, self.time, std::mem::take(&mut self.events));
+        // what the pretend host owes the UI (a paste's text) arrives as a host's input does, before the app's hook
+        raw.events.splice(0..0, std::mem::take(&mut self.view.owed));
         raw.viewports.entry(ViewportId::ROOT).or_default().maximized = Some(self.window_maximized);
         raw.max_texture_side = (self.reported_texture_side != Some(self.max_texture_side)).then_some(self.max_texture_side);
         self.reported_texture_side = Some(self.max_texture_side);

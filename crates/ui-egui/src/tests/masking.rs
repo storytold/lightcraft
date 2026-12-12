@@ -1684,10 +1684,15 @@ fn open_original_in_external_editor_hands_over_the_raw_itself() {
     assert_eq!(std::fs::read(&a_path).unwrap(), b"raw sensor data", "the original is left as it is");
     assert!(std::fs::read_dir(&dir).unwrap().count() == 2, "nothing is written next to the originals");
 
-    // the editor can be named per call; the active photo must have a file for the menu
-    let r = exec(&mut h, "photo.openOriginalInExternal", json!({"ids": [a.0], "app": "/opt/dxo"}));
+    // a call may name the configured editor again, never another one (#2551); the active photo
+    // must have a file for the menu
+    let calls = opened.lock().unwrap().len();
+    let r = h.request("engine.execute", json!({"command": "photo.openOriginalInExternal", "params": {"ids": [a.0], "app": "/opt/dxo"}}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(opened.lock().unwrap().len(), calls, "another editor was started");
+    let r = exec(&mut h, "photo.openOriginalInExternal", json!({"ids": [a.0], "app": "DxO PhotoLab"}));
     assert_eq!(r["opened"][0]["path"], a_path.as_str());
-    assert_eq!(opened.lock().unwrap().last().unwrap().1, "/opt/dxo");
+    assert_eq!(opened.lock().unwrap().last().unwrap().1, "DxO PhotoLab");
     exec(&mut h, "library.select", json!({"ids": [a.0]}));
     assert!(crate::menus::ui_enabled(&h.app, "photo.openOriginalInExternal"));
     exec(&mut h, "library.select", json!({"ids": [demo.0]}));
@@ -1781,6 +1786,580 @@ fn open_original_refuses_anything_that_is_not_a_photo_file() {
     assert!(std::path::Path::new(&handed[0][0]).is_absolute() && handed[0][0].ends_with("DSC_0001.NEF"), "{handed:?}");
     let _ = std::fs::remove_dir_all(&dir);
     h.settle(SETTLE);
+}
+
+/// Issue #2551: a control or MCP client can't choose the program Edit In starts. `app` may only
+/// name the editor set in Settings ▸ External Editing again, or PhotoCraft: anything else is
+/// refused before a copy is made or anything starts, and `ui.set` changes neither setting.
+#[test]
+fn edit_in_starts_only_the_editor_set_in_settings() {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let dir = std::env::temp_dir().join(format!("lc-ui-app-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let opened: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>> = Default::default();
+    let batches: std::sync::Arc<std::sync::Mutex<Vec<(Vec<String>, String)>>> = Default::default();
+    let (o, bt) = (opened.clone(), batches.clone());
+    let services = Services {
+        png: None,
+        open_with: Some(Box::new(move |path: &str, app: &str| {
+            o.lock().unwrap().push((path.to_string(), app.to_string()));
+            Ok(())
+        })),
+        open_all_with: Some(Box::new(move |paths: &[String], app: &str| {
+            bt.lock().unwrap().push((paths.to_vec(), app.to_string()));
+            Ok(())
+        })),
+        check_editor: Some(Box::new(|_: &str| Ok(()))),
+        ..Default::default()
+    };
+    let mut session = lightcraft_engine::Session::with_demo().with_fs();
+    let demo = session.catalog.photos().map(|p| p.id).next().unwrap();
+    let path = dir.join("DSC_0001.NEF");
+    std::fs::write(&path, b"raw sensor data").unwrap();
+    let a = session.catalog.alloc_photo_id();
+    let p = Photo::new(a, Source::File { path: path.to_string_lossy().into_owned() }, "DSC_0001.NEF", "NEF", 60, 40, "2026-01-01T10:00:00");
+    session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let app = LightcraftApp::new(session, services);
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    // what is refused starts nothing and makes no copy, which the checks after each refusal see
+    let refused = |r: &serde_json::Value| r["ok"] == false;
+
+    for other in [json!("/bin/sh"), json!("cmd.exe"), json!(42), json!(null)] {
+        let r = h.request("engine.execute", json!({"command": "photo.openOriginalInExternal", "params": {"ids": [a.0], "app": other}}), T);
+        assert!(refused(&r), "{other}: {r}");
+    }
+    exec(&mut h, "library.select", json!({"ids": [demo.0]}));
+    let n = h.app.session.catalog.len();
+    for command in ["photo.editInExternal", "photo.editInPhotoCraft"] {
+        let r = h.request("engine.execute", json!({"command": command, "params": {"dir": dir.to_string_lossy(), "app": "/bin/sh"}}), T);
+        assert!(refused(&r), "{command}: {r}");
+    }
+    assert_eq!(h.app.session.catalog.len(), n, "a refused Edit In makes no copy");
+    assert!(opened.lock().unwrap().is_empty() && batches.lock().unwrap().is_empty(), "a program the client named was started");
+
+    // the configured editor and PhotoCraft may still be named, however spelled: what starts is
+    // the editor as Settings and the app name it
+    // an empty one names none, so it is the one Settings has
+    for (name, starts) in [
+        ("DxO PhotoLab", "DxO PhotoLab"),
+        (" DxO PhotoLab ", "DxO PhotoLab"),
+        (" photocraft", "PhotoCraft"),
+        ("", "DxO PhotoLab"),
+        (" ", "DxO PhotoLab"),
+    ] {
+        // each request starts the editor itself: a reply without a new call would pass on the last one's
+        let before = batches.lock().unwrap().len();
+        exec(&mut h, "photo.openOriginalInExternal", json!({"ids": [a.0], "app": name}));
+        let batches = batches.lock().unwrap();
+        assert_eq!(batches.len(), before + 1, "{name:?} started nothing");
+        assert_eq!(batches.last().map(|b| b.1.as_str()), Some(starts), "{name:?}");
+    }
+    let before = opened.lock().unwrap().len();
+    exec(&mut h, "photo.editInExternal", json!({"dir": dir.to_string_lossy(), "app": "DxO PhotoLab"}));
+    assert_eq!(opened.lock().unwrap().len(), before + 1, "Edit In started nothing");
+    assert_eq!(opened.lock().unwrap().last().map(|c| c.1.as_str()), Some("DxO PhotoLab"));
+    // PhotoCraft named by a client is the one Settings has, wherever the user put it, and that
+    // place names it too
+    h.app.ui.settings.photocraft_path = "/Volumes/Tools/PhotoCraft.app".into();
+    for name in ["PhotoCraft", " /Volumes/Tools/PhotoCraft.app"] {
+        batches.lock().unwrap().clear();
+        exec(&mut h, "photo.openOriginalInExternal", json!({"ids": [a.0], "app": name}));
+        assert_eq!(batches.lock().unwrap().last().map(|b| b.1.as_str()), Some("/Volumes/Tools/PhotoCraft.app"), "{name:?}");
+    }
+    // so it is when the Other editor is set to the name PhotoCraft too; with no `app` it is that editor as set
+    h.app.ui.settings.external_editor = "PhotoCraft".into();
+    for (name, starts) in [("PhotoCraft", "/Volumes/Tools/PhotoCraft.app"), ("", "PhotoCraft")] {
+        let before = batches.lock().unwrap().len();
+        exec(&mut h, "photo.openOriginalInExternal", json!({"ids": [a.0], "app": name}));
+        let batches = batches.lock().unwrap();
+        assert_eq!(batches.len(), before + 1, "{name:?} started nothing");
+        assert_eq!(batches.last().map(|b| b.1.as_str()), Some(starts), "{name:?}");
+    }
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    exec(&mut h, "library.select", json!({"ids": [demo.0]}));
+    let before = opened.lock().unwrap().len();
+    exec(&mut h, "photo.editInPhotoCraft", json!({"dir": dir.to_string_lossy(), "app": "PhotoCraft"}));
+    assert_eq!(opened.lock().unwrap().len(), before + 1, "Edit in PhotoCraft started nothing");
+    assert_eq!(opened.lock().unwrap().last().map(|c| c.1.as_str()), Some("/Volumes/Tools/PhotoCraft.app"));
+    h.app.ui.settings.photocraft_path.clear();
+
+    // nor can the settings be changed behind the user's back
+    for key in ["externalEditor", "photocraftPath"] {
+        let r = h.request("ui.set", json!({"settings": {key: "/bin/sh"}}), T);
+        assert!(refused(&r), "{key}: {r}");
+    }
+    assert_eq!((h.app.ui.settings.external_editor.as_str(), h.app.ui.settings.photocraft_path.as_str()), ("DxO PhotoLab", ""));
+    for settings in [json!({"filmNames": false}), json!({"externalEditor": "DxO PhotoLab"})] {
+        let r = h.request("ui.set", json!({"settings": settings}), T);
+        assert_eq!(r["ok"], true, "{settings}: {r}");
+    }
+    assert!(!h.app.ui.settings.film_names);
+    let _ = std::fs::remove_dir_all(&dir);
+    h.settle(SETTLE);
+}
+
+/// Settings ▸ General scrolled to its foot, where External Editing is, so that its fields are in view and take clicks.
+fn show_external_editing(h: &mut Headless) {
+    exec(h, "app.settings", json!({"tab": "general"}));
+    h.settle(SETTLE);
+    let Some(window) = h.app.widgets.iter().find(|(w, _)| w == "dialog:window").map(|(_, r)| *r) else { panic!("no Settings window") };
+    h.request("ui.move", json!({"x": window.center().x, "y": window.center().y}), T);
+    for _ in 0..6 {
+        h.request("ui.scroll", json!({"dy": -400.0}), T);
+        h.step();
+    }
+    h.settle(SETTLE);
+}
+
+/// Issue #2551: what the control channel types or pastes into Settings ▸ External Editing's two
+/// fields is taken back, and it can't paste the system clipboard there (a client must not choose
+/// the program Edit In starts); what the user types there stays.
+#[test]
+fn only_the_user_types_the_editor_into_settings() {
+    let services = Services { png: None, ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    show_external_editing(&mut h);
+    let field = |h: &Headless, id: &str| h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r);
+    let value = |h: &Headless, id: &str| {
+        let s = &h.app.ui.settings;
+        if id == "field:externalEditor" { s.external_editor.clone() } else { s.photocraft_path.clone() }
+    };
+    h.view.clipboard = "/bin/sh".into();
+    for (id, before) in [("field:externalEditor", "DxO PhotoLab"), ("field:photocraftPath", "")] {
+        assert!(field(&h, id).is_some(), "{id} is on screen");
+        click(&mut h, id);
+        // the field's own Paste, chosen by a client: the host hands over the clipboard's text a
+        // frame later, in input that isn't synthetic
+        for (widget, button) in [(id.to_string(), "right"), (format!("{id}:paste"), "left")] {
+            let r = h.request("ui.clickWidget", json!({"id": widget, "button": button}), T);
+            assert_eq!(r["ok"], true, "{widget}: {r}");
+            h.settle(SETTLE);
+        }
+        assert_eq!(value(&h, id), before, "{id}: pasted from its menu by a client");
+        // the menu took the focus; the client clicks the field again to type there
+        click(&mut h, id);
+        let r = h.request("ui.text", json!({"text": "/bin/sh"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        assert_eq!(value(&h, id), before, "{id}: typed by a client");
+        let r = h.request("ui.clipboard", json!({"action": "paste", "text": "/bin/sh"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        assert_eq!(value(&h, id), before, "{id}: pasted by a client");
+        let r = h.request("ui.key", json!({"key": "enter"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        assert_eq!(value(&h, id), before, "{id}: once the edit ends");
+    }
+
+    // the user's own click and typing come from the host, not the control channel
+    let at = field(&h, "field:externalEditor").unwrap().center();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.events.extend([egui::Event::PointerMoved(at), button(true)]);
+    h.step();
+    h.events.push(button(false));
+    h.step();
+    h.events.push(egui::Event::Text(" 8".into()));
+    h.settle(SETTLE);
+    let typed = value(&h, "field:externalEditor");
+    assert!(typed != "DxO PhotoLab" && typed.contains('8'), "the user's typing was taken back: {typed:?}");
+    // nor can a client paste the system clipboard into the edit the user began
+    let r = h.request("ui.clipboard", json!({"action": "paste"}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(value(&h, "field:externalEditor"), typed, "pasted from the clipboard by a client");
+}
+
+/// Issue #2551: in an edit of the Other editor field a client began (its click), what the user
+/// then types stays; a paste the host hands over in that edit is still taken back, since the
+/// client may have chosen it from the field's menu, and so is what the client types there, even
+/// for the user's own undo and redo.
+#[test]
+fn the_user_types_the_editor_into_an_edit_a_client_began() {
+    let services = Services { png: None, ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    show_external_editing(&mut h);
+    click(&mut h, "field:externalEditor");
+    h.settle(SETTLE);
+    h.events.push(egui::Event::Text(" 8".into()));
+    h.settle(SETTLE);
+    let typed = h.app.ui.settings.external_editor.clone();
+    assert!(typed != "DxO PhotoLab" && typed.contains('8'), "the user's typing was taken back: {typed:?}");
+    h.events.push(egui::Event::Paste("/bin/sh".into()));
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.settings.external_editor, typed, "a paste in an edit a client began");
+
+    // nor can the user's own undo or redo bring back what a client typed while the user's typing
+    // was still in the field's undo (here it keeps every change that is not followed by a pause)
+    let text = crate::text_field::text_id(crate::text_field::id("field:externalEditor"));
+    let mut state = egui::text_edit::TextEditState::load(&h.view.ctx, text).expect("the field is being edited");
+    let undo = egui::util::undoer::Settings { stable_time: f32::MAX, auto_save_interval: 0.0, ..Default::default() };
+    state.set_undoer(egui::util::undoer::Undoer::with_settings(undo));
+    state.store(&h.view.ctx, text);
+    h.events.push(egui::Event::Text("9".into()));
+    h.settle(SETTLE);
+    let typed = h.app.ui.settings.external_editor.clone();
+    assert!(typed.ends_with('9'), "the user's typing was taken back: {typed:?}");
+    let r = h.request("ui.text", json!({"text": "/bin/sh"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.settings.external_editor, typed, "typed by a client");
+    for modifiers in [egui::Modifiers::COMMAND, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT] {
+        for pressed in [true, false] {
+            h.events.push(egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed, repeat: false, modifiers });
+        }
+        h.settle(SETTLE);
+        assert_eq!(h.app.ui.settings.external_editor, typed, "the user's {modifiers:?}+Z");
+    }
+}
+
+/// Issue #2551: a key the user presses in the Other editor field while a client's input is queued
+/// stays: the client's batch waits for a pass of its own, which alone is taken back.
+#[test]
+fn the_user_types_the_editor_while_a_client_s_input_waits() {
+    let services = Services { png: None, ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    show_external_editing(&mut h);
+    let at = h.app.widgets.iter().find(|(w, _)| w == "field:externalEditor").map(|(_, r)| r.center()).unwrap();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.events.extend([egui::Event::PointerMoved(at), button(true)]);
+    h.step();
+    h.events.push(button(false));
+    h.settle(SETTLE);
+    assert!(crate::text_field::focused(&h.view.ctx, "field:externalEditor"), "the user's click gave the field the focus");
+    let reply = h.send("ui.text", json!({"text": "/bin/sh"})).unwrap();
+    assert!(h.step_until(SETTLE, |h| !h.app.synthetic.is_empty()), "the client's text is queued");
+    h.events.push(egui::Event::Text(" 8".into()));
+    h.step();
+    h.settle(SETTLE);
+    assert_eq!(reply.try_recv().map(|r| r["ok"] == true), Ok(true), "the client's text was delivered");
+    let typed = h.app.ui.settings.external_editor.clone();
+    assert!(typed != "DxO PhotoLab" && typed.contains('8'), "the user's typing was taken back: {typed:?}");
+    assert!(!typed.contains("/bin/sh"), "the client's text stayed: {typed:?}");
+}
+
+/// Issue #2551: what the user sets the Other editor field to through assistive technology (a
+/// screen reader's set-value request) while a client's input is queued stays: the client's batch
+/// waits for a pass of its own.
+#[test]
+fn the_user_sets_the_editor_by_assistive_technology_while_a_client_s_input_waits() {
+    let services = Services { png: None, ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    h.view.ctx.enable_accesskit();
+    show_external_editing(&mut h);
+    let at = h.app.widgets.iter().find(|(w, _)| w == "field:externalEditor").map(|(_, r)| r.center()).unwrap();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.events.extend([egui::Event::PointerMoved(at), button(true)]);
+    h.step();
+    h.events.push(button(false));
+    h.settle(SETTLE);
+    assert!(crate::text_field::focused(&h.view.ctx, "field:externalEditor"), "the user's click gave the field the focus");
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("AccessKit is on");
+    let node = tree
+        .update()
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == egui::accesskit::Role::TextInput && n.value().is_some_and(|v| v == "DxO PhotoLab"))
+        .map(|(id, _)| *id)
+        .expect("the field's AccessKit node");
+    let reply = h.send("ui.text", json!({"text": "/bin/sh"})).unwrap();
+    assert!(h.step_until(SETTLE, |h| !h.app.synthetic.is_empty()), "the client's text is queued");
+    h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::SetValue,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: node,
+        data: Some(egui::accesskit::ActionData::Value("Affinity Photo".into())),
+    }));
+    h.step();
+    h.settle(SETTLE);
+    assert_eq!(reply.try_recv().map(|r| r["ok"] == true), Ok(true), "the client's text was delivered");
+    assert_eq!(h.app.ui.settings.external_editor, "Affinity Photo", "the user's value was taken back, or the client's text stayed");
+}
+
+/// Issue #2551: the same goes for a value the user's assistive technology sets in the Other
+/// editor field without giving it the focus first (it sets the whole value of the field it names).
+#[test]
+fn the_user_sets_the_unfocused_editor_by_assistive_technology_while_a_client_s_input_waits() {
+    let services = Services { png: None, ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    h.view.ctx.enable_accesskit();
+    show_external_editing(&mut h);
+    assert!(!crate::dialogs::settings::program_field_focused(&h.view.ctx), "the field has no focus");
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("AccessKit is on");
+    let node = tree
+        .update()
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == egui::accesskit::Role::TextInput && n.value().is_some_and(|v| v == "DxO PhotoLab"))
+        .map(|(id, _)| *id)
+        .expect("the field's AccessKit node");
+    let reply = h.send("ui.text", json!({"text": "/bin/sh"})).unwrap();
+    assert!(h.step_until(SETTLE, |h| !h.app.synthetic.is_empty()), "the client's text is queued");
+    h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::SetValue,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: node,
+        data: Some(egui::accesskit::ActionData::Value("Affinity Photo".into())),
+    }));
+    h.step();
+    h.settle(SETTLE);
+    assert_eq!(reply.try_recv().map(|r| r["ok"] == true), Ok(true), "the client's text was delivered");
+    assert_eq!(h.app.ui.settings.external_editor, "Affinity Photo", "the user's value was taken back");
+}
+
+/// Issue #2551: a client's text a hidden logic tick took reaches the next pass with what the user
+/// typed in the Other editor field since (the host hands that tick's input on, as eframe does).
+/// The client's text is taken back and the user's typing stays.
+#[test]
+fn the_user_types_the_editor_while_a_client_s_input_waits_behind_a_hidden_tick() {
+    let services = Services { png: None, ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    show_external_editing(&mut h);
+    let at = h.app.widgets.iter().find(|(w, _)| w == "field:externalEditor").map(|(_, r)| r.center()).unwrap();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.events.extend([egui::Event::PointerMoved(at), button(true)]);
+    h.step();
+    h.events.push(button(false));
+    h.settle(SETTLE);
+    assert!(crate::text_field::focused(&h.view.ctx, "field:externalEditor"), "the user's click gave the field the focus");
+    let reply = h.send("ui.text", json!({"text": "/bin/sh"})).unwrap();
+    assert!(h.step_until(SETTLE, |h| !h.app.synthetic.is_empty()), "the client's text is queued");
+    // the window is hidden: the host runs the hook and the logic only, and keeps the input
+    let mut raw = crate::headless::HeadlessView::raw_input(h.size, h.pixels_per_point, h.time(), vec![]);
+    raw.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(true);
+    h.app.raw_input_hook(&h.view.ctx, &mut raw);
+    assert!(h.app.synthetic.is_empty(), "the hidden tick took the client's text");
+    let (app, ctx) = (&mut h.app, &h.view.ctx);
+    let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
+    // the window shows again: that input comes first, then the user's typing
+    h.view.owed = raw.events;
+    h.events.push(egui::Event::Text(" 8".into()));
+    h.step();
+    // the user's Return ends the edit
+    for pressed in [true, false] {
+        h.events.push(egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Default::default() });
+    }
+    h.settle(SETTLE);
+    assert_eq!(reply.try_recv().map(|r| r["ok"] == true), Ok(true), "the client's text was delivered");
+    let typed = h.app.ui.settings.external_editor.clone();
+    assert!(typed != "DxO PhotoLab" && typed.contains('8'), "the user's typing was taken back: {typed:?}");
+    assert!(!typed.contains("/bin/sh"), "the client's text stayed: {typed:?}");
+}
+
+/// Issue #2551: while the user holds a key in the Other editor field, a client's pointer move
+/// still gets through (it edits nothing, so it need not wait for the key's release), every repeat
+/// of the user's key stays, and so does the user's paste later in that edit.
+#[test]
+fn a_client_s_pointer_move_gets_through_while_the_user_holds_a_key_in_the_editor() {
+    let services = Services { png: None, ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    show_external_editing(&mut h);
+    let at = h.app.widgets.iter().find(|(w, _)| w == "field:externalEditor").map(|(_, r)| r.center()).unwrap();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.events.extend([egui::Event::PointerMoved(at), button(true)]);
+    h.step();
+    h.events.push(button(false));
+    h.settle(SETTLE);
+    assert!(crate::text_field::focused(&h.view.ctx, "field:externalEditor"), "the user's click gave the field the focus");
+    let backspace =
+        |pressed, repeat| egui::Event::Key { key: egui::Key::Backspace, physical_key: None, pressed, repeat, modifiers: Default::default() };
+    h.events.push(backspace(true, false));
+    h.step();
+    let reply = h.send("ui.move", json!({"x": at.x + 1.0, "y": at.y})).unwrap();
+    let mut presses = 1;
+    let mut moved = None;
+    while moved.is_none() && presses < 12 {
+        h.events.push(backspace(true, true));
+        h.step();
+        presses += 1;
+        moved = reply.try_recv().ok();
+    }
+    h.events.push(backspace(false, false));
+    h.settle(SETTLE);
+    assert_eq!(moved.map(|r| r["ok"] == true), Some(true), "the client's move waited for the user's key");
+    let left = h.app.ui.settings.external_editor.clone();
+    assert!("DxO PhotoLab".starts_with(&left) && left.len() + presses == "DxO PhotoLab".len(), "{presses} backspaces left {left:?}");
+    // nor did the move take part in the edit: the user's own paste in it stays
+    h.events.push(egui::Event::Paste(" 8".into()));
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.settings.external_editor, format!("{left} 8"), "the user's paste was taken back");
+}
+
+/// Issue #2551: what a client typed in the Other editor field stays out when the user's own key
+/// ends the edit.
+#[test]
+fn a_client_s_typing_stays_out_when_the_user_ends_the_edit() {
+    let services = Services { png: None, ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    show_external_editing(&mut h);
+    click(&mut h, "field:externalEditor");
+    h.settle(SETTLE);
+    let r = h.request("ui.text", json!({"text": "/bin/sh"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    for pressed in [true, false] {
+        h.events.push(egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Default::default() });
+    }
+    h.settle(SETTLE);
+    assert!(!crate::text_field::focused(&h.view.ctx, "field:externalEditor"), "the user's Return ended the edit");
+    assert_eq!(h.app.ui.settings.external_editor, "DxO PhotoLab");
+}
+
+/// Issue #2551: an edit of the Other editor field a client began ends when Settings closes, so
+/// in the next edit, after Settings opens again with the field focused, the user's own paste stays.
+#[test]
+fn a_client_s_edit_ends_when_settings_closes() {
+    let services = Services { png: None, ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    show_external_editing(&mut h);
+    click(&mut h, "field:externalEditor");
+    let r = h.request("ui.text", json!({"text": "/bin/sh"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let r = h.request("ui.dialog.cancel", json!({}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(!crate::text_field::focused(&h.view.ctx, "field:externalEditor"), "Settings closed");
+    // a window tall enough to show External Editing at once, so no client scroll touches the next edit
+    let r = h.request("ui.resize", json!({"width": 1200.0, "height": 4000.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    // Settings opens again with the field focused from its first pass (the app's own focus request)
+    crate::text_field::focus(&h.view.ctx, "field:externalEditor");
+    exec(&mut h, "app.settings", json!({"tab": "general"}));
+    h.settle(SETTLE);
+    assert!(crate::text_field::focused(&h.view.ctx, "field:externalEditor"), "the field has the focus");
+    assert_eq!(h.app.ui.settings.external_editor, "DxO PhotoLab");
+    h.events.push(egui::Event::Paste(" 8".into()));
+    h.settle(SETTLE);
+    let pasted = h.app.ui.settings.external_editor.clone();
+    assert!(pasted != "DxO PhotoLab" && pasted.contains('8'), "the user's paste was taken back: {pasted:?}");
+}
+
+/// Issue #2551: the system clipboard a client asked to paste into another field stays out of the
+/// Other editor field when the user's click moves the focus there before the host's answers come
+/// (the host reads the clipboard later, and on some systems a while later), each of them, even
+/// when a late layout draws the frames again; the user's own paste after that stays.
+#[test]
+fn a_client_s_paste_answered_after_the_user_s_click_stays_out_of_the_editor() {
+    let mut h = settings_import_with_clipboard();
+    let replies = [h.send("ui.clipboard", json!({"action": "paste"})).unwrap(), h.send("ui.clipboard", json!({"action": "paste"})).unwrap()];
+    // the host's answers are still on their way
+    assert!(h.step_until(SETTLE, |h| h.view.owed.len() == 2), "the client's pastes asked the host for the clipboard: {:?}", h.view.owed);
+    let answers = std::mem::take(&mut h.view.owed);
+    assert!(answers.iter().all(|a| matches!(a, egui::Event::Paste(text) if text == "/bin/sh")), "{answers:?}");
+    the_user_clicks_the_editor_field(&mut h);
+    let discard = discard_first_passes(&h);
+    discard.store(true, std::sync::atomic::Ordering::SeqCst);
+    for (n, answer) in answers.into_iter().enumerate() {
+        h.view.owed.push(answer);
+        h.settle(SETTLE);
+        assert_eq!(h.app.ui.settings.external_editor, "DxO PhotoLab", "answer {n} to the client's pastes landed in the editor field");
+    }
+    for reply in replies {
+        assert_eq!(reply.try_recv().map(|r| r["ok"] == true), Ok(true), "the client's paste was asked for");
+    }
+    the_user_s_paste_stays(&mut h);
+}
+
+/// Issue #2551: the same goes for a paste a client picks from another field's menu, even when a
+/// late layout draws the frame of that pick again.
+#[test]
+fn a_client_s_menu_paste_answered_after_the_user_s_click_stays_out_of_the_editor() {
+    let mut h = settings_import_with_clipboard();
+    let r = h.request("ui.clickWidget", json!({"id": "field:settings.copyright", "button": "right"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let discard = discard_first_passes(&h);
+    discard.store(true, std::sync::atomic::Ordering::SeqCst);
+    let reply = h.send("ui.clickWidget", json!({"id": "field:settings.copyright:paste"})).unwrap();
+    assert!(h.step_until(SETTLE, |h| !h.view.owed.is_empty()), "the client's paste asked the host for the clipboard");
+    discard.store(false, std::sync::atomic::Ordering::SeqCst);
+    let answer = std::mem::take(&mut h.view.owed);
+    assert!(matches!(answer.as_slice(), [egui::Event::Paste(text)] if text == "/bin/sh"), "{answer:?}");
+    assert!(h.step_until(SETTLE, |_| reply.try_recv().is_ok_and(|r| r["ok"] == true)), "the client's click was delivered");
+    the_user_clicks_the_editor_field(&mut h);
+    h.view.owed = answer;
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.settings.external_editor, "DxO PhotoLab", "the client's paste landed in the editor field");
+    the_user_s_paste_stays(&mut h);
+}
+
+/// While the flag it returns is set, the first pass of every frame is discarded and drawn again
+/// (as when a layout settles late).
+fn discard_first_passes(h: &Headless) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let armed = on.clone();
+    h.view.ctx.on_end_pass(
+        "test: late layout",
+        std::sync::Arc::new(move |ui| {
+            if armed.load(std::sync::atomic::Ordering::SeqCst) && ui.ctx().current_pass_index() == 0 {
+                ui.ctx().request_discard("test: late layout");
+            }
+        }),
+    );
+    on
+}
+
+/// Settings ▸ Import with the copyright field focused, "/bin/sh" on the system clipboard.
+fn settings_import_with_clipboard() -> Headless {
+    let services = Services { png: None, ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    h.view.clipboard = "/bin/sh".into();
+    exec(&mut h, "app.settings", json!({"tab": "import"}));
+    h.settle(SETTLE);
+    click(&mut h, "field:settings.copyright");
+    h.settle(SETTLE);
+    h
+}
+
+/// The General tab, scrolled to the Other editor field, and the user's own click gives it the focus.
+fn the_user_clicks_the_editor_field(h: &mut Headless) {
+    exec(h, "app.settings", json!({"tab": "general"}));
+    h.settle(SETTLE);
+    let r = h.request("ui.hoverWidget", json!({"id": "settings:pageRoom"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..6 {
+        h.request("ui.scroll", json!({"dy": -400.0}), T);
+        h.step();
+    }
+    h.settle(SETTLE);
+    let at = h.app.widgets.iter().find(|(w, _)| w == "field:externalEditor").map(|(_, r)| r.center()).expect("on screen");
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.events.extend([egui::Event::PointerMoved(at), button(true)]);
+    h.step();
+    h.events.push(button(false));
+    h.settle(SETTLE);
+    assert!(crate::text_field::focused(&h.view.ctx, "field:externalEditor"), "the user's click gave the field the focus");
+}
+
+fn the_user_s_paste_stays(h: &mut Headless) {
+    h.events.push(egui::Event::Paste(" 8".into()));
+    h.settle(SETTLE);
+    let pasted = h.app.ui.settings.external_editor.clone();
+    assert!(pasted != "DxO PhotoLab" && pasted.contains('8'), "the user's paste was taken back: {pasted:?}");
 }
 
 #[test]

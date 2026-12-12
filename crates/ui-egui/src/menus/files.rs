@@ -189,11 +189,36 @@ pub(super) fn show_in_folders(app: &mut LightcraftApp, id: Option<lightcraft_cat
     Ok(json!({"path": path}))
 }
 
+/// PhotoCraft as Settings ▸ External Editing names it: where the user put it, or found
+/// automatically when that is empty.
+fn photocraft(settings: &crate::state::AppSettings) -> String {
+    let path = settings.photocraft_path.trim();
+    if path.is_empty() { crate::state::PHOTOCRAFT.to_string() } else { path.to_string() }
+}
+
+/// The editor an Edit In command starts: the one set in Settings ▸ External Editing
+/// (`configured`). `p`'s `app` may name it again, or PhotoCraft (by name or where Settings has it),
+/// which then is the PhotoCraft Settings names; never another program: a control or MCP client
+/// must not choose what runs (#2551). An empty `app` names no editor, so it is the one set there;
+/// one that is not a string (`null` too) is refused.
+fn requested_editor(p: &Value, configured: String, settings: &crate::state::AppSettings) -> Result<String, String> {
+    let photocraft = photocraft(settings);
+    match p.get("app") {
+        None => Ok(configured),
+        Some(Value::String(a)) if a.trim().is_empty() => Ok(configured),
+        // PhotoCraft first: an Other editor set to the name PhotoCraft is still the PhotoCraft Settings names
+        Some(Value::String(a)) if a.trim().eq_ignore_ascii_case(crate::state::PHOTOCRAFT) || a.trim() == photocraft => Ok(photocraft),
+        Some(Value::String(a)) if a.trim() == configured.trim() => Ok(configured),
+        Some(_) => Err("Edit In opens only the editor set in Settings ▸ External Editing, or PhotoCraft: choose another one there".into()),
+    }
+}
+
 /// Photo ▸ Edit In: render a copy of each selected photo with its edits (stacked on its original)
 /// as Settings ▸ External Editing asks for that editor, then open them there. `p` may override the
-/// file (`format`, `colorSpace`, `bitDepth`) and the editor (`app`). PhotoCraft is checked first,
-/// so a missing editor leaves no copy behind. Once the copies exist, an editor that won't open them
-/// is reported in the result's `failed` (and a toast), not as an error.
+/// file (`format`, `colorSpace`, `bitDepth`); its `app` may only name that editor again or
+/// PhotoCraft. The editor is checked first, so a refused or missing one leaves no copy behind.
+/// Once the copies exist, an editor that won't open them is reported in the result's `failed`
+/// (and a toast), not as an error.
 pub(super) fn edit_in(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photocraft: bool) -> Result<Value, String> {
     // every way in (menu, shortcut, context menu, the control channel) says why nothing opened
     edit_in_inner(app, ctx, p, photocraft).inspect_err(|e| app.toast(ctx, crate::i18n::tr_format!("Couldn't open the editor: {e}", e = e)))
@@ -201,13 +226,9 @@ pub(super) fn edit_in(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, p
 
 fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photocraft: bool) -> Result<Value, String> {
     let settings = &app.ui.settings;
-    let (file, configured) = if photocraft {
-        let path = settings.photocraft_path.trim();
-        (settings.photocraft_file, if path.is_empty() { crate::state::PHOTOCRAFT.to_string() } else { path.to_string() })
-    } else {
-        (settings.external_file, settings.external_editor.clone())
-    };
-    let editor = p.get("app").and_then(Value::as_str).map_or(configured, str::to_string);
+    let (file, configured) =
+        if photocraft { (settings.photocraft_file, self::photocraft(settings)) } else { (settings.external_file, settings.external_editor.clone()) };
+    let editor = requested_editor(p, configured, settings)?;
     if let Some(check) = app.services.check_editor.as_ref() {
         check(&editor)?;
     }
@@ -264,9 +285,9 @@ const MAX_ORIGINALS: usize = 50;
 
 /// Photo ▸ Edit In ▸ Open Original in Other Editor: hand each selected photo's original file
 /// itself (a raw stays a raw: nothing is rendered, copied or added to the library) to the editor
-/// set in Settings ▸ External Editing, e.g. a raw developer. `p` may give `ids` and the editor
-/// (`app`). Demo photos and missing files are skipped and listed; when no photo has a file to
-/// open, it fails saying why.
+/// set in Settings ▸ External Editing, e.g. a raw developer. `p` may give `ids`; its `app` may
+/// only name that editor again or PhotoCraft. Demo photos and missing files are skipped and
+/// listed; when no photo has a file to open, it fails saying why.
 pub(super) fn open_original_in(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value) -> Result<Value, String> {
     let r = open_originals(app, p);
     if let Err(e) = &r {
@@ -316,7 +337,7 @@ fn open_originals(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
             format!("nothing to open: none of these photos has its original file ({why})")
         });
     }
-    let editor = p.get("app").and_then(Value::as_str).map_or_else(|| app.ui.settings.external_editor.clone(), str::to_string);
+    let editor = requested_editor(p, app.ui.settings.external_editor.clone(), &app.ui.settings)?;
     if let Some(check) = app.services.check_editor.as_ref() {
         check(&editor)?;
     }

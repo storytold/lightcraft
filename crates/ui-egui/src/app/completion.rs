@@ -27,6 +27,12 @@ pub(super) struct Snapshot {
     pub gestures: GestureFacts,
     pub notice: panels::notices::PromptCompletion,
     pub library: panels::library_problem::LibraryCompletion,
+    /// The pass carried a client's batch that may edit text (#2551).
+    pub client_edits: bool,
+    /// Pastes of the system clipboard that pass, and discarded passes before it, asked the host
+    /// for while they carried a client's batch that may edit: whatever route the batch took (a
+    /// field's menu, for one), the host's answers are the client's.
+    pub client_pastes: u32,
 }
 struct Pass {
     owner: egui::ViewportId,
@@ -37,6 +43,9 @@ struct Pass {
 pub(super) struct Completion {
     stack: Vec<Pass>,
     ready: Vec<Snapshot>,
+    /// Pastes a client's batch asked the host for in passes whose body was discarded: the host
+    /// still gets their output.
+    client_pastes: u32,
 }
 impl egui::Plugin for Completion {
     fn debug_name(&self) -> &'static str {
@@ -49,6 +58,12 @@ impl egui::Plugin for Completion {
     fn output_hook(&mut self, ctx: &egui::Context, output: &mut egui::FullOutput) {
         let Some(pass) = self.stack.pop() else { return };
         let Some(mut body) = pass.body else { return }; // early return / foreign body is not a layout
+        // counted before the requests' own paste output below, which `ui.clipboard` counts itself
+        if body.client_edits {
+            let asked =
+                output.viewport_output.values().flat_map(|v| &v.commands).filter(|c| matches!(c, egui::ViewportCommand::RequestPaste)).count();
+            self.client_pastes = self.client_pastes.saturating_add(u32::try_from(asked).unwrap_or(u32::MAX));
+        }
         if output.platform_output.requested_discard() && output.platform_output.num_completed_passes < pass.max_passes {
             return;
         }
@@ -63,6 +78,7 @@ impl egui::Plugin for Completion {
                 candidate.gestures.epoch = body.gestures.epoch.wrapping_add(1);
             }
         }
+        body.client_pastes = std::mem::take(&mut self.client_pastes);
         let clipboard = body.gestures.clipboard;
         if let Some(pastes) = &mut body.gestures.pastes {
             pastes.retain(|(claim, eligible)| claim.upgrade().is_some_and(|claim| clipboard.append_paste(output, pass.owner, &claim, *eligible)));
@@ -82,14 +98,19 @@ pub(super) fn install(ctx: &egui::Context) {
 }
 impl LightcraftApp {
     pub(crate) fn capture_ui_completion(&mut self, ctx: &egui::Context) {
+        // a UI pass had the host's pastes: as many answers a client asked for have come (once a
+        // frame: a pass drawn again after a discard has no events)
+        self.client_pastes_asked = self.client_pastes_asked.saturating_sub(std::mem::take(&mut self.host_pastes));
         let Some(plugin) = ctx.plugin_opt::<Completion>() else {
             // Preserve direct legacy callers; native/headless hosts install outside their first pass.
             self.finish_ui_pass(ctx);
             return;
         };
+        let client_edits = self.synthetic_in_flight && self.synthetic_edits;
         // Consumed input is never held for paint acceptance, even if a later hook discards this body.
         self.synthetic_in_flight = false;
-        let body = self.presentation_snapshot(ctx);
+        let mut body = self.presentation_snapshot(ctx);
+        body.client_edits = client_edits;
         if let Some(pass) = plugin.lock().stack.last_mut()
             && pass.owner == ctx.viewport_id()
         {

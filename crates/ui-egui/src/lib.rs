@@ -229,6 +229,23 @@ pub struct LightcraftApp {
     /// A synthetic batch was injected into a pass and has not been consumed by a completed
     /// (nondiscarded) UI pass yet: a hidden logic tick must not inject another one.
     synthetic_in_flight: bool,
+    /// The batch in flight may edit text: it does more than move the pointer, scroll or zoom, or
+    /// a modifier of the client's is held (#2551).
+    synthetic_edits: bool,
+    /// The events in the input of the last hook while a batch is in flight, the batch among them:
+    /// a hidden logic tick's host hands them all to the next pass, ahead of its new input.
+    synthetic_input_len: usize,
+    /// The user's input held back from a pass a batch a hidden logic tick took goes into
+    /// ([`LightcraftApp::raw_input_hook`]).
+    held_input: Vec<egui::Event>,
+    /// The host's input for this pass cuts or pastes (the framework takes those events before a
+    /// field's caller sees them).
+    host_clipboard: bool,
+    /// The host pastes a client asked it for (the system clipboard) that no completed UI pass has
+    /// had yet: the host reads the clipboard later, so the focus may have moved by then.
+    client_pastes_asked: u32,
+    /// The host's pastes in the input for this pass, any of which may answer `client_pastes_asked`.
+    host_pastes: u32,
     /// Completed, nondiscarded root UI passes; host frames, not layout passes.
     ui_passes: u64,
     /// Test-only: the library barrier's per-pass decisions, so a first-return test can observe the

@@ -441,6 +441,13 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             lightcraft_develop::presets::deep_merge(&mut v, p);
             match serde_json::from_value::<crate::UiState>(v) {
                 Ok(mut u) => {
+                    // the programs Edit In starts are the user's to choose, never a client's (#2551)
+                    let (now, asked) = (&app.ui.settings, &u.settings);
+                    if asked.external_editor != now.external_editor || asked.photocraft_path != now.photocraft_path {
+                        return err(
+                            "ui.set: the programs Edit In starts (settings.externalEditor, settings.photocraftPath) are chosen in Settings ▸ External Editing, not by a client",
+                        );
+                    }
                     if let Err(error) = u.fold_legacy_scope_key(p) {
                         return err(error);
                     }
@@ -729,6 +736,9 @@ pub(crate) fn check_gesture_numbers(method: &str, p: &Value) -> Result<(), Strin
 pub(crate) struct ClipboardFacts {
     barrier: Option<&'static str>,
     focused: bool,
+    /// The focus is on a field naming a program Edit In starts: no paste from the system
+    /// clipboard goes there, since the host's answer would pass for the user's own (#2551).
+    program: bool,
 }
 impl ClipboardFacts {
     pub(crate) fn capture(app: &LightcraftApp, ctx: &egui::Context) -> Self {
@@ -739,7 +749,7 @@ impl ClipboardFacts {
         } else {
             None
         };
-        Self { barrier, focused: ctx.text_edit_focused() }
+        Self { barrier, focused: ctx.text_edit_focused(), program: crate::dialogs::settings::program_field_focused(ctx) }
     }
     fn check(self) -> Result<(), String> {
         if let Some(barrier) = self.barrier {
@@ -765,7 +775,7 @@ impl ClipboardFacts {
         if !eligible {
             return false;
         }
-        if self.check().is_err() {
+        if self.check().is_err() || self.program {
             return false;
         }
         let Some(viewport) = output.viewport_output.get_mut(&owner) else { return false };
@@ -935,11 +945,22 @@ pub(crate) fn gesture_events_at(
                 Some("copy") => app.synthetic.push(egui::Event::Copy),
                 Some("paste") => match s("text") {
                     Some(text) => app.synthetic.push(egui::Event::Paste(text.to_string())),
-                    None => match paste {
-                        PasteDispatch::Context => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
-                        PasteDispatch::OwnOutput(true) => {}
-                        PasteDispatch::OwnOutput(false) => return Err("ui.clipboard: its own paste output is unavailable".into()),
-                    },
+                    // the host's answer would pass for the user's own paste: never into the
+                    // programs Edit In starts (#2551)
+                    None if clipboard.program => {
+                        return Err(
+                            "ui.clipboard: no paste from the system clipboard into the programs Edit In starts: the user chooses those in Settings ▸ External Editing".into(),
+                        );
+                    }
+                    None => {
+                        match paste {
+                            PasteDispatch::Context => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
+                            PasteDispatch::OwnOutput(true) => {}
+                            PasteDispatch::OwnOutput(false) => return Err("ui.clipboard: its own paste output is unavailable".into()),
+                        }
+                        // the user's click may move the focus into one of those before the host's answer comes
+                        app.client_pastes_asked = app.client_pastes_asked.saturating_add(1);
+                    }
                 },
                 _ => return Err("ui.clipboard: `action` is cut, copy or paste".into()),
             }
@@ -1058,7 +1079,7 @@ mod completion_clipboard_tests {
     fn captured_clipboard_eligibility_and_exact_witness_do_not_revalidate_or_reemit() {
         let ctx = egui::Context::default();
         let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
-        let own = super::ClipboardFacts { barrier: None, focused: true };
+        let own = super::ClipboardFacts { barrier: None, focused: true, program: false };
         app.notices.push("newer prompt".into());
         let params = serde_json::json!({"action": "paste"});
         assert!(super::gesture_events(&mut app, &ctx, "ui.clipboard", &params).is_err(), "legacy caller uses current barrier");

@@ -27,6 +27,7 @@ mod appearance;
 mod controls;
 mod display;
 mod general;
+pub(crate) use general::{program_field_focused, program_field_targeted};
 mod import;
 mod libraries;
 mod map;
