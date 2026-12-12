@@ -17,10 +17,18 @@ const MAX_PREVIEW_PIXELS: usize = 1 << 24;
 pub(crate) struct Frame<'a> {
     pub data: &'a [u16],
     pub width: usize,
+    /// Black repeats and deltas start here. Crop, data and CFA use sensor coordinates.
+    pub active_origin: (usize, usize),
     pub crop: Rect,
     pub cfa: &'a Cfa,
     pub black: &'a BlackLevel,
     pub white: f32,
+}
+
+impl Frame<'_> {
+    fn black_at(&self, x: usize, y: usize) -> Option<f32> {
+        Some(self.black.at(x.checked_sub(self.active_origin.0)?, y.checked_sub(self.active_origin.1)?, 0, 1))
+    }
 }
 
 /// Gains [G/R, 1, G/B] in sensor space. A monochrome preview cannot
@@ -112,7 +120,7 @@ fn cell_means(f: &Frame, cell: Rect) -> Option<[f64; 3]> {
             }
             let x = left + i;
             let k = usize::from(f.cfa.color_at(x, y));
-            *sum.get_mut(k)? += f64::from(v - f.black.at(x, y, 0, 1));
+            *sum.get_mut(k)? += f64::from(v - f.black_at(x, y)?);
             count[k] += 1;
         }
     }
@@ -178,7 +186,7 @@ fn grey_world(f: &Frame) -> Option<[f32; 3]> {
                 continue;
             }
             let k = usize::from(f.cfa.color_at(x, y)).min(2);
-            s[k] += f64::from((v - f.black.at(x, y, 0, 1)).max(0.0));
+            s[k] += f64::from((v - f.black_at(x, y)?).max(0.0));
             n[k] += 1;
         }
     }
@@ -203,11 +211,11 @@ mod tests {
         let d: Vec<u16> = (0..w * h).map(|i| [500, 900, 900, 300][(i / w % 2) * 2 + i % 2]).collect();
         let cfa = crate::bayer("RGGB");
         let black = BlackLevel::uniform(100.0);
-        let f = Frame { data: &d, width: w, crop: Rect::new(0, 0, w, h), cfa: &cfa, black: &black, white: 4095.0 };
+        let f = Frame { active_origin: (0, 0), data: &d, width: w, crop: Rect::new(0, 0, w, h), cfa: &cfa, black: &black, white: 4095.0 };
         assert_eq!(as_shot(b"not a raw", &f), Some([2.0, 1.0, 4.0]));
         // degenerate: everything clipped
         let d = vec![4095u16; w * h];
-        let f = Frame { data: &d, ..f };
+        let f = Frame { active_origin: (0, 0), data: &d, ..f };
         assert_eq!(as_shot(b"", &f), None);
         // a crop outside the data never panics
         let f = Frame { crop: Rect::new(4, 4, 100, 100), ..f };
@@ -230,7 +238,7 @@ mod tests {
         }
         let cfa = crate::bayer("RGGB");
         let black = BlackLevel::uniform(0.);
-        let f = Frame { data: &d, width: w, crop: Rect::new(0, 0, w, h), cfa: &cfa, black: &black, white: 4095. };
+        let f = Frame { active_origin: (0, 0), data: &d, width: w, crop: Rect::new(0, 0, w, h), cfa: &cfa, black: &black, white: 4095. };
         assert_eq!(as_shot_rgb(&rgb, w, h, &f), Some([2., 1., 4.]));
     }
 
@@ -256,7 +264,7 @@ mod tests {
         }
         let cfa = crate::bayer("RGGB");
         let black = BlackLevel::uniform(0.);
-        let f = Frame { data: &data, width: w, crop: Rect::new(0, 0, w, h), cfa: &cfa, black: &black, white: 4095. };
+        let f = Frame { active_origin: (0, 0), data: &data, width: w, crop: Rect::new(0, 0, w, h), cfa: &cfa, black: &black, white: 4095. };
         assert_eq!(as_shot_rgb(&rgb, w, h, &f), Some([2., 1., 4.]));
     }
 
@@ -266,8 +274,25 @@ mod tests {
         let data: Vec<_> = (0..w * h).map(|i| [1600, 800, 800, 200][2 * (i / w % 2) + i % 2]).collect();
         let cfa = crate::bayer("RGGB");
         let black = BlackLevel::uniform(0.);
-        let f = Frame { data: &data, width: w, crop: Rect::new(0, 0, w, h), cfa: &cfa, black: &black, white: 4095. };
+        let f = Frame { active_origin: (0, 0), data: &data, width: w, crop: Rect::new(0, 0, w, h), cfa: &cfa, black: &black, white: 4095. };
         let rgb = [190, 65, 60].repeat(w * h);
         assert!(as_shot_rgb(&rgb, w, h, &f).is_none());
+    }
+
+    #[test]
+    fn odd_active_origin_uses_sensor_cfa_and_active_black() {
+        let black = BlackLevel { repeat_rows: 2, repeat_cols: 2, values: vec![50., 100., 200., 400.], ..Default::default() };
+        let cfa = crate::bayer("RGGB");
+        let mut data = vec![0; 20 * 20];
+        for y in 1..19 {
+            for x in 1..19 {
+                let signal = [400, 800, 800, 200][2 * (y % 2) + x % 2];
+                data[20 * y + x] = signal + black.at(x - 1, y - 1, 0, 1) as u16;
+            }
+        }
+        let f = Frame { data: &data, width: 20, crop: Rect::new(2, 2, 16, 16), active_origin: (1, 1), cfa: &cfa, black: &black, white: 4095. };
+        let expected = Some([2., 1., 4.]);
+        assert_eq!(from_rgb(&[120; 8 * 8 * 3], 8, 8, &f), expected);
+        assert_eq!(grey_world(&f), expected);
     }
 }

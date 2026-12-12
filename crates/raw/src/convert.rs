@@ -212,7 +212,7 @@ fn estimated_wb(bytes: &[u8], img: &RawImage) -> Option<[f32; 3]> {
     let (a, c) = (img.active_area, img.crop);
     let crop = Rect::new(a.x.checked_add(c.x)?, a.y.checked_add(c.y)?, c.width, c.height);
     let cfa = img.cfa.as_ref()?;
-    let frame = crate::wb_estimate::Frame { data, width: img.width, crop, cfa, black: &img.black, white: img.white_at(0) };
+    let frame = crate::wb_estimate::Frame { data, width: img.width, active_origin: (a.x, a.y), crop, cfa, black: &img.black, white: img.white_at(0) };
     match (img.format == RawFormat::Mef).then(|| rgb_preview(bytes)).flatten() {
         Some((px, pw, ph)) => crate::wb_estimate::as_shot_rgb(px, pw, ph, &frame),
         None => crate::wb_estimate::as_shot(bytes, &frame),
