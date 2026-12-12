@@ -3073,3 +3073,39 @@ fn a_new_virtual_copy_does_not_inherit_its_masters_zeroed_capture_date() {
     assert_eq!(copy.captured, None, "the copy inherited the zeroed date: {r}");
     assert!(s.catalog.photos().all(|p| p.captured.as_deref() != Some(ZERO)), "{r}");
 }
+
+/// A library record an earlier release stored with a capture time that isn't a date (#5001) takes Lightroom's time,
+/// or none, on reimport, and undoing the import puts the record back as it was, albums and stack included.
+/// `SetCaptured` refuses the old time, so an import that set a time over it used to fail on undo.
+#[test]
+fn a_reimport_over_a_stored_capture_time_that_is_not_a_date_can_be_undone() {
+    const ZERO: &str = "0000-00-00T00:00:00";
+    for lightroom in [Some("2024-01-16T12:34:56"), None] {
+        let mut s = crate::Session::new();
+        let mut index = ImportIndex::default();
+        import_indexed(&mut s, sample(), &mut index).unwrap();
+        let master = s.catalog.photos().find(|p| p.copy_of.is_none()).map(|p| p.id).unwrap();
+        let copy = s.catalog.photos().find(|p| p.copy_of == Some(master)).map(|p| p.id).unwrap();
+        let stack = s.catalog.group_ops(master, &[copy], false).unwrap();
+        s.commit("stack", stack).unwrap();
+        // what an earlier release left: the zeroed value stored unchecked on the photo record
+        let mut legacy = (**s.catalog.photo(master).unwrap()).clone();
+        legacy.captured = Some(ZERO.into());
+        s.commit("legacy record", Op::Batch { ops: vec![Op::RemovePhoto { id: master }, Op::AddPhoto { photo: Box::new(legacy) }] }).unwrap();
+        let before = (**s.catalog.photo(master).unwrap()).clone();
+        let mut data = sample();
+        match lightroom {
+            Some(t) => data.photos[1].image.insert("captureTime".into(), json!(t)),
+            None => data.photos[1].image.remove("captureTime"),
+        };
+        let r = import_indexed(&mut s, data, &mut index).unwrap();
+        let after = (**s.catalog.photo(master).unwrap()).clone();
+        assert_eq!(after.captured.as_deref(), lightroom, "{r}");
+        s.undo_step().unwrap_or_else(|e| panic!("Lightroom time {lightroom:?}: undoing the import failed: {e}"));
+        assert_eq!(**s.catalog.photo(master).unwrap(), before, "the record is back as it was");
+        assert!(s.catalog.stack_of(master).is_some_and(|st| st.photos.contains(&copy)), "the stack is kept");
+        assert!(album_named(&s, "Keepers").photos.contains(&master), "the album is kept");
+        s.redo_step().unwrap_or_else(|e| panic!("Lightroom time {lightroom:?}: redoing the import failed: {e}"));
+        assert_eq!(**s.catalog.photo(master).unwrap(), after, "redo applies the import again");
+    }
+}
