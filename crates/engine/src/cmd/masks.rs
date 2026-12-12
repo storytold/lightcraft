@@ -714,7 +714,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     Some(n) if n >= MAX_POINT_COLORS => return Err(bad(C, format!("at most {MAX_POINT_COLORS} point colours per mask"))),
                     Some(_) => {}
                 }
-                let [l, ch, h] = super::color::encoded_to_oklch(super::color::probe(s, C, x, y, |d| super::color::before_mask_point_color(d, mid))?);
+                let [l, ch, h] = super::color::mask_point_sample(s, C, x, y, mid)?;
                 let sample = PointColor { lum: l as f64, chroma: ch as f64, hue: (h as f64).to_degrees().rem_euclid(360.0), ..Default::default() };
                 let mut index = 0;
                 masks_edit(s, C, "Mask Point Color", |masks, _| {

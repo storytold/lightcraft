@@ -126,7 +126,7 @@ fn a_header_eye_toggles_that_masks_section_in_one_undo_step() {
     h.step();
     assert!(widgets(&mut h).contains("slider:exposure"), "the slider stays");
     assert_eq!(mask(&h).adjust.exposure, 1.0, "its value is kept");
-    assert_eq!(h.request("ui.hoverWidget", json!({"id": "slider:exposure"}), T)["ok"], true);
-    h.request("ui.key", json!({"key": "Up", "shift": true}), T);
+    let r = h.request("ui.clickWidget", json!({"id": "slider:exposure", "fx": 0.8}), T);
+    assert_eq!(r["ok"], true, "{r}");
     assert!(mask(&h).adjust.exposure > 1.0, "still editable: {}", mask(&h).adjust.exposure);
 }

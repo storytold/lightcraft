@@ -3594,11 +3594,9 @@ fn masking_panel_has_a_grain_slider() {
     h.settle(SETTLE);
     let grain = |h: &Headless| h.app.session.develop_of(h.app.session.active().unwrap()).unwrap().masks[0].adjust.grain;
     assert_eq!(grain(&h), 0.0);
-    assert_eq!(h.request("ui.hoverWidget", json!({"id": "slider:grain"}), t)["ok"], true);
-    h.request("ui.key", json!({"key": "Up", "shift": true}), t);
-    assert!(grain(&h) > 0.0, "{}", grain(&h));
-    h.request("ui.key", json!({"key": "Down", "shift": true}), t);
-    h.request("ui.key", json!({"key": "Down", "shift": true}), t);
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:grain", "fx": 0.6}), t)["ok"], true);
+    assert!(grain(&h) > 40.0 && grain(&h) < 80.0, "{}", grain(&h));
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:grain", "fx": 0.0}), t)["ok"], true);
     assert_eq!(grain(&h), 0.0, "the slider stops at 0");
 }
 

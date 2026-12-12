@@ -625,3 +625,135 @@ fn targeted_curve_samples_where_the_process_applies_its_curves() {
     let (plain, saturated) = (point_x(Process::V17, 0.0), point_x(Process::V17, 100.0));
     assert!((plain - saturated).abs() > 1.5 / 255.0, "V17 samples the output: {plain} vs {saturated}");
 }
+
+/// Turn the demo's purple sky green with RGB curves. From V18 the colour tools
+/// see green. Earlier processes apply the curves only after the colour tools.
+fn sky_session(process: lightcraft_develop::Process, green: bool) -> Session {
+    use lightcraft_geom::Point;
+    let mut s = demo();
+    let mut d = active_dev(&s);
+    d.process = process.version();
+    if green {
+        let flat = |level| vec![Point::new(0.0, level), Point::new(1.0, level)];
+        d.curve.red = flat(0.55);
+        d.curve.green = flat(0.75);
+        d.curve.blue = flat(0.5);
+    }
+    s.set_develop(s.active().unwrap(), d, "Green sky").unwrap();
+    s
+}
+
+#[test]
+fn point_color_picks_the_hue_after_v18_curves() {
+    use lightcraft_develop::Process;
+    let pick = |mut s: Session| {
+        s.execute("pointColor.pick", &json!({"x": 0.5, "y": 0.1})).unwrap();
+        active_dev(&s).point_colors[0].hue
+    };
+    let sky = pick(sky_session(Process::V17, false));
+    assert_eq!(pick(sky_session(Process::V17, true)), sky);
+    let hue = pick(sky_session(Process::V18, true));
+    assert!((120.0..165.0).contains(&hue), "expected green, got {hue} degrees (original {sky})");
+}
+
+#[test]
+fn targeted_mixer_uses_the_hue_after_v18_curves() {
+    use lightcraft_develop::Process;
+    let drag = |mut s: Session, target: &str| s.execute("develop.targeted", &json!({"target":target, "x":0.5, "y":0.1, "delta":10})).unwrap();
+    assert_eq!(drag(sky_session(Process::V17, true), "sat"), drag(sky_session(Process::V17, false), "sat"));
+    for target in ["hue", "sat", "lum"] {
+        let changed = drag(sky_session(Process::V18, true), target);
+        assert_eq!(changed[format!("mixer.green.{target}")], 10.0, "{changed}");
+    }
+}
+
+fn masked_sky(hue: f64, saturation: f64, color_sat: f64, exposure: f64) -> Session {
+    use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape, Process};
+    let mut s = sky_session(Process::V18, false);
+    let mut d = active_dev(&s);
+    let mut mask = Mask::default();
+    mask.components.push(MaskComponent {
+        name: None,
+        op: MaskOp::Add,
+        invert: false,
+        shape: MaskShape::Radial { center: lightcraft_geom::Point::new(0.5, 0.1), rx: 0.25, ry: 0.25, angle: 0.0, feather: 0.0, invert: false },
+    });
+    mask.adjust.hue = hue;
+    mask.adjust.saturation = saturation;
+    mask.adjust.color_sat = color_sat;
+    mask.adjust.exposure = exposure;
+    d.masks.push(mask);
+    s.set_develop(s.active().unwrap(), d, "Masked sky").unwrap();
+    s
+}
+
+#[test]
+fn color_tools_sample_before_local_color_but_after_local_exposure() {
+    let sample = |mut s: Session| {
+        let pick = s.execute("pointColor.pick", &json!({"x":0.5,"y":0.1})).unwrap();
+        let drag = s.execute("develop.targeted", &json!({"target":"sat","x":0.5,"y":0.1,"delta":10})).unwrap();
+        (pick, drag)
+    };
+    let plain = sample(masked_sky(0., 0., 0., 0.));
+    for (h, s, t) in [(120., 0., 0.), (0., -80., 0.), (0., 0., 100.)] {
+        assert_eq!(sample(masked_sky(h, s, t, 0.)), plain);
+    }
+    assert_ne!(sample(masked_sky(0., 0., 0., -2.)).0["lum"], plain.0["lum"]);
+}
+
+#[test]
+fn point_color_samples_the_input_to_each_successive_point() {
+    let mut s = sky_session(lightcraft_develop::Process::V18, true);
+    let pick = |s: &mut Session| s.execute("pointColor.pick", &json!({"x":0.5,"y":0.1})).unwrap()["hue"].as_f64().unwrap();
+    let first = pick(&mut s);
+    let mut d = active_dev(&s);
+    d.point_colors[0].hue_shift = 60.;
+    s.set_develop(s.active().unwrap(), d, "Shift first point").unwrap();
+    let second = pick(&mut s);
+    assert!((second - first - 0.3_f64.to_degrees()).abs() < 0.1, "{first} -> {second}");
+}
+
+#[test]
+fn targeted_bw_includes_local_hue_but_excludes_the_later_overlay() {
+    let drag = |mut s: Session| {
+        s.execute("develop.profile", &json!({"id":"lc.bw.mono-rich"})).unwrap();
+        s.execute("develop.targeted", &json!({"target":"lum","x":0.5,"y":0.1,"delta":10})).unwrap()
+    };
+    let plain = drag(masked_sky(0., 0., 0., 0.));
+    let shifted = drag(masked_sky(120., 0., 0., 0.));
+    assert_ne!(plain, shifted);
+    assert_eq!(shifted, drag(masked_sky(120., 0., 100., 0.)));
+}
+
+#[test]
+fn future_process_samples_follow_the_resolved_render_order() {
+    for version in [19, 20, 21, u32::MAX] {
+        let mut s = sky_session(lightcraft_develop::Process::V18, true);
+        let mut d = active_dev(&s);
+        d.process = lightcraft_develop::ProcessVersion(version);
+        s.set_develop(s.active().unwrap(), d, "Process").unwrap();
+        let pick = s.execute("pointColor.pick", &json!({"x":0.5,"y":0.1})).unwrap();
+        assert!((120.0..165.0).contains(&pick["hue"].as_f64().unwrap()), "{version} {pick}");
+    }
+}
+
+#[test]
+fn point_color_preserves_out_of_srgb_curve_output() {
+    use lightcraft_color::perceptual::{lab_to_lch, oklab_from_2020};
+    use lightcraft_geom::Point;
+    let mut s = sky_session(lightcraft_develop::Process::V18, true);
+    let mut d = active_dev(&s);
+    let flat = |v| vec![Point::new(0., v), Point::new(1., v)];
+    d.curve.red = flat(0.1);
+    d.curve.green = flat(0.9);
+    d.curve.blue = flat(0.1);
+    // Constant channel curves give the same ProPhoto green throughout this patch.
+    let rgb = lightcraft_pipeline::curve_stage::CurveStage::new(&d).unwrap().apply([0.2; 3]);
+    let [l, c, h] = lab_to_lch(oklab_from_2020(rgb));
+    s.set_develop(s.active().unwrap(), d, "Wide green").unwrap();
+    s.execute("pointColor.pick", &json!({"x":0.5,"y":0.1})).unwrap();
+    let p = active_dev(&s).point_colors[0];
+    assert!((p.chroma - c as f64).abs() < 1e-4, "{} vs {c}", p.chroma);
+    assert!((p.lum - l as f64).abs() < 1e-4);
+    assert!((p.hue - h.to_degrees() as f64).abs() < 0.01);
+}

@@ -19,16 +19,17 @@ fn open_detail() -> Headless {
     h
 }
 
-/// Edit panel with the Point Color flyout open.
+/// Edit panel with the Color Mixer open on its Point Color tab.
 fn global_open() -> Headless {
     let mut h = open_detail();
     h.app.ui.right = crate::state::RightPanel::Edit;
     if !h.app.ui.section_open("color") {
         h.app.ui.toggle_section("color");
     }
-    if !h.app.ui.flyout_open("pointColor") {
-        h.app.ui.toggle_flyout("pointColor");
+    if !h.app.ui.flyout_open("mixer") {
+        h.app.ui.toggle_flyout("mixer");
     }
+    h.app.ui.mixer_tab = "point".into();
     h.step();
     h.step();
     h
