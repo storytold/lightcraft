@@ -2260,6 +2260,9 @@ fn external_edit_recognizes_the_exported_name() {
         let first = s.execute("photo.editExternal", &params).unwrap();
         let expected = if occupied { dir.join(format!("beach-Edit-2.{ext}")) } else { base.clone() };
         assert_eq!(Path::new(first["path"].as_str().unwrap()), expected);
+        // out of the original's stack, so only the exported name can identify the copy (review of #5593)
+        s.execute("stack.ungroup", &json!({"ids": [orig.0]})).unwrap();
+        assert!(s.catalog.stack_of(orig).is_none());
         let before = std::fs::read_dir(&dir).unwrap().count();
         let again = s.execute("photo.editExternal", &params).unwrap();
         assert_eq!(again["id"], first["id"]);
@@ -2291,6 +2294,37 @@ fn external_edit_again_after_renaming_the_original_reuses_its_stacked_copy() {
     assert_eq!(again["path"], first["path"]);
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before, "no orphan render is left behind");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Review of #5593: the first copy was changed outside the app and the library still holds its old content
+/// hash, so import calls the new render a duplicate of it. Edit In must not delete that render and hand
+/// back the changed copy as if it were the render; whether named or stacked, a copy is reused only while
+/// its file holds exactly the render's bytes.
+#[test]
+fn external_edit_again_never_reuses_a_copy_changed_behind_a_stale_hash() {
+    for unstack in [false, true] {
+        let dir = temp_dir("extedit-stale-hash");
+        let src = dir.join("beach.png");
+        write_png(&src, 9);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        let orig = s.active().unwrap();
+        let first = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap();
+        let first_path = first["path"].as_str().unwrap().to_string();
+        if unstack {
+            s.execute("stack.ungroup", &json!({"ids": [orig.0]})).unwrap();
+        }
+        let painted = b"edited in another app".to_vec();
+        std::fs::write(&first_path, &painted).unwrap();
+        let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]}));
+        if let Ok(again) = &again {
+            assert_ne!(again["path"], first["path"], "unstack {unstack}: the changed copy is not the render: {again}");
+            let bytes = std::fs::read(again["path"].as_str().unwrap()).unwrap();
+            assert_ne!(bytes, painted, "unstack {unstack}");
+        }
+        assert_eq!(std::fs::read(&first_path).unwrap(), painted, "unstack {unstack}: the changed copy is left alone");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 /// Issue #3617, review of #3628: the unchanged copy was moved to Recently Deleted and its file is gone. Import then

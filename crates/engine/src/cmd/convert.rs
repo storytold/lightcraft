@@ -436,10 +436,13 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
             .and_then(|p| match &p.source {
                 // only a copy this command could have made (next to the original, named `<name>-Edit…`, or still
                 // stacked with the original as Edit In left it, which survives a rename of either file: same bytes
-                // alone don't make another photo this one's copy) and whose file is still there
+                // alone don't make another photo this one's copy) and whose file still holds exactly the render.
+                // Import matched the render against the content hash the library stored for the copy, which goes
+                // stale once an editor saves over the file: only the file itself proves the copy was never changed.
                 Source::File { path }
                     if (is_edit_copy_name(&name, &dir, path) || s.catalog.stack_of(p.id).is_some_and(|st| st.photos.contains(&id)))
-                        && Path::new(path).is_file() =>
+                        && Path::new(path).is_file()
+                        && (*path == out || crate::import_move::same_bytes(Path::new(&out), Path::new(path)).unwrap_or(false)) =>
                 {
                     Some((p.id.0, path.clone()))
                 }
