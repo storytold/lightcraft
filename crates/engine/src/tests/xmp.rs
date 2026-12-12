@@ -1774,6 +1774,52 @@ fn converting_again_reuses_the_dng_already_written() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A DNG held by a photo in Recently Deleted is not taken by another photo, a repeated id is converted once, and a
+/// free identical DNG further on is used when the first one is held.
+#[test]
+fn converting_reuse_respects_deleted_holders_duplicates_and_later_candidates() {
+    let dir = temp_dir("todng-holders");
+    let raw = dir.join("shot.nef");
+    std::fs::write(&raw, synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let relink = |s: &mut Session, id: lightcraft_catalog::PhotoId, name: &str, path: &Path| {
+        s.catalog
+            .apply(lightcraft_catalog::Op::Relink {
+                id,
+                file_name: name.into(),
+                source: lightcraft_catalog::Source::File { path: path.to_string_lossy().to_string() },
+                format: Some("NEF".into()),
+            })
+            .unwrap();
+    };
+    relink(&mut s, id, "shot.nef", &raw);
+    // a repeated id is converted once and not also skipped
+    let r = s.execute("photo.convertToDng", &json!({"ids": [id.0, id.0]})).unwrap();
+    assert_eq!(r["converted"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["skipped"].as_array().unwrap().len(), 0, "{r}");
+
+    // the photo on shot.dng goes to Recently Deleted; another photo on the same raw does not take that DNG
+    s.execute("photo.delete", &json!({"ids": [id.0]})).unwrap();
+    let other = dir.join("other.nef");
+    std::fs::write(&other, synthetic_dng_of(32, 24, "RGGB", vec![900; 32 * 24], None, Default::default())).unwrap();
+    s.execute("library.import", &json!({"paths": [other.to_string_lossy()]})).unwrap();
+    let id2 = s.catalog.photos().find(|p| p.file_name == "other.nef").unwrap().id;
+    relink(&mut s, id2, "shot.nef", &raw);
+    let r = s.execute("photo.convertToDng", &json!({"ids": [id2.0]})).unwrap();
+    assert_eq!(r["converted"].as_array().unwrap().len(), 0, "{r}");
+    assert!(r["skipped"][0][1].as_str().unwrap().contains("already in the library"), "{r}");
+
+    // a byte-identical DNG further on that nobody holds is used instead
+    std::fs::copy(dir.join("shot.dng"), dir.join("shot-2.dng")).unwrap();
+    let r = s.execute("photo.convertToDng", &json!({"ids": [id2.0]})).unwrap();
+    assert_eq!(r["converted"][0]["reused"], true, "{r}");
+    assert!(r["converted"][0]["path"].as_str().unwrap().ends_with("shot-2.dng"), "{r}");
+    assert!(!dir.join("shot-3.dng").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A same-named DNG with different raw data is not reused.
 #[test]
 fn converting_does_not_reuse_a_dng_with_other_raw_data() {
