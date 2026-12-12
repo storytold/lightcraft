@@ -584,14 +584,32 @@ fn a_scan_cannot_clear_pending_behind_a_newer_marker_for_another_database() {
 #[test]
 fn a_tail_with_too_many_mattes_is_not_trusted() {
     let img = lightcraft_scenes::demo_library()[0].render(32, 20);
-    let with = |n: usize| {
-        let mut mattes = Mattes::default();
-        for _ in 0..n {
-            mattes.push(MatteKind::Sky, Image { width: 1, height: 1, data: vec![255] });
-        }
-        let info = SourceInfo { mattes: Some(std::sync::Arc::new(mattes)), ..Default::default() };
-        decode(&encode(&img, Some(&info)).unwrap()).unwrap().2
-    };
-    assert!(with(MAX_STORED_MATTES).is_some_and(|i| i.mattes.is_some()));
-    assert!(with(MAX_STORED_MATTES + 1).is_none());
+    let mut mattes = Mattes::default();
+    for _ in 0..MAX_STORED_MATTES {
+        mattes.push(MatteKind::Sky, Image { width: 1, height: 1, data: vec![255] });
+    }
+    let info = SourceInfo { mattes: Some(std::sync::Arc::new(mattes)), ..Default::default() };
+    let bytes = encode(&img, Some(&info)).unwrap();
+    assert!(decode(&bytes).unwrap().2.is_some_and(|i| i.mattes.is_some()));
+
+    // the encoder refuses a 65th matte, so add one to the stored tail by hand
+    let nl = MAGIC.len() + bytes[MAGIC.len()..].iter().position(|b| *b == b'\n').unwrap();
+    let mut head: serde_json::Value = serde_json::from_slice(&bytes[MAGIC.len()..nl]).unwrap();
+    let tail_len = usize::try_from(head["tail"].as_u64().unwrap()).unwrap();
+    let tail = &bytes[bytes.len() - tail_len..];
+    let n = u32::from_le_bytes(tail[..4].try_into().unwrap()) as usize;
+    let mut facts: serde_json::Value = serde_json::from_slice(&tail[4..4 + n]).unwrap();
+    let kind = facts["mattes"][0]["kind"].clone();
+    facts["mattes"].as_array_mut().unwrap().push(serde_json::json!({ "kind": kind, "w": 1, "h": 1, "len": 1 }));
+    let facts = facts.to_string().into_bytes();
+    let mut new_tail = u32::try_from(facts.len()).unwrap().to_le_bytes().to_vec();
+    new_tail.extend_from_slice(&facts);
+    new_tail.extend_from_slice(&tail[4 + n..]);
+    new_tail.push(255);
+    head["tail"] = serde_json::json!(new_tail.len());
+    let mut over = MAGIC.to_vec();
+    over.extend_from_slice(head.to_string().as_bytes());
+    over.extend_from_slice(&bytes[nl..bytes.len() - tail_len]);
+    over.extend_from_slice(&new_tail);
+    assert!(decode(&over).unwrap().2.is_none(), "a tail with more than the limit of mattes is not trusted");
 }
