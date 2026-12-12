@@ -1040,23 +1040,24 @@ fn file_path(p: &Photo) -> Option<&str> {
     }
 }
 
-/// The XMP packet that describes a photo on disk: its sidecar, else embedded raw/DNG or JPEG XMP.
-pub fn read_packet(original: &str, kind: MediaKind, lookup: SidecarLookup) -> Option<(String, PathBuf)> {
+/// The XMP packet that describes a photo on disk: its sidecar, else embedded raw/DNG or JPEG XMP. `Ok(None)` when
+/// the files hold none; a file that can't be opened or read is an error naming it, not "no XMP".
+pub fn read_packet(original: &str, kind: MediaKind, lookup: SidecarLookup) -> std::result::Result<Option<(String, PathBuf)>, String> {
+    let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
     if let Some(sc) = lookup.find(original) {
         // A discovered sidecar keeps precedence even when reading it fails.
-        return crate::read_file::read_regular(&sc, SIDECAR_READ_MAX).ok().and_then(|b| String::from_utf8(b).ok()).map(|s| (s, sc));
+        let bytes = crate::read_file::read_regular(&sc, SIDECAR_READ_MAX).map_err(|e| failed(&sc, e))?;
+        return Ok(String::from_utf8(bytes).ok().map(|s| (s, sc)));
     }
     if kind == MediaKind::Raw {
-        let bytes = crate::read_file::read_regular(original, crate::read_file::MAX_MEDIA_BYTES).ok()?;
-        let x = lightcraft_meta::embedded(&bytes).xmp?;
-        return Some((x, PathBuf::from(original)));
+        let bytes = crate::read_file::read_regular(original, crate::read_file::MAX_MEDIA_BYTES).map_err(|e| failed(Path::new(original), e))?;
+        return Ok(lightcraft_meta::embedded(&bytes).xmp.map(|x| (x, PathBuf::from(original))));
     }
     if kind == MediaKind::Image {
-        let mut file = std::fs::File::open(original).ok()?;
-        let x = read_jpeg_xmp(&mut file, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS)?;
-        return Some((x, PathBuf::from(original)));
+        let mut file = std::fs::File::open(original).map_err(|e| failed(Path::new(original), e))?;
+        return Ok(read_jpeg_xmp(&mut file, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS).map(|x| (x, PathBuf::from(original))));
     }
-    None
+    Ok(None)
 }
 
 /// Most bytes of a sidecar read whole (the opened file must be a regular file).
@@ -1478,7 +1479,7 @@ impl Session {
     pub fn read_sidecar_op_with_warnings(&self, id: PhotoId) -> Result<Option<(Op, PathBuf, Vec<crate::import::ImportWarning>)>> {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let Some(orig) = file_path(p) else { return Ok(None) };
-        let Some((packet, from)) = read_packet(orig, p.kind, self.sidecar_lookup(id)) else { return Ok(None) };
+        let Some((packet, from)) = read_packet(orig, p.kind, self.sidecar_lookup(id)).map_err(EngineError::Other)? else { return Ok(None) };
         let sc = parse_sidecar_with(&packet, crate::crs::Target::for_photo(p), self.xmp.region_frame)
             .map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
         let sc = sc.with_file_orientation(orig);

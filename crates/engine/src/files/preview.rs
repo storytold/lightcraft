@@ -178,7 +178,7 @@ impl PreviewRead {
 /// out of a container that carries no preview colour space of its own (Nikon's maker note) the
 /// whole-file fallback stays in charge.
 pub fn preview_window(path: &str, max_edge: usize) -> Result<Option<(Vec<u8>, Vec<u8>, PreviewRead)>, String> {
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::{Seek, SeekFrom};
 
     let mut file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
     let total = file.metadata().map_err(|e| format!("{path}: {e}"))?.len();
@@ -211,9 +211,8 @@ pub fn preview_window(path: &str, max_edge: usize) -> Result<Option<(Vec<u8>, Ve
     let (window, bytes_read) = match from_prefix {
         Some(window) => (window, prefix_len),
         None => {
-            let mut window = vec![0u8; len];
             file.seek(SeekFrom::Start(range.offset)).map_err(|e| format!("{path}: {e}"))?;
-            file.read_exact(&mut window).map_err(|e| format!("{path}: {e}"))?;
+            let window = crate::read_file::read_exactly(&mut file, len as u64).map_err(|e| format!("{path}: {e}"))?;
             (window, prefix_len + len as u64)
         }
     };
@@ -273,8 +272,8 @@ fn planned_preview(file: &mut std::fs::File, path: &str, total: u64, max_edge: u
     if total > MAX_PREVIEW_PLAN_BYTES {
         return Ok(None);
     }
-    let Ok(len) = usize::try_from(total) else { return Ok(None) };
-    let mut buf = vec![0u8; len];
+    // zeroed, not filled: the pages of the bulk ranges are never written
+    let mut buf = crate::read_file::zeroed(total).map_err(|e| format!("{path}: {e}"))?;
     let header = read_prefix_at(file, path, PLAN_PREFIX.min(total))?;
     let Some(head) = buf.get_mut(..header.len()) else { return Ok(None) };
     head.copy_from_slice(&header);
