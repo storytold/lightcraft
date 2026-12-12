@@ -1,6 +1,6 @@
 use super::sliders::control;
 use super::{
-    Align2, Color32, DevelopSettings, Icon, LightcraftApp, Mesh, PARAM_AMOUNTS, ParametricCurve, PhotoId, Point, Pos2, Rect, RichText, Sense, Stroke,
+    Align2, Color32, DevelopSettings, Icon, LightcraftApp, Mesh, PARAM_AMOUNTS, ParametricGraph, PhotoId, Point, Pos2, Rect, RichText, Sense, Stroke,
     Tokens, Vertex, controls, hex, json, paint, pos2, text_button, vec2,
 };
 use super::{Histogram, Slot};
@@ -56,6 +56,23 @@ fn draw_curve_histogram(p: &egui::Painter, r: Rect, h: &lightcraft_raster::Histo
 /// Segments the graph's curve line is drawn with.
 pub(crate) const CURVE_SAMPLES: i32 = 96;
 
+/// The closest two points of a point curve may be in x (a fraction of the graph's width). A drag
+/// stops there, and no point is added closer than that to one already on the graph: the curve would
+/// fall off a cliff between the two.
+const POINT_GAP: f64 = 0.01;
+
+/// `pts` with a point added at (`x`, `y`), and where it went; `None` when a point is already within
+/// [`POINT_GAP`] of `x` (a click level with a point, above or below it).
+fn with_point(pts: &[Point], x: f64, y: f64) -> Option<(usize, Vec<Point>)> {
+    if pts.iter().any(|p| (p.x - x).abs() < POINT_GAP) {
+        return None;
+    }
+    let i = pts.iter().position(|p| p.x > x).unwrap_or(pts.len());
+    let mut v = pts.to_vec();
+    v.insert(i, Point::new(x, y));
+    Some((i, v))
+}
+
 /// Close a graph drag's `develop` interaction, as one undo step.
 ///
 /// It is closed when the drag ends *or* the pointer comes up without egui reporting `drag_stopped`
@@ -80,12 +97,11 @@ const PARAM_GRAB: f32 = 14.0;
 /// The whole gesture runs inside one `develop` interaction, so it is one undo step (Ctrl+Z takes the
 /// gesture back, not the last frame of it), and every write goes through `develop.set`, so the
 /// slider, the curve and what is drawn are the same state rather than three things kept in step.
-fn param_drag(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, resp: &egui::Response, d: &DevelopSettings) {
+fn param_drag(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, resp: &egui::Response, d: &DevelopSettings, model: &ParametricGraph) {
     if r.width() <= 1.0 || r.height() <= 1.0 {
         return;
     }
     let t = Tokens::get(ui.ctx());
-    let model = ParametricCurve::new(&d.curve);
     let to_screen = |x: f64, y: f64| pos2(r.left() + x as f32 * r.width(), r.bottom() - y as f32 * r.height());
     let from_screen_x = |q: Pos2| ((q.x - r.left()) / r.width()).clamp(0.0, 1.0) as f64;
     // the graph x of a point, and how far it is from the drawn curve (in screen points)
@@ -110,7 +126,7 @@ fn param_drag(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, resp: &egui::
         let x = from_screen_x(q);
         let _ = app.run("develop.beginInteraction", json!({"label": "Parametric Curve"}));
         let region = model.region_at(x);
-        let initial_amount = model.amounts.get(region).copied().unwrap_or(0.0);
+        let initial_amount = model.amount(region);
         let start_pos = to_screen(x, model.at(x));
         dragged = Some((region, x, initial_amount, start_pos.y));
         ui.data_mut(|dd| dd.insert_temp(cursor_id, start_pos));
@@ -127,9 +143,7 @@ fn param_drag(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, resp: &egui::
         ui.data_mut(|d| d.insert_temp(cursor_id, cursor));
         let delta_y = start_y - cursor.y;
         let delta_level = (delta_y / r.height()) as f64;
-        let per_unit = model.level_per_unit(region, x);
-        let new_amount =
-            if per_unit.abs() > f64::EPSILON { (initial_amount + delta_level / per_unit).clamp(-100.0, 100.0).round() } else { initial_amount };
+        let new_amount = model.dragged_amount(region, x, initial_amount, delta_level);
         if let Some(&id) = PARAM_AMOUNTS.get(region) {
             set = Some((id, new_amount));
         }
@@ -306,15 +320,15 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
     let to_screen = |x: f64, y: f64| pos2(r.left() + x as f32 * r.width(), r.bottom() - y as f32 * r.height());
     let from_screen = |q: Pos2| (((q.x - r.left()) / r.width()).clamp(0.0, 1.0) as f64, ((r.bottom() - q.y) / r.height()).clamp(0.0, 1.0) as f64);
     if ch == "parametric" {
-        // The Effective curve: the model the renderer builds from the four region sliders, sampled
-        // here and rebuilt every frame. The graph holds no state of its own, so a slider moved by
-        // hand, a Reset or an Undo redraws it from the settings in the same frame it changes.
-        let c = &d.curve;
-        let model = ParametricCurve::new(c);
+        // The Effective curve: the one the renderer builds from the four region sliders for this
+        // process (the fitted regions under V18 at the default splits), sampled here and rebuilt every
+        // frame. The graph holds no state of its own, so a slider moved by hand, a Reset or an Undo
+        // redraws it from the settings in the same frame it changes.
+        let model = ParametricGraph::new(d);
         let pts: Vec<Pos2> =
             (0..=CURVE_SAMPLES).map(|i| to_screen(i as f64 / CURVE_SAMPLES as f64, model.at(i as f64 / CURVE_SAMPLES as f64))).collect();
         p.add(egui::Shape::line(pts, Stroke::new(2.0, Color32::from_gray(220))));
-        param_drag(app, ui, r, &resp, d);
+        param_drag(app, ui, r, &resp, d, &model);
         curve_footer(app, ui, d);
         for &c in PARAM_AMOUNTS.iter().rev() {
             control(app, ui, d, c, true);
@@ -392,59 +406,38 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
         && let Some(q) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())
     {
         // pick the point under the press, not where the pointer is once the drag threshold passed
-        let _ = app.run("develop.beginInteraction", json!({"label": "Tone Curve"}));
-        match nearest(q) {
-            Some((i, dist)) if dist < 10.0 => dragging = Some(i),
-            _ => {
-                let (x, y) = from_screen(q);
-                let mut v = pts.clone();
-                let i = v.iter().position(|p| p.x > x).unwrap_or(v.len());
-                v.insert(i, Point::new(x, y));
-                dragging = Some(i);
-                new_pts = Some(v);
-            }
+        let (x, y) = from_screen(q);
+        let grabbed = match nearest(q) {
+            Some((i, dist)) if dist < 10.0 => Some((i, None)),
+            _ => with_point(&pts, x, y).map(|(i, v)| (i, Some(v))),
+        };
+        // a press that grabs nothing and may add nothing starts no interaction (it would never be closed)
+        if let Some((i, added)) = grabbed {
+            let _ = app.run("develop.beginInteraction", json!({"label": "Tone Curve"}));
+            dragging = Some(i);
+            new_pts = added;
         }
     } else if resp.dragged()
         && let (Some(i), Some(q)) = (dragging, resp.interact_pointer_pos())
     {
-        let mut v = pts.clone();
         // ⌥-drag = fine adjustment, as in Lightroom: the point moves a tenth of the pointer's
         // motion (relative to where it is, so pressing ⌥ mid-drag doesn't make it jump)
         let fine = ui.input(|i| i.modifiers.alt);
-        let (mut x, y) = match v.get(i) {
+        let (x, y) = match pts.get(i) {
             Some(cur) if fine => {
                 let dd = ui.input(|i| i.pointer.delta());
                 ((cur.x + (dd.x / r.width()) as f64 * 0.1).clamp(0.0, 1.0), (cur.y - (dd.y / r.height()) as f64 * 0.1).clamp(0.0, 1.0))
             }
             _ => from_screen(q),
         };
-        if i < v.len() {
-            let lo = if i == 0 { 0.0 } else { v[i - 1].x + 0.01 };
-            let hi = if i + 1 >= v.len() { 1.0 } else { v[i + 1].x - 0.01 };
-            if i == 0 {
-                x = x.min(hi);
-            } else if i + 1 == v.len() {
-                x = x.max(lo);
-            } else if lo <= hi {
-                x = x.clamp(lo, hi);
-            } else {
-                // neighbours closer than the 0.02 spacing (two clicks side by side, or points
-                // from a file) leave no room: the point stays midway (`clamp` would panic: min above max)
-                x = (v[i - 1].x + v[i + 1].x) / 2.0;
-            }
-            v[i] = Point::new(x, y);
-            new_pts = Some(v);
-        }
+        new_pts = with_moved(&pts, i, x, y);
     } else if live
         && resp.clicked()
         && let Some(q) = resp.interact_pointer_pos()
         && nearest(q).is_none_or(|(_, dist)| dist >= 10.0)
     {
         let (x, y) = from_screen(q);
-        let mut v = pts.clone();
-        let i = v.iter().position(|p| p.x > x).unwrap_or(v.len());
-        v.insert(i, Point::new(x, y));
-        new_pts = Some(v);
+        new_pts = with_point(&pts, x, y).map(|(_, v)| v);
     }
     if let Some(v) = new_pts {
         let arr: Vec<[f64; 2]> = v.iter().map(|p| [p.x, p.y]).collect();
@@ -577,6 +570,31 @@ fn curve_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings)
             });
         });
     });
+}
+
+/// `pts` with point `i` moved to (`x`, `y`), kept [`POINT_GAP`] clear of its neighbours; `None`
+/// when there is no point `i`.
+fn with_moved(pts: &[Point], i: usize, mut x: f64, y: f64) -> Option<Vec<Point>> {
+    let n = pts.len();
+    if i >= n {
+        return None;
+    }
+    let lo = if i == 0 { 0.0 } else { pts[i - 1].x + POINT_GAP };
+    let hi = if i + 1 >= n { 1.0 } else { pts[i + 1].x - POINT_GAP };
+    if i == 0 {
+        x = x.min(hi);
+    } else if i + 1 == n {
+        x = x.max(lo);
+    } else if lo <= hi {
+        x = x.clamp(lo, hi);
+    } else {
+        // neighbours closer than twice the gap (points
+        // from a file) leave no room: the point stays midway (`clamp` would panic: min above max)
+        x = (pts[i - 1].x + pts[i + 1].x) / 2.0;
+    }
+    let mut v = pts.to_vec();
+    v[i] = Point::new(x, y);
+    Some(v)
 }
 
 /// Render one SDK row inside the Point Curve menu. Its real response also owns secondary-click deletion.

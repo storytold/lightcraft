@@ -160,6 +160,95 @@ fn gradient_handles_and_pins_move_by_keyboard() {
     assert!(rx(&h) > rx0, "{rx0} -> {}", rx(&h));
 }
 
+/// The shape `mask.add` gives a new `kind` mask on a fresh photo.
+fn placed_by_mask_add(kind: &str) -> MaskShape {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": kind}));
+    develop(&h).masks[0].components[0].shape.clone()
+}
+
+/// #2311: a pointer draws a picked gradient by dragging, but by keyboard it is placed at once where `mask.add` puts
+/// one: Space on the Create New Mask tile, or Return on the canvas stand-in once L / R picked the tool.
+#[test]
+fn gradients_are_placed_by_keyboard() {
+    let mut h = detail("panel.masking");
+    // (the tile is a framework control: the framework's focus stop says where the keyboard is)
+    let tile = egui::Id::unique("maskNew:linear");
+    let on_tile = |h: &Headless| craft::ui::runtime::focus::focused_rec(&h.view.ctx).is_some_and(|rec| rec.stop.id == tile);
+    for _ in 0..300 {
+        if on_tile(&h) {
+            break;
+        }
+        key(&mut h, "tab", false);
+    }
+    assert!(on_tile(&h), "Tab reaches the Linear tile");
+    key(&mut h, "space", false);
+    let d = develop(&h);
+    assert_eq!(d.masks.len(), 1, "Space on the tile places the gradient");
+    assert_eq!(d.masks[0].components[0].shape, placed_by_mask_add("linear"), "where mask.add puts it");
+    assert!(h.app.ui.tool.is_empty(), "no tool left waiting for a drag");
+    // Radial Gradient armed for drawing (`draw`, as a pointer pick in the panel does) places nothing; Return on its
+    // stand-in places the ellipse
+    exec(&mut h, "tool.radial", json!({"draw": true}));
+    h.step();
+    assert_eq!((h.app.ui.tool.as_str(), develop(&h).masks.len()), ("draw:radial", 1));
+    focus(&mut h, "mask:new");
+    key(&mut h, "enter", false);
+    let d = develop(&h);
+    assert_eq!(d.masks.len(), 2, "Return places it");
+    assert_eq!(d.masks[1].components[0].shape, placed_by_mask_add("radial"), "where mask.add puts it");
+    assert!(h.app.ui.tool.is_empty());
+    // Return on the + menu's Linear Gradient row places a component at once, and puts down a gradient picked before
+    exec(&mut h, "tool.linear", json!({"draw": true}));
+    h.step();
+    let mid = h.app.session.active_mask.expect("a selected mask");
+    let r = h.request("ui.clickWidget", json!({"id": format!("button:maskPlus:{mid}")}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    let row = crate::control::widget_hit(&h.app, "maskComp:add:linear").expect("the menu's Linear Gradient row").id;
+    assert!(craft::ui::runtime::focus::request(&h.view.ctx, craft::ui::runtime::focus::FocusTarget::Id(row)), "the row is a focus stop");
+    h.step();
+    let before = develop(&h).masks[1].components.len();
+    key(&mut h, "enter", false);
+    h.step();
+    assert!(develop(&h).masks[1].components.len() > before, "Return on the row places a component");
+    assert!(h.app.ui.tool.is_empty(), "no gradient left waiting for a drag: {}", h.app.ui.tool);
+}
+
+/// While a gradient is picked for drawing, the arrows don't move a handle of the selected mask that had the focus:
+/// the drawn gradient, not the old one, is what the next input makes. The handle keeps the focus meanwhile, so the
+/// arrows don't go on to the app's shortcuts either (to another photo, with the gradient still picked).
+#[test]
+fn a_picked_gradient_keeps_the_arrows_off_other_handles() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "linear", "start": [0.5, 0.2], "end": [0.5, 0.7]}));
+    h.step();
+    let mid = h.app.session.active_mask.expect("a selected mask");
+    let stand_in = format!("mask:{mid}:0:2");
+    focus(&mut h, &stand_in);
+    let photo = h.app.session.active().expect("active photo");
+    let shape = |h: &Headless| h.app.session.develop_of(photo).map(|d| d.masks[0].components[0].shape.clone());
+    let focused = |h: &Headless| h.view.ctx.memory(|m| m.focused()) == Some(canvas_keys::id(&stand_in));
+    let before = shape(&h);
+    exec(&mut h, "tool.radial", json!({"draw": true}));
+    h.step();
+    // (⇧: egui's own focus moves leave a shifted arrow alone, so the focus stays where the handle keeps it)
+    for k in ["down", "right"] {
+        key(&mut h, k, true);
+        assert!(focused(&h), "the handle keeps the focus after ⇧{k}");
+        assert_eq!(h.app.session.active(), Some(photo), "⇧{k} stays on the photo");
+    }
+    for k in ["down", "right"] {
+        key(&mut h, k, false);
+        assert_eq!(h.app.session.active(), Some(photo), "{k} stays on the photo");
+    }
+    assert_eq!(shape(&h), before, "the handle stayed");
+    assert_eq!(h.app.ui.tool, "draw:radial", "the gradient is still picked");
+    key(&mut h, "esc", false);
+    assert!(h.app.ui.tool.is_empty(), "Esc puts it down: {}", h.app.ui.tool);
+}
+
 /// Arrow presses that move a gradient's end off the pane keep it the focused control: it is no
 /// longer drawn or grabbable there, but its stand-in stays, under the same name, kept on the pane,
 /// and the arrows bring it back.

@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::LightcraftApp;
 use crate::menus::MenuEntry;
-use crate::state::{RightPanel, ViewMode};
+use crate::state::{Dialog, RightPanel, ViewMode};
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -320,6 +320,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "view.histogram",
             "view.pixelValues",
             "view.vectorscope",
+            "view.waveform",
             "view.navigator",
             "---",
             "view.secondWindow",
@@ -552,7 +553,7 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "view.frameRate" => Some(u.frame_rate),
         "view.histogram" => Some(u.histogram),
         "view.pixelValues" => Some(u.pixel_values),
-        "view.vectorscope" => Some(u.scope == Some(crate::state::Scope::Vectorscope)),
+        c if crate::panels::scopes::command_checked(u, c).is_some() => crate::panels::scopes::command_checked(u, c),
         "view.clipping" => Some(u.show_clipping),
         "view.visualizeHdr" => Some(u.hdr_visualize),
         "view.softProof" => Some(u.soft_proof),
@@ -1179,6 +1180,16 @@ pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Valu
     }
     if id == "photo.delete" && crate::menus::confirm_delete(app) {
         return Ok(Value::Null);
+    }
+    // Empty Recently Deleted always asks: the photos leave the library and their files stay on disk
+    if id == "library.emptyRecentlyDeleted" {
+        let (ids, files) = lightcraft_engine::cmd::library::recently_deleted_files(&app.session.catalog);
+        if !ids.is_empty() {
+            let ids = ids.into_iter().map(|p| p.0).collect();
+            let library = app.session.library_generation();
+            app.ui.dialog = Some(Dialog::EmptyRecentlyDeleted { ids, files, library });
+            return Ok(Value::Null);
+        }
     }
     // a Set Color Label item takes the label off the active photo's colour, as its key does (#3081)
     if id == "photo.label"

@@ -25,6 +25,7 @@ pub mod filters;
 mod focus;
 pub mod geocode;
 pub mod keywords;
+pub(crate) mod lens_choice;
 pub mod lens_refresh;
 pub mod library;
 pub mod lut_profiles;
@@ -187,6 +188,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(missing::specs());
         v.extend(recheck::specs());
         v.extend(lens_refresh::specs());
+        v.extend(lens_choice::specs());
         v.extend(sync::specs());
         v.extend(map::specs());
         v.extend(metadata::specs());
