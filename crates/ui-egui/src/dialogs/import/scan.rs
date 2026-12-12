@@ -19,6 +19,9 @@ pub struct ScanTask {
     /// Browsing: the folder as the worker resolved it, once it has. The view shows it as given until then
     /// (resolving reads the disk, which a stalled network mount can block: never on this thread).
     resolved: Option<std::sync::mpsc::Receiver<String>>,
+    /// Browsing: what was selected when the folder was opened. A selection made since keeps its photos'
+    /// records, even of files that turn out to be gone.
+    selected: lightcraft_engine::Selection,
 }
 
 /// What a scan's worker sends back. Every way it ends sends one, so the probes of earlier scans that
@@ -158,7 +161,7 @@ pub fn open(app: &mut LightcraftApp, paths: Vec<String>) -> Result<Value, String
     #[cfg(target_arch = "wasm32")]
     job();
     let guard = scan_guard(app, &progress, false);
-    app.scan = Some(ScanTask { progress, rx, copy: false, album: None, browse: false, sources, guard, resolved: None });
+    app.scan = Some(ScanTask { progress, rx, copy: false, album: None, browse: false, sources, guard, resolved: None, selected: Default::default() });
     Ok(json!({"scanning": true}))
 }
 
@@ -184,6 +187,9 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
         // already reading this folder: clicking it again must not restart the progress
         app.session.source = lightcraft_engine::LibrarySource::Folder;
         app.session.keep_active_in_view();
+        if let Some(t) = app.scan.as_mut() {
+            t.selected = app.session.selection.clone();
+        }
         return Ok(json!({"path": dir_s, "subfolders": subfolders, "scanning": true}));
     }
     stop_scan(app);
@@ -259,7 +265,9 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
         job();
     }
     let guard = scan_guard(app, &progress, true);
-    app.scan = Some(ScanTask { progress, rx, copy: false, album: None, browse: true, sources: Vec::new(), guard, resolved: Some(resolved) });
+    let selected = app.session.selection.clone();
+    app.scan =
+        Some(ScanTask { progress, rx, copy: false, album: None, browse: true, sources: Vec::new(), guard, resolved: Some(resolved), selected });
     app.renderer.forget_imports();
     Ok(json!({"path": dir_s, "subfolders": subfolders, "scanning": true}))
 }
@@ -300,7 +308,14 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
         && let Some(b) = app.session.browse.as_mut().filter(|b| b.path != root)
     {
         b.path = root;
+        let before = app.session.selection.clone();
         app.session.keep_active_in_view();
+        // (a photo picked here was not chosen by the person)
+        if app.session.selection != before
+            && let Some(t) = app.scan.as_mut()
+        {
+            t.selected = app.session.selection.clone();
+        }
     }
     let Some(task) = app.scan.as_ref() else { return };
     let end = match task.rx.try_recv() {
@@ -355,7 +370,12 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
         // as `library.browse` forgets them (issue #1392)
         if let Some(b) = app.session.browse.clone() {
             let listed: Vec<String> = out.candidates.iter().map(|c| c.path.clone()).collect();
-            app.session.forget_gone_from(&b.path, b.subfolders, &listed);
+            // the person is busy with the selected photos: chose them while the folder was read, or is typing
+            // (a caption, say)
+            let selection = &app.session.selection;
+            let busy = *selection != task.selected || crate::widgets::text_field::typing(ctx);
+            let keep: Vec<_> = if busy { selection.ids.iter().copied().chain(selection.active).collect() } else { Vec::new() };
+            app.session.forget_gone_from(&b.path, b.subfolders, &listed, &keep);
         }
         // what the library doesn't know yet joins the Local view
         let queue: Vec<String> =
@@ -441,7 +461,17 @@ pub(crate) fn scan_by_hand(app: &mut LightcraftApp, browse: bool) -> std::sync::
     let progress = std::sync::Arc::new(ScanProgress::default());
     let (tx, rx) = std::sync::mpsc::channel::<ScanEnd>();
     let guard = scan_guard(app, &progress, false);
-    app.scan = Some(ScanTask { progress, rx, copy: false, album: None, browse, sources: Vec::new(), guard, resolved: None });
+    app.scan = Some(ScanTask {
+        progress,
+        rx,
+        copy: false,
+        album: None,
+        browse,
+        sources: Vec::new(),
+        guard,
+        resolved: None,
+        selected: app.session.selection.clone(),
+    });
     tx
 }
 
