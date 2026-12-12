@@ -47,6 +47,11 @@ impl SyntheticLibrary {
         SyntheticLibrary { dir, photos, size }
     }
 
+    /// The fixture's photo files, in name order.
+    pub(crate) fn paths(&self) -> &[PathBuf] {
+        &self.photos
+    }
+
     /// A fresh folder for `tag` whose one photo, `a.png` (64×48), has `pixel(x, y)` at `(x, y)`.
     pub(crate) fn with_image(tag: &str, pixel: impl Fn(usize, usize) -> [u8; 4]) -> SyntheticLibrary {
         let lib = SyntheticLibrary::new(tag);

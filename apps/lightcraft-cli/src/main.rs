@@ -98,6 +98,7 @@ USAGE:
         --deghost none|low|medium|high   --no-align   --bracket N (HDR panorama)
         --projection auto|spherical|cylindrical|perspective   --boundary-warp 0..100
         --auto-crop   --fill-edges   --no-auto-settings
+        --max-megapixels N   (panorama, hdr-panorama) largest output size in megapixels
         --preview OUT.png   only render a ≤ 1024 px preview (nothing written next to the files)
   lightcraft-cli synth-merge hdr|panorama -o DIR
       Write synthetic merge inputs (procedural scene; bracketed DNGs or overlapping PNG views).
@@ -490,6 +491,9 @@ fn merge(args: &[String]) -> Result<(), String> {
             "--boundary-warp" => {
                 p.insert("boundaryWarp".into(), json!(take_value(args, &mut i, "--boundary-warp")?.parse::<f64>().map_err(|e| e.to_string())?));
             }
+            "--max-megapixels" => {
+                p.insert("maxMegapixels".into(), json!(take_value(args, &mut i, "--max-megapixels")?.parse::<f64>().map_err(|e| e.to_string())?));
+            }
             "--auto-crop" => {
                 p.insert("autoCrop".into(), json!(true));
             }
@@ -797,6 +801,7 @@ fn file_session() -> Session {
 }
 
 fn render(args: &[String]) -> Result<(), String> {
+    let started = std::time::Instant::now();
     let mut input = None;
     let mut output = None;
     let mut values = serde_json::Map::new();
@@ -834,6 +839,9 @@ fn render(args: &[String]) -> Result<(), String> {
     }
     let input = input.ok_or("render: missing input file")?;
     let output = output.ok_or("render: missing -o OUTPUT")?;
+    if Path::new(&input).is_dir() {
+        return Err(format!("render: `{input}` is a folder; render takes one photo file (to export several, use `run` with app.export)"));
+    }
     let mut s = file_session();
     let abs = expand_paths(std::slice::from_ref(&input));
     let r = s.execute("library.import", &json!({"paths": abs})).map_err(|e| e.to_string())?;
@@ -892,6 +900,8 @@ fn render(args: &[String]) -> Result<(), String> {
         }
         eprintln!("lightcraft-cli: added to Apple Photos: {photos}");
     }
+    let paths: Vec<_> = sidecars.iter().map(|(path, _)| path).collect();
+    println!("{}", json!({"path": output, "width": e.width, "height": e.height, "sidecars": paths, "ms": started.elapsed().as_millis()}));
     Ok(())
 }
 

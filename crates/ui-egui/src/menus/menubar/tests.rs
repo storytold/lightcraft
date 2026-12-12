@@ -56,6 +56,17 @@ fn grid_menu_shortcut_hints_keep_native_toggle_dispatch() {
     assert_eq!(accelerator, Some("Cmd+Shift+1"), "the row's own shortcut is a real accelerator");
 }
 
+/// Delete Permanently shows Delete's key in Recently Deleted. Rebound to a key AppKit hands to
+/// its menu, that stays a hint: the key's own handling decides what it deletes (#4425).
+#[test]
+fn delete_permanently_borrows_a_rebound_delete_key_as_a_hint_only() {
+    let mut keymap = crate::shortcuts::Keymap::new();
+    crate::shortcuts::assign(&mut keymap, "photo.delete", Some("Cmd+Delete")).unwrap();
+    let (label, accelerator) = native_item_presentation(&keymap, "photo.deletePermanently", &Value::Null, "Delete Permanently", Some("Cmd+Delete"));
+    assert_eq!(accelerator, None, "egui keeps the key");
+    assert!(label.starts_with("Delete Permanently ("), "{label}");
+}
+
 /// #2500: the control channel runs the real keyboard path exactly once and menu commands
 /// continue to select their named grid after the cycle shortcut is remapped.
 #[test]
@@ -473,6 +484,109 @@ fn open_log_folder_reveals_the_hosts_log_file() {
     // the file manager's failure is the command's
     app.services.reveal = Some(Box::new(|_: &str| Err("no file manager".into())));
     assert_eq!(run_item(&mut app, "app.openLogFolder", Value::Null).unwrap_err(), "no file manager");
+}
+
+/// Issue #4652: Show in File Manager reveals the selection, not just the active photo, when the
+/// host selects several files at once. Without `reveal_many` it reveals the active photo.
+#[test]
+fn show_in_finder_reveals_the_selection() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-reveal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img_one = lightcraft_raster::Rgba8::from_fn(16, 12, |x, y| [(x * 9) as u8, (y * 11) as u8, 50, 255]);
+    let img_two = lightcraft_raster::Rgba8::from_fn(16, 12, |x, y| [(x * 7 + 40) as u8, (y * 13 + 80) as u8, 200, 255]);
+    let o = lightcraft_engine::export::ExportOptions { format: lightcraft_engine::export::ExportFormat::Png, ..Default::default() };
+    for (name, img) in [("one.png", &img_one), ("two.png", &img_two)] {
+        std::fs::write(dir.join(name), lightcraft_engine::export::encode_image(img, &o).unwrap()).unwrap();
+    }
+    let mut photos = LightcraftApp::new(lightcraft_engine::Session::new().with_fs(), Default::default());
+    photos.session.execute("library.import", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    let mut ids: Vec<u64> = photos.session.catalog.photos().map(|p| p.id.0).collect();
+    ids.sort_unstable();
+    assert_eq!(ids.len(), 2);
+    photos.session.execute("library.select", &json!({"ids": ids})).unwrap();
+    // a demo scene has no file to reveal
+    let mut demo = app();
+    assert!(run_item(&mut demo, "app.showInFinder", Value::Null).is_err());
+    assert!(!crate::menus::ui_enabled(&demo, "app.showInFinder"));
+    // several files at once where the host supports it
+    let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let captured = shown.clone();
+    #[cfg(not(target_arch = "wasm32"))]
+    let reveal_thread = std::sync::Arc::new(std::sync::Mutex::new(None::<std::thread::ThreadId>));
+    #[cfg(not(target_arch = "wasm32"))]
+    let reveal_thread_slot = reveal_thread.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    photos.services.reveal_many = Some(std::sync::Arc::new(move |paths: &[String]| {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            *reveal_thread_slot.lock().unwrap() = Some(std::thread::current().id());
+        }
+        let _ = started_tx.send(());
+        let _ = release_rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(5));
+        captured.lock().unwrap().extend(paths.iter().cloned());
+        Ok(crate::Revealed::All)
+    }));
+    assert!(crate::menus::ui_enabled(&photos, "app.showInFinder"));
+    let ctx = egui::Context::default();
+    #[cfg(not(target_arch = "wasm32"))]
+    let command_thread = std::thread::current().id();
+    let r = run_item(&mut photos, "app.showInFinder", Value::Null).unwrap();
+    assert_eq!(r["background"], true, "the reveal runs off the UI thread");
+    started_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the reveal callback started");
+    assert!(photos.session.activity.list().iter().any(|row| row.kind == "revealFiles"), "the reveal shows an activity row while it runs");
+    release_tx.send(()).unwrap();
+    assert!(crate::tasks::wait(&mut photos, &ctx, std::time::Duration::from_secs(5)));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let worker = reveal_thread.lock().unwrap().expect("the reveal callback ran");
+        assert_ne!(worker, command_thread, "the reveal must not run on the command's thread");
+    }
+    assert!(!photos.session.activity.list().iter().any(|row| row.kind == "revealFiles"), "the row ends with the task");
+    let mut got = shown.lock().unwrap().clone();
+    got.sort();
+    let mut expected = [dir.join("one.png").to_string_lossy().to_string(), dir.join("two.png").to_string_lossy().to_string()];
+    expected.sort();
+    assert_eq!(got, expected);
+    assert_eq!(r["paths"].as_array().map(Vec::len), Some(2));
+    // without it, the active photo is revealed as before
+    let single = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let one = single.clone();
+    photos.services.reveal_many = None;
+    photos.services.reveal = Some(Box::new(move |p: &str| {
+        one.lock().unwrap().push(p.to_string());
+        Ok(())
+    }));
+    let r = run_item(&mut photos, "app.showInFinder", Value::Null).unwrap();
+    let active_path = match photos.session.active().and_then(|id| photos.session.catalog.photo(id)).map(|p| p.source.clone()) {
+        Some(lightcraft_engine::catalog::Source::File { path }) => path,
+        other => panic!("the active photo has a file: {other:?}"),
+    };
+    assert_eq!(single.lock().unwrap().as_slice(), std::slice::from_ref(&active_path));
+    assert_eq!(r["path"].as_str(), Some(active_path.as_str()));
+    // a reveal that fails after it started (no opener, no file manager) is toasted, not lost
+    photos.services.reveal_many = Some(std::sync::Arc::new(|_: &[String]| Err("opening the folder failed: exit status: 1".to_string())));
+    photos.ui.toast = None;
+    assert!(run_item(&mut photos, "app.showInFinder", Value::Null).is_ok());
+    assert!(crate::tasks::wait(&mut photos, &ctx, std::time::Duration::from_secs(5)));
+    assert!(photos.ui.toast.as_ref().is_some_and(|t| t.0.contains("opening the folder failed")));
+    // a fallback that opened one folder while photos are elsewhere says so, instead of plain success
+    photos.services.reveal_many =
+        Some(std::sync::Arc::new(|_: &[String]| Ok(crate::Revealed::OneFolder { folder: "/photos/Trip".to_string(), missed: 3 })));
+    photos.ui.toast = None;
+    assert!(run_item(&mut photos, "app.showInFinder", Value::Null).is_ok());
+    assert!(crate::tasks::wait(&mut photos, &ctx, std::time::Duration::from_secs(5)));
+    let toast = photos.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("/photos/Trip") && toast.contains('3'), "the partial reveal is toasted, got {toast:?}");
+    // full success adds no toast
+    photos.services.reveal_many = Some(std::sync::Arc::new(|_: &[String]| Ok(crate::Revealed::All)));
+    photos.ui.toast = None;
+    assert!(run_item(&mut photos, "app.showInFinder", Value::Null).is_ok());
+    assert!(crate::tasks::wait(&mut photos, &ctx, std::time::Duration::from_secs(5)));
+    assert!(photos.ui.toast.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

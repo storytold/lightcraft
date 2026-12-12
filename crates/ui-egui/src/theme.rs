@@ -58,6 +58,16 @@ pub struct Tokens {
     pub ring_selected: Color32,
     pub divider: Color32,
     pub inset: Color32,
+    /// The scopes' plot surface: dark in every theme, so the traces keep the contrast they were chosen for.
+    pub scope_plot: Color32,
+    /// A scope's graticule lines on [`Tokens::scope_plot`]: 3:1 or more against it.
+    pub scope_grid: Color32,
+    /// The red channel's trace on [`Tokens::scope_plot`]: 3:1 or more against it.
+    pub scope_red: Color32,
+    /// The green channel's trace: 3:1 or more against [`Tokens::scope_plot`]; the three summed come out near neutral.
+    pub scope_green: Color32,
+    /// The blue channel's trace: 3:1 or more against [`Tokens::scope_plot`].
+    pub scope_blue: Color32,
     pub field: Color32,
     pub field_border: Color32,
     pub button: Color32,
@@ -170,6 +180,11 @@ impl Default for Tokens {
             ring_selected: Color32::from_rgb(0xc0, 0xc0, 0xc0),
             divider: Color32::from_rgb(0x1c, 0x1c, 0x1c),
             inset: Color32::from_rgb(0x23, 0x23, 0x23),
+            scope_plot: Color32::from_rgb(0x10, 0x12, 0x17),
+            scope_grid: Color32::from_rgb(0x7a, 0x7e, 0x88),
+            scope_red: Color32::from_rgb(255, 70, 56),
+            scope_green: Color32::from_rgb(52, 224, 84),
+            scope_blue: Color32::from_rgb(60, 96, 255),
             field: Color32::from_rgb(0x22, 0x22, 0x22),
             field_border: Color32::from_rgb(0x3c, 0x3c, 0x3c),
             button: Color32::from_rgb(0x24, 0x24, 0x24),
@@ -328,11 +343,40 @@ pub fn install_fonts(ctx: &egui::Context) {
     install_fonts_with_chinese(ctx, None);
 }
 
-/// Install the browser's separately downloaded Chinese face alongside the embedded faces.
+/// Install the browser's separately downloaded Chinese face alongside the embedded faces,
+/// without OS system font fallback (for headless views, scratch contexts, and tests).
 pub fn install_fonts_with_chinese(ctx: &egui::Context, chinese: Option<&Arc<FontData>>) {
     let definitions = font_definitions_with_chinese(lightcraft_engine::CRAFT_FONTS, chinese);
     ctx.data_mut(|d| d.insert_temp(installed_fonts_id(), Arc::new(definitions.clone())));
     ctx.set_fonts(definitions);
+}
+
+/// Install the app's fonts together with on-demand OS system font fallback (non-WASM) so Indic
+/// and other scripts not covered by `CRAFT_FONTS` still render without boxes on desktop.
+///
+/// `candidates` names the files to try: `SystemCandidates` in the app, a fixed list in tests.
+///
+/// Note: on-demand faces register asynchronously over a couple of UI passes (and after Linux's
+/// fontconfig scan for CJK), because `craft::ui::fonts` does not expose a pending-face query.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn install_fonts_with_os_fallback(ctx: &egui::Context, chinese: Option<&Arc<FontData>>, candidates: Arc<dyn craft::ui::fonts::FontCandidates>) {
+    install_fonts_with_craft_and_os_fallback(ctx, chinese, lightcraft_engine::CRAFT_FONTS, candidates);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn install_fonts_with_craft_and_os_fallback(
+    ctx: &egui::Context,
+    chinese: Option<&Arc<FontData>>,
+    craft: &'static [lightcraft_engine::CraftFont],
+    candidates: Arc<dyn craft::ui::fonts::FontCandidates>,
+) {
+    use craft::ui::fonts::{OnDemandFonts, han_for_locale};
+    let definitions = font_definitions_with_chinese(craft, chinese);
+    ctx.data_mut(|d| d.insert_temp(installed_fonts_id(), Arc::new(definitions.clone())));
+    ctx.set_fonts(definitions);
+    let os_locale = craft::i18n::Region::system();
+    let han = han_for_locale(crate::i18n::language().code(), Some(os_locale.time.as_str()));
+    OnDemandFonts::new(candidates, han).install(ctx);
 }
 
 fn installed_fonts_id() -> egui::Id {
@@ -364,7 +408,9 @@ pub fn tell_framework_fonts(ctx: &egui::Context) {
 
 /// Inter remains the default UI face. Egui's default faces and craft-fonts cover other scripts;
 /// the browser's separate Chinese face precedes Japanese faces within the CJK fallback list.
-/// Without craft-fonts or that separate face, CJK text shows boxes.
+/// On desktop, [`install_fonts_with_os_fallback`] fills in installed system fonts on demand;
+/// without OS fallback (web builds, headless views, and tests), CJK text without craft-fonts or
+/// that separate face shows boxes.
 pub fn font_definitions(craft: &'static [lightcraft_engine::CraftFont]) -> FontDefinitions {
     font_definitions_with_chinese(craft, None)
 }
@@ -1031,5 +1077,87 @@ mod tests {
             assert_eq!(regular.get(1..), strong.get(1..));
             assert_eq!(definitions.font_data.len(), FontDefinitions::default().font_data.len() + 2 + craft.len());
         }
+    }
+
+    /// A fixed "system": one font file, offered for one script. The fallback then behaves the same
+    /// on every host, whatever fonts it has installed.
+    #[cfg(not(target_arch = "wasm32"))]
+    struct OneFile {
+        script: &'static str,
+        file: std::path::PathBuf,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl craft::ui::fonts::FontCandidates for OneFile {
+        fn files(&self, script: &str, _han: Option<craft::i18n::Han>) -> Vec<std::path::PathBuf> {
+            if script == self.script { vec![self.file.clone()] } else { vec![] }
+        }
+        fn covers(&self, data: &[u8], c: char) -> Option<u32> {
+            craft::ui::fonts::SystemCandidates.covers(data, c)
+        }
+    }
+
+    /// With the OS fallback installed via [`install_fonts_with_craft_and_os_fallback`] and no
+    /// embedded `CRAFT_FONTS`, Hindi text starts uncovered and loads a Devanagari face from the
+    /// fallback's candidates on demand, so it renders without missing-glyph boxes in every UI font
+    /// family. The candidate is craft-fonts' Devanagari face written to a file, so the assertions
+    /// run on every host with craft-fonts, not only on hosts with a Devanagari system font.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn hindi_renders_without_boxes_even_without_craft_fonts() {
+        use craft::ui::fonts::on_demand_registered;
+        let Some(face) = lightcraft_engine::CRAFT_FONTS.iter().find(|f| f.covers("Deva")) else {
+            lightcraft_testkit::skip!(Fonts, "no Devanagari face in craft-fonts to offer as a system font");
+            return;
+        };
+        let file = std::env::temp_dir().join(format!("lightcraft-os-fallback-deva-{}.ttf", std::process::id()));
+        std::fs::write(&file, face.bytes).expect("write the Devanagari face");
+        let candidates = OneFile { script: "Deva", file: file.clone() };
+        set_language(Locale::En);
+        let ctx = egui::Context::default();
+        install_fonts_with_craft_and_os_fallback(&ctx, None, &[], Arc::new(candidates));
+        let text = "नमस्ते दुनिया";
+        let families = [FontFamily::Proportional, FontFamily::Name(FONT_SEMIBOLD.into()), FontFamily::Monospace];
+        // Pass 1 initializes egui's fonts; OnDemandFonts skips this pass (`skip_pass`), so
+        // Devanagari has no glyphs yet and no on-demand face is registered.
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |_| {});
+        frame.textures_delta.clear();
+        assert!(on_demand_registered(&ctx).is_empty(), "no OS face registered before drawing Hindi");
+        ctx.fonts_mut(|fonts| {
+            for family in &families {
+                let id = FontId::new(13.0, family.clone());
+                for ch in text.chars().filter(|ch| !ch.is_ascii()) {
+                    assert!(!fonts.has_glyph(&id, ch), "{id:?} unexpectedly covered {ch} (U+{:04X}) before OS fallback", ch as u32);
+                }
+            }
+        });
+        let all_covered = || {
+            ctx.fonts_mut(|fonts| {
+                families.iter().all(|family| {
+                    let id = FontId::new(13.0, family.clone());
+                    text.chars().filter(|ch| !ch.is_ascii()).all(|ch| fonts.has_glyph(&id, ch))
+                })
+            })
+        };
+        for _ in 0..10 {
+            let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.label(text);
+            });
+            frame.textures_delta.clear();
+            if all_covered() {
+                break;
+            }
+        }
+        let registered = on_demand_registered(&ctx);
+        let _ = std::fs::remove_file(&file);
+        assert!(registered.iter().any(|(_, path, _)| *path == file), "OS fallback registered the offered face: {registered:?}");
+        ctx.fonts_mut(|fonts| {
+            for family in &families {
+                let id = FontId::new(13.0, family.clone());
+                for ch in text.chars().filter(|ch| !ch.is_ascii()) {
+                    assert!(fonts.has_glyph(&id, ch), "{id:?} has {ch} (U+{:04X})", ch as u32);
+                }
+            }
+        });
     }
 }

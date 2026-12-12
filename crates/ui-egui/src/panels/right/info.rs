@@ -112,12 +112,14 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             };
             // Selectable so the source path can still be copied (#1885 turned plain labels off).
             ui.add(egui::Label::new(egui::RichText::new(path).size(12.0).color(t.text_label)).truncate().selectable(true));
-            if crate::menus::ui_enabled(app, "app.showInFinder") {
+            // this photo's path only: the menu's Show in File Manager takes the whole selection
+            let has_file = matches!(p.source, lightcraft_catalog::Source::File { .. });
+            if has_file && crate::menus::ui_enabled(app, "app.showInFinder") {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if crate::widgets::icon_button(ui, "infoReveal", Icon::Folder, vec2(20.0, 20.0), false, true, crate::menus::reveal_label())
                         .clicked()
                     {
-                        let _ = app.run("app.showInFinder", json!({}));
+                        let _ = app.run("app.showInFinder", json!({"id": id.0}));
                     }
                 });
             }

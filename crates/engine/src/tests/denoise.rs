@@ -1237,3 +1237,66 @@ fn changed_installed_bytes_fail_sha_verification_instead_of_using_another_model(
     x.s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(x.dir);
 }
+
+/// A prepared view whose photo has a denoised picture, opened again: until the first pump has indexed the library's
+/// denoised pictures, no render counts the picture, so the view's keys would look changed. The background
+/// preparation waits for the index instead of building the whole view again and keeping a marker of it; once the
+/// index is there, the view is recognised as prepared (spot-checked) and nothing starts.
+#[test]
+fn a_prepared_view_waits_for_the_denoise_index_after_reopening_and_builds_nothing() {
+    let x = setup("prep-denoise-index", true);
+    let (dir, mut s, runs) = (x.dir.clone(), x.s, x.runs.clone());
+    // two more raw photos, so the user can step through three
+    let originals = dir.join("originals");
+    let more: Vec<String> = [(176, "ramp-2.dng"), (160, "ramp-3.dng")]
+        .into_iter()
+        .map(|(w, name)| {
+            std::fs::write(originals.join(name), ramp_dng(w, 160, "RGGB")).unwrap();
+            originals.join(name).to_string_lossy().to_string()
+        })
+        .collect();
+    s.execute("library.import", &json!({"paths": more})).unwrap();
+    let mut ids: Vec<(String, lightcraft_catalog::PhotoId)> = s.catalog.photos().map(|p| (p.file_name.clone(), p.id)).collect();
+    ids.sort();
+    let ids: Vec<lightcraft_catalog::PhotoId> = ids.into_iter().map(|(_, id)| id).collect();
+    // the first photo's denoised picture made
+    s.execute("library.select", &json!({"ids": [ids[0].0]})).unwrap();
+    set_amount(&mut s, 80.0);
+    pump_until_ready(&mut s, 1);
+    let denoised = |s: &Session| s.media.denoise_salt(ids[0], &s.catalog.photo(ids[0]).unwrap().develop);
+    assert_ne!(denoised(&s), 0, "renders use the denoised picture");
+    // the view prepared and remembered
+    let b = super::preview_prep::prepare_view(&mut s, &ids);
+    assert_eq!(b.failed.load(Ordering::Relaxed), 0);
+    let kept = s.prep.prepared.first().copied().expect("remembered");
+    s.close_library().unwrap();
+    drop(s);
+
+    // opened again: the denoised pictures aren't indexed yet
+    let mut s = Session::new().with_fs();
+    s.set_denoise_models_dir(Some(dir.join("denoise-models")));
+    s.denoise.loader = dim_loader(&runs);
+    s.open_library(dir.join("library"), false).unwrap();
+    assert!(s.denoise_index_pending(), "just opened");
+    assert_eq!(denoised(&s), 0, "not counted by a render yet");
+    let mode = crate::prep::Mode::Library;
+    crate::prep::SPOT_CHECKED.with(|c| c.borrow_mut().clear());
+    for id in &ids {
+        s.prep_tick(mode, Some(*id), false);
+    }
+    assert!(s.preview_build.is_none(), "no build while the index waits");
+    assert_eq!(s.prep.prepared, [kept], "nor another marker");
+    assert!(crate::prep::SPOT_CHECKED.with(|c| c.borrow().is_empty()), "nothing looked at yet");
+
+    // indexed by the pump: the same denoised picture counts again, and the view is the prepared one
+    s.denoise_pump(crate::denoise::Pace::Pause);
+    assert!(!s.denoise_index_pending());
+    assert_ne!(denoised(&s), 0, "renders use the denoised picture again");
+    s.prep_tick(mode, Some(ids[2]), false);
+    assert!(s.preview_build.is_none(), "prepared: nothing to build");
+    assert_eq!(s.prep.prepared, [kept]);
+    assert!(!crate::prep::SPOT_CHECKED.with(|c| c.borrow().is_empty()), "recognised as prepared and spot-checked");
+    s.close_library().unwrap();
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+}

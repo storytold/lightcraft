@@ -919,7 +919,9 @@ mod tests {
         let tone = std::sync::Arc::new(curve(PRORAW_TONE_KNOTS, |x| x.powf(0.6)));
         let info = SourceInfo { raw: true, proraw: Some(tone), ..Default::default() };
         let mut s = DevelopSettings::default();
-        assert_eq!(s.process.process(), Process::V17);
+        assert!(s.process.process() >= Process::V17);
+        assert!(active(&s, &info).is_some(), "the latest process activates ProRAW");
+        s.process = Process::V17.version();
         assert!(active(&s, &info).is_some(), "V17 activates ProRAW");
         s.process = Process::V16.version();
         assert!(active(&s, &info).is_none(), "V16 keeps the camera-curve path");

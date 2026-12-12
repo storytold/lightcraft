@@ -1,7 +1,7 @@
 use super::{Deserialize, Serialize};
 
 /// Settings group ids (`SettingsGroup` serde names) a new preset includes by default: everything
-/// but crop, masks, spots and red eye.
+/// but crop, masks, spots, red eye and lens blur.
 pub fn default_preset_groups() -> Vec<String> {
     lightcraft_develop::SettingsGroup::default_copy().iter().filter_map(|g| serde_json::to_value(g).ok()?.as_str().map(str::to_string)).collect()
 }
@@ -351,6 +351,16 @@ pub enum Dialog {
     ConfirmDelete {
         count: usize,
     },
+    /// Confirm Empty Recently Deleted: the photos leave the library, their files stay on disk.
+    EmptyRecentlyDeleted {
+        /// What Recently Deleted held when the question was asked: if it holds anything else by
+        /// the time it is answered, nothing is removed.
+        ids: Vec<u64>,
+        files: usize,
+        /// The library the question was asked in (`Session::library_generation`): ids are
+        /// numbered per library, so in another one they name other photos.
+        library: u64,
+    },
     /// Confirm moving photos dropped on a Folders row into that folder on disk
     /// (`photo.moveToFolder`). `name`: the folder's name, as the question says it.
     MovePhotos {
@@ -410,6 +420,11 @@ pub struct SyncCounts {
     #[serde(default)]
     pub offline: bool,
     pub new: usize,
+    #[serde(default)]
+    pub changed: usize,
+    /// Snapshot of the paths behind this count, shared by cloned dialog frames.
+    #[serde(default)]
+    pub changed_paths: std::sync::Arc<[String]>,
     pub duplicates: usize,
     pub unreadable: usize,
     pub missing: usize,

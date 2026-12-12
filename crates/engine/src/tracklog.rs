@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::map::TrackShape;
 use lightcraft_meta::{DateTime, Tracklog, parse_gpx};
@@ -174,9 +175,15 @@ pub(crate) fn read_gpx(cmd: &str, p: &Value, max: u64) -> Result<Option<(String,
 }
 
 /// Parse and prepare a track log.
-pub(crate) fn load(cmd: &str, text: &str, path: Option<String>) -> Result<LoadedTrack> {
+pub(crate) fn load(cmd: &str, text: &str, path: Option<String>, cancel: &AtomicBool) -> Result<LoadedTrack> {
     let t0 = web_time::Instant::now();
+    if cancel.load(Ordering::Relaxed) {
+        return Err(bad(cmd, "cancelled"));
+    }
     let log = parse_gpx(text).map_err(|e| bad(cmd, e.to_string()))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(bad(cmd, "cancelled"));
+    }
     if log.points.len() > MAX_TRACK_POINTS {
         return Err(bad(cmd, format!("the track log has {} timed points; at most {MAX_TRACK_POINTS} are loaded", log.points.len())));
     }
@@ -272,11 +279,15 @@ pub fn report(t: Option<&LoadedTrack>, generation: u64) -> Value {
 
 /// `map.trackLog`: see its command spec.
 /// Read and prepare the track log at `path` without the session (the Map view does it on a worker
-/// thread, then [`install`]s it): the checks and caps of `map.trackLog {path}`.
-pub fn prepare_file(path: &str) -> std::result::Result<LoadedTrack, String> {
+/// thread, then [`install`]s it): the checks and caps of `map.trackLog {path}`. Once `cancel` is
+/// set (another load replaced this one) it stops at the next step and returns an error.
+pub fn prepare_file(path: &str, cancel: &AtomicBool) -> std::result::Result<LoadedTrack, String> {
     const C: &str = "map.trackLog";
+    if cancel.load(Ordering::Relaxed) {
+        return Err(format!("{C}: cancelled"));
+    }
     let (text, path) = read_gpx(C, &json!({"path": path}), MAX_GPX_BYTES).map_err(|e| e.to_string())?.ok_or_else(|| format!("{C}: no file"))?;
-    load(C, &text, path).map_err(|e| e.to_string())
+    load(C, &text, path, cancel).map_err(|e| e.to_string())
 }
 
 /// Make `t` the loaded track log, as `map.trackLog {path}` does (it keeps the last log's offset),
@@ -299,7 +310,7 @@ pub(crate) fn track_log(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // everything is checked before anything changes
     let loaded = match read_gpx(C, p, MAX_GPX_BYTES)? {
-        Some((text, path)) => Some(load(C, &text, path)?),
+        Some((text, path)) => Some(load(C, &text, path, &AtomicBool::new(false))?),
         None => None,
     };
     let offset = match p.get("offset") {

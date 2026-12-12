@@ -237,6 +237,25 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
         Dialog::Merge { opts } => crate::merge::start_final(app, opts),
         Dialog::Import { opts } => crate::import::start(app, opts),
         Dialog::ConfirmDelete { .. } => app.run("photo.delete", json!({})),
+        Dialog::EmptyRecentlyDeleted { ids, library, .. } => {
+            // another library opened, or photos trashed or restored meanwhile (an agent, a command):
+            // the question no longer says what would be removed
+            if *library != app.session.library_generation() {
+                return Err(crate::i18n::tr("Another library was opened since you were asked: nothing was removed").to_string());
+            }
+            let (now, _) = lightcraft_engine::cmd::library::recently_deleted_files(&app.session.catalog);
+            let mut now: Vec<u64> = now.into_iter().map(|p| p.0).collect();
+            let mut asked = ids.clone();
+            now.sort_unstable();
+            asked.sort_unstable();
+            if now != asked {
+                return Err(crate::i18n::tr(
+                    "Recently Deleted changed since you were asked: nothing was removed. Choose Empty Recently Deleted again to see what it holds now.",
+                )
+                .to_string());
+            }
+            app.run("library.emptyRecentlyDeleted", json!({}))
+        }
         Dialog::MovePhotos { ids, folder, dont_ask, library, .. } => {
             // another library opened meanwhile (from the menu bar, an agent): these numbers are
             // other photos there

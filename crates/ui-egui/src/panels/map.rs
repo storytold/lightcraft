@@ -648,6 +648,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         fit(app);
         apply_view_area(app);
     }
+    if std::mem::take(&mut app.map_tracks.fit_pending) {
+        tracks::fit(app);
+    }
     sync_location_filter(app);
 }
 

@@ -3,7 +3,7 @@
 use lightcraft_catalog::Op;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, bad, cmd, has_selection, str_param};
+use super::{CommandSpec, always, bad, cmd, has_selection};
 use crate::sidecar::SidecarNaming;
 use crate::{Result, Session};
 
@@ -63,16 +63,35 @@ fn read(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn prefs(s: &mut Session, p: &Value) -> Result<Value> {
-    if let Some(a) = p.get("autoWrite").and_then(Value::as_bool) {
-        s.xmp.auto_write = a;
+    const C: &str = "library.xmpPreferences";
+    // Every preference given is read and checked before any is set: a wrong type or an unknown value anywhere
+    // refuses the whole call and changes nothing (absent or null leaves a preference as it is).
+    let given = |key: &str| p.get(key).filter(|v| !v.is_null());
+    let text = |key: &str, choices: &str| -> Result<Option<&str>> {
+        match given(key) {
+            None => Ok(None),
+            Some(v) => v.as_str().map(Some).ok_or_else(|| bad(C, format!("`{key}` must be a string ({choices})"))),
+        }
+    };
+    let mut next = s.xmp;
+    if let Some(v) = given("autoWrite") {
+        next.auto_write = v.as_bool().ok_or_else(|| bad(C, "`autoWrite` must be true or false"))?;
     }
-    if let Some(n) = str_param(p, "naming") {
-        s.xmp.naming = match n {
+    if let Some(n) = text("naming", "stem|full")? {
+        next.naming = match n {
             "stem" => SidecarNaming::Stem,
             "full" => SidecarNaming::Full,
-            other => return Err(bad("library.xmpPreferences", format!("unknown naming `{other}` (stem|full)"))),
+            other => return Err(bad(C, format!("unknown naming `{other}` (stem|full)"))),
         };
     }
+    if let Some(f) = text("regionFrame", "detect|stored")? {
+        next.region_frame = match f {
+            "detect" => lightcraft_meta::RegionFrame::Detect,
+            "stored" => lightcraft_meta::RegionFrame::Stored,
+            other => return Err(bad(C, format!("unknown regionFrame `{other}` (detect|stored)"))),
+        };
+    }
+    s.xmp = next;
     if p.as_object().is_some_and(|o| !o.is_empty()) {
         s.save_prefs()?;
     }
@@ -104,7 +123,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "XMP Sidecar Preferences",
             [],
             None,
-            "{autoWrite?: bool, naming?: stem (IMG_1.xmp, default) | full (IMG_1.CR3.xmp)} → current preferences (saved with the library)",
+            "{autoWrite?: bool, naming?: stem (IMG_1.xmp, default) | full (IMG_1.CR3.xmp), regionFrame?: detect (default: tell from the size the regions were drawn on) | stored (face regions without a rotation are on the photo as stored, before its orientation turns it; applies to photos imported or read from file afterwards, such as with photo.readMetadataFromFile)}; an unknown value or a wrong type refuses the whole call and changes nothing → current preferences (saved with the library)",
             always,
             prefs
         ),

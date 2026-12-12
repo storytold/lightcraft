@@ -160,7 +160,7 @@ pub(super) fn framed_proxies<'a>(
     let cr3_pool = raw.format == RawFormat::Cr3 && matches!(profile, ProxyLens::Pooled(_));
     // A database describes the lens; only the share of its shading correction visible in the JPEG
     // belongs in the fit. File-owned corrections describe what the camera applied to this image.
-    let database_vignette = embedded.filter(|e| e.source == lightcraft_develop::LensSource::Database && lens.is_none()).and_then(|e| e.vignette);
+    let database_vignette = embedded.filter(|e| e.source.from_database() && lens.is_none()).and_then(|e| e.vignette);
     if !cr3_pool && database_vignette.is_none() {
         correct_vignetting(&mut sensor, embedded, raw.orientation);
     }
@@ -181,7 +181,7 @@ pub(super) fn framed_proxies<'a>(
                 && file_local_look(raw.format)
                 && transform.matrix_is_fallback
                 && lens.is_none()
-                && correction.source == lightcraft_develop::LensSource::Database
+                && correction.source.from_database()
                 && correction.warp.is_some()
         })
         .and_then(|correction| {
@@ -618,7 +618,7 @@ fn align_profile_geometry_against(
     if cr3_baseline.is_some() {
         return Some((aligned, mask, framing));
     }
-    let Some(vignette) = correction.vignette.filter(|_| correction.source == lightcraft_develop::LensSource::Database) else {
+    let Some(vignette) = correction.vignette.filter(|_| correction.source.from_database()) else {
         return Some((aligned, mask, framing));
     };
 

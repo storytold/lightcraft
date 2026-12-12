@@ -432,6 +432,37 @@ fn a_shared_sidecar_stays_with_the_photo_left_behind() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Issue #4713 for Import → Move: a JPEG and a PNG of one name, renamed apart by the move, don't
+/// both take the shared stem sidecar. Only the file that owns it (the one that read it) gets it
+/// under its new name; the other is not handed a copy of a packet that isn't its own.
+#[test]
+fn a_renamed_move_gives_the_stem_sidecar_only_to_its_owner() {
+    let base = temp_dir("stem-owner");
+    let (card, dest) = (base.join("card"), base.join("out"));
+    write_png(&card.join("x.png"), 1);
+    let img = lightcraft_raster::Rgba8 { width: 16, height: 16, data: vec![[90, 120, 150, 255]; 256] };
+    let jpeg = lightcraft_codecs::encode_jpeg(
+        &lightcraft_codecs::EncodeImage::rgba8(&img),
+        90,
+        lightcraft_codecs::ChromaSubsampling::S444,
+        &lightcraft_codecs::EncodeMeta::default(),
+    )
+    .unwrap();
+    std::fs::write(card.join("x.jpg"), jpeg).unwrap();
+    std::fs::write(card.join("x.xmp"), xmp(2)).unwrap();
+    let mut s = session();
+    let r = import_move(&mut s, &[&card], &dest, json!({"organize": "flat", "rename": "{seq:4}"}));
+    assert_eq!(len(&r, "moved"), 2, "{r}");
+    let files = files_under(&dest);
+    let sidecars: Vec<&String> = files.iter().filter(|f| f.ends_with(".xmp")).collect();
+    assert_eq!(sidecars.len(), 1, "one photo owns x.xmp: {files:?}");
+    let rated: Vec<String> = s.catalog.photos().filter(|p| p.rating == 2).map(|p| p.file_name.clone()).collect();
+    assert_eq!(rated.len(), 1, "{rated:?}");
+    let owner_stem = rated[0].rsplit_once('.').map_or(rated[0].as_str(), |(stem, _)| stem);
+    assert_eq!(sidecars[0].as_str(), format!("{owner_stem}.xmp"), "the sidecar went with the photo that read it: {files:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// Into the open library's Originals/ (default destination): the records are saved before the
 /// sources go, and are there after reopening. Move needs somewhere to go and never browses.
 #[test]
@@ -585,18 +616,18 @@ fn finish_keeps_the_original_when_the_copy_changed_to_the_same_length() {
     std::fs::create_dir_all(src.parent().unwrap()).unwrap();
     std::fs::write(&src, b"original bytes").unwrap();
     inject(Fault::NoLink);
-    let placed = place(&src, &dest, "IMG_1.jpg").unwrap();
+    let placed = place(&src, &dest, "IMG_1.jpg", true).unwrap();
     // unchanged copy: the original goes
     assert!(finish(&placed).is_ok());
     assert!(!src.exists());
     // a copy replaced by other bytes of the same length: the original stays
     std::fs::write(&src, b"original bytes").unwrap();
-    let placed = place(&src, &dest, "IMG_1.jpg").unwrap();
+    let placed = place(&src, &dest, "IMG_1.jpg", true).unwrap();
     std::fs::write(&placed.dst, b"different byte").unwrap();
     assert!(finish(&placed).is_err());
     assert_eq!(std::fs::read(&src).unwrap(), b"original bytes");
     // an original edited meanwhile to other bytes of the same length: it stays too
-    let placed = place(&src, &dest, "IMG_1.jpg").unwrap();
+    let placed = place(&src, &dest, "IMG_1.jpg", true).unwrap();
     std::fs::write(&src, b"edited  bytes!").unwrap();
     assert!(finish(&placed).is_err());
     assert_eq!(std::fs::read(&src).unwrap(), b"edited  bytes!");
