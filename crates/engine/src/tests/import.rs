@@ -2856,11 +2856,32 @@ fn empty_recently_deleted_removes_only_trashed_photos() {
     let keep = r["imported"][0].as_u64().unwrap();
     let r = s.execute("library.emptyRecentlyDeleted", &json!({})).unwrap();
     assert_eq!(r["deleted"], 1, "{r}");
+    assert_eq!(r["filesKept"], 1, "the result says how many files stay on disk: {r}");
+    assert!(src.join("a.png").exists(), "the file stays on disk");
     assert!(s.catalog.photo(lightcraft_catalog::PhotoId(id)).is_none());
     assert!(s.catalog.photo(lightcraft_catalog::PhotoId(keep)).is_some());
     // nothing to empty is not an error
     assert_eq!(s.execute("library.emptyRecentlyDeleted", &json!({})).unwrap()["deleted"], 0);
     s.execute("edit.undo", &json!({})).unwrap();
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A virtual copy shares its original's file: trashed together they keep one file, not two.
+#[test]
+fn empty_recently_deleted_counts_a_shared_file_once() {
+    let src = temp_dir("trash-empty-vc");
+    write_png(&src.join("a.png"), 1);
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = r["imported"][0].as_u64().unwrap();
+    s.execute("library.select", &json!({"ids": [id]})).unwrap();
+    s.execute("photo.virtualCopy", &json!({"ids": [id]})).unwrap();
+    let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+    assert_eq!(ids.len(), 2, "the photo and its virtual copy");
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    s.execute("photo.delete", &json!({"ids": ids})).unwrap();
+    let r = s.execute("library.emptyRecentlyDeleted", &json!({})).unwrap();
+    assert!(r["deleted"].as_u64().unwrap() > r["filesKept"].as_u64().unwrap(), "{r}");
     let _ = std::fs::remove_dir_all(&src);
 }
 

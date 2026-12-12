@@ -18,6 +18,26 @@ type Row = BTreeMap<String, Value>;
 const COMMAND: &str = "library.importLightroom";
 /// Largest catalog database or WAL read into memory (4 GiB). The whole file is held in RAM, so the cap stays finite.
 const MAX_FILE: u64 = 1 << 32;
+/// The longest XMP packet kept for one image (what a compressed one may expand to). The bound is per
+/// image, never a running total, so the size of a catalog alone cannot drop a packet.
+const MAX_XMP_PACKET: usize = 16 << 20;
+/// What the row maps of one table may hold, all together: each entry counts its column name (every row owns a copy)
+/// and [`ROW_ENTRY_OVERHEAD`]. Without it a table with a huge column name, or thousands of columns, would turn
+/// compact records into gigabytes of maps.
+const MAX_ROW_BYTES: usize = 2 << 30;
+/// What a map entry costs besides its column name (the key's `String`, the value and the tree node, roughly).
+const ROW_ENTRY_OVERHEAD: usize = 64;
+
+/// Charges one entry named `column` to `used`, which may not go past `limit`; `table` names the culprit.
+fn charge_entry(used: &mut usize, column: &str, limit: usize, table: &str) -> Result<(), String> {
+    *used = used.saturating_add(column.len()).saturating_add(ROW_ENTRY_OVERHEAD);
+    if *used > limit {
+        return Err(format!("{table}: the rows are too large to import (columns or column names too big)"));
+    }
+    Ok(())
+}
+/// Keyword paths kept for the photos of one catalog, all together (a million photos at ~1 KB of paths each still fit).
+const MAX_KEYWORD_BYTES: usize = 1 << 30;
 
 fn error(why: impl Into<String>) -> crate::EngineError {
     crate::EngineError::BadParams { cmd: COMMAND.into(), msg: why.into() }
@@ -84,13 +104,16 @@ impl Reader {
         let compressed = compressed_settings(name);
         let mut left = budget;
         let mut over_budget = 0usize;
+        let mut row_bytes = 0usize;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             let mut row = Row::new();
             let mut settings = None;
             for (column, value) in columns.iter().zip(r.values) {
                 let value = match value {
-                    SqlValue::Null => Value::Null,
+                    // a NULL (also what a record shorter than the schema is padded with) is the same as no entry
+                    // for every reader here, and costs nothing, however many columns the table has
+                    SqlValue::Null => continue,
                     SqlValue::Integer(n) => json!(n),
                     SqlValue::Real(n) => json!(n),
                     SqlValue::Text(s) => json!(s),
@@ -102,6 +125,7 @@ impl Reader {
                         continue;
                     }
                 };
+                charge_entry(&mut row_bytes, column, MAX_ROW_BYTES, name)?;
                 row.insert(column.clone(), value);
             }
             if let (Some((column, bytes)), Some((_, what, _))) = (settings, compressed) {
@@ -114,6 +138,7 @@ impl Reader {
                     left -= declared.unwrap_or(0);
                     match decode_compressed(&bytes, "settings") {
                         Ok(text) => {
+                            charge_entry(&mut row_bytes, column, MAX_ROW_BYTES, name)?;
                             row.insert(column.clone(), Value::String(text));
                         }
                         Err(why) => warnings.push(format!(
@@ -153,6 +178,13 @@ impl Reader {
     }
 
     fn xmp_table(&self) -> Result<(Vec<Row>, Vec<String>), String> {
+        self.xmp_table_within(MAX_XMP_PACKET)
+    }
+
+    /// The `Adobe_AdditionalMetadata` rows. A packet past `max_packet` decoded bytes is left off
+    /// its row and named in the warnings; the bound is per image, so the size of the catalog alone
+    /// never drops a packet.
+    fn xmp_table_within(&self, max_packet: usize) -> Result<(Vec<Row>, Vec<String>), String> {
         let Some(t) = self.tables.iter().find(|t| t.name == "Adobe_AdditionalMetadata") else { return Ok((Vec::new(), Vec::new())) };
         let columns = t.column_names.as_ref().ok_or_else(|| "cannot read Adobe_AdditionalMetadata columns".to_string())?;
         let rows = self.db.read_table(t.rootpage, columns.len()).map_err(|e| format!("Adobe_AdditionalMetadata: {e:?}"))?;
@@ -160,6 +192,7 @@ impl Reader {
             return Err("Adobe_AdditionalMetadata: more than one million records".into());
         }
         let mut warnings = Vec::new();
+        let mut row_bytes = 0usize;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let image = row
@@ -176,20 +209,36 @@ impl Reader {
             let mut mapped = Row::new();
             for (column, value) in columns.iter().zip(row.values) {
                 let value = match value {
-                    SqlValue::Null => Some(Value::Null),
+                    // as in `table_within`: a NULL (or padding) is no entry
+                    SqlValue::Null => None,
                     SqlValue::Integer(n) => Some(json!(n)),
                     SqlValue::Real(n) => Some(json!(n)),
+                    SqlValue::Text(s) if column == "xmp" && s.len() > max_packet => {
+                        warnings.push(format!("image {image}: the XMP packet exceeds {} MiB; it is left out", max_packet >> 20));
+                        None
+                    }
                     SqlValue::Text(s) => Some(json!(s)),
-                    SqlValue::Blob(bytes) if column == "xmp" => match decode_compressed(&bytes, "XMP") {
-                        Ok(packet) => Some(Value::String(packet)),
-                        Err(error) => {
-                            warnings.push(format!("image {image}: {error}"));
-                            None
+                    SqlValue::Blob(bytes) if column == "xmp" => {
+                        // the declared size (the decode checks it) against what is left, before inflating
+                        let declared = bytes.get(..4).and_then(|s| <[u8; 4]>::try_from(s).ok()).map_or(0, |s| u32::from_be_bytes(s) as usize);
+                        let over = |n: usize| n > max_packet;
+                        let decoded = if over(declared) { Ok(None) } else { decode_compressed(&bytes, "XMP").map(Some) };
+                        match decoded {
+                            Ok(Some(packet)) if !over(packet.len()) => Some(Value::String(packet)),
+                            Ok(_) => {
+                                warnings.push(format!("image {image}: the XMP packet exceeds {} MiB; it is left out", max_packet >> 20));
+                                None
+                            }
+                            Err(error) => {
+                                warnings.push(format!("image {image}: {error}"));
+                                None
+                            }
                         }
-                    },
+                    }
                     SqlValue::Blob(_) => None,
                 };
                 if let Some(value) = value {
+                    charge_entry(&mut row_bytes, column, MAX_ROW_BYTES, "Adobe_AdditionalMetadata")?;
                     mapped.insert(column.clone(), value);
                 }
             }
@@ -579,25 +628,42 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     let metadata: HashMap<_, _> = metadata_rows.into_iter().map(|r| (number(&r, "image"), r)).collect();
     let keyword_rows: HashMap<_, _> = optional_table("AgLibraryKeyword", &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
     let mut keywords: HashMap<i64, Vec<String>> = HashMap::new();
+    // each keyword's path is resolved once, however many photos carry it
+    let mut paths: HashMap<i64, Option<String>> = HashMap::new();
+    let mut keyword_bytes = 0usize;
     for r in optional_table("AgLibraryKeywordImage", &mut warnings)? {
         ensure_read_active(cancel)?;
-        let mut parts = Vec::new();
-        let mut at = number(&r, "tag");
-        let mut seen = HashSet::new();
-        while at != 0 {
-            if parts.len() >= 64 || !seen.insert(at) {
-                return Err("cyclic or overly deep keyword hierarchy".into());
+        let tag = number(&r, "tag");
+        let path = match paths.get(&tag) {
+            Some(p) => p.clone(),
+            None => {
+                let mut parts = Vec::new();
+                let mut at = tag;
+                let mut seen = HashSet::new();
+                while at != 0 {
+                    // every ancestor visited counts towards the depth, named or not
+                    if seen.len() >= 64 || !seen.insert(at) {
+                        return Err("cyclic or overly deep keyword hierarchy".into());
+                    }
+                    let Some(k) = keyword_rows.get(&at) else { break };
+                    let name = text(k, "name");
+                    if !name.is_empty() {
+                        parts.push(name.to_string());
+                    }
+                    at = number(k, "parent");
+                }
+                parts.reverse();
+                let p = (!parts.is_empty()).then(|| parts.join("|"));
+                paths.insert(tag, p.clone());
+                p
             }
-            let Some(k) = keyword_rows.get(&at) else { break };
-            let name = text(k, "name");
-            if !name.is_empty() {
-                parts.push(name.to_string());
+        };
+        if let Some(p) = path {
+            keyword_bytes = keyword_bytes.saturating_add(p.len());
+            if keyword_bytes > MAX_KEYWORD_BYTES {
+                return Err("the catalog's keyword assignments together exceed 1 GiB".into());
             }
-            at = number(k, "parent");
-        }
-        parts.reverse();
-        if !parts.is_empty() {
-            keywords.entry(number(&r, "image")).or_default().push(parts.join("|"));
+            keywords.entry(number(&r, "image")).or_default().push(p);
         }
     }
     let group = |rows: Vec<Row>| {
@@ -792,16 +858,17 @@ fn mapped_settings(
     let mut root = crate::preset_import::parse_lua(text)?;
     let deferred = strip_lua_sentinels(&mut root);
     let (mut props, mut values) = crate::preset_import::lua_settings_props(&root)?;
+    // A catalog's develop settings carry the crop edges and angle but no `HasCrop` (XMP has it): the
+    // catalog states the crop, so any crop field means the photo is cropped, and the full frame
+    // (an uncropped photo) clears an existing crop.
+    const CROP: [&str; 5] = ["crs:CropLeft", "crs:CropTop", "crs:CropRight", "crs:CropBottom", "crs:CropAngle"];
+    if !props.contains_key("crs:HasCrop") && CROP.iter().any(|k| props.contains_key(*k)) {
+        props.insert("crs:HasCrop".into(), vec!["True".into()]);
+    }
     // Catalog Lua names the component inversion `Inverted` while XMP's is `MaskInverted`;
     // rename it so an inverted mask keeps its inversion instead of importing as normal.
     for v in values.values_mut() {
         alias_catalog_inverted(v);
-    }
-    // A catalog's develop settings carry the crop edges and angle but no `HasCrop` (XMP has it):
-    // any crop field means the photo is cropped.
-    const CROP: [&str; 5] = ["crs:CropLeft", "crs:CropTop", "crs:CropRight", "crs:CropBottom", "crs:CropAngle"];
-    if !props.contains_key("crs:HasCrop") && CROP.iter().any(|k| props.contains_key(*k)) {
-        props.insert("crs:HasCrop".into(), vec!["True".into()]);
     }
     // Mask edges are fractions of the stored image, like the crop's, so radii go to long-edge units
     // with its aspect: `aspect` is the photo's in LightCraft, which is the shown one for a photo

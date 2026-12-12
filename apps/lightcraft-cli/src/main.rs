@@ -98,6 +98,7 @@ USAGE:
         --deghost none|low|medium|high   --no-align   --bracket N (HDR panorama)
         --projection auto|spherical|cylindrical|perspective   --boundary-warp 0..100
         --auto-crop   --fill-edges   --no-auto-settings
+        --max-megapixels N   (panorama, hdr-panorama) largest output size in megapixels
         --preview OUT.png   only render a ≤ 1024 px preview (nothing written next to the files)
   lightcraft-cli synth-merge hdr|panorama -o DIR
       Write synthetic merge inputs (procedural scene; bracketed DNGs or overlapping PNG views).
@@ -489,6 +490,9 @@ fn merge(args: &[String]) -> Result<(), String> {
             }
             "--boundary-warp" => {
                 p.insert("boundaryWarp".into(), json!(take_value(args, &mut i, "--boundary-warp")?.parse::<f64>().map_err(|e| e.to_string())?));
+            }
+            "--max-megapixels" => {
+                p.insert("maxMegapixels".into(), json!(take_value(args, &mut i, "--max-megapixels")?.parse::<f64>().map_err(|e| e.to_string())?));
             }
             "--auto-crop" => {
                 p.insert("autoCrop".into(), json!(true));

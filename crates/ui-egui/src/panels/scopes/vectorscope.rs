@@ -364,7 +364,7 @@ fn density_texture(ctx: &egui::Context, key: u64, scope: &Arc<Vectorscope>, t: &
 }
 
 /// Whether a backdrop is dark (points glow on it).
-fn is_dark(c: Color32) -> bool {
+pub(super) fn is_dark(c: Color32) -> bool {
     0.2126 * f32::from(c.r()) + 0.7152 * f32::from(c.g()) + 0.0722 * f32::from(c.b()) < 128.0
 }
 
@@ -389,6 +389,20 @@ fn opacity(share: f32, brightness: TraceBrightness) -> f32 {
     }
 }
 
+/// The colour a trace point is drawn in for the mean colour `rgb` of the pixels it stands for: their own
+/// colour at full brightness (on a dark plot lifted towards white, on a light one held darker); near-greys
+/// blend into the theme's text colour `neutral`, so they read on any plot, and every point does with `color` off.
+pub(super) fn trace_color(rgb: [u8; 3], neutral: Color32, dark: bool, color: bool) -> [u8; 3] {
+    let c = chroma(rgb);
+    let [r, g, b] = rgb.map(|v| f32::from(v) / 255.0);
+    let top = r.max(g).max(b).max(1e-3);
+    let (scale, lift) = if dark { (1.0 / top, 0.25) } else { (0.7 / top, 0.0) };
+    let shown = [r, g, b].map(|v| v * scale * (1.0 - lift) + lift);
+    let gray = if color { (1.0 - c[0].hypot(c[1]) / 0.06).clamp(0.0, 1.0) } else { 1.0 };
+    let mix = |v: f32, n: u8| ((v * (1.0 - gray) + f32::from(n) / 255.0 * gray).clamp(0.0, 1.0) * 255.0).round() as u8;
+    [mix(shown[0], neutral.r()), mix(shown[1], neutral.g()), mix(shown[2], neutral.b())]
+}
+
 fn density_image(scope: &Vectorscope, look: Look) -> egui::ColorImage {
     let Look { neutral, dark, color, brightness } = look;
     let n = scope.size;
@@ -398,19 +412,8 @@ fn density_image(scope: &Vectorscope, look: Look) -> egui::ColorImage {
             let (Some(count), Some(rgb)) = (scope.counts.get(i).copied(), scope.mean_color(i)) else {
                 return Color32::TRANSPARENT;
             };
-            let c = chroma(rgb);
-            // the pixels' own colour at full brightness: on a dark plot lifted towards white, on a
-            // light one held darker
-            let [r, g, b] = rgb.map(|v| f32::from(v) / 255.0);
-            let top = r.max(g).max(b).max(1e-3);
-            let (scale, lift) = if dark { (1.0 / top, 0.25) } else { (0.7 / top, 0.0) };
-            let shown = [r, g, b].map(|v| v * scale * (1.0 - lift) + lift);
-            // near-greys blend into the theme's text colour, so they read on any plot (every point,
-            // with Color off)
-            let gray = if color { (1.0 - c[0].hypot(c[1]) / 0.06).clamp(0.0, 1.0) } else { 1.0 };
-            let mix = |v: f32, n: u8| ((v * (1.0 - gray) + f32::from(n) / 255.0 * gray).clamp(0.0, 1.0) * 255.0).round() as u8;
             let alpha = opacity((1.0 + count as f32).ln() / ln_peak, brightness);
-            let [r, g, b] = [mix(shown[0], neutral.r()), mix(shown[1], neutral.g()), mix(shown[2], neutral.b())];
+            let [r, g, b] = trace_color(rgb, neutral, dark, color);
             Color32::from_rgba_unmultiplied(r, g, b, (alpha.clamp(0.0, 1.0) * 255.0) as u8)
         })
         .collect();
