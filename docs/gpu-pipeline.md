@@ -289,8 +289,12 @@ cannot vouch for:
   8-bit and float HDR renders prepare the full frame on the CPU. This keeps neighbourhood
   filters and global values such as dehaze airlight consistent. The GPU finishes one band of
   rows at a time, using local buffer indices and full-frame coordinates for vignette, grain
-  and dither. Each band is read and checked before the next one. Host memory still scales with
-  the full frame. Oversized diagnostic overlays, a row that cannot fit, or an oversized auxiliary
+  and dither. The same input buffers are refilled after each checked readback. Mask and
+  detail planes are packed directly at the actual row count, including a short final band.
+  A failed band invalidates the entire result. Different band heights yield identical samples
+  for the same preparation. Whole-frame GPU preparation can round differently from CPU
+  preparation, so comparisons across that boundary use the CPU/GPU tolerances above.
+  Host memory still scales with the full frame. Oversized diagnostic overlays, a row that cannot fit, or an oversized auxiliary
   table still trigger CPU fallback. Dispatches stay under 65535 workgroups per dimension
   (`groups1` folds 1-D kernels onto two axes).
 - **Sanity checks on the result.** The output buffer is cleared before the per-pixel stage, which

@@ -1527,6 +1527,20 @@ fn storage_bands_match_the_cpu_and_each_other() {
     typical(&mut s);
     s.vignette.amount = -55.0;
     s.grain.amount = 25.0;
+    // Exercise both packed bindings with an uneven last band. Lens correction,
+    // NR, local and global detail and dehaze all read across the cuts.
+    s.optics.distortion = 15.0;
+    s.optics.ca_red = 15.0;
+    s.masks = vec![Mask {
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Linear { start: Point::new(0.5, 0.0), end: Point::new(0.5, 1.0) },
+        }],
+        adjust: lightcraft_develop::LocalAdjustments { moire: 40., exposure: -0.6, sharpness: 20., ..Default::default() },
+        ..Default::default()
+    }];
     // The crystal grain tables alone need about 12 MiB. A binding too
     // small for auxiliary data still falls back without disabling the GPU.
     inject_fault(Fault::Limit(4 << 20));

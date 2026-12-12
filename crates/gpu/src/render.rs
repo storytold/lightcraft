@@ -866,7 +866,29 @@ pub fn render(
         chroma: masks.is_some() && prep.chroma.is_some(),
     };
     let mut finish = Finish::new(&mut cx, &plan, info, req, prep.air, &terms, present)?;
-    let out = finish.dispatch(&mut cx, &lin, &prep, masks.as_ref(), 0..h, fault)?;
+    // the finish kernel's `tex` binding: the texture plane, then the sharpening plane (one binding
+    // for both keeps the kernel within the storage-buffer count every supported device has)
+    let tex_buf: Option<Arc<Buf>> = match (&prep.texture, &prep.sharpen) {
+        (Some(t), Some(sh)) => {
+            let both = gpu.buffer(2 * n);
+            cx.copy_into(t, &both, 0);
+            cx.copy_into(sh, &both, n);
+            Some(Arc::new(both))
+        }
+        (Some(b), None) | (None, Some(b)) => Some(b.clone()),
+        (None, None) => None,
+    };
+
+    let inputs = FinishInputs {
+        lin: &lin,
+        log_l: &prep.log_l,
+        base: &prep.base,
+        clarity: prep.clarity.as_deref(),
+        tex: tex_buf.as_deref(),
+        dark: prep.dark.as_deref(),
+        masks: masks.as_ref(),
+    };
+    let out = finish.dispatch(&mut cx, &inputs, 0..h, fault)?;
     if finish.deep {
         let rendered = deep_output(read_samples(&mut cx, &out, n)?, &plan, req);
         lap("finish + readback (deep)", &mut t, &mut cx);
@@ -976,10 +998,21 @@ fn nonblank(histogram: &Histogram, n: usize) -> Option<()> {
 // The photo-wide coordinate system, curves and grain tables stay fixed across
 // storage bands. Only buffer-local strides and the first frame row change.
 struct Finish {
+    texture: bool,
     params: Vec<u32>,
     aux: Buf,
     deep: bool,
     width: usize,
+}
+
+struct FinishInputs<'a> {
+    lin: &'a Buf,
+    log_l: &'a Buf,
+    base: &'a Buf,
+    clarity: Option<&'a Buf>,
+    tex: Option<&'a Buf>,
+    dark: Option<&'a Buf>,
+    masks: Option<&'a Buf>,
 }
 
 impl Finish {
@@ -1015,32 +1048,15 @@ impl Finish {
         }
         let aux = cx.finish_aux(&aux, fp.grain.as_ref());
 
-        Some(Self { params: p, aux, deep, width: plan.w })
+        if crate::ctx::failed() {
+            return None;
+        }
+        Some(Self { texture: present.texture, params: p, aux, deep, width: plan.w })
     }
 
-    fn dispatch(
-        &mut self,
-        cx: &mut Cx<'_>,
-        lin: &Buf,
-        prep: &Prep,
-        masks: Option<&Buf>,
-        band: std::ops::Range<usize>,
-        fault: Option<crate::Fault>,
-    ) -> Option<Buf> {
+    fn dispatch(&mut self, cx: &mut Cx<'_>, inputs: &FinishInputs<'_>, band: std::ops::Range<usize>, fault: Option<crate::Fault>) -> Option<Buf> {
         let (w, h, deep, gpu) = (self.width, band.len(), self.deep, cx.gpu);
         let n = w * h;
-        // the finish kernel's `tex` binding: the texture plane, then the sharpening plane (one binding
-        // for both keeps the kernel within the storage-buffer count every supported device has)
-        let tex_buf: Option<Arc<Buf>> = match (&prep.texture, &prep.sharpen) {
-            (Some(t), Some(sh)) => {
-                let both = cx.gpu.buffer(2 * n);
-                cx.copy_into(t, &both, 0);
-                cx.copy_into(sh, &both, n);
-                Some(Arc::new(both))
-            }
-            (Some(b), None) | (None, Some(b)) => Some(b.clone()),
-            (None, None) => None,
-        };
         // cleared, so that work which never ran cannot pass for an image (see the check below)
         let out = cx.zeroed(if deep { 3 * n } else { n });
         if fault == Some(crate::Fault::Validation) {
@@ -1053,7 +1069,7 @@ impl Finish {
         let p = &mut self.params;
         p[crate::params::index("H")?] = h as u32;
         p[crate::params::index("BAND_Y")?] = band.start as u32;
-        if prep.texture.is_some() {
+        if self.texture {
             p[crate::params::index("SHP_OFF")?] = n as u32;
         }
         for y0 in (0..h).step_by(rows).filter(|_| fault != Some(crate::Fault::DropWork)) {
@@ -1062,13 +1078,13 @@ impl Finish {
                 "main",
                 p,
                 &[
-                    Some(lin),
-                    Some(&prep.log_l),
-                    Some(&prep.base),
-                    prep.clarity.as_deref(),
-                    tex_buf.as_deref(),
-                    prep.dark.as_deref(),
-                    masks,
+                    Some(inputs.lin),
+                    Some(inputs.log_l),
+                    Some(inputs.base),
+                    inputs.clarity,
+                    inputs.tex,
+                    inputs.dark,
+                    inputs.masks,
                     Some(&self.aux),
                     Some(&out),
                 ],
@@ -1078,6 +1094,18 @@ impl Finish {
 
         Some(out)
     }
+}
+
+/// Offsets are in f32 words. Each readback completes before these bindings are refilled.
+fn write_band(gpu: &Gpu, dst: &Buf, offset: usize, data: &[f32]) -> Option<()> {
+    let bytes = bytemuck::cast_slice(data);
+    let size = wgpu::BufferSize::new(bytes.len() as u64)?;
+    let Some(mut view) = gpu.queue.write_buffer_with(dst.raw(), offset as u64 * 4, size) else {
+        fail(FailKind::OutOfMemory, "out of device memory staging an export band".into());
+        return None;
+    };
+    view.copy_from_slice(bytes);
+    Some(())
 }
 
 /// Keep filters, global statistics and mask evaluation on the whole photo.
@@ -1103,6 +1131,26 @@ fn banded(
         dark: p.dark.is_some(),
         chroma: !terms.is_empty() && p.chroma_blur.is_some(),
     };
+    // Allocate once. Dropping fresh uploads after each readback would fill
+    // the device pool with buffers the next upload never uses.
+    let cap = rows * w;
+    let lin = gpu.buffer(3 * cap);
+    let log_l = gpu.buffer(cap);
+    let base = (!Arc::ptr_eq(&p.log_l, &p.base)).then(|| gpu.buffer(cap));
+    let clarity = present.clarity.then(|| gpu.buffer(cap));
+    let dark = present.dark.then(|| gpu.buffer(cap));
+    let detail = usize::from(present.texture) + usize::from(present.sharpen);
+    let tex = (detail > 0).then(|| gpu.buffer(cap * detail));
+    let masks = (!terms.is_empty()).then(|| gpu.buffer(cap * (terms.len() + if present.chroma { 3 } else { 0 })));
+    let inputs = FinishInputs {
+        lin: &lin,
+        log_l: &log_l,
+        base: base.as_ref().unwrap_or(&log_l),
+        clarity: clarity.as_ref(),
+        tex: tex.as_ref(),
+        dark: dark.as_ref(),
+        masks: masks.as_ref(),
+    };
     let mut finish = Finish::new(&mut cx, plan, info, req, p.air, &terms, present)?;
     let mut pixels = Vec::new();
     let mut samples = Vec::new();
@@ -1115,29 +1163,35 @@ fn banded(
         let height = rows.min(h - y);
         let range = y * w..(y + height) * w;
         let n = range.len();
-        let plane = |v: &Plane| Arc::new(gpu.upload(&v.data[range.clone()]));
-        let lin = gpu.upload(&p.img.data[range.clone()]);
-        let prep = Prep {
-            log_l: plane(&p.log_l),
-            base: plane(&p.base),
-            clarity: p.clarity_blur.as_deref().map(plane),
-            texture: p.texture_blur.as_deref().map(plane),
-            sharpen: p.sharpen_blur.as_deref().map(plane),
-            dark: p.dark.as_deref().map(plane),
-            chroma: None, // packed directly after the masks below
-            air: p.air,
-        };
-        let masks = (!terms.is_empty()).then(|| {
-            let mut data = Vec::with_capacity(n * (terms.len() + if p.chroma_blur.is_some() { 3 } else { 0 }));
-            for m in &p.masks {
-                data.extend_from_slice(&m.alpha.data[range.clone()]);
+        write_band(gpu, &lin, 0, bytemuck::cast_slice(&p.img.data[range.clone()]))?;
+        write_band(gpu, &log_l, 0, &p.log_l.data[range.clone()])?;
+        if let Some(b) = &base {
+            write_band(gpu, b, 0, &p.base.data[range.clone()])?;
+        }
+        if let Some((b, plane)) = clarity.as_ref().zip(p.clarity_blur.as_ref()) {
+            write_band(gpu, b, 0, &plane.data[range.clone()])?;
+        }
+        if let Some((b, plane)) = dark.as_ref().zip(p.dark.as_ref()) {
+            write_band(gpu, b, 0, &plane.data[range.clone()])?;
+        }
+        // The last band can be shorter. The shader uses its actual pixel
+        // count as the stride of every packed plane.
+        if let Some(b) = &tex {
+            for (i, plane) in p.texture_blur.iter().chain(&p.sharpen_blur).enumerate() {
+                write_band(gpu, b, i * n, &plane.data[range.clone()])?;
+            }
+        }
+        if let Some(b) = &masks {
+            for (i, m) in p.masks.iter().enumerate() {
+                write_band(gpu, b, i * n, &m.alpha.data[range.clone()])?;
             }
             if let Some(c) = &p.chroma_blur {
-                data.extend_from_slice(bytemuck::cast_slice(&c.data[range]));
+                write_band(gpu, b, terms.len() * n, bytemuck::cast_slice(&c.data[range]))?;
             }
-            gpu.upload(&data)
-        });
-        let out = finish.dispatch(&mut cx, &lin, &prep, masks.as_ref(), y..y + height, fault)?;
+        }
+        // Exercise the partial-result case on injected failures, after earlier bands succeeded.
+        let last_fault = fault.filter(|_| y + height == h);
+        let out = finish.dispatch(&mut cx, &inputs, y..y + height, last_fault)?;
         if finish.deep {
             samples.extend(read_samples(&mut cx, &out, n)?);
         } else {
@@ -1943,6 +1997,28 @@ fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Ho
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_final_storage_band_invalidates_the_whole_render() {
+        if !crate::available() {
+            lightcraft_testkit::skip!(Gpu, "no GPU adapter");
+            return;
+        }
+        // 1 MiB fits 170 RGB rows. Two complete bands precede the last three rows.
+        let _limit = crate::ctx::LimitOverride::new(1 << 20);
+        let src = Arc::new(Rgb32f::from_fn(512, 343, |_, _| [0.2; 3]));
+        let info = SourceInfo::default();
+        let s = DevelopSettings::default();
+        let mut req = RenderRequest::fit(512, 343);
+        for depth in [lightcraft_pipeline::OutputDepth::U8, lightcraft_pipeline::OutputDepth::F32Hdr] {
+            req.depth = depth;
+            crate::inject_fault(crate::Fault::DropWork);
+            let result = crate::try_render(&src, &info, &s, &req, None);
+            crate::reset_failures();
+            assert!(matches!(result, Err(crate::Fallback::Failed(ref why)) if why.contains("1536 of 1536 pixels unwritten")), "{:?}", result.err());
+            assert!(crate::try_render(&src, &info, &s, &req, None).is_ok());
+        }
+    }
 
     /// Two exports side by side: each band plan leaves room for the other render, so the two together
     /// stay within the free memory they both measured.
