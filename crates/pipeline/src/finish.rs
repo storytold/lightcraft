@@ -897,7 +897,16 @@ fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 
 /// desaturating at the peak. For t = (o - 1) / (peak - 1), t + w*t*(1-t) fixes both
 /// endpoints and has non-negative slope for |w| <= 1. See finish.wgsl.
 fn shape_headroom(o: f32, peak: f32, whites: f32) -> f32 {
-    if whites != 0.0 && o > 1.0 && o < peak { o + whites * (o - 1.0) * ((peak - o) / (peak - 1.0)) } else { o }
+    if whites == 0.0 || o <= 1.0 || o >= peak {
+        return o;
+    }
+    // Scale distance from the endpoint Whites moves toward. Both nonnegative factors
+    // then move in the same direction, even for adjacent f32 inputs. Guard against
+    // rounding past the original value when the adjustment is tiny.
+    let above = o - 1.0;
+    let below = peak - o;
+    let span = peak - 1.0;
+    if whites > 0.0 { (peak - below * (1.0 - whites * (above / span))).max(o) } else { (1.0 + above * (1.0 + whites * (below / span))).min(o) }
 }
 
 /// The tone map on luminance, with the curve's chroma scale and desaturation above `peak`.
@@ -1082,6 +1091,16 @@ pub(crate) fn enc(v: f32, dither: f32) -> u8 {
 mod tests {
     use super::*;
     use lightcraft_develop::Process;
+
+    #[test]
+    fn hdr_whites_orders_adjacent_floats() {
+        // The expanded polynomial reversed these adjacent inputs by one output ULP.
+        for (peak, w, y) in [(16.0, -1.0, 1.2543116_f32), (16.0, 1.0, 7.9210935), (32.0, -1.0, 3.14897), (32.0, 1.0, 15.471501)] {
+            let a = shape_headroom(y, peak, w);
+            let b = shape_headroom(y.next_up(), peak, w);
+            assert!(a <= b, "{peak} {w} {y}: {a} > {b}");
+        }
+    }
 
     #[test]
     fn hdr_whites_anchors_white_and_peak() {

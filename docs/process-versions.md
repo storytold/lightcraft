@@ -32,7 +32,10 @@ the render peak, let `t` be the fraction of that interval and `w` be Whites divi
 map that fraction to `t + w*t*(1-t)` before highlight desaturation. This is the simplest polynomial
 that moves interior values while keeping both endpoints fixed. Its slope ranges from `1-|w|` to
 `1+|w|`, so tones stay ordered. The SDR curve stage still runs as in V18. Apple ProRAW already
-adjusts the HDR lift in its own chain. Numbers 19 and 20 are left for #5439 and #5557.
+adjusts the HDR lift in its own chain. Numbers 19 and 20 remain unimplemented here.
+Both #5439 and #2598 propose 19, and #5557 proposes 20. Saved 19 and 20 retain their numbers
+and render with V18 until their respective processes land. Keep the process list in numeric order
+when filling a gap. The HDR Whites adjustment starts at 21.
 
 ## The rule
 

@@ -874,7 +874,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // finish::luminance_tone, process V21
         let whites = pf(F_HDR_WHITES);
         if (whites != 0.0 && o > 1.0 && o < peak) {
-            o += whites * (o - 1.0) * ((peak - o) / (peak - 1.0));
+            let above = o - 1.0;
+            let below = peak - o;
+            let span = peak - 1.0;
+            if (whites > 0.0) {
+                o = max(o, peak - below * (1.0 - whites * (above / span)));
+            } else {
+                o = min(o, 1.0 + above * (1.0 + whites * (below / span)));
+            }
         }
         if (yl > 1e-9) {
             d = c * o / yl;

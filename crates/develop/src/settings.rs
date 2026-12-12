@@ -138,7 +138,7 @@ pub enum Process {
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
-    /// render as V10).
+    /// render as V10; 19 and 20 fall back to V18 until implemented).
     pub const ALL: [Process; 16] = [
         Process::V1,
         Process::V2,

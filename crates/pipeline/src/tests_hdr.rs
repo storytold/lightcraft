@@ -248,3 +248,22 @@ fn hdr_whites_stays_in_the_proraw_chain() {
     assert!(old.iter().any(|v| *v > 1.0));
     assert_eq!(old, samples(Process::V21));
 }
+
+#[test]
+fn hdr_whites_shapes_the_result_of_highlights() {
+    let src = Rgb32f::from_fn(32, 16, |_, _| [2.0; 3]);
+    for highlights in [-50.0, 50.0] {
+        let mut s = hdr_on(2.0);
+        s.process = lightcraft_develop::Process::V21.version();
+        s.light.highlights = highlights;
+        let neutral = deep(&src, &s, OutputDepth::F32Hdr)[0];
+        assert!((1.0..4.0).contains(&neutral));
+        for whites in [-50.0, 50.0] {
+            s.light.whites = whites;
+            let value = deep(&src, &s, OutputDepth::F32Hdr)[0];
+            let t = (neutral - 1.0) / 3.0;
+            let expected = neutral + 3.0 * (whites as f32 / 100.0) * t * (1.0 - t);
+            assert!((value - expected).abs() < 1e-4, "{highlights} {whites}: {value} vs {expected}");
+        }
+    }
+}
