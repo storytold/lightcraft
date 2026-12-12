@@ -4,7 +4,7 @@
 //!
 //! Sampling renders a small proxy with every stage *after* the sampled one neutralized, so the
 //! picked colour is the one the adjustment will see (e.g. Point Color samples after the colour
-//! mixer, before vibrance, grading, vignette and curves).
+//! mixer, before vibrance, grading and vignette). Curves precede the mixer from V18 on.
 
 use lightcraft_color::perceptual::{lab_to_lch, oklab_from_2020};
 use lightcraft_color::spline::MonotoneCurve;
@@ -81,7 +81,11 @@ pub(crate) fn after_mixer_neutral(d: &mut DevelopSettings) {
     d.grading = Default::default();
     d.vignette.amount = 0.0;
     d.grain.amount = 0.0;
-    d.curve = Default::default();
+    // Only the legacy output curves follow the mixer. From V18 the curve stage
+    // feeds both the mixer and Point Color, so its edits belong in the sample.
+    if d.process.process() < lightcraft_develop::Process::V18 {
+        d.curve = Default::default();
+    }
 }
 
 /// The targeted adjustment tool: the controls (and their new values) a vertical drag of `delta`

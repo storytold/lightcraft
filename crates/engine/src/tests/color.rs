@@ -625,3 +625,44 @@ fn targeted_curve_samples_where_the_process_applies_its_curves() {
     let (plain, saturated) = (point_x(Process::V17, 0.0), point_x(Process::V17, 100.0));
     assert!((plain - saturated).abs() > 1.5 / 255.0, "V17 samples the output: {plain} vs {saturated}");
 }
+
+/// Turn the demo's purple sky green with RGB curves. From V18 the colour tools
+/// see green. Earlier processes apply the curves only after the colour tools.
+fn sky_session(process: lightcraft_develop::Process, green: bool) -> Session {
+    use lightcraft_geom::Point;
+    let mut s = demo();
+    let mut d = active_dev(&s);
+    d.process = process.version();
+    if green {
+        let flat = |level| vec![Point::new(0.0, level), Point::new(1.0, level)];
+        d.curve.red = flat(0.55);
+        d.curve.green = flat(0.75);
+        d.curve.blue = flat(0.5);
+    }
+    s.set_develop(s.active().unwrap(), d, "Green sky").unwrap();
+    s
+}
+
+#[test]
+fn point_color_picks_the_hue_after_v18_curves() {
+    use lightcraft_develop::Process;
+    let pick = |mut s: Session| {
+        s.execute("pointColor.pick", &json!({"x": 0.5, "y": 0.1})).unwrap();
+        active_dev(&s).point_colors[0].hue
+    };
+    let sky = pick(sky_session(Process::V17, false));
+    assert_eq!(pick(sky_session(Process::V17, true)), sky);
+    let hue = pick(sky_session(Process::V18, true));
+    assert!((120.0..165.0).contains(&hue), "expected green, got {hue} degrees (original {sky})");
+}
+
+#[test]
+fn targeted_mixer_uses_the_hue_after_v18_curves() {
+    use lightcraft_develop::Process;
+    let drag = |mut s: Session, target: &str| s.execute("develop.targeted", &json!({"target":target, "x":0.5, "y":0.1, "delta":10})).unwrap();
+    assert_eq!(drag(sky_session(Process::V17, true), "sat"), drag(sky_session(Process::V17, false), "sat"));
+    for target in ["hue", "sat", "lum"] {
+        let changed = drag(sky_session(Process::V18, true), target);
+        assert_eq!(changed[format!("mixer.green.{target}")], 10.0, "{changed}");
+    }
+}
