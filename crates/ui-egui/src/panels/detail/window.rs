@@ -71,8 +71,9 @@ pub(super) fn request_window(app: &mut LightcraftApp, c: &WindowCtx, v: &WindowV
     // a window waits for the original another window job is decoding (see `defer_window`)
     let original_held = app.session.media.has_source(c.id, lightcraft_engine::SourceLevel::for_size(fw.max(fh)));
     let window_pending = app.renderer.is_pending(Slot::Region) || app.renderer.is_pending(Slot::RegionBefore);
-    if crate::region::defer_window(window_pending, original_held) {
-        return if v.before { app.region_before_view } else { app.region_view }.filter(|w| w.photo == c.id);
+    let deferred = crate::region::defer_window(window_pending, original_held);
+    if deferred && !v.before {
+        return app.region_view.filter(|w| w.photo == c.id);
     }
     let job = if v.before {
         app.session.region_job_before(c.id, fw, fh, win, !c.crop_tool)
@@ -99,8 +100,12 @@ pub(super) fn request_window(app: &mut LightcraftApp, c: &WindowCtx, v: &WindowV
     // The overlay and the proof are part of the tile's identity too, so changing mask view/colour
     // or the proof never leaves a stale region tile on screen while its replacement renders.
     let proof_key = if v.before { 0 } else { proof.map_or(0, |p| p.key()) };
-    let look = job.settings.hash64() ^ overlay.key().rotate_left(17) ^ proof_key.rotate_left(41);
+    let look = job.settings.hash64() ^ overlay.key().rotate_left(17) ^ proof_key.rotate_left(41) ^ u64::from(job.request.apply_crop).rotate_left(53);
     let view = crate::region::RegionView { photo: c.id, before: v.before, key: job.key, full: (fw, fh), window: win, settings: look };
+    if deferred {
+        // A pan or zoom can reuse the old Before at its own coordinates while the original decodes.
+        return app.region_before_view.filter(|w| w.photo == c.id && w.settings == look);
+    }
     // windows of other photos, looks and zooms of this side can't be drawn any more
     app.region_tiles.retain(|(before, _), t| *before != v.before || t.is_current(c.id, (fw, fh), look, c.interacting));
     app.region_tiles.insert((v.before, job.key), view);

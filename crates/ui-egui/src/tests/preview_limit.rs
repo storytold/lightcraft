@@ -679,6 +679,209 @@ mod in_the_loupe {
         assert!(tile(&h, Slot::RegionBefore).is_some() && tile(&h, Slot::Region).is_none());
     }
 
+    struct HdrDisplay;
+    impl crate::hdr_view::HdrPresenter for HdrDisplay {
+        fn headroom(&self) -> Option<f32> {
+            Some(4.0)
+        }
+        fn paint(&self, _: &egui::Painter, _: egui::Rect, _: &std::sync::Arc<crate::hdr_view::HdrPixels>) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn discarding_previews_refreshes_the_hdr_upload_after_a_file_changes() {
+        let fixture = crate::tests_fixtures::SyntheticLibrary::with_photos("hdr-cache-refresh", 2);
+        let mut h = Headless::new(fixture.app(), [900.0, 700.0], 1.0);
+        h.app.hdr_presenter = Some(Box::new(HdrDisplay));
+        h.request("ui.set", json!({"view": "detail"}), T);
+        h.app.run("develop.hdr", json!({"enabled": true})).unwrap();
+        assert!(h.settle(SETTLE));
+        let main = &h.app.renderer.textures[&Slot::Main];
+        let original = main.hdr.clone().expect("the original HDR rendition");
+        let edit_key = main.key;
+        let photo = h.app.session.catalog.photo(main.photo).unwrap();
+        let lightcraft_catalog::Source::File { path } = &photo.source else { panic!("expected a fixture file") };
+        std::fs::copy(std::path::Path::new(path).with_file_name("b.png"), path).unwrap();
+        h.app.run("library.clearPreviews", json!({})).unwrap();
+        assert!(h.settle(SETTLE));
+        let main = &h.app.renderer.textures[&Slot::Main];
+        let replacement = main.hdr.as_ref().expect("the refreshed HDR rendition");
+        assert_eq!(main.key, edit_key, "the catalog edit did not change");
+        assert!(original.rgba_f16() != replacement.rgba_f16(), "the render read the replacement file");
+        assert_ne!(original.key, replacement.key, "the presenter must upload the replacement");
+        let upload = replacement.key;
+        h.step();
+        assert_eq!(h.app.renderer.textures[&Slot::Main].hdr.as_ref().unwrap().key, upload, "a repaint reuses the upload");
+    }
+
+    #[test]
+    fn a_small_hdr_photo_uses_the_pixel_grid_at_explicit_zoom() {
+        let fixture = crate::tests_fixtures::SyntheticLibrary::new("hdr-pixel-zoom");
+        let mut h = Headless::new(fixture.app(), [1400.0, 900.0], 1.0);
+        h.app.hdr_presenter = Some(Box::new(HdrDisplay));
+        h.request("ui.set", json!({"view": "detail", "right": "none", "filmstrip": false}), T);
+        h.app.run("develop.hdr", json!({"enabled": true})).unwrap();
+        for (zoom, hdr) in [(crate::state::Zoom::Fit, true), (crate::state::Zoom::Percent(200.0), false), (crate::state::Zoom::Fit, true)] {
+            h.app.ui.zoom = zoom;
+            assert!(h.settle(SETTLE));
+            assert_eq!(h.app.loupe_hdr_drawn, hdr, "{zoom:?}");
+        }
+    }
+
+    // A fitted HDR edit returns to sharp SDR tiles at high zoom, including both sides of a comparison.
+    #[test]
+    fn an_hdr_edit_keeps_sharp_sdr_tiles_at_high_zoom() {
+        let (_fx, mut h, _) = detail();
+        h.app.hdr_presenter = Some(Box::new(HdrDisplay));
+        let r = h.request("engine.execute", json!({"command": "develop.hdr", "params": {"enabled": true}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        assert!(h.app.loupe_hdr_drawn, "the fitted photo uses HDR");
+        h.request("engine.execute", json!({"command": "view.zoom100"}), T);
+        h.settle(SETTLE);
+        assert!(tile(&h, Slot::Region).is_some() && h.app.region_before_view.is_none(), "the zoomed After has a sharp tile");
+        assert!(!h.app.loupe_hdr_drawn && h.app.renderer.textures[&Slot::Main].hdr.is_none(), "no full-frame HDR render at high zoom");
+
+        let r = h.request("engine.execute", json!({"command": "view.softProof", "params": {"on": true}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        assert!(h.app.region_view.is_some(), "a soft proof of an HDR edit is a window");
+        h.request("engine.execute", json!({"command": "view.softProof", "params": {"on": false}}), T);
+        h.settle(SETTLE);
+        assert!(tile(&h, Slot::Region).is_some() && !h.app.loupe_hdr_drawn, "the unproofed zoom also uses the sharp tile");
+
+        for (command, params) in [("panel.masking", json!({})), ("mask.add", json!({"kind": "radial", "center": [0.4, 0.5], "rx": 0.2, "ry": 0.2}))] {
+            let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+            assert_eq!(r["ok"], true, "{command}: {r}");
+        }
+        h.app.ui.mask_overlay = true;
+        h.settle(SETTLE);
+        let id = h.app.session.active().expect("a photo");
+        let d = h.app.session.develop_of(id).expect("settings");
+        assert!(matches!(crate::panels::detail::view_overlay(&h.app, &d), lightcraft_pipeline::Overlay::Mask { .. }), "the mask overlay is shown");
+        assert!(h.app.region_view.is_some(), "a mask overlay on an HDR edit is a window");
+        // A new mask with no adjustments still has an automatic overlay in the Masking panel.
+        h.request("engine.execute", json!({"command": "panel.edit"}), T);
+        h.app.ui.mask_overlay = false;
+        assert_eq!(crate::panels::detail::view_overlay(&h.app, &d), lightcraft_pipeline::Overlay::None);
+
+        h.app.ui.before_after = crate::state::BeforeAfter::Original;
+        h.settle(SETTLE);
+        assert!(h.app.region_before_view.is_some(), "the Before alone (8-bit) is a window");
+        assert_eq!(h.app.region_view, None);
+
+        use crate::state::BeforeAfter;
+        for mode in [BeforeAfter::SideBySide, BeforeAfter::TopBottom, BeforeAfter::Split, BeforeAfter::SplitTopBottom] {
+            h.app.ui.before_after = mode;
+            h.settle(SETTLE);
+            assert!(h.app.region_before_view.is_some() && tile(&h, Slot::RegionBefore).is_some(), "sharp Before in {mode:?}");
+            assert!(tile(&h, Slot::Region).is_some() && !h.app.loupe_hdr_drawn, "sharp SDR After in {mode:?}");
+        }
+
+        h.app.hdr_presenter = None;
+        h.settle(SETTLE);
+        assert!(tile(&h, Slot::Region).is_some(), "the SDR After has a tile before the gesture");
+        let at = h.app.canvas_rect.unwrap().center();
+        h.request("ui.move", json!({"x": at.x, "y": at.y}), T);
+        h.request("ui.zoom", json!({"factor": 1.08}), T);
+        h.app.hdr_presenter = Some(Box::new(HdrDisplay));
+        h.step();
+        assert!(h.app.size_hold.holding(h.view.ctx.input(|i| i.time)), "the SDR plan is still held");
+        assert!(tile(&h, Slot::Region).is_some() && !h.app.loupe_hdr_drawn, "the held After stays sharp");
+        assert!(h.app.region_before_view.is_some() && tile(&h, Slot::RegionBefore).is_some(), "the held Before stays sharp");
+
+        h.app.ui.before_after = BeforeAfter::Off;
+        h.request("engine.execute", json!({"command": "view.zoomFit"}), T);
+        assert!(h.step_until(SETTLE, |h| h.app.loupe_hdr_drawn && h.app.region_view.is_none()), "Fit restores HDR");
+    }
+
+    #[test]
+    fn a_large_fitted_hdr_comparison_requests_both_renditions_at_display_resolution() {
+        for fullscreen in [false, true] {
+            let (_fixture, mut h, _) = detail();
+            if fullscreen {
+                h.app.ui.view = crate::state::ViewMode::PhotoGrid;
+                h.step();
+                h.app.session.media.set_budget(16 << 20);
+                h.app.ui.fullscreen = true;
+            }
+            let work = Rc::new(RefCell::new(PinchWork::default()));
+            h.app.renderer.set_offload(Box::new(PinchOffload(work.clone())));
+            h.app.hdr_presenter = Some(Box::new(HdrDisplay));
+            h.app.run("develop.hdr", json!({"enabled": true})).unwrap();
+            h.app.ui.before_after = crate::state::BeforeAfter::Split;
+            h.app.ui.settings.preview_limit = 0;
+            h.size = egui::vec2(3900.0, 2680.0);
+            h.step();
+            let main = {
+                let mut w = work.borrow_mut();
+                assert!(!w.jobs.iter().any(|(s, _)| *s == Slot::Before), "Before waits for the original");
+                let i = w.jobs.iter().position(|(s, _)| *s == Slot::Main).unwrap();
+                w.jobs.remove(i).1
+            };
+            let dimensions = (main.request.max_w, main.request.max_h);
+            assert!(main.hdr_display && dimensions.0 > SourceLevel::Preview.max_edge());
+            work.borrow_mut().finished.push((Slot::Main, main.run(), 0.0));
+            h.step();
+            let w = work.borrow();
+            let before = &w.jobs.iter().find(|(s, _)| *s == Slot::Before).unwrap().1;
+            assert!(matches!(before.source, SourceRef::Loaded(_)) && !before.hdr_display);
+            assert_eq!((before.request.max_w, before.request.max_h), dimensions);
+            assert!(!w.jobs.iter().any(|(slot, _)| *slot == Slot::Region), "no SDR tile over the HDR photo");
+        }
+    }
+
+    #[test]
+    fn zoomed_before_starts_its_original_while_the_hdr_edits_main_preview_is_pending() {
+        for different_outliers in [false, true] {
+            let (_fx, mut h, _) = detail();
+            let id = h.app.session.active().unwrap();
+            let mut settings = (*h.app.session.develop_of(id).unwrap()).clone();
+            settings.hdr.enabled = true;
+            settings.detail.nr_outliers = different_outliers;
+            h.app.session.set_develop(id, settings, "HDR comparison").unwrap();
+            h.app.hdr_presenter = Some(Box::new(HdrDisplay));
+            h.app.ui.before_after = crate::state::BeforeAfter::Split;
+            h.app.ui.zoom = crate::state::Zoom::Percent(100.0);
+            let work = Rc::new(RefCell::new(PinchWork::default()));
+            h.app.renderer.set_offload(Box::new(PinchOffload(work.clone())));
+            h.step();
+            let take = |slot| {
+                let mut w = work.borrow_mut();
+                let pos = w.jobs.iter().position(|(s, _)| *s == slot)?;
+                Some(w.jobs.remove(pos).1)
+            };
+            let main = take(Slot::Main).expect("the canvas-sized whole frame");
+            assert!(!main.hdr_display);
+            assert_eq!(main.level, SourceLevel::Preview);
+            assert!(main.request.max_w.max(main.request.max_h) <= SourceLevel::Preview.max_edge());
+            let before = take(Slot::RegionBefore).expect("Before starts before Main returns");
+            assert_eq!(before.level, SourceLevel::Full);
+            assert!(matches!(before.source, SourceRef::File { outliers: false, .. }));
+            let decoding = h.app.region_before_view.unwrap();
+            h.app.ui.pan = (0.85, 0.75);
+            h.step();
+            assert_eq!(h.app.region_before_view, Some(decoding), "a pan keeps the Before tile at its original coordinates during decode");
+            assert!(h.app.renderer.is_pending(Slot::RegionBefore));
+            work.borrow_mut().finished.push((Slot::RegionBefore, before.run(), 0.0));
+            h.step();
+            assert_ne!(h.app.region_before_view.unwrap().window, decoding.window, "the decoded original supplies the new pan");
+            let panned = take(Slot::RegionBefore).expect("Before requests the new coordinates");
+            work.borrow_mut().finished.push((Slot::RegionBefore, panned.run(), 0.0));
+            h.step();
+            let old_tile = h.app.region_before_view.expect("Before has a zoom tile");
+            assert!(tile(&h, Slot::RegionBefore).is_some() && h.app.renderer.is_pending(Slot::Main));
+            h.app.session.media.forget(id);
+            h.app.session.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+            h.step();
+            assert_eq!(h.app.region_before_view, Some(old_tile), "the unchanged Before stays sharp");
+            h.app.session.execute("beforeAfter.setBefore", &json!({"source": "current"})).unwrap();
+            h.step();
+            assert!(h.app.region_before_view.is_none_or(|v| v.key != old_tile.key), "the previous Before edit must not be drawn");
+        }
+    }
+
     // Given a wipe (Split), both sides are windows, drawn over the same rect
     #[test]
     fn a_wipe_windows_both_sides() {

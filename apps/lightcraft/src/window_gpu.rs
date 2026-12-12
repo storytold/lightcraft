@@ -135,12 +135,16 @@ impl Files {
     /// The window's renderer is up: empty the marker (it is never deleted, so every copy locks the
     /// same file; an empty one names no failed start) and (Windows) remember the renderer.
     pub fn started(&self, r: WindowRenderer) {
+        self.clear_start_marker();
+        if cfg!(windows) {
+            Self::write(self.remembered(), r);
+        }
+    }
+    /// Release this start without recording a renderer failure.
+    pub fn clear_start_marker(&self) {
         if let Some(f) = self.held().take() {
             Self::clear(&f, self.marker());
             let _ = f.unlock();
-        }
-        if cfg!(windows) {
-            Self::write(self.remembered(), r);
         }
     }
     /// Whether this copy armed the marker and the start has not come up.

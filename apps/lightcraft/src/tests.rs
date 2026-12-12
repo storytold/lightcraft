@@ -35,7 +35,7 @@ fn no_update_check_is_a_single_launch_option() {
 }
 
 #[test]
-fn desktop_clear_color_stays_opaque_with_a_modal_open() {
+fn desktop_clear_color_matches_the_framebuffer_with_a_modal_open() {
     let mut app = App(
         LightcraftApp::new(Session::new(), Services::default()),
         PrefsWriter::default(),
@@ -46,8 +46,16 @@ fn desktop_clear_color_stays_opaque_with_a_modal_open() {
     );
     app.0.run("app.settings", serde_json::json!({})).unwrap();
     assert!(app.0.ui.dialog.is_some());
-    for visuals in [egui::Visuals::dark(), egui::Visuals::light()] {
-        assert_eq!(eframe::App::clear_color(&app, &visuals)[3], 1.0);
+    use eframe::wgpu::TextureFormat as F;
+    let background = egui::Color32::from_rgb(12, 12, 12);
+    let gamma = background.to_normalized_gamma_f32();
+    let linear = egui::Rgba::from(background).to_array();
+    for (target_format, expected) in [(None, gamma), (Some(F::Bgra8Unorm), gamma), (Some(F::Bgra8UnormSrgb), linear), (Some(F::Rgba16Float), linear)]
+    {
+        app.2 = Some(HostWindow { ctx: egui::Context::default(), textures: None, target_format });
+        for visuals in [egui::Visuals::dark(), egui::Visuals::light()] {
+            assert_eq!(eframe::App::clear_color(&app, &visuals), expected);
+        }
     }
 }
 
@@ -708,6 +716,14 @@ fn a_gpu_loss_right_after_a_restart_is_not_restarted_again() {
     assert!(lost_again_too_soon(true, RAPID_REPEAT / 2));
     assert!(!lost_again_too_soon(true, RAPID_REPEAT * 2));
     assert!(!lost_again_too_soon(false, RAPID_REPEAT / 2));
+}
+
+#[test]
+fn only_the_same_process_inherits_an_unsaved_gpu_preference_on_x11() {
+    use crate::gpu_crash::x11_recovery_notice;
+    assert!(x11_recovery_notice(None).is_none());
+    assert!(x11_recovery_notice(Some("0")).is_none());
+    assert!(x11_recovery_notice(Some(&std::process::id().to_string())).is_some());
 }
 
 /// Issue #136: a GPU init marker left by a crashed launch is reported once and removed.

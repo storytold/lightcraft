@@ -30,6 +30,7 @@ pub mod export_task;
 mod find_similar;
 mod focus_scan;
 mod frame_rate;
+pub mod hdr_view;
 pub mod headless;
 pub mod i18n;
 pub mod icons;
@@ -164,6 +165,11 @@ pub struct LightcraftApp {
     pub integrated_titlebar: bool,
     /// The `movable` flag last given to the window (macOS, `craft_window::title_bar::sync_movable`).
     pub window_movable: Option<bool>,
+    /// Set by the host when the window is HDR (and HDR display is on): HDR edits' loupe renders
+    /// carry their HDR rendition and are painted through it ([`hdr_view`]).
+    pub hdr_presenter: Option<Box<dyn hdr_view::HdrPresenter>>,
+    /// Effective startup override from the desktop host, when set.
+    pub hdr_display_override: Option<bool>,
     /// The host installed a native menu bar (no in-window menus then).
     pub native_menu: bool,
     /// Shortcuts the native menu bar currently handles (`Cmd+Z`, `G`…): the egui shortcut handler
@@ -328,6 +334,8 @@ pub struct LightcraftApp {
     /// What the loupe drew last frame: photo and source ("render", "cached", "embedded", "small",
     /// "thumb", "none").
     pub loupe_shown: Option<(lightcraft_catalog::PhotoId, &'static str)>,
+    /// The main window drew an HDR rendition in its last pass.
+    loupe_hdr_drawn: bool,
     /// When each photo stepped to in the loupe first showed (`ui.inspect` → `perf.loupeSteps`).
     pub loupe_timing: loupe_timing::LoupeTiming,
     /// The app-wide background preparation settings were handed from the saved app settings to
@@ -452,7 +460,8 @@ pub struct LightcraftApp {
 /// headless fallback's settle budget).
 const SCREENSHOT_SETTLE_MS: f64 = 3000.0;
 /// How long a windowed screenshot waits for the compositor before falling back to headless.
-const SCREENSHOT_FALLBACK_MS: f64 = 2000.0;
+pub const SCREENSHOT_FALLBACK: std::time::Duration = std::time::Duration::from_secs(2);
+const SCREENSHOT_FALLBACK_MS: f64 = SCREENSHOT_FALLBACK.as_millis() as f64;
 /// Screenshots admitted at once (queued, issued and completed-but-undrained).
 const MAX_PENDING_SHOTS: usize = 4;
 /// Bytes one screenshot image may use.

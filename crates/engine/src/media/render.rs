@@ -32,6 +32,9 @@ pub struct RenderJob {
     pub view_cache: Option<(Arc<PreviewCache>, Hash128)>,
     /// Render for this monitor profile ([`Self::with_display`]).
     pub display: Option<Arc<crate::display::Display>>,
+    /// HDR display ([`RenderJob::with_hdr_display`]): also render the HDR rendition into
+    /// [`Rendered::deep`].
+    pub hdr_display: bool,
     /// Shown on screen at once and not kept: the result may stay on the GPU as a texture
     /// ([`Self::on_screen`]).
     pub on_screen: bool,
@@ -449,6 +452,8 @@ impl RenderJob {
                     st.keep_source(corrected.clone().filter(|c| !std::sync::Arc::ptr_eq(c, src)));
                 }
                 let src = corrected.as_ref().unwrap_or(src);
+                let full = self.request.quality == Quality::Full;
+                let render_hdr = full && self.hdr_display && self.supports_hdr_display();
                 let info = source.info_or(self.info);
                 if let Some(input) = self.curve_input {
                     // (an over-budget brush mask fails here, as below, rather than sampling a mask missing its later strokes)
@@ -494,11 +499,10 @@ impl RenderJob {
                         slide_photo: None,
                     };
                 }
-                let pixels_needed =
-                    self.cache.is_some() || self.display.is_some() || (self.view_cache.is_some() && self.request.quality == Quality::Full);
+                let pixels_needed = self.cache.is_some() || self.display.is_some() || (self.view_cache.is_some() && full) || render_hdr;
                 let frame = (self.on_screen && !pixels_needed && gpu)
                     .then(|| develop_on_screen(src, &info, &self.settings, &request, self.stages.as_deref()));
-                let (mut rendered, gpu_fallback) = match frame {
+                let (mut rendered, mut gpu_fallback) = match frame {
                     Some(OnScreen::Frame(frame, histogram)) => {
                         return RenderResult {
                             request_id: self.request_id,
@@ -522,6 +526,13 @@ impl RenderJob {
                     Some(OnScreen::Pixels(r)) => (r, None),
                     None => develop_reporting(src, &info, &self.settings, &request, self.stages.as_deref(), gpu),
                 };
+                // HDR display: the HDR rendition too, for the window to show (see `hdr_display.rs`)
+                if render_hdr && !lightcraft_gpu::shutting_down() {
+                    let (deep, fallback) =
+                        super::hdr_display::rendition(src, &info, &self.settings, &request, self.stages.as_deref(), self.display_fit, gpu);
+                    rendered.deep = deep;
+                    gpu_fallback = gpu_fallback.or(fallback);
+                }
                 // for a display profile: the image goes to the display's values, the histogram
                 // and the cached view preview stay sRGB
                 let mut srgb = None;

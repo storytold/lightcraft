@@ -125,6 +125,7 @@ struct App(LightcraftApp, PrefsWriter, Option<HostWindow>, NightlyExit, #[cfg(ta
 
 /// Host ownership, not a Context retained by its own plugin; the legacy `None` constructor remains valid.
 struct HostWindow {
+    target_format: Option<eframe::wgpu::TextureFormat>,
     ctx: egui::Context,
     textures: Option<WindowTextures>,
 }
@@ -237,7 +238,14 @@ impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         // The transparency-capable DirectComposition window is a presentation workaround;
         // translucent UI layers (disabled panels, modal dimming) must not reveal the desktop.
-        egui::Color32::from_rgb(12, 12, 12).to_normalized_gamma_f32()
+        let background = egui::Color32::from_rgb(12, 12, 12);
+        let target = self.2.as_ref().and_then(|window| window.target_format);
+        if target.is_some_and(|format| format == eframe::wgpu::TextureFormat::Rgba16Float || format.is_srgb()) {
+            // Match the linear framebuffer shader in egui-wgpu, including sRGB attachments.
+            egui::Rgba::from(background).to_array()
+        } else {
+            background.to_normalized_gamma_f32()
+        }
     }
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         note_for_restart(&self.0);
@@ -594,6 +602,8 @@ fn main() -> eframe::Result {
     // started again after the window's GPU device was lost
     let restart_notice = gpu_lost_restart_check();
     let gpu_crash = gpu_crash.or(gpu_lost);
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let gpu_crash = gpu_crash.or_else(|| gpu_crash::x11_recovery_notice(std::env::var(gpu_crash::X11_RECOVERY).ok().as_deref()));
     let gpu_on = prefs.as_ref().is_none_or(|u| u.settings.gpu) && gpu_crash.is_none();
     // a failed start never saves the switched-off preference: its renderer retry keeps the GPU off itself
     let gpu_off_unsaved = gpu_crash.is_some();
@@ -604,7 +614,15 @@ fn main() -> eframe::Result {
         prefs.as_ref().map_or_else(|| lightcraft_ui_egui::state::AppSettings::default().compose_window, |ui| ui.settings.compose_window)
             && std::env::var_os("WGPU_BACKEND").is_none();
     let win_files = std::sync::Arc::new(window_files(in_memory));
-    let window_gpu::Chosen { renderer, wgpu_options, which: window_renderer, notice: window_notice } = window_gpu::choose(&win_files, compose_window);
+    let window_gpu::Chosen { renderer, mut wgpu_options, which: window_renderer, notice: window_notice } =
+        window_gpu::choose(&win_files, compose_window);
+    // HDR display (LR-VIEW-HDR-DISPLAY): ask for an HDR (scRGB) surface, taken when offered
+    let hdr_override = hdr_display::surface_override(std::env::var("LIGHTCRAFT_HDR_DISPLAY").ok().as_deref());
+    let hdr_display =
+        hdr_override.unwrap_or_else(|| prefs.as_ref().map_or(lightcraft_ui_egui::state::HDR_DISPLAY_DEFAULT, |u| u.settings.hdr_display));
+    wgpu_options.prefer_hdr = hdr_display;
+    wgpu_options.device_lost = Some(lightcraft_engine::gpu::window_device_loss());
+    wgpu_options.deferred_capture_timeout = Some(lightcraft_ui_egui::SCREENSHOT_FALLBACK);
     win_files.arm(window_renderer);
     let win_files_app = win_files.clone();
     // the window came up: a failure after this is LightCraft stopping, not a start that failed
@@ -649,16 +667,35 @@ fn main() -> eframe::Result {
     let app_log_file = log_file.clone();
     #[cfg(all(unix, not(target_os = "macos")))]
     let mut options = options;
-    // winit has no file drag-and-drop on Wayland (only on X11), so dropping files from the file
-    // manager showed a "no" cursor. Run through XWayland when it's there; LIGHTCRAFT_WAYLAND=1
-    // keeps the native Wayland backend.
     #[cfg(all(unix, not(target_os = "macos")))]
-    if std::env::var_os("DISPLAY").is_some() && std::env::var_os("LIGHTCRAFT_WAYLAND").is_none() {
-        options.event_loop_builder = Some(Box::new(|b| {
-            use winit::platform::x11::EventLoopBuilderExtX11;
-            b.with_x11();
-        }));
-    }
+    let display = {
+        use hdr_display::UnixDisplay;
+        use winit::platform::{wayland::EventLoopBuilderExtWayland, x11::EventLoopBuilderExtX11};
+        let set = |key| std::env::var_os(key).is_some_and(|value| !value.is_empty());
+        let wayland = set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET");
+        let display = hdr_display::unix_display(
+            set("DISPLAY"),
+            wayland,
+            std::env::var("LIGHTCRAFT_WAYLAND").ok().as_deref(),
+            window_renderer,
+            cfg!(target_os = "linux") && hdr_display,
+        );
+        options.wgpu_options.prefer_hdr &= display.allows_hdr(wayland);
+        match display {
+            UnixDisplay::X11 => {
+                options.event_loop_builder = Some(Box::new(|b| {
+                    b.with_x11();
+                }))
+            }
+            UnixDisplay::Wayland | UnixDisplay::WaylandWithX11Fallback => {
+                options.event_loop_builder = Some(Box::new(|b| {
+                    b.with_wayland();
+                }))
+            }
+            UnixDisplay::Default => {}
+        }
+        display
+    };
     let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         eframe::run_native(
             lightcraft_ui_egui::channel::name(),
@@ -672,8 +709,9 @@ fn main() -> eframe::Result {
                 // (never required: without it, AI masks offer to download it; see docs/ai-masks.md)
                 // and the user's own download locations, one base URL per line (LIGHTCRAFT_SAM3_MIRRORS too)
                 session = session.with_default_sam3_model();
-                // HDR display: SDR unless the surface, platform and display all allow HDR
-                hdr_display::report(cc.wgpu_render_state.as_ref().map(|r| r.target_format));
+                let state = cc.wgpu_render_state.as_ref();
+                hdr_display::report(hdr_display, state);
+                let hdr_presenter = if hdr_display { lightcraft_hdr_display::HdrDisplay::new(state) } else { None };
                 let mut app = LightcraftApp::new(session, services(cc, app_log_file.as_deref()));
                 #[cfg(target_os = "macos")]
                 {
@@ -693,6 +731,8 @@ fn main() -> eframe::Result {
                 app.alt_asks_for_library = matches!(launch, Launch::Open { alt_asks: true, .. });
                 lightcraft_ui_egui::i18n::set_language(app.ui.language);
                 app.integrated_titlebar = cfg!(target_os = "macos");
+                app.hdr_display_override = hdr_override;
+                app.hdr_presenter = hdr_presenter.map(|h| Box::new(h) as Box<dyn lightcraft_ui_egui::hdr_view::HdrPresenter>);
                 app.notices.extend(prefs_warning);
                 app.notices.extend(launch_notices);
                 app.notices.extend(window_notice);
@@ -779,7 +819,7 @@ fn main() -> eframe::Result {
                 Ok(Box::new(App(
                     app,
                     writer,
-                    Some(HostWindow { ctx: cc.egui_ctx.clone(), textures: window_textures }),
+                    Some(HostWindow { target_format: state.map(|s| s.target_format), ctx: cc.egui_ctx.clone(), textures: window_textures }),
                     NightlyExit { session: session_state_in_callback, notice_shown: notice_shown_in_callback },
                     #[cfg(target_os = "macos")]
                     menu,
@@ -845,6 +885,24 @@ fn main() -> eframe::Result {
         // Nightly record is finished first (a clean hand-off), so the new process owns its own
         // session instead of joining this one's doomed record as a secondary.
         let finish = || nightly_session::finish_once(&session_state, notice_shown.load(std::sync::atomic::Ordering::Relaxed));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if display.retry_on_x11(e)
+            && let Ok(exe) = std::env::current_exe()
+        {
+            use std::os::unix::process::CommandExt as _;
+            // winit permits only one event loop per process. Keep the renderer and arguments for the X11 attempt.
+            log::warn!("Wayland could not start the window ({e}). Retrying on X11.");
+            win_files.clear_start_marker();
+            finish();
+            let mut retry = std::process::Command::new(exe);
+            retry.args(std::env::args_os().skip(1)).env("LIGHTCRAFT_WAYLAND", "0");
+            if gpu_off_unsaved {
+                retry.env("LIGHTCRAFT_GPU", "0").env(gpu_crash::X11_RECOVERY, std::process::id().to_string());
+            }
+            let error = retry.exec();
+            log::error!("Could not restart on X11: {error}");
+            win_files.arm(window_renderer);
+        }
         if window_gpu::relaunch_after_failure(&win_files, gpu_off_unsaved, finish) {
             log::error!("LightCraft could not open its window with {}: {e}; trying the next renderer", window_renderer.name());
             return Ok(());
@@ -890,7 +948,8 @@ fn native_exit_drains_the_final_owned_output_before_shutdown() {
         let ctx = egui::Context::default();
         let inner = LightcraftApp::new(Session::new(), Services::default());
         inner.install_framework(&ctx);
-        let mut app = App(inner, PrefsWriter::default(), Some(HostWindow { ctx: ctx.clone(), textures: None }), NightlyExit::none());
+        let mut app =
+            App(inner, PrefsWriter::default(), Some(HostWindow { target_format: None, ctx: ctx.clone(), textures: None }), NightlyExit::none());
         for _ in 0..3 {
             ctx.run_ui(egui::RawInput::default(), |ui| {
                 app.0.logic(ui.ctx());

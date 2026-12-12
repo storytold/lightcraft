@@ -1,4 +1,4 @@
-//! The colour profile Windows assigns to the monitor showing a window.
+//! Native monitor color information for the window.
 //!
 //! On an SDR desktop Windows doesn't colour-manage ordinary windows: the values an app draws go to
 //! the monitor as they are, so on a wide-gamut monitor sRGB previews look oversaturated, and on a
@@ -17,9 +17,14 @@
 //!
 //! The Win32 calls (`MonitorFromWindow`, `GetMonitorInfoW`, `EnumDisplayDevicesW`, the `Wcs…`
 //! profile functions, `QueryDisplayConfig` + `DisplayConfigGetDeviceInfo`) are in the `win32` module,
-//! the only place besides `crates/sysmem` where LightCraft allows `unsafe`. The API is safe, and any
+//! and the Linux code reads output luminance through Wayland. The public API is safe, and any Windows
 //! failure answers [`MonitorColor::Unknown`].
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+
+#[cfg(all(target_os = "linux", feature = "vulkan-hdr"))]
+pub mod vulkan;
+#[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
+pub mod wayland;
 
 use std::path::PathBuf;
 

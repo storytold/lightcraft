@@ -1,131 +1,96 @@
-//! HDR display output (LR-VIEW-HDR-DISPLAY): whether the window can show the range above SDR
-//! white, and with which surface format. Pure decisions, unit-tested here; the window always
-//! falls back to SDR when any condition is missing, so an HDR edit is never shown wrong.
-//!
-//! HDR needs three things: a platform path (macOS EDR via an extended-range float Metal layer,
-//! Windows HDR via scRGB float or HDR10 swap chains, Wayland via the colour-management protocol),
-//! a surface format that carries values above 1.0 (`Rgba16Float`) or a 10-bit PQ signal
-//! (`Rgb10a2Unorm`), and a renderer that actually configured that format. eframe 0.36 picks the
-//! surface format itself (8-bit only, `egui_wgpu::preferred_framebuffer_format`), so today the
-//! choice reports SDR with the reason; the moment the renderer's target is an HDR format the same
-//! decision turns HDR on.
+//! Startup preferences and diagnostics for the native HDR window.
+//! egui negotiates the surface. The presenter checks the current headroom as the window moves.
 
+use eframe::egui_wgpu::DisplayOutput;
 use eframe::wgpu::TextureFormat;
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+use lightcraft_engine::gpu::backend::{Backends, WindowRenderer};
 
-/// Windowing platform, as far as HDR output is concerned.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Platform {
-    MacOs,
-    Windows,
-    Wayland,
-    X11,
-    Web,
-    Other,
+/// Log the format and color space that egui actually selected.
+pub fn report(wanted: bool, state: Option<&eframe::egui_wgpu::RenderState>) {
+    let current = state.map(|s| *s.display_output.read()).unwrap_or_default();
+    let scene = state.map(|s| s.target_format);
+    let headroom = current.headroom;
+    let message = output_status(wanted, scene, current);
+    log::info!("display: {message} (scene {:?}, surface {:?}, color space {:?}, headroom {headroom:?})", scene, current.format, current.color_space);
 }
 
-impl Platform {
-    /// The platform this build runs on (`wayland` from the session environment on Linux / BSD).
-    pub fn current() -> Self {
-        if cfg!(target_os = "macos") {
-            Self::MacOs
-        } else if cfg!(target_os = "windows") {
-            Self::Windows
-        } else if cfg!(target_arch = "wasm32") {
-            Self::Web
-        } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            Self::Wayland
-        } else if std::env::var_os("DISPLAY").is_some() {
-            Self::X11
-        } else {
-            Self::Other
-        }
+fn output_status(wanted: bool, scene: Option<TextureFormat>, output: DisplayOutput) -> &'static str {
+    if !wanted {
+        return "SDR (HDR display is switched off)";
     }
-
-    /// Whether the platform has an HDR compositing path wgpu can reach at all.
-    fn has_hdr_path(self) -> bool {
-        matches!(self, Self::MacOs | Self::Windows | Self::Wayland)
+    match scene {
+        None => "SDR (the window renderer is not wgpu)",
+        Some(format) if lightcraft_hdr_display::HdrDisplay::supports(format, output.color_space) => match output.headroom {
+            Some(h) if h.is_finite() && h > 1.0 => "HDR",
+            Some(h) if h.is_finite() && h >= 1.0 => "SDR (the HDR window has no available headroom)",
+            _ => "SDR (the HDR window has unknown headroom)",
+        },
+        Some(_) => "SDR (the window has no HDR surface)",
     }
 }
 
-/// How HDR values reach the display.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HdrEncoding {
-    /// Linear float, SDR white at 1.0 and the headroom above it (macOS EDR, Windows scRGB,
-    /// Wayland extended linear).
-    ExtendedLinear,
-    /// 10-bit BT.2100 PQ (Windows HDR10, Wayland PQ).
-    Pq10,
-}
-
-/// The display output decision.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DisplayOutput {
-    Sdr { reason: &'static str },
-    Hdr { format: TextureFormat, encoding: HdrEncoding },
-}
-
-impl DisplayOutput {
-    #[cfg_attr(not(test), allow(dead_code))] // read by the HDR view once the surface can be HDR
-    pub fn is_hdr(self) -> bool {
-        matches!(self, Self::Hdr { .. })
-    }
-}
-
-/// The encoding a surface format carries on `platform`, if it is an HDR one.
-fn encoding_of(format: TextureFormat, platform: Platform) -> Option<HdrEncoding> {
-    match format {
-        TextureFormat::Rgba16Float => Some(HdrEncoding::ExtendedLinear),
-        // macOS takes HDR through EDR floats only
-        TextureFormat::Rgb10a2Unorm if platform != Platform::MacOs => Some(HdrEncoding::Pq10),
+/// Read the optional HDR window preference from LIGHTCRAFT_HDR_DISPLAY.
+pub fn surface_override(env: Option<&str>) -> Option<bool> {
+    match env.map(str::trim) {
+        Some(s) if ["0", "off", "false", "no"].iter().any(|v| s.eq_ignore_ascii_case(v)) => Some(false),
+        Some(s) if ["1", "on", "true", "yes"].iter().any(|v| s.eq_ignore_ascii_case(v)) => Some(true),
         _ => None,
     }
 }
 
-/// The best HDR surface format among those a surface offers (`available`), for `platform`:
-/// float first (keeps SDR white at 1.0 and needs no PQ encode), then 10-bit PQ. `None` = SDR only.
-/// (For configuring the surface once eframe lets the app pick its format.)
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn preferred_hdr_format(available: &[TextureFormat], platform: Platform) -> Option<TextureFormat> {
-    if !platform.has_hdr_path() {
-        return None;
-    }
-    [TextureFormat::Rgba16Float, TextureFormat::Rgb10a2Unorm].into_iter().find(|f| available.contains(f) && encoding_of(*f, platform).is_some())
+/// X11 supports file drops. An HDR Wgpu window needs native Wayland on Linux.
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnixDisplay {
+    Default,
+    X11,
+    Wayland,
+    WaylandWithX11Fallback,
 }
 
-/// The decision for the window: `target` is the format the renderer configured (`None`: the glow
-/// renderer or no wgpu state), `display_headroom` the display's current peak over SDR white as the
-/// OS reports it (`None`: unknown, `Some(1.0)`: an SDR display or HDR switched off in the OS),
-/// `disabled` the user's opt-out (`LIGHTCRAFT_HDR_DISPLAY=0`).
-pub fn choose(target: Option<TextureFormat>, platform: Platform, display_headroom: Option<f32>, disabled: bool) -> DisplayOutput {
-    if disabled {
-        return DisplayOutput::Sdr { reason: "HDR display is switched off" };
-    }
-    if !platform.has_hdr_path() {
-        return DisplayOutput::Sdr { reason: "this windowing system has no HDR output" };
-    }
-    let Some(format) = target else {
-        return DisplayOutput::Sdr { reason: "the window renderer is not wgpu" };
-    };
-    let Some(encoding) = encoding_of(format, platform) else {
-        return DisplayOutput::Sdr { reason: "the window surface is 8-bit" };
-    };
-    match display_headroom {
-        Some(h) if h.is_finite() && h > 1.0 => DisplayOutput::Hdr { format, encoding },
-        Some(_) => DisplayOutput::Sdr { reason: "the display is in SDR mode" },
-        None => DisplayOutput::Sdr { reason: "the display's HDR headroom is unknown" },
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+pub fn unix_display(x11: bool, wayland: bool, preference: Option<&str>, renderer: WindowRenderer, native_hdr: bool) -> UnixDisplay {
+    match preference {
+        Some("1") => UnixDisplay::Wayland,
+        Some("0") if x11 => UnixDisplay::X11,
+        None if x11 && wayland && native_hdr && matches!(renderer, WindowRenderer::Wgpu(backends) if backends.contains(Backends::VULKAN)) => {
+            UnixDisplay::WaylandWithX11Fallback
+        }
+        None if x11 => UnixDisplay::X11,
+        _ => UnixDisplay::Default,
     }
 }
 
-/// The decision for this start, logged once (the window renderer's `target` format).
-pub fn report(target: Option<TextureFormat>) -> DisplayOutput {
-    let disabled = std::env::var("LIGHTCRAFT_HDR_DISPLAY").ok().is_some_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
-    // no OS headroom query is wired yet: unknown, so SDR unless everything else is HDR-ready
-    let out = choose(target, Platform::current(), None, disabled);
-    match out {
-        DisplayOutput::Sdr { reason } => log::info!("display: SDR ({reason})"),
-        DisplayOutput::Hdr { format, encoding } => log::info!("display: HDR {encoding:?} ({format:?})"),
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+impl UnixDisplay {
+    /// An X11 window cannot move to native Wayland during its lifetime.
+    pub fn allows_hdr(self, wayland_available: bool) -> bool {
+        self != Self::X11 && wayland_available
     }
-    out
+
+    pub fn retry_on_x11(self, error: &eframe::Error) -> bool {
+        use eframe::egui_wgpu::WgpuError;
+        if self != Self::WaylandWithX11Fallback {
+            return false;
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if matches!(error, eframe::Error::WinitEventLoop(winit::error::EventLoopError::Os(_))) {
+            return true;
+        }
+        matches!(
+            error,
+            eframe::Error::Winit(_)
+                | eframe::Error::Wgpu(
+                    WgpuError::RequestAdapterError(_)
+                        | WgpuError::CustomNativeAdapterSelectionError(_)
+                        | WgpuError::NoSurfaceFormatsAvailable
+                        | WgpuError::CreateSurfaceError(_)
+                        | WgpuError::ConfigureSurface(_)
+                        | WgpuError::HandleError(_)
+                )
+        )
+    }
 }
 
 #[cfg(test)]
@@ -133,42 +98,82 @@ mod tests {
     use super::*;
     use TextureFormat as F;
 
+    use eframe::wgpu::SurfaceColorSpace;
+
     #[test]
     fn eight_bit_surfaces_are_sdr() {
-        for p in [Platform::MacOs, Platform::Windows, Platform::Wayland] {
-            for f in [F::Bgra8Unorm, F::Bgra8UnormSrgb, F::Rgba8Unorm] {
-                assert!(!choose(Some(f), p, Some(4.0), false).is_hdr(), "{p:?} {f:?}");
-            }
+        for format in [F::Bgra8Unorm, F::Bgra8UnormSrgb, F::Rgba8Unorm] {
+            let output = DisplayOutput { format: Some(format), color_space: None, headroom: Some(4.0) };
+            assert!(output_status(true, Some(format), output).starts_with("SDR"));
         }
     }
 
     #[test]
-    fn hdr_needs_platform_format_and_headroom() {
-        let hdr = DisplayOutput::Hdr { format: F::Rgba16Float, encoding: HdrEncoding::ExtendedLinear };
-        assert_eq!(choose(Some(F::Rgba16Float), Platform::MacOs, Some(2.0), false), hdr);
-        assert_eq!(
-            choose(Some(F::Rgb10a2Unorm), Platform::Windows, Some(4.0), false),
-            DisplayOutput::Hdr { format: F::Rgb10a2Unorm, encoding: HdrEncoding::Pq10 }
-        );
-        // any missing condition falls back to SDR
-        assert!(!choose(Some(F::Rgba16Float), Platform::X11, Some(4.0), false).is_hdr());
-        assert!(!choose(Some(F::Rgba16Float), Platform::Web, Some(4.0), false).is_hdr());
-        assert!(!choose(Some(F::Rgba16Float), Platform::MacOs, Some(1.0), false).is_hdr());
-        assert!(!choose(Some(F::Rgba16Float), Platform::MacOs, None, false).is_hdr());
-        assert!(!choose(Some(F::Rgba16Float), Platform::MacOs, Some(f32::NAN), false).is_hdr());
-        assert!(!choose(Some(F::Rgba16Float), Platform::MacOs, Some(2.0), true).is_hdr());
-        assert!(!choose(None, Platform::Windows, Some(4.0), false).is_hdr());
-        // macOS has no PQ swap chain path
-        assert!(!choose(Some(F::Rgb10a2Unorm), Platform::MacOs, Some(4.0), false).is_hdr());
+    fn hdr_needs_a_negotiated_window_and_current_headroom() {
+        let scene = Some(F::Rgba16Float);
+        let output = DisplayOutput { format: scene, color_space: Some(SurfaceColorSpace::ExtendedSrgbLinear), headroom: Some(2.0) };
+        assert_eq!(output_status(true, scene, output), "HDR");
+        for headroom in [None, Some(1.0), Some(f32::NAN)] {
+            assert!(output_status(true, scene, DisplayOutput { headroom, ..output }).starts_with("SDR"));
+        }
+        assert!(output_status(false, scene, output).starts_with("SDR"));
+        assert!(output_status(true, None, output).starts_with("SDR"));
     }
 
     #[test]
-    fn preferred_format_picks_float_then_pq() {
-        let all = [F::Bgra8Unorm, F::Rgb10a2Unorm, F::Rgba16Float];
-        assert_eq!(preferred_hdr_format(&all, Platform::Windows), Some(F::Rgba16Float));
-        assert_eq!(preferred_hdr_format(&[F::Bgra8Unorm, F::Rgb10a2Unorm], Platform::Wayland), Some(F::Rgb10a2Unorm));
-        assert_eq!(preferred_hdr_format(&[F::Bgra8Unorm, F::Rgb10a2Unorm], Platform::MacOs), None);
-        assert_eq!(preferred_hdr_format(&all, Platform::X11), None);
-        assert_eq!(preferred_hdr_format(&[], Platform::MacOs), None);
+    fn a_float_scene_can_present_to_a_packed_pq_or_sdr_surface() {
+        let scene = Some(F::Rgba16Float);
+        let pq = DisplayOutput { format: Some(F::Rgb10a2Unorm), color_space: Some(SurfaceColorSpace::Bt2100Pq), headroom: Some(2.0) };
+        assert_eq!(output_status(true, scene, pq), "HDR");
+        assert!(output_status(true, pq.format, pq).starts_with("SDR"));
+        let sdr = DisplayOutput { format: Some(F::Bgra8Unorm), color_space: None, ..pq };
+        assert!(output_status(true, scene, sdr).starts_with("SDR"));
+    }
+
+    #[test]
+    fn only_automatic_hdr_with_both_displays_can_retry_on_x11() {
+        use UnixDisplay::{Default, Wayland, WaylandWithX11Fallback, X11};
+        use WindowRenderer::{Glow, Wgpu};
+        let vulkan = Wgpu(Backends::VULKAN);
+        assert_eq!(unix_display(true, true, None, vulkan, true), WaylandWithX11Fallback);
+        assert_eq!(unix_display(true, true, None, Glow, true), X11);
+        assert_eq!(unix_display(true, true, None, Wgpu(Backends::GL), true), X11);
+        assert_eq!(unix_display(true, true, Some("1"), Wgpu(Backends::GL), true), Wayland);
+        assert_eq!(unix_display(true, true, None, vulkan, false), X11);
+        assert_eq!(unix_display(true, false, None, vulkan, true), X11);
+        assert_eq!(unix_display(false, true, None, vulkan, true), Default);
+        assert_eq!(unix_display(true, true, Some("1"), Glow, false), Wayland);
+        assert_eq!(unix_display(true, true, Some("0"), vulkan, true), X11);
+        assert_eq!(unix_display(false, true, Some("0"), vulkan, true), Default);
+        assert!(!unix_display(true, true, Some("0"), vulkan, true).allows_hdr(true));
+        assert!(!Default.allows_hdr(false));
+        assert!(Default.allows_hdr(true));
+        assert!(WaylandWithX11Fallback.allows_hdr(true));
+        assert!(Wayland.allows_hdr(true));
+    }
+
+    #[test]
+    fn automatic_wayland_retries_surface_failures_on_x11() {
+        use eframe::egui_wgpu::WgpuError;
+        let no_surface = eframe::Error::Wgpu(WgpuError::NoSurfaceFormatsAvailable);
+        assert!(UnixDisplay::WaylandWithX11Fallback.retry_on_x11(&no_surface));
+        let no_adapter = eframe::Error::Wgpu(WgpuError::CustomNativeAdapterSelectionError("no compatible adapter".into()));
+        assert!(UnixDisplay::WaylandWithX11Fallback.retry_on_x11(&no_adapter));
+        for display in [UnixDisplay::Wayland, UnixDisplay::X11, UnixDisplay::Default] {
+            assert!(!display.retry_on_x11(&no_surface));
+        }
+        assert!(!UnixDisplay::WaylandWithX11Fallback.retry_on_x11(&eframe::Error::AppCreation("library failed".into())));
+    }
+
+    #[test]
+    fn the_environment_overrides_only_recognized_values() {
+        for off in ["0 ", "off", "FALSE", " No"] {
+            assert_eq!(surface_override(Some(off)), Some(false), "{off}");
+        }
+        for on in ["1 ", "ON", "true", " yes"] {
+            assert_eq!(surface_override(Some(on)), Some(true), "{on}");
+        }
+        assert_eq!(surface_override(None), None);
+        assert_eq!(surface_override(Some("x")), None);
     }
 }

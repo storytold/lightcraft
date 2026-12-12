@@ -62,6 +62,8 @@ pub enum Slot {
     Import(u32),
     /// The second window's view of the active photo.
     Second,
+    /// A stand-in in the second window's profile when it cannot share the main window's textures.
+    SecondPreview,
     /// A slideshow slide (the one up, the one fading out, the next ones prepared in advance; see
     /// [`crate::panels::slideshow`]): a photo's, or a title screen.
     Slide(lightcraft_engine::slideshow::Item),
@@ -181,6 +183,8 @@ pub struct Tex {
     pub first_pixel: Option<egui::Color32>,
     /// CPU copy of the pixels (only with [`Renderer::keep_pixels`]; for headless screenshots).
     pub pixels: Option<std::sync::Arc<egui::ColorImage>>,
+    /// An HDR display job's HDR rendition, painted instead of the 8-bit image.
+    pub hdr: Option<std::sync::Arc<crate::hdr_view::HdrPixels>>,
     /// Showing a render that stayed on the GPU ([`ScreenTextures`]): drawn by this id instead of `tex`.
     pub native: Option<egui::TextureId>,
     /// A composed slide's photo: the size of the render the slide was laid out with
@@ -198,6 +202,8 @@ impl Tex {
         }
         self.native = Some(id);
         self.pixels = None;
+        // (a GPU-resident render is SDR: an HDR rendition kept from before would be stale)
+        self.hdr = None;
     }
 
     /// The texture to draw.
@@ -248,7 +254,21 @@ struct Finished {
     look: Option<(u64, bool)>,
     result: RenderResult,
     color: Option<Arc<egui::ColorImage>>,
+    hdr: Option<Arc<crate::hdr_view::HdrPixels>>,
     full_res: bool,
+}
+
+impl Finished {
+    fn from_result(mut result: RenderResult, look: Option<(u64, bool)>, color: Option<Arc<egui::ColorImage>>) -> Self {
+        let hdr = result
+            .rendered
+            .as_mut()
+            .ok()
+            .and_then(|r| r.deep.take())
+            .and_then(|d| crate::hdr_view::HdrPixels::of(result.request_id, d))
+            .map(Arc::new);
+        Self { look, result, color, hdr, full_res: false }
+    }
 }
 
 /// Sampling inputs travel with the job, including late drafts and offloaded renders.
@@ -535,6 +555,12 @@ pub struct Renderer {
     pub(crate) import_kept_override: Option<usize>,
     /// The monitor profile textures are made for (`app.displayProfile`; `None`: sRGB).
     display: Option<Arc<lightcraft_engine::display::Display>>,
+    /// The monitor profile chosen (the setting or the screen's), kept while `scrgb_window`
+    /// sets it aside.
+    wanted_display: Option<Arc<lightcraft_engine::display::Display>>,
+    /// The window is HDR (scRGB): its pixels are sRGB primaries the system converts for the
+    /// panel, so textures are sRGB and no monitor profile applies (it would convert twice).
+    scrgb_window: bool,
     /// Since when nothing has been pending, and whether the GPU pool was trimmed since.
     #[cfg(not(target_arch = "wasm32"))]
     idle: Option<(std::time::Instant, bool)>,
@@ -679,6 +705,8 @@ impl Renderer {
             #[cfg(test)]
             import_kept_override: None,
             display: None,
+            wanted_display: None,
+            scrgb_window: false,
             #[cfg(not(target_arch = "wasm32"))]
             idle: None,
             screen: None,
@@ -958,7 +986,7 @@ impl Renderer {
         if !Self::renders_for_display(slot) {
             return job;
         }
-        let job = job.with_display(self.display.clone());
+        let job = job.with_display(self.display_for(slot).cloned());
         // a drag's drafts are only drawn: they may stay on the GPU when the window can show them
         if self.screen.is_some() && job.request.quality == lightcraft_pipeline::Quality::Draft { job.on_screen() } else { job }
     }
@@ -988,6 +1016,20 @@ impl Renderer {
         prepared
     }
 
+    /// The native second window stays SDR. A profile selected by the user applies there even
+    /// when the system manages the main window. An automatic profile belongs to the main monitor.
+    fn display_for(&self, slot: Slot) -> Option<&Arc<lightcraft_engine::display::Display>> {
+        match slot {
+            Slot::Scopes => None,
+            Slot::Second | Slot::SecondPreview if self.scrgb_window => self.selected_display().filter(|d| d.path != crate::SCREEN_PROFILE),
+            _ => self.display(),
+        }
+    }
+
+    pub(crate) fn second_needs_own_preview(&self) -> bool {
+        self.display_for(Slot::Second).map(|d| d.id()) != self.display_id()
+    }
+
     /// The display profile in use (id).
     pub fn display_id(&self) -> Option<u64> {
         self.display.as_ref().map(|d| d.id())
@@ -998,9 +1040,41 @@ impl Renderer {
         self.display.as_ref()
     }
 
+    /// The selected profile, including one temporarily set aside for an HDR window.
+    pub(crate) fn selected_display(&self) -> Option<&Arc<lightcraft_engine::display::Display>> {
+        self.wanted_display.as_ref()
+    }
+
     /// Show previews through `display` from now on (`app.displayProfile`): when it changes, every
     /// texture is made again for the new one.
+    /// An HDR main window bypasses this profile ([`Self::set_scrgb_window`]).
     pub fn set_display(&mut self, display: Option<Arc<lightcraft_engine::display::Display>>) {
+        let previous = self.display_for(Slot::Second).map(|d| d.id());
+        self.wanted_display = display;
+        self.apply_display();
+        // In HDR the main profile stays unset, so apply_display did not invalidate these slots.
+        if self.scrgb_window && previous != self.display_for(Slot::Second).map(|d| d.id()) {
+            self.forget(Slot::Second);
+            self.forget(Slot::SecondPreview);
+        }
+    }
+
+    /// The window is HDR (scRGB, sRGB primaries the system converts for the panel): textures are
+    /// made in sRGB and the monitor profile is set aside until it isn't.
+    pub fn set_scrgb_window(&mut self, on: bool) {
+        if self.scrgb_window != on {
+            self.scrgb_window = on;
+            self.apply_display();
+        }
+    }
+
+    /// Whether the window is HDR and the monitor profile is set aside.
+    pub fn scrgb_window(&self) -> bool {
+        self.scrgb_window
+    }
+
+    fn apply_display(&mut self) {
+        let display = if self.scrgb_window { None } else { self.wanted_display.clone() };
         if display.as_ref().map(|d| d.id()) != self.display_id() {
             self.forget_all();
         }
@@ -1014,7 +1088,7 @@ impl Renderer {
             lightcraft_engine::display::present(&mut r, d);
         }
         let color = r.rendered.as_ref().ok().map(|x| Arc::new(color_image(&x.image)));
-        Finished { look: None, result: r, color, full_res: false }
+        Finished::from_result(r, None, color)
     }
 
     fn request_needed(&self, slot: Slot, key: u64, priority: u32) -> bool {
@@ -1099,8 +1173,8 @@ impl Renderer {
         }
         let key = job.key;
         let background = matches!(slot, Slot::Thumb(_) | Slot::ThumbQuick(_) | Slot::Prefetch(_));
-        // (the scopes measure their own colour space's values: their render is never converted for the display)
-        let display = if slot == Slot::Scopes { None } else { self.display.clone() };
+        // Scopes use the selected measurement space without the display profile.
+        let display = self.display_for(slot).cloned();
         self.pool.submit(
             slot,
             key,
@@ -1188,7 +1262,7 @@ impl Renderer {
             Requested { look: job.small.as_ref().map(|j| (geometry_look(&j.settings), j.request.apply_crop)), id: job.request_id, source },
         );
         let key = job.key;
-        let display = self.display.clone();
+        let display = self.display_for(slot).cloned();
         let background = matches!(slot, Slot::QuickAhead(_));
         self.pool.submit(
             slot,
@@ -1307,7 +1381,13 @@ impl Renderer {
             slot,
             key,
             priority,
-            Box::new(move || Finished { look: None, result: lightcraft_engine::memory::in_background(|| job.run()), color: None, full_res: false }),
+            Box::new(move || Finished {
+                look: None,
+                result: lightcraft_engine::memory::in_background(|| job.run()),
+                color: None,
+                hdr: None,
+                full_res: false,
+            }),
         );
     }
 
@@ -1672,10 +1752,14 @@ impl Renderer {
         self.evict_variants();
         #[cfg(not(target_arch = "wasm32"))]
         self.trim_when_idle(ctx);
+        self.schedule_poll(ctx);
+        changed
+    }
+
+    pub(crate) fn schedule_poll(&self, ctx: &egui::Context) {
         if !self.pending.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
-        changed
     }
 
     /// In a slider drag, give the loupe's draft (just requested) until `budget` to finish, so that it
@@ -1697,27 +1781,20 @@ impl Renderer {
         }
     }
 
-    /// The jobs the pool and the offload finished: (slot, result, texture pixels, look, native
-    /// resolution, ms).
-    #[allow(clippy::type_complexity)]
-    fn take_finished(&mut self, inline_ms: f64) -> Vec<(Slot, RenderResult, Option<Arc<egui::ColorImage>>, Option<(u64, bool)>, bool, f64)> {
+    /// The jobs the pool and the offload finished: (slot, result, texture pixels, look, ms).
+    fn take_finished(&mut self, inline_ms: f64) -> Vec<(Slot, Finished, f64)> {
         let mut finished = Vec::new();
         while let Some(done) = self.pool.try_recv() {
-            finished.push((
-                done.slot,
-                done.result.result,
-                done.result.color,
-                done.result.look,
-                done.result.full_res,
-                if done.ms > 0.0 { done.ms } else { inline_ms },
-            ));
+            finished.push((done.slot, done.result, if done.ms > 0.0 { done.ms } else { inline_ms }));
         }
         if let Some(off) = self.offload.as_mut() {
             finished.extend(off.finished().into_iter().map(|(slot, r, ms)| {
                 let identity = self.offload_looks.remove(&r.request_id);
                 let full_res = identity.as_ref().is_some_and(|(_, sampling)| sampling.full_res(&r));
                 let look = identity.map(|(look, _)| look);
-                (slot, r, None, look, full_res, ms)
+                let mut result = Finished::from_result(r, look, None);
+                result.full_res = full_res;
+                (slot, result, ms)
             }));
         }
         finished
@@ -1865,9 +1942,9 @@ impl Renderer {
     }
 
     /// Convert `slot`'s result `r` to the display profile in use; whether that changed it. The
-    /// scopes' render stays sRGB: they measure the photo's values, not the display's.
+    /// scopes keep the values in their selected measurement space.
     fn convert_for_display(&self, slot: Slot, r: &mut RenderResult) -> bool {
-        let Some(d) = self.display.as_ref().filter(|_| slot != Slot::Scopes) else { return false };
+        let Some(d) = self.display_for(slot) else { return false };
         let before = r.display;
         lightcraft_engine::display::present(r, d);
         r.display != before
@@ -1925,6 +2002,7 @@ impl Renderer {
                     first_pixel: None,
                     pixels: None,
                     native: Some(id),
+                    hdr: None,
                     slide_photo: r.slide_photo,
                 };
                 self.textures.insert(slot, t);
@@ -1964,10 +2042,10 @@ impl Renderer {
         let finished = self.take_finished(inline_ms);
         self.dispatch();
         let mut changed = false;
-        for (mut slot, mut r, mut color, completed_look, full_res, ms) in finished {
+        for (mut slot, Finished { result: mut r, mut color, look: completed_look, hdr, full_res }, ms) in finished {
             self.completed += 1;
             // made for another display profile than the one in use: obsolete
-            if r.display.is_some_and(|id| Some(id) != self.display_id()) {
+            if r.display.is_some_and(|id| Some(id) != self.display_for(slot).map(|d| d.id())) {
                 self.decided(|| {
                     let source = session.catalog.photo(r.photo).map(|p| &p.source);
                     format!("{}: abandoned, made for another display profile", render_subject(slot, r.photo, source))
@@ -2094,6 +2172,7 @@ impl Renderer {
                     t.histogram = Some(rendered.histogram);
                     t.ms = ms;
                     t.quick = r.quick;
+                    t.hdr = hdr;
                     t.slide_photo = r.slide_photo;
                 }
                 None => {
@@ -2112,6 +2191,7 @@ impl Renderer {
                             full_res,
                             first_pixel,
                             pixels,
+                            hdr,
                             native: None,
                             slide_photo: r.slide_photo,
                         },
@@ -2181,9 +2261,11 @@ impl Renderer {
         let gpu: usize = self.stages.values().map(|s| lightcraft_engine::gpu::stage_bytes(s)).sum();
         let tex: usize = self.textures.values().map(|t| t.size[0] * t.size[1] * 4).sum();
         let copies: usize = self.textures.values().filter_map(|t| t.pixels.as_ref()).map(|p| p.pixels.len() * 4).sum();
+        // HDR display: the HDR renditions kept for the presenter (float RGB)
+        let hdr: usize = self.textures.values().filter_map(|t| t.hdr.as_ref()).map(|p| p.bytes()).sum();
         serde_json::json!({
             "stageCaches": {"count": self.stages.len(), "cpuBytes": cpu, "gpuBytes": gpu, "budgetBytes": self.stage_budget(), "trimmed": self.stages_trimmed, "sharedSourceBytes": lightcraft_engine::gpu::shared_source_bytes()},
-            "textures": {"count": self.textures.len(), "bytes": tex, "cpuCopyBytes": copies},
+            "textures": {"count": self.textures.len(), "bytes": tex, "cpuCopyBytes": copies, "hdrBytes": hdr},
         })
     }
 
@@ -2482,6 +2564,7 @@ mod stage_budget_tests {
                 full_res: false,
                 first_pixel: None,
                 pixels: None,
+                hdr: None,
                 slide_photo: None,
             },
         );
@@ -2515,6 +2598,7 @@ mod stage_budget_tests {
             full_res: false,
             first_pixel: None,
             pixels: None,
+            hdr: None,
             slide_photo: None,
         };
         r.textures.insert(Slot::Before, view(tex("before"), Some(egui::TextureId::User(7))));
@@ -2545,6 +2629,7 @@ mod stage_budget_tests {
             full_res: false,
             first_pixel: None,
             pixels: Some(std::sync::Arc::new(egui::ColorImage::new([1, 1], vec![egui::Color32::BLACK]))),
+            hdr: None,
             slide_photo: None,
         };
         t.show_native(egui::TextureId::User(7));
