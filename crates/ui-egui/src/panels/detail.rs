@@ -23,6 +23,7 @@ mod info;
 mod lens_blur;
 mod look_ahead;
 mod masks;
+pub(crate) use masks::{gradient_press, gradient_tool, gradient_wait_release};
 mod retouch;
 mod window;
 
@@ -125,8 +126,9 @@ pub enum Gesture {
         start: (f32, f32),
         at: Pos2,
     },
-    /// Dragging component `comp` of `mask`: its pin (`handle` 0) or a linear gradient's start (1)
-    /// or end (2).
+    /// Dragging component `comp` of `mask`: its pin (`handle` 0), a linear gradient's start (1)
+    /// or end (2), a radial one's edges (1..4) or rotation (5), or a radial (6) or linear (7) one
+    /// being drawn.
     MaskHandle {
         mask: u32,
         comp: usize,
@@ -591,16 +593,15 @@ fn prefetch_neighbours(app: &mut LightcraftApp, id: PhotoId, main_area: Rect, pp
     if ahead == 0 {
         return;
     }
-    let (_, ids) = app.session.visible_shared();
-    let Some(i) = ids.iter().position(|p| *p == id) else { return };
-    let mut targets = app.look_ahead.targets_n(&ids, i, ahead, BEHIND);
+    let (visible_gen, ids) = app.session.visible_shared();
+    let Some(i) = app.look_ahead.position(&ids, visible_gen, id) else { return };
+    let mut targets = app.look_ahead.targets_at(&ids, i, ahead, BEHIND);
     if prep.scope(mode) == lightcraft_engine::prep::Scope::Marked {
-        targets.retain(|t| lightcraft_engine::prep::marked(&app.session, *t));
+        targets.retain(|(_, t)| lightcraft_engine::prep::marked(&app.session, *t));
     }
     // a few at a time, nearest first (the pool keeps workers free for the photo the user goes to)
     let mut room = PREFETCH_AT_ONCE.saturating_sub(app.renderer.prefetches_pending());
-    let todo: Vec<(usize, PhotoId)> = targets.into_iter().filter_map(|nid| ids.iter().position(|p| *p == nid).map(|at| (at, nid))).collect();
-    for (at, nid) in todo {
+    for (at, nid) in targets {
         if room == 0 {
             break;
         }

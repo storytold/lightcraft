@@ -53,6 +53,10 @@ impl Default for PanoOptions {
 /// The largest panorama, in megapixels (Lightroom's limit too); a bigger one is scaled down.
 pub const MAX_MEGAPIXELS: f64 = 512.0;
 
+/// The smallest output size limit the stitch keeps, in megapixels: a smaller one is raised to it.
+/// Photos with fewer pixels still make a smaller panorama (they are never scaled up).
+pub const MIN_MEGAPIXELS: f64 = 0.1;
+
 /// Most frames one stitch accepts: pair matching compares every pair of frames (n(n−1)/2 runs), so an
 /// unbounded frame count is quadratic CPU as well as quadratic memory while the frames load. A panorama
 /// with more than [`MAX_FRAMES`] shots is refused with an error, not attempted.
@@ -238,7 +242,21 @@ fn exif_focal(frame: &Frame) -> Option<f64> {
 }
 
 /// Stitch `frames` (oriented, linear) into a panorama.
-pub fn stitch(mut frames: Vec<Frame>, opts: &PanoOptions, progress: &Progress) -> Result<PanoResult> {
+pub fn stitch(frames: Vec<Frame>, opts: &PanoOptions, progress: &Progress) -> Result<PanoResult> {
+    stitch_with(frames, opts, progress, &|_| Ok(()))
+}
+
+/// [`stitch`], asking `canvas` before the photos are projected whether the panorama may be made:
+/// it gets the panorama's size at the photos' own resolution, within the longest-edge limit and
+/// before any size limit (megapixels), known only once the canvas is laid out (overlapping photos
+/// make it smaller than the sum of their pixels). An `Err` from it is returned as
+/// [`MergeError::Refused`], and nothing is projected.
+pub fn stitch_with(
+    mut frames: Vec<Frame>,
+    opts: &PanoOptions,
+    progress: &Progress,
+    canvas: &dyn Fn(f64) -> std::result::Result<(), String>,
+) -> Result<PanoResult> {
     let n = frames.len();
     if n < 2 {
         return Err(MergeError::TooFew(n, 2));
@@ -263,7 +281,7 @@ pub fn stitch(mut frames: Vec<Frame>, opts: &PanoOptions, progress: &Progress) -
         return Err(MergeError::NoOverlap(format!("the field of view ({:.0}°) is too wide for a perspective projection", fov.0)));
     }
     // output scale: native resolution, limited to max_megapixels and the longest edge
-    let max_px = if opts.max_megapixels.is_nan() { MAX_MEGAPIXELS } else { opts.max_megapixels.clamp(0.1, MAX_MEGAPIXELS) } * 1e6;
+    let max_px = if opts.max_megapixels.is_nan() { MAX_MEGAPIXELS } else { opts.max_megapixels.clamp(MIN_MEGAPIXELS, MAX_MEGAPIXELS) } * 1e6;
     let surface = (bx1 - bx0) * (by1 - by0);
     // Bundle adjustment fits the focal length freely, and a few wide frames can settle it below the
     // lens's: the canvas, sized from it, then holds fewer pixels than the photos do. The lens's own
@@ -271,7 +289,9 @@ pub fn stitch(mut frames: Vec<Frame>, opts: &PanoOptions, progress: &Progress) -
     // of a frame is then one pixel of the photo, and nothing is upsampled past that.
     let lens = used.iter().filter_map(|&i| exif_focal(&frames[i])).fold(0.0, f64::max);
     let native = if fmed > 0.0 { (lens / fmed).max(1.0) } else { 1.0 };
-    let s = (max_px / surface).sqrt().min(MAX_EDGE / (bx1 - bx0).max(by1 - by0)).min(native);
+    let own = (MAX_EDGE / (bx1 - bx0).max(by1 - by0)).min(native);
+    canvas(surface * own * own / 1e6).map_err(MergeError::Refused)?;
+    let s = (max_px / surface).sqrt().min(own);
     let f_out = fmed * s;
     let (ox, oy) = (bx0 * s, by0 * s);
     let (cw, ch) = (((bx1 - bx0) * s).ceil() as usize + 1, ((by1 - by0) * s).ceil() as usize + 1);

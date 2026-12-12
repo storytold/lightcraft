@@ -9,6 +9,14 @@
 
 ## Unreleased
 
+### The loupe stays smooth in a big library
+- Opening the loupe and stepping through photos no longer freezes the window for seconds in a library of many photos
+  (about 2.4 s at 100,000 photos). The filmstrip and the photos prepared ahead used to copy and search the whole
+  view on every frame, and the first steps started the background preparation (Settings ▸ Performance), which planned
+  every photo in view in one go. They now work on what the filmstrip shows, and the preparation plans a few hundred
+  photos per frame (LRC-PERF-PREP). The "Preparing photos in the background" row shows while they are planned, with no
+  count until the photos are planned and the build starts, and its ✕ stops the planning.
+
 ### Broader Whites and parametric curve, hue-preserving tone curves (process 18)
 - Whites now reaches into the upper midtones, and the Highlights, Lights, Darks and Shadows regions of the
   parametric curve are broader, overlap and add up when several are set. A contrast curve no longer turns orange
@@ -69,6 +77,14 @@
   with the map off, the curve alone closed the shadows and midtones, and recent iPhones' ProRAW (JPEG XL compressed)
   opened about 1.5 stops too dark. Lightroom's default look for ProRAW applies the map as well. Photos already in
   your library keep their settings: turn the option on in the Profile panel.
+
+### Gradients go where you drag
+- Picking Linear or Radial with the pointer, under Create New Mask or in a mask's Add, Subtract and Intersect menus,
+  no longer drops a gradient at a fixed spot (issue #2311). You drag on the photo, as in Lightroom: a linear gradient
+  runs from the press to the release, a radial one is centred on the press. ⇧ keeps a linear gradient horizontal or
+  vertical and makes a radial one a circle, and ⌥ (Alt) draws a linear one out both ways or a radial one from a
+  corner. Esc puts the tool down, and one Undo removes the drawn gradient. By keyboard, and with L and R, a gradient
+  is still placed at once.
 
 ### Rights metadata per export
 - Exports from the command line, automation and saved presets can set the creator, copyright notice and status, usage
@@ -186,6 +202,12 @@
 - With lens or perspective correction on, the White Balance Selector read the photo's colour at another spot than the
   one under the pointer: the correction moves pixels, and the click wasn't moved back with them. Near the edges of a
   strongly corrected photo that was often the colour next to the one you clicked. It now samples the pixel you click.
+
+### Choose a lens profile by hand
+- When LightCraft finds no lens profile for a raw (the file names no lens, or names it in a way the lens database
+  doesn't know), pick it yourself: Optics ▸ Lens Profile lists the lenses that fit your camera's mount, and typing
+  narrows the list. The photo's Lens field takes the profile's name, and the choice stays when the file is read
+  again (issue #1049).
 
 ## 2026-12-01
 

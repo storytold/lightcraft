@@ -295,3 +295,22 @@ fn a_kept_answer_is_not_given_after_the_photos_changed() {
     assert_eq!(reply["result"].as_array().map(Vec::len), Some(11), "{reply}");
     assert!(share.calls.load(Ordering::SeqCst) > calls);
 }
+
+#[test]
+fn find_missing_in_a_folder_is_searched_off_the_ui_thread_and_answered_when_done() {
+    let (mut h, _share) = app_on_a_slow_share(Duration::ZERO);
+    let dir = std::env::temp_dir().join(format!("lc-ui-find-control-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("IMG_0003.jpg"), b"jpg").unwrap();
+    h.app.ui.find_missing_test_delay = Some(Duration::from_millis(500));
+
+    let rx = h.send("engine.execute", json!({"command": "library.findMissing", "params": {"folder": dir.to_string_lossy(), "found": null}})).unwrap();
+    h.step();
+    assert!(rx.try_recv().is_err(), "answered while the UI thread searched");
+    assert!(h.app.tasks.is_running("Find Missing Photos"));
+
+    let reply = answer(&mut h, &rx);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["result"]["found"][0]["id"], 4, "{reply}");
+}

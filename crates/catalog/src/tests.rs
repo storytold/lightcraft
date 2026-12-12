@@ -1192,6 +1192,43 @@ fn history_handles_loaded_revisions_failed_batches_and_retention() {
     assert_eq!(c.touched_since(c.revision - 10), Some(vec![a]));
 }
 
+/// Metadata set without touching the keywords (a face region found by the scan, a title) keeps the
+/// keyword index and says only META; a change to the keywords, or its undo, forgets the index and says KEYWORDS
+/// (#5465).
+#[test]
+fn metadata_that_leaves_the_keywords_keeps_the_keyword_index() {
+    let mut c = Catalog::default();
+    let a = photo(&mut c, "a.jpg", "2026-01-01T10:00:00");
+    let tagged = Meta { keywords: vec!["travel|Rome".into()], ..Default::default() };
+    c.apply(Op::SetMeta { id: a, meta: Box::new(tagged.clone()) }).unwrap();
+    c.keyword_index();
+
+    let mut faced = tagged.clone();
+    faced.regions.push(lightcraft_meta::Region {
+        rect: lightcraft_meta::Rect { x0: 0.1, y0: 0.1, x1: 0.2, y1: 0.2 },
+        kind: lightcraft_meta::RegionKind::Face,
+        name: None,
+        description: None,
+    });
+    faced.title = "Forum".into();
+    let before = c.revision;
+    c.apply(Op::SetMeta { id: a, meta: Box::new(faced.clone()) }).unwrap();
+    assert!(c.aspects_since(before).is_some_and(|x| x.any_of(Aspects::META) && !x.any_of(Aspects::KEYWORDS)));
+    assert!(c.index.keywords_built(), "the keyword index is kept");
+
+    let before = c.revision;
+    let renamed = Meta { keywords: vec!["travel|Roma".into()], ..faced };
+    let undo = c.apply(Op::SetMeta { id: a, meta: Box::new(renamed) }).unwrap();
+    assert!(c.aspects_since(before).is_some_and(|x| x.any_of(Aspects::META) && x.any_of(Aspects::KEYWORDS)));
+    assert!(!c.index.keywords_built(), "the keyword index is forgotten");
+    assert!(c.keyword_index().photos_of("travel|roma").contains(&a), "the index is built anew");
+    let before = c.revision;
+    c.apply(undo).unwrap();
+    assert!(c.aspects_since(before).is_some_and(|x| x.any_of(Aspects::KEYWORDS)), "the undo changes them back");
+    assert!(!c.index.keywords_built());
+    assert!(c.keyword_index().photos_of("travel|rome").contains(&a));
+}
+
 /// An op that fails leaves nothing behind in what the catalog remembers of its ops: no photo it never changed (one
 /// that does not even exist), and, for a batch rolled back, none of what its first ops had touched.
 #[test]
