@@ -190,7 +190,11 @@ pub(crate) fn plausible_matrix(m: &Mat3) -> bool {
 const MIN_OWN_TO_CROSS: f64 = 1.5;
 
 /// Ridge-regularised 3×3 chromaticity matrix (luminance-normalised RGB) on the training pairs.
-pub(super) fn fit_matrix(pairs: &[([f64; 3], [f64; 3])]) -> Option<Mat3> {
+pub(super) fn fit_matrix(pairs: &[Pair]) -> Option<Mat3> {
+    fit_matrix_with(pairs, false)
+}
+
+fn fit_matrix_with(pairs: &[Pair], anchor_white: bool) -> Option<Mat3> {
     let mut gram = [[0.0; 3]; 3];
     let mut cross = [[0.0; 3]; 3];
     for (i, (x, y)) in pairs.iter().enumerate() {
@@ -215,7 +219,17 @@ pub(super) fn fit_matrix(pairs: &[([f64; 3], [f64; 3])]) -> Option<Mat3> {
     if trace <= 0.0 || !condition.is_finite() || condition > 1e6 {
         return None;
     }
-    let regularization = trace * 1e-4;
+    // Check conditioning on the actual colours first. A neutral pair [1,1,1] → [1,1,1]
+    // contributes one to every entry of both products. Give it the same total energy
+    // (trace) as the observations, keeping the ridge proportional to the new trace.
+    if anchor_white {
+        for row in gram.iter_mut().chain(&mut cross) {
+            for value in row {
+                *value += trace / 3.0;
+            }
+        }
+    }
+    let regularization = trace * if anchor_white { 2e-4 } else { 1e-4 };
     for i in 0..3 {
         gram[i][i] += regularization;
         cross[i][i] += regularization;
@@ -308,25 +322,68 @@ pub(super) fn fit_attempt(
     bright: &HighlightCheck,
 ) -> Option<CameraLook> {
     let colour = if attempt.profile { colour.clone() } else { None };
-    fit_pairs_on(sensor, reference, colour, attempt.away_from_edges.then_some(EDGE_CONTRAST), attempt.tone, attempt.dark, bright)
+    let (look, error) = fit_pairs_on(sensor, reference, colour, attempt, bright, false)?;
+    // A narrow range of midtone hues can teach a matrix that more than doubles one
+    // channel relative to another on white (0.45, 1.19, 1.23 on a warm ILCE-6400
+    // still life). The white reflection in the JPEG is too bright to enter the fit.
+    let white = look.matrix.apply([1.0; 3]);
+    let skewed = white.into_iter().fold(f64::MIN, f64::max) > 2.0 * white.into_iter().fold(f64::MAX, f64::min);
+    // Retain every existing acceptance gate. The retry must improve both the
+    // reflection colour and the combined squared error on this same set of pixels.
+    if !attempt.profile
+        && skewed
+        && let Some(old) = reflection_error(look.matrix, bright)
+        && let Some((retry, new_error)) = fit_pairs_on(sensor, reference, None, attempt, bright, true)
+        && let Some(new) = reflection_error(retry.matrix, bright)
+        && new < old
+        && new_error + new < error + old
+    {
+        return Some(retry);
+    }
+    Some(look)
+}
+
+/// A reflection can clip a photosite and corrupt the sensor proxy's channel ratios. Test the
+/// matrix on balanced grey instead, at the JPEG's luminance. Ignore coloured lights and JPEG
+/// channels at the colour-pair ceiling. Count all reflections as one pixel in the comparison
+/// with the held-out midtones, so a large white sky gets no more weight than a single glint.
+fn reflection_error(matrix: Mat3, bright: &HighlightCheck) -> Option<f64> {
+    let white = matrix.apply([1.0; 3]);
+    let light = luma(white);
+    if light <= 0.0 {
+        return None;
+    }
+    let (mut error, mut count) = (0.0, 0);
+    for &(_, y) in &bright.pairs {
+        let target = luma(y);
+        if y.iter().any(|v| *v >= 0.98 || (*v - target).abs() > 0.1) {
+            continue;
+        }
+        for c in 0..3 {
+            error += (white[c] * target / light - y[c]).powi(2);
+        }
+        count += 1;
+    }
+    (count > 0).then(|| error / f64::from(count))
 }
 
 fn fit_pairs_on(
     sensor: &Rgb32f,
     reference: &Rgb32f,
     colour: Option<(Mat3, Option<HsvTable>)>,
-    edge_limit: Option<f32>,
-    tone_fit: ToneFit,
-    dark: bool,
+    attempt: Attempt,
     highlights: &HighlightCheck,
-) -> Option<CameraLook> {
+    anchor_white: bool,
+) -> Option<(CameraLook, f64)> {
+    let edge_limit = attempt.away_from_edges.then_some(EDGE_CONTRAST);
+    let tone_fit = attempt.tone;
     // A known colour model needs enough signal for tone fitting, not a scene rich enough to
     // learn a new colour matrix. Still reject monochrome references.
-    let (pairs, bright) = collect_pairs(sensor, reference, if colour.is_some() { 0.005 } else { 0.05 }, edge_limit, dark)?;
+    let (pairs, bright) = collect_pairs(sensor, reference, if colour.is_some() { 0.005 } else { 0.05 }, edge_limit, attempt.dark)?;
     let candidates = match colour {
         Some(given) => vec![given],
         None => {
-            let matrix = fit_matrix(&pairs)?;
+            let matrix = fit_matrix_with(&pairs, anchor_white)?;
             vec![(matrix, fit_hue_sat(&pairs, &matrix)), (matrix, None)]
         }
     };
@@ -384,7 +441,7 @@ fn fit_pairs_on(
     if samples == 0 || after >= before * MIN_IMPROVEMENT || after / samples as f64 > MAX_HOLDOUT_RMS.powi(2) {
         return None;
     }
-    Some(look)
+    Some((look, after))
 }
 
 /// Weight of the photo's own colour matrix in a [`fit_partial`] look; the rest is the identity (the
