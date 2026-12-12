@@ -1531,7 +1531,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 // the whole settings: Paste Selected can paste a group the copy left out (#3056)
                 let settings = s.develop_of(id).unwrap_or_default();
                 let dims = s.oriented_dims(id, settings.orientation);
-                s.clipboard = Some(SettingsClipboard { settings, dims });
+                s.clipboard = Some(SettingsClipboard::new(settings, dims));
                 Ok(json!({"groups": s.copy_groups}))
             }
         ),
@@ -1575,9 +1575,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 let c = "develop.paste";
                 let clip = s.clipboard.clone().ok_or_else(|| bad(c, "no settings copied"))?;
                 let groups = groups_param(p, c)?.unwrap_or_else(|| s.copy_groups.clone());
-                let partial = lightcraft_develop::extract_groups(&clip.settings, &groups);
+                let partial = lightcraft_develop::extract_groups(clip.settings(), &groups);
                 let ids = s.targets(p)?;
-                let (ops, failed) = paste_ops(s, &ids, None, &partial, clip.dims, "Paste Settings");
+                let (ops, failed) = paste_ops(s, &ids, None, &partial, clip.dims(), "Paste Settings");
                 let n = ops.len();
                 // nothing to change: no empty undo step, which would clear the redo history
                 if n > 0 {
