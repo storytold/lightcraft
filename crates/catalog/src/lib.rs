@@ -34,6 +34,7 @@ pub mod safe_file;
 pub mod shared;
 pub mod stacks;
 pub mod store;
+mod stored;
 pub mod tally;
 
 use std::collections::BTreeMap;
@@ -113,6 +114,7 @@ pub enum Op {
     },
     SetDevelop {
         id: PhotoId,
+        #[serde(deserialize_with = "stored::read_settings")]
         settings: Arc<DevelopSettings>,
         label: String,
         edited: Option<String>,
@@ -1774,6 +1776,8 @@ mod tests_scale;
 mod tests_search_text;
 #[cfg(test)]
 mod tests_shared;
+#[cfg(test)]
+mod tests_stored;
 #[cfg(test)]
 mod tests_tally;
 #[cfg(test)]
