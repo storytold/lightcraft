@@ -14,12 +14,15 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     let orientation = info.orientation;
     let bit_depth = info.bit_depth;
 
+    // A small pixel budget must not shrink the TIFF intermediate buffer below the `tiff` crate's
+    // 128 MiB default (JPEG strip headers and padded tiles can exceed 32 bytes per image pixel).
+    const MIN_TIFF_ALLOC: u64 = 128 << 20;
     let ic_opts = craft_image_codecs::DecodeOptions {
         limits: craft_image_codecs::Limits {
             max_width: u32::MAX,
             max_height: u32::MAX,
             max_pixels: opts.max_pixels,
-            max_alloc: opts.max_pixels.saturating_mul(32),
+            max_alloc: opts.max_pixels.saturating_mul(32).max(MIN_TIFF_ALLOC),
         },
         keep_orientation: true,
     };

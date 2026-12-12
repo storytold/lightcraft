@@ -551,8 +551,9 @@ fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, buttons: &[(&s
     }
     // The prompt is the top of the dialog stack (`STACK_PROMPT`), above a dialog or library window under it, however
     // the layers appeared.
-    craft::ui::runtime::overlay::stack_place(ctx, crate::dialogs::STACK_PROMPT, egui::Id::unique(id), || {
-        crate::dialogs::host_ui(ctx, egui::Id::unique((id, "host")), |ui| {
+    let dialog = egui::Id::unique(id);
+    crate::dialogs::host_ui(ctx, egui::Id::unique((id, "host")), |ui| {
+        craft::ui::runtime::overlay::stack_place(ui, crate::dialogs::STACK_PROMPT, dialog, dialog, |ui| {
             let output = Dialog::new(crate::i18n::tr(title).to_owned())
                 .id(egui::Id::unique(id))
                 .opened(Bind::given(true))
