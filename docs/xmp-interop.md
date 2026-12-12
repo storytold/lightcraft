@@ -44,8 +44,11 @@ LightCraft wrote before another app rejected the photo. Develop settings come fr
 When foreign `crs:` settings are only partly transferable, `library.import` includes per-photo `warnings` in its
 report. Warnings identify unsupported profile names, saved Upright geometry that will be recalculated, and other
 unmapped adjustments; they do not change the source packet or become catalog edits. The toast at the end of the
-import groups warnings that say the same thing about different photos into one counted line, caps the list with a
-“+N more” line, and disappears when pressed, so a large import cannot cover the viewer (#3050).
+import groups warnings that say the same thing about different photos into one counted line. It lists at most six
+lines and eight field names per line, each list ending in “+N more”. A counted line names no photos: every warning,
+with its photo’s path, is also written to the log (Help ▸ Open Log Folder), and `library.import`’s report lists them
+all. Pressing the toast dismisses it, and the press does not reach what is under it. Its ✕ button is reachable with
+Tab and responds to Return or Space, or to Escape while it has the focus (#3050).
 
 Manual rereading and undo leave the JPEG original unchanged. Manual rereading also leaves sidecar files unchanged,
 even with automatic XMP writing on. With automatic XMP writing off (the default), undo/redo leave sidecars unchanged;
