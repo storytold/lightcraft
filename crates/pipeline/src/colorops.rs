@@ -9,6 +9,84 @@ pub use craft_develop::colorops::{
     CALIB_HUE, CALIB_SAT, POINT_WORDS, PointK, SHADOW_TINT, WheelK, band_hues, band_weights, calibrate, oklch_hue_of_srgb_hue,
 };
 
+/// The operation whose input a targeted adjustment or picker needs.
+#[derive(Clone, Copy, PartialEq)]
+pub enum ColorInput {
+    Mixer,
+    /// A new Point Color entry follows any existing entries.
+    Point,
+    Bw,
+}
+
+/// OkLCh from mean OkLab over a 3×3 footprint of the SDR proxy, at normalized photo coordinates.
+/// Sample in working space before output gamut mapping, encoding and dithering.
+pub fn sample(
+    src: &lightcraft_raster::Rgb32f,
+    info: &crate::SourceInfo,
+    settings: &DevelopSettings,
+    pos: lightcraft_geom::Point,
+    input: ColorInput,
+) -> Result<[f32; 3], String> {
+    use crate::finish::{FinishParams, FinishParamsInput, Stop, finish_with};
+    use lightcraft_color::perceptual::{lab_to_lch, oklab_from_2020};
+    let req = crate::RenderRequest::fit(384, 384);
+    let effective = settings.effective();
+    let rendition = crate::settings_for(&effective, &req);
+    crate::check_brush_budget(src, info, &rendition, &req)?;
+    let plan = crate::plan(src, info, &rendition, &req);
+    let p = crate::prepare_cpu(&crate::Src::Borrowed(src), info, &plan, &req, None, &mut None);
+    let (w, h) = (plan.w, plan.h);
+    let mut fp = FinishParams::new(FinishParamsInput {
+        settings: &plan.settings,
+        frame: &plan.frame,
+        info,
+        image_size: (w, h),
+        px_per_long: p.px_per_long,
+        air_pre: p.air,
+        space: req.space,
+        draft: req.quality == crate::Quality::Draft,
+    });
+    // Truncate after profile expansion, which can itself add curves, mixer edits and grading.
+    let ops = &mut fp.ops.0;
+    ops.bw = None;
+    ops.grading = None;
+    if input == ColorInput::Point {
+        ops.vibrance = 0.;
+        ops.saturation = 0.;
+    }
+    let pixels = finish_with(&p, &fp, false, Stop::Color(input), |_, _, rgb| rgb);
+    let q = plan.frame.norm_to_out(w, h).apply(pos);
+    let mut lab = [0.; 3];
+    let mut direction = [0.; 2];
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let x = (q.x.floor() + dx as f64).clamp(0., (w - 1) as f64) as usize;
+            let y = (q.y.floor() + dy as f64).clamp(0., (h - 1) as f64) as usize;
+            let value = pixels[y * w + x];
+            let v = if input == ColorInput::Bw {
+                // The B&W stop carries OkLCh, including hue at zero chroma.
+                let [l, c, h] = value;
+                let (sin, cos) = h.sin_cos();
+                direction[0] += cos;
+                direction[1] += sin;
+                [l, c * cos, c * sin]
+            } else {
+                oklab_from_2020(value)
+            };
+            for i in 0..3 {
+                lab[i] += v[i] / 9.;
+            }
+        }
+    }
+    let mut lch = lab_to_lch(lab);
+    // Keep the usual chroma-weighted mean whenever it has a direction.
+    // For an entirely desaturated patch use the circular mean of the hues.
+    if input == ColorInput::Bw && lch[1] == 0.0 {
+        lch[2] = direction[1].atan2(direction[0]);
+    }
+    Ok(lch)
+}
+
 /// The colour tools' parameters, resolved once per render (fields are read by the GPU kernel).
 #[derive(Clone, Debug)]
 pub struct ColorOps(pub craft_develop::colorops::ColorOps);
@@ -22,6 +100,33 @@ impl Deref for ColorOps {
 }
 
 impl ColorOps {
+    /// The shared renderer exposes only final RGB. Stop in OkLCh at its B&W
+    /// weights, before the neutral conversion can discard the band angle.
+    pub(crate) fn bw_input(&self, rgb: [f32; 3], local_sat: f32, local_hue: f32) -> [f32; 3] {
+        use lightcraft_color::perceptual::{lab_to_lch, oklab_from_2020};
+        use std::f32::consts::{PI, TAU};
+
+        let [mut l, mut c, mut h] = lab_to_lch(oklab_from_2020(rgb));
+        if self.mixer {
+            let weights = band_weights(h);
+            let mix = |row: &[f32; 8]| weights.iter().zip(row).map(|(w, v)| w * v).sum::<f32>();
+            let amount = (c / 0.12).min(1.);
+            h += mix(&self.hue) * amount;
+            c *= (1. + mix(&self.sat)).max(0.);
+            l += mix(&self.lum) * amount * l.max(0.05).sqrt();
+        }
+        for point in &self.points {
+            [l, c, h] = point.apply([l, c, h]);
+        }
+        if self.vibrance != 0. {
+            let low = 1. - (c / 0.22).clamp(0., 1.);
+            let angle = (h - self.skin + PI).rem_euclid(TAU) - PI;
+            let skin = if self.vibrance > 0. { 1. - 0.6 * (-(angle / 0.35).powi(2)).exp() } else { 1. };
+            c *= (1. + self.vibrance * low * low * skin * 1.2).max(0.);
+        }
+        [l, c * (1. + self.saturation + local_sat).max(0.), h + local_hue]
+    }
+
     pub fn new(s: &DevelopSettings) -> ColorOps {
         let mut ops = craft_develop::colorops::ColorOps::new(&crate::bridge::to_craft_settings(s));
         if let Some((wheels, _, _)) = ops.grading.as_mut() {
@@ -155,6 +260,62 @@ pub fn mixer_neutral(m: &ChannelMixer, c: [f64; 3], calib: Option<[[f64; 3]; 3]>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_bw_input_matches_shared_render_band_by_band() {
+        use lightcraft_color::perceptual::oklab_from_2020;
+        let mut ops = ColorOps::new(&DevelopSettings::default());
+        ops.0.mixer = true;
+        ops.0.hue = [0.3; 8];
+        ops.0.sat = [-0.3; 8];
+        ops.0.lum = [0.1; 8];
+        ops.0.vibrance = 0.7;
+        ops.0.saturation = -0.3;
+        for rgb in [[0.65, 0.1, 0.1], [0.1, 0.15, 0.5], [0.15, 0.22, 0.16]] {
+            let [l, c, h] = ops.bw_input(rgb, 0.1, 1.8);
+            for (i, weight) in band_weights(h).into_iter().enumerate() {
+                let mut bands = [0.; 8];
+                bands[i] = 1.;
+                ops.0.bw = Some(bands);
+                let rendered = oklab_from_2020(ops.apply(rgb, 0.1, 1.8))[0];
+                let expected = l + weight * (c / 0.2).min(1.) * 0.25;
+                assert!((rendered - expected).abs() < 1e-5, "{i}: {rendered} vs {expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn bw_probe_keeps_rotated_band_weights_when_desaturated() {
+        use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape};
+        use lightcraft_geom::Point;
+        let src = lightcraft_raster::Rgb32f::from_fn(32, 32, |_, _| [0.05, 0.25, 0.03]);
+        let pos = Point::new(0.5, 0.5);
+        let probe = |hue, global, local| {
+            let mut s = DevelopSettings::default();
+            s.color.saturation = global;
+            let mut mask = Mask::default();
+            mask.components.push(MaskComponent {
+                name: None,
+                op: MaskOp::Add,
+                invert: false,
+                shape: MaskShape::Radial { center: pos, rx: 0.4, ry: 0.4, angle: 0.0, feather: 0.0, invert: false },
+            });
+            mask.adjust.hue = hue;
+            mask.adjust.saturation = local;
+            s.masks.push(mask);
+            sample(&src, &crate::SourceInfo::default(), &s, pos, ColorInput::Bw).unwrap()
+        };
+        assert_ne!(band_weights(probe(0., 0., 0.)[2]), band_weights(probe(120., 0., 0.)[2]));
+        for hue in [0., 120.] {
+            let expected = band_weights(probe(hue, 0., 0.)[2]);
+            for (global, local) in [(-100., 0.), (0., -100.), (-50., -50.)] {
+                let [_, chroma, h] = probe(hue, global, local);
+                assert!(chroma < 1e-5);
+                let actual = band_weights(h);
+                assert!(actual.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-4), "{actual:?} vs {expected:?}");
+            }
+        }
+    }
 
     #[test]
     fn v13_global_wheel_tints_less_and_earlier_processes_keep_it() {
