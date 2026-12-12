@@ -15,6 +15,7 @@ const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
 /// The demo library in Detail with the Edit panel on a selected photo.
+#[track_caller]
 fn edit_panel() -> Headless {
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1400.0, 1000.0], 1.0);
@@ -23,7 +24,7 @@ fn edit_panel() -> Headless {
     assert_eq!(r["ok"], true, "{r}");
     let r = h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     h
 }
 
@@ -40,7 +41,7 @@ fn the_vectorscope_shows_under_the_histogram_only_when_asked_for() {
     assert!(h.app.renderer.scope_frame.is_none() && !h.app.renderer.is_pending(Slot::Scopes), "no render while it is off");
     let r = h.request("engine.execute", json!({"command": "view.vectorscope"}), T);
     assert_eq!(r["result"]["show"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.vectorscope");
     let scope = widget(&h, "vectorscope").expect("the vectorscope is on screen");
     let histogram = widget(&h, "histogram").expect("the histogram is on screen");
     assert!(scope.top() >= histogram.bottom(), "under the histogram: {scope:?} {histogram:?}");
@@ -63,7 +64,7 @@ fn the_vectorscope_shows_under_the_histogram_only_when_asked_for() {
     assert!(badge.supports_action(egui::accesskit::Action::Focus), "keyboard-focusable");
     assert!(badge.description().is_some_and(|d| d.contains("complexion")), "its tooltip: {:?}", badge.description());
     h.request("engine.execute", json!({"command": "view.vectorscope", "params": {"show": false}}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.vectorscope");
     assert!(widget(&h, "vectorscope").is_none());
 }
 
@@ -73,13 +74,13 @@ fn the_vectorscope_shows_under_the_histogram_only_when_asked_for() {
 fn the_measurement_catches_up_with_the_newest_frame() {
     let mut h = edit_panel();
     h.request("engine.execute", json!({"command": "view.vectorscope", "params": {"show": true}}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.vectorscope");
     let first = h.app.renderer.scope_measurement(Scope::Vectorscope).cloned().expect("measured");
     for value in [20, 40, 60] {
         h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "color.saturation", "value": value}}), T);
         h.step();
     }
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after develop.set");
     let frame = h.app.renderer.scope_frame.as_ref().map(|f| f.key).expect("rendered");
     let last = h.app.renderer.scope_measurement(Scope::Vectorscope).cloned().expect("measured");
     assert_ne!(last.key, first.key, "measured again after the edits");
@@ -92,7 +93,7 @@ fn the_measurement_catches_up_with_the_newest_frame() {
 fn the_scope_measures_srgb_on_a_display_profile() {
     let mut h = edit_panel();
     h.request("engine.execute", json!({"command": "view.vectorscope", "params": {"show": true}}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.vectorscope");
     let srgb = h.app.renderer.scope_frame.as_ref().map(|f| f.image.clone()).expect("measured");
     let p3 =
         lightcraft_engine::display::Display::from_bytes("p3.icc", &lightcraft_codecs::icc::write_named(lightcraft_codecs::NamedSpace::DisplayP3))
@@ -100,7 +101,7 @@ fn the_scope_measures_srgb_on_a_display_profile() {
     h.app.renderer.set_display(Some(std::sync::Arc::new(p3)));
     // measured again for the new display (its render is asked for again)
     h.app.renderer.scope_frame = None;
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the UI");
     let on_p3 = h.app.renderer.scope_frame.as_ref().map(|f| f.image.clone()).expect("measured again");
     assert_eq!(srgb.data, on_p3.data, "the same sRGB pixels");
 }
@@ -110,7 +111,7 @@ fn the_scope_measures_srgb_on_a_display_profile() {
 fn the_pointer_over_the_photo_picks_its_point() {
     let mut h = edit_panel();
     h.request("engine.execute", json!({"command": "view.vectorscope", "params": {"show": true}}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.vectorscope");
     let img = h.app.image_rect.expect("the photo is on screen");
     let canvas = h.app.canvas_rect.expect("the loupe is on screen");
     let shown = img.intersect(canvas);
@@ -136,13 +137,13 @@ fn the_pixel_readout_reads_the_point_under_the_pointer() {
     let img = h.app.image_rect.expect("the photo is on screen");
     let at = img.intersect(h.app.canvas_rect.expect("the loupe is on screen")).center();
     h.request("ui.move", json!({"x": at.x, "y": at.y}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.move");
     let id = h.app.session.active().expect("a photo");
     assert!(crate::panels::scopes::hovered_color(&h.app, &h.view.ctx, id).is_some(), "a color under the pointer");
     // the readout reads the frame's pixels only: with the vectorscope hidden, nothing measures it
     assert!(h.app.renderer.scope_measurements.is_empty() && !h.app.renderer.measuring_scopes(), "not measured while the scope is hidden");
     h.request("engine.execute", json!({"command": "view.vectorscope", "params": {"show": true}}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.vectorscope");
     assert!(!h.app.renderer.scope_measurements.is_empty(), "measured once the scope is shown");
     h.request("engine.execute", json!({"command": "view.vectorscope", "params": {"show": false}}), T);
     let r = h.request("engine.execute", json!({"command": "view.pixelValues", "params": {"format": "lab"}}), T);
@@ -155,7 +156,7 @@ fn the_pixel_readout_reads_the_point_under_the_pointer() {
     assert_eq!(r["ok"], false, "a show that is not true or false is refused: {r}");
     assert!(h.app.ui.pixel_values && h.app.ui.pixel_format == crate::state::PixelFormat::Lab, "and changes nothing");
     h.request("engine.execute", json!({"command": "view.pixelValues"}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.pixelValues");
     assert!(widget(&h, "pixelValues").is_none(), "toggled off");
 }
 
@@ -165,11 +166,11 @@ fn the_pixel_readout_reads_the_point_under_the_pointer() {
 fn the_settings_change_the_scope_and_nothing_else() {
     let mut h = edit_panel();
     h.request("engine.execute", json!({"command": "view.vectorscope", "params": {"show": true}}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.vectorscope");
     let r = h.request("engine.execute", json!({"command": "view.vectorscope", "params": {"skinTones": false, "zoom": 2, "extents": true}}), T);
     assert_eq!(r["result"]["show"], true, "a setting alone keeps it shown: {r}");
     assert_eq!(r["result"]["zoom"], 2, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.vectorscope");
     assert!(widget(&h, "vectorscope").is_some());
     assert!(widget(&h, "vectorscopeSkin").is_none(), "no badge without the skin tone line");
     let before = h.app.ui.vectorscope;
@@ -181,14 +182,14 @@ fn the_settings_change_the_scope_and_nothing_else() {
     assert_eq!(h.app.ui.scopes.front(), Some(crate::state::Scope::Vectorscope));
     // the colour targets' boxes say what they mark, and go with the targets
     h.request("engine.execute", json!({"command": "view.vectorscope", "params": {"zoom": 1}}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.vectorscope");
     assert!(widget(&h, "vectorscopeTarget:red").is_some(), "red's 75 % box is on the unzoomed plot");
     h.request("engine.execute", json!({"command": "view.vectorscope", "params": {"targets": false}}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.vectorscope");
     assert!(widget(&h, "vectorscopeTarget:red").is_none(), "no boxes without the targets");
     let r = h.request("ui.clickWidget", json!({"id": "button:vectorscopeSettings"}), T);
     assert_eq!(r["ok"], true, "the settings button is on screen: {r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after clicking button:vectorscopeSettings");
     let text = h.painted_text();
     assert!(
         ["Guides", "Skin Tone Line", "Saturation Rings", "Color Targets", "Extents", "Zoom", "Brightness"]

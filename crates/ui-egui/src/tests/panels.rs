@@ -1611,6 +1611,7 @@ fn a_chain_of_single_folders_starts_open() {
 /// the room a row keeps for its name, counts five digits wide all the way up, and a color label on
 /// the deepest folder (a dot just before its count). Returns the deepest folder's path. (The chain
 /// is opened in the widest panel, where every triangle can be reached; the panel is narrowed after.)
+#[track_caller]
 fn folders_app_with_deep_labeled_chain() -> (Headless, String) {
     let names: Vec<String> = (1..=14).map(|i| format!("level-{i:02}")).collect();
     let mut paths = Vec::new();
@@ -1627,7 +1628,7 @@ fn folders_app_with_deep_labeled_chain() -> (Headless, String) {
     let mut h = folders_app_sized(&refs, [1400.0, 1500.0]);
     let r = h.request("ui.set", json!({"leftWidth": crate::state::LEFT_WIDTH.max}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     let mut path = String::new();
     for name in &names[..names.len() - 1] {
         path.push('/');
@@ -1844,7 +1845,7 @@ fn the_masking_panel_has_no_widget_id_clashes() {
     let mut h = demo([1400.0, 1000.0], json!({"view": "detail", "right": "masking"}));
     let r = h.request("engine.execute", json!({"command": "mask.add", "params": {"kind": "linear"}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after mask.add");
     h.step();
     let clashes = id_clash_warnings(&h);
     let near = |p: egui::Pos2| h.app.widgets.iter().filter(|(_, r)| r.expand(6.0).contains(p)).map(|(w, _)| w.clone()).collect::<Vec<_>>();
@@ -2303,6 +2304,7 @@ fn removing_a_disk_from_the_library_asks_first() {
 /// A library with a photo in every folder down `deep` and two folders below it, in a window
 /// `size` big, with every level but the last opened. (Every level holds a photo, so it has a row
 /// of its own and starts closed, whether or not the sidebar passes over folders that only lead on.)
+#[track_caller]
 fn narrow_chain_of_folders_app(deep: &str, size: [f32; 2]) -> Headless {
     let mut paths = vec![format!("{deep}/x/1.jpg"), format!("{deep}/y/2.jpg")];
     let mut levels = Vec::new();
@@ -2319,7 +2321,7 @@ fn narrow_chain_of_folders_app(deep: &str, size: [f32; 2]) -> Headless {
     // widest panel, where every triangle can be reached; the panel goes back to its usual width after
     let r = h.request("ui.set", json!({"leftWidth": crate::state::LEFT_WIDTH.max}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     for level in &levels[..levels.len() - 1] {
         let toggle = format!("libraryFolderToggle:{level}");
         assert!(h.step_until(T, |h| has(h, &toggle)), "{toggle} is drawn");
@@ -2994,7 +2996,7 @@ fn the_delete_key_in_recently_deleted_deletes_permanently() {
     let ids: Vec<u64> = photos.iter().map(|p| p.0).collect();
     exec(&mut h, "photo.delete", json!({"ids": ids}));
     exec(&mut h, "library.source", json!({"kind": "recentlyDeleted"}));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.source");
     let in_trash = |h: &Headless, i: usize| h.app.session.catalog.photo(photos[i]).is_some_and(|p| p.deleted);
 
     // (the setting, the photos selected, the one left alone)
@@ -3002,7 +3004,7 @@ fn the_delete_key_in_recently_deleted_deletes_permanently() {
         h.app.ui.settings.confirm_delete = confirm;
         exec(&mut h, "library.select", json!({"ids": pair.map(|i| ids[i])}));
         h.request("ui.key", json!({"key": "delete"}), T);
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after key delete");
         assert_eq!(h.app.ui.dialog, None, "nothing to confirm (confirm {confirm})");
         assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains('2')), "a toast says how many (confirm {confirm})");
         assert!(pair.iter().all(|&i| h.app.session.catalog.photo(photos[i]).is_none()), "deleted permanently (confirm {confirm})");
@@ -3020,7 +3022,7 @@ fn the_delete_key_in_recently_deleted_deletes_permanently() {
         exec(&mut h, "library.select", json!({"ids": [ids[0], live.0]}));
         assert_eq!(h.app.session.selected(), vec![photos[0], live], "a mixed selection in {kind}");
         h.request("ui.key", json!({"key": "delete"}), T);
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after key delete");
         assert_eq!(h.app.ui.dialog, Some(crate::state::Dialog::ConfirmDelete { count: 1 }), "the dialog counts only the photo that moves ({kind})");
         h.request("ui.dialog.cancel", json!({}), T);
         assert!(in_trash(&h, 0), "the deleted photo stays in Recently Deleted ({kind})");
@@ -3066,7 +3068,7 @@ fn delete_permanently_shows_the_key_only_when_it_would_do_that() {
     let (trashed, live) = (all[0], all[1]);
     exec(&mut h, "photo.delete", json!({"ids": [trashed.0]}));
     exec(&mut h, "library.source", json!({"kind": "recentlyDeleted"}));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.source");
     let hint = |h: &Headless| -> Option<String> {
         let bar = crate::menubar::menu_bar(&h.app);
         let photo = &bar.iter().find(|(t, _)| t == "Photo").expect("Photo menu").1;
@@ -3095,7 +3097,7 @@ fn delete_permanently_shows_the_key_only_when_it_would_do_that() {
     exec(&mut h, "library.select", json!({"ids": [trashed.0]}));
     let r = h.request("ui.set", json!({"view": "detail", "right": "masking"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     assert_eq!(hint(&h), None, "Masking takes the key");
 }
 
@@ -3111,7 +3113,7 @@ fn the_delete_key_leaves_already_deleted_photos_alone_outside_recently_deleted()
     let ids: Vec<u64> = photos.iter().map(|p| p.0).collect();
     exec(&mut h, "photo.delete", json!({"ids": ids}));
     exec(&mut h, "library.source", json!({"kind": "all"}));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.source");
 
     for confirm in [true, false] {
         h.app.ui.settings.confirm_delete = confirm;
@@ -3119,7 +3121,7 @@ fn the_delete_key_leaves_already_deleted_photos_alone_outside_recently_deleted()
         exec(&mut h, "library.select", json!({"ids": ids}));
         assert_eq!(h.app.session.selected(), photos, "the deleted photos are selected (confirm {confirm})");
         h.request("ui.key", json!({"key": "delete"}), T);
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after key delete");
         assert_eq!(h.app.ui.dialog, None, "no move is offered (confirm {confirm})");
         assert!(h.app.ui.toast.is_some(), "a toast says what to do instead (confirm {confirm})");
         assert!(
@@ -3250,7 +3252,7 @@ fn the_histogram_clipping_buttons_stay_clear_of_the_hovered_scroll_bar() {
 fn kde_recovery_hint_fits_the_visible_sidebar() {
     let mut h = folders_app(&["/run/user/1000/kio-fuse-test/smb/nas/missing.jpg"]);
     click(&mut h, "source:missing");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after clicking source:missing");
     let (text, clip) = h
         .view
         .shapes

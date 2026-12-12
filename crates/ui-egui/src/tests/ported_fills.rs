@@ -67,7 +67,7 @@ fn the_detail_view_bars_paint_their_fill() {
     let first = h.app.session.visible_cloned()[0].0;
     let r = h.request("ui.set", json!({"view": "detail", "photo": first}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     let size = h.view.ctx.content_rect();
     let bottom_bar = egui::pos2(size.center().x, size.bottom() - 6.0);
     assert!(colour_at(&mut h, bottom_bar).is_some_and(|c| c.a() > 0), "the detail view's bottom bar is unpainted");

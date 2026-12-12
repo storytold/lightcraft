@@ -372,7 +372,7 @@ fn pan_and_zoom_moves_the_photo_inside_its_cell() {
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     assert!(h.app.session.slideshow.pan_and_zoom, "the checkbox goes through slideshow.playback");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the UI");
 }
 
 /// While a slide's new render (after a layout change) is on the way, the old texture moves
@@ -408,7 +408,7 @@ fn pan_and_zoom_moves_an_old_render_whole_until_the_new_one_lands() {
     let cell = part(&h);
     assert!(cell.min.x > 0.2 && cell.max.x < 0.8, "the new, smaller cell: {cell:?}");
     run(&mut h, "slideshow.end", json!({}));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after slideshow.end");
 }
 
 /// A slide's time starts only once its render is in, so while it is held back pan and zoom does
@@ -448,7 +448,7 @@ fn pan_and_zoom_draws_every_frame_only_once_its_slide_is_ready() {
     let got = tick(&mut h);
     assert!(got.contains(&Duration::ZERO), "every frame once it is ready: {got:?}");
     run(&mut h, "slideshow.end", json!({}));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after slideshow.end");
 }
 
 /// A photo cropped to its cell's shape, a very narrow one (aspect 0.01) and a very wide one
@@ -522,7 +522,7 @@ fn pan_and_zoom_moves_only_the_visible_photo_at_any_aspect() {
         }
         run(&mut h, "slideshow.end", json!({}));
     }
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.select");
 }
 
 /// A crop so narrow (aspect 0.001) or so wide (aspect 1000) that the photo's render is 1 px
@@ -575,7 +575,7 @@ fn pan_and_zoom_moves_the_composed_strip_of_an_extreme_crop() {
         }
         run(&mut h, "slideshow.end", json!({}));
     }
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.select");
 }
 
 /// The amount set on the Low to High slider is saved with the library: the slider writes the
@@ -605,7 +605,7 @@ fn the_pan_and_zoom_amount_from_the_slider_is_there_when_the_library_reopens() {
     h.step();
     let amount = h.app.session.slideshow.pan_and_zoom_amount;
     assert!(amount < before - 0.1, "the slider moved the amount from {before} to {amount}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the UI");
     drop(h);
     let mut again = lightcraft_engine::Session::new().with_fs();
     again.open_library(&dir.0, false).unwrap();

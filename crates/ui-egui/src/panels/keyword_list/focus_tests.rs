@@ -12,10 +12,11 @@ const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 const FILTER: &str = "field:keywordFilter";
 
+#[track_caller]
 fn ask(h: &mut Headless, method: &str, params: Value) {
     let answer = h.request(method, params.clone(), T);
     assert_eq!(answer["ok"], true, "{method} {params}: {answer}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, &format!("after {method}"));
 }
 
 fn click(h: &mut Headless, widget: &str) {
@@ -168,9 +169,9 @@ fn hidden_panel_keeps_filter_but_reopening_starts_a_fresh_edit() {
     let mut h = keywords();
     let undo = h.app.session.undo.len();
     h.app.ui.toggle_folded("keywordList");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after toggling keywordList");
     h.app.ui.toggle_folded("keywordList");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after toggling keywordList");
     assert_eq!(filter(&h), "Seam boundary");
     click(&mut h, FILTER);
     key(&mut h, "End", false);

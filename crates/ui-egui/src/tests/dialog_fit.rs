@@ -184,7 +184,7 @@ fn performance_tab_shows_where_ai_masks_run() {
     let r = h.request("ui.hoverWidget", json!({"id": "settings:pageRoom"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.request("ui.scroll", json!({"dy": -5000.0}), T);
-    h.settle(T);
+    h.settled(T, "after ui.scroll");
     let room = rect(&h, "settings:pageRoom");
     let (device, time) = (rect(&h, "settings:aiMasksDevice"), rect(&h, "settings:aiMasksTime"));
     for (what, r) in [("the choice", rect(&h, "button:settingsAiMasksRunOn-1")), ("the device line", device), ("the time line", time)] {

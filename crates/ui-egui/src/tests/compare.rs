@@ -682,7 +682,7 @@ fn survey_up_and_down_step_through_its_photos() {
     for (key, want) in [("down", c), ("down", c), ("up", b), ("up", a), ("right", b), ("left", a)] {
         let r = h.request("ui.key", json!({"key": key}), T);
         assert_eq!(r["ok"], true, "{r}");
-        h.settle(SETTLE);
+        h.settled(SETTLE, &format!("after key {key}"));
         assert_eq!((sel(&h), h.app.session.selection.active.map(|p| p.0)), (vec![a, b, c], Some(want)), "after {key}");
     }
     assert_eq!(h.app.ui.view, crate::state::ViewMode::Survey);
@@ -696,11 +696,11 @@ fn compare_up_and_down_step_the_candidate() {
     h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [vis[0], vis[1]], "active": vis[0]}}), T);
     let r = h.request("engine.execute", json!({"command": "view.compare"}), T);
     let (sel, cand) = (r["result"]["select"].as_u64().unwrap(), r["result"]["candidate"].as_u64().unwrap());
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.compare");
     let press = |h: &mut Headless, key: &str| {
         let r = h.request("ui.key", json!({"key": key}), T);
         assert_eq!(r["ok"], true, "{r}");
-        h.settle(SETTLE);
+        h.settled(SETTLE, &format!("after key {key}"));
         h.app.ui.compare
     };
     let after_right = press(&mut h, "right");
@@ -721,11 +721,11 @@ fn grid_up_and_down_still_move_to_one_photo() {
     let r = h.request("ui.set", json!({"view": "photoGrid"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [vis[0], vis[1]], "active": vis[0]}}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.select");
     let key = |h: &mut Headless, k: &str| {
         let r = h.request("ui.key", json!({"key": k}), T);
         assert_eq!(r["ok"], true, "{r}");
-        h.settle(SETTLE);
+        h.settled(SETTLE, &format!("after key {k}"));
     };
     key(&mut h, "down");
     let below = h.app.session.selection.active.map(|p| p.0).expect("an active photo");
@@ -747,11 +747,11 @@ fn up_and_down_over_a_slider_stay_on_the_photo_in_survey() {
     let slider = h.app.widgets.iter().find(|(id, _)| id.starts_with("slider:")).map(|(id, r)| (id.clone(), r.center()));
     let Some((id, at)) = slider else { panic!("a slider in Survey: {:?}", h.app.widgets.iter().map(|(w, _)| w).collect::<Vec<_>>()) };
     h.app.synthetic.push(egui::Event::PointerMoved(at));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after setting synthetic");
     for key in ["down", "up"] {
         let r = h.request("ui.key", json!({"key": key}), T);
         assert_eq!(r["ok"], true, "{r}");
-        h.settle(SETTLE);
+        h.settled(SETTLE, &format!("after key {key}"));
         assert_eq!(active(&h), Some(b), "{key} over {id} stays on the photo");
     }
 }

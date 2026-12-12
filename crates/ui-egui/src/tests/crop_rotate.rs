@@ -106,7 +106,7 @@ fn rotating_a_flipped_photo_turns_the_way_the_pointer_goes() {
         if flip {
             let r = h.request("engine.execute", json!({"command": "photo.flipHorizontal"}), T);
             assert_eq!(r["ok"], true, "{r}");
-            h.settle(SETTLE);
+            h.settled(SETTLE, "after photo.flipHorizontal");
         }
         let r = h.request(
             "ui.pointer",
@@ -114,7 +114,7 @@ fn rotating_a_flipped_photo_turns_the_way_the_pointer_goes() {
             T,
         );
         assert_eq!(r["ok"], true, "{r}");
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after ui.pointer");
         angle(&h)
     };
     let (plain, flipped) = (drag(false), drag(true));
@@ -433,7 +433,7 @@ fn rotating_the_crop_dims_nothing_inside_the_box() {
     // turns the photo instead, so the comparison with the 0° paint below would not hold)
     let r = h.request("ui.set", json!({"settings": {"cropInteractionStyle": "photoshop"}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     let plain = h.paint();
     let r = h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "crop.angle", "value": -45.0}}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -572,7 +572,7 @@ fn the_crop_shows_its_size_in_pixels_as_it_is_dragged() {
         T,
     );
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     let cropped = size_of(&h);
     assert_ne!(cropped, full, "the drag cropped the photo");
     assert!(has(&h, "cropSizeReadout"), "the size shows by the pointer while resizing");
@@ -580,7 +580,7 @@ fn the_crop_shows_its_size_in_pixels_as_it_is_dragged() {
     assert!(!shown(&h, &full), "the old size is gone from the panel too");
     let r = h.request("ui.pointer", json!({"events": [{"kind": "up", "x": 0.75, "y": 0.5}]}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     assert!(!has(&h, "cropSizeReadout"), "the readout goes once released");
     assert!(shown(&h, &size_of(&h)), "the panel keeps the size");
 }

@@ -200,17 +200,17 @@ fn every_selected_photo_can_get_the_same_time() {
             }
             other => panic!("Edit Capture Time is not open: {other:?}"),
         }
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after setting the capture time");
         assert!(painted(h, "All 3 selected photos move by the same amount."), "{:?}", h.painted_text());
         if each {
             let r = h.request("ui.clickWidget", json!({"id": "captureTimeEach"}), T);
             assert_eq!(r["ok"], true, "the option is offered with several photos: {r}");
-            h.settle(SETTLE);
+            h.settled(SETTLE, "after clicking captureTimeEach");
             assert!(painted(h, "All 3 selected photos get this time."), "{:?}", h.painted_text());
         }
         let r = h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), T);
         assert_eq!(r["ok"], true, "{r}");
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after clicking button:dialogOk");
     };
     // as before: the active photo gets the time, the others move by the same amount (+124 days 2 h)
     reset(&mut h);

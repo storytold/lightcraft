@@ -24,12 +24,13 @@ fn album_name(h: &Headless) -> Option<String> {
 }
 
 /// A New Album dialog with "Only a draft" typed into its focused name field.
+#[track_caller]
 fn typed_draft() -> Headless {
     let app = LightcraftApp::new(lightcraft_engine::Session::new(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
     h.step();
     h.app.run("dialog.newAlbum", json!({"name": ""})).expect("New Album opens");
-    h.settle(T);
+    h.settled(T, "after dialog.newAlbum");
     let r = h.request("ui.clickWidget", json!({"id": "field:albumName"}), T);
     assert_eq!(r["ok"], true, "{r}");
     let r = h.request("ui.text", json!({"text": "Only a draft"}), T);

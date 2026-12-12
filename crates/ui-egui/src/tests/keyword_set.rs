@@ -184,7 +184,7 @@ fn alt_0_and_alt_shift_0_cycle_the_keyword_sets() {
 fn escape_from_a_dirty_slot_cancels_and_the_editor_reopens() {
     let mut h = keywords_panel();
     h.app.session.execute("keyword.saveSet", &json!({"name": "Weddings", "keywords": ["ceremony", "reception"]})).unwrap();
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after keyword.saveSet");
     let before = sets(&mut h);
     open_editor(&mut h);
     ask(&mut h, "ui.clickWidget", json!({"id": "field:keywordSetSlot:2"}));

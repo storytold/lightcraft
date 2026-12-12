@@ -14,6 +14,7 @@ const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
 /// The demo library in Detail with the Edit panel on a selected photo.
+#[track_caller]
 fn edit_panel() -> Headless {
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1400.0, 1000.0], 1.0);
@@ -22,7 +23,7 @@ fn edit_panel() -> Headless {
     assert_eq!(r["ok"], true, "{r}");
     let r = h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     h
 }
 
@@ -43,7 +44,7 @@ fn the_waveform_shows_under_the_histogram_only_when_asked_for() {
     assert!(h.app.renderer.scope_measurements.is_empty(), "nothing measured while it is off");
     let r = run(&mut h, "view.waveform", json!({}));
     assert_eq!(r["result"]["show"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.waveform");
     let scope = widget(&h, "waveform").expect("the waveform is on screen");
     let histogram = widget(&h, "histogram").expect("the histogram is on screen");
     assert!(scope.top() >= histogram.bottom(), "under the histogram: {scope:?} {histogram:?}");
@@ -59,7 +60,7 @@ fn the_waveform_shows_under_the_histogram_only_when_asked_for() {
     assert!(node.value().is_some_and(|v| !v.is_empty()), "the plot says in words what it shows");
     let r = run(&mut h, "view.waveform", json!({}));
     assert_eq!(r["result"]["show"], false, "toggled off: {r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.waveform");
     assert!(widget(&h, "waveform").is_none());
 }
 
@@ -81,10 +82,10 @@ fn the_settings_round_trip_and_a_bad_gain_changes_nothing() {
         assert_eq!(h.app.ui.scopes.front(), Some(Scope::Waveform));
     }
     run(&mut h, "view.waveform", json!({"gain": 1, "graticule": true}));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.waveform");
     let r = h.request("ui.clickWidget", json!({"id": "button:waveformSettings"}), T);
     assert_eq!(r["ok"], true, "the settings button is on screen: {r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after clicking button:waveformSettings");
     let text = h.painted_text();
     assert!(
         ["Channels", "Points", "Guides", "Graticule", "Clipping", "Gain"].iter().all(|w| text.iter().any(|t| t == w)),
@@ -105,14 +106,14 @@ fn the_waveform_and_the_vectorscope_are_on_together() {
     assert_eq!(h.app.ui.scopes.front(), Some(Scope::Waveform), "the one turned on last is in front");
     assert_eq!(h.app.ui.scopes.on(), [Scope::Vectorscope, Scope::Waveform], "in the order they were turned on");
     assert_eq!((checked(&h, "view.vectorscope"), checked(&h, "view.waveform")), (Some(true), Some(true)));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the UI");
     assert!(widget(&h, "vectorscope").is_none() && widget(&h, "waveform").is_some(), "only the one in front is drawn");
     run(&mut h, "view.vectorscope", json!({"show": false}));
     assert_eq!(h.app.ui.scopes.front(), Some(Scope::Waveform), "turning the other off leaves it");
     run(&mut h, "view.vectorscope", json!({}));
     assert_eq!(h.app.ui.scopes.front(), Some(Scope::Vectorscope), "turned on, it comes to the front");
     assert!(h.app.ui.scopes.is_on(Scope::Waveform), "the waveform stays on");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.vectorscope");
     assert!(widget(&h, "waveform").is_none() && widget(&h, "vectorscope").is_some());
     let measured = h.app.renderer.scope_measurement(Scope::Vectorscope).expect("measured");
     assert!(measured.vectorscope(1).is_some());

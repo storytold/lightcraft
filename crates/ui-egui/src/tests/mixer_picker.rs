@@ -42,18 +42,18 @@ fn mixer_picker_tool_starts_and_ends_like_wb_picker() {
     h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [vis[0], vis[1]], "active": vis[0]}}), T);
     let r = h.request("engine.execute", json!({"command": "view.compare"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.compare");
     assert_eq!(h.app.ui.view, ViewMode::Compare);
     let r = h.request("ui.clickWidget", json!({"id": "icon:mixerPicker"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after clicking icon:mixerPicker");
     assert_eq!(h.app.ui.view, ViewMode::Detail, "the button leaves Compare like W");
     assert_eq!(h.app.ui.tool, "mixerPicker");
     // the click on the photo runs the pick and ends the tool
     let before = dev_mixer(&h);
     let r = h.request("ui.clickWidget", json!({"id": "canvas:image", "fx": 0.31, "fy": 0.27}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after clicking canvas:image");
     assert_eq!(h.app.ui.tool, "", "the pick ends the tool");
     let after = dev_mixer(&h);
     assert_ne!(after, before, "the pick set the mixer: {after:?}");
@@ -68,11 +68,11 @@ fn mixer_picker_tool_starts_and_ends_like_wb_picker() {
     // a second click on the button disarms it
     let r = h.request("ui.clickWidget", json!({"id": "icon:mixerPicker"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after clicking icon:mixerPicker");
     assert_eq!(h.app.ui.tool, "mixerPicker");
     let r = h.request("ui.clickWidget", json!({"id": "icon:mixerPicker"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after clicking icon:mixerPicker");
     assert_eq!(h.app.ui.tool, "", "a second click disarms it");
 }
 
@@ -83,11 +83,11 @@ fn swap_red_and_blue_button_swaps_the_output_rows() {
     // a mix the swap is visible on
     h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "channelMixer.red.red", "value": 120.0}}), T);
     h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "channelMixer.blue.green", "value": -40.0}}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after develop.set");
     let before = dev_mixer(&h);
     let r = h.request("ui.clickWidget", json!({"id": "button:mixerSwapRB"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after clicking button:mixerSwapRB");
     let after = dev_mixer(&h);
     assert_eq!((after.red, after.green, after.blue), (before.blue, before.green, before.red), "the output rows swap");
 }
@@ -142,7 +142,7 @@ fn mixer_picker_toasts_a_source_failure_as_itself_not_the_refusal() {
         h.step();
     }
     assert!(h.app.import.is_none(), "import finished");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the UI");
     assert!(h.app.widgets.iter().any(|(w, _)| w == "canvas:image"), "the canvas is there");
 
     // the source is gone and nothing holds it: the pick cannot load it
@@ -163,7 +163,7 @@ fn mixer_picker_toasts_a_source_failure_as_itself_not_the_refusal() {
     let gone = h.app.session.active().expect("the imported photo");
     let demo_id = h.app.session.visible_cloned().into_iter().find(|id| *id != gone).expect("a demo photo");
     h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [demo_id.0], "active": demo_id.0}}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.select");
     assert!(h.app.widgets.iter().any(|(w, _)| w == "canvas:image"), "the canvas is back");
     for (control, value) in
         [("channelMixer.red.red", 100.0), ("channelMixer.red.green", 200.0), ("channelMixer.green.red", -100.0), ("channelMixer.blue.blue", 100.0)]
@@ -206,7 +206,7 @@ fn a_refused_spot_keeps_the_eyedropper_armed_for_another_pick() {
         h.step();
     }
     assert!(h.app.import.is_none(), "import finished");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the UI");
     assert!(h.app.widgets.iter().any(|(w, _)| w == "canvas:image"), "the canvas is there");
 
     let before = dev_mixer(&h);
@@ -224,7 +224,7 @@ fn a_refused_spot_keeps_the_eyedropper_armed_for_another_pick() {
     // the next click, on the grey half, is the pick: it sets the mixer and ends the tool
     let r = h.request("ui.clickWidget", json!({"id": "canvas:image", "fx": 0.8, "fy": 0.5}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after clicking canvas:image");
     assert_ne!(dev_mixer(&h), before, "the second click picked");
     assert_eq!(h.app.ui.tool, "", "a pick that works ends the tool");
     let _ = std::fs::remove_dir_all(&dir);
@@ -241,7 +241,7 @@ fn swap_button_wraps_to_its_own_line_in_a_narrow_panel() {
     let r =
         h.request("ui.set", json!({"view": "detail", "right": "edit", "language": "fi", "rightWidth": 230.0, "openSections": ["channelMixer"]}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     let rect = |id: &str| h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r);
     let eye = rect("icon:mixerPicker").expect("the eyedropper");
     let swap = rect("button:mixerSwapRB").expect("the swap button");
@@ -351,7 +351,7 @@ fn mixer_picker_samples_the_pixel_under_the_pointer_on_a_warped_photo() {
         let r = h.request("engine.execute", json!({"command": "develop.set", "params": {"control": control, "value": value}}), T);
         assert_eq!(r["ok"], true, "{r}");
     }
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after develop.set");
     let id = h.app.session.active().expect("an active photo");
     let shown = Frame::new(64, 48, &h.app.session.develop_of(id).unwrap_or_default(), true);
     let rect = h.app.widgets.iter().find(|(w, _)| w == "canvas:image").map(|(_, r)| *r).expect("the photo on screen");
@@ -377,7 +377,7 @@ fn mixer_picker_samples_the_pixel_under_the_pointer_on_a_warped_photo() {
     let (fx, fy) = ((q.x - rect.left()) / rect.width(), (q.y - rect.top()) / rect.height());
     let r = h.request("ui.clickWidget", json!({"id": "canvas:image", "fx": fx, "fy": fy}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after clicking canvas:image");
     assert_eq!(h.app.ui.tool, "", "the pick ends the tool");
     assert_eq!(dev_mixer(&h), neutral, "the neutral patch's mix, not the coloured one's {coloured:?}");
 }

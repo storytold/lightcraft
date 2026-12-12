@@ -98,7 +98,7 @@ fn wb_selector_samples_the_pixel_under_the_pointer_on_a_warped_photo() {
         let r = h.request("engine.execute", json!({"command": "develop.set", "params": {"control": control, "value": value}}), T);
         assert_eq!(r["ok"], true, "{r}");
     }
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after develop.set");
     let id = h.app.session.active().expect("an active photo");
     let shown = Frame::new(64, 48, &h.app.session.develop_of(id).unwrap_or_default(), true);
     let rect = h.app.widgets.iter().find(|(w, _)| w == "canvas:image").map(|(_, r)| *r).expect("the photo on screen");
@@ -123,7 +123,7 @@ fn wb_selector_samples_the_pixel_under_the_pointer_on_a_warped_photo() {
     let (fx, fy) = ((q.x - rect.left()) / rect.width(), (q.y - rect.top()) / rect.height());
     let r = h.request("ui.clickWidget", json!({"id": "canvas:image", "fx": fx, "fy": fy}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after clicking canvas:image");
     assert_eq!(h.app.ui.tool, "", "the pick ends the tool");
     let wb = h.app.session.develop_of(id).unwrap_or_default().wb;
     assert!(

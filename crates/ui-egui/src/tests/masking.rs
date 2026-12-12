@@ -149,7 +149,7 @@ fn brush_density_caps_the_stroke() {
     assert_eq!(stroke_densities(&h, 0), [40.0, 80.0]);
     let cover = mask_coverage(&h, 0, 50, 50);
     assert!((cover - 0.4).abs() < 0.01, "{cover}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after brush_at");
 }
 
 /// Double-clicking Density resets it to full, its default, not to the slider's minimum; a
@@ -161,7 +161,7 @@ fn brush_density_resets_to_full_and_never_paints_at_zero() {
     assert_eq!(r["ok"], true, "{r}");
     click(&mut h, "maskNew:brush");
     h.app.ui.brush_density = 30.0;
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after setting ui.brush_density");
     let r = h.request("ui.clickWidget", json!({"id": "sliderLabel:ui.brushDensity", "count": 2, "fx": 0.1}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(h.app.ui.brush_density, 100.0);
@@ -333,7 +333,7 @@ fn a_mask_shows_its_overlay_by_itself_only_without_settings() {
     off_rows(&mut h);
     h.request("ui.key", json!({"key": "o"}), T);
     assert!(shown(&h), "O shows it");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after key o");
 }
 
 /// O hides a mask's automatic overlay until O shows it again: hiding another mask's doesn't bring
@@ -359,7 +359,7 @@ fn each_mask_hidden_with_o_stays_hidden() {
     assert!(!shown(&h), "A is still hidden");
     h.request("ui.key", json!({"key": "o"}), T);
     assert!(shown(&h), "O shows A again");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after key o");
 }
 
 /// Which hover shows a mask's overlay (the user's test notes, 31 Oct): the mask's own row (name, eye, menu)
@@ -2376,7 +2376,7 @@ fn a_fast_brush_stroke_shows_without_gaps_before_the_button_is_released() {
 #[test]
 fn a_reduced_density_stroke_shows_at_its_density_while_held() {
     let mut h = detail("panel.masking");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the new session");
     exec(&mut h, "tool.brush", json!({"new": true}));
     let r = h.request("ui.set", json!({"brushSize": 0.03, "brushFeather": 50.0, "brushFlow": 100.0, "brushDensity": 40.0}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -2389,7 +2389,7 @@ fn a_reduced_density_stroke_shows_at_its_density_while_held() {
     pointer(&mut h, json!([{"kind": "up", "x": 0.85, "y": y}]));
     // (the committed mask's pin sits on the stroke)
     h.app.ui.mask_pins = false;
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after setting ui.mask_pins");
     let done = stroke_centreline(&h, y);
     for (l, k) in held.iter().zip(&done) {
         assert!((0..3).all(|i| (l[i] - k[i]).abs() < 24.0), "live {l:?} vs committed {k:?}");
@@ -2402,7 +2402,7 @@ fn a_reduced_density_stroke_shows_at_its_density_while_held() {
 #[test]
 fn a_low_flow_stroke_shows_as_it_will_be_committed() {
     let mut h = detail("panel.masking");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the new session");
     exec(&mut h, "tool.brush", json!({"new": true}));
     let r = h.request("ui.set", json!({"brushSize": 0.03, "brushFeather": 0.0, "brushFlow": 25.0}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -2417,7 +2417,7 @@ fn a_low_flow_stroke_shows_as_it_will_be_committed() {
     pointer(&mut h, json!([{"kind": "up", "x": 0.85, "y": y}]));
     // (the committed mask's pin sits on the stroke)
     h.app.ui.mask_pins = false;
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after setting ui.mask_pins");
     let done = stroke_centreline(&h, y);
     for (l, k) in held.iter().zip(&done) {
         assert!((0..3).all(|i| (l[i] - k[i]).abs() < 24.0), "live {l:?} vs committed {k:?}");
@@ -2528,12 +2528,13 @@ fn a_brush_stroke_is_not_tinted_while_the_mask_overlay_is_hidden() {
 }
 
 // A hidden mask and the stroke being painted into it stay absent from the all-masks overlay.
+#[track_caller]
 fn assert_hidden_brush_stays_untinted_in_all_masks(h: &mut Headless) {
     let id = develop(h).masks[0].id;
     exec(h, "mask.visible", json!({"id": id, "visible": false}));
     let _ = hold_fast_stroke(h, 0.9);
     // Compare the same settled, held stroke. A before-stroke image can use a different render.
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after the held stroke");
     let settings = develop(h);
     assert_eq!(h.app.session.active_mask, Some(id));
     assert!(!settings.masks.iter().find(|m| m.id == id).expect("painted mask").visible);
@@ -2543,7 +2544,7 @@ fn assert_hidden_brush_stays_untinted_in_all_masks(h: &mut Headless) {
     let image_rect = h.app.image_rect;
     exec(h, "view.maskOverlayAll", json!({}));
     assert!(!h.app.ui.mask_overlay_all);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.maskOverlayAll");
     assert_eq!(h.app.image_rect, image_rect);
     assert_eq!(develop(h), settings, "the comparison didn't change the stroke");
     assert!(matches!(h.app.gesture, Some(crate::panels::detail::Gesture::Brush { .. })), "both samples are still painting");
@@ -2601,7 +2602,7 @@ fn a_mask_hidden_with_o_stays_hidden_after_o_shows_another() {
     h.app.ui.mask_hover = None;
     h.app.ui.mask_hover_prev = None;
     assert!(!shown(&h), "A is still hidden");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after setting ui.mask_hover_prev");
 }
 
 /// The all-masks overlay waits while an AI selection is computed: its stand-in would look like the
@@ -2639,7 +2640,7 @@ fn a_new_mask_with_a_deleted_masks_id_shows_its_overlay() {
     h.app.ui.mask_hover = None;
     h.app.ui.mask_hover_prev = None;
     assert!(shown(&h), "the new mask shows");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after setting ui.mask_hover_prev");
 }
 
 /// Undo taking a new mask away frees its id the same way: O having hid its overlay says nothing about the next
@@ -2661,7 +2662,7 @@ fn a_new_mask_after_undoing_a_hidden_one_shows_its_overlay() {
     h.app.ui.mask_hover = None;
     h.app.ui.mask_hover_prev = None;
     assert!(shown(&h), "the new mask shows");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after setting ui.mask_hover_prev");
 }
 
 /// Painting on a mask that has settings shows its effect as it is painted (the stroke goes to the
@@ -2670,7 +2671,7 @@ fn a_new_mask_after_undoing_a_hidden_one_shows_its_overlay() {
 #[test]
 fn painting_a_mask_with_settings_shows_its_effect_not_red() {
     let mut h = detail("panel.masking");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the new session");
     exec(&mut h, "tool.brush", json!({"new": true}));
     h.app.ui.brush_auto_mask = false;
     let strokes = |h: &Headless, mid: u32| -> Vec<usize> {
@@ -2707,7 +2708,7 @@ fn painting_a_mask_with_settings_shows_its_effect_not_red() {
     pointer(&mut h, json!([{"kind": "down", "x": 0.2, "y": 0.3}, {"kind": "drag", "x": 0.25, "y": 0.3}, {"kind": "drag", "x": 0.3, "y": 0.3}]));
     assert!(h.app.brush_live.is_some(), "O: the overlay colour while painting");
     pointer(&mut h, json!([{"kind": "up", "x": 0.3, "y": 0.3}]));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after pointer");
 }
 
 /// On a mask with settings the stroke goes to the photo while painted: at the Density set, so the
@@ -2715,7 +2716,7 @@ fn painting_a_mask_with_settings_shows_its_effect_not_red() {
 #[test]
 fn a_live_stroke_on_a_mask_with_settings_carries_the_brush_density() {
     let mut h = detail("panel.masking");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the new session");
     exec(&mut h, "tool.brush", json!({"new": true}));
     h.app.ui.brush_auto_mask = false;
     brush_at(&mut h, 0.2, 0.5);
@@ -2732,7 +2733,7 @@ fn a_live_stroke_on_a_mask_with_settings_carries_the_brush_density() {
     let held = last(&h).expect("the stroke is on the photo while painted");
     assert!(held.density < 100.0, "while painted: density {}", held.density);
     pointer(&mut h, json!([{"kind": "up", "x": 0.3, "y": 0.7}]));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after pointer");
     assert_eq!(last(&h).map(|s| s.density), Some(held.density), "the release keeps the density shown while painting");
 }
 
@@ -2741,7 +2742,7 @@ fn a_live_stroke_on_a_mask_with_settings_carries_the_brush_density() {
 #[test]
 fn a_refused_live_stroke_does_not_replace_the_previous_stroke() {
     let mut h = detail("panel.masking");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the new session");
     exec(&mut h, "tool.brush", json!({"new": true}));
     h.app.ui.brush_auto_mask = false;
     brush_at(&mut h, 0.2, 0.5);
@@ -2754,7 +2755,7 @@ fn a_refused_live_stroke_does_not_replace_the_previous_stroke() {
     assert!(h.app.session.interaction.is_none(), "the refused stroke's undo step is closed");
     assert_eq!(develop(&h).masks.last().map(|m| m.components.clone()), before, "the previous stroke is untouched");
     h.app.gesture = None;
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after setting gesture");
 }
 
 /// Another tool chosen while a live Brush stroke is open (a gradient's key mid-stroke) ends the stroke first: the
@@ -2762,7 +2763,7 @@ fn a_refused_live_stroke_does_not_replace_the_previous_stroke() {
 #[test]
 fn a_gradient_chosen_mid_stroke_is_its_own_undo_step() {
     let mut h = detail("panel.masking");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the new session");
     exec(&mut h, "tool.brush", json!({"new": true}));
     h.app.ui.brush_auto_mask = false;
     brush_at(&mut h, 0.2, 0.5);
@@ -2777,7 +2778,7 @@ fn a_gradient_chosen_mid_stroke_is_its_own_undo_step() {
     exec(&mut h, "edit.undo", json!({}));
     assert_eq!(develop(&h).masks.len(), masks, "one undo takes the gradient alone");
     pointer(&mut h, json!([{"kind": "up", "x": 0.3, "y": 0.7}]));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after pointer");
 }
 
 /// A stroke that never went live (its mask has no settings) still ends when another tool is chosen
@@ -2786,7 +2787,7 @@ fn a_gradient_chosen_mid_stroke_is_its_own_undo_step() {
 #[test]
 fn a_tool_chosen_mid_stroke_drops_a_stroke_that_was_not_live() {
     let mut h = detail("panel.masking");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the new session");
     exec(&mut h, "tool.brush", json!({"new": true}));
     h.app.ui.brush_auto_mask = false;
     pointer(&mut h, json!([{"kind": "down", "x": 0.2, "y": 0.5}, {"kind": "drag", "x": 0.25, "y": 0.5}, {"kind": "drag", "x": 0.3, "y": 0.5}]));
@@ -2803,7 +2804,7 @@ fn a_tool_chosen_mid_stroke_drops_a_stroke_that_was_not_live() {
     };
     assert!(first.is_some_and(|x| x > 0.5), "the next stroke starts where it was painted: {first:?}");
     pointer(&mut h, json!([{"kind": "up", "x": 0.65, "y": 0.4}]));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after pointer");
 }
 
 /// The overlay falls back to the last frame's hovered mask while this frame's panels set the new one, so a frame in
@@ -2850,7 +2851,7 @@ fn picking_another_mask_or_photo_mid_stroke_ends_the_stroke() {
     };
     for pick in ["mask", "photo", "next", "undo", "new"] {
         let mut h = detail("panel.masking");
-        h.settle(SETTLE);
+        h.settled(SETTLE, "the new session");
         exec(&mut h, "tool.brush", json!({"new": true}));
         h.app.ui.brush_auto_mask = false;
         brush_at(&mut h, 0.2, 0.5);
@@ -2916,7 +2917,7 @@ fn picking_another_mask_or_photo_mid_stroke_ends_the_stroke() {
         pointer(&mut h, json!([{"kind": "down", "x": 0.3, "y": 0.3}, {"kind": "drag", "x": 0.35, "y": 0.3}, {"kind": "up", "x": 0.35, "y": 0.3}]));
         h.step();
         assert!(!develop(&h).masks.is_empty(), "{pick}: a new press paints");
-        h.settle(SETTLE);
+        h.settled(SETTLE, "the UI");
     }
 }
 
@@ -3080,7 +3081,7 @@ fn a_masks_lens_blur_block_picks_the_side_and_switches_off() {
 fn the_wheel_scrolls_the_mask_settings_to_the_lens_blur_sliders() {
     let mut h = detail("panel.masking");
     exec(&mut h, "mask.add", json!({"kind": "linear", "start": [0.5, 0.2], "end": [0.5, 0.7]}));
-    h.settle(T);
+    h.settled(T, "after mask.add");
     assert!(!h.app.ui.section_folded("maskLensBlur"), "the Lens Blur block starts open");
     let panel = h.app.widgets.iter().find(|(w, _)| w == "panel:right_panel").map(|(_, r)| *r).expect("the right panel is laid out");
     h.events.push(egui::Event::PointerMoved(panel.center()));
@@ -3095,7 +3096,7 @@ fn the_wheel_scrolls_the_mask_settings_to_the_lens_blur_sliders() {
         });
         h.step();
     }
-    h.settle(T);
+    h.settled(T, "the UI");
     let panel = h.app.widgets.iter().find(|(w, _)| w == "panel:right_panel").map(|(_, r)| *r).expect("the right panel is laid out");
     let last = h.app.widgets.iter().find(|(w, _)| w == "slider:lens_blur_transition").map(|(_, r)| *r).expect("the Transition slider is drawn");
     assert!(panel.contains_rect(last), "the Transition slider {last:?} is out of the right panel {panel:?}");

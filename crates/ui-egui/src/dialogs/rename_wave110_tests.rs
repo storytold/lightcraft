@@ -12,10 +12,11 @@ fn app() -> Headless {
     Headless::new(app, [1400.0, 1000.0], 1.0)
 }
 
+#[track_caller]
 fn ask(h: &mut Headless, method: &str, params: Value) -> Value {
     let response = h.request(method, params, WAIT);
     assert_eq!(response["ok"], true, "{method}: {response}");
-    h.settle(WAIT);
+    h.settled(WAIT, &format!("after {method}"));
     response
 }
 
@@ -25,7 +26,7 @@ fn rename_wave110_batch_preset_tags_and_confirm() {
     let ids: Vec<_> = h.app.session.visible_cloned().iter().take(2).map(|id| id.0).collect();
     ask(&mut h, "engine.execute", json!({"command": "library.select", "params": {"ids": ids}}));
     h.app.ui.dialog = Some(Dialog::Rename { template: "{name}".into(), start: 5 });
-    h.settle(WAIT);
+    h.settled(WAIT, "after setting ui.dialog");
     ask(&mut h, "ui.clickWidget", json!({"id": "button:renamePreset-3"}));
     assert_eq!(h.app.ui.dialog, Some(Dialog::Rename { template: "Photo-{seq:3}".into(), start: 5 }));
     ask(&mut h, "ui.clickWidget", json!({"id": "button:renameTemplateTags"}));
@@ -53,7 +54,7 @@ fn rename_wave110_keyword_typing_replaces_name_and_return_applies() {
     let id = h.app.session.visible_cloned()[0].0;
     ask(&mut h, "engine.execute", json!({"command": "photo.setMeta", "params": {"ids": [id], "addKeywords": ["holiday"]}}));
     h.app.ui.dialog = Some(Dialog::RenameKeyword { from: "holiday".into(), to: "holiday".into() });
-    h.settle(WAIT);
+    h.settled(WAIT, "after setting ui.dialog");
     ask(&mut h, "ui.text", json!({"text": "travel"}));
     assert_eq!(h.app.ui.dialog, Some(Dialog::RenameKeyword { from: "holiday".into(), to: "travel".into() }));
     ask(&mut h, "ui.key", json!({"key": "Enter"}));
@@ -77,7 +78,7 @@ fn rename_wave110_person_merge_requires_checkbox_and_undo_restores() {
         h.app.session.commit("setup", lightcraft_catalog::Op::SetMeta { id: *id, meta: Box::new(meta) }).unwrap();
     }
     h.app.ui.dialog = Some(Dialog::RenamePerson { from: "Jane".into(), to: "Jane".into(), merge: false });
-    h.settle(WAIT);
+    h.settled(WAIT, "after setting ui.dialog");
     ask(&mut h, "ui.text", json!({"text": "John"}));
     ask(&mut h, "ui.key", json!({"key": "Enter"}));
     assert_eq!(h.app.ui.dialog, Some(Dialog::RenamePerson { from: "Jane".into(), to: "John".into(), merge: false }));
@@ -94,7 +95,7 @@ fn rename_wave110_person_merge_requires_checkbox_and_undo_restores() {
 fn rename_wave110_start_number_keyboard_entry() {
     let mut h = app();
     h.app.ui.dialog = Some(Dialog::Rename { template: "Trip-{seq:3}".into(), start: 1 });
-    h.settle(WAIT);
+    h.settled(WAIT, "after setting ui.dialog");
     ask(&mut h, "ui.clickWidget", json!({"id": "field:renameStart"}));
     ask(&mut h, "ui.key", json!({"key": "A", "cmd": true}));
     ask(&mut h, "ui.text", json!({"text": "42"}));
@@ -102,10 +103,11 @@ fn rename_wave110_start_number_keyboard_entry() {
     assert_eq!(h.app.ui.dialog, Some(Dialog::Rename { template: "Trip-{seq:3}".into(), start: 42 }));
 }
 
+#[track_caller]
 fn escape_reverts_then_cancels(dialog: Dialog) {
     let mut h = app();
     h.app.ui.dialog = Some(dialog.clone());
-    h.settle(WAIT);
+    h.settled(WAIT, "after setting ui.dialog");
     let revision = h.app.session.catalog.revision;
     ask(&mut h, "ui.text", json!({"text": "Changed name"}));
     assert_ne!(h.app.ui.dialog, Some(dialog.clone()), "typing edits the dialog draft");

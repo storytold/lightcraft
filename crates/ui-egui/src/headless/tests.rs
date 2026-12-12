@@ -285,7 +285,7 @@ fn a_headless_capture_draws_with_the_windows_own_theme_and_language() {
     h.app.ui.settings.gpu = false;
     h.app.ui.settings.appearance_mode = crate::state::AppearanceMode::Dark;
     h.app.ui.language = crate::i18n::Locale::Fr;
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after setting ui.language");
     let main = h.view.ctx.clone();
     assert!(crate::theme::current(&main).is_some_and(|kind| kind.is_dark()), "the window draws dark, so its framework controls must too");
     assert!(h.app.headless_screenshot(&main, true).is_some(), "the capture renders");
@@ -486,7 +486,7 @@ fn right_clicking_elsewhere_moves_the_context_menu() {
     for _ in 0..6 {
         h.step();
     }
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the UI");
     // The SDK's menu layer absorbs a press outside it, as every framework menu does: the right-click elsewhere closes
     // the open menu (it no longer lingers) and a second right-click opens the new photo's menu.
     assert!(!is_open(&h.view.ctx, menu_a), "the first photo's menu closed");
@@ -1719,7 +1719,7 @@ fn filter_bar_no_label_combines_with_the_swatches() {
         let f = h.app.session.filter.clone();
         assert_eq!((f.label, f.labels, f.unlabeled), (None, labels, unlabeled), "after {w}");
     }
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.clickWidget");
 }
 
 /// The filter bar drives `library.filter` and saves the view as a smart album.
@@ -1987,7 +1987,7 @@ fn a_file_system_check_that_panics_is_not_pending_for_ever() {
         panic!("a listing that dies");
     }
     let mut h = demo([800.0, 600.0]);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the new session");
     let check = |h: &mut Headless| {
         let raw = HeadlessView::raw_input(h.size, 1.0, 0.0, vec![]);
         h.view.run(raw, |ui| {
@@ -3409,7 +3409,7 @@ fn arrow_keys_over_a_slider_value_separate_photo_navigation_and_edits() {
     let ids = h.app.session.visible_cloned();
     h.app.run("library.select", json!({"ids": [ids[0].0]})).unwrap();
     h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
 
     // A previous click left the slider focused. Moving over its number doesn't start text entry.
     assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:light.exposure"}), t)["ok"], true);
@@ -3455,7 +3455,7 @@ fn shift_up_over_a_slider_value_is_five_nudges_in_one_undo_step() {
     let photo = h.app.session.visible_cloned()[0];
     h.app.run("library.select", json!({"ids": [photo.0]})).unwrap();
     h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:light.exposure"}), t)["ok"], true);
     assert_eq!(h.request("ui.hoverWidget", json!({"id": "sliderValue:light.contrast"}), t)["ok"], true);
     let contrast_spec = lightcraft_develop::controls::find("light.contrast").unwrap();
@@ -3483,7 +3483,7 @@ fn a_focused_slider_keeps_left_right_when_no_value_is_hovered() {
     let ids = h.app.session.visible_cloned();
     h.app.run("library.select", json!({"ids": [ids[0].0]})).unwrap();
     h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:light.exposure"}), t)["ok"], true);
     let exposure = |h: &Headless| h.app.session.develop_of(ids[0]).unwrap().light.exposure;
     let before = exposure(&h);
@@ -3501,7 +3501,7 @@ fn up_over_a_slider_value_right_after_navigating_nudges_the_new_photo() {
     let ids = h.app.session.visible_cloned();
     h.app.run("library.select", json!({"ids": [ids[0].0]})).unwrap();
     h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     assert_eq!(h.request("ui.hoverWidget", json!({"id": "sliderValue:light.exposure"}), t)["ok"], true);
     let key = |key| egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
     h.events.push(key(egui::Key::ArrowUp));
@@ -3527,7 +3527,7 @@ fn an_hdr_slider_value_is_nudged_before_navigation_to_an_sdr_photo() {
     if !h.app.ui.flyout_open("sdrRendition") {
         h.app.ui.toggle_flyout("sdrRendition");
     }
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after toggling sdrRendition");
 
     assert_eq!(h.request("ui.hoverWidget", json!({"id": "sliderValue:hdr.sdrBrightness"}), t)["ok"], true);
     let brightness = |h: &Headless| h.app.session.develop_of(ids[1]).unwrap().hdr.sdr_brightness;
@@ -3548,7 +3548,7 @@ fn a_disabled_slider_value_does_not_capture_the_focused_sliders_arrow_key() {
     let photo = h.app.session.visible_cloned()[0];
     h.app.run("library.select", json!({"ids": [photo.0]})).unwrap();
     h.request("ui.set", json!({"view": "detail", "right": "edit", "openSections": ["light", "lensBlur"]}), t);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
 
     assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:light.exposure"}), t)["ok"], true);
     assert_eq!(h.request("ui.hoverWidget", json!({"id": "sliderValue:lensBlur.amount"}), t)["ok"], true);
@@ -3691,17 +3691,17 @@ fn import_from_folder_offers_the_photos_browsed_in_local() {
     let library_before = h.app.session.catalog.photos().filter(|p| !p.local).count();
     let r = h.request("engine.execute", json!({"command": "library.browse", "params": {"path": dir.to_string_lossy()}}), t);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.browse");
     assert_eq!(h.app.session.catalog.photos().filter(|p| p.local).count(), 2, "both browsed");
     let r = h.request("engine.execute", json!({"command": "file.addFolder", "params": {"path": dir.to_string_lossy()}}), t);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after file.addFolder");
     let Some(crate::state::Dialog::Import { opts }) = &h.app.ui.dialog else { panic!("no import review: {:?}", h.app.ui.dialog) };
     assert_eq!(opts.candidates.len(), 2);
     assert!(opts.candidates.iter().all(|c| c.duplicate.is_none()), "browsed is not \"In library\": {:?}", opts.candidates);
     assert_eq!(opts.selected_paths().len(), 2, "both offered, checked");
     assert_eq!(h.request("ui.dialog.confirm", json!({}), t)["ok"], true);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the UI");
     assert_eq!(h.app.session.catalog.photos().filter(|p| !p.local).count(), library_before + 2, "both joined the library");
     assert_eq!(h.app.session.catalog.photos().filter(|p| p.local).count(), 0);
     let _ = std::fs::remove_dir_all(&dir);
@@ -4193,7 +4193,7 @@ fn a_cancelled_reviews_listing_is_not_used_by_another_import() {
     let t = Duration::from_secs(10);
     let r = h.request("engine.execute", json!({"command": "file.addPhotos", "params": {"paths": [dir.to_string_lossy()]}}), t);
     assert_eq!(r["result"]["scanning"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after file.addPhotos");
     h.step_until(SETTLE, |h| matches!(h.app.ui.dialog, Some(crate::state::Dialog::Import { .. })));
     assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Import { .. })), "the review is open");
     assert!(h.app.review_listed.is_some(), "the review holds its listing");
@@ -4208,7 +4208,7 @@ fn a_cancelled_reviews_listing_is_not_used_by_another_import() {
     set_folder_time(&dir, was);
     let r = h.request("engine.execute", json!({"command": "library.import", "params": {"paths": [dir.join("a.png").to_string_lossy()]}}), t);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.import");
     let p = h.app.session.catalog.photos().find(|p| p.file_name == "a.png").expect("imported");
     assert_eq!(p.rating, 4, "the sidecar that appeared after the review is read");
     let _ = std::fs::remove_dir_all(&dir);
@@ -4241,7 +4241,7 @@ fn a_waiting_reviews_listing_does_not_replace_the_open_ones() {
     let r = h.request("engine.execute", json!({"command": "file.addPhotos", "params": {"paths": [second.to_string_lossy()]}}), t);
     assert_eq!(r["result"]["scanning"], true, "{r}");
     h.step_until(SETTLE, |h| h.app.scan.is_none());
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the UI");
     assert!(h.app.review_pending.is_some(), "the second review waits behind the open one");
     assert!(listed(&h).contains("-first-") && !listed(&h).contains("-second-"), "the open review keeps its listing: {}", listed(&h));
     // cancelled, the first review makes room for the waiting one, which brings its own listing
@@ -4632,7 +4632,7 @@ fn import_copy_with_a_backup_folder() {
     let t = Duration::from_secs(10);
     let r = h.request("engine.execute", json!({"command": "file.addPhotos", "params": {"paths": [src.to_string_lossy()]}}), t);
     assert_eq!(r["result"]["scanning"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after file.addPhotos");
     h.step_until(SETTLE, |h| matches!(h.app.ui.dialog, Some(crate::state::Dialog::Import { .. })));
     for id in ["button:importCopy", "button:importBackup"] {
         let r = h.request("ui.clickWidget", json!({"id": id}), t);
@@ -4648,7 +4648,7 @@ fn import_copy_with_a_backup_folder() {
     }
     let r = h.request("ui.dialog.confirm", json!({}), t);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.dialog.confirm");
     assert!(h.app.import.is_none(), "finished");
     let names = |d: &std::path::Path| {
         let mut v: Vec<String> = std::fs::read_dir(d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
@@ -4679,7 +4679,7 @@ fn a_refused_backup_folder_creates_no_album() {
     let t = Duration::from_secs(10);
     let r = h.request("engine.execute", json!({"command": "file.addPhotos", "params": {"paths": [src.to_string_lossy()]}}), t);
     assert_eq!(r["result"]["scanning"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after file.addPhotos");
     h.step_until(SETTLE, |h| matches!(h.app.ui.dialog, Some(crate::state::Dialog::Import { .. })));
     if let Some(crate::state::Dialog::Import { opts }) = &mut h.app.ui.dialog {
         opts.set_transfer(true, false);

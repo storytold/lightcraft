@@ -244,6 +244,7 @@ mod tests {
     const TIMEOUT: Duration = Duration::from_secs(20);
 
     /// The demo library in Detail with the Edit panel showing and its Light section open.
+    #[track_caller]
     fn light_panel() -> Headless {
         let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
         let mut h = Headless::new(app, [1400.0, 1000.0], 1.0);
@@ -254,7 +255,7 @@ mod tests {
         assert_eq!(r["ok"], true, "{r}");
         h.app.ui.open_sections = vec!["light".into()];
         h.app.ui.folded_sections.clear();
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after setting ui.folded_sections");
         assert!(available(&h.app), "the Light section is on screen");
         h
     }

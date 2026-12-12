@@ -22,6 +22,7 @@ const SETTLE: Duration = Duration::from_secs(120);
 /// The id a GPU-resident render is shown under (the window's own texture).
 const NATIVE: egui::TextureId = egui::TextureId::User(7);
 
+#[track_caller]
 fn crop_tool(lr: bool) -> Headless {
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
@@ -33,7 +34,7 @@ fn crop_tool(lr: bool) -> Headless {
         let r = h.request("ui.clickWidget", json!({"id": "button:cropStyle-lightroom"}), T);
         assert_eq!(r["ok"], true, "{r}");
     }
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after clicking button:cropStyle-lightroom");
     h
 }
 
@@ -119,7 +120,7 @@ fn the_loupe_draws_a_gpu_resident_render_from_its_native_texture() {
         let mut h = crop_tool(lr);
         let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.25, 0.25, 0.75, 0.75]}}), T);
         assert_eq!(r["ok"], true, "{r}");
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after crop.set");
         draw_the_gpu_resident_render(&mut h);
         let im = h.paint();
         let black = black_share(&im, photo_area(&h));
@@ -136,7 +137,7 @@ fn the_loupe_draws_a_gpu_resident_draft_from_its_native_texture() {
         let mut h = crop_tool(lr);
         let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.25, 0.25, 0.75, 0.75]}}), T);
         assert_eq!(r["ok"], true, "{r}");
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after crop.set");
         // a drag inside the crop box, with the button still down
         let r = h.request(
             "ui.pointer",
