@@ -126,6 +126,7 @@ impl LightcraftApp {
     /// keeps that batch in flight until a completed UI pass consumed it. It never injects while
     /// the fonts are not installed (the pass would draw nothing and the events would be lost).
     pub fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.hold_user_edits(ctx, raw);
         self.host_clipboard = raw.events.iter().any(|e| matches!(e, egui::Event::Cut | egui::Event::Paste(_)));
         self.host_pastes = u32::try_from(raw.events.iter().filter(|e| matches!(e, egui::Event::Paste(_))).count()).unwrap_or(u32::MAX);
         self.prepare_raw_input(ctx, raw);
@@ -138,6 +139,25 @@ impl LightcraftApp {
         // retain clipboard events on the actual input egui gets for the shortcut pass.
         crate::shortcuts::reserve_panel_tab(ctx, raw);
         crate::shortcuts::note_clipboard(ctx, raw);
+        if self.synthetic_in_flight {
+            self.synthetic_input_len = raw.events.len();
+        }
+    }
+
+    /// A batch a hidden logic tick took is still in flight: the host hands that tick's input, the
+    /// batch with it, to the next pass, ahead of what came since. What came since waits for the
+    /// pass after it when it is the user's editing of a field naming a program Edit In starts, so
+    /// that it never shares a pass with a batch that may edit there (#2551). It comes back first.
+    fn hold_user_edits(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if !(self.synthetic_in_flight && self.synthetic_edits) {
+            raw.events.splice(0..0, std::mem::take(&mut self.held_input));
+            return;
+        }
+        let since = self.synthetic_input_len.min(raw.events.len());
+        if !self.held_input.is_empty() || user_edits_a_program(ctx, &raw.events[since..]) {
+            self.held_input.extend(raw.events.drain(since..));
+            ctx.request_repaint();
+        }
     }
 
     /// [`Self::raw_input_hook`] up to the clipboard events the shortcuts keep.
@@ -226,22 +246,7 @@ impl LightcraftApp {
         // cannot send those. One naming such a field sets it without its focus.
         let edits = self.synthetic_mods != egui::Modifiers::NONE
             || !self.synthetic[..n].iter().all(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseWheel { .. } | egui::Event::Zoom(_)));
-        let user_edits_a_program = || {
-            raw.events.iter().any(crate::dialogs::settings::program_field_targeted)
-                || crate::dialogs::settings::program_field_focused(ctx)
-                    && raw.events.iter().any(|e| {
-                        matches!(
-                            e,
-                            egui::Event::Text(_)
-                                | egui::Event::Paste(_)
-                                | egui::Event::Cut
-                                | egui::Event::Ime(_)
-                                | egui::Event::AccessKitActionRequest(_)
-                                | egui::Event::Key { pressed: true, .. }
-                        )
-                    })
-        };
-        if edits && user_edits_a_program() {
+        if edits && user_edits_a_program(ctx, &raw.events) {
             ctx.request_repaint();
             crate::panels::edit::prepare_keys(self, ctx, raw);
             return;
@@ -312,6 +317,24 @@ impl LightcraftApp {
         self.synthetic_edits = edits;
         crate::panels::edit::prepare_keys(self, ctx, raw);
     }
+}
+
+/// The user's `events` edit a field naming a program Edit In starts: the focused one, or the one an
+/// assistive technology's request names.
+fn user_edits_a_program(ctx: &egui::Context, events: &[egui::Event]) -> bool {
+    events.iter().any(crate::dialogs::settings::program_field_targeted)
+        || crate::dialogs::settings::program_field_focused(ctx)
+            && events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Text(_)
+                        | egui::Event::Paste(_)
+                        | egui::Event::Cut
+                        | egui::Event::Ime(_)
+                        | egui::Event::AccessKitActionRequest(_)
+                        | egui::Event::Key { pressed: true, .. }
+                )
+            })
 }
 
 #[cfg(test)]

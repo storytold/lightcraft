@@ -91,9 +91,9 @@ const PROGRAM_FIELDS: [&str; 2] = ["field:photocraftPath", "field:externalEditor
 /// a prompt's input barrier drops it), the user's own next paste here is the one taken back, the
 /// one after that stays; a paste the user asks for in such a pass, or a `ui.clipboard` paste
 /// asked for in one, counts as one more of the client's.
-/// The one exception fails closed: a batch injected on a hidden logic tick stays in flight until
-/// the next UI pass, which then counts as wholly synthetic, so the user's keys in it are taken
-/// back too. Giving back the text the edit began with (Esc) is not choosing a program, so that stays too.
+/// A batch injected on a hidden logic tick reaches the next UI pass with the input that came since;
+/// the user's typing there waits for the pass after it. Giving back the text the edit began with
+/// (Esc) is not choosing a program, so that stays too.
 fn program_field(app: &mut LightcraftApp, ui: &mut egui::Ui, widget: &str, hint: &str, value: fn(&mut crate::state::AppSettings) -> &mut String) {
     let id = crate::text_field::id(widget);
     // a batch that only moves the pointer, scrolls or zooms edits nothing, so it is no client's part in the edit

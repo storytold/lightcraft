@@ -113,6 +113,8 @@ impl LightcraftApp {
             deferred_dropped_file_count: 0,
             synthetic_in_flight: false,
             synthetic_edits: false,
+            synthetic_input_len: 0,
+            held_input: Vec::new(),
             host_clipboard: false,
             client_pastes_asked: 0,
             host_pastes: 0,

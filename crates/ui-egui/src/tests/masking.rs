@@ -2109,6 +2109,47 @@ fn the_user_sets_the_unfocused_editor_by_assistive_technology_while_a_client_s_i
     assert_eq!(h.app.ui.settings.external_editor, "Affinity Photo", "the user's value was taken back");
 }
 
+/// Issue #2551: a client's text a hidden logic tick took reaches the next pass with what the user
+/// typed in the Other editor field since (the host hands that tick's input on, as eframe does).
+/// The client's text is taken back and the user's typing stays.
+#[test]
+fn the_user_types_the_editor_while_a_client_s_input_waits_behind_a_hidden_tick() {
+    let services = Services { png: None, ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    show_external_editing(&mut h);
+    let at = h.app.widgets.iter().find(|(w, _)| w == "field:externalEditor").map(|(_, r)| r.center()).unwrap();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.events.extend([egui::Event::PointerMoved(at), button(true)]);
+    h.step();
+    h.events.push(button(false));
+    h.settle(SETTLE);
+    assert!(crate::text_field::focused(&h.view.ctx, "field:externalEditor"), "the user's click gave the field the focus");
+    let reply = h.send("ui.text", json!({"text": "/bin/sh"})).unwrap();
+    assert!(h.step_until(SETTLE, |h| !h.app.synthetic.is_empty()), "the client's text is queued");
+    // the window is hidden: the host runs the hook and the logic only, and keeps the input
+    let mut raw = crate::headless::HeadlessView::raw_input(h.size, h.pixels_per_point, h.time(), vec![]);
+    raw.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(true);
+    h.app.raw_input_hook(&h.view.ctx, &mut raw);
+    assert!(h.app.synthetic.is_empty(), "the hidden tick took the client's text");
+    let (app, ctx) = (&mut h.app, &h.view.ctx);
+    let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
+    // the window shows again: that input comes first, then the user's typing
+    h.view.owed = raw.events;
+    h.events.push(egui::Event::Text(" 8".into()));
+    h.step();
+    // the user's Return ends the edit
+    for pressed in [true, false] {
+        h.events.push(egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Default::default() });
+    }
+    h.settle(SETTLE);
+    assert_eq!(reply.try_recv().map(|r| r["ok"] == true), Ok(true), "the client's text was delivered");
+    let typed = h.app.ui.settings.external_editor.clone();
+    assert!(typed != "DxO PhotoLab" && typed.contains('8'), "the user's typing was taken back: {typed:?}");
+    assert!(!typed.contains("/bin/sh"), "the client's text stayed: {typed:?}");
+}
+
 /// Issue #2551: while the user holds a key in the Other editor field, a client's pointer move
 /// still gets through (it edits nothing, so it need not wait for the key's release), every repeat
 /// of the user's key stays, and so does the user's paste later in that edit.

@@ -232,6 +232,12 @@ pub struct LightcraftApp {
     /// The batch in flight may edit text: it does more than move the pointer, scroll or zoom, or
     /// a modifier of the client's is held (#2551).
     synthetic_edits: bool,
+    /// The events in the input of the last hook while a batch is in flight, the batch among them:
+    /// a hidden logic tick's host hands them all to the next pass, ahead of its new input.
+    synthetic_input_len: usize,
+    /// The user's input held back from a pass a batch a hidden logic tick took goes into
+    /// ([`LightcraftApp::raw_input_hook`]).
+    held_input: Vec<egui::Event>,
     /// The host's input for this pass cuts or pastes (the framework takes those events before a
     /// field's caller sees them).
     host_clipboard: bool,
