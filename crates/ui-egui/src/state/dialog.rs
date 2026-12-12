@@ -370,6 +370,10 @@ pub enum Dialog {
         /// How many files the move touches (the drag label's count, `files_moved`): photos
         /// already in the folder stay, and virtual copies of one file move it once.
         files: usize,
+        /// How many of the photos are Local ones the folder's row under Folders won't show (0: not asked about).
+        local: usize,
+        /// Add those to My Photos with the move.
+        add: bool,
         dont_ask: bool,
         /// The library the photos were dropped in (`Session::library_generation`): ids are
         /// numbered per library, so in another one they name other photos.

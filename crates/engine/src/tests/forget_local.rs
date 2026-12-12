@@ -348,3 +348,28 @@ fn a_local_photo_moves_stays_local_and_is_still_forgotten() {
     assert_eq!(left, [ids[1]], "only the rated one is kept");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// `addToLibrary` adds the Local photos with the move, as one undo step; those already in the folder join too.
+#[test]
+fn a_move_can_add_local_photos_to_the_library_in_one_step() {
+    let root = temp_dir("move-add");
+    let (from, to) = (root.join("from"), root.join("to"));
+    png(&from.join("a.png"), 1);
+    std::fs::create_dir_all(&to).unwrap();
+    let clock = Arc::new(Mutex::new("2026-10-01T10:00:00".to_string()));
+    let mut s = open(&root.join("lib"), &clock);
+    s.execute("library.browse", &json!({"path": from.to_string_lossy()})).unwrap();
+    let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+    let go = json!({"ids": ids, "folder": to.to_string_lossy(), "addToLibrary": true});
+    let r = s.execute("photo.moveToFolder", &go).unwrap();
+    assert_eq!((r["moved"].as_u64(), r["added"].as_u64(), r["local"].as_u64()), (Some(1), Some(1), Some(0)), "{r}");
+    assert!(to.join("a.png").is_file() && local_paths(&s).is_empty());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(from.join("a.png").is_file());
+    assert_eq!(local_paths(&s), ["a.png"], "one undo takes both back");
+
+    let r = s.execute("photo.moveToFolder", &json!({"ids": ids, "folder": from.to_string_lossy(), "addToLibrary": true})).unwrap();
+    assert_eq!((r["moved"].as_u64(), r["added"].as_u64()), (Some(0), Some(1)), "already there: only added");
+    assert!(local_paths(&s).is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}

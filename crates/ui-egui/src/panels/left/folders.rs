@@ -206,6 +206,7 @@ pub(super) fn folder_drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, rec
         None
     };
     let count = files_moved(&photos, path);
+    let local = photos.iter().filter(|p| p.local).count();
     let all_here = !photos.is_empty() && photos.iter().all(|p| is_in_folder(p, path));
     let released = ui.input(|i| i.pointer.primary_released());
     if let Some(why) = refused {
@@ -232,7 +233,17 @@ pub(super) fn folder_drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, rec
         // said not to; the menu's Move Selected Photos Here is asked for by name and goes at once
         if app.ui.settings.ask_before_move {
             let library = app.session.library_generation();
-            app.ui.dialog = Some(crate::state::Dialog::MovePhotos { ids, folder: path.to_string(), name, files: count, dont_ask: false, library });
+            let local = if local > 0 && shown_in_folders(app, path) { local } else { 0 };
+            app.ui.dialog = Some(crate::state::Dialog::MovePhotos {
+                ids,
+                folder: path.to_string(),
+                name,
+                files: count,
+                local,
+                add: false,
+                dont_ask: false,
+                library,
+            });
         } else {
             move_photos_here(app, ui.ctx(), Some(&ids), path, &name);
         }
@@ -262,15 +273,40 @@ fn spring_open(ui: &egui::Ui, path: &str, open_id: egui::Id) {
 
 /// Move photos (`ids`, else the selection) into the folder `path` on disk (`photo.moveToFolder`).
 /// Photos that leave the view leave the selection, so nothing done next (Delete, an edit) reaches
-/// photos no longer on screen. How many moved, or why none did.
-pub(crate) fn move_photos(app: &mut LightcraftApp, ids: Option<&[u64]>, path: &str) -> Result<u64, String> {
-    let mut params = json!({"folder": path});
+/// photos no longer on screen. `add`: Local ones join the library in the same step. What moved, or
+/// why nothing did.
+pub(crate) fn move_photos(app: &mut LightcraftApp, ids: Option<&[u64]>, path: &str, add: bool) -> Result<Moved, String> {
+    let mut params = json!({"folder": path, "addToLibrary": add});
     if let Some(ids) = ids {
         params["ids"] = json!(ids);
     }
     let r = app.run("photo.moveToFolder", params)?;
     keep_selection_visible(app);
-    Ok(r["moved"].as_u64().unwrap_or(0))
+    Ok(Moved::of(app, &r))
+}
+
+/// Whether Folders has a row for the folder `path`: it shows library photos only, so Local ones moved there
+/// seem to vanish.
+fn shown_in_folders(app: &mut LightcraftApp, path: &str) -> bool {
+    folder_row_of(&app.caches.folder_tree(&app.session.catalog), path).is_some()
+}
+
+/// What a `photo.moveToFolder` did, as its message tells it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Moved {
+    pub files: u64,
+    /// Local photos that joined the library.
+    added: u64,
+    /// Photos still Local in a folder Folders shows without them.
+    unseen: u64,
+}
+
+impl Moved {
+    pub(crate) fn of(app: &mut LightcraftApp, r: &serde_json::Value) -> Self {
+        let n = |key: &str| r[key].as_u64().unwrap_or(0);
+        let unseen = if n("local") > 0 && shown_in_folders(app, r["folder"].as_str().unwrap_or_default()) { n("local") } else { 0 };
+        Self { files: n("moved"), added: n("added"), unseen }
+    }
 }
 
 /// After a move: the photos no longer in the view leave the selection, and the active photo
@@ -284,14 +320,34 @@ pub(crate) fn keep_selection_visible(app: &mut LightcraftApp) {
     }
 }
 
-/// What a move of `n` photos into the folder `name` says: how many moved and that Undo moves them
-/// back, or that they were there already.
-pub(crate) fn moved_text(n: u64, name: &str) -> String {
-    if n == 0 {
+/// What a move into the folder `name` says: how many files moved and that Undo moves them back, or that
+/// they were there already; then which Local photos joined the library, or why Folders doesn't show them.
+pub(crate) fn moved_text(moved: Moved, name: &str) -> String {
+    let n = moved.files;
+    let mut text = if n == 0 {
         crate::i18n::tr_format!("Already in “{}”", name)
     } else {
         crate::i18n::tr_format!("Moved {n} file{} to “{}”. Edit → Undo moves them back.", if n == 1 { "" } else { "s" }, name, n = n)
+    };
+    if let Some(local) = moved_local_text(moved) {
+        text.push('\n');
+        text.push_str(&local);
     }
+    text
+}
+
+/// [`moved_text`]'s line about the Local photos, when there is something to say.
+fn moved_local_text(Moved { added, unseen, .. }: Moved) -> Option<String> {
+    if added > 0 {
+        return Some(crate::i18n::tr_format!("Added {n} photo{} to My Photos", if added == 1 { "" } else { "s" }, n = added));
+    }
+    (unseen > 0).then(|| {
+        crate::i18n::tr_format!(
+            "{n} Local photo{} won't appear under Folders until added to My Photos (open the folder in Local)",
+            if unseen == 1 { "" } else { "s" },
+            n = unseen
+        )
+    })
 }
 
 /// What `folder.create` of the folder at `path` inside `parent` says when it succeeds: the folder
@@ -303,8 +359,8 @@ pub(crate) fn created_text(path: &str, parent: &str) -> String {
 
 /// [`move_photos`], saying how it went in a toast.
 fn move_photos_here(app: &mut LightcraftApp, ctx: &egui::Context, ids: Option<&[u64]>, path: &str, name: &str) {
-    match move_photos(app, ids, path) {
-        Ok(n) => app.toast(ctx, moved_text(n, name)),
+    match move_photos(app, ids, path, false) {
+        Ok(moved) => app.toast(ctx, moved_text(moved, name)),
         Err(e) => app.toast(ctx, e),
     }
 }
@@ -403,7 +459,7 @@ pub(super) fn move_folder_item(app: &mut LightcraftApp, ui: &mut egui::Ui, path:
     if let crate::pick::Picked::Now(v) = picked
         && let Some(into) = v.into_iter().next()
     {
-        let said = app.run("folder.move", json!({"path": path, "into": into})).map(|r| crate::pick::answered_message("folder.move", &r));
+        let said = app.run("folder.move", json!({"path": path, "into": into})).map(|r| crate::pick::answered_message(app, "folder.move", &r));
         match said {
             Ok(Some(text)) | Err(text) => app.toast(ui.ctx(), text),
             Ok(None) => {}

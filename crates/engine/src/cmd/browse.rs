@@ -296,7 +296,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move to Folder",
             [],
             None,
-            "{folder, ids?} — move the photos' files (default: the selection) with their XMP sidecars into `folder` on disk and relink them; virtual copies follow their master; across volumes the file is copied, verified and only then removed; never overwrites (a name taken in `folder` refuses the whole move); missing/offline photos are refused; Local photos move too and stay Local (not added to the library); one undo step (undo moves them back) → {moved, folder}",
+            "{folder, ids?, addToLibrary?: bool (false)} — move the photos' files (default: the selection) with their XMP sidecars into `folder` on disk and relink them; virtual copies follow their master; across volumes the file is copied, verified and only then removed; never overwrites (a name taken in `folder` refuses the whole move); missing/offline photos are refused; Local photos move too and stay Local, unless `addToLibrary` adds them to the library in the same step; one undo step (undo moves them back) → {moved, folder, added: Local photos added, local: photos that stay Local}",
             always,
             move_to_folder
         ),
@@ -473,7 +473,7 @@ impl Clashes {
 
 /// `photo.moveToFolder`: move the photos' files (with their sidecars) into `folder` and relink
 /// them, as one undo step. Virtual copies follow their master's file. Local photos move like any
-/// other and stay Local: moving a file doesn't add it to the library. Never overwrites: a name
+/// other and stay Local, unless `addToLibrary` asks for them to join the library in the same step. Never overwrites: a name
 /// already taken in `folder` refuses the whole move.
 fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.moveToFolder";
@@ -486,6 +486,9 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(bad(C, "no photos to move: select some or give ids"));
     }
+    let local: Vec<PhotoId> = ids.iter().copied().filter(|id| s.catalog.photo(*id).is_some_and(|ph| ph.local)).collect();
+    let (added, stay) = if bool_or(p, "addToLibrary", false) { (local.len(), 0) } else { (0, local.len()) };
+    let join: Vec<Op> = local.into_iter().take(added).map(|id| Op::SetLocal { id, local: false }).collect();
     let mut plans: Vec<crate::rename::RenamePlan> = Vec::new();
     let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut moving: std::collections::HashSet<&str> = std::collections::HashSet::new();
@@ -527,13 +530,16 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let n = plans.len();
     if n == 0 {
-        return Ok(json!({"moved": 0, "folder": folder}));
+        if !join.is_empty() {
+            s.commit("Add to My Photos", Op::Batch { ops: join })?;
+        }
+        return Ok(json!({"moved": 0, "folder": folder, "added": added, "local": stay}));
     }
     let plural = |k: usize| if k == 1 { "" } else { "s" };
     let _task = s.activity.start("move", &format!("Moving {n} photo{}", plural(n)), crate::activity::Cancel::No);
     let name = dir.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| folder.to_string());
-    s.apply_file_plans(&crate::rename::RealFs, &plans, &|k| format!("Move {k} Photo{} to “{name}”", plural(k)))?;
-    Ok(json!({"moved": n, "folder": folder}))
+    s.apply_file_plans_and(&crate::rename::RealFs, &plans, join, &|k| format!("Move {k} Photo{} to “{name}”", plural(k)))?;
+    Ok(json!({"moved": n, "folder": folder, "added": added, "local": stay}))
 }
 
 /// Names below `from` in `path`. Letter case is ignored only when `fold_case` is set (a folder inside the open

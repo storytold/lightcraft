@@ -210,13 +210,13 @@ fn a_drag_after_selecting_with_a_repeated_id_carries_each_photo_once() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Drop the beach photo, only browsed in Local, on the row `row` finds with `section` as the only sidebar section.
-fn drop_local_beach_on(tag: &str, section: &str, row: impl Fn(&Headless, &Path) -> Option<Rect>) {
-    let (root, trip, home) = folders(tag);
+/// The beach photo, only browsed in Local, shown in the grid with `section` as the only sidebar section; `ask`:
+/// whether a drop asks first. Its id comes with it.
+fn browsing_beach(trip: &Path, home: &Path, section: &str, ask: bool) -> (Headless, u64) {
     let place = home.to_string_lossy().to_string();
     let mut h = app_prepared(&[(home.join("garden.png"), false)], |app| {
         app.services.local_places = Some(vec![("Home".into(), place)]);
-        app.ui.settings.ask_before_move = false;
+        app.ui.settings.ask_before_move = ask;
     });
     let wait = std::time::Duration::from_secs(10);
     let r = h.request("ui.set", json!({"sidebar": [section]}), wait);
@@ -229,6 +229,13 @@ fn drop_local_beach_on(tag: &str, section: &str, row: impl Fn(&Headless, &Path) 
     };
     h.step_until(std::time::Duration::from_secs(20), |h| shown(h));
     let beach = id_of(&h, "beach.png");
+    (h, beach)
+}
+
+/// Drop the beach photo, only browsed in Local, on the row `row` finds with `section` as the only sidebar section.
+fn drop_local_beach_on(tag: &str, section: &str, row: impl Fn(&Headless, &Path) -> Option<Rect>) {
+    let (root, trip, home) = folders(tag);
+    let (mut h, beach) = browsing_beach(&trip, &home, section, false);
     let target = row(&h, &home).expect("the folder's row");
     let from = widget(&h, &format!("thumb:{beach}")).unwrap().center();
     press(&mut h, from);
@@ -237,6 +244,7 @@ fn drop_local_beach_on(tag: &str, section: &str, row: impl Fn(&Headless, &Path) 
     release(&mut h, target.center());
     assert!(home.join("beach.png").is_file() && !trip.join("beach.png").exists(), "moved: {}", toast(&h));
     assert!(h.app.session.catalog.photo(lightcraft_catalog::PhotoId(beach)).unwrap().local, "not added to the library");
+    assert!(toast(&h).contains("won't appear under Folders"), "says why Folders doesn't show it: {}", toast(&h));
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -248,6 +256,24 @@ fn a_local_photo_dropped_on_a_folders_row_moves_and_stays_local() {
 #[test]
 fn a_local_photo_dropped_on_a_local_row_moves_and_stays_local() {
     drop_local_beach_on("local-local", "local", |h, dir| widget(h, &format!("source:local:{}", dir.to_string_lossy())));
+}
+
+/// The question offers to add a Local photo to the library with the move; one Undo takes both back.
+#[test]
+fn a_local_photo_can_join_the_library_with_the_move() {
+    let (root, trip, home) = folders("local-add");
+    let (mut h, beach) = browsing_beach(&trip, &home, "folders", true);
+    let is_local = |h: &Headless| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(beach)).unwrap().local;
+    let target = folder_row(&h, &home).expect("the folder's row");
+    drop_beach(&mut h, beach, target);
+    h.step();
+    click(&mut h, "check:moveAddToLibrary");
+    click(&mut h, "button:dialogOk");
+    assert!(home.join("beach.png").is_file() && !is_local(&h), "moved and added: {}", toast(&h));
+    assert!(toast(&h).contains("Added 1 photo to My Photos"), "{}", toast(&h));
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(trip.join("beach.png").is_file() && is_local(&h), "one Undo takes both back");
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
