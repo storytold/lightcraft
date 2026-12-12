@@ -426,6 +426,40 @@ fn a_local_folder_with_library_photos_offers_synchronize() {
     assert!(h.step_until(T, |h| matches!(&h.app.ui.dialog, Some(Dialog::SynchronizeFolder { counts: Some(_), .. }))));
 }
 
+/// Photos moved to another folder outside LightCraft: right-click that folder in Local ▸ Find Missing Photos Here
+/// relinks them to their files there, with no folder to choose.
+#[test]
+fn a_local_folders_menu_finds_the_missing_photos_moved_into_it() {
+    let dir = Scratch::new("find-here");
+    let mut h = imported_folder(&dir, || {
+        std::fs::create_dir_all(dir.path("moved")).unwrap();
+        for f in ["a.png", "b.png"] {
+            std::fs::rename(dir.0.join("trip").join(f), dir.0.join("moved").join(f)).unwrap();
+        }
+    });
+    let moved = dir.0.join("moved").to_string_lossy().to_string();
+    let r = h.request("engine.execute", json!({"command": "local.addRoot", "params": {"path": moved}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    local_menu_offers_synchronize(&mut h, &moved);
+    let r = h.request("ui.clickWidget", json!({"id": "folderFindMissingHere"}), T);
+    assert_eq!(r["ok"], true, "the folder's menu offers it: {r}");
+    assert!(h.step_until(T, |h| h.app.ui.last_find_missing.is_some()), "the search finished");
+    let found = h.app.ui.last_find_missing.as_ref().map(|v| v["found"].as_array().map_or(0, Vec::len));
+    assert_eq!(found, Some(2));
+    let files: Vec<String> = h
+        .app
+        .session
+        .catalog
+        .photos()
+        .filter_map(|p| match &p.source {
+            lightcraft_catalog::Source::File { path } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(files.iter().all(|f| std::path::Path::new(f).starts_with(&moved)), "every photo is relinked there: {files:?}");
+}
+
 #[test]
 fn while_the_folder_is_listed_its_row_says_what_was_listed_and_its_bar_moves_on_its_own() {
     use std::sync::atomic::Ordering::Relaxed;

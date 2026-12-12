@@ -339,6 +339,20 @@ fn locate_missing_item(app: &mut LightcraftApp, ui: &mut egui::Ui, n: &FolderNod
     }
 }
 
+/// Find Missing Photos Here of a folder's menu: the library's photos whose files are gone are looked for in this folder
+/// and the folders inside it (File ▸ Find Missing Photos… with this folder chosen), for files moved here outside
+/// LightCraft.
+pub(super) fn find_missing_here_item(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str) {
+    if entry("folder", crate::i18n::tr("Find Missing Photos Here"))
+        .tip(crate::i18n::tr("Looks in this folder and the folders inside it for the library's missing photos, and relinks them"))
+        .widget("folderFindMissingHere")
+        .show(ui)
+        && let Err(e) = app.run("file.findMissing", json!({"folder": path}))
+    {
+        app.toast(ui.ctx(), e);
+    }
+}
+
 /// The node Synchronize Folder… of a Local folder `path` works on, with the name its dialog shows:
 /// the Folders row for that very folder, else (a folder above rows) the folder itself, as a folder
 /// holding other folders. `None` when no library photo lies in `path` or inside it. Reads the
@@ -478,6 +492,7 @@ fn folder_menu_for_library(app: &mut LightcraftApp, ui: &mut egui::Ui, n: &Folde
     reveal_item(app, ui, path);
     folder_label_menu(app, ui, n);
     locate_missing_item(app, ui, n);
+    find_missing_here_item(app, ui, path);
     synchronize_item(app, ui, n, &label);
     rule(ui);
     if entry("folder", crate::i18n::tr("Remove from Library…"))
