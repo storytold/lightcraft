@@ -12,12 +12,13 @@ use crate::{LightcraftApp, Services};
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
+#[track_caller]
 fn detail() -> Headless {
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     app.ui.settings.gpu = false;
     let mut h = Headless::new(app, [1000.0, 700.0], 1.0);
     h.request("ui.set", json!({"view": "detail", "right": "none"}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     h
 }
 
@@ -51,7 +52,7 @@ fn a_click_zoom_lands_on_the_next_frame_with_reduce_motion_on() {
     h.step();
     let next = h.app.image_rect.unwrap();
     assert!(!h.app.ui.zoom_anim, "the animation ended");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the UI");
     let settled = h.app.image_rect.unwrap();
     assert_eq!(next, settled, "the next frame already shows the target");
 }
@@ -63,7 +64,7 @@ fn a_click_zoom_still_animates_with_reduce_motion_off() {
     h.step();
     let next = h.app.image_rect.unwrap();
     assert!(h.app.ui.zoom_anim, "still tweening");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the UI");
     assert_ne!(next, h.app.image_rect.unwrap(), "an intermediate frame exists");
 }
 
@@ -74,7 +75,7 @@ fn z_zooms_at_once_with_reduce_motion_on() {
     h.request("ui.key", json!({"key": "z"}), T);
     h.step();
     let next = h.app.image_rect.unwrap();
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the UI");
     assert!(!h.app.ui.zoom_anim);
     assert_eq!(next, h.app.image_rect.unwrap());
 }
@@ -150,6 +151,7 @@ fn the_activity_bar_stands_still_with_reduce_motion_on() {
 }
 
 /// A headless app whose system says `system` (shared, so a test can change it).
+#[track_caller]
 fn with_system(system: std::rc::Rc<std::cell::Cell<Option<bool>>>) -> Headless {
     let mut app = LightcraftApp::new(
         lightcraft_engine::Session::with_demo(),
@@ -158,7 +160,7 @@ fn with_system(system: std::rc::Rc<std::cell::Cell<Option<bool>>>) -> Headless {
     app.ui.settings.gpu = false;
     let mut h = Headless::new(app, [1000.0, 700.0], 1.0);
     h.request("ui.set", json!({"view": "detail", "right": "none"}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     h
 }
 
@@ -171,7 +173,7 @@ fn the_system_setting_is_followed_until_the_user_chooses() {
     click_photo(&mut h);
     h.step();
     let next = h.app.image_rect.unwrap();
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the UI");
     assert_eq!(next, h.app.image_rect.unwrap(), "zoomed at once");
     click_photo_back(&mut h);
     // the user chooses to keep motion: the system no longer decides
@@ -180,7 +182,7 @@ fn the_system_setting_is_followed_until_the_user_chooses() {
     click_photo(&mut h);
     h.step();
     let next = h.app.image_rect.unwrap();
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the UI");
     assert_ne!(next, h.app.image_rect.unwrap(), "animates although the system says reduce");
     click_photo_back(&mut h);
     // back to following
@@ -199,6 +201,7 @@ fn the_system_setting_is_followed_until_the_user_chooses() {
     assert_eq!((r["on"].clone(), r["followsSystem"].clone()), (json!(true), json!(false)));
 }
 
+#[track_caller]
 fn click_photo_back(h: &mut Headless) {
     let pos = h.app.image_rect.expect("image").center();
     h.app.synthetic.extend([
@@ -209,7 +212,7 @@ fn click_photo_back(h: &mut Headless) {
     while !h.app.synthetic.is_empty() {
         h.step();
     }
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after the synthetic input");
     assert_eq!(h.app.ui.zoom, Zoom::Fit, "back at Fit");
 }
 
@@ -225,16 +228,16 @@ fn the_settings_window_can_hand_the_choice_back_to_the_system() {
     let system = std::rc::Rc::new(std::cell::Cell::new(Some(true)));
     let mut h = with_system(system.clone());
     run(&mut h, "app.settings", json!({"tab": "interface"}));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after app.settings");
     let no_button = h.request("ui.clickWidget", json!({"id": "button:settings.reduceMotionFollow"}), T);
     assert_ne!(no_button["ok"], true, "no button while following the system");
     let r = h.request("ui.clickWidget", json!({"id": "check:settings.reduceMotion"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after clicking check:settings.reduceMotion");
     assert_eq!(h.app.ui.settings.reduce_motion, Some(false), "the tick box shows the system's true and the click turns it off");
     let r = h.request("ui.clickWidget", json!({"id": "button:settings.reduceMotionFollow"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after clicking button:settings.reduceMotionFollow");
     assert_eq!(h.app.ui.settings.reduce_motion, None);
     assert!(h.app.reduce_motion(), "follows the system again");
 }
@@ -244,7 +247,7 @@ fn without_a_system_setting_there_is_nothing_to_hand_back() {
     let mut h = detail();
     run(&mut h, "app.settings", json!({"tab": "interface"}));
     run(&mut h, "view.reduceMotion", json!({"on": true}));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.reduceMotion");
     assert!(h.app.widgets.iter().any(|(id, _)| id == "check:settings.reduceMotion"), "the Interface tab is drawn");
     let r = h.request("ui.clickWidget", json!({"id": "button:settings.reduceMotionFollow"}), T);
     assert_ne!(r["ok"], true, "{r}");

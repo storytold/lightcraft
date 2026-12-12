@@ -1388,7 +1388,7 @@ mod in_the_loupe {
             let reply = h.request("engine.execute", json!({"command": command, "params": params}), T);
             assert_eq!(reply["ok"], true, "{reply}");
         }
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after engine.execute");
         assert!(h.app.region_view.is_none(), "unrotated tiles cannot cover the rotated photo");
         assert_eq!(rendered_long_edge(&h), native, "the whole frame supplies the detail at 100%");
     }

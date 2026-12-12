@@ -14,13 +14,14 @@ const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 const TITLE: &str = "This album is in a loop, so it shows nothing";
 
+#[track_caller]
 fn demo() -> Headless {
     let services = Services { png: None, ..Default::default() };
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
     let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
     let r = h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     h
 }
 
@@ -34,10 +35,11 @@ fn is_in(id: u64) -> serde_json::Value {
     json!({"field": "album", "op": "is", "value": id})
 }
 
+#[track_caller]
 fn show(h: &mut Headless, album: u64) {
     let r = h.request("engine.execute", json!({"command": "library.source", "params": {"kind": "album", "id": album}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.source");
 }
 
 fn painted(h: &Headless) -> Vec<String> {
@@ -46,6 +48,7 @@ fn painted(h: &Headless) -> Vec<String> {
 
 /// Alpha (10) and Beta (11) test each other; Gamma (12) tests Alpha without being on the loop;
 /// Delta (13) tests itself; Quiet (14) is an ordinary smart album that happens to match nothing.
+#[track_caller]
 fn with_a_loop() -> Headless {
     let mut h = demo();
     let rating = json!({"field": "rating", "op": "gte", "value": 1});
@@ -62,7 +65,7 @@ fn with_a_loop() -> Headless {
         // album the loop leaves on screen is the one the user still sees.
         h.app.session.catalog.apply(Op::AddAlbum { album }).unwrap();
     }
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the UI");
     h
 }
 
@@ -92,7 +95,7 @@ fn the_loop_is_the_reason_even_with_a_filter_on() {
     show(&mut h, 10);
     let r = h.request("engine.execute", json!({"command": "library.filter", "params": {"rating": 3}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.filter");
     assert!(painted(&h).iter().any(|t| t == TITLE));
 }
 

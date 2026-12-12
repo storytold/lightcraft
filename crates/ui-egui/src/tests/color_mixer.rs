@@ -14,6 +14,7 @@ const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 const BANDS: [&str; 8] = ["red", "orange", "yellow", "green", "aqua", "blue", "purple", "magenta"];
 
+#[track_caller]
 fn mixer() -> Headless {
     let services = Services { png: None, ..Default::default() };
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
@@ -21,7 +22,7 @@ fn mixer() -> Headless {
     let r = h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
     assert_eq!(r["ok"], true, "{r}");
     run(&mut h, "view.colorMixer", json!({}));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.colorMixer");
     h
 }
 
@@ -88,7 +89,7 @@ fn the_sliders_are_the_mixer_controls() {
     assert_eq!(h.app.session.develop_of(id).expect("settings").mixer.orange.hue, -30.0);
     // the same value in Color mode, Orange
     run(&mut h, "view.colorMixer", json!({"adjust": "color", "band": "orange"}));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.colorMixer");
     assert!(has(&h, "mixerBand:orange"), "the colour dots");
     assert_eq!((sliders(&h, "hue"), sliders(&h, "sat"), sliders(&h, "lum")), (1, 1, 1), "one colour's three sliders");
     assert!(has(&h, "slider:mixer.orange.hue"));
@@ -214,7 +215,7 @@ fn point_colors_picker_is_put_down_when_the_photo_turns_bw() {
     run(&mut h, "view.colorMixer", json!({"tab": "point"}));
     h.app.ui.tool = "pointColor".into();
     run(&mut h, "develop.treatment", json!({"bw": true}));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after develop.treatment");
     assert_eq!(h.app.ui.tool, "", "no Point Color on a B&W photo");
 }
 
@@ -247,13 +248,13 @@ fn the_color_mixer_reports_the_band_it_shows() {
 fn an_hsl_slider_drag_sets_its_bands_control() {
     let mut h = mixer();
     run(&mut h, "view.colorMixer", json!({"adjust": "hsl", "group": "all"}));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.colorMixer");
     let mut moved: Vec<String> = Vec::new();
     for (band, part) in [("red", "hue"), ("blue", "sat"), ("green", "lum")] {
         let ctl = format!("mixer.{band}.{part}");
         let r = h.request("ui.dragWidget", json!({"id": format!("slider:{ctl}"), "fx": 0.5, "fy": 0.5, "dx": 40.0, "dy": 0.0, "steps": 8}), T);
         assert_eq!(r["ok"], true, "{ctl}: {r}");
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after ui.dragWidget");
         moved.push(ctl.clone());
         let id = h.app.session.active().expect("a photo");
         let d = h.app.session.develop_of(id).expect("settings");

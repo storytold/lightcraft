@@ -337,7 +337,7 @@ fn a_measuring_pass_does_not_finish_the_drag() {
     assert_eq!(h.app.session.undo.len(), undo, "and records no undo step");
     assert_eq!(value(&h, "light.exposure"), dragged, "and leaves the draft where the drag put it");
     // the pass that draws for real lands the whole drag
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the UI");
     assert!(h.app.session.interaction.is_none(), "the live pass commits the drag");
     assert!(h.app.ui.dragging_control.is_none(), "and no control is left dragged");
     assert_eq!(h.app.session.undo.len() - undo, 1, "the whole drag is one undo step");

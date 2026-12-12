@@ -6,10 +6,11 @@ use std::time::Duration;
 
 const WAIT: Duration = Duration::from_secs(10);
 
+#[track_caller]
 fn ask(h: &mut Headless, method: &str, params: Value) -> Value {
     let result = h.request(method, params, WAIT);
     assert_eq!(result["ok"], true, "{method}: {result}");
-    h.settle(WAIT);
+    h.settled(WAIT, &format!("after {method}"));
     result
 }
 

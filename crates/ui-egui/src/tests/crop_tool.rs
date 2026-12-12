@@ -110,7 +110,7 @@ fn the_crop_box_is_not_painted_over_the_filmstrip() {
     assert_eq!(r["ok"], true, "{r}");
     h.app.ui.zoom = crate::state::Zoom::Percent(400.0);
     h.app.ui.pan = (0.5, 0.5);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after setting ui.pan");
     let canvas = h.app.canvas_rect.expect("the loupe is drawn");
     assert!(canvas.bottom() < 900.0 - 20.0, "the filmstrip shows below the loupe ({canvas:?})");
     // the crop box's frame: a closed white line through its four corners

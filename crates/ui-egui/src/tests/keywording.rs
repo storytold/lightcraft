@@ -467,7 +467,7 @@ fn a_long_whole_name_list_is_shortened_until_asked_for() {
     let below = rect(&h, "keywordChipsFewer").top() - 400.0;
     ask(&mut h, "ui.scroll", json!({"dx": 0, "dy": -below}));
     // (the scroll eases in over a few frames)
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.scroll");
     ask(&mut h, "ui.clickWidget", json!({"id": "keywordChipsFewer"}));
     assert_eq!(count(&h, "keywordChip:"), short);
 }

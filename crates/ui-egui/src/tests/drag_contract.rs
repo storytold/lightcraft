@@ -15,6 +15,7 @@ const SETTLE: Duration = Duration::from_secs(120);
 
 /// The demo library in the grid with the sidebar's Albums and Keywords and the Keyword List open,
 /// in a window tall enough for every row to be on screen.
+#[track_caller]
 fn app() -> Headless {
     let services = Services { png: None, ..Default::default() };
     let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), services), [1600.0, 2600.0], 1.0);
@@ -28,14 +29,15 @@ fn app() -> Headless {
         T,
     );
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     h
 }
 
+#[track_caller]
 fn run(h: &mut Headless, command: &str, params: serde_json::Value) -> serde_json::Value {
     let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
     assert_eq!(r["ok"], true, "{command}: {r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, &format!("after {command}"));
     r["result"].clone()
 }
 
@@ -257,7 +259,7 @@ fn esc_the_frame_after_a_release_in_full_screen_leaves_full_screen() {
 fn a_right_button_release_over_a_refusing_row_says_nothing() {
     let mut h = app();
     let smart = run(&mut h, "album.createSmart", json!({"name": "Fours", "rules": {"rating": 4}}))["id"].as_u64().unwrap();
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after album.createSmart");
     let (outside, _) = photos_around(&mut h, GARDEN);
     for row in [format!("source:album:{smart}"), "source:folder:1".to_string(), "source:keyword:mountains".to_string()] {
         let target = drag_photos(&mut h, &outside, &row);
@@ -373,7 +375,7 @@ fn an_album_row_explains_the_local_photos_of_a_drag_it_adds_nothing_of() {
 fn rows_that_cannot_hold_photos_say_so_and_refuse() {
     let mut h = app();
     let smart = run(&mut h, "album.createSmart", json!({"name": "Fours", "rules": {"rating": 4}}))["id"].as_u64().unwrap();
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after album.createSmart");
     let (outside, _) = photos_around(&mut h, GARDEN);
     let travel_folder = 1u64;
     let undo = h.app.session.undo.len();
@@ -430,7 +432,7 @@ fn a_keyword_cannot_be_dropped_inside_itself() {
     run(&mut h, "keyword.create", json!({"name": "Weddings", "parent": "Events"}));
     let r = h.request("ui.clickWidget", json!({"id": "keywordRowToggle:Events"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after clicking keywordRowToggle:Events");
     let tree = |h: &Headless| (h.app.session.catalog.has_keyword("Events|Weddings"), h.app.session.catalog.has_keyword("Weddings"));
     assert_eq!(tree(&h), (true, false));
     let undo = h.app.session.undo.len();

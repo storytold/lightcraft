@@ -282,7 +282,7 @@ fn the_keyword_painter_refuses_a_name_ending_in_an_asterisk() {
     let (mut h, _) = keywords_panel();
     for typed in ["travel*", "places|rome*"] {
         let r = h.request("engine.execute", json!({"command": "tool.keywordPainter", "params": {"keyword": typed}}), T);
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after tool.keywordPainter");
         assert!(r["ok"] == false && r["error"].as_str().is_some_and(|e| e.contains("can't end in “*”")), "{typed}: {r}");
         assert_eq!(h.app.ui.keyword_painter, None, "{typed}: not painting");
         assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("can't end in “*”")), "{typed}: {:?}", h.app.ui.toast);

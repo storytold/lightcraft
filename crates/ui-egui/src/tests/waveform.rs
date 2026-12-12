@@ -14,6 +14,7 @@ const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
 /// The demo library in Detail with the Edit panel on a selected photo.
+#[track_caller]
 fn edit_panel() -> Headless {
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1400.0, 1000.0], 1.0);
@@ -22,7 +23,7 @@ fn edit_panel() -> Headless {
     assert_eq!(r["ok"], true, "{r}");
     let r = h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     h
 }
 
@@ -59,7 +60,7 @@ fn the_waveform_shows_under_the_histogram_only_when_asked_for() {
     assert!(node.value().is_some_and(|v| !v.is_empty()), "the plot says in words what it shows");
     let r = run(&mut h, "view.waveform", json!({}));
     assert_eq!(r["result"]["show"], false, "toggled off: {r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.waveform");
     assert!(widget(&h, "waveform").is_none());
 }
 
@@ -81,10 +82,10 @@ fn the_settings_round_trip_and_a_bad_gain_changes_nothing() {
         assert_eq!(h.app.ui.scopes.front(), Some(Scope::Waveform));
     }
     run(&mut h, "view.waveform", json!({"gain": 1, "graticule": true}));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.waveform");
     let r = h.request("ui.clickWidget", json!({"id": "button:waveformSettings"}), T);
     assert_eq!(r["ok"], true, "the settings button is on screen: {r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after clicking button:waveformSettings");
     let text = h.painted_text();
     assert!(
         ["Channels", "Points", "Guides", "Graticule", "Clipping", "Gain"].iter().all(|w| text.iter().any(|t| t == w)),

@@ -56,12 +56,12 @@ fn a_virtual_copy_is_tagged_in_the_filmstrip_as_it_is_in_the_grid() {
         .expect("a landscape photo");
     run(&mut h, "photo.virtualCopy", json!({"ids": [master.0]}));
     let copy = h.app.session.catalog.photos().find(|p| p.copy_name.is_some()).map(|p| p.id).expect("a virtual copy");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after photo.virtualCopy");
     assert!(widget(&h, &format!("copy:{}", copy.0)).is_some(), "the grid tags the copy");
     assert!(widget(&h, &format!("copy:{}", master.0)).is_none(), "the master is not tagged");
     let r = h.request("ui.set", json!({"view": "detail"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     assert!(widget(&h, &format!("film:copy:{}", copy.0)).is_some(), "the filmstrip tags the copy too");
     assert!(widget(&h, &format!("film:copy:{}", master.0)).is_none(), "and not the master");
 }
@@ -72,12 +72,12 @@ fn the_filmstrip_stack_badge_toggles_its_stack_like_the_grid_s() {
     let ids = first_photos(&mut h, 2);
     run(&mut h, "stack.group", json!({"ids": [ids[0].0, ids[1].0], "collapsed": false}));
     h.request("ui.set", json!({"view": "detail"}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     let collapsed = |h: &Headless| h.app.session.catalog.stack_of(ids[0]).map(|s| s.collapsed);
     assert_eq!(collapsed(&h), Some(false));
     let r = h.request("ui.clickWidget", json!({"id": format!("film:stack:{}", ids[0].0)}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.clickWidget");
     assert_eq!(collapsed(&h), Some(true), "a click on the filmstrip's badge collapses the stack");
 }
 
@@ -86,7 +86,7 @@ fn the_stack_badge_tooltip_is_translated_in_the_grid_and_the_filmstrip() {
     let mut h = demo();
     let ids = first_photos(&mut h, 2);
     run(&mut h, "stack.group", json!({"ids": [ids[0].0, ids[1].0], "collapsed": false}));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after stack.group");
     let r = h.request("ui.set", json!({"language": "de"}), T);
     assert_eq!(r["ok"], true, "{r}");
     let german = Locale::De.tr("Stack — click to collapse (S)");
@@ -94,7 +94,7 @@ fn the_stack_badge_tooltip_is_translated_in_the_grid_and_the_filmstrip() {
     assert!(hover_says(&mut h, &format!("stack:{}", ids[0].0), said), "{:?}", h.painted_text());
     h.request("ui.move", json!({"x": 1, "y": 1}), T);
     h.request("ui.set", json!({"view": "detail"}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     assert!(hover_says(&mut h, &format!("film:stack:{}", ids[0].0), said), "{:?}", h.painted_text());
     crate::i18n::set_language(Locale::En);
 }
@@ -163,7 +163,7 @@ fn a_label_is_the_dot_in_the_marks_row_on_every_surface_and_no_footer_covers_the
     h.step();
     for (view, cell) in [(ViewMode::PhotoGrid, "thumb"), (ViewMode::SquareGrid, "thumb"), (ViewMode::Detail, "film")] {
         h.app.ui.view = view;
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after setting ui.view");
         let r = widget(&h, &format!("{cell}:{}", id.0)).unwrap_or_else(|| panic!("{view:?}: the photo's cell"));
         assert!(label_dot_in(&h, r), "{view:?}: the label dot");
         assert!(!footer_band_in(&h, r), "{view:?}: no tinted footer over the photo");
@@ -177,7 +177,7 @@ fn with_ratings_and_flags_off_the_justified_grid_still_shows_the_label() {
     run(&mut h, "photo.label", json!({"ids": [ids[0].0], "label": "red"}));
     run(&mut h, "library.select", json!({"ids": [ids[1].0]}));
     h.app.ui.settings.grid_badges = crate::state::GridBadges::Never;
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after setting ui.settings.grid_badges");
     let cell = widget(&h, &format!("thumb:{}", ids[0].0)).expect("the photo's cell");
     assert!(label_dot_in(&h, cell), "the label is not a rating or a flag: it stays, the grid has no surround to tint");
 }
@@ -193,11 +193,11 @@ fn right_clicking_the_filmstrips_stack_badge_opens_the_photo_menu() {
     let ids = first_photos(&mut h, 2);
     run(&mut h, "stack.group", json!({"ids": [ids[0].0, ids[1].0], "collapsed": false}));
     h.request("ui.set", json!({"view": "detail"}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     assert!(!any_open(&h.view.ctx, OpenFilter::Keys));
     let r = h.request("ui.clickWidget", json!({"id": format!("film:stack:{}", ids[0].0), "button": "right"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.clickWidget");
     assert_photo_menu(&h);
 }
 
@@ -206,11 +206,11 @@ fn right_clicking_the_grids_stack_badge_opens_the_photo_menu() {
     let mut h = demo();
     let ids = first_photos(&mut h, 2);
     run(&mut h, "stack.group", json!({"ids": [ids[0].0, ids[1].0], "collapsed": false}));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after stack.group");
     assert!(!any_open(&h.view.ctx, OpenFilter::Keys));
     let r = h.request("ui.clickWidget", json!({"id": format!("stack:{}", ids[0].0), "button": "right"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.clickWidget");
     assert_photo_menu(&h);
 }
 

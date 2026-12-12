@@ -97,10 +97,10 @@ fn the_merge_dialog_says_when_a_brackets_tone_curve_is_not_undone() {
     let ids: Vec<u64> = r["imported"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
     session.execute("library.select", &json!({"ids": ids})).unwrap();
     let mut h = Headless::new(LightcraftApp::new(session, Services { png: None, ..Default::default() }), [1200.0, 800.0], 1.0);
-    h.settle(T);
+    h.settled(T, "the new session");
     crate::merge::open(&mut h.app, "merge.hdr").unwrap();
     assert!(h.step_until(T, |h| h.app.merge.preview.is_some() && h.app.merge.preview_task.is_none()), "the preview rendered");
-    h.settle(T);
+    h.settled(T, "the UI");
     let info = h.app.merge.preview.as_ref().map(|p| p.3.clone()).unwrap_or_default();
     assert_eq!(info["linearReason"], "noExposureTimes", "the merge says why: {info}");
     let text = h.painted_text().join("\n");

@@ -13,13 +13,14 @@ use crate::{LightcraftApp, Services};
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
+#[track_caller]
 fn detail() -> Headless {
     let services = Services { png: None, ..Default::default() };
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
     let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
     let r = h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     h
 }
 
@@ -94,7 +95,7 @@ fn a_hidden_panel_stays_hidden_after_a_tool() {
         assert!(h.app.ui.right.is_tool(), "{tool} shows");
         exec(&mut h, tool);
         assert_eq!(h.app.ui.right, RightPanel::None, "{tool}: nothing shows again");
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after exec");
         assert_eq!(widget(&h, "canvas:image"), Some(photo), "{tool}: the photo is where it was");
     }
     exec(&mut h, "panel.masking");

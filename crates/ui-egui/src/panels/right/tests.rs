@@ -58,7 +58,7 @@ fn the_keywords_panel_keeps_its_offset_from_no_selection_to_a_selection() {
     }
     let r = h.request("ui.set", json!({"view": "detail", "right": "keywords"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(Duration::from_secs(120));
+    h.settled(Duration::from_secs(120), "after ui.set");
     // with a selection: the panel's scroll area (as the panel records it)
     let area = h.view.ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::unique(super::AREA))).expect("the panel's scroll area");
     let offset = |h: &Headless| egui::scroll_area::State::load(&h.view.ctx, area).map_or(0.0, |s| s.clamped_offset().y);

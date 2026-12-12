@@ -14,6 +14,7 @@ const SETTLE: Duration = Duration::from_secs(120);
 const ROW: &str = "histogramMenu:vectorscope";
 
 /// The demo library in Detail with the Edit panel (the histogram sits first) on a selected photo.
+#[track_caller]
 fn edit_panel() -> Headless {
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1400.0, 1000.0], 1.0);
@@ -22,7 +23,7 @@ fn edit_panel() -> Headless {
     assert_eq!(r["ok"], true, "{r}");
     let r = h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     h
 }
 
@@ -115,7 +116,7 @@ fn the_row_toggles_the_scope_and_the_window_menu_agrees() {
         assert_eq!(crate::panels::scopes::command_checked(&h.app.ui, "view.vectorscope"), Some(expect), "the Window menu agrees");
         let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
         assert!(toast.contains("Vectorscope"), "the choice is announced: {toast:?}");
-        h.settle(SETTLE);
+        h.settled(SETTLE, "the UI");
         assert_eq!(widget(&h, "vectorscope").is_some(), expect);
     }
 }
@@ -154,6 +155,6 @@ fn the_scope_shows_with_the_histogram_hidden() {
     h.app.ui.histogram = false;
     let r = h.request("engine.execute", json!({"command": "view.vectorscope", "params": {"show": true}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.vectorscope");
     assert!(widget(&h, "vectorscope").is_some());
 }

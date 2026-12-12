@@ -33,10 +33,11 @@ fn editor(rules: Vec<Value>) -> Headless {
     h
 }
 
+#[track_caller]
 fn set_rules(h: &mut Headless, rules: Vec<Value>) {
     let Some(crate::state::Dialog::SmartRules { rules: r, .. }) = &mut h.app.ui.dialog else { panic!("no rule editor") };
     *r = serde_json::from_value(json!({"rules": rules})).unwrap();
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after setting the rules");
 }
 
 fn rules(h: &Headless) -> RuleSet {
@@ -101,10 +102,11 @@ fn hold(h: &mut Headless, from: Pos2, to: Pos2) {
     h.step();
 }
 
+#[track_caller]
 fn release(h: &mut Headless, at: Pos2) {
     pointer(h, at, Some(false));
     h.step();
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after the release");
 }
 
 #[test]
@@ -133,7 +135,7 @@ fn a_saved_no_match_smart_album_keeps_its_filters_until_explicitly_enabled() {
     let open = |h: &mut Headless| {
         let r = h.request("engine.execute", json!({"command": "dialog.smartAlbum", "params": {"id": id}}), T);
         assert_eq!(r["ok"], true, "{r}");
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after dialog.smartAlbum");
     };
     open(&mut h);
     assert!(has(&h, "field:smartAllowMatching"));
@@ -167,16 +169,18 @@ fn drag(h: &mut Headless, from: &str, to: &str, after: bool) {
     release(h, to);
 }
 
+#[track_caller]
 fn key(h: &mut Headless, key: &str) {
     let r = h.request("ui.key", json!({"key": key}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, &format!("after key {key}"));
 }
 
+#[track_caller]
 fn focus(h: &mut Headless, salt: &str) {
     use craft::ui::runtime::focus::{self, FocusTarget};
     assert!(focus::request(&h.view.ctx, FocusTarget::Id(grip_id(salt))));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after focusing the grip");
 }
 
 fn focused_is(h: &Headless, salt: &str) -> bool {
@@ -255,7 +259,7 @@ fn a_repeated_arrow_key_right_after_a_move_moves_the_same_row() {
     press(&mut h, false);
     press(&mut h, true);
     press(&mut h, true);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after press");
     assert_eq!(shape(&h), "2 3 4 1", "three presses, three places, all the same row");
     assert!(focused_is(&h, "rules-3"));
 }
@@ -272,7 +276,7 @@ fn a_drag_survives_a_number_field_that_loses_focus() {
     h.step();
     pointer(&mut h, value, Some(false));
     h.step();
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the UI");
     let on = h.view.ctx.memory(|m| m.focused());
     assert!(on.is_some() && on != Some(grip_id("rules-0")), "the number field has the focus: {on:?}");
     let from = grip(&h, "rules-2").center();
@@ -487,11 +491,11 @@ fn a_rules_problem_follows_it() {
     assert!(has(&h, "ruleProblem:rules-1") && !has(&h, "ruleProblem:rules-0"));
     drag(&mut h, "rules-1", "rules-0", false);
     assert_eq!(rules(&h).rules.len(), 3);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after drag");
     assert!(has(&h, "ruleProblem:rules-0") && !has(&h, "ruleProblem:rules-1"), "the mark moved with the rule");
     focus(&mut h, "rules-0");
     key(&mut h, "ArrowDown");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after key ArrowDown");
     assert!(has(&h, "ruleProblem:rules-1") && !has(&h, "ruleProblem:rules-0"), "and with the arrow keys");
 }
 
@@ -547,7 +551,7 @@ fn ok_saves_the_new_order_in_one_undo_step() {
     let undo = h.app.session.undo.len();
     let r = h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after clicking button:dialogOk");
     assert!(h.app.ui.dialog.is_none(), "saved");
     assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the whole reorder");
     let album = h.app.session.catalog.albums().find(|a| a.name == "Order").expect("the album").clone();
@@ -604,7 +608,7 @@ fn a_drag_whose_dialog_was_replaced_by_one_with_the_same_rules_drops_nothing() {
     let open = |h: &mut Headless| {
         let r = h.request("engine.execute", json!({"command": "dialog.smartAlbum", "params": {"id": id}}), T);
         assert_eq!(r["ok"], true, "{r}");
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after dialog.smartAlbum");
     };
     open(&mut h);
     assert_eq!(shape(&h), "1 2 3");

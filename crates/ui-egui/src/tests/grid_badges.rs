@@ -57,6 +57,7 @@ fn library() -> Session {
 }
 
 /// The grid with `badges`, the plain photo selected and the pointer away from every tile.
+#[track_caller]
 fn grid(badges: GridBadges) -> Headless {
     let app = LightcraftApp::new(library(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
@@ -64,21 +65,23 @@ fn grid(badges: GridBadges) -> Headless {
     h.app.ui.settings.grid_badges = badges;
     let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [PLAIN.0]}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.select");
     move_to(&mut h, egui::pos2(1.0, 1.0));
     h
 }
 
+#[track_caller]
 fn move_to(h: &mut Headless, at: egui::Pos2) {
     h.request("ui.move", json!({"x": at.x, "y": at.y}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.move");
     h.step();
 }
 
+#[track_caller]
 fn hover(h: &mut Headless, id: PhotoId) {
     let r = h.request("ui.hoverWidget", json!({"id": format!("thumb:{}", id.0)}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.hoverWidget");
     h.step();
 }
 
@@ -102,7 +105,7 @@ fn auto_shows_the_stars_while_the_photo_is_hovered_or_selected() {
     assert_eq!(marks(&h, RATED), Vec::<&str>::new(), "the pointer left");
     let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [RATED.0]}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.select");
     assert_eq!(marks(&h, RATED), ["stars"], "selected");
 }
 

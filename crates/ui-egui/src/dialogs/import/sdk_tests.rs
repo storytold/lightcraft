@@ -66,7 +66,8 @@ impl Drop for Review {
         self.h.app.renderer.forget_imports();
         // A failing assertion inside an egui pass must not start another SDK pass while unwinding.
         if !std::thread::panicking() {
-            self.h.settle(T);
+            // best effort, as the Review in tests/import_thumbnails.rs: cleanup, not what a test checks
+            let _ = self.h.settle(T);
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
@@ -155,7 +156,7 @@ fn sdk_import_destination_picker_draft_and_cancel_write_nothing() {
     let undo = r.h.app.session.undo.len();
     let revision = r.h.app.session.catalog.revision;
     let presets = r.h.app.session.presets.iter().cloned().collect::<Vec<_>>();
-    r.h.settle(T);
+    r.h.settled(T, "the UI");
     click(&mut r.h, "button:importCopy");
     click(&mut r.h, "button:importDest");
     assert_eq!(draft(&r.h).destination, "", "picker cancel preserves original");
@@ -203,7 +204,7 @@ fn sdk_import_confirmation_imports_selected_identity_exactly_once() {
     let revision = r.h.app.session.catalog.revision;
     let second = r.h.request("ui.dialog.confirm", json!({}), T);
     assert_eq!(second["ok"], false, "closed review cannot start a second import");
-    r.h.settle(T);
+    r.h.settled(T, "after ui.dialog.confirm");
     assert_eq!(r.h.app.session.catalog.len(), 1);
     assert_eq!(r.h.app.session.catalog.revision, revision);
     assert_eq!(r.h.app.session.undo.len(), undo + 1);
@@ -262,7 +263,7 @@ fn sdk_import_clipped_control_refuses_offscreen_click_and_cancel_stays_noop() {
     // Fixture setup: expand the recipe before the interaction under test, without scrolling
     // the short viewport to it. The SDK field at the section's end is outside the clip.
     r.h.view.ctx.data_mut(|data| data.insert_temp(egui::Id::unique("import-recipe-open"), true));
-    r.h.settle(T);
+    r.h.settled(T, "the UI");
     let before = draft(&r.h).clone();
     let id = "field:importRecipeName";
     let rect = r.h.app.widgets.iter().find(|(key, _)| key == id).expect("registered offscreen recipe field").1;
