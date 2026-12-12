@@ -85,6 +85,7 @@ mod map_geotag;
 mod map_info;
 mod map_keys;
 mod map_locations;
+mod map_search;
 mod map_tracks;
 mod mask_effects;
 mod masking;

@@ -745,7 +745,7 @@ fn a_settled_library_window_keeps_a_background_dialogs_text_draft_unchanged() {
     let files = SyntheticLibrary::new("library-text-draft");
     let mut h = Headless::new(files.app(), [1200.0, 760.0], 1.0);
     h.settle(T);
-    h.app.ui.dialog = Some(crate::state::Dialog::NewAlbum { name: "Trip".into(), folder: false, parent: None, include_selected: false });
+    h.app.ui.dialog = Some(crate::state::Dialog::NewAlbum { name: "Trip".into(), folder: false, parent: None, include_selected: false, ids: None });
     for _ in 0..4 {
         h.step();
     }

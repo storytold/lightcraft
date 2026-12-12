@@ -7,14 +7,18 @@
 //! Distances are along the Earth's surface (`lightcraft_catalog::rules::GpsCircle`), so circles
 //! across the antimeridian and around a pole work. Ported in spirit from PR #906 (Jason Baldwin).
 
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+
 use egui::{Align2, FontId, Painter, Pos2, Rect, Stroke, pos2, vec2};
 use lightcraft_catalog::rules::{EARTH_RADIUS_M, distance_m};
-use lightcraft_engine::locations::SavedLocation;
+use lightcraft_engine::locations::{LocationFolder, MAX_DEPTH, SavedLocation};
 use lightcraft_engine::map::Viewport;
 use lightcraft_geom::{LatLon, Point};
 use serde_json::{Value, json};
 
 use crate::LightcraftApp;
+use crate::icons::{Icon, paint};
 use crate::state::MapUi;
 use crate::theme::Tokens;
 
@@ -145,11 +149,529 @@ pub fn zoom_for(radius: f64) -> f64 {
     (40_075_016.0 / (r * 2.0 * 3.0)).log2().clamp(2.0, 17.0)
 }
 
-/// The navigator panel's list: each location with the photos in view inside it, a checkbox
-/// selecting them, a private mark, a right-click menu; `+` makes a new one.
+/// A row dragged in the list (egui's drag-and-drop payload): it moves into the folder it is
+/// dropped on, or to the top level when dropped on the list's header.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Moving {
+    Location(u64),
+    Folder(u64),
+}
+
+/// What a row of the list, its menu or a drop asked for (acted on once the list is drawn).
+enum Ask {
+    Location(u64, &'static str, Value),
+    Folder(u64, &'static str, Value),
+    NewFolder(Option<u64>),
+    /// A row moved into a folder (none: the top level).
+    Move(Moving, Option<u64>),
+}
+
+/// Edit Radius…'s units: (unit, menu label, key) and metres per unit in [`metres_per`].
+const UNITS: [(&str, &str, &str); 4] = [("m", "m", "m"), ("km", "km", "km"), ("ft", "ft", "ft"), ("mi", "mi", "mi")];
+
+/// The saved unit, or km when it isn't one of [`UNITS`].
+fn unit_of(saved: &str) -> &'static str {
+    UNITS.iter().map(|u| u.0).find(|u| *u == saved).unwrap_or("km")
+}
+
+fn metres_per(unit: &str) -> f64 {
+    match unit {
+        "m" => 1.0,
+        "ft" => 0.3048,
+        "mi" => 1609.344,
+        _ => 1000.0,
+    }
+}
+
+/// A radius in metres shown in `unit`: at most 3 decimals, no trailing zeros.
+fn radius_text(metres: f64, unit: &str) -> String {
+    let s = format!("{:.3}", metres / metres_per(unit));
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Points of indent per folder level.
+const INDENT: f32 = 14.0;
+
+/// The folders whose photos are all selected, found from the locations' ids in one pass (no id list is
+/// kept per folder). A folder holds a photo when any location in it (at any depth) does.
+fn folders_all_selected(
+    locations: &[SavedLocation],
+    folders: &[LocationFolder],
+    held: &HashMap<u64, Vec<u64>>,
+    selected: &HashSet<u64>,
+) -> HashSet<u64> {
+    let parent: HashMap<u64, Option<u64>> = folders.iter().map(|f| (f.id, f.parent)).collect();
+    // per folder: holds a photo, holds one not selected
+    let mut seen: HashMap<u64, (bool, bool)> = HashMap::new();
+    for l in locations {
+        let ids = held.get(&l.id).map_or(&[][..], Vec::as_slice);
+        if ids.is_empty() {
+            continue;
+        }
+        let unselected = ids.iter().any(|id| !selected.contains(id));
+        let mut at = l.folder;
+        // (a loop, or a folder that is missing, ends the walk)
+        for _ in 0..=folders.len() {
+            let Some(f) = at else { break };
+            let e = seen.entry(f).or_default();
+            e.0 = true;
+            e.1 |= unselected;
+            at = parent.get(&f).copied().flatten();
+        }
+    }
+    seen.into_iter().filter(|(_, (any, unselected))| *any && !*unselected).map(|(f, _)| f).collect()
+}
+
+/// What the list draws from: the saved locations and folders, and the photos in view inside each.
+struct Tree<'a> {
+    locations: &'a [SavedLocation],
+    folders: &'a [LocationFolder],
+    /// photos in view inside each location, by id; and how many each folder holds
+    held: &'a HashMap<u64, Vec<u64>>,
+    held_folders: &'a HashMap<u64, usize>,
+    /// the folders whose photos are all selected (see [`folders_all_selected`])
+    folder_all: &'a HashSet<u64>,
+    selected: &'a HashSet<u64>,
+    t: &'a Tokens,
+    /// Photos are carried from the filmstrip: a location row takes them (its centre becomes theirs).
+    carrying: bool,
+    /// The rows drawn, in order, for the keys; and the key the focused row took this frame.
+    nav: RefCell<Vec<NavRow>>,
+    key: Cell<Option<(Moving, egui::Key)>>,
+}
+
+/// Where the list keeps its rows' widget names and focus ids (egui temp data).
+pub(crate) fn rows_focus_id() -> egui::Id {
+    egui::Id::unique("map-location-rows")
+}
+
+/// A row drawn: the widget that takes the focus, what it is, the folder holding it, and whether
+/// it is an open folder.
+struct NavRow {
+    focus: egui::Id,
+    row: Moving,
+    parent: Option<u64>,
+    open: bool,
+}
+
+impl Tree<'_> {
+    /// The folders and locations directly in `parent`: folders by name, then locations in the
+    /// order they were made.
+    fn children(&self, parent: Option<u64>) -> (Vec<&LocationFolder>, Vec<&SavedLocation>) {
+        let mut folders: Vec<&LocationFolder> = self.folders.iter().filter(|f| f.parent == parent).collect();
+        folders.sort_by_cached_key(|f| f.name.to_lowercase());
+        (folders, self.locations.iter().filter(|l| l.folder == parent).collect())
+    }
+
+    /// Draw the rows of `parent` (and, when open, of the folders in it) at `depth`.
+    fn level(&self, ui: &mut egui::Ui, m: &mut MapUi, parent: Option<u64>, depth: usize, ask: &mut Option<Ask>) {
+        // (the model never nests deeper; a guard against a loop all the same)
+        if depth > MAX_DEPTH {
+            return;
+        }
+        let (folders, locations) = self.children(parent);
+        for f in folders {
+            self.folder_row(ui, m, f, depth, ask);
+            if f.open {
+                self.level(ui, m, Some(f.id), depth + 1, ask);
+            }
+        }
+        for l in locations {
+            self.location_row(ui, m, l, depth, ask);
+        }
+    }
+
+    /// Keep `resp` (a row's name) for the keys; when it has the focus, the arrows and F2 are its
+    /// (not egui's move to the next widget) and the one pressed is acted on once the list is drawn.
+    fn nav_row(&self, ui: &egui::Ui, resp: &egui::Response, row: Moving, parent: Option<u64>, open: bool) {
+        self.nav.borrow_mut().push(NavRow { focus: resp.id, row, parent, open });
+        if !resp.has_focus() {
+            return;
+        }
+        if resp.gained_focus() {
+            resp.scroll_to_me(None);
+        }
+        ui.painter().rect_stroke(resp.rect, 3.0, Stroke::new(1.5, self.t.accent), egui::StrokeKind::Inside);
+        // the app's shortcuts leave this row its keys ([`row_has_focus`])
+        ui.data_mut(|d| d.insert_temp(row_focus_key(), resp.id));
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(resp.id, egui::EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: true, escape: false })
+        });
+        use egui::Key;
+        let key = ui.input_mut(|i| {
+            [Key::ArrowUp, Key::ArrowDown, Key::ArrowLeft, Key::ArrowRight, Key::F2].into_iter().find(|k| i.consume_key(egui::Modifiers::NONE, *k))
+        });
+        if let Some(k) = key {
+            // egui may have picked a neighbour to focus from the same key: cancel that
+            ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+            self.key.set(Some((row, k)));
+        }
+    }
+
+    /// The key the focused row took: Up / Down move between rows, Right opens a folder (open: to its
+    /// first row), Left closes it (else to the folder holding the row), F2 renames.
+    fn keys(&self, ui: &egui::Ui, ask: &mut Option<Ask>) {
+        use egui::Key;
+        let rows = self.nav.borrow();
+        // each row's widget name and focus id, so a row can be given the focus by its name (tests)
+        let named: Vec<(String, egui::Id)> = rows
+            .iter()
+            .map(|r| match r.row {
+                Moving::Location(id) => (format!("map:location:{id}"), r.focus),
+                Moving::Folder(id) => (format!("map:folder:{id}"), r.focus),
+            })
+            .collect();
+        ui.data_mut(|d| d.insert_temp(rows_focus_id(), named));
+        let Some((row, key)) = self.key.take() else { return };
+        let Some((i, this)) = rows.iter().enumerate().find(|(_, r)| r.row == row) else { return };
+        let focus = |j: Option<usize>| {
+            if let Some(r) = j.and_then(|j| rows.get(j)) {
+                ui.memory_mut(|m| m.request_focus(r.focus));
+            }
+        };
+        match (key, row) {
+            (Key::ArrowDown, _) => focus(Some(i + 1)),
+            (Key::ArrowUp, _) => focus(i.checked_sub(1)),
+            (Key::ArrowRight, Moving::Folder(id)) if !this.open => *ask = Some(Ask::Folder(id, "open", json!(true))),
+            (Key::ArrowRight, Moving::Folder(id)) => focus(Some(i + 1).filter(|j| rows.get(*j).is_some_and(|n| n.parent == Some(id)))),
+            (Key::ArrowLeft, Moving::Folder(id)) if this.open => *ask = Some(Ask::Folder(id, "open", json!(false))),
+            (Key::ArrowLeft, _) => focus(this.parent.and_then(|p| rows.iter().position(|r| r.row == Moving::Folder(p)))),
+            (Key::F2, Moving::Location(id)) => *ask = Some(Ask::Location(id, "rename", Value::Null)),
+            (Key::F2, Moving::Folder(id)) => *ask = Some(Ask::Folder(id, "rename", Value::Null)),
+            _ => {}
+        }
+    }
+
+    /// The checkbox selecting `inside` (ticked when all of it is selected), named after the row's
+    /// `name` for screen readers: `Some(ticked)` when clicked.
+    fn checkbox(&self, ui: &mut egui::Ui, widget: String, name: &str, enabled: bool, mut all: bool) -> Option<bool> {
+        let cb = ui.add_enabled(enabled, egui::Checkbox::without_text(&mut all));
+        cb.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::CheckBox, cb.enabled(), all, crate::i18n::tr_format!("Select the photos in “{name}”", name = name))
+        });
+        crate::widgets::register(ui, widget, cb.rect);
+        cb.changed().then_some(all)
+    }
+
+    fn count(&self, ui: &mut egui::Ui, n: usize) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(n.to_string()).small().color(self.t.text_dim));
+        });
+    }
+
+    fn folder_row(&self, ui: &mut egui::Ui, m: &mut MapUi, f: &LocationFolder, depth: usize, ask: &mut Option<Ask>) {
+        let count = self.held_folders.get(&f.id).copied().unwrap_or(0);
+        let all = self.folder_all.contains(&f.id);
+        let row = ui.horizontal(|ui| {
+            ui.add_space(6.0 + INDENT * depth as f32);
+            let toggle = crate::widgets::icon_button(
+                ui,
+                &format!("map:folder:toggle:{}", f.id),
+                if f.open { Icon::ChevronDown } else { Icon::ChevronRight },
+                vec2(16.0, 16.0),
+                false,
+                true,
+                &crate::panels::left::disclosure_name(f.open, &f.name),
+            );
+            if toggle.clicked() {
+                *ask = Some(Ask::Folder(f.id, "open", json!(!f.open)));
+            }
+            if let Some(all) = self.checkbox(ui, format!("map:folder:check:{}", f.id), &f.name, count > 0, all) {
+                *ask = Some(Ask::Folder(f.id, if all { "select" } else { "deselect" }, Value::Null));
+            }
+            let (icon, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
+            paint(ui.painter(), icon, Icon::Folder, self.t.icon);
+            if let Some((id, text)) = m.renaming_folder.as_mut()
+                && *id == f.id
+            {
+                if let Some(done) = rename_field(ui, text) {
+                    *ask = Some(Ask::Folder(f.id, "rename", done.map_or(Value::Null, |n| json!(n))));
+                }
+                return;
+            }
+            let resp = ui.selectable_label(m.active_folder == Some(f.id), &f.name).interact(egui::Sense::click_and_drag());
+            crate::widgets::register_response(format!("map:folder:{}", f.id), resp.rect, &resp);
+            resp.dnd_set_drag_payload(Moving::Folder(f.id));
+            self.nav_row(ui, &resp, Moving::Folder(f.id), f.parent, f.open);
+            if resp.clicked() {
+                *ask = Some(Ask::Folder(f.id, "pick", Value::Null));
+            }
+            row_menu(ui, &resp, |ui| {
+                for (key, label) in [("newFolder", "New Folder Inside"), ("rename", "Rename…"), ("delete", "Delete…")] {
+                    let b = ui.button(crate::i18n::tr(label));
+                    crate::widgets::register(ui, format!("map:folder:menu:{key}"), b.rect);
+                    if b.clicked() {
+                        *ask = Some(if key == "newFolder" { Ask::NewFolder(Some(f.id)) } else { Ask::Folder(f.id, key, Value::Null) });
+                        ui.close();
+                    }
+                }
+                if let Some(to) = self.move_menu(ui, Moving::Folder(f.id), f.parent) {
+                    *ask = Some(Ask::Move(Moving::Folder(f.id), to));
+                    ui.close();
+                }
+            });
+            self.count(ui, count);
+        });
+        // a row dropped on a folder goes into it (a folder into itself: the model refuses)
+        if let Some(p) = row.response.dnd_release_payload::<Moving>() {
+            *ask = Some(Ask::Move(*p, Some(f.id)));
+        } else if row.response.dnd_hover_payload::<Moving>().is_some() {
+            ui.painter().rect_stroke(row.response.rect, 3.0, Stroke::new(1.5, self.t.pick), egui::StrokeKind::Inside);
+        }
+        // Delete… asks first
+        if m.confirm_delete_folder == Some(f.id) {
+            ui.horizontal(|ui| {
+                ui.add_space(24.0 + INDENT * depth as f32);
+                let q = crate::i18n::tr_format!("Delete “{name}”? What it holds moves up.", name = f.name);
+                ui.label(egui::RichText::new(q).small().color(self.t.text));
+                let d = ui.small_button(crate::i18n::tr("Delete"));
+                crate::widgets::register(ui, "map:folder:confirmDelete", d.rect);
+                if d.clicked() {
+                    *ask = Some(Ask::Folder(f.id, "remove", Value::Null));
+                }
+                if ui.small_button(crate::i18n::tr("Cancel")).clicked() {
+                    m.confirm_delete_folder = None;
+                }
+            });
+        }
+    }
+
+    fn location_row(&self, ui: &mut egui::Ui, m: &mut MapUi, l: &SavedLocation, depth: usize, ask: &mut Option<Ask>) {
+        let inside: &[u64] = self.held.get(&l.id).map_or(&[], Vec::as_slice);
+        ui.horizontal(|ui| {
+            // (past a folder's disclosure button, so the checkboxes of a level line up)
+            ui.add_space(6.0 + INDENT * depth as f32 + 16.0 + ui.spacing().item_spacing.x);
+            if let Some(all) = self.checkbox(
+                ui,
+                format!("map:location:check:{}", l.id),
+                &l.name,
+                !inside.is_empty(),
+                !inside.is_empty() && inside.iter().all(|id| self.selected.contains(id)),
+            ) {
+                *ask = Some(Ask::Location(l.id, if all { "select" } else { "deselect" }, Value::Null));
+            }
+            if let Some((id, text)) = m.renaming.as_mut()
+                && *id == l.id
+            {
+                if let Some(done) = rename_field(ui, text) {
+                    *ask = Some(Ask::Location(l.id, "rename", done.map_or(Value::Null, |n| json!(n))));
+                }
+                return;
+            }
+            let label = if l.private { format!("🔒 {}", l.name) } else { l.name.clone() };
+            let resp = ui.selectable_label(m.active_location == Some(l.id), label).interact(egui::Sense::click_and_drag());
+            crate::widgets::register_response(format!("map:location:{}", l.id), resp.rect, &resp);
+            resp.dnd_set_drag_payload(Moving::Location(l.id));
+            self.nav_row(ui, &resp, Moving::Location(l.id), l.folder, false);
+            if resp.clicked() {
+                *ask = Some(Ask::Location(l.id, "goto", Value::Null));
+            }
+            // only where the row can be seen: one scrolled out of the list keeps its rect, under the
+            // mini-map or the Albums section
+            if self.carrying && ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| resp.rect.contains(p) && ui.clip_rect().contains(p)) {
+                ui.painter().rect_stroke(resp.rect.expand(1.0), 3.0, Stroke::new(1.5, self.t.accent), egui::StrokeKind::Outside);
+                crate::panels::grid::drag_hint(ui.ctx(), crate::i18n::tr_format!("Place at “{name}”", name = l.name));
+                if ui.input(|i| i.pointer.primary_released()) {
+                    *ask = Some(Ask::Location(l.id, "dropPhotos", Value::Null));
+                }
+            }
+            row_menu(ui, &resp, |ui| {
+                for (key, label) in [
+                    ("goto", "Go To"),
+                    ("select", "Select Photos"),
+                    ("rename", "Rename…"),
+                    ("radius", "Edit Radius…"),
+                    ("private", "Private"),
+                    ("delete", "Delete…"),
+                ] {
+                    let b = if key == "private" {
+                        let mut on = l.private;
+                        let r = ui.checkbox(&mut on, crate::i18n::tr(label));
+                        if r.clicked() {
+                            *ask = Some(Ask::Location(l.id, "private", json!(on)));
+                            ui.close();
+                        }
+                        r
+                    } else {
+                        let r = ui.button(crate::i18n::tr(label));
+                        if r.clicked() {
+                            *ask = Some(Ask::Location(l.id, key, Value::Null));
+                            ui.close();
+                        }
+                        r
+                    };
+                    crate::widgets::register(ui, format!("map:location:menu:{key}"), b.rect);
+                }
+                if let Some(to) = self.move_menu(ui, Moving::Location(l.id), l.folder) {
+                    *ask = Some(Ask::Move(Moving::Location(l.id), to));
+                    ui.close();
+                }
+            });
+            self.count(ui, inside.len());
+        });
+        // Delete… asks first
+        if m.confirm_delete == Some(l.id) {
+            ui.horizontal(|ui| {
+                ui.add_space(24.0 + INDENT * depth as f32);
+                ui.label(egui::RichText::new(crate::i18n::tr_format!("Delete “{name}”?", name = l.name)).small().color(self.t.text));
+                let d = ui.small_button(crate::i18n::tr("Delete"));
+                crate::widgets::register(ui, "map:location:confirmDelete", d.rect);
+                if d.clicked() {
+                    *ask = Some(Ask::Location(l.id, "remove", Value::Null));
+                }
+                if ui.small_button(crate::i18n::tr("Cancel")).clicked() {
+                    m.confirm_delete = None;
+                }
+            });
+        }
+        // Edit Radius…: a number in the unit picked, applied on Return or Apply
+        if let Some((id, mut text)) = m.editing_radius.clone()
+            && id == l.id
+        {
+            let unit = unit_of(&m.radius_unit);
+            let mut done = None;
+            ui.horizontal(|ui| {
+                ui.add_space(24.0 + INDENT * depth as f32);
+                let before = text.clone();
+                let begin = ui.data_mut(|d| d.remove_temp::<bool>(radius_begin_key())).unwrap_or(false);
+                let r = crate::text_field::TextField::singleline("field:locationRadius", &mut text)
+                    .begin_edit(begin)
+                    .label(crate::i18n::tr("Radius"))
+                    .width(64.0)
+                    .select_on_focus(true)
+                    .show(ui);
+                // (the text compared: the framework field doesn't mark its response changed)
+                m.radius_typed |= text != before;
+                if r.ending == Some(crate::text_field::Ending::Return) {
+                    done = Some(true);
+                } else if r.cancelled() {
+                    done = Some(false);
+                }
+                if let Some(u) = crate::widgets::menu_dropdown(ui, "map:radiusUnit", "Unit", "", &UNITS, unit) {
+                    // unedited, the field shows the radius in the new unit; a number typed is kept as typed,
+                    // read in the unit picked ("2", then mi: 2 miles)
+                    if !m.radius_typed {
+                        text = radius_text(l.radius, u);
+                    }
+                    m.radius_unit = u.to_string();
+                }
+                let apply = ui.small_button(crate::i18n::tr("Apply"));
+                crate::widgets::register(ui, "map:location:radiusApply", apply.rect);
+                if apply.clicked() {
+                    done = Some(true);
+                }
+                if ui.small_button(crate::i18n::tr("Cancel")).clicked() {
+                    done = Some(false);
+                }
+            });
+            match done {
+                // kept as the draft: a refused value stays in the editor to correct (a success closes it)
+                Some(true) => {
+                    m.editing_radius = Some((id, text.clone()));
+                    *ask = Some(Ask::Location(l.id, "setRadius", json!(text)));
+                }
+                Some(false) => m.editing_radius = None,
+                None => m.editing_radius = Some((id, text)),
+            }
+        }
+    }
+
+    /// A row's Move To submenu: the top level, then every folder by depth (a folder itself and
+    /// those inside it left out; where the row is now greyed). Returns where to (none: the top level).
+    fn move_menu(&self, ui: &mut egui::Ui, row: Moving, now: Option<u64>) -> Option<Option<u64>> {
+        let mut to = None;
+        let menu = ui.menu_button(crate::i18n::tr("Move To"), |ui| {
+            let top = ui.add_enabled(now.is_some(), egui::Button::new(crate::i18n::tr("Top Level")));
+            crate::widgets::register(ui, "map:move:top", top.rect);
+            if top.clicked() {
+                to = Some(None);
+            }
+            self.move_targets(ui, row, now, None, 0, &mut to);
+        });
+        crate::widgets::register(ui, "map:menu:moveTo", menu.response.rect);
+        to
+    }
+
+    fn move_targets(&self, ui: &mut egui::Ui, row: Moving, now: Option<u64>, parent: Option<u64>, depth: usize, to: &mut Option<Option<u64>>) {
+        if depth >= MAX_DEPTH {
+            return;
+        }
+        for f in self.children(parent).0 {
+            if row == Moving::Folder(f.id) {
+                continue;
+            }
+            let b = ui.add_enabled(now != Some(f.id), egui::Button::new(format!("{}{}", "    ".repeat(depth), f.name)));
+            crate::widgets::register(ui, format!("map:move:{}", f.id), b.rect);
+            if b.clicked() {
+                *to = Some(Some(f.id));
+            }
+            self.move_targets(ui, row, now, Some(f.id), depth + 1, to);
+        }
+    }
+}
+
+fn row_focus_key() -> egui::Id {
+    egui::Id::unique("map-location-row-focused")
+}
+
+/// Whether a saved-location or folder row holds the keyboard focus: it keeps the arrows, Return,
+/// Space, F2 and its menu keys (Menu, Shift+F10) from the app's shortcuts (F2: Rename Photos…).
+pub(crate) fn row_has_focus(ctx: &egui::Context) -> bool {
+    let focused = ctx.memory(|m| m.focused());
+    focused.is_some() && focused == ctx.data(|d| d.get_temp::<egui::Id>(row_focus_key()))
+}
+
+/// Set when Edit Radius… opens: its field takes the keyboard the first time it shows.
+fn radius_begin_key() -> egui::Id {
+    egui::Id::unique("map-location-radius-begin")
+}
+
+/// A row's right-click menu, which the Menu key or Shift+F10 also opens while the row has the
+/// focus: then under the row (a context menu opens at the pointer, and a key press has none).
+fn row_menu(ui: &egui::Ui, resp: &egui::Response, add: impl FnOnce(&mut egui::Ui)) {
+    let by_key = egui::Popup::default_response_id(resp).with("by-key");
+    let pressed = resp.has_focus()
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Menu) || i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10));
+    if pressed {
+        ui.data_mut(|d| d.insert_temp(by_key, true));
+    } else if resp.secondary_clicked() {
+        ui.data_mut(|d| d.remove::<bool>(by_key));
+    }
+    let mut popup = egui::Popup::context_menu(resp);
+    if ui.data(|d| d.get_temp::<bool>(by_key)).unwrap_or(false) {
+        popup = popup.at_position(resp.rect.left_bottom());
+    }
+    if pressed {
+        popup = popup.open_memory(Some(egui::SetOpenCommand::Bool(true)));
+    }
+    popup.show(add);
+}
+
+/// An inline rename field: `Some(Some(name))` when committed, `Some(None)` when cancelled or left.
+fn rename_field(ui: &mut egui::Ui, text: &mut String) -> Option<Option<String>> {
+    let r = crate::text_field::TextField::singleline("field:locationName", text).width(120.0).show(ui);
+    if !r.editing {
+        crate::text_field::focus(ui.ctx(), "field:locationName");
+    }
+    if r.committed() {
+        Some(Some(text.clone()))
+    } else if r.cancelled() || !r.editing && !r.response.has_focus() && r.ending.is_some() {
+        Some(None)
+    } else {
+        None
+    }
+}
+
+/// The navigator panel's list: saved locations and their folders as a tree, each row with the
+/// photos in view inside it, a checkbox selecting them and a right-click menu (Move To among
+/// them); a folder opens and closes, and a row dragged onto a folder goes into it (onto the
+/// header: to the top level). `+` makes a location and the folder button a folder, in the folder
+/// picked.
 pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &mut LatLon, zoom: &mut f64) {
     let t = Tokens::get(ui.ctx());
-    ui.horizontal(|ui| {
+    let mut ask: Option<Ask> = None;
+    let header = ui.horizontal(|ui| {
         ui.add_space(8.0);
         ui.label(egui::RichText::new(crate::i18n::tr("Saved Locations")).strong().color(t.text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -159,110 +681,88 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
             if b.clicked() {
                 new_location(app, ui.ctx(), m, *center);
             }
+            if crate::widgets::icon_button(ui, "map:folder:new", Icon::Folder, vec2(22.0, 22.0), false, true, "New location folder").clicked() {
+                ask = Some(Ask::NewFolder(m.active_folder));
+            }
         });
     });
-    ui.add_space(6.0);
-    let selected: std::collections::HashSet<u64> = app.session.selection.ids.iter().map(|p| p.0).collect();
-    // which photos each location holds: found again only when the points or the locations change
-    let revision = app.session.map.locations.revision();
-    if app.map_points.inside.as_ref().is_none_or(|(r, _)| *r != revision) {
-        // one index of the points by latitude: each circle looks only at those in its band
-        let index = lightcraft_engine::locations::PositionIndex::new(app.map_points.points.iter().map(|p| (p.id, Some((p.pos.lat, p.pos.lon)))));
-        let inside = app.session.map.locations.list().iter().map(|l| (l.id, index.inside(&l.circle()))).collect();
-        app.map_points.inside = Some((revision, inside));
+    crate::widgets::register(ui, "map:locations:header", header.response.rect);
+    // a row dropped on the header goes to the top level
+    if let Some(p) = header.response.dnd_release_payload::<Moving>() {
+        ask = Some(Ask::Move(*p, None));
+    } else if header.response.dnd_hover_payload::<Moving>().is_some() {
+        ui.painter().rect_stroke(header.response.rect, 3.0, Stroke::new(1.5, t.pick), egui::StrokeKind::Inside);
     }
-    let held = app.map_points.inside.as_ref().map(|(_, m)| m);
-    let rows: Vec<(SavedLocation, Vec<u64>)> =
-        app.session.map.locations.list().iter().map(|l| (l.clone(), held.and_then(|m| m.get(&l.id)).cloned().unwrap_or_default())).collect();
-    let mut action: Option<(u64, &'static str, Value)> = None;
+    ui.add_space(6.0);
+    let selected: HashSet<u64> = app.session.selection.ids.iter().map(|p| p.0).collect();
+    // which photos each location and folder holds: found again only when the points or what the
+    // locations hold change (not when a folder is opened or closed)
+    let revision = app.session.map.locations.membership_revision();
+    if app.map_points.inside.as_ref().is_none_or(|(r, _)| *r != revision) {
+        let saved = &app.session.map.locations;
+        // one index of the points by latitude: each circle looks only at those in its band
+        // shortcut: each location keeps the ids of its photos (its checkbox selects them), so many large
+        // overlapping locations hold many ids; keep counts and find the ids on a click if that shows up
+        let index = lightcraft_engine::locations::PositionIndex::new(app.map_points.points.iter().map(|p| (p.id, Some((p.pos.lat, p.pos.lon)))));
+        let inside: HashMap<u64, Vec<u64>> = saved.list().iter().map(|l| (l.id, index.inside(&l.circle()))).collect();
+        let folders: HashMap<u64, usize> = saved
+            .folders()
+            .iter()
+            .map(|f| {
+                let union: HashSet<u64> = saved.locations_in(f.id).iter().filter_map(|l| inside.get(&l.id)).flatten().copied().collect();
+                (f.id, union.len())
+            })
+            .collect();
+        app.map_points.inside = Some((revision, inside));
+        app.map_points.folder_inside = folders;
+    }
+    let locations = app.session.map.locations.list().to_vec();
+    let folders = app.session.map.locations.folders().to_vec();
+    let none = HashMap::new();
+    let held = app.map_points.inside.as_ref().map_or(&none, |(_, h)| h);
+    let folder_all = folders_all_selected(&locations, &folders, held, &selected);
+    let tree = Tree {
+        locations: &locations,
+        folders: &folders,
+        held,
+        held_folders: &app.map_points.folder_inside,
+        folder_all: &folder_all,
+        selected: &selected,
+        t: &t,
+        carrying: app.ui.dragging_photos.is_some(),
+        nav: RefCell::new(Vec::new()),
+        key: Cell::new(None),
+    };
     egui::ScrollArea::vertical().id_salt("map-locations").show(ui, |ui| {
-        if rows.is_empty() {
+        if locations.is_empty() && folders.is_empty() {
             ui.horizontal(|ui| {
                 ui.add_space(12.0);
                 ui.label(egui::RichText::new(crate::i18n::tr("No saved locations. Click + to save.")).small().italics().color(t.text_dim));
             });
         }
-        for (l, inside) in &rows {
-            ui.horizontal(|ui| {
-                ui.add_space(6.0);
-                // the checkbox: all its photos in view selected
-                let mut all = !inside.is_empty() && inside.iter().all(|id| selected.contains(id));
-                let cb = ui.add_enabled(!inside.is_empty(), egui::Checkbox::without_text(&mut all));
-                crate::widgets::register(ui, format!("map:location:check:{}", l.id), cb.rect);
-                if cb.changed() {
-                    action = Some((l.id, if all { "select" } else { "deselect" }, Value::Null));
-                }
-                if m.renaming.as_ref().is_some_and(|(id, _)| *id == l.id) {
-                    if let Some((_, text)) = m.renaming.as_mut() {
-                        let r = crate::text_field::TextField::singleline("field:locationName", text).width(120.0).show(ui);
-                        if r.committed() {
-                            action = Some((l.id, "rename", json!(text.clone())));
-                        } else if r.cancelled() || !r.editing && !r.response.has_focus() && r.ending.is_some() {
-                            m.renaming = None;
-                        }
-                        if !r.editing {
-                            crate::text_field::focus(ui.ctx(), "field:locationName");
-                        }
-                    }
-                } else {
-                    let label = if l.private { format!("🔒 {}", l.name) } else { l.name.clone() };
-                    let resp = ui.selectable_label(m.active_location == Some(l.id), label);
-                    crate::widgets::register(ui, format!("map:location:{}", l.id), resp.rect);
-                    if resp.clicked() {
-                        action = Some((l.id, "goto", Value::Null));
-                    }
-                    resp.context_menu(|ui| {
-                        for (key, label) in
-                            [("goto", "Go To"), ("select", "Select Photos"), ("rename", "Rename…"), ("private", "Private"), ("delete", "Delete…")]
-                        {
-                            let b = if key == "private" {
-                                let mut on = l.private;
-                                let r = ui.checkbox(&mut on, crate::i18n::tr(label));
-                                if r.clicked() {
-                                    action = Some((l.id, "private", json!(on)));
-                                    ui.close();
-                                }
-                                r
-                            } else {
-                                let r = ui.button(crate::i18n::tr(label));
-                                if r.clicked() {
-                                    action = Some((l.id, key, Value::Null));
-                                    ui.close();
-                                }
-                                r
-                            };
-                            crate::widgets::register(ui, format!("map:location:menu:{key}"), b.rect);
-                        }
-                    });
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_space(8.0);
-                    ui.label(egui::RichText::new(inside.len().to_string()).small().color(t.text_dim));
-                });
-            });
-            // Delete… asks first
-            if m.confirm_delete == Some(l.id) {
-                ui.horizontal(|ui| {
-                    ui.add_space(24.0);
-                    ui.label(egui::RichText::new(crate::i18n::tr_format!("Delete “{name}”?", name = l.name)).small().color(t.text));
-                    let d = ui.small_button(crate::i18n::tr("Delete"));
-                    crate::widgets::register(ui, "map:location:confirmDelete", d.rect);
-                    if d.clicked() {
-                        action = Some((l.id, "remove", Value::Null));
-                    }
-                    if ui.small_button(crate::i18n::tr("Cancel")).clicked() {
-                        m.confirm_delete = None;
-                    }
-                });
+        tree.level(ui, m, None, 0, &mut ask);
+        tree.keys(ui, &mut ask);
+    });
+    let ctx = ui.ctx().clone();
+    match ask {
+        Some(Ask::Location(id, what, v)) => act(app, &ctx, m, (center, zoom), id, what, v),
+        Some(Ask::Folder(id, what, v)) => act_folder(app, &ctx, m, id, what, v),
+        Some(Ask::NewFolder(parent)) => new_folder(app, &ctx, m, parent),
+        Some(Ask::Move(row, to)) => {
+            let r = match row {
+                Moving::Location(id) => app.run("map.location.update", json!({"id": id, "folder": to})),
+                Moving::Folder(id) => app.run("map.folder.update", json!({"id": id, "parent": to})),
+            };
+            if let Err(e) = r {
+                app.toast(&ctx, e);
             }
         }
-    });
-    if let Some((id, what, v)) = action {
-        act(app, ui.ctx(), m, (center, zoom), id, what, v);
+        None => {}
     }
 }
 
-/// `+`: a location around the selected photos that have a position, else at the map's centre.
+/// `+`: a location around the selected photos that have a position, else at the map's centre, in
+/// the folder picked.
 fn new_location(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, center: LatLon) {
     let n = app.session.map.locations.len() + 1;
     let name = crate::i18n::tr_format!("Location {n}", n = n);
@@ -272,18 +772,110 @@ fn new_location(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, cen
         .ids
         .iter()
         .any(|id| app.session.catalog.photo(*id).is_some_and(|p| lightcraft_engine::map::from_gps(p.meta.gps).is_some()));
-    let p = if any_placed {
+    let mut p = if any_placed {
         json!({"name": name, "fromSelection": true})
     } else {
         json!({"name": name, "lat": center.lat, "lon": center.lon, "radius": 1000.0})
     };
+    if let Some(f) = m.active_folder.filter(|f| app.session.map.locations.folder(*f).is_some()) {
+        p["folder"] = json!(f);
+    }
     match app.run("map.location.add", p) {
         Ok(v) => {
+            reveal(app, ctx, v["folder"].as_u64());
             m.active_location = v["id"].as_u64();
             m.renaming = m.active_location.map(|id| (id, name));
         }
         Err(e) => app.toast(ctx, e),
     }
+}
+
+/// Open `folder` and every folder above it, so a row just made in it is listed (and named in place).
+fn reveal(app: &mut LightcraftApp, ctx: &egui::Context, folder: Option<u64>) {
+    let mut at = folder;
+    for _ in 0..MAX_DEPTH {
+        let Some(f) = at.and_then(|id| app.session.map.locations.folder(id).cloned()) else { return };
+        if !f.open
+            && let Err(e) = app.run("map.folder.update", json!({"id": f.id, "open": true}))
+        {
+            app.toast(ctx, e);
+        }
+        at = f.parent;
+    }
+}
+
+/// The folder button and New Folder Inside: a folder in `parent` (which opens, with those above it), picked
+/// and named in place.
+fn new_folder(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, parent: Option<u64>) {
+    let n = app.session.map.locations.folders().len() + 1;
+    let name = crate::i18n::tr_format!("Folder {n}", n = n);
+    let parent = parent.filter(|f| app.session.map.locations.folder(*f).is_some());
+    match app.run("map.folder.add", json!({"name": name, "parent": parent})) {
+        Ok(v) => {
+            reveal(app, ctx, parent);
+            m.active_folder = v["id"].as_u64();
+            m.renaming_folder = m.active_folder.map(|id| (id, name));
+        }
+        Err(e) => app.toast(ctx, e),
+    }
+}
+
+/// What a folder row, its menu or the confirmation asked for.
+fn act_folder(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, id: u64, what: &str, v: Value) {
+    let r = match what {
+        "pick" => {
+            m.active_folder = Some(id);
+            Ok(Value::Null)
+        }
+        "open" => app.run("map.folder.update", json!({"id": id, "open": v})),
+        "select" | "deselect" => select_inside(app, "map.folder.photos", id, what == "select"),
+        "rename" if v.is_null() => {
+            // asked from the menu, or (when already renaming) the field left: start / stop
+            m.renaming_folder = match m.renaming_folder.take() {
+                Some(_) => None,
+                None => app.session.map.locations.folder(id).map(|f| (id, f.name.clone())),
+            };
+            Ok(Value::Null)
+        }
+        "rename" => {
+            m.renaming_folder = None;
+            app.run("map.folder.update", json!({"id": id, "name": v}))
+        }
+        "delete" => {
+            m.confirm_delete_folder = Some(id);
+            Ok(Value::Null)
+        }
+        "remove" => {
+            m.confirm_delete_folder = None;
+            if m.active_folder == Some(id) {
+                m.active_folder = None;
+            }
+            app.run("map.folder.remove", json!({"id": id}))
+        }
+        _ => Ok(Value::Null),
+    };
+    if let Err(e) = r {
+        app.toast(ctx, e);
+    }
+}
+
+/// Add the photos in view inside location or folder `id` (`command`: its `….photos`) to the
+/// selection, or take them out of it (the active one kept when it stays).
+fn select_inside(app: &mut LightcraftApp, command: &str, id: u64, add: bool) -> Result<Value, String> {
+    let found = app.session.execute(command, &json!({"id": id, "inView": true})).map_err(|e| e.to_string())?;
+    let inside: Vec<u64> = found["ids"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+    if add {
+        return app.run("library.select", json!({"ids": inside, "mode": "add"}));
+    }
+    // a set, so unticking a large location over a large selection stays linear
+    let inside: HashSet<u64> = inside.into_iter().collect();
+    let rest: Vec<u64> = app.session.selection.ids.iter().map(|p| p.0).filter(|p| !inside.contains(p)).collect();
+    let active = app.session.selection.active.map(|a| a.0).filter(|a| rest.contains(a));
+    let mut q = json!({"ids": rest});
+    if let Some(a) = active {
+        q["active"] = json!(a);
+    }
+    app.run("library.select", q)
 }
 
 /// What a list row, its menu or the confirmation asked for.
@@ -302,36 +894,50 @@ fn act(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, view: (&mut 
             m.active_location = Some(id);
             Ok(Value::Null)
         }
-        "select" | "deselect" => {
-            let inside: Vec<u64> = match app.session.execute("map.location.photos", &json!({"id": id, "inView": true})) {
-                Ok(r) => r["ids"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default(),
-                Err(e) => {
-                    app.toast(ctx, e.to_string());
-                    return;
-                }
-            };
-            if what == "select" {
-                app.run("library.select", json!({"ids": inside, "mode": "add"}))
-            } else {
-                // the selection without the location's photos (the active one kept when it stays);
-                // a set, so unticking a large location over a large selection stays linear
-                let inside: std::collections::HashSet<u64> = inside.into_iter().collect();
-                let rest: Vec<u64> = app.session.selection.ids.iter().map(|p| p.0).filter(|p| !inside.contains(p)).collect();
-                let active = app.session.selection.active.map(|a| a.0).filter(|a| rest.contains(a));
-                let mut q = json!({"ids": rest});
-                if let Some(a) = active {
-                    q["active"] = json!(a);
-                }
-                app.run("library.select", q)
-            }
-        }
+        "select" | "deselect" => select_inside(app, "map.location.photos", id, what == "select"),
         "rename" if v.is_null() => {
-            m.renaming = app.session.map.locations.get(id).map(|l| (id, l.name.clone()));
+            // asked from the menu, or (when already renaming) the field left: start / stop
+            m.renaming = match m.renaming.take() {
+                Some(_) => None,
+                None => app.session.map.locations.get(id).map(|l| (id, l.name.clone())),
+            };
             Ok(Value::Null)
         }
         "rename" => {
             m.renaming = None;
             app.run("map.location.update", json!({"id": id, "name": v}))
+        }
+        "radius" => {
+            m.editing_radius = app.session.map.locations.get(id).map(|l| (id, radius_text(l.radius, unit_of(&m.radius_unit))));
+            m.radius_typed = false;
+            // the field takes the keyboard when it first shows (it doesn't exist yet)
+            ctx.data_mut(|d| d.insert_temp(radius_begin_key(), true));
+            Ok(Value::Null)
+        }
+        // the number typed, in the unit picked (a decimal comma is read as a point); the engine
+        // refuses what is out of range, and the editor stays open to correct it
+        "setRadius" => {
+            let typed = v.as_str().unwrap_or_default().trim().replace(',', ".");
+            let unit = unit_of(&m.radius_unit);
+            // the radius as shown, unedited: kept as it is (its shown decimals may have rounded it); a
+            // number typed is read in the unit picked, even one that matches the rounded display
+            let unchanged = !m.radius_typed && app.session.map.locations.get(id).is_some_and(|l| radius_text(l.radius, unit) == typed);
+            match typed.parse::<f64>().ok().filter(|r| r.is_finite()) {
+                Some(_) if unchanged => {
+                    m.editing_radius = None;
+                    Ok(Value::Null)
+                }
+                None => Err(crate::i18n::tr("The radius is a number").to_string()),
+                Some(r) => {
+                    let metres = r * metres_per(unit);
+                    // a value too large for the metres overflows to infinity: refused here, not sent as null
+                    if metres.is_finite() {
+                        app.run("map.location.update", json!({"id": id, "radius": metres})).inspect(|_| m.editing_radius = None)
+                    } else {
+                        Err(crate::i18n::tr("The radius is out of range").to_string())
+                    }
+                }
+            }
         }
         "private" => app.run("map.location.update", json!({"id": id, "private": v})),
         "delete" => {
@@ -345,6 +951,14 @@ fn act(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, view: (&mut 
             }
             app.run("map.location.remove", json!({"id": id}))
         }
+        // photos carried from the filmstrip and let go on the row: they get its centre (one undo step)
+        "dropPhotos" => match (app.ui.dragging_photos.take(), app.session.map.locations.get(id)) {
+            (Some(ids), Some(l)) => {
+                let (lat, lon) = (l.lat, l.lon);
+                app.run("photo.setGps", json!({"ids": ids, "lat": lat, "lon": lon}))
+            }
+            _ => Ok(Value::Null),
+        },
         _ => Ok(Value::Null),
     };
     if let Err(e) = r {
@@ -361,4 +975,70 @@ pub fn state(app: &LightcraftApp) -> Value {
             .map(|l| json!({"id": l.id, "x": l.at.x, "y": l.at.y, "radiusPx": l.radius_px, "active": l.active}))
             .collect::<Vec<_>>()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder's checkbox is ticked only when every photo in it, at any depth, is selected.
+    #[test]
+    fn a_folder_is_all_selected_only_when_every_photo_in_it_is() {
+        let folders = [
+            LocationFolder { id: 1, name: "Trips".into(), parent: None, open: true },
+            LocationFolder { id: 2, name: "Inner".into(), parent: Some(1), open: true },
+        ];
+        let loc = |id: u64, folder: u64| SavedLocation {
+            id,
+            name: format!("L{id}"),
+            lat: 1.0,
+            lon: 1.0,
+            radius: 100.0,
+            private: false,
+            folder: Some(folder),
+        };
+        let locations = [loc(10, 1), loc(11, 2)];
+        let held = HashMap::from([(10, vec![7]), (11, vec![8, 9])]);
+        let all = folders_all_selected(&locations, &folders, &held, &HashSet::from([7, 8, 9]));
+        assert!(all.contains(&1) && all.contains(&2));
+        let some = folders_all_selected(&locations, &folders, &held, &HashSet::from([7, 8]));
+        assert!(!some.contains(&1) && !some.contains(&2));
+    }
+
+    /// A screen reader tells the rows' checkboxes apart by the folder or location they select.
+    #[test]
+    fn row_checkboxes_are_named_after_their_row() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let folders = [LocationFolder { id: 1, name: "Trips".into(), parent: None, open: true }];
+        let locations = [SavedLocation { id: 2, name: "Home".into(), lat: 1.0, lon: 1.0, radius: 100.0, private: false, folder: Some(1) }];
+        let (held, held_folders) = (HashMap::from([(2, vec![7])]), HashMap::from([(1, 1usize)]));
+        let selected = HashSet::new();
+        let t = Tokens::get(&ctx);
+        let tree = Tree {
+            locations: &locations,
+            folders: &folders,
+            held: &held,
+            held_folders: &held_folders,
+            folder_all: &HashSet::new(),
+            selected: &selected,
+            t: &t,
+            carrying: false,
+            nav: RefCell::new(Vec::new()),
+            key: Cell::new(None),
+        };
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| tree.level(ui, &mut MapUi::default(), None, 0, &mut None));
+        out.textures_delta.clear();
+        let names: Vec<String> = out
+            .platform_output
+            .accesskit_update
+            .iter()
+            .flat_map(|u| &u.nodes)
+            .filter(|(_, n)| n.role() == egui::accesskit::Role::CheckBox)
+            .filter_map(|(_, n)| n.label().map(str::to_owned))
+            .collect();
+        for row in ["Trips", "Home"] {
+            assert!(names.iter().any(|n| n.contains(row)), "{row} in {names:?}");
+        }
+    }
 }

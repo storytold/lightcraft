@@ -3,13 +3,15 @@
 //! pin and Photo ▸ Remove GPS Coordinates run). The tile-source commands are ported from PR #797,
 //! the geotag commands from PR #810 (Jason Baldwin).
 
+use std::collections::{HashMap, HashSet};
+
 use lightcraft_catalog::Op;
-use lightcraft_catalog::rules::GpsArea;
+use lightcraft_catalog::rules::{GpsArea, GpsCircle};
 use lightcraft_geom::LatLon;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, f64_req, has_selection};
-use crate::locations::{LocationChange, PositionIndex, SavedLocation};
+use crate::locations::{FolderChange, LocationChange, LocationFolder, PositionIndex, SavedLocation, SavedLocations};
 use crate::map::{LocationFilter, TileSource, cache};
 use crate::{EngineError, Result, Session};
 
@@ -265,6 +267,28 @@ fn location_id(cmd: &str, s: &Session, p: &Value) -> Result<u64> {
     Ok(id)
 }
 
+/// A `folder` / `parent` parameter: absent → `None` (no change), null → `Some(None)` (the top
+/// level), a folder id → `Some(Some(id))` (checked by the model).
+fn opt_folder(cmd: &str, p: &Value, key: &str) -> Result<Option<Option<u64>>> {
+    match p.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(v) => v
+            .as_u64()
+            .map(|f| Some(Some(f)))
+            .ok_or_else(|| bad(cmd, format!("`{key}` is a location folder's id (map.locations → folders), or null for the top level"))),
+    }
+}
+
+/// The location folder named by `id`.
+fn folder_id(cmd: &str, s: &Session, p: &Value) -> Result<u64> {
+    let id = p.get("id").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "`id` is a location folder's id (map.locations → folders)"))?;
+    if s.map.locations.folder(id).is_none() {
+        return Err(bad(cmd, format!("no location folder {id}")));
+    }
+    Ok(id)
+}
+
 /// Every library photo's position (not the deleted ones), for counting.
 fn library_index(s: &Session) -> PositionIndex {
     PositionIndex::new(s.catalog.photos().filter(|p| !p.deleted).map(|p| (p.id.0, p.meta.gps)))
@@ -284,11 +308,65 @@ fn with_counts(l: &SavedLocation, library: &PositionIndex, view: &PositionIndex)
     v
 }
 
+/// A folder with the photos in all its locations, at any depth, each photo counted once.
+fn folder_with_counts(s: &Session, f: &LocationFolder, library: &PositionIndex, view: &PositionIndex) -> Value {
+    let circles: Vec<GpsCircle> = s.map.locations.locations_in(f.id).iter().map(|l| l.circle()).collect();
+    let union = |idx: &PositionIndex| circles.iter().flat_map(|c| idx.inside(c)).collect::<std::collections::HashSet<u64>>().len();
+    let mut v = f.to_json();
+    v["photos"] = json!(union(library));
+    v["inView"] = json!(union(view));
+    v
+}
+
+/// Every folder's photos in all its locations at any depth, each photo counted once. Each circle is
+/// tested once: a folder's photos are its own locations' plus its subfolders', merged deepest first.
+fn folder_counts(s: &Session, idx: &PositionIndex) -> HashMap<u64, usize> {
+    let saved = &s.map.locations;
+    let mut kids: HashMap<u64, Vec<u64>> = HashMap::new();
+    for f in saved.folders() {
+        if let Some(p) = f.parent {
+            kids.entry(p).or_default().push(f.id);
+        }
+    }
+    let mut counts = HashMap::new();
+    for root in saved.folders().iter().filter(|f| f.parent.is_none()) {
+        folder_set(root.id, saved, idx, &kids, &mut counts);
+    }
+    counts
+}
+
+/// The photos of folder `id` in its own locations and its subfolders', each once. A subfolder's set
+/// is merged into its parent's and released, so only the folders on the way down are held at once.
+fn folder_set(id: u64, saved: &SavedLocations, idx: &PositionIndex, kids: &HashMap<u64, Vec<u64>>, counts: &mut HashMap<u64, usize>) -> HashSet<u64> {
+    let mut set: HashSet<u64> = HashSet::new();
+    for l in saved.list().iter().filter(|l| l.folder == Some(id)) {
+        set.extend(idx.inside(&l.circle()));
+    }
+    for &kid in kids.get(&id).into_iter().flatten() {
+        set.extend(folder_set(kid, saved, idx, kids, counts));
+    }
+    counts.insert(id, set.len());
+    set
+}
+
 fn locations(s: &mut Session, _: &Value) -> Result<Value> {
     let t0 = web_time::Instant::now();
     let (library, view) = (library_index(s), view_index(s));
     let list: Vec<Value> = s.map.locations.list().iter().map(|l| with_counts(l, &library, &view)).collect();
-    Ok(json!({"locations": list, "count": list.len(), "countMs": t0.elapsed().as_secs_f64() * 1000.0}))
+    let (photos, in_view) = (folder_counts(s, &library), folder_counts(s, &view));
+    let folders: Vec<Value> = s
+        .map
+        .locations
+        .folders()
+        .iter()
+        .map(|f| {
+            let mut v = f.to_json();
+            v["photos"] = json!(photos.get(&f.id).copied().unwrap_or(0));
+            v["inView"] = json!(in_view.get(&f.id).copied().unwrap_or(0));
+            v
+        })
+        .collect();
+    Ok(json!({"locations": list, "count": list.len(), "folders": folders, "countMs": t0.elapsed().as_secs_f64() * 1000.0}))
 }
 
 /// Where a new location goes when made from photos: the middle of their positions, and a radius
@@ -338,7 +416,8 @@ fn location_add(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => return Err(bad(C, "give `lat` and `lon` (degrees), or `fromSelection: true`")),
     };
-    let l = s.map.locations.add(&name, lat, lon, radius, private).map_err(|e| bad(C, e))?;
+    let folder = opt_folder(C, p, "folder")?.flatten();
+    let l = s.map.locations.add(&name, lat, lon, radius, private, folder).map_err(|e| bad(C, e))?;
     if let Err(e) = s.save_locations() {
         // it stays for this session; say why it wasn't saved
         log::error!("{C}: {e}");
@@ -366,6 +445,7 @@ fn location_update(s: &mut Session, p: &Value) -> Result<Value> {
         lon: opt_num(C, p, "lon")?,
         radius: opt_num(C, p, "radius")?,
         private: opt_bool(C, p, "private")?,
+        folder: opt_folder(C, p, "folder")?,
     };
     let l = s.map.locations.update(id, &change).map_err(|e| bad(C, e))?;
     let saved = s.save_locations();
@@ -406,6 +486,78 @@ fn location_photos(s: &mut Session, p: &Value) -> Result<Value> {
             .collect()
     } else {
         let mut v = library_index(s).inside(&circle);
+        v.sort_unstable();
+        v
+    };
+    Ok(json!({"id": id, "ids": ids, "count": ids.len()}))
+}
+
+/// A folder's answer after a change: it with its counts, and `notSaved` when the file wasn't written.
+fn folder_saved(s: &mut Session, f: &LocationFolder) -> Value {
+    let saved = s.save_locations();
+    let (library, view) = (library_index(s), view_index(s));
+    let mut v = folder_with_counts(s, f, &library, &view);
+    if let Err(e) = saved {
+        log::error!("location folders: {e}");
+        v["notSaved"] = json!(e.to_string());
+    }
+    v
+}
+
+fn folder_add(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "map.folder.add";
+    s.locations_writable().map_err(|e| bad(C, e.to_string()))?;
+    let name = p.get("name").and_then(Value::as_str).ok_or_else(|| bad(C, "`name` is the folder's name (text)"))?;
+    let parent = opt_folder(C, p, "parent")?.flatten();
+    let f = s.map.locations.add_folder(name, parent).map_err(|e| bad(C, e))?;
+    Ok(folder_saved(s, &f))
+}
+
+fn folder_update(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "map.folder.update";
+    s.locations_writable().map_err(|e| bad(C, e.to_string()))?;
+    let id = folder_id(C, s, p)?;
+    let name = match p.get("name") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(n)) => Some(n.clone()),
+        Some(_) => return Err(bad(C, "`name` is text")),
+    };
+    let change = FolderChange { name, parent: opt_folder(C, p, "parent")?, open: opt_bool(C, p, "open")? };
+    let f = s.map.locations.update_folder(id, &change).map_err(|e| bad(C, e))?;
+    Ok(folder_saved(s, &f))
+}
+
+fn folder_remove(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "map.folder.remove";
+    s.locations_writable().map_err(|e| bad(C, e.to_string()))?;
+    let id = folder_id(C, s, p)?;
+    let gone = s.map.locations.remove_folder(id).ok_or_else(|| bad(C, format!("no location folder {id}")))?;
+    let mut v = json!({"removed": gone.id, "name": gone.name, "movedTo": gone.parent});
+    if let Err(e) = s.save_locations() {
+        v["notSaved"] = json!(e.to_string());
+    }
+    Ok(v)
+}
+
+fn folder_photos(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "map.folder.photos";
+    let id = folder_id(C, s, p)?;
+    let in_view = opt_bool(C, p, "inView")?.unwrap_or(false);
+    let circles: Vec<GpsCircle> = s.map.locations.locations_in(id).iter().map(|l| l.circle()).collect();
+    let ids: Vec<u64> = if in_view {
+        // in the order of the view
+        let (_, view) = s.visible_base_shared();
+        view.iter()
+            .filter(|i| {
+                s.catalog.photo(**i).is_some_and(|ph| {
+                    lightcraft_catalog::rules::valid_gps(ph.meta.gps).is_some_and(|(a, b)| circles.iter().any(|c| c.contains(a, b)))
+                })
+            })
+            .map(|i| i.0)
+            .collect()
+    } else {
+        let index = library_index(s);
+        let mut v: Vec<u64> = circles.iter().flat_map(|c| index.inside(c)).collect::<std::collections::HashSet<u64>>().into_iter().collect();
         v.sort_unstable();
         v
     };
@@ -453,14 +605,14 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             crate::tracklog::track_log
         ),
-        cmd!(query "map.locations", "Saved Locations", [], None, "{} → the library's saved locations: {locations: [{id, name, lat, lon, radius (metres), private, photos (in the library inside it), inView (of the photos in view)}], count, countMs}", always, locations),
+        cmd!(query "map.locations", "Saved Locations", [], None, "{} → the library's saved locations and their folders: {locations: [{id, name, lat, lon, radius (metres), private, folder (null: the top level), photos (in the library inside it), inView (of the photos in view)}], count, folders: [{id, name, parent (null: the top level), open, photos, inView (of every location inside it, at any depth, each photo once)}], countMs}", always, locations),
         cmd!(query "map.savedLocations.list", "List Saved Locations", [], None, "{} → the older name of map.locations (same answer)", always, locations),
         cmd!(
             "map.location.add",
             "New Saved Location",
             [],
             None,
-            "{name, lat, lon, radius?: metres 1–1000000 (default 1000), private?: bool} or {name, fromSelection: true, ids?, radius?, private?} (centred on the selected (or named) photos' positions, a radius that holds them) — save a location (saved at once in locations.json; not an undo step) → the location with its counts",
+            "{name, lat, lon, radius?: metres 1–1000000 (default 1000), private?: bool, folder?: folder id} or {name, fromSelection: true, ids?, radius?, private?, folder?} (centred on the selected (or named) photos' positions, a radius that holds them) — save a location (saved at once in locations.json; not an undo step) → the location with its counts",
             always,
             location_add
         ),
@@ -478,7 +630,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Saved Location",
             [],
             None,
-            "{id, name?, lat?, lon?, radius?, private?} — change a saved location (checked as a whole: nothing changes when any part is refused; not an undo step) → the location with its counts",
+            "{id, name?, lat?, lon?, radius?, private?, folder?: folder id, or null for the top level} — change a saved location (checked as a whole: nothing changes when any part is refused; not an undo step) → the location with its counts",
             always,
             location_update
         ),
@@ -493,6 +645,34 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("map.savedLocations.delete", "Remove Saved Location", [], None, "{id} — the older name of map.location.remove", always, location_remove),
         cmd!(query "map.location.photos", "Photos in Saved Location", [], None, "{id, inView?: bool} → {id, ids, count}: the library's photos inside the location (inView: only the photos in view, in their order)", always, location_photos),
+        cmd!(
+            "map.folder.add",
+            "New Location Folder",
+            [],
+            None,
+            "{name, parent?: folder id} — a folder for saved locations (open; saved at once in locations.json; not an undo step; at most 16 levels deep) → the folder with its counts",
+            always,
+            folder_add
+        ),
+        cmd!(
+            "map.folder.update",
+            "Edit Location Folder",
+            [],
+            None,
+            "{id, name?, parent?: folder id, or null for the top level, open?: bool} — rename, move (never into itself or a folder it holds) or open / close a location folder (checked as a whole; not an undo step) → the folder with its counts",
+            always,
+            folder_update
+        ),
+        cmd!(
+            "map.folder.remove",
+            "Delete Location Folder",
+            [],
+            None,
+            "{id} — delete a location folder; what it holds (locations and folders) moves up to its parent, nothing else is deleted (not an undo step) → {removed, name, movedTo}",
+            always,
+            folder_remove
+        ),
+        cmd!(query "map.folder.photos", "Photos in Location Folder", [], None, "{id, inView?: bool} → {id, ids, count}: the library's photos inside any location in the folder, at any depth (inView: only the photos in view, in their order)", always, folder_photos),
         cmd!(query "map.filterPhotos", "Filter Photos for Map", [], None, "{bounds?: {minLat, maxLat, minLon, maxLon}, mode?: \"visible\"|\"tagged\"|\"untagged\"|\"none\"} → {photos: [{id, lat, lon, selected}]} — filters photos for map view; `bounds` is the area of mode \"visible\" (the other modes don't use it); minLon greater than maxLon is an area across the 180° meridian, as the Map view's Visible On Map filter reads it; a position out of range counts as untagged", always, |s, p| {
             const C: &str = "map.filterPhotos";
             let mode = match p.get("mode") {

@@ -606,6 +606,9 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         | "map.locationFilter"
         | "map.showPins"
         | "map.showLocations"
+        | "map.showAlbums"
+        | "map.hoverCard"
+        | "map.toolbar"
         | "map.settings"
         | "map.location.show"
         | "map.location.select"
@@ -619,7 +622,14 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         | "map.fit"
         | "map.setView"
         | "map.zoomIn"
-        | "map.zoomOut" => crate::panels::map::command(app, id, p).unwrap_or_else(|| Err(format!("unknown map command {id}"))),
+        | "map.zoomOut"
+        | "map.find"
+        | "map.style1"
+        | "map.style2"
+        | "map.style3"
+        | "map.style4"
+        | "map.style5"
+        | "map.style6" => crate::panels::map::command(app, id, p).unwrap_or_else(|| Err(format!("unknown map command {id}"))),
         "map.navigator" => {
             app.ui.map.navigator_open = !app.ui.map.navigator_open;
             Ok(json!({"open": app.ui.map.navigator_open}))
@@ -654,6 +664,36 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             }
             Ok(json!({"view": "map"}))
         }
+        // {id?} (default: the active photo): its position, kept for Paste Coordinates and copied as "lat, lon"
+        "map.copyCoordinates" => {
+            let photo = match p.get("id") {
+                None | Some(Value::Null) => app.session.selection.active,
+                Some(v) => match v.as_u64() {
+                    Some(id) => Some(lightcraft_catalog::PhotoId(id)),
+                    None => return Some(Err(format!("map.copyCoordinates: `id` is a photo id, not {v}"))),
+                },
+            };
+            let pos = photo.and_then(|id| app.session.catalog.photo(id)).and_then(|ph| lightcraft_catalog::rules::valid_gps(ph.meta.gps));
+            match pos {
+                Some((lat, lon)) => {
+                    app.ui.map.copied_gps = Some((lat, lon));
+                    ctx.copy_text(format!("{lat:.6}, {lon:.6}"));
+                    Ok(json!({"lat": lat, "lon": lon}))
+                }
+                None => Err("map.copyCoordinates: the photo has no GPS position".into()),
+            }
+        }
+        // {ids?} (default: the selection): the copied position, one undo step (photo.setGps)
+        "map.pasteCoordinates" => match app.ui.map.copied_gps {
+            Some((lat, lon)) => {
+                let mut q = json!({"lat": lat, "lon": lon});
+                if let Some(ids) = p.get("ids") {
+                    q["ids"] = ids.clone();
+                }
+                app.run("photo.setGps", q)
+            }
+            None => Err("map.pasteCoordinates: copy a photo's coordinates first (Copy Coordinates)".into()),
+        },
         "view.person" => {
             // {name}: one person's page in the People view: their faces, and the faces that look like them
             let Some(name) = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) else {
@@ -1539,16 +1579,26 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 folder: true,
                 parent: parent_param(p),
                 include_selected: false,
+                ids: None,
             });
             Ok(Value::Null)
         }
         "dialog.newAlbum" => {
-            // {name?, parent?, includeSelected? (true)}
+            // {name?, parent?, includeSelected? (true), ids? (instead of the selection)}
+            let ids = match p.get("ids") {
+                None | Some(Value::Null) => None,
+                Some(Value::Array(a)) => match a.iter().map(Value::as_u64).collect::<Option<Vec<u64>>>() {
+                    Some(ids) => Some(ids),
+                    None => return Some(Err("`ids` must be photo ids (whole numbers)".into())),
+                },
+                Some(_) => return Some(Err("`ids` must be a list of photo ids".into())),
+            };
             app.ui.dialog = Some(Dialog::NewAlbum {
                 name: p.get("name").and_then(Value::as_str).unwrap_or("").into(),
                 folder: false,
                 parent: parent_param(p),
                 include_selected: p.get("includeSelected").and_then(Value::as_bool).unwrap_or(true),
+                ids,
             });
             Ok(Value::Null)
         }

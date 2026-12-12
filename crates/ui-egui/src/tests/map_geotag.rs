@@ -221,13 +221,78 @@ fn remove_gps_from_a_pins_menu_and_the_photo_menu_in_one_undo_step() {
     h.app.run("library.select", json!({"ids": [ids[3], ids[4]]})).unwrap();
     h.app.run("photo.removeGps", json!({})).unwrap();
     assert_eq!((gps(&h, ids[3]), gps(&h, ids[4])), (None, None));
-    // a right-click on the empty map opens no menu
+    // a right-click on the empty map opens the map's menu, which removes nothing
     frames(&mut h, 30);
     let empty = canvas(&state(&mut h)).center() + egui::vec2(-300.0, 200.0);
     button(&mut h, empty, egui::PointerButton::Secondary, true);
     button(&mut h, empty, egui::PointerButton::Secondary, false);
     frames(&mut h, 3);
+    assert!(widget(&h, "map:pinMenu:addGps").is_some(), "the empty map's menu");
     assert!(widget(&h, "map:pinMenu:removeGps").is_none());
+}
+
+/// Right-click and pick `item` (a `map:pinMenu:<item>` entry) at `at`.
+fn menu_pick(h: &mut Headless, at: Pos2, item: &str) {
+    button(h, at, egui::PointerButton::Secondary, true);
+    button(h, at, egui::PointerButton::Secondary, false);
+    frames(h, 3);
+    let entry = widget(h, &format!("map:pinMenu:{item}")).unwrap_or_else(|| panic!("the menu offers {item}")).center();
+    press(h, entry, true);
+    press(h, entry, false);
+    frames(h, 3);
+}
+
+/// The map's right-click menu: on the empty map, Add GPS Coordinates to Selected Photos puts the
+/// selection at the point clicked (one undo step); a pin's Copy Coordinates takes its photo's
+/// position (and copies it as text), which Paste Coordinates gives the selection; a pin's Create
+/// Collection… selects its photos and opens Create Album with them.
+#[test]
+fn the_maps_menu_adds_copies_and_pastes_coordinates_and_makes_an_album() {
+    let (mut h, ids) = demo();
+    view(&mut h, 48.8584, 2.2945, 16.0);
+    let untagged: Vec<u64> = ids_all(&mut h).into_iter().filter(|id| gps(&h, *id).is_none()).take(2).collect();
+    h.app.run("library.select", json!({"ids": untagged})).unwrap();
+    frames(&mut h, 3);
+    let s = state(&mut h);
+    let at = canvas(&s).center() + egui::vec2(120.0, 80.0);
+    let want = place_at(&s, at);
+    menu_pick(&mut h, at, "addGps");
+    assert!(untagged.iter().all(|id| gps(&h, *id).is_some_and(|g| close(g, want))), "both at the point clicked");
+    assert_eq!(h.app.session.undo.last().map(|u| u.label.clone()).as_deref(), Some("Set GPS Coordinates"));
+    // Copy Coordinates from the Eiffel Tower's pin, Paste Coordinates on the selection
+    let eiffel = xy(&pin_of(&state(&mut h), ids[0]));
+    menu_pick(&mut h, eiffel, "copyCoordinates");
+    assert_eq!(h.app.ui.map.copied_gps, Some(PLACES[0]));
+    // parsed back, so the format's digits aren't pinned
+    let coords: Vec<f64> = h.view.clipboard.split(", ").filter_map(|v| v.parse().ok()).collect();
+    assert!(coords.len() == 2 && close((coords[0], coords[1]), LatLon::new(PLACES[0].0, PLACES[0].1).unwrap()), "{}", h.view.clipboard);
+    // (on an empty spot: the photos placed above have a pin at `at` now)
+    let elsewhere = canvas(&state(&mut h)).center() + egui::vec2(-150.0, -120.0);
+    menu_pick(&mut h, elsewhere, "pasteCoordinates");
+    assert!(untagged.iter().all(|id| gps(&h, *id) == Some(PLACES[0])), "pasted");
+    let unplaced = ids_all(&mut h).into_iter().find(|id| gps(&h, *id).is_none());
+    assert!(h.app.run("map.copyCoordinates", json!({"id": unplaced})).is_err(), "a photo without GPS");
+    assert!(h.app.run("map.copyCoordinates", json!({"id": "1"})).is_err(), "an id that isn't one, though the active photo has GPS");
+    // Create Collection…: Create Album opens with the pin's photos, and the selection stays as it was
+    let eiffel = xy(&pin_of(&state(&mut h), ids[0]));
+    let pin_ids = ids_of(&pin_of(&state(&mut h), ids[0]));
+    let before: Vec<u64> = h.app.session.selection.ids.iter().map(|p| p.0).collect();
+    menu_pick(&mut h, eiffel, "createCollection");
+    let mut sel: Vec<u64> = h.app.session.selection.ids.iter().map(|p| p.0).collect();
+    sel.sort_unstable();
+    let mut before_sorted = before.clone();
+    before_sorted.sort_unstable();
+    assert_eq!(sel, before_sorted, "cancelling must not lose the selection");
+    let Some(crate::state::Dialog::NewAlbum { folder: false, ids: album_ids, .. }) = &h.app.ui.dialog else { panic!("Create Album open") };
+    let mut album_ids = album_ids.clone().expect("a pin's photos");
+    album_ids.sort_unstable();
+    assert_eq!(album_ids, pin_ids);
+    // cancelling: the selection is what it was
+    h.app.ui.dialog = None;
+    frames(&mut h, 2);
+    let mut after: Vec<u64> = h.app.session.selection.ids.iter().map(|p| p.0).collect();
+    after.sort_unstable();
+    assert_eq!(after, before_sorted);
 }
 
 /// Clusters are world-anchored: panning moves them without regrouping; zooming in splits them.
@@ -463,4 +528,200 @@ fn pins_work_by_keyboard() {
         }
     }
     panic!("no arrow key moved the focus off the first pin");
+}
+
+/// Hovering a photo in the filmstrip highlights its pin on the map (`map.state` → `stripHover`);
+/// moving off the filmstrip ends it.
+#[test]
+fn hovering_a_filmstrip_photo_highlights_its_pin() {
+    let (mut h, ids) = demo();
+    view(&mut h, 40.7484, -73.9857, 10.0);
+    let cell = widget(&h, &format!("film:{}", ids[5])).expect("New York's photo in the filmstrip").center();
+    h.app.synthetic.push(egui::Event::PointerMoved(cell));
+    frames(&mut h, 3);
+    let s = state(&mut h);
+    let pin = xy(&pin_of(&s, ids[5]));
+    assert_eq!(s["stripHover"]["id"], ids[5], "{s}");
+    assert!((egui::pos2(s["stripHover"]["x"].as_f64().unwrap() as f32, s["stripHover"]["y"].as_f64().unwrap() as f32) - pin).length() < 1.0);
+    h.app.synthetic.push(egui::Event::PointerMoved(canvas(&s).center()));
+    frames(&mut h, 3);
+    assert!(state(&mut h)["stripHover"].is_null());
+}
+
+/// Where the map in state `s` draws position `p` (screen points).
+fn screen_at(s: &Value, p: LatLon) -> Pos2 {
+    let c = canvas(s);
+    let f = |k: &str| s[k].as_f64().unwrap();
+    let vp = Viewport::new(LatLon { lat: f("lat"), lon: f("lon") }, f("zoom"), f64::from(c.width()), f64::from(c.height()));
+    let q = vp.to_screen(p);
+    egui::pos2(c.min.x + q.x as f32, c.min.y + q.y as f32)
+}
+
+/// Alt-drag draws a box: let go, the map zooms in to it, and the whole box shows between the
+/// location filter bar and the toolbar; without Alt the same drag pans.
+#[test]
+fn an_alt_drag_box_zooms_the_map_to_it() {
+    let (mut h, _) = demo();
+    view(&mut h, 50.0, 1.0, 5.0);
+    let s = state(&mut h);
+    let c = canvas(&s);
+    // a tall box, so the height limits the zoom
+    let (a, b) = (c.center() + egui::vec2(-40.0, -150.0), c.center() + egui::vec2(60.0, 150.0));
+    let (pa, pb) = (place_at(&s, a), place_at(&s, b));
+    h.app.synthetic.push(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    drag(&mut h, a, b);
+    h.app.synthetic.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    frames(&mut h, 2);
+    let after = state(&mut h);
+    let zoom = after["zoom"].as_f64().unwrap();
+    assert!(zoom > 5.5, "zoomed in: {zoom}");
+    let below = widget(&h, "map:filterBar").map_or(c.top(), |r| r.bottom());
+    let above = widget(&h, "map:fit").expect("the toolbar's Fit button").top();
+    for corner in [screen_at(&after, pa), screen_at(&after, pb)] {
+        assert!(corner.y >= below - 1.0 && corner.y <= above + 1.0 && c.x_range().contains(corner.x), "{corner:?} shows ({below}..{above})");
+    }
+    // a plain drag pans: the zoom stays
+    drag(&mut h, c.center(), c.center() + egui::vec2(50.0, 0.0));
+    assert!((state(&mut h)["zoom"].as_f64().unwrap() - zoom).abs() < 1e-9);
+}
+
+/// Given a cluster of three photos, When its hover card's next button is clicked twice and previous
+/// once, Then the card shows the third, then the second photo ("n of 3"); the card stays while the
+/// pointer is on it, closes when it leaves, and the clicks select nothing.
+#[test]
+fn a_clusters_hover_card_steps_through_its_photos() {
+    let (mut h, ids) = demo();
+    h.app.run("photo.setGps", json!({"ids": &ids[..3], "lat": 46.2, "lon": 6.15})).unwrap();
+    view(&mut h, 46.2, 6.15, 8.0);
+    let selected = h.app.session.selection.ids.clone();
+    let pin = xy(&pin_of(&state(&mut h), ids[0]));
+    h.app.synthetic.push(egui::Event::PointerMoved(pin));
+    frames(&mut h, 3);
+    let s = state(&mut h);
+    assert_eq!(s["hoverCard"]["index"], 0, "{}", s["hoverCard"]);
+    let card: Vec<u64> = s["hoverCard"]["ids"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+    assert_eq!(card.len(), 3);
+    let press = |h: &mut Headless, id: &str| {
+        let at = widget(h, id).unwrap_or_else(|| panic!("{id} drawn")).center();
+        h.app.synthetic.push(egui::Event::PointerMoved(at));
+        h.step();
+        for pressed in [true, false] {
+            h.app.synthetic.push(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.step();
+        }
+        frames(h, 2);
+    };
+    press(&mut h, "icon:map:hoverThumb:next");
+    press(&mut h, "icon:map:hoverThumb:next");
+    let s = state(&mut h);
+    assert_eq!((s["hoverCard"]["index"].as_u64(), s["hoverPhoto"].as_u64()), (Some(2), Some(card[2])), "the third: {s}");
+    press(&mut h, "icon:map:hoverThumb:prev");
+    assert_eq!(state(&mut h)["hoverPhoto"].as_u64(), Some(card[1]));
+    assert_eq!(h.app.session.selection.ids, selected, "the card's buttons select nothing");
+    // its pins hidden (H): the card closes though the pointer is still on it
+    h.app.run("map.showPins", json!({"on": false})).unwrap();
+    frames(&mut h, 3);
+    assert!(state(&mut h)["hoverCard"].is_null(), "no pin, no card");
+    h.app.run("map.showPins", json!({"on": true})).unwrap();
+    // the pointer leaves: the card closes
+    let away = canvas(&state(&mut h)).left_bottom() + egui::vec2(40.0, -80.0);
+    h.app.synthetic.push(egui::Event::PointerMoved(away));
+    frames(&mut h, 3);
+    assert!(state(&mut h)["hoverCard"].is_null());
+    // without the pointer (automation): map.hoverCard opens it on a photo's pin, steps, closes
+    let s = h.app.run("map.hoverCard", json!({"photo": card[1]})).unwrap();
+    assert_eq!(s["hoverCard"]["index"], 1);
+    frames(&mut h, 3);
+    assert_eq!(state(&mut h)["hoverPhoto"].as_u64(), Some(card[1]), "drawn and kept open with the pointer away");
+    h.app.run("map.hoverCard", json!({"step": -2})).unwrap();
+    frames(&mut h, 2);
+    assert_eq!(state(&mut h)["hoverPhoto"].as_u64(), Some(card[2]), "steps wrap around");
+    assert!(state(&mut h)["hoverCard"]["index"] == 2);
+    // any whole step wraps (no overflow): i64::MAX ≡ 1 (mod 3)
+    let s = h.app.run("map.hoverCard", json!({"step": i64::MAX})).unwrap();
+    assert_eq!(s["hoverCard"]["index"], 0);
+    h.app.run("map.hoverCard", json!({"close": true})).unwrap();
+    frames(&mut h, 2);
+    assert!(state(&mut h)["hoverCard"].is_null());
+    assert!(h.app.run("map.hoverCard", json!({"step": 1})).is_err(), "nothing to step");
+    assert!(h.app.run("map.hoverCard", json!({"photo": 987_654_321})).is_err(), "no such pin");
+}
+
+/// A focused group shows its hover card, and Shift+← / Shift+→ step through its photos (wrapping)
+/// while the focus stays on the group.
+#[test]
+fn a_focused_group_steps_its_card_by_keyboard() {
+    let (mut h, _) = demo();
+    view(&mut h, 45.0, -36.0, 3.0);
+    let s = state(&mut h);
+    let group = pins(&s).into_iter().find(|p| p["count"].as_u64() > Some(1)).expect("a group of photos");
+    let focus = crate::panels::map::pin_focus_id(group["ids"][0].as_u64().unwrap());
+    h.view.ctx.memory_mut(|m| m.request_focus(focus));
+    frames(&mut h, 3);
+    let index = |h: &mut Headless| state(h)["hoverCard"]["index"].as_u64();
+    assert_eq!(index(&mut h), Some(0), "the focused group's card");
+    let step = |h: &mut Headless, k: &str| {
+        let r = h.request("ui.key", json!({"key": k, "shift": true}), std::time::Duration::from_secs(20));
+        assert_eq!(r["ok"], true, "{k}: {r}");
+        frames(h, 3);
+    };
+    step(&mut h, "ArrowRight");
+    assert_eq!(index(&mut h), Some(1), "Shift+→ steps on");
+    step(&mut h, "ArrowLeft");
+    step(&mut h, "ArrowLeft");
+    assert_eq!(index(&mut h), group["count"].as_u64().map(|n| n - 1), "Shift+← wraps to the last photo");
+    assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(focus), "the focus stays on the group");
+    // selected (Return), the group keeps its card and still steps
+    let r = h.request("ui.key", json!({"key": "Enter"}), std::time::Duration::from_secs(20));
+    assert_eq!(r["ok"], true, "{r}");
+    frames(&mut h, 3);
+    let before = index(&mut h);
+    step(&mut h, "ArrowRight");
+    assert!(before.is_some() && index(&mut h) != before, "Shift+→ steps after Return: {before:?}");
+}
+
+/// Given a single photo's pin being moved, When Hide Pins takes effect before it is let go, Then the
+/// move is dropped: the photo keeps its position and no undo step is added.
+#[test]
+fn hiding_pins_while_a_pin_is_moved_drops_the_move() {
+    let (mut h, ids) = demo();
+    view(&mut h, 48.857, 2.32, 14.0);
+    let from = xy(&pin_of(&state(&mut h), ids[0]));
+    let to = from + egui::vec2(90.0, 50.0);
+    let steps = h.app.session.undo.len();
+    press(&mut h, from, true);
+    glide(&mut h, from, to);
+    assert_eq!(state(&mut h)["movingPin"]["id"], ids[0], "the pin is being moved");
+    h.app.run("map.showPins", json!({"on": false})).unwrap();
+    frames(&mut h, 1);
+    press(&mut h, to, false);
+    frames(&mut h, 2);
+    assert_eq!(gps(&h, ids[0]), Some(PLACES[0]), "the hidden pin's photo kept its position");
+    assert_eq!(h.app.session.undo.len(), steps, "no undo step");
+}
+
+/// Lock Markers: Add GPS Coordinates to Selected Photos places only the selected photos that have
+/// no position yet; a photo already on the map keeps its place, and the menu says how many it left.
+#[test]
+fn lock_markers_leaves_placed_photos_alone_when_adding_gps() {
+    let (mut h, _) = demo();
+    view(&mut h, 48.8584, 2.2945, 16.0);
+    let all = ids_all(&mut h);
+    let placed = *all.iter().find(|id| gps(&h, **id).is_some()).expect("a placed photo");
+    let untagged = *all.iter().find(|id| gps(&h, **id).is_none()).expect("an untagged photo");
+    let before = gps(&h, placed);
+    h.app.run("library.select", json!({"ids": [placed, untagged]})).unwrap();
+    h.app.ui.map.locked = true;
+    frames(&mut h, 3);
+    let s = state(&mut h);
+    let at = canvas(&s).center() + egui::vec2(120.0, 80.0);
+    let want = place_at(&s, at);
+    menu_pick(&mut h, at, "addGps");
+    assert_eq!(gps(&h, placed), before, "the placed photo keeps its position");
+    assert!(gps(&h, untagged).is_some_and(|g| close(g, want)), "the untagged photo is placed");
 }
