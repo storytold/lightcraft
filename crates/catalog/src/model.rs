@@ -320,7 +320,7 @@ fn maker_word(w: &str) -> String {
 pub struct Version {
     pub name: String,
     pub created: String,
-    #[serde(deserialize_with = "crate::shared::deserialize")]
+    #[serde(deserialize_with = "crate::stored::read_settings")]
     pub settings: Arc<DevelopSettings>,
     #[serde(default)]
     pub auto: bool,
@@ -329,7 +329,7 @@ pub struct Version {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HistoryStep {
     pub label: String,
-    #[serde(deserialize_with = "crate::shared::deserialize")]
+    #[serde(deserialize_with = "crate::stored::read_settings")]
     pub settings: Arc<DevelopSettings>,
 }
 
@@ -357,7 +357,7 @@ pub struct Photo {
     pub flag: Flag,
     #[serde(default)]
     pub label: Option<ColorLabel>,
-    #[serde(deserialize_with = "crate::shared::deserialize_current")]
+    #[serde(deserialize_with = "crate::stored::read_current_settings")]
     pub develop: Arc<DevelopSettings>,
     #[serde(default)]
     pub edited: Option<String>,
@@ -411,7 +411,7 @@ pub struct Photo {
     /// The settings import gave the photo when a user default (a raw/JPEG default preset, see
     /// the engine's import defaults) changed them from [`Photo::camera_defaults`]. They count as
     /// unedited, and Reset returns to them.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::shared::deserialize_optional")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::stored::read_optional_settings")]
     pub import_look: Option<Arc<DevelopSettings>>,
     /// Assisted culling scores (`None` until analysed).
     #[serde(default, skip_serializing_if = "Option::is_none")]

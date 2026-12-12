@@ -247,7 +247,7 @@ pub fn settings(settings: Arc<DevelopSettings>) -> Arc<DevelopSettings> {
 }
 
 /// [`settings`] for a photo's own settings (`current`): what its history is compared with first.
-fn share(settings: Arc<DevelopSettings>, current: bool) -> Arc<DevelopSettings> {
+pub(crate) fn share(settings: Arc<DevelopSettings>, current: bool) -> Arc<DevelopSettings> {
     // (looked for at most once, and only when an equal value turned up or this one is kept)
     let exact = OnceCell::new();
     let exact = || *exact.get_or_init(|| !has_negative_zero(settings.as_ref()));
