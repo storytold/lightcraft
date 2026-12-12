@@ -60,5 +60,17 @@ unsupported = {name.lower() for name in declared} & {
     "com.adobe.photoshop-large-image",
 }
 assert not unsupported, f"Info.plist declares types LightCraft cannot open: {sorted(unsupported)}"
+
+# `CFBundleDocumentTypes` is what Finder's Open With reads. The DNG claim of issue #3595 is narrow
+# on purpose — the system-declared `com.adobe.raw-image`, as a Viewer with Alternate rank, so an
+# owner app that arrives keeps priority — and this keeps the claim that way.
+document_types = plist.get("CFBundleDocumentTypes", [])
+for entry in document_types:
+    name = entry.get("CFBundleTypeName", "")
+    assert entry.get("CFBundleTypeRole") == "Viewer", f"Info.plist document type {name!r} is not a Viewer"
+    assert entry.get("LSHandlerRank") == "Alternate", f"Info.plist document type {name!r} is not Alternate rank"
+claimed = {claimed for entry in document_types for claimed in entry.get("LSItemContentTypes", [])}
+assert claimed == {"com.adobe.raw-image"}, \
+    f"Info.plist claims document types beyond the DNG claim of issue #3595: {sorted(claimed)}"
 print("LightCraft macOS bundle types ok")
 PYEOF
