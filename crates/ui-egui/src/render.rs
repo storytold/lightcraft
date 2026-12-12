@@ -62,6 +62,8 @@ pub enum Slot {
     Import(u32),
     /// The second window's view of the active photo.
     Second,
+    /// A stand-in in the second window's profile when it cannot share the main window's textures.
+    SecondPreview,
     /// A slideshow slide (the one up, the one fading out, the next ones prepared in advance; see
     /// [`crate::panels::slideshow`]): a photo's, or a title screen.
     Slide(lightcraft_engine::slideshow::Item),
@@ -959,7 +961,7 @@ impl Renderer {
         if !Self::renders_for_display(slot) {
             return job;
         }
-        let job = job.with_display(self.display.clone());
+        let job = job.with_display(self.display_for(slot).cloned());
         // a drag's drafts are only drawn: they may stay on the GPU when the window can show them
         if self.screen.is_some() && job.request.quality == lightcraft_pipeline::Quality::Draft { job.on_screen() } else { job }
     }
@@ -989,6 +991,20 @@ impl Renderer {
         prepared
     }
 
+    /// The native second window stays SDR. A profile selected by the user applies there even
+    /// when the system manages the main window. An automatic profile belongs to the main monitor.
+    fn display_for(&self, slot: Slot) -> Option<&Arc<lightcraft_engine::display::Display>> {
+        match slot {
+            Slot::Scopes => None,
+            Slot::Second | Slot::SecondPreview if self.scrgb_window => self.selected_display().filter(|d| d.path != crate::SCREEN_PROFILE),
+            _ => self.display(),
+        }
+    }
+
+    pub(crate) fn second_needs_own_preview(&self) -> bool {
+        self.display_for(Slot::Second).map(|d| d.id()) != self.display_id()
+    }
+
     /// The display profile in use (id).
     pub fn display_id(&self) -> Option<u64> {
         self.display.as_ref().map(|d| d.id())
@@ -1006,10 +1022,16 @@ impl Renderer {
 
     /// Show previews through `display` from now on (`app.displayProfile`): when it changes, every
     /// texture is made again for the new one.
-    /// On an HDR (scRGB) window the profile is kept but not used ([`Self::set_scrgb_window`]).
+    /// An HDR main window bypasses this profile ([`Self::set_scrgb_window`]).
     pub fn set_display(&mut self, display: Option<Arc<lightcraft_engine::display::Display>>) {
+        let previous = self.display_for(Slot::Second).map(|d| d.id());
         self.wanted_display = display;
         self.apply_display();
+        // In HDR the main profile stays unset, so apply_display did not invalidate these slots.
+        if self.scrgb_window && previous != self.display_for(Slot::Second).map(|d| d.id()) {
+            self.forget(Slot::Second);
+            self.forget(Slot::SecondPreview);
+        }
     }
 
     /// The window is HDR (scRGB, sRGB primaries the system converts for the panel): textures are
@@ -1121,7 +1143,7 @@ impl Renderer {
         let key = job.key;
         let background = matches!(slot, Slot::Thumb(_) | Slot::ThumbQuick(_) | Slot::Prefetch(_));
         // (the scopes measure sRGB: their render is never converted to the display's values)
-        let display = if slot == Slot::Scopes { None } else { self.display.clone() };
+        let display = self.display_for(slot).cloned();
         self.pool.submit(
             slot,
             key,
@@ -1209,7 +1231,7 @@ impl Renderer {
             Requested { look: job.small.as_ref().map(|j| (geometry_look(&j.settings), j.request.apply_crop)), id: job.request_id, source },
         );
         let key = job.key;
-        let display = self.display.clone();
+        let display = self.display_for(slot).cloned();
         let background = matches!(slot, Slot::QuickAhead(_));
         self.pool.submit(
             slot,
@@ -1885,7 +1907,7 @@ impl Renderer {
     /// Convert `slot`'s result `r` to the display profile in use; whether that changed it. The
     /// scopes' render stays sRGB: they measure the photo's values, not the display's.
     fn convert_for_display(&self, slot: Slot, r: &mut RenderResult) -> bool {
-        let Some(d) = self.display.as_ref().filter(|_| slot != Slot::Scopes) else { return false };
+        let Some(d) = self.display_for(slot) else { return false };
         let before = r.display;
         lightcraft_engine::display::present(r, d);
         r.display != before
@@ -1986,7 +2008,7 @@ impl Renderer {
         for (mut slot, Finished { result: mut r, mut color, look: completed_look, hdr, full_res }, ms) in finished {
             self.completed += 1;
             // made for another display profile than the one in use: obsolete
-            if r.display.is_some_and(|id| Some(id) != self.display_id()) {
+            if r.display.is_some_and(|id| Some(id) != self.display_for(slot).map(|d| d.id())) {
                 self.decided(|| {
                     let source = session.catalog.photo(r.photo).map(|p| &p.source);
                     format!("{}: abandoned, made for another display profile", render_subject(slot, r.photo, source))

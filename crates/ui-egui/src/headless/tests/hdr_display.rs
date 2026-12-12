@@ -131,6 +131,26 @@ fn an_hdr_window_sets_the_monitor_profile_aside() {
     assert_eq!(r["result"], set_aside);
     let query = json!({"command": "app.displayProfile", "params": {}});
     assert_eq!(h.request("engine.execute", query.clone(), t)["result"], set_aside);
+    // The native second window is SDR. Its photo must use the same profile as before the root became HDR.
+    use crate::render::Slot;
+    let id = h.app.session.active().unwrap();
+    let job = h.app.session.loupe_job(id, 320, 240, true).unwrap();
+    let native = h.app.renderer.job_for(Slot::Second, job.clone());
+    assert_eq!(native.display.as_ref().map(|d| d.id()), p3_id);
+    assert_ne!(native.key, h.app.renderer.job_for(Slot::Main, job.clone()).key);
+    h.app.renderer.request(Slot::Second, job, 95);
+    assert!(h.step_until(SETTLE, |h| h.app.renderer.textures.get(&Slot::Second).is_some_and(|tex| tex.key == native.key)));
+    assert!(h.app.renderer.second_needs_own_preview());
+    let preview = h.app.session.quick_view_job(id, 320, true).unwrap();
+    h.app.renderer.request_quick(Slot::SecondPreview, preview, 96);
+    assert!(h.step_until(SETTLE, |h| h.app.renderer.textures.contains_key(&Slot::SecondPreview)));
+    // Changing the profile while the main window stays HDR invalidates both secondary textures.
+    let set = |path: &str| json!({"command": "app.displayProfile", "params": {"path": path}});
+    assert_eq!(h.request("engine.execute", set(""), t)["ok"], true);
+    assert!(!h.app.renderer.second_needs_own_preview());
+    assert!(!h.app.renderer.textures.contains_key(&Slot::Second));
+    assert!(!h.app.renderer.textures.contains_key(&Slot::SecondPreview));
+    assert_eq!(h.request("engine.execute", set(&p3.to_string_lossy()), t)["ok"], true);
     // an SDR window again: the profile is back
     hdr.set(false);
     h.step();
