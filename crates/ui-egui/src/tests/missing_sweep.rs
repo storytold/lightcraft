@@ -72,7 +72,7 @@ fn answer(h: &mut Headless, rx: &Receiver<Value>) -> Value {
         if let Ok(v) = rx.try_recv() {
             return v;
         }
-        assert!(t0.elapsed() < T, "never answered");
+        assert!(t0.elapsed() < crate::headless::test_wait(T), "never answered");
         std::thread::sleep(Duration::from_millis(1));
     }
 }
