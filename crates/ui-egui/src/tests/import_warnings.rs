@@ -1,7 +1,8 @@
 //! The import-finish toast stays usable however many photos warn (#3050): warnings that say the
 //! same thing about different photos are one counted line, the list is capped with "+N more",
 //! a single warning keeps its photo's path, a profile or Upright mode shared by several photos
-//! is named once with its count, and a press on the toast dismisses it.
+//! is named once with its count. A press on the toast dismisses it without reaching what is under
+//! it, and its ✕ does the same from the keyboard.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -28,6 +29,39 @@ const EXPOSURE: &str = "+0.50";
 
 fn toast(h: &Headless) -> String {
     h.app.ui.toast.clone().map(|t| t.0).unwrap_or_default()
+}
+
+/// A toast's life long enough that no test outlasts it.
+const HELD_SECONDS: f64 = 600.0;
+/// Tab presses enough to go round every stop in the window.
+const MAX_TABS: usize = 400;
+
+/// The demo library in Detail view, where the loupe lies under the toast.
+fn detail() -> Headless {
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    let r = h.request("ui.set", json!({"view": "detail"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    h
+}
+
+/// Post a long-lived toast and let it take its place (egui hit-tests the previous pass).
+fn post(h: &mut Headless) {
+    let ctx = h.view.ctx.clone();
+    h.app.toast_for(&ctx, "Saved", HELD_SECONDS);
+    h.step();
+    h.step();
+}
+
+fn key(h: &mut Headless, key: &str) {
+    let r = h.request("ui.key", json!({"key": key}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+}
+
+fn close_has_focus(h: &Headless) -> bool {
+    craft::ui::runtime::focus::focused_rec(&h.view.ctx).is_some_and(|r| r.stop.id == crate::panels::toast_close_id())
 }
 
 /// A folder of distinct PNGs; photo `i` gets its own sidecar with the `crs:` attributes
@@ -205,4 +239,70 @@ fn upright_lines_that_say_the_same_are_one_counted_line() {
     assert!(text.contains("for 2 photos"), "{text}");
     assert!(!text.contains("img0.png") && !text.contains("img1.png"), "the counted line carries no paths: {text}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The press that dismisses the toast goes no further: the loupe under it does not zoom (#3050).
+#[test]
+fn a_press_on_the_toast_does_not_reach_the_photo_under_it() {
+    let mut h = detail();
+    post(&mut h);
+    let widgets = h.request("ui.widgets", json!({}), T);
+    let all = widgets["result"].as_array().expect("widgets");
+    let w = all.iter().find(|w| w["id"] == "toast").expect("the toast is registered");
+    let rect: Vec<f64> = [0usize, 1, 2, 3].map(|i| w["rect"][i].as_f64().expect("rect")).to_vec();
+    // left of the ✕, so it is the toast itself that is pressed
+    let at = json!({"x": rect[0] + rect[2] * 0.25, "y": rect[1] + rect[3] / 2.0});
+    let zoom = h.app.ui.zoom;
+    let r = h.request("ui.click", at.clone(), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(toast(&h), "", "the press dismissed the toast");
+    assert!(h.app.ui.zoom == zoom, "the photo under the toast did not take the click");
+    // the same point reaches the loupe once the toast is gone
+    let r = h.request("ui.click", at, T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(h.app.ui.zoom != zoom, "the point is over the loupe");
+}
+
+/// The ✕ is a named button the keyboard reaches and works (#3050).
+#[test]
+fn the_toast_closes_from_the_keyboard_and_is_named() {
+    let mut h = detail();
+    h.view.ctx.enable_accesskit();
+    post(&mut h);
+    for _ in 0..MAX_TABS {
+        if close_has_focus(&h) {
+            break;
+        }
+        key(&mut h, "tab");
+    }
+    assert!(close_has_focus(&h), "Tab reaches the close button");
+    let id = crate::control::widget_hit(&h.app, "toast:close").expect("registered").id.accesskit_id();
+    let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+    let (_, node) = tree.nodes.iter().find(|(node_id, _)| *node_id == id).expect("the close button's node");
+    assert_eq!(node.role(), egui::accesskit::Role::Button);
+    assert!(node.label().is_some_and(|l| l.starts_with(crate::i18n::tr("Close"))), "{:?}", node.label());
+    key(&mut h, "enter");
+    assert_eq!(toast(&h), "", "Return on the ✕ dismissed the toast");
+}
+
+/// Escape closes the toast only while its ✕ holds the focus; otherwise it keeps its own meaning.
+#[test]
+fn escape_closes_the_toast_only_from_its_button() {
+    let mut h = detail();
+    post(&mut h);
+    key(&mut h, "escape");
+    assert!(!toast(&h).is_empty(), "Escape elsewhere leaves the toast");
+    assert!(h.app.ui.view != ViewMode::Detail, "and still goes back");
+    let r = h.request("ui.set", json!({"view": "detail"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    post(&mut h);
+    craft::ui::runtime::focus::request(&h.view.ctx, craft::ui::runtime::focus::FocusTarget::Id(crate::panels::toast_close_id()));
+    h.step();
+    h.step();
+    assert!(close_has_focus(&h), "the close button takes the focus");
+    key(&mut h, "escape");
+    assert_eq!(toast(&h), "", "Escape on the ✕ dismissed the toast");
+    assert!(h.app.ui.view == ViewMode::Detail, "without also going back");
 }
