@@ -4683,6 +4683,7 @@ fn heic_exif_reaches_the_catalog_and_all_metadata() {
     assert_eq!(m.model.as_deref(), Some("Issue sweep camera"));
     assert_eq!(m.capture_time.map(|d| d.to_iso()).as_deref(), Some("2026-10-12T12:34:56"));
     if !lightcraft_codecs::Format::Heif.can_decode() {
+        lightcraft_testkit::skip!(Feature, "HEIF decoding is off in this build");
         return; // importing needs the decoder; `heic_imports_as_a_normal_photo_or_says_why_not` checks the error
     }
     let src = temp_dir("heic-exif");
@@ -4694,6 +4695,28 @@ fn heic_exif_reaches_the_catalog_and_all_metadata() {
     assert_eq!((p.meta.camera.as_str(), p.captured.as_deref()), ("Synthetic Issue sweep camera", Some("2026-10-12T12:34:56")));
     let all = s.execute("photo.allMetadata", &json!({"id": p.id.0})).unwrap();
     assert!(all["exif"].as_array().unwrap().iter().any(|r| r["name"] == "Model" && r["value"] == "Issue sweep camera"), "{all}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A rating set on the camera comes through a HEIF's import as a JPEG's does (#5075). The file's metadata reaches
+/// the import as one XMP packet (`ProbeInfo::xmp`: the XMP item, or one made from an Exif rating), which the import
+/// used to read only for raws and a fixed list of rendered formats; this HEIF carries its rating as Exif `Rating`.
+#[test]
+fn heic_import_preserves_embedded_rating() {
+    use craft_heif::testdata::{Spec, build};
+    let exif = lightcraft_meta::write_exif(&lightcraft_meta::Metadata { rating: Some(4), ..Default::default() });
+    let bytes = build(&Spec { exif: Some(exif), ..Spec::new(96, 64, &|x, y| [(x * 3 % 200) as u16, (y * 5 % 200) as u16, 90]) });
+    assert_eq!(lightcraft_meta::extract(&bytes).rating, Some(4), "the reader finds it");
+    if !lightcraft_codecs::Format::Heif.can_decode() {
+        lightcraft_testkit::skip!(Feature, "HEIF decoding is off in this build");
+        return; // importing needs the decoder; `heic_imports_as_a_normal_photo_or_says_why_not` checks the error
+    }
+    let src = temp_dir("heic-embedded-rating");
+    std::fs::write(src.join("DSC00001.HEIC"), &bytes).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    assert_eq!(ids(&r, "imported"), 1, "{r}");
+    assert_eq!(s.catalog.photos().next().unwrap().rating, 4);
     let _ = std::fs::remove_dir_all(&src);
 }
 
