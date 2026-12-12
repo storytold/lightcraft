@@ -250,6 +250,11 @@ pub const ALIASES: &[(&str, &str, &str)] = &[
     ("Alt+9", "keyword.toggleFromSet", r#"{"index": 9}"#),
 ];
 
+/// The key text for keyword-set slot `n` (1–9), as the fixed `Alt+N` binding above: `⌥N` on macOS, `Alt+N` elsewhere.
+pub fn keyword_set_key(n: usize, mac: bool) -> String {
+    crate::menubar::shortcut_text(&format!("Alt+{n}"), mac)
+}
+
 pub fn parse(s: &str) -> Option<(Modifiers, Key)> {
     let mut m = Modifiers::NONE;
     let mut key = None;
