@@ -166,6 +166,17 @@ mod tests {
         };
         assert!(output.update_windows(&hdr));
         assert_eq!((output.headroom, output.white), (Some(5.0), 2.5));
+        // A change to Windows SDR content brightness can leave the swapchain format intact.
+        let brighter_white = wgpu::DisplayHdrInfo {
+            luminance: Some(wgpu::DisplayLuminance {
+                max_nits: Some(1000.0),
+                sdr_white_nits: Some(280.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(output.update_windows(&brighter_white));
+        assert_eq!((output.headroom, output.white), (Some(1000.0 / 280.0), 3.5));
         let sdr = wgpu::DisplayHdrInfo {
             coarse: Some(wgpu::DisplayCoarseRange {
                 high_dynamic_range: Some(false),

@@ -52,7 +52,8 @@ The engine renders the HDR photo as floating-point RGB on the GPU when available
 the result into a half-float texture for upload. The presenter compresses highlights near the display’s peak. It keeps the SDR rendition for soft
 proofs, diagnostic overlays, and CPU screenshots. The system manages the color profile of an HDR
 window. Use Fit in Develop to see the whole photo in HDR. At high zoom, both Before and After show sharp SDR tiles.
-Select Fit again to see After in HDR. Before stays in SDR at Fit. Compare and the secondary window also use SDR.
+Select Fit again to see After in HDR. Before stays in SDR at Fit. A crop that turns or moves the photo uses SDR during the adjustment.
+Compare and the secondary window also use SDR. The secondary window uses your selected ICC profile even when the main window uses HDR.
 
 ## Display Test
 
@@ -67,6 +68,10 @@ and 4 times reference white, from left to right. Patch 3 is the reference in the
 3. Move the window to an SDR display. Check that the SDR rendition appears with the photo still open.
 4. Return to the HDR display. Check that the bright patches return without another edit.
 5. Start LightCraft on the SDR display. The tester opens a fresh library on each launch. Enable HDR in Edit again, then move the window to the HDR display and repeat the patch check.
+
+On Windows, change the system SDR content brightness while the chart is open. Compare the controls with white in another SDR app.
+Record any brightness change when you switch between windows. To compare DX12 modes, use a source build with saved preferences.
+Enable **Prevent G-SYNC/FreeSync flicker** in Settings and restart LightCraft.
 
 For optional diagnostics, add `--control 7980` before the image path in the source-build command. See the [control protocol](control-protocol.md).
 The control request `ui.inspect` returns `hdrDisplay.active`, `hdrDisplay.headroom`, and
