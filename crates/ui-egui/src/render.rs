@@ -1752,10 +1752,14 @@ impl Renderer {
         self.evict_variants();
         #[cfg(not(target_arch = "wasm32"))]
         self.trim_when_idle(ctx);
+        self.schedule_poll(ctx);
+        changed
+    }
+
+    pub(crate) fn schedule_poll(&self, ctx: &egui::Context) {
         if !self.pending.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
-        changed
     }
 
     /// In a slider drag, give the loupe's draft (just requested) until `budget` to finish, so that it

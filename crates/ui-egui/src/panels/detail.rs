@@ -307,6 +307,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // (the Before render waits for a settled photo like the loupe's own)
     if !settling && (split || show_before || split_view) {
         request_before(app, &ask, [rw, rh], [sw, sh]);
+        // Main can finish in this frame's poll before the deferred Before job starts.
+        app.renderer.schedule_poll(ui.ctx());
     }
     // zoomed past what the whole-frame render holds: also render the part on screen, at no more
     // than 100 % (the GPU magnifies beyond that), for each side that is shown. Mask overlays and
