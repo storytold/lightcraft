@@ -442,6 +442,14 @@ fn resolve_grids(settings: &mut Arc<DevelopSettings>, grids: &[String], dangling
     dangling + dangled
 }
 
+/// Whether a settings holder has a mask that refers to a snapshot's grid table (see [`resolve_grids`]);
+/// resolving copies the settings it changes, so a holder without one is left alone.
+fn refers_to_grids(settings: &DevelopSettings) -> bool {
+    let mut any = false;
+    settings.visit_seg_masks(&mut |m| any |= m.grid.is_some());
+    any
+}
+
 /// A short memory of what the latest ops changed, so that what is derived from the catalog (the grid's list) can
 /// follow a small edit without being worked out again from every photo.
 #[derive(Clone, Debug, Default)]
@@ -1439,6 +1447,11 @@ impl Catalog {
         let mut dangling = 0usize;
         let mut done = ResolvedGrids::new();
         for p in self.photos.values_mut() {
+            // (only a photo with a reference to resolve: `Arc::make_mut` copies what is shared, as the
+            // photos of a catalog are with a clone of it)
+            if !p.settings_holders().any(|s| refers_to_grids(s)) {
+                continue;
+            }
             let photo = Arc::make_mut(p);
             for settings in photo.settings_holders_mut() {
                 dangling = resolve_grids(settings, &grids, dangling, &mut done);
