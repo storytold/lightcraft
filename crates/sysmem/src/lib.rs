@@ -1,4 +1,4 @@
-//! Give memory the system allocator keeps after frees back to the operating system.
+//! macOS allocator and volume queries.
 //!
 //! macOS's allocator keeps freed large blocks mapped as "reusable": they no longer count in the
 //! process's memory footprint but stay in its resident size until the system runs short. After a
@@ -6,9 +6,14 @@
 //! everything ever decoded. `malloc_zone_pressure_relief` (libSystem) returns those pages now.
 //! Elsewhere (glibc, Windows) blocks this large are unmapped when freed: nothing to do.
 //!
-//! This is LightCraft's only crate allowed `unsafe` (one FFI call, in `macos`). Its API is safe,
-//! and on failure or on other platforms it simply releases nothing.
+//! The platform bindings are kept behind safe Rust functions.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod volume;
+#[cfg(target_os = "macos")]
+pub use volume::important_available_capacity;
 
 /// Return free allocator pages to the system. Returns the number of bytes released (always 0 on
 /// platforms where freed large blocks are already unmapped). Safe to call at any time, from any

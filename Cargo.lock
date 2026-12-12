@@ -5893,6 +5893,7 @@ dependencies = [
  "lightcraft-scenes",
  "lightcraft-segment",
  "lightcraft-slideshow",
+ "lightcraft-sysmem",
  "lightcraft-testkit",
  "log",
  "miniz_oxide 0.9.1",
@@ -6155,6 +6156,10 @@ dependencies = [
 [[package]]
 name = "lightcraft-sysmem"
 version = "0.22.0"
+dependencies = [
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+]
 
 [[package]]
 name = "lightcraft-testkit"
