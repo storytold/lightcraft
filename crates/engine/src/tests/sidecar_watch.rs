@@ -584,6 +584,18 @@ fn the_watch_generation_changes_when_the_watch_starts_over() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// A call refused for another field changes nothing, the watch included: it starts over only when the
+/// preference is actually committed.
+#[test]
+fn a_refused_preferences_call_leaves_the_watch_alone() {
+    let (mut s, src, _) = watched("sw-refused", true);
+    let g = s.sidecar_watch_generation();
+    assert!(s.execute("library.xmpPreferences", &json!({"rereadChanged": false, "naming": "sideways"})).is_err());
+    assert!(s.xmp.reread_changed, "the preference is as it was");
+    assert_eq!(s.sidecar_watch_generation(), g, "the watch was not reset");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// A path-scoped repair retry applies only the repairs that touch its paths: the target of another, still waiting
 /// repair holds a file of another app, not LightCraft's own, so that file is still read when it changes.
 #[test]
