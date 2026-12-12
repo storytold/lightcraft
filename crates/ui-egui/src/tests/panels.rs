@@ -2333,14 +2333,17 @@ fn narrow_chain_of_folders_app(deep: &str, size: [f32; 2]) -> Headless {
     h
 }
 
-/// The x of each folder's chevron down the chain `path` (`/a/b/c` → `/a`, `/a/b`, `/a/b/c`).
+/// The leading x of each folder's chevron down the chain `path` (`/a/b/c` → `/a`, `/a/b`, `/a/b/c`).
+/// Uses `.left()` rather than `.center().x` because `craft-libs` clips part bounds against the
+/// scroll viewport (`owned_part_bounds`), clamping `max.x` for chevrons past the panel edge while
+/// leaving `min.x` at each chevron's laid-out start.
 fn chevron_xs(h: &Headless, path: &str) -> Vec<f32> {
     let mut xs: Vec<f32> = Vec::new();
     let mut at = String::new();
     for name in path.split('/').filter(|n| !n.is_empty()) {
         at.push('/');
         at.push_str(name);
-        xs.push(widget(h, &format!("libraryFolderToggle:{at}")).center().x);
+        xs.push(widget(h, &format!("libraryFolderToggle:{at}")).left());
     }
     xs
 }

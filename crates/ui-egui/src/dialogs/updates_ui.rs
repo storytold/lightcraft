@@ -17,13 +17,26 @@ use craft::ui::sections::{DialogRole, FooterButton};
 use crate::LightcraftApp;
 
 #[cfg(not(target_arch = "wasm32"))]
-use craft_update::dialog::CheckResultResponse;
+use craft::ui::dialog::DialogHost;
 #[cfg(not(target_arch = "wasm32"))]
 use craft_update::updater::{Action, Status, Updater};
+
+/// What the result dialog of a requested check answered.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckResultResponse {
+    None,
+    Close,
+    CheckAgain,
+    RestartToUpdate,
+}
 
 pub(crate) struct Runtime {
     #[cfg(not(target_arch = "wasm32"))]
     updater: Updater,
+    /// Where the updater puts its startup prompt; it runs every frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    dialogs: DialogHost,
     /// The desktop app turns the check at start on; tests and the web build leave it off.
     #[cfg(not(target_arch = "wasm32"))]
     startup_check: bool,
@@ -44,6 +57,8 @@ impl Default for Runtime {
         Self {
             #[cfg(not(target_arch = "wasm32"))]
             updater: Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")),
+            #[cfg(not(target_arch = "wasm32"))]
+            dialogs: DialogHost::new(),
             #[cfg(not(target_arch = "wasm32"))]
             startup_check: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -76,11 +91,19 @@ impl LightcraftApp {
     }
 }
 
+/// The SDK host cannot see LightCraft's separate modal stack. Leave it idle while a LightCraft
+/// dialog owns input rather than mounting two dialogs in the same stack position.
+#[cfg(not(target_arch = "wasm32"))]
+fn another_modal_open(app: &LightcraftApp) -> bool {
+    app.ui.dialog.is_some() || crate::panels::library_problem::blocks_dialog_input(app) || crate::panels::notices::blocks_input(app)
+}
+
 /// Modal update prompts and results own the keyboard; the installed-version notice stays modeless.
 pub(crate) fn blocks_input(app: &LightcraftApp) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
         !crate::channel::is_nightly()
+            && !another_modal_open(app)
             && (app.updates_rt.updater.prompt_open() || !matches!(app.updates_rt.updater.status(), Status::Idle | Status::Updated(_)))
     }
     #[cfg(target_arch = "wasm32")]
@@ -123,9 +146,9 @@ pub(crate) fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
         let rt = &mut app.updates_rt;
         rt.repaint = Some(ctx.clone());
         if std::mem::take(&mut rt.check_requested) {
-            rt.updater.check_now(ctx);
+            rt.updater.check_now();
         } else if rt.startup_check {
-            rt.updater.check_at_start(ctx);
+            rt.updater.check_at_start();
         }
         rt.updater.tick(ctx);
     }
@@ -291,7 +314,10 @@ fn result_body(ui: &mut egui::Ui, status: &Status) {
         Status::UpToDate => {
             Text::new(format!("{} {} is the newest version available.", crate::UPDATE_APP.name, env!("CARGO_PKG_VERSION"))).show(ui);
         }
-        Status::Idle => {}
+        Status::RateLimited => {
+            Text::new(crate::i18n::tr("Could not check for updates: GitHub's request limit was reached. Try again later.").to_owned()).show(ui);
+        }
+        _ => {}
     }
 }
 
@@ -305,22 +331,28 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         if crate::channel::is_nightly() {
             return;
         }
+        // The background updater still ticks while another dialog owns the UI. Wait until it
+        // clears before enqueuing an offer or consuming any input in the SDK host.
+        if another_modal_open(app) {
+            return;
+        }
         // The close for a ready update waits until nothing is unsaved.
         let clean = app.session.unsaved().is_none();
-        match app.updates_rt.updater.show_if(ctx, clean) {
+        let rt = &mut app.updates_rt;
+        match rt.updater.run(&mut rt.dialogs, clean) {
             Action::OpenUrl(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
             Action::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-            Action::None => {}
+            _ => {}
         }
+        crate::dialogs::host_ui(ctx, egui::Id::unique("lightcraft.updates.prompt"), |ui| rt.dialogs.run(ui));
         // A found update opens the startup prompt and leaves the status idle, which ends the result dialog.
-        let rt = &mut app.updates_rt;
         if result_window_shows(rt.updater.status(), rt.updater.prompt_open()) {
             match show_result(ctx, rt.updater.status()) {
                 CheckResultResponse::None => {}
                 // Closing the dialog dismisses the outcome it showed.
                 CheckResultResponse::Close => rt.updater.dismiss_status(),
                 CheckResultResponse::CheckAgain => rt.check_requested = true,
-                // The next `show_if` asks the window to close once nothing is unsaved.
+                // The next `run` asks the window to close once nothing is unsaved.
                 CheckResultResponse::RestartToUpdate => rt.updater.restart_to_update(),
             }
         }
@@ -392,34 +424,26 @@ mod tests {
     }
 
     /// Offers `release` and returns once its prompt is open. The updater reads the installed
-    /// files for an offer on a thread of its own. That thread sends its answer and then asks the
-    /// first context the updater was ticked with for a repaint, so the tick after that repaint
-    /// reads the answer and opens the prompt. `updater` must not have been ticked before, or the
-    /// repaint goes to another context. The test fails when the launcher manages this copy or
-    /// when the answered offer opens no prompt.
+    /// files for an offer on a thread of its own, which only answers; `tick` polls for the
+    /// answer, as each frame does. The test fails when the launcher manages this copy or when the
+    /// answered offer opens no prompt.
     #[cfg(not(target_arch = "wasm32"))]
     fn offer_and_wait(updater: &mut Updater, release: craft_update::Release) {
         let ctx = egui::Context::default();
-        let (answered, wait) = std::sync::mpsc::channel();
-        ctx.set_repaint_observer(move |info| {
-            if info.delay.is_zero() {
-                let _ = answered.send(());
-            }
-        });
-        // Keeps `ctx` for the offer's thread.
         updater.tick(&ctx);
         updater.offer(release);
         assert!(updater.managed().is_none(), "the launcher manages this copy, so it ignored the offer");
-        if !updater.prompt_open() {
-            wait.recv().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !updater.prompt_open() {
+            assert!(std::time::Instant::now() < deadline, "the answered offer opened no prompt");
+            std::thread::sleep(std::time::Duration::from_millis(5));
             updater.tick(&ctx);
         }
-        assert!(updater.prompt_open(), "the answered offer opened no prompt");
     }
 
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
-    fn startup_prompt_shows_and_closes() {
+    fn startup_prompt_waits_for_the_app_dialog_to_close() {
         let mut app = LightcraftApp::new(Session::new(), Default::default());
         let ctx = egui::Context::default();
         let release = craft_update::Release {
@@ -434,11 +458,31 @@ mod tests {
         app.updates_rt.updater = Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")).with_pins_path(no_pins);
         offer_and_wait(&mut app.updates_rt.updater, release);
 
+        app.ui.dialog = Some(crate::state::Dialog::About);
+        let mut blocked = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(!blocks_input(&app), "the active LightCraft dialog owns input");
+            show(&mut app, ui.ctx());
+        });
+        blocked.textures_delta.clear();
+        assert!(blocked.shapes.is_empty(), "the pending offer cannot mount over About");
+        assert!(app.updates_rt.updater.prompt_open(), "the offer is deferred, not discarded");
+
+        app.ui.dialog = None;
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(blocks_input(&app));
             show(&mut app, ui.ctx());
         });
         output.textures_delta.clear();
         assert!(app.updates_rt.updater.prompt_open());
+        assert!(!output.shapes.is_empty(), "the pending offer opens after the app dialog closes");
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_rate_limited_check_only_offers_dismissal() {
+        let choices = result_choices(&Status::RateLimited);
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].2, CheckResultResponse::Close);
     }
 
     #[test]

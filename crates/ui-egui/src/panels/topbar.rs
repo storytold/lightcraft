@@ -12,7 +12,7 @@ use crate::widgets::{icon_button, register};
 /// double-click acts as the system setting says. Made before the bar's widgets so they win the click.
 fn window_handle(ui: &mut egui::Ui, bar: Rect) {
     register(ui, "region:titlebar", bar);
-    let resp = craft_window::title_bar::empty_area(ui, bar);
+    let resp = crate::title_bar::empty_area(ui, bar);
     // A floating dock panel lying over the bar takes the press there, so the window may not move from under it (the
     // empty area asks egui's layers, which do not hold the framework's floating windows).
     if ui.ctx().pointer_hover_pos().is_some_and(|p| bar.contains(p) && crate::docking::floating_window_at(ui.ctx(), p)) {
