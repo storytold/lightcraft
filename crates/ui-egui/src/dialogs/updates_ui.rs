@@ -39,11 +39,47 @@ pub(crate) struct Runtime {
     pub(crate) status_message: Option<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn translate_update_text(text: &str, args: &[(&str, &str)]) -> String {
+    translate_update_text_in(crate::i18n::language(), text, args)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn translate_update_text_in(locale: crate::i18n::Locale, text: &str, args: &[(&str, &str)]) -> String {
+    // The updater uses "Update" as a noun, while the rest of the UI uses it as a verb.
+    // Resolve the context-specific noun from the selected locale's catalog.
+    let translated = if text == "Update" && locale == crate::i18n::Locale::Lt {
+        locale.tr("Update (noun)").to_owned()
+    } else {
+        locale.tr(text).to_owned()
+    };
+    let mut out = String::with_capacity(translated.len());
+    let mut rest = translated.as_str();
+    while let Some((before, after_open)) = rest.split_once('{') {
+        out.push_str(before);
+        let Some((name, after_close)) = after_open.split_once('}') else {
+            out.push('{');
+            rest = after_open;
+            break;
+        };
+        if let Some((_, value)) = args.iter().find(|(key, _)| *key == name) {
+            out.push_str(value);
+        } else {
+            out.push('{');
+            out.push_str(name);
+            out.push('}');
+        }
+        rest = after_close;
+    }
+    out.push_str(rest);
+    out
+}
+
 impl Default for Runtime {
     fn default() -> Self {
         Self {
             #[cfg(not(target_arch = "wasm32"))]
-            updater: Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")),
+            updater: Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")).with_translator(translate_update_text),
             #[cfg(not(target_arch = "wasm32"))]
             startup_check: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -95,7 +131,7 @@ pub(crate) fn check(app: &mut LightcraftApp) -> Result<Value, String> {
     {
         if crate::channel::is_nightly() {
             // Also keeps a command-palette or shortcut invocation from asking the stable feed.
-            return Err("LightCraft Nightly is updated by the ArtCraft Launcher".into());
+            return Err(crate::i18n::tr("LightCraft Nightly is updated by the ArtCraft Launcher").into());
         }
         app.updates_rt.check_requested = true;
         if let Some(ctx) = &app.updates_rt.repaint {
@@ -106,7 +142,7 @@ pub(crate) fn check(app: &mut LightcraftApp) -> Result<Value, String> {
     #[cfg(target_arch = "wasm32")]
     {
         app.updates_rt.manual_window_open = true;
-        app.updates_rt.status_message = Some("Update check is not supported in the web browser.".into());
+        app.updates_rt.status_message = Some("Update check is not supported in the web browser.".to_owned());
         Ok(Value::Null)
     }
 }
@@ -244,7 +280,7 @@ fn result_choices(status: &Status) -> Vec<(&'static str, &'static str, CheckResu
 fn result_body(ui: &mut egui::Ui, status: &Status) {
     ui.set_width(400.0_f32.min(ui.ctx().content_rect().width() - 64.0).max(160.0));
     Text::new(format!("{} v{}", crate::UPDATE_APP.name, env!("CARGO_PKG_VERSION"))).show(ui);
-    Text::new(format!("by {}", crate::UPDATE_APP.developer)).show(ui);
+    Text::new(crate::i18n::tr_format!("by {developer}", developer = crate::UPDATE_APP.developer)).show(ui);
     match status {
         Status::Checking | Status::Installing => {
             ui.horizontal(|ui| {
@@ -268,28 +304,28 @@ fn result_body(ui: &mut egui::Ui, status: &Status) {
             // Keep arbitrary service errors scrollable and copyable; a long error cannot push
             // retry or dismissal off screen. SelectableText is the SDK's read-only control.
             egui::ScrollArea::vertical().id_salt("updatesError").max_height(160.0).show(ui, |ui| {
-                craft::ui::text::SelectableText::new("Update error", error).multiline().show(ui);
+                craft::ui::text::SelectableText::new(crate::i18n::tr("Update error"), error).multiline().show(ui);
             });
             if matches!(status, Status::Failed(_)) {
-                Text::new(format!("All releases are listed at {}", crate::UPDATE_APP.releases_url())).show(ui);
+                Text::new(crate::i18n::tr_format!("All releases are listed at {url}", url = crate::UPDATE_APP.releases_url())).show(ui);
             }
         }
         Status::Ready => {
-            Text::new(craft_update::updater::READY_TEXT.replace("{app}", crate::UPDATE_APP.name)).show(ui);
+            Text::new(crate::i18n::tr(craft_update::updater::READY_TEXT).replace("{app}", crate::UPDATE_APP.name)).show(ui);
         }
         Status::Managed => {
-            Text::new(format!(
-                "{} {} follows the version chosen in the launcher, so it does not update itself.",
-                crate::UPDATE_APP.name,
-                env!("CARGO_PKG_VERSION")
+            Text::new(crate::i18n::tr_format!(
+                "{app} {version} follows the version chosen in the launcher, so it does not update itself.",
+                app = crate::UPDATE_APP.name,
+                version = env!("CARGO_PKG_VERSION")
             ))
             .show(ui);
         }
         Status::Updated(version) => {
-            Text::new(format!("{} updated to {version}.", crate::UPDATE_APP.name)).show(ui);
+            Text::new(crate::i18n::tr_format!("{app} updated to {version}.", app = crate::UPDATE_APP.name, version = version)).show(ui);
         }
         Status::UpToDate => {
-            Text::new(format!("{} {} is the newest version available.", crate::UPDATE_APP.name, env!("CARGO_PKG_VERSION"))).show(ui);
+            Text::new(crate::i18n::tr_format!("{app} {version} is the newest version available.", app = crate::UPDATE_APP.name, version = env!("CARGO_PKG_VERSION"))).show(ui);
         }
         Status::Idle => {}
     }
@@ -358,7 +394,7 @@ fn show_web_result(ctx: &egui::Context, message: Option<&str>) -> bool {
             .modeless()
             .show(ui, |ui, _| {
                 if let Some(message) = message {
-                    Text::new(message.to_owned()).show(ui);
+                    Text::new(crate::i18n::tr(message).to_owned()).show(ui);
                 }
             })
             .output;
@@ -377,6 +413,21 @@ mod updates_external155_tests;
 mod tests {
     use super::*;
     use lightcraft_engine::Session;
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn startup_updater_uses_the_lithuanian_catalog() {
+        let locale = crate::i18n::Locale::Lt;
+        assert_eq!(translate_update_text_in(locale, "Update", &[]), "Naujinimas");
+        assert_eq!(
+            translate_update_text_in(locale, "v{from} to {to}", &[("from", "1.2.0"), ("to", "1.3.0")]),
+            "v1.2.0 → v1.3.0"
+        );
+        assert_eq!(
+            translate_update_text_in(locale, "{app} updated to {version}.", &[("app", "LightCraft"), ("version", "1.3.0")]),
+            "„LightCraft“ atnaujinta iki versijos 1.3.0."
+        );
+    }
 
     #[test]
     fn default_runtime_is_idle() {
