@@ -142,7 +142,7 @@ impl Caches {
     ) -> std::sync::Arc<Vec<panels::keywording::Chip>> {
         let key = key_of((selection, export));
         match &mut self.keyword_names {
-            Some((r, k, c)) if *k == key && still_right(cat, *r, READS_META) => {
+            Some((r, k, c)) if *k == key && still_right(cat, *r, READS_KEYWORDS) => {
                 *r = cat.revision;
                 c.clone()
             }
@@ -165,7 +165,7 @@ impl Caches {
     ) -> std::sync::Arc<Vec<panels::keywording::Chip>> {
         let key = key_of(selection);
         match &mut self.keyword_chips {
-            Some((r, k, c)) if *k == key && still_right(cat, *r, READS_META) => {
+            Some((r, k, c)) if *k == key && still_right(cat, *r, READS_KEYWORDS) => {
                 *r = cat.revision;
                 c.clone()
             }
@@ -200,7 +200,7 @@ impl Caches {
     ) -> std::sync::Arc<Vec<panels::keywording::Group>> {
         let key = key_of(selection);
         match &mut self.keyword_groups {
-            Some((r, k, g)) if *k == key && still_right(cat, *r, READS_META) => {
+            Some((r, k, g)) if *k == key && still_right(cat, *r, READS_KEYWORDS) => {
                 *r = cat.revision;
                 g.clone()
             }
@@ -220,7 +220,7 @@ impl Caches {
     ) -> std::sync::Arc<panels::keyword_list::Ticks> {
         let key = key_of(selection);
         match &mut self.keyword_ticks {
-            Some((r, k, t)) if *k == key && still_right(cat, *r, READS_META) => {
+            Some((r, k, t)) if *k == key && still_right(cat, *r, READS_KEYWORDS) => {
                 *r = cat.revision;
                 t.clone()
             }
@@ -291,7 +291,7 @@ impl Caches {
     /// Cameras, lenses and keywords in the library (filter bar pickers).
     pub fn filter_values(&mut self, cat: &lightcraft_catalog::Catalog) -> std::sync::Arc<FilterValues> {
         match &mut self.filter_values {
-            Some((r, v)) if still_right(cat, *r, READS_META) => {
+            Some((r, v)) if still_right(cat, *r, READS_KEYWORDS) => {
                 *r = cat.revision;
                 v.clone()
             }
@@ -324,7 +324,7 @@ impl Caches {
     ) -> std::sync::Arc<panels::keywording::Offers> {
         let k = key_of((current, typed));
         match &mut self.completions {
-            Some((r, h, v)) if *h == k && still_right(cat, *r, READS_META) => {
+            Some((r, h, v)) if *h == k && still_right(cat, *r, READS_KEYWORDS) => {
                 *r = cat.revision;
                 v.clone()
             }
@@ -339,7 +339,7 @@ impl Caches {
     pub fn suggestions(&mut self, cat: &lightcraft_catalog::Catalog, current: &[String], prefix: &str, n: usize) -> std::sync::Arc<Vec<String>> {
         let k = key_of((current, prefix, n));
         match &mut self.suggestions {
-            Some((r, h, v)) if *h == k && still_right(cat, *r, READS_META) => {
+            Some((r, h, v)) if *h == k && still_right(cat, *r, READS_KEYWORDS) => {
                 *r = cat.revision;
                 v.clone()
             }
@@ -637,6 +637,24 @@ mod cache_tests {
         develop(&mut cat, 1, &|s| s.light.exposure = 1.0);
         assert_eq!(c.rules_view(&cat, &via, None, None, now).count, 3);
         assert_eq!(counted(&mut c, &cat, now)[&AlbumId(11)], 3);
+    }
+
+    /// A keyword list edit changes no photo (`Aspects::KEYWORD_LIST` only), but the keyword caches read the list:
+    /// the chips spell a keyword as the list does, and the Add keyword box offers to create only what isn't listed.
+    #[test]
+    fn keyword_list_edits_redo_the_keyword_caches() {
+        let mut cat = Catalog::default();
+        let mut c = super::Caches::default();
+        let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "p1.jpg", "JPEG", 60, 40, "2026-01-01T00:00:00");
+        p.meta.keywords = vec!["rome".into()];
+        cat.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        let selection = [PhotoId(1)];
+        assert_eq!(c.keyword_chips(&cat, &selection)[0].path, "rome");
+        assert!(c.completions(&cat, &[], "Italy").create.is_some());
+        cat.apply(Op::SetKeyword { path: "Rome".into(), info: Some(Default::default()) }).unwrap();
+        cat.apply(Op::SetKeyword { path: "Italy".into(), info: Some(Default::default()) }).unwrap();
+        assert_eq!(c.keyword_chips(&cat, &selection)[0].path, "Rome", "spelled as the keyword list spells it");
+        assert!(c.completions(&cat, &[], "Italy").create.is_none(), "a listed keyword is not offered to be created");
     }
 
     /// Smart-album counts: unchanged frames reuse them; metadata and rule changes and (for
