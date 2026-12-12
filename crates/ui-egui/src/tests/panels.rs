@@ -3150,6 +3150,32 @@ fn empty_recently_deleted_removes_only_what_it_asked_about() {
     assert!(photos.iter().all(|p| h.app.session.catalog.photo(*p).is_some_and(|p| p.deleted)), "all three stay in Recently Deleted");
 }
 
+/// Another record can start using a source without changing the ids in Recently Deleted (#5525).
+#[test]
+fn empty_recently_deleted_rechecks_the_source_count() {
+    use lightcraft_catalog::{Op, Photo, Source};
+
+    let path = "/offline/x.jpg";
+    let mut h = folders_app(&[path]);
+    let id = h.app.session.catalog.photos().next().unwrap().id;
+    exec(&mut h, "photo.delete", json!({"ids": [id.0]}));
+    crate::menubar::run_item(&mut h.app, "library.emptyRecentlyDeleted", json!({})).unwrap();
+    h.settle(SETTLE);
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::EmptyRecentlyDeleted { files: 1, .. })));
+    let shows =
+        |h: &Headless, text: &str| h.view.shapes.iter().any(|s| matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.job.text.contains(text)));
+    assert!(shows(&h, "No files will be deleted"));
+    assert!(!shows(&h, "file manager"));
+
+    let other = h.app.session.catalog.alloc_photo_id();
+    let photo = Photo::new(other, Source::File { path: path.into() }, "x.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+    h.app.session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(h.app.session.catalog.photo(id).is_some_and(|p| p.deleted));
+    assert!(h.app.session.catalog.photo(other).is_some_and(|p| !p.deleted));
+}
+
 /// Photo ids are numbered per library: a question left open while another library opens removes
 /// nothing there (#4894).
 #[test]

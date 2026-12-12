@@ -2898,6 +2898,32 @@ fn empty_recently_deleted_excludes_files_still_in_use() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// Independent records can refer to the same offline source with different spellings.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn empty_recently_deleted_compares_source_paths() {
+    use lightcraft_catalog::{Catalog, Op, Photo, Source};
+    let mut catalog = Catalog::new();
+    let absolute = std::env::current_dir().unwrap().join("offline/a.nef");
+    let paths = [
+        ("./offline/a.nef", true),
+        (absolute.to_str().unwrap(), false),
+        ("offline/b.nef", true),
+        ("offline/./b.nef", true),
+        ("other/b.nef", false),
+        ("offline/c.nef", true),
+        ("offline/sub/../c.nef", false),
+    ];
+    for (i, (path, deleted)) in paths.into_iter().enumerate() {
+        let mut p = Photo::new(PhotoId(i as u64 + 1), Source::File { path: path.into() }, "offline", "NEF", 16, 12, "2026-01-01T00:00:00");
+        p.deleted = deleted;
+        catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let (ids, unused) = crate::cmd::library::recently_deleted_files(&catalog);
+    assert_eq!(ids.len(), 4);
+    assert_eq!(unused, 1, "only offline/b.nef loses its last reference");
+}
+
 /// A virtual copy shares its original's file: trashed together they keep one file, not two.
 #[test]
 fn empty_recently_deleted_counts_a_shared_file_once() {
