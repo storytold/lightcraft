@@ -314,3 +314,108 @@ fn opening_on_missing_photos_checks_no_originals() {
     assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 0, "opening a full Missing view checked originals");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Records of files gone from a folder are forgotten in the session that browsed them, though the browse's own undo
+/// step added them and they are selected. Undo and redo go on without them.
+#[test]
+fn the_browse_that_added_a_record_does_not_keep_it_and_undo_goes_on() {
+    let root = temp_dir("gone-undo");
+    let (a, b, lib) = (root.join("a"), root.join("b"), root.join("lib"));
+    for (i, n) in ["a1.png", "a2.png", "a3.png"].iter().enumerate() {
+        png(&a.join(n), i as u8);
+    }
+    png(&b.join("b1.png"), 9);
+    let clock = Arc::new(Mutex::new("2026-08-01T10:00:00".to_string()));
+    let mut s = open(&lib, &clock);
+    let browse = |s: &mut Session, d: &Path| s.execute("library.browse", &json!({"path": d.to_string_lossy()})).unwrap();
+    let id = |s: &Session, n: &str| s.catalog.photos().find(|p| p.file_name == n).unwrap().id;
+    browse(&mut s, &a);
+    let a3 = id(&s, "a3.png");
+    s.execute("photo.rate", &json!({"ids": [a3.0], "rating": 3})).unwrap();
+    browse(&mut s, &b);
+    assert_eq!(s.undo.len(), 3, "a browsed, a3 rated, b browsed");
+
+    // b's only photo goes: so does the step that would do nothing but take it out
+    std::fs::remove_file(b.join("b1.png")).unwrap();
+    assert_eq!(browse(&mut s, &b)["forgotten"], 1);
+    assert_eq!(s.undo.len(), 2);
+    // a1, selected, goes from a; its neighbour is selected
+    browse(&mut s, &a);
+    let a1 = id(&s, "a1.png");
+    s.execute("library.select", &json!({"ids": [a1.0]})).unwrap();
+    std::fs::remove_file(a.join("a1.png")).unwrap();
+    assert_eq!(browse(&mut s, &a)["forgotten"], 1);
+    assert_eq!(local_paths(&s), ["a2.png", "a3.png"]);
+    assert_eq!(s.selection, Selection::single(id(&s, "a2.png")));
+
+    // the steps left are undone and redone in turn
+    let both = s.catalog.to_snapshot();
+    s.undo_step().unwrap();
+    assert_eq!(s.catalog.photo(a3).unwrap().rating, 0);
+    s.undo_step().unwrap();
+    assert!(local_paths(&s).is_empty(), "undoing the browse takes out the photos that are left");
+    assert!(s.undo.is_empty());
+    s.redo_step().unwrap();
+    s.redo_step().unwrap();
+    assert!(s.redo.is_empty());
+    assert_eq!(local_paths(&s), ["a2.png", "a3.png"]);
+    assert_eq!(s.catalog.photo(a3).unwrap().rating, 3);
+    assert_eq!(s.catalog.to_snapshot().len(), both.len());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// What keeps the record of a file that is gone: an edit, also one taken back that redo could bring again, a place
+/// in an undo step that changed it, and a smart preview.
+#[test]
+fn records_of_gone_files_that_hold_something_stay() {
+    let root = temp_dir("gone-kept");
+    let (a, lib) = (root.join("a"), root.join("lib"));
+    for (i, n) in ["plain.png", "rated.png", "redo.png", "smart.png", "unrated.png"].iter().enumerate() {
+        png(&a.join(n), i as u8);
+    }
+    let clock = Arc::new(Mutex::new("2026-08-01T10:00:00".to_string()));
+    let mut s = open(&lib, &clock);
+    let browse = |s: &mut Session| s.execute("library.browse", &json!({"path": a.to_string_lossy()})).unwrap();
+    browse(&mut s);
+    let id = |s: &Session, n: &str| s.catalog.photos().find(|p| p.file_name == n).unwrap().id;
+    let rate = |s: &mut Session, n: &str, rating: u8| {
+        let photo = id(s, n);
+        s.execute("photo.rate", &json!({"ids": [photo.0], "rating": rating})).unwrap();
+    };
+    rate(&mut s, "rated.png", 2);
+    rate(&mut s, "unrated.png", 2);
+    rate(&mut s, "unrated.png", 0);
+    rate(&mut s, "redo.png", 4);
+    s.undo_step().unwrap();
+    let previewed = s.catalog.photo(id(&s, "smart.png")).unwrap().clone();
+    let smart = crate::smart::file_path(&s.media.smart_dir.clone().unwrap(), &previewed);
+    std::fs::create_dir_all(smart.parent().unwrap()).unwrap();
+    std::fs::write(&smart, b"preview").unwrap();
+    std::fs::remove_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&a).unwrap();
+
+    assert_eq!(browse(&mut s)["forgotten"], 1);
+    assert_eq!(local_paths(&s), ["rated.png", "redo.png", "smart.png", "unrated.png"]);
+    s.redo_step().unwrap();
+    assert_eq!(s.catalog.photo(id(&s, "redo.png")).unwrap().rating, 4);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A disk that isn't there looks like a folder whose files are all gone: its records stay.
+#[test]
+fn records_on_a_disk_that_is_away_stay() {
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+    let disk = format!("/Volumes/lc-not-there-{}", std::process::id());
+    let here = std::env::temp_dir().join("lc-not-there").to_string_lossy().to_string();
+    let mut s = Session::new().with_fs();
+    for (i, dir) in [&disk, &here].iter().enumerate() {
+        let source = Source::File { path: format!("{dir}/x.png") };
+        let mut p = Photo::new(PhotoId(i as u64 + 1), source, "x.png", "PNG", 16, 12, "2026-01-01T00:00:00");
+        p.local = true;
+        p.set_local_baseline();
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    assert_eq!(s.forget_gone_from(&here, false, &[], &[]), 1, "a folder on a disk that is there");
+    assert_eq!(s.forget_gone_from(&disk, false, &[], &[]), 0, "a disk that is away");
+    assert!(s.catalog.photo(PhotoId(1)).is_some());
+}

@@ -3860,20 +3860,85 @@ fn browsing_again_from_the_ui_forgets_deleted_files() {
     };
     browse(&mut h);
     assert_eq!(h.app.session.visible_cloned().len(), 2);
-    // another app deletes the photo that isn't selected (a selected or open one stays, shown as missing)
-    let held: Vec<lightcraft_catalog::PhotoId> =
-        h.app.session.selection.ids.iter().copied().chain(h.app.session.selection.active).chain(h.app.session.previous_active).collect();
-    let name = |id: &lightcraft_catalog::PhotoId| h.app.session.catalog.photo(*id).map(|p| p.file_name.clone()).unwrap_or_default();
-    let gone = if held.iter().any(|id| name(id) == "b.png") { "a.png" } else { "b.png" };
+    // another app deletes the photo LightCraft made the active one
+    let active = h.app.session.selection.active.expect("a browsed folder has an active photo");
+    let gone = h.app.session.catalog.photo(active).unwrap().file_name.clone();
     std::fs::remove_file(dir.join(gone)).unwrap();
-    // a later session: the browse's "Add 2 Photos" step is no longer in the undo history (photos it refers to
-    // are kept, like selected ones)
-    h.app.session.undo.clear();
-    h.app.session.redo.clear();
     // the folder clicked again in the sidebar
     browse(&mut h);
-    assert_eq!(h.app.session.visible_cloned().len(), 1, "the deleted file's record is forgotten");
+    let left = h.app.session.visible_cloned();
+    assert_eq!(left.len(), 1, "the deleted file's record is forgotten");
+    assert_eq!(h.app.session.selection.active, left.first().copied(), "the photo that is left is the active one");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file moved into a folder by another app, seen there in Local and moved out again is not left behind as an
+/// offline photo: neither the browse that catalogued it, nor having been looked at, keeps its record. A photo chosen
+/// while the folder is being read stays until the next time.
+#[test]
+fn a_file_moved_into_a_browsed_folder_and_out_again_leaves_nothing() {
+    let mut h = demo([1200.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let root = std::env::temp_dir().join(format!("lc-browse-moved-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, folder) = (root.join("home"), root.join("folder"));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    let img = lightcraft_raster::Rgba8::from_fn(8, 8, |x, y| [(x * 9) as u8, (y * 12) as u8, 80, 255]);
+    let o = lightcraft_engine::export::ExportOptions { format: lightcraft_engine::export::ExportFormat::Png, ..Default::default() };
+    let png = lightcraft_engine::export::encode_image(&img, &o).unwrap();
+    for n in ["moved.png", "other.png"] {
+        std::fs::write(home.join(n), &png).unwrap();
+    }
+    let path = folder.to_string_lossy().to_string();
+    let open = |h: &mut Headless| {
+        let r = h.request("engine.execute", json!({"command": "library.browse", "params": {"path": path}}), t);
+        assert_eq!(r["result"]["scanning"], true, "{r}");
+    };
+    let names = |h: &mut Headless| {
+        let ids = h.app.session.visible_cloned();
+        let mut v: Vec<String> = ids.iter().filter_map(|id| h.app.session.catalog.photo(*id)).map(|p| p.file_name.clone()).collect();
+        v.sort();
+        v
+    };
+    let id = |h: &Headless, n: &str| h.app.session.catalog.photos().find(|p| p.local && p.file_name == n).unwrap().id;
+
+    // the only photo in the folder: moved in, seen, moved out
+    std::fs::rename(home.join("moved.png"), folder.join("moved.png")).unwrap();
+    open(&mut h);
+    h.settle(SETTLE);
+    assert_eq!(names(&mut h), ["moved.png"]);
+    std::fs::rename(folder.join("moved.png"), home.join("moved.png")).unwrap();
+    open(&mut h);
+    h.settle(SETTLE);
+    assert!(names(&mut h).is_empty(), "nothing is left of it");
+    assert!(h.app.session.selection.active.is_none() && h.app.session.selection.ids.is_empty());
+
+    // beside another photo, clicked, then the other clicked (so it is the one before)
+    for n in ["moved.png", "other.png"] {
+        std::fs::rename(home.join(n), folder.join(n)).unwrap();
+    }
+    open(&mut h);
+    h.settle(SETTLE);
+    let (moved, other) = (id(&h, "moved.png"), id(&h, "other.png"));
+    for photo in [moved, other] {
+        h.app.run("library.select", json!({"ids": [photo.0]})).unwrap();
+    }
+    assert_eq!(h.app.session.previous_active, Some(moved));
+    std::fs::rename(folder.join("moved.png"), home.join("moved.png")).unwrap();
+    // ... and chosen again while the folder is read (held until then): it stays for now
+    let held = || crate::import::HELD_RESOLVES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    held().push(path.clone());
+    open(&mut h);
+    h.app.run("library.select", json!({"ids": [moved.0]})).unwrap();
+    held().retain(|p| *p != path);
+    h.settle(SETTLE);
+    assert_eq!(names(&mut h), ["moved.png", "other.png"], "a photo chosen while the folder is read stays");
+    open(&mut h);
+    h.settle(SETTLE);
+    assert_eq!(names(&mut h), ["other.png"], "the next time it goes");
+    assert_eq!(h.app.session.selection.active, Some(other));
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
