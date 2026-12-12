@@ -9,6 +9,67 @@ pub use craft_develop::colorops::{
     CALIB_HUE, CALIB_SAT, POINT_WORDS, PointK, SHADOW_TINT, WheelK, band_hues, band_weights, calibrate, oklch_hue_of_srgb_hue,
 };
 
+/// The operation whose input a targeted adjustment or picker needs.
+#[derive(Clone, Copy, PartialEq)]
+pub enum ColorInput {
+    Mixer,
+    /// A new Point Color entry follows any existing entries.
+    Point,
+    Bw,
+}
+
+/// OkLCh from mean OkLab over a 3×3 footprint of the SDR proxy, at normalized photo coordinates.
+/// Sample in working space before output gamut mapping, encoding and dithering.
+pub fn sample(
+    src: &lightcraft_raster::Rgb32f,
+    info: &crate::SourceInfo,
+    settings: &DevelopSettings,
+    pos: lightcraft_geom::Point,
+    input: ColorInput,
+) -> Result<[f32; 3], String> {
+    use crate::finish::{FinishParams, FinishParamsInput, Stop, finish_with};
+    use lightcraft_color::perceptual::{lab_to_lch, oklab_from_2020};
+    let req = crate::RenderRequest::fit(384, 384);
+    let effective = settings.effective();
+    let rendition = crate::settings_for(&effective, &req);
+    crate::check_brush_budget(src, info, &rendition, &req)?;
+    let plan = crate::plan(src, info, &rendition, &req);
+    let p = crate::prepare_cpu(&crate::Src::Borrowed(src), info, &plan, &req, None, &mut None);
+    let (w, h) = (plan.w, plan.h);
+    let mut fp = FinishParams::new(FinishParamsInput {
+        settings: &plan.settings,
+        frame: &plan.frame,
+        info,
+        image_size: (w, h),
+        px_per_long: p.px_per_long,
+        air_pre: p.air,
+        space: req.space,
+        draft: req.quality == crate::Quality::Draft,
+    });
+    // Truncate after profile expansion, which can itself add curves, mixer edits and grading.
+    let ops = &mut fp.ops.0;
+    ops.bw = None;
+    ops.grading = None;
+    if input == ColorInput::Point {
+        ops.vibrance = 0.;
+        ops.saturation = 0.;
+    }
+    let pixels = finish_with(&p, &fp, false, Stop::Color(input), |_, _, rgb| rgb);
+    let q = plan.frame.norm_to_out(w, h).apply(pos);
+    let mut lab = [0.; 3];
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let x = (q.x.floor() + dx as f64).clamp(0., (w - 1) as f64) as usize;
+            let y = (q.y.floor() + dy as f64).clamp(0., (h - 1) as f64) as usize;
+            let v = oklab_from_2020(pixels[y * w + x]);
+            for i in 0..3 {
+                lab[i] += v[i] / 9.;
+            }
+        }
+    }
+    Ok(lab_to_lch(lab))
+}
+
 /// The colour tools' parameters, resolved once per render (fields are read by the GPU kernel).
 #[derive(Clone, Debug)]
 pub struct ColorOps(pub craft_develop::colorops::ColorOps);

@@ -541,7 +541,7 @@ pub(crate) fn finish(p: &Prepared, s: &DevelopSettings, frame: &Frame, info: &So
         fp.for_display(d, proof);
     }
     let trc = fp.out_trc;
-    let data = finish_with(p, &fp, false, false, |x, y, e| {
+    let data = finish_with(p, &fp, false, Stop::Output, |x, y, e| {
         let d = bayer_dither_offset(x, y);
         match trc {
             OutputTrc::Srgb => [enc(e[0], d), enc(e[1], d), enc(e[2], d), 255],
@@ -574,18 +574,18 @@ pub(crate) fn finish_deep(p: &Prepared, s: &DevelopSettings, frame: &Frame, info
     let trc = fp.out_trc;
     let samples = match depth {
         OutputDepth::F32Linear => {
-            let v = finish_with(p, &fp, true, false, |_x, _y, e| e.map(|v| srgb_to_linear(v.clamp(0.0, 1.0))));
+            let v = finish_with(p, &fp, true, Stop::Output, |_x, _y, e| e.map(|v| srgb_to_linear(v.clamp(0.0, 1.0))));
             DeepSamples::F32(v.into_flattened())
         }
         OutputDepth::F32Hdr => {
             // the sRGB curve extended past 1 (it is unbounded), so values up to `peak` survive
             let peak = fp.peak;
-            let v = finish_with(p, &fp, true, false, |_x, _y, e| e.map(|v| srgb_to_linear(v.max(0.0)).clamp(0.0, peak)));
+            let v = finish_with(p, &fp, true, Stop::Output, |_x, _y, e| e.map(|v| srgb_to_linear(v.max(0.0)).clamp(0.0, peak)));
             DeepSamples::F32(v.into_flattened())
         }
         _ => {
             let q = |v: f32| (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
-            let v = finish_with(p, &fp, true, false, |_x, _y, e| match trc {
+            let v = finish_with(p, &fp, true, Stop::Output, |_x, _y, e| match trc {
                 OutputTrc::Srgb => e.map(q),
                 t => e.map(|v| q(t.encode(srgb_to_linear(v.clamp(0.0, 1.0))))),
             });
@@ -595,6 +595,13 @@ pub(crate) fn finish_deep(p: &Prepared, s: &DevelopSettings, frame: &Frame, info
     DeepImage { width: w, height: h, space, samples }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Stop {
+    Output,
+    Curve,
+    Color(crate::colorops::ColorInput),
+}
+
 /// The per-pixel stage: every output pixel's colour in the output primaries, encoded with the sRGB
 /// curve (tone curves and grain applied; not clamped), handed to `store` for the final encoding.
 /// `exact`: encode with the exact sRGB curve instead of the (8/10-bit accurate) table.
@@ -602,7 +609,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
     p: &Prepared,
     fp: &FinishParams,
     exact: bool,
-    stop_after_curves: bool,
+    stop: Stop,
     store: impl Fn(usize, usize, [f32; 3]) -> T + Sync + Send,
 ) -> Vec<T> {
     let (w, h) = (p.img.width, p.img.height);
@@ -664,7 +671,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
 
             // --- process V18: Whites and the tone curves, hue-preserving
             d = fp.curve_stage.as_ref().map_or(d, |stage| stage.apply(d));
-            if stop_after_curves && fp.sample_at_curve_stage {
+            if stop == Stop::Curve && fp.sample_at_curve_stage {
                 let pro = mul3(&to_pro, d);
                 // (above SDR white stays above 1, beyond the curve's axes, as on the output path)
                 *px = store(vx_u + x, vy_u + y, pro.map(|v| linear_to_srgb(v.max(0.0))));
@@ -672,6 +679,17 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
             }
 
             // --- colour
+            // A colour probe uses the same resolved ops, truncated at its target.
+            // Only the B&W mix follows the mask's saturation and hue.
+            if let Stop::Color(input) = stop {
+                let rgb = match input {
+                    crate::colorops::ColorInput::Mixer => d,
+                    crate::colorops::ColorInput::Point => fp.ops.apply(d, 0.0, 0.0),
+                    crate::colorops::ColorInput::Bw => fp.ops.apply(d, l_sat, l_hue),
+                };
+                *px = store(vx_u + x, vy_u + y, rgb);
+                continue;
+            }
             d = fp.ops.apply(d, l_sat, l_hue);
             if let Some((dir, amt)) = local.tint {
                 let lab = lightcraft_color::perceptual::oklab_from_2020(d);
@@ -758,7 +776,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
                     e = refine_saturation(e0, e, fp.refine_sat);
                 }
             }
-            if stop_after_curves {
+            if stop == Stop::Curve {
                 // A diagnostic supplies only the selected curve's predecessors. Do not include
                 // grain, a LUT profile, proof warning colours or final output re-encoding.
                 *px = store(vx_u + x, vy_u + y, e);
