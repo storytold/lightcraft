@@ -261,6 +261,10 @@ fn export_summary(files: &[Value], photos: Option<&Value>, total: usize, cancell
     if let Some(first) = failed.first() {
         m += &crate::i18n::tr_format!(" · {} failed: {}", failed.len(), first["error"].as_str().unwrap_or("error"));
     }
+    let proxies = smart_preview_count(files);
+    if proxies > 0 {
+        m += &crate::i18n::tr_format!(" · {n} from smart previews (original not available)", n = proxies);
+    }
     if cancelled {
         m += " · cancelled";
     }
@@ -269,6 +273,11 @@ fn export_summary(files: &[Value], photos: Option<&Value>, total: usize, cancell
         m += &apple_photos_note(photos);
     }
     m
+}
+
+/// How many files of a finished export were rendered from a smart preview because the original could not be read.
+fn smart_preview_count(files: &[Value]) -> usize {
+    files.iter().filter(|f| f["fromSmartPreview"] == true).count()
 }
 
 /// Per frame: keep the activity row up to date; when the batch finishes, report it.
@@ -283,7 +292,8 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
             // Photos refused (permission, not installed…), or the files not where the subfolder suggests: leave
             // it on screen longer
             let photos_failed = matches!(&r, Ok((_, Some(p), _)) if p.get("error").is_some());
-            let warned = r.is_ok() && warning.is_some();
+            // a warning, or files that came from smart previews: leave it on screen longer too
+            let warned = matches!(&r, Ok((files, _, _)) if warning.is_some() || smart_preview_count(files) > 0);
             let msg = match r {
                 Ok((files, photos, _)) => {
                     let mut m = export_summary(&files, photos.as_ref(), total, cancelled);
@@ -313,6 +323,21 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
             app.export = None;
             app.toast(ctx, crate::i18n::tr("Export stopped unexpectedly"));
         }
+    }
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+
+    /// Issue #4183: files rendered from a smart preview (the original offline or unreadable) are named in the
+    /// summary, so such an export doesn't pass unnoticed.
+    #[test]
+    fn the_summary_names_files_exported_from_smart_previews() {
+        let files = [json!({"path": "a.jpg"}), json!({"path": "b.jpg", "fromSmartPreview": true}), json!({"path": "c.jpg"})];
+        let m = export_summary(&files, None, 3, false);
+        assert!(m.contains("1 from smart previews"), "{m}");
+        assert!(!export_summary(&files[..1], None, 1, false).contains("smart preview"));
     }
 }
 

@@ -16,6 +16,9 @@ pub struct Exported {
     /// Set when the render was tried on the GPU and fell back to the CPU: why (see
     /// `docs/gpu-pipeline.md`). The file holds the CPU render either way.
     pub gpu_fallback: Option<String>,
+    /// The original could not be read (offline, or it failed to decode): the file was rendered from the photo's
+    /// smart preview, scaled to the size asked for.
+    pub smart_preview: bool,
 }
 
 /// Output size of photo `p` under `o` (its cropped full size when `o.resize` is `None`).
@@ -308,18 +311,24 @@ impl PreparedExport {
         match self.work {
             Work::Render(w) => {
                 let RenderWork { job, hdr_job, meta, opts } = *w;
+                // the smart preview stands in for an offline original, or for one that fails to load
+                let proxy = job.source.is_smart_preview();
                 let result = job.run();
+                let mut smart_preview = proxy || result.loaded.as_ref().is_some_and(|s| s.from_proxy);
                 let r = result.rendered?;
                 let gpu_fallback = result.gpu_fallback;
                 let bytes = match hdr_job {
                     Some(hj) => {
-                        let hr = hj.run().rendered?;
+                        smart_preview |= hj.source.is_smart_preview();
+                        let hres = hj.run();
+                        smart_preview |= hres.loaded.as_ref().is_some_and(|s| s.from_proxy);
+                        let hr = hres.rendered?;
                         let hdr = hr.deep.ok_or("the HDR render has no float samples")?;
                         encode_gain_map_jpeg(&r.image, &hdr, &opts, meta.as_ref())?
                     }
                     None => encode_rendered(&r, &opts, meta.as_ref())?,
                 };
-                Ok(Exported { file_name, bytes, width: r.image.width, height: r.image.height, sidecars: Vec::new(), gpu_fallback })
+                Ok(Exported { file_name, bytes, width: r.image.width, height: r.image.height, sidecars: Vec::new(), gpu_fallback, smart_preview })
             }
             Work::File { path, read, packet, dng, quality, lossy_edge, label, size, remove_location } => {
                 let bytes = match &read {
@@ -358,6 +367,7 @@ impl PreparedExport {
                         height: size.1,
                         sidecars: vec![("xmp", packet.into_bytes())],
                         gpu_fallback: None,
+                        smart_preview: false,
                     });
                 };
                 if lightcraft_raw::probe(&bytes).is_none() {
@@ -379,7 +389,7 @@ impl PreparedExport {
                     &lightcraft_raw::DngWriteOptions { xmp: Some(packet), compression, ..Default::default() },
                 )
                 .map_err(|e| e.to_string())?;
-                Ok(Exported { file_name, bytes, width, height, sidecars: Vec::new(), gpu_fallback: None })
+                Ok(Exported { file_name, bytes, width, height, sidecars: Vec::new(), gpu_fallback: None, smart_preview: false })
             }
         }
     }

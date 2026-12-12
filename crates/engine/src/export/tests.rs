@@ -1541,6 +1541,35 @@ fn a_batch_reports_a_gpu_fallback_on_the_file_it_hit() {
     assert!(lightcraft_gpu::available(), "a limit is no device failure");
 }
 
+/// Issue #4183: an original that is offline (or can't be decoded) exports from its smart preview,
+/// scaled up to the size asked for. The file's entry says so (`fromSmartPreview`); an export from the
+/// original says nothing.
+#[test]
+fn a_batch_reports_a_file_exported_from_the_smart_preview() {
+    let root = std::env::temp_dir().join(format!("lc-export-smart-{}", std::process::id()));
+    let (src, lib) = (root.join("card"), root.join("lib"));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&src).unwrap();
+    let img = Rgba8::from_fn(48, 32, |x, y| [(x * 5) as u8, (y * 7) as u8, 90, 255]);
+    std::fs::write(src.join("a.png"), lightcraft_codecs::encode_png(&EncodeImage::rgba8(&img), &EncodeMeta::default()).unwrap()).unwrap();
+    let mut s = crate::Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.join("a.png").to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    assert_eq!(s.execute("library.smartPreviews", &json!({})).unwrap()["built"], 1);
+    let (files, _, _) = lanes_batch(&mut s, &[id], &ExportOptions::from_json(&json!({"format": "png", "width": 40})), 1, true, usize::MAX);
+    let files = files.unwrap();
+    assert!(files[0].get("fromSmartPreview").is_none(), "the original was read: {files:?}");
+    // the card goes away
+    std::fs::rename(&src, root.join("card-offline")).unwrap();
+    s.media.forget(id);
+    let (files, _, _) = lanes_batch(&mut s, &[id], &ExportOptions::from_json(&json!({"format": "png"})), 1, true, usize::MAX);
+    let files = files.unwrap();
+    assert!(files[0].get("path").is_some(), "the export still runs: {files:?}");
+    assert_eq!(files[0]["fromSmartPreview"], true, "{files:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 // Issue #496: photos rendered side by side give the same files, names, order and progress as
 // Render to DNG: the rendered photo as a linear float DNG that reads back as the same picture
 #[test]
@@ -1931,6 +1960,7 @@ fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
         height: 1,
         sidecars: vec![("xmp", bytes.to_vec())],
         gpu_fallback: None,
+        smart_preview: false,
     };
     for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
         let o = ExportOptions { conflict, ..Default::default() };
@@ -1958,7 +1988,15 @@ fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
 #[test]
 fn the_conflict_policy_still_applies_to_files_already_on_disk() {
     let guard = crate::originals::OriginalGuard::default();
-    let exported = || Exported { file_name: "a.jpg".into(), bytes: b"new".to_vec(), width: 1, height: 1, sidecars: Vec::new(), gpu_fallback: None };
+    let exported = || Exported {
+        file_name: "a.jpg".into(),
+        bytes: b"new".to_vec(),
+        width: 1,
+        height: 1,
+        sidecars: Vec::new(),
+        gpu_fallback: None,
+        smart_preview: false,
+    };
     for (conflict, want) in [(Conflict::Overwrite, Some("out/a.jpg")), (Conflict::Skip, None), (Conflict::Unique, Some("out/a-2.jpg"))] {
         let o = ExportOptions { conflict, ..Default::default() };
         let to = Destination { dir: "out".into(), exact: None };
@@ -1996,7 +2034,15 @@ fn export_on_disk(blind: bool, before: &[(&str, &[u8])], batch: &[(&str, &[u8])]
     let same_file = |a: &str, b: &str| same(a, b) && exists(a);
     let mut placer = Placer::new(&o, &to, &mut write, Disk { exists: &exists, same_file: &same_file }, false);
     for (i, (name, bytes)) in batch.iter().enumerate() {
-        let e = Exported { file_name: name.to_string(), bytes: bytes.to_vec(), width: 1, height: 1, sidecars: Vec::new(), gpu_fallback: None };
+        let e = Exported {
+            file_name: name.to_string(),
+            bytes: bytes.to_vec(),
+            width: 1,
+            height: 1,
+            sidecars: Vec::new(),
+            gpu_fallback: None,
+            smart_preview: false,
+        };
         placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.to_string(), None, None, &guard, Ok(e)).unwrap();
     }
     let missed = placer.out.iter().any(|f| f.get("skipped").is_some() || f.get("error").is_some());
@@ -2121,7 +2167,15 @@ fn names_keep_both_photos_on_the_real_disk(tag: &str, first: &str, second: &str)
         let mut write = crate::export::write_file;
         let mut placer = Placer::new(&o, &to, &mut write, Disk::native(), false);
         for (i, (name, bytes)) in [(first, b"one"), (second, b"two")].into_iter().enumerate() {
-            let e = Exported { file_name: name.into(), bytes: bytes.to_vec(), width: 1, height: 1, sidecars: Vec::new(), gpu_fallback: None };
+            let e = Exported {
+                file_name: name.into(),
+                bytes: bytes.to_vec(),
+                width: 1,
+                height: 1,
+                sidecars: Vec::new(),
+                gpu_fallback: None,
+                smart_preview: false,
+            };
             placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.into(), None, None, &guard, Ok(e)).unwrap();
         }
         assert!(placer.out.iter().all(|f| f.get("path").is_some()), "round {round}: {:?}", placer.out);
