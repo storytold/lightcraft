@@ -621,8 +621,8 @@ fn mapped_paths_name_every_setting_the_mapping_writes() {
     assert!(keys.len() > 100, "{keys:?}");
     assert!(keys.contains("crs:Tint") && keys.contains("crs:ToneCurvePV2012Red"), "{keys:?}");
     let full: Props = keys.iter().map(|k| (k.clone(), value(k))).collect();
-    // (without the 2012 fields, the older process versions' are read)
-    let old: Props = full.iter().filter(|(k, _)| !k.ends_with("2012")).map(|(k, v)| (k.clone(), v.clone())).collect();
+    // (without the 2012 fields and the process version, the older process versions' are read)
+    let old: Props = full.iter().filter(|(k, _)| !k.ends_with("2012") && *k != "crs:ProcessVersion").map(|(k, v)| (k.clone(), v.clone())).collect();
     let paths = mapped_paths();
     // the paths a value of `v` sits at: a named path (an object of its own, like crop.geometry) or a leaf
     fn written(v: &Value, at: &str, paths: &std::collections::BTreeSet<String>, out: &mut Vec<String>) {
