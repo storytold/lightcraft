@@ -128,6 +128,32 @@ codex mcp add lightcraft-app -- "/absolute/path/lightcraft-cli" mcp
 codex mcp add lightcraft-app -- "/absolute/path/lightcraft-cli" mcp --connect 127.0.0.1:7980
 ```
 
+### Clients that start several connections
+
+Even a single desktop client can start a separate stdio server for each chat or a
+background discovery session. Each `mcp --library` process needs exclusive access.
+The first can hold the library even when you see no other chat. A second process
+returns an initialization error with the lock owner (program, process ID and
+computer when available) and exits. If the client shows only a failed handshake,
+check its server stderr log or the library's `catalog.lock.owner` for clues.
+Close the owning session normally. Do not delete the lock files.
+
+On a failed library open, the CLI writes the diagnostic to stderr and exits
+with status 1. For piped stdio it also makes a best-effort JSON-RPC error
+reply (code `-32000`) to the first complete `initialize` request with a
+string or integer ID, echoing that ID. Notifications, responses, null IDs and
+other methods do not get a startup reply. The CLI reads at most 1 MiB in
+total and waits up to two seconds for the newline-delimited request and
+the reply together. An incomplete request or a stalled pipe can leave the
+client with only the stderr diagnostic. These limits apply only to failed
+startup, not normal sessions.
+
+For concurrent connections, use the loopback example above. Open the intended
+library once in the desktop app with `--control 7980` and replace the headless
+registration with `mcp --connect 127.0.0.1:7980` for every connection. The desktop
+app owns the library and all clients share its state, including the selection.
+Check the active photo before editing.
+
 Choose one mode for a library: a headless server cannot open a library already locked by
 the desktop app. The open-window and connect modes edit the window's actual library and find
 the app again after it restarts. An external library path keeps the catalog on that drive. Copy/move imports
