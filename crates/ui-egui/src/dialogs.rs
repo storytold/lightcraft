@@ -2348,6 +2348,15 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
             let web = cfg!(target_arch = "wasm32");
             let kept = match (*files, web) {
                 (0, _) => None,
+                // A mixed selection can include files still backing other photos.
+                // A count alone cannot tell the user which ones are safe to delete.
+                (n, false) if n < ids.len() => Some(crate::i18n::tr_format!(
+                    "All files stay on disk. This library will stop using {files} of them. Keep files used by other photos.",
+                    files = n
+                )),
+                (n, true) if n < ids.len() => {
+                    Some(crate::i18n::tr_format!("All files stay in the browser's storage. This library will stop using {files} of them.", files = n))
+                }
                 (1, false) => Some(crate::i18n::tr("Its file stays on disk. Delete it in your file manager if you no longer need it.").to_string()),
                 (1, true) => Some(crate::i18n::tr("Its file stays in the browser's storage.").to_string()),
                 (n, false) => Some(crate::i18n::tr_format!(

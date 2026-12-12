@@ -2866,6 +2866,38 @@ fn empty_recently_deleted_removes_only_trashed_photos() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// Emptying the trash must never offer a surviving photo's source for cleanup (#5525).
+#[test]
+fn empty_recently_deleted_excludes_files_still_in_use() {
+    let src = temp_dir("trash-empty-live-copy");
+    write_png(&src.join("a.png"), 1);
+    for (delete_original, mixed) in [(true, false), (false, false), (true, true)] {
+        let mut s = Session::new().with_fs();
+        let r = s.execute("library.import", &json!({"paths": [src.join("a.png")]})).unwrap();
+        let original = r["imported"][0].as_u64().unwrap();
+        s.execute("library.select", &json!({"ids": [original]})).unwrap();
+        let r = s.execute("photo.virtualCopy", &json!({"ids": [original]})).unwrap();
+        let copy = r["ids"][0].as_u64().unwrap();
+        let (trash, keep) = if delete_original { (original, copy) } else { (copy, original) };
+        s.execute("photo.delete", &json!({"ids": [trash]})).unwrap();
+        let preview = crate::cmd::library::recently_deleted_files(&s.catalog);
+        assert_eq!(preview, (vec![lightcraft_catalog::PhotoId(trash)], 0));
+
+        // Also exercise a mixed trash where only the second file becomes unused.
+        if mixed {
+            write_png(&src.join("b.png"), 2);
+            let r = s.execute("library.import", &json!({"paths": [src.join("b.png")]})).unwrap();
+            s.execute("photo.delete", &json!({"ids": r["imported"]})).unwrap();
+        }
+        let r = s.execute("library.emptyRecentlyDeleted", &json!({})).unwrap();
+        let unused = usize::from(mixed);
+        assert_eq!(r, json!({"deleted": 1 + unused, "filesKept": unused}));
+        assert!(s.catalog.photo(lightcraft_catalog::PhotoId(keep)).is_some_and(|p| !p.deleted));
+    }
+    assert!(src.join("a.png").exists());
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// A virtual copy shares its original's file: trashed together they keep one file, not two.
 #[test]
 fn empty_recently_deleted_counts_a_shared_file_once() {
@@ -2881,7 +2913,7 @@ fn empty_recently_deleted_counts_a_shared_file_once() {
     s.execute("library.select", &json!({"ids": ids})).unwrap();
     s.execute("photo.delete", &json!({"ids": ids})).unwrap();
     let r = s.execute("library.emptyRecentlyDeleted", &json!({})).unwrap();
-    assert!(r["deleted"].as_u64().unwrap() > r["filesKept"].as_u64().unwrap(), "{r}");
+    assert_eq!(r, json!({"deleted": 2, "filesKept": 1}));
     let _ = std::fs::remove_dir_all(&src);
 }
 

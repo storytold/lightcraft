@@ -114,9 +114,8 @@ fn folder_paths(v: &Value, c: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// The photos in Recently Deleted and how many distinct files on disk they use (virtual copies share
-/// their original's file; photos without a file count none). One count for Empty Recently Deleted and
-/// the question it asks first, so the two cannot differ.
+/// The photos in Recently Deleted and the number of distinct file paths the library
+/// will stop using. The confirmation and the command must count the same paths.
 pub fn recently_deleted_files(catalog: &lightcraft_catalog::Catalog) -> (Vec<PhotoId>, usize) {
     let mut ids = Vec::new();
     let mut files = std::collections::HashSet::new();
@@ -124,6 +123,16 @@ pub fn recently_deleted_files(catalog: &lightcraft_catalog::Catalog) -> (Vec<Pho
         ids.push(p.id);
         if let lightcraft_catalog::Source::File { path } = &p.source {
             files.insert(path.as_str());
+        }
+    }
+    // A surviving original, virtual copy or independently imported record can
+    // still need a file. Compare recorded paths even for offline photos. Keep
+    // only trash candidates in memory, regardless of the size of the library.
+    if !files.is_empty() {
+        for p in catalog.photos().filter(|p| !p.deleted) {
+            if let lightcraft_catalog::Source::File { path } = &p.source {
+                files.remove(path.as_str());
+            }
         }
     }
     (ids, files.len())
@@ -806,7 +815,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Empty Recently Deleted",
             ["Photo"],
             None,
-            "{} → {deleted, filesKept} — removes every photo in Recently Deleted from the library; their files stay on disk (filesKept counts them)",
+            "{} → {deleted, filesKept} — removes every photo in Recently Deleted from the library. All files stay on disk. filesKept counts distinct paths no remaining photo uses.",
             always,
             |s, _| {
                 let (ids, files_kept) = recently_deleted_files(&s.catalog);
