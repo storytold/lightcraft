@@ -165,6 +165,21 @@ fn camera_tone_and_relative_wb() {
     let info = SourceInfo { camera_tone: Some(curve), ..info };
     check("camera chroma curve", &src, &info, &DevelopSettings::default(), &RenderRequest::fit(320, 240));
     check("camera chroma curve edited", &src, &info, &s, &RenderRequest::fit(320, 240));
+
+    // Include both directions of a steep change and the extension past SDR white.
+    let curve = curve.with_chroma([1.1, 1.0, 0.8, 1.2, 0.9, 0.3, 0.7, 1.0]).unwrap();
+    let info = SourceInfo { camera_tone: Some(curve), ..info };
+    let ramp = Arc::new(Rgb32f::from_fn(512, 32, |x, y| {
+        let ray = if y < 16 { [1.0, 1.0, 0.1] } else { [1.0, 0.6, 0.2] };
+        ray.map(|v| v * x as f32 / 96.0)
+    }));
+    let req = RenderRequest::fit(512, 32);
+    for p in [Process::V18, Process::V20] {
+        let mut s = DevelopSettings { process: p.version(), ..Default::default() };
+        check(&format!("{p:?} chroma rebound"), &ramp, &info, &s, &req);
+        s.hdr.enabled = true;
+        check_hdr(&format!("{p:?} HDR chroma rebound"), &ramp, &info, &s, &req, true);
+    }
 }
 
 /// An Apple ProRAW-like profile tone curve for Lightroom's chain (`lightcraft_pipeline::proraw`).

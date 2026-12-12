@@ -148,14 +148,30 @@ impl GrainModel {
                     seed: g.seed,
                 })
             }),
-            Process::V7 | Process::V8 | Process::V10 | Process::V13 | Process::V14 | Process::V15 | Process::V16 | Process::V17 | Process::V18
+            Process::V7
+            | Process::V8
+            | Process::V10
+            | Process::V13
+            | Process::V14
+            | Process::V15
+            | Process::V16
+            | Process::V17
+            | Process::V18
+            | Process::V20
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
             }
-            Process::V7 | Process::V8 | Process::V10 | Process::V13 | Process::V14 | Process::V15 | Process::V16 | Process::V17 | Process::V18 => {
-                crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal)
-            }
+            Process::V7
+            | Process::V8
+            | Process::V10
+            | Process::V13
+            | Process::V14
+            | Process::V15
+            | Process::V16
+            | Process::V17
+            | Process::V18
+            | Process::V20 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -258,6 +274,9 @@ pub struct FinishParams {
     /// A LUT profile and its amount (0..2), applied to the display-encoded colour.
     pub lut: Option<(std::sync::Arc<crate::lut::Lut3d>, f32)>,
     pub tone: ToneMap,
+    /// Largest rise and fall of display chroma for V20's ray bounds. Absent
+    /// on older processes and when the camera supplies no chroma correction.
+    pub chroma_slopes: Option<[f32; 2]>,
     /// Process V4's calibrated Contrast and Blacks on the camera-look path, applied after
     /// the tone map (`None`: another process or path, or both at 0; see [`crate::light_v3`]).
     pub light: Option<crate::light_v3::LightOps>,
@@ -361,12 +380,14 @@ impl FinishParams {
         let lr = crate::proraw::active(s, info);
         let lr_hs = lr.and_then(|_| crate::proraw::LrHs::new(l.highlights, l.shadows));
         let proraw = lr.map(|t| crate::proraw::ProRawMap::new(t, l.exposure, l.contrast, l.whites, l.blacks, lr_hs.is_some(), peak));
+        let tone = base_tone(s, info, peak);
         FinishParams {
             peak,
+            chroma_slopes: (s.process.process() >= Process::V20 && tone.chroma_lut().iter().any(|&k| k != 1.0)).then(|| chroma_slopes(&tone)),
             // the channel mixer and the calibration primaries, composed (each only when its section is on)
             calib: crate::colorops::scene_colour_matrix(s),
             shadow_tint: if calibration { (s.calibration.shadows_tint / 100.0) as f32 } else { 0.0 },
-            tone: base_tone(s, info, peak),
+            tone,
             light: crate::light_v3::LightOps::new(s, info),
             lut: crate::lut::get(&s.profile.id).map(|l| (l, (s.profile.amount / 100.0).clamp(0.0, 2.0) as f32)),
             ops: ColorOps::new(s),
@@ -500,7 +521,7 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
             None => ToneMap::display_hdr(l.contrast, l.whites, l.blacks, peak),
         },
         // V17, with Whites moved out of the tone map: the curve stage applies Whites (`crate::curve_stage`)
-        Process::V18 => match info.camera_tone.as_ref().filter(|_| info.raw) {
+        Process::V18 | Process::V20 => match info.camera_tone.as_ref().filter(|_| info.raw) {
             Some(curve) => ToneMap::camera_rolloff_hdr(curve, 0.0, 0.0, 0.0, peak),
             None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
             None => ToneMap::display_hdr(l.contrast, 0.0, l.blacks, peak),
@@ -656,7 +677,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
             // Lightroom's chain (per channel, with its Highlights / Shadows)
             let mut d = match &fp.proraw {
                 Some(map) => proraw_tone(map, fp.lr_hs.as_ref(), c, base),
-                None => luminance_tone(&fp.tone, c, peak),
+                None => luminance_tone(fp, c),
             };
 
             // --- process V4: calibrated Contrast, Blacks (ProPhoto with the sRGB transfer)
@@ -881,10 +902,75 @@ fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 
     (color, log_luminance)
 }
 
+/// The derivative of x*k(x) is linear on each interval, so its extrema
+/// are at the two ends. Compute them once to skip the search on safe rays.
+/// Past the last knot the slope is the final scale itself.
+fn chroma_slopes(tone: &ToneMap) -> [f32; 2] {
+    let mut rise = tone.chroma_scale(1.0);
+    let mut fall = 0.0f32;
+    for (i, k) in tone.chroma_lut().windows(2).enumerate() {
+        let delta = k[1] - k[0];
+        let left = k[0] + i as f32 * delta;
+        let right = k[1] + (i + 1) as f32 * delta;
+        rise = rise.max(left).max(right);
+        fall = fall.max(-left).max(-right);
+    }
+    [rise, fall]
+}
+
+/// Process V20. On a fixed ray each channel is o + r*q(o), with r = channel/Y - 1
+/// and q(o) = o*k(o) for the fitted scale k. Its slope is non-negative exactly when
+/// -fall <= q' <= rise, where fall = 1/max(r) and rise = 1/max(-r). Include the
+/// destination primaries: a matrix with negative entries can undo working-space order.
+///
+/// Take the greatest function below q satisfying both slope limits. Each t gives an
+/// upper bound q(t) + rise*(o-t) to its right and q(t) + fall*(t-o) to its left.
+/// Their minimum satisfies both limits too, equals q wherever possible, and never
+/// amplifies the fit. Black (t=0) supplies the floor constraint. The line through
+/// (peak,0) with slope -fall gives the same highlight roll to neutral at the peak.
+///
+/// Work in node units on both axes. Between nodes k is linear so q is quadratic.
+/// Besides the endpoints and o itself only a rising k can give an interior minimum,
+/// and only left of o (on the right q' + fall is then positive). Beyond SDR white
+/// k is constant, so the last node and o suffice there. Keep in sync with finish.wgsl.
+#[inline]
+fn monotone_chroma(tone: &ToneMap, slopes: [f32; 2], ray: [f32; 3], o: f32, peak: f32, to_out: &[[f32; 3]; 3]) -> [f32; 3] {
+    let out = mul3(to_out, ray);
+    let lo = ray[0].min(ray[1]).min(ray[2]).min(out[0]).min(out[1]).min(out[2]);
+    let hi = ray[0].max(ray[1]).max(ray[2]).max(out[0]).max(out[1]).max(out[2]);
+    let rise = 1.0 / (-lo).max(1e-9);
+    let fall = 1.0 / hi.max(1e-9);
+    let n = (crate::tone::CHROMA_N - 1) as f32;
+    let x = o * n;
+    let mut q = (x * tone.chroma_scale(o)).min((peak - o) * n * fall);
+    if rise >= slopes[0] && fall >= slopes[1] {
+        return ray.map(|r| o + r * (q / n));
+    }
+    let mut prev = 0.0;
+    for (j, &k) in tone.chroma_lut().iter().enumerate() {
+        let t = j as f32;
+        q = q.min(t * k + if x >= t { (x - t) * rise } else { (t - x) * fall });
+        let delta = k - prev;
+        if j > 0 && delta > 0.0 && x > t - 1.0 {
+            // At t-u, q' = k + (t - 2u)*delta.
+            let u = (k + t * delta - rise) / (2.0 * delta);
+            if u > 0.0 && u < 1.0 && x >= t - u {
+                q = q.min((t - u) * (k - u * delta) + (x - (t - u)) * rise);
+            }
+        }
+        prev = k;
+    }
+    ray.map(|r| o + r * (q / n))
+}
+
 /// The tone map on luminance, with the curve's chroma scale and desaturation above `peak`.
-fn luminance_tone(tone: &ToneMap, c: [f32; 3], peak: f32) -> [f32; 3] {
+fn luminance_tone(fp: &FinishParams, c: [f32; 3]) -> [f32; 3] {
+    let (tone, peak) = (&fp.tone, fp.peak);
     let yl = luminance_2020(c);
     let o = tone.apply(yl);
+    if let Some(slopes) = fp.chroma_slopes {
+        return if yl > 1e-9 { monotone_chroma(tone, slopes, c.map(|v| v / yl - 1.0), o, peak, &fp.to_out) } else { [0.0; 3] };
+    }
     let mut d = if yl > 1e-9 { c.map(|v| v * o / yl) } else { [0.0; 3] };
     let k = tone.chroma_scale(o);
     if k != 1.0 {
@@ -1067,6 +1153,36 @@ mod tests {
     /// Every process before V13, which renders global Shadows, negative Texture and the Global wheel as before.
     fn before_v13() -> impl Iterator<Item = Process> {
         Process::ALL.into_iter().filter(|p| *p < Process::V13)
+    }
+
+    #[test]
+    fn chroma_preserves_valid_scales_and_bounds_the_whole_interval() {
+        let knots = std::array::from_fn(|i| [(i + 1) as f32 / 33.0; 2]);
+        let curve = crate::tone::CameraTone::new(knots).unwrap();
+        // A rising scale with the minimum of q(t) - rise*t strictly between
+        // nodes. Checking the knots alone would leave a reversal here.
+        let curve = curve.with_chroma([0.6, 0.6, 0.6, 0.6, 0.7, 1.0, 0.1, 1.3]).unwrap();
+        let tone = ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, 4.0);
+        let m = OutputSpace::Srgb.from_working();
+        for rgb in [[1.0, 1.0, 0.1], [1.0, 0.4, 0.2], [0.1, 0.2, 1.0], [1.0, 0.1, -0.1], [0.98, 1.0, 1.01]] {
+            let ray = rgb.map(|v| v / luminance_2020(rgb) - 1.0);
+            let mut previous = [0.0; 3];
+            for i in 0..=4096 {
+                let o = i as f32 / 1024.0;
+                let c = monotone_chroma(&tone, chroma_slopes(&tone), ray, o, 4.0, &m);
+                let out = mul3(&m, c);
+                for (a, b) in [(previous, c), (mul3(&m, previous), out)] {
+                    assert!(a.iter().zip(b).all(|(a, b)| b >= a - 2e-6), "{rgb:?} at {o}: {a:?} to {b:?}");
+                }
+                assert!((luminance_2020(c) - o).abs() < 2e-6);
+                if rgb[0] == 0.98 && o < 3.5 {
+                    for (v, r) in c.into_iter().zip(ray) {
+                        assert!((v - o * (1.0 + r * tone.chroma_scale(o))).abs() < 1e-6);
+                    }
+                }
+                previous = c;
+            }
+        }
     }
 
     #[test]

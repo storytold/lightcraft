@@ -1226,3 +1226,35 @@ fn overlay_alphas_all_caps_masks_and_reuses_or_evaluates_planes() {
     assert_eq!(img.data[15], [255; 4]);
     assert_eq!(img.data[5], [0, 0, 0, 255]);
 }
+
+/// A channel below luminance can fall where the camera chroma rebounds. Above
+/// luminance the opposite happens on a steep fall, even with a decreasing tail.
+#[test]
+fn camera_chroma_keeps_channels_in_order() {
+    let knots = std::array::from_fn(|i| {
+        let x = (i + 1) as f32 / 33.0;
+        [x, x]
+    });
+    let tone = crate::tone::CameraTone::new(knots).unwrap();
+    let req = RenderRequest { depth: crate::OutputDepth::F32Linear, ..RenderRequest::fit(512, 16) };
+    for (ray, tail, channel) in [([1.0, 1.0, 0.1], [0.8, 0.6, 1.0], 2), ([1.0, 0.7, 0.4], [0.9, 0.2, 0.1], 0)] {
+        let [a, b, c] = tail;
+        let curve = tone.with_chroma([1.0, 1.0, 1.0, 1.0, 1.0, a, b, c]).unwrap();
+        let info = SourceInfo { raw: true, camera_tone: Some(curve), ..Default::default() };
+        let src = Rgb32f::from_fn(512, 16, |x, _| ray.map(|v| v * (0.3 + x as f32 / 512.0)));
+        let row = |process: Process| {
+            let mut s = DevelopSettings { process: process.version(), ..Default::default() };
+            s.detail.sharpen_amount = 0.0;
+            s.detail.nr_color = 0.0;
+            let deep = render(&src, &info, &s, &req).deep.unwrap();
+            let crate::DeepSamples::F32(v) = deep.samples else { panic!("linear samples") };
+            v[..512 * 3].to_vec()
+        };
+        let old = row(Process::V18);
+        let new = row(Process::V20);
+        assert!(old.iter().zip(&old[3..]).skip(channel).step_by(3).any(|(a, b)| a - b > 1e-4));
+        for (a, b) in new.iter().zip(&new[3..]) {
+            assert!(a - b < 2e-6, "{ray:?}: {a} to {b}");
+        }
+    }
+}
