@@ -6,7 +6,7 @@
 //! those calls never return, and wgpu's native calls are synchronous (`pollster::block_on` gets an
 //! already-finished future), so there is nothing to time out from the calling thread.
 //!
-//! So every device (rendering, denoise, faces) is made by [`create`] on a thread of its own, and
+//! So every device (rendering, denoise, faces, SAM 3) is made by [`create`] on a thread of its own, and
 //! the caller waits at most [`limit`] (`LIGHTCRAFT_GPU_INIT_TIMEOUT`). Past it the caller gets an
 //! `Err` that it caches like any other creation failure — the GPU is unavailable for the process —
 //! and the blocked thread is left behind. That thread keeps what has to last as long as the driver

@@ -73,7 +73,7 @@ Overrides (read once at launch):
   otherwise refused because the CPU pipeline is faster. For running the GPU tests on a machine
   without a GPU (below); the app never sets it.
 - `LIGHTCRAFT_GPU_INIT_TIMEOUT=<seconds>` (whole seconds, 1–3600; default 120): how long creating a
-  compute device (rendering, AI Denoise, faces) and compiling its kernels may take. See *Device
+  compute device (rendering, AI Denoise, faces, SAM 3 for AI masks) and compiling its kernels may take. See *Device
   creation time limit* below.
 
 **DX12 shader compiler (issue #471).** Every instance (window and compute) compiles DX12 shaders with
@@ -111,11 +111,11 @@ Settings ▸ Performance ▸ *Use the GPU for rendering* unchecked (applied befo
 into the driver, which on Linux may first talk to the display server; with one that accepts the
 connection and never answers (a crash-looping WSLg compositor, a stale `WAYLAND_DISPLAY` socket) those
 calls never returned, and every render waiting for the device, and every test that creates one, hung
-for good. wgpu's native calls are synchronous, so each compute device (rendering, denoise, faces) is
+for good. wgpu's native calls are synchronous, so each compute device (rendering, denoise, faces, SAM 3) is
 now created on a thread of its own (`lc-gpu-device`, `crates/gpu/src/init.rs`), and the caller waits
 at most `LIGHTCRAFT_GPU_INIT_TIMEOUT` seconds (default 120: normally well under a second, a few
 seconds on a first run that compiles every kernel with FXC, and a slow driver compiler can take much
-longer; the app waits off the UI thread). Rendering and faces compile their kernels on that thread,
+longer; the app waits off the UI thread). Rendering, faces and SAM 3 compile their kernels on that thread,
 so the limit covers them, and building the rendering kernels on the window's device (`adopt_window_device`) runs there
 too; denoise compiles a model's kernels later (`nn::runner`), under the denoise card setup's own
 30 s limit (`set_up_card`, `crates/engine/src/denoise/gpu.rs`), which this setting does not change.
