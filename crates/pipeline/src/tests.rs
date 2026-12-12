@@ -1,4 +1,4 @@
-use lightcraft_develop::{DevelopSettings, controls};
+use lightcraft_develop::{DevelopSettings, Process, controls};
 use lightcraft_raster::Rgb32f;
 
 use crate::{RenderRequest, SourceInfo, render};
@@ -298,6 +298,45 @@ fn stage_cache_matches_uncached_render_through_a_slider_session() {
 }
 
 #[test]
+fn stage_cache_does_not_keep_its_source_alive() {
+    use crate::{StageCache, render_cached};
+    use std::sync::Arc;
+    let src = Arc::new(scene());
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let cache = StageCache::default();
+    let req = RenderRequest::fit(200, 200);
+    render_cached(&src, &info, &typical_edits(), &req, &cache);
+    assert_eq!(cache.len(), 1);
+    let weak = Arc::downgrade(&src);
+    drop(src);
+    assert!(weak.upgrade().is_none(), "the stage cache kept an evicted source alive");
+    assert!(cache.is_empty(), "the dead source's stages waited for the next put");
+    // a new photo is cached on its own
+    let other = Arc::new(Rgb32f::filled(64, 48, [0.3, 0.3, 0.3]));
+    render_cached(&other, &info, &typical_edits(), &req, &cache);
+    assert_eq!(cache.len(), 1);
+}
+
+#[test]
+fn a_kept_source_keeps_its_stages_between_renders() {
+    use crate::{StageCache, render_cached};
+    use std::sync::Arc;
+    let derived = Arc::new(scene());
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let cache = StageCache::default();
+    cache.keep_source(Some(derived.clone()));
+    let req = RenderRequest::fit(200, 200);
+    render_cached(&derived, &info, &typical_edits(), &req, &cache);
+    let weak = Arc::downgrade(&derived);
+    drop(derived);
+    assert!(weak.upgrade().is_some(), "the view let go of the source it was asked to keep");
+    assert_eq!(cache.len(), 1, "the kept source's stages went, so the next render would miss them");
+    cache.keep_source(None);
+    assert!(cache.is_empty(), "the stages outlived their source");
+    assert!(weak.upgrade().is_none(), "the source outlived the view's hold on it");
+}
+
+#[test]
 fn drafts_keep_wide_planes_across_a_noise_reduction_change_and_full_renders_do_not() {
     use crate::{Quality, StageCache, render_cached};
     use std::sync::Arc;
@@ -474,13 +513,23 @@ fn refine_saturation_tames_a_contrast_curve() {
         lightcraft_geom::Point::new(0.7, 0.85),
         lightcraft_geom::Point::new(1.0, 1.0),
     ];
-    let full = render(&src, &info, &s, &req).image.data[0];
+    let curved = s.clone();
     s.curve.refine_saturation = 0.0;
-    let refined = render(&src, &info, &s, &req).image.data[0];
-    assert!(sat(full) > sat(refined), "{flat:?} {full:?} {refined:?}");
-    // the curve's tone change stays
-    let y = |p: [u8; 4]| 0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32;
-    assert!((y(full) - y(refined)).abs() < 2.0);
+    let y = |p: [u8; 4], lin: bool| {
+        let c = |v: u8| if lin { lightcraft_color::transfer::srgb_to_linear(v as f32 / 255.0) } else { v as f32 };
+        0.2126 * c(p[0]) + 0.7152 * c(p[1]) + 0.0722 * c(p[2])
+    };
+    for process in [Process::V7, Process::V18] {
+        let on = |s: &DevelopSettings| render(&src, &info, &DevelopSettings { process: process.version(), ..s.clone() }, &req).image.data[0];
+        let (full, refined) = (on(&curved), on(&s));
+        assert!(sat(full) > sat(refined), "{process:?}: {flat:?} {full:?} {refined:?}");
+        // the curve's tone change stays: up to V17 the encoded luma, from V18 the luminance
+        if process < Process::V18 {
+            assert!((y(full, false) - y(refined, false)).abs() < 2.0, "{process:?}: {full:?} {refined:?}");
+        } else {
+            assert!((y(full, true) / y(refined, true) - 1.0).abs() < 0.03, "{process:?}: {full:?} {refined:?}");
+        }
+    }
 }
 
 #[test]
@@ -1117,4 +1166,63 @@ fn zero_width_crop_with_grain_renders_finite_pixels() {
     {
         assert!(v.iter().all(|x| x.is_finite()), "non-finite sample in a zero-width crop with grain");
     }
+}
+
+#[test]
+fn overlay_alphas_all_caps_masks_and_reuses_or_evaluates_planes() {
+    use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape};
+    use lightcraft_geom::Point;
+    use lightcraft_raster::{Plane, Rgba8};
+    use std::borrow::Cow;
+    use std::sync::Arc;
+
+    let src = Rgb32f::from_fn(4, 4, |_, _| [0.2; 3]);
+    let info = SourceInfo::default();
+    let shape = MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(1.0, 0.0) };
+    let mut s = DevelopSettings::default();
+    s.masks.push(Mask {
+        id: 100,
+        visible: false,
+        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
+        ..Default::default()
+    });
+    s.masks.push(Mask { id: 101, visible: true, components: Vec::new(), ..Default::default() });
+    for id in 1..=18u32 {
+        s.masks.push(Mask {
+            id,
+            visible: true,
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
+            ..Default::default()
+        });
+    }
+    let req = RenderRequest { window: Some(crate::PixelWindow { x: 0, y: 0, w: 4, h: 4 }), ..RenderRequest::fit(13_000, 13_000) };
+    let p = crate::plan(&src, &info, &s, &req);
+    let sampled = Arc::new(p.frame.sample(&src, p.w, p.h));
+    let mut planes = crate::local::Planes::default();
+    let mut prep = crate::local::prepare(sampled, &p, req.quality, &mut planes);
+    assert_eq!(prep.masks.len(), 3);
+    assert!(crate::overlay_alphas_all(crate::Overlay::None, &p, &prep).is_none());
+
+    let o = crate::Overlay::AllMasks { view: crate::MaskView::WhiteOnBlack, color: [255, 0, 0], opacity: 100 };
+    let alphas = crate::overlay_alphas_all(o, &p, &prep).unwrap();
+    assert_eq!(alphas.len(), 3);
+    assert!(alphas.iter().all(|a| matches!(a, Cow::Borrowed(_))));
+
+    // Removing one prepared mask exercises the owned fallback evaluation path.
+    prep.masks.pop();
+    let mixed = crate::overlay_alphas_all(o, &p, &prep).unwrap();
+    assert_eq!(mixed.len(), 3);
+    assert!(matches!(mixed[0], Cow::Borrowed(_)));
+    assert!(matches!(mixed[2], Cow::Owned(_)));
+
+    // Exercise the owned-slice `visualize::apply` wrapper as well as `apply_borrowed`.
+    let mut img = Rgba8 { width: 4, height: 4, data: vec![[0, 0, 0, 255]; 16] };
+    let mut a = Plane::new(4, 4);
+    a.data[0] = 1.0;
+    let mut b = Plane::new(4, 4);
+    b.data[15] = 1.0;
+    crate::visualize::apply(&mut img, o, &p, None, Some(&[a, b]));
+    assert_eq!(img.data[0], [255; 4]);
+    assert_eq!(img.data[15], [255; 4]);
+    assert_eq!(img.data[5], [0, 0, 0, 255]);
 }

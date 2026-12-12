@@ -354,6 +354,10 @@ impl Aspects {
     /// The keyword list (keywords on their own and their attributes): of no photo, and read by no rule, filter or
     /// sort, only by what lists keywords (the keyword tree, export names).
     pub const KEYWORD_LIST: Aspects = Aspects(1 << 9);
+    /// The photo's keywords. An op that changes them says [`Aspects::META`] too, so what reads all the metadata
+    /// needs no more; what reads only keywords (the keyword tree and index) reads this one, and a title, a place
+    /// or a face region set leaves it as it was.
+    pub const KEYWORDS: Aspects = Aspects(1 << 10);
     /// Everything: the photo may count differently for any tally.
     pub const ALL: Aspects = Aspects(u16::MAX);
 
@@ -894,7 +898,7 @@ impl Catalog {
         };
         self.revision += 1;
         self.changes.seen = self.revision;
-        if self.aspects_since(before).is_none_or(|a| a.any_of(Aspects::META.with(Aspects::PRESENCE).with(Aspects::KEYWORD_LIST))) {
+        if self.aspects_since(before).is_none_or(|a| a.any_of(Aspects::KEYWORDS.with(Aspects::PRESENCE).with(Aspects::KEYWORD_LIST))) {
             self.index.keywords_changed();
         }
         Ok(inv)
@@ -982,7 +986,10 @@ impl Catalog {
             Op::SetRating { .. } => self.changes.now = Aspects::RATING,
             Op::SetFlag { .. } => self.changes.now = Aspects::FLAG,
             Op::SetLabel { .. } => self.changes.now = Aspects::LABEL,
-            Op::SetMeta { .. } => self.changes.now = Aspects::META,
+            Op::SetMeta { id, meta } => {
+                let same = self.photos.get(id).is_some_and(|p| p.meta.keywords == meta.keywords);
+                self.changes.now = if same { Aspects::META } else { Aspects::META.with(Aspects::KEYWORDS) }
+            }
             Op::SetCaptured { .. } => self.changes.now = Aspects::CAPTURED,
             Op::SetFile { .. } | Op::Relink { .. } => self.changes.now = Aspects::FILE,
             Op::SetAnalysis { .. } => self.changes.now = Aspects::ANALYSIS,

@@ -287,6 +287,8 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                     ops.extend(local.untouched.into_iter().map(|id| Op::RemovePhoto { id }));
                 }
+                // the DNG's length, not the raw's, is on record: a folder scan compares the file on disk with it
+                let dng_size = std::fs::metadata(&out).map(|m| m.len()).ok();
                 // virtual copies of this photo follow it to the DNG
                 let mut relinked = Vec::new();
                 for c in s.catalog.photos().filter(|c| c.copy_of == Some(id)) {
@@ -297,8 +299,10 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                         source: Source::File { path: out.clone() },
                         format: Some("DNG".into()),
                     });
+                    ops.extend(dng_size.and_then(|n| size_op(c, n)));
                 }
                 ops.push(Op::Relink { id, file_name, source: Source::File { path: out.clone() }, format: Some("DNG".into()) });
+                ops.extend(dng_size.and_then(|n| size_op(&ph, n)));
                 relinked.push(id);
                 // the DNG is another file than the one a lens lookup remembered finding nothing in (the decode the
                 // lookup reads may differ): the photos pointed at it are looked up again
@@ -398,7 +402,7 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
         Ok(())
     };
     let to = crate::export::Destination { dir: dir.clone(), exact: None };
-    crate::export::export_batch(s, &[id], opts, &to, &mut write, &|path| Path::new(path).exists()).map_err(|e| bad(C, e))?;
+    crate::export::export_batch(s, &[id], opts, &to, &mut write, crate::export::Disk::native()).map_err(|e| bad(C, e))?;
     let ext = format!(".{}", opts.format.extension());
     let out = written.into_iter().find(|w| w.ends_with(&ext)).ok_or_else(|| bad(C, "nothing was written"))?;
     let r = s.execute("library.import", &json!({"paths": [out]}))?;
@@ -454,6 +458,20 @@ fn is_edit_copy_name(original_name: &str, dir: &str, copy: &str) -> bool {
 /// Stack an edit copy on top of its original, expanded so both show.
 fn stack_on_top(s: &mut Session, copy: u64, original: u64) {
     let _ = s.execute("stack.group", &json!({"ids": [copy, original], "top": copy, "collapsed": false}));
+}
+
+/// The op that records `file_size` as `ph`'s file's length, everything else about its content kept, or `None` when it
+/// already is.
+fn size_op(ph: &lightcraft_catalog::Photo, file_size: u64) -> Option<Op> {
+    (ph.file_size != file_size).then(|| Op::SetContent {
+        id: ph.id,
+        width: ph.width,
+        height: ph.height,
+        file_size,
+        content_hash: ph.content_hash.clone(),
+        preview_only: ph.preview_only.clone(),
+        preview_checked: ph.preview_checked.clone(),
+    })
 }
 
 /// The op that brings a photo up to date with what its file is now (`info`, a fresh probe), or
