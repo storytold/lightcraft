@@ -602,6 +602,8 @@ fn main() -> eframe::Result {
     // started again after the window's GPU device was lost
     let restart_notice = gpu_lost_restart_check();
     let gpu_crash = gpu_crash.or(gpu_lost);
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let gpu_crash = gpu_crash.or_else(|| gpu_crash::x11_recovery_notice(std::env::var(gpu_crash::X11_RECOVERY).ok().as_deref()));
     let gpu_on = prefs.as_ref().is_none_or(|u| u.settings.gpu) && gpu_crash.is_none();
     // a failed start never saves the switched-off preference: its renderer retry keeps the GPU off itself
     let gpu_off_unsaved = gpu_crash.is_some();
@@ -669,13 +671,15 @@ fn main() -> eframe::Result {
         use hdr_display::UnixDisplay;
         use winit::platform::{wayland::EventLoopBuilderExtWayland, x11::EventLoopBuilderExtX11};
         let set = |key| std::env::var_os(key).is_some_and(|value| !value.is_empty());
+        let wayland = set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET");
         let display = hdr_display::unix_display(
             set("DISPLAY"),
-            set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET"),
+            wayland,
             std::env::var("LIGHTCRAFT_WAYLAND").ok().as_deref(),
             window_renderer,
             cfg!(target_os = "linux") && hdr_display,
         );
+        options.wgpu_options.prefer_hdr &= display.allows_hdr(wayland);
         match display {
             UnixDisplay::X11 => {
                 options.event_loop_builder = Some(Box::new(|b| {
@@ -892,7 +896,7 @@ fn main() -> eframe::Result {
             let mut retry = std::process::Command::new(exe);
             retry.args(std::env::args_os().skip(1)).env("LIGHTCRAFT_WAYLAND", "0");
             if gpu_off_unsaved {
-                retry.env("LIGHTCRAFT_GPU", "0");
+                retry.env("LIGHTCRAFT_GPU", "0").env(gpu_crash::X11_RECOVERY, std::process::id().to_string());
             }
             let error = retry.exec();
             log::error!("Could not restart on X11: {error}");

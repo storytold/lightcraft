@@ -48,6 +48,17 @@ pub(crate) fn gpu_crash_check_at(marker: Option<std::path::PathBuf>, in_memory: 
     left.map(|what| gpu_crash_notice(&what))
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) const X11_RECOVERY: &str = "LIGHTCRAFT_X11_GPU_RECOVERY";
+
+/// The Wayland attempt consumed the crash marker before it could save the preference.
+/// exec preserves its PID. A later child process must not inherit this notice.
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+pub(crate) fn x11_recovery_notice(pid: Option<&str>) -> Option<String> {
+    (pid?.parse::<u32>().ok()? == std::process::id())
+        .then(|| lightcraft_ui_egui::i18n::tr("LightCraft turned off GPU rendering after a GPU failure. Photos now render on the CPU.").to_string())
+}
+
 pub(crate) fn gpu_crash_notice(what: &str) -> String {
     format!(
         "LightCraft closed unexpectedly while starting the GPU last time ({what}), so GPU rendering is now off and photos render on the CPU. \

@@ -718,6 +718,14 @@ fn a_gpu_loss_right_after_a_restart_is_not_restarted_again() {
     assert!(!lost_again_too_soon(false, RAPID_REPEAT / 2));
 }
 
+#[test]
+fn only_the_same_process_inherits_an_unsaved_gpu_preference_on_x11() {
+    use crate::gpu_crash::x11_recovery_notice;
+    assert!(x11_recovery_notice(None).is_none());
+    assert!(x11_recovery_notice(Some("0")).is_none());
+    assert!(x11_recovery_notice(Some(&std::process::id().to_string())).is_some());
+}
+
 /// Issue #136: a GPU init marker left by a crashed launch is reported once and removed.
 #[test]
 fn gpu_crash_marker_is_reported_once() {

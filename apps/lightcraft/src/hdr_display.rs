@@ -64,6 +64,11 @@ pub fn unix_display(x11: bool, wayland: bool, preference: Option<&str>, renderer
 
 #[cfg(any(test, all(unix, not(target_os = "macos"))))]
 impl UnixDisplay {
+    /// An X11 window cannot move to native Wayland during its lifetime.
+    pub fn allows_hdr(self, wayland_available: bool) -> bool {
+        self != Self::X11 && wayland_available
+    }
+
     pub fn retry_on_x11(self, error: &eframe::Error) -> bool {
         use eframe::egui_wgpu::WgpuError;
         if self != Self::WaylandWithX11Fallback {
@@ -140,6 +145,11 @@ mod tests {
         assert_eq!(unix_display(true, true, Some("1"), Glow, false), Wayland);
         assert_eq!(unix_display(true, true, Some("0"), vulkan, true), X11);
         assert_eq!(unix_display(false, true, Some("0"), vulkan, true), Default);
+        assert!(!unix_display(true, true, Some("0"), vulkan, true).allows_hdr(true));
+        assert!(!Default.allows_hdr(false));
+        assert!(Default.allows_hdr(true));
+        assert!(WaylandWithX11Fallback.allows_hdr(true));
+        assert!(Wayland.allows_hdr(true));
     }
 
     #[test]
