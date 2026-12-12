@@ -197,6 +197,22 @@ impl RenderJob {
         self
     }
 
+    /// Render into `space` (8-bit). Gets its own result key (none changes for sRGB, and switching
+    /// back restores it) and, in another space, is never kept as the photo's preview or thumbnail.
+    pub fn with_space(mut self, space: lightcraft_pipeline::OutputSpace) -> Self {
+        use lightcraft_pipeline::OutputSpace;
+        if self.request.space != space {
+            let k = |s: OutputSpace| if s == OutputSpace::Srgb { 0 } else { (s as u64 + 1).wrapping_mul(0xa076_1d64_78bd_642f) };
+            self.key ^= k(self.request.space) ^ k(space);
+            self.request.space = space;
+        }
+        if space != OutputSpace::Srgb {
+            self.cache = None;
+            self.view_cache = None;
+        }
+        self
+    }
+
     /// The result is only drawn (an interactive draft of a view): when the GPU renderer runs on the
     /// window's device it may hand back a texture ([`RenderResult::frame`]) instead of reading the
     /// pixels back. Ignored where pixels are needed: thumbnails (cached), a full-quality render
@@ -426,6 +442,12 @@ impl RenderJob {
                     },
                     None => None,
                 };
+                // The corrected picture is made per render and only weakly memoised, so the view's stage cache keeps
+                // it (else every render re-corrects and misses the stages); a render without one lets the kept one go.
+                if let Some(st) = &self.stages {
+                    // (a correction that changed no pixel hands back the source itself: not kept, it is the media cache's)
+                    st.keep_source(corrected.clone().filter(|c| !std::sync::Arc::ptr_eq(c, src)));
+                }
                 let src = corrected.as_ref().unwrap_or(src);
                 let info = source.info_or(self.info);
                 if let Some(input) = self.curve_input {

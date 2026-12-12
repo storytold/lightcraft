@@ -8,6 +8,7 @@ use super::{
     TOAST_SECONDS, UiState, Value, docking, drop_overlay, export_task, focus_scan, frame_rate, headless, i18n, import, lightroom_import, menus,
     merge, panels, pick, recheck, render, shortcuts, slideshow_export, state, sync, tasks, theme, updates_ui, widgets,
 };
+use craft::host::target::{Caps, ShellInfo};
 
 mod completion;
 mod control;
@@ -22,9 +23,18 @@ pub(crate) use frame::import_tick_allowed;
 #[cfg(test)]
 pub(crate) use screenshot::shot_ready;
 
-/// Installs the framework runtime on `ctx` (once; a second call is a no-op), with egui's wheel modifiers.
+/// Installs the framework runtime for a context without a native menu service, such as a headless view.
 pub(crate) fn install_runtime(ctx: &egui::Context) -> Result<(), String> {
-    let mut spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::default(), std::sync::Arc::new(craft::window::system::NoWindows));
+    install_runtime_for_host(ctx, ShellInfo::default(), false)
+}
+
+/// Installs the runtime once per context, with egui's wheel modifiers and the menu service the host provides.
+fn install_runtime_for_host(ctx: &egui::Context, mut shell: ShellInfo, native_menu: bool) -> Result<(), String> {
+    if !native_menu {
+        // macOS can provide a native menu, but this host needs the SDK to draw its in-window titles.
+        shell.caps.remove(Caps::NATIVE_MENU_BAR);
+    }
+    let mut spec = craft::ui::InstallSpec::new(shell, std::sync::Arc::new(craft::window::system::NoWindows));
     ctx.options(|options| {
         spec.wheel.zoom = options.input_options.zoom_modifier;
         spec.wheel.sideways = options.input_options.horizontal_scroll_modifier;
@@ -48,8 +58,9 @@ impl LightcraftApp {
     }
 
     /// A host must not report successful startup with an unsensed SDK shell or About dialog.
+    /// Set `native_menu` to the host's choice before the first installation on this context.
     pub fn try_install_framework(&self, ctx: &egui::Context) -> Result<(), String> {
-        install_runtime(ctx)?;
+        install_runtime_for_host(ctx, ShellInfo::default(), self.native_menu)?;
         // (before LightCraft's own fonts reach the context in its first pass)
         theme::tell_framework_fonts(ctx);
         completion::install(ctx);
@@ -142,6 +153,7 @@ impl LightcraftApp {
             next_widgets: vec![],
             next_widget_hits: vec![],
             gesture: None,
+            crop_owner: None,
             space_hand: None,
             brush_live: None,
             loupe_shown: None,
@@ -293,7 +305,13 @@ impl LightcraftApp {
         // (seen before and after each command, so a selection changed and changed back between two
         // UI passes still counts as changed)
         self.selection_changes();
+        let mask = self.session.active_mask;
         let r = self.run_command(id, params);
+        // a gradient picked to draw a component goes into the mask selected when it was picked: selecting another
+        // mask (or another photo) puts it down, so the drag can't add it to a mask nobody chose it for
+        if self.session.active_mask != mask && crate::panels::detail::gradient_tool(&self.ui.tool).is_some_and(|(_, op)| op.is_some()) {
+            self.ui.tool.clear();
+        }
         // the panel a command left on show is noted now, not at the next frame, success or not: the next command
         // of the same frame (a script, queued shortcuts) sees it (Close Panel, B, Done = the column stays hidden)
         self.ui.note_right();
@@ -657,6 +675,10 @@ impl LightcraftApp {
         if self.session.preview_build.as_ref().is_some_and(|b| b.running()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
+        // the build's photos are planned a slice a frame: the next frame goes on with them
+        if self.session.prep_planning() {
+            ctx.request_repaint();
+        }
         // a build that couldn't start tries again at its time, also when nothing else draws a frame
         if let Some(wait) = self.session.prep_retry_in() {
             ctx.request_repaint_after(wait);
@@ -865,6 +887,7 @@ impl LightcraftApp {
         crate::shortcuts::hold_alt_digits(self, &ctx);
         self.ui_pass(&ctx);
         self.draw_window(ui);
+        crate::shortcuts::finish_deferred(self, &ctx);
         self.capture_ui_completion(&ctx);
     }
 }
@@ -932,4 +955,29 @@ pub(crate) fn brush_stroke_ends_before(id: &str) -> bool {
             | "edit.undo"
             | "edit.redo"
     )
+}
+
+#[cfg(test)]
+mod runtime_menu_tests {
+    use super::{Caps, ShellInfo, install_runtime_for_host};
+    use craft::host::target::{MenuPlacement, Os, Runtime};
+    use craft::ui::runtime::windows::WindowHost;
+
+    #[test]
+    fn installed_mac_shell_menu_follows_the_host_service() {
+        let mut mac = ShellInfo::default();
+        mac.os = Os::Mac;
+        mac.runtime = Runtime::Native;
+        mac.caps = Caps::native(Os::Mac);
+
+        for (native_menu, placement) in [(false, MenuPlacement::InWindow), (true, MenuPlacement::ScreenTop)] {
+            let ctx = egui::Context::default();
+            install_runtime_for_host(&ctx, mac.clone(), native_menu).unwrap();
+            let installed = WindowHost::of(&ctx).shell();
+            assert_eq!(installed.menu(), placement);
+            assert_eq!(installed.os, Os::Mac);
+            assert_eq!(installed.window.chrome, mac.window.chrome);
+            assert_eq!(installed.caps, if native_menu { mac.caps } else { mac.caps.difference(Caps::NATIVE_MENU_BAR) });
+        }
+    }
 }

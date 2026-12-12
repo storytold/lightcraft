@@ -62,11 +62,21 @@ pub(crate) fn read_open(file: std::fs::File, max: u64) -> io::Result<Vec<u8>> {
     if meta.len() > max {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} bytes is more than the {max} allowed", meta.len())));
     }
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    let mut bytes = buffer_for(meta.len())?;
     file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("more than the {max} bytes allowed")));
     }
+    Ok(bytes)
+}
+
+/// An empty buffer with room for `len` bytes, or an error when memory can't hold them: a failed allocation is the
+/// one file's failure, not an abort of the whole process (a large video on a 32-bit build, say).
+fn buffer_for(len: u64) -> io::Result<Vec<u8>> {
+    let too_big = || io::Error::new(io::ErrorKind::OutOfMemory, format!("{len} bytes don't fit in memory"));
+    let n = usize::try_from(len).map_err(|_| too_big())?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(n).map_err(|_| too_big())?;
     Ok(bytes)
 }
 
@@ -89,6 +99,14 @@ mod tests {
             assert!(read_regular(dir.join("z"), 1 << 20).is_err());
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file too big for memory is an error for that file; reserving its buffer must not abort the process (#5483).
+    #[test]
+    fn a_size_memory_cannot_hold_is_an_error_not_an_abort() {
+        let err = buffer_for(u64::MAX).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory, "{err}");
+        assert!(buffer_for(4).unwrap().capacity() >= 4);
     }
 
     /// A FIFO with no writer is refused, not waited on forever in `open`.

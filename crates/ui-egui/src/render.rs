@@ -73,9 +73,10 @@ pub enum Slot {
     HdrHistogram,
     /// Input of the selected Tone Curve. Strict request identity, no displayed texture.
     CurveHistogram,
-    /// A small sRGB render of the loupe's photo that the scopes under the histogram measure
-    /// ([`Renderer::scope_frame`]); no texture. Never converted for the display profile: the
-    /// scopes read the photo's sRGB values.
+    /// A small render of the loupe's photo that the scopes under the histogram measure
+    /// ([`Renderer::scope_frame`]), in the colour space they measure in
+    /// ([`crate::state::UiState::scope_space`]); no texture. Never converted for the display
+    /// profile: the scopes read the photo's values in that space.
     Scopes,
 }
 
@@ -84,61 +85,58 @@ pub struct ScopeFrame {
     pub photo: PhotoId,
     /// The render job's key: a new frame replaces the scopes' textures.
     pub key: u64,
-    /// The photo, sRGB, small (its long edge about [`crate::panels::scopes::EDGE`]).
+    /// The colour space the image is rendered in, and so measured in.
+    pub space: lightcraft_engine::pipeline::OutputSpace,
+    /// The photo, in `space` (encoded 8-bit), small (its long edge about [`crate::panels::scopes::EDGE`]).
     pub image: Arc<lightcraft_raster::Rgba8>,
 }
 
-/// What the scopes made of a [`ScopeFrame`]: the shown scope's measurement, its vectorscope at each
-/// zoom of [`crate::state::VectorscopeSettings::ZOOMS`], or its waveform. Measured off the UI thread
+/// What one scope made of a [`ScopeFrame`]: its vectorscope at each zoom of
+/// [`crate::state::VectorscopeSettings::ZOOMS`], or its waveform. Measured off the UI thread
 /// (several milliseconds a zoom), so it lags the frame while a newer one is measured and the plot
-/// keeps the last one.
+/// keeps the last one. [`Renderer::scope_measurements`] keeps the last one of each scope.
 pub struct ScopeMeasurement {
     pub photo: PhotoId,
     /// The key of the frame it was measured on.
     pub key: u64,
-    /// The scope it was last measured for. Its measurement is filled in, and so is that of the other scope
-    /// when that was measured on the same frame earlier ([`Self::has`] says which are).
+    /// The scope it was measured for.
     pub scope: crate::state::Scope,
+    /// The colour space of the frame it was measured in: it is only ever drawn against that space's graticule.
+    pub space: lightcraft_engine::pipeline::OutputSpace,
     vectorscopes: Vec<(u8, Arc<lightcraft_raster::scope::Vectorscope>)>,
     waveform: Option<Arc<lightcraft_raster::scope::Waveform>>,
 }
 
 impl ScopeMeasurement {
-    fn of(photo: PhotoId, key: u64, scope: crate::state::Scope, image: &lightcraft_raster::Rgba8) -> Self {
+    fn of(
+        photo: PhotoId,
+        key: u64,
+        scope: crate::state::Scope,
+        space: lightcraft_engine::pipeline::OutputSpace,
+        image: &lightcraft_raster::Rgba8,
+    ) -> Self {
         use lightcraft_raster::scope::{Vectorscope, Waveform};
+        let measured_in = space.scope_space();
         let (mut vectorscopes, mut waveform) = (Vec::new(), None);
         match scope {
             crate::state::Scope::Vectorscope => {
                 vectorscopes = crate::state::VectorscopeSettings::ZOOMS
                     .iter()
-                    .map(|&z| (z, Arc::new(if z <= 1 { Vectorscope::of_srgb8(image) } else { Vectorscope::zoomed(image, f32::from(z)) })))
+                    .map(|&z| {
+                        (
+                            z,
+                            Arc::new(if z <= 1 {
+                                Vectorscope::of(image, &measured_in)
+                            } else {
+                                Vectorscope::zoomed_in(image, f32::from(z), &measured_in)
+                            }),
+                        )
+                    })
                     .collect();
             }
-            crate::state::Scope::Waveform => waveform = Some(Arc::new(Waveform::of_srgb8(image))),
+            crate::state::Scope::Waveform => waveform = Some(Arc::new(Waveform::of(image, &measured_in))),
         }
-        Self { photo, key, scope, vectorscopes, waveform }
-    }
-
-    /// Whether `scope` has been measured here.
-    pub fn has(&self, scope: crate::state::Scope) -> bool {
-        match scope {
-            crate::state::Scope::Vectorscope => !self.vectorscopes.is_empty(),
-            crate::state::Scope::Waveform => self.waveform.is_some(),
-        }
-    }
-
-    /// This measurement with what `old` measured on the same frame and this one lacks, so that switching
-    /// between the scopes on an unchanged frame does not measure again.
-    fn merged_with(mut self, old: Option<&ScopeMeasurement>) -> Self {
-        if let Some(old) = old.filter(|o| o.photo == self.photo && o.key == self.key) {
-            if self.vectorscopes.is_empty() {
-                self.vectorscopes = old.vectorscopes.clone();
-            }
-            if self.waveform.is_none() {
-                self.waveform = old.waveform.clone();
-            }
-        }
-        self
+        Self { photo, key, scope, space, vectorscopes, waveform }
     }
 
     /// The vectorscope at `zoom`; unmagnified for a zoom it was not measured at.
@@ -458,14 +456,18 @@ pub struct Renderer {
     pub curve_histogram: Option<(PhotoId, u64, Histogram)>,
     /// The last [`Slot::Scopes`] result.
     pub scope_frame: Option<ScopeFrame>,
-    /// The last measurement of a scope frame, and the one being made on a worker thread
+    /// The colour space each recent [`Slot::Scopes`] request asked for, by job key (a finished frame
+    /// is in the space it was asked for, which may no longer be the one wanted).
+    scope_spaces: Vec<(u64, lightcraft_engine::pipeline::OutputSpace)>,
+    /// The last measurement of each scope (at most one per scope, of any frame, so a scope brought to the
+    /// front shows its last plot while the new one is made), and the one being made on a worker thread
     /// ([`Renderer::advance_scope_measurement`]).
-    pub scope_measurement: Option<Arc<ScopeMeasurement>>,
+    pub scope_measurements: Vec<Arc<ScopeMeasurement>>,
     scope_measuring: Option<(u64, crate::state::Scope, std::sync::mpsc::Receiver<Result<ScopeMeasurement, String>>)>,
     /// The frame, and the scope, whose measurement failed (not tried again for that scope).
     scope_measure_failed: Option<(u64, crate::state::Scope)>,
-    /// The scope that is shown, so its frames are worth measuring (the pixel readout alone reads
-    /// only the frame's pixels); set every frame.
+    /// The scope in front, so its frames are worth measuring (the pixel readout alone reads
+    /// only the frame's pixels, and a scope behind a tab costs nothing); set every frame.
     pub measure_scope: Option<crate::state::Scope>,
     /// Last diagnostic job, so idle frames do not clone and hash the full edit again.
     curve_input_request: Option<(u64, lightcraft_engine::pipeline::curve_input::CurveInput, RenderJob)>,
@@ -506,6 +508,13 @@ pub struct Renderer {
     /// The catalog revision seen at the last poll: a failure is retried once the catalog changes
     /// its photo (a relinked or re-imported file), see [`Self::follow_catalog`].
     catalog_rev: u64,
+    /// The availability's `gone_generation` seen at the last poll: a file found gone or back.
+    files_generation: u64,
+    /// The failed photos whose files were known missing: when such a file is found back, its
+    /// failures are dropped, see [`Self::follow_catalog`].
+    missing_failed: std::collections::HashSet<PhotoId>,
+    /// Photo → (the photo as it failed, the thumbnail buckets that failed for it since its failure first stood): see [`Self::thumb_failed_as_is`].
+    thumb_failed_at: HashMap<PhotoId, (std::sync::Weak<lightcraft_catalog::Photo>, Vec<usize>)>,
     /// Prefetch slot → key of the last job submitted (each runs once).
     prefetched: HashMap<Slot, u64>,
     /// Variant key → frame it was last asked for (LRU of [`Slot::Variant`] textures).
@@ -637,7 +646,8 @@ impl Renderer {
             live_hdr_histogram: None,
             curve_histogram: None,
             scope_frame: None,
-            scope_measurement: None,
+            scope_spaces: Vec::new(),
+            scope_measurements: Vec::new(),
             scope_measuring: None,
             scope_measure_failed: None,
             measure_scope: None,
@@ -655,6 +665,9 @@ impl Renderer {
             quick_edge: HashMap::new(),
             failed: HashMap::new(),
             catalog_rev: 0,
+            files_generation: 0,
+            missing_failed: std::collections::HashSet::new(),
+            thumb_failed_at: HashMap::new(),
             prefetched: HashMap::new(),
             variant_used: HashMap::new(),
             variant_want: 0,
@@ -723,6 +736,9 @@ impl Renderer {
         if old.as_ptr() != Arc::as_ptr(photo) {
             return false;
         }
+        if self.thumb_failed_as_is(photo, bucket) {
+            return true;
+        }
         let slot = Slot::Thumb(photo.id);
         if size > bucket {
             // A larger thumbnail that has already arrived for this photo and settings serves a
@@ -752,6 +768,71 @@ impl Renderer {
             return !self.request_needed(slot, key, crate::panels::grid::BACKGROUND_THUMB_PRIORITY);
         }
         !self.request_needed(slot, key, priority)
+    }
+
+    /// Whether this photo's thumbnail failed and nothing has changed since, so asking at `bucket`
+    /// would fail too: the same photo (an edit makes another `Arc<Photo>`), no library change that
+    /// retries it ([`Self::follow_catalog`]). A request in flight at another bucket doesn't change
+    /// that: Compare would otherwise replace the filmstrip's request with its own failed one every
+    /// frame, so neither ever finished. Without this, two callers at
+    /// different buckets (the grid and the filmstrip, the filmstrip and the loupe's look-ahead,
+    /// Compare and the filmstrip) each took the other's remembered failure for a different job and
+    /// asked again, replacing it: a missing file failed and was logged once a frame for as long as
+    /// the app was open.
+    ///
+    /// A failure stands only for the buckets that failed: each other bucket is asked once, because
+    /// a failure can depend on the size (a brush budget counted at the output size, a camera
+    /// preview read at the edge asked for) and another size can still be in the thumbnail cache;
+    /// once every bucket shown has failed, none is asked again. An online-only answer depends on
+    /// which sizes were kept, so it stands only for its own bucket, as before. Library changes and
+    /// a missing file found back drop the failures, and with them this record.
+    pub fn thumb_failed_as_is(&self, photo: &Arc<lightcraft_catalog::Photo>, bucket: usize) -> bool {
+        let id = photo.id;
+        self.thumb_failure_stands(id)
+            && self.thumb_failed_at.get(&id).is_some_and(|(old, buckets)| old.as_ptr() == Arc::as_ptr(photo) && buckets.contains(&bucket))
+    }
+
+    /// Whether a failure of this photo's thumbnail (not an online-only answer) is remembered for
+    /// the current library.
+    fn thumb_failure_stands(&self, id: PhotoId) -> bool {
+        [Slot::Thumb(id), Slot::ThumbQuick(id)]
+            .iter()
+            .any(|slot| self.failed.get(slot).is_some_and(|f| f.3 == id && f.2 == self.catalog_rev && f.1 != lightcraft_engine::media::ONLINE_ONLY))
+    }
+
+    /// Record the bucket a thumbnail just failed at (before the failure is stored in `failed`).
+    fn note_thumb_failure(&mut self, slot: Slot, key: u64, error: &str) {
+        if error == lightcraft_engine::media::ONLINE_ONLY {
+            return; // stands only for its own bucket, through the slot's failure
+        }
+        let (id, weak, bucket) = match slot {
+            Slot::Thumb(id) => match self.thumb_inputs.get(&id) {
+                Some((weak, bucket, k, _, _)) if *k == key => (id, weak.clone(), *bucket),
+                _ => return,
+            },
+            // (only camera previews that are final are recorded here: another's failure lets the real render run)
+            Slot::ThumbQuick(id) => match self.embedded_thumbs.get(&id) {
+                Some((weak, bucket, k)) if *k == key => (id, weak.clone(), *bucket),
+                _ => return,
+            },
+            _ => return,
+        };
+        let standing = self.thumb_failure_stands(id);
+        if self.thumb_failed_at.len() >= 1024 && !self.thumb_failed_at.contains_key(&id) {
+            self.thumb_failed_at.retain(|_, (p, _)| p.strong_count() > 0);
+            if self.thumb_failed_at.len() >= 1024
+                && let Some(old) = self.thumb_failed_at.keys().next().copied()
+            {
+                self.thumb_failed_at.remove(&old);
+            }
+        }
+        let entry = self.thumb_failed_at.entry(id).or_insert_with(|| (weak.clone(), Vec::new()));
+        if !standing || !entry.0.ptr_eq(&weak) {
+            *entry = (weak, Vec::new());
+        }
+        if !entry.1.contains(&bucket) {
+            entry.1.push(bucket);
+        }
     }
 
     /// Remember the inputs of the thumbnail just requested (`quick`: through a stand-in).
@@ -996,6 +1077,12 @@ impl Renderer {
         }
         self.note_request(slot, job.key, priority, "requested", || render_subject(slot, job.photo, Some(&job.origin)));
         self.pending.insert(slot, (job.key, priority));
+        if slot == Slot::Scopes {
+            self.scope_spaces.retain(|(k, _)| *k != job.key);
+            self.scope_spaces.push((job.key, job.request.space));
+            let extra = self.scope_spaces.len().saturating_sub(16);
+            self.scope_spaces.drain(..extra);
+        }
         job.request_id = lightcraft_preview::next_tick();
         self.requests.insert(
             slot,
@@ -1012,7 +1099,7 @@ impl Renderer {
         }
         let key = job.key;
         let background = matches!(slot, Slot::Thumb(_) | Slot::ThumbQuick(_) | Slot::Prefetch(_));
-        // (the scopes measure sRGB: their render is never converted to the display's values)
+        // (the scopes measure their own colour space's values: their render is never converted for the display)
         let display = if slot == Slot::Scopes { None } else { self.display.clone() };
         self.pool.submit(
             slot,
@@ -1272,7 +1359,7 @@ impl Renderer {
         self.textures.clear();
         self.curve_histogram = None;
         self.scope_frame = None;
-        self.scope_measurement = None;
+        self.scope_measurements.clear();
         self.scope_measuring = None;
         self.curve_input_request = None;
         self.stages.clear();
@@ -1415,15 +1502,18 @@ impl Renderer {
     /// A quick thumbnail's online-only failure that goes stale here is asked for again (its
     /// `quick_tried` mark is dropped), as the full-size slots are by `request_needed`.
     /// A file `files` knows to be missing (its drive unplugged) is still tried at every change, so
-    /// its photo comes back with the drive, as before.
+    /// its photo comes back with the drive, as before. A missing file found back with no library
+    /// change has its failures dropped, so it is tried again at every size; while it stays missing
+    /// they stand, and other files' failures stand whatever is found gone or back.
     fn follow_catalog(&mut self, catalog: &lightcraft_catalog::Catalog, files: &lightcraft_engine::availability::Availability) {
+        self.follow_files(catalog, files);
         let rev = catalog.revision;
         if rev == self.catalog_rev {
             return;
         }
         let old = self.catalog_rev;
         let touched = catalog.touched_since(old);
-        let missing = |id| matches!(catalog.photo(id).map(|p| &p.source), Some(lightcraft_catalog::Source::File { path }) if files.is_offline(path));
+        let missing = |id| photo_file_missing(catalog, files, id);
         let mut retry = Vec::new();
         for (slot, f) in self.failed.iter_mut() {
             if f.2 != old {
@@ -1441,6 +1531,33 @@ impl Renderer {
             }
         }
         self.catalog_rev = rev;
+    }
+
+    /// Drop the failures of photos whose files were known missing and are now found back.
+    fn follow_files(&mut self, catalog: &lightcraft_catalog::Catalog, files: &lightcraft_engine::availability::Availability) {
+        let generation = files.gone_generation();
+        if generation == self.files_generation {
+            return;
+        }
+        self.files_generation = generation;
+        let was = std::mem::take(&mut self.missing_failed);
+        let mut back = Vec::new();
+        for (slot, f) in &self.failed {
+            if photo_file_missing(catalog, files, f.3) {
+                self.missing_failed.insert(f.3);
+            } else if was.contains(&f.3) {
+                back.push(*slot);
+            }
+        }
+        for slot in back {
+            if let Slot::Thumb(id) | Slot::ThumbQuick(id) = slot {
+                self.thumb_failed_at.remove(&id);
+            }
+            self.failed.remove(&slot);
+            if !self.pending.contains_key(&slot) {
+                self.quick_tried.remove(&slot);
+            }
+        }
     }
 
     /// The slots with a render pending (diagnostics: `ui.inspect`).
@@ -1613,9 +1730,22 @@ impl Renderer {
         if slot != Slot::Scopes {
             return self.keep_histogram(slot, photo, key, rendered.histogram);
         }
-        // (measured off the UI thread: [`Self::advance_scope_measurement`])
-        self.scope_frame = Some(ScopeFrame { photo, key, image: Arc::new(rendered.image) });
+        // (measured off the UI thread: [`Self::advance_scope_measurement`]; in the space it was asked in. A result too
+        // old for that to be known is dropped, never guessed to be sRGB: the newest request's key is always known)
+        let Some(space) = self.scope_spaces.iter().rev().find(|(k, _)| *k == key).map(|(_, s)| *s) else { return false };
+        self.scope_frame = Some(ScopeFrame { photo, key, space, image: Arc::new(rendered.image) });
         true
+    }
+
+    /// The last measurement of `scope`, of whichever frame.
+    pub fn scope_measurement(&self, scope: crate::state::Scope) -> Option<&Arc<ScopeMeasurement>> {
+        self.scope_measurements.iter().find(|m| m.scope == scope)
+    }
+
+    /// Keep `m` as the last measurement of its scope.
+    fn keep_scope_measurement(&mut self, m: ScopeMeasurement) {
+        self.scope_measurements.retain(|old| old.scope != m.scope);
+        self.scope_measurements.push(Arc::new(m));
     }
 
     /// Whether a scope frame is being measured on a worker thread.
@@ -1623,13 +1753,13 @@ impl Renderer {
         self.scope_measuring.is_some()
     }
 
-    /// Whether measuring the newest scope frame for the scope shown failed.
+    /// Whether measuring the newest scope frame for the scope in front failed.
     pub fn scope_measure_failed(&self) -> bool {
         self.scope_frame.as_ref().zip(self.measure_scope).is_some_and(|(f, scope)| self.scope_measure_failed == Some((f.key, scope)))
     }
 
-    /// Take a finished scope measurement, and start measuring the newest scope frame when the
-    /// a scope is shown, the frame has no measurement for it yet and nothing else is being measured: one worker at a time, which skips the frames
+    /// Take a finished scope measurement, and start measuring the newest scope frame when
+    /// a scope is in front, the frame has no measurement for it yet and nothing else is being measured: one worker at a time, which skips the frames
     /// that came while it worked. Whether a measurement arrived.
     fn advance_scope_measurement(&mut self, ctx: &egui::Context) -> bool {
         let mut arrived = false;
@@ -1642,7 +1772,7 @@ impl Renderer {
                     self.scope_measuring = None;
                     match result {
                         Ok(m) => {
-                            self.scope_measurement = Some(Arc::new(m.merged_with(self.scope_measurement.as_deref())));
+                            self.keep_scope_measurement(m);
                             arrived = true;
                         }
                         Err(e) => {
@@ -1655,13 +1785,13 @@ impl Renderer {
         }
         let Some(scope) = self.measure_scope else { return arrived };
         let Some(frame) = self.scope_frame.as_ref() else { return arrived };
-        // (a measurement that lacks the scope shown now counts as none)
-        let measured = self.scope_measurement.as_ref().is_some_and(|m| m.photo == frame.photo && m.key == frame.key && m.has(scope));
+        // (the measurement of this frame for the scope in front: an older frame's plot is shown meanwhile)
+        let measured = self.scope_measurement(scope).is_some_and(|m| m.photo == frame.photo && m.key == frame.key);
         if measured || self.scope_measure_failed == Some((frame.key, scope)) {
             return arrived;
         }
-        let (photo, key, image) = (frame.photo, frame.key, frame.image.clone());
-        let measure = move || lightcraft_engine::guard::catch("Measuring the scopes", || ScopeMeasurement::of(photo, key, scope, &image));
+        let (photo, key, space, image) = (frame.photo, frame.key, frame.space, frame.image.clone());
+        let measure = move || lightcraft_engine::guard::catch("Measuring the scopes", || ScopeMeasurement::of(photo, key, scope, space, &image));
         #[cfg(not(target_arch = "wasm32"))]
         {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -1682,7 +1812,7 @@ impl Renderer {
         #[cfg(target_arch = "wasm32")]
         let _ = ctx;
         match measure() {
-            Ok(m) => self.scope_measurement = Some(Arc::new(m.merged_with(self.scope_measurement.as_deref()))),
+            Ok(m) => self.keep_scope_measurement(m),
             Err(_) => self.scope_measure_failed = Some((key, scope)),
         }
         true
@@ -1806,6 +1936,29 @@ impl Renderer {
         true
     }
 
+    /// Remember (and log) a render that failed.
+    fn note_failure(&mut self, session: &Session, slot: Slot, photo: PhotoId, key: u64, source: Option<&lightcraft_catalog::Source>, e: String) {
+        if matches!(slot, Slot::Prefetch(_) | Slot::QuickAhead(_)) {
+            // (a prefetch only prepares: its failure is no warning, but the trace says how it ended)
+            self.decided(|| format!("{}: prefetch failed: {e}", render_subject(slot, photo, source)));
+            return;
+        }
+        let message = render_failure_message(slot, photo, source, &e);
+        #[cfg(test)]
+        self.failure_messages.push(message.clone());
+        log::warn!("{message}");
+        self.note_thumb_failure(slot, key, &e);
+        // (the newest answer wins: an older online-only quick one no longer hides this error)
+        if let Slot::Thumb(id) = slot {
+            self.failed.remove(&Slot::ThumbQuick(id));
+        }
+        // (a file already known missing: its failures are dropped when it is found back)
+        if photo_file_missing(&session.catalog, &session.media.availability, photo) {
+            self.missing_failed.insert(photo);
+        }
+        self.failed.insert(slot, (key, e, self.catalog_rev, photo));
+    }
+
     /// Turn finished jobs into textures. Returns true if anything changed.
     fn collect(&mut self, ctx: &egui::Context, session: &mut Session, inline_ms: f64) -> bool {
         let finished = self.take_finished(inline_ms);
@@ -1891,20 +2044,7 @@ impl Renderer {
                     continue;
                 }
                 Err(e) => {
-                    if !matches!(slot, Slot::Prefetch(_) | Slot::QuickAhead(_)) {
-                        let message = render_failure_message(slot, r.photo, source.as_ref(), &e);
-                        #[cfg(test)]
-                        self.failure_messages.push(message.clone());
-                        log::warn!("{message}");
-                        // (the newest answer wins: an older online-only quick one no longer hides this error)
-                        if let Slot::Thumb(id) = slot {
-                            self.failed.remove(&Slot::ThumbQuick(id));
-                        }
-                        self.failed.insert(slot, (r.key, e, self.catalog_rev, r.photo));
-                    } else {
-                        // (a prefetch only prepares: its failure is no warning, but the trace says how it ended)
-                        self.decided(|| format!("{}: prefetch failed: {e}", render_subject(slot, r.photo, source.as_ref())));
-                    }
+                    self.note_failure(session, slot, r.photo, r.key, source.as_ref(), e);
                     continue;
                 }
             };
@@ -2274,6 +2414,11 @@ impl Renderer {
 /// module, or a test is looking.
 fn logs_decisions() -> bool {
     cfg!(test) || log::log_enabled!(log::Level::Debug)
+}
+
+/// Whether `id`'s file is known to be missing (its drive unplugged): unknown counts as there.
+fn photo_file_missing(catalog: &lightcraft_catalog::Catalog, files: &lightcraft_engine::availability::Availability, id: PhotoId) -> bool {
+    matches!(catalog.photo(id).map(|p| &p.source), Some(lightcraft_catalog::Source::File { path }) if files.is_offline(path))
 }
 
 /// How the log names a render: its slot, its photo and that photo's source, for every

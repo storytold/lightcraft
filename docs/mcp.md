@@ -266,6 +266,7 @@ selected photo, and `export` uses the selection for batch export, as above.
 | `ui_inspect` | View, panel, window/image rects, selection, status |
 | `set_ui {state}` | Merge UI state, e.g. `{"view": "detail"}` |
 | `list_widgets {filter?}` / `click {widget \| x,y, count?, button?}` | Widgets by automation id; real egui clicks (`button: "right"` right-clicks) |
+| `reveal_widget {widget}` | Scrolls a Keyword List row (`keywordRow:<keyword>`, `keywordRowToggle:`, `keywordCheck:`, `keywordShow:`) into view, opening the levels above it; only rows near the view are built and listed |
 | `press_key {key, cmd?, shift?, alt?}` / `type_text {text}` | Keyboard input (shortcuts) |
 | `clipboard {action, text?}` | Cut, copy or paste in the focused text field (⌘X / ⌘C / ⌘V; refused when none has the focus; cut and copy write the system clipboard); `ui_inspect` → `copied` is what was copied |
 | `pointer_gesture {events}` | Gestures in normalized image coordinates (brush strokes, gradients, crop handles) |
@@ -432,7 +433,8 @@ being processed finishes first: completed photos remain, each written with the e
 file writer, and there are no partial files to delete. Unrelated outputs and earlier exports
 are untouched. In a headless batch export, a photo that fails while it is exported (a missing
 original, for one) is listed as `{photo, file, error}` in `files` and later photos continue
-exporting. A photo that can't be prepared (a generated demo photo exported as Original, an
+exporting; when every photo fails, the request is an `isError` tool result that names the
+first failure. A photo that can't be prepared (a generated demo photo exported as Original, an
 export too large for the computer's memory) makes the whole request an `isError` tool result
 before anything is written, as in the desktop app. A failed single-photo export is an `isError`
 tool result. Transport mutexes recover poisoning.

@@ -457,6 +457,68 @@ fn built_in_lens_matches_by_camera_mount_and_focal_range() {
     assert_eq!(exif_focal_range(&tokens(&huge)), Some((6.0, 6.0)));
 }
 
+/// A file that names no lens gets its camera's built-in lens, and only a camera with a fixed lens has one: on a
+/// body's mount a lone profile is some lens, not the lens (#3855).
+#[test]
+fn a_built_in_lens_needs_a_fixed_lens_camera() {
+    let xml = r#"<lensdatabase>
+  <camera><maker>Testcam</maker><model>Testcam Compact C1</model><mount>testcamC1</mount><cropfactor>2.7</cropfactor></camera>
+  <camera><maker>Testcam</maker><model>TC-K</model><mount>Testcam K</mount><cropfactor>1</cropfactor></camera>
+  <camera><maker>Testcam</maker><model>TC-0</model><cropfactor>1</cropfactor></camera>
+  <lens><maker>Testcam</maker><model>Testcam Compact C1 &amp; compatibles</model><model lang="en">fixed lens</model>
+    <mount>testcamC1</mount><cropfactor>2.7</cropfactor>
+    <calibration><distortion model="poly3" focal="8.8" k1="-0.03" /><distortion model="poly3" focal="36.8" k1="0.004" /></calibration></lens>
+  <lens><maker>Otherlens</maker><model>Otherlens Makro 2/100</model><mount>Testcam K</mount><cropfactor>1</cropfactor>
+    <calibration><distortion model="poly3" focal="100" k1="0.002" /></calibration></lens>
+</lensdatabase>"#;
+    let mut db = LensDb::parse(xml).unwrap();
+    let cam = |model: &str| db.find_camera("Testcam", model).cloned().unwrap();
+    let (compact, body, mountless) = (cam("Testcam Compact C1"), cam("TC-K"), cam("TC-0"));
+    assert_eq!(db.find_built_in_lens("", &compact).unwrap().mounts, ["testcamC1"]);
+    assert_eq!(db.find_built_in_lens("8.8-36.8mm f/1.8-2.8", &compact).unwrap().mounts, ["testcamC1"]);
+    assert!(db.find_built_in_lens("", &body).is_none(), "any lens of the mount could be on a body");
+    assert!(db.find_built_in_lens("100mm f/2", &body).is_none());
+    assert!(db.find_built_in_lens("", &mountless).is_none());
+    let mut cased = db.clone();
+    cased.lenses[0].mounts = vec!["TestcamC1".into()];
+    assert!(cased.find_built_in_lens("8.8-36.8mm f/1.8-2.8", &compact).is_none(), "mount identity is case sensitive");
+    // nor does such a profile make the camera's own ambiguous
+    cased.lenses.push(db.lenses[0].clone());
+    assert_eq!(cased.find_built_in_lens("8.8-36.8mm f/1.8-2.8", &compact).unwrap().mounts, ["testcamC1"]);
+    // a profile named by focal length has to name the whole specification, whatever number its camera has
+    for (name, found) in [
+        ("Testcam C 1 8.8-36.8 mm f/1.8-2.8", true),
+        ("Testcam 8.8-36.8mm f/1.8-2.8 & compatibles", true),
+        ("Testcam 8.8-36.8mm f/1.8-4", false),
+        ("Testcam 4-8.8-36.8mm f/1.8-2.8", false),
+        ("Testcam 36.8mm f/1.8-2.8", false),
+        ("Testcam C1 8.8 - 36.8 mm f/1.8 - 2.8", true),
+        ("Testcam C1 8.8  -  36.8  mm f/1.8-2.8", true),
+        ("Testcam C1 - 8.8-36.8mm f/1.8-2.8", true),
+        ("Testcam 8.8-36.8mm f/1.8-2.8 - compatibles", true),
+        ("Testcam 4 - 8.8-36.8mm f/1.8-2.8", false),
+        ("Testcam 4 mm - 8.8-36.8 mm f/1.8-2.8", false),
+    ] {
+        let mut named = db.clone();
+        named.lenses[0].models = vec![name.into()];
+        assert_eq!(named.find_built_in_lens("8.8-36.8mm f/1.8-2.8", &compact).is_some(), found, "{name}");
+        assert!(named.find_built_in_lens("", &compact).is_some(), "no specification, one profile: {name}");
+    }
+    // a second profile on the compact's mount (the lens with a converter): the focal range picks, and nothing does without it
+    let mut converter = db.lenses[0].clone();
+    converter.models = vec!["Testcam Compact C1 with tele converter".into()];
+    converter.distortion = vec![(62.0, converter.distortion[0].1)];
+    db.lenses.push(converter);
+    assert_eq!(db.find_built_in_lens("8.8-36.8mm f/1.8-2.8", &compact).unwrap().models[0], "Testcam Compact C1 & compatibles");
+    assert!(db.find_built_in_lens("", &compact).is_none());
+    // a converter calibrated at the lens's own focal lengths fits the range as well: ambiguous, in either order
+    let n = db.lenses.len();
+    db.lenses[n - 1].distortion = db.lenses[0].distortion.clone();
+    assert!(db.find_built_in_lens("8.8-36.8mm f/1.8-2.8", &compact).is_none());
+    db.lenses.swap(0, n - 1);
+    assert!(db.find_built_in_lens("8.8-36.8mm f/1.8-2.8", &compact).is_none());
+}
+
 #[test]
 fn tied_built_in_lens_matches_prefer_a_known_calibration_crop() {
     let mut db = db();
@@ -636,4 +698,21 @@ fn teleconverter_combo_does_not_inherit_base_profile() {
         db.find_lens(Some("Nikon"), "NIKKOR Z 400mm f/4.5 VR S Z TC-1.4x", None).is_none(),
         "teleconverter combos do not inherit the base profile",
     );
+}
+
+/// lensfun's `<mount>` records say which other mounts' lenses fit a body (an EF-S body takes EF and, adapted, M42
+/// lenses); the records and the cameras using them can be in different files.
+#[test]
+fn mount_records_list_the_mounts_whose_lenses_fit() {
+    let mut db = LensDb::parse(
+        r#"<lensdatabase><mount><name>Canon EF-S</name><compat>Canon EF</compat><compat>M42</compat></mount>
+        <mount><name>Canon EF</name><compat>M42</compat></mount></lensdatabase>"#,
+    )
+    .unwrap();
+    db.extend(
+        LensDb::parse(r#"<lensdatabase><mount><name>canon ef-s</name><compat>M42</compat><compat>T2</compat></mount></lensdatabase>"#).unwrap(),
+    );
+    assert_eq!(db.mounts_fitting("Canon EF-S"), ["Canon EF-S", "Canon EF", "M42", "T2"], "its own first, each once");
+    assert_eq!(db.mounts_fitting("Canon EF"), ["Canon EF", "M42"]);
+    assert_eq!(db.mounts_fitting("Sony E"), ["Sony E"], "no record: its own only");
 }
