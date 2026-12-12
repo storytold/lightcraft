@@ -129,7 +129,13 @@ pub struct LibraryLock {
 impl LibraryLock {
     /// Lock `dir` (which must exist) for this process. Fails only when another process holds it.
     pub fn acquire(dir: &Path, program: &str) -> Result<LibraryLock, LockError> {
-        let folder = OpenedFolder::at(dir).ok();
+        let folder = match OpenedFolder::at(dir) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                log::warn!("library {}: can't identify the folder ({e})", dir.display());
+                None
+            }
+        };
         let unlocked = |why: io::Error| {
             log::warn!("library {}: can't lock {LOCK} ({why}); opening it without protection against a second program", dir.display());
             LibraryLock { dir: dir.to_path_buf(), file: None, held: false, folder: folder.clone(), note: None }
@@ -199,7 +205,7 @@ impl LibraryLock {
         }
         let path = self.dir.join(OWNER);
         if crate::opened_folder::holds_exactly(&path, ours) {
-            let _ = std::fs::remove_file(&path);
+            crate::safe_file::discard(&path);
         }
     }
 }

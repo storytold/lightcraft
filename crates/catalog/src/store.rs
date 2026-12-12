@@ -285,7 +285,7 @@ impl Store for FsStore {
             // no staging file is left beside the library (a kept copy is all or nothing), unless it is no longer ours: a
             // folder or a name that came to belong to another save keeps its file (see `check_staging`)
             if check_staging(&self.folder, &tmp, &f).is_ok() {
-                let _ = std::fs::remove_file(&tmp);
+                crate::safe_file::discard(&tmp);
             }
             return Err(e);
         }
@@ -321,7 +321,7 @@ impl Store for FsStore {
             Ok(n) => n,
             Err(e) => {
                 if check_staging(&self.folder, &tmp, &file).is_ok() {
-                    let _ = std::fs::remove_file(&tmp);
+                    crate::safe_file::discard(&tmp);
                 }
                 return Err(e);
             }
@@ -330,7 +330,7 @@ impl Store for FsStore {
         if let Err(e) = std::fs::rename(&tmp, self.path(name)) {
             // (as in `write_atomic`: the staging file goes unless it came to belong to another save)
             if check_staging(&self.folder, &tmp, &file).is_ok() {
-                let _ = std::fs::remove_file(&tmp);
+                crate::safe_file::discard(&tmp);
             }
             return Err(e);
         }

@@ -122,6 +122,14 @@ fn parent_of(path: &Path) -> &Path {
     path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
+pub(crate) fn discard(path: &Path) {
+    if let Err(e) = fs::remove_file(path)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        log::warn!("can't remove {}: {e}", path.display());
+    }
+}
+
 /// Make a rename or a new name in `dir` durable (POSIX). Opening a directory fails on Windows,
 /// where NTFS journals the rename itself, so errors are ignored.
 pub fn sync_dir(dir: &Path) {
@@ -177,7 +185,7 @@ fn write_temp(path: &Path, sync: bool, private: bool, fill: &mut dyn FnMut(&mut 
     match r {
         Ok(n) => Ok((tmp, n)),
         Err(e) => {
-            let _ = fs::remove_file(&tmp);
+            discard(&tmp);
             Err(e)
         }
     }
@@ -213,7 +221,7 @@ pub fn write_atomic_nosync(path: &Path, data: &[u8]) -> io::Result<()> {
 fn replace_with(path: &Path, sync: bool, private: bool, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<u64> {
     let (tmp, n) = write_temp(path, sync, private, fill)?;
     if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
+        discard(&tmp);
         return Err(e);
     }
     if sync {
@@ -257,7 +265,7 @@ pub fn write_new_unique(candidates: &mut dyn Iterator<Item = PathBuf>, data: &[u
         Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{}: no free file name", first.display())))
     })();
     // after a hard link the temp name is a second name of the new file; after a rename it's gone
-    let _ = fs::remove_file(&tmp);
+    discard(&tmp);
     r
 }
 
@@ -278,7 +286,7 @@ fn publish_new_by_rename(tmp: &Path, path: &Path, before_claim: &dyn Fn()) -> io
     before_claim();
     OpenOptions::new().write(true).create_new(true).open(path)?;
     if let Err(e) = fs::rename(tmp, path) {
-        let _ = fs::remove_file(path);
+        discard(path);
         return Err(e);
     }
     Ok(())
