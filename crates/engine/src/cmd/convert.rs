@@ -255,7 +255,9 @@ fn is_edit_copy_name(original_name: &str, dir: &str, copy: &str) -> bool {
 
 /// Stack an edit copy on top of its original, expanded so both show.
 fn stack_on_top(s: &mut Session, copy: u64, original: u64) {
-    let _ = s.execute("stack.group", &json!({"ids": [copy, original], "top": copy, "collapsed": false}));
+    if let Err(e) = s.execute("stack.group", &json!({"ids": [copy, original], "top": copy, "collapsed": false})) {
+        log::warn!("the edit copy was added but not stacked with its original: {e}");
+    }
 }
 
 /// The op that records `file_size` as `ph`'s file's length, everything else about its content kept, or `None` when it

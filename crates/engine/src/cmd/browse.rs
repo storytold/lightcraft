@@ -347,7 +347,9 @@ pub(crate) fn rename_folder_on_disk(from: &str, to: &str) -> std::result::Result
         }
         std::fs::rename(src, &tmp).map_err(|e| format!("{from} → {to}: {e}"))?;
         return std::fs::rename(&tmp, dst).map_err(|e| {
-            let _ = std::fs::rename(&tmp, src);
+            if let Err(undo) = std::fs::rename(&tmp, src) {
+                log::warn!("could not move {} back to {}: {undo}", tmp.display(), src.display());
+            }
             format!("{from} → {to}: {e}")
         });
     }
@@ -406,7 +408,9 @@ fn create_folder(s: &mut Session, p: &Value) -> Result<Value> {
     folder_on_disk("", &path).map_err(|e| bad(C, e))?;
     let undo = crate::FolderMove { from: path.clone(), to: String::new(), on_disk: true };
     if let Err(e) = s.commit_with_folder(&format!("Create Folder “{name}”"), Op::Batch { ops: vec![] }, undo) {
-        let _ = remove_empty_folder(&path);
+        if let Err(cleanup) = remove_empty_folder(&path) {
+            log::warn!("could not remove the new folder {path}: {cleanup}");
+        }
         return Err(e);
     }
     Ok(json!({"path": path}))
