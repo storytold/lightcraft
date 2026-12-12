@@ -43,10 +43,10 @@ fn an_original_that_goes_offline_shows_a_mark_on_its_tile_and_a_pill_in_the_loup
     let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
     h.app.ui.view = ViewMode::PhotoGrid;
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after setting ui.view");
     let (mark, failed) = (format!("badge:offline:{}", id.0), format!("badge:failed:{}", id.0));
     assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(w, _)| *w == format!("thumb:{}", id.0))), "the tile shows");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the UI");
     assert!(!has(&h, &mark) && !has(&h, &failed), "the original is there");
 
     // the drive goes away; the drawn thumbnail stays
@@ -63,7 +63,7 @@ fn an_original_that_goes_offline_shows_a_mark_on_its_tile_and_a_pill_in_the_loup
     h.app.session.media.availability.set_probe(Arc::new(|p| std::path::Path::new(p).exists()));
     assert!(h.step_until(SETTLE, |h| !h.app.widgets.iter().any(|(w, _)| *w == "loupe:offline")), "the pill goes");
     h.app.ui.view = ViewMode::PhotoGrid;
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after setting ui.view");
     assert!(h.step_until(SETTLE, |h| !h.app.widgets.iter().any(|(w, _)| *w == format!("badge:offline:{}", id.0))), "the mark goes");
 }
 
@@ -91,7 +91,7 @@ fn a_rendered_loupe_shows_the_offline_pill_when_its_original_goes() {
         h.step_until(SETTLE, |h| h.app.renderer.textures.contains_key(&crate::render::Slot::Main) && !has(h, "loupe:rendering")),
         "the loupe renders"
     );
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after setting ui.view");
     assert!(!has(&h, "loupe:offline") && !has(&h, "loupe:renderFailed"), "the original is there");
 
     h.app.session.media.availability.set_probe(Arc::new(|_| false));

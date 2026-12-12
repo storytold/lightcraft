@@ -19,7 +19,7 @@ fn demo(size: [f32; 2], ui: serde_json::Value) -> Headless {
     let mut h = Headless::new(app, size, 1.0);
     let r = h.request("ui.set", ui, T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     h
 }
 
@@ -160,13 +160,13 @@ fn a_narrow_window_shrinks_the_panels_without_forgetting_their_width() {
     let mut h = demo([1400.0, 900.0], json!({"view": "detail", "right": "edit", "leftPanel": true, "rightWidth": 480.0, "leftWidth": 400.0}));
     assert_eq!(widget(&h, "panel:right_panel").width(), 480.0);
     h.request("ui.resize", json!({"width": 1000.0, "height": 800.0}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.resize");
     let (left, right) = (widget(&h, "panel:left_panel"), widget(&h, "panel:right_panel"));
     assert!(right.left() - left.right() >= MIN_PHOTO_WIDTH - 1.0, "{left:?} {right:?}");
     // the chosen widths come back when the window does
     assert_eq!((h.app.ui.left_width, h.app.ui.right_width), (400.0, 480.0));
     h.request("ui.resize", json!({"width": 1400.0, "height": 900.0}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.resize");
     assert_eq!(widget(&h, "panel:right_panel").width(), 480.0);
 }
 
@@ -268,7 +268,7 @@ fn the_sidebar_draws_its_sections_as_arranged() {
     assert!(has(&h, "sidebarEmpty:folders") && !has(&h, "sidebarEmpty:keywords"));
     let r = h.request("ui.set", json!({"sidebar": [{"id": "keywords"}, {"id": "byDate", "hidden": true}, {"id": "albums"}]}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     let drawn = sections_drawn(&h);
     assert_eq!(listed(&drawn), ["keywords", "albums", "folders"], "{drawn:?}");
     assert!(!h.app.widgets.iter().any(|(w, _)| w.starts_with("source:date:")), "a hidden section draws no rows");
@@ -722,7 +722,7 @@ fn the_header_of_a_long_section_stays_in_sight() {
     assert!(h.app.widgets.iter().any(|(w, r)| w == "icon:albumNew" && pinned.contains_rect(*r)), "with its buttons");
     // folded from the pinned header: Albums' own header is what the sidebar shows now
     click(&mut h, "sidebarSectionPinned:albums");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after click sidebarSectionPinned:albums");
     assert!(h.app.ui.sidebar_section_collapsed("albums"));
     assert!(!has(&h, "sidebarSectionPinned:albums"), "a folded section has no rows to pin its header over");
     let own = header(&h, "albums");
@@ -891,7 +891,7 @@ fn the_keywords_header_creates_a_keyword() {
     h.step();
     assert!(has(&h, "source:keyword:zebra crossing"), "the new keyword is listed");
     // the sidebar scrolls to it: it is listed last, below what the panel shows
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the UI");
     let (row, panel) = (widget(&h, "source:keyword:zebra crossing"), widget(&h, "panel:left_panel"));
     assert!(panel.contains_rect(row), "the new keyword is in sight: {row:?} in {panel:?}");
 }
@@ -1513,7 +1513,7 @@ fn folders_app_prepared(paths: &[&str], size: [f32; 2], services: Services, prep
     let mut h = Headless::new(app, size, 1.0);
     let r = h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     h
 }
 
@@ -1611,6 +1611,7 @@ fn a_chain_of_single_folders_starts_open() {
 /// the room a row keeps for its name, counts five digits wide all the way up, and a color label on
 /// the deepest folder (a dot just before its count). Returns the deepest folder's path. (The chain
 /// is opened in the widest panel, where every triangle can be reached; the panel is narrowed after.)
+#[track_caller]
 fn folders_app_with_deep_labeled_chain() -> (Headless, String) {
     let names: Vec<String> = (1..=14).map(|i| format!("level-{i:02}")).collect();
     let mut paths = Vec::new();
@@ -1627,7 +1628,7 @@ fn folders_app_with_deep_labeled_chain() -> (Headless, String) {
     let mut h = folders_app_sized(&refs, [1400.0, 1500.0]);
     let r = h.request("ui.set", json!({"leftWidth": crate::state::LEFT_WIDTH.max}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     let mut path = String::new();
     for name in &names[..names.len() - 1] {
         path.push('/');
@@ -1642,7 +1643,7 @@ fn folders_app_with_deep_labeled_chain() -> (Headless, String) {
     h.app.run("folder.label", json!({"path": dir, "label": "red"})).unwrap();
     let r = h.request("ui.set", json!({"leftWidth": crate::state::LEFT_WIDTH.min}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set leftWidth");
     assert_eq!(h.app.ui.left_width, crate::state::LEFT_WIDTH.min, "the panel at its narrowest");
     (h, dir)
 }
@@ -1708,7 +1709,7 @@ fn a_count_never_covers_the_name_of_a_deep_row() {
     for width in (200..=330).step_by(2) {
         let r = h.request("ui.set", json!({"leftWidth": width}), T);
         assert_eq!(r["ok"], true, "{r}");
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after ui.set leftWidth");
         // and the deepest row's color dot and count still come after its name
         let (label, count) = (widget(&h, &format!("label:libfolder:{deep}")), widget(&h, &format!("count:libfolder:{deep}")));
         let mark = widget(&h, &format!("labelMark:libfolder:{deep}"));
@@ -1755,7 +1756,7 @@ fn a_count_that_gives_way_is_whole_after_a_sideways_flick() {
     for dx in [-10.0, -20.0, -30.0, -40.0, -60.0, -90.0, 20.0, 40.0, 90.0] {
         for width in [210, 230, 250, 290] {
             h.request("ui.set", json!({"leftWidth": width}), T);
-            h.settle(SETTLE);
+            h.settled(SETTLE, "after ui.set leftWidth");
             h.request("ui.scroll", json!({"dx": dx}), T);
             h.step();
             assert_counts_whole(&h, &format!("a flick of {dx} at {width} pt"));
@@ -1774,7 +1775,7 @@ fn a_count_that_gives_way_is_whole_when_the_panel_grows_in_one_frame() {
                 let r = h.request("ui.set", json!({"leftWidth": width}), T);
                 assert_eq!(r["ok"], true, "{r}");
                 if width == from {
-                    h.settle(SETTLE);
+                    h.settled(SETTLE, "after ui.set leftWidth");
                 } else {
                     h.step();
                 }
@@ -1844,7 +1845,7 @@ fn the_masking_panel_has_no_widget_id_clashes() {
     let mut h = demo([1400.0, 1000.0], json!({"view": "detail", "right": "masking"}));
     let r = h.request("engine.execute", json!({"command": "mask.add", "params": {"kind": "linear"}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after mask.add");
     h.step();
     let clashes = id_clash_warnings(&h);
     let near = |p: egui::Pos2| h.app.widgets.iter().filter(|(_, r)| r.expand(6.0).contains(p)).map(|(w, _)| w.clone()).collect::<Vec<_>>();
@@ -1937,7 +1938,7 @@ fn show_in_folders_scrolls_the_folder_into_view() {
     let mut h = folders_app_sized(&refs, [1400.0, 500.0]);
     activate(&mut h, "/pics/f59/a.jpg");
     h.app.run("app.showInFolders", json!({})).unwrap();
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after app.showInFolders");
     let row = widget(&h, "source:libfolder:/pics/f59");
     assert!(row.top() >= widget(&h, "sidebarTitle").bottom() && row.bottom() <= 500.0, "in view: {row:?}");
 }
@@ -2303,6 +2304,7 @@ fn removing_a_disk_from_the_library_asks_first() {
 /// A library with a photo in every folder down `deep` and two folders below it, in a window
 /// `size` big, with every level but the last opened. (Every level holds a photo, so it has a row
 /// of its own and starts closed, whether or not the sidebar passes over folders that only lead on.)
+#[track_caller]
 fn narrow_chain_of_folders_app(deep: &str, size: [f32; 2]) -> Headless {
     let mut paths = vec![format!("{deep}/x/1.jpg"), format!("{deep}/y/2.jpg")];
     let mut levels = Vec::new();
@@ -2319,7 +2321,7 @@ fn narrow_chain_of_folders_app(deep: &str, size: [f32; 2]) -> Headless {
     // widest panel, where every triangle can be reached; the panel goes back to its usual width after
     let r = h.request("ui.set", json!({"leftWidth": crate::state::LEFT_WIDTH.max}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     for level in &levels[..levels.len() - 1] {
         let toggle = format!("libraryFolderToggle:{level}");
         assert!(h.step_until(T, |h| has(h, &toggle)), "{toggle} is drawn");
@@ -2329,7 +2331,7 @@ fn narrow_chain_of_folders_app(deep: &str, size: [f32; 2]) -> Headless {
     assert!(h.step_until(T, |h| has(h, &last)), "{last} is drawn");
     let r = h.request("ui.set", json!({"leftWidth": crate::state::LEFT_WIDTH.default}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     h
 }
 
@@ -2389,7 +2391,7 @@ fn a_deep_library_path_narrows_the_indent_instead_of_cutting_the_names() {
     // a wide panel has room for full steps again
     let r = h.request("ui.set", json!({"leftWidth": 480.0}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     assert_eq!(indent_step(&h.view.ctx), INDENT_STEP, "a wide panel indents by the full step");
     let xs = chevron_xs(&h, deep);
     assert!(xs.windows(2).all(|w| (w[1] - w[0] - INDENT_STEP).abs() < 0.5), "a wide panel's levels step by the full step: {xs:?}");
@@ -2471,7 +2473,7 @@ fn widening_the_sidebar_shows_more_of_a_long_name() {
     let narrow = widget(&h, &id).width();
     let r = h.request("ui.set", json!({"leftWidth": 480.0}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     h.step();
     assert!(widget(&h, &id).width() > narrow + 100.0, "a wider panel shows more of it");
 }
@@ -2559,7 +2561,7 @@ fn date_and_keyword_rows_show_their_photos_from_any_source() {
     let (row, key) = (format!("source:date:{year}"), "date");
     let r = h.request("engine.execute", json!({"command": "library.source", "params": {"kind": "recentlyDeleted"}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.source");
     assert!(h.app.session.visible().is_empty(), "nothing deleted in the demo");
     let r = h.request("ui.clickWidget", json!({"id": row}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -2654,7 +2656,7 @@ fn recognise_faces_stays_off_until_a_model_is_chosen() {
     assert_eq!(h.app.session.execute("faces.gpu", &json!({})).unwrap()["cpuOnly"], true);
     let r = h.request("engine.execute", json!({"command": "app.settings", "params": {"tab": "faces"}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after app.settings");
     // (the first request switches the widget list on, the next frame fills it)
     h.request("ui.widgets", json!({}), T);
     h.step();
@@ -2705,7 +2707,7 @@ fn local_photos_cannot_be_added_to_albums_until_they_join_my_photos() {
     std::fs::write(dir.join("a.png"), lightcraft_engine::export::encode_image(&img, &o).unwrap()).unwrap();
     let r = h.request("engine.execute", json!({"command": "library.browse", "params": {"path": dir.to_string_lossy()}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.browse");
     let vis = h.app.session.visible_cloned();
     assert_eq!(vis.len(), 1, "{vis:?}");
     let local = vis[0];
@@ -2760,7 +2762,7 @@ fn local_photos_cannot_be_added_to_albums_until_they_join_my_photos() {
     let row = widget(&h, &format!("source:album:{album}"));
     let r = h.request("ui.drag", json!({"x": thumb.center().x, "y": thumb.center().y, "toX": row.center().x, "toY": row.center().y, "steps": 12}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.drag");
     assert!(h.app.session.catalog.album(album_id).unwrap().photos.is_empty(), "nothing invisible was added");
     assert!(h.app.ui.dragging_photos.is_none(), "the drag ended");
     let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
@@ -2888,7 +2890,7 @@ fn an_album_menu_imports_into_that_album() {
     let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
     let r = h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     // the demo's top-level album and album folder, both shown in the sidebar
     let id_of = |name: &str| h.app.session.catalog.albums().find(|a| a.name == name).map(|a| a.id.0).expect(name);
     let (album, folder) = (id_of("Garden"), id_of("Travel 2026"));
@@ -2994,7 +2996,7 @@ fn the_delete_key_in_recently_deleted_deletes_permanently() {
     let ids: Vec<u64> = photos.iter().map(|p| p.0).collect();
     exec(&mut h, "photo.delete", json!({"ids": ids}));
     exec(&mut h, "library.source", json!({"kind": "recentlyDeleted"}));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.source");
     let in_trash = |h: &Headless, i: usize| h.app.session.catalog.photo(photos[i]).is_some_and(|p| p.deleted);
 
     // (the setting, the photos selected, the one left alone)
@@ -3002,7 +3004,7 @@ fn the_delete_key_in_recently_deleted_deletes_permanently() {
         h.app.ui.settings.confirm_delete = confirm;
         exec(&mut h, "library.select", json!({"ids": pair.map(|i| ids[i])}));
         h.request("ui.key", json!({"key": "delete"}), T);
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after key delete");
         assert_eq!(h.app.ui.dialog, None, "nothing to confirm (confirm {confirm})");
         assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains('2')), "a toast says how many (confirm {confirm})");
         assert!(pair.iter().all(|&i| h.app.session.catalog.photo(photos[i]).is_none()), "deleted permanently (confirm {confirm})");
@@ -3020,7 +3022,7 @@ fn the_delete_key_in_recently_deleted_deletes_permanently() {
         exec(&mut h, "library.select", json!({"ids": [ids[0], live.0]}));
         assert_eq!(h.app.session.selected(), vec![photos[0], live], "a mixed selection in {kind}");
         h.request("ui.key", json!({"key": "delete"}), T);
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after key delete");
         assert_eq!(h.app.ui.dialog, Some(crate::state::Dialog::ConfirmDelete { count: 1 }), "the dialog counts only the photo that moves ({kind})");
         h.request("ui.dialog.cancel", json!({}), T);
         assert!(in_trash(&h, 0), "the deleted photo stays in Recently Deleted ({kind})");
@@ -3066,7 +3068,7 @@ fn delete_permanently_shows_the_key_only_when_it_would_do_that() {
     let (trashed, live) = (all[0], all[1]);
     exec(&mut h, "photo.delete", json!({"ids": [trashed.0]}));
     exec(&mut h, "library.source", json!({"kind": "recentlyDeleted"}));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.source");
     let hint = |h: &Headless| -> Option<String> {
         let bar = crate::menubar::menu_bar(&h.app);
         let photo = &bar.iter().find(|(t, _)| t == "Photo").expect("Photo menu").1;
@@ -3095,7 +3097,7 @@ fn delete_permanently_shows_the_key_only_when_it_would_do_that() {
     exec(&mut h, "library.select", json!({"ids": [trashed.0]}));
     let r = h.request("ui.set", json!({"view": "detail", "right": "masking"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     assert_eq!(hint(&h), None, "Masking takes the key");
 }
 
@@ -3187,7 +3189,7 @@ fn the_delete_key_leaves_already_deleted_photos_alone_outside_recently_deleted()
     let ids: Vec<u64> = photos.iter().map(|p| p.0).collect();
     exec(&mut h, "photo.delete", json!({"ids": ids}));
     exec(&mut h, "library.source", json!({"kind": "all"}));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.source");
 
     for confirm in [true, false] {
         h.app.ui.settings.confirm_delete = confirm;
@@ -3195,7 +3197,7 @@ fn the_delete_key_leaves_already_deleted_photos_alone_outside_recently_deleted()
         exec(&mut h, "library.select", json!({"ids": ids}));
         assert_eq!(h.app.session.selected(), photos, "the deleted photos are selected (confirm {confirm})");
         h.request("ui.key", json!({"key": "delete"}), T);
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after key delete");
         assert_eq!(h.app.ui.dialog, None, "no move is offered (confirm {confirm})");
         assert!(h.app.ui.toast.is_some(), "a toast says what to do instead (confirm {confirm})");
         assert!(
@@ -3326,7 +3328,7 @@ fn the_histogram_clipping_buttons_stay_clear_of_the_hovered_scroll_bar() {
 fn kde_recovery_hint_fits_the_visible_sidebar() {
     let mut h = folders_app(&["/run/user/1000/kio-fuse-test/smb/nas/missing.jpg"]);
     click(&mut h, "source:missing");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after clicking source:missing");
     let (text, clip) = h
         .view
         .shapes

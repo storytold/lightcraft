@@ -8,12 +8,14 @@ use std::time::Duration;
 
 const WAIT: Duration = Duration::from_secs(20);
 
+#[track_caller]
 fn ask(h: &mut Headless, method: &str, params: Value) {
     let result = h.request(method, params, WAIT);
     assert_eq!(result["ok"], true, "{method}: {result}");
-    h.settle(WAIT);
+    h.settled(WAIT, &format!("after {method}"));
 }
 
+#[track_caller]
 fn setup() -> (Headless, Vec<u64>) {
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1400.0, 1000.0], 1.0);
@@ -25,7 +27,7 @@ fn setup() -> (Headless, Vec<u64>) {
     h.app.ui.reference = Some(ids[3]);
     h.app.ui.zoom = Zoom::Percent(100.0);
     h.app.ui.pan = (7.0, -5.0);
-    h.settle(WAIT);
+    h.settled(WAIT, "after setting ui.pan");
     assert_eq!(h.app.ui.compare, Some((ids[0], ids[1])));
     (h, ids)
 }
@@ -79,7 +81,7 @@ fn compare_external155_swap_real_press_release_preserves_active_pin_and_navigati
         h.step();
         h.step();
     }
-    h.settle(WAIT);
+    h.settled(WAIT, "the UI");
     assert_eq!(h.app.ui.compare, Some((ids[1], ids[0])));
     assert_eq!(h.app.session.active(), Some(PhotoId(ids[1])), "swap keeps the same photo active, not the same pane");
     assert_eq!(selected(&h), vec![ids[1], ids[0]]);
@@ -114,7 +116,7 @@ fn compare_external155_make_select_actual_click_advances_exactly_once() {
 fn compare_external155_clear_reference_keyboard_activation_keeps_active_selection_and_pair() {
     let (mut h, ids) = setup();
     h.app.ui.view = ViewMode::Reference;
-    h.settle(WAIT);
+    h.settled(WAIT, "after setting ui.view");
     let selection = selected(&h);
     let active = h.app.session.active();
     let pair = h.app.ui.compare;
@@ -152,7 +154,7 @@ fn compare_external155_escape_cancels_both_menus_without_retargeting_photos() {
     let (mut h, ids) = setup();
     for (view, photo, row) in [(ViewMode::Compare, ids[0], "compare:swap"), (ViewMode::Reference, ids[3], "compare:clearReference")] {
         h.app.ui.view = view;
-        h.settle(WAIT);
+        h.settled(WAIT, "after setting ui.view");
         let before = snapshot(&h);
         open(&mut h, photo, row);
         ask(&mut h, "ui.key", json!({"key": "Escape"}));

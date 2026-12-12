@@ -13,6 +13,7 @@ use crate::{LightcraftApp, Services};
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
+#[track_caller]
 fn crop_tool() -> Headless {
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
@@ -20,16 +21,17 @@ fn crop_tool() -> Headless {
         let r = h.request(method, params, T);
         assert_eq!(r["ok"], true, "{r}");
     }
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after panel.crop");
     h
 }
 
 /// The crop panel with the Lightroom canvas opted in (the default is Photoshop).
+#[track_caller]
 fn crop_tool_lr() -> Headless {
     let mut h = crop_tool();
     let r = h.request("ui.clickWidget", json!({"id": "button:cropStyle-lightroom"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after clicking button:cropStyle-lightroom");
     assert!(h.app.ui.settings.crop_lightroom());
     h
 }
@@ -59,12 +61,12 @@ fn the_style_combo_switches_the_crop_interaction() {
     let mut h = crop_tool();
     let r = h.request("ui.clickWidget", json!({"id": "button:cropStyle-lightroom"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after clicking button:cropStyle-lightroom");
     assert_eq!(h.app.ui.settings.crop_interaction_style, "lightroom");
     assert!(h.app.ui.settings.crop_lightroom());
     let r = h.request("ui.clickWidget", json!({"id": "button:cropStyle-photoshop"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after clicking button:cropStyle-photoshop");
     assert_eq!(h.app.ui.settings.crop_interaction_style, "photoshop");
     assert!(!h.app.ui.settings.crop_lightroom());
 }
@@ -76,7 +78,7 @@ fn dragging_inside_the_box_pans_the_photo_under_the_frame() {
     let mut h = crop_tool_lr();
     let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.25, 0.25, 0.75, 0.75]}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after crop.set");
     let before = h.paint();
     let img = h.app.image_rect.expect("the photo on screen");
     let r = h.request(
@@ -85,7 +87,7 @@ fn dragging_inside_the_box_pans_the_photo_under_the_frame() {
         T,
     );
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     let b = rect(&h);
     assert!((b.x0 - 0.15).abs() < 1e-3 && (b.x1 - 0.65).abs() < 1e-3, "the applied rect moved opposite the pointer: {b:?}");
     assert!((b.y0 - 0.25).abs() < 1e-3 && (b.y1 - 0.75).abs() < 1e-3, "and not vertically");
@@ -93,7 +95,7 @@ fn dragging_inside_the_box_pans_the_photo_under_the_frame() {
     // `before` was taken from
     let r = h.request("ui.pointer", json!({"events": [{"kind": "up", "x": 0.6, "y": 0.5}]}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     assert!(h.app.session.interaction.is_none(), "the pan ended at the release");
     assert!(h.app.gesture.is_none(), "and so did its gesture");
     // the photo slid under the fixed frame: the same spot shows a different part of it
@@ -104,7 +106,7 @@ fn dragging_inside_the_box_pans_the_photo_under_the_frame() {
     // closing the tool clears it: the photo is back under the frame
     let r = h.request("engine.execute", json!({"command": "tool.done"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after tool.done");
     assert_eq!(h.app.ui.crop_pan, egui::Vec2::ZERO, "closing the tool clears the pan");
 }
 
@@ -115,30 +117,30 @@ fn a_pan_does_not_outlive_its_crop_rect() {
     let mut h = crop_tool_lr();
     let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.25, 0.25, 0.75, 0.75]}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after crop.set");
     let r = h.request(
         "ui.pointer",
         json!({"events": [{"kind": "down", "x": 0.5, "y": 0.5}, {"kind": "drag", "x": 0.55, "y": 0.5}, {"kind": "drag", "x": 0.6, "y": 0.5}, {"kind": "up", "x": 0.6, "y": 0.5}]}),
         T,
     );
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     assert_ne!(h.app.ui.crop_pan, egui::Vec2::ZERO, "the pan persists after the release");
     let corner = |h: &Headless| h.app.widgets.iter().find(|(w, _)| w == "cropHandle:0").expect("crop corner").1.center();
     let (before_zoom, pan_before) = (corner(&h), h.app.ui.crop_pan);
     let r = h.request("engine.execute", json!({"command": "view.zoomIn"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.zoomIn");
     let map_rect = h.app.image_rect.expect("the photo on screen");
     assert!(h.app.ui.crop_pan.length() > pan_before.length(), "the pan grew with the zoom: {pan_before:?} -> {:?}", h.app.ui.crop_pan);
     assert!(corner(&h) != before_zoom, "the frame follows the zoom");
     assert!(map_rect.width() > 0.0);
     let r = h.request("engine.execute", json!({"command": "view.zoomFit"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.zoomFit");
     let r = h.request("engine.execute", json!({"command": "edit.undo"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after edit.undo");
     assert_eq!(h.app.ui.crop_pan, egui::Vec2::ZERO, "undo clears the stale pan");
     let img = h.app.image_rect.expect("the photo on screen");
     let b = rect(&h);
@@ -153,14 +155,14 @@ fn dragging_in_the_dimmed_area_draws_a_new_box() {
     let mut h = crop_tool_lr();
     let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.1, 0.1, 0.6, 0.6]}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after crop.set");
     let r = h.request(
         "ui.pointer",
         json!({"events": [{"kind": "down", "x": 0.75, "y": 0.7}, {"kind": "drag", "x": 0.85, "y": 0.8}, {"kind": "drag", "x": 0.9, "y": 0.9}]}),
         T,
     );
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     let b = rect(&h);
     assert!((b.x0 - 0.75).abs() < 1e-3 && (b.x1 - 0.9).abs() < 1e-3, "drawn from the press point: {b:?}");
     assert!((b.y0 - 0.7).abs() < 1e-3 && (b.y1 - 0.9).abs() < 1e-3, "and to the release point");
@@ -177,7 +179,7 @@ fn drawing_a_new_box_at_an_angle_follows_the_pointer() {
     assert_eq!(r["ok"], true, "{r}");
     let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.15, 0.15, 0.45, 0.45]}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after crop.set");
     assert!(angle(&h) != 0.0, "the photo is turned");
     let r = h.request(
         "ui.pointer",
@@ -185,7 +187,7 @@ fn drawing_a_new_box_at_an_angle_follows_the_pointer() {
         T,
     );
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     let b = rect(&h);
     assert!((b.x0 - 0.55).abs() < 1e-3 && (b.x1 - 0.65).abs() < 1e-3, "drawn from the press point despite the angle: {b:?}");
     assert!((b.y0 - 0.7).abs() < 1e-3 && (b.y1 - 0.8).abs() < 1e-3, "and to the release point: {b:?}");
@@ -201,7 +203,7 @@ fn dragging_in_the_margin_rotates() {
         T,
     );
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     assert!(angle(&h) != 0.0, "the drag rotated the crop");
     assert!(has(&h, "cropAngleReadout"), "the angle is shown while rotating");
 }
@@ -213,14 +215,14 @@ fn the_rotate_glyph_stays_over_the_dimmed_photo_during_a_rotate_drag() {
     let mut h = crop_tool_lr();
     let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.1, 0.1, 0.6, 0.6]}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after crop.set");
     let r = h.request(
         "ui.pointer",
         json!({"events": [{"kind": "down", "x": -0.05, "y": 0.2}, {"kind": "drag", "x": -0.05, "y": 0.25}, {"kind": "drag", "x": 0.8, "y": 0.75}]}),
         T,
     );
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     assert!(has(&h, "cropAngleReadout"), "still rotating");
     assert_eq!(h.last_cursor, egui::CursorIcon::None, "the system cursor gives way to the glyph");
     assert!(has(&h, "cropRotateCursor"), "the rotation glyph follows the pointer over the photo");
@@ -234,7 +236,7 @@ fn dragging_in_the_strip_around_the_box_rotates() {
     let mut h = crop_tool_lr();
     let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.1, 0.1, 0.6, 0.6]}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after crop.set");
     let img = h.app.image_rect.expect("the photo on screen");
     // 30 px right of the box's right edge at mid-height: inside the photo, within the strip
     let x = (0.6 + 30.0 / img.width()) as f64;
@@ -244,13 +246,13 @@ fn dragging_in_the_strip_around_the_box_rotates() {
         T,
     );
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     assert!(angle(&h) != 0.0, "the drag in the strip rotated the crop");
     assert!(has(&h, "cropAngleReadout"), "the angle is shown while rotating");
     assert!(has(&h, "cropStraightenGrid"), "the straighten grid is shown inside the selection");
     let r = h.request("ui.pointer", json!({"events": [{"kind": "up", "x": x, "y": 0.55}]}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     let b = rect(&h);
     assert!((b.x0 - x).abs() > 0.01 && (b.y0 - 0.35).abs() > 0.01, "no new box was drawn from the press point: {b:?}");
     assert!(!has(&h, "cropStraightenGrid"), "the grid goes away with the drag");
@@ -264,13 +266,13 @@ fn the_pointer_offers_rotation_in_the_strip_around_the_box() {
     let mut h = crop_tool_lr();
     let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.1, 0.1, 0.6, 0.6]}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after crop.set");
     let img = h.app.image_rect.expect("the photo on screen");
     let hover = |h: &mut Headless, x: f32, y: f32| {
         let p = egui::pos2(img.left() + x * img.width(), img.top() + y * img.height());
         let r = h.request("ui.move", json!({"x": p.x, "y": p.y}), T);
         assert_eq!(r["ok"], true, "{r}");
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after ui.move");
     };
     hover(&mut h, 0.6 + 30.0 / img.width(), 0.35);
     assert_eq!(h.last_cursor, egui::CursorIcon::None, "the system cursor gives way to the glyph");
@@ -287,11 +289,11 @@ fn dragging_a_handle_still_resizes_the_box() {
     let mut h = crop_tool_lr();
     let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.2, 0.2, 0.8, 0.8]}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after crop.set");
     let before = rect(&h);
     let r = h.request("ui.dragWidget", json!({"id": "cropHandle:0", "dx": 40.0, "dy": 40.0, "steps": 6}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.dragWidget");
     let b = rect(&h);
     assert!(b.x0 > before.x0 && b.y0 > before.y0, "the top-left handle moved in: {b:?}");
     assert!((b.x1 - before.x1).abs() < 1e-6 && (b.y1 - before.y1).abs() < 1e-6, "the far edges held: {b:?} vs {before:?}");
@@ -304,10 +306,10 @@ fn photoshop_style_moves_the_box_with_the_pointer() {
     let mut h = crop_tool();
     let r = h.request("ui.set", json!({"settings": {"cropInteractionStyle": "photoshop"}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.25, 0.25, 0.75, 0.75]}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after crop.set");
     let before = h.paint();
     let img = h.app.image_rect.expect("the photo on screen");
     let r = h.request(
@@ -316,14 +318,14 @@ fn photoshop_style_moves_the_box_with_the_pointer() {
         T,
     );
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     let b = rect(&h);
     assert!((b.x0 - 0.35).abs() < 1e-3 && (b.x1 - 0.85).abs() < 1e-3, "the box followed the pointer: {b:?}");
     // release: without it the interaction never ends and the paint below would compare the
     // draft the drag leaves on screen with the finished render `before` was taken from
     let r = h.request("ui.pointer", json!({"events": [{"kind": "up", "x": 0.6, "y": 0.5}]}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     assert!(h.app.session.interaction.is_none(), "the drag ended at rest");
     // the photo stayed put: the same spot shows the same pixel
     let at = egui::pos2(img.left() + 0.5 * img.width(), img.center().y);
@@ -338,11 +340,11 @@ fn the_lightroom_style_turns_the_photo_under_the_frame() {
     let mut h = crop_tool_lr();
     let r = h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "crop.angle", "value": -30.0}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after develop.set");
     let turned = h.paint();
     let r = h.request("ui.set", json!({"settings": {"cropInteractionStyle": "photoshop"}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     let straight = h.paint();
     let b = rect(&h);
     let img = h.app.image_rect.expect("the photo on screen");
@@ -363,7 +365,7 @@ fn keyboard_arrows_at_an_angle_move_the_box_without_skew() {
     assert_eq!(r["ok"], true, "{r}");
     let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.2, 0.2, 0.6, 0.6]}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after crop.set");
     assert!(angle(&h) != 0.0, "the photo is turned");
     // the bottom-right corner, moved left: only x changes, the bottom edge holds
     h.step();
@@ -386,7 +388,7 @@ fn flipped_crop_handles_stay_on_the_visible_frame_during_a_pan() {
     for (command, params) in [("photo.flipHorizontal", json!({})), ("crop.set", json!({"rect": [0.1,0.2,0.4,0.6]}))] {
         assert_eq!(h.request("engine.execute", json!({"command":command, "params":params}), T)["ok"], true);
     }
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after engine.execute");
     let corner = |h: &Headless| h.app.widgets.iter().find(|(w, _)| w == "cropHandle:0").expect("crop corner").1.center();
     let before = corner(&h);
     let img = h.app.image_rect.expect("photo bounds");
@@ -399,7 +401,7 @@ fn flipped_crop_handles_stay_on_the_visible_frame_during_a_pan() {
         )["ok"],
         true
     );
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the UI");
     assert!(rect(&h).x0 > 0.12, "dragging the flipped photo moved its crop in source coordinates");
     assert!(before.distance(corner(&h)) < 1.0, "the displayed frame stayed put");
 }
@@ -423,7 +425,7 @@ fn before_wipes_turn_with_the_photo_and_guided_upright_uses_an_unturned_image() 
     };
     for mode in [BeforeAfter::Split, BeforeAfter::SplitTopBottom] {
         h.app.ui.before_after = mode;
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after setting ui.before_after");
         let canvas = h.app.canvas_rect.expect("canvas");
         let image = h.app.image_rect.expect("photo");
         let before_clip = crate::region::window_clip(mode, true, canvas, canvas, image);
@@ -434,7 +436,7 @@ fn before_wipes_turn_with_the_photo_and_guided_upright_uses_an_unturned_image() 
     }
     h.app.ui.before_after = BeforeAfter::Off;
     assert_eq!(h.request("engine.execute", json!({"command":"tool.guidedUpright"}), T)["ok"], true);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after setting ui.before_after");
     let edge = mesh_top_edge(&h, Slot::Main, h.app.canvas_rect.expect("canvas"));
     assert!(edge.y.abs() < 1.0, "the guide and photo share the upright coordinate system");
 }
@@ -446,7 +448,7 @@ fn a_pan_left_open_by_switching_photos_does_not_touch_the_next_photo() {
     let mut h = crop_tool_lr();
     let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.25, 0.25, 0.75, 0.75]}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after crop.set");
     let first = h.app.session.active().expect("a photo");
     let r = h.request(
         "ui.pointer",
@@ -454,17 +456,17 @@ fn a_pan_left_open_by_switching_photos_does_not_touch_the_next_photo() {
         T,
     );
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     assert_ne!(rect(&h), lightcraft_geom::Rect::new(0.25, 0.25, 0.75, 0.75), "the pan moved the first photo's crop");
     let r = h.request("engine.execute", json!({"command": "library.next"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.next");
     let second = h.app.session.active().expect("a photo");
     assert_ne!(first, second, "stepped to the next photo");
     let second_rect = rect(&h);
     let r = h.request("ui.pointer", json!({"events": [{"kind": "drag", "x": 0.7, "y": 0.5}, {"kind": "up", "x": 0.7, "y": 0.5}]}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     assert_eq!(rect(&h), second_rect, "the old drag did not move the next photo's crop");
     assert_eq!(h.app.ui.crop_pan_norm, [0.0; 2], "and left no pan on it");
 }
@@ -477,21 +479,21 @@ fn a_crop_drag_cut_short_by_guided_upright_is_one_undo_step() {
     let start = lightcraft_geom::Rect::new(0.25, 0.25, 0.75, 0.75);
     let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.25, 0.25, 0.75, 0.75]}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after crop.set");
     let r = h.request(
         "ui.pointer",
         json!({"events": [{"kind": "down", "x": 0.5, "y": 0.5}, {"kind": "drag", "x": 0.55, "y": 0.5}, {"kind": "drag", "x": 0.6, "y": 0.5}]}),
         T,
     );
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     let panned = rect(&h);
     assert_ne!(panned, start, "the pan moved the crop");
     let r = h.request("engine.execute", json!({"command": "tool.guidedUpright"}), T);
     assert_eq!(r["ok"], true, "{r}");
     let r = h.request("ui.pointer", json!({"events": [{"kind": "up", "x": 0.6, "y": 0.5}]}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     // the release has settled in Guided Upright itself: the cleanup there, not a later panel
     // switch (which ends any interaction), ended the drag
     assert!(h.app.gesture.is_none(), "no stale crop gesture");
@@ -499,11 +501,11 @@ fn a_crop_drag_cut_short_by_guided_upright_is_one_undo_step() {
     assert_eq!(rect(&h), panned, "the pan stays applied");
     let r = h.request("engine.execute", json!({"command": "panel.crop"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after panel.crop");
     assert_eq!(rect(&h), panned, "and stays so");
     let r = h.request("engine.execute", json!({"command": "edit.undo"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after edit.undo");
     assert_eq!(rect(&h), start, "one undo takes the whole pan back");
 }
 
@@ -514,10 +516,10 @@ fn a_pan_whose_interaction_was_replaced_does_not_write_into_the_new_one() {
     let mut h = crop_tool_lr();
     let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.25, 0.25, 0.75, 0.75]}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after crop.set");
     let r = h.request("ui.pointer", json!({"events": [{"kind": "down", "x": 0.5, "y": 0.5}, {"kind": "drag", "x": 0.55, "y": 0.5}]}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     assert!(h.app.gesture.is_some(), "the pan is held");
     let held = h.app.session.interaction_serial().expect("the pan's interaction");
     let r = h.request("engine.execute", json!({"command": "develop.beginInteraction", "params": {"label": "Other"}}), T);
@@ -527,7 +529,7 @@ fn a_pan_whose_interaction_was_replaced_does_not_write_into_the_new_one() {
     let replaced = rect(&h);
     let r = h.request("ui.pointer", json!({"events": [{"kind": "drag", "x": 0.7, "y": 0.5}, {"kind": "up", "x": 0.7, "y": 0.5}]}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     assert!(h.app.gesture.is_none(), "the pan let go");
     assert_eq!(rect(&h), replaced, "the pan's start rect did not reach the replacement");
     assert_eq!(h.app.session.interaction_serial(), other, "the release did not end the other client's interaction");
@@ -540,21 +542,21 @@ fn a_pan_over_a_photo_switch_is_dropped_without_the_pans_photo_record() {
     let mut h = crop_tool_lr();
     let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.25, 0.25, 0.75, 0.75]}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after crop.set");
     let r = h.request("ui.pointer", json!({"events": [{"kind": "down", "x": 0.5, "y": 0.5}, {"kind": "drag", "x": 0.55, "y": 0.5}]}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     assert!(h.app.gesture.is_some(), "the pan is held");
     h.app.ui.crop_pan_photo = None;
     let first = h.app.session.active().expect("a photo");
     let r = h.request("engine.execute", json!({"command": "library.next"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.next");
     assert_ne!(first, h.app.session.active().expect("a photo"), "stepped to the next photo");
     let second_rect = rect(&h);
     let r = h.request("ui.pointer", json!({"events": [{"kind": "drag", "x": 0.7, "y": 0.5}, {"kind": "up", "x": 0.7, "y": 0.5}]}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     assert_eq!(rect(&h), second_rect, "the old drag did not move the next photo's crop");
 }
 
@@ -587,17 +589,17 @@ fn a_rejected_new_box_shows_no_size_readout() {
     let mut h = crop_tool_lr();
     let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.1, 0.1, 0.6, 0.6]}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after crop.set");
     let r = h.request("ui.pointer", json!({"events": [{"kind": "down", "x": 0.75, "y": 0.7}, {"kind": "drag", "x": 0.8, "y": 0.75}]}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     assert!(has(&h, "cropSizeReadout"), "a box that fits shows its size");
     // the same drag, now from an anchor off the photo, where no box fits
     h.app.gesture = Some(Gesture::CropNewBox { a0: lightcraft_geom::Point::new(1.5, 0.5), applied: false });
     let drawn = rect(&h);
     let r = h.request("ui.pointer", json!({"events": [{"kind": "drag", "x": 0.85, "y": 0.8}]}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     assert_eq!(rect(&h), drawn, "the crop is unchanged");
     assert!(!has(&h, "cropSizeReadout"), "no size is shown for a box that was not drawn");
 }
@@ -609,20 +611,20 @@ fn a_new_box_that_never_lands_does_not_commit_the_remembered_ratio() {
     use crate::panels::detail::Gesture;
     let mut h = crop_tool_lr();
     h.app.ui.crop_default_aspect = Some(json!([1, 1]));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after setting ui.crop_default_aspect");
     let id = h.app.session.active().expect("a photo");
     let before = h.app.session.develop_of(id).expect("develop").crop;
     let undo = h.app.session.undo.len();
     let r = h.request("ui.pointer", json!({"events": [{"kind": "down", "x": 0.5, "y": 0.5}, {"kind": "drag", "x": 0.52, "y": 0.5}]}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     assert!(h.app.gesture.is_some(), "a gesture is held");
     assert_ne!(h.app.session.develop_of(id).expect("develop").crop, before, "the press applied the remembered ratio inside the interaction");
     // the gesture is a new box from an anchor off the photo, where no box fits
     h.app.gesture = Some(Gesture::CropNewBox { a0: lightcraft_geom::Point::new(1.5, 0.5), applied: false });
     let r = h.request("ui.pointer", json!({"events": [{"kind": "drag", "x": 0.6, "y": 0.5}, {"kind": "up", "x": 0.6, "y": 0.5}]}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     assert!(h.app.gesture.is_none() && h.app.session.interaction.is_none(), "the gesture is over");
     assert_eq!(h.app.session.develop_of(id).expect("develop").crop, before, "the ratio was not committed");
     assert_eq!(h.app.session.undo.len(), undo, "and no undo step was left");
@@ -635,7 +637,7 @@ fn a_pan_keeps_its_offset_when_the_interaction_is_replaced_right_after_a_drag() 
     let mut h = crop_tool_lr();
     let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.25, 0.25, 0.75, 0.75]}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after crop.set");
     let r = h.request(
         "ui.pointer",
         json!({"events": [{"kind": "down", "x": 0.5, "y": 0.5}, {"kind": "drag", "x": 0.55, "y": 0.5}, {"kind": "drag", "x": 0.6, "y": 0.5}]}),
@@ -644,7 +646,7 @@ fn a_pan_keeps_its_offset_when_the_interaction_is_replaced_right_after_a_drag() 
     assert_eq!(r["ok"], true, "{r}");
     let r = h.request("engine.execute", json!({"command": "develop.beginInteraction", "params": {"label": "Other"}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after develop.beginInteraction");
     assert_ne!(rect(&h), lightcraft_geom::Rect::new(0.25, 0.25, 0.75, 0.75), "the pan moved the crop");
     assert_ne!(h.app.ui.crop_pan_norm, [0.0; 2], "the committed rect keeps the offset that goes with it");
 }
@@ -657,14 +659,14 @@ fn a_pan_held_over_the_switch_to_the_grid_ends_there() {
     let start = lightcraft_geom::Rect::new(0.25, 0.25, 0.75, 0.75);
     let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.25, 0.25, 0.75, 0.75]}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after crop.set");
     let r = h.request(
         "ui.pointer",
         json!({"events": [{"kind": "down", "x": 0.5, "y": 0.5}, {"kind": "drag", "x": 0.55, "y": 0.5}, {"kind": "drag", "x": 0.6, "y": 0.5}]}),
         T,
     );
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     let panned = rect(&h);
     assert_ne!(panned, start, "the pan moved the crop");
     assert!(h.app.session.interaction.is_some(), "the pan's interaction is open");
@@ -672,13 +674,13 @@ fn a_pan_held_over_the_switch_to_the_grid_ends_there() {
     assert_eq!(r["ok"], true, "{r}");
     let r = h.request("ui.pointer", json!({"events": [{"kind": "up", "x": 0.6, "y": 0.5}]}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     assert!(h.app.gesture.is_none(), "no stale crop gesture");
     assert!(h.app.session.interaction.is_none(), "the pan is not left open");
     assert_eq!(rect(&h), panned, "the pan stays applied");
     let r = h.request("engine.execute", json!({"command": "edit.undo"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after edit.undo");
     assert_eq!(rect(&h), start, "one undo takes the whole pan back");
 }
 
@@ -689,19 +691,19 @@ fn ui_set_keeps_the_crop_pan() {
     let mut h = crop_tool_lr();
     let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.25, 0.25, 0.75, 0.75]}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after crop.set");
     let r = h.request(
         "ui.pointer",
         json!({"events": [{"kind": "down", "x": 0.5, "y": 0.5}, {"kind": "drag", "x": 0.55, "y": 0.5}, {"kind": "drag", "x": 0.6, "y": 0.5}, {"kind": "up", "x": 0.6, "y": 0.5}]}),
         T,
     );
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     let (norm, pan, photo) = (h.app.ui.crop_pan_norm, h.app.ui.crop_pan, h.app.ui.crop_pan_photo);
     assert_ne!(norm, [0.0; 2], "the pan persists after the release");
     let r = h.request("ui.set", json!({"filmstrip": false}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     assert_eq!(h.app.ui.crop_pan_norm, norm, "the pan survived the rebuild");
     assert_eq!(h.app.ui.crop_pan_photo, photo);
     // (hiding the filmstrip resizes the canvas, so the pan in points may scale; `crop_pan_norm`

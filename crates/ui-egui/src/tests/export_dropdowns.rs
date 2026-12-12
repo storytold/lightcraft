@@ -15,16 +15,17 @@ use lightcraft_engine::export::{
 const T: Duration = Duration::from_secs(20);
 
 /// The demo library with the Export dialog open.
+#[track_caller]
 fn export_dialog() -> Headless {
     let services = Services { png: None, ..Default::default() };
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
     let mut h = Headless::new(app, [1600.0, 1200.0], 1.0);
-    h.settle(T);
+    h.settled(T, "the new session");
     let r = h.request("engine.execute", json!({"command": "dialog.export", "params": {}}), T);
     assert_eq!(r["ok"], true, "{r}");
     let Some(Dialog::Export { full_size, .. }) = &mut h.app.ui.dialog else { panic!("the Export dialog is open") };
     *full_size = false;
-    h.settle(T);
+    h.settled(T, "the UI");
     h
 }
 

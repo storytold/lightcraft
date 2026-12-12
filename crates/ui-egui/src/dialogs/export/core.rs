@@ -733,6 +733,7 @@ mod sdk_export_tests {
     const T: Duration = Duration::from_secs(20);
     type Writes = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
+    #[track_caller]
     fn fixture() -> (Headless, Writes) {
         let writes: Writes = Arc::default();
         let output = writes.clone();
@@ -748,14 +749,14 @@ mod sdk_export_tests {
         let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
         app.ui.view = crate::state::ViewMode::PhotoGrid;
         let mut h = Headless::new(app, [1600.0, 1500.0], 1.0);
-        h.settle(T);
+        h.settled(T, "the new session");
         ask(&mut h, "engine.execute", json!({"command": "dialog.export", "params": {}}));
         if let Some(Dialog::Export { full_size, resize, dir, .. }) = &mut h.app.ui.dialog {
             *full_size = false;
             *resize = Resize::long_edge(16);
             *dir = "/lc-sdk-export-fixture".into();
         }
-        h.settle(T);
+        h.settled(T, "after setting the export options");
         (h, writes)
     }
 
@@ -821,7 +822,7 @@ mod sdk_export_tests {
         assert_eq!(h.app.session.selected(), ids);
         assert_eq!(h.app.session.catalog.revision, revision);
         assert_eq!(h.app.session.undo.len(), undo);
-        h.settle(T);
+        h.settled(T, "the UI");
     }
 
     #[test]
@@ -831,7 +832,7 @@ mod sdk_export_tests {
         let picked = calls.clone();
         h.app.services.pick_folder =
             Some(Box::new(move || (picked.fetch_add(1, Ordering::SeqCst) > 0).then(|| "/lc-sdk-export-fixture/chosen".into())));
-        h.settle(T);
+        h.settled(T, "the UI");
         click(&mut h, "button:exportChooseFolder");
         let dir = |h: &Headless| match &h.app.ui.dialog {
             Some(Dialog::Export { dir, .. }) => dir.clone(),
@@ -849,7 +850,7 @@ mod sdk_export_tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert!(writes.lock().unwrap().is_empty());
         click(&mut h, "button:dialogCancel");
-        h.settle(T);
+        h.settled(T, "after clicking button:dialogCancel");
     }
 
     #[test]
@@ -896,7 +897,7 @@ mod sdk_export_tests {
         assert_eq!(h.app.session.undo.len(), undo);
         ask(&mut h, "ui.key", json!({"key": "Escape"}));
         assert!(h.app.ui.dialog.is_none(), "Escape keeps existing cancel semantics");
-        h.settle(T);
+        h.settled(T, "after key Escape");
     }
 
     #[test]
@@ -925,7 +926,7 @@ mod sdk_export_tests {
         assert_eq!(h.app.session.selected().iter().map(|id| id.0).collect::<Vec<_>>(), ids);
         assert_eq!(h.app.session.last_export.as_ref().unwrap()["format"], "png");
         drop(written);
-        h.settle(T);
+        h.settled(T, "the UI");
     }
 
     #[test]
@@ -947,7 +948,7 @@ mod sdk_export_tests {
         assert!(!written.is_empty(), "corrected draft starts normally");
         assert!(written.iter().all(|(path, _)| path.starts_with("/lc-sdk-export-fixture/corrected/")));
         drop(written);
-        h.settle(T);
+        h.settled(T, "the UI");
     }
 
     #[test]
@@ -973,7 +974,7 @@ mod sdk_export_tests {
             assert_eq!(h.app.session.last_export, last_export);
             assert_eq!(h.app.session.selected(), selected);
             assert_eq!(h.app.session.undo.len(), undo);
-            h.settle(T);
+            h.settled(T, "the UI");
         }
     }
 
@@ -983,7 +984,7 @@ mod sdk_export_tests {
         if let Some(Dialog::Export { opts, .. }) = &mut h.app.ui.dialog {
             opts.naming.clear();
         }
-        h.settle(T);
+        h.settled(T, "the UI");
         let naming_id = egui::Id::unique("export-naming");
         click(&mut h, "field:exportNaming");
         for (character, expected) in [("a", "a"), ("b", "ab"), ("c", "abc")] {
@@ -995,7 +996,7 @@ mod sdk_export_tests {
         click(&mut h, "button:dialogCancel");
         assert!(h.app.export.is_none());
         assert!(writes.lock().unwrap().is_empty());
-        h.settle(T);
+        h.settled(T, "after clicking button:dialogCancel");
     }
 
     #[test]
@@ -1051,13 +1052,13 @@ mod sdk_export_tests {
         let mut h = Headless::new(app, [1600.0, 1500.0], 1.0);
         h.view = view;
         h.app.ui.dialog = Some(before);
-        h.settle(T);
+        h.settled(T, "after setting ui.dialog");
         click(&mut h, "button:exportChooseFolder");
         assert_eq!(picked.load(Ordering::SeqCst), 1, "the first real picker click is not consumed by measure");
         let Some(Dialog::Export { dir, .. }) = &h.app.ui.dialog else { panic!("real draft closed") };
         assert_eq!(dir, "/must-not-be-picked");
         click(&mut h, "button:dialogCancel");
         assert!(writes.lock().unwrap().is_empty());
-        h.settle(T);
+        h.settled(T, "after clicking button:dialogCancel");
     }
 }

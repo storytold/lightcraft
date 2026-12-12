@@ -24,7 +24,8 @@ type Scene = Box<dyn Fn(&mut Headless) -> Result<(), String>>;
 fn fresh() -> Headless {
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, SIZE, 1.0);
-    h.settle(SETTLE);
+    // best effort: a scene that never settles is still shot, as `Headless::snapshot` paints after a timeout
+    let _ = h.settle(SETTLE);
     h
 }
 
@@ -47,7 +48,8 @@ fn steps(h: &mut Headless, n: usize) {
 fn select(h: &mut Headless, n: usize) -> Result<(), String> {
     let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(n).map(|p| p.0).collect();
     exec(h, "library.select", json!({"ids": ids}))?;
-    h.settle(SETTLE);
+    // best effort: a scene that never settles is still shot, as `Headless::snapshot` paints after a timeout
+    let _ = h.settle(SETTLE);
     Ok(())
 }
 
@@ -67,7 +69,8 @@ fn dialog(h: &mut Headless, value: Value) -> Result<(), String> {
 fn command_dialog(h: &mut Headless, command: &str, params: Value) -> Result<(), String> {
     select(h, 3)?;
     exec(h, command, params)?;
-    h.settle(SETTLE);
+    // best effort: a scene that never settles is still shot, as `Headless::snapshot` paints after a timeout
+    let _ = h.settle(SETTLE);
     steps(h, 4);
     h.app.ui.dialog.is_some().then_some(()).ok_or_else(|| format!("{command} opened no dialog"))
 }
@@ -353,7 +356,8 @@ fn scenes() -> Vec<(&'static str, Scene)> {
 }
 
 fn save(h: &mut Headless, dir: &std::path::Path, file: &str) {
-    h.settle(SETTLE);
+    // best effort: a scene that never settles is still shot, as `Headless::snapshot` paints after a timeout
+    let _ = h.settle(SETTLE);
     steps(h, 8);
     let pixels = h.paint();
     let image =

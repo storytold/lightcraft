@@ -10,10 +10,11 @@ use crate::{LightcraftApp, Services};
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
+#[track_caller]
 fn ask(h: &mut Headless, method: &str, params: Value) {
     let answer = h.request(method, params.clone(), T);
     assert_eq!(answer["ok"], true, "{method} {params}: {answer}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, &format!("after {method}"));
 }
 
 fn setup() -> (Headless, Vec<u64>) {
