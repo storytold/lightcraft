@@ -2,7 +2,7 @@ use super::hue_sat::{HueSat, fit_chroma, fit_hue_sat};
 use super::proxy::DARK_FLOOR;
 #[cfg(test)]
 use super::tone::highlights;
-use super::tone::{HighlightCheck, ToneFit, highlights_hold};
+use super::tone::{HighlightCheck, ToneFit, extend_toe, highlights_hold};
 use super::{CameraLook, CameraTone, HsvTable, Mat3, Rgb32f, ToneMap, luminance_2020};
 
 /// A fit must cut the held-out squared error to below this share of the fallback's.
@@ -81,8 +81,7 @@ pub(super) fn collect_pairs(sensor: &Rgb32f, reference: &Rgb32f, min_chroma: f32
         if (0.015..=1.0).contains(&y) {
             bright.push((input.map(f64::from), output.map(f64::from)));
         }
-        let floors = if dark { DARK_FLOOR } else { (0.015, 0.004) };
-        if !colour_pair_above(*input, *output, floors) {
+        if !colour_pair_for(*input, *output, dark) {
             continue;
         }
         let min = output.iter().copied().fold(f32::INFINITY, f32::min);
@@ -96,6 +95,12 @@ pub(super) fn collect_pairs(sensor: &Rgb32f, reference: &Rgb32f, min_chroma: f32
 /// The original colour-pair eligibility, also used to preserve its held-out split in tone fitting.
 pub(super) fn colour_pair(input: [f32; 3], output: [f32; 3]) -> bool {
     colour_pair_above(input, output, (0.015, 0.004))
+}
+
+/// Colour-pair eligibility matching [`collect_pairs`]: uses [`DARK_FLOOR`] when `dark` is set
+/// (DNG tone fits) and [`colour_pair`] otherwise.
+fn colour_pair_for(input: [f32; 3], output: [f32; 3], dark: bool) -> bool {
+    if dark { colour_pair_above(input, output, DARK_FLOOR) } else { colour_pair(input, output) }
 }
 
 /// [`colour_pair`] with its lowest preview luminance and channel value given (`floors`: the usual 0.015 and 0.004, or
@@ -116,6 +121,7 @@ pub(super) fn fit_tone_with_shadows(
     sensor: &Rgb32f,
     reference: &Rgb32f,
     edge_limit: Option<f32>,
+    dark_pairs: bool,
     colour: impl Fn([f64; 3]) -> [f64; 3],
 ) -> Option<CameraTone> {
     let luminances = |x: [f64; 3], y: [f64; 3]| (luma(colour(x).map(|v| v.max(0.0))), luma(y));
@@ -134,9 +140,10 @@ pub(super) fn fit_tone_with_shadows(
         {
             continue;
         }
-        // A colour holdout must never enter tone training just because the wider sample set
-        // changes its index. Split the extra samples separately, keeping every colour index.
-        let index = if colour_pair(*input, *output) { &mut colour_index } else { &mut extra_index };
+        // Keep the split of `pairs` intact (whether collected with the usual floor or `DARK_FLOOR`
+        // for DNGs): a pixel held out of `original` must never enter tone training, and a pixel
+        // that trained `original` must never enter the dark holdout.
+        let index = if colour_pair_for(*input, *output, dark_pairs) { &mut colour_index } else { &mut extra_index };
         let held = *index % 3 == 0;
         *index += 1;
         let (x, y) = luminances(input.map(f64::from), output.map(f64::from));
@@ -149,25 +156,33 @@ pub(super) fn fit_tone_with_shadows(
     // Sparse or uncorrelated shadow noise cannot teach a toe. Tied JPEG levels share a rank,
     // so a single quantized grey also keeps the original curve.
     if dark < 96 || held.len() < 32 || rank_correlation_ties(&held) < PARTIAL_MIN_RANK_CORRELATION {
-        return original;
+        return original.map(|tone| extend_toe(&tone));
     }
     let training = eligible.iter().filter(|(_, _, held)| !held).map(|(x, y, _)| (*x, *y)).collect();
-    let Some(candidate) = fit.fit(training) else { return original };
     let error = |tone: &CameraTone| -> f64 {
         held.iter().map(|(x, y)| (f64::from(tone.apply(x[0] as f32)).powf(1.0 / 2.2) - y[0].powf(1.0 / 2.2)).powi(2)).sum()
     };
+    let extend_if_helpful = |tone: CameraTone| -> CameraTone {
+        let extended = extend_toe(&tone);
+        let after = error(&extended);
+        if after.is_finite() && after < error(&tone) { extended } else { tone }
+    };
+    let Some(candidate) = fit.fit(training) else { return original.map(extend_if_helpful) };
     // A wider histogram must also help independent dark pixels, not just redistribute the
-    // knots. The usual held-out gates still check the completed look on the colour pairs.
+    // knots. Compare the raw fits before extending the toe so measured dark pairs are never
+    // rejected in favour of extrapolation, then accept `extend_toe` only if it lowers the
+    // independent dark holdout error further. The usual held-out gates still check the completed
+    // look on the colour pairs.
     if let Some(old) = original {
         let (before, after) = (error(&old), error(&candidate));
         if lightcraft_pipeline::profiling() {
             eprintln!("[profile] camera toe: {dark} dark pairs, held-out error {before:.5} -> {after:.5}");
         }
         if !after.is_finite() || after >= before * 0.99 {
-            return original;
+            return Some(extend_if_helpful(old));
         }
     }
-    Some(candidate)
+    Some(extend_if_helpful(candidate))
 }
 
 /// Whether a matrix fitted to one photo's camera JPEG can be a camera's colour: in every row the
@@ -340,7 +355,7 @@ fn fit_pairs_on(
             let p = matrix.apply(x);
             correction.as_ref().map_or(p, |c| c.apply(p.map(|v| v as f32)).map(f64::from))
         };
-        let Some(curve) = fit_tone_with_shadows(tone_fit, &pairs, sensor, reference, edge_limit, colour) else { continue };
+        let Some(curve) = fit_tone_with_shadows(tone_fit, &pairs, sensor, reference, edge_limit, dark, colour) else { continue };
         let mut look = CameraLook { matrix, tone: curve, hue_sat: hue_sat.clone() };
         if let Some(tone) = fit_chroma(&bright, &look) {
             look.tone = tone;
@@ -485,7 +500,7 @@ fn fit_partial_on(sensor: &Rgb32f, reference: &Rgb32f, edge_limit: Option<f32>, 
         })),
         None => Mat3::IDENTITY,
     };
-    let tone = fit_tone_with_shadows(ToneFit::Quantile, &pairs, sensor, reference, edge_limit, |x| matrix.apply(x))?;
+    let tone = fit_tone_with_shadows(ToneFit::Quantile, &pairs, sensor, reference, edge_limit, false, |x| matrix.apply(x))?;
     let mut look = CameraLook { matrix, tone, hue_sat: None };
     if let Some(tone) = fit_chroma(&bright, &look) {
         look.tone = tone;

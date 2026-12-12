@@ -58,7 +58,7 @@ use proxy::{
 };
 pub(crate) use proxy::{fit_profile, fit_profile_tone, lens_geometry, profile_samples};
 #[cfg(test)]
-use tone::{HighlightCheck, ToneFit, fit_tone, fit_tone_conditional, highlights};
+use tone::{HighlightCheck, ToneFit, extend_toe, fit_tone, fit_tone_conditional, highlights};
 
 /// The version of the camera-look fit: how a raw's colour matrix, hue/saturation table and tone
 /// and chroma curves are chosen. Smart previews record it in their header (`look_version`), because
@@ -105,7 +105,9 @@ use tone::{HighlightCheck, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// one level (`tone::MAX_POOLED_STOPS`).
 /// 32: a look fitted to the camera JPEG is fitted and rendered at unit gain, without the file's baseline exposure on
 /// it (a Fujifilm RAF's `RawExposureBias`, +0.72 EV on an X-T50), so the fit keeps the brightest unclipped pixels.
-pub const LOOK_VERSION: u32 = 32;
+/// 33: continue convex shadow toes below `knot[0]` (`extend_toe`), include dark shadow samples in
+/// `assets/camera-tone/sony-dro-off.json`, and prepend lower DRO-off toe knots in `dro_off`.
+pub const LOOK_VERSION: u32 = 33;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {
