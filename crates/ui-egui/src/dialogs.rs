@@ -266,6 +266,8 @@ fn dialog_width(dlg: &Dialog) -> f32 {
         Dialog::LightroomCatalog { .. } => 440.0,
         Dialog::LightroomDestination { .. } => 480.0,
         Dialog::Welcome { .. } => 460.0,
+        // release notes are running text: at the 380 default every note wraps into a tall, thin column (#4382)
+        Dialog::WhatsNew => 560.0,
         Dialog::LensDatabase { .. } => 440.0,
         Dialog::ManageEffects { .. } => 560.0,
         // Keep Export wide for the sliders, watermark preview and folder path even with compact dropdowns.
@@ -871,6 +873,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::MergeResult { .. } => "Photo Merge Result",
         Dialog::Settings { .. } => "Settings",
         Dialog::ConfirmDelete { .. } => "Delete Photos",
+        Dialog::EmptyRecentlyDeleted { .. } => "Empty Recently Deleted",
         Dialog::MovePhotos { .. } => "Move Photos",
         Dialog::LightroomCatalog { .. } => "Lightroom Classic Catalog",
         Dialog::LightroomDestination { .. } => "Import Lightroom Catalog",
@@ -976,6 +979,7 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         Dialog::FaceModel { info, .. } if !informational && info["download"].is_string() => "Download",
         Dialog::FaceModel { .. } if !informational => "Install",
         Dialog::ConfirmDelete { .. } | Dialog::DeleteKeyword { .. } | Dialog::DeleteEffects { .. } => "Delete",
+        Dialog::EmptyRecentlyDeleted { .. } => "Empty",
         Dialog::SaveEffect { .. }
         | Dialog::NewAlbum { .. }
         | Dialog::NewSmartAlbum { .. }
@@ -1118,7 +1122,8 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
             }
             closed = true;
         }
-        Err(e) if matches!(dlg, Dialog::MovePhotos { .. }) => {
+        // (nor is a refusal to empty Recently Deleted dropped in silence)
+        Err(e) if matches!(dlg, Dialog::MovePhotos { .. } | Dialog::EmptyRecentlyDeleted { .. }) => {
             app.toast(ctx, e);
             closed = true;
         }
@@ -2331,6 +2336,30 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
                 if *count == 1 { crate::i18n::tr("this photo").to_string() } else { crate::i18n::tr_format!("these {count} photos", count = count) };
             ui.label(crate::i18n::tr_format!("Move {what} to Recently Deleted?", what = what));
             ui.label(egui::RichText::new(crate::i18n::tr("They can be restored from Recently Deleted until it is emptied.")).color(t.text_dim));
+        }
+        Dialog::EmptyRecentlyDeleted { ids, files, .. } => {
+            let what = if ids.len() == 1 {
+                crate::i18n::tr("this photo").to_string()
+            } else {
+                crate::i18n::tr_format!("these {count} photos", count = ids.len())
+            };
+            ui.label(crate::i18n::tr_format!("Remove {what} from the library?", what = what));
+            // On the web the originals live in the browser's storage, out of reach of a file manager.
+            let web = cfg!(target_arch = "wasm32");
+            let kept = match (*files, web) {
+                (0, _) => None,
+                (1, false) => Some(crate::i18n::tr("Its file stays on disk. Delete it in your file manager if you no longer need it.").to_string()),
+                (1, true) => Some(crate::i18n::tr("Its file stays in the browser's storage.").to_string()),
+                (n, false) => Some(crate::i18n::tr_format!(
+                    "Their {files} files stay on disk. Delete them in your file manager if you no longer need them.",
+                    files = n
+                )),
+                (n, true) => Some(crate::i18n::tr_format!("Their {files} files stay in the browser's storage.", files = n)),
+            };
+            if let Some(kept) = kept {
+                ui.label(egui::RichText::new(kept).color(t.text_dim));
+            }
+            ui.label(egui::RichText::new(crate::i18n::tr("Undo brings them back.")).color(t.text_dim));
         }
         Dialog::MovePhotos { .. } => move_photos_body(ui, t, dlg),
         d @ Dialog::SynchronizeFolder { .. } => crate::sync::body(app, ui, d),

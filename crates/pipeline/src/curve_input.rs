@@ -142,7 +142,7 @@ pub(crate) fn finish(
 }
 
 fn of_encoded(samples: &[[f32; 3]], weights: [f32; 3]) -> Histogram {
-    let mut h = Histogram { r: vec![0; 256], g: vec![0; 256], b: vec![0; 256], luma: vec![0; 256], total: 0, hdr: None };
+    let mut h = Histogram { r: vec![0; 256], g: vec![0; 256], b: vec![0; 256], luma: vec![0; 256], total: 0, hdr: None, hdr_union: None };
     for &[r, g, b] in samples.iter().take(EDGE * EDGE) {
         let y = r * weights[0] + g * weights[1] + b * weights[2];
         for (bins, value) in [(&mut h.r, r), (&mut h.g, g), (&mut h.b, b), (&mut h.luma, y)] {
