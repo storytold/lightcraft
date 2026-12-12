@@ -1450,6 +1450,48 @@ fn hovering_the_applied_profile_drops_the_last_hover() {
     assert!(h.app.hover_preview.is_none(), "the applied profile is shown, not the last hovered one");
 }
 
+/// A film pack of hundreds of imported LUTs: the browser builds only the cells in view (and
+/// raises the variant-texture budget for them), not a tile for every profile every frame.
+#[test]
+fn profile_browser_with_a_large_lut_pack_builds_only_visible_cells() {
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    const PACK: &str = "VSCO Film";
+    for i in 0..200 {
+        h.app.session.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
+            id: format!("lut:vsco-{i:03}"),
+            name: format!("Portra {i:03}"),
+            group: PACK.into(),
+            file: String::new(),
+        });
+    }
+    h.request("ui.set", json!({"view": "detail"}), t);
+    let r = h.request("engine.execute", json!({"command": "panel.profiles"}), t);
+    assert_eq!(r["result"]["open"], true, "{r}");
+    h.settle(SETTLE);
+    h.step();
+    let cells = |h: &Headless| h.app.widgets.iter().filter(|(w, _)| w.starts_with("profileCell:")).map(|(w, _)| w.clone()).collect::<Vec<_>>();
+    let first = cells(&h);
+    // built-in groups plus a window of rows, never the whole 200
+    assert!(!first.is_empty(), "the browser builds cells");
+    assert!(first.len() < 80, "{} cells built (not the whole pack)", first.len());
+    assert!(h.app.renderer.variant_textures() < 80, "{} thumbnails", h.app.renderer.variant_textures());
+    // scrolling brings the pack (and later pack rows) into view
+    let r = h.request("ui.hoverWidget", json!({"id": first.first().cloned().unwrap_or_default()}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..40 {
+        h.request("ui.scroll", json!({"dy": -600}), t);
+        h.step();
+    }
+    h.step();
+    let later = cells(&h);
+    assert!(later.iter().any(|w| w.starts_with("profileCell:lut:vsco-")), "the pack is listed after scrolling: {later:?}");
+    let deep = later.iter().filter_map(|w| w.strip_prefix("profileCell:lut:vsco-")).filter_map(|n| n.parse::<usize>().ok()).max();
+    assert!(deep.is_some_and(|n| n > 50), "scrolled pack rows: {deep:?}");
+    assert!(later.len() < 80, "{} cells still built after scrolling", later.len());
+    h.settle(SETTLE);
+}
+
 /// The preset applied to a photo is still marked (and its Amount slider back) after visiting
 /// another photo, which shows none (issue #2392); an edit to the photo drops the mark.
 #[test]

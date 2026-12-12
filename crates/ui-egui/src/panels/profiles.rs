@@ -15,8 +15,9 @@ use crate::theme::Tokens;
 use crate::widgets::{divider, icon_button, one_line};
 use crate::{HoverPreview, LightcraftApp};
 
-/// Long edge of the variant thumbnails (px).
-const THUMB_EDGE: usize = 256;
+/// Long edge of the variant thumbnails (px). Matches the presets browser: a film pack's
+/// thumbnails are compared side by side, not inspected at loupe detail.
+const THUMB_EDGE: usize = 128;
 /// Thumbnail columns.
 const COLUMNS: usize = 2;
 
@@ -83,6 +84,10 @@ fn show_with_thumbnail(
         let profiles = imported.iter().filter(|p| &p.2 == g).cloned().collect();
         sections.push((g.as_str(), "", true, profiles));
     }
+    // Only the cells in view are laid out and given thumbnails: a film pack of a few hundred
+    // imported LUTs would otherwise build and hash a variant job for every profile every frame.
+    let visible = ui.clip_rect().expand(48.0);
+    let mut shown = 0usize;
     for (title, tag, imported, list) in sections {
         if !profile_group_header(ui, title, imported, list.len()) {
             continue;
@@ -90,15 +95,32 @@ fn show_with_thumbnail(
         let gap = 8.0;
         let cw = ((ui.available_width() - 44.0 - gap * (COLUMNS as f32 - 1.0)) / COLUMNS as f32).max(40.0);
         let th = (cw * 0.75).round();
-        for row in list.chunks(COLUMNS) {
-            let (rr, _) = ui.allocate_exact_size(vec2(ui.available_width(), th + 30.0), Sense::hover());
+        let row_h = th + 30.0;
+        let nrows = list.len().div_ceil(COLUMNS);
+        let top = ui.cursor().top();
+        let (first, end) = crate::widgets::visible_rows(top, row_h, nrows, visible);
+        if first > 0 {
+            ui.allocate_space(vec2(ui.available_width(), first as f32 * row_h));
+        }
+        for row_i in first..end {
+            let start = row_i * COLUMNS;
+            let row = &list[start..list.len().min(start + COLUMNS)];
+            let (rr, _) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::hover());
             for (i, p) in row.iter().enumerate() {
                 let cell = Rect::from_min_size(pos2(rr.left() + 22.0 + i as f32 * (cw + gap), rr.top()), vec2(cw, th + 24.0));
                 cell_ui(app, ui, &d, id, tag, p, cell, th, &thumbnail);
+                shown += 1;
             }
+        }
+        // the rows left out keep their room, so the panel scrolls as far as before
+        if end < nrows {
+            ui.allocate_space(vec2(ui.available_width(), (nrows - end) as f32 * row_h));
         }
         ui.add_space(6.0);
     }
+    // A screenful of profile tiles must stay in the texture cache; without this the LRU past
+    // VARIANT_TEXTURES evicts and re-requests the same cells every frame.
+    app.renderer.want_variants(shown);
     ui.add_space(30.0);
     let last_hover_id = egui::Id::unique("last-profile-hover");
     let pointer_in_profiles = ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|pos| ui.max_rect().contains(pos));
@@ -297,7 +319,11 @@ fn cell_ui(
     let s = with_profile_id(d, p_id);
     let painter = ui.painter();
     painter.rect_filled(thumb, 3.0, t.canvas);
-    thumbnail(app, painter, id, &s, thumb);
+    // A sizing or measuring pass only needs the layout; queueing a variant job would still
+    // hash the settings and touch the texture LRU.
+    if real {
+        thumbnail(app, painter, id, &s, thumb);
+    }
     if applied {
         painter.rect_stroke(thumb.expand(1.0), 4.0, Stroke::new(2.0, t.pick), egui::StrokeKind::Outside);
     } else if hovered {
