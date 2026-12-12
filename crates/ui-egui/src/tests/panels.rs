@@ -2207,7 +2207,7 @@ fn a_count_overtaken_by_edits_still_shows_a_file_that_is_gone() {
     let t0 = std::time::Instant::now();
     let mut rating = 0u8;
     while !has(&h, "source:missing") {
-        assert!(t0.elapsed() < Duration::from_secs(30), "the Missing Photos row never came while edits kept coming");
+        assert!(t0.elapsed() < crate::headless::test_wait(Duration::from_secs(30)), "the Missing Photos row never came while edits kept coming");
         rating = (rating + 1) % 5;
         h.app.session.catalog.apply(Op::SetRating { id: PhotoId(id.0), rating }).unwrap();
         h.step();

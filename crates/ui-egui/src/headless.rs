@@ -306,6 +306,14 @@ pub(crate) fn coverage_timeout(timeout: Duration, coverage: bool) -> Duration {
     if coverage { timeout.saturating_mul(COVERAGE_SLOWDOWN) } else { timeout }
 }
 
+/// `timeout` for a wait a test runs itself (a loop on `Instant::elapsed` around work the app does:
+/// renders, an import, a model), with the [`COVERAGE_SLOWDOWN`] allowance [`Headless::settle`] and
+/// [`Headless::step_until`] get. Not for a bound a test asserts on purpose ("answered at once").
+#[cfg(test)]
+pub(crate) fn test_wait(timeout: Duration) -> Duration {
+    coverage_timeout(timeout, coverage_run())
+}
+
 /// A coverage run: `cargo llvm-cov` sets `LLVM_PROFILE_FILE` for the tests it runs.
 #[cfg(test)]
 pub(crate) fn coverage_run() -> bool {
