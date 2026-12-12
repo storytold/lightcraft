@@ -465,7 +465,7 @@ const MAX_WARNING_FIELDS: usize = 8;
 
 /// Warnings that say the same thing about different photos, one entry per distinct message in
 /// first-seen order: the warning to render and how many photos it covers. A profile groups by
-/// name, Upright by mode, unmapped fields by the field set; a group of one keeps its photo's
+/// name, Upright by what its line says, unmapped fields by the field set; a group of one keeps its photo's
 /// path in [`xmp_warning_text`].
 fn grouped_warnings(warnings: &[ImportWarning]) -> Vec<(&ImportWarning, usize)> {
     let mut by_key: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -473,7 +473,14 @@ fn grouped_warnings(warnings: &[ImportWarning]) -> Vec<(&ImportWarning, usize)> 
     for w in warnings {
         let key = match w.code {
             ImportWarningCode::CameraProfile => format!("profile:{}", w.profile.as_deref().unwrap_or_default()),
-            ImportWarningCode::UprightGeometry => format!("upright:{:?}", w.mode),
+            ImportWarningCode::UprightGeometry => match w.mode.unwrap_or(ImportUprightMode::Unknown) {
+                // a counted line names the mode only where it will be recalculated; Off, Guided and an
+                // unknown mode all read "unsupported or ignored", so they are one line
+                mode @ (ImportUprightMode::Auto | ImportUprightMode::Level | ImportUprightMode::Vertical | ImportUprightMode::Full) => {
+                    format!("upright:{mode:?}")
+                }
+                _ => "upright:unsupported".to_owned(),
+            },
             ImportWarningCode::UnmappedXmp => {
                 let mut fields = w.fields.clone();
                 fields.sort_unstable();
@@ -497,16 +504,17 @@ fn warning_line(w: &ImportWarning, n: usize) -> String {
     if n == 1 {
         return xmp_warning_text(w);
     }
-    let s = crate::i18n::plural_s(n);
+    // a group here has two photos or more: "photos" is literal (a `{s}` capture breaks once a catalog
+    // translates the message, `build.rs` moving its text into a macro)
     match w.code {
         ImportWarningCode::CameraProfile => crate::i18n::tr_format!(
-            "XMP profile \"{profile}\" was not applied for {n} photo{s}; colors may differ from Lightroom.",
+            "XMP profile \"{profile}\" was not applied for {n} photos; colors may differ from Lightroom.",
             n = n,
             profile = w.profile.as_deref().unwrap_or_default(),
         ),
         ImportWarningCode::UprightGeometry => {
             let recalculated = |mode: &str| {
-                crate::i18n::tr_format!("Lightroom geometry was not preserved for {n} photo{s}; {mode} will be recalculated.", n = n, mode = mode,)
+                crate::i18n::tr_format!("Lightroom geometry was not preserved for {n} photos; {mode} will be recalculated.", n = n, mode = mode,)
             };
             match w.mode.unwrap_or(ImportUprightMode::Unknown) {
                 ImportUprightMode::Auto => recalculated(crate::i18n::tr("Auto")),
@@ -514,7 +522,7 @@ fn warning_line(w: &ImportWarning, n: usize) -> String {
                 ImportUprightMode::Vertical => recalculated(crate::i18n::tr("Vertical")),
                 ImportUprightMode::Full => recalculated(crate::i18n::tr("Full")),
                 _ => crate::i18n::tr_format!(
-                    "Lightroom geometry for {n} photo{s} was not preserved; the saved transform is unsupported or ignored.",
+                    "Lightroom geometry for {n} photos was not preserved; the saved transform is unsupported or ignored.",
                     n = n,
                 ),
             }
@@ -528,7 +536,7 @@ fn warning_line(w: &ImportWarning, n: usize) -> String {
                 list.push_str(", ");
                 list.push_str(&crate::i18n::tr_format!("+{n} more", n = fields.len() - MAX_WARNING_FIELDS));
             }
-            crate::i18n::tr_format!("XMP adjustments were not imported for {n} photo{s}: {fields}.", n = n, fields = list,)
+            crate::i18n::tr_format!("XMP adjustments were not imported for {n} photos: {fields}.", n = n, fields = list,)
         }
     }
 }
