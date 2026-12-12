@@ -13,8 +13,8 @@
 - Switching to an edited photo with Before showing (the Before view, Side by Side, Top/Bottom and both wipes) no
   longer shows the edited photo on the Before side until the Before render arrives. Only a thumbnail rendered from
   the photo as it is, while that is its Before state, stands in for it; otherwise the Before side says it is
-  rendering, or shows why its render failed. In the wipes the edited view stays on its side of the line
-  (issue #2248).
+  rendering, or shows why its render failed and how to try again (Reload from Disk, or Locate Missing File when the
+  original is offline). In the wipes the edited view stays on its side of the line (issue #2248).
 
 ### The loupe stays smooth in a big library
 - Opening the loupe and stepping through photos no longer freezes the window for seconds in a library of many photos
