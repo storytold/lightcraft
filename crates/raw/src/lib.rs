@@ -114,7 +114,7 @@ pub fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<RawImage>>
 ///
 /// A few formats derive part of this from the samples themselves (Nikon NEF: optically masked trailing columns;
 /// Olympus ORF: the bit depth of 16-bit files, and the CFA phase of files without an Exif `CFAPattern`; Pentax PEF
-/// without crop tags: dark borders; Epson ERF and Mamiya MEF: the white balance, estimated from the samples).
+/// without crop tags: dark borders; ERF, MEF and CRW without gains: white balance estimated from samples).
 /// Those read the samples they need and drop them; a compressed NEF reads only the rows its masked columns are
 /// judged from (issue #708).
 pub fn probe_info(bytes: &[u8]) -> Result<RawInfo> {
@@ -153,6 +153,7 @@ pub struct RawInfo {
     pub crop: Rect,
     pub orientation: Orientation,
     pub color: ColorData,
+    /// See [`ColorData::wb_estimated`] for estimates from image content.
     pub wb_multipliers: Option<[f32; 3]>,
     pub opcodes: OpcodeLists,
     pub metadata: Metadata,
@@ -210,6 +211,9 @@ pub struct ColorData {
     /// matrices a Kelvin scale ([`kelvin_presets`]). Not a DNG tag: nothing else reads it.
     #[serde(default)]
     pub kelvin_presets: Option<kelvin_presets::KelvinPresets>,
+    /// True when the application inferred the WB multipliers from image content.
+    #[serde(default)]
+    pub wb_estimated: bool,
 }
 
 /// A decoded raw image.
@@ -235,7 +239,7 @@ pub struct RawImage {
     pub crop: Rect,
     pub orientation: Orientation,
     pub color: ColorData,
-    /// As-shot white-balance multipliers from vendor maker notes (green = 1), when known (non-DNG).
+    /// White-balance gains (green = 1). See [`ColorData::wb_estimated`] for provenance.
     pub wb_multipliers: Option<[f32; 3]>,
     /// Whether a `LinearizationTable` was applied to `data`.
     pub linearized: bool,

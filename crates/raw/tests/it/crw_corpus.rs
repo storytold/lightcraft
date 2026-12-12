@@ -45,6 +45,20 @@ fn crw_samples_match_the_earlier_in_tree_decoder() {
         let RawData::U16(samples) = &raw.data else { panic!("{name}: integer sensor data expected") };
         assert_eq!(fnv1a(samples), hash, "{name}: sensor samples differ from the earlier decoder");
         assert!(raw.white_at(0) > raw.black.mean() && raw.black.mean() > 0.0, "{name}: invalid black/white levels");
+        assert_eq!(lightcraft_raw::probe_info(&bytes).unwrap(), raw.info(), "{name}: import gains and provenance");
+        // Independent neutral measurements on reduced camera previews.
+        let expected = match name {
+            "crw-canon-eos-d30.crw" => Some([1.117, 2.272]),
+            "crw-canon-powershot-g1.crw" => Some([0.875, 1.161]),
+            "crw-canon-powershot-g6.crw" => Some([1.953, 1.452]),
+            _ => None,
+        };
+        let [r, g, b] = raw.wb_multipliers.expect("CRW gains");
+        assert_eq!(raw.color.wb_estimated, expected.is_some(), "{name}");
+        if let Some([red, blue]) = expected {
+            assert_eq!(g, 1.);
+            assert!((r - red).abs() < 0.04 && (b - blue).abs() < 0.04, "{name}: {r}, {b}");
+        }
         seen += 1;
     }
     if seen == 0 {

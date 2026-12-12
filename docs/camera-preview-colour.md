@@ -1,6 +1,22 @@
 # Sony ARW, Nikon NEF, Panasonic RW2, Fujifilm RAF, Canon CR3/CR2/CRW, Pentax PEF, Samsung SRW, Olympus ORF, Epson ERF and Minolta MRW starting look
 
-ARW, NEF, RW2, RAF, CR3, CR2, CRW, PEF, SRW, ORF, ERF and MRW decoding supply sensor data and camera white-balance multipliers (CRW only on the D60/10D/300D; on the other CRW bodies the fitted matrix absorbs the white balance), but currently no measured camera colour matrix — with one exception: the Canon EOS D60, whose matrices we measured on a ColorChecker (`crates/raw/src/chart_table.rs`). They give a D60 CRW its colour when its JPEG look cannot be fitted, and its white balance in Kelvin (below); an accepted fit still wins. Treating camera RGB as linear sRGB produces a dark, muted default rendering. The loader now estimates a file-local starting look from that file's embedded camera JPEG, only when a usable camera matrix is absent. All output pixels still come from the RAW sensor data; there is no JPEG replacement or uniform saturation boost.
+ARW, NEF, RW2, RAF, CR3, CR2, CRW, PEF, SRW, ORF, ERF and MRW decoding supply sensor data and camera white-balance multipliers (including estimates where indicated below), but currently no measured camera colour matrix — with one exception: the Canon EOS D60, whose matrices we measured on a ColorChecker (`crates/raw/src/chart_table.rs`). They give a D60 CRW its colour when its JPEG look cannot be fitted, and its white balance in Kelvin (below); an accepted fit still wins. Treating camera RGB as linear sRGB produces a dark, muted default rendering. The loader now estimates a file-local starting look from that file's embedded camera JPEG, only when a usable camera matrix is absent. All output pixels still come from the RAW sensor data; there is no JPEG replacement or uniform saturation boost.
+
+## Estimated white balance
+
+On the CC0 D30, G1 and G6 files (1307, 2073, 4226), ShotInfo says Auto
+and CIFF lacks the 0x10a9 ColorBalance record used by the D60, 10D and
+300D. The arrays in 0x0032 do not establish a selected Auto entry.
+WhiteSample (0x1030) contains a sample patch or filler. Treating a
+preset or patch as the applied gains would be speculative.
+
+When a CRW supplies no gains, LightCraft uses the same neutral-preview
+estimator as ERF and MEF, with grey world for too few usable neutrals.
+The probe and full decode mark successful estimates with
+`ColorData::wb_estimated`. Files with recorded gains keep the fast
+header path. For large previews the estimator bins both images on a
+common grid so each bin spans at least a Bayer cell. A full-size G6
+JPEG pixel alone would correspond to a single colour.
 
 ## Geometry validation scope
 

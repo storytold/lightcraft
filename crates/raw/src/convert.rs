@@ -4,8 +4,8 @@
 //!
 //! - [`Metadata`] from the file's Exif (a CRW, which has none, from its own records), with the developed size;
 //! - DNG and Hasselblad samples stuck below the stated white level raised to it ([`RawImage::lift_clipped_samples`]);
-//! - Epson ERF and Mamiya MEF, which record no white balance, get one estimated from their preview
-//!   ([`crate::wb_estimate`]); their header probe decodes the samples for it, as before;
+//! - ERF, MEF and CRW without recorded gains get an explicitly marked preview estimate
+//!   ([`crate::wb_estimate`]); their header probe decodes the samples for it;
 //! - Nikon bodies whose files record no white-balance presets get LightCraft's built-in ones
 //!   ([`crate::kelvin_builtin`]).
 
@@ -16,26 +16,32 @@ use lightcraft_meta::{DateTime, Metadata};
 use crate::{ColorData, Mat3, Mode, Orientation, RawFormat, RawImage, Rect, Result};
 
 pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
-    let format = crate::probe(bytes);
-    // the white balance of these two is measured from the samples, so the probe decodes them too
-    let estimate_wb = matches!(format, Some(RawFormat::Erf | RawFormat::Mef));
-    let mut img = if mode == Mode::Full || estimate_wb {
-        let raw = craft_raw::decode(bytes)?;
-        let metadata = metadata(bytes, raw.format, &raw.camera, raw.info().developed_size());
-        image(raw, metadata)
-    } else {
+    if mode == Mode::Header {
         let info = craft_raw::probe_info(bytes)?;
-        let metadata = metadata(bytes, info.format, &info.camera, info.developed_size());
-        header_image(info, metadata)
-    };
-    if estimate_wb && img.wb_multipliers.is_none() {
+        if !needs_estimate(info.format, info.wb_multipliers) {
+            let metadata = metadata(bytes, info.format, &info.camera, info.developed_size());
+            let mut img = header_image(info, metadata);
+            finish(&mut img);
+            return Ok(img);
+        }
+    }
+    // Only missing gains in these formats require sensor data on import.
+    let raw = craft_raw::decode(bytes)?;
+    let metadata = metadata(bytes, raw.format, &raw.camera, raw.info().developed_size());
+    let mut img = image(raw, metadata);
+    if needs_estimate(img.format, img.wb_multipliers) {
         img.wb_multipliers = estimated_wb(bytes, &img);
+        img.color.wb_estimated = img.wb_multipliers.is_some();
     }
     if mode == Mode::Header {
         img.data = craft_raw::RawData::U16(Vec::new());
     }
     finish(&mut img);
     Ok(img)
+}
+
+fn needs_estimate(format: RawFormat, wb: Option<[f32; 3]>) -> bool {
+    wb.is_none() && matches!(format, RawFormat::Erf | RawFormat::Mef | RawFormat::Crw)
 }
 
 pub(crate) fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<RawImage>> {
@@ -131,6 +137,7 @@ pub(crate) fn color(c: craft_raw::ColorData) -> ColorData {
         baseline_exposure: c.baseline_exposure,
         baseline_sharpness: c.baseline_sharpness,
         profile: c.profile,
+        wb_estimated: false,
         kelvin_presets: c.kelvin_presets.and_then(|k| kelvin_presets(&k)),
     }
 }
@@ -193,8 +200,8 @@ fn header_image(i: craft_raw::RawInfo, metadata: Metadata) -> RawImage {
     }
 }
 
-/// The as-shot white balance of an ERF or MEF, from its preview's neutral pixels (an MEF's uncompressed RGB
-/// preview, an ERF's JPEG), else grey world.
+/// Estimate missing gains for ERF, MEF or CRW, from its preview's neutral pixels (an MEF's uncompressed RGB
+/// preview, an ERF or CRW JPEG), else grey world.
 fn estimated_wb(bytes: &[u8], img: &RawImage) -> Option<[f32; 3]> {
     let craft_raw::RawData::U16(data) = &img.data else { return None };
     let (a, c) = (img.active_area, img.crop);
@@ -234,6 +241,15 @@ mod tests {
     // Illuminant A and D65 neutral multipliers of a Fujifilm GFX 100 RAF (its 0xf00c record), green = 1.
     const A: [f32; 3] = [1.1125828, 1.0, 2.7880795];
     const D65: [f32; 3] = [1.9437087, 1.0, 1.6357616];
+
+    #[test]
+    fn only_missing_gains_in_supported_containers_need_samples() {
+        for format in [RawFormat::Erf, RawFormat::Mef, RawFormat::Crw] {
+            assert!(needs_estimate(format, None));
+            assert!(!needs_estimate(format, Some([1.5, 1., 2.])));
+        }
+        assert!(!needs_estimate(RawFormat::Nef, None));
+    }
 
     #[test]
     fn a_neutral_pair_keeps_its_kelvin_scale() {

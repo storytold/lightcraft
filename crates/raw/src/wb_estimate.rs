@@ -104,10 +104,33 @@ fn from_rgb(px: &[u8], pw: usize, ph: usize, f: &Frame) -> Option<[f32; 3]> {
     if (ra / pa - 1.0).abs() > 0.03 {
         return None;
     }
-    let cells = cell_means(f, pw, ph)?;
+    // A full-size JPEG pixel covers only one CFA site. Use a shared
+    // grid with at least a 2x2 Bayer cell per bin. Bound scratch storage
+    // independently of the JPEG dimensions.
+    let (gw, gh) = if pw <= f.crop.width / 2 && ph <= f.crop.height / 2 && pw * ph <= 1 << 21 {
+        (pw, ph)
+    } else {
+        (pw.min(f.crop.width / 2).min(768), ph.min(f.crop.height / 2).min(768))
+    };
+    // Bound coordinate products even on 32-bit targets.
+    gw.checked_mul(pw.max(f.crop.width))?;
+    gh.checked_mul(ph.max(f.crop.height))?;
+    let cells = cell_means(f, gw, gh)?;
     let (mut gr, mut gb) = (Vec::new(), Vec::new());
     for (i, (m, clip)) in cells.iter().enumerate() {
-        let p = px.get(i * 3..i * 3 + 3)?;
+        let (x, y) = (i % gw, i / gw);
+        let mut sum = [0u64; 3];
+        let mut count = 0u64;
+        for v in (y * ph).div_ceil(gh)..((y + 1) * ph).div_ceil(gh) {
+            for u in (x * pw).div_ceil(gw)..((x + 1) * pw).div_ceil(gw) {
+                let start = 3 * (v * pw + u);
+                for k in 0..3 {
+                    sum[k] += u64::from(px[start + k]);
+                }
+                count += 1;
+            }
+        }
+        let p = sum.map(|s| (s / count) as u8);
         let (lo, hi) = (p.iter().min().copied().unwrap_or(0), p.iter().max().copied().unwrap_or(255));
         if *clip || lo < 30 || hi > 240 || hi - lo >= NEUTRAL_SPREAD || m.iter().any(|v| *v <= 1.0) {
             continue;
@@ -171,5 +194,25 @@ mod tests {
         // a crop outside the data never panics
         let f = Frame { crop: Rect::new(4, 4, 100, 100), ..f };
         let _ = as_shot(b"", &f);
+    }
+
+    #[test]
+    fn full_size_preview_must_share_cells_with_the_mosaic() {
+        // The left half is neutral after applying the WB. The red wall
+        // on the right would bias a grey-world estimate.
+        let (w, h) = (48, 32);
+        let mut d = vec![];
+        let mut rgb = vec![];
+        for y in 0..h {
+            for x in 0..w {
+                let neutral = x < w / 2;
+                rgb.extend(if neutral { [105, 105, 105] } else { [190, 65, 60] });
+                d.push([if neutral { 400 } else { 1600 }, 800, 800, 200][(y % 2) * 2 + x % 2]);
+            }
+        }
+        let cfa = crate::bayer("RGGB");
+        let black = BlackLevel::uniform(0.);
+        let f = Frame { data: &d, width: w, crop: Rect::new(0, 0, w, h), cfa: &cfa, black: &black, white: 4095. };
+        assert_eq!(as_shot_rgb(&rgb, w, h, &f), Some([2., 1., 4.]));
     }
 }
