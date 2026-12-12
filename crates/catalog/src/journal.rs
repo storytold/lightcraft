@@ -23,7 +23,9 @@
 //! - records already covered by the snapshot (crash between writing the snapshot and resetting
 //!   the log) are skipped;
 //! - a bad record **followed by good ones** is real damage: replay stops there, the log is kept
-//!   as `catalog.log.damaged-<seq>`, and a fresh snapshot is written so the library stays usable.
+//!   as `catalog.log.damaged-<seq>` (`catalog.log.damaged-<seq>-2`, `-3`, … when another log's
+//!   copy is already there: one is never replaced), and a fresh snapshot is written so the library
+//!   stays usable.
 //!
 //! Segmentation grids are shared within a snapshot (issue #2154): each distinct grid is written
 //! once into `Catalog.grids` and the masks of the photo's develop settings, versions, history
@@ -514,6 +516,69 @@ fn write_snapshot_owned(store: &mut dyn Store, seq: u64, mut snapshot: Catalog) 
 /// The highest `seq` a snapshot may hold; beyond it the counter is treated as corrupt, far from overflow.
 const MAX_SEQ: u64 = u64::MAX / 2;
 
+/// How many damaged logs for one change number can stand side by side before a further one is
+/// refused (a copy is never replaced to make room).
+const MAX_DAMAGED_COPIES: u32 = 100;
+
+/// Keep the damaged `log` of a library that replayed up to change `seq` as
+/// `catalog.log.damaged-<seq>`, and return that name. A library restored from an older backup can
+/// reach the same change number again with another damaged log: a file already there is never
+/// replaced, the copy goes to `catalog.log.damaged-<seq>-2` (then `-3`, …, up to
+/// [`MAX_DAMAGED_COPIES`] names, then an error). A file with these very bytes is the copy
+/// already (an open whose snapshot then failed is retried at the next open): its name is
+/// returned and nothing is written.
+///
+/// A name is claimed with [`Store::write_new_with`], which fails when the name is taken, so a copy
+/// that appears between the read and the write (a second open of the same folder) is never
+/// replaced either: that name is read again and, if it holds other bytes, skipped. A copy of
+/// another length is skipped without reading it ([`Store::len`]).
+fn keep_damaged_log(store: &mut dyn Store, seq: u64, log: &[u8]) -> std::io::Result<String> {
+    fn context(name: &str) -> impl FnOnce(std::io::Error) -> std::io::Error + '_ {
+        move |e| std::io::Error::new(e.kind(), format!("can't read {name}: {e}"))
+    }
+    // whether `name` holds a file with these very bytes, and whether it holds one at all
+    let holds_log = |store: &mut dyn Store, name: &str| -> std::io::Result<(bool, bool)> {
+        match store.len(name).map_err(context(name))? {
+            None => Ok((false, false)),
+            Some(n) if n != log.len() as u64 => Ok((false, true)),
+            Some(_) => Ok((store.read(name).map_err(context(name))?.is_some_and(|there| there == log), true)),
+        }
+    };
+    for copy in 1..=MAX_DAMAGED_COPIES {
+        let name = damaged_log_name(seq, copy);
+        match holds_log(store, &name)? {
+            (true, _) => return Ok(name),
+            (false, true) => continue,
+            (false, false) => {}
+        }
+        match store.write_new_with(&name, &mut |w| w.write_all(log)) {
+            Ok(_) => {
+                store.sync()?;
+                return Ok(name);
+            }
+            // taken since the check above: the same log copied by another open is the copy already
+            // (a name that holds nothing readable, such as a dangling link, is taken too)
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if holds_log(store, &name)?.0 {
+                    return Ok(name);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other(format!(
+        "{MAX_DAMAGED_COPIES} damaged logs of change {seq} are already kept in the library folder ({} to {}), so this one can't be; \
+         nothing was changed. Move those files out of the library folder (keep them if you may want to recover from them) and open the library again",
+        damaged_log_name(seq, 1),
+        damaged_log_name(seq, MAX_DAMAGED_COPIES),
+    )))
+}
+
+/// The name of the `copy`th kept damaged log of change `seq` (from 1).
+fn damaged_log_name(seq: u64, copy: u32) -> String {
+    if copy == 1 { format!("{LOG}.damaged-{seq}") } else { format!("{LOG}.damaged-{seq}-{copy}") }
+}
+
 /// Just the identification of `catalog.snap` (read before the catalog itself).
 #[derive(serde::Deserialize)]
 struct SnapHeader {
@@ -646,9 +711,10 @@ fn read_snapshot(store: &mut dyn Store, bytes: &[u8]) -> Result<(SnapFile, u32)>
 impl Journal {
     /// Open (or create) the catalog in `store`: load the snapshot, replay the log, repair a torn
     /// tail. Fails if the snapshot is unreadable or a newer LightCraft's (then nothing is
-    /// modified), or if the library is in an older format and its damaged log can't be replaced,
-    /// its snapshot can't be kept, or it can't be told whether its upgrade was written (see the
-    /// module docs → *Format versions*).
+    /// modified), if a damaged log can't be kept (every name for its copy is taken, or the copy
+    /// can't be written: the log stays as it is), or if the library is in an older format and its
+    /// damaged log can't be replaced, its snapshot can't be kept, or it can't be told whether its
+    /// upgrade was written (see the module docs → *Format versions*).
     /// When unassigned denoise edits in an old library need their previous global model,
     /// use [`Self::open_with_legacy_denoise`] to supply it.
     pub fn open(store: Box<dyn Store>) -> Result<(Journal, Catalog, LoadReport)> {
@@ -786,8 +852,7 @@ impl Journal {
             catalog.pin_legacy_denoise(resolve)?;
         }
         if let Some(at) = damaged_at {
-            let name = format!("{LOG}.damaged-{}", j.seq);
-            j.store.write_atomic(&name, &log).map_err(io)?;
+            let name = keep_damaged_log(&mut *j.store, j.seq, &log).map_err(io)?;
             log::warn!("catalog log damaged at byte {at}; kept as {name}; state recovered up to op {}", j.seq);
             report.damaged = Some(name);
             match older {

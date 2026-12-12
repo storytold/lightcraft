@@ -19,6 +19,26 @@ pub trait Store: Send {
     /// Replace a file atomically: after a crash either the old or the new content is visible,
     /// never a mix (native: write temp + fsync + rename + fsync directory).
     fn write_atomic(&mut self, name: &str, data: &[u8]) -> io::Result<()>;
+    /// The length of a file, or `None` if it doesn't exist. The default reads it whole; a store
+    /// that can say it without reading ([`FsStore`], [`MemStore`]) overrides it.
+    fn len(&mut self, name: &str) -> io::Result<Option<u64>> {
+        Ok(self.read(name)?.map(|data| data.len() as u64))
+    }
+    /// Write a file that doesn't exist yet, streamed like [`Store::write_atomic_with`]: its
+    /// content is durable when this returns, but its place in the folder need not be before
+    /// [`Store::sync`]. A name that is taken is an [`io::ErrorKind::AlreadyExists`] error and that
+    /// file keeps its content, even when another writer creates it at the same moment (that is
+    /// the difference from reading first and then calling [`Store::write_atomic`]); the file
+    /// appears whole or not at all. The default can't promise that (its replacing write would
+    /// overwrite): such a store refuses.
+    fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {
+        let _ = (name, fill);
+        Err(io::Error::new(io::ErrorKind::Unsupported, "this store can't create new files"))
+    }
+    /// Make the files written with [`Store::write_new_with`] durable in their folder.
+    fn sync(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     /// [`Store::write_atomic`] with streamed content: `fill` writes the new content into the
     /// given writer (an error aborts and leaves the old file). Same durability: the file is
     /// replaced only once all of it is written (native: and fsynced). Returns its length.
@@ -294,6 +314,27 @@ impl Store for FsStore {
         Ok(())
     }
 
+    fn len(&mut self, name: &str) -> io::Result<Option<u64>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.log_for(name).is_some() {
+            return Ok(self.read(name)?.map(|data| data.len() as u64));
+        }
+        match std::fs::metadata(self.path(name)) {
+            Ok(m) => Ok(Some(m.len())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {
+        let mut data = Vec::new();
+        fill(&mut data)?;
+        // a hard link (or an exclusive create) publishes the complete, synced file under `name`
+        // only if nothing is there; no step replaces it (and the folder is synced already)
+        crate::safe_file::write_new(&self.path(name), &data)?;
+        Ok(data.len() as u64)
+    }
+
     fn write_atomic_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {
         use std::io::Write;
         #[cfg(not(target_arch = "wasm32"))]
@@ -536,6 +577,22 @@ impl Store for MemStore {
     fn write_atomic(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
         self.set(name, data.to_vec());
         Ok(())
+    }
+    fn len(&mut self, name: &str) -> io::Result<Option<u64>> {
+        Ok(self.files.lock().unwrap_or_else(|e| e.into_inner()).get(name).map(|data| data.len() as u64))
+    }
+    fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {
+        use std::collections::btree_map::Entry;
+        let mut data = Vec::new();
+        fill(&mut data)?;
+        match self.files.lock().unwrap_or_else(|e| e.into_inner()).entry(name.to_string()) {
+            Entry::Occupied(_) => Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{name} already exists"))),
+            Entry::Vacant(v) => {
+                let n = data.len() as u64;
+                v.insert(data);
+                Ok(n)
+            }
+        }
     }
     fn append(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
         self.files.lock().unwrap_or_else(|e| e.into_inner()).entry(name.to_string()).or_default().extend_from_slice(data);
