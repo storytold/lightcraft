@@ -19,14 +19,18 @@ pub mod keywording;
 pub mod layout_overlay;
 pub mod left;
 pub mod library_problem;
+pub mod map;
 pub mod mask_effects;
 pub mod masking;
 pub mod notices;
 pub mod people;
 pub mod person;
+pub mod pixel_values;
 pub mod presets;
 pub mod profiles;
 pub mod right;
+pub mod scopes;
+pub(crate) mod scroll_focus;
 pub mod second;
 pub mod slideshow;
 pub mod spot_outline;
@@ -42,7 +46,6 @@ pub use crate::dialogs::faces;
 pub use crate::dialogs::keymap;
 pub use crate::dialogs::rules_editor;
 pub use crate::dialogs::rules_editor::rules_move;
-pub use crate::dialogs::rules_editor::rules_reorder;
 pub use crate::dialogs::settings;
 pub use crate::dialogs::settings::slide_layout;
 pub use crate::dialogs::settings::slide_overlays;
@@ -121,9 +124,22 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     // a slideshow's playback controls sit at the bottom: the toast goes to the top there, clear of them
     let y = if app.ui.slideshow.is_some() { canvas.top() + TOAST_EDGE_OFFSET } else { canvas.bottom() - TOAST_EDGE_OFFSET };
     let fade = ((until - now) / TOAST_FADE_SECONDS).clamp(0.0, 1.0) as f32;
-    let (galley, rect, background, foreground) = toast_layout(ctx, text, label, fade, canvas, y);
+    let (galley, rect, background, foreground) = toast_layout(ctx, text.clone(), label, fade, canvas, y);
     toast_paint(ctx, &galley, rect, background, foreground);
     crate::widgets::register_geometry(ctx, "toast", rect);
+    // A new toast has a new expiry, but its live node stays the same during the fade.
+    // Unlike a focusable widget, the paint's accessible label does not intercept any input.
+    ctx.accesskit_node_builder(egui::Id::unique(("lc-toast", until.to_bits())), |node| {
+        node.set_role(egui::accesskit::Role::Label);
+        node.set_value(text);
+        node.set_live(egui::accesskit::Live::Polite);
+        node.set_bounds(egui::accesskit::Rect {
+            x0: f64::from(rect.min.x),
+            y0: f64::from(rect.min.y),
+            x1: f64::from(rect.max.x),
+            y1: f64::from(rect.max.y),
+        });
+    });
     // A press inside the rectangle dismisses the toast. The event is not consumed: the press
     // still reaches what is under it (a dialog control may share the rectangle), so nothing the
     // input does changes — only the toast disappears (#3050).
@@ -238,12 +254,16 @@ pub fn empty_state(ui: &mut egui::Ui, rect: Rect, title: &str, body: &str, actio
             let w = widths.iter().copied().fold(0.0, f32::max).min(wrap);
             Rect::from_min_size(pos2(rect.center().x - w / 2.0, buttons_top + i as f32 * (BUTTON_H + GAP)), vec2(w, BUTTON_H))
         };
-        let label = egui::RichText::new(crate::i18n::tr(a.label)).font(t.semibold(13.0));
-        let button =
-            if i == 0 { egui::Button::new(label.color(egui::Color32::WHITE)).fill(t.accent) } else { egui::Button::new(label.color(t.text)) };
-        let resp = ui.put(r, button);
-        crate::widgets::register(ui, a.widget, resp.rect);
-        if resp.clicked() {
+        use craft::ui::contract::{Props as _, Show as _};
+        let shown = craft::ui::buttons::Button::new(crate::i18n::tr(a.label))
+            .id_salt(("empty-state-action", a.widget))
+            .variant(if i == 0 { craft::theme::Variant::PRIMARY } else { craft::theme::Variant::SECONDARY })
+            .show_at(ui, r);
+        let measuring = ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx());
+        if !measuring {
+            crate::widgets::register_response(a.widget, shown.response.rect, &shown.response);
+        }
+        if !measuring && shown.clicked() {
             clicked = Some(a.command);
         }
     }
@@ -252,3 +272,6 @@ pub fn empty_state(ui: &mut egui::Ui, rect: Rect, title: &str, body: &str, actio
     }
     clicked
 }
+
+#[cfg(test)]
+mod empty_library_action_port_tests;

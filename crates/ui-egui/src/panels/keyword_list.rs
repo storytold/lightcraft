@@ -2,27 +2,86 @@
 //! keyword of the library, those without photos too, as a tree with photo counts. A tick box per
 //! keyword gives it to the selected photos or takes it away; the arrow shows the photos with it.
 
+use craft::ui::buttons::IconButton;
+use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
+use craft::ui::menu::{Menu, MenuItem};
+use craft::ui::primitives::IconSpec;
+use craft::ui::runtime::access::SetPosition;
+use craft::ui::runtime::focus::focused_rec;
+use craft::ui::text::TextField;
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lightcraft_catalog::keywords::{KeywordInfo, KeywordNode, same};
 use lightcraft_catalog::{Catalog, PhotoId};
 use serde_json::json;
 
 use crate::LightcraftApp;
-use crate::icons::{Icon, paint};
 use crate::state::Dialog;
 use crate::theme::Tokens;
 use crate::widgets::register;
+
+mod controls;
+use controls::Face;
 
 /// Rows are this tall; each level is indented this much.
 const ROW_H: f32 = 24.0;
 const INDENT: f32 = 14.0;
 
 /// The Keyword List section: a filter box, then the rows.
+/// Where the filter's text is kept, from one frame to the next.
+const FILTER: &str = "keyword-list-filter";
+
+/// The widget names of a Keyword List row's controls, each followed by the keyword's path.
+const ROW_PARTS: [&str; 4] = ["keywordRow:", "keywordRowToggle:", "keywordCheck:", "keywordShow:"];
+
+/// `ui.revealWidget` on a Keyword List row (`keywordRow:<path>` or one of its controls): the levels
+/// above the keyword open, and the list scrolls to its row next frame. Only the rows near the view
+/// are built, so a script reveals a far row before it clicks or hovers it. Refused, saying why, when
+/// the list isn't shown, there is no such keyword, or the filter leaves it out.
+pub(crate) fn reveal(app: &mut LightcraftApp, ctx: &egui::Context, id: &str) -> Result<(), String> {
+    let Some(path) = ROW_PARTS.iter().find_map(|part| id.strip_prefix(part)) else {
+        return Err(format!(
+            "ui.revealWidget: `{id}` is not a Keyword List row ({}<keyword>): only those are revealed",
+            ROW_PARTS.join("<keyword>, ")
+        ));
+    };
+    if app.ui.right != crate::state::RightPanel::Keywords || app.ui.section_folded("keywordList") {
+        return Err("ui.revealWidget: the Keyword List isn't shown (ui.set {\"right\": \"keywords\"}, and its title unfolded)".into());
+    }
+    let flat = app.caches.keyword_flat(&app.session.catalog);
+    let Some(place) = flat.place(path) else { return Err(format!("ui.revealWidget: there is no keyword `{path}`")) };
+    let filter: String = ctx.data(|d| d.get_temp(egui::Id::unique(FILTER))).unwrap_or_default();
+    if filter.trim().is_empty() {
+        // the levels above it open, as a person would open them to get to it
+        let levels: Vec<&str> = flat.path(place).split('|').collect();
+        for n in 1..levels.len() {
+            let above = levels.get(..n).map(|l| l.join("|").to_lowercase()).unwrap_or_default();
+            if !app.ui.keyword_list_open.iter().any(|o| same(o, &above)) {
+                app.ui.keyword_list_open.push(above);
+            }
+        }
+    } else {
+        let (_, rows) = app.caches.keyword_rows(&app.session.catalog, &filter, &app.ui.keyword_list_open);
+        if rows.binary_search_by_key(&place, |s| s.at as usize).is_err() {
+            return Err(format!("ui.revealWidget: `{path}` is not in the Keyword List: its filter `{}` leaves it out", filter.trim()));
+        }
+    }
+    app.ui.keyword_list_reveal = Some(path.to_string());
+    Ok(())
+}
+
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     crate::widgets::divider(ui);
     // the title, where a dragged keyword goes back to the top level
-    let (title, title_resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
+    let (_, title) = ui.allocate_space(vec2(ui.available_width(), 46.0));
+    // (the framework target is the title's pointer and keyboard sensing; the fold title paints over it)
+    let title_resp = crate::panels::detail::host::target(
+        ui,
+        "keyword-list-title",
+        title,
+        crate::panels::detail::host::Target::new(crate::i18n::tr("Keyword List")),
+    )
+    .response;
     register(ui, "keywordList:topLevel", title);
     let dragging = app.ui.dragging_keyword.clone();
     let (pointer, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.any_released()));
@@ -42,24 +101,20 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !open {
         return;
     }
-    let fid = egui::Id::unique("keyword-list-filter");
+    let fid = egui::Id::unique(FILTER);
     let mut filter: String = ui.data(|d| d.get_temp(fid)).unwrap_or_default();
     ui.horizontal(|ui| {
         ui.add_space(24.0);
-        crate::text_field::TextField::singleline("field:keywordFilter", &mut filter)
-            .hint(crate::i18n::tr("Filter Keywords"))
-            .width(ui.available_width() - 82.0)
-            .show(ui);
-        // + creates a keyword (inside the picked one), − deletes the picked one
-        let plus = ui.button("+").on_hover_text(crate::i18n::tr("Create Keyword Tag"));
-        register(ui, "keywordList:create", plus.rect);
-        if plus.clicked() {
+        // The field and its real neighboring actions share the SDK's focus ownership.
+        // Porting the filter alone strands Tab in the SDK before the native +.
+        let width = ui.available_width() - 82.0;
+        live_filter(ui, &mut filter, width);
+        // + creates a keyword (inside the picked one), − deletes the picked one.
+        if header_action(ui, "keywordList:create", "+", "Create Keyword Tag", true) {
             app.ui.dialog = Some(create_dialog(app));
         }
-        let picked = app.ui.keyword_list_selected.clone().filter(|k| in_tree(&app.caches.keyword_tree(&app.session.catalog), k));
-        let minus = ui.add_enabled(picked.is_some(), egui::Button::new("−")).on_hover_text(crate::i18n::tr("Delete Keyword"));
-        register(ui, "keywordList:delete", minus.rect);
-        if minus.clicked()
+        let picked = app.ui.keyword_list_selected.clone().filter(|k| app.caches.keyword_flat(&app.session.catalog).has(k));
+        if header_action(ui, "keywordList:delete", "−", "Delete Keyword", picked.is_some())
             && let Some(k) = picked
         {
             app.ui.dialog = Some(delete_dialog(app, &k));
@@ -67,9 +122,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     });
     ui.data_mut(|d| d.insert_temp(fid, filter.clone()));
     ui.add_space(6.0);
-    let tree = app.caches.keyword_tree(&app.session.catalog);
-    let open = app.ui.keyword_list_open.clone();
-    let rows = rows(&tree, &filter, &|p| open.iter().any(|o| same(o, p)));
+    let (flat, rows) = app.caches.keyword_rows(&app.session.catalog, &filter, &app.ui.keyword_list_open);
     if rows.is_empty() {
         let none = if filter.trim().is_empty() { "No keywords yet" } else { "No keywords match" };
         ui.horizontal(|ui| {
@@ -79,10 +132,175 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     let selection = app.session.selected();
     let ticks = app.caches.keyword_ticks(&app.session.catalog, &selection);
-    for r in &rows {
-        row(app, ui, r, &selection, &ticks, filter.trim().is_empty());
+    // Only the rows in view (and one either side) are laid out, drawn and listed; the others keep
+    // their room, so the panel scrolls as far as before. A library's vocabulary can run to
+    // 200 000 keywords, and building every row each frame took seconds (issue #4353).
+    let pitch = ROW_H + ui.spacing().item_spacing.y;
+    let top = ui.cursor().top();
+    let (first, end) = crate::widgets::visible_rows(top, pitch, rows.len(), ui.clip_rect().expand2(vec2(0.0, pitch)));
+    // A row out of view is built still while it has keyboard focus (with the rows either side, where
+    // Tab and Shift+Tab go next) or its menu open: a control that isn't built loses its focus, and
+    // its menu closes.
+    let held = Held::get(ui.ctx());
+    // (rows are in the keywords' order: a binary search finds a keyword's row)
+    let at = |path: &str| flat.place(path).and_then(|p| rows.binary_search_by_key(&p, |s| s.at as usize).ok());
+    let mut built: Vec<usize> = (first..end).collect();
+    if let Some(i) = held.focus.as_ref().and_then(|(_, path)| at(path)) {
+        built.extend([i.saturating_sub(1), i, i + 1].into_iter().filter(|&i| i < rows.len()));
+    }
+    built.extend(held.menu.as_deref().and_then(at));
+    // A row a script asked to see (`ui.revealWidget`): scrolled to at once and drawn again, so the
+    // next request finds it built and in view.
+    let reveal = if measuring(ui) { None } else { app.ui.keyword_list_reveal.take() };
+    if let Some(i) = reveal.as_deref().and_then(at) {
+        let rect = Rect::from_min_size(pos2(ui.max_rect().left(), top + i as f32 * pitch), vec2(ui.available_width(), ROW_H));
+        ui.scroll_to_rect_animation(rect, Some(egui::Align::Center), egui::style::ScrollAnimation::none());
+        ui.ctx().request_discard("a script revealed a Keyword List row");
+        built.push(i);
+    }
+    built.sort_unstable();
+    built.dedup();
+    let mut next = Held { focus: None, menu: None, focused: focused_rec(ui.ctx()).map(|rec| rec.stop.id) };
+    let mut after = 0;
+    for i in built {
+        let Some(r) = rows.get(i).and_then(|&s| flat.row(s)) else { continue };
+        if i > after {
+            ui.add_space((i - after) as f32 * pitch);
+        }
+        let place = SetPosition::new(i).of(rows.len());
+        let list = List { selection: &selection, ticks: &ticks, can_fold: filter.trim().is_empty(), last: &held };
+        row(app, ui, &r, place, &list, &mut next);
+        after = i + 1;
+    }
+    if after < rows.len() {
+        ui.add_space((rows.len() - after) as f32 * pitch);
+    }
+    if !measuring(ui) {
+        next.put(ui.ctx());
     }
     ui.add_space(12.0);
+}
+
+/// What keeps a Keyword List row built while it is out of view, from one pass to the next: the
+/// keyword whose control has keyboard focus (with that control's id), and the keyword whose menu is
+/// open.
+#[derive(Clone, Debug, Default)]
+struct Held {
+    focus: Option<(egui::Id, String)>,
+    menu: Option<String>,
+    /// The focus stop when the pass began: a row's control that has it newly is scrolled into view.
+    focused: Option<egui::Id>,
+}
+
+/// What every row of the list shares in a pass.
+#[derive(Clone, Copy)]
+struct List<'a> {
+    selection: &'a [PhotoId],
+    ticks: &'a Ticks,
+    /// The triangle opens and closes the level (not while a filter opens it).
+    can_fold: bool,
+    /// What kept rows built last pass.
+    last: &'a Held,
+}
+
+impl Held {
+    fn key() -> egui::Id {
+        egui::Id::unique("keyword-list-held")
+    }
+
+    /// What the last pass kept. The focused row is built once more even when the focus has moved
+    /// on: Tab from a row to its own arrow moves the focus before the list is laid out, and the
+    /// arrow has to be built to keep it. A row that no longer has the focus is not kept after that.
+    fn get(ctx: &egui::Context) -> Held {
+        ctx.data(|d| d.get_temp(Self::key())).unwrap_or_default()
+    }
+
+    fn put(self, ctx: &egui::Context) {
+        ctx.data_mut(|d| d.insert_temp(Self::key(), self));
+    }
+}
+
+/// Only caller visibility lifetime is remembered here. The SDK owns editing, selection,
+/// clipboard, IME and traversal; the filter is still the caller's temporary UI value.
+#[derive(Clone, Default)]
+struct FilterLifetime {
+    pass: Option<u64>,
+    epoch: u64,
+}
+
+fn measuring(ui: &egui::Ui) -> bool {
+    ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())
+}
+
+fn live_filter(ui: &mut egui::Ui, filter: &mut String, width: f32) {
+    const WIDGET: &str = "field:keywordFilter";
+    let key = crate::text_field::id(WIDGET).with("sdk-live-filter");
+    let pass = ui.ctx().cumulative_pass_nr();
+    let mut lifetime: FilterLifetime = ui.data(|data| data.get_temp(key)).unwrap_or_default();
+    // As on the native path, a hidden panel keeps its filter, not an abandoned edit.
+    if lifetime.pass.is_some_and(|last| last != pass && last.checked_add(1) != Some(pass)) {
+        lifetime.epoch = lifetime.epoch.wrapping_add(1);
+    }
+    let field = key.with(lifetime.epoch);
+    let width = width.min(ui.available_width()).max(1.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 24.0), Sense::hover());
+    let label = crate::i18n::tr("Filter Keywords");
+    let enabled = ui.is_enabled();
+    let (shown, record) = craft::ui::runtime::inspect::record(ui, field.with("inspect"), |ui| {
+        TextField::new(label, Bind::bound(filter)).id(field).enabled(enabled).placeholder(label).limit(None).submits().show_at(ui, rect)
+    });
+    if measuring(ui) {
+        return;
+    }
+    // Name the SDK's actual menu hit owners, never hover-only stand-ins over a popup.
+    if let Some(record) = record.as_deref() {
+        for element in &record.elements {
+            if element.component != "MenuItem" {
+                continue;
+            }
+            let name = element.facts.as_ref().and_then(|facts| facts.name.as_deref());
+            let action = [("Cut", "cut"), ("Copy", "copy"), ("Paste", "paste"), ("Select All", "selectAll")]
+                .into_iter()
+                .find(|(label, _)| name == Some(crate::i18n::tr(label)));
+            if let Some((_, action)) = action
+                && let Some(response) = ui.ctx().read_response(element.id)
+            {
+                crate::widgets::register_response(format!("{WIDGET}:{action}"), response.rect, &response);
+            }
+        }
+    }
+    if shown.response.interact_rect.is_positive() {
+        crate::widgets::register_response(WIDGET, rect, &shown.response);
+    } else {
+        crate::widgets::register_geometry(ui.ctx(), WIDGET, rect);
+    }
+    // SDK Enter commits but stays focused; the caller's single-line field ends editing.
+    if (shown.submitted || shown.escaped)
+        && let Some(focused) = focused_rec(ui.ctx()).filter(|rec| rec.stop.id == field)
+    {
+        ui.memory_mut(|memory| memory.surrender_focus(focused.stop.root));
+    }
+    lifetime.pass = Some(pass);
+    ui.data_mut(|data| data.insert_temp(key, lifetime));
+}
+
+/// A genuine SDK button: keyboard and pointer activation take the same caller action.
+fn header_action(ui: &mut egui::Ui, widget: &str, face: &'static str, label: &'static str, enabled: bool) -> bool {
+    let (rect, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+    // (the glyph is LightCraft's own + or −: a text face does not fit the 24-point button and is cut to dots)
+    let icon = if face == "+" { crate::icons::Icon::Plus } else { crate::icons::Icon::Minus };
+    let glyph = crate::panels::detail::host::IconGlyph(icon);
+    let shown = IconButton::new(IconSpec::glyph(&glyph))
+        .id(egui::Id::unique(widget))
+        .label(crate::i18n::tr(label).to_owned())
+        .enabled(enabled && ui.is_enabled())
+        .show_at(ui, rect);
+    if measuring(ui) {
+        return false;
+    }
+    crate::widgets::register_response(widget, rect, &shown.response);
+    let _ = shown.response.clone().on_hover_text(crate::i18n::tr(label));
+    shown.clicked()
 }
 
 /// After the keyword `from` became `to` (renamed, moved or merged), the list's pick and open
@@ -193,36 +411,56 @@ pub(crate) fn put_inside_label(parent: &str) -> String {
 
 /// One keyword's row: the triangle, the tick box, the name, the count, and on hover the arrow.
 /// `can_fold`: the triangle opens and closes the level (not while a filter opens it).
-fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Row, selection: &[PhotoId], ticks: &Ticks, can_fold: bool) {
+/// `place`: its place in the list, which screen readers say. `next`: what keeps rows built next pass.
+fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Row, place: SetPosition, list: &List, next: &mut Held) {
+    let List { selection, ticks, can_fold, last } = *list;
     let t = Tokens::get(ui.ctx());
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click_and_drag());
-    // what is read out and hovered shows the path on one line, as the name is painted
-    let visible_path = spoken_path(&r.path);
-    crate::widgets::announce(&resp, visible_path.clone());
-    register(ui, format!("keywordRow:{}", r.path), rect);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
+    let picked = app.ui.keyword_list_selected.as_deref().is_some_and(|k| same(k, r.path));
+    let visible_path = spoken_path(r.path);
+    let place = place.level(r.depth + 1);
+    let resp = controls::show(ui, &format!("keywordRow:{}", r.path), rect, Face::Row { selected: picked, place }, visible_path.clone(), true);
+    if measuring(ui) {
+        return;
+    }
+    // a control of the row with keyboard focus keeps the row built; newly focused by the keyboard,
+    // it is scrolled into view, so Tab builds the row after it (a click focuses a control already
+    // under the pointer: scrolling then would move the list under it before a second click)
+    let mut note = |response: &egui::Response| {
+        if next.focused == Some(response.id) {
+            next.focus = Some((response.id, r.path.to_string()));
+            let walked = super::scroll_focus::walked(&response.ctx) && !response.ctx.input(|i| i.pointer.any_pressed() || i.pointer.any_down());
+            if last.focused != Some(response.id) && walked {
+                response.scroll_to_me(None);
+            }
+        }
+    };
+    note(&resp);
     if resp.drag_started() {
-        app.ui.dragging_keyword = Some(r.path.clone());
+        app.ui.dragging_keyword = Some(r.path.to_string());
     }
-    drop_target(app, ui, rect, &r.path);
-    let picked = app.ui.keyword_list_selected.as_deref().is_some_and(|k| same(k, &r.path));
+    // SDK consumes Escape when it cancels its captured row press. Retire this caller's
+    // drag from the genuine owner's cancellation, not by rereading a consumed key.
+    if resp.cancelled && app.ui.dragging_keyword.as_deref().is_some_and(|path| same(path, r.path)) {
+        app.ui.dragging_keyword = None;
+    }
+    drop_target(app, ui, rect, r.path);
     let inner = Rect::from_min_max(rect.min + vec2(16.0, 0.0), rect.max - vec2(16.0, 0.0));
-    if picked {
-        ui.painter().rect_filled(inner, 4.0, t.canvas);
-    } else if resp.hovered() {
-        ui.painter().rect_filled(inner, 4.0, t.hover.gamma_multiply(0.6));
-    }
     let x = inner.left() + 4.0 + r.depth as f32 * INDENT;
     let cy = rect.center().y;
     // the triangle
     if r.has_children {
         let c = pos2(x + 6.0, cy);
         let tri = Rect::from_center_size(c, vec2(16.0, 16.0));
-        let tr = ui.interact(tri, egui::Id::unique(("keyword-list-tri", r.path.to_lowercase())), Sense::click());
-        crate::widgets::announce(&tr, super::left::disclosure_name(r.open, &r.name));
-        register(ui, format!("keywordRowToggle:{}", r.path), tri);
-        // while a filter opens the levels the triangle does nothing: it doesn't light up either
-        let lit = tr.hovered() && can_fold;
-        paint(ui.painter(), tri, if r.open { Icon::ChevronDown } else { Icon::ChevronRight }, if lit { t.text } else { t.text_dim });
+        let tr = controls::show(
+            ui,
+            &format!("keywordRowToggle:{}", r.path),
+            tri,
+            Face::Disclosure { open: r.open, can_fold },
+            super::left::disclosure_name(r.open, r.name),
+            true,
+        );
+        note(&tr);
         if tr.clicked() && can_fold {
             let key = r.path.to_lowercase();
             if r.open {
@@ -233,38 +471,27 @@ fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Row, selection: &[PhotoId
         }
     }
     // the tick box: does the selection have it?
-    let state = ticks.tick(&r.path);
-    let inside = ticks.inside(&r.path);
+    let state = ticks.tick(r.path);
+    let inside = ticks.inside(r.path);
     let boxr = Rect::from_center_size(pos2(x + 22.0, cy), vec2(13.0, 13.0));
     let on = !selection.is_empty();
-    // (it senses drags too, so a press there that moves doesn't pick the keyword up)
-    let sense = if on { Sense::click_and_drag() } else { Sense::hover() };
-    let tb = ui.interact(boxr.expand(3.0), egui::Id::unique(("keyword-list-tick", r.path.to_lowercase())), sense);
-    crate::widgets::announce(&tb, format!("{} {}", crate::i18n::tr("Keyword"), visible_path));
-    register(ui, format!("keywordCheck:{}", r.path), boxr);
-    let edge = if on { t.text_label } else { t.text_dim.gamma_multiply(0.5) };
-    match state {
-        Tick::All => {
-            ui.painter().rect_filled(boxr, 2.0, t.accent);
-            let pts = vec![boxr.left_center() + vec2(2.5, 0.0), boxr.center_bottom() + vec2(-1.0, -3.0), boxr.right_top() + vec2(-2.5, 3.0)];
-            ui.painter().add(egui::Shape::line(pts, Stroke::new(1.6, Color32::WHITE)));
-        }
-        Tick::Some => {
-            ui.painter().rect_stroke(boxr, 2.0, Stroke::new(1.0, edge), StrokeKind::Inside);
-            ui.painter().line_segment([boxr.left_center() + vec2(3.0, 0.0), boxr.right_center() - vec2(3.0, 0.0)], Stroke::new(1.6, t.text));
-        }
-        Tick::No => {
-            ui.painter().rect_stroke(boxr, 2.0, Stroke::new(1.0, edge), StrokeKind::Inside);
-            // the selection has a keyword inside this one: a dot in the empty box, so a folded
-            // keyword shows that it holds something applied (a shape of its own beside the tick
-            // and the dash, which are about the keyword itself)
-            if !inside.is_empty() {
-                let dot = Rect::from_center_size(boxr.center(), vec2(5.0, 5.0));
-                ui.painter().circle_filled(dot.center(), 2.5, t.text);
-                register(ui, format!("keywordInside:{}", r.path), dot);
-            }
-        }
+    // The actual SDK tick owns CLICK|DRAG|FOCUS when enabled, so moving a press
+    // on it cannot become a drag on the row underneath. No photo selection: no stop.
+    let tb = controls::show(
+        ui,
+        &format!("keywordCheck:{}", r.path),
+        boxr.expand(3.0),
+        Face::Check { state, inside: !inside.is_empty(), on },
+        format!("{} {}", crate::i18n::tr("Keyword"), visible_path),
+        on,
+    );
+    note(&tb);
+    if state == Tick::No && !inside.is_empty() {
+        let dot = Rect::from_center_size(boxr.center(), vec2(5.0, 5.0));
+        crate::widgets::register_geometry(ui.ctx(), format!("keywordInside:{}", r.path), dot);
     }
+    // Keep published visual geometry separate from the larger real tick hit area.
+    // register_response uses the visual rect for automation and the actual owner's hit.
     // (with nothing selected it does nothing, and says nothing)
     let tb = if on {
         let does = crate::i18n::tr(match state {
@@ -289,24 +516,27 @@ fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Row, selection: &[PhotoId
     register(ui, format!("keywordCount:{}", r.path), count_rect);
     ui.painter().galley(count_rect.min, count, t.text_dim);
     let arrow = Rect::from_center_size(pos2(count_rect.left() - 12.0, cy), vec2(16.0, 16.0));
-    let ar = ui.interact(arrow, egui::Id::unique(("keyword-list-show", r.path.to_lowercase())), Sense::click());
-    crate::widgets::announce(&ar, crate::i18n::tr("Show photos"));
-    register(ui, format!("keywordShow:{}", r.path), arrow);
-    if resp.hovered() || ar.hovered() {
-        paint(ui.painter(), arrow, Icon::ChevronRight, if ar.hovered() { t.text } else { t.text_dim });
-    }
+    let ar = controls::show(
+        ui,
+        &format!("keywordShow:{}", r.path),
+        arrow,
+        Face::Arrow { revealed: resp.hovered() },
+        crate::i18n::tr("Show photos").to_owned(),
+        true,
+    );
+    note(&ar);
     if ar.on_hover_text(crate::i18n::tr("Show Photos with Keyword")).clicked() {
         super::left::browse_all_photos(app, true);
         let _ = app.run("library.filter", json!({"keyword": r.path}));
     }
     // the name, cut short before the arrow, leaving room for the dot and the + that follow it
-    let is_default = app.session.catalog.default_keyword_parent().as_deref().is_some_and(|k| same(k, &r.path));
-    let in_shortcut = app.session.catalog.keyword_info(&r.path).is_some_and(|i| i.keyword_shortcut);
+    let is_default = app.session.catalog.default_keyword_parent().as_deref().is_some_and(|k| same(k, r.path));
+    let in_shortcut = app.session.catalog.keyword_info(r.path).is_some_and(|i| i.keyword_shortcut);
     let font = t.font(13.0);
     let measure = |s: &str| ui.painter().layout_no_wrap(s.to_string(), font.clone(), t.text_label).size().x;
     let marks = if is_default { 10.0 } else { 0.0 } + if in_shortcut { 5.0 + measure("+") } else { 0.0 };
     let room = (arrow.left() - 4.0 - (x + 34.0) - marks).max(0.0);
-    let flat = lightcraft_catalog::keywords::one_line(&r.name);
+    let flat = lightcraft_catalog::keywords::one_line(r.name);
     let name = if measure(&flat) <= room { flat.to_string() } else { crate::widgets::elide_head(&flat, room, measure) };
     let label = ui.painter().text(pos2(x + 34.0, cy), Align2::LEFT_CENTER, name, font.clone(), if picked { t.text } else { t.text_label });
     // where new keywords go (Put New Keywords Inside This Keyword): a dot after the name
@@ -319,19 +549,33 @@ fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Row, selection: &[PhotoId
     }
     // part of the keyword shortcut (⇧K adds it): a + after the name
     if in_shortcut {
-        let plus = ui.painter().text(pos2(after + 5.0, cy), Align2::LEFT_CENTER, "+", font.clone(), t.accent);
+        let plus = Rect::from_min_size(pos2(after + 5.0, cy - 8.0), vec2(measure("+"), 16.0));
+        // (a label that only shows its tooltip: the framework target draws nothing, the "+" is painted above)
+        ui.painter().text(plus.left_center(), Align2::LEFT_CENTER, "+", font.clone(), t.accent);
+        crate::panels::detail::host::target(
+            ui,
+            ("keyword-list-shortcut", r.path.to_lowercase()),
+            plus,
+            crate::panels::detail::host::Target::new(crate::i18n::tr("Part of the keyword shortcut"))
+                .tooltip(crate::i18n::tr("Part of the keyword shortcut"))
+                .hover_only(),
+        );
         register(ui, format!("keywordShortcut:{}", r.path), plus);
-        ui.interact(plus, egui::Id::unique(("keyword-list-shortcut", r.path.to_lowercase())), Sense::hover())
-            .on_hover_text(crate::i18n::tr("Part of the keyword shortcut"));
     }
-    let resp = resp.on_hover_text(hover_path(&r.path));
+    let resp = resp.on_hover_text(hover_path(r.path));
     if resp.clicked() {
-        app.ui.keyword_list_selected = Some(r.path.clone());
+        app.ui.keyword_list_selected = Some(r.path.to_string());
     }
     if resp.double_clicked() {
-        app.ui.dialog = Some(edit_dialog(app, &r.path));
+        app.ui.dialog = Some(edit_dialog(app, r.path));
     }
-    crate::widgets::context_menu(&resp, |ui| menu(app, ui, &r.path, selection));
+    if !crate::widgets::carrying(ui.ctx()) {
+        Menu::context(r.path.to_string(), &resp.response).id_salt(("keyword-context", r.path)).show(ui, |ui, _| {
+            // (its menu open, the row is built next pass too, out of view or not)
+            next.menu = Some(r.path.to_string());
+            menu(app, ui, r.path, selection);
+        });
+    }
 }
 
 /// How many of the keywords inside one are named before the rest are counted.
@@ -418,9 +662,11 @@ fn give_keyword(app: &mut LightcraftApp, ctx: &egui::Context, ids: &[u64], path:
 fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str, selection: &[PhotoId]) {
     let name = hover_path(path);
     let item = |ui: &mut egui::Ui, id: &str, label: &str, enabled: bool| {
-        let r = ui.add_enabled(enabled, egui::Button::new(label));
-        register(ui, format!("keywordMenu:{id}"), r.rect);
-        r.clicked()
+        let shown = MenuItem::new(label.to_owned()).id_salt(("keyword-menu", path, id)).enabled(enabled).show(ui);
+        if !measuring(ui) {
+            crate::widgets::register_response(format!("keywordMenu:{id}"), shown.response.rect, &shown.response);
+        }
+        !measuring(ui) && shown.ran
     };
     if item(ui, "create", &crate::i18n::tr_format!("Create Keyword Tag Inside “{name}”…", name = name), true) {
         let mut d = create_dialog(app);
@@ -520,11 +766,11 @@ pub(crate) fn delete_dialog(app: &LightcraftApp, path: &str) -> Dialog {
     Dialog::DeleteKeyword { keyword, count }
 }
 
-/// One row of the Keyword List as drawn.
+/// One row of the Keyword List as drawn, borrowing its names from [`Flat`].
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Row {
-    pub path: String,
-    pub name: String,
+pub(crate) struct Row<'a> {
+    pub path: &'a str,
+    pub name: &'a str,
     /// Levels below the top (0 = a top-level keyword).
     pub depth: usize,
     pub count: usize,
@@ -533,33 +779,158 @@ pub(crate) struct Row {
     pub open: bool,
 }
 
-/// The rows to draw: the tree with its levels open as `open` says (by path, any case). With a
-/// `filter`, the keywords whose name contains it (any case) and the keywords containing them,
-/// opened so that they show.
-pub(crate) fn rows(tree: &[KeywordNode], filter: &str, open: &dyn Fn(&str) -> bool) -> Vec<Row> {
-    let filter = filter.trim().to_lowercase();
-    let mut out = Vec::new();
-    add_rows(tree, 0, &filter, open, &mut out);
-    out
+/// A row of the list: its keyword's place in [`Flat`], and whether its children are shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Shown {
+    at: u32,
+    open: bool,
 }
 
-/// A node holds a match: its name, or a name below it.
-fn holds(n: &KeywordNode, filter: &str) -> bool {
-    n.name.to_lowercase().contains(filter) || n.children.iter().any(|c| holds(c, filter))
+/// One keyword of [`Layout`].
+#[derive(Debug)]
+struct Node {
+    path: String,
+    name: String,
+    /// Its name in lower case, which the filter looks in.
+    lower: String,
+    depth: usize,
+    /// The place after it and every keyword inside it.
+    end: usize,
 }
 
-fn add_rows(nodes: &[KeywordNode], depth: usize, filter: &str, open: &dyn Fn(&str) -> bool, out: &mut Vec<Row>) {
-    for n in nodes {
-        // filtering: a match, or a keyword containing one, opened down to it
-        let below = n.children.iter().any(|c| holds(c, filter));
-        if !filter.is_empty() && !below && !n.name.to_lowercase().contains(filter) {
-            continue;
+/// Every keyword of the tree in the order the list shows it, every level, and where each is.
+#[derive(Debug, Default)]
+struct Layout {
+    nodes: Vec<Node>,
+    /// The place of each keyword, by its path in lower case.
+    at: std::collections::HashMap<String, usize>,
+}
+
+/// The keyword tree laid out in the order the list shows it, with each keyword's photo count. A
+/// vocabulary can run to 200 000 keywords: with this, the rows for a filter and the open levels take
+/// one pass with no lower-casing, and a frame that changes neither takes none (issue #4353).
+///
+/// The layout is made again only when the keywords change. Rating or flagging a photo makes a new
+/// keyword tree too (its counts can change): then the layout is kept and only the counts are read
+/// ([`Flat::after`]).
+#[derive(Debug, Default)]
+pub(crate) struct Flat {
+    layout: std::sync::Arc<Layout>,
+    /// Photos with each keyword or one inside it, by place.
+    counts: Vec<usize>,
+}
+
+impl Flat {
+    #[cfg(test)]
+    pub(crate) fn of(tree: &[KeywordNode]) -> Flat {
+        Flat::after(None, tree)
+    }
+
+    /// `tree` laid out, keeping `last`'s layout when the tree has the same keywords in the same order.
+    pub(crate) fn after(last: Option<&Flat>, tree: &[KeywordNode]) -> Flat {
+        // (the same keywords: each one's path matches, place by place, and none is left over)
+        fn read(nodes: &[KeywordNode], layout: &Layout, counts: &mut Vec<usize>) -> bool {
+            nodes.iter().all(|n| {
+                let same = layout.nodes.get(counts.len()).is_some_and(|m| m.path == n.path);
+                counts.push(n.count);
+                same && read(&n.children, layout, counts)
+            })
         }
-        let is_open = if filter.is_empty() { open(&n.path) } else { below };
-        out.push(Row { path: n.path.clone(), name: n.name.clone(), depth, count: n.count, has_children: !n.children.is_empty(), open: is_open });
-        if is_open {
-            add_rows(&n.children, depth + 1, filter, open, out);
+        if let Some(last) = last {
+            let mut counts = Vec::with_capacity(last.counts.len());
+            if read(tree, &last.layout, &mut counts) && counts.len() == last.layout.nodes.len() {
+                return Flat { layout: last.layout.clone(), counts };
+            }
         }
+        fn add(nodes: &[KeywordNode], depth: usize, layout: &mut Layout, counts: &mut Vec<usize>) {
+            for n in nodes {
+                let at = layout.nodes.len();
+                layout.at.insert(n.path.to_lowercase(), at);
+                layout.nodes.push(Node { path: n.path.clone(), name: n.name.clone(), lower: n.name.to_lowercase(), depth, end: at + 1 });
+                counts.push(n.count);
+                add(&n.children, depth + 1, layout, counts);
+                let end = layout.nodes.len();
+                if let Some(node) = layout.nodes.get_mut(at) {
+                    node.end = end;
+                }
+            }
+        }
+        let (mut layout, mut counts) = (Layout::default(), Vec::new());
+        add(tree, 0, &mut layout, &mut counts);
+        Flat { layout: std::sync::Arc::new(layout), counts }
+    }
+
+    /// Whether `other` has the same keywords in the same order, so the same rows (their counts aside).
+    pub(crate) fn same_layout(&self, other: &Flat) -> bool {
+        std::sync::Arc::ptr_eq(&self.layout, &other.layout)
+    }
+
+    /// The place of the keyword `path` (any case), when the library has it.
+    fn place(&self, path: &str) -> Option<usize> {
+        self.layout.at.get(&path.to_lowercase()).copied()
+    }
+
+    /// The path of the keyword at `place`, as the library spells it.
+    fn path(&self, place: usize) -> &str {
+        self.layout.nodes.get(place).map_or("", |n| n.path.as_str())
+    }
+
+    /// The library has the keyword `path` (any case).
+    fn has(&self, path: &str) -> bool {
+        self.place(path).is_some()
+    }
+
+    /// The rows to draw: the tree with its levels open as `open` says (by path, any case). With a
+    /// `filter`, the keywords whose name contains it (any case) and the keywords containing them,
+    /// opened so that they show.
+    pub(crate) fn rows(&self, filter: &str, open: &[String]) -> Vec<Shown> {
+        let filter = filter.trim().to_lowercase();
+        // (a filter opens the levels itself: then `open` is not read)
+        let open: std::collections::HashSet<usize> =
+            if filter.is_empty() { open.iter().filter_map(|o| self.place(o)).collect() } else { Default::default() };
+        // with a filter: how many keywords before each place match, so a keyword holds a match below
+        // it when the count goes up between its first child and its end
+        let mut matched = Vec::new();
+        if !filter.is_empty() {
+            matched.reserve(self.layout.nodes.len() + 1);
+            matched.push(0usize);
+            for n in &self.layout.nodes {
+                matched.push(matched.last().copied().unwrap_or(0) + usize::from(n.lower.contains(&filter)));
+            }
+        }
+        let below = |at: usize, end: usize| matched.get(end).zip(matched.get(at + 1)).is_some_and(|(e, s)| e > s);
+        let mut out = Vec::new();
+        let mut at = 0;
+        while let Some(n) = self.layout.nodes.get(at) {
+            let is_open = if filter.is_empty() {
+                open.contains(&at)
+            } else {
+                let below = below(at, n.end);
+                // filtering: a match, or a keyword containing one, opened down to it
+                if !below && !n.lower.contains(&filter) {
+                    at = n.end;
+                    continue;
+                }
+                below
+            };
+            out.push(Shown { at: at as u32, open: is_open });
+            at = if is_open { at + 1 } else { n.end };
+        }
+        out
+    }
+
+    /// The row `s` as drawn.
+    pub(crate) fn row(&self, s: Shown) -> Option<Row<'_>> {
+        let at = s.at as usize;
+        let n = self.layout.nodes.get(at)?;
+        Some(Row {
+            path: &n.path,
+            name: &n.name,
+            depth: n.depth,
+            count: self.counts.get(at).copied().unwrap_or(0),
+            has_children: n.end > at + 1,
+            open: s.open,
+        })
     }
 }
 
@@ -640,11 +1011,6 @@ impl Ticks {
     }
 }
 
-/// The keyword is in the tree (any case).
-fn in_tree(tree: &[KeywordNode], path: &str) -> bool {
-    tree.iter().any(|n| same(&n.path, path) || (lightcraft_catalog::keywords::is_under(path, &n.path) && in_tree(&n.children, path)))
-}
-
 /// The labels the Keyword List and its dialogs pass to `tr` through variables, out of reach of a
 /// literal search: the translation gaps report (`i18n`) checks them.
 #[cfg(test)]
@@ -723,19 +1089,25 @@ mod tests {
         (c, ids)
     }
 
+    /// The rows of `flat` for `filter` and the `open` levels, as drawn.
+    fn rows<'a>(flat: &'a Flat, filter: &str, open: &[&str]) -> Vec<Row<'a>> {
+        let open: Vec<String> = open.iter().map(|o| o.to_string()).collect();
+        flat.rows(filter, &open).into_iter().filter_map(|s| flat.row(s)).collect()
+    }
+
     fn shown(rows: &[Row]) -> Vec<(String, usize, usize)> {
-        rows.iter().map(|r| (r.path.clone(), r.depth, r.count)).collect()
+        rows.iter().map(|r| (r.path.to_string(), r.depth, r.count)).collect()
     }
 
     /// The list shows the top level, and the keywords below a level once it is open.
     #[test]
     fn the_list_shows_the_levels_that_are_open() {
         let (c, _) = library(&[&["travel|Italy|Rome", "beach"], &["travel|Spain"]]);
-        let tree = c.keyword_tree();
-        let closed = rows(&tree, "", &|_| false);
+        let tree = Flat::of(&c.keyword_tree());
+        let closed = rows(&tree, "", &[]);
         assert_eq!(shown(&closed), [("beach".to_string(), 0, 1), ("travel".to_string(), 0, 2)]);
         assert!(closed[1].has_children && !closed[1].open && !closed[0].has_children);
-        let open = rows(&tree, "", &|p| p.eq_ignore_ascii_case("TRAVEL"));
+        let open = rows(&tree, "", &["TRAVEL"]);
         assert_eq!(
             shown(&open),
             [("beach".to_string(), 0, 1), ("travel".to_string(), 0, 2), ("travel|Italy".to_string(), 1, 1), ("travel|Spain".to_string(), 1, 1)]
@@ -747,15 +1119,38 @@ mod tests {
     #[test]
     fn filtering_shows_the_matches_with_their_parents() {
         let (c, _) = library(&[&["travel|Italy|Rome", "travel|Spain|Ronda", "beach"]]);
-        let tree = c.keyword_tree();
-        let found = rows(&tree, "RO", &|_| false);
+        let tree = Flat::of(&c.keyword_tree());
+        let found = rows(&tree, "RO", &[]);
         assert_eq!(
-            found.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+            found.iter().map(|r| r.path).collect::<Vec<_>>(),
             ["travel", "travel|Italy", "travel|Italy|Rome", "travel|Spain", "travel|Spain|Ronda"]
         );
         assert!(found.iter().filter(|r| r.has_children).all(|r| r.open));
-        assert_eq!(rows(&tree, "italy", &|_| false).iter().map(|r| r.path.as_str()).collect::<Vec<_>>(), ["travel", "travel|Italy"]);
-        assert!(rows(&tree, "lisbon", &|_| false).is_empty());
+        assert_eq!(rows(&tree, "italy", &[]).iter().map(|r| r.path).collect::<Vec<_>>(), ["travel", "travel|Italy"]);
+        assert!(rows(&tree, "lisbon", &[]).is_empty());
+    }
+
+    /// A new keyword tree with the same keywords (a photo's keywords or rating changed) keeps the
+    /// layout and shows the new counts; one with another keyword is laid out again and shows it.
+    #[test]
+    fn a_new_tree_keeps_the_layout_while_the_keywords_stay_the_same() {
+        let (mut c, _) = library(&[&["travel|Italy", "beach"]]);
+        let first = Flat::of(&c.keyword_tree());
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::Demo { scene: 1 }, "b.jpg", "JPEG", 3, 2, "2026-01-01");
+        p.meta.keywords = vec!["travel|Italy".into()];
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        let second = Flat::after(Some(&first), &c.keyword_tree());
+        assert!(second.same_layout(&first));
+        let travel = |f: &Flat| rows(f, "", &["travel"]).iter().find(|r| r.path == "travel|Italy").map(|r| r.count);
+        assert!(travel(&second) > travel(&first), "the counts are the new tree's: {:?} then {:?}", travel(&first), travel(&second));
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::Demo { scene: 1 }, "c.jpg", "JPEG", 3, 2, "2026-01-01");
+        p.meta.keywords = vec!["travel|Spain".into()];
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        let third = Flat::after(Some(&second), &c.keyword_tree());
+        assert!(!third.same_layout(&second));
+        assert!(rows(&third, "", &["travel"]).iter().any(|r| r.path == "travel|Spain"));
     }
 
     /// The tick box: ticked when every selected photo has the keyword itself, a dash when some do,
@@ -801,3 +1196,9 @@ mod tests {
         assert_eq!(Ticks::of(&c, &ids).inside("travel"), [] as [&str; 0]);
     }
 }
+
+#[cfg(test)]
+mod focus_tests;
+
+#[cfg(test)]
+mod clip_tests;

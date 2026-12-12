@@ -65,13 +65,61 @@ fn box_v(@builtin(global_invocation_id) g: vec3<u32>) {
     let last = i32(h) - 1;
     let inv = 1.0 / f32(2 * r + 1);
     let y1 = min(y0 + ch, h);
+    // Prime with the window [y0 - r, y0 + r] clamped to the image, in O(min(2r + 1, h)) reads like
+    // the CPU's `box_row`: the rows outside it count as copies of the first and last row. A copy
+    // count of 0 adds nothing (not `0 * v`, which a NaN would poison).
+    let yi = i32(y0);
+    let below = max(r - yi, 0);
+    let above = max(yi + r - last, 0);
     var acc = vec3<f32>(0.0);
-    for (var k = -r; k <= r; k++) {
-        acc += ld(u32(clamp(i32(y0) + k, 0, last)) * w + x, nc);
+    if (below > 0) {
+        acc += ld(x, nc) * f32(below);
+    }
+    for (var k = max(yi - r, 0); k <= min(yi + r, last); k++) {
+        acc += ld(u32(k) * w + x, nc);
+    }
+    if (above > 0) {
+        acc += ld(u32(last) * w + x, nc) * f32(above);
     }
     for (var y = y0; y < y1; y++) {
         st(y * w + x, nc, acc * inv);
         acc = acc + ld(u32(min(i32(y) + r + 1, last)) * w + x, nc) - ld(u32(max(i32(y) - r, 0)) * w + x, nc);
+    }
+}
+
+// Transpose: source pixel (x, y) of a w × h image goes to pixel `x * h + y` of the h × w result, so
+// horizontal box passes of a wide radius can run as `box_v` on the transposed image (whose reads
+// coalesce and whose running sum is O(1) per pixel) instead of `box_h`'s 2r + 1 reads per pixel.
+// P: w, h, nc (of the source). A 16×16 tile is read along source rows and written along
+// destination rows, both coalesced; each channel has its own plane of the tile, rows 17 wide
+// against bank conflicts (one `vec3` tile made the pass ~5× slower on an Intel iGPU).
+// Not zero-initialised (`build_jobs` in ctx.rs turns that off): write every element read.
+var<workgroup> tr_tile: array<f32, 816>; // 3 channel planes of 16 × 17
+
+@compute @workgroup_size(16, 16)
+fn transpose(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l: vec3<u32>) {
+    let w = pu(0u);
+    let h = pu(1u);
+    let nc = pu(2u);
+    let x0 = wg.x * 16u;
+    let y0 = wg.y * 16u;
+    let inside = x0 + l.x < w && y0 + l.y < h;
+    let i = ((y0 + l.y) * w + x0 + l.x) * nc;
+    for (var c = 0u; c < nc; c++) {
+        var v = 0.0;
+        if (inside) {
+            v = src[i + c];
+        }
+        tr_tile[c * 272u + l.y * 17u + l.x] = v;
+    }
+    workgroupBarrier();
+    let ox = y0 + l.x;
+    let oy = x0 + l.y;
+    if (ox < h && oy < w) {
+        let o = (oy * h + ox) * nc;
+        for (var c = 0u; c < nc; c++) {
+            dst[o + c] = tr_tile[c * 272u + l.x * 17u + l.y];
+        }
     }
 }
 

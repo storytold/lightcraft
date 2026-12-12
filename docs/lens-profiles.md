@@ -36,7 +36,13 @@ background and gets its profile; a photo still as imported gets the correction s
 edited one keeps its settings. When a download replaced the database's files, the raws whose profile came from the
 old database are read again too (they get the new profile, or lose one it no longer gives), and so are raws whose
 file named no lens at import. Ticking **Enable Lens Corrections** on a photo without a profile looks it up again
-too. `library.refreshLensProfiles` (`all: true` for the wider pass), `lens.downloadDatabase` (which also selects the
+too. A raw whose file was read against a database and gave no profile (a lens the database knows by name may still
+have no profile for that file: a Nikon DSLR names only its lens's range, which needs a profile named exactly by it)
+is remembered with that database's content hash, and isn't read again when a library opens until the database
+changes (issue #3767). Those raws are also read again when the database changes, when **Enable Lens Corrections** is
+ticked on one, or when its file changed or was replaced (Reload from Disk, relinking, Find Missing Photos, Locate
+Folder, Convert to DNG).
+`library.refreshLensProfiles` (`all: true` for the wider pass), `lens.downloadDatabase` (which also selects the
 downloaded folder) and `lens.databaseStatus` do the same for agents.
 
 A database profile is pinned to the photo: every render (fresh decode, cached preview, thumbnail, export) uses the
@@ -94,8 +100,9 @@ A raw whose look is fitted to its own camera JPEG (Sony, Nikon, Pentax, Olympus 
 matrix, and a DNG whose tone is fitted to its preview, [camera-preview-colour.md](camera-preview-colour.md)) has that fit made on the sensor with only the
 share of a profile's vignetting correction its camera JPEG shows, measured per photo: the profile describes the
 lens, not what the camera did to its JPEG relative to the raw (a Sony JPEG with shading compensation Auto can show
-none of it). When the share can't be measured (too few usable pixels, or a lens-warped sensor proxy) the fit keeps
-the whole correction. The render still applies the profile at the Vignetting amount.
+none of it). With an accepted CR3 lens warp, the fit follows the JPEG framing and warp back to the sensor
+position for each gain. It keeps the whole correction when the share cannot be measured, for example when too few
+usable pixels remain or the warp's source positions are unavailable. The render still applies the profile at the Vignetting amount.
 
 Normalisation follows lensfun's documentation: distortion and TCA radii are 1 at half the shorter side of the
 calibration frame (its `cropfactor` and `aspect-ratio`), vignetting radii 1 at its corner; the optical centre is
@@ -106,10 +113,36 @@ calibration crop factor are not applied. An explicit crop factor of 1 still mean
 On exact lookup-score ties, both named and built-in fixed-lens matching prefer a known calibration crop; a higher
 match score still wins even when its crop is unknown.
 
+## Choosing a profile by hand
+
+When the file names no lens, or names it in a way the database doesn't recognise (an old or adapted lens), choose the
+profile yourself: with **Enable Lens Corrections** ticked, Optics ▸ **Lens Profile** lists the database's lenses for the
+camera's mount and for the mounts the database lists as fitting it (EF lenses on an EF-S body, adapted M42 lenses;
+every lens when the database doesn't know the camera); type part of a name to narrow the list, and click the lens or
+reach it with the arrow keys and press Enter (issue #1049). Esc closes the list without a choice. The arrow keys and the
+wheel on the closed field don't step through the lenses: each step would change the photo. `lens.profiles` lists the same names and
+`photo.chooseLensProfile {ids?, lens}` applies one to the selected raws.
+
+The profile is read for each photo's own focal length and aperture (a photo that records no focal length can take a
+prime, not a zoom), and the photo's **Lens** field takes the profile's name, so the Optics panel ("Profile: … (chosen)"),
+the Lens column and the Lens filter say which lens it is. A chosen profile is kept when the file is read again (Reload
+from Disk) or the database is looked up again, and it is used even over the file's own correction. Choosing is one undo
+step. It isn't written to XMP yet. A photo and its virtual copies that share its file share the choice: choosing on any
+of them gives it to all.
+
+The camera look (the tone and colour fitted to the camera's JPEG) is fitted with the chosen profile, as with one the
+database found, so its vignetting isn't counted twice. A file with its own correction keeps that one for the fit, as it
+is what the camera's JPEG shows. The colour written into a DNG (Photo Merge, Export as DNG, Convert or Copy as DNG)
+and a camera profile made from raws still line the raw up with its JPEG by the profile found automatically.
+
+Only Undo takes a choice back: there is no entry yet that returns the photo to automatic matching or to its file's own
+correction, and the lens name the file recorded is replaced by the profile's (Reload from Disk doesn't restore it).
+Choosing another profile replaces the first.
+
 ## Limits
 
 - Only raws: rendered images (JPEG, HEIF, TIFF) are often already corrected in camera.
 - The focus distance is not read from maker notes yet: vignetting uses the farthest calibrated distance.
-- No manual make / model picker and no choice between sources (in the file, lens database, an own calibration)
-  yet; matching is automatic, the file's own correction wins.
+- A profile can be chosen by hand (above), but there is no picker for the camera or for an own calibration yet;
+  otherwise matching is automatic and the file's own correction wins.
 - Automated tests use synthetic profiles and grids. Historical validation of the fixed-mount fallback and its use for colour correspondences covered five private G7 X II photographs; it was not rerun on the subsequently synchronized source and does not establish geometric accuracy across other cameras or profiles.

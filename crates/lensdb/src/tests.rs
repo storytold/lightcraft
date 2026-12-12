@@ -637,3 +637,20 @@ fn teleconverter_combo_does_not_inherit_base_profile() {
         "teleconverter combos do not inherit the base profile",
     );
 }
+
+/// lensfun's `<mount>` records say which other mounts' lenses fit a body (an EF-S body takes EF and, adapted, M42
+/// lenses); the records and the cameras using them can be in different files.
+#[test]
+fn mount_records_list_the_mounts_whose_lenses_fit() {
+    let mut db = LensDb::parse(
+        r#"<lensdatabase><mount><name>Canon EF-S</name><compat>Canon EF</compat><compat>M42</compat></mount>
+        <mount><name>Canon EF</name><compat>M42</compat></mount></lensdatabase>"#,
+    )
+    .unwrap();
+    db.extend(
+        LensDb::parse(r#"<lensdatabase><mount><name>canon ef-s</name><compat>M42</compat><compat>T2</compat></mount></lensdatabase>"#).unwrap(),
+    );
+    assert_eq!(db.mounts_fitting("Canon EF-S"), ["Canon EF-S", "Canon EF", "M42", "T2"], "its own first, each once");
+    assert_eq!(db.mounts_fitting("Canon EF"), ["Canon EF", "M42"]);
+    assert_eq!(db.mounts_fitting("Sony E"), ["Sony E"], "no record: its own only");
+}

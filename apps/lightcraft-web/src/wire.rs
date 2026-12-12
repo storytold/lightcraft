@@ -139,11 +139,24 @@ impl WireJob {
         }
     }
 
+    /// The photo's profile chosen by hand, which its raw is decoded with ([`lightcraft_engine::media::RawDecode::lens`]).
+    fn chosen_lens(&self) -> Option<EmbeddedLens> {
+        self.lens.filter(|l| l.source == lightcraft_engine::develop::LensSource::Chosen)
+    }
+
     /// Identifies the decoded source this job needs.
     fn source_key(&self) -> String {
         match &self.origin {
             Source::File { path } => {
-                format!("{}:{:?}:{}:{}:{path}", self.cache_generation, self.source_identity, self.max_edge, self.settings.removes_hot_pixels())
+                // (a profile chosen by hand is part of the decode: the camera look is fitted with it)
+                let chosen = format!("{:?}", self.chosen_lens());
+                format!(
+                    "{}:{:?}:{}:{}:{chosen}:{path}",
+                    self.cache_generation,
+                    self.source_identity,
+                    self.max_edge,
+                    self.settings.removes_hot_pixels()
+                )
             }
             Source::Demo { scene } => format!("{}:{:?}:{}:demo:{scene}", self.cache_generation, self.source_identity, self.max_edge),
         }
@@ -197,9 +210,10 @@ impl WorkerCore {
                 let src = match (&job.origin, original) {
                     (Source::File { .. }, Some(bytes)) => {
                         let outliers = job.settings.removes_hot_pixels();
-                        let with = lightcraft_engine::media::RawDecode { dcp: None, outliers };
+                        let lens = job.chosen_lens();
+                        let with = lightcraft_engine::media::RawDecode { dcp: None, outliers, lens: lens.as_ref() };
                         let (image, info) = lightcraft_engine::files::load_bytes_decoded(bytes, job.max_edge, with)?;
-                        DecodedSource { outliers, ..DecodedSource::new(Arc::new(image), Some(info)) }
+                        DecodedSource { outliers, lens, ..DecodedSource::new(Arc::new(image), Some(info)) }
                     }
                     (Source::File { path }, None) => return Err(format!("{path}: original not found in browser storage")),
                     (origin @ Source::Demo { .. }, _) => self.media.origin_ref(origin, job.max_edge).load_source()?,
@@ -271,7 +285,10 @@ impl ThumbIndex {
         self.entries.drain().map(|(key, _)| key).collect()
     }
     pub fn from_json(bytes: &[u8]) -> ThumbIndex {
-        let mut i: ThumbIndex = serde_json::from_slice(bytes).unwrap_or_default();
+        let mut i: ThumbIndex = serde_json::from_slice(bytes).unwrap_or_else(|e| {
+            log::warn!("thumbnail index is unreadable, starting empty: {e}");
+            ThumbIndex::default()
+        });
         i.total = i.entries.values().map(|e| e.0).sum();
         i
     }
