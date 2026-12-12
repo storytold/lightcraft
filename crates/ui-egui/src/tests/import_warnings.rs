@@ -286,23 +286,3 @@ fn the_toast_closes_from_the_keyboard_and_is_named() {
     key(&mut h, "enter");
     assert_eq!(toast(&h), "", "Return on the ✕ dismissed the toast");
 }
-
-/// Escape closes the toast only while its ✕ holds the focus; otherwise it keeps its own meaning.
-#[test]
-fn escape_closes_the_toast_only_from_its_button() {
-    let mut h = detail();
-    post(&mut h);
-    key(&mut h, "escape");
-    assert!(!toast(&h).is_empty(), "Escape elsewhere leaves the toast");
-    assert!(h.app.ui.view != ViewMode::Detail, "and still goes back");
-    let r = h.request("ui.set", json!({"view": "detail"}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    post(&mut h);
-    craft::ui::runtime::focus::request(&h.view.ctx, craft::ui::runtime::focus::FocusTarget::Id(crate::panels::toast_close_id()));
-    h.step();
-    h.step();
-    assert!(close_has_focus(&h), "the close button takes the focus");
-    key(&mut h, "escape");
-    assert_eq!(toast(&h), "", "Escape on the ✕ dismissed the toast");
-    assert!(h.app.ui.view == ViewMode::Detail, "without also going back");
-}

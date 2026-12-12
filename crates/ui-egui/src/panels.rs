@@ -118,8 +118,7 @@ const TOAST_CLOSE_GAP: f32 = 8.0;
 
 /// The HUD toast at the bottom centre of the canvas. It is the top of what it covers: a press on it
 /// dismisses it and reaches nothing underneath (grid, loupe, crop, brush); dialogs and menus, which
-/// stand above it, keep theirs. Its ✕ is a Tab stop: Return or Space, or Escape while it holds the
-/// focus, dismiss it (#3050).
+/// stand above it, keep theirs. Its ✕ is a Tab stop: Return or Space dismiss it (#3050).
 pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     let now = app.tick_now();
     let Some((text, until, label)) = app.ui.toast.clone() else { return };
@@ -187,9 +186,7 @@ fn toast_dismissed(ctx: &egui::Context, rect: Rect) -> bool {
         .id(toast_close_id())
         .show_at(&mut ui, close);
     crate::widgets::register_response("toast:close", close, &shown.response);
-    // Escape only while the ✕ holds the focus; any other Escape stays the dialog's, the tool's or Back's
-    let escaped = crate::shortcuts::take_focused_cancel(ctx, |rec| rec.stop.id == toast_close_id());
-    surface.is_pointer_button_down_on() || shown.clicked() || escaped
+    surface.is_pointer_button_down_on() || shown.clicked()
 }
 
 /// The toast's text wrapped and faded for this frame, and the rectangle it fills on `canvas`,
