@@ -202,6 +202,51 @@ fn kept_and_followed_views_are_what_a_full_query_gives() {
     assert!(kept >= 30 && followed > 300, "kept {kept} times, followed {followed}, worked out {}", s.view_worked_out);
 }
 
+/// A view's own narrowing ([`Session::narrow`]) sits on a list that a develop edit can leave as it is: narrowing
+/// rules that read develop state (their own, or a smart album's they test) follow the edit all the same, and the Map
+/// view's (GPS only) keeps its list through a drag.
+#[test]
+fn a_narrowing_that_reads_develop_state_follows_develop_edits() {
+    let mut s = library(20);
+    let ids = s.visible().to_vec();
+    let (a, b) = (ids[3], ids[11]);
+    smart(&mut s, 100, json!({"rules": [{"field": "cropped", "op": "is", "value": true}]}));
+    let rules = |v: serde_json::Value| -> RuleSet { serde_json::from_value(v).unwrap() };
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+
+    // Has Edits, during a drag
+    s.narrow = Some(rules(json!({"rules": [{"field": "edited", "op": "is", "value": true}]})));
+    assert!(s.visible().is_empty());
+    let base = s.visible_base_shared().0;
+    s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+    assert_eq!(s.visible(), [a], "a slider tick makes the photo edited");
+    assert_eq!(s.visible_base_shared().0, base, "while the list it narrows is kept");
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.0})).unwrap();
+    assert!(s.visible().is_empty(), "and back");
+    s.execute("develop.endInteraction", &json!({})).unwrap();
+
+    // a smart album testing Cropped
+    s.narrow = Some(rules(json!({"rules": [{"field": "album", "op": "is", "value": 100}]})));
+    assert!(s.visible().is_empty());
+    crop(&mut s, b, lightcraft_geom::Rect::new(0.1, 0.1, 0.9, 0.9));
+    assert_eq!(s.visible(), [b]);
+    assert_eq!(s.visible_cloned(), s.visible_in_full());
+    assert_eq!(s.visible_base_shared().0, base, "while the list it narrows is kept");
+
+    // Has GPS reads no develop state: the narrowed list is kept through a drag
+    s.execute("photo.setGps", &json!({"ids": [a.0], "lat": 1.0, "lon": 2.0})).unwrap();
+    s.narrow = Some(rules(json!({"rules": [{"field": "hasGps", "op": "is", "value": true}]})));
+    let (generation, tagged) = s.visible_shared();
+    assert_eq!(*tagged, [a]);
+    s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
+    for i in 0..5 {
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": i as f64 / 10.0})).unwrap();
+        assert_eq!(s.visible_shared().0, generation, "tick {i}");
+    }
+    s.execute("develop.endInteraction", &json!({})).unwrap();
+}
+
 /// A view that asks about "the last N days" changes with the clock as well as with edits: a develop edit asks it
 /// again, as every edit did before.
 #[test]
