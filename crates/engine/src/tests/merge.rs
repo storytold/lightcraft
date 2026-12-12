@@ -371,7 +371,9 @@ fn a_panorama_is_made_no_smaller_than_its_floor() {
     assert_eq!(fit(&full, 3e6, 3.5e6 * 68.0), Ok(3.5));
     let e = fit(&full, 3e6, 2e6 * 68.0).unwrap_err();
     assert!(e.contains("at 3 MP") && e.contains("budget is 129 MB"), "{e}");
-    assert!(e.ends_with("; merge fewer or smaller photos"), "a floor of the photos' own pixels: no smaller maxMegapixels to name: {e}");
+    assert!(e.ends_with("set maxMegapixels to 2 or less (command line or MCP)"), "a floor of the photos' own pixels: {e}");
+    let asked = lightcraft_merge::PanoOptions { max_megapixels: 2.0, ..full.clone() };
+    assert_eq!(fit(&asked, 3e6, 2e6 * 68.0), Ok(2.0), "the size the refusal names fits");
     // a size asked for below 40 MP is the floor: room for 0.6 MP beside the photos holds 0.5 MP
     let room = photos * 12.0 + 0.6e6 * 36.0;
     let asked = lightcraft_merge::PanoOptions { max_megapixels: 0.5, ..full.clone() };
@@ -387,7 +389,11 @@ fn a_panorama_is_made_no_smaller_than_its_floor() {
     assert!(fit(&full, photos, room).is_err(), "no overlap: a 36 MP floor over the 31.6 MP that fit");
     assert_eq!(fit_in_memory(&full, photos, room).map(|o| o.max_megapixels.floor()), Ok(31.0));
     assert_eq!(check_floor(&full, photos, room, 26.0), Ok(()), "the canvas is 26 MP: it fits");
-    assert!(check_floor(&full, photos, room, 33.0).unwrap_err().contains("at 33 MP"), "a canvas over what fits is refused");
+    let e = check_floor(&full, photos, room, 33.0).unwrap_err();
+    assert!(e.contains("at 33 MP"), "a canvas over what fits is refused: {e}");
+    assert!(e.ends_with("set maxMegapixels to 31.5 or less (command line or MCP)"), "{e}");
+    let asked = lightcraft_merge::PanoOptions { max_megapixels: 31.5, ..full.clone() };
+    assert_eq!(check_floor(&asked, photos, room, 33.0), Ok(()), "the size the refusal names fits");
     for room in [0.0, -1.0, f64::NAN] {
         let e = mp(room).unwrap_err();
         assert!(e.contains("budget is 0 MB") && e.ends_with("; merge fewer or smaller photos"), "{room}: {e}");

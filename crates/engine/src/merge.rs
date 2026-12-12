@@ -359,7 +359,7 @@ pub(crate) fn fit_in_memory(pano: &PanoOptions, frame_px: f64, room: f64) -> std
     let fits = memory_fit(frame_px, room);
     // a NaN `fits` (a NaN `room`) is refused too
     if fits.is_nan() || fits <= 0.0 {
-        return Err(floor_refusal(pano.max_megapixels, panorama_floor(pano.max_megapixels, frame_px), frame_px, room, fits));
+        return Err(floor_refusal(panorama_floor(pano.max_megapixels, frame_px), frame_px, room, fits));
     }
     Ok(PanoOptions { max_megapixels: pano.max_megapixels.min(fits), ..pano.clone() })
 }
@@ -373,13 +373,13 @@ pub(crate) fn check_floor(pano: &PanoOptions, frame_px: f64, room: f64, canvas_m
     let fits = memory_fit(frame_px, room);
     let floor = panorama_floor(pano.max_megapixels, canvas_mp * 1e6);
     if fits.is_nan() || fits < floor {
-        return Err(floor_refusal(pano.max_megapixels, floor, frame_px, room, fits));
+        return Err(floor_refusal(floor, frame_px, room, fits));
     }
     Ok(())
 }
 
 /// The refusal of a panorama whose memory (`room`, `fits` megapixels) can't hold its `floor`.
-fn floor_refusal(asked: f64, floor: f64, frame_px: f64, room: f64, fits: f64) -> String {
+fn floor_refusal(floor: f64, frame_px: f64, room: f64, fits: f64) -> String {
     let need = (frame_px * 12.0 + floor * 1e6 * PANO_TILE_BYTES).max(floor * 1e6 * PANO_BLEND_BYTES);
     let mb = |b: f64| b / (1u64 << 20) as f64;
     format!(
@@ -387,7 +387,7 @@ fn floor_refusal(asked: f64, floor: f64, frame_px: f64, room: f64, fits: f64) ->
         round_megapixels(floor),
         mb(need).ceil(),
         merge_budget(mb(room.max(0.0)).floor()),
-        pano_remedy(asked, floor, fits)
+        pano_remedy(floor, fits)
     )
 }
 
@@ -397,14 +397,13 @@ fn merge_budget(mb: f64) -> String {
     format!("but the merge's budget is {mb:.0} MB (three quarters of this computer's memory, less the app's caches)")
 }
 
-/// What a panorama refused for its `floor` can change: fewer or smaller photos, and, when the floor
-/// is 40 MP or the size `asked` for (not the photos' own pixels) and a smaller size `fits`
-/// (megapixels), a `maxMegapixels` up to that (a command option: the desktop's Merge dialog has no
-/// size control).
-fn pano_remedy(asked: f64, floor: f64, fits: f64) -> String {
-    let cap = MIN_PANORAMA_MEGAPIXELS.min(asked).max(MIN_MEGAPIXELS);
+/// What a panorama refused for its `floor` can change: fewer or smaller photos, or, when a size
+/// below the floor `fits` (megapixels), a `maxMegapixels` up to that (a command option: the
+/// desktop's Merge dialog has no size control). A size asked for is never above its own floor
+/// ([`panorama_floor`]), so this holds whatever set the floor, the panorama's own size included.
+fn pano_remedy(floor: f64, fits: f64) -> String {
     let fits = (fits * 10.0).floor() / 10.0;
-    if floor >= cap && fits >= MIN_MEGAPIXELS && fits < floor {
+    if fits >= MIN_MEGAPIXELS && fits < floor {
         format!("merge fewer or smaller photos, or set maxMegapixels to {fits} or less (command line or MCP)")
     } else {
         "merge fewer or smaller photos".to_owned()
