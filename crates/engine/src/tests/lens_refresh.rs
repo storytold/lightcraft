@@ -912,9 +912,30 @@ fn a_new_database_profile_changes_the_render_and_cache_keys() {
 /// `lens.downloadDatabase` selects the folder it downloads into, so the session reads the database once it is in
 /// place (a headless session would otherwise download it and go on without it); and the app's own folder is read
 /// only when it is whole (its marker, written last, is there).
+///
+/// It selects and reloads the process-wide lens database, which other tests' cache keys follow
+/// (`smart::look_checked`, `lens_profiles::cache_key`), so it runs in a child process of its own, as the other tests
+/// that change that database do.
 #[test]
 fn the_downloaded_database_is_selected_and_read_only_when_whole() {
     use crate::{lens_profiles, lensfun_download};
+    const CHILD: &str = "LIGHTCRAFT_TEST_LENS_SELECT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let config = std::env::temp_dir().join(format!("lc-lens-select-config-{}", std::process::id()));
+        std::fs::create_dir_all(&config).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::lens_refresh::the_downloaded_database_is_selected_and_read_only_when_whole", "--nocapture"])
+            .env(CHILD, "1")
+            .env_remove(lens_profiles::ENV)
+            .env("LIGHTCRAFT_CONFIG_DIR", &config)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&config);
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        // the child ran the test, not zero tests (a renamed test would otherwise pass here)
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "{}", String::from_utf8_lossy(&output.stdout));
+        return;
+    }
     if std::env::var_os(lens_profiles::ENV).is_some_and(|v| !v.is_empty()) {
         lightcraft_testkit::skip!(Input, "LIGHTCRAFT_LENSFUN_DIR names the folder in use");
         return;
