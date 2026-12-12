@@ -50,7 +50,7 @@ pub enum WgpuError {
     #[error("Adapter selection failed: {0}")]
     CustomNativeAdapterSelectionError(String),
 
-    #[error("There was no valid format for the surface at all.")]
+    #[error("The surface offers no supported framebuffer format.")]
     NoSurfaceFormatsAvailable,
 
     #[error(transparent)]
@@ -509,26 +509,29 @@ impl Default for WgpuConfiguration {
     }
 }
 
-/// Find the framebuffer format that egui prefers
+/// Choose an SDR framebuffer. With automatic color space selection a float
+/// format can enable extended-linear output even when HDR is disabled.
 ///
 /// # Errors
-/// Returns [`WgpuError::NoSurfaceFormatsAvailable`] if the given list of formats is empty.
+/// Returns [`WgpuError::NoSurfaceFormatsAvailable`] if there is no supported SDR format.
 pub fn preferred_framebuffer_format(
     formats: &[wgpu::TextureFormat],
 ) -> Result<wgpu::TextureFormat, WgpuError> {
+    use wgpu::TextureFormat as F;
+    let mut srgb = None;
     for &format in formats {
-        if matches!(
-            format,
-            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
-        ) {
-            return Ok(format);
+        match format {
+            F::Bgra8Unorm | F::Rgba8Unorm => return Ok(format),
+            F::Bgra8UnormSrgb | F::Rgba8UnormSrgb if srgb.is_none() => srgb = Some(format),
+            _ => {}
         }
     }
-
-    formats
-        .first()
-        .copied()
-        .ok_or(WgpuError::NoSurfaceFormatsAvailable)
+    srgb.or_else(|| {
+        formats
+            .contains(&F::Rgb10a2Unorm)
+            .then_some(F::Rgb10a2Unorm)
+    })
+    .ok_or(WgpuError::NoSurfaceFormatsAvailable)
 }
 
 /// The HDR framebuffer format a surface with these capabilities offers, if any.
@@ -681,6 +684,18 @@ mod tests {
                 .collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn sdr_selection_skips_float_surfaces_even_when_listed_first() {
+        use wgpu::TextureFormat as F;
+        for format in [F::Bgra8UnormSrgb, F::Rgba8UnormSrgb, F::Rgb10a2Unorm] {
+            assert_eq!(
+                preferred_framebuffer_format(&[F::Rgba16Float, format]).ok(),
+                Some(format)
+            );
+        }
+        assert!(preferred_framebuffer_format(&[F::Rgba16Float]).is_err());
     }
 
     #[test]

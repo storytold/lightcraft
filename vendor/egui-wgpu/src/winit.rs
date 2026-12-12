@@ -173,21 +173,7 @@ impl SurfaceOutput {
                 });
             }
         }
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| {
-                matches!(
-                    f,
-                    F::Bgra8Unorm | F::Rgba8Unorm | F::Bgra8UnormSrgb | F::Rgba8UnormSrgb
-                )
-            })
-            .or_else(|| {
-                caps.formats
-                    .contains(&F::Rgb10a2Unorm)
-                    .then_some(F::Rgb10a2Unorm)
-            })?;
+        let format = crate::preferred_framebuffer_format(&caps.formats).ok()?;
         Some(Self {
             format,
             space: None,
