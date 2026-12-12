@@ -44,6 +44,8 @@ all-features = true
 rustdoc-args = ["--generate-link-to-definition"]
 
 [features]
+
+## Enables the `capture` module for capturing screenshots.
 capture = ["dep:egui", "dep:pollster"]
 default = [
     "fragile-send-sync-non-atomic-wasm",
@@ -51,20 +53,38 @@ default = [
     "wgpu/default",
     "wgpu/webgl",
 ]
+
+## Make the renderer `Sync` on wasm, exploiting that by default wasm isn't multithreaded.
+## It may make code easier, especially when targeting both native and web.
+## On native most wgpu objects are send and sync, on the web they are not (by nature of the WebGPU specification).
+## This is not supported in [multithreaded WASM](https://gpuweb.github.io/gpuweb/explainer/#multithreading-transfer).
+## Thus that usage is guarded against with compiler errors in wgpu.
 fragile-send-sync-non-atomic-wasm = ["wgpu/fragile-send-sync-non-atomic-wasm"]
+
+## Enables the macOS live-resize jitter fix, which uses `present_with_transaction`.
+## This requires the `wgpu/metal` backend. Disable this feature if you want to use egui-wgpu
+## with a different backend (e.g. Vulkan or GL) on macOS without pulling in Metal.
 macos-window-resize-jitter-fix = ["wgpu/metal"]
+
+## Enables Wayland support for winit.
 wayland = ["winit?/wayland"]
+
+## Read the Wayland compositor’s preferred luminance and send HDR metadata to Vulkan on Linux.
 wayland-hdr = [
     "wayland",
     "winit",
     "dep:lightcraft-wincolor",
 ]
+
+## Enable [`winit`](https://docs.rs/winit) integration. On Linux, requires either `wayland` or `x11`
 winit = [
     "dep:winit",
     "winit/rwh_06",
     "dep:egui",
     "capture",
 ]
+
+## Enables x11 support for winit.
 x11 = ["winit?/x11"]
 
 [lib]
