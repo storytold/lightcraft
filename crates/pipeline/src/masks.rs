@@ -9,7 +9,7 @@
 use lightcraft_develop::{BrushStroke, LocalAdjustments, Mask, MaskOp, MaskShape, SegMask};
 use lightcraft_geom::{Orientation, Point};
 use lightcraft_raster::{Image, Plane, Rgb32f};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use crate::for_rows;
 use crate::geometry::Frame;
@@ -173,7 +173,9 @@ pub struct AlphaKeys {
 /// of evaluating it again. Holds only the masks of the last render (one plane per visible mask),
 /// tied to the segmentation mattes they were evaluated with.
 pub struct AlphaCache<P = Plane> {
-    mattes: Option<Arc<Mattes>>,
+    /// Identifies the mattes without keeping them alive (they belong to the photo's source, whose
+    /// owner counts their bytes and frees them with it).
+    mattes: Option<Weak<Mattes>>,
     slots: Vec<(u64, Arc<P>)>,
 }
 
@@ -193,9 +195,9 @@ impl<P> AlphaCache<P> {
     /// The alphas held for a render with `mattes` (none when the mattes changed), taken out of
     /// the cache: hand back the ones the render used with [`Self::keep`].
     pub fn take(&mut self, mattes: Option<&Arc<Mattes>>) -> Vec<(u64, Arc<P>)> {
-        let same = match (&self.mattes, mattes) {
+        let same = match (self.mattes.take(), mattes) {
             (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (Some(a), Some(b)) => std::ptr::eq(a.as_ptr(), Arc::as_ptr(b)),
             _ => false,
         };
         let slots = std::mem::take(&mut self.slots);
@@ -204,7 +206,7 @@ impl<P> AlphaCache<P> {
 
     /// Hold `slots` (the alphas a render with `mattes` used), dropping everything else.
     pub fn keep(&mut self, mattes: Option<&Arc<Mattes>>, slots: Vec<(u64, Arc<P>)>) {
-        self.mattes = mattes.cloned();
+        self.mattes = mattes.map(Arc::downgrade);
         self.slots = slots;
     }
 

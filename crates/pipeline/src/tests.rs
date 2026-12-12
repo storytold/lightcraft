@@ -317,6 +317,34 @@ fn stage_cache_does_not_keep_its_source_alive() {
     assert_eq!(cache.len(), 1);
 }
 
+/// The mask alphas a stage cache keeps don't keep the photo's segmentation mattes alive: those
+/// belong to the media cache, which counts their bytes and frees them when it evicts the photo.
+#[test]
+fn stage_cache_does_not_keep_the_mattes_alive() {
+    use crate::masks::{MatteKind, Mattes};
+    use crate::{StageCache, render_cached};
+    use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape};
+    use std::sync::Arc;
+    let src = Arc::new(scene());
+    let mut mattes = Mattes::default();
+    mattes.push(MatteKind::Sky, lightcraft_raster::Image::filled(src.width, src.height, 255u8));
+    let mattes = Arc::new(mattes);
+    let info = SourceInfo { raw: true, mattes: Some(mattes.clone()), ..Default::default() };
+    let mut s = typical_edits();
+    s.masks.push(Mask {
+        id: 1,
+        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Sky }],
+        ..Default::default()
+    });
+    let cache = StageCache::default();
+    render_cached(&src, &info, &s, &RenderRequest::fit(200, 200), &cache);
+    assert!(cache.bytes() > 0);
+    let weak = Arc::downgrade(&mattes);
+    drop((info, mattes));
+    assert!(weak.upgrade().is_none(), "the stage cache kept a photo's mattes alive");
+    assert_eq!(cache.len(), 1, "the photo's stages went with its mattes");
+}
+
 #[test]
 fn a_kept_source_keeps_its_stages_between_renders() {
     use crate::{StageCache, render_cached};
