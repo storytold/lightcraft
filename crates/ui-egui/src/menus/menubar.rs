@@ -355,6 +355,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
 /// items [`expanded`] builds. A submenu without a row here lists those first, then its entries.
 const SUBMENUS: &[(&str, &str, &[&str])] = &[
     ("View", "Sort", &["*", "---", "library.refresh", "library.holdView"]),
+    ("View", "Appearance", &["*", "---", "@Loupe Background"]),
     ("View", "Loupe Overlay", &["view.infoOverlay", "view.viewOptions", "view.focusPoint", "view.zoomToFocus", "view.faceBoxes", "---", "*"]),
     (
         "View",
@@ -772,6 +773,7 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
             }
             v
         }
+        "Loupe Background" => loupe_background_items(app.ui.settings.loupe_background),
         "Loupe Overlay" => {
             // Lightroom Classic's View ▸ Loupe Overlay ▸ Layout Image: choose the graphic, show it,
             // and how opaque it is and how dark the photo is outside it
@@ -1391,6 +1393,24 @@ pub fn show_in_window(app: &mut LightcraftApp, ui: &mut egui::Ui, max_width: f32
         }
     }
     used
+}
+
+/// View ▸ Appearance ▸ Loupe Background (also the right-click menu around the photo): one checkable item per colour.
+fn loupe_background_items(current: crate::state::LoupeBackground) -> Vec<MenuNode> {
+    use crate::state::LoupeBackground;
+    let mut v = vec![item(
+        "view.loupeBackground",
+        json!({"color": LoupeBackground::Theme.id()}),
+        LoupeBackground::Theme.label(),
+        None,
+        true,
+        Some(current == LoupeBackground::Theme),
+    )];
+    v.push(MenuNode::Separator);
+    for b in LoupeBackground::ALL.into_iter().skip(1) {
+        v.push(item("view.loupeBackground", json!({"color": b.id()}), b.label(), None, true, Some(current == b)));
+    }
+    v
 }
 
 /// One level of a menu: its rows, separators and submenu rows. `depth` is 1 for a top-level

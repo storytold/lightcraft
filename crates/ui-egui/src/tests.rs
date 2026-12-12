@@ -78,6 +78,7 @@ mod lifecycle_037;
 mod lightroom_destination;
 mod lights_out;
 mod looping_albums;
+mod loupe_background;
 mod map_esri;
 mod map_filmstrip;
 mod map_filter;

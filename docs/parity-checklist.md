@@ -55,12 +55,12 @@ every PR would edit and conflict on. A row marked ✅ that is wrong or incomplet
 | V. Preferences (PREF) | 6 | 2 | 2 | 2 | 1/1 (100%) | 4/5 (80%) |
 | W. Cloud & AI infrastructure (CLOUD / AI) | 1 | 0 | 1 | 2 | — | — |
 | X. Cross-cutting behaviours (BEHAV) | 22 | 8 | 1 | 1 | 7/8 (88%) | 7/10 (70%) |
-| Y. Menus | 87 | 1 | 3 | 8 | 47/47 (100%) | 23/23 (100%) |
+| Y. Menus | 88 | 1 | 3 | 8 | 47/47 (100%) | 23/23 (100%) |
 | Z. Keyboard shortcuts (desktop) | 77 | 5 | 2 | 1 | 49/52 (94%) | 24/26 (92%) |
 | Lightroom Classic extras | 45 | 26 | 17 | 8 | — | 24/27 (89%) |
-| **Total** | 425 | 75 | 50 | 35 | 192/203 (95%) | 147/163 (90%) |
+| **Total** | 426 | 75 | 50 | 35 | 192/203 (95%) | 147/163 (90%) |
 
-Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **84.1%** of 550 in-scope rows — P0 97.3% of 203 · P1 94.2% of 163 · P2 60.4% of 183.
+Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **84.1%** of 551 in-scope rows — P0 97.3% of 203 · P1 94.2% of 163 · P2 60.6% of 184.
 <!-- /parity:summary -->
 
 ## Top gaps and shortcut notes
@@ -543,6 +543,7 @@ visible menu bar yet: the menu model is only exposed through the control channel
 | MENU-VIEW-EDIT | Edit Panel | P0 | ✅ | `cmd:panel.edit` | |
 | MENU-VIEW-FULLSCREENPREVIEW | Full Screen Preview | P1 | ✅ | `cmd:view.fullScreenPreview` | |
 | MENU-VIEW-LIGHTSOUT | Lights Out | P2 | ✅ | `cmd:view.lightsOut` | everything but the photo veiled; panels stay put |
+| LR-VIEW-LOUPE-BG | Loupe background colour | P2 | ✅ | `cmd:view.loupeBackground`, `crates/ui-egui/src/panels/detail.rs` | Theme Color (default), Black, Dark/Medium/Light Gray, White #FFFFFF; View menu and right-click around the photo; full screen follows it |
 | MENU-VIEW-ENTERFULLSCREEN | Enter Full Screen | P1 | ✅ | `cmd:view.enterFullScreen` | |
 | MENU-VIEW-PHOTOSPANEL | Show/Hide photos panel | P0 | ✅ | `cmd:view.leftPanel` | |
 | MENU-VIEW-FILMSTRIP | Show/Hide filmstrip | P0 | ✅ | `cmd:view.filmstrip` | |
@@ -832,6 +833,7 @@ Latin stays upright. Advanced Japanese composition remains open. Regression cove
 | 2026-12-05 | minor | LRC-LIB-CATALOG-IMPORT: online-only originals in a cloud folder are not read (so not downloaded) by a catalog import, the background preview build or the grid's thumbnails, though the loupe's neighbour preparation still can (#4549); status unchanged |
 | 2026-11-29 | patch | LR-FILT-SORT: file names sort with the numbers in them by value (`IMG_2` before `IMG_10`), in the grid, the import list, Recently Added and Auto-Stack (#4881); status unchanged (✅) |
 | 2026-11-28 | minor | LR-MERGE-HDR: JPEG and other display-referred brackets with exposure times have the camera's tone curve recovered from the bracket and undone before merging, when the bracket constrains a curve (#4853); status unchanged (🟡) |
+| 2026-11-11 | minor | LR-VIEW-LOUPE-BG: new row, ✅ (View ▸ Appearance ▸ Loupe Background and the right-click menu around the photo: Theme Color, Black, Dark/Medium/Light Gray, White) |
 | 2026-11-19 | minor | LR-EDIT-OPTICS-DEFRINGE: AI Defringe (beyond Lightroom), a user-installed defringe network with a cached per-photo correction; no model ships; status unchanged |
 | 2026-10-31 | patch | LR-FILT-RATING: = or ≤ no stars in the filter bar shows the unrated photos instead of every photo (#3417); status unchanged |
 | 2026-10-29 | minor | MENU-EDIT-SELECTBY: Edit → Select by lists each rating on its own (★ only … ★★★★★ only, `library.selectBy` with `ratingOp: eq`) after the "and higher" rows, beside Unrated (#3311); status unchanged (✅) |
