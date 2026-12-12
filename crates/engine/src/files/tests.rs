@@ -68,6 +68,69 @@ fn crw_probes_name_their_camera_from_the_ciff_records() {
     }
 }
 
+/// Issue #4078: a Sony downsized (M / S) ARW stores linear YCbCr already balanced to as shot, so it hands over unit
+/// multipliers. Its As Shot is the white it was balanced to, as for the full-size file with those multipliers, not
+/// the unit multipliers read through the camera's matrices (an ILCE-7M4 file showed 1691 K / -190).
+#[test]
+fn a_pre_balanced_raw_reads_as_shot_from_the_white_it_was_balanced_to() {
+    use lightcraft_raw::{ColorData, RawFormat};
+    let meta = lightcraft_meta::Metadata { make: Some("SONY".into()), model: Some("ILCE-7M4".into()), ..Default::default() };
+    let d65 = lightcraft_color::D65;
+    let mul = [2.2f32, 1.0, 1.6];
+    let full = WbScaleOf::new(RawFormat::Arw, &ColorData::default(), Some(mul), &meta).as_shot(d65);
+    let balanced = ColorData { balanced_with: Some(mul), ..Default::default() };
+    let small = WbScaleOf::new(RawFormat::Arw, &balanced, Some([1.0; 3]), &meta);
+    assert_eq!(small.as_shot(d65), full);
+    // without the white it was balanced to, the unit multipliers read as a warmer, greener white
+    let unit = WbScaleOf::new(RawFormat::Arw, &ColorData::default(), Some([1.0; 3]), &meta).as_shot(d65);
+    assert!(unit.0 < full.0 && unit.1 < full.1, "{unit:?} {full:?}");
+    // a body without measured matrices whose presets give the scale reads the balanced white through them too
+    let g = |r: f32, b: f32| [r / 1024.0, 1.0, b / 1024.0];
+    let presets = lightcraft_raw::kelvin_presets::KelvinPresets::new([
+        (2500.0, g(1336.0, 3672.0)),
+        (3200.0, g(1720.0, 2620.0)),
+        (4500.0, g(2256.0, 1880.0)),
+        (6000.0, g(2680.0, 1544.0)),
+        (8500.0, g(3136.0, 1300.0)),
+    ]);
+    let a99m2 = lightcraft_meta::Metadata { make: Some("SONY".into()), model: Some("ILCA-99M2".into()), ..Default::default() };
+    let with = ColorData { kelvin_presets: presets, ..Default::default() };
+    let daylight = g(2500.0, 1668.0);
+    let full_99 = WbScaleOf::new(RawFormat::Arw, &with, Some(daylight), &a99m2).as_shot(d65);
+    let balanced_99 = ColorData { balanced_with: Some(daylight), ..with.clone() };
+    assert_eq!(WbScaleOf::new(RawFormat::Arw, &balanced_99, Some([1.0; 3]), &a99m2).as_shot(d65), full_99);
+    assert_ne!(WbScaleOf::new(RawFormat::Arw, &with, Some([1.0; 3]), &a99m2).as_shot(d65), full_99);
+    // a recorded balance that is not usable (a zero, negative or non-finite gain) leaves the file's multipliers
+    for bad in [[0.0, 1.0, 1.0], [-2.2, 1.0, 1.6], [f32::NAN, 1.0, 1.6], [f32::INFINITY, 1.0, 1.6]] {
+        let broken = ColorData { balanced_with: Some(bad), ..Default::default() };
+        assert_eq!(WbScaleOf::new(RawFormat::Arw, &broken, Some(mul), &meta).as_shot(d65), full, "{bad:?}");
+    }
+}
+
+/// With an imported camera profile the scale has no white of its own and reads As Shot from the profile's matrices:
+/// a pre-balanced raw's is the white its samples were balanced to there too, not the unit multipliers'.
+#[test]
+fn a_pre_balanced_raw_under_a_camera_profile_reads_the_white_it_was_balanced_to() {
+    use lightcraft_raw::ColorData;
+    let camera = lightcraft_raw::spectral::find(Some("SONY"), "ILCE-7M4").unwrap();
+    // a colour model with matrices, standing in for an imported profile's
+    let mut color = ColorData::default();
+    assert!(camera.fill(&mut color));
+    let mul = [2.2f32, 1.0, 1.6];
+    let unit = lightcraft_raw::color::as_shot_white_of(&color, Some([1.0; 3]));
+    let balanced = ColorData { balanced_with: Some(mul), ..color.clone() };
+    let white = super::load::balanced_white(&balanced, unit);
+    assert_eq!(white, lightcraft_raw::color::as_shot_white_of(&color, Some(mul)));
+    assert_ne!(white, unit);
+    // nothing recorded, or nothing usable: the white given
+    assert_eq!(super::load::balanced_white(&color, unit), unit);
+    let broken = ColorData { balanced_with: Some([0.0, 1.0, 1.0]), ..color.clone() };
+    assert_eq!(super::load::balanced_white(&broken, unit), unit);
+    // the file's own as-shot tag comes first
+    let tagged = ColorData { as_shot_neutral: Some([0.5, 1.0, 0.7]), ..balanced };
+    assert_eq!(super::load::balanced_white(&tagged, unit), lightcraft_raw::color::as_shot_white_of(&tagged, None));
+}
+
 /// Which white-balance scale a raw gets (issue #730): a file with matrices of its own is absolute from them; a
 /// fitted-look file is absolute through its camera's measured matrices, which only read the as-shot
 /// multipliers as Kelvin; any other raw stays relative (6500 / 0 = as shot). The catalog's decision from the
