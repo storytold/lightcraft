@@ -27,6 +27,10 @@ const CLEAR: Color32 = Color32::from_rgb(12, 12, 12);
 /// Simulated frame interval (deterministic animation time).
 const FRAME_DT: f64 = 1.0 / 60.0;
 
+/// The longest [`Headless::wait_for_work`] waits between two frames for pending work. Shorter
+/// than a frame of the simulated clock ([`FRAME_DT`]), so a busy app still runs ahead of real time.
+const BUSY_PAUSE: Duration = Duration::from_millis(10);
+
 /// Validate the scaled screenshot dimensions before layout or pixel allocation.
 pub fn viewport_pixels(size: [f32; 2], pixels_per_point: f32) -> Result<[usize; 2], String> {
     if size.iter().any(|edge| *edge < 1.0) {
@@ -212,6 +216,8 @@ impl HeadlessView {
         fn flat(shape: &egui::epaint::Shape, out: &mut Vec<egui::epaint::Shape>) {
             match shape {
                 egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|shape| flat(shape, out)),
+                // a settled framework view's replayed paint
+                egui::epaint::Shape::PaintChunk(chunk) => chunk.iter().for_each(|clipped| flat(&clipped.shape, out)),
                 other => out.push(other.clone()),
             }
         }
@@ -225,6 +231,7 @@ impl HeadlessView {
             match shape {
                 egui::epaint::Shape::Text(shape) => out.push(shape.galley.job.text.clone()),
                 egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+                egui::epaint::Shape::PaintChunk(chunk) => chunk.iter().for_each(|clipped| texts(&clipped.shape, out)),
                 _ => {}
             }
         }
@@ -282,6 +289,27 @@ pub struct Headless {
     /// create a prompt after the host input was already filtered for the previous frame.
     #[cfg(test)]
     after_raw_input_hook: Option<Box<dyn FnMut(&mut LightcraftApp)>>,
+}
+
+/// How much longer this crate's own tests wait for [`Headless::settle`] and
+/// [`Headless::step_until`] in a coverage run. Instrumentation makes the demo library's
+/// procedural pixels and the render pipeline several times slower, and CI runs four such tests
+/// per 4-CPU runner: settles that take seconds natively come near two minutes there. Native runs
+/// keep their timeouts exactly. Test builds only, so the timeout a caller passes to a real host
+/// (`ui.settle {timeoutMs}` in `lightcraft-cli snapshot`) is never stretched.
+#[cfg(test)]
+pub(crate) const COVERAGE_SLOWDOWN: u32 = 5;
+
+/// `timeout`, stretched by [`COVERAGE_SLOWDOWN`] in a coverage run.
+#[cfg(test)]
+pub(crate) fn coverage_timeout(timeout: Duration, coverage: bool) -> Duration {
+    if coverage { timeout.saturating_mul(COVERAGE_SLOWDOWN) } else { timeout }
+}
+
+/// A coverage run: `cargo llvm-cov` sets `LLVM_PROFILE_FILE` for the tests it runs.
+#[cfg(test)]
+pub(crate) fn coverage_run() -> bool {
+    std::env::var_os("LLVM_PROFILE_FILE").is_some()
 }
 
 /// A headless run (`lightcraft-cli snapshot`, tests) is a one-shot process: however it ends, it
@@ -409,6 +437,7 @@ impl Headless {
     /// queued input)?
     pub fn busy(&self) -> bool {
         self.app.renderer.in_flight() > 0
+            || self.app.renderer.measuring_scopes()
             || crate::panels::left::fs_cached_running(&self.view.ctx) > 0
             || self.app.caches.album_recount_running()
             || self.app.merge.busy()
@@ -426,15 +455,18 @@ impl Headless {
     }
 
     /// Run frames until nothing is pending (renders finished, input consumed) for a few frames in
-    /// a row, or `timeout` passes. Returns whether it settled.
+    /// a row, or `timeout` passes. Returns whether it settled. While something is pending, frames
+    /// are paced by [`Self::wait_for_work`].
     pub fn settle(&mut self, timeout: Duration) -> bool {
+        #[cfg(test)]
+        let timeout = coverage_timeout(timeout, coverage_run());
         let t0 = Instant::now();
         let mut quiet = 0;
         loop {
             self.step();
             if self.busy() {
                 quiet = 0;
-                std::thread::sleep(Duration::from_millis(1));
+                self.wait_for_work();
             } else {
                 quiet += 1;
             }
@@ -450,16 +482,36 @@ impl Headless {
 
     /// Run frames until `done` holds or `timeout` passes (a render that finishes on a busy machine
     /// after a quiet spell, where [`Self::settle`] alone would stop too early). Returns `done`.
+    /// While [`Self::busy`], frames are paced by [`Self::wait_for_work`].
     pub fn step_until(&mut self, timeout: Duration, done: impl Fn(&Self) -> bool) -> bool {
+        #[cfg(test)]
+        let timeout = coverage_timeout(timeout, coverage_run());
         let t0 = Instant::now();
         while !done(self) {
             if t0.elapsed() > timeout {
                 return false;
             }
             self.step();
-            std::thread::sleep(Duration::from_millis(1));
+            if self.busy() {
+                self.wait_for_work();
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         true
+    }
+
+    /// Between two frames while the app is [`Self::busy`]: leave the CPU to the work being waited
+    /// for until a render finishes or [`BUSY_PAUSE`] passes, rather than draw the next frame at
+    /// once. Every frame lays out the whole UI; drawn back to back, the frames of the tests that were
+    /// waiting took about half the CPU of ui-egui's test binary on a loaded machine, away from the
+    /// very renders they waited for, and the waits ran past their limits (#3981).
+    fn wait_for_work(&mut self) {
+        let t0 = Instant::now();
+        // (no render on the workers to wait for: a merge, file checks, input, an offload)
+        if !self.app.renderer.wait_for_worker(BUSY_PAUSE) {
+            std::thread::sleep(BUSY_PAUSE.saturating_sub(t0.elapsed()));
+        }
     }
 
     /// Rasterize the last frame (with the photo textures).
@@ -510,7 +562,7 @@ impl Headless {
                 return json!({"ok": false, "error": "timeout"});
             }
             if self.busy() {
-                std::thread::sleep(Duration::from_millis(1));
+                self.wait_for_work();
             }
         };
         // let injected input (clicks, keys, drags) play out before the next request

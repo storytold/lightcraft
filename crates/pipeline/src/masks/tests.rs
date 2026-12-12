@@ -742,6 +742,57 @@ fn a_brush_mask_that_exactly_fills_the_budget_is_not_over_it() {
 }
 
 #[test]
+fn the_evaluated_mask_count_is_bounded_by_the_alpha_plane_memory() {
+    let fr = |w: f64, h: f64| Frame::new(w as usize, h as usize, &Default::default(), true);
+    // a 24 MP render keeps a couple of dozen planes, a 100 MP one fewer, and a huge one a single plane
+    let n = max_masks(&fr(6000.0, 4000.0), 6000, 4000);
+    assert!(n >= 16 && n as u64 * 6000 * 4000 * 4 <= MAX_ALPHA_BYTES);
+    let n = max_masks(&fr(10_000.0, 10_000.0), 10_000, 10_000);
+    assert!(n >= 1 && n as u64 * 10_000 * 10_000 * 4 <= MAX_ALPHA_BYTES);
+    assert_eq!(max_masks(&fr(20_000.0, 20_000.0), 20_000, 20_000), 1);
+    assert_eq!(max_masks(&fr(30_000.0, 30_000.0), 30_000, 30_000), 1);
+    assert!(max_masks(&fr(1.0, 1.0), 1, 1) >= 1000);
+    assert!(max_masks(&fr(1.0, 1.0), 0, 0) >= 1);
+}
+
+#[test]
+fn a_window_applies_the_same_masks_as_the_full_frame() {
+    let f = Frame::new(6000, 4000, &Default::default(), true);
+    let full = max_masks(&f, 6000, 4000);
+    let win = f.window(6000, 4000, crate::PixelWindow { x: 0, y: 0, w: 600, h: 400 });
+    assert_eq!(max_masks(&win, 600, 400), full);
+}
+
+#[test]
+fn evaluate_caps_visible_masks_at_max_masks() {
+    let win = Frame::new(13_000, 13_000, &Default::default(), true).window(13_000, 13_000, crate::PixelWindow { x: 0, y: 0, w: 4, h: 4 });
+    let shape = MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(1.0, 0.0) };
+    let mut masks = vec![
+        Mask {
+            id: 100,
+            visible: false,
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
+            ..Default::default()
+        },
+        Mask { id: 101, visible: true, components: Vec::new(), ..Default::default() },
+    ];
+    for id in 1..=20u32 {
+        masks.push(Mask {
+            id,
+            visible: true,
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
+            ..Default::default()
+        });
+    }
+    let img = Rgb32f::new(4, 4);
+    let log_l = Plane::new(4, 4);
+    let out = evaluate(&masks, &win, 4, 4, &img, &log_l, 0.0, None);
+    let ids: Vec<u32> = out.iter().map(|e| e.id).collect();
+    // three 13,000 x 13,000 planes fit the budget, a fourth does not
+    assert_eq!(ids, vec![1, 2, 3]);
+}
+
+#[test]
 fn intersect_first_component_selects_its_shape() {
     let f = frame(100, 100);
     let img = Rgb32f::new(100, 100);
@@ -853,6 +904,49 @@ fn an_auto_mask_stroke_keeps_v9_accumulation() {
         shape_alpha(&MaskShape::Brush { strokes: vec![s] }, &f, w, h, &img, &Plane::new(w, h), 0.0, None)
     };
     assert_eq!(paint(Process::V16).data, paint(Process::V15).data);
+}
+
+#[test]
+fn local_auto_mask_keeps_the_full_frame_filter_fringe_when_painting_and_erasing() {
+    let (w, h) = (157, 113);
+    let f = frame(w, h);
+    let img = Rgb32f::from_fn(w, h, |x, y| {
+        let l = 0.1 + (y % 9) as f32 * 0.002;
+        if x % 23 < 12 { [l, l, l * 1.1] } else { [l * 1.2, l, l] }
+    });
+    let guide = img.map(crate::local::log_lum);
+    for (points, erase) in [
+        (vec![Point::new(0.57, 0.39)], false),
+        (vec![Point::new(0.01, 0.98)], true),
+        ((0..9).map(|i| Point::new(if i % 2 == 0 { 0.43 } else { 0.61 }, 0.39)).collect(), false),
+    ] {
+        let dense = points.len() > 1;
+        let stroke = BrushStroke { points, size: 0.065, feather: 30.0, auto_mask: true, erase, ..Default::default() };
+        let bd = brush_dabs(&stroke, &f, w, h);
+        if dense {
+            let (left, top, right, bottom) = stroke_bounds(&bd, w, h);
+            assert!(bd.dabs.len() as f64 * bd.r * bd.r > ((right - left) * (bottom - top)) as f64);
+        }
+        let raw = Plane::from_fn(w, h, |x, y| {
+            let pixel = Point::new(x as f64 + 0.5, y as f64 + 0.5);
+            bd.dabs.iter().enumerate().fold(0.0, |alpha, (k, &centre)| {
+                let reference = dab_pixel(centre, w, h);
+                let (r, hard, flow) = bd.dab(k);
+                let sim = auto_similarity(guide.get(x, y), chromaticity(img.get(x, y)), guide.data[reference], chromaticity(img.data[reference]));
+                accumulate(alpha, dab_alpha(pixel.dist(centre), r, hard) * sim, flow, bd.density)
+            })
+        });
+        let (sigma, eps) = auto_refine(bd.r);
+        let refined = guided_cross(&guide, &raw, sigma, eps);
+        let mut actual = Plane::filled(w, h, if erase { 1.0 } else { 0.0 });
+        rasterize_brush(&[stroke], &f, w, h, &img, &guide, &mut actual);
+        for ((&paint, q), a) in raw.data.iter().zip(refined.data).zip(actual.data) {
+            let coverage = paint.max(q);
+            let expected = if erase { 1.0 - coverage } else { coverage };
+            // Cropping changes where the Gaussian running sums start.
+            assert!((a - expected).abs() < 5e-5, "dense={dense}, erase={erase}: {a} versus {expected}");
+        }
+    }
 }
 
 /// Process V16's edge plane covers only the stroke's bounds: a stroke across the corner of the

@@ -667,6 +667,28 @@ fn set_embedded_lens_is_undoable_and_journaled() {
     assert_eq!(c.photo(a).unwrap().embedded_lens, None);
 }
 
+/// A lens lookup remembers the database it found nothing in (#3767); the inverse (through the journal's JSON) takes
+/// it back, a photo that isn't there is refused, and the stamp leaves a Local record's fingerprint alone.
+#[test]
+fn set_lens_checked_is_journaled_and_not_a_user_change() {
+    let mut c = Catalog::default();
+    let a = c.alloc_photo_id();
+    let mut p = Photo::new(a, Source::File { path: "/x.nef".into() }, "x.nef", "NEF", 4000, 3000, "2026-10-06T00:00:00");
+    let before = p.fingerprint();
+    p.lens_checked = "1:00000000000000ff".into();
+    assert_eq!(p.fingerprint(), before, "bookkeeping, not something the user changed");
+    p.lens_checked.clear();
+    c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let op = Op::SetLensChecked { id: a, checked: "1:00000000000000ff".into() };
+    let op: Op = serde_json::from_str(&serde_json::to_string(&op).unwrap()).unwrap();
+    let inv = c.apply(op).unwrap();
+    assert_eq!(c.photo(a).unwrap().lens_checked, "1:00000000000000ff");
+    let inv: Op = serde_json::from_str(&serde_json::to_string(&inv).unwrap()).unwrap();
+    c.apply(inv).unwrap();
+    assert!(c.photo(a).unwrap().lens_checked.is_empty());
+    assert!(c.apply(Op::SetLensChecked { id: PhotoId(999), checked: String::new() }).is_err());
+}
+
 /// A decode or Reload stores the as-shot white a raw reads through its camera's matrices; the inverse (through the
 /// journal's JSON) takes it back, and a value that is not a number is refused.
 #[test]
@@ -929,34 +951,6 @@ fn cmp_name_ignores_case_without_allocating() {
     assert_eq!(cmp_name("a", "ab"), Less);
 }
 
-/// `name_key` is what `cmp_name` orders by, final sigma included: `str::to_lowercase` would turn a
-/// final `Σ` into `ς`, `char::to_lowercase` (what `cmp_name` uses) always gives `σ`.
-#[test]
-fn name_key_agrees_with_cmp_name_including_final_sigma() {
-    use crate::query::{cmp_name, name_key};
-    use std::cmp::Ordering::Greater;
-
-    assert_eq!(name_key("ΣΑΣ"), "σασ", "no final-sigma rule");
-    assert_ne!(name_key("ΣΑΣ"), "ΣΑΣ".to_lowercase(), "this is where str::to_lowercase differs");
-    assert_eq!(cmp_name("ΣΑΣ.jpg", "σας.jpg"), Greater, "σ sorts after ς");
-
-    let pairs = [
-        ("ΣΑΣ.jpg", "σας.jpg"),
-        ("ΣΑΣ.jpg", "σασ.jpg"),
-        ("σας.jpg", "ς.jpg"),
-        ("İstanbul.jpg", "istanbul.jpg"),
-        ("Ärger.jpg", "ärger.jpg"),
-        ("IMG_0001.dng", "img_0001.DNG"),
-        ("", "a"),
-        ("a b", "a_b"),
-        ("日本.jpg", "Zoë.png"),
-    ];
-    for (a, b) in pairs {
-        assert_eq!(name_key(a).cmp(&name_key(b)), cmp_name(a, b), "{a:?} vs {b:?}");
-        assert_eq!(name_key(b).cmp(&name_key(a)), cmp_name(b, a), "{b:?} vs {a:?}");
-    }
-}
-
 /// The `FileName` branch of `query_keeping` (cached lower-case keys) gives the order `Sort::order`
 /// gives, ascending and descending, with duplicate names so the id tie-break decides. Ids are
 /// scrambled against insertion order so an order that leaned on insertion order would show.
@@ -1010,6 +1004,61 @@ fn file_name_sort_through_query_keeping_matches_sort_order() {
         } else {
             expected_asc.reverse();
             assert_eq!(actual, expected_asc, "descending is the exact reverse, ids included");
+        }
+    }
+}
+/// Sorted by file name, numbered files follow their numbers, not their characters: `example2` comes
+/// before `example10` (#4881), in both directions.
+#[test]
+fn file_name_sort_orders_numbers_by_value() {
+    let mut c = Catalog::new();
+    let names = ["example10.jpg", "example2.jpg", "Example1.jpg", "example100.jpg", "example9.jpg"];
+    for (n, name) in names.iter().enumerate() {
+        let p = Photo::new(PhotoId(n as u64 + 1), Source::Demo { scene: 1 }, name, "JPG", 10, 10, "2026-10-10T09:00:00");
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let sorted = |ascending| -> Vec<String> {
+        let ids = c.query(&Filter::default(), &Sort { key: SortKey::FileName, ascending, ..Default::default() });
+        ids.iter().map(|id| c.photo(*id).unwrap().file_name.clone()).collect()
+    };
+    let up = sorted(true);
+    assert_eq!(up, ["Example1.jpg", "example2.jpg", "example9.jpg", "example10.jpg", "example100.jpg"]);
+    assert_eq!(sorted(false), up.iter().rev().cloned().collect::<Vec<_>>());
+}
+
+/// The edges of comparing numbers inside names: leading zeros, runs too long for any integer,
+/// numbers in several places, and digits against letters.
+#[test]
+fn cmp_name_compares_digit_runs_as_numbers() {
+    use crate::query::cmp_name;
+    use std::cmp::Ordering::*;
+    // a padded camera counter keeps its order, also against an unpadded one
+    assert_eq!(cmp_name("DSC_0009", "DSC_0010"), Less);
+    assert_eq!(cmp_name("IMG_9", "IMG_0010"), Less);
+    // the same number padded differently: never Equal, the shorter padding first
+    assert_eq!(cmp_name("a1", "a01"), Less);
+    assert_eq!(cmp_name("a01", "a1"), Greater);
+    // a later difference outweighs padding seen earlier
+    assert_eq!(cmp_name("a01b", "a1c"), Less);
+    // longer than u64 or u128, compared digit by digit
+    assert_eq!(cmp_name("x99999999999999999999999999999999999999999", "x100000000000000000000000000000000000000000"), Less);
+    // each number in a name counts on its own
+    assert_eq!(cmp_name("day2-shot10", "day2-shot9"), Greater);
+    assert_eq!(cmp_name("day10-shot1", "day2-shot9"), Greater);
+    // a name that stops where another goes on comes first
+    assert_eq!(cmp_name("photo", "photo2"), Less);
+    assert_eq!(cmp_name("photo2", "photo2a"), Less);
+}
+
+proptest::proptest! {
+    /// `cmp_name` is a total order (the standard sort may panic on one that isn't): reversing the
+    /// arguments reverses the answer, and it is transitive, on names mixing case, padding and digits.
+    #[test]
+    fn cmp_name_is_a_total_order(a in "[aB0-9_.]{0,8}", b in "[aB0-9_.]{0,8}", c in "[aB0-9_.]{0,8}") {
+        use crate::query::cmp_name;
+        proptest::prop_assert_eq!(cmp_name(&a, &b), cmp_name(&b, &a).reverse());
+        if cmp_name(&a, &b).is_le() && cmp_name(&b, &c).is_le() {
+            proptest::prop_assert!(cmp_name(&a, &c).is_le(), "{a} <= {b} <= {c}");
         }
     }
 }
@@ -1197,6 +1246,43 @@ fn history_handles_loaded_revisions_failed_batches_and_retention() {
     }
     assert_eq!(c.touched_since(long_ago), None);
     assert_eq!(c.touched_since(c.revision - 10), Some(vec![a]));
+}
+
+/// Metadata set without touching the keywords (a face region found by the scan, a title) keeps the
+/// keyword index and says only META; a change to the keywords, or its undo, forgets the index and says KEYWORDS
+/// (#5465).
+#[test]
+fn metadata_that_leaves_the_keywords_keeps_the_keyword_index() {
+    let mut c = Catalog::default();
+    let a = photo(&mut c, "a.jpg", "2026-01-01T10:00:00");
+    let tagged = Meta { keywords: vec!["travel|Rome".into()], ..Default::default() };
+    c.apply(Op::SetMeta { id: a, meta: Box::new(tagged.clone()) }).unwrap();
+    c.keyword_index();
+
+    let mut faced = tagged.clone();
+    faced.regions.push(lightcraft_meta::Region {
+        rect: lightcraft_meta::Rect { x0: 0.1, y0: 0.1, x1: 0.2, y1: 0.2 },
+        kind: lightcraft_meta::RegionKind::Face,
+        name: None,
+        description: None,
+    });
+    faced.title = "Forum".into();
+    let before = c.revision;
+    c.apply(Op::SetMeta { id: a, meta: Box::new(faced.clone()) }).unwrap();
+    assert!(c.aspects_since(before).is_some_and(|x| x.any_of(Aspects::META) && !x.any_of(Aspects::KEYWORDS)));
+    assert!(c.index.keywords_built(), "the keyword index is kept");
+
+    let before = c.revision;
+    let renamed = Meta { keywords: vec!["travel|Roma".into()], ..faced };
+    let undo = c.apply(Op::SetMeta { id: a, meta: Box::new(renamed) }).unwrap();
+    assert!(c.aspects_since(before).is_some_and(|x| x.any_of(Aspects::META) && x.any_of(Aspects::KEYWORDS)));
+    assert!(!c.index.keywords_built(), "the keyword index is forgotten");
+    assert!(c.keyword_index().photos_of("travel|roma").contains(&a), "the index is built anew");
+    let before = c.revision;
+    c.apply(undo).unwrap();
+    assert!(c.aspects_since(before).is_some_and(|x| x.any_of(Aspects::KEYWORDS)), "the undo changes them back");
+    assert!(!c.index.keywords_built());
+    assert!(c.keyword_index().photos_of("travel|rome").contains(&a));
 }
 
 /// An op that fails leaves nothing behind in what the catalog remembers of its ops: no photo it never changed (one
@@ -1389,4 +1475,34 @@ fn boxed_embedded_lens_serializes_like_the_bare_lens() {
     assert_eq!(back.embedded_lens.as_deref(), Some(&lens));
     p.embedded_lens = None;
     assert!(serde_json::to_value(&p).unwrap().get("embedded_lens").is_none(), "no lens, no field");
+}
+
+/// `contains_lowered` answers as lower-casing the haystack and searching for a lower-cased needle does, for ASCII and other text.
+#[test]
+fn contains_lowered_matches_lowercase_contains() {
+    use crate::query::contains_lowered;
+    fn reference(hay: &str, needle: &str) -> bool {
+        hay.to_lowercase().contains(&needle.to_lowercase())
+    }
+    let pairs = [
+        ("Canon EOS R5", "eos"),
+        ("Canon EOS R5", "EOS r"),
+        ("Canon", "canonx"),
+        ("abc", ""),
+        ("", ""),
+        ("", "a"),
+        ("IMG_0001.CR3", "img_0001"),
+        ("\u{212A}ODAK", "kodak"),
+        ("Kodak", "\u{212A}od"),
+        ("İSTANBUL.jpg", "i̇stanbul"),
+        ("STRAẞE", "straße"),
+        ("Ärger", "ÄR"),
+    ];
+    for (hay, needle) in pairs {
+        assert_eq!(contains_lowered(hay, &needle.to_lowercase()), reference(hay, needle), "{hay:?} / {needle:?}");
+    }
+    assert!(contains_lowered("Canon EOS R5", "eos"));
+    assert!(!contains_lowered("Canon", "canonx"));
+    assert!(contains_lowered("abc", ""));
+    assert!(contains_lowered("\u{212A}ODAK", "kodak"));
 }

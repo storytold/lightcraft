@@ -128,6 +128,27 @@ fn the_headless_host_has_a_clipboard() {
     assert!(!view.owed.iter().any(|e| matches!(e, egui::Event::Paste(_))), "{:?}", view.owed);
 }
 
+/// Waiting on a render gives it the CPU: `settle` and `step_until` draw a frame each time a render
+/// finishes or [`BUSY_PAUSE`] passes, not one frame after another (#3981).
+#[test]
+fn waits_pace_their_frames_while_a_render_is_out() {
+    let app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [800.0, 600.0], 1.0);
+    // a render that never finishes
+    h.app.renderer.force_in_flight_for_test(1);
+    let limit = Duration::from_millis(300);
+    for wait in ["settle", "step_until"] {
+        assert!(h.busy(), "{wait}: the render is still out");
+        let (frames, t0) = (h.frames(), Instant::now());
+        let done = if wait == "settle" { h.settle(limit) } else { h.step_until(limit, |_| false) };
+        let (ran, took) = (h.frames() - frames, t0.elapsed());
+        assert!(!done, "{wait}: nothing finished");
+        // one frame per pause at most, and one more for the frame that found the limit passed
+        let paced = (took.as_millis() / BUSY_PAUSE.as_millis()) as u64 + 2;
+        assert!(ran <= paced, "{wait}: {ran} frames in {took:?}, at most {paced} paced ones");
+    }
+}
+
 #[test]
 fn screenshot_dimensions_are_checked_before_layout() {
     assert_eq!(viewport_pixels([1600.0, 1000.0], 2.0).unwrap(), [3200, 2000]);
@@ -2025,6 +2046,95 @@ fn export_dialog_drops_a_depth_the_format_lacks() {
     assert_eq!(opened(&mut h, json!({"format": "tiff", "bitDepth": 32})).bit_depth, Some(32));
 }
 
+/// Review of #5085: a rights override given to an automation export does not prefill the Export
+/// dialog, which has no field to show or clear it; Export with Previous still repeats it.
+#[test]
+fn an_automation_rights_override_does_not_prefill_the_export_dialog() {
+    let mut h = demo([1600.0, 1000.0]);
+    let t = Duration::from_secs(20);
+    let written = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let sink = written.clone();
+    h.app.services.write = Some(Box::new(move |_: &str, b: &[u8]| {
+        sink.lock().map_err(|e| e.to_string())?.push(b.to_vec());
+        Ok(())
+    }));
+    let p = json!({"dir": "/lc-rights-out", "longEdge": 48, "quality": 77, "rights": {"creator": "Studio X"}});
+    let r = h.request("engine.execute", json!({"command": "app.export", "params": p}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    let creator = |bytes: &[u8]| lightcraft_meta::extract(bytes).artist;
+    let first = written.lock().unwrap().pop().expect("the export wrote a file");
+    assert_eq!(creator(&first).as_deref(), Some("Studio X"));
+
+    let r = h.request("engine.execute", json!({"command": "dialog.export", "params": {}}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    let Some(crate::state::Dialog::Export { opts, .. }) = &h.app.ui.dialog else { panic!("no Export dialog") };
+    assert_eq!(opts.quality, 77, "the dialog opens with the previous export's settings");
+    assert_eq!(opts.rights, None, "but not with its hidden rights override");
+    assert!(opts.to_json().get("rights").is_none());
+    h.app.ui.dialog = None;
+
+    let r = h.request("engine.execute", json!({"command": "app.exportPrevious", "params": {}}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    let again = written.lock().unwrap().pop().expect("Export with Previous wrote a file");
+    assert_eq!(creator(&again), creator(&first), "Export with Previous repeats the override");
+}
+
+/// Review of #5085: rights a preset brought into the Export dialog don't make it fail under
+/// Metadata None. A rendered file then embeds no metadata; an Original export still writes the
+/// override to its sidecar, as it does whatever the metadata policy.
+#[test]
+fn export_dialog_rights_under_metadata_none() {
+    use lightcraft_engine::export::{ExportFormat, MetadataPolicy, RightsOverride};
+    let dir = std::env::temp_dir().join(format!("lc-ui-rights-none-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = lightcraft_raster::Rgba8 { width: 32, height: 24, data: vec![[90, 120, 150, 255]; 32 * 24] };
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(dir.join("a.png"), png).unwrap();
+    let services = crate::Services { png: None, ..Default::default() };
+    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo().with_fs(), services), [1600.0, 1000.0], 1.0);
+    let t = Duration::from_secs(20);
+    let written = Arc::new(std::sync::Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+    let sink = written.clone();
+    h.app.services.write_shared = Some(Arc::new(move |p: &str, b: &[u8]| {
+        sink.lock().map_err(|e| e.to_string())?.push((p.to_string(), b.to_vec()));
+        Ok(())
+    }));
+    let r = h.request("engine.execute", json!({"command": "library.import", "params": {"paths": [dir.join("a.png").to_string_lossy()]}}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    let id = h.app.session.catalog.photos().find(|p| p.file_name == "a.png").expect("imported").id;
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0]}}), t);
+    let export = |h: &mut Headless, format: ExportFormat| -> Vec<(String, Vec<u8>)> {
+        written.lock().unwrap().clear();
+        h.request("engine.execute", json!({"command": "dialog.export", "params": {}}), t);
+        let Some(crate::state::Dialog::Export { opts, full_size, dir, .. }) = &mut h.app.ui.dialog else { panic!("no Export dialog") };
+        // as a preset with rights loads them; the dialog has no rights field
+        opts.format = format;
+        opts.metadata = MetadataPolicy::None;
+        opts.rights = Some(Box::new(RightsOverride { creator: Some("Studio X".into()), ..Default::default() }));
+        *full_size = true;
+        *dir = "/lc-rights-none".into();
+        let r = h.request("ui.dialog.confirm", json!({}), t);
+        assert_eq!(r["ok"], true, "{format:?}: {r}");
+        let t0 = Instant::now();
+        while h.app.export.is_some() && t0.elapsed() < Duration::from_secs(60) {
+            h.step();
+        }
+        let last = h.app.last_export_result.clone().unwrap_or_default();
+        assert_eq!(last["files"].as_array().map(Vec::len), Some(1), "{format:?}: {last}");
+        written.lock().unwrap().clone()
+    };
+    let jpeg = export(&mut h, ExportFormat::Jpeg);
+    let (_, bytes) = jpeg.iter().find(|(p, _)| p.ends_with(".jpg")).expect("a JPEG");
+    let back = lightcraft_meta::extract(bytes);
+    assert!(back.artist.is_none(), "Metadata None embeds no creator: {back:?}");
+    let original = export(&mut h, ExportFormat::Original);
+    let (_, xmp) = original.iter().find(|(p, _)| p.ends_with(".xmp")).expect("the original's sidecar");
+    let packet = lightcraft_meta::parse_xmp(std::str::from_utf8(xmp).unwrap()).unwrap().metadata;
+    assert_eq!(packet.artist.as_deref(), Some("Studio X"), "the Original's sidecar carries the override");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Review of #1966: a `path` whose extension names no format exports JPEG here, so its
 /// `bitDepth` is checked against JPEG's, not let through to an 8-bit file.
 #[test]
@@ -3229,6 +3339,166 @@ fn slider_values_can_be_typed() {
     assert_eq!(h.app.session.undo.len(), undo0 + 1);
 }
 
+#[test]
+fn arrow_keys_over_a_slider_value_separate_photo_navigation_and_edits() {
+    let mut h = demo([1300.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let ids = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids": [ids[0].0]})).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
+    h.settle(SETTLE);
+
+    // A previous click left the slider focused. Moving over its number doesn't start text entry.
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:light.exposure"}), t)["ok"], true);
+    assert_eq!(h.request("ui.hoverWidget", json!({"id": "sliderValue:light.exposure"}), t)["ok"], true);
+    assert!(crate::widgets::slider_has_focus(&h.view.ctx));
+    let first_exposure = h.app.session.develop_of(ids[0]).unwrap().light.exposure;
+    h.request("ui.key", json!({"key": "right"}), t);
+    assert_eq!(h.app.session.active(), Some(ids[1]));
+    assert_eq!(h.app.session.develop_of(ids[0]).unwrap().light.exposure, first_exposure, "the focused slider did not move");
+
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:light.exposure"}), t)["ok"], true);
+    assert_eq!(h.request("ui.hoverWidget", json!({"id": "sliderValue:light.contrast"}), t)["ok"], true);
+    assert!(crate::widgets::slider_has_focus(&h.view.ctx));
+    let light = |h: &Headless| h.app.session.develop_of(ids[1]).unwrap().light;
+    let before = light(&h);
+    let contrast_spec = lightcraft_develop::controls::find("light.contrast").unwrap();
+    let undo0 = h.app.session.undo.len();
+    h.request("ui.key", json!({"key": "up"}), t);
+    assert_eq!(h.app.session.active(), Some(ids[1]));
+    assert_eq!(light(&h).exposure, before.exposure);
+    assert_eq!(light(&h).contrast, crate::widgets::nudged(contrast_spec, before.contrast, 1.0));
+    assert_eq!(h.app.session.undo.len(), undo0 + 1, "one undo step per press");
+    h.request("ui.key", json!({"key": "down"}), t);
+    assert!((light(&h).contrast - before.contrast).abs() < 1e-9);
+    assert_eq!(h.app.session.undo.len(), undo0 + 2, "one undo step per press");
+
+    let contrast = |h: &Headless| h.app.session.develop_of(ids[1]).unwrap().light.contrast;
+    let before = contrast(&h);
+    let contrast_spec = lightcraft_develop::controls::find("light.contrast").unwrap();
+    for (key, repeat) in [(egui::Key::ArrowUp, true), (egui::Key::ArrowLeft, false)] {
+        h.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat, modifiers: egui::Modifiers::NONE });
+    }
+    h.step();
+    assert_eq!(h.app.session.active(), Some(ids[0]));
+    assert_eq!(contrast(&h), crate::widgets::nudged(contrast_spec, before, 1.0), "the vertical nudge still reaches the slider");
+}
+
+/// Shift+Up over a value is five nudges and one undo step; the focused slider does not also move.
+#[test]
+fn shift_up_over_a_slider_value_is_five_nudges_in_one_undo_step() {
+    let mut h = demo([1300.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let photo = h.app.session.visible_cloned()[0];
+    h.app.run("library.select", json!({"ids": [photo.0]})).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
+    h.settle(SETTLE);
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:light.exposure"}), t)["ok"], true);
+    assert_eq!(h.request("ui.hoverWidget", json!({"id": "sliderValue:light.contrast"}), t)["ok"], true);
+    let contrast_spec = lightcraft_develop::controls::find("light.contrast").unwrap();
+    let light = |h: &Headless| h.app.session.develop_of(photo).unwrap().light;
+    let before = light(&h);
+    let undo0 = h.app.session.undo.len();
+    h.events.push(egui::Event::Key {
+        key: egui::Key::ArrowUp,
+        physical_key: Some(egui::Key::ArrowUp),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::SHIFT,
+    });
+    h.step();
+    assert_eq!(light(&h).contrast, crate::widgets::nudged(contrast_spec, before.contrast, 5.0));
+    assert_eq!(light(&h).exposure, before.exposure);
+    assert_eq!(h.app.session.undo.len(), undo0 + 1);
+}
+
+/// With no value hovered, a selected slider keeps Left/Right: it changes and the photo does not.
+#[test]
+fn a_focused_slider_keeps_left_right_when_no_value_is_hovered() {
+    let mut h = demo([1300.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let ids = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids": [ids[0].0]})).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
+    h.settle(SETTLE);
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:light.exposure"}), t)["ok"], true);
+    let exposure = |h: &Headless| h.app.session.develop_of(ids[0]).unwrap().light.exposure;
+    let before = exposure(&h);
+    h.request("ui.key", json!({"key": "right"}), t);
+    assert_eq!(h.app.session.active(), Some(ids[0]));
+    assert!(exposure(&h) > before);
+}
+
+/// The hover targets of the frame that navigated still belong to the old photo; an Up in the very next frame (no repaint
+/// between) must nudge the new photo's value, not be lost on the old photo's row.
+#[test]
+fn up_over_a_slider_value_right_after_navigating_nudges_the_new_photo() {
+    let mut h = demo([1300.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let ids = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids": [ids[0].0]})).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
+    h.settle(SETTLE);
+    assert_eq!(h.request("ui.hoverWidget", json!({"id": "sliderValue:light.exposure"}), t)["ok"], true);
+    let key = |key| egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.events.push(key(egui::Key::ArrowUp));
+    h.events.push(key(egui::Key::ArrowRight));
+    h.step();
+    assert_eq!(h.app.session.active(), Some(ids[1]));
+    let exposure = |h: &Headless| h.app.session.develop_of(ids[1]).unwrap().light.exposure;
+    let before = exposure(&h);
+    h.events.push(key(egui::Key::ArrowUp));
+    h.step();
+    assert_eq!(h.app.session.active(), Some(ids[1]));
+    assert!(exposure(&h) > before, "the press right after the navigation reaches the new photo");
+}
+
+#[test]
+fn an_hdr_slider_value_is_nudged_before_navigation_to_an_sdr_photo() {
+    let mut h = demo([1300.0, 1200.0]);
+    let t = Duration::from_secs(10);
+    let ids = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids": [ids[1].0]})).unwrap();
+    h.app.run("develop.hdr", json!({"enabled": true})).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": "edit", "openSections": ["light"]}), t);
+    if !h.app.ui.flyout_open("sdrRendition") {
+        h.app.ui.toggle_flyout("sdrRendition");
+    }
+    h.settle(SETTLE);
+
+    assert_eq!(h.request("ui.hoverWidget", json!({"id": "sliderValue:hdr.sdrBrightness"}), t)["ok"], true);
+    let brightness = |h: &Headless| h.app.session.develop_of(ids[1]).unwrap().hdr.sdr_brightness;
+    let before = brightness(&h);
+    for (key, repeat) in [(egui::Key::ArrowUp, true), (egui::Key::ArrowLeft, false)] {
+        h.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat, modifiers: egui::Modifiers::NONE });
+    }
+    h.step();
+    assert_eq!(h.app.session.active(), Some(ids[0]));
+    assert!(brightness(&h) > before, "the HDR photo receives its brightness change before leaving it");
+    assert!(!h.app.session.develop_of(ids[0]).unwrap().hdr.enabled);
+}
+
+#[test]
+fn a_disabled_slider_value_does_not_capture_the_focused_sliders_arrow_key() {
+    let mut h = demo([1300.0, 1200.0]);
+    let t = Duration::from_secs(10);
+    let photo = h.app.session.visible_cloned()[0];
+    h.app.run("library.select", json!({"ids": [photo.0]})).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": "edit", "openSections": ["light", "lensBlur"]}), t);
+    h.settle(SETTLE);
+
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:light.exposure"}), t)["ok"], true);
+    assert_eq!(h.request("ui.hoverWidget", json!({"id": "sliderValue:lensBlur.amount"}), t)["ok"], true);
+    assert!(crate::widgets::slider_has_focus(&h.view.ctx));
+    let exposure = |h: &Headless| h.app.session.develop_of(photo).unwrap().light.exposure;
+    let before = exposure(&h);
+    let blur = |h: &Headless| h.app.session.develop_of(photo).unwrap().lens_blur.amount;
+    let blur_before = blur(&h);
+    h.request("ui.key", json!({"key": "up"}), t);
+    assert!(exposure(&h) > before, "a disabled readout leaves the focused slider in control");
+    assert_eq!(blur(&h), blur_before, "a disabled readout nudges nothing");
+}
+
 /// Reset takes precedence over the value being typed when its button is clicked.
 #[test]
 fn reset_button_wins_over_an_active_numeric_draft() {
@@ -3411,6 +3681,7 @@ fn add_folder_opens_the_import_review() {
         match shape {
             egui::epaint::Shape::Text(shape) => out.push(shape.galley.job.text.clone()),
             egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+            egui::epaint::Shape::PaintChunk(chunk) => chunk.iter().for_each(|clipped| texts(&clipped.shape, out)),
             _ => {}
         }
     }
@@ -3516,7 +3787,9 @@ fn browsing_the_same_folder_again_does_not_restart() {
     let (g, n) = (gate.clone(), started.clone());
     h.app.session.media.file_probe = Some(std::sync::Arc::new(move |_: &str| {
         n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        while !g.load(std::sync::atomic::Ordering::Relaxed) {
+        // bounded, so a test that fails before opening the gate doesn't leave the scan spinning
+        let end = std::time::Instant::now() + Duration::from_secs(60);
+        while !g.load(std::sync::atomic::Ordering::Relaxed) && std::time::Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
         Ok(lightcraft_engine::media::ProbeInfo { format: "PNG".into(), ..Default::default() })
@@ -3644,7 +3917,9 @@ fn folder_scan_cancel_and_busy() {
     let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let g = gate.clone();
     h.app.session.media.file_probe = Some(std::sync::Arc::new(move |_: &str| {
-        while !g.load(std::sync::atomic::Ordering::Relaxed) {
+        // bounded, so a test that fails before opening the gate doesn't leave the scan spinning
+        let end = std::time::Instant::now() + Duration::from_secs(60);
+        while !g.load(std::sync::atomic::Ordering::Relaxed) && std::time::Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
         Ok(lightcraft_engine::media::ProbeInfo { format: "PNG".into(), ..Default::default() })
@@ -5053,6 +5328,7 @@ fn trackpad_navigation_keeps_the_image_cursor_between_events() {
     for (tool, expected) in [
         ("", egui::CursorIcon::Grab),
         ("wbPicker", egui::CursorIcon::Crosshair),
+        ("mixerPicker", egui::CursorIcon::Crosshair),
         ("colorRange", egui::CursorIcon::Crosshair),
         ("pointColor", egui::CursorIcon::Crosshair),
         ("tat:curve", egui::CursorIcon::ResizeVertical),
@@ -5120,7 +5396,7 @@ fn trackpad_pinch_anchors_fractional_zoom_and_scroll_pans() {
     assert!((edge.left() - area.left()).abs() < 0.01 && (edge.bottom() - area.bottom()).abs() < 0.01, "{edge:?} vs {area:?}");
 
     h.request("ui.zoom", json!({"factor": 1e20}), t);
-    assert_eq!(h.app.ui.zoom, Zoom::Percent(800.0));
+    assert_eq!(h.app.ui.zoom, Zoom::Percent(crate::state::MAX_ZOOM));
     h.request("ui.zoom", json!({"factor": 0.000001}), t);
     assert_eq!(h.app.ui.zoom, Zoom::Fit);
     assert_eq!(h.app.ui.pan, (0.5, 0.5));
@@ -5234,6 +5510,15 @@ fn navigation_rejects_invalid_input_and_preserves_old_zoom_state() {
     assert_eq!(h.app.ui.zoom, Zoom::Percent(200.0));
     h.app.run("view.zoomOut", json!({})).unwrap();
     assert_eq!(h.app.ui.zoom, Zoom::Percent(100.0));
+    h.app.run("view.navigate", json!({"zoom": {"percent": 800.0}})).unwrap();
+    h.app.run("view.zoomIn", json!({})).unwrap();
+    assert_eq!(h.app.ui.zoom, Zoom::Percent(crate::state::MAX_ZOOM));
+    h.app.run("view.zoomIn", json!({})).unwrap();
+    assert_eq!(h.app.ui.zoom, Zoom::Percent(crate::state::MAX_ZOOM));
+    h.app.run("view.navigate", json!({"zoom": {"percent": crate::state::MAX_ZOOM}})).unwrap();
+    assert_eq!(h.app.ui.zoom, Zoom::Percent(crate::state::MAX_ZOOM));
+    assert!(h.app.run("view.navigate", json!({"zoom": {"percent": crate::state::MAX_ZOOM + 1.0}})).is_err());
+    assert_eq!(h.app.ui.zoom, Zoom::Percent(crate::state::MAX_ZOOM));
 
     let area = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(1000.0, 700.0));
     for pan in [(0.0, 0.0), (1.0, 1.0)] {
@@ -5582,4 +5867,125 @@ fn export_sizes_keep_the_pixels_typed() {
     type_value(&mut h, "sliderValue:export.sizeW", "1080");
     type_value(&mut h, "sliderValue:export.sizeH", "1350");
     assert_eq!((resize(&h).value, resize(&h).height), (1080.0, 1350));
+}
+
+/// A frame of the loupe costs what the screen shows, not what the view holds: with thousands of photos in
+/// view the filmstrip and the look-ahead work on the shared list (no copy of it per frame) and the strip
+/// draws only the cells near its viewport, following the active photo all the same.
+#[test]
+fn a_loupe_frame_does_not_copy_the_view_or_walk_all_of_it() {
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+    const N: u64 = 3000;
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let first = h.app.session.catalog.photos().map(|p| p.id.0).max().unwrap_or(0) + 1;
+    let ops: Vec<Op> = (0..N)
+        .map(|i| {
+            let name = format!("IMG_{i:05}.jpg");
+            let p = Photo::new(PhotoId(first + i), Source::File { path: name.clone() }, &name, "JPG", 600, 400, "2026-10-01T00:00:00");
+            Op::AddPhoto { photo: Box::new(p) }
+        })
+        .collect();
+    h.app.session.commit("setup", Op::Batch { ops }).unwrap();
+    let vis = h.app.session.visible_shared().1;
+    assert!(vis.len() >= N as usize, "a big view: {}", vis.len());
+    let active = vis[vis.len() / 2];
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [active.0], "active": active.0}}), t);
+    h.request("ui.set", json!({"view": "detail", "filmstrip": true}), t);
+    h.settle(SETTLE);
+    for _ in 0..4 {
+        h.step();
+    }
+    let copies = h.app.session.visible_copies();
+    for _ in 0..6 {
+        h.step();
+    }
+    assert_eq!(h.app.session.visible_copies(), copies, "a frame with the loupe open copies the visible list");
+    let cells: Vec<String> = h.app.widgets.iter().filter(|(w, _)| w.starts_with("film:")).map(|(w, _)| w.clone()).collect();
+    assert!(!cells.is_empty() && cells.len() < 100, "only the cells near the viewport are drawn: {}", cells.len());
+    assert!(cells.contains(&format!("film:{}", active.0)), "the strip followed the active photo");
+}
+
+/// One rule for every settle and wait in this crate's tests: native runs keep the timeout they
+/// ask for; coverage runs (much slower) wait five times as long, once.
+#[test]
+fn coverage_runs_stretch_settle_timeouts_and_native_runs_keep_them() {
+    let two_minutes = Duration::from_secs(120);
+    assert_eq!(coverage_timeout(two_minutes, false), two_minutes);
+    assert_eq!(coverage_timeout(two_minutes, true), Duration::from_secs(600));
+    assert_eq!(coverage_timeout(Duration::MAX, true), Duration::MAX, "saturates, never overflows");
+}
+
+/// Bengali: no craft-fonts face covers it, so drawing it makes an installed OS fallback ask for a face.
+#[cfg(not(target_arch = "wasm32"))]
+const BENGALI: &str = "নমস্কার পৃথিবী";
+
+/// Stands in for the system's fonts: offers no files and records which scripts the OS fallback asked
+/// for, so the routing tests behave the same on every host, whatever fonts it has installed.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct AskedScripts(std::sync::Mutex<Vec<String>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl AskedScripts {
+    fn asked(&self, script: &str) -> bool {
+        self.0.lock().is_ok_and(|asked| asked.iter().any(|s| s == script))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl craft::ui::fonts::FontCandidates for AskedScripts {
+    fn files(&self, script: &str, _han: Option<craft::i18n::Han>) -> Vec<std::path::PathBuf> {
+        if let Ok(mut asked) = self.0.lock() {
+            asked.push(script.to_owned());
+        }
+        vec![]
+    }
+    fn covers(&self, _data: &[u8], _c: char) -> Option<u32> {
+        None
+    }
+}
+
+/// A host whose app draws Bengali in the search field, with the OS fallback's candidates replaced by a
+/// recorder. `None` when craft-fonts covers Bengali, so the fallback would never be asked.
+#[cfg(not(target_arch = "wasm32"))]
+fn bengali_search(headless_host: bool) -> Option<(Headless, std::sync::Arc<AskedScripts>)> {
+    if lightcraft_engine::CRAFT_FONTS.iter().any(|f| f.covers("Beng")) {
+        lightcraft_testkit::skip!(Fonts, "craft-fonts covers Bengali, so no OS fallback face is asked for");
+        return None;
+    }
+    let mut h = demo([1200.0, 760.0]);
+    assert!(h.app.headless_host);
+    h.app.headless_host = headless_host;
+    let asked = std::sync::Arc::new(AskedScripts::default());
+    h.app.os_font_candidates = asked.clone();
+    h.app.ui.search = BENGALI.into();
+    Some((h, asked))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn headless_host_does_not_register_os_fallback_fonts() {
+    use craft::ui::fonts::on_demand_registered;
+    let Some((mut h, asked)) = bengali_search(true) else { return };
+    for _ in 0..6 {
+        h.step();
+    }
+    assert!(h.painted_text().iter().any(|t| t.contains("নমস্কার")), "Bengali search text was painted");
+    assert!(!asked.asked("Beng"), "headless hosts must not ask the OS for fallback fonts");
+    assert!(on_demand_registered(&h.view.ctx).is_empty(), "headless hosts must not load OS fallback fonts");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn desktop_host_asks_the_os_fallback_for_bengali() {
+    let Some((mut h, asked)) = bengali_search(false) else { return };
+    for _ in 0..10 {
+        h.step();
+        if asked.asked("Beng") {
+            break;
+        }
+    }
+    assert!(h.painted_text().iter().any(|t| t.contains("নমস্কার")), "Bengali search text was painted");
+    assert!(asked.asked("Beng"), "desktop host asked the OS fallback for a Bengali face");
 }

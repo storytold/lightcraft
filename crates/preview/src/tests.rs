@@ -182,17 +182,13 @@ fn pool_priorities_dedupe_and_drop() {
         1000,
         Box::new(move || {
             let (m, cv) = &*g;
-            let mut open = m.lock().unwrap();
-            while !*open {
-                open = cv.wait(open).unwrap();
-            }
+            let (_open, waited) = cv.wait_timeout_while(m.lock().unwrap(), std::time::Duration::from_secs(60), |open| !*open).unwrap();
+            assert!(!waited.timed_out(), "the test never opened the gate");
             999
         }),
     );
     // wait until the worker took the gate job
-    while p.queued() > 0 {
-        std::thread::yield_now();
-    }
+    assert!(eventually(30, || p.queued() == 0), "the worker never took the gate job");
     p.submit(1, 1, 5, Box::new(|| 1)); // off-screen thumb
     p.submit(2, 1, 10, Box::new(|| 2)); // visible thumb
     p.submit(3, 1, 100, Box::new(|| 3)); // loupe
@@ -207,14 +203,55 @@ fn pool_priorities_dedupe_and_drop() {
         cv.notify_all();
     }
     let mut order = Vec::new();
-    while order.len() < 4 {
-        if let Some(d) = p.try_recv() {
-            order.push((d.slot, d.key, d.result));
-        } else {
-            std::thread::yield_now();
+    let all_done = eventually(30, || {
+        order.extend(std::iter::from_fn(|| p.try_recv()).map(|d| (d.slot, d.key, d.result)));
+        order.len() >= 4
+    });
+    assert!(all_done, "four jobs done: {order:?}");
+    assert_eq!(order, vec![(999, 0, 999), (3, 1, 3), (2, 2, 22), (1, 1, 1)]);
+}
+
+#[test]
+fn queue_slots_and_priorities_are_indexed() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COMPARISONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[derive(Copy, Clone, Eq)]
+    struct CountedSlot(u32);
+
+    impl std::hash::Hash for CountedSlot {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            state.write_u32(self.0);
         }
     }
-    assert_eq!(order, vec![(999, 0, 999), (3, 1, 3), (2, 2, 22), (1, 1, 1)]);
+
+    impl PartialEq for CountedSlot {
+        fn eq(&self, other: &Self) -> bool {
+            COMPARISONS.with(|count| count.set(count.get() + 1));
+            self.0 == other.0
+        }
+    }
+
+    let mut pool = JobPool::new(0);
+    COMPARISONS.with(|count| count.set(0));
+    for id in 0..128 {
+        pool.submit(CountedSlot(id), 0, 1, Box::new(move || id));
+    }
+    pool.submit(CountedSlot(10), 1, 1, Box::new(|| 999));
+    let dropped = pool.reprioritize(|slot, priority| match slot.0 {
+        127 => None,
+        20 => Some(priority + 1),
+        _ => Some(priority),
+    });
+    assert_eq!(dropped.iter().map(|slot| slot.0).collect::<Vec<_>>(), [127]);
+    assert_eq!(pool.run_inline(128), 127);
+    let results: Vec<_> = std::iter::from_fn(|| pool.try_recv()).map(|done| done.result).collect();
+    assert_eq!(&results[..3], &[20, 999, 126]);
+    assert!(!results.contains(&10));
+    assert!(COMPARISONS.with(Cell::get) < 128 * 32, "the queue should not scan every pending slot for each submission");
 }
 
 #[test]
@@ -243,7 +280,7 @@ fn pool_with_a_running_job() -> (JobPool<u8, ()>, std::sync::mpsc::Sender<()>) {
             let _ = released.recv_timeout(std::time::Duration::from_secs(60));
         }),
     );
-    has_started.recv().unwrap();
+    has_started.recv_timeout(std::time::Duration::from_secs(30)).expect("the job starts");
     (p, release)
 }
 
@@ -265,7 +302,7 @@ fn pool_drop_waits_for_running_job() {
             f.store(true, Ordering::SeqCst);
         }),
     );
-    has_started.recv().unwrap();
+    has_started.recv_timeout(std::time::Duration::from_secs(30)).expect("the job starts");
     let q = queued_ran.clone();
     p.submit(2, 0, 1, Box::new(move || q.store(true, Ordering::SeqCst)));
     drop(p);
@@ -311,9 +348,7 @@ fn pool_stops_after_a_job_panicked_and_when_dropped_by_its_own_job() {
     // a worker that unwound is not waited for
     let mut p: JobPool<u8, ()> = JobPool::new(1);
     p.submit(1, 0, 1, Box::new(|| panic!("a job panics (expected in this test)")));
-    while p.live_workers() > 0 {
-        std::thread::yield_now();
-    }
+    assert!(eventually(30, || p.live_workers() == 0), "the worker that panicked is still counted");
     assert!(p.shutdown(std::time::Duration::from_secs(30)));
 
     // the last owner of a pool is one of its jobs: the worker must not wait for (or join) itself
@@ -732,7 +767,7 @@ fn a_slot_runs_one_job_at_a_time() {
         })
     };
     p.submit(1, 1, 9, job(1, Some(released)));
-    assert_eq!(has_started.recv().unwrap(), 1);
+    assert_eq!(has_started.recv_timeout(std::time::Duration::from_secs(30)).expect("slot 1's first job starts"), 1);
     // two newer requests for the busy slot: the second replaces the first, neither starts
     p.submit(1, 2, 9, job(2, None));
     p.submit(1, 3, 9, job(3, None));
@@ -793,6 +828,17 @@ fn deferred_writes_are_bounded_and_drain_to_disk() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn a_thumbnail_header_past_the_pixel_cap_is_refused_before_decoding() {
+    let img = Rgba8 { width: 8, height: 8, data: vec![[10, 20, 30, 255]; 64] };
+    let mut jpeg = encode_jpeg(&img).unwrap();
+    assert!(decode_jpeg(&jpeg).is_some());
+    // the frame header's height and width, patched to 65535 x 65535 (4 gigapixels)
+    let sof = jpeg.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+    jpeg[sof + 5..sof + 9].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+    assert!(decode_jpeg(&jpeg).is_none());
+}
+
 /// `put_at` says whether the image is kept where it lasts: not for a job made before the cache was cleared or
 /// retired, nor when the disk cache can't write it (CodeRabbit on #3077).
 #[test]
@@ -838,6 +884,50 @@ fn dims_finds_a_size_marker_past_the_first_few_kib() {
     padded.extend_from_slice(&jpeg[2..]);
     std::fs::write(&path, padded).unwrap();
     assert_eq!(d.dims(key), Some((40, 30)), "found past the first read");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What is written, reported by `dims` and decoded share one pixel bound.
+#[test]
+fn the_pixel_bound_is_the_same_for_write_dims_and_read() {
+    use crate::disk::encode_jpeg;
+    // too big to write (the size is checked before any pixel is read)
+    assert!(encode_jpeg(&Rgba8 { width: 65_535, height: 20_000, data: Vec::new() }).is_none());
+    let dir = temp_dir("pixel-bound");
+    let d = DiskCache::new(&dir, 1 << 28);
+    let key = hash_bytes(b"bound");
+    assert!(d.put(key, &gradient(40, 30, 5)));
+    assert_eq!(d.dims(key), Some((40, 30)));
+    // a file whose header claims 40 000 x 12 800 (a 512 MP panorama) is within the bound
+    let file = files_under(&dir).into_iter().find(|f| f.ends_with(disk::EXT)).expect("the cached file");
+    let path = dir.join(file);
+    let mut jpeg = std::fs::read(&path).unwrap();
+    let sof = jpeg.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+    jpeg[sof + 5..sof + 9].copy_from_slice(&[0x32, 0x00, 0x9C, 0x40]);
+    std::fs::write(&path, &jpeg).unwrap();
+    assert_eq!(d.dims(key), Some((40_000, 12_800)));
+    // a file whose header claims 65 535 x 20 000: not reported as kept, and not decoded
+    jpeg[sof + 5..sof + 9].copy_from_slice(&[0x4E, 0x20, 0xFF, 0xFF]);
+    std::fs::write(&path, jpeg).unwrap();
+    assert_eq!(d.dims(key), None);
+    assert!(d.get(key).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `dims` does not report an entry that `get` refuses for its size.
+#[test]
+fn dims_skips_an_entry_past_the_byte_cap() {
+    let dir = temp_dir("dims-cap");
+    let d = DiskCache::new(&dir, 1 << 20);
+    let key = hash_bytes(b"cap");
+    assert!(d.put(key, &gradient(40, 30, 5)));
+    assert_eq!(d.dims(key), Some((40, 30)));
+    let file = files_under(&dir).into_iter().find(|f| f.ends_with(disk::EXT)).expect("the cached file");
+    // a sparse file: the valid JPEG start, then a length one past the cap (nothing is allocated)
+    let f = std::fs::OpenOptions::new().write(true).open(dir.join(file)).unwrap();
+    f.set_len((2u64 << 30) + 1).unwrap();
+    assert_eq!(d.dims(key), None);
+    assert!(d.get(key).is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
