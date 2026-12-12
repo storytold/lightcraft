@@ -3109,3 +3109,27 @@ fn a_reimport_over_a_stored_capture_time_that_is_not_a_date_can_be_undone() {
         assert_eq!(**s.catalog.photo(master).unwrap(), after, "redo applies the import again");
     }
 }
+
+/// An impossible date (2026-02-30) an earlier release stored unchecked is cleared on reimport like the zeroed one,
+/// when Lightroom has no time for the photo: a new virtual copy cloned from the master doesn't inherit it.
+#[test]
+fn a_stored_impossible_capture_date_is_cleared_on_reimport_and_not_copied() {
+    const IMPOSSIBLE: &str = "2026-02-30T10:00:00";
+    let mut s = crate::Session::new();
+    let mut index = ImportIndex::default();
+    let mut masters = sample();
+    masters.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    import_indexed(&mut s, masters, &mut index).unwrap();
+    let id = s.catalog.photos().next().map(|p| p.id).unwrap();
+    let mut legacy = (**s.catalog.photo(id).unwrap()).clone();
+    legacy.captured = Some(IMPOSSIBLE.into());
+    s.commit("legacy record", Op::Batch { ops: vec![Op::RemovePhoto { id }, Op::AddPhoto { photo: Box::new(legacy) }] }).unwrap();
+    let mut data = sample();
+    data.photos[1].image.remove("captureTime");
+    let r = import_indexed(&mut s, data, &mut index).unwrap();
+    assert!(s.catalog.photos().all(|p| p.captured.is_none()), "{r}");
+    let warned = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).any(|w| w.contains("library capture time"));
+    assert!(warned, "{r}");
+    s.undo_step().unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().captured.as_deref(), Some(IMPOSSIBLE), "undo puts it back");
+}

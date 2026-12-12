@@ -1733,9 +1733,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         let photo_id = p.id;
         // A record an earlier release stored with Lightroom's zeroed date keeps it when this import's
         // value is left out too. `SetCaptured` would refuse it and the whole batch, and a new virtual
-        // copy cloned from `planned` below would store it through `AddPhoto`, so clear it first.
+        // copy cloned from `planned` below would store it through `AddPhoto`, so clear it first. An
+        // impossible date (2026-02-30) stored unchecked goes too, as it is left out of an import.
         if s.catalog.photo(p.id).is_some()
-            && let Some(c) = p.captured.as_deref().filter(|c| lightcraft_catalog::dates::iso_seconds(c).is_none())
+            && let Some(c) = p.captured.as_deref().filter(|c| lightcraft_catalog::dates::normalize_iso(c).is_none())
         {
             warnings.push(format!("image {} library capture time {c:?} is not a date and was cleared", src.source_id));
             p.captured = None;

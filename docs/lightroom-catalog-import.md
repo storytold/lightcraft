@@ -82,7 +82,8 @@ a keyword keeps its path up to where the loop comes back, and a collection loop 
 with a warning naming both (a row repeated as it is imports once, quietly); the photos the catalog lists under that
 id go to the first. A capture time that isn't a
 date, including an impossible one such as 2026-02-30, is left out with a warning naming the image, which imports
-without it.
+without it. Such a time an earlier release stored on a library photo is cleared on reimport (with a warning when the
+catalog has no time for the photo), a new virtual copy doesn't inherit it, and undoing the import puts it back.
 
 Only a catalog that can't be read at all still fails the import, before anything changes, with an error that
 names the file and says what is wrong, not "invalid parameters": "the Lightroom catalog … can't be read: …" (it
