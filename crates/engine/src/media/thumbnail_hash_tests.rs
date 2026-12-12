@@ -302,7 +302,7 @@ fn a_hover_preview_key_follows_the_lens_profile() {
     assert_ne!(before, after);
     // one database profile looked up again as another (a newer database): the key follows the profile's contents,
     // not only whether there is one
-    let vignette = lightcraft_develop::EmbeddedVignette { k: [-0.3, 0.0, 0.0, 0.0, 0.0], radius: 1.0, ..Default::default() };
+    let vignette = lightcraft_develop::EmbeddedVignette { k: [-0.3, 0.0, 0.0, 0.0, 0.0].into(), radius: 1.0, ..Default::default() };
     let other = lightcraft_develop::EmbeddedLens { source: lightcraft_develop::LensSource::Database, vignette: Some(vignette), ..Default::default() };
     s.catalog.apply(Op::SetEmbeddedLens { id: PhotoId(1), lens: Some(Box::new(other)) }).unwrap();
     let again = s.preview_job(PhotoId(1), 640, 480, true, &settings).unwrap().key;

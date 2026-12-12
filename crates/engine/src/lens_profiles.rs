@@ -158,7 +158,7 @@ pub fn profile_name(db: &LensDb, camera: &str, lens: &str) -> Option<String> {
 
 /// Bump when [`lookup`] (or the readers that feed it) would find a profile for a file it found none for before, so
 /// photos remembered as "nothing found" ([`stamp`]) are read again once. A different database does that by itself.
-const LOOKUP_RULES: u32 = 1;
+const LOOKUP_RULES: u32 = 2;
 
 /// What a photo whose file a lookup read against `db` and found no profile for is stamped with
 /// ([`lightcraft_catalog::Photo::lens_checked`]): the hash of the database's contents ([`cache_key_for`]) and
@@ -188,7 +188,7 @@ fn cache_key_for(db: Option<&LensDb>) -> u64 {
     use lightcraft_lensdb::{Distortion, Tca};
     let Some(db) = db else { return 0 };
     let mut h = lightcraft_preview::Hasher128::new();
-    h.str("lens-db-v2").u64(db.cameras.len() as u64);
+    h.str("lens-db-v2").u64(u64::from(LOOKUP_RULES)).u64(db.cameras.len() as u64);
     for c in &db.cameras {
         h.str(&c.maker).str(&c.model).str(&c.mount).u64(c.crop_factor.map(f64::to_bits).unwrap_or(0));
     }

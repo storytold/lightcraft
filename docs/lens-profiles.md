@@ -90,11 +90,15 @@ requires the independent geometry gates described in [Camera preview colour](cam
 | Lateral CA (TCA) | `linear`, `poly3` | focal length |
 | Vignetting | `pa` | focal length, aperture (in stops), focus distance (nearest calibrated, by 1/d; infinity when unknown) |
 
-Fisheye and other non-rectilinear lenses get no distortion correction. The profile is converted by least squares
-into the DNG `WarpRectilinear` / `FixVignetteRadial` polynomials, so it goes through the same path as embedded
-corrections: **Enable Profile Corrections** and its Distortion / Vignetting amounts, the CPU and GPU geometry
-stage (one resample), orientation handling and DNG export. A conversion whose radial error exceeds 0.001 of the
-half diagonal, or that would fold the image, is not applied.
+Fisheye and other non-rectilinear lenses get no distortion correction. For rectilinear lenses, LightCraft fits the
+distortion and lateral CA as a DNG `WarpRectilinear` polynomial. A fit that misses the error limit gets a second
+fit weighted toward its largest displacements. The accepted warp must stay within 0.001 of the half diagonal and
+preserve radial order.
+
+Vignetting normally uses a DNG `FixVignetteRadial` gain polynomial. When that fit misses the 1% tolerance, the CPU
+and GPU can evaluate the calibrated attenuation directly, with the same 20× gain ceiling. This keeps distortion
+and shading available at 24 mm on the Canon RF 24–240mm F4–6.3 IS USM. Both forms use **Enable Profile
+Corrections**, its amount controls, the geometry stage, orientation handling and rendered DNG export.
 
 A raw whose look is fitted to its own camera JPEG (Sony, Nikon, Pentax, Olympus and others without a colour
 matrix, and a DNG whose tone is fitted to its preview, [camera-preview-colour.md](camera-preview-colour.md)) has that fit made on the sensor with only the

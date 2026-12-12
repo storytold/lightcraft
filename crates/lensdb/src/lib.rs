@@ -551,11 +551,15 @@ impl Profile {
     /// Vignetting attenuation at radius `r` (half-diagonal units): linear in focal length, in stops of aperture and
     /// in 1 / distance between the calibrated points.
     pub fn vignetting_attenuation(&self, focal: f64, aperture: Option<f64>, distance: Option<f64>, r: f64) -> Option<f64> {
+        Some(self.vignetting_model(focal, aperture, distance)?.attenuation(r))
+    }
+
+    fn vignetting_model(&self, focal: f64, aperture: Option<f64>, distance: Option<f64>) -> Option<Vignetting> {
         let mut focals: Vec<f64> = self.vignetting.iter().map(|v| v.focal).collect();
         focals.sort_by(f64::total_cmp);
         focals.dedup();
         let (lo, hi, t) = bracket(&focals, focal)?;
-        let at = |f: f64| -> Option<f64> {
+        let at = |f: f64| -> Option<Vignetting> {
             let pts: Vec<&VignettingPoint> = self.vignetting.iter().filter(|v| v.focal == f).collect();
             // the calibrated distance nearest the shot's (in 1/d; infinity when unknown)
             let inv = |d: f64| 1.0 / d.max(0.01);
@@ -567,16 +571,15 @@ impl Profile {
             // unknown aperture: the widest calibrated one (the strongest falloff)
             let n = aperture.filter(|a| *a > 0.0).map_or(stops.first().copied()?, f64::log2);
             let (i, j, u) = bracket(&stops, n)?;
-            let (a, b) = (at_d.get(i)?.model.attenuation(r), at_d.get(j)?.model.attenuation(r));
-            Some(a + (b - a) * u)
+            Some(at_d.get(i)?.model.lerp(at_d.get(j)?.model, u))
         };
         let (a, b) = (at(*focals.get(lo)?)?, at(*focals.get(hi)?)?);
-        Some(a + (b - a) * t)
+        Some(a.lerp(b, t))
     }
 
     /// The correction for `shot`, as the DNG opcode polynomials the pipeline applies, centred on the image.
     /// Distortion and TCA are combined per plane (R, G, B); a model the polynomial can't follow closely
-    /// ([`MAX_WARP_ERROR`], [`MAX_VIGNETTE_ERROR`]) or that would fold the image is left out.
+    /// ([`MAX_WARP_ERROR`]) or that would fold the image is left out. Strong shading can be stored as attenuation.
     /// An unknown or invalid calibration crop factor cannot be converted.
     pub fn correction(&self, shot: &Shot) -> Option<EmbeddedLens> {
         let (w, h) = (shot.width, shot.height);
@@ -607,15 +610,31 @@ impl Profile {
                 lens.warp = Some(EmbeddedWarp { planes: [r, g, b], center, radius });
             }
         }
-        if !self.vignetting.is_empty() {
-            let att = |r: f64| self.vignetting_attenuation(f, shot.aperture, shot.distance, r * to_vig).unwrap_or(1.0);
-            if let Some((k, err)) = model::fit_gain5(|r| 1.0 / att(r).max(0.05))
-                && err <= MAX_VIGNETTE_ERROR
-            {
-                lens.vignette = Some(EmbeddedVignette { k, center, radius });
-            }
+        if let Some(model) = self.vignetting_model(f, shot.aperture, shot.distance) {
+            lens.vignette = model.to_vignette(to_vig, center, radius);
         }
         (lens.warp.is_some() || lens.vignette.is_some()).then_some(lens)
+    }
+}
+
+impl Vignetting {
+    fn to_vignette(self, scale: f64, center: Point, radius: f64) -> Option<EmbeddedVignette> {
+        let gain = |r: f64| 1.0 / self.attenuation(r * scale).max(EmbeddedVignette::MIN_ATTENUATION);
+        let (k, error) = model::fit_gain5(gain)?;
+        if error <= MAX_VIGNETTE_ERROR {
+            return Some(EmbeddedVignette { k: k.into(), center, radius });
+        }
+
+        // A gain polynomial cannot follow the knee where strong shading reaches the gain cap.
+        // Carry the measured attenuation in half-diagonal units and take its reciprocal at render time.
+        let attenuation = [self.k1 * scale.powi(2), self.k2 * scale.powi(4), self.k3 * scale.powi(6)];
+        // Bound cancellation in the f32 shader: even at the 0.05 floor, rounding a sum
+        // of this size over the unit radius stays comfortably within the 1% gain tolerance.
+        (attenuation.iter().map(|x| x.abs()).sum::<f64>() <= 128.0).then_some(EmbeddedVignette {
+            k: lightcraft_develop::VignettePolynomial::Attenuation { attenuation },
+            center,
+            radius,
+        })
     }
 }
 

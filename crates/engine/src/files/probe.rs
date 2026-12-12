@@ -106,7 +106,7 @@ pub fn embedded_lens(raw: &lightcraft_raw::RawInfo) -> Option<lightcraft_develop
             }
             Opcode::FixVignetteRadial { k, center } if lens.vignette.is_none() => {
                 let (center, radius) = centre(*center);
-                lens.vignette = Some(EmbeddedVignette { k: *k, center, radius });
+                lens.vignette = Some(EmbeddedVignette { k: (*k).into(), center, radius });
             }
             _ => {}
         }

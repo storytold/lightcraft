@@ -359,18 +359,12 @@ fn embedded_stage_real<T: Real>(st: &EmbeddedWarpStage, x: T, y: T, ch: usize, w
     (sx * m + cx, sy * m + cy)
 }
 
-/// DNG `FixVignetteRadial` gain at source position `p` (px).
+/// Embedded or database shading gain at source position `p` (px).
 pub fn embedded_vignette_gain(v: &EmbeddedVignette, p: Point, w: f64, h: f64) -> f64 {
     let (cx, cy) = (v.center.x * w, v.center.y * h);
     let m = (v.radius * w.max(h)).max(1e-9);
     let r2 = ((p.x - cx).powi(2) + (p.y - cy).powi(2)) / (m * m);
-    let mut g = 1.0;
-    let mut rp = r2;
-    for k in v.k {
-        g += k * rp;
-        rp *= r2;
-    }
-    g
+    v.gain_at_radius_squared(r2)
 }
 
 /// Re-express embedded lens data (relative to a `w × h` image) for the image after orientation `o`.
@@ -394,7 +388,7 @@ pub fn reorient_lens(lens: &EmbeddedLens, o: Orientation, w: f64, h: f64) -> Emb
         });
         EmbeddedWarp { planes, center: map_pt(wp.center), radius: wp.radius * long_ratio }
     });
-    let vignette = lens.vignette.map(|v| EmbeddedVignette { k: v.k, center: map_pt(v.center), radius: v.radius * long_ratio });
+    let vignette = lens.vignette.map(|v| EmbeddedVignette { center: map_pt(v.center), radius: v.radius * long_ratio, ..v });
     let stages = lens.stages.map(|st| {
         st.map(|st| {
             let c = Point::new(st.center.x * w, st.center.y * h);
