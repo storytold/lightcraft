@@ -474,10 +474,10 @@ impl RenderJob {
                 // side by side (`crates/gpu/tests/it/thumbs_bench.rs`), and the cores stay free for
                 // decoding - but never wait for it: at startup they render on the CPU.
                 let gpu = self.cache.is_none() || lightcraft_gpu::ready();
-                // a clipping preview tests sRGB values, like the histogram: rendered in sRGB, then
-                // converted for the display below
-                let clip_view = self.request.overlay.is_clipping();
-                let request = if clip_view { RenderRequest { display: None, ..self.request } } else { self.request };
+                // a clipping preview tests sRGB values, like the histogram, and the Colour Mixer range
+                // classifies hues from them: rendered in sRGB, then converted for the display below
+                let srgb_view = self.request.overlay.works_in_srgb();
+                let request = if srgb_view { RenderRequest { display: None, ..self.request } } else { self.request };
                 if let Err(e) = lightcraft_pipeline::check_brush_budget(src, &info, &self.settings, &request) {
                     return RenderResult {
                         request_id: self.request_id,
@@ -529,7 +529,7 @@ impl RenderJob {
                     // a diagnostic view: the histogram stays the photo's (taken before the overlay
                     // was drawn), and nothing goes to the view cache
                     (Some(d), Some(_)) if self.request.overlay != lightcraft_pipeline::Overlay::None => {
-                        let converted = if clip_view { d.profile.from_srgb(&mut rendered.image) } else { d.profile.correct(&mut rendered.image) };
+                        let converted = if srgb_view { d.profile.from_srgb(&mut rendered.image) } else { d.profile.correct(&mut rendered.image) };
                         if let Err(e) = converted {
                             log::warn!("display profile: {e}");
                         }
