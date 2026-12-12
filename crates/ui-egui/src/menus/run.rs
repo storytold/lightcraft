@@ -2009,6 +2009,20 @@ fn find_missing_within(p: &Value) -> Result<Option<String>, String> {
     }
 }
 
+/// `file.findMissing {ids?}`: the only photos relinked, if given (the folder bar's Relink: the photos it counted). The
+/// others are still in the search, so a file another photo uses is never taken.
+fn find_missing_ids(p: &Value) -> Result<Option<std::collections::HashSet<lightcraft_catalog::PhotoId>>, String> {
+    match p.get("ids") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(v)) => v
+            .iter()
+            .map(|id| id.as_u64().map(lightcraft_catalog::PhotoId).ok_or_else(|| format!("file.findMissing: `ids` holds {id}, not a photo id")))
+            .collect::<Result<_, _>>()
+            .map(Some),
+        Some(value) => Err(format!("file.findMissing: `ids` must be a list of photo ids, not {value}")),
+    }
+}
+
 /// `file.findMissing {timeout?}`: how long `wait` waits for the search (ten minutes when omitted).
 fn find_missing_timeout(p: &Value) -> Result<std::time::Duration, String> {
     let n = match p.get("timeout") {
@@ -2080,6 +2094,7 @@ fn photo_locate_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Str
 /// The `file.findMissing` command.
 fn file_find_missing_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Result<Value, String> {
     let within = find_missing_within(p)?;
+    let only = find_missing_ids(p)?;
     let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
     let timeout = find_missing_timeout(p)?;
     let title = if within.is_some() { "Locate Missing Files…" } else { "Find Missing Photos…" };
@@ -2110,7 +2125,14 @@ fn file_find_missing_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Re
         if let Some(d) = test_delay {
             std::thread::sleep(d);
         }
-        lightcraft_engine::cmd::missing::plan_find_missing(&candidates, &folder)
+        let mut plan = lightcraft_engine::cmd::missing::plan_find_missing(&candidates, &folder)?;
+        if let Some(only) = &only {
+            let before = plan.found.len();
+            plan.found.retain(|f| only.contains(&f.id));
+            plan.ambiguous.retain(|a| only.contains(&a.id));
+            plan.missing += before - plan.found.len();
+        }
+        Ok(plan)
     };
     app.ui.last_find_missing = None;
     app.ui.last_find_missing_result = None;

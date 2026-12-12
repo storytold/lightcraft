@@ -169,7 +169,7 @@ fn local_folder_header_text_and_controls_do_not_overlap() {
                         let raw = HeadlessView::raw_input(vec2(width, 300.0), scale, frame as f64 / 60.0, vec![]);
                         let mut out = ctx.run_ui(raw, |ui| {
                             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                                header = super::folder_header(&mut app, ui, &browse, &[], (local_n, 0), &counted);
+                                header = super::folder_header(&mut app, ui, &browse, &[], (local_n, &[]), &counted);
                                 let (grid, _) = ui.allocate_exact_size(vec2(ui.available_width(), 100.0), egui::Sense::hover());
                                 assert!(grid.top() >= header.bottom(), "wrapped controls must reserve space above the grid");
                             });
