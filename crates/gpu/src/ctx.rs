@@ -38,8 +38,8 @@ const MODULES: &[Module] = &[
         entries: &["gauss_h", "gauss_v"],
     },
     Module {
-        src: include_str!("wgsl/resize.wgsl"),
-        bindings: &[("src", false, "f32"), ("table", false, "u32"), ("dst", true, "f32")],
+        src: concat!(include_str!("wgsl/grid.wgsl"), include_str!("wgsl/resize.wgsl")),
+        bindings: &[("src", false, "f32"), ("table", false, "u32"), ("dst", true, "f32"), ("completed", true, "atomic<u32>")],
         entries: &["resize_h", "resize_v"],
     },
     Module {
@@ -52,7 +52,6 @@ const MODULES: &[Module] = &[
             "guided_ab",
             "guided_apply",
             "clamp_between_k",
-            "wb_k",
             "nr_lum",
             "chroma_k",
             "nr_col",
@@ -99,9 +98,9 @@ const MODULES: &[Module] = &[
         entries: &["unwritten", "pad_rows"],
     },
     Module {
-        src: include_str!("wgsl/geom.wgsl"),
-        bindings: &[("src", false, "f32"), ("dst", true, "f32"), ("coverage", false, "u32")],
-        entries: &["orient", "sample_affine", "sample_warp"],
+        src: concat!(include_str!("wgsl/grid.wgsl"), include_str!("wgsl/geom.wgsl")),
+        bindings: &[("src", false, "f32"), ("dst", true, "f32"), ("coverage", false, "u32"), ("completed", true, "atomic<u32>")],
+        entries: &["orient", "sample_affine", "sample_warp", "wb_k"],
     },
 ];
 
@@ -819,7 +818,7 @@ impl Gpu {
     }
 
     /// Record kernel `name` with parameters `p` over buffers `bufs` (None = unused binding).
-    pub fn run(&self, enc: &mut wgpu::CommandEncoder, name: &str, p: &[u32], bufs: &[Option<&Buf>], groups: [u32; 3]) {
+    pub fn run(&self, enc: &mut wgpu::CommandEncoder, name: &str, p: &[u32], bufs: &[Option<&Buf>], groups: [u32; 3], completed: Option<&Buf>) {
         if failed() {
             return; // the render is redone on the CPU: don't spend the GPU on it
         }
@@ -835,6 +834,13 @@ impl Gpu {
             return;
         }
         let params = self.init_buffer(bytemuck::cast_slice(if p.is_empty() { &[0u32] } else { p }), wgpu::BufferUsages::STORAGE);
+        // Finish checks the count on the device. No mid-render CPU readback or extra
+        // storage binding (finish already uses all ten on some adapters).
+        if let Some(count) = completed
+            && let Some(i) = crate::params::index("GRID_DONE")
+        {
+            enc.copy_buffer_to_buffer(count.raw(), 0, &params, i as u64 * 4, 4);
+        }
         let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() }];
         for (i, b) in bufs.iter().enumerate() {
             let buf = b.map(|b| b.raw()).unwrap_or(&self.dummy);

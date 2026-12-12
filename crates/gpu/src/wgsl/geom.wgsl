@@ -37,7 +37,8 @@ fn put(i: u32, v: vec3<f32>) {
 // Orientation: dst (ow × oh) pixel (x, y) = src pixel (P[4]·x + P[5]·y + P[6], P[7]·x + P[8]·y + P[9])
 // (integers). P: sw, sh, ow, oh, map[6].
 @compute @workgroup_size(16, 16)
-fn orient(@builtin(global_invocation_id) g: vec3<u32>) {
+fn orient(@builtin(global_invocation_id) id: vec3<u32>) {
+    let g = grid_pixel(id, pu(10u));
     let sw = pu(0u);
     let ow = pu(2u);
     let oh = pu(3u);
@@ -55,7 +56,8 @@ fn orient(@builtin(global_invocation_id) g: vec3<u32>) {
 
 // Bilinear resample through an affine (output px → base px). P: bw, bh, w, h, affine[6].
 @compute @workgroup_size(16, 16)
-fn sample_affine(@builtin(global_invocation_id) g: vec3<u32>) {
+fn sample_affine(@builtin(global_invocation_id) id: vec3<u32>) {
+    let g = grid_pixel(id, pu(10u));
     let w = pu(2u);
     let h = pu(3u);
     if (g.x >= w || g.y >= h) {
@@ -162,7 +164,8 @@ fn warp_gain(s: vec2<f32>) -> f32 {
 }
 
 @compute @workgroup_size(16, 16)
-fn sample_warp(@builtin(global_invocation_id) g: vec3<u32>) {
+fn sample_warp(@builtin(global_invocation_id) id: vec3<u32>) {
+    let g = grid_pixel(id, pu(WP_N));
     let w = pu(2u);
     let h = pu(3u);
     if (g.x >= w || g.y >= h) {
@@ -194,4 +197,27 @@ fn sample_warp(@builtin(global_invocation_id) g: vec3<u32>) {
         v = v * warp_gain(s);
     }
     put(g.y * w + g.x, v);
+}
+
+// The first pass over the sampled frame also writes a full RGB buffer. Use
+// the same checked grid, including when white balance is the identity.
+// P: w, h, has matrix, 3×3 row-major matrix, first row.
+@compute @workgroup_size(16, 16)
+fn wb_k(@builtin(global_invocation_id) id: vec3<u32>) {
+    let g = grid_pixel(id, pu(12u));
+    let w = pu(0u);
+    if (g.x >= w || g.y >= pu(1u)) {
+        return;
+    }
+    let i = g.y * w + g.x;
+    let j = 3u * i;
+    var c = vec3<f32>(src[j], src[j + 1u], src[j + 2u]);
+    if (pu(2u) != 0u) {
+        c = vec3<f32>(
+            pf(3u) * c.x + pf(4u) * c.y + pf(5u) * c.z,
+            pf(6u) * c.x + pf(7u) * c.y + pf(8u) * c.z,
+            pf(9u) * c.x + pf(10u) * c.y + pf(11u) * c.z,
+        );
+    }
+    put(i, max(c, vec3<f32>(0.0)));
 }

@@ -140,24 +140,6 @@ fn xguided_apply(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workg
     }
 }
 
-// White balance: 3×3 matrix (P[1] = has matrix, P[2..11] row-major), clamped at 0.
-@compute @workgroup_size(256)
-fn wb_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
-    let i = lin_index(g, nw);
-    if (i >= pu(0u)) {
-        return;
-    }
-    var c = rgb_a(i);
-    if (pu(1u) != 0u) {
-        c = vec3<f32>(
-            pf(2u) * c.x + pf(3u) * c.y + pf(4u) * c.z,
-            pf(5u) * c.x + pf(6u) * c.y + pf(7u) * c.z,
-            pf(8u) * c.x + pf(9u) * c.y + pf(10u) * c.z,
-        );
-    }
-    put_rgb(i, max(c * 1.0, vec3<f32>(0.0)));
-}
-
 // Luminance NR (`local::nr_lum_keep`): scale by 2^((f − l)·k·keep).
 // a: image, b: log luminance l, c: filtered f. P[1] = k, P[2] = contrast in 0..=1.
 // Contrast 0 keeps the whole residual. At 1 the knee is 0.04 stops and a residual past

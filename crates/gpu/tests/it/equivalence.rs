@@ -1793,3 +1793,17 @@ fn device_histogram_is_exact() {
     assert_eq!((r.image.width, r.image.height), (500, 400));
     assert_eq!(r.histogram, lightcraft_raster::Histogram::of_srgb8(&r.image), "window");
 }
+
+/// #3037: an oriented JPEG (also the input for preview-only raws). The crop spans
+/// multiple geometry dispatches and ends partway through a 16×16 workgroup.
+#[test]
+fn banded_straightened_jpeg_matches_cpu() {
+    if !gpu() {
+        return;
+    }
+    let src = Arc::new(Rgb32f::from_fn(3001, 2001, |x, y| [0.1 + x as f32 / 5000.0, 0.1 + y as f32 / 4000.0, 0.3]));
+    let mut s = DevelopSettings { orientation: Orientation::Rotate90, ..Default::default() };
+    s.crop.geometry.rect = Rect::new(0.05, 0.05, 0.95, 0.95);
+    s.crop.geometry.angle = -3.0;
+    check("portrait JPEG crop", &src, &SourceInfo::default(), &s, &RenderRequest::exact(1801, 2701));
+}

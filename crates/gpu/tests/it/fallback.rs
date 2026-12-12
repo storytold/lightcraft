@@ -130,3 +130,34 @@ fn failed_gpu_renders_fall_back_with_a_reason() {
     let deep = RenderRequest { depth: lightcraft_pipeline::OutputDepth::U16, ..RenderRequest::fit(256, 256) };
     assert_eq!(lightcraft_gpu::try_render(&src, &info, &s, &deep, None).err(), Some(Fallback::NotTried));
 }
+
+#[test]
+fn unfinished_crop_cannot_become_an_opaque_band() {
+    if !lightcraft_gpu::available() {
+        lightcraft_testkit::skip!(Gpu, "no GPU adapter");
+        return;
+    }
+    // A decoded JPEG or embedded preview. The finish shader writes opaque pixels even
+    // where a geometry dispatch left a cleared buffer untouched (#3037).
+    let src = Arc::new(lightcraft_raster::Rgb32f::filled(601, 401, [0.3; 3]));
+    let info = SourceInfo::default();
+    let mut s = DevelopSettings::default();
+    s.crop.geometry.angle = 3.0;
+    s.crop.geometry.rect = lightcraft_geom::Rect::new(0.05, 0.05, 0.95, 0.95);
+    let req = RenderRequest::fit(601, 401);
+    let stages = lightcraft_pipeline::StageCache::default();
+    lightcraft_gpu::inject_fault(Fault::PartialCrop);
+    let result = lightcraft_gpu::try_render(&src, &info, &s, &req, Some(&stages));
+    lightcraft_gpu::reset_failures();
+    match result {
+        Err(Fallback::Failed(why)) => assert!(why.contains("incomplete"), "{why}"),
+        Err(Fallback::NotTried) => panic!("expected GPU rendering"),
+        Ok(r) => {
+            let rows = r.image.data.rchunks_exact(r.image.width).take_while(|row| row.iter().all(|p| *p == [0, 0, 0, 255])).count();
+            panic!("accepted {rows} opaque black rows in a {}×{} crop", r.image.width, r.image.height);
+        }
+    }
+    assert_eq!(lightcraft_gpu::stage_bytes(&stages), 0, "a later edit could reuse the failed crop");
+    let retry = lightcraft_gpu::try_render(&src, &info, &s, &req, Some(&stages)).expect("healthy render");
+    assert!(retry.image.data.iter().all(|p| p[0] > 0 && p[3] == 255));
+}
