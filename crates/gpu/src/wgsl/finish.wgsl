@@ -37,6 +37,41 @@ fn chroma_scale(o: f32) -> f32 {
     return a + (b - a) * t;
 }
 
+// finish::monotone_chroma. Bound the slope of x*k(x) on this ray in both
+// spaces. Check each knot, the pixel and any interior quadratic minimum.
+fn monotone_chroma(ray: vec3<f32>, o: f32, peak: f32) -> vec3<f32> {
+    let dest = mul3(mat_at(F_OUT_M), ray);
+    let lo = min(ray, dest);
+    let hi = max(ray, dest);
+    let rise = 1.0 / max(-min(lo.x, min(lo.y, lo.z)), 1e-9);
+    let fall = 1.0 / max(max(hi.x, max(hi.y, hi.z)), 1e-9);
+    let n = f32(CHROMA_N - 1u);
+    let x = o * n;
+    // Preserve small endpoint scales, including the constant HDR extension.
+    let i = min(u32(min(x, n)), CHROMA_N - 2u);
+    let f = min(x, n) - f32(i);
+    let scale = (1.0 - f) * aux[TONE_N + i] + f * aux[TONE_N + i + 1u];
+    var q = min(x * scale, (peak - o) * n * fall);
+    if (rise >= pf(F_CHROMA_SLOPES) && fall >= pf(F_CHROMA_SLOPES + 1u)) {
+        return vec3<f32>(o) + ray * (q / n);
+    }
+    var prev = 0.0;
+    for (var j = 0u; j < CHROMA_N; j++) {
+        let t = f32(j);
+        let k = aux[TONE_N + j];
+        q = min(q, t * k + select((t - x) * fall, (x - t) * rise, x >= t));
+        let delta = k - prev;
+        if (j > 0u && delta > 0.0 && x > t - 1.0) {
+            let u = (k + t * delta - rise) / (2.0 * delta);
+            if (u > 0.0 && u < 1.0 && x >= t - u) {
+                q = min(q, (t - u) * (k - u * delta) + (x - (t - u)) * rise);
+            }
+        }
+        prev = k;
+    }
+    return vec3<f32>(o) + ray * (q / n);
+}
+
 fn encode_srgb(v: f32) -> f32 {
     let o = pu(F_SRGB_OFF);
     let f = clamp(v, 0.0, 1.0) * f32(SRGB_N);
@@ -871,17 +906,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else {
         let yl = lum2020(c);
         let o = tone_apply(yl);
-        if (yl > 1e-9) {
-            d = c * o / yl;
-        }
-        let k = chroma_scale(o);
-        if (k != 1.0) {
-            d = vec3<f32>(o) + (d - vec3<f32>(o)) * k;
-        }
-        let mx = max(d.x, max(d.y, d.z));
-        if (mx > peak) {
-            let t = clamp((mx - peak) / max(mx - o, 1e-6), 0.0, 1.0);
-            d = d + (o - d) * t;
+        if (pu(F_MONOTONE_CHROMA) != 0u) {
+            if (yl > 1e-9) {
+                d = monotone_chroma(c / yl - vec3<f32>(1.0), o, peak);
+            }
+        } else {
+            if (yl > 1e-9) {
+                d = c * o / yl;
+            }
+            let k = chroma_scale(o);
+            if (k != 1.0) {
+                d = vec3<f32>(o) + (d - vec3<f32>(o)) * k;
+            }
+            let mx = max(d.x, max(d.y, d.z));
+            if (mx > peak) {
+                let t = clamp((mx - peak) / max(mx - o, 1e-6), 0.0, 1.0);
+                d = d + (o - d) * t;
+            }
         }
     }
 

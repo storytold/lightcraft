@@ -808,6 +808,12 @@ Mincho faces (BIZ UDMincho; on the web build, BIZ UDPGothic) when built with `CR
 Latin stays upright. Advanced Japanese composition remains open. Regression coverage:
 `export::tests::japanese_watermarks_support_vertical_columns`, `japanese_watermark_options_and_legacy_defaults`, `watermarks_work_without_craft_fonts`.
 
+### Camera chroma (LR-PROF-CAMERACOLOR, LRC-DEV-PROCESS)
+
+[Process V20](process-versions.md) keeps each channel in order along a colour ray through the
+camera chroma stage (#3865). `camera_chroma_keeps_channels_in_order` exercises rising and falling
+saturation on V18 and V20. GPU equivalence covers both processes in SDR and HDR.
+
 ## Revision history
 
 | Date | Change | Summary |
