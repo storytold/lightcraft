@@ -31,14 +31,25 @@ impl Frame<'_> {
     }
 }
 
+/// What to do when the preview has too few neutral references and is strongly coloured.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Coloured {
+    /// Give no estimate: the file's render fits its look to the camera preview (CRW, ERF), which then
+    /// carries the white balance the preview shows.
+    NoEstimate,
+    /// Grey world anyway: nothing downstream fits the preview (MEF), and without gains the render
+    /// would treat raw camera RGB as balanced (unit gains, a strong green cast).
+    GreyWorld,
+}
+
 /// Gains [G/R, 1, G/B] in sensor space. A monochrome preview cannot
 /// identify which parts of the original scene were actually neutral.
-pub(crate) fn as_shot(bytes: &[u8], f: &Frame) -> Option<[f32; 3]> {
+pub(crate) fn as_shot(bytes: &[u8], f: &Frame, coloured: Coloured) -> Option<[f32; 3]> {
     if let Some(img) = preview(bytes)
         && img.layout() == craft_image_codecs::ChannelLayout::Rgb
         && let Some(rgb) = img.as_u8()
     {
-        return as_shot_rgb(rgb, img.width() as usize, img.height() as usize, f);
+        return as_shot_rgb(rgb, img.width() as usize, img.height() as usize, f, coloured);
     }
     grey_world(f)
 }
@@ -78,13 +89,13 @@ fn strongly_coloured(px: &[u8]) -> bool {
 }
 
 /// RGB preview of the default crop, also used for uncompressed MEF previews.
-pub(crate) fn as_shot_rgb(px: &[u8], pw: usize, ph: usize, f: &Frame) -> Option<[f32; 3]> {
+pub(crate) fn as_shot_rgb(px: &[u8], pw: usize, ph: usize, f: &Frame, coloured: Coloured) -> Option<[f32; 3]> {
     let pixels = pw.checked_mul(ph)?;
     if pixels == 0 || pixels > MAX_PREVIEW_PIXELS {
         return None;
     }
     let px = px.get(..pixels * 3)?;
-    from_rgb(px, pw, ph, f).or_else(|| if strongly_coloured(px) { None } else { grey_world(f) })
+    from_rgb(px, pw, ph, f).or_else(|| if coloured == Coloured::NoEstimate && strongly_coloured(px) { None } else { grey_world(f) })
 }
 
 /// A cell covers the same fractional rectangle in both images. Test the
@@ -212,14 +223,14 @@ mod tests {
         let cfa = crate::bayer("RGGB");
         let black = BlackLevel::uniform(100.0);
         let f = Frame { active_origin: (0, 0), data: &d, width: w, crop: Rect::new(0, 0, w, h), cfa: &cfa, black: &black, white: 4095.0 };
-        assert_eq!(as_shot(b"not a raw", &f), Some([2.0, 1.0, 4.0]));
+        assert_eq!(as_shot(b"not a raw", &f, Coloured::NoEstimate), Some([2.0, 1.0, 4.0]));
         // degenerate: everything clipped
         let d = vec![4095u16; w * h];
         let f = Frame { active_origin: (0, 0), data: &d, ..f };
-        assert_eq!(as_shot(b"", &f), None);
+        assert_eq!(as_shot(b"", &f, Coloured::NoEstimate), None);
         // a crop outside the data never panics
         let f = Frame { crop: Rect::new(4, 4, 100, 100), ..f };
-        let _ = as_shot(b"", &f);
+        let _ = as_shot(b"", &f, Coloured::NoEstimate);
     }
 
     #[test]
@@ -239,7 +250,7 @@ mod tests {
         let cfa = crate::bayer("RGGB");
         let black = BlackLevel::uniform(0.);
         let f = Frame { active_origin: (0, 0), data: &d, width: w, crop: Rect::new(0, 0, w, h), cfa: &cfa, black: &black, white: 4095. };
-        assert_eq!(as_shot_rgb(&rgb, w, h, &f), Some([2., 1., 4.]));
+        assert_eq!(as_shot_rgb(&rgb, w, h, &f, Coloured::NoEstimate), Some([2., 1., 4.]));
     }
 
     #[test]
@@ -265,7 +276,7 @@ mod tests {
         let cfa = crate::bayer("RGGB");
         let black = BlackLevel::uniform(0.);
         let f = Frame { active_origin: (0, 0), data: &data, width: w, crop: Rect::new(0, 0, w, h), cfa: &cfa, black: &black, white: 4095. };
-        assert_eq!(as_shot_rgb(&rgb, w, h, &f), Some([2., 1., 4.]));
+        assert_eq!(as_shot_rgb(&rgb, w, h, &f, Coloured::NoEstimate), Some([2., 1., 4.]));
     }
 
     #[test]
@@ -276,7 +287,11 @@ mod tests {
         let black = BlackLevel::uniform(0.);
         let f = Frame { active_origin: (0, 0), data: &data, width: w, crop: Rect::new(0, 0, w, h), cfa: &cfa, black: &black, white: 4095. };
         let rgb = [190, 65, 60].repeat(w * h);
-        assert!(as_shot_rgb(&rgb, w, h, &f).is_none());
+        assert!(as_shot_rgb(&rgb, w, h, &f, Coloured::NoEstimate).is_none());
+        // An MEF has no look fitted to its preview: no gains would render its camera RGB as balanced
+        // (unit gains, a green cast here: green twice red and four times blue), so grey world stays.
+        assert_eq!(as_shot_rgb(&rgb, w, h, &f, Coloured::GreyWorld), grey_world(&f));
+        assert!(grey_world(&f).is_some());
     }
 
     #[test]

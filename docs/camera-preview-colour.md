@@ -21,8 +21,17 @@ pixel in a candidate bin must be neutral and unclipped, since averaging
 complementary colours can create a false neutral. If fewer than 64 bins
 qualify, grey world is withheld when over 90% of visible preview pixels
 have saturation above 50% (at least 64 pixels with a maximum channel
-of 30 or more on an 8-bit scale). Without a usable colour preview,
-grey world still assumes an approximately neutral scene average.
+of 30 or more on an 8-bit scale), but only for CRW and ERF: their look
+is fitted to that preview at the as-shot white, so the fitted matrix
+carries the white balance the preview shows. An MEF has no fitted look,
+and a raw with neither gains nor colour matrices develops at D65 with
+unit gains (raw camera RGB as balanced: a strong green cast), so an MEF
+keeps grey world. Without a usable colour preview, grey world still
+assumes an approximately neutral scene average.
+
+A smart preview of a CRW, ERF or MEF from before this estimate is
+rebuilt (`smart::source_version_for`); other raws' smart previews are
+not, since their decode did not change.
 
 ## Geometry validation scope
 

@@ -18,16 +18,20 @@ use crate::{ColorData, Mat3, Mode, Orientation, RawFormat, RawImage, Rect, Resul
 pub(crate) fn decode(bytes: &[u8], mode: Mode, format: RawFormat) -> Result<RawImage> {
     // ERF and MEF supply no gains. Their shared header readers already
     // unpack the mosaic and discard it, so keep it on the first pass.
+    let mut header = None;
     if mode == Mode::Header && !matches!(format, RawFormat::Erf | RawFormat::Mef) {
         let info = craft_raw::probe_info(bytes)?;
         if !needs_estimate(info.format, info.wb_multipliers, &info.color) {
-            let metadata = metadata(bytes, info.format, &info.camera, info.developed_size());
-            let mut img = header_image(info, metadata);
-            finish(&mut img);
-            return Ok(img);
+            return Ok(from_header(bytes, info));
         }
+        header = Some(info);
     }
-    let raw = craft_raw::decode(bytes)?;
+    let raw = match craft_raw::decode(bytes) {
+        Ok(raw) => raw,
+        // A CRW whose header reads but whose sensor stream is damaged still probes, without an estimate, as it
+        // did before the estimate needed the samples: the full decode reports the damage.
+        Err(e) => return header.map(|info| from_header(bytes, info)).ok_or(e),
+    };
     let metadata = metadata(bytes, raw.format, &raw.camera, raw.info().developed_size());
     let estimate = needs_estimate(raw.format, raw.wb_multipliers, &raw.color);
     let mut img = image(raw, metadata);
@@ -40,6 +44,13 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode, format: RawFormat) -> Result<RawI
     }
     finish(&mut img);
     Ok(img)
+}
+
+fn from_header(bytes: &[u8], info: craft_raw::RawInfo) -> RawImage {
+    let metadata = metadata(bytes, info.format, &info.camera, info.developed_size());
+    let mut img = header_image(info, metadata);
+    finish(&mut img);
+    img
 }
 
 fn needs_estimate(format: RawFormat, wb: Option<[f32; 3]>, color: &craft_raw::ColorData) -> bool {
@@ -217,8 +228,17 @@ fn estimated_wb(bytes: &[u8], img: &RawImage) -> Option<[f32; 3]> {
     let cfa = img.cfa.as_ref()?;
     let frame = crate::wb_estimate::Frame { data, width: img.width, active_origin: (a.x, a.y), crop, cfa, black: &img.black, white: img.white_at(0) };
     match (img.format == RawFormat::Mef).then(|| rgb_preview(bytes)).flatten() {
-        Some((px, pw, ph)) => crate::wb_estimate::as_shot_rgb(px, pw, ph, &frame),
-        None => crate::wb_estimate::as_shot(bytes, &frame),
+        Some((px, pw, ph)) => crate::wb_estimate::as_shot_rgb(px, pw, ph, &frame, coloured(img.format)),
+        None => crate::wb_estimate::as_shot(bytes, &frame, coloured(img.format)),
+    }
+}
+
+/// A strongly coloured preview gives no estimate only where the render fits its look to that preview
+/// (`file_local_look` in the engine: CRW and ERF); an MEF keeps grey world.
+fn coloured(format: RawFormat) -> crate::wb_estimate::Coloured {
+    match format {
+        RawFormat::Crw | RawFormat::Erf => crate::wb_estimate::Coloured::NoEstimate,
+        _ => crate::wb_estimate::Coloured::GreyWorld,
     }
 }
 
@@ -249,6 +269,18 @@ mod tests {
     // Illuminant A and D65 neutral multipliers of a Fujifilm GFX 100 RAF (its 0xf00c record), green = 1.
     const A: [f32; 3] = [1.1125828, 1.0, 2.7880795];
     const D65: [f32; 3] = [1.9437087, 1.0, 1.6357616];
+
+    #[test]
+    fn only_formats_with_a_fitted_look_drop_a_coloured_estimate() {
+        use crate::wb_estimate::Coloured;
+        assert_eq!(coloured(RawFormat::Crw), Coloured::NoEstimate);
+        assert_eq!(coloured(RawFormat::Erf), Coloured::NoEstimate);
+        assert_eq!(coloured(RawFormat::Mef), Coloured::GreyWorld);
+        // why: a raw without colour matrices and without gains is developed at D65 with unit gains
+        let none = ColorData::default();
+        let t = crate::color::camera_transform_of(&none, crate::color::as_shot_white_of(&none, None));
+        assert!(t.matrix_is_fallback && t.wb.iter().all(|g| (g - 1.0).abs() < 1e-4), "{:?}", t.wb);
+    }
 
     #[test]
     fn only_missing_gains_in_supported_containers_need_samples() {
