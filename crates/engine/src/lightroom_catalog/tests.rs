@@ -2552,7 +2552,7 @@ fn an_xmp_packet_past_the_per_image_cap_is_left_out_without_dropping_later_ones(
     let db = Database::open_file_with_wal(FileSource::open(&path).unwrap(), &[]).unwrap();
     std::fs::remove_file(&path).unwrap();
     let reader = Reader { tables: db.live_tables().unwrap(), db };
-    let (rows, warnings) = reader.xmp_table_within(small.len() + 1).unwrap();
+    let (rows, warnings) = reader.xmp_table_within(small.len() + 1, MAX_XMP_TOTAL, &AtomicBool::new(false)).unwrap();
     assert_eq!(rows.len(), 10);
     assert_eq!(rows.iter().filter(|r| r.contains_key("xmp")).count(), 8, "only the two oversized packets are dropped");
     assert!(!rows[1].contains_key("xmp") && !rows[2].contains_key("xmp") && rows[2]["image"] == 3);
@@ -2600,9 +2600,37 @@ fn a_text_xmp_past_the_per_image_cap_is_left_out_alone() {
     let db = Database::open_file_with_wal(FileSource::open(&path).unwrap(), &[]).unwrap();
     std::fs::remove_file(&path).unwrap();
     let reader = Reader { tables: db.live_tables().unwrap(), db };
-    let (rows, warnings) = reader.xmp_table_within(12).unwrap();
+    let (rows, warnings) = reader.xmp_table_within(12, MAX_XMP_TOTAL, &AtomicBool::new(false)).unwrap();
     assert_eq!(rows.iter().filter(|r| r.contains_key("xmp")).count(), 2);
     assert!(!rows[1].contains_key("xmp") && warnings.len() == 1 && warnings[0].starts_with("image 2:"), "{warnings:?}");
+}
+
+/// Decoded XMP across `Adobe_AdditionalMetadata` is bounded in total: packets past the catalog-wide budget
+/// are left out without inflating them (reported once), and cancellation stops the loop immediately.
+#[test]
+fn xmp_packets_past_the_total_budget_are_left_out_with_one_warning_and_respect_cancel() {
+    use SqlValue::{Blob as B, Integer as I, Null as N};
+    let zip = |text: &str| {
+        let mut out = (text.len() as u32).to_be_bytes().to_vec();
+        out.extend(miniz_oxide::deflate::compress_to_vec_zlib(text.as_bytes(), 6));
+        out
+    };
+    let big = "x".repeat(512 << 10);
+    // row 4 has invalid zlib bytes: if the loop tried to inflate past the 1 MiB budget, it would warn per-image
+    let mut unread = (512u32 << 10).to_be_bytes().to_vec();
+    unread.extend([0xff; 8]);
+    let rows = vec![vec![N, I(1), B(zip(&big))], vec![N, I(2), B(zip(&big))], vec![N, I(3), B(zip(&big))], vec![N, I(4), B(unread)]];
+    let bytes = native_catalog_rows(&[("Adobe_AdditionalMetadata", "id_local INTEGER PRIMARY KEY, image, xmp", rows)], None);
+    let path = std::env::temp_dir().join(format!("lightcraft-xmp-budget-{}.lrcat", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let db = Database::open_file_with_wal(FileSource::open(&path).unwrap(), &[]).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let reader = Reader { tables: db.live_tables().unwrap(), db };
+    let (rows, warnings) = reader.xmp_table_within(MAX_XMP_PACKET, 1 << 20, &AtomicBool::new(false)).unwrap();
+    assert_eq!(rows.len(), 4, "every row is still read");
+    assert_eq!(rows.iter().filter(|r| r.contains_key("xmp")).count(), 2, "the first two packets within 1 MiB are kept");
+    assert_eq!(warnings, ["2 XMP packets left out: more than 1 MiB of XMP metadata in Adobe_AdditionalMetadata"]);
+    assert_eq!(reader.xmp_table_within(MAX_XMP_PACKET, 1 << 20, &AtomicBool::new(true)).unwrap_err(), "Lightroom import cancelled");
 }
 
 /// A catalog whose settings decode to more than the budget keeps every row, archives the settings that fit, and
