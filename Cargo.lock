@@ -1567,7 +1567,7 @@ dependencies = [
 [[package]]
 name = "craft-cms"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=b2d2a1e948c43d95aa769d4f0a06fe6b869edc39#b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+source = "git+https://github.com/storytold/craft-libs?rev=932cbbc90d690ea5388bd17a6044e39ee46a759d#932cbbc90d690ea5388bd17a6044e39ee46a759d"
 dependencies = [
  "md-5",
  "rayon",
@@ -1595,7 +1595,7 @@ source = "git+https://github.com/storytold/craft-libs?rev=cbb530cb7ab92b65f4d9c6
 [[package]]
 name = "craft-color"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=b2d2a1e948c43d95aa769d4f0a06fe6b869edc39#b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+source = "git+https://github.com/storytold/craft-libs?rev=932cbbc90d690ea5388bd17a6044e39ee46a759d#932cbbc90d690ea5388bd17a6044e39ee46a759d"
 dependencies = [
  "serde",
 ]
@@ -1603,9 +1603,9 @@ dependencies = [
 [[package]]
 name = "craft-color-transform"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=b2d2a1e948c43d95aa769d4f0a06fe6b869edc39#b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+source = "git+https://github.com/storytold/craft-libs?rev=932cbbc90d690ea5388bd17a6044e39ee46a759d#932cbbc90d690ea5388bd17a6044e39ee46a759d"
 dependencies = [
- "craft-cms 0.1.0 (git+https://github.com/storytold/craft-libs?rev=b2d2a1e948c43d95aa769d4f0a06fe6b869edc39)",
+ "craft-cms 0.1.0 (git+https://github.com/storytold/craft-libs?rev=932cbbc90d690ea5388bd17a6044e39ee46a759d)",
  "craft-color",
  "serde",
 ]
@@ -1659,7 +1659,7 @@ dependencies = [
 [[package]]
 name = "craft-crw"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=b2d2a1e948c43d95aa769d4f0a06fe6b869edc39#b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+source = "git+https://github.com/storytold/craft-libs?rev=932cbbc90d690ea5388bd17a6044e39ee46a759d#932cbbc90d690ea5388bd17a6044e39ee46a759d"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -1675,7 +1675,7 @@ dependencies = [
 [[package]]
 name = "craft-develop"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=b2d2a1e948c43d95aa769d4f0a06fe6b869edc39#b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+source = "git+https://github.com/storytold/craft-libs?rev=932cbbc90d690ea5388bd17a6044e39ee46a759d#932cbbc90d690ea5388bd17a6044e39ee46a759d"
 dependencies = [
  "craft-color",
  "craft-color-transform",
@@ -1690,10 +1690,10 @@ dependencies = [
 [[package]]
 name = "craft-develop-model"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=b2d2a1e948c43d95aa769d4f0a06fe6b869edc39#b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+source = "git+https://github.com/storytold/craft-libs?rev=932cbbc90d690ea5388bd17a6044e39ee46a759d#932cbbc90d690ea5388bd17a6044e39ee46a759d"
 dependencies = [
  "craft-geom",
- "craft-metadata",
+ "craft-metadata 0.1.0 (git+https://github.com/storytold/craft-libs?rev=932cbbc90d690ea5388bd17a6044e39ee46a759d)",
  "miniz_oxide 0.9.1",
  "serde",
  "serde_json",
@@ -1850,7 +1850,7 @@ dependencies = [
 [[package]]
 name = "craft-geom"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=b2d2a1e948c43d95aa769d4f0a06fe6b869edc39#b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+source = "git+https://github.com/storytold/craft-libs?rev=932cbbc90d690ea5388bd17a6044e39ee46a759d#932cbbc90d690ea5388bd17a6044e39ee46a759d"
 dependencies = [
  "serde",
 ]
@@ -1929,8 +1929,8 @@ dependencies = [
  "avif-serialize",
  "craft-dds",
  "craft-jpeg",
- "craft-metadata",
- "craft-tiff",
+ "craft-metadata 0.1.0 (git+https://github.com/storytold/craft-libs?rev=b2d2a1e948c43d95aa769d4f0a06fe6b869edc39)",
+ "craft-tiff 0.1.0 (git+https://github.com/storytold/craft-libs?rev=b2d2a1e948c43d95aa769d4f0a06fe6b869edc39)",
  "craft-video",
  "crc32fast",
  "exr",
@@ -2048,11 +2048,23 @@ dependencies = [
 [[package]]
 name = "craft-metadata"
 version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=932cbbc90d690ea5388bd17a6044e39ee46a759d#932cbbc90d690ea5388bd17a6044e39ee46a759d"
+dependencies = [
+ "brotli-decompressor 6.0.1",
+ "chrono",
+ "craft-tiff 0.1.0 (git+https://github.com/storytold/craft-libs?rev=932cbbc90d690ea5388bd17a6044e39ee46a759d)",
+ "quick-xml 0.41.0",
+ "serde",
+]
+
+[[package]]
+name = "craft-metadata"
+version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=b2d2a1e948c43d95aa769d4f0a06fe6b869edc39#b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
 dependencies = [
  "brotli-decompressor 6.0.1",
  "chrono",
- "craft-tiff",
+ "craft-tiff 0.1.0 (git+https://github.com/storytold/craft-libs?rev=b2d2a1e948c43d95aa769d4f0a06fe6b869edc39)",
  "quick-xml 0.41.0",
  "serde",
 ]
@@ -2209,12 +2221,12 @@ dependencies = [
 [[package]]
 name = "craft-raw"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=b2d2a1e948c43d95aa769d4f0a06fe6b869edc39#b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+source = "git+https://github.com/storytold/craft-libs?rev=932cbbc90d690ea5388bd17a6044e39ee46a759d#932cbbc90d690ea5388bd17a6044e39ee46a759d"
 dependencies = [
  "chrono",
  "craft-crw",
- "craft-metadata",
- "craft-tiff",
+ "craft-metadata 0.1.0 (git+https://github.com/storytold/craft-libs?rev=932cbbc90d690ea5388bd17a6044e39ee46a759d)",
+ "craft-tiff 0.1.0 (git+https://github.com/storytold/craft-libs?rev=932cbbc90d690ea5388bd17a6044e39ee46a759d)",
  "jxl-oxide",
  "miniz_oxide 0.9.1",
  "rayon",
@@ -2360,6 +2372,15 @@ dependencies = [
  "egui",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "craft-tiff"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=932cbbc90d690ea5388bd17a6044e39ee46a759d#932cbbc90d690ea5388bd17a6044e39ee46a759d"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -5738,6 +5759,7 @@ dependencies = [
  "lightcraft-meta",
  "lightcraft-raw",
  "lightcraft-testkit",
+ "lightcraft-wincolor",
  "log",
  "proptest",
  "serde",
@@ -5769,7 +5791,7 @@ name = "lightcraft-codecs"
 version = "0.22.0"
 dependencies = [
  "bytemuck",
- "craft-cms 0.1.0 (git+https://github.com/storytold/craft-libs?rev=b2d2a1e948c43d95aa769d4f0a06fe6b869edc39)",
+ "craft-cms 0.1.0 (git+https://github.com/storytold/craft-libs?rev=932cbbc90d690ea5388bd17a6044e39ee46a759d)",
  "craft-gainmap",
  "craft-gif",
  "craft-heif",
@@ -5777,10 +5799,10 @@ dependencies = [
  "craft-jpeg",
  "craft-jxl",
  "craft-media",
- "craft-metadata",
+ "craft-metadata 0.1.0 (git+https://github.com/storytold/craft-libs?rev=932cbbc90d690ea5388bd17a6044e39ee46a759d)",
  "craft-psd",
  "craft-sniff",
- "craft-tiff",
+ "craft-tiff 0.1.0 (git+https://github.com/storytold/craft-libs?rev=932cbbc90d690ea5388bd17a6044e39ee46a759d)",
  "craft-video",
  "dhat",
  "jpeg-encoder 0.7.1",
@@ -5865,7 +5887,7 @@ dependencies = [
  "craft-pdf 0.1.0 (git+https://github.com/storytold/craft-libs?rev=b2d2a1e948c43d95aa769d4f0a06fe6b869edc39)",
  "craft-plist",
  "craft-sqlite",
- "craft-tiff",
+ "craft-tiff 0.1.0 (git+https://github.com/storytold/craft-libs?rev=932cbbc90d690ea5388bd17a6044e39ee46a759d)",
  "craft-zip",
  "crc32fast",
  "fs4",
@@ -6033,10 +6055,10 @@ version = "0.22.0"
 dependencies = [
  "chrono",
  "craft-heif",
- "craft-metadata",
+ "craft-metadata 0.1.0 (git+https://github.com/storytold/craft-libs?rev=932cbbc90d690ea5388bd17a6044e39ee46a759d)",
  "craft-psd",
  "craft-raw",
- "craft-tiff",
+ "craft-tiff 0.1.0 (git+https://github.com/storytold/craft-libs?rev=932cbbc90d690ea5388bd17a6044e39ee46a759d)",
  "lightcraft-geom",
  "proptest",
  "serde",
@@ -6047,7 +6069,7 @@ dependencies = [
 name = "lightcraft-pipeline"
 version = "0.22.0"
 dependencies = [
- "craft-cms 0.1.0 (git+https://github.com/storytold/craft-libs?rev=b2d2a1e948c43d95aa769d4f0a06fe6b869edc39)",
+ "craft-cms 0.1.0 (git+https://github.com/storytold/craft-libs?rev=932cbbc90d690ea5388bd17a6044e39ee46a759d)",
  "craft-color",
  "craft-color-transform",
  "craft-develop",
@@ -6101,7 +6123,7 @@ dependencies = [
  "craft-image-codecs",
  "craft-jxl",
  "craft-raw",
- "craft-tiff",
+ "craft-tiff 0.1.0 (git+https://github.com/storytold/craft-libs?rev=932cbbc90d690ea5388bd17a6044e39ee46a759d)",
  "dhat",
  "jixel",
  "lightcraft-color",
@@ -6184,6 +6206,7 @@ dependencies = [
  "lightcraft-pipeline",
  "lightcraft-preview",
  "lightcraft-raster",
+ "lightcraft-raw",
  "lightcraft-slideshow",
  "lightcraft-testkit",
  "log",
