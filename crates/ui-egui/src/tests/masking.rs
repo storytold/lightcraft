@@ -1849,10 +1849,16 @@ fn edit_in_starts_only_the_editor_set_in_settings() {
         ("", "DxO PhotoLab"),
         (" ", "DxO PhotoLab"),
     ] {
+        // each request starts the editor itself: a reply without a new call would pass on the last one's
+        let before = batches.lock().unwrap().len();
         exec(&mut h, "photo.openOriginalInExternal", json!({"ids": [a.0], "app": name}));
-        assert_eq!(batches.lock().unwrap().last().map(|b| b.1.as_str()), Some(starts), "{name:?}");
+        let batches = batches.lock().unwrap();
+        assert_eq!(batches.len(), before + 1, "{name:?} started nothing");
+        assert_eq!(batches.last().map(|b| b.1.as_str()), Some(starts), "{name:?}");
     }
+    let before = opened.lock().unwrap().len();
     exec(&mut h, "photo.editInExternal", json!({"dir": dir.to_string_lossy(), "app": "DxO PhotoLab"}));
+    assert_eq!(opened.lock().unwrap().len(), before + 1, "Edit In started nothing");
     assert_eq!(opened.lock().unwrap().last().map(|c| c.1.as_str()), Some("DxO PhotoLab"));
     // PhotoCraft named by a client is the one Settings has, wherever the user put it, and that
     // place names it too
@@ -1863,7 +1869,9 @@ fn edit_in_starts_only_the_editor_set_in_settings() {
         assert_eq!(batches.lock().unwrap().last().map(|b| b.1.as_str()), Some("/Volumes/Tools/PhotoCraft.app"), "{name:?}");
     }
     exec(&mut h, "library.select", json!({"ids": [demo.0]}));
+    let before = opened.lock().unwrap().len();
     exec(&mut h, "photo.editInPhotoCraft", json!({"dir": dir.to_string_lossy(), "app": "PhotoCraft"}));
+    assert_eq!(opened.lock().unwrap().len(), before + 1, "Edit in PhotoCraft started nothing");
     assert_eq!(opened.lock().unwrap().last().map(|c| c.1.as_str()), Some("/Volumes/Tools/PhotoCraft.app"));
     h.app.ui.settings.photocraft_path.clear();
 
