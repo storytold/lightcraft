@@ -300,6 +300,119 @@ pub fn for_raw(raw: &lightcraft_raw::RawInfo, meta: impl FnOnce() -> lightcraft_
     })
 }
 
+/// The name a profile is shown and chosen by: its maker, then its first model, unless the model already starts with
+/// the maker ("Canon EF 70-200mm f/2.8L IS II USM").
+fn display_name(p: &lightcraft_lensdb::Profile) -> Option<String> {
+    let model = p.models.first()?;
+    Some(if model.to_lowercase().starts_with(&p.maker.to_lowercase()) || p.maker.is_empty() { model.clone() } else { format!("{} {model}", p.maker) })
+}
+
+/// The camera a photo's `make` and `camera` (the model, as the library shows it) name in the database.
+fn camera_of<'a>(db: &'a LensDb, make: &str, camera: &str) -> Option<&'a lightcraft_lensdb::Camera> {
+    db.find_camera(make, camera).or_else(|| camera.split_once(' ').and_then(|(mk, model)| db.find_camera(mk, model)))
+}
+
+/// The mounts whose lenses fit the camera `make` / `camera`, its own first ([`LensDb::mounts_fitting`]); `None` when
+/// the database doesn't know the camera or its mount.
+fn mounts_of<'a>(db: &'a LensDb, make: &str, camera: &str) -> Option<Vec<&'a str>> {
+    camera_of(db, make, camera).map(|c| c.mount.as_str()).filter(|m| !m.is_empty()).map(|m| db.mounts_fitting(m))
+}
+
+/// Whether the profile `l` is made for `mount`.
+fn made_for(l: &lightcraft_lensdb::Profile, mount: &str) -> bool {
+    l.mounts.iter().any(|lm| lm.eq_ignore_ascii_case(mount))
+}
+
+/// The profiles a photo taken with the camera `make` / `camera` can be given by hand (issue #1049), by
+/// [`display_name`], sorted, once each: the lenses that fit the camera's mount (its own, and the ones lensfun lists as
+/// compatible with it: EF lenses on an EF-S body, adapted M42 lenses) when the database knows the camera and has
+/// lenses for them, else every lens.
+pub fn choices(db: &LensDb, make: &str, camera: &str) -> Vec<String> {
+    let mounts = mounts_of(db, make, camera);
+    let fits = |l: &&lightcraft_lensdb::Profile| mounts.as_ref().is_none_or(|ms| ms.iter().any(|m| made_for(l, m)));
+    let mut names: Vec<String> = db.lenses.iter().filter(fits).filter_map(display_name).collect();
+    if names.is_empty() && mounts.is_some() {
+        names = db.lenses.iter().filter_map(display_name).collect();
+    }
+    names.sort_by_key(|n| n.to_lowercase());
+    names.dedup();
+    names
+}
+
+/// Whether the lens name `model` states a focal range ("18-55mm", "70 - 200 mm"), not one focal length: an aperture
+/// range ("f/3.5-5.6") is not one.
+fn names_a_zoom(model: &str) -> bool {
+    /// The number `s` ends with (spaces after it aside) and what comes before it.
+    fn number_before(s: &str) -> Option<(f64, &str)> {
+        let s = s.trim_end();
+        let start = s.rfind(|c: char| !(c.is_ascii_digit() || c == '.')).map_or(0, |i| i + 1);
+        s[start..].parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0).map(|v| (v, &s[..start]))
+    }
+    let lower = model.to_ascii_lowercase();
+    lower.match_indices("mm").any(|(at, _)| {
+        number_before(&lower[..at])
+            .is_some_and(|(long, rest)| rest.trim_end().strip_suffix('-').and_then(number_before).is_some_and(|(short, _)| short < long))
+    })
+}
+
+/// A photo as [`chosen`] reads a profile for it.
+#[derive(Clone, Copy, Debug)]
+pub struct ChosenFor<'a> {
+    /// The camera's make and model, as the library shows them.
+    pub camera: (&'a str, &'a str),
+    /// The focal length in mm, when the photo records one.
+    pub focal: Option<f64>,
+    /// Its 35 mm equivalent, when the file records it: a full-frame body shooting a crop says so this way.
+    pub focal_35mm: Option<f64>,
+    pub aperture: Option<f64>,
+    /// The unoriented, default-cropped image's `w × h`.
+    pub size: (f64, f64),
+    pub orientation: lightcraft_geom::Orientation,
+}
+
+/// The profile named `name` (one of [`choices`]) for the photo `shot` describes, re-expressed after its orientation
+/// and marked [`LensSource::Chosen`] (issue #1049). A photo without a focal length takes a prime's (a profile
+/// calibrated at one focal length). `Err` says why there is none.
+pub fn chosen(db: &LensDb, name: &str, shot: &ChosenFor<'_>) -> Result<EmbeddedLens, String> {
+    let ChosenFor { camera: (make, camera), focal, focal_35mm, aperture, size: (w, h), orientation } = *shot;
+    let cam = camera_of(db, make, camera);
+    // the profile [`choices`] listed under this name: the one for the camera's own mount, else for a mount that fits
+    // it (in lensfun's order), else any
+    let named = |l: &&lightcraft_lensdb::Profile| display_name(l).as_deref() == Some(name);
+    // lensfun often lists a lens more than once: as the automatic lookup does (`LensDb::best_lens`), one with a known
+    // calibration crop is taken over one without, here the one nearest the camera's crop
+    let camera_crop = cam.and_then(|c| c.crop_factor);
+    let off = |l: &lightcraft_lensdb::Profile| match (l.crop_factor, camera_crop) {
+        (Some(lens), Some(camera)) => (lens - camera).abs(),
+        _ => 0.0,
+    };
+    let best = |mount: Option<&str>| {
+        let mut on = db.lenses.iter().filter(named).filter(|l| mount.is_none_or(|m| made_for(l, m))).peekable();
+        let first = *on.peek()?;
+        on.filter(|l| l.crop_factor.is_some()).min_by(|a, b| off(a).total_cmp(&off(b))).or(Some(first))
+    };
+    let mounts = mounts_of(db, make, camera).unwrap_or_default();
+    let lens = mounts.iter().find_map(|m| best(Some(m))).or_else(|| best(None)).ok_or_else(|| format!("no lens profile named {name}"))?;
+    let focal = match focal.filter(|f| f.is_finite() && *f > 0.0) {
+        Some(f) => f,
+        None => {
+            let mut focals =
+                lens.distortion.iter().map(|(f, _)| *f).chain(lens.tca.iter().map(|(f, _)| *f)).chain(lens.vignetting.iter().map(|v| v.focal));
+            let first = focals.next().ok_or_else(|| format!("{name} has no calibration"))?;
+            // a zoom calibrated at one focal length only is still a zoom: its name says so ("18-55mm")
+            if focals.any(|f| (f - first).abs() > 1e-6) || lens.models.iter().any(|m| names_a_zoom(m)) {
+                return Err("the photo records no focal length, and this lens is a zoom".into());
+            }
+            first
+        }
+    };
+    // a full-frame body shooting a crop says so by its 35 mm equivalent focal length
+    let crop = frame_crop_factor(cam.and_then(|c| c.crop_factor), focal, focal_35mm);
+    let shot = Shot { focal, aperture, distance: None, crop_factor: crop, width: w, height: h };
+    let corr = lens.correction(&shot).ok_or_else(|| format!("{name} gives no correction for this photo"))?;
+    Ok(EmbeddedLens { source: LensSource::Chosen, ..lightcraft_pipeline::optics::reorient_lens(&corr, orientation, w, h) })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
