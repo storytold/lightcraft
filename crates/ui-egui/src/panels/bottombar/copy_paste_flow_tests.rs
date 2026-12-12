@@ -400,8 +400,11 @@ impl Review {
     fn predict_copy(&self, source: u64, groups: &[SettingsGroup], dialog: bool) -> Value {
         assert_eq!(self.app.session.active(), Some(PhotoId(source)));
         let mut next = self.stable.clone();
-        let settings = &self.initial[&source].develop;
-        next["clipboard"] = lightcraft_develop::extract_groups(settings, groups);
+        let photo = &self.initial[&source];
+        // the clipboard keeps the copied photo's whole settings and its size as oriented (#3056)
+        let (w, h) = (photo.width as f64, photo.height as f64);
+        let dims = (w > 0.0 && h > 0.0).then_some(if photo.develop.orientation.swaps_axes() { (h, w) } else { (w, h) });
+        next["clipboard"] = json!({"settings": photo.develop, "dims": dims});
         let payload = if dialog { json!({"groups":names(groups)}) } else { json!({}) };
         next["journal"].as_array_mut().unwrap().push(json!(["develop.copy", payload]));
         if dialog {
@@ -452,13 +455,15 @@ impl Review {
     fn predict_paste(&mut self, ids: &[u64]) -> Value {
         assert_eq!(self.app.session.selected(), ids.iter().copied().map(PhotoId).collect::<Vec<_>>());
         let clip = self.app.session.clipboard.as_ref().unwrap();
+        // a plain Paste applies the groups chosen when copying
+        let clip = lightcraft_develop::extract_groups(&clip.settings, &self.app.session.copy_groups);
         let mut catalog = self.app.session.catalog.clone();
         let ops = ids
             .iter()
             .copied()
             .map(|id| {
                 let before = &catalog.photo(PhotoId(id)).unwrap().develop;
-                let settings = Arc::new(lightcraft_develop::apply_partial(before, clip, 1.0));
+                let settings = Arc::new(lightcraft_develop::apply_partial(before, &clip, 1.0));
                 assert!(settings.masks.is_empty(), "fixture does not need image-space mask attachment");
                 Op::Batch {
                     ops: vec![

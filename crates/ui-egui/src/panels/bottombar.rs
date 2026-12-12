@@ -194,7 +194,8 @@ fn settings_transfer_owner(app: &LightcraftApp) -> egui::Id {
         app.session.active(),
         app.session.selected(),
         crate::panels::compare::culling(app),
-        &app.session.clipboard,
+        // the clipboard's contents, as JSON: the copied settings hold floats, which don't hash
+        app.session.clipboard.as_ref().map(|c| (serde_json::to_value(&*c.settings).ok(), c.dims.map(|(w, h)| (w.to_bits(), h.to_bits())))),
         &app.session.copy_groups,
     ))
 }

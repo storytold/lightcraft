@@ -296,7 +296,7 @@ static LIBRARY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// Copied develop settings (Copy Edit Settings). The copied photo's settings are kept whole, so
 /// Paste Selected Settings can paste any group, also one the copy left out (crop, Remove, …; issue
 /// #3056); a plain Paste applies [`Session::copy_groups`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct SettingsClipboard {
     /// The copied photo's settings, every group.
     pub settings: Arc<DevelopSettings>,
