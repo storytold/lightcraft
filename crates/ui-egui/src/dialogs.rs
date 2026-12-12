@@ -2344,20 +2344,22 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
                 crate::i18n::tr_format!("these {count} photos", count = ids.len())
             };
             ui.label(crate::i18n::tr_format!("Remove {what} from the library?", what = what));
-            // On the web the originals live in the browser's storage, out of reach of a file manager.
-            let web = cfg!(target_arch = "wasm32");
-            let kept = match (*files, web) {
-                (0, _) => None,
-                (1, false) => Some(crate::i18n::tr("Its file stays on disk. Delete it in your file manager if you no longer need it.").to_string()),
-                (1, true) => Some(crate::i18n::tr("Its file stays in the browser's storage.").to_string()),
-                (n, false) => Some(crate::i18n::tr_format!(
-                    "Their {files} files stay on disk. Delete them in your file manager if you no longer need them.",
-                    files = n
-                )),
-                (n, true) => Some(crate::i18n::tr_format!("Their {files} files stay in the browser's storage.", files = n)),
+            // Even distinct source paths can be aliases. A path count is never advice to erase a file.
+            let storage = if cfg!(target_arch = "wasm32") {
+                crate::i18n::tr("No files will be deleted from browser storage.")
+            } else {
+                crate::i18n::tr("No files will be deleted from disk.")
             };
-            if let Some(kept) = kept {
-                ui.label(egui::RichText::new(kept).color(t.text_dim));
+            ui.label(egui::RichText::new(storage).color(t.text_dim));
+            match *files {
+                0 => {}
+                1 => {
+                    ui.label(egui::RichText::new(crate::i18n::tr("This library will stop using one source path.")).color(t.text_dim));
+                }
+                n => {
+                    let count = crate::i18n::tr_format!("This library will stop using {files} source paths.", files = n);
+                    ui.label(egui::RichText::new(count).color(t.text_dim));
+                }
             }
             ui.label(egui::RichText::new(crate::i18n::tr("Undo brings them back.")).color(t.text_dim));
         }

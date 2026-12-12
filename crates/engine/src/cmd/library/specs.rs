@@ -114,16 +114,65 @@ fn folder_paths(v: &Value, c: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// The photos in Recently Deleted and how many distinct files on disk they use (virtual copies share
-/// their original's file; photos without a file count none). One count for Empty Recently Deleted and
-/// the question it asks first, so the two cannot differ.
+/// Compare source spellings without opening files or waiting on offline volumes. Path equality
+/// handles separators and interior dots. Resolve relative paths and parent components as the
+/// browser does before its worker checks links. This is a count of paths, not file identities.
+#[cfg(any(test, not(target_arch = "wasm32")))]
+fn source_path_key(path: &str, fold: bool) -> std::borrow::Cow<'_, std::path::Path> {
+    use std::{borrow::Cow, path::Path};
+    let mut key = Cow::Borrowed(Path::new(path));
+    if (key.is_relative() || path.contains(".."))
+        && let Ok(absolute) = crate::import::browse_spelling(&key)
+    {
+        key = Cow::Owned(absolute);
+    }
+    // On Windows and macOS undercount on case-sensitive volumes rather than suggest a
+    // surviving source is unused. Use the same Unicode equivalences as export.
+    if fold && let Some(name) = key.to_str() {
+        let folded = if name.is_ascii() { name.to_ascii_uppercase() } else { crate::export::fold_key(name) };
+        return Cow::Owned(folded.into());
+    }
+    key
+}
+
+#[test]
+fn source_keys_respect_case_and_unicode_policy() {
+    let a = "/photos/Café.NEF";
+    let b = "/photos/cafe\u{301}.nef";
+    assert_eq!(source_path_key(a, true), source_path_key(b, true));
+    assert_ne!(source_path_key(a, false), source_path_key(b, false));
+    assert_ne!(source_path_key(a, true), source_path_key("/other/Café.NEF", true));
+}
+
+/// The photos in Recently Deleted and the number of distinct file paths the library
+/// will stop using. The confirmation and the command must count the same paths.
 pub fn recently_deleted_files(catalog: &lightcraft_catalog::Catalog) -> (Vec<PhotoId>, usize) {
     let mut ids = Vec::new();
     let mut files = std::collections::HashSet::new();
+    // Browser storage uses opaque keys, not native paths.
+    #[cfg(target_arch = "wasm32")]
+    let key = String::as_str;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn key(path: &str) -> std::borrow::Cow<'_, std::path::Path> {
+        source_path_key(path, cfg!(any(windows, target_os = "macos")))
+    }
     for p in catalog.photos().filter(|p| p.deleted) {
         ids.push(p.id);
         if let lightcraft_catalog::Source::File { path } = &p.source {
-            files.insert(path.as_str());
+            files.insert(key(path));
+        }
+    }
+    // A surviving original, virtual copy or independently imported record can
+    // still need a file. Compare recorded paths even for offline photos. Keep
+    // only trash candidates in memory, regardless of the size of the library.
+    if !files.is_empty() {
+        for p in catalog.photos().filter(|p| !p.deleted) {
+            if let lightcraft_catalog::Source::File { path } = &p.source {
+                files.remove(&key(path));
+                if files.is_empty() {
+                    break;
+                }
+            }
         }
     }
     (ids, files.len())
@@ -806,7 +855,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Empty Recently Deleted",
             ["Photo"],
             None,
-            "{} → {deleted, filesKept} — removes every photo in Recently Deleted from the library; their files stay on disk (filesKept counts them)",
+            "{} → {deleted, filesKept} — removes every photo in Recently Deleted from the library. All files stay on disk. filesKept counts distinct paths no remaining photo uses.",
             always,
             |s, _| {
                 let (ids, files_kept) = recently_deleted_files(&s.catalog);
