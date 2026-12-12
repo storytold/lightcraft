@@ -264,6 +264,16 @@ mod tests {
             }
         }
 
+        fn double_click(&mut self, p: Pos2) -> Vec<ViewportCommand> {
+            self.hover(p);
+            let mut commands = Vec::new();
+            for pressed in [true, false, true, false] {
+                let event = Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+                commands.extend(self.frame(vec![event]));
+            }
+            commands
+        }
+
         /// Presses at `p`, drags 30 points right and releases; returns how many `StartDrag`s it sent.
         fn drag(&mut self, p: Pos2) -> usize {
             self.hover(p);
@@ -275,6 +285,18 @@ mod tests {
             commands.extend(self.frame(vec![button(p + vec2(30.0, 0.0), false)]));
             commands.iter().filter(|c| matches!(c, ViewportCommand::StartDrag)).count()
         }
+    }
+
+    #[test]
+    fn full_screen_ignores_a_title_bar_double_click() {
+        let mut windowed = Bar::new();
+        assert!(windowed.double_click(EMPTY).contains(&ViewportCommand::Maximized(true)));
+
+        let mut fullscreen = Bar::new();
+        fullscreen.fullscreen = true;
+        assert!(
+            !fullscreen.double_click(EMPTY).iter().any(|command| matches!(command, ViewportCommand::Maximized(_) | ViewportCommand::Minimized(_)))
+        );
     }
 
     #[test]
