@@ -1450,6 +1450,21 @@ fn hovering_the_applied_profile_drops_the_last_hover() {
     assert!(h.app.hover_preview.is_none(), "the applied profile is shown, not the last hovered one");
 }
 
+/// Alt+Shift+P opens the Profile Browser from the keymap default.
+#[test]
+fn alt_shift_p_opens_the_profile_browser() {
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    h.request("ui.set", json!({"view": "detail"}), t);
+    h.settle(SETTLE);
+    assert_eq!(crate::shortcuts::shortcut_of(&h.app.ui.settings.keymap, "panel.profiles"), Some("Alt+Shift+P"), "declared default");
+    h.request("ui.key", json!({"key": "p", "alt": true, "shift": true}), t);
+    h.settle(SETTLE);
+    h.step();
+    assert_eq!(h.app.ui.right, crate::state::RightPanel::Profiles, "Alt+Shift+P opens the browser");
+    h.settle(SETTLE);
+}
+
 /// The preset applied to a photo is still marked (and its Amount slider back) after visiting
 /// another photo, which shows none (issue #2392); an edit to the photo drops the mark.
 #[test]

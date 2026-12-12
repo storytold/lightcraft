@@ -174,7 +174,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.layoutImageMatte", "Layout Image Matte", None, ""),
     ("view.navigator", "Navigator", None, "Window"),
     ("panel.edit", "Edit Panel", Some("E"), "Window"),
-    ("panel.profiles", "Profile Browser", None, "Window"),
+    ("panel.profiles", "Profile Browser", Some("Alt+Shift+P"), "Window"),
     ("panel.crop", "Crop & Rotate", Some("C"), "Window"),
     ("panel.remove", "Remove", Some("H"), "Window"),
     ("panel.masking", "Masking", Some("M"), "Window"),
