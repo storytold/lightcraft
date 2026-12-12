@@ -370,6 +370,37 @@ fn a_ratio_applied_outside_the_menu_drops_the_picked_name() {
     assert!(!shows(&h, "Client A"));
 }
 
+/// Review of #3762: a ratio picked per photo is of that library's photo. In another library the photo with the same id,
+/// cropped to the same shape, shows Original, not the name picked in the first library.
+#[test]
+fn a_ratio_picked_in_one_library_does_not_name_a_photo_in_another() {
+    let dir = std::env::temp_dir().join(format!("lc-crop-aspect-library-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut h = crop_panel();
+    let id = h.app.session.active().expect("a photo");
+    let (w, hh) = h.app.session.catalog.photo(id).map(|p| (p.width, p.height)).unwrap();
+    exec(&mut h, "crop.customAspect.save", json!({"name": "Client A", "aspect": [w, hh]}));
+    let shows = |h: &Headless, text: &str| h.view.shapes.iter().any(|c| matches!(&c.shape, egui::epaint::Shape::Text(t) if t.galley.text() == text));
+    open_menu(&mut h);
+    click(&mut h, "button:cropAspectSaved-0");
+    h.settle(SETTLE);
+    assert!(shows(&h, "Client A"), "the picked ratio is on the button");
+    // another library with the demo photos: the same ids
+    h.app.session.open_library(&dir, true).unwrap();
+    h.step();
+    exec(&mut h, "library.select", json!({"ids": [id.0]}));
+    assert_eq!(h.app.session.active(), Some(id), "the photo with the same id");
+    assert_eq!(h.app.session.catalog.photo(id).map(|p| (p.width, p.height)), Some((w, hh)), "of the same shape");
+    // locked to that shape without a pick (engine only, as an import of its settings would)
+    h.app.session.execute("crop.aspect", &json!({"aspect": [w, hh]})).unwrap();
+    h.settle(SETTLE);
+    assert!(shows(&h, crate::i18n::tr("Original")), "its own shape");
+    assert!(!shows(&h, "Client A"), "not the name picked in the other library");
+    let _ = h.app.session.close_library();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A saved ratio picked on one photo names that photo's crop only: another photo locked to Original of the same shape
 /// still shows Original when it is opened, since nobody picked the saved ratio there.
 #[test]
