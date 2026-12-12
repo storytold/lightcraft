@@ -31,9 +31,10 @@ stronger Light sliders, issue #196) without changing a single photo someone has 
 
 V20 keeps V18's tone curve and the eight chroma scales stored with the camera look. It changes
 how the CPU and GPU interpret those scales. This also works with an offline smart preview.
-V1 through V18 still use the original interpolation. V19 is reserved for pending work. This build preserves a stored 19 and renders it as V18
-until the user upgrades the photo. The new process applies only when a camera chroma
-correction is present. A curve of all ones takes the original path.
+V1 through V18 still use the original interpolation. No process is numbered 19, and a later one
+takes a number above V20, not 19. A stored 19 (written by a build that had one) is kept as written
+and renders with the newest process at or below it, V18, until the user upgrades the photo.
+The new process applies only when a camera chroma correction is present. A curve of all ones takes the original path.
 
 On a fixed scene RGB ray, let `o` be display luminance and `r = RGB/Y − 1`. The old camera
 operator returns `o + r q(o)` with `q(o) = o k(o)` for linearly interpolated scale `k`.
