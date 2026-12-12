@@ -1275,35 +1275,6 @@ pub(crate) struct ApplyPrepared<'a> {
     pub(crate) undo0: usize,
 }
 
-/// The catalog's collections with each id once, in catalog order. A row repeated as it is drops quietly; a different
-/// collection with an id an earlier one has is left out with a warning naming both, since two albums can't have one id
-/// (#1588: one bad Lightroom record costs that record, not the import). The photos listed under the id go to the first.
-fn first_of_each_collection<'a>(data: &'a CatalogImport, warnings: &mut Vec<String>) -> Vec<&'a Row> {
-    let mut first: HashMap<i64, &Row> = HashMap::new();
-    let mut rows = Vec::new();
-    for collection in &data.collections {
-        let id = number(collection, "id_local");
-        let Some(kept) = first.get(&id) else {
-            first.insert(id, collection);
-            rows.push(collection);
-            continue;
-        };
-        if *kept != collection {
-            let photos = if data.members.iter().any(|m| number(m, "collection") == id) {
-                format!("; the photos listed under that id go to “{}”", text(kept, "name"))
-            } else {
-                String::new()
-            };
-            warnings.push(format!(
-                "collection “{}”: not imported, it has the id of collection “{}”{photos}",
-                text(collection, "name"),
-                text(kept, "name")
-            ));
-        }
-    }
-    rows
-}
-
 fn stage_collections(
     s: &mut crate::Session,
     data: &CatalogImport,
@@ -1312,7 +1283,8 @@ fn stage_collections(
     ops: &mut Vec<Op>,
     warnings: &mut Vec<String>,
 ) -> crate::Result<usize> {
-    let rows = first_of_each_collection(data, warnings);
+    // (`skip_inconsistent_records` has left each collection id once)
+    let rows: Vec<&Row> = data.collections.iter().collect();
     let mut albums = HashMap::new();
     // Two collections never share an album. An index that names one album for two gives the second a new one; the
     // counter saturates, so a damaged one hands out an id that's taken, and that stops the import instead.
