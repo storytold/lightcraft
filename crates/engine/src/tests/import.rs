@@ -2275,6 +2275,122 @@ fn assisted_culling_burst_limits_are_adjustable() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Assisted culling uses the frame number a camera records within one press of the shutter (#5050): frames of one press
+/// are one burst whatever the gap or how they look, a new press still joins a look-alike previous one by default, and
+/// `shutterPresses: "split"` keeps each press its own burst. Photos without frame numbers keep the time-and-look rule.
+#[test]
+fn assisted_culling_follows_the_cameras_shutter_presses() {
+    let dir = temp_dir("cull-presses");
+    // three look-alike shots and an unrelated one
+    let scenes = lightcraft_scenes::demo_library();
+    for (name, scene, (w, h)) in [("p1.png", 0, (480, 320)), ("p2.png", 0, (482, 321)), ("p3.png", 0, (484, 322)), ("p4.png", 7, (480, 320))] {
+        let img = scenes[scene].render(w, h);
+        let data: Vec<[u8; 4]> = img
+            .data
+            .iter()
+            .map(|c| {
+                let e = |v: f32| (lightcraft_color::transfer::linear_to_srgb(v.clamp(0.0, 1.0)) * 255.0).round() as u8;
+                [e(c[0]), e(c[1]), e(c[2]), 255]
+            })
+            .collect();
+        let png = lightcraft_codecs::encode_png(
+            &lightcraft_codecs::EncodeImage::rgba8(&lightcraft_raster::Rgba8 { width: img.width, height: img.height, data }),
+            &Default::default(),
+        )
+        .unwrap();
+        std::fs::write(dir.join(name), png).unwrap();
+    }
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    let ids: Vec<u64> = r["imported"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+    let by_name = |s: &Session, n: &str| s.catalog.photos().find(|p| p.file_name == n).unwrap().id;
+    let [p1, p2, p3, p4] = ["p1.png", "p2.png", "p3.png", "p4.png"].map(|n| by_name(&s, n));
+    // press A: p1 (frame 1), p2 (frame 2) 15 s later, past the 10 s gap; press B 2 s after it: p3 (frame 1), then p4
+    // (frame 2), which looks like nothing before it
+    let continuous = |frame| lightcraft_meta::CaptureSequence { drive: lightcraft_meta::Drive::Continuous, frame };
+    for (id, when, frame) in [(p1, "10:00:00", 1), (p2, "10:00:15", 2), (p3, "10:00:17", 1), (p4, "10:00:18", 2)] {
+        s.commit("t", lightcraft_catalog::Op::SetCaptured { id, captured: Some(format!("2026-05-01T{when}")) }).unwrap();
+        let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+        meta.capture_sequence = Some(continuous(frame));
+        s.commit("t", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    }
+    let group = |s: &Session, id| s.catalog.photo(id).unwrap().analysis.unwrap().group;
+    let same = |s: &Session, a, b| group(s, a).is_some() && group(s, a) == group(s, b);
+    // the time gap and look alone: only p2 and p3 (2 s apart, alike) are a burst
+    let r = s.execute("photo.analyze", &json!({"ids": ids, "shutterPresses": "ignore"})).unwrap();
+    assert!(same(&s, p2, p3) && !same(&s, p1, p2) && !same(&s, p3, p4), "{r}");
+    // by default the presses hold their frames together, and the look-alike presses still join
+    let r = s.execute("photo.analyze", &json!({"ids": ids})).unwrap();
+    assert!(same(&s, p1, p2) && same(&s, p3, p4), "frames of one press are one burst: {r}");
+    assert!(same(&s, p2, p3), "a look-alike new press joins by default: {r}");
+    assert!(r["shutterPresses"]["joined"].as_u64() > Some(0) && r["shutterPresses"]["split"] == 0, "{r}");
+    // split: each press is its own burst
+    let r = s.execute("photo.analyze", &json!({"ids": ids, "shutterPresses": "split"})).unwrap();
+    assert!(same(&s, p1, p2) && same(&s, p3, p4) && !same(&s, p2, p3), "{r}");
+    assert!(r["shutterPresses"]["split"].as_u64() > Some(0), "{r}");
+    // the same photos without frame numbers: the time-and-look rule, whatever is asked
+    for id in [p1, p2, p3, p4] {
+        let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+        meta.capture_sequence = None;
+        s.commit("t", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    }
+    s.execute("photo.analyze", &json!({"ids": ids, "shutterPresses": "split"})).unwrap();
+    assert!(same(&s, p2, p3) && !same(&s, p1, p2) && !same(&s, p3, p4));
+    // a value it doesn't know is refused, with nothing changed
+    let commits = s.commits();
+    for bad in [json!("sometimes"), json!(true), json!(1)] {
+        assert!(s.execute("photo.analyze", &json!({"ids": ids, "shutterPresses": bad})).is_err(), "{bad} must be refused");
+    }
+    assert_eq!(s.commits(), commits);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Opt-in, on real files: `LIGHTCRAFT_SEQUENCE_DIR=<a folder of Sony photos shot in continuous drive>` imports the folder
+/// in place (XMP auto-write off: nothing is written beside the photos), then runs Assisted Culling with each
+/// `shutterPresses` and prints how the bursts change. Skipped without it; no user file is part of the repository.
+#[test]
+fn real_files_shutter_presses() {
+    let Ok(dir) = std::env::var("LIGHTCRAFT_SEQUENCE_DIR") else { return };
+    let mut s = Session::new().with_fs();
+    assert!(!s.xmp.auto_write, "nothing may be written beside the photos");
+    let r = s.execute("library.import", &json!({"paths": [dir]})).unwrap();
+    let ids: Vec<u64> = r["imported"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+    let with_frame = s.catalog.photos().filter(|p| p.meta.capture_sequence.is_some()).count();
+    let with_millis = s.catalog.photos().filter(|p| p.captured.as_deref().is_some_and(|c| c.contains('.'))).count();
+    eprintln!("imported {} photos, {with_frame} with a frame number, {with_millis} with a fraction of a second", ids.len());
+    assert_eq!(with_frame, ids.len());
+    let mut joined_today = None;
+    for mode in ["ignore", "join", "split"] {
+        let r = s.execute("photo.analyze", &json!({"ids": ids, "shutterPresses": mode, "resetBursts": true})).unwrap();
+        let photos = r["photos"].as_array().unwrap();
+        let in_bursts = photos.iter().filter(|p| !p["group"].is_null()).count();
+        let mut sizes: std::collections::HashMap<u64, usize> = Default::default();
+        for p in photos {
+            if let Some(g) = p["group"].as_u64() {
+                *sizes.entry(g).or_default() += 1;
+            }
+        }
+        let largest = sizes.values().max().copied().unwrap_or(0);
+        eprintln!(
+            "{mode}: {} bursts, {in_bursts} of {} photos in a burst, largest {largest}; frame numbers joined {} and split {} neighbours; failed {}",
+            r["groups"],
+            photos.len(),
+            r["shutterPresses"]["joined"],
+            r["shutterPresses"]["split"],
+            r["failed"].as_array().map_or(0, Vec::len)
+        );
+        let failed = r["failed"].as_array().map_or(0, Vec::len);
+        assert_eq!(failed, 0, "every photo is measured: {}", r["failed"][0]);
+        if mode == "ignore" {
+            joined_today = Some(in_bursts);
+        }
+        if mode == "join" {
+            assert_eq!(r["shutterPresses"]["split"], 0, "join never separates what the time-and-look rule groups");
+            assert!(Some(in_bursts) >= joined_today);
+        }
+    }
+}
+
 /// A box blur of radius `r`: the larger `r`, the lower the focus score.
 fn soften(img: &lightcraft_raster::Rgb32f, r: usize) -> lightcraft_raster::Rgb32f {
     let (w, h) = (img.width, img.height);
