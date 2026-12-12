@@ -152,6 +152,8 @@ pub struct Shared {
     pub encoding: AtomicBool,
     /// Where the model runs and how long the last photo took.
     pub backend: Mutex<Backend>,
+    /// The Neural Engine path of the model loaded last (Apple silicon), to say when it is being prepared.
+    pub neural_engine: Mutex<Option<Arc<lightcraft_segment::ane::NeuralEngine>>>,
 }
 
 /// Where the model runs, and how long the last photo took (`segment.model.status` → `backend`,
@@ -526,11 +528,23 @@ fn model<'a>(state: &'a mut State, shared: &Shared, dir: &Path, cpu: bool, faile
         let m = load(dir, best, &placement, lightcraft_gpu::sam3::backbone)?;
         log::info!("SAM 3 loaded in {:?}: the backbone on the {}, the rest on the {}", t.elapsed(), m.backbone_device(), m.heads_device());
         note_loaded(shared, &m, &placement);
+        // the Neural Engine takes the photo's backbone once it is set up and checked (on its own thread: candle serves
+        // the photos meanwhile). It is the Metal placement (candle's best device on macOS) that wants it, and not when
+        // LIGHTCRAFT_SAM3_NEURAL_ENGINE switches it off
+        if placement == Placement::Best && neural_engine_wanted() {
+            m.start_neural_engine(&dir.join("neural-engine"));
+            *shared.neural_engine.lock().unwrap_or_else(PoisonError::into_inner) = Some(m.neural_engine_handle());
+        }
         state.model = Some((dir.to_path_buf(), m));
         state.placement = Some((placement, best_is_cpu));
         shared.loaded.store(true, Ordering::SeqCst);
     }
     state.model.as_mut().map(|(_, m)| m).ok_or_else(|| "the model did not load".into())
+}
+
+/// Whether `LIGHTCRAFT_SAM3_NEURAL_ENGINE=0` (or off, false, no) keeps the Neural Engine out of AI masks.
+fn neural_engine_wanted() -> bool {
+    !std::env::var("LIGHTCRAFT_SAM3_NEURAL_ENGINE").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"))
 }
 
 /// Render the model input.

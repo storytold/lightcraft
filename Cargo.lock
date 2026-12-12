@@ -5805,12 +5805,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "lightcraft-coreml"
+version = "0.22.0"
+dependencies = [
+ "block2 0.6.2",
+ "lightcraft-testkit",
+ "objc2 0.6.5",
+ "objc2-core-ml",
+ "objc2-foundation 0.3.2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "lightcraft-denoise"
 version = "0.22.0"
 dependencies = [
  "faer-core",
+ "lightcraft-coreml",
  "lightcraft-denoise-core",
  "lightcraft-raster",
+ "lightcraft-testkit",
  "miniz_oxide 0.9.1",
  "proptest",
  "rayon",
@@ -5875,6 +5889,7 @@ dependencies = [
  "lightcraft-catalog",
  "lightcraft-codecs",
  "lightcraft-color",
+ "lightcraft-coreml",
  "lightcraft-denoise",
  "lightcraft-denoise-core",
  "lightcraft-develop",
@@ -6134,6 +6149,7 @@ version = "0.22.0"
 dependencies = [
  "candle-core",
  "candle-nn",
+ "lightcraft-coreml",
  "lightcraft-fetch",
  "lightcraft-testkit",
  "log",
@@ -7034,6 +7050,17 @@ dependencies = [
  "objc2-core-audio-types",
  "objc2-core-foundation",
  "objc2-core-video",
+]
+
+[[package]]
+name = "objc2-core-ml"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "201b055e6acfa0f9f15568255d3f03ce2b54bc86d1814442dc69138e36813e18"
+dependencies = [
+ "block2 0.6.2",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]
