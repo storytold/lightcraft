@@ -157,7 +157,7 @@ fn offline_originals_never_block_a_frame() {
     frames_while_asleep(&mut h, &nas, 20, "Missing Photos");
     // the probe runs on the background worker: give it time to start on a loaded machine
     let asked = std::time::Instant::now();
-    while calls.n.load(Ordering::SeqCst) == 0 && asked.elapsed() < std::time::Duration::from_secs(5) {
+    while calls.n.load(Ordering::SeqCst) == 0 && asked.elapsed() < crate::headless::test_wait(std::time::Duration::from_secs(5)) {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert!(calls.n.load(Ordering::SeqCst) > 0, "the probe was asked");
