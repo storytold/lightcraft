@@ -84,6 +84,19 @@ fn failed_gpu_renders_fall_back_with_a_reason() {
     }
     ok("after the limit faults");
 
+    // A view's render (with a stage cache) over the limit is not banded: it falls back to the CPU, which reuses the
+    // view's cached stages instead of redoing the whole CPU preparation on every slider frame.
+    let cache = lightcraft_pipeline::StageCache::default();
+    for limit in [1 << 20, (w * h * 3 * 4 + 1024) as u64] {
+        lightcraft_gpu::inject_fault(Fault::Limit(limit));
+        match lightcraft_gpu::try_render(&src, &info, &s, &req, Some(&cache)) {
+            Err(Fallback::Failed(why)) => assert!(why.contains("limit"), "{why}"),
+            other => panic!("a cached view over the limit falls back to the CPU: {:?}", other.map(|_| ())),
+        }
+        assert!(lightcraft_gpu::available(), "a limit is no device failure");
+    }
+    ok("after the cached-view limit faults");
+
     // a device (validation) error: captured by the render's error scope; the GPU is not used again
     // on this thread — other threads keep it (a simulated failure, not a real one)
     lightcraft_gpu::inject_fault(Fault::Validation);

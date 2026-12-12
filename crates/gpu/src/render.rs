@@ -850,7 +850,10 @@ pub fn render(
     let stride = (count + if chroma { 3 } else { 0 }).max(3);
     if n as u64 > gpu.limit() / 4 / stride as u64 {
         let rows = (gpu.limit() / 4 / stride as u64 / w.max(1) as u64) as usize;
-        if rows == 0 || req.overlay != lightcraft_pipeline::Overlay::None || lightcraft_pipeline::check_output_size(w, h).is_err() {
+        // A view with a stage cache (interactive renders) is not banded: banding redoes the whole CPU preparation
+        // on every frame, where the CPU fallback reuses the view's cached stages. Exports have no stage cache.
+        if stages.is_some() || rows == 0 || req.overlay != lightcraft_pipeline::Overlay::None || lightcraft_pipeline::check_output_size(w, h).is_err()
+        {
             fail(FailKind::Limit, format!("{w}×{h} render exceeds the device's {} MiB storage-buffer limit", gpu.limit() >> 20));
             return None;
         }

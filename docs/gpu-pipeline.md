@@ -300,7 +300,7 @@ cannot vouch for:
 - **Limits.** The device is created with the adapter's limits; every buffer is checked against
   `min(max_storage_buffer_binding_size, max_buffer_size)` when it is created. If RGB f32 or the packed mask
   and chroma planes exceed that limit (24 MP RGB needs 275 MiB on a 128 MiB adapter), ordinary
-  8-bit and float HDR renders prepare the full frame on the CPU. This keeps neighbourhood
+  8-bit and float HDR renders without a view's stage cache (exports) prepare the full frame on the CPU. This keeps neighbourhood
   filters and global values such as dehaze airlight consistent. The GPU finishes one band of
   rows at a time, using local buffer indices and full-frame coordinates for vignette, grain
   and dither. The same input buffers are refilled after each checked readback. Mask and
@@ -308,6 +308,8 @@ cannot vouch for:
   A failed band invalidates the entire result. Different band heights yield identical samples
   for the same preparation. Whole-frame GPU preparation can round differently from CPU
   preparation, so comparisons across that boundary use the CPU/GPU tolerances above.
+  A view's render (with a stage cache) is not banded: it falls back to the CPU render, which
+  reuses the cached stages instead of redoing the whole preparation on every slider frame.
   Host memory still scales with the full frame. Oversized diagnostic overlays, a row that cannot fit, or an oversized auxiliary
   table still trigger CPU fallback. Dispatches stay under 65535 workgroups per dimension
   (`groups1` folds 1-D kernels onto two axes).
