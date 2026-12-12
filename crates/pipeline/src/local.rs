@@ -416,7 +416,25 @@ pub(crate) fn frame_bright_key(
         crate::local_tone::apply_in(&mut img, info, s, frame);
         white_balance(&mut img, info, s);
         let sigma = (0.01 * proxy_w.max(proxy_h) as f64).max(1.0) as f32;
-        let blurred = gaussian(&img.map(log_lum), sigma);
+        let mut levels = img.map(log_lum);
+        // A warp can leave bright blank canvas around a dark photo. Exclude it from both
+        // the percentile and the blur, normalizing edge pixels by the covered weight.
+        if let Some(warp) = &frame.warp {
+            let o2t = frame.out_to_oriented(proxy_w, proxy_h);
+            let coverage = Plane::from_fn(proxy_w, proxy_h, |x, y| f32::from(warp.covers(&o2t, x, y)));
+            if coverage.data.contains(&0.0) {
+                for (v, &weight) in levels.data.iter_mut().zip(&coverage.data) {
+                    *v *= weight;
+                }
+                let mut blurred = gaussian(&levels, sigma);
+                let weights = gaussian(&coverage, sigma);
+                for ((v, weight), covered) in blurred.data.iter_mut().zip(weights.data).zip(coverage.data) {
+                    *v = if covered > 0.0 && weight > 0.0 { *v / weight } else { f32::NAN };
+                }
+                return bright_percentile(&blurred.data, BRIGHT_KEY_TAIL);
+            }
+        }
+        let blurred = gaussian(&levels, sigma);
         bright_percentile(&blurred.data, BRIGHT_KEY_TAIL)
     };
     match src {
@@ -562,11 +580,15 @@ pub(crate) struct FrameProxies {
 
 impl FrameProxies {
     fn lock_proxies(&self) -> MutexGuard<'_, Vec<ProxyEntry>> {
-        self.proxies.lock().unwrap_or_else(PoisonError::into_inner)
+        let mut proxies = self.proxies.lock().unwrap_or_else(PoisonError::into_inner);
+        proxies.retain(|e| e.src.strong_count() > 0);
+        proxies
     }
 
     fn lock_keys(&self) -> MutexGuard<'_, Vec<(KeyInputs, Option<f32>)>> {
-        self.keys.lock().unwrap_or_else(PoisonError::into_inner)
+        let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        keys.retain(|(i, _)| i.live());
+        keys
     }
 
     /// `src` resampled through `frame` to `w` × `h`, from the store or sampled into it.
@@ -581,7 +603,7 @@ impl FrameProxies {
         #[cfg(test)]
         self.samples.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut v = self.lock_proxies();
-        v.retain(|e| e.src.strong_count() > 0 && !hit(e));
+        v.retain(|e| !hit(e));
         v.push(ProxyEntry { src: Arc::downgrade(src), frame: frame.clone(), w, h, img: img.clone() });
         while v.len() > FRAME_PROXIES_KEPT {
             v.remove(0);
@@ -596,7 +618,7 @@ impl FrameProxies {
         }
         let k = measure();
         let mut v = self.lock_keys();
-        v.retain(|(i, _)| i.live() && !i.same(&inputs));
+        v.retain(|(i, _)| !i.same(&inputs));
         v.push((inputs, k));
         while v.len() > BRIGHT_KEYS_KEPT {
             v.remove(0);

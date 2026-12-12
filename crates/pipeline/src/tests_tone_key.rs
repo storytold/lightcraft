@@ -384,3 +384,40 @@ fn cached_plan_measures_the_frame_as_the_uncached_plan() {
     // bright key, airlight and context: three small renders
     assert_eq!(cache.proxies.samples.load(std::sync::atomic::Ordering::Relaxed), 3);
 }
+
+#[test]
+fn blank_canvas_does_not_set_the_bright_key() {
+    let src = Rgb32f::filled(256, 256, [0.01; 3]);
+    let info = raw();
+    let req = RenderRequest::fit(256, 256);
+    let mut s = settings(Process::V19, &[("light.highlights", 100.0)]);
+    let key = |s: &DevelopSettings| crate::plan(&src, &info, s, &req).bright_key.unwrap();
+    let before = key(&s);
+    s.geometry.scale = 70.0;
+    s.geometry.constrain_crop = false;
+    let after = key(&s);
+    assert!((before - after).abs() < 0.001, "blank border changed the key of a uniform photo from {before} to {after}");
+}
+
+#[test]
+fn frame_proxies_release_dead_sources_and_clear_live_ones() {
+    use std::sync::Arc;
+    let cache = crate::StageCache::default();
+    let info = raw();
+    let s = settings(Process::V19, &[("light.highlights", -60.0)]);
+    let req = RenderRequest::fit(128, 128);
+    let measure = |src: &Arc<Rgb32f>| crate::plan_cached(src, &info, &s, &req, &cache).bright_key.unwrap();
+    let a = Arc::new(textured());
+    let b = Arc::new(textured());
+    measure(&a);
+    let one = cache.bytes();
+    assert!(one > 0);
+    measure(&b);
+    assert_eq!(cache.bytes(), 2 * one);
+    drop(a);
+    assert_eq!(cache.bytes(), one);
+    cache.clear();
+    assert_eq!(cache.bytes(), 0);
+    measure(&b);
+    assert_eq!(cache.bytes(), one);
+}
