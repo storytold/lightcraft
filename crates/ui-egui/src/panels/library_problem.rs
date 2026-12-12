@@ -1085,8 +1085,9 @@ fn blocking_window(
     let mut shown = None;
     // The dialog mounts its own modal layer; this area only gives it a parent `Ui`.
     // Above the dialog it covers on the dialog stack, below a prompt.
-    craft::ui::runtime::overlay::stack_place(ctx, crate::dialogs::STACK_LIBRARY, window_id(id), || {
-        crate::dialogs::host_ui(ctx, egui::Id::unique((id, "host")), |ui| {
+    let window = window_id(id);
+    crate::dialogs::host_ui(ctx, egui::Id::unique((id, "host")), |ui| {
+        craft::ui::runtime::overlay::stack_place(ui, crate::dialogs::STACK_LIBRARY, window, window, |ui| {
             let output = Dialog::new(crate::i18n::tr(title).to_owned())
                 .id(window_id(id))
                 .opened(Bind::given(true))
