@@ -36,7 +36,8 @@ background and gets its profile; a photo still as imported gets the correction s
 edited one keeps its settings. When a download replaced the database's files, the raws whose profile came from the
 old database are read again too (they get the new profile, or lose one it no longer gives), and so are raws whose
 file named no lens at import. A raw from a camera with a built-in lens that names no lens is read like one whose lens
-the database knows (issue #3855). Ticking **Enable Lens Corrections** on a photo without a profile looks it up again
+the database knows, and so is one that names only its lens's specification when the profile of that built-in lens fits
+it (issue #3855). Ticking **Enable Lens Corrections** on a photo without a profile looks it up again
 too. A raw whose file was read against a database and gave no profile (a lens the database knows by name may still
 have no profile for that file: a Nikon DSLR names only its lens's range, which needs a profile named exactly by it)
 is remembered with that database's content hash, and isn't read again when a library opens until the database
@@ -81,7 +82,8 @@ A fixed-lens camera's file may name no lens (a Canon PowerShot G7 X CR2, a Sony 
 changed, and lensfun files the lens's profile under the camera's own mount (`canonG7X`), so such a file gets its
 camera's built-in lens. [Lensfun reserves lowercase initial mount names for fixed-lens cameras](https://lensfun.github.io/manual/latest/el_mount.html);
 a body's mount starts with a capital (`Canon EF`), and any lens of the mount could have been on it, so its file gets
-none. Without a lens specification, exactly one profile with the camera's case-sensitive mount is accepted. With one,
+none. Without a lens specification, or with one that has an unknown value (an aperture of 0, which EXIF writes when it
+doesn't know), exactly one profile with the camera's case-sensitive mount is accepted. With one,
 the specification's focal range picks among the mount's profiles (the lens alone, the lens with a converter); a profile
 named by focal length (`18-46mm f/3.5-6.4`) must name the same specification. Missing, uppercase, mismatching or
 ambiguous mounts get no profile. This identifies an available correction, not evidence that the camera JPEG uses it:

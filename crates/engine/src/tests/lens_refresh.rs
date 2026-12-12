@@ -777,6 +777,36 @@ fn an_unnamed_compact_read_in_vain_is_not_read_at_every_start() {
     assert_eq!(ids(&missing(&s.catalog, &other, None, false)), [1, 2], "other data");
 }
 
+/// A compact's raw that records only its lens's specification is catalogued as "8.8-36.8 mm f/1.8-2.8". Its built-in
+/// lens's profile may be named by focal length after the camera: the file's lookup takes it, a search by name doesn't
+/// (the camera's "1" is not in the specification). The library-wide lookup lists the photo all the same, and the Optics
+/// panel names that profile.
+#[test]
+fn a_compact_that_records_only_its_lens_specification_is_looked_up() {
+    let mut db = compacts();
+    let alone = db.lenses.iter_mut().find(|l| l.models.iter().any(|m| m == "Testcam Compact C1 & compatibles")).unwrap();
+    alone.models = vec!["Testcam C1 8.8-36.8 mm f/1.8-2.8".into()];
+    let spec = [8.8, 36.8, 1.8, 2.8];
+    let name = lightcraft_meta::lens_spec_name(spec).unwrap();
+    let mut p = compact(1);
+    p.meta.lens = name.clone();
+    let mut s = Session::new();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let file = lightcraft_meta::Metadata {
+        make: Some("Testcam".into()),
+        model: Some("Testcam Compact C1".into()),
+        lens_spec: Some(spec),
+        focal_length: Some(8.8),
+        f_number: Some(1.8),
+        ..Default::default()
+    };
+    let found = crate::lens_profiles::lookup(&db, &file, 600.0, 400.0, lightcraft_geom::Orientation::Normal);
+    assert!(found.is_some(), "the file's lookup finds it");
+    let listed = crate::cmd::lens_refresh::missing(&s.catalog, &db, None, false);
+    assert_eq!(listed.iter().map(|m| m.id.0).collect::<Vec<_>>(), [1], "so the library-wide lookup reads the file");
+    assert_eq!(crate::lens_profiles::profile_name(&db, "Testcam Compact C1", &name).as_deref(), Some("Testcam C1 8.8-36.8 mm f/1.8-2.8"));
+}
+
 fn with_lens(mut p: Photo, l: Option<EmbeddedLens>, on: bool) -> Photo {
     p.embedded_lens = l.map(Box::new);
     let mut d = (*p.develop).clone();
