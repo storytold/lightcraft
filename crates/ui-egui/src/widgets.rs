@@ -571,7 +571,13 @@ pub fn flyout_row(ui: &mut Ui, id: &str, title: &str, icon: Icon, open: bool) ->
 /// Its output keeps framework activation through tooltip chains; a menu it opens is a framework `Menu`
 /// opened by its response with `Trigger::Click`.
 pub fn text_button(ui: &mut Ui, id: &str, label: &str, active: bool) -> TextButtonOutput {
-    text_button::show(ui, id, label, active)
+    text_button::show(ui, id, label, None, active)
+}
+
+/// A [`text_button`] showing `label` whose accessible name is `name` (already translated), for a row of buttons whose
+/// labels alone would read the same ("Delete" in every row) or are only a glyph ("↑"): the name says what it acts on.
+pub fn text_button_named(ui: &mut Ui, id: &str, label: &str, name: &str, active: bool) -> TextButtonOutput {
+    text_button::show(ui, id, label, Some(name), active)
 }
 
 /// The width of a [`text_button`] whose label is `text_width` wide.

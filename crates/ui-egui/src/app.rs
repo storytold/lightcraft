@@ -344,6 +344,17 @@ impl LightcraftApp {
             params
         };
         let r = self.session.execute(id, &params).map_err(CommandError::from);
+        if r.is_ok() && id == "crop.aspect" && !matches!(params.get("aspect").and_then(Value::as_str), Some("toggle" | "current")) {
+            // a ratio chosen anywhere is no longer the saved one picked by name; the menu names it again after this. A
+            // built-in's key names only that built-in, from the menu or from automation alike, so it is the one picked
+            // and a saved ratio of the same shape does not take its place (Free and Original need no pick)
+            let builtin = params
+                .get("aspect")
+                .and_then(Value::as_str)
+                .filter(|k| !matches!(*k, "free" | "original") && lightcraft_engine::cmd::crop_aspects::BUILTIN_ASPECTS.iter().any(|(_, b)| b == k))
+                .map(|k| crate::state::PickedAspect::Builtin(k.to_owned()));
+            self.set_picked_aspect(builtin);
+        }
         if r.is_ok() && matches!(id, "crop.aspect" | "crop.rotateAspect") {
             self.ui.crop_default_aspect = if id == "crop.aspect" && params.get("aspect").and_then(Value::as_str) == Some("original") {
                 Some(serde_json::json!("original"))
@@ -478,10 +489,35 @@ impl LightcraftApp {
     pub(crate) fn apply_crop_preview(&mut self) {
         if self.crop_tool_preview().is_some()
             && let Some(aspect) = self.ui.crop_default_aspect.clone()
-            && let Err(e) = self.session.execute("crop.aspect", &serde_json::json!({"aspect": aspect, "orientation": "crop"}))
         {
-            self.ui.status = e.to_string();
+            match self.session.execute("crop.aspect", &serde_json::json!({"aspect": aspect, "orientation": "crop"})) {
+                Ok(_) => self.picked_aspect_follows_to_active(),
+                Err(e) => self.ui.status = e.to_string(),
+            }
         }
+    }
+
+    /// The remembered ratio was just applied to the active photo: the ratio picked with it in the menu names that
+    /// photo's crop too, and with none a ratio picked there earlier goes. The photos it was picked on keep it.
+    fn picked_aspect_follows_to_active(&mut self) {
+        if let Some(active) = self.session.active() {
+            match self.ui.crop_aspect_picked_last.clone() {
+                Some(picked) => self.ui.crop_aspect_picked.insert(active, picked),
+                None => self.ui.crop_aspect_picked.remove(&active),
+            };
+        }
+    }
+
+    /// The saved or built-in ratio picked in the menu on the active photo, or none (Custom or a ratio chosen outside the
+    /// menu): it names that photo's crop and goes with the remembered ratio.
+    pub(crate) fn set_picked_aspect(&mut self, picked: Option<crate::state::PickedAspect>) {
+        if let Some(active) = self.session.active() {
+            match &picked {
+                Some(picked) => self.ui.crop_aspect_picked.insert(active, picked.clone()),
+                None => self.ui.crop_aspect_picked.remove(&active),
+            };
+        }
+        self.ui.crop_aspect_picked_last = picked;
     }
 
     /// Called only after a crop gesture begins, inside its undo transaction.
@@ -491,13 +527,17 @@ impl LightcraftApp {
         if self.session.interaction.is_some()
             && self.session.active().and_then(|id| self.session.develop_of(id)).is_some_and(|d| d.crop == lightcraft_develop::Crop::default())
             && aspect != serde_json::json!("free")
-            // the remembered ratio, turned like the new photo's crop (as a named ratio is)
-            && let Err(e) = self.session.execute("crop.aspect", &serde_json::json!({"aspect": aspect, "orientation": "crop"}))
         {
-            // A remembered value the command refuses (a hand-edited settings file) would refuse
-            // every crop drag on an untouched photo: forget it and let this drag go ahead.
-            self.ui.crop_default_aspect = None;
-            self.ui.status = e.to_string();
+            // the remembered ratio, turned like the new photo's crop (as a named ratio is)
+            match self.session.execute("crop.aspect", &serde_json::json!({"aspect": aspect, "orientation": "crop"})) {
+                Ok(_) => self.picked_aspect_follows_to_active(),
+                Err(e) => {
+                    // A remembered value the command refuses (a hand-edited settings file) would refuse
+                    // every crop drag on an untouched photo: forget it and let this drag go ahead.
+                    self.ui.crop_default_aspect = None;
+                    self.ui.status = e.to_string();
+                }
+            }
         }
         Ok(())
     }
@@ -640,6 +680,15 @@ impl LightcraftApp {
         }
     }
 
+    /// As the app quits, before the app settings are written: a change the session made to the app-wide settings it keeps
+    /// (the crop tool's aspect list, background preparation) since the last logic pass is copied to them, or the last
+    /// change would be lost. Before the first pass the session hasn't taken the settings yet, and nothing is copied.
+    pub fn sync_settings_at_exit(&mut self) {
+        if self.prep_synced {
+            self.sync_prep_settings();
+        }
+    }
+
     /// The app-wide background preparation settings live with the app settings (`ui.json`): taken
     /// into the session once, then a change made through `prefs.setBackgroundPrep` is saved with
     /// them. Run at the start of every logic pass, before any command of that pass (also before
@@ -647,9 +696,16 @@ impl LightcraftApp {
     fn sync_prep_settings(&mut self) {
         if !self.prep_synced {
             self.session.prep.app = self.ui.settings.background_prep.sanitized();
+            // the crop tool's aspect list too: app-wide, the same in every library (#1854)
+            self.session.crop_aspects = self.ui.settings.crop_aspects.clone().sanitized();
             self.prep_synced = true;
-        } else if self.session.prep.app != self.ui.settings.background_prep {
-            self.ui.settings.background_prep = self.session.prep.app;
+        } else {
+            if self.session.prep.app != self.ui.settings.background_prep {
+                self.ui.settings.background_prep = self.session.prep.app;
+            }
+            if self.session.crop_aspects != self.ui.settings.crop_aspects {
+                self.ui.settings.crop_aspects.clone_from(&self.session.crop_aspects);
+            }
         }
     }
 

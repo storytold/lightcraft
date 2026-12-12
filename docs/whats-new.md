@@ -9,6 +9,14 @@
 
 ## Unreleased
 
+### Your own crop aspect ratios
+- The Crop panel's aspect menu keeps ratios you save under a name: type the width, height and a name in the Custom
+  rows and press Save. Edit List at the bottom of the menu reorders and deletes them and hides built-in ratios you
+  don't use (Free and Original always show). The list is the same in every library. Picking a saved ratio puts its
+  name on the aspect button. Agents driving the app reach the same list with `crop.aspects`,
+  `crop.customAspect.save`, `crop.customAspect.delete`, `crop.customAspect.move` and `crop.builtinAspect.hide`; a
+  `lightcraft-cli` or MCP session keeps its own list only while it runs (issue #1854).
+
 ### The loupe stays smooth in a big library
 - Opening the loupe and stepping through photos no longer freezes the window for seconds in a library of many photos
   (about 2.4 s at 100,000 photos). The filmstrip and the photos prepared ahead used to copy and search the whole

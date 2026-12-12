@@ -1,7 +1,9 @@
 use super::{LightcraftApp, PhotoId, Tokens, divider, header, json, padded, slider, text_button};
+use crate::widgets::text_button_named;
 
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Props as _, Show as _};
+use lightcraft_engine::cmd::crop_aspects::{BUILTIN_ASPECTS as ASPECT_PRESETS, CustomAspect};
 
 /// Publish only the actual SDK response, never a speculative layout pass's target or edit.
 fn crop_checkbox(ui: &mut egui::Ui, id: &str, label: &str, value: &mut bool) -> bool {
@@ -19,24 +21,45 @@ fn crop_checkbox(ui: &mut egui::Ui, id: &str, label: &str, value: &mut bool) -> 
     shown.value().is_some() && *value != before
 }
 
-/// The aspect presets of the Crop panel: (menu label, `crop.aspect` value).
-const ASPECT_PRESETS: [(&str, &str); 10] = [
-    ("Free", "free"),
-    ("Original", "original"),
-    ("1 × 1", "1x1"),
-    ("4 × 5 / 8 × 10", "4x5"),
-    ("8.5 × 11", "8.5x11"),
-    ("5 × 7", "5x7"),
-    ("2 × 3 / 4 × 6", "2x3"),
-    ("4 × 3", "4x3"),
-    ("16 × 9", "16x9"),
-    ("16 × 10", "16x10"),
-];
+/// Whether the saved ratio `a` is the lock `(w, h)` (width × 100, height × 100, as `crop.aspect` stores it) once
+/// rounded to hundredths, in either orientation.
+fn rounds_to(a: &CustomAspect, (w, h): (u32, u32)) -> bool {
+    let hundredths = |v: f64| (v * 100.0).round();
+    let (x, y) = (hundredths(a.aspect[0]), hundredths(a.aspect[1]));
+    (x, y) == (f64::from(w), f64::from(h)) || (x, y) == (f64::from(h), f64::from(w))
+}
+
+/// The aspect ratio picked last in the menu ([`crate::state::UiState::crop_aspect_picked`]) while the crop is locked to
+/// its shape (in either orientation), and a saved one while it is still saved: the name the menu shows, before any
+/// other of that shape. A saved ratio shows its name; a built-in shows its own label, not the name of a saved ratio of
+/// the same shape nor Original for the photo's own shape. Only on a photo it was picked on (or cropped to it as the
+/// remembered ratio), or on an untouched photo, which shows the remembered ratio picked with it.
+fn picked_label(app: &LightcraftApp) -> Option<String> {
+    use crate::state::PickedAspect;
+    let active = app.session.active()?;
+    let untouched = app.session.develop_of(active).is_some_and(|d| d.crop == lightcraft_develop::Crop::default());
+    let picked = if untouched { app.ui.crop_aspect_picked_last.as_ref() } else { app.ui.crop_aspect_picked.get(&active) }?;
+    let lock = app.crop_tool_aspect()?;
+    match picked {
+        PickedAspect::Saved(name) => {
+            let a = app.session.crop_aspects.custom.iter().find(|a| a.name == *name)?;
+            rounds_to(a, lock).then(|| a.name.clone())
+        }
+        PickedAspect::Builtin(key) => {
+            // Free and Original are what aspect_label says for them already
+            let (label, _) = ASPECT_PRESETS.iter().find(|(_, k)| k == key)?;
+            let (x, y) = key.split_once('x')?;
+            let builtin = CustomAspect { name: String::new(), aspect: [x.parse().ok()?, y.parse().ok()?] };
+            rounds_to(&builtin, lock).then(|| (*label).to_owned())
+        }
+    }
+}
 
 /// What the aspect button says for the stored lock (`aspect` = width × 100, height × 100):
-/// a preset's name when the ratio matches one in either orientation, "Original" for the photo's own
-/// shape, otherwise the ratio as `1.37 : 1`.
-pub(super) fn aspect_label(aspect: Option<(u32, u32)>, original: Option<f64>) -> String {
+/// "Original" for the photo's own shape, else the name of a ratio the user saved, else a built-in
+/// ratio's name, when the ratio matches one in either orientation; otherwise the ratio as
+/// `1.37 : 1`.
+pub(crate) fn aspect_label(aspect: Option<(u32, u32)>, original: Option<f64>, custom: &[CustomAspect]) -> String {
     let Some((w, h)) = aspect else { return "Free".into() };
     if w == 0 || h == 0 {
         return "Free".into();
@@ -45,6 +68,12 @@ pub(super) fn aspect_label(aspect: Option<(u32, u32)>, original: Option<f64>) ->
     let is = |q: f64| q.is_finite() && q > 0.0 && ((r - q).abs() / q < 0.004 || (1.0 / r - q).abs() / q < 0.004);
     if original.is_some_and(is) {
         return "Original".into();
+    }
+    // the lock is the rounded pair (`crop.aspect` stores hundredths): a saved ratio that rounds to it, in either
+    // orientation, before one that is only close
+    let exact = custom.iter().find(|a| rounds_to(a, (w, h)));
+    if let Some(a) = exact.or_else(|| custom.iter().find(|a| is(a.aspect[0] / a.aspect[1]))) {
+        return a.name.clone();
     }
     for (label, key) in ASPECT_PRESETS {
         if let Some((x, y)) = key.split_once('x')
@@ -63,8 +92,8 @@ fn aspect_real(ui: &egui::Ui) -> bool {
 
 /// The custom fields keep their public locators; the SDK owners are stable for this photo.
 /// Return/Enter submits the pair; Tab/blur only edits the local menu draft.
-fn aspect_field(ui: &mut egui::Ui, owner: PhotoId, widget: &str, label: &str, value: &mut String) -> bool {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(46.0, 24.0), egui::Sense::hover());
+fn aspect_field(ui: &mut egui::Ui, owner: PhotoId, widget: &str, label: &str, value: &mut String, width: f32) -> bool {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 24.0), egui::Sense::hover());
     let out = craft::ui::text::TextField::new(crate::i18n::tr(label).to_owned(), Bind::bound(value))
         .id_salt(("crop-custom-field", owner.0, widget))
         .limit(None)
@@ -79,17 +108,22 @@ fn aspect_field(ui: &mut egui::Ui, owner: PhotoId, widget: &str, label: &str, va
     aspect_real(ui) && ui.is_enabled() && out.submitted
 }
 
+/// The width × height draft of the Custom row, kept per photo while the menu is drawn.
+fn custom_key(owner: PhotoId) -> egui::Id {
+    egui::Id::unique(("crop-custom-aspect", owner.0))
+}
+
 /// "Custom" row of the aspect menu: two number fields and an Apply button (`crop.aspect` `[w, h]`).
 /// The app-specific parser and limits are deliberately unchanged; typing never edits a photo.
 fn custom_aspect(ui: &mut egui::Ui, owner: PhotoId) -> Option<serde_json::Value> {
-    let key = egui::Id::unique(("crop-custom-aspect", owner.0));
+    let key = custom_key(owner);
     let (mut w, mut h): (String, String) = ui.data(|d| d.get_temp(key)).unwrap_or_else(|| ("3".into(), "2".into()));
     let mut apply = false;
     ui.horizontal(|ui| {
         ui.label(crate::i18n::tr("Custom"));
-        apply |= aspect_field(ui, owner, "field:cropCustomW", "Width", &mut w);
+        apply |= aspect_field(ui, owner, "field:cropCustomW", "Width", &mut w, 46.0);
         ui.label("×");
-        apply |= aspect_field(ui, owner, "field:cropCustomH", "Height", &mut h);
+        apply |= aspect_field(ui, owner, "field:cropCustomH", "Height", &mut h, 46.0);
         let go = craft::ui::buttons::Button::new(crate::i18n::tr("Apply")).id_salt(("crop-custom-apply", owner.0)).show(ui);
         if aspect_real(ui) {
             crate::widgets::register_response("button:cropCustomApply", go.response.rect, &go.response);
@@ -112,8 +146,180 @@ fn custom_aspect(ui: &mut egui::Ui, owner: PhotoId) -> Option<serde_json::Value>
     None
 }
 
+/// The name row under Custom: a name and Save, which keeps the Custom row's ratio in the menu under that name
+/// (`crop.customAspect.save`) and applies it. Says whether it did both, and only then is the saved ratio the one
+/// picked (the button shows its name, not another saved ratio of the same shape). A Save that can't be done says
+/// why and leaves the menu open. `can` is false when this menu may not edit the photo (a measuring pass, disabled,
+/// or the photo is no longer the active one). Save takes any ratio the engine accepts
+/// ([`lightcraft_engine::cmd::crop_aspects::valid_ratio`]), pixel sizes like 1080 × 1350 included, while Apply
+/// ([`custom_aspect`]) still ignores a side over 1000.
+fn custom_save(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, can: bool) -> bool {
+    let key = egui::Id::unique(("crop-custom-aspect-name", owner.0));
+    let mut name: String = ui.data(|d| d.get_temp(key)).unwrap_or_default();
+    let mut save = false;
+    ui.horizontal(|ui| {
+        ui.label(crate::i18n::tr("Name"));
+        save |= aspect_field(ui, owner, "field:cropCustomName", "Name", &mut name, 118.0);
+        save |= text_button(ui, "cropCustomSave", "Save", false).clicked() && aspect_real(ui);
+    });
+    if !can {
+        return false;
+    }
+    let mut done = false;
+    if save && !name.trim().is_empty() {
+        let (w, h): (String, String) = ui.data(|d| d.get_temp(custom_key(owner))).unwrap_or_else(|| ("3".into(), "2".into()));
+        let num = |t: &str| t.trim().replace(',', ".").parse::<f64>().ok();
+        match (num(&w), num(&h)) {
+            (Some(x), Some(y)) if lightcraft_engine::cmd::crop_aspects::valid_ratio(x, y) => {
+                let trimmed = name.trim().to_owned();
+                let saved = app
+                    .run("crop.customAspect.save", json!({"name": trimmed, "aspect": [x, y]}))
+                    .and_then(|_| app.run("crop.aspect", json!({"aspect": [x, y]})));
+                match saved {
+                    Ok(_) => {
+                        // the ratio just saved is the one picked, not an earlier saved ratio of the same shape
+                        app.set_picked_aspect(Some(crate::state::PickedAspect::Saved(trimmed)));
+                        name.clear();
+                        done = true;
+                    }
+                    Err(e) => app.toast_error(ui.ctx(), e),
+                }
+            }
+            _ => app.toast_error(ui.ctx(), crate::i18n::tr("The aspect needs two positive numbers with a ratio between 1:20 and 20:1")),
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(key, name));
+    done
+}
+
+/// The aspect menu's Edit List mode: which built-in ratios the menu shows (Free and Original always), and the saved
+/// ones to reorder and delete. The menu stays open for it.
+/// Returns whether Done takes the focus (the last saved ratio was deleted).
+fn edit_list(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, can: bool) -> bool {
+    // room for a name beside its ↑ ↓ Delete buttons
+    ui.set_min_width(260.0);
+    for (label, key) in ASPECT_PRESETS {
+        if matches!(key, "free" | "original") {
+            // always in the menu: shown ticked, and not to be unticked
+            ui.add_enabled_ui(false, |ui| {
+                Checkbox::new(Bind::bound(&mut true)).id_salt(("crop-aspect-always", owner.0, key)).label(crate::i18n::tr(label).to_owned()).show(ui);
+            });
+            continue;
+        }
+        let mut shown = !app.session.crop_aspects.is_hidden(key);
+        if crop_checkbox(ui, &format!("check:cropAspectShow:{key}"), label, &mut shown)
+            && can
+            && let Err(e) = app.run("crop.builtinAspect.hide", json!({"aspect": key, "hidden": !shown}))
+        {
+            app.toast_error(ui.ctx(), e);
+        }
+    }
+    let custom = app.session.crop_aspects.custom.clone();
+    if !custom.is_empty() {
+        ui.separator();
+    }
+    let last = custom.len().saturating_sub(1);
+    // the button a move or delete sends the focus to (set the frame it ran, used once the list is drawn again): a
+    // ratio's buttons are found by its row, so without this the focus would stay on the row and act on another ratio
+    let focus_key = egui::Id::unique(("crop-aspect-edit-focus", owner.0));
+    // (a measuring pass only looks: it leaves the target for the pass that draws)
+    let want = if aspect_real(ui) { ui.data_mut(|d| d.get_temp::<EditFocus>(focus_key).inspect(|_| d.remove::<EditFocus>(focus_key))) } else { None };
+    let mut next = None;
+    for (i, a) in custom.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.label(&a.name);
+            let run = |app: &mut LightcraftApp, ui: &egui::Ui, command: &str, params: serde_json::Value| {
+                if !can {
+                    return false;
+                }
+                let r = app.run(command, params);
+                if let Err(e) = &r {
+                    app.toast_error(ui.ctx(), e.clone());
+                }
+                r.is_ok()
+            };
+            // at the row's right end, but added left to right so Tab reaches them in the order they are read
+            let buttons: Vec<&str> = [(i > 0).then_some("↑"), (i < last).then_some("↓"), Some("Delete")].into_iter().flatten().collect();
+            let gap = ui.spacing().item_spacing.x;
+            let width: f32 = buttons.iter().map(|b| crate::widgets::text_button_size(ui, b) + gap).sum::<f32>() - gap;
+            let room = ui.available_width() - width;
+            if room.is_finite() && room > 0.0 {
+                ui.add_space(room);
+            }
+            // the button of this row that takes the focus: the one asked for, or the row's other move button when it
+            // has none (moved to the top or the bottom), else its Delete
+            let focus = match &want {
+                Some(EditFocus::Row(name, kind)) if *name == a.name => Some(match kind {
+                    EditButton::Up if i == 0 && i < last => EditButton::Down,
+                    EditButton::Down if i == last && i > 0 => EditButton::Up,
+                    EditButton::Up if i == 0 => EditButton::Delete,
+                    EditButton::Down if i == last => EditButton::Delete,
+                    kind => *kind,
+                }),
+                _ => None,
+            };
+            // every row has the same buttons: each is named with the ratio it acts on ("Delete Client A", "Move Client A
+            // up"), Delete's visible label first, as one phrase a translation can order its own way
+            let name = &a.name;
+            if i > 0 {
+                let up = crate::i18n::tr_format!("Move {name} up", name = name);
+                let b = text_button_named(ui, &format!("cropAspectUp-{i}"), "↑", &up, false);
+                if focus == Some(EditButton::Up) {
+                    b.response.request_focus();
+                }
+                if b.clicked() && run(app, ui, "crop.customAspect.move", json!({"name": a.name, "to": i - 1})) {
+                    next = Some(EditFocus::Row(a.name.clone(), EditButton::Up));
+                }
+            }
+            if i < last {
+                let down = crate::i18n::tr_format!("Move {name} down", name = name);
+                let b = text_button_named(ui, &format!("cropAspectDown-{i}"), "↓", &down, false);
+                if focus == Some(EditButton::Down) {
+                    b.response.request_focus();
+                }
+                if b.clicked() && run(app, ui, "crop.customAspect.move", json!({"name": a.name, "to": i + 1})) {
+                    next = Some(EditFocus::Row(a.name.clone(), EditButton::Down));
+                }
+            }
+            let delete = crate::i18n::tr_format!("Delete {name}", name = name);
+            let b = text_button_named(ui, &format!("cropAspectDelete-{i}"), "Delete", &delete, false);
+            if focus == Some(EditButton::Delete) {
+                b.response.request_focus();
+            }
+            if b.clicked() && run(app, ui, "crop.customAspect.delete", json!({"name": a.name})) {
+                // the next ratio's Delete takes its place, else the one before it, else Done
+                next = Some(match custom.get(i + 1).or_else(|| i.checked_sub(1).and_then(|p| custom.get(p))) {
+                    Some(other) => EditFocus::Row(other.name.clone(), EditButton::Delete),
+                    None => EditFocus::Done,
+                });
+            }
+        });
+    }
+    if let Some(next) = next {
+        ui.data_mut(|d| d.insert_temp(focus_key, next));
+    }
+    matches!(want, Some(EditFocus::Done))
+}
+
+/// Which of a saved ratio's Edit List buttons takes the focus after a move or a delete.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditButton {
+    Up,
+    Down,
+    Delete,
+}
+
+/// Where the focus goes after an Edit List move or delete: a button of the named ratio's row, or Done once the list is
+/// empty.
+#[derive(Clone, PartialEq, Eq)]
+enum EditFocus {
+    Row(String, EditButton),
+    Done,
+}
+
 /// The actual preset/custom popup used by the Crop panel. All commands retain their active
 /// photo semantics; a menu belonging to an old/absent active photo cannot retarget another one.
+/// It lists the built-in ratios the user didn't hide, then the saved ones by name, the Custom rows, and Edit List.
 fn aspect_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, original: Option<f64>) {
     use craft::ui::buttons::Button;
     use craft::ui::contract::ShowContainer as _;
@@ -122,11 +328,15 @@ fn aspect_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, ori
     use craft::ui::menu::{Menu, MenuItem};
     use craft::ui::popover::Popover;
 
-    let current = aspect_label(app.crop_tool_aspect(), original);
+    let current = picked_label(app).unwrap_or_else(|| aspect_label(app.crop_tool_aspect(), original, &app.session.crop_aspects.custom));
+    // a saved ratio's name is the user's own words: not looked up for a translation
+    let own_words = app.session.crop_aspects.custom.iter().any(|a| a.name == current);
     let enabled = app.session.active() == Some(owner);
     let mut picked = None;
+    // what picking it makes the picked ratio: `Some(None)` for Custom, `Some(Some(_))` for a built-in or a saved one
+    let mut picked_name: Option<Option<crate::state::PickedAspect>> = None;
     let face = Button::new(crate::i18n::tr("Aspect Ratio"))
-        .painted(crate::i18n::tr(&current).to_owned())
+        .painted(if own_words { current.clone() } else { crate::i18n::tr(&current).to_owned() })
         .trailing_icon(DisclosureGlyph::dropdown())
         .id_salt(("crop-aspect", owner.0))
         .enabled(enabled)
@@ -137,6 +347,7 @@ fn aspect_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, ori
     crate::widgets::register_response("dropdown:cropAspect", face.response.rect, &face.response);
     let pass = ui.ctx().cumulative_pass_nr();
     let slot = face.response.id.with("menu-open");
+    let editing_key = egui::Id::unique(("crop-aspect-edit", owner.0));
     let mut open = ui
         .data(|d| d.get_temp::<(u64, bool)>(slot))
         .filter(|(last, _)| *last == pass || last.checked_add(1) == Some(pass))
@@ -145,7 +356,12 @@ fn aspect_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, ori
         && ui.is_enabled();
     if enabled && ui.is_enabled() && face.clicked() {
         open = !open;
+        if open {
+            // the menu opens as a list to pick from, not in the middle of an edit
+            ui.data_mut(|d| d.insert_temp(editing_key, false));
+        }
     }
+    let editing = ui.data(|d| d.get_temp::<bool>(editing_key)).unwrap_or(false);
     // This popup includes a validating form, not just menu actions. Menu's default
     // on-activate dismissal would close it even when Apply rejects invalid text.
     // Keep preset roving in an inline Menu; only a successful app-level pick closes
@@ -164,26 +380,74 @@ fn aspect_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, ori
             if !body_interactive {
                 ui.disable();
             }
-            Menu::inline(crate::i18n::tr("Aspect Ratio")).id_salt(("crop-aspect-presets", owner.0)).values().show(ui, |ui, _| {
-                for (label, value) in ASPECT_PRESETS {
-                    let item = MenuItem::new(crate::i18n::tr(label).replace('&', "&&"))
-                        .id_salt(("crop-aspect-preset", owner.0, value))
-                        .entry_checked(current == label)
-                        .keep_open(true)
-                        .show(ui);
-                    if aspect_real(ui) {
-                        crate::widgets::register_response(format!("button:cropAspect-{value}"), item.response.rect, &item.response);
-                        if ui.is_enabled() && item.ran {
-                            picked = Some(json!({"aspect": value}));
+            // Save, Edit List and its rows act in the menu itself: only where a pick could
+            let can = aspect_real(ui) && ui.is_enabled() && enabled && app.session.active() == Some(owner);
+            let custom = app.session.crop_aspects.custom.clone();
+            let mut focus_done = false;
+            // many saved ratios scroll rather than run off the window; Custom and Edit List stay below them
+            let max = (ui.ctx().content_rect().bottom() - ui.max_rect().top() - 160.0).max(120.0);
+            egui::ScrollArea::vertical().max_height(max).auto_shrink([true, true]).show(ui, |ui| {
+                if editing {
+                    focus_done = edit_list(app, ui, owner, can);
+                    return;
+                }
+                Menu::inline(crate::i18n::tr("Aspect Ratio")).id_salt(("crop-aspect-presets", owner.0)).values().show(ui, |ui, _| {
+                    for (label, value) in ASPECT_PRESETS {
+                        if app.session.crop_aspects.is_hidden(value) {
+                            continue;
+                        }
+                        let item = MenuItem::new(crate::i18n::tr(label).replace('&', "&&"))
+                            .id_salt(("crop-aspect-preset", owner.0, value))
+                            .entry_checked(!own_words && current == label)
+                            .keep_open(true)
+                            .show(ui);
+                        if aspect_real(ui) {
+                            crate::widgets::register_response(format!("button:cropAspect-{value}"), item.response.rect, &item.response);
+                            if ui.is_enabled() && item.ran {
+                                picked = Some(json!({"aspect": value}));
+                                // the built-in goes with it: a saved ratio of the same shape is not the one picked
+                                picked_name = Some(Some(crate::state::PickedAspect::Builtin(value.to_string())));
+                            }
                         }
                     }
-                }
+                    if !custom.is_empty() {
+                        ui.separator();
+                    }
+                    for (i, a) in custom.iter().enumerate() {
+                        let item = MenuItem::new(a.name.replace('&', "&&"))
+                            .id_salt(("crop-aspect-saved", owner.0, i))
+                            .entry_checked(own_words && current == a.name)
+                            .keep_open(true)
+                            .show(ui);
+                        if aspect_real(ui) {
+                            crate::widgets::register_response(format!("button:cropAspectSaved-{i}"), item.response.rect, &item.response);
+                            if ui.is_enabled() && item.ran {
+                                picked = Some(json!({"aspect": a.aspect}));
+                                // the name goes with it: another saved ratio of the same shape is not this one
+                                picked_name = Some(Some(crate::state::PickedAspect::Saved(a.name.clone())));
+                            }
+                        }
+                    }
+                });
             });
             ui.separator();
-            if let Some(custom) = custom_aspect(ui, owner) {
-                picked = Some(custom);
+            let mut saved = false;
+            if !editing {
+                if let Some(custom) = custom_aspect(ui, owner) {
+                    picked = Some(custom);
+                    picked_name = Some(None);
+                }
+                saved = custom_save(app, ui, owner, can);
+                ui.separator();
             }
-            if picked.is_some() {
+            let edit = text_button(ui, "cropAspectEdit", if editing { "Done" } else { "Edit List" }, editing);
+            if focus_done {
+                edit.response.request_focus();
+            }
+            if edit.clicked() && can {
+                ui.data_mut(|d| d.insert_temp(editing_key, !editing));
+            }
+            if picked.is_some() || saved {
                 cx.request_close();
             }
         });
@@ -192,8 +456,10 @@ fn aspect_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, ori
         && enabled
         && app.session.active() == Some(owner)
         && let Some(payload) = picked
+        && app.run("crop.aspect", payload).is_ok()
+        && let Some(name) = picked_name
     {
-        let _ = app.run("crop.aspect", payload);
+        app.set_picked_aspect(name);
     }
 }
 

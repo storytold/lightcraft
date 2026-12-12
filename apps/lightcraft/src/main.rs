@@ -233,6 +233,19 @@ fn adopt_window_device(rs: &eframe::egui_wgpu::RenderState, ctx: &egui::Context)
     WindowTextures { device: rs.device.clone(), queue: rs.queue.clone(), renderer: rs.renderer.clone() }
 }
 
+impl App {
+    /// The app settings (`ui.json`) as the app quits: with what the session changed since the last logic pass, and the
+    /// window's last size.
+    fn save_settings_at_exit(&mut self) {
+        self.0.sync_settings_at_exit();
+        // (a size the window was just given is remembered too)
+        self.0.ui.window = self.1.window_at_exit(self.0.ui.window);
+        if let Err(e) = self.1.save(&self.0) {
+            log::error!("{e}");
+        }
+    }
+}
+
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         // The transparency-capable DirectComposition window is a presentation workaround;
@@ -276,11 +289,7 @@ impl eframe::App for App {
         if let Some(window) = &self.2 {
             self.0.drain_ui_completions(&window.ctx);
         }
-        // (a size the window was just given is remembered too)
-        self.0.ui.window = self.1.window_at_exit(self.0.ui.window);
-        if let Err(e) = self.1.save(&self.0) {
-            log::error!("{e}");
-        }
+        self.save_settings_at_exit();
         if let Err(e) = self.0.session.close_library() {
             log::error!("saving the library failed: {e}");
         }

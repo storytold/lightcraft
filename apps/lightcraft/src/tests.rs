@@ -367,6 +367,30 @@ fn asking_at_launch_opens_nothing_and_still_saves_the_settings() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Review of #3762: a change to the crop tool's aspect list made after the last logic pass is still in the ui.json
+/// written as the app quits.
+#[test]
+fn the_aspect_list_changed_just_before_quitting_is_saved() {
+    let d = dir("exit-aspects");
+    let path = d.join("ui.json");
+    let mut h = lightcraft_ui_egui::headless::Headless::new(LightcraftApp::new(Session::new(), Services::default()), [800.0, 600.0], 1.0);
+    h.step();
+    h.app.run("crop.customAspect.save", serde_json::json!({"name": "Story", "aspect": [9, 16]})).unwrap();
+    let app = std::mem::replace(&mut h.app, LightcraftApp::new(Session::new(), Services::default()));
+    let mut app = App(
+        app,
+        PrefsWriter { path: Some(path.clone()), ..Default::default() },
+        None,
+        NightlyExit::none(),
+        #[cfg(target_os = "macos")]
+        None,
+    );
+    app.save_settings_at_exit();
+    let saved: UiState = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved.settings.crop_aspects.custom.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Story"]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Issue #3239: the library remembered in Settings whose folder is missing at launch (a disk or
 /// network share not connected) is reported in the library problem window. Nothing is created
 /// there (not the folder, not its parents) and no demo photos are added.
