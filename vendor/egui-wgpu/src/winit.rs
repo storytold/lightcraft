@@ -25,6 +25,7 @@ impl WgpuConfiguration {
     // the ordinary and the Wayland configuration paths.
     fn configure_if_live<T>(
         &self,
+        #[cfg(not(target_arch = "wasm32"))] device: &wgpu::Device,
         configure: impl FnOnce() -> Result<T, crate::WgpuError>,
     ) -> Result<T, crate::WgpuError> {
         let Some(lost) = &self.device_lost else {
@@ -34,6 +35,23 @@ impl WgpuConfiguration {
             return Err(crate::WgpuError::DeviceLost);
         }
         let output = configure()?;
+        // A destroyed device rejects configure before wgpu drains its queue and delivers
+        // the loss callback. A successful native configure already waited for that queue.
+        // Bound any extra wait by the surface retry interval. wgpu 30 can panic on loss.
+        #[cfg(not(target_arch = "wasm32"))]
+        if !lost.load(std::sync::atomic::Ordering::Acquire) {
+            let poll = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                device.poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(hdr::REFRESH_INTERVAL),
+                })
+            }));
+            match poll {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => return Err(crate::WgpuError::PollSurfaceDevice(err)),
+                Err(_) => lost.store(true, std::sync::atomic::Ordering::Release),
+            }
+        }
         if lost.load(std::sync::atomic::Ordering::Acquire) {
             return Err(crate::WgpuError::DeviceLost);
         }
@@ -392,8 +410,11 @@ impl Painter {
         if state.recreate_after.is_some() {
             return Ok(());
         }
-        let result = config
-            .configure_if_live(|| Self::configure_output(viewport, state, render, &config.surface));
+        let result = config.configure_if_live(
+            #[cfg(not(target_arch = "wasm32"))]
+            &render.device,
+            || Self::configure_output(viewport, state, render, &config.surface),
+        );
         let next = result.as_ref().ok().copied().flatten();
         if state.output != next {
             // Windows measurements and Wayland surface feedback survive swapchain changes.
@@ -1332,15 +1353,17 @@ mod tests {
         };
         config.watch_device(&device);
         let format = wgpu::TextureFormat::Rgba16Float;
-        assert_eq!(config.configure_if_live(|| Ok(format)).unwrap(), format);
-        let result = config.configure_if_live(|| {
+        assert_eq!(
+            config.configure_if_live(&device, || Ok(format)).unwrap(),
+            format
+        );
+        let result = config.configure_if_live(&device, || {
             device.destroy();
-            device.poll(wgpu::PollType::Poll).unwrap();
             Ok(format)
         });
         assert!(matches!(result, Err(crate::WgpuError::DeviceLost)));
         assert!(matches!(
-            config.configure_if_live::<()>(|| panic!("configured a lost device")),
+            config.configure_if_live::<()>(&device, || panic!("configured a lost device")),
             Err(crate::WgpuError::DeviceLost)
         ));
     }

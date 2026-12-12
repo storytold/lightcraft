@@ -73,6 +73,10 @@ pub enum WgpuError {
     #[error("The window's GPU device was lost during surface configuration.")]
     DeviceLost,
 
+    #[cfg(all(feature = "winit", not(target_arch = "wasm32")))]
+    #[error("Could not confirm the window device after surface configuration: {0}")]
+    PollSurfaceDevice(wgpu::PollError),
+
     /// The device rejected renderer resources before the app was created.
     #[cfg(feature = "winit")]
     #[error("The egui renderer couldn't be created: {0}")]
