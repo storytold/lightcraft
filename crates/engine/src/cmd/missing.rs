@@ -256,7 +256,8 @@ mod tests {
             size: bytes.len() as u64,
             hash: Some(lightcraft_preview::hash_bytes(bytes).to_string()),
         };
-        let plan = plan_find_missing(&FindSnapshot { revision: 0, photos: vec![old, new] }, dir.0.join("moved").to_str().unwrap()).unwrap();
+        let plan =
+            plan_find_missing(&FindSnapshot { library: 0, revision: 0, photos: vec![old, new] }, dir.0.join("moved").to_str().unwrap()).unwrap();
         let found: Vec<(PhotoId, bool)> = plan.found.iter().map(|f| (f.id, f.verified)).collect();
         assert_eq!(found, vec![(PhotoId(2), true)], "{plan:?}");
         assert_eq!(plan.missing, 1, "the old photo stays missing: {plan:?}");
@@ -276,6 +277,7 @@ pub struct FindCandidate {
 /// The photos and catalog revision at the start of one search. Even photos
 /// that are present then can become missing before the plan is applied.
 pub struct FindSnapshot {
+    library: u64,
     revision: u64,
     photos: Vec<FindCandidate>,
 }
@@ -290,14 +292,15 @@ impl FindSnapshot {
 /// Every in-scope photo, for [`plan_find_missing`]: the missing ones are looked for, and no
 /// photo's file is used for another. No file-system calls, so the app takes this snapshot on the
 /// UI thread and plans on a worker without holding the session.
-pub fn find_candidates(cat: &Catalog) -> FindSnapshot {
-    let photos = cat
+pub fn find_candidates(s: &Session) -> FindSnapshot {
+    let photos = s
+        .catalog
         .photos()
         .filter_map(|p| {
             p.library_file().map(|f| FindCandidate { id: p.id, path: f.to_string(), size: p.file_size, hash: stored_hash(p).map(str::to_string) })
         })
         .collect();
-    FindSnapshot { revision: cat.revision, photos }
+    FindSnapshot { library: s.library_generation(), revision: s.catalog.revision, photos }
 }
 
 /// How a missing photo's file was recognised.
@@ -328,6 +331,8 @@ pub struct FoundFile {
     /// The file's content hash was read and is the one the library recorded. Without it (same name and size
     /// only) the file is not known to be the same, and relinking it drops the photo's remembered lens miss.
     pub verified: bool,
+    // Only a pending worker match needs the value it actually checked.
+    verified_hash: Option<String>,
 }
 
 /// A missing photo with several look-alike files (same name and size, no hash to tell them
@@ -345,6 +350,7 @@ pub struct FindPlan {
     /// Only worker plans carry a revision. Command results and explicit
     /// relink lists from older callers have none.
     pub snapshot_revision: Option<u64>,
+    snapshot_library: Option<u64>,
     pub found: Vec<FoundFile>,
     /// In-scope photos that stay missing (the ambiguous ones included).
     pub missing: usize,
@@ -353,14 +359,29 @@ pub struct FindPlan {
 
 impl FindPlan {
     /// `{found: [{id, from, to, by, verified}], missing, ambiguous: [{id, from, candidates}]}` — the
-    /// command's result. A pending plan also sends `snapshotRevision` to the commit.
+    /// command's result. Snapshot fields and verified hashes travel only
+    /// from a worker to the commit, never in a public command result.
     pub fn to_json(&self) -> Value {
-        let found: Vec<Value> =
-            self.found.iter().map(|f| json!({"id": f.id.0, "from": f.from, "to": f.to, "by": f.by.as_str(), "verified": f.verified})).collect();
+        let found: Vec<Value> = self
+            .found
+            .iter()
+            .map(|f| {
+                let mut hit = json!({"id": f.id.0, "from": f.from, "to": f.to, "by": f.by.as_str(), "verified": f.verified});
+                if self.snapshot_revision.is_some()
+                    && let Some(hash) = &f.verified_hash
+                {
+                    hit["verifiedHash"] = json!(hash);
+                }
+                hit
+            })
+            .collect();
         let ambiguous: Vec<Value> = self.ambiguous.iter().map(|a| json!({"id": a.id.0, "from": a.from, "candidates": a.candidates})).collect();
         let mut result = json!({"found": found, "missing": self.missing, "ambiguous": ambiguous});
         if let Some(revision) = self.snapshot_revision {
             result["snapshotRevision"] = json!(revision);
+            if let Some(library) = self.snapshot_library {
+                result["snapshotLibrary"] = json!(library);
+            }
         }
         result
     }
@@ -379,6 +400,7 @@ impl FindPlan {
                     by,
                     // (not said: not known to be the same file)
                     verified: f.get("verified").and_then(Value::as_bool).unwrap_or(false),
+                    verified_hash: str_param(f, "verifiedHash").map(str::to_owned),
                 })
             })
             .collect();
@@ -390,7 +412,13 @@ impl FindPlan {
             })
             .collect();
         let missing = v.get("missing").and_then(Value::as_u64).map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
-        FindPlan { snapshot_revision: v.get("snapshotRevision").and_then(Value::as_u64), found, missing, ambiguous }
+        FindPlan {
+            snapshot_library: v.get("snapshotLibrary").and_then(Value::as_u64),
+            snapshot_revision: v.get("snapshotRevision").and_then(Value::as_u64),
+            found,
+            missing,
+            ambiguous,
+        }
     }
 }
 
@@ -430,9 +458,10 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
         return Ok(FindPlan::default());
     }
     let candidates = &snapshot.photos;
+    let mut plan = FindPlan { snapshot_library: Some(snapshot.library), snapshot_revision: Some(snapshot.revision), ..FindPlan::default() };
     let lost: Vec<&FindCandidate> = candidates.iter().filter(|c| !Path::new(&c.path).exists()).collect();
     if lost.is_empty() {
-        return Ok(FindPlan::default());
+        return Ok(plan);
     }
     let in_use: HashSet<&str> = candidates.iter().map(|c| c.path.as_str()).collect();
     // file name (lower case) → candidate paths; size → paths (filled lazily)
@@ -486,7 +515,6 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
         }
         *slot = hit;
     }
-    let mut plan = FindPlan { snapshot_revision: Some(snapshot.revision), ..FindPlan::default() };
     for (c, confirmed) in lost.iter().zip(confirmed) {
         // (1 and 2 read the file's content and found the library's)
         let verified = confirmed.is_some();
@@ -510,7 +538,14 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
         }
         let Some((path, by)) = hit else { continue };
         used.insert(path.clone());
-        plan.found.push(FoundFile { id: c.id, from: c.path.clone(), to: path, by, verified });
+        plan.found.push(FoundFile {
+            id: c.id,
+            from: c.path.clone(),
+            to: path,
+            by,
+            verified,
+            verified_hash: if verified { c.hash.clone() } else { None },
+        });
     }
     plan.missing = lost.len() - plan.found.len();
     Ok(plan)
@@ -523,6 +558,9 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
 /// used (that photo stays missing). `missing` is the plan's count, corrected for what changed
 /// among the photos the plan names.
 fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
+    if plan.snapshot_library.is_some_and(|library| library != s.library_generation()) {
+        return Err(bad("library.findMissing", "another library was opened before the search ended"));
+    }
     let still_at = |cat: &Catalog, id: PhotoId, from: &str| cat.photo(id).and_then(|p| p.library_file()) == Some(from);
     // A fallback depends on *every* missing photo having had first pick by
     // content. Undo can restore another photo's missing path without changing
@@ -530,7 +568,9 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
     // fallback for a new search. Never re-read files on the session thread.
     let stale = plan.snapshot_revision.is_some_and(|revision| {
         revision != s.catalog.revision
-            && s.catalog.aspects_since(revision).is_none_or(|changes| changes.any_of(Aspects::FILE.with(Aspects::PRESENCE)))
+            // Only photo changes matter. Album edits and browsing a Local
+            // folder invalidate catalog-wide tallies but leave these claims intact.
+            && s.catalog.photos_changed_since(revision, Aspects::FILE.with(Aspects::PRESENCE)).is_none_or(|ids| !ids.is_empty())
     });
     let mut in_use: HashSet<String> = candidates(&s.catalog).into_iter().collect();
     let mut found = Vec::new();
@@ -539,7 +579,11 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
         if !still_at(&s.catalog, f.id, &f.from) {
             continue;
         }
-        if (stale && !f.verified) || in_use.contains(&f.to) {
+        // Reload or Undo may have changed even the recorded hash at the
+        // same path. The worker verified that previous value only.
+        let still_verified =
+            || f.verified && f.verified_hash.as_deref().is_some_and(|hash| s.catalog.photo(f.id).and_then(|photo| stored_hash(photo)) == Some(hash));
+        if (stale && !still_verified()) || in_use.contains(&f.to) {
             missing = missing.saturating_add(1);
             continue;
         }
@@ -560,7 +604,7 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
             s.media.forget(f.id);
         }
     }
-    Ok(FindPlan { snapshot_revision: None, found, missing, ambiguous }.to_json())
+    Ok(FindPlan { found, missing, ambiguous, ..FindPlan::default() }.to_json())
 }
 
 /// Search `folder` (recursively) for each missing photo's file ([`plan_find_missing`]) and
@@ -569,10 +613,18 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
 fn find_missing(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.findMissing";
     if p.get("found").is_some_and(Value::is_array) {
-        return commit_find(s, FindPlan::from_json(p));
+        // An explicit list without a stamp is supported. A damaged worker
+        // stamp must never silently downgrade to such a list.
+        let plan = FindPlan::from_json(p);
+        if (p.get("snapshotRevision").is_some() && plan.snapshot_revision.is_none())
+            || (p.get("snapshotLibrary").is_some() && (plan.snapshot_library.is_none() || plan.snapshot_revision.is_none()))
+        {
+            return Err(bad(C, "invalid search snapshot"));
+        }
+        return commit_find(s, plan);
     }
     let folder = str_param(p, "folder").ok_or_else(|| bad(C, "missing `folder`"))?;
-    let plan = plan_find_missing(&find_candidates(&s.catalog), folder).map_err(|e| bad(C, e))?;
+    let plan = plan_find_missing(&find_candidates(s), folder).map_err(|e| bad(C, e))?;
     commit_find(s, plan)
 }
 

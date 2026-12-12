@@ -1036,7 +1036,7 @@ fn find_missing_planned_on_a_worker_matches_the_command() {
     use crate::cmd::missing::{find_candidates, plan_find_missing};
     let (dir, mut s) = renamed_and_ambiguous_scene("missing-worker");
     let folder = dir.join("moved").to_string_lossy().to_string();
-    let candidates = find_candidates(&s.catalog);
+    let candidates = find_candidates(&s);
     let f = folder.clone();
     let plan = std::thread::spawn(move || plan_find_missing(&candidates, &f)).join().unwrap().unwrap();
     assert_eq!((plan.found.len(), plan.missing, plan.ambiguous.len()), (2, 1, 1), "{plan:?}");
@@ -1077,7 +1077,7 @@ fn find_missing_undo_restores_a_content_claim_before_a_name_only_relink() {
     let a = add("a.png", Some(lightcraft_preview::hash_bytes(bytes).to_string()));
     let b = add("b.png", None);
     s.execute("photo.relink", &json!({"id": a.0, "path": present})).unwrap();
-    let search = |s: &Session| plan_find_missing(&find_candidates(&s.catalog), &folder.to_string_lossy()).unwrap();
+    let search = |s: &Session| plan_find_missing(&find_candidates(s), &folder.to_string_lossy()).unwrap();
     let plan = search(&s);
     assert_eq!(plan.found.len(), 1);
     assert_eq!(plan.found[0].id, b);
@@ -1093,6 +1093,20 @@ fn find_missing_undo_restores_a_content_claim_before_a_name_only_relink() {
     assert_eq!(retry.found[0].id, a);
     assert!(retry.found[0].verified);
     assert_eq!(retry.missing, 1);
+    // Skipping an unsafe plan must also leave Redo available.
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(a).unwrap().library_file(), present.to_str());
+    assert_eq!(s.execute("library.findMissing", &retry.to_json()).unwrap()["found"], json!([]));
+    // A redo that restores membership can revive a content claim too.
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.commit("Delete", Op::SetDeleted { id: a, deleted: true }).unwrap();
+    s.commit("Restore", Op::SetDeleted { id: a, deleted: false }).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let pending = search(&s);
+    assert_eq!(pending.found[0].id, b);
+    s.execute("edit.redo", &json!({})).unwrap();
+    let result = s.execute("library.findMissing", &pending.to_json()).unwrap();
+    assert_eq!(result["found"], json!([]));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1107,7 +1121,7 @@ fn find_missing_rechecks_only_unverified_matches_after_file_changes() {
     let moved = dir.join("moved");
     std::fs::rename(moved.join("Trip-001.png"), moved.join("a.png")).unwrap();
     std::fs::remove_file(moved.join("real/c.png")).unwrap();
-    let search = |s: &Session| plan_find_missing(&find_candidates(&s.catalog), &moved.to_string_lossy()).unwrap();
+    let search = |s: &Session| plan_find_missing(&find_candidates(s), &moved.to_string_lossy()).unwrap();
     let plan = search(&s);
     let a = plan.found.iter().find(|f| f.from.ends_with("a.png")).unwrap();
     let b = plan.found.iter().find(|f| f.from.ends_with("b.png")).unwrap();
@@ -1131,13 +1145,95 @@ fn find_missing_rechecks_only_unverified_matches_after_file_changes() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Album, stack and Local browsing operations can invalidate catalog-wide
+/// tallies without changing any of the files in the search.
+#[test]
+fn find_missing_folder_browsing_keeps_a_name_match() {
+    use crate::cmd::missing::{find_candidates, plan_find_missing};
+    use lightcraft_catalog::Op;
+
+    let (dir, mut s) = renamed_and_ambiguous_scene("missing-browse");
+    let moved = dir.join("moved");
+    std::fs::remove_file(moved.join("real/c.png")).unwrap();
+    let mut snapshot = find_candidates(&s);
+    snapshot.retain(|c| c.path.ends_with("c.png"));
+    let plan = plan_find_missing(&snapshot, &moved.to_string_lossy()).unwrap();
+    assert_eq!(plan.found.len(), 1);
+    assert!(!plan.found[0].verified);
+    s.catalog.apply(Op::SetBrowsed { folder: "elsewhere".into(), at: Some(CLOCK.into()) }).unwrap();
+    let result = s.execute("library.findMissing", &plan.to_json()).unwrap();
+    assert_eq!(result["found"].as_array().unwrap().len(), 1, "{result}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A plan checked the previous content. Undoing a content change can
+/// restore different bytes at the same catalog path during the search.
+#[test]
+fn find_missing_verified_hit_must_still_match_the_recorded_content() {
+    use crate::cmd::missing::{find_candidates, plan_find_missing};
+    use lightcraft_catalog::Op;
+
+    let (dir, mut s) = renamed_and_ambiguous_scene("missing-reload");
+    let plan = plan_find_missing(&find_candidates(&s), &dir.join("moved").to_string_lossy()).unwrap();
+    let a = plan.found.iter().find(|f| f.from.ends_with("a.png")).unwrap();
+    assert!(a.verified);
+    let photo = s.catalog.photo(a.id).unwrap();
+    let op = Op::SetContent {
+        id: a.id,
+        width: photo.width,
+        height: photo.height,
+        file_size: photo.file_size,
+        content_hash: Some(lightcraft_preview::hash_bytes(b"different file").to_string()),
+        preview_only: None,
+        preview_checked: String::new(),
+    };
+    s.commit("Reload", op).unwrap();
+    let result = s.execute("library.findMissing", &plan.to_json()).unwrap();
+    assert_eq!(result["found"].as_array().unwrap().len(), 1, "{result}");
+    assert_eq!(result["missing"], 2);
+    assert_eq!(s.catalog.photo(a.id).unwrap().library_file(), Some(a.from.as_str()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn find_missing_worker_cannot_commit_to_another_library_with_matching_ids() {
+    use crate::cmd::missing::{find_candidates, plan_find_missing};
+
+    let (dir, s) = renamed_and_ambiguous_scene("missing-switch");
+    let plan = plan_find_missing(&find_candidates(&s), &dir.join("moved").to_string_lossy()).unwrap();
+    let mut other = Session::new();
+    other.catalog = s.catalog.clone();
+    assert!(other.execute("library.findMissing", &plan.to_json()).is_err());
+    assert_eq!(other.catalog.revision, s.catalog.revision);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn find_missing_keeps_legacy_lists_and_rejects_damaged_worker_stamps() {
+    use crate::cmd::missing::{FindPlan, find_candidates, plan_find_missing};
+
+    let (dir, mut s) = renamed_and_ambiguous_scene("missing-json");
+    let plan = plan_find_missing(&find_candidates(&s), &dir.join("moved").to_string_lossy()).unwrap();
+    let mut pending = plan.to_json();
+    assert_eq!(FindPlan::from_json(&pending), plan);
+    pending["snapshotRevision"] = json!("invalid");
+    assert!(s.execute("library.findMissing", &pending).is_err());
+
+    // The explicit relink command predates worker stamps and verification.
+    let hit = &plan.found[0];
+    let legacy = json!({"found":[{"id":hit.id.0,"from":hit.from,"to":hit.to,"by":"name"}]});
+    let result = s.execute("library.findMissing", &legacy).unwrap();
+    assert_eq!(result, json!({"found":[{"id":hit.id.0,"from":hit.from,"to":hit.to,"by":"name","verified":false}],"missing":0,"ambiguous":[]}));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Issue #104: a plan made on a worker is re-checked when it is applied: a photo relinked
 /// meanwhile is left alone, and a file that is now another photo's original isn't used.
 #[test]
 fn find_missing_plan_is_rechecked_when_applied() {
     use crate::cmd::missing::{find_candidates, plan_find_missing};
     let (dir, mut s) = renamed_and_ambiguous_scene("missing-recheck");
-    let plan = plan_find_missing(&find_candidates(&s.catalog), &dir.join("moved").to_string_lossy()).unwrap();
+    let plan = plan_find_missing(&find_candidates(&s), &dir.join("moved").to_string_lossy()).unwrap();
     let to = |name: &str| plan.found.iter().find(|f| f.from.ends_with(name)).unwrap().clone();
     let (a, b) = (to("a.png"), to("b.png"));
     // meanwhile: a is relinked by hand (elsewhere), and the ambiguous c is pointed at b's file
