@@ -1511,6 +1511,72 @@ fn check_hdr(name: &str, src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSettin
     assert_eq!(cpu.histogram.total, gpu.histogram.total, "{name}");
 }
 
+/// Uneven band heights must leave photo-wide statistics, detail planes,
+/// vignette, grain and dither registered, including the final partial band.
+#[test]
+fn storage_bands_match_the_cpu_and_each_other() {
+    use lightcraft_gpu::{Fault, inject_fault, try_render};
+    use lightcraft_pipeline::{DeepSamples, OutputDepth};
+    if !gpu() {
+        return;
+    }
+    let src = scene(1, 1601, 1067);
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let mut req = RenderRequest::fit(1601, 1067);
+    let mut s = DevelopSettings::default();
+    typical(&mut s);
+    s.vignette.amount = -55.0;
+    s.grain.amount = 25.0;
+    // Exercise both packed bindings with an uneven last band. Lens correction,
+    // NR, local and global detail and dehaze all read across the cuts.
+    s.optics.distortion = 15.0;
+    s.optics.ca_red = 15.0;
+    s.masks = vec![Mask {
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Linear { start: Point::new(0.5, 0.0), end: Point::new(0.5, 1.0) },
+        }],
+        adjust: lightcraft_develop::LocalAdjustments { moire: 40., exposure: -0.6, sharpness: 20., ..Default::default() },
+        ..Default::default()
+    }];
+    // The crystal grain tables alone need about 12 MiB. A binding too
+    // small for auxiliary data still falls back without disabling the GPU.
+    inject_fault(Fault::Limit(4 << 20));
+    match try_render(&src, &raw, &s, &req, None) {
+        Err(lightcraft_gpu::Fallback::Failed(why)) => assert!(why.contains("exceeds"), "{why}"),
+        _ => panic!("expected a buffer limit failure"),
+    }
+    assert!(lightcraft_gpu::available());
+    let small = Fault::Limit(14 << 20);
+    let large = Fault::Limit(17 << 20);
+    inject_fault(small);
+    check("banded SDR", &src, &raw, &s, &req);
+    for depth in [OutputDepth::U8, OutputDepth::F32Hdr] {
+        req.depth = depth;
+        if depth == OutputDepth::F32Hdr {
+            s.hdr.enabled = true;
+            s.hdr.max_ev = 3.0;
+            s.light.exposure = 1.5;
+            inject_fault(small);
+            check_hdr("banded HDR", &src, &raw, &s, &req, true);
+        }
+        let run = |limit| {
+            inject_fault(limit);
+            try_render(&src, &raw, &s, &req, None).expect("banded GPU render")
+        };
+        let (a, b) = (run(small), run(large));
+        assert!(a.image.data == b.image.data);
+        assert_eq!(a.histogram, lightcraft_raster::Histogram::of_srgb8(&a.image));
+        assert_eq!(a.histogram, b.histogram);
+        if depth == OutputDepth::F32Hdr {
+            let (DeepSamples::F32(x), DeepSamples::F32(y)) = (a.deep.unwrap().samples, b.deep.unwrap().samples) else { panic!("float samples") };
+            assert!(x == y);
+        }
+    }
+}
+
 /// The float HDR render matches the CPU's on every process, through every stage with an HDR rule:
 /// tone map and highlight desaturation to the peak, V4's operators, vignette, gamut map, curves
 /// above SDR white, grain and LUT profiles.

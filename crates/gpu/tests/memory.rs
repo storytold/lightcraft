@@ -42,4 +42,13 @@ fn stages_are_counted_and_the_pool_is_bounded_and_trimmed() {
     let m = lightcraft_gpu::memory();
     assert_eq!(m.pooled, 0);
     assert!(m.allocated < before, "trimming frees the pooled buffers: {} → {}", before, m.allocated);
+
+    // A long export under a small binding limit should reuse the same band
+    // buffers. A generous pool makes fresh allocations visible after readback.
+    let src = Arc::new(lightcraft_scenes::demo_library()[0].render(1537, 1025));
+    lightcraft_gpu::inject_fault(lightcraft_gpu::Fault::Limit(1 << 20));
+    lightcraft_gpu::try_render(&src, &info, &s, &RenderRequest::fit(1537, 1025), None).expect("banded render");
+    let used = lightcraft_gpu::memory();
+    eprintln!("banded memory {used:?}");
+    assert!(used.pooled <= 8 << 20, "band buffers accumulated: {used:?}");
 }
