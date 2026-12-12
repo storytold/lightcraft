@@ -5,6 +5,34 @@ use super::source::{PreviewLoader, RENDER_CACHE_VERSION, SourceLevel, SourceRef,
 use super::{Arc, DevelopSettings, Hash128, Hasher128, MediaKind, Op, Photo, PhotoId, RenderRequest, Rendered, Rgb32f, Source, SourceInfo};
 
 impl crate::Session {
+    /// A legacy Smart Preview can use the catalog's as-shot WB for its pixels. The original's
+    /// decoder supplies its own WB, so leave the keys of online RAW sources and renders alone.
+    fn smart_wb_key(&self, p: &Photo) -> u64 {
+        let (Some(dir), Source::File { path }) = (&self.media.smart_dir, &p.source) else { return 0 };
+        if !p.develops_raw() || p.relative_wb() || !self.media.availability.is_offline(path) {
+            return 0;
+        }
+        let sharded = crate::smart::sharded_file_path(dir, p);
+        let legacy = dir.join(crate::smart::file_name(p));
+        if self.media.availability.exists(&sharded.to_string_lossy()) != Some(true)
+            && self.media.availability.exists(&legacy.to_string_lossy()) != Some(true)
+        {
+            // Keep the original's cached render available when there is no Smart Preview.
+            return 0;
+        }
+        let (temp, tint) = p.as_shot_wb.unwrap_or((5500.0, 0.0));
+        let mut key = Hasher128::new();
+        key.str("smart-preview-wb").u64(temp.to_bits()).u64(tint.to_bits());
+        if p.fitted_look() {
+            key.str("legacy-relative-white-balance");
+        }
+        key.finish().0 as u64 | 1
+    }
+
+    fn with_smart_wb(ck: Hash128, smart_wb: u64) -> Hash128 {
+        if smart_wb == 0 { ck } else { Hasher128::new().u64(ck.0 as u64).u64((ck.0 >> 64) as u64).str("smart-preview-wb").u64(smart_wb).finish() }
+    }
+
     /// Build a render job for `id` fitting `max_w × max_h`. `before` renders the unedited look.
     pub fn render_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, before: bool, apply_crop: bool) -> Option<RenderJob> {
         self.build_job(id, max_w, max_h, before, apply_crop, None)
@@ -82,6 +110,7 @@ impl crate::Session {
         let salt = denoise_salt ^ ai_defringe.as_ref().map_or(0, |a| a.key().rotate_left(11));
         let profile_salt = self.media.camera_profile_salt(&settings.profile.id);
         let lens = super::quick::lens_key(&p);
+        let smart_wb = self.smart_wb_key(&p);
         let key = settings_hash
             ^ ((max_w as u64) << 40)
             ^ ((max_h as u64) << 20)
@@ -93,7 +122,8 @@ impl crate::Session {
             ^ self.denoise.texture_epoch(denoise_salt)
             ^ profile_salt.rotate_left(29)
             ^ lens.rotate_left(37)
-            ^ decoder.rotate_left(43);
+            ^ decoder.rotate_left(43)
+            ^ smart_wb.rotate_left(47);
         let thumb_key = |b: usize| {
             let mut k = Hasher128::new();
             k.str(&content_key).u64(settings_hash).u64(b as u64).u64(RENDER_CACHE_VERSION);
@@ -113,7 +143,7 @@ impl crate::Session {
             if decoder != 0 {
                 k.str("decoder").u64(decoder);
             }
-            k.finish()
+            Self::with_smart_wb(k.finish(), smart_wb)
         };
         let cache = thumb_bucket.map(|b| (self.media.rendered.clone(), thumb_key(b)));
         // an online-only original is never read for a thumbnail: that would download it, and a grid scrolled through
@@ -178,6 +208,7 @@ impl crate::Session {
             ^ profile_salt.rotate_left(29)
             ^ lens.rotate_left(37)
             ^ decoder.rotate_left(43)
+            ^ self.smart_wb_key(&p).rotate_left(47)
             ^ job.ai_defringe.as_ref().map_or(0, |a| a.key().rotate_left(11));
         Some(job)
     }
@@ -237,6 +268,7 @@ impl crate::Session {
             Self::variant_key(&p, &settings, edge, self.media.camera_profile_salt(&settings.profile.id)),
             ai_defringe.as_ref(),
         );
+        ck = Self::with_smart_wb(ck, self.smart_wb_key(&p));
         if denoise_salt != 0 {
             ck = Hasher128::new().u64(ck.0 as u64).u64((ck.0 >> 64) as u64).str("denoise").u64(denoise_salt).finish();
         }
@@ -303,6 +335,7 @@ impl crate::Session {
             Self::variant_key(&p, &settings, edge, self.media.camera_profile_salt(&settings.profile.id)),
             ai_defringe.as_ref(),
         );
+        let ck = Self::with_smart_wb(ck, self.smart_wb_key(&p));
         // (a raw's embedded preview has no correction: a corrected tile is rendered)
         let preview_cut = if ai_defringe.is_some() { None } else { self.face_preview_cut(&p, rect, edge, needed as usize) };
         Some(RenderJob {
@@ -384,7 +417,7 @@ impl crate::Session {
         if decoder != 0 {
             k.str("decoder").u64(decoder);
         }
-        k.finish()
+        Self::with_smart_wb(k.finish(), self.smart_wb_key(p))
     }
 
     /// The loupe's render job: like [`Self::render_job`], and a full-quality result is kept as the
@@ -512,7 +545,7 @@ impl crate::Session {
             .u64(id.0)
             .u64(profile_salt)
             .finish();
-        let key = h.0 as u64 ^ super::quick::decoder_key(&p).rotate_left(43);
+        let key = h.0 as u64 ^ super::quick::decoder_key(&p).rotate_left(43) ^ self.smart_wb_key(&p).rotate_left(47);
         let embedded = self.embedded_of(&p).map(|(path, l)| (path, l, max_edge.clamp(1, SourceLevel::Preview.max_edge())));
         let embedded_cache = embedded.as_ref().map(|(_, _, edge)| {
             let cache = self.media.rendered.clone();

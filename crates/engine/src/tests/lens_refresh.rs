@@ -265,6 +265,14 @@ fn a_preview_only_result_is_not_remembered_as_a_lookup() {
     assert_eq!(s.catalog.photo(PhotoId(3)).unwrap().lens_checked, "1:new", "a real lookup that found nothing is remembered");
 }
 
+fn reload_file_ops(s: &mut Session, id: PhotoId, info: &crate::media::ProbeInfo, ops: &mut Vec<Op>, changed: &mut Vec<PhotoId>) {
+    let mut items = crate::cmd::reload::plan(s, &json!({"ids": [id.0]})).unwrap();
+    crate::cmd::reload::include_same_file_copies(s, items.iter_mut());
+    let item = items.first_mut().unwrap();
+    let representative = item.current_representative(s).unwrap();
+    assert!(item.read_ops(s, representative, info, ops, changed));
+}
+
 /// Reload from Disk (and the preview-only recheck) clears the stamp only when what a lookup reads of the file changed.
 #[test]
 fn reload_clears_the_lens_miss_stamp_only_when_the_file_changed() {
@@ -287,11 +295,11 @@ fn reload_clears_the_lens_miss_stamp_only_when_the_file_changed() {
         ..Default::default()
     };
     let (mut ops, mut changed) = (Vec::new(), Vec::new());
-    crate::cmd::convert::reload_ops(&s.catalog, PhotoId(1), &same, &mut ops, &mut changed);
+    reload_file_ops(&mut s, PhotoId(1), &same, &mut ops, &mut changed);
     assert!(ops.is_empty() && changed.is_empty(), "unchanged: nothing to bring up to date");
     let different = crate::media::ProbeInfo { content_hash: Some("the editor saved it again".into()), ..same };
     let (mut ops, mut changed) = (Vec::new(), Vec::new());
-    crate::cmd::convert::reload_ops(&s.catalog, PhotoId(1), &different, &mut ops, &mut changed);
+    reload_file_ops(&mut s, PhotoId(1), &different, &mut ops, &mut changed);
     assert_eq!(changed, [PhotoId(1), PhotoId(2)], "the photo and its virtual copies");
     for op in ops {
         s.catalog.apply(op).unwrap();
@@ -320,7 +328,7 @@ fn reload_clears_the_lens_miss_stamp_when_lookup_metadata_arrives_without_a_cont
     info.meta.camera = "Testcam TC-1".into();
     info.meta.lens = "50mm F1.8".into();
     let (mut ops, mut changed) = (Vec::new(), Vec::new());
-    crate::cmd::convert::reload_ops(&s.catalog, PhotoId(1), &info, &mut ops, &mut changed);
+    reload_file_ops(&mut s, PhotoId(1), &info, &mut ops, &mut changed);
     assert_eq!(changed, [PhotoId(1)]);
     for op in ops {
         s.catalog.apply(op).unwrap();
@@ -355,7 +363,7 @@ fn a_reload_that_brings_lens_data_clears_a_virtual_copys_stamp_too() {
         ..Default::default()
     };
     let (mut ops, mut changed) = (Vec::new(), Vec::new());
-    crate::cmd::convert::reload_ops(&s.catalog, PhotoId(1), &info, &mut ops, &mut changed);
+    reload_file_ops(&mut s, PhotoId(1), &info, &mut ops, &mut changed);
     for op in ops {
         s.catalog.apply(op).unwrap();
     }
@@ -393,7 +401,7 @@ fn a_copy_reload_that_changes_lookup_inputs_clears_a_second_copys_stamp_too() {
         ..Default::default()
     };
     let (mut ops, mut changed) = (Vec::new(), Vec::new());
-    crate::cmd::convert::reload_ops(&s.catalog, PhotoId(2), &info, &mut ops, &mut changed);
+    reload_file_ops(&mut s, PhotoId(2), &info, &mut ops, &mut changed);
     for op in ops {
         s.catalog.apply(op).unwrap();
     }
@@ -473,7 +481,7 @@ fn a_metadata_only_reload_clears_a_virtual_copys_lens_miss_stamp_too() {
     info.meta.camera = "Testcam TC-1".into();
     info.meta.lens = "50mm F1.8".into();
     let (mut ops, mut changed) = (Vec::new(), Vec::new());
-    crate::cmd::convert::reload_ops(&s.catalog, PhotoId(1), &info, &mut ops, &mut changed);
+    reload_file_ops(&mut s, PhotoId(1), &info, &mut ops, &mut changed);
     assert_eq!(changed, [PhotoId(1)], "the copy only lost its stamp: it is not reloaded");
     for op in ops {
         s.catalog.apply(op).unwrap();
@@ -506,7 +514,7 @@ fn an_app_version_only_recheck_keeps_the_lens_miss_stamp() {
         s.catalog.apply(Op::SetLensChecked { id, checked: "1:old".into() }).unwrap();
     }
     let ph = s.catalog.photo(PhotoId(1)).unwrap().clone();
-    let listed = crate::cmd::recheck::stale(&s.catalog, false);
+    let listed = crate::cmd::recheck::stale(&mut s, false);
     assert_eq!(listed.len(), 1, "another version checked the ORF: it is read again");
     let same = crate::media::ProbeInfo {
         width: ph.width,
@@ -558,7 +566,7 @@ fn a_copy_with_its_own_file_keeps_its_stamp_apart_from_the_originals() {
         ..Default::default()
     };
     let (mut ops, mut changed) = (Vec::new(), Vec::new());
-    crate::cmd::convert::reload_ops(&s.catalog, PhotoId(2), &changed_file, &mut ops, &mut changed);
+    reload_file_ops(&mut s, PhotoId(2), &changed_file, &mut ops, &mut changed);
     for op in ops {
         s.catalog.apply(op).unwrap();
     }
@@ -850,6 +858,7 @@ fn a_sweep_result_read_before_a_reload_changed_the_lookup_inputs_stamps_nothing(
     let mut s = Session::new();
     let mut copy = raw(2, "50mm F1.8", false);
     copy.copy_of = Some(PhotoId(1));
+    copy.source = raw(1, "", false).source;
     for p in [raw(1, "50mm F1.8", false), copy] {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     }
@@ -866,7 +875,7 @@ fn a_sweep_result_read_before_a_reload_changed_the_lookup_inputs_stamps_nothing(
         ..Default::default()
     };
     let (mut ops, mut changed) = (Vec::new(), Vec::new());
-    crate::cmd::convert::reload_ops(&s.catalog, PhotoId(2), &info, &mut ops, &mut changed);
+    reload_file_ops(&mut s, PhotoId(2), &info, &mut ops, &mut changed);
     for op in ops {
         s.catalog.apply(op).unwrap();
     }
