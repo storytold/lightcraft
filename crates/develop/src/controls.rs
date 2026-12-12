@@ -26,8 +26,10 @@ pub enum Section {
     Geometry,
     Profile,
     Calibration,
+    ChannelMixer,
     PointColor,
     RedEye,
+    LensBlur,
 }
 
 impl Section {
@@ -47,8 +49,10 @@ impl Section {
             Section::Geometry => "Geometry",
             Section::Profile => "Profile",
             Section::Calibration => "Calibration",
+            Section::ChannelMixer => "Channel Mixer",
             Section::PointColor => "Point Color",
             Section::RedEye => "Red Eye",
+            Section::LensBlur => "Lens Blur",
         }
     }
 }
@@ -271,6 +275,7 @@ controls! {
     "optics.vignettingMidpoint" => optics.vignetting_midpoint, "Midpoint", Optics, 0, 100, 50, 1, 0, Plain;
     "optics.profileDistortion" => optics.profile_distortion, "Profile Distortion", Optics, 0, 200, 100, 1, 0, Plain;
     "optics.profileVignetting" => optics.profile_vignetting, "Profile Vignetting", Optics, 0, 200, 100, 1, 0, Plain;
+    "optics.aiDefringe" => optics.ai_defringe, "Amount", Optics, 0, 100, 0, 1, 0, Plain;
     "optics.defringePurple" => optics.defringe_purple_amount, "Purple Amount", Optics, 0, 20, 0, 1, 0, Gradient { from: "#7a7a7a", to: "#a040d0" };
     "optics.defringePurpleHueLo" => optics.defringe_purple_hue_lo, "Purple Hue Low", Optics, 0, 90, 30, 1, 0, Gradient { from: "#6040e0", to: "#d040b0" };
     "optics.defringePurpleHueHi" => optics.defringe_purple_hue_hi, "Purple Hue High", Optics, 10, 100, 70, 1, 0, Gradient { from: "#6040e0", to: "#d040b0" };
@@ -286,6 +291,9 @@ controls! {
     "geometry.scale" => geometry.scale, "Scale", Geometry, 50, 150, 100, 1, 0, Plain;
     "geometry.offsetX" => geometry.offset_x, "Offset X", Geometry, -100, 100, 0, 0.1, 1, Centered;
     "geometry.offsetY" => geometry.offset_y, "Offset Y", Geometry, -100, 100, 0, 0.1, 1, Centered;
+    "lensBlur.amount" => lens_blur.amount, "Blur Amount", LensBlur, 0, 100, 0, 1, 0, Plain;
+    "lensBlur.boost" => lens_blur.boost, "Boost", LensBlur, 0, 100, 0, 1, 0, Plain;
+    "lensBlur.transition" => lens_blur.transition, "Transition", LensBlur, 0, 100, 50, 1, 0, Plain;
     "calibration.shadowsTint" => calibration.shadows_tint, "Shadows Tint", Calibration, -100, 100, 0, 1, 0, Tint;
     "calibration.redHue" => calibration.red_hue, "Red Hue", Calibration, -100, 100, 0, 1, 0, Gradient { from: "#e0306a", to: "#e08a30" };
     "calibration.redSat" => calibration.red_sat, "Red Saturation", Calibration, -100, 100, 0, 1, 0, Gradient { from: "#7a7a7a", to: "#e03a3a" };
@@ -293,6 +301,20 @@ controls! {
     "calibration.greenSat" => calibration.green_sat, "Green Saturation", Calibration, -100, 100, 0, 1, 0, Gradient { from: "#7a7a7a", to: "#40b050" };
     "calibration.blueHue" => calibration.blue_hue, "Blue Hue", Calibration, -100, 100, 0, 1, 0, Gradient { from: "#30a0d0", to: "#8040d0" };
     "calibration.blueSat" => calibration.blue_sat, "Blue Saturation", Calibration, -100, 100, 0, 1, 0, Gradient { from: "#7a7a7a", to: "#3a60e0" };
+    // Channel Mixer: nine percentages, `channelMixer.<output>.<input>` ("Blue from Red" is how much of the red input
+    // goes into the blue output), each −200..200 with 1 % steps. The default is the identity (100 on the diagonal, 0
+    // elsewhere), which leaves the photo unchanged. For infrared: `develop.mixerSwapRB` swaps the red and blue
+    // outputs (the classic false-colour swap), and `develop.mixerNeutralPick` sets the input gains so a picked
+    // white or grey renders neutral.
+    "channelMixer.red.red" => channel_mixer.red.red, "Red from Red", ChannelMixer, -200, 200, 100, 1, 0, Centered;
+    "channelMixer.red.green" => channel_mixer.red.green, "Red from Green", ChannelMixer, -200, 200, 0, 1, 0, Centered;
+    "channelMixer.red.blue" => channel_mixer.red.blue, "Red from Blue", ChannelMixer, -200, 200, 0, 1, 0, Centered;
+    "channelMixer.green.red" => channel_mixer.green.red, "Green from Red", ChannelMixer, -200, 200, 0, 1, 0, Centered;
+    "channelMixer.green.green" => channel_mixer.green.green, "Green from Green", ChannelMixer, -200, 200, 100, 1, 0, Centered;
+    "channelMixer.green.blue" => channel_mixer.green.blue, "Green from Blue", ChannelMixer, -200, 200, 0, 1, 0, Centered;
+    "channelMixer.blue.red" => channel_mixer.blue.red, "Blue from Red", ChannelMixer, -200, 200, 0, 1, 0, Centered;
+    "channelMixer.blue.green" => channel_mixer.blue.green, "Blue from Green", ChannelMixer, -200, 200, 0, 1, 0, Centered;
+    "channelMixer.blue.blue" => channel_mixer.blue.blue, "Blue from Blue", ChannelMixer, -200, 200, 100, 1, 0, Centered;
     "crop.angle" => crop.geometry.angle, "Straighten", Geometry, -45, 45, 0, 0.01, 2, Centered;
 }
 
@@ -450,9 +472,16 @@ fn indexed_field<'a>(s: &'a mut DevelopSettings, id: &str) -> Option<&'a mut f64
 }
 
 fn indexed_get(s: &DevelopSettings, id: &str) -> Option<f64> {
-    // (a clone keeps one accessor for get and set; these lists are tiny)
-    let mut c = DevelopSettings { point_colors: s.point_colors.clone(), red_eye: s.red_eye.clone(), ..DevelopSettings::default() };
-    indexed_field(&mut c, id).map(|v| *v)
+    // one accessor for get and set: a copy of the one element read (never of the lists, which a
+    // read of every indexed control would copy once per control)
+    let (fam, i, field) = split_indexed(id)?;
+    let mut c = DevelopSettings::default();
+    match fam {
+        "pointColor" => c.point_colors.push(*s.point_colors.get(i)?),
+        "redEye" => c.red_eye.push(*s.red_eye.get(i)?),
+        _ => return None,
+    }
+    indexed_field(&mut c, &format!("{fam}.0.{field}")).map(|v| *v)
 }
 
 fn indexed_set(s: &mut DevelopSettings, id: &str, v: f64) -> bool {

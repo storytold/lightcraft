@@ -17,6 +17,8 @@ pub struct ImportTask {
     pub total: usize,
     pub done: usize,
     pub(super) params: Value,
+    /// What the review that started this import listed, for its job.
+    listed: Option<lightcraft_engine::import::ListedFolders>,
     pub imported: usize,
     /// Brought back from Recently Deleted (`onDeleted: restore`).
     pub restored: usize,
@@ -27,6 +29,9 @@ pub struct ImportTask {
     /// Move: originals moved, and sources left in place (reported by the engine with a reason).
     pub moved: usize,
     pub kept: usize,
+    /// With a backup folder: photos backed up, and photos imported without a backup copy.
+    pub backed_up: usize,
+    pub no_backup: usize,
     /// Structured diagnostics from foreign XMP develop settings.
     pub warnings: Vec<ImportWarning>,
     undo0: usize,
@@ -202,6 +207,10 @@ impl ImportRun {
 /// import runs: replacing `app.import` would stop its worker.
 pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String> {
     busy_synchronizing(app)?;
+    // a Lightroom catalog import owns the catalog until it ends (its photos may share a file's content), as for a drop
+    if app.lightroom.is_some() {
+        return Err(crate::i18n::tr("Finish Lightroom catalog import before adding photos").to_string());
+    }
     if !d.in_library(app) {
         return Err("another library was opened since the photos were scanned: nothing was imported".into());
     }
@@ -214,11 +223,6 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
         return Err("no photos selected".into());
     }
     let undo0 = app.session.undo.len();
-    let mut album = d.album;
-    if album.is_none() && !d.new_album.trim().is_empty() {
-        let r = app.session.execute("album.create", &json!({"name": d.new_album.trim()})).map_err(|e| e.to_string())?;
-        album = r["id"].as_u64();
-    }
     let mode = match (d.copy, d.move_files) {
         (false, _) => "add",
         (true, false) => "copy",
@@ -231,7 +235,7 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
     if !d.on_deleted.is_empty() {
         params["onDeleted"] = json!(d.on_deleted);
     }
-    if let Some(a) = album {
+    if let Some(a) = d.album {
         params["album"] = json!(a);
     }
     if !d.preset.is_empty() {
@@ -254,9 +258,24 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
         if d.dng && !d.move_files {
             params["dng"] = json!(true);
         }
+        if !d.backup.trim().is_empty() {
+            params["backup"] = json!(d.backup.trim());
+        }
+    }
+    // the params are checked before a new album is created, so a refused import leaves no album
+    let mut check = params.clone();
+    check["paths"] = json!(queue);
+    lightcraft_engine::cmd::library::import_params(&app.session, &check).map_err(|e| e.to_string())?;
+    if d.album.is_none() && !d.new_album.trim().is_empty() {
+        let r = app.session.execute("album.create", &json!({"name": d.new_album.trim()})).map_err(|e| e.to_string())?;
+        if let Some(a) = r["id"].as_u64() {
+            params["album"] = json!(a);
+        }
     }
     let total = queue.len();
-    app.import = Some(ImportTask::new(queue, params, undo0, false));
+    let mut task = ImportTask::new(queue, params, undo0, false);
+    task.listed = app.review_listed.take();
+    app.import = Some(task);
     app.renderer.forget_imports();
     Ok(json!({"importing": total}))
 }
@@ -282,6 +301,16 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
         p["paths"] = json!(task.queue);
         let started = lightcraft_engine::cmd::library::import_params(&app.session, &p)
             .and_then(|req| Ok((lightcraft_engine::import::ImportJob::new(&mut app.session, req.opts)?, req.album, req.album_name)))
+            .map(|(job, album, name)| {
+                (
+                    match task.listed.take() {
+                        Some(l) => job.with_listed(l),
+                        None => job,
+                    },
+                    album,
+                    name,
+                )
+            })
             .map_err(|e| e.to_string())
             .and_then(|(job, album, name)| ImportRun::start(job, std::mem::take(&mut task.queue), album, name, ctx));
         if task.auto {
@@ -360,6 +389,11 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
             task.failed += len("failed");
             task.moved += len("moved");
             task.kept += len("kept");
+            task.backed_up += len("backups");
+            task.no_backup += len("backupFailed");
+            for k in v["backupFailed"].as_array().into_iter().flatten() {
+                log::warn!("import: no backup copy of {}: {}", k["path"].as_str().unwrap_or(""), k["reason"].as_str().unwrap_or(""));
+            }
             task.warnings.extend(v["warnings"].as_array().into_iter().flatten().filter_map(|warning| serde_json::from_value(warning.clone()).ok()));
             for k in v["kept"].as_array().into_iter().flatten() {
                 log::warn!("import: kept {}: {}", k["path"].as_str().unwrap_or(""), k["reason"].as_str().unwrap_or(""));
@@ -508,6 +542,12 @@ fn import_summary(app: &LightcraftApp, task: &ImportTask) -> String {
             msg.push_str(&crate::i18n::tr_format!(" · {} original{} left at the source", task.kept, crate::i18n::plural_s(task.kept)));
         }
     }
+    if task.params["backup"].is_string() {
+        msg.push_str(&crate::i18n::tr_format!(" · {} backed up", task.backed_up));
+        if task.no_backup > 0 {
+            msg.push_str(&crate::i18n::tr_format!(" · {} without a backup copy", task.no_backup));
+        }
+    }
     if task.duplicates > 0 {
         msg.push_str(&crate::i18n::tr_format!(" · {} duplicate{} skipped", task.duplicates, crate::i18n::plural_s(task.duplicates)));
         let deleted = deleted_of(app, &task.existing).len();
@@ -549,7 +589,7 @@ fn show_existing(app: &mut LightcraftApp, ctx: &egui::Context, existing: &[u64])
         crate::i18n::tr_format!("Already in the library: {} photo{} selected in All Photos", n, plural)
     } else {
         crate::i18n::tr_format!(
-            "Already in the library, in Recently Deleted: {} photo{} selected · right-click ▸ Restore, or Delete Permanently to import afresh",
+            "Already in the library, in Recently Deleted: {} photo{} selected · right-click → Restore, or Delete Permanently to import afresh",
             n,
             plural
         )

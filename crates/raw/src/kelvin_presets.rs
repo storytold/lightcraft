@@ -82,7 +82,9 @@ pub fn covers(make: Option<&str>, model: &str) -> bool {
             .map_or(model, |(_, rest)| rest.trim_start())
     };
     let listed = MODELS.iter().any(|(b, m)| brand.is_none_or(|x| x.eq_ignore_ascii_case(b)) && bare_of(b).eq_ignore_ascii_case(m));
-    let fuji = brand.is_none_or(|b| b.eq_ignore_ascii_case("FUJIFILM")) && FUJI_MODELS.iter().any(|m| bare_of("FUJIFILM").eq_ignore_ascii_case(m));
+    // A DxO demosaiced DNG keeps the Fujifilm model but carries DxO as its make.
+    let fuji = brand.is_none_or(|b| b.eq_ignore_ascii_case("FUJIFILM") || b.eq_ignore_ascii_case("DxO"))
+        && FUJI_MODELS.iter().any(|m| bare_of("FUJIFILM").eq_ignore_ascii_case(m));
     listed || fuji
 }
 
@@ -124,6 +126,11 @@ fn locus_uv(t: f64) -> (f64, f64) {
 }
 
 impl KelvinPresets {
+    /// Heap storage retained by the calibrated temperature/multiplier points.
+    pub fn bytes(&self) -> usize {
+        self.points.capacity().saturating_mul(std::mem::size_of::<(f32, [f32; 3])>())
+    }
+
     /// `points` as (Kelvin, multipliers), ascending in Kelvin; `None` unless they make a curve: three to
     /// [`MAX_POINTS`] of them, positive multipliers, red rising and blue falling from one preset to the next.
     pub fn new(points: impl IntoIterator<Item = (f32, [f32; 3])>) -> Option<KelvinPresets> {
@@ -263,6 +270,14 @@ pub fn as_shot_white(color: &ColorData, wb_multipliers: Option<[f32; 3]>) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_points_include_spare_capacity() {
+        let mut presets = a99m2();
+        let used = presets.points.len();
+        presets.points.reserve_exact(128);
+        assert!(presets.bytes() >= (used + 128) * std::mem::size_of::<(f32, [f32; 3])>());
+    }
 
     /// The ILCA-99M2's presets (every file of the body carries the same).
     fn a99m2() -> KelvinPresets {
@@ -406,6 +421,14 @@ mod tests {
         for c in ["FUJIFILM X-T3", "FUJIFILM X-T30", "SONY X-T20", "FUJIFILM GFX 100"] {
             assert!(!covers_camera(c), "{c}");
         }
+    }
+
+    #[test]
+    fn dxo_dng_fujifilm_model_is_covered_for_kelvin() {
+        // A DxO demosaiced DNG carries DxO as its make, not FUJIFILM, but it is still a Fujifilm model.
+        assert!(covers(Some("DxO"), "X-T2"));
+        assert!(covers(Some("DxO"), "FUJIFILM X-T2"));
+        assert!(covers_camera("DxO X-T2"));
     }
 
     #[test]

@@ -233,13 +233,16 @@ mod in_the_loupe {
         }
         h.request("engine.execute", json!({"command": "view.zoom100"}), T);
         h.app.ui.pan = (0.3, 0.4);
+        // (a mask without settings shows its overlay by itself: O hides it for that mask)
         h.app.ui.mask_overlay = false;
+        h.app.ui.mask_overlay_hidden = h.app.session.active().zip(h.app.session.active_mask).into_iter().collect();
         h.settle(SETTLE);
         let (zoom, pan) = (h.app.ui.zoom, h.app.ui.pan);
         assert_eq!(zoom, crate::state::Zoom::Percent(100.0));
         let plain = h.app.region_view.expect("a window render without the overlay");
 
         h.app.ui.mask_overlay = true;
+        h.app.ui.mask_overlay_hidden.clear();
         h.settle(SETTLE);
         let id = h.app.session.active().expect("a photo");
         let d = h.app.session.develop_of(id).expect("settings");
@@ -253,6 +256,7 @@ mod in_the_loupe {
         assert_ne!(shown.settings, plain.settings, "the overlay is part of the window's look");
 
         h.app.ui.mask_overlay = false;
+        h.app.ui.mask_overlay_hidden = h.app.session.active().zip(h.app.session.active_mask).into_iter().collect();
         h.settle(SETTLE);
         assert_eq!((h.app.ui.zoom, h.app.ui.pan), (zoom, pan), "hiding it keeps them too");
         assert_eq!(h.app.region_view.map(|r| r.settings), Some(plain.settings), "back to the plain window");
@@ -1374,6 +1378,19 @@ mod in_the_loupe {
         h.request("engine.execute", json!({"command": "view.zoom100"}), T);
         h.settle(SETTLE);
         assert_eq!(h.app.region_tiles.len(), 2, "{:?}", h.app.region_tiles.keys().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn rotating_the_photo_at_one_to_one_requests_a_full_resolution_frame() {
+        let (_fx, mut h, native) = detail();
+        h.app.ui.settings.crop_interaction_style = "lightroom".into();
+        for (command, params) in [("panel.crop", json!({})), ("view.zoom100", json!({})), ("crop.straighten", json!({"angle": 15.0}))] {
+            let reply = h.request("engine.execute", json!({"command": command, "params": params}), T);
+            assert_eq!(reply["ok"], true, "{reply}");
+        }
+        h.settle(SETTLE);
+        assert!(h.app.region_view.is_none(), "unrotated tiles cannot cover the rotated photo");
+        assert_eq!(rendered_long_edge(&h), native, "the whole frame supplies the detail at 100%");
     }
 
     // Given a window the photo's spots make too big for one render (refused), the loupe falls back

@@ -132,11 +132,13 @@ impl Catalog {
 
     /// Ops that dissolve every stack containing one of `photos`.
     pub fn ungroup_ops(&self, photos: &[PhotoId]) -> Vec<Op> {
+        let photos: HashSet<PhotoId> = photos.iter().copied().collect();
         self.stacks.values().filter(|s| s.photos.iter().any(|p| photos.contains(p))).map(|s| Op::RemoveStack { id: s.id }).collect()
     }
 
     /// Ops that take `photos` out of their stacks (a stack left with one photo is dissolved).
     pub fn remove_from_stacks_ops(&self, photos: &[PhotoId]) -> Vec<Op> {
+        let photos: HashSet<PhotoId> = photos.iter().copied().collect();
         self.stacks
             .values()
             .filter(|s| s.photos.iter().any(|p| photos.contains(p)))
@@ -260,7 +262,7 @@ impl Catalog {
             .filter(|p| !p.deleted && !merged(p))
             .filter_map(|p| {
                 let t = iso_seconds(p.captured.as_deref()?)?;
-                let s = crate::model::parse_shutter_seconds(&p.meta.shutter)?;
+                let s = p.meta.shutter_seconds()?;
                 let n = p.meta.aperture.filter(|n| n.is_finite() && *n > 0.0).unwrap_or(1.0) as f64;
                 let iso = p.meta.iso.filter(|i| *i > 0).unwrap_or(100) as f64;
                 Some((t, p.file_name.as_str(), p.id, s, (s * iso / (n * n)).log2()))

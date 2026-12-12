@@ -47,6 +47,49 @@ fn widget(h: &Headless, id: &str) -> egui::Rect {
 }
 
 #[test]
+fn grid_pages_scroll_without_changing_the_selection() {
+    let mut h = demo("photoGrid");
+    let selection = h.app.session.selection.clone();
+    let height = widget(&h, "grid:scroll").height();
+    for (key, expected) in [("PageDown", height), ("PageUp", 0.0)] {
+        let result = h.request("ui.key", json!({"key": key}), T);
+        assert_eq!(result["ok"], true, "{result}");
+        h.step();
+        h.step();
+        assert!((grid_y(&h) - expected).abs() < 1.0, "{key}: {}", grid_y(&h));
+        assert_eq!(h.app.session.selection.ids, selection.ids);
+        assert_eq!(h.app.session.selection.active, selection.active);
+    }
+    // A stalled frame can receive the initial press and an OS repeat together.
+    for repeat in [false, true] {
+        h.events.push(egui::Event::Key {
+            key: egui::Key::PageDown,
+            physical_key: Some(egui::Key::PageDown),
+            pressed: true,
+            repeat,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    idle(&mut h, 5);
+    assert!((grid_y(&h) - 2.0 * height).abs() < 1.0, "two page presses: {}", grid_y(&h));
+    assert_eq!(h.app.session.selection.ids, selection.ids);
+}
+
+#[test]
+fn a_page_key_in_an_empty_grid_does_not_scroll_the_next_view() {
+    let mut h = demo("photoGrid");
+    h.app.run("library.filter", json!({"text": "absent-grid-test-photo"})).unwrap();
+    h.step();
+    assert!(h.app.session.visible_cloned().is_empty());
+    assert_eq!(h.request("ui.key", json!({"key": "PageDown"}), T)["ok"], true);
+    h.app.run("library.filter", json!({"text": ""})).unwrap();
+    h.step();
+    h.step();
+    assert!(!h.app.session.visible_cloned().is_empty());
+    assert_eq!(grid_y(&h), 0.0);
+}
+
+#[test]
 fn grid_keeps_the_users_scroll_position() {
     let mut h = demo("photoGrid");
     assert_eq!(grid_y(&h), 0.0);
