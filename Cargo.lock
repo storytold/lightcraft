@@ -11317,6 +11317,7 @@ version = "0.22.0"
 dependencies = [
  "brotli",
  "flate2",
+ "rustix 1.1.6",
  "serde_json",
  "sha2",
 ]

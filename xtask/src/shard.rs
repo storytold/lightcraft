@@ -13,7 +13,8 @@
 //!
 //! lean: copied in texturecraft's xtask; move both to craft-libs if a third app shards its gate.
 
-use super::{Command, Path, cargo, ci_report, root, run};
+use super::test::{self, Binary};
+use super::{Command, Path, deadline, root};
 use std::collections::BTreeMap;
 
 /// The shard map, from the workspace root.
@@ -48,7 +49,7 @@ pub(crate) fn parse_shard(s: &str) -> Result<Shard, String> {
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Map {
     pub shards: usize,
-    /// test binary key ([`TestBinary::key`]) -> module path -> shard
+    /// test binary key ([`Binary::key`]) -> module path -> shard
     pub binaries: BTreeMap<String, BTreeMap<String, usize>>,
 }
 
@@ -122,70 +123,21 @@ pub(crate) fn select(modules: Option<&BTreeMap<String, usize>>, shard: Shard) ->
     (!filters.is_empty()).then_some(Selection { filters, skips: Vec::new() })
 }
 
-/// One libtest executable the workspace test build produced.
-pub(crate) struct TestBinary {
-    /// `<package>/<kind>/<target>`, e.g. `lightcraft-ui-egui/lib/lightcraft_ui_egui`: the map's key
-    pub key: String,
-    pub package: String,
-    pub manifest: String,
-    pub exe: String,
-}
-
 /// Build every workspace test target as `ci` does (`--workspace --lib --bins --tests`, so the
-/// artifacts are the full run's) and list the test binaries.
-pub(crate) fn test_binaries() -> Result<Vec<TestBinary>, String> {
-    let what = "cargo test --workspace --no-run --lib --bins --tests";
-    eprintln!("$ {what}");
-    let out = cargo()
-        .args(["test", "--workspace", "--no-run", "--message-format=json-render-diagnostics"])
-        .args(super::ci::TEST_TARGETS)
-        .stderr(std::process::Stdio::inherit())
-        .output()
-        .map_err(|e| format!("{what}: failed to spawn: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("{what}: exited with {}", out.status));
-    }
-    let names: BTreeMap<String, String> = super::metadata()?["packages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|p| Some((p["manifest_path"].as_str()?.to_owned(), p["name"].as_str()?.to_owned())))
-        .collect();
-    let mut binaries = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-        if msg["reason"] != "compiler-artifact" || msg["profile"]["test"] != true {
-            continue;
-        }
-        let (Some(exe), Some(manifest)) = (msg["executable"].as_str(), msg["manifest_path"].as_str()) else { continue };
-        let Some(package) = names.get(manifest) else { continue };
-        let kind = msg["target"]["kind"][0].as_str().unwrap_or("?");
-        let target = msg["target"]["name"].as_str().unwrap_or("?");
-        binaries.push(TestBinary {
-            key: format!("{package}/{kind}/{target}"),
-            package: package.clone(),
-            manifest: manifest.to_owned(),
-            exe: exe.to_owned(),
-        });
-    }
-    Ok(binaries)
+/// artifacts are the full run's) and list the test binaries ([`test::build`]).
+fn test_binaries() -> Result<Vec<Binary>, String> {
+    test::build(&test::packages(&super::metadata()?, &Default::default())?, None)
 }
 
-/// The command that runs a test binary as `cargo test` would: from its package directory, with
-/// the package variables the tests read, and the skip log.
-pub(crate) fn test_command(root: &Path, binary: &TestBinary, skip_log: &Path) -> Command {
-    let dir = Path::new(&binary.manifest).parent().unwrap_or(root);
-    let mut c = Command::new(&binary.exe);
-    c.current_dir(dir).env("CARGO_MANIFEST_DIR", dir).env("CARGO_PKG_NAME", &binary.package).env(ci_report::SKIP_LOG_ENV, skip_log);
-    if std::env::var_os("RUST_TEST_THREADS").is_none() {
-        // as the cargo runs of ci (`cargo()`): more threads make the frame-budget tests flaky
-        c.env("RUST_TEST_THREADS", std::thread::available_parallelism().map_or(4, |n| n.get()).min(4).to_string());
-    }
-    c
+/// The command that runs a test binary as `cargo test` would ([`test::binary_command`]): from its
+/// package directory, with the package variables the tests read, and the skip log; under `ci
+/// --shard`, with the caps `ci`'s own cargo runs get (`shard-map` takes none).
+fn test_command(root: &Path, binary: &Binary, skip_log: &Path) -> Command {
+    test::binary_command(root, binary, Some(skip_log))
 }
 
 /// The tests (not benchmarks) a test binary would run with `args`.
-fn list(root: &Path, binary: &TestBinary, args: &[String], skip_log: &Path) -> Result<Vec<String>, String> {
+fn list(root: &Path, binary: &Binary, args: &[String], skip_log: &Path) -> Result<Vec<String>, String> {
     let mut c = test_command(root, binary, skip_log);
     c.args(["--list", "--format", "terse"]).args(args);
     let out = c.output().map_err(|e| format!("{}: --list: {e}", binary.key))?;
@@ -195,10 +147,11 @@ fn list(root: &Path, binary: &TestBinary, args: &[String], skip_log: &Path) -> R
     Ok(String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.strip_suffix(": test")).map(str::to_owned).collect())
 }
 
-/// Run shard `shard`'s tests, checking first that the map was made for this many shards. Prints how
-/// many tests it listed in each test binary (`#[ignore]` ones included), so the shards of one commit
-/// can be added up.
-pub(crate) fn run_shard(root: &Path, shard: Shard, skip_log: &Path) -> Result<(), String> {
+/// Run shard `shard`'s tests, checking first that the map was made for this many shards. Each test
+/// binary may run for `limit` ([`deadline::run_test_binary`], as `ci --quick`'s do). Prints how many
+/// tests it listed in each test binary (`#[ignore]` ones included), so the shards of one commit can
+/// be added up.
+pub(crate) fn run_shard(root: &Path, shard: Shard, skip_log: &Path, limit: Option<std::time::Duration>) -> Result<(), String> {
     let map = load_map(root)?;
     if map.shards != shard.n {
         return Err(format!("{MAP_FILE} is for {} shards, not {}: run `cargo xtask shard-map --shards {}`", map.shards, shard.n, shard.n));
@@ -224,7 +177,9 @@ pub(crate) fn run_shard(root: &Path, shard: Shard, skip_log: &Path) -> Result<()
         }
         let mut c = test_command(root, binary, skip_log);
         c.args(&args);
-        if run(c, &format!("{} {}", binary.key, args.join(" "))).is_err() {
+        eprintln!("$ {} {}", binary.key, args.join(" "));
+        if let Err(e) = deadline::run_test_binary(c, &binary.key, limit) {
+            eprintln!("{}: {e}", binary.key);
             failed.push(binary.key.as_str());
         }
     }
@@ -353,7 +308,7 @@ fn write(root: &Path, shards: usize, fresh: bool, skip_log: &Path) -> Result<(),
         std::fs::read_to_string(&cache_path).ok().and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
     };
     cache.retain(|key, _| current.contains(key.as_str()));
-    let mut timed = |binary: &TestBinary, key: &str, args: Vec<String>, what: &str| -> Result<f64, String> {
+    let mut timed = |binary: &Binary, key: &str, args: Vec<String>, what: &str| -> Result<f64, String> {
         let filters = args.join(" ");
         if let Some(seconds) = cache.get(key).and_then(|samples| samples.get(&filters)) {
             return Ok(*seconds);
