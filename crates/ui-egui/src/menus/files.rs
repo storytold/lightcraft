@@ -206,8 +206,9 @@ fn requested_editor(p: &Value, configured: String, settings: &crate::state::AppS
     match p.get("app") {
         None => Ok(configured),
         Some(Value::String(a)) if a.trim().is_empty() => Ok(configured),
-        Some(Value::String(a)) if a.trim() == configured.trim() => Ok(configured),
+        // PhotoCraft first: an Other editor set to the name PhotoCraft is still the PhotoCraft Settings names
         Some(Value::String(a)) if a.trim().eq_ignore_ascii_case(crate::state::PHOTOCRAFT) || a.trim() == photocraft => Ok(photocraft),
+        Some(Value::String(a)) if a.trim() == configured.trim() => Ok(configured),
         Some(_) => Err("Edit In opens only the editor set in Settings ▸ External Editing, or PhotoCraft: choose another one there".into()),
     }
 }

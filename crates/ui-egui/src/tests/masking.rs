@@ -1868,6 +1868,16 @@ fn edit_in_starts_only_the_editor_set_in_settings() {
         exec(&mut h, "photo.openOriginalInExternal", json!({"ids": [a.0], "app": name}));
         assert_eq!(batches.lock().unwrap().last().map(|b| b.1.as_str()), Some("/Volumes/Tools/PhotoCraft.app"), "{name:?}");
     }
+    // so it is when the Other editor is set to the name PhotoCraft too; with no `app` it is that editor as set
+    h.app.ui.settings.external_editor = "PhotoCraft".into();
+    for (name, starts) in [("PhotoCraft", "/Volumes/Tools/PhotoCraft.app"), ("", "PhotoCraft")] {
+        let before = batches.lock().unwrap().len();
+        exec(&mut h, "photo.openOriginalInExternal", json!({"ids": [a.0], "app": name}));
+        let batches = batches.lock().unwrap();
+        assert_eq!(batches.len(), before + 1, "{name:?} started nothing");
+        assert_eq!(batches.last().map(|b| b.1.as_str()), Some(starts), "{name:?}");
+    }
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
     exec(&mut h, "library.select", json!({"ids": [demo.0]}));
     let before = opened.lock().unwrap().len();
     exec(&mut h, "photo.editInPhotoCraft", json!({"dir": dir.to_string_lossy(), "app": "PhotoCraft"}));
