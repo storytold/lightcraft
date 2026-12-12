@@ -7,7 +7,7 @@ use craft_develop_model::{
     BwMix, Calibration, ColorAdj, ColorGrading, Detail, DevelopSettings, Effects, Grain, Hsl, Light, LocalAdjustments, Mask, MaskComponent, MaskOp,
     MaskShape, Mixer, PointColor, ProcessVersion, Profile, ToneCurve, Treatment, WbMode, WbScale, Wheel, WhiteBalance,
 };
-use craft_geom::Point as CraftPoint;
+use craft_crop_geom::Point as CraftPoint;
 use lightcraft_color::{Mat3, Xy};
 use lightcraft_develop as lc;
 use lightcraft_raster::{Plane, Rgb32f};
