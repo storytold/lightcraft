@@ -302,6 +302,25 @@ pub(super) fn render_weight(full_px: usize, long: usize, level: crate::media::So
     src_px.saturating_mul(12).saturating_add(out_px.saturating_mul(36))
 }
 
+/// Issue #2965: exports that waited their turn are checked, when they start, against `now` (the library as it is
+/// then: more photos may have been catalogued while they waited) and still against the library they were
+/// prepared in, which a library switch while they waited may have closed. The guard is only ever widened.
+pub fn refresh_guards(items: &mut [PreparedExport], mut now: crate::originals::OriginalGuard) {
+    let mut before: Vec<&std::sync::Arc<crate::originals::OriginalGuard>> = Vec::new();
+    for item in items.iter() {
+        if !before.iter().any(|g| std::sync::Arc::ptr_eq(g, &item.guard)) {
+            before.push(&item.guard);
+        }
+    }
+    for g in before {
+        now.include(g);
+    }
+    let now = std::sync::Arc::new(now);
+    for item in items {
+        item.guard = now.clone();
+    }
+}
+
 impl PreparedExport {
     pub fn run(self) -> Result<Exported, String> {
         let file_name = self.file_name;
@@ -487,15 +506,33 @@ impl AfterExport {
 }
 
 impl crate::Session {
+    /// What [`Self::after_export`] refuses other than another import holding Photos, checked without reserving
+    /// the import: an export that waits its turn is refused when it is asked for if it could never add to Photos,
+    /// and reserves the import only when it starts (issue #2965).
+    pub fn check_after_export(&self, o: &ExportOptions) -> Result<(), String> {
+        if !o.add_to_photos {
+            return Ok(());
+        }
+        if let Some(why) = apple_photos_unsupported() {
+            return Err(why.into());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.apple_photos.as_ref().ok_or_else(|| crate::apple_photos::unavailable().to_string())?;
+            crate::apple_photos::check_album(o.photos_album.trim())
+        }
+        #[cfg(target_arch = "wasm32")]
+        Err("Apple Photos is only available on macOS".into())
+    }
+
     /// What an export with `o` does after writing its files; an error, before anything is written,
     /// when it asks for Apple Photos and this platform or session has no way to reach it, or
     /// another import is reserved or running. For Photos the import slot is reserved from now on.
     pub fn after_export(&self, o: &ExportOptions) -> Result<AfterExport, String> {
+        // one list of refusals for both: an export that waits its turn is refused for the same reasons
+        self.check_after_export(o)?;
         if !o.add_to_photos {
             return Ok(AfterExport::default());
-        }
-        if let Some(why) = apple_photos_unsupported() {
-            return Err(why.into());
         }
         #[cfg(not(target_arch = "wasm32"))]
         {

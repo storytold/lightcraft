@@ -2203,6 +2203,361 @@ fn export_dialog_runs_in_the_background() {
     assert!(last["files"][0]["width"].as_u64().is_some_and(|w| w <= 64));
 }
 
+/// Issue #2965: an export asked for while another runs waits its turn instead of being refused ("an export is
+/// already running"); it shows as a waiting row in the activity stack and runs when the first ends, and ✕ on a
+/// waiting export drops it.
+#[test]
+fn a_second_export_waits_for_the_first() {
+    let mut h = demo([1200.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let (written, gate) = gated_writer(&mut h, "/lc-queue-a/");
+    // where Photos is, every export also adds to it: the running one holds the Photos import, and the waiting
+    // ones must still be queued, reserving Photos only when they start
+    let photos = cfg!(target_os = "macos");
+    h.app.session.apple_photos = Some(Arc::new(|_: &[String], _| {
+        Ok(lightcraft_engine::apple_photos::Output { status: Some(0), stdout: String::new(), stderr: String::new() })
+    }));
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
+    let export = |h: &mut Headless, ids: &[u64], dir: &str| {
+        h.app.run("app.export", json!({"ids": ids, "dir": dir, "background": true, "longEdge": 64, "addToPhotos": photos}))
+    };
+    export(&mut h, &ids[..2], "/lc-queue-a").unwrap();
+    assert!(h.app.export.is_some(), "the first runs in the background");
+    let second = export(&mut h, &ids[2..], "/lc-queue-b").unwrap();
+    assert_eq!((second["queued"].clone(), second["total"].clone()), (json!(1), json!(1)), "{second}");
+    let third = export(&mut h, &ids[..1], "/lc-queue-c").unwrap();
+    assert_eq!(third["queued"], 2, "{third}");
+    let seen = h.request("ui.inspect", json!({}), t)["result"].clone();
+    assert_eq!(seen["export"]["queued"], 2, "{}", seen["export"]);
+    let rows = seen["activity"].as_array().cloned().unwrap_or_default();
+    assert_eq!(rows.len(), 3, "the running export and the two waiting: {rows:?}");
+    // ✕ on the last waiting one drops it
+    let last = rows.iter().rev().find(|r| r["label"].as_str().is_some_and(|l| l.starts_with("Waiting to export"))).expect("a waiting row");
+    h.app.run("activity.cancel", json!({"id": last["id"]})).unwrap();
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    h.step_until(Duration::from_secs(90), |h| !h.exporting());
+    assert!(!h.exporting(), "all done");
+    let w = written.lock().unwrap().clone();
+    let (a, b, c) = (
+        w.iter().filter(|p| p.starts_with("/lc-queue-a/")).count(),
+        w.iter().filter(|p| p.starts_with("/lc-queue-b/")).count(),
+        w.iter().filter(|p| p.starts_with("/lc-queue-c/")).count(),
+    );
+    assert_eq!((a, b, c), (2, 1, 0), "the first, then the waiting one; the dropped one never ran: {w:?}");
+    let first_b = w.iter().position(|p| p.starts_with("/lc-queue-b/")).unwrap();
+    assert!(w[..first_b].iter().filter(|p| p.starts_with("/lc-queue-a/")).count() == 2, "in turn: {w:?}");
+    assert_eq!(h.request("ui.inspect", json!({}), t)["result"]["activity"], json!([]), "no rows left");
+}
+
+/// The first export of a queue test held at a gate: its files wait until the test opens it, so it is surely still
+/// running while the others are asked for. Returns the paths written and the gate.
+fn gated_writer(h: &mut Headless, held: &str) -> (Arc<std::sync::Mutex<Vec<String>>>, Arc<std::sync::atomic::AtomicBool>) {
+    let written = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (w, g, held) = (written.clone(), gate.clone(), held.to_string());
+    h.app.services.write_shared = Some(Arc::new(move |p: &str, _: &[u8]| {
+        let t0 = Instant::now();
+        while p.starts_with(&held) && !g.load(std::sync::atomic::Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        w.lock().unwrap().push(p.to_string());
+        Ok(())
+    }));
+    (written, gate)
+}
+
+/// Issue #2965: an export that would wait its turn but could never add to Apple Photos (no Photos in this session)
+/// is refused when it is asked for, as it is when nothing runs, instead of being queued and failing later in a
+/// toast.
+#[test]
+fn a_waiting_export_that_cannot_reach_apple_photos_is_refused_when_asked_for() {
+    if !cfg!(target_os = "macos") {
+        return; // Add to Apple Photos is refused for the platform elsewhere, queue or not
+    }
+    let mut h = demo([1200.0, 900.0]);
+    let (written, gate) = gated_writer(&mut h, "/lc-refuse-a/");
+    h.app.session.apple_photos = None;
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(2).map(|p| p.0).collect();
+    h.app.run("app.export", json!({"ids": [ids[0]], "dir": "/lc-refuse-a", "background": true, "longEdge": 64})).unwrap();
+    assert!(h.app.export.is_some(), "the first runs in the background");
+    let refused = h.app.run("app.export", json!({"ids": [ids[1]], "dir": "/lc-refuse-b", "background": true, "longEdge": 64, "addToPhotos": true}));
+    let why = refused.expect_err("refused when asked for");
+    assert!(why.contains(lightcraft_engine::apple_photos::unavailable()), "{why}");
+    assert!(h.app.export_queue.is_empty(), "nothing waits");
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    h.step_until(Duration::from_secs(60), |h| !h.exporting());
+    let w = written.lock().unwrap().clone();
+    assert!(w.iter().any(|p| p.starts_with("/lc-refuse-a/")) && !w.iter().any(|p| p.starts_with("/lc-refuse-b/")), "{w:?}");
+}
+
+/// Issue #2965: `queued` counts the exports still waiting. One whose ✕ was pressed no longer counts, even before
+/// a frame has gone by to take it out of the queue.
+#[test]
+fn a_dropped_waiting_export_is_not_counted_as_queued() {
+    let mut h = demo([1200.0, 900.0]);
+    let (_, gate) = gated_writer(&mut h, "/lc-count-a/");
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(1).map(|p| p.0).collect();
+    let export = |h: &mut Headless, dir: &str| h.app.run("app.export", json!({"ids": ids, "dir": dir, "background": true, "longEdge": 64}));
+    export(&mut h, "/lc-count-a").unwrap();
+    assert_eq!(export(&mut h, "/lc-count-b").unwrap()["queued"], 1);
+    let rows = h.app.session.activity.list();
+    // the newer export row (oldest first: the running one comes before it); none of its photos started yet
+    let waiting = rows.iter().filter(|r| r.kind == "export").nth(1).expect("a waiting row");
+    assert!(waiting.done < waiting.total, "{waiting:?}");
+    h.app.run("activity.cancel", json!({"id": waiting.id})).unwrap();
+    assert_eq!(crate::export_task::waiting(&h.app), 0, "the dropped export doesn't wait");
+    // and ui.inspect says so before a frame has taken it out of the queue
+    let inspect = crate::control::inspect(&h.app, &egui::Context::default());
+    assert_eq!(inspect["export"]["queued"], 0, "{}", inspect["export"]);
+    assert_eq!(export(&mut h, "/lc-count-c").unwrap()["queued"], 1, "only this one waits");
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    h.step_until(Duration::from_secs(60), |h| !h.exporting());
+}
+
+/// Issue #2965: a waiting export that adds to Apple Photos waits while another import holds Photos (its row
+/// says so) instead of being dropped, and starts when Photos is free.
+#[test]
+fn a_waiting_export_waits_for_apple_photos() {
+    if !cfg!(target_os = "macos") {
+        return; // Add to Apple Photos is refused before anything is queued elsewhere
+    }
+    let mut h = demo([1200.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let (written, gate) = gated_writer(&mut h, "/lc-photos-a/");
+    let runner: lightcraft_engine::apple_photos::Runner =
+        Arc::new(|_: &[String], _| Ok(lightcraft_engine::apple_photos::Output { status: Some(0), stdout: String::new(), stderr: String::new() }));
+    h.app.session.apple_photos = Some(runner.clone());
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(2).map(|p| p.0).collect();
+    h.app.run("app.export", json!({"ids": [ids[0]], "dir": "/lc-photos-a", "background": true, "longEdge": 64})).unwrap();
+    let queued =
+        h.app.run("app.export", json!({"ids": [ids[1]], "dir": "/lc-photos-b", "background": true, "longEdge": 64, "addToPhotos": true})).unwrap();
+    assert_eq!(queued["queued"], 1, "{queued}");
+    // another import takes Photos while the first export runs
+    let held = h.app.session.apple_photos_imports.reserve(runner, "").unwrap();
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    let t0 = Instant::now();
+    while h.app.export.is_some() && t0.elapsed() < Duration::from_secs(60) {
+        h.step();
+    }
+    for _ in 0..10 {
+        h.step();
+    }
+    assert!(h.app.export.is_none(), "the first export ended");
+    assert_eq!(h.app.export_queue.len(), 1, "the Photos export still waits, it was not dropped");
+    let rows = h.request("ui.inspect", json!({}), t)["result"]["activity"].clone();
+    assert!(rows.to_string().contains("waiting for Apple Photos"), "{rows}");
+    // a later export, asked for while nothing runs and the Photos export waits, queues behind it:
+    // an ordinary one, and another to Photos, which takes no reservation of its own meanwhile
+    let later = h.app.run("app.export", json!({"ids": [ids[0]], "dir": "/lc-photos-c", "background": true, "longEdge": 64})).unwrap();
+    assert_eq!(later["queued"], 2, "{later}");
+    let photos_later =
+        h.app.run("app.export", json!({"ids": [ids[0]], "dir": "/lc-photos-d", "background": true, "longEdge": 64, "addToPhotos": true}));
+    assert_eq!(photos_later.as_ref().map(|r| r["queued"].clone()).ok(), Some(json!(3)), "{photos_later:?}");
+    for _ in 0..10 {
+        h.step();
+    }
+    assert!(h.app.export.is_none(), "nothing jumps the waiting Photos export");
+    assert!(!written.lock().unwrap().iter().any(|p| p.starts_with("/lc-photos-c/") || p.starts_with("/lc-photos-d/")), "nothing written yet");
+    // Photos free again: they start and run, in the order asked for
+    drop(held);
+    h.step_until(Duration::from_secs(60), |h| !h.exporting());
+    assert!(!h.exporting());
+    let w = written.lock().unwrap().clone();
+    assert_eq!(w.iter().filter(|p| p.starts_with("/lc-photos-b/")).count(), 1, "{w:?}");
+    let at = |dir: &str| w.iter().position(|p| p.starts_with(dir)).unwrap_or_else(|| panic!("{dir} written: {w:?}"));
+    assert!(at("/lc-photos-b/") < at("/lc-photos-c/") && at("/lc-photos-c/") < at("/lc-photos-d/"), "in the order asked for: {w:?}");
+}
+
+/// The first export of a queue test ends while Apple Photos is held by another import, so the export queued behind
+/// it, which adds to Photos, is left waiting with nothing running. Returns the reservation that holds Photos and the
+/// paths written; the waiting export writes to `/lc-<name>-b/`.
+fn an_export_left_waiting_for_apple_photos(
+    h: &mut Headless,
+    name: &str,
+) -> (lightcraft_engine::apple_photos::Reservation, Arc<std::sync::Mutex<Vec<String>>>, Vec<u64>) {
+    let (written, gate) = gated_writer(h, &format!("/lc-{name}-a/"));
+    let runner: lightcraft_engine::apple_photos::Runner =
+        Arc::new(|_: &[String], _| Ok(lightcraft_engine::apple_photos::Output { status: Some(0), stdout: String::new(), stderr: String::new() }));
+    h.app.session.apple_photos = Some(runner.clone());
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(2).map(|p| p.0).collect();
+    h.app.run("app.export", json!({"ids": [ids[0]], "dir": format!("/lc-{name}-a"), "background": true, "longEdge": 64})).unwrap();
+    let queued = h
+        .app
+        .run("app.export", json!({"ids": [ids[1]], "dir": format!("/lc-{name}-b"), "background": true, "longEdge": 64, "addToPhotos": true}))
+        .unwrap();
+    assert_eq!(queued["queued"], 1, "{queued}");
+    let held = h.app.session.apple_photos_imports.reserve(runner, "").unwrap();
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(h.step_until(Duration::from_secs(60), |h| h.app.export.is_none()), "the first export ended");
+    assert_eq!(h.app.export_queue.len(), 1, "the Photos export waits");
+    (held, written, ids)
+}
+
+/// Issue #2965: an export waiting for Apple Photos with nothing running is still work in progress. `settle` (what
+/// snapshot scripts wait on) doesn't call the run idle, which would end it and drop an export it already answered
+/// `queued` for.
+#[test]
+fn settle_waits_for_an_export_waiting_for_apple_photos() {
+    if !cfg!(target_os = "macos") {
+        return; // Add to Apple Photos is refused before anything is queued elsewhere
+    }
+    let mut h = demo([1200.0, 900.0]);
+    let (held, written, _) = an_export_left_waiting_for_apple_photos(&mut h, "settle");
+    assert!(h.busy() && h.exporting(), "an export still waits");
+    assert!(!h.settle(Duration::from_millis(300)), "not settled while the export waits");
+    drop(held);
+    assert!(h.settle(Duration::from_secs(60)), "settles once the waiting export has run");
+    assert!(!h.exporting());
+    let w = written.lock().unwrap().clone();
+    assert!(w.iter().any(|p| p.starts_with("/lc-settle-b/")), "the waiting export wrote its file: {w:?}");
+}
+
+/// Issue #2965: Print to PDF and Contact Sheet don't start ahead of an export waiting for Apple Photos (they are
+/// refused, as while an export runs, and their menu items are off); once it has run they start again.
+#[test]
+fn print_and_contact_sheet_do_not_jump_an_export_waiting_for_apple_photos() {
+    if !cfg!(target_os = "macos") {
+        return; // Add to Apple Photos is refused before anything is queued elsewhere
+    }
+    let mut h = demo([1200.0, 900.0]);
+    let (held, _, ids) = an_export_left_waiting_for_apple_photos(&mut h, "pdf");
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [ids[0]]}}), Duration::from_secs(10));
+    assert!(h.app.session.active().is_some());
+    for cmd in ["app.print", "app.contactSheet"] {
+        assert!(!crate::menus::ui_enabled(&h.app, cmd), "{cmd} is off while an export waits");
+        let r = h.app.run(cmd, json!({"ids": [ids[0]], "path": "/lc-pdf-c/out.pdf"}));
+        assert!(r.as_ref().is_err_and(|e| e.contains("waiting")), "{cmd} says an export waits, not that one runs: {r:?}");
+        assert!(h.app.export.is_none(), "{cmd} did not start");
+    }
+    drop(held);
+    assert!(h.step_until(Duration::from_secs(60), |h| !h.exporting()), "the waiting export ran");
+    assert!(crate::menus::ui_enabled(&h.app, "app.print"));
+    h.app.run("app.print", json!({"ids": [ids[0]], "path": "/lc-pdf-c/out.pdf"})).expect("print starts now");
+    assert!(h.app.export.is_some(), "the print runs");
+    assert!(h.step_until(Duration::from_secs(60), |h| h.app.export.is_none()));
+}
+
+/// Issue #2965: a file catalogued while an export waits is protected when it starts. A waiting export aimed, with
+/// Overwrite, at a file that became an original meanwhile writes nothing over it and says why.
+#[test]
+fn a_waiting_export_does_not_overwrite_a_file_catalogued_while_it_waited() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-export-queue-grow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("trip")).unwrap();
+    let img = lightcraft_raster::Rgba8::from_fn(24, 16, |x, y| [(x * 9) as u8, (y * 13) as u8, 80, 255]);
+    let bytes = lightcraft_engine::export::encode_image(&img, &Default::default()).unwrap();
+    let (first, later) = (dir.join("trip/a.jpg"), dir.join("trip/b.jpg"));
+    std::fs::write(&first, &bytes).unwrap();
+    // other pixels: an import skips a duplicate of a photo already in the library
+    let other = lightcraft_raster::Rgba8::from_fn(24, 16, |x, y| [(y * 11) as u8, 40, (x * 7) as u8, 255]);
+    let theirs = lightcraft_engine::export::encode_image(&other, &Default::default()).unwrap();
+    std::fs::write(&later, &theirs).unwrap();
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    session.execute("library.import", &json!({"paths": [first.to_string_lossy()]})).unwrap();
+    let id = session.catalog.photos().next().unwrap().id.0;
+    let mut h = Headless::new(LightcraftApp::new(session, crate::Services { png: None, ..Default::default() }), [1200.0, 900.0], 1.0);
+    let (written, gate) = gated_writer(&mut h, "/lc-grow-a/");
+    h.app.run("app.export", json!({"ids": [id], "dir": "/lc-grow-a", "background": true, "longEdge": 16})).unwrap();
+    let target = later.to_string_lossy().to_string();
+    let queued = h.app.run("app.export", json!({"ids": [id], "path": target, "conflict": "overwrite", "background": true, "longEdge": 16})).unwrap();
+    assert_eq!(queued["queued"], 1, "{queued}");
+    // b.jpg becomes an original while the export waits
+    h.app.session.execute("library.import", &json!({"paths": [target]})).unwrap();
+    assert_eq!(h.app.session.catalog.photos().count(), 2);
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(h.step_until(Duration::from_secs(60), |h| !h.exporting()), "both ended");
+    let w = written.lock().unwrap().clone();
+    assert!(w.iter().any(|p| p.starts_with("/lc-grow-a/")), "the first export wrote: {w:?}");
+    assert!(!w.contains(&target), "nothing was written over the new original: {w:?}");
+    let last = h.app.last_export_result.clone().unwrap_or_default();
+    assert!(last.to_string().contains("original"), "the waiting export says why it wrote nothing: {last}");
+    assert_eq!(std::fs::read(&later).unwrap(), theirs, "the new original is untouched");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #2965: another library opened while an export waits doesn't take away the protection of
+/// the originals of the library it was asked for in. A waiting export aimed at its own photo's original, with
+/// Overwrite, is refused when it starts in the other library, as it would have been in its own.
+#[test]
+fn a_waiting_export_keeps_its_library_s_originals_after_a_library_switch() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-export-queue-switch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("trip")).unwrap();
+    let original = dir.join("trip/a.jpg");
+    let img = lightcraft_raster::Rgba8::from_fn(24, 16, |x, y| [(x * 9) as u8, (y * 13) as u8, 80, 255]);
+    let bytes = lightcraft_engine::export::encode_image(&img, &Default::default()).unwrap();
+    std::fs::write(&original, &bytes).unwrap();
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    session.execute("library.import", &json!({"paths": [original.to_string_lossy()]})).unwrap();
+    let id = session.catalog.photos().next().unwrap().id.0;
+    let mut h = Headless::new(LightcraftApp::new(session, crate::Services { png: None, ..Default::default() }), [1200.0, 900.0], 1.0);
+    let (written, gate) = gated_writer(&mut h, "/lc-switch-a/");
+    h.app.run("app.export", json!({"ids": [id], "dir": "/lc-switch-a", "background": true, "longEdge": 16})).unwrap();
+    let queued = h
+        .app
+        .run("app.export", json!({"ids": [id], "path": original.to_string_lossy(), "conflict": "overwrite", "background": true, "longEdge": 16}))
+        .unwrap();
+    assert_eq!(queued["queued"], 1, "{queued}");
+    h.app.run("app.openLibrary", json!({"path": dir.join("other").to_string_lossy()})).unwrap();
+    assert_eq!(h.app.export_queue.len(), 1, "the waiting export outlives the switch");
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    h.step_until(Duration::from_secs(60), |h| !h.exporting());
+    assert!(!h.exporting(), "both ended");
+    let w = written.lock().unwrap().clone();
+    let target = original.to_string_lossy().to_string();
+    assert!(w.iter().any(|p| p.starts_with("/lc-switch-a/")), "the first export wrote: {w:?}");
+    assert!(!w.contains(&target), "nothing was written over the original: {w:?}");
+    let last = h.app.last_export_result.clone().unwrap_or_default();
+    assert!(last.to_string().contains("original"), "the waiting export says why it wrote nothing: {last}");
+    assert_eq!(std::fs::read(&original).unwrap(), bytes, "the original is untouched");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #2965: waiting exports that can't start when their turn comes say so where automation looks. It was told
+/// `queued` for each, so `export.last` carries the error, and one toast stays on screen for all that failed together.
+#[test]
+fn waiting_exports_that_cannot_start_say_why_in_export_last() {
+    let mut h = demo([1200.0, 900.0]);
+    let (written, gate) = gated_writer(&mut h, "/lc-nostart-a/");
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(1).map(|p| p.0).collect();
+    let export = |h: &mut Headless, dir: &str| h.app.run("app.export", json!({"ids": ids, "dir": dir, "background": true, "longEdge": 64}));
+    export(&mut h, "/lc-nostart-a").unwrap();
+    assert_eq!(export(&mut h, "/lc-nostart-b").unwrap()["queued"], 1);
+    assert_eq!(export(&mut h, "/lc-nostart-c").unwrap()["queued"], 2);
+    // the writer goes away while they wait (the running export keeps its own): neither can start
+    h.app.services.write_shared = None;
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(h.step_until(Duration::from_secs(60), |h| !h.exporting()), "the first ended and the queue emptied");
+    let w = written.lock().unwrap().clone();
+    assert!(w.iter().all(|p| p.starts_with("/lc-nostart-a/")), "only the first wrote: {w:?}");
+    let inspect = crate::control::inspect(&h.app, &egui::Context::default());
+    let last = &inspect["export"]["last"];
+    assert!(last["error"].as_str().is_some_and(|e| !e.is_empty()), "export.last says the waiting export failed: {last}");
+    assert_eq!(last["files"], json!([]), "{last}");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains('2'), "one toast counts both failures: {toast}");
+}
+
+/// Issue #2965: waiting exports each hold their prepared photos, so no more of them wait than the activity line
+/// takes; one more is refused and says why.
+#[test]
+fn no_more_exports_wait_than_the_activity_line_takes() {
+    let mut h = demo([1200.0, 900.0]);
+    let (_, gate) = gated_writer(&mut h, "/lc-cap-a/");
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(1).map(|p| p.0).collect();
+    let export = |h: &mut Headless, dir: &str| h.app.run("app.export", json!({"ids": ids, "dir": dir, "background": true, "longEdge": 16}));
+    export(&mut h, "/lc-cap-a").unwrap();
+    for n in 1..=lightcraft_engine::activity::MAX_WAITING {
+        assert_eq!(export(&mut h, "/lc-cap-b").unwrap()["queued"], n);
+    }
+    let refused = export(&mut h, "/lc-cap-c");
+    assert!(refused.as_ref().is_err_and(|e| e.contains("waiting")), "{refused:?}");
+    assert_eq!(crate::export_task::waiting(&h.app), lightcraft_engine::activity::MAX_WAITING, "the refused one doesn't wait");
+    h.app.run("activity.cancel", json!({"all": true})).unwrap();
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(h.step_until(Duration::from_secs(60), |h| !h.exporting()));
+}
+
 /// Issue #236: the Export dialog's Add to Apple Photos is there on macOS only; there the
 /// background export hands the files it wrote to Photos (a fake runner: tests never start
 /// osascript or Photos) and the toast says how it went.

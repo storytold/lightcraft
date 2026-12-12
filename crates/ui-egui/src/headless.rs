@@ -445,13 +445,19 @@ impl Headless {
             || self.app.sync.is_some()
             || self.app.sync_run.is_some()
             || self.app.import.is_some()
-            || self.app.export.is_some()
+            || self.exporting()
             || self.app.session.denoise_busy()
             || self.app.survey_motion.moving(self.time)
             || !self.app.tasks.is_empty()
             || !self.app.synthetic.is_empty()
             || !self.app.pending_gestures.is_empty()
             || !self.events.is_empty()
+    }
+
+    /// An export runs or waits its turn (issue #2965). A waiting one may be the only export left (it waits for Apple
+    /// Photos) and still needs frames to start, so a run that ends while this is true would drop it.
+    pub fn exporting(&self) -> bool {
+        self.app.export.is_some() || !self.app.export_queue.is_empty()
     }
 
     /// Run frames until nothing is pending (renders finished, input consumed) for a few frames in

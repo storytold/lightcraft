@@ -155,7 +155,7 @@ pub fn inspect(app: &LightcraftApp, ctx: &egui::Context) -> Value {
         "unsaved": app.session.unsaved().map(|(n, e)| json!({"ops": n, "error": e})),
         "libraryProblem": app.library_problem.as_ref().map(crate::panels::library_problem::LibraryProblem::to_json),
         "scan": app.scan.as_ref().map(crate::import::ScanTask::status),
-        "export": {"running": app.export.as_ref().map(crate::export_task::ExportTask::status), "last": app.last_export_result},
+        "export": {"running": app.export.as_ref().map(crate::export_task::ExportTask::status), "queued": crate::export_task::waiting(app), "last": app.last_export_result},
         "import": app.import.as_ref().map(crate::import::ImportTask::status),
         "tasks": app.tasks.labels(),
         // every long-running task in flight and every task waiting in line (`activity.list`); the stack draws the running ones
@@ -655,9 +655,16 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
         return Err(NO_EXPORT_FOLDER.into());
     }
     let to = Destination { dir: dir.clone(), exact };
-    // Add to Apple Photos: refused here, before anything is written, when it can't be done
-    let after = app.session.after_export(&opts)?;
     let background = p.get("background").and_then(Value::as_bool).unwrap_or(false) && app.services.write_shared.is_some();
+    // Add to Apple Photos: refused here, before anything is written, when it can't be done. An export that
+    // waits behind a running one reserves Photos when it starts (the running one may hold it; issue #2965), and
+    // is refused now only for what it could never do.
+    let after = if background && crate::export_task::exports_waiting_or_running(app) {
+        app.session.check_after_export(&opts)?;
+        None
+    } else {
+        Some(app.session.after_export(&opts)?)
+    };
     // `{album}` in the subfolder that comes out empty: in the result, and in what the background export says when
     // it ends (the Export dialog, Export with Previous, Export with Preset)
     let warning = lightcraft_engine::export::subfolder_album_warning(&app.session, &opts, Some(&to), ids.len());
@@ -665,6 +672,10 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
         let items = lightcraft_engine::export::prepare_batch(&mut app.session, &ids, &opts)?;
         crate::export_task::start(app, items, opts, to, after, warning.clone())?
     } else {
+        let after = match after {
+            Some(after) => after,
+            None => app.session.after_export(&opts)?,
+        };
         let w = app.services.write.as_mut().ok_or("no writer")?;
         let files = export_batch(&mut app.session, &ids, &opts, &to, &mut |path, bytes| w(path, bytes), lightcraft_engine::export::Disk::native())?;
         let mut out = json!({"files": files});
