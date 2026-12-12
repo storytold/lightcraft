@@ -1042,6 +1042,12 @@ fn curve_stage_matches() {
     s.hdr.enabled = true;
     s.hdr.max_ev = 2.0;
     check("V18 HDR preview", &src, &raw, &s, &req);
+    s.process = Process::V21.version();
+    s.light.exposure = 1.5;
+    for w in [-100.0, 100.0] {
+        s.light.whites = w;
+        check_hdr(&format!("V21 HDR Whites {w}"), &src, &raw, &s, &req, true);
+    }
 }
 
 /// Issue #632: the Highlights / Shadows base of each process (V1: the edge-aware filter of log

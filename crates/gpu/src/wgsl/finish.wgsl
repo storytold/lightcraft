@@ -870,7 +870,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         d = proraw_tone(c, base);
     } else {
         let yl = lum2020(c);
-        let o = tone_apply(yl);
+        var o = tone_apply(yl);
+        // finish::luminance_tone, process V21
+        let whites = pf(F_HDR_WHITES);
+        if (whites != 0.0 && o > 1.0 && o < peak) {
+            o += whites * (o - 1.0) * ((peak - o) / (peak - 1.0));
+        }
         if (yl > 1e-9) {
             d = c * o / yl;
         }

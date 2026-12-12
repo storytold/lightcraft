@@ -148,13 +148,18 @@ impl GrainModel {
                     seed: g.seed,
                 })
             }),
-            Process::V7 | Process::V8 | Process::V10 | Process::V13 | Process::V14 | Process::V15 | Process::V16 | Process::V17 | Process::V18
-                if draft =>
-            {
-                crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
-            }
-            Process::V7 | Process::V8 | Process::V10 | Process::V13 | Process::V14 | Process::V15 | Process::V16 | Process::V17 | Process::V18 => {
-                crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal)
+            Process::V7
+            | Process::V8
+            | Process::V10
+            | Process::V13
+            | Process::V14
+            | Process::V15
+            | Process::V16
+            | Process::V17
+            | Process::V18
+            | Process::V21 => {
+                let build = if draft { crate::crystal::CrystalGrain::draft } else { crate::crystal::CrystalGrain::new };
+                build(g, px_per_long).map(GrainModel::Crystal)
             }
         }
     }
@@ -320,6 +325,8 @@ pub struct FinishParams {
     /// Peak linear output relative to SDR white: 1 for SDR renders; `2^max_ev` for an HDR render
     /// ([`OutputDepth::F32Hdr`] with HDR on), which keeps values above 1 instead of clipping them.
     pub peak: f32,
+    /// Signed Whites strength for the HDR part of the luminance tone map.
+    pub hdr_whites: f32,
 }
 
 pub struct FinishParamsInput<'a> {
@@ -363,6 +370,11 @@ impl FinishParams {
         let proraw = lr.map(|t| crate::proraw::ProRawMap::new(t, l.exposure, l.contrast, l.whites, l.blacks, lr_hs.is_some(), peak));
         FinishParams {
             peak,
+            hdr_whites: if s.process.process() >= Process::V21 && peak > 1.0 && proraw.is_none() {
+                (l.whites / 100.0).clamp(-1.0, 1.0) as f32
+            } else {
+                0.0
+            },
             // the channel mixer and the calibration primaries, composed (each only when its section is on)
             calib: crate::colorops::scene_colour_matrix(s),
             shadow_tint: if calibration { (s.calibration.shadows_tint / 100.0) as f32 } else { 0.0 },
@@ -500,7 +512,7 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
             None => ToneMap::display_hdr(l.contrast, l.whites, l.blacks, peak),
         },
         // V17, with Whites moved out of the tone map: the curve stage applies Whites (`crate::curve_stage`)
-        Process::V18 => match info.camera_tone.as_ref().filter(|_| info.raw) {
+        Process::V18 | Process::V21 => match info.camera_tone.as_ref().filter(|_| info.raw) {
             Some(curve) => ToneMap::camera_rolloff_hdr(curve, 0.0, 0.0, 0.0, peak),
             None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
             None => ToneMap::display_hdr(l.contrast, 0.0, l.blacks, peak),
@@ -656,7 +668,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
             // Lightroom's chain (per channel, with its Highlights / Shadows)
             let mut d = match &fp.proraw {
                 Some(map) => proraw_tone(map, fp.lr_hs.as_ref(), c, base),
-                None => luminance_tone(&fp.tone, c, peak),
+                None => luminance_tone(&fp.tone, c, peak, fp.hdr_whites),
             };
 
             // --- process V4: calibrated Contrast, Blacks (ProPhoto with the sRGB transfer)
@@ -881,10 +893,17 @@ fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 
     (color, log_luminance)
 }
 
+/// The fitted Whites curve only sees [0, 1]. Shape the headroom on luminance before
+/// desaturating at the peak. For t = (o - 1) / (peak - 1), t + w*t*(1-t) fixes both
+/// endpoints and has non-negative slope for |w| <= 1. See finish.wgsl.
+fn shape_headroom(o: f32, peak: f32, whites: f32) -> f32 {
+    if whites != 0.0 && o > 1.0 && o < peak { o + whites * (o - 1.0) * ((peak - o) / (peak - 1.0)) } else { o }
+}
+
 /// The tone map on luminance, with the curve's chroma scale and desaturation above `peak`.
-fn luminance_tone(tone: &ToneMap, c: [f32; 3], peak: f32) -> [f32; 3] {
+fn luminance_tone(tone: &ToneMap, c: [f32; 3], peak: f32, hdr_whites: f32) -> [f32; 3] {
     let yl = luminance_2020(c);
-    let o = tone.apply(yl);
+    let o = shape_headroom(tone.apply(yl), peak, hdr_whites);
     let mut d = if yl > 1e-9 { c.map(|v| v * o / yl) } else { [0.0; 3] };
     let k = tone.chroma_scale(o);
     if k != 1.0 {
@@ -1063,6 +1082,20 @@ pub(crate) fn enc(v: f32, dither: f32) -> u8 {
 mod tests {
     use super::*;
     use lightcraft_develop::Process;
+
+    #[test]
+    fn hdr_whites_anchors_white_and_peak() {
+        for peak in [1.0, 1.01, 2.0, 4.0, 16.0] {
+            for w in [-1.0, -0.5, 0.0, 0.5, 1.0] {
+                for y in [0.0, 0.75, 1.0, peak] {
+                    assert_eq!(shape_headroom(y, peak, w), y);
+                }
+                let mid = (peak + 1.0) / 2.0;
+                let expected = mid + w * (peak - 1.0) / 4.0;
+                assert!((shape_headroom(mid, peak, w) - expected).abs() < 1e-6);
+            }
+        }
+    }
 
     /// Every process before V13, which renders global Shadows, negative Texture and the Global wheel as before.
     fn before_v13() -> impl Iterator<Item = Process> {
