@@ -1793,3 +1793,54 @@ fn device_histogram_is_exact() {
     assert_eq!((r.image.width, r.image.height), (500, 400));
     assert_eq!(r.histogram, lightcraft_raster::Histogram::of_srgb8(&r.image), "window");
 }
+
+/// The full output controls the budget even when we only draw a tiny window.
+/// Keep the read halo identical across the swap to exercise the linear cache key.
+#[test]
+fn lens_blur_follows_mask_order_in_a_cached_window() {
+    if !gpu() {
+        return;
+    }
+    use lightcraft_pipeline::{PixelWindow, masks::max_masks, plan, render_cached};
+    let src = Arc::new(Rgb32f::from_fn(1200, 800, |x, _| if x % 4 < 2 { [0.5; 3] } else { [0.1; 3] }));
+    let info = SourceInfo::default();
+    let win = PixelWindow { x: 2920, y: 1940, w: 160, h: 120 };
+    let req = RenderRequest { window: Some(win), ..RenderRequest::fit(6000, 4000) };
+    let mut s = DevelopSettings::default();
+    let limit = {
+        let p = plan(&src, &info, &s, &req);
+        max_masks(&p.frame, p.w, p.h)
+    };
+    let shape = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.2, ry: 0.2, angle: 0.0, feather: 0.0, invert: false };
+    let plain = Mask { components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }], ..Default::default() };
+    s.masks = (1..=limit as u32).map(|id| Mask { id, ..plain.clone() }).collect();
+    let cache = StageCache::default();
+    let draw = |s: &DevelopSettings| {
+        let cpu = render(&src, &info, s, &req).image;
+        assert_eq!(render_cached(&src, &info, s, &req, &cache).image, cpu);
+        let device = |cache| lightcraft_gpu::try_render(&src, &info, s, &req, cache).expect("gpu").image;
+        let fresh = device(None);
+        assert_eq!(device(Some(&cache)), fresh);
+        let (mean, max, _) = diff(&cpu, &fresh);
+        eprintln!("mask budget: mean {mean:.4} LSB, max {max} LSB");
+        assert!(mean < MEAN_LSB && max <= MAX_LSB, "mean {mean}, max {max}");
+        cpu
+    };
+    let sharp = draw(&s);
+    let mut blur = Mask { id: limit as u32 + 1, ..plain.clone() };
+    blur.adjust.lens_blur = 4.0;
+    blur.adjust.lens_blur_transition = 0.0;
+    s.masks.push(blur);
+    assert!(draw(&s) == sharp, "over-budget blur changed the window");
+    s.masks.swap(limit - 1, limit);
+    let blurred = draw(&s);
+    assert!(blurred != sharp);
+    // Same radius, but the selected side is now outside the window.
+    s.masks[limit].adjust = s.masks[limit - 1].adjust;
+    s.masks[limit].adjust.lens_blur_outside = true;
+    s.masks.swap(limit - 1, limit);
+    assert!(draw(&s) == sharp);
+    s.masks.swap(limit - 1, limit);
+    s.masks.insert(0, Mask { id: limit as u32 + 2, ..plain });
+    assert!(draw(&s) == sharp);
+}
