@@ -199,12 +199,18 @@ was observed on our own Lightroom Classic 13 catalogs: `previews.db` maps each `
 image's orientation (`ImageCacheEntry.orientation`) and in the colour space `Pyramid.colorProfile`
 names (`AdobeRGB` or `sRGB`). The largest size on disk is decoded to sRGB, turned upright and kept
 under every grid thumbnail size's cache key, after the import, on a worker of its own ("Using
-Lightroom previews" in the activity stack; the report's `lightroomPreviews`). A thumbnail LightCraft
-rendered itself is never replaced, and an edit renders the photo afresh. A photo edited in LightCraft
-since its import keeps that edit on a re-import (Update existing off) and gets no Lightroom preview, which
-shows Lightroom's edit, not the one it has; a photo whose settings are still the ones its import gave it
-(Lightroom's: an import stamps the photo edited at the moment it is imported) does. The report's `lightroomPreviewsUsed` counts only photos whose thumbnails
-the disk cache stored. The loupe is not seeded: the
+Lightroom previews" in the activity stack; the report's `lightroomPreviews`). A size whose thumbnail
+LightCraft has already rendered is skipped, and an edit renders the photo afresh. A render that finishes
+while the preview is being decoded (a few milliseconds per photo) can still be replaced by it; the
+thumbnail then shows Lightroom's rendering of the same settings until the photo is edited or the entry
+leaves the cache. On a re-import with Update existing off, a photo keeps its settings, and gets
+Lightroom's preview only while they are the ones the catalog gives it: applying the catalog's settings
+again would change none of them. An edit in LightCraft, or an earlier import of a Lightroom edit the
+catalog has since changed, makes them differ, and the photo gets no preview. The settings are compared,
+not the times they were set, so a re-import with Update existing on (which stamps the photo edited) is
+not taken for an edit, and an edit made in the same second as the import is. An edit made only to a
+setting the catalog does not name (one Lightroom has no counterpart for) is not seen. The report's
+`lightroomPreviewsUsed` counts only photos whose thumbnails the disk cache stored. The loupe is not seeded: the
 standard previews (mostly 1024 px) are smaller than it draws. A store that is missing, unreadable or
 laid out otherwise gives no thumbnails and changes nothing else.
 

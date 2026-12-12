@@ -373,10 +373,17 @@ pub(crate) struct AppliedImport {
     pub(crate) index: ImportIndex,
     /// Each catalog image (`Adobe_images.id_local`) and the library photo it became or matched.
     pub(crate) ids: HashMap<i64, PhotoId>,
-    /// The catalog images whose library photo kept an edit made in LightCraft since it was imported (`update_existing`
-    /// off): Lightroom's rendering of them is not what the photo looks like. (A photo that kept the settings its
-    /// import gave it, Lightroom's, is not one of them.)
+    /// The catalog images whose library photo kept settings other than the ones this catalog gives it (`update_existing`
+    /// off; see `shows_lightroom_settings`): Lightroom's rendering of them is not what the photo looks like.
     pub(crate) edited_here: HashSet<i64>,
+}
+
+/// Whether `p`'s settings are what this catalog gives it: Lightroom's settings (`partial`, the catalog's mapped
+/// settings) would change none of them. A photo the catalog gives no settings to is not compared: it kept settings
+/// made in LightCraft. (Settings Lightroom's do not name are not compared either: an edit made only to one of those
+/// isn't seen.)
+fn shows_lightroom_settings(p: &Photo, partial: Option<&Value>) -> bool {
+    partial.is_some_and(|partial| p.develop_matches(lightcraft_develop::apply_partial(&p.develop, partial, 1.0)))
 }
 
 fn identity(data: &CatalogImport, photo: &CatalogPhoto) -> String {
@@ -1519,11 +1526,6 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         let previous_develop = (p.develop.clone(), p.edited.clone());
         if keep_develop {
             preserved.insert(src.source_id);
-            // (an import stamps the photo imported and, with Lightroom's settings, edited at the same moment; an edit
-            // in LightCraft afterwards moves `edited` on)
-            if p.edited.as_deref().is_some_and(|edited| edited != p.imported) {
-                edited_here.insert(src.source_id);
-            }
         }
         let orientation = lightroom_orientation(text(&src.image, "orientation")).unwrap_or_default();
         let stored_aspect = number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64;
@@ -1556,20 +1558,23 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if !src.keywords.is_empty() {
             p.meta.keywords = src.keywords.clone();
         }
-        if !src.settings.is_empty() && !keep_develop {
-            match mapped_settings(
+        let mapped = (!src.settings.is_empty()).then(|| {
+            mapped_settings(
                 &src.settings,
                 crate::crs::Target::for_photo(&p),
                 p.width.max(1) as f64 / p.height.max(1) as f64,
                 orientation,
                 stored_aspect,
                 p.develop.orientation,
-            ) {
+            )
+        });
+        if let Some(mapped) = mapped.as_ref().filter(|_| !keep_develop) {
+            match mapped {
                 Ok((partial, unknown)) => {
-                    p.develop = Arc::new(lightcraft_develop::apply_partial(&p.develop, &partial, 1.0));
+                    p.develop = Arc::new(lightcraft_develop::apply_partial(&p.develop, partial, 1.0));
                     p.edited = Some(now.clone());
                     if !unknown.is_empty() {
-                        unmapped.insert(src.source_id, unknown);
+                        unmapped.insert(src.source_id, unknown.clone());
                     }
                 }
                 Err(e) => warnings.push(format!("image {} settings: {e}", src.source_id)),
@@ -1577,6 +1582,14 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         }
         if keep_develop {
             (p.develop, p.edited) = previous_develop;
+            // Lightroom's rendering shows the photo only while its settings are what the catalog gives it now: an edit
+            // in LightCraft, or an earlier import's Lightroom edit the catalog has since changed, makes them differ.
+            // (Compared by the settings, not by when they were set: a re-import with Update existing on moves `edited`
+            // on without an edit, and an edit can land in the same second as the import.)
+            let partial = mapped.as_ref().and_then(|m| m.as_ref().ok()).map(|(partial, _)| partial);
+            if !shows_lightroom_settings(&p, partial) {
+                edited_here.insert(src.source_id);
+            }
         }
         s.pin_import_denoisers(&mut p, &mut default_denoiser);
         // Missing files bypass normal-file preparation, including its Local promotion.

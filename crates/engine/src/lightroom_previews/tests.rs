@@ -85,7 +85,11 @@ fn the_store_is_found_beside_a_catalog_only() {
 fn reads_the_largest_preview_on_disk_and_never_a_name_that_leaves_the_store() {
     let dir = temp_dir("read");
     let other = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
-    let s = store(&dir, "Cat", &[(1, UUID, "BC"), (2, "../../../../../../../../etc/passwd-0000", "AB"), (3, other, "AB")], &[320]);
+    // image 2's name leads out of the store, to a preview that is there: `<store>/./../o/../outside-…` is `<dir>/outside-…`
+    let outside = "../outside";
+    let s = store(&dir, "Cat", &[(1, UUID, "BC"), (2, outside, "AB"), (3, other, "AB")], &[320]);
+    std::fs::create_dir_all(dir.join("o")).unwrap();
+    std::fs::write(dir.join(format!("outside-{DIGEST}_320")), two_colour_jpeg()).unwrap();
     // image 3's pyramid has no file at all
     std::fs::remove_dir_all(s.join("A")).unwrap();
     let wanted = [1, 2, 3, 4].into_iter().collect();
@@ -125,13 +129,23 @@ fn a_stand_in_decodes_upright() {
 
 /// A catalog whose one photo has `test.ARW` as its original, beside a store with its preview.
 fn catalog_with_preview(name: &str, original: bool) -> (TempDir, PathBuf) {
+    catalog_with_settings(name, original, None)
+}
+
+/// [`catalog_with_preview`] whose photo has Lightroom develop `settings` (`Adobe_imageDevelopSettings.text`).
+fn catalog_with_settings(name: &str, original: bool, settings: Option<&str>) -> (TempDir, PathBuf) {
     let dir = temp_dir(name);
     std::fs::create_dir_all(dir.join("Photos")).unwrap();
     if original {
         std::fs::write(dir.join("Photos/test.ARW"), b"raw bytes the import must not read").unwrap();
     }
     let source = dir.join("source.lrcat");
-    std::fs::write(&source, native_catalog(&photo_tables((dir.to_str().unwrap(), "")))).unwrap();
+    let mut tables = photo_tables((dir.to_str().unwrap(), ""));
+    if let Some(settings) = settings {
+        use crate::lightroom_sqlite::Value::{Integer, Null, Text};
+        tables.push(("Adobe_imageDevelopSettings", "id_local INTEGER PRIMARY KEY, image, text", vec![Null, Integer(1), Text(settings.into())]));
+    }
+    std::fs::write(&source, native_catalog(&tables)).unwrap();
     store(&dir, "source", &[(1, UUID, "AB")], &[1024, 320]);
     (dir, source)
 }
@@ -173,9 +187,9 @@ fn an_online_only_original_is_not_read_and_shows_lightroom_preview() {
     assert!(s.media.rendered.get(view).is_none(), "the loupe renders the original: a 1024 px preview is too small for it");
 }
 
-/// A thumbnail LightCraft rendered itself is never replaced by Lightroom's.
+/// A thumbnail LightCraft has already rendered is not replaced by Lightroom's (one that lands during the decode can be).
 #[test]
-fn a_seed_never_replaces_a_render() {
+fn a_seed_does_not_replace_a_kept_render() {
     let (_dir, source) = catalog_with_preview("keeps-render", true);
     let mut s = crate::Session::new();
     counting_probe(&mut s);
@@ -211,11 +225,13 @@ fn a_missing_original_gets_the_preview_and_a_local_one_is_read() {
 }
 
 /// A photo that kept its LightCraft edit on a re-import (Update existing off) is not shown as Lightroom
-/// rendered it: its thumbnails are of the edit it has (CodeRabbit on #4552). One whose edit is still the settings its
-/// import gave it (Lightroom's) is. With Update existing on, it takes Lightroom's edit, and Lightroom's preview with it.
+/// rendered it: its thumbnails are of the edit it has (CodeRabbit on #4552). One whose settings are still the ones the
+/// catalog gives it is, also after a re-import with Update existing on, which stamps it edited again. An edit counts
+/// even when it lands in the same second as the import. With Update existing on, the photo takes Lightroom's edit,
+/// and Lightroom's preview with it.
 #[test]
 fn a_photo_that_kept_its_edit_gets_no_preview() {
-    let (_dir, source) = catalog_with_preview("kept-edit", true);
+    let (_dir, source) = catalog_with_settings("kept-edit", true, Some("s = { Exposure2012 = 0.5, Contrast2012 = 10 }"));
     let mut s = crate::Session::new();
     counting_probe(&mut s);
     let import = |s: &mut crate::Session, update_existing| {
@@ -225,23 +241,17 @@ fn a_photo_that_kept_its_edit_gets_no_preview() {
     };
     let first = import(&mut s, false);
     let id = PhotoId(first.report["mapping"]["1"].as_u64().unwrap());
-    // the settings an import gives a photo from its catalog are stamped edited when it is imported
-    let (imported, lightroom) = s.catalog.photo(id).map(|p| (p.imported.clone(), p.develop.clone())).unwrap();
-    let op = lightcraft_catalog::Op::SetDevelop { id, settings: lightroom, label: "Import".into(), edited: Some(imported) };
-    s.catalog.apply(op).unwrap();
     let untouched = import(&mut s, false);
     assert_eq!(untouched.report["preservedExistingEdits"], 1, "{}", untouched.report);
-    assert_eq!(untouched.report["lightroomPreviews"], 1, "its edit is Lightroom's: {}", untouched.report);
+    assert_eq!(untouched.report["lightroomPreviews"], 1, "its settings are Lightroom's: {}", untouched.report);
+    import(&mut s, true);
+    let after_update = import(&mut s, false);
+    assert_eq!(after_update.report["lightroomPreviews"], 1, "re-imported, not edited: {}", after_update.report);
 
-    // an edit in LightCraft afterwards (times are kept to the second: stamped later than the import explicitly)
-    let mut settings = lightcraft_develop::DevelopSettings::default();
-    settings.light.exposure = 0.75;
-    let op = lightcraft_catalog::Op::SetDevelop {
-        id,
-        settings: Arc::new(settings),
-        label: "Personal edit".into(),
-        edited: Some("2999-01-01T00:00:00".into()),
-    };
+    // an edit in LightCraft stamped with the very second the photo was imported
+    let (imported, mut settings) = s.catalog.photo(id).map(|p| (p.imported.clone(), (*p.develop).clone())).unwrap();
+    settings.light.exposure += 0.75;
+    let op = lightcraft_catalog::Op::SetDevelop { id, settings: Arc::new(settings), label: "Personal edit".into(), edited: Some(imported) };
     s.catalog.apply(op).unwrap();
 
     let again = import(&mut s, false);
