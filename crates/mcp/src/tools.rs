@@ -138,7 +138,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
         tool(
             "render_preview",
             "Render preview",
-            "Render a photo with its current develop settings (cropped) and return it as an image (`max_side` is the long edge; does not change selection). Only returns an image and never writes a file; use render_photo to also save a file.",
+            "Render a photo with its current develop settings (cropped) and return it as an image (`max_side` is the long edge; does not change selection). Only returns an image and never writes a file; use render_photo to also save a file. An image too large for one reply (over 8 MiB) comes back smaller, with `renderedWidth`, `renderedHeight` and a `warning`.",
             json!({
                 "id": {"type": "integer", "description": "Photo id (default: the active photo); selection is unchanged"},
                 "max_side": {"type": "integer", "description": "Long edge in pixels (default 1024, max 4096)"},
@@ -224,7 +224,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
         tool(
             "render_photo",
             "Render photo",
-            "Render a photo with its current develop settings (cropped) and return it as an image so you can look at the result. To just look, use render_preview, which never writes a file. `path`, when given, is overwritten with the rendered file; a catalogued original or its XMP sidecar is refused instead.",
+            "Render a photo with its current develop settings (cropped) and return it as an image so you can look at the result. To just look, use render_preview, which never writes a file. `path`, when given, is overwritten with the rendered file; a catalogued original or its XMP sidecar is refused instead. An image too large for one reply (over 8 MiB) comes back smaller, with `renderedWidth`, `renderedHeight` and a `warning`; the file keeps the full size.",
             json!({
                 "id": {"type": "integer", "description": "Photo id (default: the active photo); selection is unchanged"},
                 "size": {"type": "integer", "description": "Long edge in pixels (default 1024, max 4096)"},
@@ -378,6 +378,9 @@ fn output_schema(name: &str) -> Option<Value> {
             "width": {"type": "integer", "description": "Image width in pixels"},
             "height": {"type": "integer", "description": "Image height in pixels"},
             "path": {"type": "string", "description": "The file written, when `path` was given"},
+            "renderedWidth": {"type": "integer", "description": "Width of the full image (and of the file), when the image returned is smaller because the full one is too large for one reply"},
+            "renderedHeight": {"type": "integer", "description": "Height of the full image (and of the file), when the image returned is smaller"},
+            "warning": {"type": "string", "description": "Why the image returned is smaller than rendered"},
         }, "required": ["width", "height"]})
     };
     Some(match name {
@@ -687,8 +690,68 @@ impl Drop for TempPng {
     }
 }
 
+/// The largest image, in encoded bytes, that one tool result carries. The reply is a single
+/// JSON-RPC line on stdout, and base64 makes it a third larger. A client can stop the server when
+/// one line is too long: Claude Code stopped it on the 18 MiB reply of a 4096 px PNG render, and
+/// kept it on a 9 MiB reply. 8 MiB of image is a reply of about 11 MiB.
+const INLINE_IMAGE_MAX_BYTES: usize = 8 << 20;
+
+/// A copy of an encoded image, made small enough to send in one reply.
+pub(crate) struct SmallerImage {
+    pub bytes: Vec<u8>,
+    /// Its size in pixels.
+    pub size: (u32, u32),
+    /// The size in pixels of the image it was made from.
+    pub full: (u32, u32),
+}
+
+/// `None` when `bytes` (an encoded image) is at most `max_bytes`; otherwise a copy of the image,
+/// made smaller in the same format until it is.
+pub(crate) fn fit_inline_image(bytes: &[u8], jpeg: bool, max_bytes: usize) -> Result<Option<SmallerImage>, String> {
+    if bytes.len() <= max_bytes {
+        return Ok(None);
+    }
+    let header = lightcraft_codecs::read_header(bytes).map_err(|e| format!("cannot read rendered image: {e}"))?;
+    let full = (header.width, header.height);
+    // The encoded size follows the pixel count, so scale the edge by the square root of the excess,
+    // with a margin; shrink again in the rare case that is not enough.
+    let mut scale = (max_bytes as f64 / bytes.len() as f64).sqrt() * 0.9;
+    let long = full.0.max(full.1) as f64;
+    for _ in 0..8 {
+        let side = ((long * scale) as u32).max(16);
+        let d = lightcraft_codecs::decode(bytes, lightcraft_codecs::DecodeOptions::fit(side, side))
+            .map_err(|e| format!("cannot decode rendered image: {e}"))?;
+        let img = d.to_srgb8();
+        let small = encode_image(if jpeg { "jpg" } else { "png" }, &img, 88)?;
+        if small.len() <= max_bytes {
+            return Ok(Some(SmallerImage { bytes: small, size: (img.width as u32, img.height as u32), full }));
+        }
+        if side == 16 {
+            break;
+        }
+        scale *= 0.75;
+    }
+    Err(format!("the rendered image is too large to send in one reply even when made smaller (limit {max_bytes} bytes)"))
+}
+
+/// Say in a tool result that its image is a smaller copy, and where to get the full size.
+fn note_smaller_image(info: &mut Value, small: &SmallerImage, saved: bool) {
+    let ((w, h), (full_w, full_h)) = (small.size, small.full);
+    info["width"] = json!(w);
+    info["height"] = json!(h);
+    info["renderedWidth"] = json!(full_w);
+    info["renderedHeight"] = json!(full_h);
+    let full_size = if saved {
+        "the file saved to `path` keeps the full size"
+    } else {
+        "to get the full size, save it to a file (`path` on render_photo or screenshot, or the export tool)"
+    };
+    info["warning"] = json!(format!("the {full_w}x{full_h} image is too large to send in one reply, so it is returned at {w}x{h}; {full_size}"));
+}
+
 /// Read a PNG the backend wrote, optionally downscale / re-encode as JPEG, and wrap it as image
-/// content (+ a text block with the metadata).
+/// content (+ a text block with the metadata). An image too large for one reply is returned smaller
+/// (see [`fit_inline_image`]); a file saved to `save_to` keeps the full size.
 fn image_result(file: &std::path::Path, max: Option<u32>, format: &str, save_to: Option<&str>, meta: Value) -> ToolResult {
     let bytes = match std::fs::read(file) {
         Ok(b) => b,
@@ -724,6 +787,14 @@ fn image_result(file: &std::path::Path, max: Option<u32>, format: &str, save_to:
     let mut info = meta;
     info["width"] = json!(w);
     info["height"] = json!(h);
+    let bytes = match fit_inline_image(&bytes, jpeg, INLINE_IMAGE_MAX_BYTES) {
+        Ok(None) => bytes,
+        Ok(Some(small)) => {
+            note_smaller_image(&mut info, &small, save_to.is_some());
+            small.bytes
+        }
+        Err(e) => return ToolResult::error(e),
+    };
     if let Some(p) = save_to {
         info["path"] = json!(p);
     } else if let Some(o) = info.as_object_mut() {
