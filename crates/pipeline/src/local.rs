@@ -20,15 +20,34 @@ pub use craft_develop::local::{
 
 /// White balance (relative to the source's as-shot white) and exposure, in place.
 pub fn scene_linear_pre(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings) {
-    wb_gain(img, info, s, 2f32.powf(s.light.exposure as f32));
+    wb_gain(img, info, s, 2f32.powf(s.light.exposure as f32), false);
 }
 
 /// White balance only (exposure is applied by the per-pixel stage, see [`crate::Prepared`]).
 pub fn white_balance(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings) {
-    wb_gain(img, info, s, 1.0);
+    wb_gain(img, info, s, 1.0, false);
 }
 
-fn wb_gain(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings, gain: f32) {
+/// Keep the negative half of the sensor noise until the joint colour filter has averaged it.
+pub(crate) fn white_balance_for_nr(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings, retain_signed: bool) {
+    if retain_signed {
+        wb_gain(img, info, s, 1.0, true);
+    } else {
+        white_balance(img, info, s);
+    }
+}
+
+/// The colour filter operates on signed samples, but stages after it still take nonnegative RGB.
+pub(crate) fn clamp_after_nr(img: &mut Rgb32f) {
+    let w = img.width;
+    crate::for_rows(&mut img.data, w, |_, row| {
+        for p in row {
+            *p = p.map(|v| v.max(0.0));
+        }
+    });
+}
+
+fn wb_gain(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings, gain: f32, retain_signed: bool) {
     let m = wb_matrix_for(info, s);
     let w = img.width;
     crate::for_rows(&mut img.data, w, |_, row| {
@@ -41,7 +60,7 @@ fn wb_gain(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings, gain: f32) 
                     m[2][0] * c[0] + m[2][1] * c[1] + m[2][2] * c[2],
                 ];
             }
-            *p = [(c[0] * gain).max(0.0), (c[1] * gain).max(0.0), (c[2] * gain).max(0.0)];
+            *p = if retain_signed { c.map(|v| v * gain) } else { c.map(|v| (v * gain).max(0.0)) };
         }
     });
 }

@@ -47,16 +47,53 @@ pub(super) struct Patch<'a> {
     pub tgt: &'a [[f32; 3]],
     pub dist: &'a [f32],
     pub r: f32,
+    pub log: LogSpace,
 }
 
-/// A linear value into the log space the heal works in (negative values count as black).
-fn enc(v: f32) -> f32 {
-    (v.max(0.0) + LOG_FLOOR).ln()
+/// The log space the heal works in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LogSpace {
+    /// `ln(max(v, 0) + LOG_FLOOR)`: negative values count as black (before process V19, and
+    /// whenever the image is clamped before the spots).
+    Floor,
+    /// A generalized log for signed samples (process V19 with colour noise reduction, which clamps
+    /// after it): `ln((v + √(v² + c²)) / 2)`, `c` the image's noise at black. It is `ln v` well above
+    /// the noise, close to linear in `v` within about `c` of black (slope `1 / c` at 0), and only
+    /// logarithmic again far below it, so the heal pins the noise floor additively instead of
+    /// reading it as black and a lone deep outlier is compressed.
+    Signed(f32),
 }
 
-/// A log-space value back to linear, never below black: the inverse of [`enc`].
-fn dec(v: f32) -> f32 {
-    (v.exp() - LOG_FLOOR).max(0.0)
+impl LogSpace {
+    /// [`LogSpace::Signed`] at the image's noise at black `sigma` (linear), never finer than
+    /// [`LOG_FLOOR`].
+    pub fn signed(sigma: f32) -> LogSpace {
+        LogSpace::Signed(if sigma.is_finite() { sigma.max(LOG_FLOOR) } else { LOG_FLOOR })
+    }
+
+    /// A linear value into this log space.
+    fn enc(self, v: f32) -> f32 {
+        match self {
+            LogSpace::Floor => (v.max(0.0) + LOG_FLOOR).ln(),
+            LogSpace::Signed(c) => {
+                let s = v.hypot(c);
+                // (below zero the same value without the cancellation of v + s)
+                if v >= 0.0 { ((v + s) * 0.5).ln() } else { (c * c / (2.0 * (s - v))).ln() }
+            }
+        }
+    }
+
+    /// A log-space value back to linear: the inverse of [`LogSpace::enc`] (under `Floor` never below
+    /// black).
+    fn dec(self, u: f32) -> f32 {
+        match self {
+            LogSpace::Floor => (u.exp() - LOG_FLOOR).max(0.0),
+            LogSpace::Signed(c) => {
+                let e = u.exp();
+                e - c * c / (4.0 * e)
+            }
+        }
+    }
 }
 
 /// The most pixels a spot's box may hold for the pinned heal. At its peak the heal keeps about 16
@@ -92,7 +129,7 @@ pub(super) fn heal(p: &Patch<'_>) -> Option<Vec<[f32; 3]>> {
                 continue;
             }
             let j = (yy * sub.w + xx) * 3;
-            let v: [f32; 3] = std::array::from_fn(|c| dec(source[c][i] + fill.get(j + c).copied().unwrap_or(0.0)));
+            let v: [f32; 3] = std::array::from_fn(|c| p.log.dec(source[c][i] + fill.get(j + c).copied().unwrap_or(0.0)));
             if v.iter().all(|c| c.is_finite()) {
                 out[i] = v;
             }
@@ -106,7 +143,7 @@ pub(super) fn heal(p: &Patch<'_>) -> Option<Vec<[f32; 3]>> {
 /// [`GAIN_RANGE`]; 1 when either has too few pixels or no detail at all.
 fn detail_gain(p: &Patch<'_>, cover: &[bool]) -> f32 {
     let fine = |px: &[[f32; 3]]| {
-        let l = Plane { width: p.w, height: p.h, data: px.iter().map(|c| enc(luminance_2020(*c))).collect() };
+        let l = Plane { width: p.w, height: p.h, data: px.iter().map(|c| p.log.enc(luminance_2020(*c))).collect() };
         let base = gaussian(&l, DETAIL_SIGMA);
         l.data.iter().zip(&base.data).map(|(v, b)| (v - b).abs()).collect::<Vec<f32>>()
     };
@@ -133,7 +170,7 @@ fn median(mut v: Vec<f32>) -> Option<f32> {
 /// The source in log space, per channel, its fine detail scaled by `gain`.
 fn source_log(p: &Patch<'_>, gain: f32) -> [Vec<f32>; 3] {
     std::array::from_fn(|c| {
-        let l = Plane { width: p.w, height: p.h, data: p.src.iter().map(|v| enc(v[c])).collect() };
+        let l = Plane { width: p.w, height: p.h, data: p.src.iter().map(|v| p.log.enc(v[c])).collect() };
         if (gain - 1.0).abs() < 1e-3 {
             return l.data;
         }
@@ -151,7 +188,7 @@ fn edge_ratio(p: &Patch<'_>, cover: &[bool], source: &[Vec<f32>; 3]) -> [Vec<f32
         let ratio = Plane {
             width: p.w,
             height: p.h,
-            data: p.tgt.iter().zip(&source[c]).zip(cover).map(|((t, s), inside)| if *inside { 0.0 } else { enc(t[c]) - s }).collect(),
+            data: p.tgt.iter().zip(&source[c]).zip(cover).map(|((t, s), inside)| if *inside { 0.0 } else { p.log.enc(t[c]) - s }).collect(),
         };
         let blurred = gaussian(&ratio, DETAIL_SIGMA);
         blurred.data.iter().zip(&weight.data).map(|(v, m)| v / m.max(1e-4)).collect()
@@ -448,7 +485,7 @@ mod tests {
     /// before anything is allocated; one at the limit is not.
     #[test]
     fn a_box_too_big_for_the_working_memory_is_left_to_the_averaged_heal() {
-        let patch = |w, h| Patch { w, h, src: &[], tgt: &[], dist: &[], r: 1.0 };
+        let patch = |w, h| Patch { w, h, src: &[], tgt: &[], dist: &[], r: 1.0, log: super::LogSpace::Floor };
         assert!(heal(&patch(MAX_PIXELS + 1, 1)).is_none());
         assert!(heal(&patch(MAX_SPOT_SPAN, MAX_SPOT_SPAN)).is_none());
         assert!(heal(&patch(usize::MAX, 2)).is_none());
