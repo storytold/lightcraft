@@ -1,6 +1,7 @@
 //! Recognition commands: `faces.index` (embed the faces in the library), `faces.suggest` (who might an unnamed
 //! face be?), `faces.person` (one person's faces, and the unnamed faces that look like them), `faces.unnamed` (every
-//! unnamed face, look-alikes together) and `faces.setName` / `faces.nameFaces` (name one face, or many at once, which is
+//! unnamed face, look-alikes together), `faces.add` / `faces.remove` (draw or delete one face region by hand) and
+//! `faces.setName` / `faces.nameFaces` (name one face, or many at once, which is
 //! what teaches the suggestions). `faces.renamePerson` renames every in-library face of one person, or merges two
 //! people when asked.
 //!
@@ -91,6 +92,92 @@ fn set_name(s: &mut Session, p: &Value) -> Result<Value> {
     s.commit(if name.is_some() { "Name Face" } else { "Clear Face Name" }, Op::SetMeta { id, meta: Box::new(meta) })?;
     s.skip_auto_write = true;
     Ok(json!({"id": id.0, "index": index, "name": name}))
+}
+
+/// Two face boxes closer than this on every edge are the same box, for `faces.add` (refuses a twin) and
+/// `faces.remove` (accepts the box at the index). One rule for both, so boxes that are distinct on add can never
+/// match on removal. The slack covers a caller turning a listed `x1 - x0` back into a width, which can land a float
+/// epsilon away from the stored endpoint.
+const BOX_TOLERANCE: f64 = 1e-9;
+
+/// The smallest side (normalized) a hand-drawn face box may have: the same floor detected faces are held to, so a
+/// stray click cannot leave an invisible, un-pickable box.
+const MIN_FACE_SIDE: f64 = 0.005;
+
+/// Whether two boxes are the same box under [`BOX_TOLERANCE`].
+fn same_box(a: &lightcraft_geom::Rect, b: &lightcraft_geom::Rect) -> bool {
+    let same = |a: f64, b: f64| (a - b).abs() <= BOX_TOLERANCE;
+    same(a.x0, b.x0) && same(a.y0, b.y0) && same(a.x1, b.x1) && same(a.y1, b.y1)
+}
+
+/// The `rect` parameter of `faces.add` / `faces.remove`: `[x, y, w, h]`, or the `{x0, y0, x1, y1}` shape the face
+/// listings return. Four finite numbers; the endpoints are computed once, so what is checked is what is stored.
+fn rect_param(p: &Value, c: &str) -> Result<lightcraft_geom::Rect> {
+    const SHAPE: &str = "`rect` must be four finite numbers, `[x, y, w, h]` or `{x0, y0, x1, y1}`";
+    let num = |v: Option<&Value>| v.and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad(c, SHAPE));
+    match p.get("rect") {
+        Some(Value::Array(a)) if a.len() == 4 => {
+            let (x, y, w, h) = (num(a.first())?, num(a.get(1))?, num(a.get(2))?, num(a.get(3))?);
+            // `x + w` can round back to `x` for a width near the float epsilon: an empty box.
+            Ok(lightcraft_geom::Rect::new(x, y, x + w, y + h))
+        }
+        Some(Value::Object(o)) => Ok(lightcraft_geom::Rect::new(num(o.get("x0"))?, num(o.get("y0"))?, num(o.get("x1"))?, num(o.get("y1"))?)),
+        _ => Err(bad(c, SHAPE)),
+    }
+}
+
+/// `faces.add {id?, rect, name?}`: draw one face region by hand, as one undo step. `rect` is `[x, y, w, h]` (or
+/// `{x0, y0, x1, y1}`), normalized 0..1 in the photo's upright frame, and must lie wholly inside it with each side
+/// longer than [`MIN_FACE_SIDE`] (by more than [`BOX_TOLERANCE`], so a side at the floor is refused whatever the float
+/// rounding of its corners): a box outside the photo or too small is refused, never clamped. A box that is the
+/// same (see [`same_box`]) as an existing face's is refused too. `name` is optional (see [`name_param`]); a drawn
+/// face carries no detected marker.
+fn add_face(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "faces.add";
+    let id = super::photo_id(p, C)?.or_else(|| s.active()).ok_or_else(|| bad(C, "no photo"))?;
+    let rect = rect_param(p, C)?;
+    if rect.x0 < 0.0 || rect.y0 < 0.0 || rect.x1 > 1.0 || rect.y1 > 1.0 {
+        return Err(bad(C, "`rect` must lie wholly inside the photo (0..1)"));
+    }
+    if rect.x1 - rect.x0 <= MIN_FACE_SIDE + BOX_TOLERANCE || rect.y1 - rect.y0 <= MIN_FACE_SIDE + BOX_TOLERANCE {
+        return Err(bad(C, format!("`rect` must be wider and taller than {MIN_FACE_SIDE} of the photo")));
+    }
+    let name = name_param(p, C)?;
+    let mut meta = s.catalog.photo(id).ok_or_else(|| bad(C, "no such photo"))?.meta.clone();
+    // Two faces with the same box cannot be told apart by `faces.remove`'s index + box target:
+    // after the first is removed the second moves into its index and matches too. Keep boxes unique,
+    // under the very rule `faces.remove` matches with.
+    if meta.regions.iter().any(|region| region.kind == lightcraft_meta::RegionKind::Face && same_box(&region.rect, &rect)) {
+        return Err(bad(C, "a face with this box already exists in the photo"));
+    }
+    let index = meta.regions.len();
+    meta.regions.push(lightcraft_meta::Region { rect, kind: lightcraft_meta::RegionKind::Face, name: name.clone(), description: None });
+    s.commit("Add Face", Op::SetMeta { id, meta: Box::new(meta) })?;
+    s.skip_auto_write = true;
+    Ok(json!({"id": id.0, "index": index, "name": name}))
+}
+
+/// `faces.remove {id?, index, rect}`: delete the face region at `index`, as one undo step. `rect` (same shapes as
+/// `faces.add`) must be the box found at that index ([`same_box`]), so a list that shifted between listing and
+/// deletion cannot remove a different face. A photo without that face (a missing photo, a missing index, a region
+/// that is not a face, or a box that no longer matches) is refused and changes nothing. `rect` is required: an
+/// index alone is exactly the stale target this refuses.
+fn remove_face(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "faces.remove";
+    let id = super::photo_id(p, C)?.or_else(|| s.active()).ok_or_else(|| bad(C, "no photo"))?;
+    let index = p.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(C, "missing or invalid `index`"))?;
+    let expected = rect_param(p, C)?;
+    let mut meta = s.catalog.photo(id).ok_or_else(|| bad(C, "no such photo"))?.meta.clone();
+    let Some(region) = meta.regions.get(index).filter(|r| r.kind == lightcraft_meta::RegionKind::Face) else {
+        return Err(bad(C, "no such face"));
+    };
+    if !same_box(&region.rect, &expected) {
+        return Err(bad(C, format!("the face at index {index} has a different box; re-list the faces and retry")));
+    }
+    meta.regions.remove(index);
+    s.commit("Remove Face", Op::SetMeta { id, meta: Box::new(meta) })?;
+    s.skip_auto_write = true;
+    Ok(json!({"id": id.0, "index": index, "removed": true}))
 }
 
 /// `faces.renamePerson {from, to, merge?}`: give every in-library face of `from` the exact name `to`, as one undo
@@ -1240,6 +1327,24 @@ pub fn specs() -> Vec<CommandSpec> {
             "{id?, index, name} — name a face region (null or empty clears it); undoable; the sidecar is not touched",
             super::always,
             set_name
+        ),
+        cmd!(
+            "faces.add",
+            "Add Face",
+            [],
+            None,
+            "{id?, rect: [x, y, w, h] | {x0, y0, x1, y1}, name?} → {id, index, name} — draw one face region by hand (normalized 0..1 in the photo's upright frame, wholly inside the photo, each side over 0.005; a box outside it, too small, or the same as an existing face's box (within 1e-9) is refused, never clamped); undoable; the sidecar is not touched",
+            super::always,
+            add_face
+        ),
+        cmd!(
+            "faces.remove",
+            "Remove Face",
+            [],
+            None,
+            "{id?, index, rect: [x, y, w, h] | {x0, y0, x1, y1}} → {id, index, removed} — delete the face region at `index` whose box is `rect` (within 1e-9, the rule faces.add dedupes by); `rect` is required, so a stale index after an earlier removal is refused rather than removing another face; refused when the photo, the index, the region kind or the box is not that face, and then nothing changes; undoable; the sidecar is not touched",
+            super::always,
+            remove_face
         ),
         cmd!(
             "faces.renamePerson",
