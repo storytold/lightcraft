@@ -882,7 +882,7 @@ impl Renderer {
             sampler_descriptor.address_mode_v,
         ]
         .map(address_mode_wrap_flag);
-        let sampling = native_sampling(texture, &sampler_descriptor);
+        let sampling = native_sampling(&sampler_descriptor);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             compare: None,
             ..sampler_descriptor
@@ -956,7 +956,7 @@ impl Renderer {
             sampler_descriptor.address_mode_v,
         ]
         .map(address_mode_wrap_flag);
-        let sampling = native_sampling(texture, &sampler_descriptor);
+        let sampling = native_sampling(&sampler_descriptor);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             compare: None,
             ..sampler_descriptor
@@ -1191,13 +1191,11 @@ enum Sampling {
     Mixed = 2,
 }
 
-fn native_sampling(texture: &wgpu::TextureView, sampler: &wgpu::SamplerDescriptor<'_>) -> Sampling {
-    // The sampler clamps the mip level to the range of the bound view.
+fn native_sampling(sampler: &wgpu::SamplerDescriptor<'_>) -> Sampling {
     let mixed = sampler.min_filter != sampler.mag_filter;
     // A clamped LOD can select a different filter from the footprint alone, even at one mip.
     let clamped_filter = mixed && (sampler.lod_min_clamp > 0.0 || sampler.lod_max_clamp == 0.0);
-    if texture.texture().mip_level_count() > 1
-        || clamped_filter
+    if clamped_filter
         || [sampler.address_mode_u, sampler.address_mode_v]
             .contains(&wgpu::AddressMode::ClampToBorder)
         || sampler.anisotropy_clamp > 1

@@ -725,7 +725,7 @@ mod tests {
                     height: 2,
                     depth_or_array_layers: 1,
                 },
-                mip_level_count: 1,
+                mip_level_count: 2,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
@@ -735,11 +735,17 @@ mod tests {
             Default::default(),
             &[
                 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255,
+                // Second mip, outside the bound view.
+                0, 0, 0, 255,
             ],
         );
+        let base = texture.create_view(&wgpu::TextureViewDescriptor {
+            mip_level_count: Some(1),
+            ..Default::default()
+        });
         let id = renderer.register_native_texture_with_sampler_options(
             device,
-            &texture.create_view(&Default::default()),
+            &base,
             wgpu::SamplerDescriptor {
                 address_mode_u: wgpu::AddressMode::Repeat,
                 address_mode_v: wgpu::AddressMode::ClampToEdge,
@@ -765,7 +771,7 @@ mod tests {
         }
         let clamped_id = renderer.register_native_texture_with_sampler_options(
             device,
-            &texture.create_view(&Default::default()),
+            &base,
             wgpu::SamplerDescriptor {
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Nearest,

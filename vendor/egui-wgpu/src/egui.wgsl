@@ -139,7 +139,8 @@ fn sample_texel(coords: vec2i, linear: bool) -> vec4f {
 }
 
 fn sample_texture(in: VertexOutput, linear: bool) -> vec4<f32> {
-    let hardware = r_tex_flags.y == 1u;
+    // Only the mip levels in the bound view participate in filtering.
+    let hardware = r_tex_flags.y == 1u || textureNumLevels(r_tex_color) > 1u;
     if r_locals.predictable_texture_filtering == 0 && (!linear || hardware) {
         // Hardware filtering: fast, but varies across GPUs and drivers.
         let texel = textureSample(r_tex_color, r_tex_sampler, in.tex_coord);
