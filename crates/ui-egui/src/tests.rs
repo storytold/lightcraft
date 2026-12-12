@@ -91,6 +91,7 @@ mod masking;
 mod masking_layout;
 mod menubar;
 mod merge_preview;
+mod missing_here;
 mod missing_sweep;
 mod mixer_picker;
 mod mode_dropdowns;

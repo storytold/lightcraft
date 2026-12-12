@@ -544,10 +544,54 @@ fn find_missing(s: &mut Session, p: &Value) -> Result<Value> {
     commit_find(s, plan)
 }
 
+/// What [`missing_here`] found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MissingHere {
+    /// Library photos missing from their place whose content is a browsed file's here (several when the library has
+    /// photos with the same content, a virtual copy's included).
+    pub photos: Vec<PhotoId>,
+    /// Some of their places haven't been checked yet: the count may grow.
+    pub checking: bool,
+    /// Library photos with a browsed file's content here whose own file was there when last checked: the count may grow
+    /// when it's checked again and found gone (asking again does that, once the answer is old).
+    pub present: usize,
+}
+
+/// Of the photos `ids` (a folder browsed in Local), the library photos whose file is missing from its place and has the
+/// content of one of the browsed files here: a file another app moved or copied here, that Find Missing Photos run on
+/// this folder relinks. The library photo isn't relinked by itself: its file may only be on a disk that isn't connected,
+/// and the one here a copy. Asks the file-availability cache (checked in the background in the app), so it never waits
+/// on a disk: a place not checked yet doesn't count.
+pub fn missing_here(s: &Session, ids: &[PhotoId]) -> MissingHere {
+    let here: HashSet<&str> =
+        ids.iter().filter_map(|id| s.catalog.photo(*id)).filter(|p| p.local && !p.deleted).filter_map(|p| stored_hash(p)).collect();
+    let mut out = MissingHere::default();
+    if here.is_empty() {
+        return out;
+    }
+    for p in s.catalog.photos().filter(|p| p.in_library() && !p.deleted) {
+        let (Some(h), Some(f)) = (stored_hash(p), p.library_file()) else { continue };
+        if !here.contains(h) {
+            continue;
+        }
+        match s.media.availability.exists(f) {
+            Some(false) => out.photos.push(p.id),
+            None => out.checking = true,
+            Some(true) => out.present += 1,
+        }
+    }
+    out
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "library.missing", "Missing Photos", [], None, "{} → [{id, path}] — photos whose original file isn't where the library expects it (every file is looked at: on a network share that takes minutes, so the desktop app, asked over its control channel, checks on a worker thread, with a row in the activity stack that can stop it, and answers when it is done)", always, |s, _| {
             Ok(missing_json(missing(s)))
+        }),
+        cmd!(query "library.missingHere", "Missing Photos Here", [], None, "{} → {photos, ids, checking} — in a folder browsed in Local, how many library photos (ids: which) are missing from their place and have the content of a file here (moved or copied here by another app; file.findMissing with this folder and these ids relinks them). Files not checked yet don't count: checking is true while some aren't", always, |s, _| {
+            let ids = s.visible_cloned();
+            let m = missing_here(s, &ids);
+            Ok(json!({"photos": m.photos.len(), "ids": m.photos.iter().map(|id| id.0).collect::<Vec<_>>(), "checking": m.checking}))
         }),
         cmd!(
             "photo.relink",

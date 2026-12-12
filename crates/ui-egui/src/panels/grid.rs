@@ -94,6 +94,10 @@ pub struct GridCache {
     stacks: Option<(u64, Arc<StackIndex>)>,
     /// How many of the photos are browsed (Local) ones, by generation.
     local: Option<(u64, usize)>,
+    /// The library photos missing with the content of a browsed file here, by generation, catalog revision
+    /// and the file checks' generation; and when it was counted, if it may change (some files with a browsed file's
+    /// content are missing, there, or not checked yet).
+    missing_here: Option<((u64, u64, u64), Arc<Vec<PhotoId>>, Option<web_time::Instant>)>,
     /// What was read of each photo of the list last shown.
     read: Option<ListRead>,
 }
@@ -265,6 +269,40 @@ impl GridCache {
         }
     }
 
+    /// [`lightcraft_engine::cmd::missing::missing_here`], counted again when the photos shown, the catalog or a file's
+    /// presence changed, and every few seconds while it may change: the file checks answer from what they found last,
+    /// and look again only when asked once that is old. Asking again finds a file moved away since it was last seen,
+    /// and one back again (a disk plugged in), so the note comes and goes with them.
+    /// Each frame asks for the next count again: a frame drawn for something else in between drops what an earlier
+    /// one asked for.
+    pub(crate) fn missing_here(
+        &mut self,
+        ctx: &egui::Context,
+        s: &lightcraft_engine::Session,
+        ids: &[PhotoId],
+        generation: u64,
+    ) -> Arc<Vec<PhotoId>> {
+        const AGAIN: web_time::Duration = web_time::Duration::from_secs(5);
+        let key = (generation, s.catalog.revision, s.media.availability.gone_generation());
+        if let Some((k, found, at)) = &self.missing_here
+            && *k == key
+            && at.is_none_or(|at| at.elapsed() < AGAIN)
+        {
+            if let Some(at) = at {
+                ctx.request_repaint_after(AGAIN.saturating_sub(at.elapsed()));
+            }
+            return found.clone();
+        }
+        let m = lightcraft_engine::cmd::missing::missing_here(s, ids);
+        let may_change = !m.photos.is_empty() || m.checking || m.present > 0;
+        if may_change {
+            ctx.request_repaint_after(AGAIN);
+        }
+        let found = Arc::new(m.photos);
+        self.missing_here = Some((key, found.clone(), may_change.then(web_time::Instant::now)));
+        found
+    }
+
     fn local(&mut self, cat: &Catalog, ids: &[PhotoId], generation: u64) -> usize {
         match self.local {
             Some((g, n)) if g == generation => n,
@@ -318,7 +356,8 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     match app.session.browse.clone().filter(|_| app.session.source == lightcraft_engine::LibrarySource::Folder) {
         Some(b) => {
             let local = app.caches.grid.local(&app.session.catalog, &ids, generation);
-            folder_header(app, ui, &b, &ids, local, &cnt);
+            let missing = app.caches.grid.missing_here(ui.ctx(), &app.session, &ids, generation);
+            folder_header(app, ui, &b, &ids, (local, &missing), &cnt);
         }
         None => {
             library_header(app, ui, &cnt);
@@ -1024,8 +1063,17 @@ fn empty_folder_hint(browse: Option<&lightcraft_engine::Browse>) -> &'static str
 }
 
 /// The header of a Local folder view: the path as a breadcrumb (each part opens that folder),
-/// Include subfolders, Add to My Photos.
-fn folder_header(app: &mut LightcraftApp, ui: &mut egui::Ui, b: &lightcraft_engine::Browse, ids: &[PhotoId], local_n: usize, cnt: &str) -> Rect {
+/// Include subfolders, Add to My Photos, and how many of its files are My Photos' missing photos, with Relink.
+/// `counts`: how many of the photos are browsed (Local) ones, and the library photos missing with a file here.
+fn folder_header(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    b: &lightcraft_engine::Browse,
+    ids: &[PhotoId],
+    counts: (usize, &[PhotoId]),
+    cnt: &str,
+) -> Rect {
+    let (local_n, missing) = counts;
     let t = Tokens::get(ui.ctx());
     // The path/count and actions need independent rows. The frame reserves the actual height,
     // including any wrapped actions, so the grid below never paints under the header.
@@ -1101,10 +1149,55 @@ fn folder_header(app: &mut LightcraftApp, ui: &mut egui::Ui, b: &lightcraft_engi
                     }
                 }
             }
+            if !missing.is_empty() {
+                missing_here_note(app, ui, b, missing, real, interactive);
+            }
         });
     });
     register(ui, "grid:folderHeader", header.response.rect);
     header.response.rect
+}
+
+/// The folder bar's note on files another app moved (or copied) here whose photos My Photos is missing (`missing`),
+/// and its Relink: Find Missing Photos run on the folder for those photos only, so no other missing photo is relinked to
+/// a file here that only has its name and size. Relinked only when asked, as a photo's own file may be on a disk that
+/// isn't connected and the one here a copy. `real`: not a sizing or measuring pass; `interactive`: clickable.
+fn missing_here_note(app: &mut LightcraftApp, ui: &mut egui::Ui, b: &lightcraft_engine::Browse, missing: &[PhotoId], real: bool, interactive: bool) {
+    use craft::behavior::Proposal;
+    let t = Tokens::get(ui.ctx());
+    // photos, not files: the library may have several photos with one file's content (a virtual copy's included)
+    let n = missing.len();
+    let note = if n == 1 {
+        crate::i18n::tr("1 photo in My Photos matches a file here, but its own file is missing").to_string()
+    } else {
+        crate::i18n::tr_format!("{n} photos in My Photos match files here, but their own files are missing", n = n)
+    };
+    let shown = ui.label(egui::RichText::new(&note).size(12.5).color(t.text_dim));
+    register(ui, "grid:missingHere", shown.rect);
+    // it comes when the background file checks find a file gone, away from where focus is
+    crate::widgets::announce_live(&shown);
+    let button = || {
+        craft::ui::buttons::Button::new(crate::i18n::tr("Relink").to_owned())
+            .id_salt(("folder-header-relink", &b.path))
+            .tooltip(crate::i18n::tr(
+                "Find those photos' files in this folder: they use the files here from now on, with their faces, ratings and edits",
+            ))
+            .enabled(interactive)
+    };
+    let clicked = if !real {
+        let child = ui.new_child(egui::UiBuilder::new().max_rect(ui.available_rect_before_wrap()).sizing_pass().invisible());
+        let size = button().measure_in(&child, Proposal::Width(ui.available_width()));
+        ui.allocate_exact_size(size, Sense::hover());
+        false
+    } else {
+        let shown = button().show(ui);
+        crate::widgets::register_response("button:relinkMissingHere", shown.response.interact_rect, &shown.response);
+        ui.is_enabled() && shown.clicked()
+    };
+    let ids: Vec<u64> = missing.iter().map(|id| id.0).collect();
+    if clicked && let Err(e) = app.run("file.findMissing", json!({"folder": b.path, "ids": ids})) {
+        app.toast(ui.ctx(), e);
+    }
 }
 
 /// The folders a breadcrumb shows for `path`: each name with the path that opens it, spelled as
