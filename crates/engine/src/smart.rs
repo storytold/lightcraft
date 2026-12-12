@@ -663,6 +663,7 @@ pub fn load(path: &Path) -> Result<crate::media::DecodedSource, String> {
         denoised: None,
         camera_profile: None,
         outliers: false,
+        lens: None,
         from_proxy: true,
         reduced: false,
     })
