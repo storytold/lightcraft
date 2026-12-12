@@ -278,8 +278,8 @@ cannot vouch for:
   would cross the 16 M invocation budget (`FLUSH_INVOCATIONS`). Orientation, resizing, crop and warp,
   white balance and finish run in bands of about 4 MP to keep individual dispatches short on slow GPUs.
   Buffers released by earlier stages are reused by later ones, lowering peak device memory.
-- **Incomplete geometry (#3037).** Each 16×16 workgroup in the resampling and white balance passes
-  increments a counter once. Finish compares the device count with the number requested across all
+- **Incomplete geometry (#3037).** Each 16×16 resampling group and each contiguous 256-pixel white
+  balance group increments a counter once. Finish compares the device count with the number requested across all
   bands. A mismatch leaves the output unwritten, so the existing completeness check rejects it before
   the view can cache it or an export can encode it. Checking finish alone would accept missing input
   rows as opaque black. This detects missing workgroups. It cannot verify individual writes or

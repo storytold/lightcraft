@@ -1807,3 +1807,16 @@ fn banded_straightened_jpeg_matches_cpu() {
     s.crop.geometry.angle = -3.0;
     check("portrait JPEG crop", &src, &SourceInfo::default(), &s, &RenderRequest::exact(1801, 2701));
 }
+
+/// A white-balance band can end mid-row. The next pixel must get the
+/// same colour transform, including the incomplete final workgroup.
+#[test]
+fn white_balance_across_pixel_bands_matches_cpu() {
+    if !gpu() {
+        return;
+    }
+    let src = Arc::new(Rgb32f::from_fn(2049, 2049, |x, y| [0.12, 0.1 + (x % 13) as f32 / 30.0, 0.1 + (y % 7) as f32 / 20.0]));
+    let mut s = DevelopSettings::default();
+    (s.wb.mode, s.wb.temp, s.wb.tint) = (WbMode::Custom, 4600.0, 15.0);
+    check("white balance across bands", &src, &SourceInfo::default(), &s, &RenderRequest::fit(2049, 2049));
+}

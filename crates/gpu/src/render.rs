@@ -209,6 +209,21 @@ impl<'a> Cx<'a> {
         self.completed = Some(completed);
     }
 
+    // White balance has no neighbours. Keep each workgroup on 256 contiguous
+    // pixels, including across row boundaries, and count it like a grid tile.
+    fn white_balance(&mut self, n: usize, matrix: Option<[[f32; 3]; 3]>, src: &Buf, dst: &Buf) {
+        let completed = self.completed.take().unwrap_or_else(|| self.zeroed(1));
+        self.grid_groups += n.div_ceil(256) as u32;
+        let mut p = vec![n as u32, matrix.is_some() as u32];
+        p.extend(matrix.unwrap_or_default().iter().flatten().map(|v| v.to_bits()));
+        for start in (0..n).step_by(BAND_PIXELS) {
+            p.push(start as u32);
+            self.run("wb_k", &p, &[Some(src), Some(dst), None, Some(&completed)], groups1(BAND_PIXELS.min(n - start)));
+            p.pop();
+        }
+        self.completed = Some(completed);
+    }
+
     /// The finish kernel's `aux` buffer: `aux`, then the crystal grain's tables when it has them
     /// (copied on the GPU from the resident ones, see [`Gpu::grain_tables`]).
     pub fn finish_aux(&mut self, aux: &[f32], grain: Option<&lightcraft_pipeline::finish::GrainModel>) -> Buf {
@@ -1158,10 +1173,8 @@ fn linear(cx: &mut Cx<'_>, sampled: &Buf, info: &SourceInfo, plan: &Plan<'_>, ho
     } else {
         // `lin_cpu`'s order: white balance, defringe, spots, red eye
         let m = local::wb_matrix_for(info, s);
-        let mut p = vec![w as u32, h as u32, m.is_some() as u32];
-        p.extend(m.unwrap_or_default().iter().flatten().map(|v| v.to_bits()));
         let out = cx.gpu.buffer(n * 3);
-        cx.grid("wb_k", &p, [Some(sampled), Some(&out), None], (w, h));
+        cx.white_balance(n, m, sampled, &out);
         let out = defringe(cx, out, plan);
         let out = spots(cx, out, plan);
         if plan.eyes.is_empty() {

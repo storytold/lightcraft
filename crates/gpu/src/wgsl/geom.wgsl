@@ -199,24 +199,24 @@ fn sample_warp(@builtin(global_invocation_id) id: vec3<u32>) {
     put(g.y * w + g.x, v);
 }
 
-// The first pass over the sampled frame also writes a full RGB buffer. Use
-// the same checked grid, including when white balance is the identity.
-// P: w, h, has matrix, 3×3 row-major matrix, first row.
-@compute @workgroup_size(16, 16)
+// P: pixel count, has matrix, 3×3 row-major matrix, first pixel.
+// Each band is at most 16384 groups wide, so groups1 uses only X.
+@compute @workgroup_size(256)
 fn wb_k(@builtin(global_invocation_id) id: vec3<u32>) {
-    let g = grid_pixel(id, pu(12u));
-    let w = pu(0u);
-    if (g.x >= w || g.y >= pu(1u)) {
+    if ((id.x & 255u) == 0u) {
+        atomicAdd(&completed[0], 1u);
+    }
+    let i = id.x + pu(11u);
+    if (i >= pu(0u)) {
         return;
     }
-    let i = g.y * w + g.x;
     let j = 3u * i;
     var c = vec3<f32>(src[j], src[j + 1u], src[j + 2u]);
-    if (pu(2u) != 0u) {
+    if (pu(1u) != 0u) {
         c = vec3<f32>(
-            pf(3u) * c.x + pf(4u) * c.y + pf(5u) * c.z,
-            pf(6u) * c.x + pf(7u) * c.y + pf(8u) * c.z,
-            pf(9u) * c.x + pf(10u) * c.y + pf(11u) * c.z,
+            pf(2u) * c.x + pf(3u) * c.y + pf(4u) * c.z,
+            pf(5u) * c.x + pf(6u) * c.y + pf(7u) * c.z,
+            pf(8u) * c.x + pf(9u) * c.y + pf(10u) * c.z,
         );
     }
     put(i, max(c, vec3<f32>(0.0)));
