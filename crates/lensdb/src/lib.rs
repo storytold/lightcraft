@@ -220,6 +220,24 @@ impl LensDb {
         self.best_lens(lens_make, name, camera, |l| l.names_exactly(name))
     }
 
+    /// The profile of `camera`'s built-in lens, for a file that names no lens. `spec` is the lens text the file does
+    /// have, a [`spec_name`] ("8.8-36.8mm f/1.8-2.8") or nothing: with several profiles on the camera's mount (the
+    /// lens alone, the lens with a converter) its focal range picks one, and without it only a sole profile is taken.
+    /// A profile named by focal length ("18-46mm f/3.5-6.4") must have the words of `spec`, whole.
+    /// Profiles that fit the focal range equally well are ambiguous, and none is taken, nor is a profile whose mount
+    /// is not exactly the camera's, case included. `None` for a body whose lens can be changed, since any lens of its
+    /// mount could be on it: the database starts the mount name of a camera with a fixed lens with a lower-case letter
+    /// ("canonG7X"), a body's with a capital ("Canon EF"), see <https://lensfun.github.io/manual/latest/el_mount.html>.
+    pub fn find_built_in_lens(&self, spec: &str, camera: &Camera) -> Option<&Profile> {
+        if !camera.mount.starts_with(char::is_lowercase) {
+            return None;
+        }
+        let spec_words = words(spec);
+        let names_spec = |model: &String| spec_words.is_empty() || words(model).windows(spec_words.len()).any(|w| w == spec_words);
+        let eligible = |l: &Profile| l.mounts.contains(&camera.mount) && (!l.named_by_focal_length() || l.models.iter().any(names_spec));
+        self.fixed_lens_match(&tokens(spec), eligible).filter(|&(_, unique)| unique).map(|(p, _)| p)
+    }
+
     fn best_lens(&self, lens_make: Option<&str>, lens_model: &str, camera: Option<&Camera>, eligible: impl Fn(&Profile) -> bool) -> Option<&Profile> {
         let exif = tokens(lens_model);
         if exif.is_empty() {
@@ -253,24 +271,26 @@ impl LensDb {
         if cam.mount.is_empty() {
             return None;
         }
-        let cands: Vec<&Profile> = self
-            .lenses
-            .iter()
-            .filter(|l| l.mounts.iter().any(|m| m.eq_ignore_ascii_case(&cam.mount)))
-            .filter(|l| !l.models.iter().any(|m| tokens(m).iter().any(|t| t == "mm")))
-            .collect();
+        let eligible = |l: &Profile| l.mounts.iter().any(|m| m.eq_ignore_ascii_case(&cam.mount)) && !l.named_by_focal_length();
+        self.fixed_lens_match(exif, eligible).map(|(p, _)| p)
+    }
+
+    /// The `eligible` profile that best fits the focal range in `exif`, and whether no other profile scored as high.
+    fn fixed_lens_match(&self, exif: &[String], eligible: impl Fn(&Profile) -> bool) -> Option<(&Profile, bool)> {
+        let cands: Vec<&Profile> = self.lenses.iter().filter(|l| eligible(l)).collect();
         // an interchangeable mount has many lenses; a built-in lens has one or a few profiles
         if cands.is_empty() || cands.len() > MAX_FIXED_CANDIDATES {
             return None;
         }
         let Some((lo, hi)) = exif_focal_range(exif) else {
-            return (cands.len() == 1).then(|| cands[0]);
+            return (cands.len() == 1).then(|| (cands[0], true));
         };
         let (lo, hi) = (lo * 0.9, hi * 1.1);
         if !lo.is_finite() || !hi.is_finite() {
             return None;
         }
         let mut best: Option<(f64, &Profile)> = None;
+        let mut tied = false;
         for p in cands {
             let focals: Vec<f64> =
                 p.distortion.iter().map(|d| d.0).chain(p.tca.iter().map(|t| t.0)).chain(p.vignetting.iter().map(|v| v.focal)).collect();
@@ -278,11 +298,23 @@ impl LensDb {
                 continue;
             }
             let score = focals.iter().filter(|f| (lo..=hi).contains(*f)).count() as f64 / focals.len() as f64;
-            if score > 0.0 && best.is_none_or(|(s, b)| score > s || (score == s && b.crop_factor.is_none() && p.crop_factor.is_some())) {
-                best = Some((score, p));
+            if score <= 0.0 {
+                continue;
             }
+            match best {
+                Some((s, _)) if score < s => continue,
+                // a tie prefers a profile whose calibration crop is known
+                Some((s, b)) if score == s => {
+                    tied = true;
+                    if b.crop_factor.is_some() || p.crop_factor.is_none() {
+                        continue;
+                    }
+                }
+                _ => tied = false,
+            }
+            best = Some((score, p));
         }
-        best.map(|(_, p)| p)
+        best.map(|(_, p)| (p, !tied))
     }
 }
 
@@ -327,6 +359,25 @@ fn read_capped(path: &Path) -> Result<String, Error> {
         return Err(Error::TooLarge);
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The [`tokens`] of each word, a range and its "mm" being one word ("C1 - 18 - 46 mm f/3.5" → [c, 1], [], [18, 46, mm],
+/// [f, 3.5]).
+fn words(s: &str) -> Vec<Vec<String>> {
+    let mut words: Vec<String> = Vec::new();
+    let is_number = |s: &str| s.starts_with(|c: char| c.is_ascii_digit());
+    for part in s.to_lowercase().split_whitespace() {
+        let after_dash = part.trim_start_matches('-');
+        match words.last_mut().filter(|w| is_number(w.trim_start_matches(['f', '/']))) {
+            Some(number)
+                if part.starts_with("mm") || after_dash.is_empty() || is_number(after_dash) && (part.starts_with('-') || number.ends_with('-')) =>
+            {
+                number.push_str(part)
+            }
+            _ => words.push(part.to_string()),
+        }
+    }
+    words.iter().map(|w| tokens(w)).collect()
 }
 
 /// Lower-case word tokens; letters and digits are split ("24-105mm" → 24, 105, mm), decimals kept ("2.8").
@@ -563,6 +614,11 @@ impl Profile {
     pub fn names_exactly(&self, name: &str) -> bool {
         let want = tokens(name);
         !want.is_empty() && self.models.iter().any(|m| tokens(m) == want)
+    }
+
+    /// Whether one of the profile's names states a focal length ("18-55mm f/3.5-5.6"), not just a camera.
+    fn named_by_focal_length(&self) -> bool {
+        self.models.iter().any(|m| tokens(m).iter().any(|t| t == "mm"))
     }
 
     /// Distortion ratio `r_d / r_u` at lensfun radius `r` for `focal` (1 when the profile has none).

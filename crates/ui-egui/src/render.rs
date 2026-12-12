@@ -73,9 +73,10 @@ pub enum Slot {
     HdrHistogram,
     /// Input of the selected Tone Curve. Strict request identity, no displayed texture.
     CurveHistogram,
-    /// A small sRGB render of the loupe's photo that the scopes under the histogram measure
-    /// ([`Renderer::scope_frame`]); no texture. Never converted for the display profile: the
-    /// scopes read the photo's sRGB values.
+    /// A small render of the loupe's photo that the scopes under the histogram measure
+    /// ([`Renderer::scope_frame`]), in the colour space they measure in
+    /// ([`crate::state::UiState::scope_space`]); no texture. Never converted for the display
+    /// profile: the scopes read the photo's values in that space.
     Scopes,
 }
 
@@ -84,7 +85,9 @@ pub struct ScopeFrame {
     pub photo: PhotoId,
     /// The render job's key: a new frame replaces the scopes' textures.
     pub key: u64,
-    /// The photo, sRGB, small (its long edge about [`crate::panels::scopes::EDGE`]).
+    /// The colour space the image is rendered in, and so measured in.
+    pub space: lightcraft_engine::pipeline::OutputSpace,
+    /// The photo, in `space` (encoded 8-bit), small (its long edge about [`crate::panels::scopes::EDGE`]).
     pub image: Arc<lightcraft_raster::Rgba8>,
 }
 
@@ -98,24 +101,42 @@ pub struct ScopeMeasurement {
     pub key: u64,
     /// The scope it was measured for.
     pub scope: crate::state::Scope,
+    /// The colour space of the frame it was measured in: it is only ever drawn against that space's graticule.
+    pub space: lightcraft_engine::pipeline::OutputSpace,
     vectorscopes: Vec<(u8, Arc<lightcraft_raster::scope::Vectorscope>)>,
     waveform: Option<Arc<lightcraft_raster::scope::Waveform>>,
 }
 
 impl ScopeMeasurement {
-    fn of(photo: PhotoId, key: u64, scope: crate::state::Scope, image: &lightcraft_raster::Rgba8) -> Self {
+    fn of(
+        photo: PhotoId,
+        key: u64,
+        scope: crate::state::Scope,
+        space: lightcraft_engine::pipeline::OutputSpace,
+        image: &lightcraft_raster::Rgba8,
+    ) -> Self {
         use lightcraft_raster::scope::{Vectorscope, Waveform};
+        let measured_in = space.scope_space();
         let (mut vectorscopes, mut waveform) = (Vec::new(), None);
         match scope {
             crate::state::Scope::Vectorscope => {
                 vectorscopes = crate::state::VectorscopeSettings::ZOOMS
                     .iter()
-                    .map(|&z| (z, Arc::new(if z <= 1 { Vectorscope::of_srgb8(image) } else { Vectorscope::zoomed(image, f32::from(z)) })))
+                    .map(|&z| {
+                        (
+                            z,
+                            Arc::new(if z <= 1 {
+                                Vectorscope::of(image, &measured_in)
+                            } else {
+                                Vectorscope::zoomed_in(image, f32::from(z), &measured_in)
+                            }),
+                        )
+                    })
                     .collect();
             }
-            crate::state::Scope::Waveform => waveform = Some(Arc::new(Waveform::of_srgb8(image))),
+            crate::state::Scope::Waveform => waveform = Some(Arc::new(Waveform::of(image, &measured_in))),
         }
-        Self { photo, key, scope, vectorscopes, waveform }
+        Self { photo, key, scope, space, vectorscopes, waveform }
     }
 
     /// The vectorscope at `zoom`; unmagnified for a zoom it was not measured at.
@@ -435,6 +456,9 @@ pub struct Renderer {
     pub curve_histogram: Option<(PhotoId, u64, Histogram)>,
     /// The last [`Slot::Scopes`] result.
     pub scope_frame: Option<ScopeFrame>,
+    /// The colour space each recent [`Slot::Scopes`] request asked for, by job key (a finished frame
+    /// is in the space it was asked for, which may no longer be the one wanted).
+    scope_spaces: Vec<(u64, lightcraft_engine::pipeline::OutputSpace)>,
     /// The last measurement of each scope (at most one per scope, of any frame, so a scope brought to the
     /// front shows its last plot while the new one is made), and the one being made on a worker thread
     /// ([`Renderer::advance_scope_measurement`]).
@@ -622,6 +646,7 @@ impl Renderer {
             live_hdr_histogram: None,
             curve_histogram: None,
             scope_frame: None,
+            scope_spaces: Vec::new(),
             scope_measurements: Vec::new(),
             scope_measuring: None,
             scope_measure_failed: None,
@@ -1052,6 +1077,12 @@ impl Renderer {
         }
         self.note_request(slot, job.key, priority, "requested", || render_subject(slot, job.photo, Some(&job.origin)));
         self.pending.insert(slot, (job.key, priority));
+        if slot == Slot::Scopes {
+            self.scope_spaces.retain(|(k, _)| *k != job.key);
+            self.scope_spaces.push((job.key, job.request.space));
+            let extra = self.scope_spaces.len().saturating_sub(16);
+            self.scope_spaces.drain(..extra);
+        }
         job.request_id = lightcraft_preview::next_tick();
         self.requests.insert(
             slot,
@@ -1068,7 +1099,7 @@ impl Renderer {
         }
         let key = job.key;
         let background = matches!(slot, Slot::Thumb(_) | Slot::ThumbQuick(_) | Slot::Prefetch(_));
-        // (the scopes measure sRGB: their render is never converted to the display's values)
+        // (the scopes measure their own colour space's values: their render is never converted for the display)
         let display = if slot == Slot::Scopes { None } else { self.display.clone() };
         self.pool.submit(
             slot,
@@ -1699,8 +1730,10 @@ impl Renderer {
         if slot != Slot::Scopes {
             return self.keep_histogram(slot, photo, key, rendered.histogram);
         }
-        // (measured off the UI thread: [`Self::advance_scope_measurement`])
-        self.scope_frame = Some(ScopeFrame { photo, key, image: Arc::new(rendered.image) });
+        // (measured off the UI thread: [`Self::advance_scope_measurement`]; in the space it was asked in. A result too
+        // old for that to be known is dropped, never guessed to be sRGB: the newest request's key is always known)
+        let Some(space) = self.scope_spaces.iter().rev().find(|(k, _)| *k == key).map(|(_, s)| *s) else { return false };
+        self.scope_frame = Some(ScopeFrame { photo, key, space, image: Arc::new(rendered.image) });
         true
     }
 
@@ -1757,8 +1790,8 @@ impl Renderer {
         if measured || self.scope_measure_failed == Some((frame.key, scope)) {
             return arrived;
         }
-        let (photo, key, image) = (frame.photo, frame.key, frame.image.clone());
-        let measure = move || lightcraft_engine::guard::catch("Measuring the scopes", || ScopeMeasurement::of(photo, key, scope, &image));
+        let (photo, key, space, image) = (frame.photo, frame.key, frame.space, frame.image.clone());
+        let measure = move || lightcraft_engine::guard::catch("Measuring the scopes", || ScopeMeasurement::of(photo, key, scope, space, &image));
         #[cfg(not(target_arch = "wasm32"))]
         {
             let (tx, rx) = std::sync::mpsc::channel();
