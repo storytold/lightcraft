@@ -854,6 +854,9 @@ mod tests {
                 tx.send(image).unwrap()
             })],
         );
+        // Direct presentation releases the screenshot texture before readback completes.
+        drop(view);
+        drop(target);
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let image = rx.recv().unwrap();
         assert_eq!(image.size, [8, 1]);
