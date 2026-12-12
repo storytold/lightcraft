@@ -284,13 +284,15 @@ cannot vouch for:
 - **Readback.** The wait has a timeout (60 s); a failed wait, map error or missing map callback
   fails the render (before, a lost device left the readback waiting forever).
 - **Limits.** The device is created with the adapter's limits; every buffer is checked against
-  `min(max_storage_buffer_binding_size, max_buffer_size)` when it is created. A render with a
-  buffer over the limit (24 MP RGB f32 = 275 MiB; a 128 MiB WebGPU-default device; many masks)
-  falls back for that render, without a device error. Dispatches stay under 65535 workgroups per
-  dimension (`groups1` folds 1-D kernels onto two axes). Exports over the limit are not tiled:
-  most stages need neighbourhoods tens to hundreds of pixels wide (guided filters at clarity /
-  base radius, dehaze dark channel) and some need global values (airlight percentile), so tiles
-  would need wide overlaps and a two-pass plan — the CPU renders those exports instead.
+  `min(max_storage_buffer_binding_size, max_buffer_size)` when it is created. If RGB f32 or the packed mask
+  and chroma planes exceed that limit (24 MP RGB needs 275 MiB on a 128 MiB adapter), ordinary
+  8-bit and float HDR renders prepare the full frame on the CPU. This keeps neighbourhood
+  filters and global values such as dehaze airlight consistent. The GPU finishes one band of
+  rows at a time, using local buffer indices and full-frame coordinates for vignette, grain
+  and dither. Each band is read and checked before the next one. Host memory still scales with
+  the full frame. Oversized diagnostic overlays, a row that cannot fit, or an oversized auxiliary
+  table still trigger CPU fallback. Dispatches stay under 65535 workgroups per dimension
+  (`groups1` folds 1-D kernels onto two axes).
 - **Sanity checks on the result.** The output buffer is cleared before the per-pixel stage, which
   writes alpha 255 everywhere: any pixel without it means work did not run, and the GPU is not used
   again (`incomplete image`). An entirely black result (n ≥ 4096 pixels) is re-rendered on the CPU

@@ -699,11 +699,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = pu(F_W);
     let h = pu(F_H);
     let x = gid.x;
-    let y = gid.y + pu(F_Y0);
-    if (x >= w || y >= h) {
+    let row = gid.y + pu(F_Y0);
+    if (x >= w || row >= h) {
         return;
     }
-    let i = y * w + x;
+    let i = row * w + x;
+    let y = row + pu(F_BAND_Y);
     let n = w * h;
     let gain = pf(F_GAIN);
     let ev = pf(F_EV);

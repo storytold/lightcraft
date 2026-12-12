@@ -320,7 +320,8 @@ pub struct Rendered {
 /// The image and planes are computed *before exposure* (so they can be reused while exposure is
 /// dragged): the per-pixel stage multiplies the image by `gain` and shifts log planes by `ev`.
 /// Spatial filters on log luminance are shift-equivariant, so this equals filtering after exposure.
-pub(crate) struct Prepared {
+#[non_exhaustive]
+pub struct Prepared {
     pub img: Arc<Rgb32f>,
     /// Log2 luminance relative to middle grey (before exposure: add `ev`).
     pub log_l: Arc<Plane>,
@@ -822,6 +823,74 @@ enum Src<'a> {
     Shared(&'a Arc<Rgb32f>),
 }
 
+fn lap(what: &str, t: &mut Option<std::time::Instant>) {
+    if let Some(t) = t {
+        eprintln!("  {what}: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        *t = std::time::Instant::now();
+    }
+}
+
+/// Run the whole-frame CPU stages of an existing render plan, including mask
+/// evaluation. A GPU finish can then consume arbitrary rows without halos.
+pub fn prepare_for_finish(src_img: &Rgb32f, info: &SourceInfo, plan: &Plan<'_>, quality: Quality) -> Prepared {
+    prepare_stages(src_img, info, plan, quality, None, &mut None)
+}
+
+fn prepare_stages(
+    src_img: &Rgb32f,
+    info: &SourceInfo,
+    plan: &Plan<'_>,
+    quality: Quality,
+    shared: Option<(&Arc<Rgb32f>, &StageCache)>,
+    t: &mut Option<std::time::Instant>,
+) -> Prepared {
+    let Plan { ref frame, w, h, px_per_long, detail_scale, geo, lin_key, .. } = *plan;
+    let s = &*plan.settings;
+
+    let cached = shared.and_then(|(a, c)| c.get(a, geo));
+    let sampled = match &cached {
+        Some(e) => e.sampled.clone(),
+        None => Arc::new(frame.sample(src_img, w, h)),
+    };
+    lap("sample", t);
+
+    let mut colour_noise = cached.as_ref().and_then(|e| e.colour_noise).filter(|(k, _)| *k == plan.noise_key);
+    let retained = shared.map(|_| sampled.clone());
+    let lin = match cached.as_ref().and_then(|e| e.lin.clone()).filter(|(k, _)| *k == lin_key) {
+        Some((_, img)) => img,
+        None => {
+            // Without a cache the resampled buffer is ours: work on it in place.
+            let mut img = Arc::unwrap_or_clone(sampled);
+            lin_cpu(&mut img, info, plan);
+            if colour_noise.is_none() {
+                colour_noise = self::colour_noise(src_img, info, plan).map(|n| (plan.noise_key, n));
+            }
+            local::denoise(&mut img, s, detail_scale, colour_noise.as_ref().map(|c| &c.1));
+            lens_blur::apply_with(&mut img, s, frame, px_per_long, plan.mattes.as_deref(), plan.lens_subject.as_deref());
+            Arc::new(img)
+        }
+    };
+    lap("wb/spots/nr", t);
+    let mut planes = match cached.map(|e| e.planes) {
+        Some(p) if p.key == lin_key => p,
+        // A draft while noise reduction changes (a slider drag): the wide, edge-aware planes of the
+        // image before the change stand in (noise reduction barely moves a blur that wide); the
+        // per-pixel log luminance and the fine texture band are redone. Keyed so a full-quality
+        // render never takes them.
+        Some(p) if quality == Quality::Draft && p.pre_nr == plan.pre_nr_key => p.for_other_nr(),
+        _ => local::Planes { key: lin_key, pre_nr: plan.pre_nr_key, ..Default::default() },
+    };
+    let mut prep = local::prepare(lin.clone(), plan, quality, &mut planes);
+    if let Some(a) = plan.fixed_air {
+        prep.air = a;
+    }
+    lap("prepare", t);
+    if let Some(((a, c), sampled)) = shared.zip(retained) {
+        c.put(CacheEntry { src: Arc::downgrade(a), geo, sampled, lin: Some((lin_key, lin)), colour_noise, planes });
+    }
+    prep
+}
+
 fn render_impl(
     src: Src<'_>,
     info: &SourceInfo,
@@ -836,65 +905,19 @@ fn render_impl(
     let rendition = settings_for(edit, req);
     let s: &DevelopSettings = &rendition;
     // `Instant::now()` panics on wasm32-unknown-unknown: only read the clock when profiling.
-    let lap = |what: &str, t: &mut Option<std::time::Instant>| {
-        if let Some(t) = t {
-            eprintln!("  {what}: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
-            *t = std::time::Instant::now();
-        }
-    };
     let mut t = profiling().then(std::time::Instant::now);
     let src_img: &Rgb32f = match &src {
         Src::Borrowed(r) => r,
         Src::Shared(a) => a,
     };
     let plan = plan(src_img, info, s, req);
-    let Plan { ref frame, w, h, px_per_long, detail_scale, geo, lin_key, .. } = plan;
-    let s = &*plan.settings;
-
     let shared = match (&src, cache) {
         (Src::Shared(a), Some(c)) => Some((*a, c)),
         _ => None,
     };
-    let cached = shared.and_then(|(a, c)| c.get(a, geo));
-    let sampled = match &cached {
-        Some(e) => e.sampled.clone(),
-        None => Arc::new(frame.sample(src_img, w, h)),
-    };
-    lap("sample", &mut t);
-
-    let mut colour_noise = cached.as_ref().and_then(|e| e.colour_noise).filter(|(k, _)| *k == plan.noise_key);
-    let lin = match cached.as_ref().and_then(|e| e.lin.clone()).filter(|(k, _)| *k == lin_key) {
-        Some((_, img)) => img,
-        None => {
-            // Without a cache the resampled buffer is ours: work on it in place.
-            let mut img = if shared.is_some() { (*sampled).clone() } else { Arc::unwrap_or_clone(sampled.clone()) };
-            lin_cpu(&mut img, info, &plan);
-            if colour_noise.is_none() {
-                colour_noise = self::colour_noise(src_img, info, &plan).map(|n| (plan.noise_key, n));
-            }
-            local::denoise(&mut img, s, detail_scale, colour_noise.as_ref().map(|c| &c.1));
-            lens_blur::apply_with(&mut img, s, frame, px_per_long, plan.mattes.as_deref(), plan.lens_subject.as_deref());
-            Arc::new(img)
-        }
-    };
-    lap("wb/spots/nr", &mut t);
-    let mut planes = match cached.map(|e| e.planes) {
-        Some(p) if p.key == lin_key => p,
-        // A draft while noise reduction changes (a slider drag): the wide, edge-aware planes of the
-        // image before the change stand in (noise reduction barely moves a blur that wide); the
-        // per-pixel log luminance and the fine texture band are redone. Keyed so a full-quality
-        // render never takes them.
-        Some(p) if req.quality == Quality::Draft && p.pre_nr == plan.pre_nr_key => p.for_other_nr(),
-        _ => local::Planes { key: lin_key, pre_nr: plan.pre_nr_key, ..Default::default() },
-    };
-    let mut prep = local::prepare(lin.clone(), &plan, req.quality, &mut planes);
-    if let Some(a) = plan.fixed_air {
-        prep.air = a;
-    }
-    lap("prepare", &mut t);
-    if let Some((a, c)) = shared {
-        c.put(CacheEntry { src: Arc::downgrade(a), geo, sampled, lin: Some((lin_key, lin)), colour_noise, planes });
-    }
+    let prep = prepare_stages(src_img, info, &plan, req.quality, shared, &mut t);
+    let s = &*plan.settings;
+    let frame = &plan.frame;
     if let Some(input) = input {
         return curve_input::finish(&prep, s, frame, info, req, input);
     }
