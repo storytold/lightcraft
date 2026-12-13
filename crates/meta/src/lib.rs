@@ -19,6 +19,7 @@ mod exif;
 pub mod focus;
 pub mod heif;
 mod iptc;
+pub mod live;
 pub mod mrw;
 mod psd;
 mod xmp;

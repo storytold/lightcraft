@@ -42,6 +42,8 @@ mod libops;
 mod library;
 mod lightroom_folder;
 mod lightroom_history;
+#[cfg(not(target_arch = "wasm32"))]
+mod live;
 mod location;
 mod map;
 mod mask_effects;

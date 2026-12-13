@@ -329,6 +329,13 @@ pub enum Dialog {
         /// is confirmed (closed without importing, they are dropped with it).
         then: Vec<String>,
     },
+    /// Choosing the key frame of a Live Photo: the photo, what `live.info` said about its movie, and the
+    /// moment (seconds) chosen.
+    LiveFrame {
+        photo: u64,
+        info: serde_json::Value,
+        time: f64,
+    },
     /// Save the selected mask's sliders as a mask effect preset: which sliders (`FIELDS` names,
     /// the colour as `color_sat`), whether it carries Amount and the brush settings.
     SaveEffect {

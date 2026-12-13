@@ -1624,6 +1624,7 @@ fn ui_commands_9(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             });
             Ok(Value::Null)
         }
+        "dialog.liveFrame" => crate::dialogs::live_frame::open(app, p),
         "dialog.labelNames" => {
             let names =
                 lightcraft_catalog::ColorLabel::ALL.iter().map(|l| app.session.catalog.custom_label_name(*l).unwrap_or("").to_string()).collect();

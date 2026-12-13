@@ -285,6 +285,8 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
         Dialog::DeleteEffects { names } => app.run("mask.deleteEffect", json!({"names": names})),
         Dialog::RemoveFolder { path, disk, .. } => app.run("library.removeFolder", json!({"path": path, "disk": disk})),
         d @ Dialog::SynchronizeFolder { .. } => crate::sync::confirm(app, d),
+        Dialog::LiveFrame { photo, time, info } if super::live_frame::usable(info) => super::live_frame::confirm(app, *photo, *time),
+        Dialog::LiveFrame { .. } => Ok(serde_json::Value::Null),
         Dialog::About
         | Dialog::Shortcuts
         | Dialog::Settings { .. }

@@ -79,5 +79,7 @@ craft-jxl = { workspace = true }
 # Lossless synthetic HEIC files (the import test; decoded when the codecs' `heif` feature is on).
 craft-heif = { workspace = true, features = ["testdata"] }
 libc = { workspace = true }
+# Synthetic Live Photo movies for the live.* command tests.
+lightcraft-codecs = { workspace = true, features = ["testdata"] }
 craft-tiff = { workspace = true }
 crc32fast = { workspace = true }
