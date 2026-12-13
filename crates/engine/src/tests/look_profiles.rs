@@ -210,7 +210,8 @@ fn a_zip_of_a_preset_and_its_profile_works_in_either_order() {
 fn presets_resolve_again_when_a_look_profile_comes_and_goes() {
     let src = temp_dir("later");
     let preset = write(&src, "preset.xmp", &preset_naming_mb1(UUID));
-    let profile = write(&src, "mb1.xmp", &mb1());
+    // (found by its UUID; in a group of its own since it is deleted below)
+    let profile = write(&src, "mb1.xmp", &mb1_in("Deleted Pack", &bw_table()));
     let mut s = Session::with_demo();
     let r = s.execute("preset.import", &json!({"paths": [preset]})).unwrap();
     assert_eq!(r["imported"][0]["unmapped"], json!(["Profile “mb1 profile” (not imported yet)"]), "{r}");
@@ -261,7 +262,7 @@ fn a_look_profiles_settings_apply_at_its_amount() {
 fn look_profiles_survive_a_restart() {
     let src = temp_dir("restartsrc");
     let lib = temp_dir("restartlib");
-    let f = write(&src, "mb1.xmp", &mb1());
+    let f = write(&src, "mb1.xmp", &mb1_in("Restart Pack", &bw_table()));
     let mut s = Session::new().with_fs();
     s.open_library(&lib, true).unwrap();
     s.execute("profile.import", &json!({"paths": [f]})).unwrap();
@@ -357,7 +358,13 @@ fn a_colour_table_that_cant_be_used_is_reported_with_its_reason() {
 
 /// The profile with colour table `table`, in a group of its own (see [`mb1_damaged`]).
 fn mb1_with(table: &str) -> String {
-    look_xmp("mb1 profile", Some("Damaged Tables"), UUID, SETTINGS, Some(table))
+    mb1_in("Damaged Tables", table)
+}
+
+/// The profile in group `group` with colour table `table`: tests that unregister or delete it
+/// use a group of their own, so the profile id they touch is theirs.
+fn mb1_in(group: &str, table: &str) -> String {
+    look_xmp("mb1 profile", Some(group), UUID, SETTINGS, Some(table))
 }
 
 /// The colour table is part of the render: a table that makes colour grey renders the photo grey
