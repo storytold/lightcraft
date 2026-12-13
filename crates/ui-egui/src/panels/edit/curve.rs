@@ -298,7 +298,10 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
     let drag_ended = resp.drag_stopped() || out.as_ref().is_some_and(host::HostOutput::drag_ended);
     if let Some(out) = &out {
         crate::widgets::register_response("curve", r, &out.response);
-        host::context_menu(ui, &out.response, crate::i18n::tr("Tone Curve"), |ui| curve_reset_menu(app, ui, &ch));
+        // a point curve's menu also depends on the point under the pointer: `point_menu`, once the points are known
+        if ch == "parametric" {
+            host::context_menu(ui, &out.response, crate::i18n::tr("Tone Curve"), |ui| curve_reset_menu(app, ui, &ch));
+        }
     }
     let p = ui.painter();
     p.rect_filled(r, 2.0, t.canvas);
@@ -360,7 +363,8 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
     let line: Vec<Pos2> = (0..=96).map(|i| to_screen(i as f64 / 96.0, curve.eval(i as f64 / 96.0).clamp(0.0, 1.0))).collect();
     p.add(egui::Shape::line(line, Stroke::new(2.0, color)));
     // interaction: drag a point (both axes, between its neighbours; ⌥ = fine), drag empty space to add and
-    // drag a new point, click empty space to add, double-click a point to delete it
+    // drag a new point, click empty space to add, double-click a point or right-click ▸ Delete Control Point
+    // to delete it (the two end points stay)
     let drag_id = egui::Id::unique(("curve-drag", &ch));
     // the point being dragged (stored as `Option<usize>` so a stale value can be cleared)
     let mut dragging: Option<usize> = ui.data(|dd| dd.get_temp::<Option<usize>>(drag_id)).flatten();
@@ -443,6 +447,9 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
         let arr: Vec<[f64; 2]> = v.iter().map(|p| [p.x, p.y]).collect();
         let _ = app.run("develop.curve", json!({"channel": ch, "points": arr}));
     }
+    if let Some(out) = &out {
+        point_menu(app, ui, &out.response, &ch, id, &pts, nearest);
+    }
     // the drag is over when egui says so, or when the pointer comes up without it saying so (a
     // release outside the window would otherwise leave the interaction open, and every later edit a
     // silent preview that Undo cannot take back)
@@ -452,7 +459,6 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
     ui.data_mut(|dd| dd.insert_temp(drag_id, dragging));
     curve_footer(app, ui, d);
     control(app, ui, d, "curve.refineSaturation", true);
-    let _ = id;
 }
 
 /// The row under the curve graph: point-curve presets and reset every curve.
@@ -612,30 +618,75 @@ fn preset_item(ui: &mut egui::Ui, id: &str, label: &str, checked: Option<bool>, 
     (out.response, parent_active && ordinary && enabled && ui.is_enabled() && out.ran)
 }
 
-/// Right-click menu of the curve graph.
+/// Right-click menu of a point curve's graph: over a point that can go, Delete Control Point
+/// (Lightroom Classic's help names this as the way to remove one), then the resets.
+///
+/// The point is read on the right-click and kept while the menu is open (the pointer has moved on to
+/// the menu by then), for this photo and channel only: a menu left open while another photo is shown
+/// does not delete a point of that photo. It is forgotten when the menu closes, so a menu opened by
+/// key later, over no point, does not offer it. The two ends can't be deleted.
+fn point_menu(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    resp: &egui::Response,
+    ch: &str,
+    photo: PhotoId,
+    pts: &[Point],
+    nearest: impl Fn(Pos2) -> Option<(usize, f32)>,
+) {
+    let key = egui::Id::unique("curve-menu-point");
+    // (a framework target's response does not report `secondary_clicked`: the menu opens on this release)
+    if let Some(at) = resp.hover_pos().filter(|_| ui.input(|i| i.pointer.secondary_released())) {
+        let over = nearest(at).filter(|(i, dist)| *dist < 10.0 && *i != 0 && *i + 1 != pts.len()).and_then(|(i, _)| pts.get(i).copied());
+        ui.data_mut(|dd| dd.insert_temp(key, over.map(|q| (photo, ch.to_owned(), q))));
+    }
+    let over = ui
+        .data(|dd| dd.get_temp::<Option<(PhotoId, String, Point)>>(key))
+        .flatten()
+        .filter(|(p, c, _)| *p == photo && c == ch)
+        .and_then(|(_, _, q)| pts.iter().position(|p| *p == q));
+    host::context_menu(ui, resp, crate::i18n::tr("Tone Curve"), |ui| {
+        use craft::ui::contract::Show as _;
+        if let Some(i) = over {
+            if menu_item(ui, "curveMenu:deletePoint", crate::i18n::tr("Delete Control Point").to_string()) {
+                let mut v: Vec<[f64; 2]> = pts.iter().map(|p| [p.x, p.y]).collect();
+                v.remove(i);
+                let _ = app.run("develop.curve", json!({"channel": ch, "points": v}));
+            }
+            craft::ui::display::Divider::horizontal().show(ui);
+        }
+        curve_reset_menu(app, ui, ch);
+    });
+    // (a closing menu still paints its rows for a moment, so ask whether it is open)
+    if !craft::ui::contract::overlay::opened_from(ui.ctx(), resp.id) {
+        ui.data_mut(|dd| dd.insert_temp(key, None::<(PhotoId, String, Point)>));
+    }
+}
+
+/// One row of the curve graph's menu, and whether it ran.
+fn menu_item(ui: &mut egui::Ui, id: &str, label: String) -> bool {
+    use craft::ui::contract::{Props as _, Show as _};
+    let shown = craft::ui::menu::MenuItem::new(label).id_salt(("curve-reset-menu", id)).show(ui);
+    // SDK measurement renders these rows too: it may neither publish invisible automation targets nor
+    // dispatch a reset.
+    let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+    if real {
+        crate::widgets::register_response(id, shown.response.rect, &shown.response);
+    }
+    real && shown.ran
+}
+
+/// The resets in the curve graph's right-click menu.
 fn curve_reset_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, ch: &str) {
     let label = if ch == "parametric" {
         crate::i18n::tr("Reset Parametric Curve").to_string()
     } else {
         crate::i18n::tr_format!("Reset {} Channel", crate::i18n::tr(channel_label(ch)))
     };
-    use craft::ui::contract::{Props as _, Show as _};
-    use craft::ui::menu::MenuItem;
-
-    let item = |ui: &mut egui::Ui, id: &str, label: String| {
-        let shown = MenuItem::new(label).id_salt(("curve-reset-menu", id)).show(ui);
-        // SDK measurement renders these rows too: it may neither publish invisible automation targets nor
-        // dispatch a reset.
-        let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
-        if real {
-            crate::widgets::register_response(id, shown.response.rect, &shown.response);
-        }
-        real && shown.ran
-    };
-    if item(ui, "curveMenu:resetChannel", label) {
+    if menu_item(ui, "curveMenu:resetChannel", label) {
         let _ = app.run("curve.reset", json!({"channel": ch}));
     }
-    if item(ui, "curveMenu:resetAll", crate::i18n::tr("Reset All Curves").to_string()) {
+    if menu_item(ui, "curveMenu:resetAll", crate::i18n::tr("Reset All Curves").to_string()) {
         let _ = app.run("curve.reset", json!({"channel": "all"}));
     }
 }

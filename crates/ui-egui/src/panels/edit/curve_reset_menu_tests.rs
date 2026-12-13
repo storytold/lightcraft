@@ -241,6 +241,27 @@ fn sdk_curve_reset_escape_outside_secondary_and_cancelled_press_do_not_dispatch(
     }
 }
 
+/// A menu opened by key is over no point: it must not offer to delete the point an earlier right-click was on.
+#[test]
+fn sdk_curve_menu_opened_by_key_forgets_the_point_of_an_earlier_right_click() {
+    let mut f = CurveResetFrames::new("master");
+    let offers = |f: &CurveResetFrames| f.rects.iter().any(|(id, _)| id == "curveMenu:deletePoint");
+    let r = f.rect("curve");
+    f.click(pos2(r.left() + 0.4 * r.width(), r.bottom() - 0.6 * r.height()), PointerButton::Secondary);
+    f.settle();
+    assert!(offers(&f), "the right-click was on a point");
+    f.key(Key::Escape);
+    assert!(!f.menu_open());
+    craft::ui::runtime::focus::request(&f.ctx, craft::ui::runtime::focus::FocusTarget::Id(f.hit("curve").id));
+    f.frame(vec![]);
+    let shift_f10 =
+        [true, false].map(|pressed| Event::Key { key: Key::F10, physical_key: Some(Key::F10), pressed, repeat: false, modifiers: Modifiers::SHIFT });
+    f.frame(shift_f10.to_vec());
+    f.settle();
+    assert!(f.menu_open(), "Shift+F10 opens the graph's menu");
+    assert!(!offers(&f), "no point was right-clicked this time");
+}
+
 #[test]
 fn sdk_curve_reset_each_sizing_mode_suppresses_automation_and_commands() {
     for (egui_sizing, sdk_measure) in [(true, false), (false, true), (true, true)] {
