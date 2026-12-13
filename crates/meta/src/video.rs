@@ -3,7 +3,8 @@
 //! Parses ISO base media file format (ISO/IEC 14496-12) and QuickTime containers without
 //! decompressing video frames:
 //! - Movie header (`mvhd`): duration, timescale, creation time.
-//! - Video track header (`tkhd`): width, height, display transform matrix / rotation.
+//! - Video track header (`tkhd`): duration, width, height, display transform matrix / rotation.
+//! - Media header (`mdhd`): the track's own duration and timescale.
 //! - Metadata: XMP (`uuid` with XMP UUID or `udta` `XMP_`), QuickTime tags (`©mak`, `©mod`, `©day`, `©xyz`).
 
 use lightcraft_geom::Orientation;
@@ -25,7 +26,9 @@ const MAC_EPOCH_OFFSET_SECONDS: u64 = 2_082_844_800;
 /// Extracted video container facts and metadata.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VideoMeta {
-    /// Video duration in seconds (e.g. 14.52).
+    /// Video duration in seconds (e.g. 14.52): the primary video track's own running time (its
+    /// `tkhd` presentation duration, else its `mdhd` media duration), which a trimmed clip or one
+    /// whose audio track runs longer can differ from; the movie header is the fallback.
     pub duration: Option<f64>,
     /// Native pixel width of the primary video track.
     pub width: u32,
@@ -204,6 +207,12 @@ struct TrackInfo {
     width: u32,
     height: u32,
     orientation: Option<Orientation>,
+    /// `tkhd` duration in the movie timescale: the trimmed presentation length when the writer
+    /// states one. `None` for an absent or all-ones (unknown) value.
+    track_duration: Option<u64>,
+    /// `mdhd` duration and timescale: the track's own media length, which an edit list can make
+    /// longer than what plays. `None` for an absent or all-ones (unknown) value.
+    media_duration: Option<(u32, u64)>,
 }
 
 /// Parse a `trak` box to extract video dimensions and matrix orientation from its `tkhd`, and the
@@ -217,6 +226,8 @@ fn parse_trak(body: &[u8], budget: &mut usize, depth: usize, meta: &mut Metadata
     let mut width = 0u32;
     let mut height = 0u32;
     let mut orientation = None;
+    let mut track_duration = None;
+    let mut media_duration = None;
 
     for b in read_boxes(body, budget) {
         match &b.kind {
@@ -224,7 +235,8 @@ fn parse_trak(body: &[u8], budget: &mut usize, depth: usize, meta: &mut Metadata
                 let Some(&ver) = b.body.first() else { continue };
                 // ISO-BMFF full box: version, then 24 bits of flags (`track_enabled` is bit 0).
                 enabled = b.body.get(1..4).is_some_and(|flags| flags.get(2).is_some_and(|last| last & 1 != 0));
-                let (matrix_off, w_off, h_off) = if ver == 0 { (40usize, 76usize, 80usize) } else { (52usize, 88usize, 92usize) };
+                let (matrix_off, w_off, h_off, dur_off) =
+                    if ver == 0 { (40usize, 76usize, 80usize, 20usize) } else { (52usize, 88usize, 92usize, 28usize) };
                 if let Some(m) = b.body.get(matrix_off..matrix_off + 36) {
                     orientation = orientation_from_matrix(m);
                 }
@@ -234,6 +246,14 @@ fn parse_trak(body: &[u8], budget: &mut usize, depth: usize, meta: &mut Metadata
                 if let Some(h) = be32(b.body, h_off) {
                     height = h >> 16;
                 }
+                // `tkhd` states the presentation duration in the movie timescale; all ones means
+                // the writer could not determine it (ISO/IEC 14496-12) and it is not a running time.
+                track_duration = if ver == 0 {
+                    be32(b.body, dur_off).filter(|&d| d != u32::MAX).map(u64::from)
+                } else {
+                    be64(b.body, dur_off).filter(|&d| d != u64::MAX)
+                }
+                .filter(|&d| d > 0);
             }
             b"udta" => parse_udta(b.body, meta, xmp, budget, depth + 1),
             b"meta" => parse_meta(b.body, meta, xmp, budget, depth + 1),
@@ -249,6 +269,22 @@ fn parse_trak(body: &[u8], budget: &mut usize, depth: usize, meta: &mut Metadata
                                 is_video = true;
                             }
                         }
+                        b"mdhd" => {
+                            // v0: timescale at 12, 32-bit duration at 16; v1: timescale at 20,
+                            // 64-bit duration at 24. All ones means "unknown".
+                            let ver = child.body.first().copied().unwrap_or(0);
+                            let (ts, dur) = if ver == 0 {
+                                (be32(child.body, 12), be32(child.body, 16).filter(|&d| d != u32::MAX).map(u64::from))
+                            } else {
+                                (be32(child.body, 20), be64(child.body, 24).filter(|&d| d != u64::MAX))
+                            };
+                            if let (Some(ts), Some(dur)) = (ts, dur)
+                                && ts > 0
+                                && dur > 0
+                            {
+                                media_duration = Some((ts, dur));
+                            }
+                        }
                         b"udta" => parse_udta(child.body, meta, xmp, budget, depth + 1),
                         b"meta" => parse_meta(child.body, meta, xmp, budget, depth + 1),
                         _ => {}
@@ -259,7 +295,7 @@ fn parse_trak(body: &[u8], budget: &mut usize, depth: usize, meta: &mut Metadata
         }
     }
 
-    Some(TrackInfo { is_video, enabled, width, height, orientation })
+    Some(TrackInfo { is_video, enabled, width, height, orientation, track_duration, media_duration })
 }
 
 /// Read text payload from a QuickTime user data atom.
@@ -895,7 +931,18 @@ pub fn probe_video(bytes: &[u8]) -> Option<VideoMeta> {
         }
     }
 
-    // `mvhd`'s duration in its timescale; a fragmented movie takes `mehd`'s instead.
+    // A clip runs as long as its primary video track: `tkhd`'s presentation duration (what a trim
+    // leaves to play), else `mdhd`'s media duration. The movie header can be longer than the
+    // picture when another track is (a longer audio track, say), so it is only the fallback; a
+    // fragmented movie then takes `mehd`'s instead.
+    let seconds = |ts: u32, d: u64| (ts > 0 && d > 0).then(|| d as f64 / ts as f64).filter(|s| s.is_finite() && *s > 0.0);
+    if let Some(track) = &primary_track {
+        duration = track
+            .track_duration
+            .and_then(|d| timescale.and_then(|ts| seconds(ts, d)))
+            .or_else(|| track.media_duration.and_then(|(ts, d)| seconds(ts, d)))
+            .or(duration);
+    }
     if duration.is_none()
         && let (Some(ts), Some(d)) = (timescale, fragment_duration)
         && ts > 0
@@ -1320,6 +1367,26 @@ mod tests {
         creation_time: u32,
         fragment_duration: Option<u32>,
     ) -> Vec<u8> {
+        synthetic_mp4_parts(timescale, duration, Some(duration), None, width, height, creation_time, fragment_duration)
+    }
+
+    /// A synthetic MP4 whose movie, video track (`tkhd`) and media (`mdhd`) durations can differ,
+    /// as they do in a trimmed clip or one whose audio track is longer. `None` writes no duration.
+    fn synthetic_mp4_with_durations(timescale: u32, movie_duration: u32, track_duration: Option<u32>, media_duration: Option<(u32, u32)>) -> Vec<u8> {
+        synthetic_mp4_parts(timescale, movie_duration, track_duration, media_duration, 640, 360, 0, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn synthetic_mp4_parts(
+        timescale: u32,
+        movie_duration: u32,
+        track_duration: Option<u32>,
+        media_duration: Option<(u32, u32)>,
+        width: u32,
+        height: u32,
+        creation_time: u32,
+        fragment_duration: Option<u32>,
+    ) -> Vec<u8> {
         let mut out = Vec::new();
 
         // ftyp box (24 bytes)
@@ -1336,7 +1403,7 @@ mod tests {
         mvhd.extend_from_slice(&creation_time.to_be_bytes()); // creation time
         mvhd.extend_from_slice(&0u32.to_be_bytes()); // mod time
         mvhd.extend_from_slice(&timescale.to_be_bytes()); // timescale
-        mvhd.extend_from_slice(&duration.to_be_bytes()); // duration
+        mvhd.extend_from_slice(&movie_duration.to_be_bytes()); // duration
         mvhd.extend_from_slice(&0x00010000u32.to_be_bytes()); // rate 1.0
         mvhd.extend_from_slice(&0x0100u16.to_be_bytes()); // volume 1.0
         mvhd.extend_from_slice(&[0; 10]); // reserved
@@ -1361,7 +1428,7 @@ mod tests {
         tkhd.extend_from_slice(&0u32.to_be_bytes());
         tkhd.extend_from_slice(&1u32.to_be_bytes()); // track_id 1
         tkhd.extend_from_slice(&0u32.to_be_bytes()); // reserved
-        tkhd.extend_from_slice(&duration.to_be_bytes()); // track duration
+        tkhd.extend_from_slice(&track_duration.unwrap_or(0).to_be_bytes()); // track duration
         tkhd.extend_from_slice(&[0; 8]); // reserved
         tkhd.extend_from_slice(&0u16.to_be_bytes()); // layer
         tkhd.extend_from_slice(&0u16.to_be_bytes()); // alternate_group
@@ -1382,6 +1449,16 @@ mod tests {
 
         // mdia box
         let mut mdia = Vec::new();
+        if let Some((media_timescale, media_duration)) = media_duration {
+            // mdhd v0: version/flags, creation, modification, timescale, duration, language, quality
+            let mut mdhd = vec![0, 0, 0, 0];
+            mdhd.extend_from_slice(&creation_time.to_be_bytes());
+            mdhd.extend_from_slice(&0u32.to_be_bytes());
+            mdhd.extend_from_slice(&media_timescale.to_be_bytes());
+            mdhd.extend_from_slice(&media_duration.to_be_bytes());
+            mdhd.extend_from_slice(&0u32.to_be_bytes()); // language + pre_defined
+            write_box(&mut mdia, b"mdhd", &mdhd);
+        }
         // hdlr box
         let mut hdlr = Vec::new();
         hdlr.extend_from_slice(&[0, 0, 0, 0]); // version & flags
@@ -1449,6 +1526,27 @@ mod tests {
         let bytes = synthetic_mp4_with_fragment(1000, 0, 640, 360, 0, Some(3_000));
         let meta = probe_video(&bytes).expect("valid video");
         assert_eq!(meta.duration, Some(3.0));
+    }
+
+    /// A clip runs as long as its video track, not as long as its movie header: a longer audio
+    /// track (or an auxiliary one) would otherwise make the duration badge, the day grouping and
+    /// the Copy/Move folder wrong.
+    #[test]
+    fn the_video_track_duration_wins_over_a_longer_movie() {
+        let bytes = synthetic_mp4_with_durations(1000, 90_000, Some(12_000), None);
+        let meta = probe_video(&bytes).expect("valid video");
+        assert_eq!(meta.duration, Some(12.0));
+    }
+
+    /// A track header that states no duration (or the all-ones unknown sentinel) falls back to the
+    /// media header's own timescale, and only then to the movie header.
+    #[test]
+    fn a_missing_or_unknown_track_duration_falls_back_to_the_media_duration() {
+        let missing = synthetic_mp4_with_durations(1000, 90_000, None, Some((600, 3_000)));
+        assert_eq!(probe_video(&missing).expect("valid video").duration, Some(5.0));
+
+        let unknown = synthetic_mp4_with_durations(1000, 90_000, Some(u32::MAX), Some((600, 3_000)));
+        assert_eq!(probe_video(&unknown).expect("valid video").duration, Some(5.0));
     }
 
     /// A movie that states no positive duration has none to show: the UI prints no time rather
