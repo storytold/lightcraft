@@ -913,7 +913,8 @@ pub(crate) fn gesture_events_at(
             Ok(GestureOutcome::done(Value::Null))
         }
         "ui.text" => {
-            app.synthetic.push(egui::Event::Text(s("text").unwrap_or("").to_string()));
+            let Some(text) = s("text") else { return Err("ui.text: `text` must be a string".into()) };
+            app.synthetic.push(egui::Event::Text(text.to_string()));
             ctx.request_repaint();
             Ok(GestureOutcome::done(Value::Null))
         }
@@ -929,6 +930,9 @@ pub(crate) fn gesture_events_at(
             // below cannot promise dispatch or delivery. With `text`, the synthetic
             // Event::Paste is filtered and canceled like other injected input.
             // The exact request's successful own-output witness already passed this one eligibility engine.
+            if p.get("text").is_some_and(|text| !text.is_string()) {
+                return Err("ui.clipboard: `text` must be a string".into());
+            }
             if !(matches!(paste, PasteDispatch::OwnOutput(true)) && s("action") == Some("paste") && s("text").is_none()) {
                 clipboard.check()?;
             }
