@@ -16,7 +16,7 @@
 //! `dim` `f32`.
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -26,8 +26,8 @@ const MAGIC: &[u8; 4] = b"LCFE";
 /// 3: each face averaged with its mirror image ([`lightcraft_faces::runtime::Embedder::embed_faces`]). A file of an
 /// older version is not read, so its faces are embedded again rather than mixed with the new ones.
 const VERSION: u8 = 3;
-/// Largest cache file we read.
-const MAX_FILE: u64 = 1 << 30;
+/// Largest cache file we read (16 GiB: ~8.2M 512-dim faces, streamed rather than loaded into one buffer).
+const MAX_FILE: u64 = 16 << 30;
 
 pub(crate) type Key = (u64, [i32; 4]);
 
@@ -137,29 +137,52 @@ impl Index {
     }
 
     fn load(&mut self, path: &Path) {
-        let Ok(meta) = std::fs::metadata(path) else { return };
-        if meta.len() > MAX_FILE {
+        let Ok(file) = std::fs::File::open(path) else { return };
+        let Ok(meta) = file.metadata() else { return };
+        if !meta.is_file() || meta.len() > MAX_FILE {
             return;
         }
-        let Ok(bytes) = std::fs::read(path) else { return };
-        let Some((tag_len, rest)) = bytes
-            .strip_prefix(MAGIC)
-            .and_then(|r| r.split_first())
-            .filter(|(v, _)| **v == VERSION)
-            .and_then(|(_, r)| r.split_at_checked(2))
-            .map(|(l, r)| (usize::from(u16::from_le_bytes([l[0], l[1]])), r))
-        else {
+        let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+        let mut prefix = [0u8; 7];
+        if reader.read_exact(&mut prefix).is_err() {
             return;
-        };
-        let Some((tag, rest)) = rest.split_at_checked(tag_len) else { return };
-        let Some((dim, mut rest)) = rest.split_at_checked(4).map(|(d, r)| (u32::from_le_bytes([d[0], d[1], d[2], d[3]]) as usize, r)) else { return };
+        }
+        if &prefix[..4] != MAGIC || prefix[4] != VERSION {
+            return;
+        }
+        let tag_len = usize::from(u16::from_le_bytes([prefix[5], prefix[6]]));
+        let mut tag_and_dim = vec![0u8; tag_len + 4];
+        if reader.read_exact(&mut tag_and_dim).is_err() {
+            return;
+        }
+        let (tag, dim_bytes) = tag_and_dim.split_at(tag_len);
+        let dim = u32::from_le_bytes([dim_bytes[0], dim_bytes[1], dim_bytes[2], dim_bytes[3]]) as usize;
         if tag != self.tag.as_bytes() || dim != self.dim || dim == 0 {
             return;
         }
         self.file_matches = true;
         let record = 8 + 16 + 16 + dim * 4;
-        while let Some((rec, tail)) = rest.split_at_checked(record) {
-            rest = tail;
+        let remaining = meta.len().saturating_sub(7 + tag_len as u64 + 4);
+        self.entries.reserve((remaining / record as u64).min(usize::MAX as u64) as usize);
+        let mut rec = vec![0u8; record];
+        loop {
+            let mut read = 0;
+            while read < record {
+                match reader.read(&mut rec[read..]) {
+                    Ok(0) => {
+                        // a half-written last record (a crash while appending): written fresh at the next save,
+                        // so later records are not appended after it and shifted
+                        self.rewrite = read > 0;
+                        return;
+                    }
+                    Ok(n) => read += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        self.rewrite = true;
+                        return;
+                    }
+                }
+            }
             let photo = u64::from_le_bytes([rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6], rec[7]]);
             let int = |at: usize| i32::from_le_bytes([rec[at], rec[at + 1], rec[at + 2], rec[at + 3]]);
             let key = [int(8), int(12), int(16), int(20)];
@@ -169,9 +192,6 @@ impl Index {
                 self.entries.insert((photo, key), (emb.into(), view));
             }
         }
-        // a half-written last record (a crash while appending): written fresh at the next save, so later records are
-        // not appended after it and shifted
-        self.rewrite = !rest.is_empty();
     }
 
     fn header(&self) -> Vec<u8> {
@@ -185,12 +205,10 @@ impl Index {
         h
     }
 
-    fn record(&self, key: &Key, entry: &Entry) -> Vec<u8> {
-        let mut r = Vec::with_capacity(40 + entry.0.len() * 4);
-        r.extend_from_slice(&key.0.to_le_bytes());
-        key.1.iter().chain(entry.1.iter()).for_each(|k| r.extend_from_slice(&k.to_le_bytes()));
-        entry.0.iter().for_each(|v| r.extend_from_slice(&v.to_le_bytes()));
-        r
+    fn push_record(&self, buf: &mut Vec<u8>, key: &Key, entry: &Entry) {
+        buf.extend_from_slice(&key.0.to_le_bytes());
+        key.1.iter().chain(entry.1.iter()).for_each(|k| buf.extend_from_slice(&k.to_le_bytes()));
+        entry.0.iter().for_each(|v| buf.extend_from_slice(&v.to_le_bytes()));
     }
 
     /// Write what was added since the last save: appended when the file already belongs to this model, else (or when
@@ -205,16 +223,18 @@ impl Index {
         if self.unsaved.is_empty() && !self.rewrite {
             return Ok(());
         }
+        let rec_bytes = 40 + self.dim * 4;
         if self.file_matches && !self.rewrite {
-            let mut buf = Vec::new();
+            let mut buf = Vec::with_capacity(self.unsaved.len().saturating_mul(rec_bytes));
             for (k, e) in &self.unsaved {
-                buf.extend(self.record(k, e));
+                self.push_record(&mut buf, k, e);
             }
             append(&path, &buf)?;
         } else {
             let mut buf = self.header();
+            buf.reserve(self.entries.len().saturating_mul(rec_bytes));
             for (k, e) in &self.entries {
-                buf.extend(self.record(k, e));
+                self.push_record(&mut buf, k, e);
             }
             // a fresh temp file (never a `.part` entry left in the library, which could be a link
             // to a file outside it) renamed over the cache
@@ -548,6 +568,39 @@ mod tests {
         let mut u = Scanned::default();
         u.reset(Some(scan));
         assert!(u.contains(42) && u.contains(43) && u.len() == 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_index_spanning_multiple_read_buffers_loads_and_appends() {
+        const _: () = assert!(MAX_FILE >= 16 << 30);
+        let dir = std::env::temp_dir().join(format!("lc-faces-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("face-embeddings.bin");
+        let dim = 64;
+        let count = 1_000usize; // ~296 KB: spans multiple 64 KiB BufReader chunks
+        let mut a = Index::default();
+        a.reset("m@abc", dim, Some(path.clone()));
+        for i in 0..count {
+            a.insert(i as u64, &rect(0.1), vec![i as f32; dim]);
+        }
+        a.save().unwrap();
+        drop(a);
+
+        let mut b = Index::default();
+        b.reset("m@abc", dim, Some(path.clone()));
+        assert_eq!(b.len(), count);
+        b.insert(count as u64, &rect(0.2), vec![42.0; dim]);
+        b.save().unwrap();
+        drop(b);
+
+        let mut c = Index::default();
+        c.reset("m@abc", dim, Some(path));
+        assert_eq!(c.len(), count + 1);
+        assert_eq!(c.get(0, &rect(0.1)).map(|e| e[0]), Some(0.0));
+        assert_eq!(c.get((count - 1) as u64, &rect(0.1)).map(|e| e[0]), Some((count - 1) as f32));
+        assert_eq!(c.get(count as u64, &rect(0.2)).map(|e| e[0]), Some(42.0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
