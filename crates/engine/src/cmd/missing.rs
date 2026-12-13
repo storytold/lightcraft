@@ -110,7 +110,7 @@ pub fn is_missing(cat: &Catalog, avail: &crate::availability::Availability, id: 
 
 pub(crate) fn relink_op(id: PhotoId, path: &str) -> Op {
     let file_name = Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
-    Op::Relink { id, file_name, source: Source::File { path: path.to_string() }, format: None }
+    Op::Relink { id, file_name, source: Source::File { path: path.to_string() }, format: None, kind: None }
 }
 
 fn relink(s: &mut Session, p: &Value) -> Result<Value> {
@@ -128,14 +128,38 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     // the file may differ from the one imported (another export, a raw that decodes now or not):
     // its size, dimensions and preview-only state follow it
     let mut ops = vec![relink_op(id, &abs)];
-    let probed = if s.media.file_probe.is_some() { crate::import::probe_paths(s, std::slice::from_ref(&abs)).pop() } else { None };
-    let (content, confirmed) = match (probed, s.catalog.photo(id)) {
-        (Some(Ok(info)), Some(ph)) => {
-            let same = info.content_hash.is_some() && !crate::cmd::convert::file_changed(ph, &info);
-            (crate::cmd::convert::content_op(id, ph, info), same)
+    let mut confirmed = false;
+    if s.media.file_probe.is_some()
+        && let (Some(Ok(info)), Some(ph)) = (crate::import::probe_paths(s, std::slice::from_ref(&abs)).pop(), s.catalog.photo(id))
+    {
+        confirmed = info.content_hash.is_some() && !crate::cmd::convert::file_changed(ph, &info);
+        let known_type = !info.format.is_empty();
+        if known_type && let Some(Op::Relink { format, kind, .. }) = ops.first_mut() {
+            *format = Some(info.format.clone());
+            *kind = (ph.kind != info.kind).then_some(info.kind);
         }
-        _ => (None, false),
-    };
+        let format = if known_type { &info.format } else { &ph.format };
+        ops.extend(crate::cmd::convert::content_facts_op(id, ph, format, &info));
+        let camera = if info.meta.camera.is_empty() { &ph.meta.camera } else { &info.meta.camera };
+        let make = if info.meta.make.is_empty() { &ph.meta.make } else { &info.meta.make };
+        let lens = if info.meta.lens.is_empty() { &ph.meta.lens } else { &info.meta.lens };
+        let lens_make = if info.meta.lens_make.is_empty() { &ph.meta.lens_make } else { &info.meta.lens_make };
+        if *camera != ph.meta.camera || *make != ph.meta.make || *lens != ph.meta.lens || *lens_make != ph.meta.lens_make {
+            let mut meta = ph.meta.clone();
+            meta.camera.clone_from(camera);
+            meta.make.clone_from(make);
+            meta.lens.clone_from(lens);
+            meta.lens_make.clone_from(lens_make);
+            ops.push(Op::SetMeta { id, meta: Box::new(meta) });
+        }
+        let same_path = matches!(&ph.source, Source::File { path } if *path == abs);
+        ops.extend(crate::cmd::convert::reload_wb_op(ph, &info, camera, same_path));
+        confirmed &= !ops.iter().any(|op| matches!(op, Op::SetMeta { .. }));
+        confirmed &= info.embedded_lens.as_ref() == ph.embedded_lens.as_deref();
+        if info.embedded_lens.as_ref() != ph.embedded_lens.as_deref() {
+            ops.push(Op::SetEmbeddedLens { id, lens: info.embedded_lens.map(Box::new) });
+        }
+    }
     // a lens lookup remembered against the old file ([`lightcraft_catalog::Photo::lens_checked`]) says
     // nothing about the replacement: a later sweep reads it. Only a successful probe that finds the same
     // content hash (the usual moved-file relink) keeps the stamp; a replacement that could not be read, or
@@ -144,7 +168,6 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     if !confirmed {
         ops.extend(crate::cmd::convert::clear_lens_stamps(&s.catalog, [id]));
     }
-    ops.extend(content);
     let op = match <[Op; 1]>::try_from(ops) {
         Ok([op]) => op,
         Err(ops) => Op::Batch { ops },
