@@ -50,13 +50,16 @@ pub fn open_with(path: &str, app: &str) -> Result<(), String> {
             c
         }
     };
+    crate::window_gpu::strip_relaunch_env(&mut c);
     c.spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// macOS: run `open` and wait for it (it returns as soon as LaunchServices has handed the file
 /// over), so an application it can't find or start is reported instead of silently doing nothing.
 fn run_open(args: &[&str]) -> Result<(), String> {
-    let out = Command::new("open").args(args).output().map_err(|e| e.to_string())?;
+    let mut c = Command::new("open");
+    crate::window_gpu::strip_relaunch_env(&mut c);
+    let out = c.args(args).output().map_err(|e| e.to_string())?;
     open_result(out.status.success(), &String::from_utf8_lossy(&out.stderr))
 }
 
@@ -82,24 +85,26 @@ pub fn open_all_with(paths: &[String], app: &str) -> Result<(), String> {
 
 /// The one command that opens all of `paths` in `launcher` (none for the system default).
 fn all_command(launcher: Launcher, paths: &[String]) -> Option<Command> {
-    match launcher {
-        Launcher::Default => None,
+    let mut c = match launcher {
+        Launcher::Default => return None,
         Launcher::MacApp(app) => {
             let mut c = Command::new("open");
             c.args(["-a", &app]).args(paths);
-            Some(c)
+            c
         }
         Launcher::Program(p) => {
             let mut c = Command::new(p);
             c.args(paths);
-            Some(c)
+            c
         }
         Launcher::Flatpak => {
             let mut c = Command::new("flatpak");
             c.args(["run", "--file-forwarding", PHOTOCRAFT_ID, "@@"]).args(paths).arg("@@");
-            Some(c)
+            c
         }
-    }
+    };
+    crate::window_gpu::strip_relaunch_env(&mut c);
+    Some(c)
 }
 
 /// Windows: open `path` in its default application through Explorer, given the path as its one
@@ -107,6 +112,7 @@ fn all_command(launcher: Launcher, paths: &[String]) -> Option<Command> {
 /// syntax (running what follows an `&` as a command).
 fn windows_default_command(path: &str) -> Command {
     let mut c = Command::new("explorer.exe");
+    crate::window_gpu::strip_relaunch_env(&mut c);
     c.arg(path.replace('/', "\\"));
     c
 }
