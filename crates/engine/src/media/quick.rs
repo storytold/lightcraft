@@ -149,8 +149,8 @@ pub(super) fn embedded_thumb_key(k: Hash128) -> Hash128 {
 /// ORF decoding changed when compressed sensor support was withdrawn. Keep its old renders
 /// out even before catalog rechecking finishes, and distinguish sensor from preview-only
 /// pixels after Reload. Other formats keep their existing keys. This is deliberately not
-/// part of `content_key`: smart previews and denoise products identify the original file.
-pub(super) fn decoder_key(p: &Photo) -> u64 {
+/// part of `content_key`: source-file and denoise identities stay stable across decoder changes.
+pub(crate) fn decoder_key(p: &Photo) -> u64 {
     if !p.format.eq_ignore_ascii_case("ORF") {
         return 0;
     }
@@ -170,6 +170,9 @@ pub fn source_identity(p: &Photo) -> Hash128 {
     let decoder = decoder_key(p);
     if decoder != 0 {
         k.str("decoder").u64(decoder);
+    }
+    if let Some(raw) = crate::smart::raw_interpretation(p) {
+        k.str("raw-interpretation").u64(u64::from(raw));
     }
     let lens = lens_key(p);
     if lens != 0 {

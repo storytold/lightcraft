@@ -983,11 +983,25 @@ impl Session {
                 _ => {}
             }
         }
-        // (a batch that was only partly taken back changed the catalog all the same: what hangs on its photos goes too)
-        let applied = apply(&mut self.catalog, op);
-        if applied.is_err() && !matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
-            return applied.map_err(Into::into);
-        }
+        let applied = {
+            // Hold the discard lock through the catalog change and its retention updates.
+            #[cfg(not(target_arch = "wasm32"))]
+            let retention = self.preview_build.as_ref().filter(|b| b.running()).and_then(|b| b.discard_retention.as_ref());
+            #[cfg(not(target_arch = "wasm32"))]
+            let discard = retention.filter(|_| !invalidated.is_empty()).map(|r| r.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            let applied = apply(&mut self.catalog, op);
+            // A partially applied batch changed the catalog, so refresh its retention and caches too.
+            if applied.is_err() && !matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
+                return applied.map_err(Into::into);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(mut retention) = discard {
+                for &(id, _) in &invalidated {
+                    retention.update(id, self.catalog.photo(id).map(|p| &**p));
+                }
+            }
+            applied
+        };
         for id in detector_regions_changed {
             *self.detector_region_edits.entry(id).or_default() += 1;
         }

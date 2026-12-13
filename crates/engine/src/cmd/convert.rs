@@ -860,6 +860,15 @@ mod tests {
     use super::*;
     use lightcraft_catalog::{Photo, PhotoId, Source};
 
+    fn write_compatible_proxy(dir: &Path, photo: &Photo) {
+        let proxy = crate::smart::PreviewPath::new(dir, photo);
+        let path = proxy.write_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let image = lightcraft_raster::Rgb32f::new(8, 8);
+        let source = crate::media::source_info(photo);
+        std::fs::write(path, crate::smart::encode(&image, Some(&source)).unwrap()).unwrap();
+    }
+
     #[test]
     fn review_reload_reads_white_balance_after_classification_and_camera() {
         use lightcraft_catalog::MediaKind;
@@ -900,12 +909,14 @@ mod tests {
         const OLD_CAMERA: &str = "Unprofiled test camera";
         let id = PhotoId(1);
         let mut s = Session::new();
-        s.media.smart_dir = Some("Smart Previews".into());
+        let dir = crate::tests::TestDir::new("reload-offline-wb");
+        s.media.smart_dir = Some(dir.to_path_buf());
         s.media.availability.set_probe(std::sync::Arc::new(|path| path != "/source.arw"));
         let mut photo = Photo::new(id, Source::File { path: "/source.arw".into() }, "source.arw", "ARW", 8, 8, "");
         photo.kind = lightcraft_catalog::MediaKind::Raw;
         photo.meta.camera = OLD_CAMERA.into();
         assert!(photo.relative_wb(), "the original catalog record must begin in relative mode");
+        write_compatible_proxy(&dir, &photo);
         s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
         let old = s.render_job(id, 32, 32, false, true).unwrap();
         let mut info =
@@ -928,7 +939,8 @@ mod tests {
     fn reclassification_changes_the_offline_render_identity_for_legacy_white_balance() {
         let id = PhotoId(1);
         let mut s = Session::new();
-        s.media.smart_dir = Some("Smart Previews".into());
+        let dir = crate::tests::TestDir::new("reclassify-offline-wb");
+        s.media.smart_dir = Some(dir.to_path_buf());
         s.media.availability.set_probe(std::sync::Arc::new(|path| path != "/source.dng"));
         let source = Source::File { path: "/source.dng".into() };
         let mut photo = Photo::new(id, source.clone(), "source.dng", "ARW", 8, 8, "");
@@ -936,6 +948,7 @@ mod tests {
         photo.meta.camera = "SONY ILCA-99M2".into();
         photo.as_shot_wb = Some((4300.0, 7.0));
         photo.content_hash = Some("same bytes".into());
+        write_compatible_proxy(&dir, &photo);
         s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
         let before = s.render_job(id, 32, 32, false, true).unwrap();
         assert!(crate::media::source_info(s.catalog.photo(id).unwrap()).legacy_relative_wb);
@@ -1160,16 +1173,13 @@ mod tests {
     #[test]
     fn an_offline_smart_preview_reads_the_originals_cached_renders_first() {
         use crate::media::{OriginalKeys, QuickSource, THUMB_SIZES};
-        use lightcraft_raster::{Rgb32f, Rgba8};
+        use lightcraft_raster::Rgba8;
         use std::sync::Arc;
         use std::sync::atomic::Ordering;
 
         let dir = crate::tests::TestDir::new("offline-original-keys");
         let (mut s, id, online, proxy) = kelvin_raw(&dir);
-        let ph = s.catalog.photo(id).unwrap().clone();
-        let smart = crate::smart::sharded_file_path(&dir, &ph);
-        std::fs::create_dir_all(smart.parent().unwrap()).unwrap();
-        std::fs::write(&smart, crate::smart::encode(&Rgb32f::new(64, 64), None).unwrap()).unwrap();
+        write_compatible_proxy(&dir, s.catalog.photo(id).unwrap());
 
         let marker = crate::prep::prepared_marker(&s, 1, &[id.0]);
         let thumb = s.thumb_job(id, THUMB_SIZES[0]).unwrap();
@@ -1219,7 +1229,8 @@ mod tests {
             assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             return;
         }
-        let (mut s, id, online, proxy_present) = kelvin_raw(Path::new("smart-preview-key-test"));
+        let dir = crate::tests::TestDir::new("smart-preview-key-test");
+        let (mut s, id, online, proxy_present) = kelvin_raw(&dir);
         let keys = |s: &mut Session| {
             let ph = s.catalog.photo(id).unwrap().clone();
             (
@@ -1233,6 +1244,14 @@ mod tests {
         let original_keys = keys(&mut s);
         online.store(false, Ordering::Relaxed);
         assert_eq!(keys(&mut s), original_keys, "an offline photo without a Smart Preview can use its existing cached renders");
+        let p = s.catalog.photo(id).unwrap();
+        let proxy = crate::smart::PreviewPath::new(&dir, p);
+        let path = proxy.write_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let image = lightcraft_raster::Rgb32f::new(8, 8);
+        std::fs::write(path, crate::smart::encode(&image, None).unwrap()).unwrap();
+        assert_eq!(keys(&mut s), original_keys, "an incompatible Smart Preview cannot claim the render cache slot");
+        write_compatible_proxy(&dir, s.catalog.photo(id).unwrap());
         proxy_present.store(true, Ordering::Relaxed);
         let proxy_keys = keys(&mut s);
         online.store(true, Ordering::Relaxed);
