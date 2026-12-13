@@ -121,3 +121,13 @@ fn a_copy_states_the_conversion_even_when_it_is_off_or_has_no_picks() {
     // stored JSON stays compact
     assert!(DevelopSettings::default().to_json().get("negative").is_none());
 }
+
+#[test]
+fn a_partial_measurement_replaces_the_photos_whole() {
+    let s = on();
+    let m = s.merged(&json!({"negative": {"measured": {"base": [0.6, 0.5, 0.4]}}})).unwrap().negative.measured.unwrap();
+    assert_eq!(m.base, [0.6, 0.5, 0.4]);
+    // the fields it leaves out take their defaults, not the photo's black and white
+    assert_eq!((m.black, m.white, m.balance), ([0.0; 3], [0.0; 3], [1.0; 3]));
+    assert_eq!(s.merged(&json!({"negative": {"measured": null}})).unwrap().negative.measured, None);
+}

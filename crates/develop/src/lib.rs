@@ -113,6 +113,12 @@ impl DevelopSettings {
         {
             enhance.insert("denoise_model".into(), model.clone());
         }
+        // A measurement is one scan's, never a mix of two: a partial one replaces the photo's whole.
+        if let Some(m) = partial.get("negative").and_then(|n| n.get("measured"))
+            && let Some(negative) = v.get_mut("negative").and_then(Value::as_object_mut)
+        {
+            negative.insert("measured".into(), m.clone());
+        }
         let mut out = DevelopSettings::from_json(&v)?;
         if let Some(wb) = partial.get("wb").and_then(Value::as_object)
             && (wb.contains_key("temp") || wb.contains_key("tint"))
