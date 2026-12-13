@@ -335,6 +335,7 @@ fn fallback_job(dir: &std::path::Path) -> RenderJob {
         denoise: None,
         camera_profile: None,
         outliers: false,
+        lens: None,
         reduced: None,
     };
     job
