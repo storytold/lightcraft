@@ -338,7 +338,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         app.renderer.set_texture_zoom(slot, app.ui.zoom);
     }
     let single = hover_key.is_none() && !split && !show_before && !split_view && !interacting;
-    let camera_full = request_camera_full(app, &photo, single && !windows.is_empty(), native_long.min(texture_side));
+    let camera_full = request_camera_full(app, &photo, single && !windows.is_empty(), native_long.min(texture_side), !crop_tool);
     let p = ui.painter_at(canvas);
     let turn = transformed.then_some((crop_pan, crop_angle));
     let draw = |slot: Slot, r: Rect, clip: Rect| draw_slot(app, &p, id, ppp, &SlotDraw { slot, r, clip, turn });
@@ -984,11 +984,26 @@ pub(crate) fn drop_unsettled(renderer: &mut crate::render::Renderer, photo: Phot
 /// Zoomed in on an unedited raw (`zoomed`: one view, window renders up): its camera JPEG at full
 /// size under the window render, so a focus check doesn't wait for the raw (PERF-CULL-5; Capture
 /// One's Cull view shows the embedded JPEG at 100 % too). Released when the view is not zoomed any
-/// more (180 MB). Whether it is wanted.
-fn request_camera_full(app: &mut LightcraftApp, photo: &lightcraft_catalog::Photo, zoomed: bool, edge: usize) -> bool {
-    let wanted = zoomed && app.session.embedded_thumb_is_final(photo);
+/// more (180 MB). Once LightCraft's own whole-frame render is the loupe's main picture, the JPEG
+/// is matched to its tone and colour (`apply_crop`: the view render to match, issue #5629), so the
+/// swap to the camera JPEG and on to the window render does not change the exposure; before that
+/// it stays as the camera made it, which the "Camera preview" badge says. Whether it is wanted.
+fn request_camera_full(app: &mut LightcraftApp, photo: &lightcraft_catalog::Photo, zoomed: bool, edge: usize, apply_crop: bool) -> bool {
+    let matched = app
+        .renderer
+        .textures
+        .get(&Slot::Main)
+        .is_some_and(|t| t.photo == photo.id && t.quick.is_none_or(|q| q == lightcraft_engine::media::QuickSource::Cached));
+    // editing, the loupe's render is not kept as the view render (`request_main`): nothing to
+    // match the JPEG to, so the magnified render stands in until the window is there
+    let unmatchable = matched && prep_mode(app) == lightcraft_engine::prep::Mode::Develop;
+    let wanted = zoomed && !unmatchable && app.session.embedded_thumb_is_final(photo);
     if wanted {
-        if let Some(q) = app.session.embedded_full_job(photo.id, edge) {
+        if let Some(q) = app.session.embedded_full_job(photo.id, edge, matched.then_some(apply_crop)) {
+            // the camera's own look, asked for before LightCraft's render was up, goes with it
+            if matched && app.renderer.textures.get(&Slot::QuickFull).is_some_and(|t| t.key != q.key) {
+                app.renderer.release(Slot::QuickFull);
+            }
             app.renderer.request_quick(Slot::QuickFull, q, 98);
         }
     } else if app.renderer.textures.contains_key(&Slot::QuickFull) || app.renderer.is_pending(Slot::QuickFull) {
