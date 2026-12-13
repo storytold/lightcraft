@@ -132,12 +132,14 @@ pub enum Process {
     /// blue curves per channel, before the colour stage (`lightcraft_pipeline::curve_stage`,
     /// `docs/curve-stage.md`).
     V18,
+    /// V18 with signed shadow samples retained through RAW joint colour noise reduction.
+    V19,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10).
-    pub const ALL: [Process; 15] = [
+    pub const ALL: [Process; 16] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -153,8 +155,9 @@ impl Process {
         Process::V16,
         Process::V17,
         Process::V18,
+        Process::V19,
     ];
-    pub const LATEST: Process = Process::V18;
+    pub const LATEST: Process = Process::V19;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -173,6 +176,7 @@ impl Process {
             Process::V16 => ProcessVersion(16),
             Process::V17 => ProcessVersion(17),
             Process::V18 => ProcessVersion(18),
+            Process::V19 => ProcessVersion(19),
         }
     }
 }
@@ -187,6 +191,12 @@ pub struct DevelopSettings {
     /// value that isn't a process number.
     #[serde(default = "ProcessVersion::legacy", skip_serializing_if = "ProcessVersion::is_legacy")]
     pub process: ProcessVersion,
+    /// Convert Negative: a scanned film negative rendered as a positive, first in the scene-linear
+    /// stage (after the geometry stage).
+    /// Not written while it is the default, so settings of ordinary photos keep their JSON and
+    /// `hash64` (and every cached preview stays valid).
+    #[serde(skip_serializing_if = "Negative::is_default")]
+    pub negative: Negative,
     pub profile: Profile,
     pub treatment: Treatment,
     pub wb: WhiteBalance,
@@ -231,6 +241,7 @@ impl Default for DevelopSettings {
         Self {
             version: SCHEMA_VERSION,
             process: ProcessVersion::LATEST,
+            negative: Negative::default(),
             profile: Profile::default(),
             treatment: Treatment::Color,
             wb: WhiteBalance::default(),
@@ -260,6 +271,168 @@ impl Default for DevelopSettings {
             disabled_sections: Vec::new(),
         }
     }
+}
+
+/// Convert Negative: the photo is a scan of a film negative (a camera or scanner capture of colour
+/// or black-and-white film), rendered as a positive by the film model of `lightcraft-film`. The
+/// conversion opens the scene-linear stage, after the geometry stage, and the stages after it edit
+/// the positive as usual.
+///
+/// What belongs to the scan (the film base, each channel's black and white point, the neutral
+/// balance) is a whole-scan measurement kept in [`Negative::measured`], so every render of the
+/// photo converts with the same numbers. This part only stores and applies it; the commands that
+/// measure the scan and switch the conversion on come later. What belongs to the film is the
+/// [`Negative::preset`]; the sliders are the panel's. Without [`Negative::advanced`] the preset
+/// and the basic sliders apply; with it the rest apply too.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Negative {
+    pub enabled: bool,
+    /// The Advanced panel: the film base and gray point picked from the scan, tone, white balance
+    /// and colour controls apply. Off, the conversion is the Simple one and those are ignored.
+    pub advanced: bool,
+    /// The film preset's name (`lightcraft_film::PRESETS`; any spelling, unknown names are
+    /// Standard).
+    pub preset: String,
+    /// Stops.
+    pub exposure: f64,
+    /// −50..50 (the film model's units, as are the rest).
+    pub brightness: f64,
+    pub contrast: f64,
+    pub temp: f64,
+    pub tint: f64,
+    pub saturation: f64,
+    /// Advanced: the tone profile (`lightcraft_film::Tone` names); empty is the preset's.
+    pub tone: String,
+    /// Advanced: the colour model (`lightcraft_film::Look` names); empty is the preset's.
+    pub look: String,
+    /// Advanced: a white-balance preset (`lightcraft_film::WbPreset` names); empty is As Shot.
+    pub wb: String,
+    pub highlights: f64,
+    pub shadows: f64,
+    pub whites: f64,
+    pub blacks: f64,
+    /// −100..100.
+    pub fade: f64,
+    pub glow: f64,
+    /// Stops of scene brightness between black and white (1..10).
+    pub range: f64,
+    /// Advanced: the film base picked from the unexposed border (linear sRGB, 0..1). Over the
+    /// measured base; the measured white point still applies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<[f64; 3]>,
+    /// Advanced: a scan colour that should come out grey (linear sRGB, 0..1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gray: Option<[f64; 3]>,
+    /// The whole-scan measurement; `None` converts from the film base alone (the picked one in
+    /// Advanced, else the preset's typical mask colour).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "complete_measurement")]
+    pub measured: Option<NegativeMeasurement>,
+}
+
+/// A measurement that states all of `base`, `black` and `white` (the balance defaults to none);
+/// one that leaves a level out is no measurement, as a missing level would read as an extreme
+/// point nobody measured.
+fn complete_measurement<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<NegativeMeasurement>, D::Error> {
+    #[derive(Deserialize)]
+    struct Stated {
+        base: Option<[f64; 3]>,
+        black: Option<[f64; 3]>,
+        white: Option<[f64; 3]>,
+        balance: Option<[f64; 3]>,
+    }
+    let stated = Option::<Stated>::deserialize(d)?;
+    Ok(stated.and_then(|m| Some(NegativeMeasurement { base: m.base?, black: m.black?, white: m.white?, balance: m.balance.unwrap_or([1.0; 3]) })))
+}
+
+impl Default for Negative {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            advanced: false,
+            preset: "Standard".into(),
+            exposure: 0.0,
+            brightness: 0.0,
+            contrast: 0.0,
+            temp: 0.0,
+            tint: 0.0,
+            saturation: 0.0,
+            tone: String::new(),
+            look: String::new(),
+            wb: String::new(),
+            highlights: 0.0,
+            shadows: 0.0,
+            whites: 0.0,
+            blacks: 0.0,
+            fade: 0.0,
+            glow: 0.0,
+            range: 3.0,
+            base: None,
+            gray: None,
+            measured: None,
+        }
+    }
+}
+
+impl Default for NegativeMeasurement {
+    /// No measurement: the levels at 0 and the balance neutral (1 = none).
+    fn default() -> Self {
+        Self { base: [0.0; 3], black: [0.0; 3], white: [0.0; 3], balance: [1.0; 3] }
+    }
+}
+
+impl Negative {
+    pub fn is_default(&self) -> bool {
+        *self == Negative::default()
+    }
+
+    /// `self` with every number finite and inside its control's range, and every scan colour in
+    /// 0..1 (a value that is not a number becomes the default, as [`controls::ControlSpec::clamp`]
+    /// does). Settings read from a file or a client are untrusted until they pass here.
+    pub fn sanitized(&self) -> Negative {
+        let fit = |v: f64, lo: f64, hi: f64, d: f64| if v.is_finite() { v.clamp(lo, hi) } else { d };
+        let unit = |c: [f64; 3]| c.map(|v| fit(v, 0.0, 1.0, 0.0));
+        let mut n = self.clone();
+        n.exposure = fit(n.exposure, -5.0, 5.0, 0.0);
+        for v in [
+            &mut n.brightness,
+            &mut n.contrast,
+            &mut n.temp,
+            &mut n.tint,
+            &mut n.saturation,
+            &mut n.highlights,
+            &mut n.shadows,
+            &mut n.whites,
+            &mut n.blacks,
+        ] {
+            *v = fit(*v, -50.0, 50.0, 0.0);
+        }
+        n.fade = fit(n.fade, -100.0, 100.0, 0.0);
+        n.glow = fit(n.glow, -100.0, 100.0, 0.0);
+        n.range = fit(n.range, 1.0, 10.0, 3.0);
+        n.base = n.base.map(unit);
+        n.gray = n.gray.map(unit);
+        n.measured = n.measured.map(|m| NegativeMeasurement {
+            base: unit(m.base),
+            black: unit(m.black),
+            white: unit(m.white),
+            balance: m.balance.map(|v| fit(v, 0.4, 2.5, 1.0)),
+        });
+        n
+    }
+}
+
+/// A scan's measurement for [`Negative`]: scan values in linear sRGB, 0..1, per channel.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NegativeMeasurement {
+    /// The film base (unexposed film): scene black.
+    pub base: [f64; 3],
+    /// The brightest value that still counts as exposed, and the densest: black and white.
+    pub black: [f64; 3],
+    pub white: [f64; 3],
+    /// Per-channel mid-tone gammas that make the scene average grey (1 = none).
+    pub balance: [f64; 3],
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

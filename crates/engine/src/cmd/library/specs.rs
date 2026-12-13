@@ -114,19 +114,17 @@ fn folder_paths(v: &Value, c: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// The photos in Recently Deleted and how many distinct files on disk they use (virtual copies share
-/// their original's file; photos without a file count none). One count for Empty Recently Deleted and
-/// the question it asks first, so the two cannot differ.
-pub fn recently_deleted_files(catalog: &lightcraft_catalog::Catalog) -> (Vec<PhotoId>, usize) {
+/// The photos in Recently Deleted and their distinct recorded paths, including unavailable originals.
+pub fn recently_deleted_files(catalog: &lightcraft_catalog::Catalog) -> (Vec<PhotoId>, Vec<String>) {
     let mut ids = Vec::new();
-    let mut files = std::collections::HashSet::new();
+    let mut files = std::collections::BTreeSet::new();
     for p in catalog.photos().filter(|p| p.deleted) {
         ids.push(p.id);
         if let lightcraft_catalog::Source::File { path } = &p.source {
             files.insert(path.as_str());
         }
     }
-    (ids, files.len())
+    (ids, files.into_iter().map(str::to_owned).collect())
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -806,17 +804,17 @@ pub fn specs() -> Vec<CommandSpec> {
             "Empty Recently Deleted",
             ["Photo"],
             None,
-            "{} → {deleted, filesKept} — removes every photo in Recently Deleted from the library; their files stay on disk (filesKept counts them)",
+            "{} → {deleted, filesKept, keptPaths} — removes the photos from the library and leaves original files alone. keptPaths lists distinct recorded source paths, including unavailable paths. filesKept counts them.",
             always,
             |s, _| {
                 let (ids, files_kept) = recently_deleted_files(&s.catalog);
                 if ids.is_empty() {
-                    return Ok(json!({"deleted": 0, "filesKept": 0}));
+                    return Ok(json!({"deleted": 0, "filesKept": 0, "keptPaths": []}));
                 }
                 let op = s.catalog.delete_photos_permanently_ops(&ids);
                 s.commit("Empty Recently Deleted", op)?;
                 s.selection = Selection::default();
-                Ok(json!({"deleted": ids.len(), "filesKept": files_kept}))
+                Ok(json!({"deleted": ids.len(), "filesKept": files_kept.len(), "keptPaths": files_kept}))
             }
         ),
         cmd!("photo.deletePermanently", "Delete Permanently", ["Photo"], None, "{ids?}", has_selection, |s, p| {

@@ -451,7 +451,13 @@ renders.
 
 A photo whose profile is one read from XMP writes the profile's reference into its sidecar as `crs:Look` (name,
 group, `UUID`, amount as a fraction — the fields presets name a profile with), so the other app and LightCraft's own
-import find the profile again; for any other profile LightCraft leaves a `crs:Look` already in the sidecar as it is.
+import find the profile again. The reference stands beside LightCraft's develop settings (`lc:settings`), so it is
+LightCraft's whenever a save writes them: written when the photo's profile has one, removed when it hasn't (a photo
+switched to another profile leaves no stale reference behind, also none another app wrote); only a packet without
+LightCraft's develop settings leaves another app's `crs:Look` as it is. Read back (import, Read Metadata from File,
+Synchronize Folder), the reference is resolved against this library's imported profiles by UUID first, then name and
+group, like a preset's, and wins over the imported-profile id in `lc:settings`, which is only unique within the
+library that wrote it.
 `preset.import` lists these profiles under
 `lookProfiles`, and imports them before resolving the pack's presets. A library on disk keeps a copy of each file in
 `Profiles/`, and the list (with the settings) in its preferences.

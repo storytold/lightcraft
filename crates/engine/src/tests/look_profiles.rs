@@ -918,15 +918,101 @@ fn a_photos_sidecar_names_its_look_profile_and_reads_back() {
     }
     // merged into another app's sidecar naming another profile: ours replaces it
     let theirs = preset_naming_mb1("FFFF").replace(r#"crs:Name="mb1 profile""#, r#"crs:Name="Their Profile""#);
-    let rules = lightcraft_meta::MergeRules { owned: crate::sidecar::OWNED, owned_if_present: crate::sidecar::OWNED_IF_STATED };
+    let owned = crate::sidecar::owned_properties(&packet, false, false);
+    let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: crate::sidecar::OWNED_IF_STATED };
     let merged = lightcraft_meta::merge_xmp(&theirs, &packet, rules).unwrap();
     assert_eq!(read(&merged).as_ref().and_then(|l| l["name"].as_str()), Some("mb1 profile"), "{merged}");
     assert!(!merged.contains("Their Profile"), "{merged}");
-    // a photo with a profile of our own writes none, and keeps another app's
+    // a photo with a profile of our own writes none, and, its develop settings being ours, removes another app's
     s.execute("develop.profile", &json!({"id": "lc.color", "amount": 100})).unwrap();
     let plain = s.sidecar_packet_of(s.catalog.photo(photo).unwrap());
     assert!(read(&plain).is_none(), "{plain}");
-    assert!(lightcraft_meta::merge_xmp(&theirs, &plain, rules).unwrap().contains("Their Profile"));
+    let owned = crate::sidecar::owned_properties(&plain, false, false);
+    let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: crate::sidecar::OWNED_IF_STATED };
+    assert!(!lightcraft_meta::merge_xmp(&theirs, &plain, rules).unwrap().contains("Their Profile"));
+    // a packet without develop settings of ours (metadata only) leaves another app's reference where it is
+    let meta_only = lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, None);
+    let owned = crate::sidecar::owned_properties(&meta_only, false, false);
+    let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: crate::sidecar::OWNED_IF_STATED };
+    let kept = lightcraft_meta::merge_xmp(&theirs, &meta_only, rules).unwrap();
+    assert_eq!(read(&kept).as_ref().and_then(|l| l["name"].as_str()), Some("Their Profile"), "{kept}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// The look's reference (`crs:Look`) in the sidecar a file photo has on disk.
+fn sidecar_look_on_disk(s: &Session, photo: lightcraft_catalog::PhotoId) -> Option<Value> {
+    let saved = s.sidecar_lookup(photo);
+    let lightcraft_catalog::Source::File { path } = &s.catalog.photo(photo).unwrap().source else { panic!("not a file") };
+    let file = saved.find(path).expect("a sidecar");
+    let text = std::fs::read_to_string(file).unwrap();
+    crate::profile_refs::look_ref(&lightcraft_meta::parse_xmp(&text).unwrap().properties)
+}
+
+/// LightCraft owns a photo's develop settings in the sidecars it writes (`lc:settings`, replaced on every save), so the
+/// profile reference beside them is its own too: a photo switched from an imported look to a built-in profile has the
+/// look's reference removed at the next save, never left behind for the other app to keep showing. Another app's
+/// reference in a sidecar LightCraft takes over goes the same way; it stays only where a packet carries no develop
+/// settings of ours.
+#[test]
+fn a_sidecar_drops_our_old_look_reference_when_the_profile_changes() {
+    let src = temp_dir("stalelook");
+    let lib = temp_dir("stalelook-lib");
+    super::xmp::write_jpeg(&src.join("photo.jpg"), None);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.join("photo.jpg").to_string_lossy()]})).unwrap();
+    let photo = s.catalog.photos().next().unwrap().id;
+    let f = write(&src, "mb1.xmp", &mb1("stalelook"));
+    s.execute("profile.import", &json!({"paths": [f]})).unwrap();
+    let p = the_profile(&s);
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    s.execute("develop.profile", &json!({"id": p.id, "amount": 80})).unwrap();
+    s.save_sidecar(photo).unwrap();
+    assert_eq!(sidecar_look_on_disk(&s, photo).and_then(|l| l["name"].as_str().map(str::to_string)).as_deref(), Some("mb1 profile"));
+    // switched to a built-in profile and saved again: the merge doesn't keep our old reference
+    s.execute("develop.profile", &json!({"id": "lc.color", "amount": 100})).unwrap();
+    s.save_sidecar(photo).unwrap();
+    assert_eq!(sidecar_look_on_disk(&s, photo), None, "the stale reference is removed");
+    // another app's reference in a sidecar LightCraft writes its develop settings into is replaced as well
+    let lightcraft_catalog::Source::File { path } = &s.catalog.photo(photo).unwrap().source else { panic!("not a file") };
+    let file = s.sidecar_lookup(photo).find(path).unwrap();
+    std::fs::write(&file, preset_naming_mb1("FFFF").replace(r#"crs:Name="mb1 profile""#, r#"crs:Name="Their Profile""#)).unwrap();
+    s.save_sidecar(photo).unwrap();
+    assert_eq!(sidecar_look_on_disk(&s, photo), None, "ours own the develop settings, theirs is not left beside them");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// A sidecar's develop settings name an imported profile by this library's id, which another library may give
+/// another profile (ids come from group and name). Read in library B, the sidecar's `crs:Look` finds the profile
+/// again by its UUID, like a preset's reference, and wins over the id: the photo gets B's copy of the same profile,
+/// not B's different profile that happens to share the id.
+#[test]
+fn a_sidecar_from_another_library_finds_its_profile_by_uuid() {
+    let src = temp_dir("lookread");
+    // library A: the photo uses mb1
+    let mut a = Session::with_demo();
+    a.execute("profile.import", &json!({"paths": [write(&src, "mb1.xmp", &mb1("lookread"))]})).unwrap();
+    let in_a = the_profile(&a);
+    let photo = a.catalog.photos().next().unwrap().id;
+    a.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    a.execute("develop.profile", &json!({"id": in_a.id, "amount": 80})).unwrap();
+    let packet = a.sidecar_packet_of(a.catalog.photo(photo).unwrap());
+    // library B: another profile has A's id (same group and name, another UUID), and mb1 is there under another name
+    let mut b = Session::with_demo();
+    let impostor = look_xmp("mb1 profile", Some("Test B&amp;W Profiles lookread"), "FEEDFACEFEEDFACEFEEDFACEFEEDFACE", "", None);
+    let renamed = look_xmp("mb1 renamed", Some("Moved lookread"), UUID, SETTINGS, Some(&bw_table()));
+    b.execute("profile.import", &json!({"paths": [write(&src, "impostor.xmp", &impostor), write(&src, "renamed.xmp", &renamed)]})).unwrap();
+    let id_of = |s: &Session, name: &str| s.lut_profiles.iter().find(|p| p.name == name).unwrap().id.clone();
+    assert_eq!(id_of(&b, "mb1 profile"), in_a.id, "the test needs B's other profile to have A's id");
+    let mine = id_of(&b, "mb1 renamed");
+    assert_ne!(mine, in_a.id);
+    let target = b.catalog.photos().next().unwrap().id;
+    let sc = crate::sidecar::parse_sidecar(&packet, crate::crs::Target::Rendered).unwrap();
+    let op = b.sidecar_op(target, sc).unwrap();
+    b.catalog.apply(op).unwrap();
+    let got = &b.catalog.photo(target).unwrap().develop.profile;
+    assert_eq!((got.id.as_str(), got.amount), (mine.as_str(), 80.0), "the profile with the sidecar's UUID");
     let _ = std::fs::remove_dir_all(&src);
 }
 
