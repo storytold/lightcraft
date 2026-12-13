@@ -174,3 +174,96 @@ fn hdr_histogram_shows_the_range_above_sdr_white_on_a_fixed_scale() {
     // the SDR rendition's own histogram has nothing above white
     assert!(render(&src, &raw(), &hdr_on(3.0), &req).histogram.hdr.is_none());
 }
+
+#[test]
+fn whites_moves_hdr_highlights_on_v21() {
+    let src = Rgb32f::from_fn(32, 16, |_, _| [2.0; 3]);
+    let req = RenderRequest { depth: OutputDepth::F32Hdr, ..RenderRequest::fit(32, 16) };
+    let camera = SourceInfo { camera_tone: crate::tone::default_raw_camera_tone(), ..raw() };
+    assert!(camera.camera_tone.is_some());
+    for info in [raw(), camera, SourceInfo::default()] {
+        let sample = |process: lightcraft_develop::Process, whites| {
+            let mut s = hdr_on(2.0);
+            s.process = process.version();
+            s.light.whites = whites;
+            match render(&src, &info, &s, &req).deep.unwrap().samples {
+                DeepSamples::F32(v) => v[0],
+                _ => panic!("expected float samples"),
+            }
+        };
+        use lightcraft_develop::Process;
+        let mid = sample(Process::V21, 0.0);
+        let low = sample(Process::V21, -100.0);
+        let high = sample(Process::V21, 100.0);
+        assert!((1.0..4.0).contains(&mid));
+        assert!(low < mid - 0.05 && high > mid + 0.05 && high <= 4.0, "{low} {mid} {high}");
+        assert_eq!(mid, sample(Process::V18, 0.0));
+        assert!((sample(Process::V18, 100.0) - mid).abs() < 0.001);
+    }
+}
+
+#[test]
+fn hdr_whites_preserves_tone_order_and_unaffected_renders() {
+    use lightcraft_develop::Process;
+    let ramp = Rgb32f::from_fn(192, 8, |x, _| [2.0f32.powf(x as f32 / 16.0 - 5.0); 3]);
+    for whites in [-100.0, 0.0, 100.0] {
+        let mut s = hdr_on(2.0);
+        s.process = Process::V21.version();
+        s.light.whites = whites;
+        let old = DevelopSettings { process: Process::V18.version(), ..s.clone() };
+        for src in [&ramp, &sunset()] {
+            assert_eq!(deep(src, &s, OutputDepth::F32Linear), deep(src, &old, OutputDepth::F32Linear));
+            if whites == 0.0 {
+                assert_eq!(deep(src, &s, OutputDepth::F32Hdr), deep(src, &old, OutputDepth::F32Hdr));
+            }
+        }
+        let row = deep(&ramp, &s, OutputDepth::F32Hdr);
+        let prior = deep(&ramp, &old, OutputDepth::F32Hdr);
+        for x in 1..192 {
+            let i = x * 3;
+            assert!(row[i] + 1e-5 >= row[i - 3] && row[i] <= 4.0, "{whites} at {x}");
+            if x < 64 {
+                assert_eq!(row[i], prior[i], "dark tones at {x}");
+            }
+        }
+    }
+}
+
+#[test]
+fn hdr_whites_stays_in_the_proraw_chain() {
+    use lightcraft_develop::Process;
+    let src = sunset();
+    let info = crate::tests_proraw::proraw_info();
+    let req = RenderRequest { depth: OutputDepth::F32Hdr, ..RenderRequest::fit(240, 240) };
+    let samples = |process: Process| {
+        let mut s = hdr_on(2.0);
+        s.process = process.version();
+        s.light.whites = 60.0;
+        match render(&src, &info, &s, &req).deep.unwrap().samples {
+            DeepSamples::F32(v) => v,
+            _ => panic!("expected float samples"),
+        }
+    };
+    let old = samples(Process::V18);
+    assert!(old.iter().any(|v| *v > 1.0));
+    assert_eq!(old, samples(Process::V21));
+}
+
+#[test]
+fn hdr_whites_shapes_the_result_of_highlights() {
+    let src = Rgb32f::from_fn(32, 16, |_, _| [2.0; 3]);
+    for highlights in [-50.0, 50.0] {
+        let mut s = hdr_on(2.0);
+        s.process = lightcraft_develop::Process::V21.version();
+        s.light.highlights = highlights;
+        let neutral = deep(&src, &s, OutputDepth::F32Hdr)[0];
+        assert!((1.0..4.0).contains(&neutral));
+        for whites in [-50.0, 50.0] {
+            s.light.whites = whites;
+            let value = deep(&src, &s, OutputDepth::F32Hdr)[0];
+            let t = (neutral - 1.0) / 3.0;
+            let expected = neutral + 3.0 * (whites as f32 / 100.0) * t * (1.0 - t);
+            assert!((value - expected).abs() < 1e-4, "{highlights} {whites}: {value} vs {expected}");
+        }
+    }
+}

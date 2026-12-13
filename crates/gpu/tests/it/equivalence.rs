@@ -1042,6 +1042,12 @@ fn curve_stage_matches() {
     s.hdr.enabled = true;
     s.hdr.max_ev = 2.0;
     check("V18 HDR preview", &src, &raw, &s, &req);
+    s.process = Process::V21.version();
+    s.light.exposure = 1.5;
+    for w in [-100.0, 100.0] {
+        s.light.whites = w;
+        check_hdr(&format!("V21 HDR Whites {w}"), &src, &raw, &s, &req, true);
+    }
 }
 
 /// Issue #632: the Highlights / Shadows base of each process (V1: the edge-aware filter of log
@@ -1572,6 +1578,16 @@ fn hdr_float_render_matches() {
     check_hdr("ProRAW HDR", &src, &proraw, &s, &req, true);
     (s.light.contrast, s.light.highlights, s.light.shadows, s.light.whites) = (25.0, -40.0, 30.0, 20.0);
     check_hdr("ProRAW HDR edited", &src, &proraw, &s, &req, true);
+    s.process = Process::V21.version();
+    check_hdr("V21 ProRAW HDR edited", &src, &proraw, &s, &req, true);
+    for whites in [-100.0, 100.0] {
+        let mut s = hdr(Process::V21);
+        s.hdr.max_ev = 5.0;
+        s.light.exposure = 3.0;
+        s.light.highlights = -40.0;
+        s.light.whites = whites;
+        check_hdr(&format!("V21 HDR Highlights with Whites {whites}"), &src, &raw, &s, &req, true);
+    }
     let s = hdr(Process::LATEST);
     for space in lightcraft_pipeline::OutputSpace::ALL {
         check_hdr(&format!("HDR in {space:?}"), &src, &raw, &s, &RenderRequest { space, ..req }, true);
