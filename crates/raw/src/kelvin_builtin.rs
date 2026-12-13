@@ -34,6 +34,18 @@ const BUILTINS: &[Builtin] = &[
             (8000.0, 2.097_656_3, 1.089_843_8),
         ],
     },
+    // Nikon D90: Incandescent 3000 K, Direct sunlight 5200 K, the Kelvin setting at 5500 K, Cloudy 6000 K, Shade 8000 K.
+    Builtin {
+        make: "NIKON",
+        model: "D90",
+        points: [
+            (3000.0, 1.134_765_6, 2.068_359_4),
+            (5200.0, 1.714_843_8, 1.350_585_9),
+            (5500.0, 1.791_015_6, 1.294_921_9),
+            (6000.0, 1.869_140_6, 1.218_75),
+            (8000.0, 2.158_203_1, 1.095_703_1),
+        ],
+    },
 ];
 
 fn find_builtin(make: Option<&str>, model: &str) -> Option<&'static Builtin> {
@@ -82,6 +94,20 @@ mod tests {
         // the 5990 K Kelvin shot with a green-magenta fine-tune shift: daylight, clearly tinted
         let (t, tint) = p.temp_tint([1.531_25, 1.0, 1.074_218_8]).unwrap();
         assert!((4000.0..7500.0).contains(&t) && tint.abs() > 20.0, "{t} {tint}");
+    }
+
+    #[test]
+    fn d90_builtin_reads_its_nominal_temperatures() {
+        assert!(covers(Some("NIKON CORPORATION"), "NIKON D90"), "NIKON D90");
+        let found = find(Some("NIKON CORPORATION"), "NIKON D90");
+        assert!(found.is_some(), "NIKON D90");
+        let p = found.unwrap();
+        let b = find_builtin(Some("NIKON CORPORATION"), "NIKON D90").unwrap();
+        for &(k, r, blue) in &b.points {
+            let (t, tint) = p.temp_tint([r, 1.0, blue]).unwrap();
+            assert!((t - k as f64).abs() < 1.0 && tint.abs() < 1.0, "{k}: {t} {tint}");
+        }
+        assert!(covers(None, "D90") && covers(Some("Nikon"), "nikon d90"));
     }
 
     #[test]
