@@ -2,8 +2,9 @@
 //! built-in ones), and profiles written as XMP files (`crs:PresetType="Look"`, see
 //! [`crate::look_profiles`]), which carry develop settings of their own and may carry a colour
 //! table. A library on disk keeps a copy of each file in its `Profiles/` folder; the list lives in
-//! the library's prefs and the LUTs and looks are registered with the pipeline when the library
-//! opens.
+//! the library's prefs, and the session's catalogue of what they render with
+//! ([`lightcraft_pipeline::imported::ImportedProfiles`], `Session::media.imported_profiles`) is
+//! rebuilt from them when the library opens. Render jobs take a snapshot of that catalogue.
 
 use std::path::{Path, PathBuf};
 
@@ -46,6 +47,17 @@ pub struct LookInfo {
     /// Why its colour table can't be used ([`ColorTable::NotSupported`]; empty otherwise).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub table_error: String,
+    /// The camera it is made for (`crs:CameraModelRestriction`; empty: any). It is offered, and
+    /// renders, only for photos from that camera; `develop.profile` refuses it for another one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub camera_model: String,
+    /// It says it is made for standard dynamic range only (`crs:SupportsHighDynamicRange="False"`):
+    /// in an HDR render it shapes the range up to SDR white and leaves the headroom as it is.
+    /// (`crs:SupportsNormalDynamicRange`, `crs:SupportsColor` and `crs:SupportsMonochrome` are
+    /// informational: a profile applies the same way to colour and black-and-white photos and to
+    /// SDR renders, so they change nothing here.)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sdr_only: bool,
 }
 
 fn yes() -> bool {
@@ -82,7 +94,24 @@ impl LookInfo {
     }
 }
 
+impl LookInfo {
+    /// Whether a photo from camera `camera` (maker and model, as the catalog has it) may use it.
+    pub fn fits_camera(&self, camera: &str) -> bool {
+        lightcraft_pipeline::imported::camera_matches(&self.camera_model, camera)
+    }
+}
+
 impl LutProfile {
+    /// The camera it is made for, when it is a profile read from XMP restricted to one.
+    pub fn camera_model(&self) -> Option<&str> {
+        self.look.as_ref().map(|l| l.camera_model.as_str()).filter(|m| !m.is_empty())
+    }
+
+    /// Whether a photo from camera `camera` may use it (any photo, unless it is made for one camera).
+    pub fn fits_camera(&self, camera: &str) -> bool {
+        self.look.as_ref().is_none_or(|l| l.fits_camera(camera))
+    }
+
     /// Its colour table's state, when it is a profile read from XMP that has (or names) one.
     pub fn table_state(&self) -> Option<ColorTable> {
         self.look.as_ref().map(|l| l.color_table).filter(|t| *t != ColorTable::None)
@@ -128,11 +157,16 @@ impl LutProfile {
         Some(lightcraft_pipeline::profiles::Look::new(&d, look.supports_amount))
     }
 
-    /// Register everything it renders with (for session `owner`), clearing whatever else was
-    /// registered under its id: `lut` is its `.cube` table (`None` for a profile read from XMP, or
-    /// a `.cube` file that can't be read), `table` the colour table of a profile read from XMP
-    /// (`None`: it has none it can use; a profile without an Amount applies it fully).
-    pub fn publish(&self, owner: u64, lut: Option<lightcraft_pipeline::lut::Lut3d>, table: Option<lightcraft_pipeline::color_table::ColorTable>) {
+    /// Make everything it renders with its entry in `catalogue` (a session's imported profiles),
+    /// replacing whatever was there under its id: `lut` is its `.cube` table (`None` for a profile
+    /// read from XMP, or a `.cube` file that can't be read), `table` the colour table of a profile
+    /// read from XMP (`None`: it has none it can use; a profile without an Amount applies it fully).
+    pub fn publish(
+        &self,
+        catalogue: &mut lightcraft_pipeline::imported::ImportedProfiles,
+        lut: Option<lightcraft_pipeline::lut::Lut3d>,
+        table: Option<lightcraft_pipeline::color_table::ColorTable>,
+    ) {
         let look = self.look_settings();
         let (lut, table) = match &self.look {
             Some(info) => (
@@ -146,20 +180,17 @@ impl LutProfile {
             ),
             None => (lut, None),
         };
-        lightcraft_pipeline::imported::set(owner, &self.id, lightcraft_pipeline::imported::Registration { lut, look, table });
+        let camera = self.camera_model().map(str::to_string);
+        let sdr_only = self.look.as_ref().is_some_and(|l| l.sdr_only);
+        catalogue.set(&self.id, lightcraft_pipeline::imported::Registration { lut, look, table, camera, sdr_only });
     }
 
-    /// Whether `develop.profile` can put it on a photo: a LUT that is loaded, or a profile read from
-    /// XMP (its settings are always there; a colour table it can't use is reported, not refused).
-    pub fn usable(&self) -> bool {
-        self.look.is_some() || lightcraft_pipeline::lut::get(&self.id).is_some()
+    /// Whether `develop.profile` can put it on a photo: a LUT that is loaded in `catalogue`, or a
+    /// profile read from XMP (its settings are always there; a colour table it can't use is
+    /// reported, not refused).
+    pub fn usable(&self, catalogue: &lightcraft_pipeline::imported::ImportedProfiles) -> bool {
+        self.look.is_some() || catalogue.lut(&self.id).is_some()
     }
-}
-
-/// A new owner id for a session's imported profiles ([`lightcraft_pipeline::imported`]).
-pub(crate) fn next_owner() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 pub(crate) fn profiles_dir(s: &Session) -> Option<PathBuf> {
@@ -191,18 +222,15 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) {
             }
         }
     }
-    // The registries outlive a library and its ids are only unique within it: what this session
-    // registered for the library before (or another one) and this list doesn't name goes, and every
-    // profile it names is registered whole below (a `.cube` profile there may be a look here, a
-    // look with a table there one without).
-    let owner = s.profile_owner;
-    let listed: std::collections::HashSet<String> = s.lut_profiles.iter().map(|p| p.id.clone()).collect();
-    lightcraft_pipeline::imported::release(owner, &|id| listed.contains(id));
+    // Ids are only unique within a library: the session's catalogue is built anew from this
+    // library's list (nothing of the library open before stays under an id), and replaces the old
+    // one whole. Render jobs built before keep the snapshot they took.
+    let mut catalogue = lightcraft_pipeline::imported::ImportedProfiles::default();
     for p in &mut s.lut_profiles {
         if p.look.is_some() {
             // its settings are in the list; its colour table is read again from its file
             let table = p.reload_table();
-            p.publish(owner, None, table);
+            p.publish(&mut catalogue, None, table);
             continue;
         }
         // an entry without a file (imported with no library on disk) has only its registration
@@ -211,8 +239,9 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) {
         }
         // a file that can't be read leaves the profile unloaded (nothing under its id)
         let lut = read_cube(Path::new(&p.file)).ok().and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok());
-        p.publish(owner, lut, None);
+        p.publish(&mut catalogue, lut, None);
     }
+    s.media.imported_profiles = catalogue;
 }
 
 /// `.cube` files in `paths` (folders searched, zip bundles opened), and the files that couldn't
@@ -305,7 +334,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         let group = super::super::preset_import::group_from_dir(&group.unwrap_or_default()).unwrap_or_else(|| "Imported".into());
         // the same LUT imported again (name, group and table): keep the one there is. The name already
         // stands for the title, so a file without a TITLE line, named like it, is the same LUT. With a
-        // library on disk the copy in Profiles/ counts (a deleted one is imported again), else the registry
+        // library on disk the copy in Profiles/ counts (a deleted one is imported again), else the catalogue
         let same_table = |l: &lightcraft_pipeline::lut::Lut3d| {
             l.size == lut.size && l.data == lut.data && l.domain_min == lut.domain_min && l.domain_max == lut.domain_max
         };
@@ -316,7 +345,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                     .and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok())
                     .is_some_and(|l| same_table(&l))
             } else {
-                lightcraft_pipeline::lut::get(&p.id).is_some_and(|l| same_table(&l))
+                s.media.imported_profiles.lut(&p.id).is_some_and(|l| same_table(&l))
             }
         };
         let same = s.lut_profiles.iter().find(|p| p.look.is_none() && p.name == display && p.group == group && same_copy(p));
@@ -348,7 +377,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             None => String::new(),
         };
         let p = LutProfile { id: id.clone(), name: display.clone(), group: group.clone(), file, look: None };
-        p.publish(s.profile_owner, Some(lut), None);
+        p.publish(&mut s.media.imported_profiles, Some(lut), None);
         s.lut_profiles.push(p);
         imported.push(json!({"id": id, "name": display, "group": group}));
     }
@@ -390,7 +419,7 @@ pub fn specs() -> Vec<CommandSpec> {
             if profiles_dir(s).is_some_and(|d| Path::new(&gone.file).starts_with(d)) {
                 let _ = std::fs::remove_file(&gone.file);
             }
-            lightcraft_pipeline::imported::remove(&id);
+            s.media.imported_profiles.remove(&id);
             s.save_prefs()?;
             crate::profile_refs::refresh(s);
             Ok(json!({"deleted": id}))

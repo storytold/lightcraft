@@ -80,7 +80,7 @@ impl crate::Session {
         // AI Defringe's correction, when it is on and made: its key is part of the render's
         let ai_defringe = if before { None } else { self.aidefringe_for_render(&p, &settings, false).ok().flatten() };
         let salt = denoise_salt ^ ai_defringe.as_ref().map_or(0, |a| a.key().rotate_left(11));
-        let profile_salt = self.media.camera_profile_salt(&settings.profile.id);
+        let profile_salt = self.media.camera_profile_salt(&p, &settings.profile.id);
         let lens = super::quick::lens_key(&p);
         let key = settings_hash
             ^ ((max_w as u64) << 40)
@@ -132,7 +132,7 @@ impl crate::Session {
             level,
             source,
             origin: p.source.clone(),
-            info: source_info(&p),
+            info: self.media.with_profiles_for(&p, source_info(&p)),
             settings,
             request,
             key,
@@ -163,7 +163,7 @@ impl crate::Session {
         job.ai_defringe = self.aidefringe_for_render(&p, settings, false).ok().flatten();
         // (the imported camera profile's file is in the key, as in `render_job`'s: a profile file replaced under the
         // same id is a new picture)
-        let profile_salt = self.media.camera_profile_salt(&settings.profile.id);
+        let profile_salt = self.media.camera_profile_salt(&p, &settings.profile.id);
         // (the photo's database lens profile stays part of it: a profile looked up again renders afresh)
         let lens = self.catalog.photo(id).map_or(0, |p| super::quick::lens_key(p));
         let decoder = super::quick::decoder_key(&p);
@@ -234,7 +234,7 @@ impl crate::Session {
         // with AI Defringe's correction when these settings use it and it is made
         let ai_defringe = self.aidefringe_for_render(&p, &settings, false).ok().flatten();
         let mut ck = Self::with_ai_defringe(
-            Self::variant_key(&p, &settings, edge, self.media.camera_profile_salt(&settings.profile.id)),
+            Self::variant_key(&p, &settings, edge, self.media.camera_profile_salt(&p, &settings.profile.id)),
             ai_defringe.as_ref(),
         );
         if denoise_salt != 0 {
@@ -248,7 +248,7 @@ impl crate::Session {
             level,
             source,
             origin: p.source.clone(),
-            info: source_info(&p),
+            info: self.media.with_profiles_for(&p, source_info(&p)),
             settings,
             request: RenderRequest { apply_crop: true, ..RenderRequest::fit(edge, edge) },
             key: (ck.0 as u64) ^ ((ck.0 >> 64) as u64) ^ self.denoise.texture_epoch(denoise_salt),
@@ -300,7 +300,7 @@ impl crate::Session {
         // the photo's own look, so with its AI Defringe correction when it is on and made
         let ai_defringe = self.aidefringe_for_render(&p, &settings, false).ok().flatten();
         let ck = Self::with_ai_defringe(
-            Self::variant_key(&p, &settings, edge, self.media.camera_profile_salt(&settings.profile.id)),
+            Self::variant_key(&p, &settings, edge, self.media.camera_profile_salt(&p, &settings.profile.id)),
             ai_defringe.as_ref(),
         );
         // (a raw's embedded preview has no correction: a corrected tile is rendered)
@@ -313,7 +313,7 @@ impl crate::Session {
             level,
             source,
             origin: p.source.clone(),
-            info: source_info(&p),
+            info: self.media.with_profiles_for(&p, source_info(&p)),
             settings: Arc::new(settings),
             request: RenderRequest { apply_crop: true, ..RenderRequest::fit(edge, edge) },
             key: (ck.0 as u64) ^ ((ck.0 >> 64) as u64),
@@ -366,7 +366,7 @@ impl crate::Session {
     /// [`Self::aidefringe_identity`] (the correction, wherever it is).
     pub(crate) fn view_key_defringed(&self, p: &Photo, apply_crop: bool, settings_hash: u64, defringe: u64) -> Hash128 {
         let salt = self.media.denoise_salt(p.id, &p.develop) ^ defringe.rotate_left(11);
-        let profile_salt = self.media.camera_profile_salt(&p.develop.profile.id);
+        let profile_salt = self.media.camera_profile_salt(p, &p.develop.profile.id);
         let mut k = Hasher128::new();
         k.str(&content_key(p)).str("view").u64(settings_hash).u64(apply_crop as u64).u64(RENDER_CACHE_VERSION);
         with_process(&mut k, &p.develop).u64(crate::camera_profiles::cache_key());
@@ -501,7 +501,7 @@ impl crate::Session {
         let p = self.catalog.photo(id)?.clone();
         let small = self.thumb_job(id, THUMB_SIZES[THUMB_SIZES.len() - 1])?;
         // (the thumbnail job itself starts with the cached thumbnail, after the sharper embedded preview)
-        let profile_salt = self.media.camera_profile_salt(&p.develop.profile.id);
+        let profile_salt = self.media.camera_profile_salt(&p, &p.develop.profile.id);
         let cached = vec![(self.media.rendered.clone(), self.view_key(&p, apply_crop))];
         // (the photo too: a virtual copy shares the file and, unedited, the settings)
         let h = Hasher128::new()
@@ -724,7 +724,11 @@ impl crate::Session {
         let header = photo.map(|p| source_info(p)).unwrap_or_default();
         let profile = photo.and_then(|p| self.media.camera_profile_of(p)).map(|(tag, _)| tag);
         let lens = photo.and_then(|p| super::cache::chosen_lens(p));
-        self.media.source_facts(id, header, profile.as_deref(), lens.as_deref())
+        let facts = self.media.source_facts(id, header, profile.as_deref(), lens.as_deref());
+        match photo {
+            Some(p) => self.media.with_profiles_for(p, facts),
+            None => facts,
+        }
     }
 
     /// The source proxy for pixel-statistics commands (auto tone/WB), loading synchronously.
@@ -761,7 +765,7 @@ impl crate::Session {
                     // read before the insert: the cache's budget may evict this very entry, and
                     // the header facts alone lack the decoder's camera colour
                     let facts = match r.info {
-                        Some(_) => r.info_or(self.catalog.photo(id).map(|p| source_info(p)).unwrap_or_default()),
+                        Some(_) => r.info_or(self.catalog.photo(id).map(|p| self.media.with_profiles_for(p, source_info(p))).unwrap_or_default()),
                         None => self.source_info(id),
                     };
                     self.media.insert_source(id, level, r);

@@ -140,6 +140,11 @@ pub struct SourceInfo {
     /// Noise reduction sizes its radii in the original's pixels ([`Plan::detail_scale`]), so a
     /// preview looks like the full-size render scaled down (issue #960).
     pub native_long: Option<usize>,
+    /// The imported creative profiles a render can resolve a profile id to: the session's
+    /// catalogue as it was when the render job was built ([`imported`]). The render reads an
+    /// imported profile's LUT and look only from here, so what the session holds later (another
+    /// library, the profile imported again) changes neither the job's pixels nor its cache keys.
+    pub profiles: imported::ImportedProfiles,
 }
 
 impl Default for SourceInfo {
@@ -157,6 +162,7 @@ impl Default for SourceInfo {
             local_tone: None,
             proraw: None,
             native_long: None,
+            profiles: Default::default(),
         }
     }
 }
@@ -557,7 +563,7 @@ const CONTEXT_PROXY_EDGE: usize = 512;
 
 /// Resolve `s` against `src` for `req` (see [`Plan`]).
 pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest) -> Plan<'a> {
-    let mut settings: Cow<'a, DevelopSettings> = match profiles::effective(s) {
+    let mut settings: Cow<'a, DevelopSettings> = match profiles::effective(s, info) {
         Cow::Borrowed(b) => upright::resolve(src, info, b),
         Cow::Owned(o) => Cow::Owned(upright::resolve(src, info, &o).into_owned()),
     };

@@ -904,8 +904,20 @@ pub fn specs() -> Vec<CommandSpec> {
                 return Err(bad("develop.profile", format!("camera profile `{id}` can't be used: its file is missing or damaged")));
             }
             // the same for an imported LUT that couldn't be loaded: the photo would render with no profile
-            if s.lut_profiles.iter().any(|x| x.id == id && !x.usable()) {
+            if s.lut_profiles.iter().any(|x| x.id == id && !x.usable(&s.media.imported_profiles)) {
                 return Err(bad("develop.profile", format!("LUT profile `{id}` can't be used: its file is missing or damaged")));
+            }
+            // a profile made for one camera (`crs:CameraModelRestriction`) is for that camera's photos only: on
+            // another, it would render as no profile
+            if let Some(p) = s.lut_profiles.iter().find(|x| x.id == id)
+                && let Some(model) = p.camera_model()
+            {
+                let photo = active(s, "develop.profile")?;
+                let camera = s.catalog.photo(photo).map(|ph| ph.meta.camera.clone()).unwrap_or_default();
+                if !p.fits_camera(&camera) {
+                    let from = if camera.trim().is_empty() { "a camera that isn't recorded".to_string() } else { camera };
+                    return Err(bad("develop.profile", format!("profile “{}” is made for the {model} only; this photo is from {from}", p.name)));
+                }
             }
             edit(s, "develop.profile", "Profile", |d| {
                 d.profile.id = id.clone();

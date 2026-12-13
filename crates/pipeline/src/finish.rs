@@ -261,7 +261,7 @@ pub struct FinishParams {
     pub lut: Option<(std::sync::Arc<crate::lut::Lut3d>, f32)>,
     /// The colour table behind `lut` and the Amount it is baked at (`lut` is baked again when
     /// `to_out` changes, see [`Self::for_display`]).
-    pub table: Option<(std::sync::Arc<crate::color_table::ColorTable>, f64)>,
+    pub table: Option<TableAt>,
     pub tone: ToneMap,
     /// Process V4's calibrated Contrast and Blacks on the camera-look path, applied after
     /// the tone map (`None`: another process or path, or both at 0; see [`crate::light_v3`]).
@@ -366,8 +366,9 @@ impl FinishParams {
         let lr = crate::proraw::active(s, info);
         let lr_hs = lr.and_then(|_| crate::proraw::LrHs::new(l.highlights, l.shadows));
         let proraw = lr.map(|t| crate::proraw::ProRawMap::new(t, l.exposure, l.contrast, l.whites, l.blacks, lr_hs.is_some(), peak));
-        let cube = crate::lut::get(&s.profile.id).map(|l| (l, (s.profile.amount / 100.0).clamp(0.0, 2.0) as f32));
-        let table = if cube.is_some() { None } else { table_at(s) };
+        // (from the job's snapshot of the imported profiles, never a later lookup)
+        let cube = info.profiles.lut(&s.profile.id).map(|l| (l, (s.profile.amount / 100.0).clamp(0.0, 2.0) as f32));
+        let table = if cube.is_some() { None } else { table_at(s, info) };
         let to_out = space.from_working();
         FinishParams {
             peak,
@@ -376,7 +377,7 @@ impl FinishParams {
             shadow_tint: if calibration { (s.calibration.shadows_tint / 100.0) as f32 } else { 0.0 },
             tone: base_tone(s, info, peak),
             light: crate::light_v3::LightOps::new(s, info),
-            lut: cube.or_else(|| table.as_ref().map(|(t, k)| (t.bake(&to_out, *k), 1.0))),
+            lut: cube.or_else(|| table.as_ref().map(|t| (t.table.bake(&to_out, t.k), 1.0))),
             table,
             ops: ColorOps::new(s),
             curves: if s.process.process() < Process::V18 { curve_luts(&s.curve) } else { None },
@@ -426,7 +427,7 @@ impl FinishParams {
         self.out_luma = d.luma;
         self.out_trc = OutputTrc::Srgb;
         self.proof = proof.map(|pr| pr.params_display(d));
-        if let Some((t, k)) = &self.table {
+        if let Some(TableAt { table: t, k, .. }) = &self.table {
             self.lut = Some((t.bake(&self.to_out, *k), 1.0));
         }
     }
@@ -435,17 +436,30 @@ impl FinishParams {
 impl FinishParams {
     /// Whether `lut` is a colour table that clips to its space ([`crate::color_table::Gamut::Clip`]):
     /// in HDR its result stays as it is (within the table's space), where a `.cube` LUT or an
-    /// extending table carries the part of the colour above SDR white over.
+    /// extending table carries the part of the colour above SDR white over. A profile made for
+    /// SDR only ([`crate::imported::Registration::sdr_only`]) never clips the headroom away: its
+    /// table shapes the range up to SDR white and the part above is carried over.
     pub fn lut_clips(&self) -> bool {
-        self.table.as_ref().is_some_and(|(t, _)| t.gamut == crate::color_table::Gamut::Clip)
+        self.table.as_ref().is_some_and(|t| !t.sdr_only && t.table.gamut == crate::color_table::Gamut::Clip)
     }
 }
 
-/// The colour table of `s`'s profile and the Amount it applies at (`None` at an Amount of 0).
-fn table_at(s: &DevelopSettings) -> Option<(std::sync::Arc<crate::color_table::ColorTable>, f64)> {
-    let t = crate::color_table::get(&s.profile.id)?;
+/// A profile's colour table as a render applies it.
+pub struct TableAt {
+    pub table: std::sync::Arc<crate::color_table::ColorTable>,
+    /// The Amount it is baked at.
+    pub k: f64,
+    /// Its profile is made for SDR only (see [`FinishParams::lut_clips`]).
+    pub sdr_only: bool,
+}
+
+/// The colour table of `s`'s profile (from `info`'s snapshot of the imported profiles) and the
+/// Amount it applies at (`None` at an Amount of 0).
+fn table_at(s: &DevelopSettings, info: &SourceInfo) -> Option<TableAt> {
+    let p = info.profiles.get(&s.profile.id)?;
+    let t = p.table.clone()?;
     let k = t.amount_fraction(s.profile.amount);
-    (k > 0.0).then_some((t, k))
+    (k > 0.0).then_some(TableAt { table: t, k, sdr_only: p.sdr_only })
 }
 
 /// How much a full global Shadows (−100 or +100) eases off from V6's strength under V13: it acts at

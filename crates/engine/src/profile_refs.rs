@@ -35,6 +35,22 @@ pub fn look_ref(props: &Props) -> Option<Value> {
     Some(look)
 }
 
+/// The reference a photo's sidecar writes for its profile (`crs:Look`), when the profile is one read
+/// from an XMP file the user imported: `{name, group, uuid?, amount}` (amount in percent), the same
+/// fields [`look_ref`] reads from presets, so the other app and LightCraft's own import (in another
+/// library, where the profile may have another id) find the profile again. `None` for any other
+/// profile: ours, and `.cube` profiles, which the other app can't use.
+pub fn sidecar_look(d: &lightcraft_develop::DevelopSettings, luts: &[LutProfile]) -> Option<Value> {
+    let p = luts.iter().find(|p| p.id == d.profile.id)?;
+    let look = p.look.as_ref()?;
+    let amount = if look.supports_amount { d.profile.amount.clamp(0.0, 200.0) } else { 100.0 };
+    let mut v = json!({"name": p.name, "group": p.group, "amount": if amount.is_finite() { amount } else { 100.0 }});
+    if !look.uuid.is_empty() {
+        v["uuid"] = json!(look.uuid);
+    }
+    Some(v)
+}
+
 /// What a preset's profile reference resolved to.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Resolved {

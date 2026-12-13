@@ -16,6 +16,9 @@
   same pack that name it (by UUID, else by name and group) pick it up in either order. Its colour table applies
   too, in the table's own colour space and within the Amount range the file allows; a table that is damaged or of a
   kind not known leaves the profile with its settings, and the import says why in one line (issue #1001).
+- A profile file that also carries local adjustment fields stays a profile; a zip's damaged entry is reported next to
+  what the zip gave; a profile made for one camera is offered for that camera's photos only; a photo using such a
+  profile names it in its XMP sidecar; and an export under way keeps its profiles when another library opens.
 
 ### The loupe stays smooth in a big library
 - Opening the loupe and stepping through photos no longer freezes the window for seconds in a library of many photos

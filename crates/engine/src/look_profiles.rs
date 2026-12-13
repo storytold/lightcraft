@@ -84,11 +84,17 @@ pub fn from_props(props: &Props, values: &crate::crs_masks::Values, stem: &str, 
     };
     let supports_amount = first(props, "crs:SupportsAmount").is_none_or(|v| !v.eq_ignore_ascii_case("false"));
     let uuid = first(props, "crs:UUID").map(str::to_ascii_lowercase).unwrap_or_default();
-    LookFile { name, group, info: LookInfo { uuid, supports_amount, settings, color_table, table_error }, text: text.to_string(), table, unmapped }
+    // the profile's own flags: the camera it is made for, and whether it is made for SDR only
+    let camera_model = first(props, "crs:CameraModelRestriction").unwrap_or_default().to_string();
+    let sdr_only = first(props, "crs:SupportsHighDynamicRange").is_some_and(|v| v.eq_ignore_ascii_case("false"));
+    let info = LookInfo { uuid, supports_amount, settings, color_table, table_error, camera_model, sdr_only };
+    LookFile { name, group, info, text: text.to_string(), table, unmapped }
 }
 
 /// The fields of a profile file that describe the profile rather than its look (never reported as
-/// not carried over).
+/// not carried over). `CameraModelRestriction` and `SupportsHighDynamicRange` are read into the
+/// profile ([`LookInfo::camera_model`], [`LookInfo::sdr_only`]); the other `Supports…` flags are
+/// informational (see [`LookInfo::sdr_only`]).
 const LOOK_FIELDS: &[&str] = &[
     "PresetType",
     "Cluster",
@@ -232,11 +238,17 @@ fn row(p: &LutProfile, existing: bool, unmapped: &[String]) -> Value {
     if existing {
         r["existing"] = json!(true);
     }
+    let mut notes = Vec::new();
     if let Some(t) = p.table_state() {
         r["colorTable"] = json!(t);
     }
-    if let Some(n) = p.table_note() {
-        r["note"] = json!(n);
+    notes.extend(p.table_note());
+    if let Some(m) = p.camera_model() {
+        r["cameraModel"] = json!(m);
+        notes.push(format!("made for the {m} only: offered for its photos alone"));
+    }
+    if !notes.is_empty() {
+        r["note"] = json!(notes.join("; "));
     }
     if !unmapped.is_empty() {
         r["unmapped"] = json!(unmapped);
@@ -271,7 +283,6 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
     if let Some(d) = dir.as_ref().filter(|_| !dry) {
         std::fs::create_dir_all(d).map_err(|e| crate::cmd::bad(C, format!("{}: {e}", d.display())))?;
     }
-    let owner = s.profile_owner;
     let mut taken: std::collections::HashSet<String> = s.lut_profiles.iter().map(|x| x.id.clone()).collect();
     for l in looks {
         let same = |p: &LutProfile| {
@@ -299,7 +310,7 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
                 out.provisional.retain(|q| q.id != p.id);
                 out.provisional.push(p);
             } else {
-                p.publish(owner, None, l.table);
+                p.publish(&mut s.media.imported_profiles, None, l.table);
                 if let Some(slot) = s.lut_profiles.get_mut(i) {
                     *slot = p;
                 }
@@ -323,7 +334,7 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
         if dry {
             out.provisional.push(p);
         } else {
-            p.publish(owner, None, l.table);
+            p.publish(&mut s.media.imported_profiles, None, l.table);
             s.lut_profiles.push(p);
         }
     }

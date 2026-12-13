@@ -16,6 +16,26 @@ const SRGB_TAIL: (u32, u32, u32, f64, f64) = (0, 1, 0, 0.0, 2.0);
 /// ProPhoto primaries, gamma 1.8, clip, Amount 0–200 %.
 const PROPHOTO_TAIL: (u32, u32, u32, f64, f64) = (2, 2, 0, 0.0, 2.0);
 
+thread_local! {
+    /// What this test's renders resolve imported profiles with (each test runs on its own thread).
+    static PROFILES: std::cell::RefCell<crate::imported::ImportedProfiles> = Default::default();
+}
+
+/// The source info of this test's renders: its imported profiles.
+fn info() -> SourceInfo {
+    SourceInfo { profiles: PROFILES.with(|p| p.borrow().clone()), ..Default::default() }
+}
+
+/// Give profile `id` colour table `text` in this test's renders.
+fn register(id: &str, text: &str) {
+    let table = color_table::decode(text).unwrap();
+    PROFILES.with(|p| p.borrow_mut().set(id, crate::imported::Registration { table: Some(table), ..Default::default() }));
+}
+
+fn unregister(id: &str) {
+    PROFILES.with(|p| p.borrow_mut().remove(id));
+}
+
 fn swap_rg(c: [f64; 3]) -> [f64; 3] {
     [c[1], c[0], c[2]]
 }
@@ -37,7 +57,7 @@ fn render_in(id: &str, amount: f64, space: OutputSpace) -> [f64; 3] {
     let mut req = RenderRequest::fit(16, 8);
     req.depth = OutputDepth::F32Linear;
     req.space = space;
-    let r = crate::render(&source(), &SourceInfo::default(), &s, &req);
+    let r = crate::render(&source(), &info(), &s, &req);
     let Some(DeepSamples::F32(v)) = r.deep.map(|d| d.samples) else { panic!("no float render") };
     // the middle pixel
     let i = (4 * 16 + 8) * 3;
@@ -56,9 +76,9 @@ fn close(a: [f64; 3], b: [f64; 3], tol: f64) -> bool {
 }
 
 fn with_table<T>(id: &str, text: &str, f: impl FnOnce() -> T) -> T {
-    color_table::register(id, color_table::decode(text).unwrap());
+    register(id, text);
     let out = f();
-    color_table::unregister(id);
+    unregister(id);
     out
 }
 
@@ -77,10 +97,11 @@ fn a_table_that_swaps_red_and_green_applies_at_the_amount_in_its_space() {
         assert!(close(half, want, 2e-3), "50 %: {half:?} vs {want:?}");
         assert!(!close(half, std::array::from_fn(|i| (plain[i] + full[i]) / 2.0), 2e-3), "not a linear-light blend: {half:?}");
         assert!(close(render(id, 0.0), plain, 1e-6), "0 %");
-        // a .cube LUT registered under the same id wins (nothing else changes for `.cube` profiles)
-        crate::lut::register(id, crate::lut::Lut3d::parse_cube("LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n").unwrap());
+        // a .cube LUT under the same id wins (nothing else changes for `.cube` profiles)
+        let lut = crate::lut::Lut3d::parse_cube("LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n").unwrap();
+        let table = color_table::decode(&table(17, swap_rg, SRGB_TAIL)).ok();
+        PROFILES.with(|p| p.borrow_mut().set(id, crate::imported::Registration { lut: Some(lut), table, ..Default::default() }));
         let cube = render(id, 100.0);
-        crate::lut::unregister(id);
         assert!(close(cube, plain, 2e-3), "{cube:?}");
     });
 }
@@ -111,11 +132,11 @@ fn through_prophoto(plain: [f64; 3], f: impl Fn([f64; 3]) -> [f64; 3], k: f64) -
 fn the_tables_space_decides_what_the_same_numbers_do() {
     let (a, b) = ("lut:test-table-srgb", "lut:test-table-prophoto");
     let plain = render(a, 100.0);
-    color_table::register(a, color_table::decode(&table(17, swap_rg, SRGB_TAIL)).unwrap());
-    color_table::register(b, color_table::decode(&table(17, swap_rg, PROPHOTO_TAIL)).unwrap());
+    register(a, &table(17, swap_rg, SRGB_TAIL));
+    register(b, &table(17, swap_rg, PROPHOTO_TAIL));
     let (in_srgb, in_prophoto, half) = (render(a, 100.0), render(b, 100.0), render(b, 50.0));
-    color_table::unregister(a);
-    color_table::unregister(b);
+    unregister(a);
+    unregister(b);
     assert!(close(in_srgb, dec(swap_rg(enc(plain))), 2e-3), "{in_srgb:?}");
     let want = through_prophoto(plain, swap_rg, 1.0);
     assert!(want.iter().all(|v| (0.0..=1.0).contains(v)), "a colour sRGB holds after the swap: {want:?}");
@@ -184,7 +205,7 @@ fn render_hdr(id: &str) -> [f64; 3] {
     let mut req = RenderRequest::fit(16, 8);
     req.depth = OutputDepth::F32Hdr;
     let src = Arc::new(Rgb32f::from_fn(16, 8, |_, _| [0.9, 0.85, 0.8]));
-    let r = crate::render(&src, &SourceInfo::default(), &s, &req);
+    let r = crate::render(&src, &info(), &s, &req);
     let Some(DeepSamples::F32(v)) = r.deep.map(|d| d.samples) else { panic!("no float render") };
     let i = (4 * 16 + 8) * 3;
     [v[i], v[i + 1], v[i + 2]].map(f64::from)

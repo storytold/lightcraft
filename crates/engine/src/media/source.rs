@@ -268,9 +268,13 @@ impl DecodedSource {
     /// the database in use when it reads the file, which may be newer than the one the photo's profile came from.
     pub fn info_or(&self, header: SourceInfo) -> SourceInfo {
         match &self.info {
-            Some(info) => {
-                SourceInfo { native_long: info.native_long.or(header.native_long), lens: pinned_lens(info.lens, header.lens), ..info.clone() }
-            }
+            // (the imported profiles are the job's snapshot: the decoder never has them)
+            Some(info) => SourceInfo {
+                native_long: info.native_long.or(header.native_long),
+                lens: pinned_lens(info.lens, header.lens),
+                profiles: header.profiles,
+                ..info.clone()
+            },
             None => SourceInfo { camera_tone: self.camera_tone.or(header.camera_tone), ..header },
         }
     }

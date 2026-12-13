@@ -19,8 +19,7 @@
 
 pub mod decode;
 
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use lightcraft_color::{ADOBE_RGB, DISPLAY_P3, Mat3, PROPHOTO, REC2020, RgbSpace, SRGB};
 use rayon::prelude::*;
@@ -320,21 +319,4 @@ struct GridEnds {
 struct Cache {
     ends: Option<([[u32; 3]; 3], Arc<GridEnds>)>,
     baked: Vec<(Key, Arc<Lut3d>)>,
-}
-
-static TABLES: LazyLock<RwLock<HashMap<String, Arc<ColorTable>>>> = LazyLock::new(Default::default);
-
-/// Make `table` profile `id`'s colour table (replacing what it had).
-pub fn register(id: &str, table: ColorTable) {
-    TABLES.write().unwrap_or_else(PoisonError::into_inner).insert(id.to_string(), Arc::new(table));
-}
-
-/// Profile `id` no longer has a colour table.
-pub fn unregister(id: &str) {
-    TABLES.write().unwrap_or_else(PoisonError::into_inner).remove(id);
-}
-
-/// The colour table registered for profile `id`.
-pub fn get(id: &str) -> Option<Arc<ColorTable>> {
-    TABLES.read().unwrap_or_else(PoisonError::into_inner).get(id).cloned()
 }

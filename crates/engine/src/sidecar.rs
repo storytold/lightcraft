@@ -850,6 +850,39 @@ pub fn sidecar_packet_with(
     lightcraft_meta::write_xmp_lc(&meta, &lc)
 }
 
+/// `packet` (a fresh sidecar packet from [`sidecar_packet_with`]) with `look` (a
+/// [`crate::profile_refs::sidecar_look`] value) as its `crs:Look`: the profile's name, group, UUID
+/// and amount, in the photo's description, where the other app and [`crate::profile_refs::look_ref`]
+/// read them. `None` leaves the packet as it is.
+pub fn with_look(packet: String, look: Option<&Value>) -> String {
+    let Some(look) = look else { return packet };
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    let text = |k: &str| look.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let Some(name) = text("name") else { return packet };
+    // the amount as a fraction (1 = 100 %), as the field is stored
+    let amount = look.get("amount").and_then(Value::as_f64).filter(|a| a.is_finite()).map_or(1.0, |a| (a / 100.0).clamp(0.0, 2.0));
+    let mut attrs = format!(r#"crs:Name="{}" crs:Amount="{amount}""#, esc(name));
+    if let Some(u) = text("uuid") {
+        attrs += &format!(r#" crs:UUID="{}""#, esc(&u.to_ascii_uppercase()));
+    }
+    let group = text("group")
+        .map(|g| format!(r#"<crs:Group><rdf:Alt><rdf:li xml:lang="x-default">{}</rdf:li></rdf:Alt></crs:Group>"#, esc(g)))
+        .unwrap_or_default();
+    let element = format!("\n   <crs:Look><rdf:Description {attrs}>{group}</rdf:Description></crs:Look>");
+    // into the first description (the one a merge takes the photo's properties from), declaring the namespace
+    let Some(start) = packet.find("<rdf:Description") else { return packet };
+    let Some(close) = packet.get(start..).and_then(|t| t.find('>')).map(|i| start + i) else { return packet };
+    let self_closing = packet.get(..close).is_some_and(|h| h.ends_with('/'));
+    let head_end = if self_closing { close - 1 } else { close };
+    let (Some(head), Some(tail)) = (packet.get(..head_end), packet.get(close + 1..)) else { return packet };
+    let ns = if head.get(start..).is_some_and(|t| t.contains("xmlns:crs=")) {
+        String::new()
+    } else {
+        format!("\n    xmlns:crs=\"{}\"", lightcraft_meta::CRS_NS)
+    };
+    if self_closing { format!("{head}{ns}>{element}\n  </rdf:Description>{tail}") } else { format!("{head}{ns}>{element}{tail}") }
+}
+
 /// The properties LightCraft writes and owns in a sidecar: replaced on every save (removed when
 /// LightCraft has no value, so clearing a field clears it in the file too). All of them are read
 /// back on import and by Read Metadata from File.
@@ -877,7 +910,10 @@ pub const OWNED: &[&str] = &[
 /// Properties replaced only when LightCraft has a value (capture time; GPS, which LightCraft
 /// doesn't read from sidecars): otherwise the sidecar's own value stays. Anything else LightCraft
 /// writes (`xmp:CreatorTool`) goes only into new sidecars.
-pub const OWNED_IF_STATED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCreated", "exif:GPSLatitude", "exif:GPSLongitude"];
+///
+/// `crs:Look` is one of them: LightCraft writes it for a photo whose profile is one read from an XMP file
+/// ([`with_look`]); for any other profile the sidecar keeps the reference another app wrote there.
+pub const OWNED_IF_STATED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCreated", "exif:GPSLatitude", "exif:GPSLongitude", "crs:Look"];
 
 /// GPS properties added to [`OWNED`] for a photo whose position was set or cleared in LightCraft
 /// ([`Session::gps_edited`]): its position is LightCraft's, so one cleared (or a geotag undone) is
@@ -1462,11 +1498,16 @@ impl Session {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let err = |e: std::io::Error| EngineError::Other(format!("{}: {e}", path.display()));
         let (gps_owned, captured_owned) = (self.gps_edited.contains(&id), self.captured_edited.contains(&id));
-        let (data, merged, backup) =
-            sidecar_contents(&path, sidecar_packet(p, &self.catalog), &(self.clock)(), gps_owned, captured_owned).map_err(err)?;
+        let (data, merged, backup) = sidecar_contents(&path, self.sidecar_packet_of(p), &(self.clock)(), gps_owned, captured_owned).map_err(err)?;
         write_atomic(&path, data.as_bytes()).map_err(err)?;
         self.note_sidecar_write(&path, data.as_bytes());
         Ok(SidecarSaved { path, merged, backup })
+    }
+
+    /// The sidecar packet of photo `p`, with its profile's reference ([`with_look`]) when it uses a profile read
+    /// from an XMP file.
+    pub fn sidecar_packet_of(&self, p: &Photo) -> String {
+        with_look(sidecar_packet(p, &self.catalog), crate::profile_refs::sidecar_look(&p.develop, &self.lut_profiles).as_ref())
     }
 
     /// The op that applies a photo's sidecar (or embedded XMP) to the catalog, if there is one.

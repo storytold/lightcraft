@@ -601,11 +601,22 @@ impl Session {
         self.profile_recent.truncate(RECENT_PROFILES);
     }
 
-    /// The profile menu: favourites, recent, then every group (`profiles.menu`).
+    /// The camera of the photo the profile menu is for (the active one): a creative profile made for another camera
+    /// is left out of it.
+    fn menu_camera(&self) -> Option<String> {
+        let id = self.selection.active.or_else(|| self.selection.ids.first().copied())?;
+        self.catalog.photo(id).map(|p| p.meta.camera.clone())
+    }
+
+    /// The profile menu: favourites, recent, then every group (`profiles.menu`). An imported profile made for one camera
+    /// (`cameraModel`) is offered only while the photo it is for is from that camera.
     pub fn profile_menu(&self) -> Value {
         let item =
             |p: &ProfileInfo| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": self.profile_favorites.iter().any(|f| f == p.id)});
-        let imported = self.imported_profiles();
+        let camera = self.menu_camera();
+        let fits = |id: &str| camera.as_deref().is_none_or(|c| self.lut_profiles.iter().find(|p| p.id == id).is_none_or(|p| p.fits_camera(c)));
+        let mut imported = self.imported_profiles();
+        imported.retain(|p| fits(&p.0));
         let imported_item = |(id, name, group): &(String, String, String)| {
             let mut v = json!({"id": id, "name": name, "group": group, "favorite": self.profile_favorites.contains(id), "imported": true});
             if let Some(d) = self.dcp_profiles.iter().find(|d| &d.id == id) {
@@ -613,6 +624,9 @@ impl Session {
             }
             if let Some(t) = self.lut_profiles.iter().find(|p| &p.id == id).and_then(crate::cmd::lut_profiles::LutProfile::table_state) {
                 v["colorTable"] = json!(t);
+            }
+            if let Some(m) = self.lut_profiles.iter().find(|p| &p.id == id).and_then(crate::cmd::lut_profiles::LutProfile::camera_model) {
+                v["cameraModel"] = json!(m);
             }
             v
         };
@@ -623,7 +637,7 @@ impl Session {
             .map(|g| json!({"name": g, "profiles": PROFILES.iter().filter(|p| p.group == g).map(item).collect::<Vec<_>>()}))
             .collect();
         // imported LUT profiles by their groups, then camera profiles
-        let mut lut_groups: Vec<&str> = self.lut_profiles.iter().map(|p| p.group.as_str()).collect();
+        let mut lut_groups: Vec<&str> = self.lut_profiles.iter().filter(|p| fits(&p.id)).map(|p| p.group.as_str()).collect();
         lut_groups.sort_unstable();
         lut_groups.dedup();
         // the camera profiles' group once, last (a LUT group of the same name joins it rather than showing twice)

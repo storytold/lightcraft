@@ -424,9 +424,6 @@ pub struct Session {
     pub library: Option<library::Library>,
     /// Identity of current library opening; refreshed only after a successful open.
     pub(crate) library_identity: Arc<()>,
-    /// This session as the owner of the imported profiles it registers with the pipeline
-    /// ([`lightcraft_pipeline::imported`]): unique in the process.
-    pub(crate) profile_owner: u64,
     /// XMP sidecar preferences (persisted with the library).
     pub xmp: sidecar::XmpPrefs,
     /// Parameters of the last export (`app.export` params, minus targets), persisted in prefs.json.
@@ -656,7 +653,6 @@ impl Session {
             active_spot: None,
             library: None,
             library_identity: Arc::new(()),
-            profile_owner: cmd::lut_profiles::next_owner(),
             xmp: sidecar::XmpPrefs::default(),
             last_export: None,
             last_merge: Default::default(),
