@@ -1782,6 +1782,14 @@ fn convert_to_dng_is_verified_and_atomic() {
     }
     assert_eq!(names(), ["shot.dng"], "no partial DNG");
     assert_eq!(s.catalog.photo(id).unwrap().source, lightcraft_catalog::Source::File { path: path.clone() }, "not relinked");
+    #[cfg(not(target_arch = "wasm32"))]
+    let rect = {
+        let rect = lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.2, y1: 0.2 };
+        s.faces.index.insert(id.0, &rect, vec![1.0]);
+        s.faces.scanned.insert(id.0);
+        rect
+    };
+    let raw_hash = s.catalog.photo(id).unwrap().content_hash.clone();
     // a good conversion: a new name (the existing file is not replaced), decodable, relinked
     let r = s.execute("photo.convertToDng", &json!({})).unwrap();
     let out = r["converted"][0]["path"].as_str().unwrap().to_string();
@@ -1791,6 +1799,20 @@ fn convert_to_dng_is_verified_and_atomic() {
     assert_eq!(back.data, lightcraft_raw::decode(&bytes).unwrap().data);
     assert_eq!(s.catalog.photo(id).unwrap().source, lightcraft_catalog::Source::File { path: out });
     assert_eq!(names(), ["shot-2.dng", "shot.dng"], "no temp file left");
+    let dng_hash = s.catalog.photo(id).unwrap().content_hash.clone();
+    assert_ne!(dng_hash, raw_hash, "the DNG has its own file identity");
+    #[cfg(not(target_arch = "wasm32"))]
+    let retained = |s: &Session| s.faces.index.contains(id.0, &rect) && s.faces.scanned.contains(id.0);
+    #[cfg(not(target_arch = "wasm32"))]
+    assert!(retained(&s), "lossless conversion retains face results");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().content_hash, raw_hash);
+    #[cfg(not(target_arch = "wasm32"))]
+    assert!(retained(&s), "undo retains face results");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().content_hash, dng_hash);
+    #[cfg(not(target_arch = "wasm32"))]
+    assert!(retained(&s), "redo retains face results");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1832,8 +1854,13 @@ fn converting_again_reuses_the_dng_already_written() {
     // undo: back on the raw, the DNG stays on disk; converting again reuses it
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(on(&s, id), file(&raw));
+    let output = dir.join("shot.dng");
+    let bytes = std::fs::read(&output).unwrap();
+    let expected_hash = crate::files::probe_bytes("shot.dng", &bytes).unwrap().content_hash;
+    assert_ne!(s.catalog.photo(id).unwrap().content_hash, expected_hash, "the DNG has different bytes");
     let r = s.execute("photo.convertToDng", &json!({})).unwrap();
     assert_eq!(r["converted"][0]["reused"], true, "{r}");
+    assert_eq!(s.catalog.photo(id).unwrap().content_hash, expected_hash);
     assert_eq!(on(&s, id), file(&dir.join("shot.dng")), "{r}");
     assert_eq!(names(), ["shot.dng", "shot.nef"], "no second DNG");
 
@@ -2667,7 +2694,7 @@ fn dngs_of_raws_without_colour_matrices_carry_the_colour_they_open_with() {
             crate::export::Disk::with_exists(&|_| false),
         )
         .unwrap();
-        let converted = crate::cmd::convert::write_dng_with(None, &path.to_string_lossy(), String::new()).unwrap();
+        let (converted, _, _) = crate::cmd::convert::write_dng_with(None, &path.to_string_lossy(), String::new()).unwrap();
         for (how, dng) in [("export", exported), ("convert", std::fs::read(&converted).unwrap())] {
             let back = lightcraft_raw::decode(&dng).unwrap();
             assert!(back.color.color_matrix[0].is_some() && back.color.illuminant[0] != 0, "{model} {how}: {:?}", back.color);

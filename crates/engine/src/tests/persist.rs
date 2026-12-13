@@ -653,6 +653,7 @@ fn an_undo_step_that_cannot_be_rolled_back_whole_is_journaled_and_can_be_taken_b
         retry_sidecars: Vec::new(),
         stem_shares: Default::default(),
         album_selection: None,
+        preserve_faces: false,
     });
     let (undo_len, redo_len) = (s.undo.len(), s.redo.len());
 
@@ -720,6 +721,7 @@ fn a_partly_applied_undo_step_keeps_its_retry_inverses() {
         retry_sidecars: Vec::new(),
         stem_shares: Default::default(),
         album_selection: None,
+        preserve_faces: false,
     });
     assert!(s.execute("edit.undo", &json!({})).is_err());
     let Some(Op::Batch { ops }) = s.redo.last().map(|r| r.op.clone()) else { panic!("the step that takes it back is a batch") };
