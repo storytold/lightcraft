@@ -19,7 +19,7 @@
 
 pub mod decode;
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use lightcraft_color::{ADOBE_RGB, DISPLAY_P3, Mat3, PROPHOTO, REC2020, RgbSpace, SRGB};
 use rayon::prelude::*;
@@ -164,51 +164,38 @@ impl Gamut {
     }
 }
 
-/// A profile's colour table.
+/// A profile's colour table: what it is (its space, curve, gamut rule and Amount range) and the
+/// text it is decoded from. The table's values aren't held here: they are decoded when a render
+/// needs them and kept, with what renders bake from them, in one cache bounded by bytes across all
+/// tables ([`CACHE_BUDGET`]), so a library with many profiles holds only the tables in use.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ColorTable {
-    /// The table (encoded → encoded in its space; red fastest, domain 0–1).
-    pub lut: Lut3d,
+    /// The table's text (the value of `crs:Table_<id>`), shared.
+    text: Arc<str>,
+    /// Points per axis of its grid.
+    pub size: usize,
     pub primaries: TablePrimaries,
     pub transfer: TableTransfer,
     pub gamut: Gamut,
     /// The least and greatest Amount, as fractions (0 and 2: the slider's whole 0–200 %).
     pub amount: [f64; 2],
-    /// The last few [`Self::bake`] results.
-    pub cache: BakeCache,
-}
-
-/// [`ColorTable::bake`]'s cache: not part of the table's value (clones share it, equality ignores it).
-#[derive(Clone, Default)]
-pub struct BakeCache(Arc<Mutex<Cache>>);
-
-impl PartialEq for BakeCache {
-    fn eq(&self, _: &BakeCache) -> bool {
-        true
-    }
-}
-
-impl std::fmt::Debug for BakeCache {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("BakeCache")
-    }
+    /// A fingerprint of `text` (stable across runs).
+    content: u64,
 }
 
 impl ColorTable {
     /// A fingerprint of the table's content (stable across runs), for render cache keys.
     pub fn fingerprint(&self) -> u64 {
         let mut h = crate::imported::Fnv::new();
-        h.str("color-table").u64(self.lut.size as u64);
-        for v in self.lut.domain_min.iter().chain(&self.lut.domain_max) {
-            h.u64(u64::from(v.to_bits()));
-        }
-        for px in &self.lut.data {
-            for v in px {
-                h.u64(u64::from(v.to_bits()));
-            }
-        }
+        h.str("color-table-v2").u64(self.content).u64(self.size as u64);
         h.u64(self.primaries as u64).u64(self.transfer as u64).u64(self.gamut as u64).f64(self.amount[0]).f64(self.amount[1]);
         h.finish()
+    }
+
+    /// Whether its tone curve is one LightCraft assumes rather than knows ([`TableTransfer::Rec2020`]):
+    /// the table applies, and what is said about it says so.
+    pub fn curve_assumed(&self) -> bool {
+        self.transfer == TableTransfer::Rec2020
     }
 
     /// Profile Amount `percent` (0–200) as the fraction this table applies at: within its range.
@@ -217,9 +204,24 @@ impl ColorTable {
         k.clamp(self.amount[0].min(2.0), self.amount[1].clamp(self.amount[0].min(2.0), 2.0))
     }
 
+    /// The table's values (encoded → encoded in its space; red fastest, domain 0–1), decoded now
+    /// or taken from the cache (`None`: its text no longer decodes, which [`decode`] rules out).
+    pub fn lut(&self) -> Option<Arc<Lut3d>> {
+        let key = CacheKey::Table(self.content);
+        if let Some(Cached::Table(l)) = cache_get(&key) {
+            return Some(l);
+        }
+        // decoded outside the cache's lock
+        let (lut, _) = decode::decode_values(&self.text).ok()?;
+        let lut = Arc::new(lut);
+        cache_put(key, Cached::Table(lut.clone()));
+        Some(lut)
+    }
+
     /// The table applied at Amount `k` to `c`, encoded in its own space.
     pub fn apply_encoded(&self, c: [f64; 3], k: f64) -> [f64; 3] {
-        let (base, target) = self.ends(c);
+        let Some(lut) = self.lut() else { return c };
+        let (base, target) = self.ends(&lut, c);
         let out: [f64; 3] = std::array::from_fn(|i| base[i] + (target[i] - base[i]) * k);
         match self.gamut {
             Gamut::Clip => out.map(|v| v.clamp(0.0, 1.0)),
@@ -228,9 +230,9 @@ impl ColorTable {
     }
 
     /// What the Amount blends between, for an encoded input `c`: (at 0, at 1).
-    fn ends(&self, c: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    fn ends(&self, lut: &Lut3d, c: [f64; 3]) -> ([f64; 3], [f64; 3]) {
         let cl = c.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
-        let m = self.lut.apply(cl.map(|v| v as f32)).map(f64::from);
+        let m = lut.apply(cl.map(|v| v as f32)).map(f64::from);
         match self.gamut {
             Gamut::Clip => (cl, m.map(|v| v.clamp(0.0, 1.0))),
             Gamut::Extend => (c, std::array::from_fn(|i| m[i] + (c[i] - cl[i]))),
@@ -239,20 +241,25 @@ impl ColorTable {
 
     /// The table as a LUT over the per-pixel stage's output encoding (the sRGB curve on the linear
     /// RGB that `to_out` takes linear Rec.2020 to), at Amount `k` (the LUT is then used at 1).
-    /// The last few are cached: an Amount drag re-blends without looking the table up again.
-    pub fn bake(&self, to_out: &[[f32; 3]; 3], k: f64) -> Arc<Lut3d> {
-        let key = Key { to_out: to_out.map(|r| r.map(f32::to_bits)), k: k.to_bits() };
-        let mut cache = self.cache.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(l) = cache.baked.iter().find(|(kk, _)| *kk == key).map(|(_, l)| l.clone()) {
-            return l;
+    /// Results are kept in the shared cache: an Amount drag re-blends without looking the table up
+    /// again. Nothing is computed under the cache's lock (two threads may compute the same result
+    /// once each; the second one kept wins), so bakes on several threads, and bakes from inside the
+    /// thread pool the work itself runs on, never wait on one another. `None`: the table's text no
+    /// longer decodes.
+    pub fn bake(&self, to_out: &[[f32; 3]; 3], k: f64) -> Option<Arc<Lut3d>> {
+        let m = to_out.map(|r| r.map(f32::to_bits));
+        let key = CacheKey::Baked(self.content, m, k.to_bits());
+        if let Some(Cached::Baked(l)) = cache_get(&key) {
+            return Some(l);
         }
-        let ends = match cache.ends.as_ref().filter(|(m, _)| *m == key.to_out) {
-            Some((_, e)) => e.clone(),
-            None => {
-                let e = Arc::new(self.grid_ends(to_out));
-                cache.ends = Some((key.to_out, e.clone()));
-                e
-            }
+        let ends_key = CacheKey::Ends(self.content, m);
+        let ends = if let Some(Cached::Ends(e)) = cache_get(&ends_key) {
+            e
+        } else {
+            let lut = self.lut()?;
+            let e = Arc::new(self.grid_ends(&lut, to_out));
+            cache_put(ends_key, Cached::Ends(e.clone()));
+            e
         };
         let (n, back) = (ends.n, ends.back);
         let gamut = self.gamut;
@@ -273,40 +280,31 @@ impl ColorTable {
             })
             .collect();
         let lut = Arc::new(Lut3d { size: n, data, domain_min: [0.0; 3], domain_max: [1.0; 3], title: None });
-        if cache.baked.len() >= 4 {
-            cache.baked.remove(0);
-        }
-        cache.baked.push((key, lut.clone()));
-        lut
+        cache_put(key, Cached::Baked(lut.clone()));
+        Some(lut)
     }
 
     /// For every point of the output grid: what the Amount blends between, in the table's
     /// encoding, and the matrix back to linear output RGB.
-    fn grid_ends(&self, to_out: &[[f32; 3]; 3]) -> GridEnds {
+    fn grid_ends(&self, lut: &Lut3d, to_out: &[[f32; 3]; 3]) -> GridEnds {
         let to_out = Mat3(to_out.map(|r| r.map(f64::from)));
         let out_to_2020 = to_out.inverse().unwrap_or(Mat3::IDENTITY);
         let space = self.primaries.space();
         let into = REC2020.to_space(&space).mul(&out_to_2020);
         let back = to_out.mul(&space.to_space(&REC2020));
         // at least the table's own resolution, and never coarser than a usual .cube LUT
-        let n = self.lut.size.clamp(33, 65);
+        let n = self.size.clamp(33, 65);
         let d = (n - 1) as f64;
         let pairs = (0..n * n * n)
             .into_par_iter()
             .map(|i| {
                 let e = [i % n, i / n % n, i / (n * n)].map(|x| x as f64 / d);
                 let t = into.apply(e.map(srgb_dec)).map(|x| self.transfer.encode(x));
-                self.ends(t)
+                self.ends(lut, t)
             })
             .collect();
         GridEnds { n, pairs, back }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Key {
-    to_out: [[u32; 3]; 3],
-    k: u64,
 }
 
 struct GridEnds {
@@ -315,8 +313,97 @@ struct GridEnds {
     back: Mat3,
 }
 
+/// Most bytes the shared cache of decoded tables and their bakes holds (a decoded 64-point table
+/// is about 3 MB, a 65-point grid's ends about 13 MB, a baked LUT about 3 MB).
+pub const CACHE_BUDGET: usize = 96 << 20;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CacheKey {
+    /// A table's decoded values (by its content).
+    Table(u64),
+    /// A table's grid ends for an output matrix.
+    Ends(u64, [[u32; 3]; 3]),
+    /// A baked LUT for an output matrix and an Amount.
+    Baked(u64, [[u32; 3]; 3], u64),
+}
+
+#[derive(Clone)]
+enum Cached {
+    Table(Arc<Lut3d>),
+    Ends(Arc<GridEnds>),
+    Baked(Arc<Lut3d>),
+}
+
+impl Cached {
+    fn bytes(&self) -> usize {
+        let lut = |l: &Lut3d| l.data.len().saturating_mul(std::mem::size_of::<[f32; 3]>());
+        match self {
+            Cached::Table(l) | Cached::Baked(l) => lut(l),
+            Cached::Ends(e) => e.pairs.len().saturating_mul(std::mem::size_of::<([f64; 3], [f64; 3])>()),
+        }
+        .saturating_add(64)
+    }
+}
+
+/// The shared cache: entries with their last use, least recently used first out.
 #[derive(Default)]
 struct Cache {
-    ends: Option<([[u32; 3]; 3], Arc<GridEnds>)>,
-    baked: Vec<(Key, Arc<Lut3d>)>,
+    entries: Vec<(CacheKey, Cached, u64)>,
+    bytes: usize,
+    tick: u64,
+}
+
+static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
+
+fn cache_get(key: &CacheKey) -> Option<Cached> {
+    let mut c = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    c.tick = c.tick.wrapping_add(1);
+    let tick = c.tick;
+    let e = c.entries.iter_mut().find(|e| e.0 == *key)?;
+    e.2 = tick;
+    Some(e.1.clone())
+}
+
+fn cache_put(key: CacheKey, value: Cached) {
+    let size = value.bytes();
+    // (more than the whole budget: used once, not kept)
+    if size > CACHE_BUDGET {
+        return;
+    }
+    let mut c = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    c.tick = c.tick.wrapping_add(1);
+    let tick = c.tick;
+    if let Some(i) = c.entries.iter().position(|e| e.0 == key) {
+        let old = c.entries.swap_remove(i);
+        c.bytes = c.bytes.saturating_sub(old.1.bytes());
+    }
+    while c.bytes.saturating_add(size) > CACHE_BUDGET {
+        let Some(i) = c.entries.iter().enumerate().min_by_key(|(_, e)| e.2).map(|(i, _)| i) else { break };
+        let old = c.entries.swap_remove(i);
+        c.bytes = c.bytes.saturating_sub(old.1.bytes());
+    }
+    c.entries.push((key, value, tick));
+    c.bytes = c.bytes.saturating_add(size);
+}
+
+/// What the shared cache holds now: (bytes, entries).
+pub fn cache_usage() -> (usize, usize) {
+    let c = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    (c.bytes, c.entries.len())
+}
+
+impl ColorTable {
+    /// A table read from `text` with these facts (see [`decode`]).
+    pub(crate) fn from_parts(
+        text: &str,
+        size: usize,
+        primaries: TablePrimaries,
+        transfer: TableTransfer,
+        gamut: Gamut,
+        amount: [f64; 2],
+    ) -> ColorTable {
+        let mut h = crate::imported::Fnv::new();
+        h.str(text);
+        ColorTable { text: Arc::from(text), size, primaries, transfer, gamut, amount, content: h.finish() }
+    }
 }

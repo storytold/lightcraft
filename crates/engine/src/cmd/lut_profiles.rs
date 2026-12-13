@@ -44,9 +44,14 @@ pub struct LookInfo {
     /// library's copy of the file when the library opens.
     #[serde(default)]
     pub color_table: ColorTable,
-    /// Why its colour table can't be used ([`ColorTable::NotSupported`]; empty otherwise).
+    /// Why its colour table can't be used ([`ColorTable::NotSupported`], [`ColorTable::Unreadable`];
+    /// empty otherwise).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub table_error: String,
+    /// Its colour table applies with a tone curve LightCraft assumes rather than knows
+    /// ([`lightcraft_pipeline::color_table::ColorTable::curve_assumed`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub curve_assumed: bool,
     /// The camera it is made for (`crs:CameraModelRestriction`; empty: any). It is offered, and
     /// renders, only for photos from that camera; `develop.profile` refuses it for another one.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -79,17 +84,24 @@ pub enum ColorTable {
     NotSupported,
     /// The file names one but doesn't hold it: the profile renders without it.
     Missing,
+    /// The library's copy of its file can't be read now (an offline volume, permissions): the
+    /// profile renders without it until a later open reads it again. Not a judgement on the table.
+    Unreadable,
 }
 
 impl LookInfo {
     /// What an import, a preset naming it or the profile list says about its colour table
-    /// (`None`: nothing to say: it has none, or it is applied).
+    /// (`None`: nothing to say: it has none, or it is applied as it is meant to be).
     pub fn table_note(&self) -> Option<String> {
         match self.color_table {
-            ColorTable::None | ColorTable::Supported => None,
+            ColorTable::None => None,
+            ColorTable::Supported if self.curve_assumed => Some("its colour table applies with an assumed tone curve (Rec. 2020's)".into()),
+            ColorTable::Supported => None,
             ColorTable::NotSupported if self.table_error.is_empty() => Some("its colour table can't be used".into()),
             ColorTable::NotSupported => Some(format!("its colour table can't be used: {}", self.table_error)),
             ColorTable::Missing => Some("its colour table is missing from its file".into()),
+            ColorTable::Unreadable if self.table_error.is_empty() => Some("its colour table can't be read now".into()),
+            ColorTable::Unreadable => Some(format!("its colour table can't be read now: {}", self.table_error)),
         }
     }
 }
@@ -117,9 +129,42 @@ impl LutProfile {
         self.look.as_ref().map(|l| l.color_table).filter(|t| *t != ColorTable::None)
     }
 
-    /// What is said about its colour table when it can't be used (see [`LookInfo::table_note`]).
+    /// What is said about its colour table (see [`LookInfo::table_note`]).
     pub fn table_note(&self) -> Option<String> {
         self.look.as_ref().and_then(LookInfo::table_note)
+    }
+
+    /// Everything said about it in the import's row, the profile list and the profile menu: its
+    /// colour table's note and the camera it is made for (`None`: nothing to say).
+    pub fn note(&self) -> Option<String> {
+        let mut notes: Vec<String> = self.table_note().into_iter().collect();
+        if let Some(m) = self.camera_model() {
+            notes.push(format!("made for the {m} only: offered for its photos alone"));
+        }
+        (!notes.is_empty()).then(|| notes.join("; "))
+    }
+
+    /// The fields the import's row, the profile list and the profile menu carry about it, beyond
+    /// its id, name and group: `colorTable` (its state), `tableError` (why it can't be used, or
+    /// read now), `curveAssumed`, `cameraModel` and `note` (all of it in words).
+    pub fn report_fields(&self, v: &mut Value) {
+        if let Some(t) = self.table_state() {
+            v["colorTable"] = json!(t);
+        }
+        if let Some(l) = self.look.as_ref() {
+            if !l.table_error.is_empty() {
+                v["tableError"] = json!(l.table_error);
+            }
+            if l.curve_assumed && l.color_table == ColorTable::Supported {
+                v["curveAssumed"] = json!(true);
+            }
+        }
+        if let Some(m) = self.camera_model() {
+            v["cameraModel"] = json!(m);
+        }
+        if let Some(n) = self.note() {
+            v["note"] = json!(n);
+        }
     }
 
     /// Read its colour table again from the library's copy of its file (a library opening). Its
@@ -131,16 +176,22 @@ impl LutProfile {
             return None;
         }
         let read = lightcraft_catalog::safe_file::read_regular(Path::new(&self.file), crate::look_profiles::MAX_XMP_BYTES)
-            .map_err(|e| format!("the library's copy of its file can't be read ({e})"))
-            .and_then(|b| crate::look_profiles::read_xmp(&self.file, &b, None));
-        let (state, error, table) = match read {
-            Ok(Some(l)) => (l.info.color_table, l.info.table_error, l.table),
-            Ok(None) => (ColorTable::NotSupported, "the library's copy of its file is no longer a profile".into(), None),
-            Err(e) => (ColorTable::NotSupported, e, None),
+            .map_err(|e| format!("the library's copy of its file can't be read ({e})"));
+        // (a copy that can't be read now — an offline volume — is not a table of a kind not known:
+        // it is read and decoded again on the next open)
+        let read = match read {
+            Ok(b) => crate::look_profiles::read_xmp(&self.file, &b, None).map_err(|e| (ColorTable::NotSupported, e)),
+            Err(e) => Err((ColorTable::Unreadable, e)),
+        };
+        let (state, error, assumed, table) = match read {
+            Ok(Some(l)) => (l.info.color_table, l.info.table_error, l.info.curve_assumed, l.table),
+            Ok(None) => (ColorTable::NotSupported, "the library's copy of its file is no longer a profile".into(), false, None),
+            Err((state, e)) => (state, e, false, None),
         };
         if let Some(look) = self.look.as_mut() {
             look.color_table = state;
             look.table_error = error;
+            look.curve_assumed = assumed;
         }
         table
     }
@@ -214,7 +265,10 @@ fn read_cube(path: &Path) -> std::io::Result<String> {
 /// A library's own copies are found in `profiles`, the `Profiles/` folder of the library being opened (`None`: not on
 /// disk), wherever the saved path points: a library moved or restored elsewhere keeps its LUTs (the saved path is
 /// updated), as camera profiles do.
-pub fn register_all(s: &mut Session, profiles: Option<&Path>) {
+///
+/// Returns what the user must hear about once (a notice when the library opens): profiles whose colour table can't be
+/// read now.
+pub fn register_all(s: &mut Session, profiles: Option<&Path>) -> Vec<String> {
     if let Some(dir) = profiles {
         for p in &mut s.lut_profiles {
             if let Some(here) = super::dcp_profiles::library_copy(dir, &p.file) {
@@ -226,11 +280,18 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) {
     // library's list (nothing of the library open before stays under an id), and replaces the old
     // one whole. Render jobs built before keep the snapshot they took.
     let mut catalogue = lightcraft_pipeline::imported::ImportedProfiles::default();
+    let mut warnings = Vec::new();
     for p in &mut s.lut_profiles {
         if p.look.is_some() {
             // its settings are in the list; its colour table is read again from its file
             let table = p.reload_table();
             p.publish(&mut catalogue, None, table);
+            if let Some(l) = p.look.as_ref().filter(|l| l.color_table == ColorTable::Unreadable) {
+                warnings.push(format!(
+                    "Profile “{}”: its colour table can't be read now ({}). It renders without it until its file can be read again.",
+                    p.name, l.table_error
+                ));
+            }
             continue;
         }
         // an entry without a file (imported with no library on disk) has only its registration
@@ -242,6 +303,7 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) {
         p.publish(&mut catalogue, lut, None);
     }
     s.media.imported_profiles = catalogue;
+    warnings
 }
 
 /// `.cube` files in `paths` (folders searched, zip bundles opened), and the files that couldn't

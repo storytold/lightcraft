@@ -87,7 +87,8 @@ pub fn from_props(props: &Props, values: &crate::crs_masks::Values, stem: &str, 
     // the profile's own flags: the camera it is made for, and whether it is made for SDR only
     let camera_model = first(props, "crs:CameraModelRestriction").unwrap_or_default().to_string();
     let sdr_only = first(props, "crs:SupportsHighDynamicRange").is_some_and(|v| v.eq_ignore_ascii_case("false"));
-    let info = LookInfo { uuid, supports_amount, settings, color_table, table_error, camera_model, sdr_only };
+    let curve_assumed = table.as_ref().is_some_and(lightcraft_pipeline::color_table::ColorTable::curve_assumed);
+    let info = LookInfo { uuid, supports_amount, settings, color_table, table_error, curve_assumed, camera_model, sdr_only };
     LookFile { name, group, info, text: text.to_string(), table, unmapped }
 }
 
@@ -238,18 +239,7 @@ fn row(p: &LutProfile, existing: bool, unmapped: &[String]) -> Value {
     if existing {
         r["existing"] = json!(true);
     }
-    let mut notes = Vec::new();
-    if let Some(t) = p.table_state() {
-        r["colorTable"] = json!(t);
-    }
-    notes.extend(p.table_note());
-    if let Some(m) = p.camera_model() {
-        r["cameraModel"] = json!(m);
-        notes.push(format!("made for the {m} only: offered for its photos alone"));
-    }
-    if !notes.is_empty() {
-        r["note"] = json!(notes.join("; "));
-    }
+    p.report_fields(&mut r);
     if !unmapped.is_empty() {
         r["unmapped"] = json!(unmapped);
     }

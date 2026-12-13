@@ -608,25 +608,42 @@ impl Session {
         self.catalog.photo(id).map(|p| p.meta.camera.clone())
     }
 
+    /// [`Self::imported_profiles`] as the profile menu and browser offer them for the active photo: without those
+    /// made for another camera than its own.
+    pub fn offered_profiles(&self) -> Vec<(String, String, String)> {
+        let camera = self.menu_camera();
+        let mut imported = self.imported_profiles();
+        if let Some(c) = camera.as_deref() {
+            imported.retain(|(id, _, _)| self.lut_profiles.iter().find(|p| &p.id == id).is_none_or(|p| p.fits_camera(c)));
+        }
+        imported
+    }
+
+    /// What is said about imported profile `id` in the profile menu and browser: its colour table's state and why,
+    /// the camera it is made for (the fields of [`crate::cmd::lut_profiles::LutProfile::report_fields`]); `None` for
+    /// any other profile.
+    pub fn imported_profile_report(&self, id: &str) -> Option<Value> {
+        let p = self.lut_profiles.iter().find(|p| p.id == id)?;
+        let mut v = json!({"id": p.id});
+        p.report_fields(&mut v);
+        Some(v)
+    }
+
     /// The profile menu: favourites, recent, then every group (`profiles.menu`). An imported profile made for one camera
     /// (`cameraModel`) is offered only while the photo it is for is from that camera.
     pub fn profile_menu(&self) -> Value {
         let item =
             |p: &ProfileInfo| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": self.profile_favorites.iter().any(|f| f == p.id)});
-        let camera = self.menu_camera();
-        let fits = |id: &str| camera.as_deref().is_none_or(|c| self.lut_profiles.iter().find(|p| p.id == id).is_none_or(|p| p.fits_camera(c)));
-        let mut imported = self.imported_profiles();
-        imported.retain(|p| fits(&p.0));
+        let imported = self.offered_profiles();
+        let fits = |id: &str| imported.iter().any(|p| p.0 == id) || !self.lut_profiles.iter().any(|p| p.id == id);
         let imported_item = |(id, name, group): &(String, String, String)| {
             let mut v = json!({"id": id, "name": name, "group": group, "favorite": self.profile_favorites.contains(id), "imported": true});
             if let Some(d) = self.dcp_profiles.iter().find(|d| &d.id == id) {
                 v["cameraModel"] = json!(d.camera_model);
             }
-            if let Some(t) = self.lut_profiles.iter().find(|p| &p.id == id).and_then(crate::cmd::lut_profiles::LutProfile::table_state) {
-                v["colorTable"] = json!(t);
-            }
-            if let Some(m) = self.lut_profiles.iter().find(|p| &p.id == id).and_then(crate::cmd::lut_profiles::LutProfile::camera_model) {
-                v["cameraModel"] = json!(m);
+            // (its colour table's state and why, the camera it is made for, and all of it in words: `note`)
+            if let Some(p) = self.lut_profiles.iter().find(|p| &p.id == id) {
+                p.report_fields(&mut v);
             }
             v
         };

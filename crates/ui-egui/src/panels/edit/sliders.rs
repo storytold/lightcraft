@@ -127,8 +127,18 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
     let cur = d.profile.id.as_str();
     // (clicked, hovered)
     let mut pick: (Option<String>, Option<String>) = (None, None);
+    let notes: Vec<(String, String)> = app
+        .session
+        .lut_profiles
+        .iter()
+        .filter_map(|p| app.session.imported_profile_report(&p.id).as_ref().and_then(crate::menus::profile_row_note).map(|n| (p.id.clone(), n)))
+        .collect();
     let item = |ui: &mut egui::Ui, key: &str, id: &str, name: &str, pick: &mut (Option<String>, Option<String>)| {
         let row = MenuItem::new(crate::i18n::profile_label(id, name).to_string()).id_salt(("profile-row", key, id)).entry_checked(id == cur).show(ui);
+        // what can't be used of an imported profile (its colour table, and why) or the camera it is for
+        if let Some(note) = notes.iter().find(|(p, _)| p == id).map(|(_, n)| n.clone()) {
+            let _ = row.response.clone().on_hover_text(note);
+        }
         if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
             crate::widgets::register_response(format!("profileMenu:{key}:{id}"), row.response.rect, &row.response);
             if row.ran {
@@ -164,7 +174,8 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
         }
     }
     // imported profile groups: LUT folders, then camera profiles
-    let imported = app.session.imported_profiles();
+    // (those made for another camera than this photo's are left out)
+    let imported = app.session.offered_profiles();
     let mut lut_groups: Vec<String> = Vec::new();
     for (_, _, g) in &imported {
         if !lut_groups.contains(g) {

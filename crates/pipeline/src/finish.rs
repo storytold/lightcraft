@@ -377,7 +377,7 @@ impl FinishParams {
             shadow_tint: if calibration { (s.calibration.shadows_tint / 100.0) as f32 } else { 0.0 },
             tone: base_tone(s, info, peak),
             light: crate::light_v3::LightOps::new(s, info),
-            lut: cube.or_else(|| table.as_ref().map(|t| (t.table.bake(&to_out, t.k), 1.0))),
+            lut: cube.or_else(|| table.as_ref().and_then(|t| t.table.bake(&to_out, t.k)).map(|l| (l, 1.0))),
             table,
             ops: ColorOps::new(s),
             curves: if s.process.process() < Process::V18 { curve_luts(&s.curve) } else { None },
@@ -428,7 +428,7 @@ impl FinishParams {
         self.out_trc = OutputTrc::Srgb;
         self.proof = proof.map(|pr| pr.params_display(d));
         if let Some(TableAt { table: t, k, .. }) = &self.table {
-            self.lut = Some((t.bake(&self.to_out, *k), 1.0));
+            self.lut = t.bake(&self.to_out, *k).map(|l| (l, 1.0));
         }
     }
 }

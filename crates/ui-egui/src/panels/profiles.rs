@@ -71,8 +71,9 @@ fn show_with_thumbnail(
             PROFILES.iter().filter(|p| p.group == g).map(|p| (p.id.to_string(), p.name.to_string(), p.group.to_string())).collect(),
         ));
     }
-    // imported profile groups: LUT folders, then camera profiles
-    let imported = app.session.imported_profiles();
+    // imported profile groups: LUT folders, then camera profiles (those made for another camera than this photo's left
+    // out)
+    let imported = app.session.offered_profiles();
     let mut lut_groups: Vec<String> = Vec::new();
     for (_, _, g) in &imported {
         if !lut_groups.contains(g) {
@@ -290,6 +291,9 @@ fn cell_ui(
     // Reserve the unchanged face below the SDK controls so their keyboard focus rings stay visible.
     let face = craft::ui::primitives::PaintSlot::reserve(ui.painter());
     let controls = profile_cell_controls(ui, tag, p_id, p_name, cell, star, applied, fav);
+    // what can't be used of an imported profile (its colour table, and why) or the camera it is for: on hover, and
+    // a mark in the tile's corner
+    let note = app.session.imported_profile_report(p_id).as_ref().and_then(crate::menus::profile_row_note);
     let painted = craft::ui::primitives::PaintSlot::reserve(ui.painter());
     let hovered = controls.tile.hovered() || controls.star.hovered();
     let over_star = controls.star.hovered();
@@ -322,11 +326,19 @@ fn cell_ui(
     }
     // Move only this cell's original face, not either SDK focus ring, into its reserved layer slot.
     face.extend(ui.ctx(), painted.take_after(ui.ctx()));
-    let tooltip = format!(
+    let mut tooltip = format!(
         "{} ({})",
         crate::i18n::profile_label(p_id, p_name),
         crate::i18n::builtin_label(p_group, lightcraft_engine::presets::profile(p_id).is_some())
     );
+    if let Some(note) = &note {
+        // a mark in the tile's corner, and the note under the name on hover
+        let mark = pos2(thumb.left() + 11.0, thumb.top() + 11.0);
+        ui.painter().circle_filled(mark, 7.0, Color32::from_black_alpha(140));
+        ui.painter().text(mark, egui::Align2::CENTER_CENTER, "!", t.font(11.0), Color32::WHITE);
+        tooltip.push('\n');
+        tooltip.push_str(note);
+    }
     let _ = controls.tile.clone().on_hover_text(tooltip.clone());
     let _ = controls.star.clone().on_hover_text(tooltip);
     profile_cell_apply(app, ui, p_id, controls.intent);

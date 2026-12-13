@@ -86,8 +86,18 @@ pub fn identity(i: usize, n: usize) -> u16 {
     (i as f64 * 65535.0 / d).round().clamp(0.0, 65535.0) as u16
 }
 
-/// Decode a colour table from its text (the value of `crs:Table_<id>`).
+/// Read a colour table from its text (the value of `crs:Table_<id>`): the whole table is decoded
+/// to check it, and the [`ColorTable`] given keeps its facts and its text; its values go to the
+/// shared, bounded cache ([`ColorTable::lut`] decodes them again once they have left it).
 pub fn decode(text: &str) -> Result<ColorTable, String> {
+    let (lut, t) = decode_values(text)?;
+    let lut = std::sync::Arc::new(lut);
+    super::cache_put(super::CacheKey::Table(t.content), super::Cached::Table(lut));
+    Ok(t)
+}
+
+/// The table's values (encoded → encoded in its space; red fastest, domain 0–1) and its facts.
+pub(crate) fn decode_values(text: &str) -> Result<(Lut3d, ColorTable), String> {
     let bytes = base85(text)?;
     let len = u32_at(&bytes, 0).ok_or("it is too short to hold its length")? as usize;
     if len > MAX_BYTES {
@@ -140,14 +150,8 @@ pub fn decode(text: &str) -> Result<ColorTable, String> {
     if !(lo.is_finite() && hi.is_finite() && 0.0 <= lo && lo <= hi) {
         return Err(format!("its Amount range ({lo} to {hi}) isn't a range"));
     }
-    Ok(ColorTable {
-        lut: Lut3d { size: n, data: lut, domain_min: [0.0; 3], domain_max: [1.0; 3], title: None },
-        primaries,
-        transfer,
-        gamut,
-        amount: [lo, hi],
-        cache: Default::default(),
-    })
+    let values = Lut3d { size: n, data: lut, domain_min: [0.0; 3], domain_max: [1.0; 3], title: None };
+    Ok((values, ColorTable::from_parts(text, n, primaries, transfer, gamut, [lo, hi])))
 }
 
 /// Encoding, the inverse of [`decode`]: what tests here and in other crates build their tables with.
@@ -243,9 +247,9 @@ mod tests {
     fn identity_tables_round_trip_at_every_grid() {
         for n in [2, 17, 32] {
             let t = decode(&table(n, |c| c, SRGB)).unwrap();
-            assert_eq!(t.lut.size, n);
-            assert_eq!(t.lut.data.len(), n * n * n);
-            for (i, v) in t.lut.data.iter().enumerate() {
+            assert_eq!(t.lut().unwrap().size, n);
+            assert_eq!(t.lut().unwrap().data.len(), n * n * n);
+            for (i, v) in t.lut().unwrap().data.iter().enumerate() {
                 let (r, g, b) = (i % n, i / n % n, i / (n * n));
                 let want = [r, g, b].map(|k| f32::from(identity(k, n)) / 65535.0);
                 assert_eq!(*v, want, "n {n} at {i}");
@@ -259,12 +263,13 @@ mod tests {
         let n = 17;
         let f = |c: [f64; 3]| [c[1], c[0], 0.5 * c[2]];
         let t = decode(&table(n, f, SRGB)).unwrap();
+        let lut = t.lut().unwrap();
         let d = n.saturating_sub(1).max(1) as f64;
         for r in 0..n {
             for g in 0..n {
                 for b in 0..n {
                     let want = f([r as f64 / d, g as f64 / d, b as f64 / d]);
-                    let got = t.lut.data[r + n * (g + n * b)];
+                    let got = lut.data[r + n * (g + n * b)];
                     for k in 0..3 {
                         assert!((got[k] as f64 - want[k]).abs() < 7.7e-6, "{r} {g} {b}: {got:?} {want:?}");
                     }
@@ -283,9 +288,9 @@ mod tests {
         raw.extend(0f64.to_le_bytes());
         raw.extend(2f64.to_le_bytes());
         let t = decode(&packed(&raw, raw.len() as u32)).unwrap();
-        assert_eq!(t.lut.data[1], [1.0, 0.0, 0.0], "r=1 g=0 b=0 (red fastest in the LUT)");
-        assert_eq!(t.lut.data[4], [0.0, 0.0, 1.0], "r=0 g=0 b=1");
-        assert_eq!(t.lut.data[7], [1.0 / 65535.0, 1.0, 1.0], "the wrapped delta");
+        assert_eq!(t.lut().unwrap().data[1], [1.0, 0.0, 0.0], "r=1 g=0 b=0 (red fastest in the LUT)");
+        assert_eq!(t.lut().unwrap().data[4], [0.0, 0.0, 1.0], "r=0 g=0 b=1");
+        assert_eq!(t.lut().unwrap().data[7], [1.0 / 65535.0, 1.0, 1.0], "the wrapped delta");
     }
 
     #[test]

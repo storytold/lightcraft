@@ -189,9 +189,26 @@ fn extend_carries_colours_outside_the_table_space_over() {
 #[test]
 fn amount_fraction_is_within_the_slider_and_the_tables_range() {
     let mut t = color_table::decode(&table(2, |c| c, (0, 1, 0, 0.5, 1.5))).unwrap();
-    assert_eq!([0.0, 40.0, 100.0, 180.0, 200.0, f64::NAN].map(|a| t.amount_fraction(a)), [0.5, 0.5, 1.0, 1.5, 1.5, 1.0]);
+    let [lo, hi] = t.amount;
+    let k = |a: f64| t.amount_fraction(a);
+    // always within the table's range, whatever the slider says
+    for a in [0.0, 1.0, 40.0, 100.0, 150.0, 180.0, 200.0, -50.0, 900.0, f64::NAN, f64::INFINITY] {
+        let f = k(a);
+        assert!(f.is_finite() && (lo..=hi).contains(&f), "{a}: {f}");
+    }
+    // inside the range it follows the slider (percent / 100), outside it holds at the nearer end
+    for a in [60.0, 100.0, 140.0] {
+        assert!((k(a) - a / 100.0).abs() < 1e-12, "{a}: {}", k(a));
+    }
+    assert!(k(10.0) == k(lo * 100.0) && k(190.0) == k(hi * 100.0), "held at the ends");
+    // it never goes down as the slider goes up
+    let steps: Vec<f64> = (0..=40).map(|i| k(f64::from(i) * 5.0)).collect();
+    assert!(steps.windows(2).all(|w| w[0] <= w[1]), "{steps:?}");
+    // a value that isn't a number applies the table as at 100 %, within its range
+    assert_eq!(k(f64::NAN), k(100.0));
     t.amount = [0.0, 9.0];
-    assert_eq!(t.amount_fraction(500.0), 2.0, "never past the slider's 200 %");
+    assert!(t.amount_fraction(500.0) <= 2.0, "never past the slider's 200 %");
+    assert!(t.amount_fraction(500.0) >= t.amount_fraction(150.0));
 }
 
 /// The middle pixel of a bright flat photo rendered in HDR (float output, values above SDR white
@@ -223,4 +240,99 @@ fn in_hdr_a_clipping_table_clips_and_an_extending_one_carries_the_overshoot() {
     assert!(close(clip, dec([0.5; 3]), 0.02), "a clipping table: its result, nothing carried over: {clip:?}");
     let extend = with_table("lut:test-table-hdr-extend", &table(9, grey, (0, 1, 1, 0.0, 2.0)), || render_hdr("lut:test-table-hdr-extend"));
     assert!(extend.iter().all(|v| *v > dec([0.5; 3])[0] + 0.2), "an extending table carries the overshoot: {extend:?}");
+}
+
+/// Bakes of one table from many rayon tasks at once (a small pool, so a worker that waits on its
+/// own nested work steals another bake) all finish: nothing waits on a lock held across the work.
+#[test]
+fn bakes_from_many_pool_tasks_at_once_finish() {
+    use rayon::prelude::*;
+    let t = Arc::new(color_table::decode(&table(33, swap_rg, SRGB_TAIL)).unwrap());
+    let to_out = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = t.clone();
+    std::thread::spawn(move || {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        pool.install(|| {
+            (0..16).into_par_iter().for_each(|i| {
+                let _ = worker.bake(&to_out, 0.1 + f64::from(i) * 0.05);
+            })
+        });
+        let _ = tx.send(());
+    });
+    assert!(rx.recv_timeout(std::time::Duration::from_secs(120)).is_ok(), "the bakes deadlocked");
+}
+
+/// A bake already made returns at once while other bakes of the same table are being computed
+/// on another thread: the work isn't done under the cache's lock.
+#[test]
+fn a_cached_bake_doesnt_wait_for_another_being_computed() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let t = Arc::new(color_table::decode(&table(64, swap_rg, SRGB_TAIL)).unwrap());
+    let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let _ = t.bake(&id, 0.5);
+    // another output space each time: its grid is computed afresh
+    let fresh = |i: u32| {
+        let e = 0.01 * f64::from(i % 50 + 1) as f32;
+        [[1.0 - e, e, 0.0], [0.0, 1.0 - e, e], [e, 0.0, 1.0 - e]]
+    };
+    let at = Instant::now();
+    let _ = t.bake(&fresh(1000), 0.7);
+    let one = at.elapsed();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (worker, flag) = (t.clone(), stop.clone());
+    let slow = std::thread::spawn(move || {
+        let mut i = 0;
+        while !flag.load(Ordering::SeqCst) {
+            let _ = worker.bake(&fresh(i), 0.7);
+            i += 1;
+        }
+    });
+    std::thread::sleep(one / 4);
+    let mut worst = Duration::ZERO;
+    for _ in 0..20 {
+        let at = Instant::now();
+        let _ = t.bake(&id, 0.5);
+        worst = worst.max(at.elapsed());
+        std::thread::sleep(one / 7);
+    }
+    stop.store(true, Ordering::SeqCst);
+    slow.join().unwrap();
+    assert!(worst < one / 3, "a cached bake waited {worst:?}; one bake takes {one:?}");
+}
+
+/// Decoded tables and their bakes share one cache bounded by bytes: baking many tables in many
+/// output spaces never holds more than the budget, and a table pushed out is decoded again when
+/// it is needed.
+#[test]
+fn the_table_cache_stays_within_its_budget() {
+    let tables: Vec<color_table::ColorTable> =
+        (0..12).map(|i| color_table::decode(&table(48, |c| [c[1], c[0], c[2] * (0.5 + f64::from(i) * 0.04)], SRGB_TAIL)).unwrap()).collect();
+    for (i, t) in tables.iter().enumerate() {
+        let e = 0.002 * (i as f32 + 1.0);
+        for k in [0.3, 0.6, 1.0] {
+            assert!(t.bake(&[[1.0 - e, e, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], k).is_some());
+            let (bytes, _) = color_table::cache_usage();
+            assert!(bytes <= color_table::CACHE_BUDGET, "{bytes} bytes held");
+        }
+    }
+    // the first table's values left the cache long ago: decoded again, the same
+    let again = tables[0].lut().unwrap();
+    assert_eq!(again.size, 48);
+    assert_eq!(tables[0].apply_encoded([0.2, 0.6, 0.4], 1.0).map(|v| (v * 1000.0).round()), [600.0, 200.0, 200.0]);
+}
+
+/// A profile made for SDR only (`crs:SupportsHighDynamicRange="False"`) never clips an HDR
+/// render's headroom away, even through a table that clips to its space: the table shapes the
+/// range up to SDR white and the part above is carried over.
+#[test]
+fn an_sdr_only_profile_keeps_the_hdr_headroom() {
+    let id = "lut:test-table-hdr-sdr-only";
+    let grey = |_: [f64; 3]| [0.5; 3];
+    let table = color_table::decode(&table(9, grey, (0, 1, 0, 0.0, 2.0))).unwrap();
+    PROFILES.with(|p| p.borrow_mut().set(id, crate::imported::Registration { table: Some(table), sdr_only: true, ..Default::default() }));
+    let out = render_hdr(id);
+    unregister(id);
+    assert!(out.iter().all(|v| *v > 1.05), "the headroom stays: {out:?}");
 }

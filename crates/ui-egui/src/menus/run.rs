@@ -2483,7 +2483,8 @@ fn failed_files(v: &Value) -> impl Iterator<Item = String> + '_ {
     })
 }
 
-/// What an import says about the profiles it imported (`rows`: `{existing?, colorTable?, note?, unmapped?}` each): how
+/// What an import says about the profiles it imported (`rows`: `{existing?, colorTable?, tableError?, curveAssumed?,
+/// cameraModel?, unmapped?}` each, see [`profile_row_note`]): how
 /// many are new, how many were there already (updated from their file), what of them can't be used — their colour
 /// table (each row's note says why: missing from its file, or not supported) and settings they don't carry over —
 /// for the new and the updated ones alike.
@@ -2502,9 +2503,9 @@ fn profile_news(rows: &[Value], news: &mut ImportNews) {
         parts.push(crate::i18n::tr_format!("{already} profile{} already imported", crate::i18n::plural_s(already), already = already));
     }
     let Some(last) = parts.last_mut() else { return };
-    // the colour tables that can't be used, by reason (the row's note)
-    let mut notes: Vec<(&str, usize)> = Vec::new();
-    for n in rows.iter().filter_map(|r| r["note"].as_str()) {
+    // what can't be used of them (their colour table, and why), by what is said
+    let mut notes: Vec<(String, usize)> = Vec::new();
+    for n in rows.iter().filter_map(profile_row_note) {
         match notes.iter_mut().find(|(x, _)| *x == n) {
             Some((_, c)) => *c += 1,
             None => notes.push((n, 1)),
@@ -2512,9 +2513,9 @@ fn profile_news(rows: &[Value], news: &mut ImportNews) {
     }
     for (note, n) in notes {
         if rows.len() == 1 {
-            *last += &format!(" — {}", crate::i18n::tr(note));
+            *last += &format!(" — {note}");
         } else {
-            *last += &crate::i18n::tr_format!(" — {n} profile{}: {note}", crate::i18n::plural_s(n), n = n, note = crate::i18n::tr(note));
+            *last += &crate::i18n::tr_format!(" — {n} profile{}: {note}", crate::i18n::plural_s(n), n = n, note = note);
         }
     }
     // settings of theirs that don't carry over
@@ -2526,6 +2527,29 @@ fn profile_news(rows: &[Value], news: &mut ImportNews) {
         *last += &crate::i18n::tr_format!(" — not carried over: {}{}", names.join(", "), if skipped.len() > 3 { "…" } else { "" });
     }
     news.parts.extend(parts);
+}
+
+/// What the toast says about one imported profile's row (`{colorTable?, tableError?, curveAssumed?, cameraModel?}`):
+/// fixed messages with the reason and the camera as parameters, so each is one translatable message (the row's
+/// English `note` is for the control channel, not looked up). `None`: nothing to say.
+pub(crate) fn profile_row_note(r: &Value) -> Option<String> {
+    let reason = r["tableError"].as_str().map(str::trim).filter(|e| !e.is_empty());
+    let mut said: Vec<String> = Vec::new();
+    match (r["colorTable"].as_str(), reason) {
+        (Some("notSupported"), Some(reason)) => said.push(crate::i18n::tr_format!("its colour table can't be used: {reason}", reason = reason)),
+        (Some("notSupported"), None) => said.push(crate::i18n::tr("its colour table can't be used").to_string()),
+        (Some("unreadable"), Some(reason)) => said.push(crate::i18n::tr_format!("its colour table can't be read now: {reason}", reason = reason)),
+        (Some("unreadable"), None) => said.push(crate::i18n::tr("its colour table can't be read now").to_string()),
+        (Some("missing"), _) => said.push(crate::i18n::tr("its colour table is missing from its file").to_string()),
+        (Some("supported"), _) if r["curveAssumed"] == true => {
+            said.push(crate::i18n::tr("its colour table applies with an assumed tone curve (Rec. 2020's)").to_string());
+        }
+        _ => {}
+    }
+    if let Some(camera) = r["cameraModel"].as_str().filter(|c| !c.trim().is_empty()) {
+        said.push(crate::i18n::tr_format!("made for the {camera} only: offered for its photos alone", camera = camera));
+    }
+    (!said.is_empty()).then(|| said.join("; "))
 }
 
 /// Import the `.cube` LUTs, profile XMP files and camera profiles (and those inside zips / folders) as profiles; the
@@ -2875,3 +2899,7 @@ fn show_right_panel(app: &mut LightcraftApp, to_detail: bool) {
     }
     remove_brush(app);
 }
+
+#[cfg(test)]
+#[path = "run_profile_news_tests.rs"]
+mod profile_news_tests;

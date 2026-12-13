@@ -299,16 +299,38 @@ fn look_profiles_survive_a_restart() {
     s.open_library(&lib, false).unwrap();
     assert_eq!(the_profile(&s), before, "read again: supported");
     assert!(s.media.imported_profiles.table(&before.id).is_some());
-    // the copy gone: the profile stays, saying why its table can't be used
-    std::fs::remove_file(&before.file).unwrap();
+    // the copy unreadable now (an offline volume; here: moved away): the profile stays, its table
+    // is "can't be read now" (not "not supported"), and the lists, the menu and a one-time notice
+    // on opening say so
+    let aside = PathBuf::from(format!("{}.away", before.file));
+    std::fs::rename(&before.file, &aside).unwrap();
     s.close_library().unwrap();
     drop(s);
     let mut s = Session::new().with_fs();
     s.open_library(&lib, false).unwrap();
     let p = the_profile(&s);
-    assert_eq!(p.look.as_ref().map(|l| l.color_table), Some(crate::cmd::lut_profiles::ColorTable::NotSupported));
-    assert!(p.table_note().unwrap_or_default().starts_with("its colour table can't be used: the library's copy"), "{:?}", p.table_note());
+    assert_eq!(p.look.as_ref().map(|l| l.color_table), Some(crate::cmd::lut_profiles::ColorTable::Unreadable));
+    assert!(p.table_note().unwrap_or_default().starts_with("its colour table can't be read now"), "{:?}", p.table_note());
     assert!(s.media.imported_profiles.table(&before.id).is_none());
+    let warnings = s.take_library_warnings();
+    assert!(warnings.iter().any(|w| w.contains("mb1 profile") && w.contains("can't be read now")), "{warnings:?}");
+    assert!(s.take_library_warnings().is_empty(), "once");
+    let list = s.execute("profiles.list", &json!({})).unwrap();
+    let listed = list.as_array().unwrap().iter().find(|x| x["id"] == before.id.as_str()).cloned().unwrap();
+    assert_eq!(listed["colorTable"], "unreadable", "{listed}");
+    assert!(listed["note"].as_str().is_some_and(|n| n.contains("can't be read now")), "{listed}");
+    let photo = s.catalog.photos().next().unwrap().id;
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    let menu = s.execute("profiles.menu", &json!({})).unwrap().to_string();
+    assert!(menu.contains("\"colorTable\":\"unreadable\"") && menu.contains("can't be read now"), "{menu}");
+    // readable again on a later open: decoded again, supported
+    s.close_library().unwrap();
+    drop(s);
+    std::fs::rename(&aside, &before.file).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert_eq!(the_profile(&s), before, "supported again");
+    assert!(s.media.imported_profiles.table(&before.id).is_some());
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
 }
@@ -905,5 +927,28 @@ fn a_photos_sidecar_names_its_look_profile_and_reads_back() {
     let plain = s.sidecar_packet_of(s.catalog.photo(photo).unwrap());
     assert!(read(&plain).is_none(), "{plain}");
     assert!(lightcraft_meta::merge_xmp(&theirs, &plain, rules).unwrap().contains("Their Profile"));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A table whose tone curve is one LightCraft assumes (Rec. 2020's) applies, and is reported as
+/// supported with a note that its curve is assumed: on import, in the list and in presets naming it.
+#[test]
+fn a_table_with_an_assumed_curve_is_supported_with_a_note() {
+    let src = temp_dir("assumedcurve");
+    let rec2020 = lightcraft_pipeline::color_table::decode::encode::table(9, |c| [c[1], c[0], c[2]], (4, 4, 0, 0.0, 2.0));
+    let f = write(&src, "mb1.xmp", &mb1_in("Assumed Curve", &rec2020));
+    let mut s = Session::with_demo();
+    let r = s.execute("profile.import", &json!({"paths": [f]})).unwrap();
+    let row = &r["imported"][0];
+    assert_eq!(row["colorTable"], "supported", "{r}");
+    assert!(note(row).contains("assumed"), "{r}");
+    let p = the_profile(&s);
+    assert!(s.media.imported_profiles.table(&p.id).is_some(), "it applies");
+    let list = s.execute("profiles.list", &json!({})).unwrap();
+    let listed = list.as_array().unwrap().iter().find(|x| x["id"] == p.id.as_str()).cloned().unwrap();
+    assert!(listed["note"].as_str().is_some_and(|n| n.contains("assumed")), "{listed}");
+    let preset = write(&src, "preset.xmp", &preset_naming_mb1(UUID));
+    let r = s.execute("preset.import", &json!({"paths": [preset]})).unwrap();
+    assert!(r["imported"][0]["unmapped"].to_string().contains("assumed"), "{r}");
     let _ = std::fs::remove_dir_all(&src);
 }
