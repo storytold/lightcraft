@@ -1629,13 +1629,20 @@ pub fn specs() -> Vec<CommandSpec> {
                 let id = active(s, c)?;
                 // the mixer and Remove Hot Pixels stated even at their defaults: a preset whose keys name
                 // them keeps the key, and updating from an untouched photo resets a mixed target
-                let current = s.develop_of(id).unwrap_or_default().to_json_for_merge();
+                let d = s.develop_of(id).unwrap_or_default();
                 let groups = groups_param(p, c)?;
                 let pr = user_preset(s, p, c)?;
                 pr.settings = match groups {
-                    Some(g) => lightcraft_develop::extract_groups(&serde_json::from_value(current).unwrap_or_default(), &g),
+                    Some(g) => lightcraft_develop::preset_settings(&d, &g),
                     // the same keys as before, with the current values
                     None => {
+                        let mut current = d.to_json_for_merge();
+                        // as `preset_settings`: a conversion that is off is not the preset's to apply
+                        if !d.negative.enabled
+                            && let Some(o) = current.as_object_mut()
+                        {
+                            o.remove("negative");
+                        }
                         let keys: Vec<String> = pr.settings.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
                         Value::Object(keys.into_iter().filter_map(|k| current.get(&k).cloned().map(|v| (k, v))).collect())
                     }

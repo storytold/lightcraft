@@ -60,7 +60,16 @@ impl LightcraftApp {
     /// A host must not report successful startup with an unsensed SDK shell or About dialog.
     /// Set `native_menu` to the host's choice before the first installation on this context.
     pub fn try_install_framework(&self, ctx: &egui::Context) -> Result<(), String> {
-        install_runtime_for_host(ctx, ShellInfo::default(), self.native_menu)?;
+        let shell = ShellInfo::default();
+        // Match the desktop launcher's XWayland preference. On native Wayland the runtime
+        // must know to avoid misaligned bitmap cursors under display scaling.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let shell = if std::env::var_os("DISPLAY").is_some() && std::env::var_os("LIGHTCRAFT_WAYLAND").is_none() {
+            shell
+        } else {
+            shell.backend(craft::host::target::Backend::from_env())
+        };
+        install_runtime_for_host(ctx, shell, self.native_menu)?;
         // (before LightCraft's own fonts reach the context in its first pass)
         theme::tell_framework_fonts(ctx);
         completion::install(ctx);
