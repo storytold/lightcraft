@@ -7,7 +7,7 @@
   import with "not a date". Those photos keep the capture time their file gives them, and the import report lists
   each one under its warnings (issue #5001).
 
-## Unreleased
+## 0.23.0 (2026-12-13)
 
 ### The loupe stays smooth in a big library
 - Opening the loupe and stepping through photos no longer freezes the window for seconds in a library of many photos
