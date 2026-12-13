@@ -96,6 +96,7 @@ Beta-blocking gaps (B) total **~230–430 h**; with the stability and platform w
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-13 | patch | Gap 1: a partial look (full JPEG fit failed) of a model with spectral matrices takes their colour instead of the generic one (EOS R50 LED night shot, measured before the rebase: ΔE00 7.1 → 4.9); ranked gaps and estimates unchanged |
 | 2026-12-05 | minor | Gap 13: a catalog import, the background preview build and the grid's thumbnails do not download online-only originals from a cloud folder, while the loupe's neighbour preparation still can (#4549); the gap stays open |
 | 2026-12-02 | minor | Gap 3: from V18 Whites and the parametric curve at its default splits are measured against Camera Raw, and the point curves (still LightCraft's spline) apply hue preserving as Lightroom's do ([curve-stage.md](curve-stage.md)); gap not closed |
 | 2026-11-28 | minor | Gap 29 shrinks: JPEG and other display-referred brackets with exposure times have the camera's tone curve recovered from the bracket (Debevec & Malik 1997) and undone before merging, when the bracket constrains a curve (#4853); brackets that don't stay linear, and AI Denoise on merged DNGs and half-float frames remain; hours 10–20 → 7–15 |

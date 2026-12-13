@@ -40,7 +40,8 @@ pub(crate) use look_fit::fit_preview;
 #[cfg(test)]
 use look_fit::{
     FIT_PREVIEW_MAX_PIXELS, ProxyFrame, SENSOR_CLIP, at_most, camera_vignetting_amount, clips_more, correct_vignetting, fit_dng_tone, fit_look,
-    fit_look_with, sony_dro_off_tone, vignetting_gains, with_dro_off_tone, with_pooled_tone, with_profile_colour, without_clipped,
+    fit_look_with, fit_preview_with, measured_colour, sony_dro_off_tone, vignetting_gains, with_dro_off_tone, with_pooled_tone, with_profile_colour,
+    without_clipped,
 };
 #[cfg(test)]
 use mono::{fit_dark_tone, fit_tone_only, monochrome, monochrome_look, to_prophoto};
@@ -105,7 +106,9 @@ use tone::{HighlightCheck, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// one level (`tone::MAX_POOLED_STOPS`).
 /// 32: a look fitted to the camera JPEG is fitted and rendered at unit gain, without the file's baseline exposure on
 /// it (a Fujifilm RAF's `RawExposureBias`, +0.72 EV on an X-T50), so the fit keeps the brightest unclipped pixels.
-pub const LOOK_VERSION: u32 = 32;
+/// 33: a partial look of a model with measured spectral matrices and no camera profile takes their colour instead of
+/// the generic one, and keeps the generic partial look when that misses the gates.
+pub const LOOK_VERSION: u32 = 33;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {
