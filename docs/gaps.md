@@ -63,6 +63,8 @@ Beta-blocking gaps (B) total **~230–430 h**; with the stability and platform w
 
 ## Closed recently (kept for calibration)
 
+- 2026-11-19: Reload refreshes same-file originals and copies together with one probe, keeps all selected metadata targets, and leaves independently relinked copies on their own file. Reload freshness follows the family and file; preview rechecks also cover copies whose parent uses another file or is already current. Edits, legacy shutter repair and one-step Undo are preserved. Existing feature hardened; no ranked gap or readiness estimate changes.
+
 - 2026-10-29: the import review has a remembered 80–320 pt thumbnail-size slider, density-aware previews and bounded visible retention (#2237, part of #2056). Small sources do not reconstruct the same preview job every frame. The pre-import loupe and keyboard culling remain open in #2056; no ranked gap or headline feature count closes.
 
 - 2026-10-22: saving XMP preserves foreign namespaces even when they use `lc:` or `xmp:` prefixes; importing them no longer interprets their properties as native settings or ratings. Parser, merge and save-command regressions cover the correction; no ranked gap or readiness estimate changes.
@@ -100,6 +102,7 @@ Beta-blocking gaps (B) total **~230–430 h**; with the stability and platform w
 | 2026-12-02 | minor | Gap 3: from V18 Whites and the parametric curve at its default splits are measured against Camera Raw, and the point curves (still LightCraft's spline) apply hue preserving as Lightroom's do ([curve-stage.md](curve-stage.md)); gap not closed |
 | 2026-11-28 | minor | Gap 29 shrinks: JPEG and other display-referred brackets with exposure times have the camera's tone curve recovered from the bracket (Debevec & Malik 1997) and undone before merging, when the bracket constrains a curve (#4853); brackets that don't stay linear, and AI Denoise on merged DNGs and half-float frames remain; hours 10–20 → 7–15 |
 | 2026-11-26 | minor | Gap 31 added: sidebar multi-selection — the batch album, keyword and library-folder commands (#2757) have no sidebar caller yet |
+| 2026-11-19 | patch | Reload and preview rechecks respect virtual copies’ actual source files, retain selected metadata targets and scope overlapping reads to the family and file; edits and legacy shutter repair are preserved. No ranked gap or headline number changes. |
 | 2026-11-16 | patch | Gap 16: the Map module's remaining parts landed (Info panel map, location filter with counts, saved locations, track logs, keys, menus and Settings ▸ Map); LR-MAP-MODULE 🟡; ranks and hours unchanged (Book, Slideshow and publish services remain) |
 | 2026-11-01 | minor | Gap 13: Lightroom catalog backup zips import directly, and a backup of an imported catalog adds no collection twice (#2592); the gap stays open |
 | 2026-11-07 | correction | Compressed ORF sensor support withdrawn pending provenance review; embedded preview fallback remains. Coverage regenerated without the removed decoder: 557 verified, 665 unverified, 187 preview-only, 37 unsupported; 94% use-weighted coverage. |
