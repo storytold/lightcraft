@@ -258,8 +258,28 @@ fn the_import_step_outlives_the_history_limit() {
     assert!(history.iter().all(|h| h.label != lightcraft_catalog::IMPORT_STEP), "Clear History clears it, the Import step included");
 }
 
-/// Review of #4216: History tells the Import step by its label, so an edit can't take that label: it would be dropped
-/// as a second Import step. A call naming it is refused and changes nothing.
+/// Review of #4216: after Clear History, the one step it leaves holds the settings History starts again from. Past
+/// the History limit the oldest edits after it go, not that step, as with the Import step.
+#[test]
+fn the_step_clear_history_leaves_outlives_the_history_limit() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+    s.execute("history.clear", &json!({})).unwrap();
+    let cleared = s.develop_of(id).unwrap();
+    for i in 0..lightcraft_catalog::HISTORY_LIMIT + 20 {
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": (i % 40) as f64 / 10.0 - 2.0 + 0.05})).unwrap();
+    }
+    let history = &s.catalog.photo(id).unwrap().history;
+    assert_eq!(history.len(), lightcraft_catalog::HISTORY_LIMIT, "the limit holds");
+    assert_eq!(history[0].label, "Cleared History", "the step Clear History left is still at the bottom");
+    assert!(history.iter().all(|h| h.label != lightcraft_catalog::IMPORT_STEP), "and no Import step was added after it");
+    s.execute("history.restore", &json!({"index": 0})).unwrap();
+    assert_eq!(s.develop_of(id).unwrap(), cleared, "it still brings back the settings History was cleared at");
+}
+
+/// Review of #4216: an edit can't take the Import step's label, which would read as a second Import step. A call
+/// naming it is refused and changes nothing.
 #[test]
 fn an_edit_cannot_take_the_import_label() {
     let mut s = Session::with_demo();
