@@ -10,6 +10,7 @@
 //! browse also forgets at once the untouched records of the folder's files that are gone from
 //! the disk (deleted or moved by another app), so the folder shows what is on disk.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use lightcraft_catalog::query::in_folder;
@@ -471,6 +472,35 @@ impl Clashes {
     }
 }
 
+/// The Local photos among `ids`, each once.
+fn local_among(s: &Session, ids: &[PhotoId]) -> Vec<PhotoId> {
+    let mut seen = HashSet::new();
+    ids.iter().copied().filter(|id| s.catalog.photo(*id).is_some_and(|ph| ph.local) && seen.insert(*id)).collect()
+}
+
+impl Session {
+    /// The Local photos among `ids` that join the library when `photo.moveToFolder` moves them to `folder`
+    /// without being told: all of them when Folders lists `folder` after the move, else none. It does when the
+    /// folder, or one inside it, holds library photos, or when one moves along: also a library photo not among
+    /// `ids` that shares its file with one that is (a virtual copy).
+    pub fn local_joining(&self, ids: &[PhotoId], folder: &str) -> Vec<PhotoId> {
+        let local = local_among(self, ids);
+        if local.is_empty() {
+            return local;
+        }
+        fn path_of(ph: &lightcraft_catalog::Photo) -> Option<&str> {
+            match &ph.source {
+                Source::File { path } => Some(path),
+                Source::Demo { .. } => None,
+            }
+        }
+        let moving: HashSet<&str> = ids.iter().filter_map(|id| self.catalog.photo(*id).and_then(|ph| path_of(ph))).collect();
+        let along = self.catalog.photos().any(|ph| ph.in_library() && path_of(ph).is_some_and(|path| moving.contains(path)));
+        let listed = Filter { library_folder: Some(folder.to_string()), ..Default::default() };
+        if along || !self.catalog.query(&listed, &Sort::default()).is_empty() { local } else { Vec::new() }
+    }
+}
+
 /// `photo.moveToFolder`: move the photos' files (with their sidecars) into `folder` and relink
 /// them, as one undo step. Virtual copies follow their master's file. Local photos move like any
 /// other; they join the library in the same step when Folders lists `folder` once the move is done
@@ -487,17 +517,17 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(bad(C, "no photos to move: select some or give ids"));
     }
-    let local: Vec<PhotoId> = ids.iter().copied().filter(|id| s.catalog.photo(*id).is_some_and(|ph| ph.local)).collect();
-    let add = !local.is_empty()
-        && p.get("addToLibrary").and_then(Value::as_bool).unwrap_or_else(|| {
-            let listed = Filter { library_folder: Some(folder.to_string()), ..Default::default() };
-            ids.iter().any(|id| s.catalog.photo(*id).is_some_and(|ph| ph.in_library())) || !s.catalog.query(&listed, &Sort::default()).is_empty()
-        });
-    let (added, stay) = if add { (local.len(), 0) } else { (0, local.len()) };
-    let join: Vec<Op> = local.into_iter().take(added).map(|id| Op::SetLocal { id, local: false }).collect();
+    let local = local_among(s, &ids);
+    let joining = match p.get("addToLibrary").and_then(Value::as_bool) {
+        Some(true) => local.clone(),
+        Some(false) => Vec::new(),
+        None => s.local_joining(&ids, folder),
+    };
+    let (added, stay) = (joining.len(), local.len() - joining.len());
+    let join: Vec<Op> = joining.into_iter().map(|id| Op::SetLocal { id, local: false }).collect();
     let mut plans: Vec<crate::rename::RenamePlan> = Vec::new();
-    let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut moving: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut taken: HashSet<String> = HashSet::new();
+    let mut moving: HashSet<&str> = HashSet::new();
     // Names already in `folder`, and names two or more of the photos would take there, each once.
     let mut clashes = Clashes::default();
     for id in ids {

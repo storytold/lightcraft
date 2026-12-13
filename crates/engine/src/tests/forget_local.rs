@@ -409,3 +409,27 @@ fn local_photos_join_the_library_in_a_folder_that_folders_lists() {
     assert_eq!(go(&[c, d], &mixed, None), (1, 0), "listed once the library photo is there");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A library photo sharing the file of a Local one moves with it, so the destination is listed and the Local one
+/// joins too. A photo named twice counts once.
+#[test]
+fn a_local_photo_joins_the_library_with_the_library_copy_of_its_file() {
+    let root = temp_dir("move-copy");
+    let (from, to) = (root.join("from"), root.join("to"));
+    png(&from.join("a.png"), 1);
+    std::fs::create_dir_all(&to).unwrap();
+    let clock = Arc::new(Mutex::new("2026-10-01T10:00:00".to_string()));
+    let mut s = open(&root.join("lib"), &clock);
+    s.execute("library.browse", &json!({"path": from.to_string_lossy()})).unwrap();
+    let master = s.catalog.photos().next().unwrap().id;
+    s.execute("photo.virtualCopy", &json!({"ids": [master.0]})).unwrap();
+    let copy = s.catalog.photos().find(|p| p.id != master).unwrap().id;
+    if s.catalog.photo(copy).unwrap().local {
+        s.execute("photo.addToLibrary", &json!({"ids": [copy.0]})).unwrap();
+    }
+    assert!(s.catalog.photo(master).unwrap().local && s.catalog.photo(copy).unwrap().in_library());
+    let r = s.execute("photo.moveToFolder", &json!({"ids": [master.0, master.0], "folder": to.to_string_lossy()})).unwrap();
+    assert_eq!((r["moved"].as_u64(), r["added"].as_u64(), r["local"].as_u64()), (Some(1), Some(1), Some(0)), "{r}");
+    assert!(s.catalog.photo(master).unwrap().in_library());
+    let _ = std::fs::remove_dir_all(&root);
+}

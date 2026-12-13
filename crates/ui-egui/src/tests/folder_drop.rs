@@ -275,6 +275,23 @@ fn a_local_photo_joins_the_library_after_the_question() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The question said the photo would join My Photos; that is no longer so when it is answered.
+#[test]
+fn a_question_whose_answer_would_add_other_photos_moves_nothing() {
+    let (root, trip, home) = folders("local-changed");
+    let (mut h, beach) = browsing_beach(&trip, &home, "folders", true);
+    let target = folder_row(&h, &home).expect("the folder's row");
+    drop_beach(&mut h, beach, target);
+    // the folder loses its only library photo meanwhile
+    let garden = id_of(&h, "garden.png");
+    h.app.run("photo.delete", json!({"ids": [garden]})).unwrap();
+    let r = h.request("ui.dialog.confirm", json!({}), std::time::Duration::from_secs(10));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().unwrap_or_default().contains("My Photos changed"), "{r}");
+    assert!(trip.join("beach.png").is_file() && !home.join("beach.png").exists(), "nothing moved");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn photos_already_in_the_folder_stay_put() {
     let (root, trip, home) = folders("here");

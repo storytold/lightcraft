@@ -206,7 +206,6 @@ pub(super) fn folder_drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, rec
         None
     };
     let count = files_moved(&photos, path);
-    let (local, joined) = (photos.iter().filter(|p| p.local).count(), photos.iter().any(|p| p.in_library()));
     let all_here = !photos.is_empty() && photos.iter().all(|p| is_in_folder(p, path));
     let released = ui.input(|i| i.pointer.primary_released());
     if let Some(why) = refused {
@@ -233,8 +232,7 @@ pub(super) fn folder_drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, rec
         // said not to; the menu's Move Selected Photos Here is asked for by name and goes at once
         if app.ui.settings.ask_before_move {
             let library = app.session.library_generation();
-            // as `photo.moveToFolder` decides it: Local photos join a folder that Folders lists after the move
-            let local = if local > 0 && (joined || shown_in_folders(app, path)) { local } else { 0 };
+            let local = joining(app, &ids, path);
             app.ui.dialog =
                 Some(crate::state::Dialog::MovePhotos { ids, folder: path.to_string(), name, files: count, local, dont_ask: false, library });
         } else {
@@ -277,9 +275,10 @@ pub(crate) fn move_photos(app: &mut LightcraftApp, ids: Option<&[u64]>, path: &s
     Ok(Moved::of(&r))
 }
 
-/// Whether Folders has a row for the folder `path`: Local photos moved there join the library.
-fn shown_in_folders(app: &mut LightcraftApp, path: &str) -> bool {
-    folder_row_of(&app.caches.folder_tree(&app.session.catalog), path).is_some()
+/// How many of the photos `ids` join the library with a move to the folder `path`, as the question says it.
+pub(crate) fn joining(app: &LightcraftApp, ids: &[u64], path: &str) -> usize {
+    let ids: Vec<_> = ids.iter().map(|id| lightcraft_catalog::PhotoId(*id)).collect();
+    app.session.local_joining(&ids, path).len()
 }
 
 /// What a `photo.moveToFolder` did, as its message tells it.
