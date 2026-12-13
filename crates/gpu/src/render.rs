@@ -1190,7 +1190,7 @@ fn spots(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, black: Option<f32>) -> Buf 
     let (w, h) = (plan.w, plan.h);
     let method = spots::HealMethod::of(&plan.settings);
     // (as `lin_cpu`: a plan that keeps signed samples heals them signed)
-    let black = plan.signed_nr.then(|| black.unwrap_or(0.0));
+    let black = black.filter(|_| plan.signed_nr);
     if method == spots::HealMethod::Pinned {
         for spot in &plan.settings.spots {
             let Some(l) = spots::layout(spot, &plan.frame, w, h, plan.px_per_long) else { continue };

@@ -741,8 +741,12 @@ pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc
 /// the spot heal works in under process V19 ([`Plan::signed_nr`], [`spots::apply_signed`]). Measured
 /// like [`colour_noise`], on the same fixed tiles of the frame (resampled, tone-mapped and
 /// white-balanced keeping the sign, before the retouching and noise reduction), so every window of
-/// the frame heals alike: the per-channel deviation at black of the fitted noise model (Y plus the
-/// mean of R−Y and B−Y). `None` unless the plan keeps signed samples and has spots.
+/// the frame heals alike: the per-channel deviation of the fitted noise model (Y plus the mean of
+/// R−Y and B−Y) at the level where the signal equals its own noise, `c² = V(c)`. The intercept at
+/// black alone is often zero (shot noise dominates, the fit is a line through the origin), which
+/// would collapse the scale to the log floor while the shadows are really noisy; with a positive
+/// intercept and no slope this is that intercept's deviation. `None` unless the plan keeps signed
+/// samples and has spots, and when no tile gave samples to measure.
 pub fn black_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<f32> {
     let s = &*p.settings;
     if !p.signed_nr || s.spots.is_empty() {
@@ -776,7 +780,13 @@ pub fn black_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<f32>
         })
         .collect();
     let n = nrc_joint::noise_of_tiles(&tiles);
-    Some((n.var(0, 0.0) + 0.5 * (n.var(1, 0.0) + n.var(2, 0.0))).sqrt())
+    if n.ymax.iter().all(|y| *y <= 0.0) {
+        return None;
+    }
+    // (V is non-decreasing and affine up to `ymax`, so the fixed-point iteration settles)
+    let var = |y: f32| n.var(0, y) + 0.5 * (n.var(1, y) + n.var(2, y));
+    let c = (0..64).fold(var(0.0).sqrt().max(1e-6), |c, _| var(c).sqrt());
+    Some(c).filter(|c| c.is_finite() && *c > 0.0)
 }
 
 /// Whether the scene-linear stage needs work only the CPU does (defringe, spot removal).
@@ -794,8 +804,9 @@ pub fn lin_cpu(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>, black: Option<
     local_tone::apply(img, info, p);
     local::white_balance_for_nr(img, info, s, p.signed_nr);
     optics::defringe(img, s, p.px_per_long / optics::DEFRINGE_REF_LONG);
-    // (a plan that keeps signed samples heals them signed; without a measurement, at the finest scale)
-    let black = p.signed_nr.then(|| black.unwrap_or(0.0));
+    // (a plan that keeps signed samples heals them signed at its measured noise at black; without a
+    // measurement, as before V19)
+    let black = black.filter(|_| p.signed_nr);
     spots::apply_signed(img, &s.spots, &p.frame, p.px_per_long, spots::HealMethod::of(s), black);
     redeye::apply(img, &p.eyes);
 }

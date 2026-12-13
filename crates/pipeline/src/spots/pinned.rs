@@ -60,7 +60,9 @@ pub enum LogSpace {
     /// after it): `ln((v + √(v² + c²)) / 2)`, `c` the image's noise at black. It is `ln v` well above
     /// the noise, close to linear in `v` within about `c` of black (slope `1 / c` at 0), and only
     /// logarithmic again far below it, so the heal pins the noise floor additively instead of
-    /// reading it as black and a lone deep outlier is compressed.
+    /// reading it as black and a lone deep outlier is compressed. Its inverse is unbounded below, so
+    /// a healed value is never darker than the darkest sample of the photo or source in the box
+    /// ([`heal`]): the detail gain would otherwise stretch a negative noise tail exponentially.
     Signed(f32),
 }
 
@@ -110,7 +112,9 @@ pub(super) fn fits(w: usize, h: usize) -> bool {
 
 /// The healed box: inside the spot (distance below `r`) the source with its detail matched, pinned to
 /// the photo at the spot's edge; outside it the photo. Inputs of mismatched sizes give the photo back;
-/// `None` when the box holds more than [`MAX_PIXELS`] pixels (nothing is allocated then).
+/// `None` when the box holds more than [`MAX_PIXELS`] pixels (nothing is allocated then). Under
+/// [`LogSpace::Signed`] a healed value is never darker than the darkest sample of the photo or source
+/// in the box ([`darkest`]): the detail gain would stretch a negative noise tail exponentially.
 pub(super) fn heal(p: &Patch<'_>) -> Option<Vec<[f32; 3]>> {
     let n = p.w.checked_mul(p.h).filter(|_| fits(p.w, p.h))?;
     if p.src.len() != n || p.tgt.len() != n || p.dist.len() != n {
@@ -121,6 +125,7 @@ pub(super) fn heal(p: &Patch<'_>) -> Option<Vec<[f32; 3]>> {
     let source = source_log(p, detail_gain(p, &cover));
     // (the edge ratio is freed before the output is allocated)
     let fill = solve(p, &cover, &edge_ratio(p, &cover, &source), &sub);
+    let lo = darkest(p);
     let mut out = p.tgt.to_vec();
     for yy in 0..sub.h {
         for xx in 0..sub.w {
@@ -129,13 +134,24 @@ pub(super) fn heal(p: &Patch<'_>) -> Option<Vec<[f32; 3]>> {
                 continue;
             }
             let j = (yy * sub.w + xx) * 3;
-            let v: [f32; 3] = std::array::from_fn(|c| p.log.dec(source[c][i] + fill.get(j + c).copied().unwrap_or(0.0)));
+            let v: [f32; 3] = std::array::from_fn(|c| {
+                let v = p.log.dec(source[c][i] + fill.get(j + c).copied().unwrap_or(0.0));
+                lo.map_or(v, |lo| v.max(lo[c]))
+            });
             if v.iter().all(|c| c.is_finite()) {
                 out[i] = v;
             }
         }
     }
     Some(out)
+}
+
+/// Per channel the lowest finite sample of the photo and source in the box under [`LogSpace::Signed`]
+/// (what a healed value is bounded below by); `None` under `Floor`, whose decode is already never
+/// below black, so older process versions stay as they were.
+fn darkest(p: &Patch<'_>) -> Option<[f32; 3]> {
+    let LogSpace::Signed(_) = p.log else { return None };
+    Some(std::array::from_fn(|c| p.src.iter().chain(p.tgt).map(|v| v[c]).filter(|v| v.is_finite()).fold(f32::INFINITY, f32::min)))
 }
 
 /// How much the source's fine detail is scaled so that it matches the photo's around the spot: the
@@ -491,5 +507,32 @@ mod tests {
         assert!(heal(&patch(usize::MAX, 2)).is_none());
         // (at the limit, the empty slices are a size mismatch: the photo comes back as it is)
         assert_eq!(heal(&patch(MAX_PIXELS, 1)), Some(Vec::new()));
+    }
+
+    /// Under the signed log the detail gain (up to 2) must not stretch a negative noise sample of the
+    /// source into a value far darker than anything in the photo or source.
+    #[test]
+    fn a_signed_heal_never_goes_below_the_darkest_sample() {
+        let (w, h, c, r) = (64usize, 64usize, 0.01f32, 12.0f32);
+        let mut state = 0x9e37_79b9u32;
+        let mut uniform = |amp: f32| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state as f32 / u32::MAX as f32 * 2.0 - 1.0) * amp
+        };
+        let tgt: Vec<[f32; 3]> = (0..w * h).map(|_| [uniform(2.0 * c), uniform(2.0 * c), uniform(2.0 * c)]).collect();
+        let mut src: Vec<[f32; 3]> = (0..w * h).map(|_| [uniform(0.5 * c), uniform(0.5 * c), uniform(0.5 * c)]).collect();
+        let mid = (w / 2, h / 2);
+        src[mid.1 * w + mid.0] = [-3.0 * c; 3];
+        let dist: Vec<f32> = (0..w * h).map(|i| ((i % w) as f32 - mid.0 as f32).hypot((i / w) as f32 - mid.1 as f32)).collect();
+        let patch = Patch { w, h, src: &src, tgt: &tgt, dist: &dist, r, log: super::LogSpace::signed(c) };
+        let out = heal(&patch).expect("the box fits");
+        for ch in 0..3 {
+            let lo = src.iter().chain(&tgt).map(|v| v[ch]).fold(f32::INFINITY, f32::min);
+            for (i, v) in out.iter().enumerate().filter(|(i, _)| dist[*i] < r) {
+                assert!(v[ch].is_finite() && v[ch] >= lo - 1e-6, "pixel {i} channel {ch}: {} below {lo}", v[ch]);
+            }
+        }
     }
 }
