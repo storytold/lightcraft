@@ -378,7 +378,9 @@ its name (`crs:Name`), group (`crs:Group`, else `crs:Cluster`, else the folder),
 with its develop settings (mapped like a preset's), which apply on top of the photo's sliders in proportion to the
 profile's Amount (0–200 %; a profile without `SupportsAmount` applies fully), like the built-in looks: sliders move by
 the profile's difference from their defaults, a black-and-white profile turns the photo black and white, and its point
-curves apply when the photo has none of its own. White balance, crop and geometry in such a file are ignored.
+curves apply when the photo has none of its own, and its post-crop vignette keeps its style. White balance, crop,
+geometry and process version in such a file are ignored; other settings a look can't apply (Point Color, masks, lens
+corrections…) are listed in the import row's `unmapped` and named in the app's toast.
 
 Its colour table (`crs:RGBTable` naming a `crs:Table_<id>` field) is read and applied
 (`crates/pipeline/src/color_table.rs`; the layout below was worked out from test profiles built from our own synthetic
@@ -406,8 +408,17 @@ not listed above) leaves the profile with its settings, the row says `colorTable
 `profiles.list` / `profiles.menu` give the same `colorTable`. The table isn't saved in the preferences: it is read
 again from the library's copy of the file when the library opens (lists saved before tables were read, which say
 `notSupported` of every table, pick them up that way).
-The same profile imported again (same `UUID`, else same name and group) is updated in place and reported as
-`existing`, so a pack given to both commands is imported once. `preset.import` lists these profiles under
+The same profile imported again (same `UUID`, else same name and group) keeps its id and is replaced in place — name,
+group, settings, colour table and the library's copy of the file are the new file's — and reported as `existing`, so a
+pack given to both commands is imported once; a dry run reports (and resolves the pack's presets against) the profile
+as it would be, changing nothing. An XMP file in a folder or zip that can't be read is listed in `failed` (preset XMP
+files there are passed over), and a zip's damaged presets are reported even when the zip also holds profiles.
+Imported profiles are registered with the renderer whole (a `.cube` LUT, or a look with its colour table or without
+one, never a mix left over under one id), per library: opening another library drops the registrations of the one
+before, so the same id meaning another profile there never leaks across. What a profile renders with (settings and
+colour table) is fingerprinted, and the fingerprint is part of every render, view and thumbnail cache key: a profile
+replaced with other content renders afresh, one imported again unchanged keeps its cached renders. `preset.import`
+lists these profiles under
 `lookProfiles`, and imports them before resolving the pack's presets. A library on disk keeps a copy of each file in
 `Profiles/`, and the list (with the settings) in its preferences.
 

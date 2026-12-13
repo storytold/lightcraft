@@ -52,23 +52,22 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
             let dir_group = rel.and_then(|d| group_from_dir(&d));
-            let parsed = read_presets_and_profiles(&f, &bytes, dir_group);
+            // (the profiles of a file are kept even when its presets fail: a zip with a profile
+            // and a damaged preset gives the profile and reports the preset)
+            let (parsed, looks) = read_presets_and_profiles(&f, &bytes, dir_group);
+            profiles.extend(looks);
             if local && parsed.is_err() && effects.len() + effect_failed.len() > before {
                 continue;
             }
             match parsed {
-                Ok((list, looks)) => {
-                    found.extend(list.into_iter().map(|it| (it, f.clone())));
-                    profiles.extend(looks);
-                }
+                Ok(list) => found.extend(list.into_iter().map(|it| (it, f.clone()))),
                 Err(e) => failed.push(json!([f, e])),
             }
         }
     }
     // the profiles first, so the presets of the same pack resolve to them whatever the order
     let added = crate::look_profiles::add(s, profiles, dry)?;
-    let mut luts = s.lut_profiles.clone();
-    luts.extend(added.provisional);
+    let luts = added.over(&s.lut_profiles);
     let mut pending: Vec<(lightcraft_develop::Preset, Value)> = Vec::new();
     for (mut it, f) in found {
         if let Some(g) = &group {

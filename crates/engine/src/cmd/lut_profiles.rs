@@ -93,27 +93,13 @@ impl LutProfile {
         self.look.as_ref().and_then(LookInfo::table_note)
     }
 
-    /// Register its colour table (`None`: it has none it can use) with the pipeline. A profile
-    /// without an Amount applies its table fully.
-    pub fn register_table(&self, table: Option<lightcraft_pipeline::color_table::ColorTable>) {
-        match (table, &self.look) {
-            (Some(mut t), Some(look)) => {
-                if !look.supports_amount {
-                    t.amount = [1.0, 1.0];
-                }
-                lightcraft_pipeline::color_table::register(&self.id, t);
-            }
-            _ => lightcraft_pipeline::color_table::unregister(&self.id),
-        }
-    }
-
-    /// Read its colour table again from the library's copy of its file (a library opening), and
-    /// register it. Its state follows what is found (saved lists from before tables were read
-    /// said "not supported" of every table). Without a copy (no library on disk) it is left as
-    /// it is.
-    fn reload_table(&mut self) {
+    /// Read its colour table again from the library's copy of its file (a library opening). Its
+    /// state follows what is found (saved lists from before tables were read said "not supported"
+    /// of every table). Without a copy (no library on disk) its state is left as it is, and there
+    /// is no table to register.
+    fn reload_table(&mut self) -> Option<lightcraft_pipeline::color_table::ColorTable> {
         if self.look.as_ref().is_none_or(|l| l.color_table == ColorTable::None) || self.file.is_empty() {
-            return;
+            return None;
         }
         let read = lightcraft_catalog::safe_file::read_regular(Path::new(&self.file), crate::look_profiles::MAX_XMP_BYTES)
             .map_err(|e| format!("the library's copy of its file can't be read ({e})"))
@@ -127,21 +113,40 @@ impl LutProfile {
             look.color_table = state;
             look.table_error = error;
         }
-        self.register_table(table);
+        table
     }
 
-    /// Register its look's settings with the pipeline (nothing for a `.cube` LUT).
-    pub fn register_look(&self) {
-        let Some(look) = &self.look else { return };
-        let settings = if look.settings.is_object() {
-            lightcraft_develop::DevelopSettings::default().merged(&look.settings).ok()
+    /// Its look's settings as the pipeline applies them (`None`: a `.cube` LUT).
+    pub fn look_settings(&self) -> Option<lightcraft_pipeline::profiles::Look> {
+        let look = self.look.as_ref()?;
+        let d = if look.settings.is_object() {
+            // (settings saved by a build that read more of them than this one does fall back to none)
+            lightcraft_develop::DevelopSettings::default().merged(&look.settings).unwrap_or_default()
         } else {
-            Some(lightcraft_develop::DevelopSettings::default())
+            lightcraft_develop::DevelopSettings::default()
         };
-        match settings {
-            Some(d) => lightcraft_pipeline::profiles::register_look(&self.id, lightcraft_pipeline::profiles::Look::new(&d, look.supports_amount)),
-            None => lightcraft_pipeline::profiles::unregister_look(&self.id),
-        }
+        Some(lightcraft_pipeline::profiles::Look::new(&d, look.supports_amount))
+    }
+
+    /// Register everything it renders with (for session `owner`), clearing whatever else was
+    /// registered under its id: `lut` is its `.cube` table (`None` for a profile read from XMP, or
+    /// a `.cube` file that can't be read), `table` the colour table of a profile read from XMP
+    /// (`None`: it has none it can use; a profile without an Amount applies it fully).
+    pub fn publish(&self, owner: u64, lut: Option<lightcraft_pipeline::lut::Lut3d>, table: Option<lightcraft_pipeline::color_table::ColorTable>) {
+        let look = self.look_settings();
+        let (lut, table) = match &self.look {
+            Some(info) => (
+                None,
+                table.map(|mut t| {
+                    if !info.supports_amount {
+                        t.amount = [1.0, 1.0];
+                    }
+                    t
+                }),
+            ),
+            None => (lut, None),
+        };
+        lightcraft_pipeline::imported::set(owner, &self.id, lightcraft_pipeline::imported::Registration { lut, look, table });
     }
 
     /// Whether `develop.profile` can put it on a photo: a LUT that is loaded, or a profile read from
@@ -149,6 +154,12 @@ impl LutProfile {
     pub fn usable(&self) -> bool {
         self.look.is_some() || lightcraft_pipeline::lut::get(&self.id).is_some()
     }
+}
+
+/// A new owner id for a session's imported profiles ([`lightcraft_pipeline::imported`]).
+pub(crate) fn next_owner() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 pub(crate) fn profiles_dir(s: &Session) -> Option<PathBuf> {
@@ -180,23 +191,27 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) {
             }
         }
     }
+    // The registries outlive a library and its ids are only unique within it: what this session
+    // registered for the library before (or another one) and this list doesn't name goes, and every
+    // profile it names is registered whole below (a `.cube` profile there may be a look here, a
+    // look with a table there one without).
+    let owner = s.profile_owner;
+    let listed: std::collections::HashSet<String> = s.lut_profiles.iter().map(|p| p.id.clone()).collect();
+    lightcraft_pipeline::imported::release(owner, &|id| listed.contains(id));
     for p in &mut s.lut_profiles {
         if p.look.is_some() {
             // its settings are in the list; its colour table is read again from its file
-            p.register_look();
-            p.reload_table();
+            let table = p.reload_table();
+            p.publish(owner, None, table);
             continue;
         }
         // an entry without a file (imported with no library on disk) has only its registration
         if p.file.is_empty() {
             continue;
         }
-        // the registry outlives a library: a LUT loaded under this id before (this library opened earlier in the
-        // session, or another one) goes first, so a file that can't be read leaves the profile unloaded
-        lightcraft_pipeline::lut::unregister(&p.id);
-        if let Some(l) = read_cube(Path::new(&p.file)).ok().and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok()) {
-            lightcraft_pipeline::lut::register(&p.id, l);
-        }
+        // a file that can't be read leaves the profile unloaded (nothing under its id)
+        let lut = read_cube(Path::new(&p.file)).ok().and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok());
+        p.publish(owner, lut, None);
     }
 }
 
@@ -332,8 +347,9 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             // be read back when a library opens, and that takes its own list from its prefs)
             None => String::new(),
         };
-        lightcraft_pipeline::lut::register(&id, lut);
-        s.lut_profiles.push(LutProfile { id: id.clone(), name: display.clone(), group: group.clone(), file, look: None });
+        let p = LutProfile { id: id.clone(), name: display.clone(), group: group.clone(), file, look: None };
+        p.publish(s.profile_owner, Some(lut), None);
+        s.lut_profiles.push(p);
         imported.push(json!({"id": id, "name": display, "group": group}));
     }
     // profiles written as XMP (`crs:PresetType="Look"`) among them
@@ -374,9 +390,7 @@ pub fn specs() -> Vec<CommandSpec> {
             if profiles_dir(s).is_some_and(|d| Path::new(&gone.file).starts_with(d)) {
                 let _ = std::fs::remove_file(&gone.file);
             }
-            lightcraft_pipeline::lut::unregister(&id);
-            lightcraft_pipeline::profiles::unregister_look(&id);
-            lightcraft_pipeline::color_table::unregister(&id);
+            lightcraft_pipeline::imported::remove(&id);
             s.save_prefs()?;
             crate::profile_refs::refresh(s);
             Ok(json!({"deleted": id}))

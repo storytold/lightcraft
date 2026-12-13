@@ -196,6 +196,22 @@ impl std::fmt::Debug for BakeCache {
 }
 
 impl ColorTable {
+    /// A fingerprint of the table's content (stable across runs), for render cache keys.
+    pub fn fingerprint(&self) -> u64 {
+        let mut h = crate::imported::Fnv::new();
+        h.str("color-table").u64(self.lut.size as u64);
+        for v in self.lut.domain_min.iter().chain(&self.lut.domain_max) {
+            h.u64(u64::from(v.to_bits()));
+        }
+        for px in &self.lut.data {
+            for v in px {
+                h.u64(u64::from(v.to_bits()));
+            }
+        }
+        h.u64(self.primaries as u64).u64(self.transfer as u64).u64(self.gamut as u64).f64(self.amount[0]).f64(self.amount[1]);
+        h.finish()
+    }
+
     /// Profile Amount `percent` (0–200) as the fraction this table applies at: within its range.
     pub fn amount_fraction(&self, percent: f64) -> f64 {
         let k = if percent.is_finite() { (percent / 100.0).clamp(0.0, 2.0) } else { 1.0 };

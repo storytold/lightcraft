@@ -131,5 +131,58 @@ fn a_look_xmp_is_reported_as_a_profile() {
     assert!(t.contains("Imported 1 profile") && t.contains("its colour table can't be used"), "{t}");
     assert!(!t.contains("preset") && !t.contains("Table"), "{t}");
     assert!(h.app.session.presets.iter().all(|p| p.builtin), "no preset was made");
+    // the same file again: the profile is there already (updated from it), not "no new presets",
+    // and its colour table is still reported
+    let r = import(&mut h, &[&xmp]);
+    assert_eq!(r["ok"], true, "{r}");
+    let t = toast(&h);
+    assert!(t.contains("1 profile already imported") && t.contains("its colour table can't be used"), "{t}");
+    assert!(!t.contains("No new presets"), "{t}");
+    // in a zip (handed to both halves of the import): reported once, as imported
+    let zip = dir.join("pack.zip");
+    let text = std::fs::read(&xmp).unwrap();
+    std::fs::write(&zip, zip_of("Pack/other.xmp", &String::from_utf8(text).unwrap().replace("A1B2C3D4", "FFFFFFFF").replace("mb1 profile", "other")))
+        .unwrap();
+    let r = import(&mut h, &[&zip]);
+    assert_eq!(r["ok"], true, "{r}");
+    let t = toast(&h);
+    assert_eq!(t.matches("profile").count(), 1, "one sentence for the profile: {t}");
+    assert!(t.contains("Imported 1 profile"), "{t}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A zip with one stored entry (the reader doesn't check the CRC: left 0).
+fn zip_of(name: &str, text: &str) -> Vec<u8> {
+    let data = text.as_bytes();
+    let head = |sig: &[u8], out: &mut Vec<u8>, central: bool| {
+        out.extend_from_slice(sig);
+        if central {
+            out.extend_from_slice(&20u16.to_le_bytes());
+        }
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&[0; 4]); // flags, method (stored)
+        out.extend_from_slice(&[0; 8]); // time, date, crc
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+    };
+    let mut out = Vec::new();
+    head(b"PK\x03\x04", &mut out, false);
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(data);
+    let mut central = Vec::new();
+    head(b"PK\x01\x02", &mut central, true);
+    central.extend_from_slice(&[0; 10]);
+    central.extend_from_slice(&0u32.to_le_bytes());
+    central.extend_from_slice(name.as_bytes());
+    let cd = out.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(b"PK\x05\x06\0\0\0\0");
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    out.extend_from_slice(&cd.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
 }
