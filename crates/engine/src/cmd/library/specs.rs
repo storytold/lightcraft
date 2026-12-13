@@ -860,6 +860,16 @@ pub fn specs() -> Vec<CommandSpec> {
                     ),
                     None => None,
                 };
+                // Only http(s) URLs or empty (to clear) are accepted (#5198).
+                let copyright_url = match p.get("copyrightUrl") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(t)) => Some(
+                        crate::cmd::metadata::validate_url(t)
+                            .map(str::to_string)
+                            .map_err(|why| bad("photo.setMeta", format!("copyrightUrl: {why}")))?,
+                    ),
+                    Some(_) => return Err(bad("photo.setMeta", "copyrightUrl must be a string")),
+                };
                 // the keywords given that the library refuses as new names, each checked once
                 let refused: Vec<(String, String)> = strs("keywords")
                     .into_iter()
@@ -881,12 +891,14 @@ pub fn specs() -> Vec<CommandSpec> {
                     if let Some(st) = status {
                         m.copyright_status = st;
                     }
+                    if let Some(url) = &copyright_url {
+                        m.copyright_url.clone_from(url);
+                    }
                     for (k, field) in [
                         ("title", &mut m.title),
                         ("caption", &mut m.caption),
                         ("copyright", &mut m.copyright),
                         ("usageTerms", &mut m.usage_terms),
-                        ("copyrightUrl", &mut m.copyright_url),
                         ("creator", &mut m.creator),
                         ("location", &mut m.location),
                         ("city", &mut m.city),

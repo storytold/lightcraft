@@ -383,11 +383,16 @@ impl ExportOptions {
                 continue;
             }
             match k.as_str() {
-                "creator" | "copyright" | "usageTerms" | "copyrightUrl" => {
+                "creator" | "copyright" | "usageTerms" => {
                     let s = v.as_str().ok_or_else(|| bad(format!("`rights.{k}` must be a string")))?;
                     if s.contains('\0') {
                         return Err(bad(format!("`rights.{k}` can't contain a NUL character")));
                     }
+                }
+                "copyrightUrl" => {
+                    let s = v.as_str().ok_or_else(|| bad("`rights.copyrightUrl` must be a string".into()))?;
+                    // Only http(s) URLs or empty (to leave WebStatement out) are accepted (#5198).
+                    crate::cmd::metadata::validate_url(s).map_err(|why| bad(format!("`rights.copyrightUrl` {why}")))?;
                 }
                 "copyrightStatus" => {
                     if v.as_str().and_then(lightcraft_catalog::CopyrightStatus::parse).is_none() {

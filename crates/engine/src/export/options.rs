@@ -354,7 +354,8 @@ impl RightsOverride {
             m.usage_terms = text(s);
         }
         if let Some(s) = &self.copyright_url {
-            m.copyright_url = text(s);
+            // Defense in depth for stored export presets or direct Rust callers (#5198).
+            m.copyright_url = crate::cmd::metadata::valid_non_empty_url(s).map(str::to_string);
         }
         if let Some(s) = self.copyright_status {
             m.copyright_marked = s.marked();

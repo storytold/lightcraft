@@ -395,6 +395,42 @@ fn rights_params_are_checked_and_round_trip() {
     assert_eq!(ExportOptions::from_json(&ExportOptions::default().to_json()).rights, None);
 }
 
+/// Exporting a photo with an invalid stored `copyright_url` (e.g. a library created before #5198)
+/// or an invalid stored `RightsOverride` omits `xmpRights:WebStatement`, and `rights.copyrightUrl`
+/// refuses non-http(s) URLs.
+#[test]
+fn export_skips_invalid_copyright_url_and_refuses_bad_rights_param() {
+    use lightcraft_catalog::{Catalog, Photo, PhotoId, Source};
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+    p.meta.copyright = "(c) Me".into();
+    p.meta.copyright_url = "javascript:alert(1)".into();
+    let opts = ExportOptions::default();
+    let m = export_metadata(&p, &Catalog::new(), &opts).unwrap();
+    assert_eq!(m.copyright.as_deref(), Some("(c) Me"));
+    assert_eq!(m.copyright_url, None, "invalid stored copyright_url must not be exported");
+    let jpg = encode_with_metadata(&test_image(), &opts, Some(&m)).unwrap();
+    let back = lightcraft_meta::extract(&jpg);
+    assert_eq!(back.copyright.as_deref(), Some("(c) Me"));
+    assert_eq!(back.copyright_url, None);
+
+    // An invalid URL in a stored RightsOverride also leaves WebStatement out.
+    p.meta.copyright_url = "https://example.com/rights".into();
+    let bad_override = ExportOptions {
+        rights: Some(Box::new(RightsOverride { copyright_url: Some("data:text/html,hi".into()), ..Default::default() })),
+        ..ExportOptions::default()
+    };
+    let m2 = export_metadata(&p, &Catalog::new(), &bad_override).unwrap();
+    assert_eq!(m2.copyright_url, None);
+
+    // Export params refuse invalid rights.copyrightUrl and accept http(s) or empty.
+    for bad in ["javascript:alert(1)", "file:///etc/passwd", "https://", "https://example.com/a b"] {
+        let err = ExportOptions::from_params(&json!({"rights": {"copyrightUrl": bad}})).unwrap_err().to_string();
+        assert!(err.contains("copyrightUrl"), "expected copyrightUrl error for {bad:?}: {err}");
+    }
+    assert!(ExportOptions::from_params(&json!({"rights": {"copyrightUrl": "https://example.com/ok"}})).is_ok());
+    assert!(ExportOptions::from_params(&json!({"rights": {"copyrightUrl": ""}})).is_ok());
+}
+
 #[test]
 fn watermark_draws_in_the_anchored_corner_only() {
     let mut img = Rgba8::new(400, 300);

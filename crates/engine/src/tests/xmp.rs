@@ -2807,6 +2807,113 @@ fn copyright_status_usage_terms_and_url_round_trip() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// `copyrightUrl` (`xmpRights:WebStatement`) accepts only http(s) URLs or empty on commands, drops
+/// invalid values when reading sidecars or applying stored presets on import, and skips invalid
+/// stored values when writing sidecars (issue #5198).
+#[test]
+fn copyright_url_validation_across_commands_sidecars_and_presets() {
+    use crate::ErrorKind;
+    let src = temp_dir("url-hardening-src");
+    let lib = temp_dir("url-hardening-lib");
+    write_png(&src.join("a.png"), 1);
+    write_png(&src.join("b.png"), 2);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = |s: &Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().id;
+    let (a, b) = (id(&s, "a.png"), id(&s, "b.png"));
+    let url_of = |s: &Session, id: PhotoId| s.catalog.photo(id).unwrap().meta.copyright_url.clone();
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+
+    // photo.setMeta accepts https, http, case-insensitive scheme, trimmed whitespace, and empty
+    for (input, expected) in [
+        ("https://example.com/rights", "https://example.com/rights"),
+        ("http://example.com/terms", "http://example.com/terms"),
+        ("  HTTPS://Example.COM/licence?v=1  ", "HTTPS://Example.COM/licence?v=1"),
+        ("", ""),
+        ("   ", ""),
+    ] {
+        s.execute("photo.setMeta", &json!({"copyrightUrl": input})).unwrap();
+        assert_eq!(url_of(&s, a), expected, "input {input:?}");
+    }
+
+    // photo.setMeta refuses unsafe schemes, missing host, oversize, control chars, whitespace, non-string
+    s.execute("photo.setMeta", &json!({"copyrightUrl": "https://example.com/kept"})).unwrap();
+    let too_long = format!("https://example.com/{}", "a".repeat(2049));
+    for bad in [
+        json!("javascript:alert(1)"),
+        json!("data:text/html,hi"),
+        json!("file:///etc/passwd"),
+        json!("https://"),
+        json!("https:///no-host"),
+        json!("https://:8080/no-host"),
+        json!(too_long),
+        json!("https://example.com/a\nb"),
+        json!("https://example.com/\0"),
+        json!("https://example.com/a b"),
+        json!(123),
+    ] {
+        let err = s.execute("photo.setMeta", &json!({"copyrightUrl": bad})).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::BadParams, "expected BadParams for {bad}");
+        assert_eq!(url_of(&s, a), "https://example.com/kept", "refused setMeta must not mutate");
+    }
+
+    // metadata.savePreset refuses invalid copyrightUrl in explicit fields
+    for bad in [json!("javascript:alert(1)"), json!("data:text/plain,hi"), json!("file:///etc/passwd"), json!(42)] {
+        let err = s.execute("metadata.savePreset", &json!({"name": "BadUrl", "fields": {"copyrightUrl": bad}})).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::BadParams, "savePreset should refuse {bad}");
+    }
+
+    // Legacy stored invalid value in catalog: sidecar write skips it, savePreset from photo & pasteMetadata refuse it
+    let mut legacy = s.catalog.photo(a).unwrap().meta.clone();
+    legacy.copyright_url = "javascript:alert(1)".into();
+    s.commit("legacy", lightcraft_catalog::Op::SetMeta { id: a, meta: Box::new(legacy) }).unwrap();
+    let packet = crate::sidecar::sidecar_packet(s.catalog.photo(a).unwrap(), &s.catalog);
+    assert!(!packet.contains("WebStatement"), "sidecar write must skip invalid stored URL: {packet}");
+    assert_eq!(s.execute("metadata.savePreset", &json!({"name": "FromLegacy"})).unwrap_err().kind(), ErrorKind::BadParams);
+    s.execute("photo.copyMetadata", &json!({})).unwrap();
+    assert_eq!(s.execute("photo.pasteMetadata", &json!({"ids": [b.0]})).unwrap_err().kind(), ErrorKind::BadParams);
+    assert!(url_of(&s, b).is_empty());
+
+    // Stored preset with an invalid URL: applyPreset refuses it, but import drops the bad URL without failing
+    s.metadata_presets.push(crate::cmd::metadata::MetadataPreset {
+        name: "LegacyPreset".into(),
+        fields: json!({"copyright": "© Legacy", "copyrightUrl": "javascript:alert(1)"}),
+    });
+    assert_eq!(s.execute("metadata.applyPreset", &json!({"name": "LegacyPreset", "ids": [b.0]})).unwrap_err().kind(), ErrorKind::BadParams);
+    write_png(&src.join("c.png"), 3);
+    s.import_defaults.metadata_preset = Some("LegacyPreset".into());
+    s.execute("library.import", &json!({"paths": [src.join("c.png").to_string_lossy()]})).unwrap();
+    let c = id(&s, "c.png");
+    let mc = s.catalog.photo(c).unwrap().meta.clone();
+    assert_eq!(mc.copyright, "© Legacy");
+    assert!(mc.copyright_url.is_empty(), "import must drop invalid copyrightUrl from stored preset");
+
+    // Sidecar read (photo.readMetadataFromFile) drops javascript: WebStatement without failing
+    let hostile_xmp = r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:dc="http://purl.org/dc/elements/1.1/"
+    xmlns:xmpRights="http://ns.adobe.com/xap/1.0/rights/">
+   <dc:title><rdf:Alt><rdf:li xml:lang="x-default">Harbour</rdf:li></rdf:Alt></dc:title>
+   <xmpRights:WebStatement>javascript:alert(1)</xmpRights:WebStatement>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#;
+    std::fs::write(src.join("b.xmp"), hostile_xmp).unwrap();
+    let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [b.0]})).unwrap();
+    assert_eq!(read["read"].as_array().unwrap().len(), 1, "{read}");
+    assert!(read["failed"].as_array().unwrap().is_empty(), "{read}");
+    let mb = s.catalog.photo(b).unwrap().meta.clone();
+    assert_eq!(mb.title, "Harbour");
+    assert!(mb.copyright_url.is_empty(), "sidecar read must drop javascript: WebStatement");
+
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// A sidecar another raw developer wrote: develop settings in attributes and elements, a
 /// structured edit history, an unknown namespace.
 const OTHER_APP_SIDECAR: &str = r#"<?xpacket begin="﻿" id="W5M0MpCehiHzreSzNTczkc9d"?>

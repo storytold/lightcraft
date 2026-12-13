@@ -217,13 +217,22 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
     let stored_regions = frame == lightcraft_meta::RegionFrame::Stored && hint.is_some();
     let m = &d.metadata;
     let lc = |k: &str| d.properties.get(&format!("lc:{k}")).and_then(|v| v.first()).cloned();
+    let copyright_url = m.copyright_url.as_deref().and_then(|raw| match crate::cmd::metadata::validate_url(raw) {
+        Ok(clean) if !clean.is_empty() => Some(clean.to_string()),
+        Ok(_) => None,
+        Err(why) => {
+            // Untrusted XMP may carry a non-http(s) scheme (#5198); drop without failing the read.
+            log::warn!("sidecar: ignoring invalid xmpRights:WebStatement ({why})");
+            None
+        }
+    });
     let mut out = SidecarData {
         title: m.title.clone(),
         caption: m.caption.clone(),
         copyright: m.copyright.clone(),
         copyright_marked: m.copyright_marked,
         usage_terms: m.usage_terms.clone(),
-        copyright_url: m.copyright_url.clone(),
+        copyright_url,
         creator: m.artist.clone(),
         location: lc("location").or_else(|| m.sublocation.clone()),
         city: m.city.clone(),
@@ -356,7 +365,6 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
         (&sc.caption, &mut m.caption),
         (&sc.copyright, &mut m.copyright),
         (&sc.usage_terms, &mut m.usage_terms),
-        (&sc.copyright_url, &mut m.copyright_url),
         (&sc.creator, &mut m.creator),
         (&sc.location, &mut m.location),
         (&sc.city, &mut m.city),
@@ -367,6 +375,13 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
     ] {
         if let Some(v) = src {
             *dst = v.clone();
+        }
+    }
+    if let Some(url) = &sc.copyright_url {
+        // Guard direct callers of merge_into as well as parsed sidecars (#5198).
+        match crate::cmd::metadata::validate_url(url) {
+            Ok(clean) => m.copyright_url = clean.to_string(),
+            Err(why) => log::warn!("sidecar: ignoring invalid xmpRights:WebStatement ({why})"),
         }
     }
     if let Some(marked) = sc.copyright_marked {
@@ -818,7 +833,8 @@ pub fn sidecar_packet_with(
         copyright: nz(&p.meta.copyright),
         copyright_marked: p.meta.copyright_status.marked(),
         usage_terms: nz(&p.meta.usage_terms),
-        copyright_url: nz(&p.meta.copyright_url),
+        // Defense in depth: skip any invalid stored URL from libraries created before #5198.
+        copyright_url: crate::cmd::metadata::valid_non_empty_url(&p.meta.copyright_url).map(str::to_string),
         artist: nz(&p.meta.creator),
         keywords: keywords.flat,
         hierarchical_keywords: keywords.hierarchical,
