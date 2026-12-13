@@ -1600,19 +1600,48 @@ fn a_batch_without_a_delivery_keeps_the_raws_new_packet_on_undo() {
 }
 
 #[test]
+fn undo_names_the_new_jpeg_sidecar_and_retries_after_it_is_renamed() {
+    use lightcraft_catalog::MediaKind::{Image, Raw};
+    let (root, mut s) = generated_library("undo-new-packet", &[("a.dng", "raw", Some(Raw)), ("a.jpg", "jpeg", Some(Image))]);
+    rename_one(&mut s, 1, "c");
+    s.execute("photo.saveMetadataToFile", &serde_json::json!({"ids": [2]})).unwrap();
+    let stem = root.join("a.xmp");
+    let full = root.join("a.jpg.xmp");
+    let edits = std::fs::read(&stem).unwrap();
+    let before = files_under(&root);
+
+    let error = s.execute("edit.undo", &serde_json::json!({})).unwrap_err().to_string();
+    assert!(error.contains("a.xmp") && error.contains("a.jpg.xmp"), "{error}");
+    assert_eq!(files_under(&root), before);
+    assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().file_name, "c.dng");
+
+    std::fs::rename(&stem, &full).unwrap();
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().file_name, "a.dng");
+    assert_eq!(std::fs::read(root.join("a.dng")).unwrap(), b"raw");
+    assert_eq!(std::fs::read(&full).unwrap(), edits);
+    assert_eq!(s.sidecar_lookup(PhotoId(2)).find(&root.join("a.jpg").to_string_lossy()), Some(full));
+    assert!(!stem.exists() && !root.join("c.dng").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn redo_checks_for_a_new_packet_at_a_shared_destination() {
     use lightcraft_catalog::MediaKind::{Image, Raw};
     let (root, mut s) = generated_library("redo-new-packet", &[("a.dng", "raw", Some(Raw)), ("b.jpg", "jpeg", Some(Image))]);
     rename_one(&mut s, 1, "b");
     s.execute("edit.undo", &serde_json::json!({})).unwrap();
-    std::fs::write(root.join("b.xmp"), b"new JPEG edits").unwrap();
+    std::fs::write(root.join("b.XMP"), b"new JPEG edits").unwrap();
+    std::fs::write(root.join("b.jpg.xmp"), b"earlier JPEG edits").unwrap();
     let before = files_under(&root);
-    let error = s.execute("edit.redo", &serde_json::json!({})).unwrap_err();
-    assert!(error.to_string().contains("another photo's XMP sidecar"), "{error}");
+    let error = s.execute("edit.redo", &serde_json::json!({})).unwrap_err().to_string();
+    assert!(error.contains("another photo's XMP sidecar"), "{error}");
+    assert!(error.contains("b.XMP") && error.contains("outside this folder"), "{error}");
     assert_eq!(files_under(&root), before);
-    std::fs::rename(root.join("b.xmp"), root.join("saved.xmp")).unwrap();
+    std::fs::rename(root.join("b.XMP"), root.join("saved.xmp")).unwrap();
     s.execute("edit.redo", &serde_json::json!({})).unwrap();
     assert!(root.join("b.dng").is_file());
+    assert_eq!(std::fs::read(root.join("b.jpg.xmp")).unwrap(), b"earlier JPEG edits");
     std::fs::remove_dir_all(&root).unwrap();
 }
 

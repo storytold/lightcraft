@@ -321,9 +321,9 @@ impl Session {
 
     /// How each file `moves` takes from the library stands to the stem sidecar of its stem
     /// ([`StemShare`]), worked out while the library still has the files at their old paths.
-    pub(crate) fn stem_shares(&self, fs: &dyn MoveFs, moves: &[(String, String)]) -> (StemShares, HashSet<String>) {
+    pub(crate) fn stem_shares(&self, fs: &dyn MoveFs, moves: &[(String, String)]) -> (StemShares, HashMap<String, String>) {
         if moves.is_empty() {
-            return (StemShares::new(), HashSet::new());
+            return (StemShares::new(), HashMap::new());
         }
         let from: HashSet<&str> = moves.iter().map(|(a, _)| a.as_str()).collect();
         let moving: Vec<&std::sync::Arc<Photo>> = self
@@ -376,7 +376,7 @@ impl Session {
             // The lone file brings its own packet to a shared destination. Remember its
             // ownership there for undo and repairs, provided no file on disk shares it at home.
             if share == StemShare::Alone
-                && at_destination.as_ref().is_some_and(|stems| stems.displaces.contains(b))
+                && at_destination.as_ref().is_some_and(|stems| stems.displaces.contains_key(b))
                 && !crate::sidecar::same_stem(a, b)
                 && has_stem_packet(fs, a)
                 && !other_file_of_stem(fs, a)

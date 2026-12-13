@@ -1276,8 +1276,8 @@ impl StemRivals {
 pub(crate) struct ImportStems {
     /// The arriving files that own the stem sidecar of their stem, by path as it arrives.
     owners: HashSet<String>,
-    /// Arriving owners that outrank a file remaining in the library at the destination stem.
-    pub(crate) displaces: HashSet<String>,
+    /// For moves, each arriving owner and the library file whose stem sidecar it would take.
+    pub(crate) displaces: HashMap<String, String>,
 }
 
 impl ImportStems {
@@ -1316,7 +1316,7 @@ impl ImportStems {
                 }
             }
         }
-        Self::owners(best)
+        Self::owners(best, cat)
     }
 
     /// [`ImportStems::for_import`] for one batch of an import that prepares its files a few at a
@@ -1330,7 +1330,7 @@ impl ImportStems {
             let others = rivals.0.get(key).into_iter().flatten().filter(|(_, identity)| !arriving_paths.contains(identity));
             e.0 = others.map(|(rank, _)| rank).min().cloned();
         }
-        Self::owners(best)
+        Self::owners(best, None)
     }
 
     /// Per stem the best arriving file with its path (the library's best left for the caller), and
@@ -1350,15 +1350,21 @@ impl ImportStems {
     }
 
     /// The arriving files that beat the library's best at their stem.
-    fn owners(best: StemBest<'_>) -> ImportStems {
-        let mut displaces = HashSet::new();
+    fn owners(best: StemBest<'_>, cat: Option<&lightcraft_catalog::Catalog>) -> ImportStems {
+        let mut displaces = HashMap::new();
         let owners = best
             .into_values()
             .filter_map(|(in_library, arriving)| {
                 let (rank, path) = arriving?;
                 let wins = in_library.as_ref().is_none_or(|b| (rank.0, rank.1.as_str()) < (b.0, b.1.as_str()));
-                if wins && in_library.is_some() {
-                    displaces.insert(path.to_string());
+                // A move ranks actual catalog entries. Keep the winning rival's original spelling
+                // for the recovery message, since the rank folds both case and path separators.
+                if wins
+                    && let Some((_, _, id)) = in_library
+                    && let Some(photo) = cat.and_then(|cat| cat.photo(PhotoId(id)))
+                    && let Some(owner) = file_path(photo)
+                {
+                    displaces.insert(path.to_string(), owner.to_string());
                 }
                 wins.then(|| path.to_string())
             })
