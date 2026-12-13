@@ -48,11 +48,13 @@ impl LightcraftApp {
                 if r["reloaded"].as_array().is_some_and(|a| !a.is_empty()) {
                     self.toast(ctx, crate::i18n::tr("Updated the edits saved in the external editor"));
                 }
-                if let Some(failed) = r["failed"].as_array()
-                    && let Some(first) = failed.first()
-                {
-                    crate::reload::report_read_failures(self, ctx, failed.len(), first["error"].as_str().unwrap_or_default());
+                // only failures not reported yet; one that reads again is forgotten
+                let failed = r["failed"].as_array().map(Vec::as_slice).unwrap_or_default();
+                let new: Vec<_> = failed.iter().filter(|f| !f["id"].as_u64().is_some_and(|id| self.ui.external_failed.contains(&id))).collect();
+                if let Some(first) = new.first() {
+                    crate::reload::report_read_failures(self, ctx, new.len(), first["error"].as_str().unwrap_or_default());
                 }
+                self.ui.external_failed = failed.iter().filter_map(|f| f["id"].as_u64()).collect();
             }
         }
         self.ui.was_focused = focused;

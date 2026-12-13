@@ -484,6 +484,9 @@ pub struct UiState {
     /// again), and whether the window had focus last frame.
     #[serde(skip)]
     pub external_edits: Vec<u64>,
+    /// Those whose read failure has been reported, so each focus doesn't report it again.
+    #[serde(skip)]
+    pub external_failed: Vec<u64>,
     #[serde(skip)]
     pub was_focused: bool,
     /// When the watched folder was last scanned (monotonic app time, so a hidden window keeps
@@ -930,6 +933,7 @@ impl Default for UiState {
             alt_held: false,
             crop_angle_from: None,
             external_edits: Vec::new(),
+            external_failed: Vec::new(),
             was_focused: true,
             auto_import_at: 0.0,
             auto_import_error: None,

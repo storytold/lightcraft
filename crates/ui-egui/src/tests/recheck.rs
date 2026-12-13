@@ -419,13 +419,28 @@ fn returning_from_the_external_editor_reports_a_file_it_could_not_read() {
     let dir = Dir(std::env::temp_dir().join(format!("lc-ui-reload-external-{}", std::process::id())));
     let (mut app, id) = app_with_stale_raw(&dir.0);
     app.ui.external_edits = vec![id.0];
-    app.ui.was_focused = false;
-    std::fs::remove_file(dir.0.join("files/one.dng")).unwrap();
+    let file = dir.0.join("files/one.dng");
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
     let ctx = egui::Context::default();
     app.install_framework(&ctx);
-    let input = egui::RawInput { focused: true, ..Default::default() };
-    let frame = ctx.run_pass(input, |ctx| app.check_external_editor(ctx));
-    let notice = app.ui.toast.as_ref().map(|(text, _, _)| text.as_str());
-    assert!(notice.is_some_and(|text| text.starts_with("Could not read this photo.")), "{notice:?}");
-    frame.drop_without_applying_deltas();
+    // one return to the window → the toast it raised
+    let mut return_to_app = || {
+        app.ui.toast = None;
+        app.ui.was_focused = false;
+        let input = egui::RawInput { focused: true, ..Default::default() };
+        ctx.run_pass(input, |ctx| app.check_external_editor(ctx)).drop_without_applying_deltas();
+        app.ui.toast.as_ref().map(|(text, _, _)| text.clone())
+    };
+    let reported = |notice: &Option<String>| notice.as_ref().is_some_and(|text| text.starts_with("Could not read this photo."));
+    let notice = return_to_app();
+    assert!(reported(&notice), "{notice:?}");
+    let notice = return_to_app();
+    assert!(notice.is_none(), "reported again: {notice:?}");
+    std::fs::write(&file, bytes).unwrap();
+    let notice = return_to_app();
+    assert!(!notice.as_ref().is_some_and(|text| text.starts_with("Could not read")), "{notice:?}");
+    std::fs::remove_file(&file).unwrap();
+    let notice = return_to_app();
+    assert!(reported(&notice), "{notice:?}");
 }
