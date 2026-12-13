@@ -453,7 +453,7 @@ fn publish(
                     // thumbs. Naming that span keeps a fraction along `slider:` the same fraction of the scale.
                     target = rect.shrink2(egui::vec2((thumb.bounds.width() * 0.5).min(rect.width() * 0.5), 0.0));
                     ctx.data_mut(|data| data.insert_temp(id.with("span"), target.width()));
-                    super::register_geometry(ctx, format!("sliderThumb:{}", spec.id), thumb.bounds);
+                    super::register_hit(ctx, format!("sliderThumb:{}", spec.id), thumb.bounds, hit);
                     hint(ui, element.id, thumb.bounds, row.enabled.then_some(reset_hint.as_str()));
                 }
                 if let Some(focus) = focus

@@ -2295,7 +2295,7 @@ pub(crate) fn find_missing_for_control(app: &mut LightcraftApp, folder: String, 
     if app.tasks.is_running(LABEL) {
         return Outcome::Done(failure("Find Missing Photos is already searching"));
     }
-    let candidates = lightcraft_engine::cmd::missing::find_candidates(&app.session.catalog);
+    let candidates = lightcraft_engine::cmd::missing::find_candidates(&app.session);
     let library = app.session.library_generation();
     #[cfg(test)]
     let test_delay = app.ui.find_missing_test_delay;
@@ -2367,7 +2367,7 @@ fn file_find_missing_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Re
     if app.tasks.is_running(LABEL) {
         return Err("Find Missing Photos is already searching".into());
     }
-    let mut candidates = lightcraft_engine::cmd::missing::find_candidates(&app.session.catalog);
+    let mut candidates = lightcraft_engine::cmd::missing::find_candidates(&app.session);
     if let Some(within) = within {
         candidates.retain(|candidate| lightcraft_catalog::query::folder_within(&candidate.path, &within));
     }
