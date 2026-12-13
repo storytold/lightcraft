@@ -1,15 +1,19 @@
-#[cfg(any(target_os = "freebsd", target_os = "linux"))]
-use super::platform::DIALOG_PARENT;
+#[cfg(target_os = "linux")]
+use super::colord;
 use super::platform::{explorer_select_command, file_dialog};
 use super::prefs::display_profile_dir;
-use super::*;
+#[cfg(windows)]
+use super::win_screen_profile;
+use super::{Launch, LibraryProblem, Services, Session, appearance, editors};
+#[cfg(target_os = "macos")]
+use super::{reduce_motion, screen_profile};
 
 /// The platform services; `cc` is the window the file dialogs belong to (its `egui_ctx` repaints
 /// when a dialog closes), and `log_file` is for Help ▸ Open Log Folder.
 pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>) -> Services {
     let ctx = cc.egui_ctx.clone();
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    let _ = DIALOG_PARENT.set(rfd::FileDialog::new().set_parent(cc));
+    super::platform::set_dialog_parent(cc);
     Services {
         local_places: None,
         // Commands' file dialogs run on their own thread (#191): a dialog on the UI thread
@@ -18,10 +22,11 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
             use lightcraft_ui_egui::pick::PickKind;
             let (tx, rx) = std::sync::mpsc::channel();
             let repaint = ctx.clone();
+            // made here, on the main thread, for the macOS menu bar
+            let mut d = file_dialog();
             std::thread::Builder::new()
                 .name("file-dialog".into())
                 .spawn(move || {
-                    let mut d = file_dialog();
                     if let Some(t) = &req.title {
                         d = d.set_title(t);
                     }
@@ -203,7 +208,7 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
                 .map(|p| p.to_string_lossy().to_string())
         })),
         pick_slideshow_templates: Some(Box::new(|| {
-            rfd::FileDialog::new()
+            file_dialog()
                 .set_title(lightcraft_ui_egui::i18n::tr("Import Slideshow Templates"))
                 .add_filter_nocase(lightcraft_ui_egui::i18n::tr("Slideshow Templates"), &["json"])
                 .pick_files()
@@ -213,7 +218,7 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
                 .collect()
         })),
         save_slideshow_template: Some(Box::new(|name: &str| {
-            rfd::FileDialog::new()
+            file_dialog()
                 .set_title(lightcraft_ui_egui::i18n::tr("Export Slideshow Template"))
                 .add_filter_nocase(lightcraft_ui_egui::i18n::tr("Slideshow Templates"), &["json"])
                 .set_file_name(name)

@@ -1,3 +1,5 @@
+use crate::dialog_filter::FileDialogExt as _;
+
 /// The desktop `open_url` service: an `https://` link goes to the default browser through
 /// [`open_url_command`], started by [`launch`] and not waited for.
 pub(crate) fn open_url(url: &str) -> Result<(), String> {
@@ -325,9 +327,62 @@ pub(crate) fn linux_reveal_files(paths: &[String]) -> Result<lightcraft_ui_egui:
 /// `FileDialog` is `Clone` and `Send`, so one parented template serves every picker, including
 /// the one on its own thread (#191). Only set on Linux and FreeBSD: on macOS a parented dialog
 /// becomes a sheet and on Windows a modal, a behaviour change this does not make.
-pub(crate) static DIALOG_PARENT: std::sync::OnceLock<rfd::FileDialog> = std::sync::OnceLock::new();
+static DIALOG_PARENT: std::sync::OnceLock<rfd::FileDialog> = std::sync::OnceLock::new();
 
-/// A file dialog owned by the app's window, or a plain one before the window exists.
-pub(crate) fn file_dialog() -> rfd::FileDialog {
-    DIALOG_PARENT.get().cloned().unwrap_or_default()
+/// Makes the app's window the parent of the file dialogs.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub(crate) fn set_dialog_parent(cc: &eframe::CreationContext<'_>) {
+    let _ = DIALOG_PARENT.set(rfd::FileDialog::new().set_parent(cc));
+}
+
+/// A file dialog owned by the app's window, or a plain one before the window exists. On macOS the
+/// menu bar makes way for the panel's editing keys from here until the dialog has closed
+/// ([`crate::panel_menu`]), so call it on the main thread; the dialog may then run on another.
+pub(crate) fn file_dialog() -> FileDialog {
+    FileDialog {
+        dialog: DIALOG_PARENT.get().cloned().unwrap_or_default(),
+        #[cfg(target_os = "macos")]
+        _menu: crate::panel_menu::enter(),
+    }
+}
+
+/// `rfd`'s file dialog for this app: every dialog is one of these (a test checks it), so none
+/// misses the parent window, the any-case filters or the panel's editing keys.
+pub(crate) struct FileDialog {
+    dialog: rfd::FileDialog,
+    /// Dropped once the dialog has closed.
+    #[cfg(target_os = "macos")]
+    _menu: Option<crate::panel_menu::PanelOpen>,
+}
+
+impl FileDialog {
+    fn with(mut self, change: impl FnOnce(rfd::FileDialog) -> rfd::FileDialog) -> Self {
+        self.dialog = change(self.dialog);
+        self
+    }
+    pub(crate) fn set_title(self, title: impl Into<String>) -> Self {
+        self.with(|d| d.set_title(title))
+    }
+    pub(crate) fn add_filter_nocase(self, name: impl Into<String>, exts: &[&str]) -> Self {
+        self.with(|d| d.add_filter_nocase(name, exts))
+    }
+    pub(crate) fn set_file_name(self, name: impl Into<String>) -> Self {
+        self.with(|d| d.set_file_name(name))
+    }
+    pub(crate) fn set_directory(self, dir: impl AsRef<std::path::Path>) -> Self {
+        self.with(|d| d.set_directory(dir))
+    }
+    // (cloned: `self`, and with it `_menu`, lives until the dialog has closed)
+    pub(crate) fn pick_file(self) -> Option<std::path::PathBuf> {
+        self.dialog.clone().pick_file()
+    }
+    pub(crate) fn pick_files(self) -> Option<Vec<std::path::PathBuf>> {
+        self.dialog.clone().pick_files()
+    }
+    pub(crate) fn pick_folder(self) -> Option<std::path::PathBuf> {
+        self.dialog.clone().pick_folder()
+    }
+    pub(crate) fn save_file(self) -> Option<std::path::PathBuf> {
+        self.dialog.clone().save_file()
+    }
 }
