@@ -2195,6 +2195,31 @@ fn auto_sync_carries_the_whole_channel_mixer() {
     assert_eq!(s.develop_of(b).unwrap().channel_mixer, active);
 }
 
+/// Auto Sync carries a negative's measurement whole: the delta between two measurements is
+/// leaf-wise, and a merge takes a partial one as the whole measurement.
+#[test]
+fn auto_sync_carries_the_whole_negative_measurement() {
+    use lightcraft_catalog::PhotoId;
+    use lightcraft_develop::NegativeMeasurement;
+    let mut s = demo();
+    let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
+    let (a, b) = (PhotoId(ids[0]), PhotoId(ids[1]));
+    s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+
+    let m1 = NegativeMeasurement { base: [0.6, 0.5, 0.4], black: [0.5; 3], white: [0.1; 3], balance: [1.0; 3] };
+    s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true, "measured": m1}}})).unwrap();
+    assert_eq!(s.develop_of(b).unwrap().negative.measured, Some(m1));
+
+    // only the balance changes on the active photo
+    let m2 = NegativeMeasurement { balance: [1.2, 1.0, 0.9], ..m1 };
+    s.execute("develop.merge", &json!({"settings": {"negative": {"measured": m2}}})).unwrap();
+    assert_eq!(s.develop_of(b).unwrap().negative.measured, Some(m2));
+
+    s.execute("develop.merge", &json!({"settings": {"negative": {"measured": null}}})).unwrap();
+    assert_eq!(s.develop_of(b).unwrap().negative.measured, None);
+}
+
 #[test]
 fn auto_sync_camera_local_tone_changes_only_when_edited() {
     use lightcraft_catalog::PhotoId;

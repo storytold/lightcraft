@@ -1541,6 +1541,13 @@ impl Session {
             if o.contains_key("channel_mixer") {
                 o.insert("channel_mixer".into(), new_json["channel_mixer"].clone());
             }
+            // A measurement is one scan's, and `merged` takes a partial one as the whole: send the active
+            // photo's whole measurement (null when it was cleared), never the leaves that changed.
+            if let Some(n) = o.get_mut("negative").and_then(Value::as_object_mut)
+                && n.contains_key("measured")
+            {
+                n.insert("measured".into(), new_json["negative"]["measured"].clone());
+            }
             if o.is_empty() {
                 return Vec::new();
             }
