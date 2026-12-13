@@ -362,6 +362,8 @@ impl Converter {
                 Encoding::Srgb => color::srgb_encode(black),
                 Encoding::Linear => black,
             });
+            // Entries on the rise from the black point to the cap, against MIN_TRANSITION_ENTRIES.
+            let mut spanned = 0;
             for (i, v) in levels.iter_mut().enumerate() {
                 let u = i as f32 * step;
                 let scan = match self.enc {
@@ -372,7 +374,9 @@ impl Converter {
                 // interpolation lands on it; `convert_with` floors the result.
                 let e = film::exposure_encoded_raw(scan, self.enc, self.t_black[ch], self.exponent[ch]);
                 *v = ((e - 1.0) * self.scale).min(LEVELS_CAP);
+                spanned += usize::from(*v > 0.0 && *v < LEVELS_CAP);
             }
+            t.exact[ch] = spanned < MIN_TRANSITION_ENTRIES;
             for (i, v) in output.iter_mut().enumerate() {
                 *v = self.output_entry(i as f32 * step, ch, t.folded);
             }
@@ -383,7 +387,8 @@ impl Converter {
     /// the same positive to within the tables' interpolation (under a thousandth of the range)
     /// with no transcendental call per sample, which is what counts under an interpreter. The
     /// darkest inputs, where a steep gamma or a dense highlight outruns any table, take the
-    /// exact path: few pixels, so little cost.
+    /// exact path: few pixels, so little cost. So does every input of a channel whose measured
+    /// range is so narrow that its rise spans under [`MIN_TRANSITION_ENTRIES`] entries.
     pub fn convert_with(&self, t: &Tables, neg: [f32; 3]) -> [f32; 3] {
         let index = match self.enc {
             Encoding::Srgb => neg,
@@ -392,10 +397,10 @@ impl Converter {
         let mut p = [0.0f32; 3];
         for (ch, (v, (table, (n, u)))) in p.iter_mut().zip(t.levels.iter().zip(neg.into_iter().zip(index))).enumerate() {
             // At and past the black point (and for NaN) the positive is 0; the darkest inputs
-            // take the exact path; the rest interpolate.
+            // and a channel with a too narrow range take the exact path; the rest interpolate.
             *v = if u >= t.black[ch] || u.is_nan() {
                 0.0
-            } else if u < EXACT_BELOW {
+            } else if u < EXACT_BELOW || t.exact[ch] {
                 self.levelled(n, ch)
             } else {
                 lookup(table, u).max(0.0)
@@ -423,6 +428,13 @@ const LEVELS_CAP: f32 = 16.0;
 /// changes faster there than an interpolation can follow.
 const EXACT_BELOW: f32 = 8.0 / (TABLE_SIZE - 1) as f32;
 
+/// Fewest entries a `levels` row must spend rising from the black point to [`LEVELS_CAP`] for
+/// [`Converter::convert_with`] to interpolate it; a channel with fewer takes the exact path. An
+/// ordinary range spends several hundred. Black and white points 1% apart in scan value spend
+/// 11 to 16, where the tables stray by up to 0.025, and a range narrower than a table step
+/// spends one. 32 is twice the widest of those.
+const MIN_TRANSITION_ENTRIES: usize = 32;
+
 /// The per-channel transfer functions of a [`Converter`] sampled over their input range, so that
 /// a sample costs an interpolation per channel and stage instead of a `powf`. 48 KiB: keep one
 /// in static memory and refill it per converter with [`Converter::tables`].
@@ -437,6 +449,9 @@ pub struct Tables {
     /// exactly 0, as on the exact path, rather than an interpolation's few millionths (which a
     /// lifting gamma would make visible).
     black: [f32; 3],
+    /// Channels whose transition from the black point to the cap spans too few entries of
+    /// `levels` to interpolate: they take the exact path.
+    exact: [bool; 3],
     /// The toning (which mixes channels, so cannot be a table) is identity, and `output` ends
     /// in the host's encoding; otherwise it ends sRGB-encoded for the toning to follow.
     folded: bool,
@@ -444,7 +459,7 @@ pub struct Tables {
 
 impl Tables {
     pub const fn blank() -> Self {
-        Self { levels: [[0.0; TABLE_SIZE]; 3], output: [[0.0; TABLE_SIZE]; 3], black: [0.0; 3], folded: false }
+        Self { levels: [[0.0; TABLE_SIZE]; 3], output: [[0.0; TABLE_SIZE]; 3], black: [0.0; 3], exact: [false; 3], folded: false }
     }
 }
 
@@ -643,34 +658,45 @@ mod tests {
             // The steepest gammas the sliders and a balance reach, and the hardest curve.
             Params { brightness: 50.0, balance: [0.4, 1.0, 2.5], contrast: 50.0, ..Params::default() },
             Params { brightness: -50.0, balance: [2.5, 1.0, 0.4], whites: 30.0, blacks: -20.0, ..Params::default() },
+            Params { tone: Tone::Linear, ..Params::default() },
         ];
         for enc in [Encoding::Srgb, Encoding::Linear] {
             // The base alone, and a measurement whose blue highlight sits two entries from black.
             let dense = [0.2, 0.1, if enc == Encoding::Linear { 0.001 } else { 0.03 }];
             let analyses = [Analysis::manual(BASE), Analysis::from_scan_values(enc.encode3(BASE), enc.encode3(BASE), dense, enc).unwrap()];
-            for (p, a) in cases.iter().flat_map(|p| analyses.iter().map(move |a| (p, a))) {
+            // Measured ranges narrower than a table step: the grid below steps over them, so
+            // each also gets scans spread from just above its black point to just below its white.
+            let narrow = [([0.6; 3], [0.5; 3], [0.495; 3]), ([0.6; 3], [0.5; 3], [0.49975; 3])].map(|(base, black, white)| {
+                let a = Analysis::from_scan_values(enc.encode3(base), enc.encode3(black), enc.encode3(white), enc).unwrap();
+                let scans: std::vec::Vec<[f32; 3]> =
+                    (0..=20).map(|i| enc.encode3([black[0] - (black[0] - white[0]) * (0.02 + 0.96 * i as f32 / 20.0); 3])).collect();
+                (a, scans)
+            });
+            let analyses: std::vec::Vec<(&Analysis, &[[f32; 3]])> =
+                analyses.iter().map(|a| (a, &[][..])).chain(narrow.iter().map(|(a, scans)| (a, scans.as_slice()))).collect();
+            for (p, &(a, extra)) in cases.iter().flat_map(|p| analyses.iter().map(move |a| (p, a))) {
                 let c = Converter::new(a, p, enc, None);
                 c.tables(&mut t);
                 // Compared as displayed: a linear host's output is sRGB-encoded first.
                 let shown = |v: f32| if enc == Encoding::Linear { color::srgb_encode(v) } else { v };
                 let (mut worst, mut at) = (0.0f32, [0.0f32; 3]);
-                for i in 0..=255u32 {
-                    for j in (0..=255u32).step_by(15) {
-                        for k in (0..=255u32).step_by(15) {
-                            let neg = [i as f32 / 255.0, j as f32 / 255.0, k as f32 / 255.0];
-                            // A hair above the black point no path is stable: a lifting gamma
-                            // turns the rounding of a millionth into percents.
-                            if (0..3).any(|ch| (0.0..1e-5).contains(&c.levelled(neg[ch], ch)) && c.levelled(neg[ch], ch) > 0.0) {
-                                continue;
-                            }
-                            let exact = c.convert(neg);
-                            let fast = c.convert_with(&t, neg);
-                            for ch in 0..3 {
-                                let d = (shown(exact[ch]) - shown(fast[ch])).abs();
-                                if d > worst {
-                                    (worst, at) = (d, neg);
-                                }
-                            }
+                let grid = (0..=255u32).flat_map(|i| {
+                    (0..=255u32)
+                        .step_by(15)
+                        .flat_map(move |j| (0..=255u32).step_by(15).map(move |k| [i as f32 / 255.0, j as f32 / 255.0, k as f32 / 255.0]))
+                });
+                for neg in grid.chain(extra.iter().copied()) {
+                    // A hair above the black point no path is stable: a lifting gamma
+                    // turns the rounding of a millionth into percents.
+                    if (0..3).any(|ch| (0.0..1e-5).contains(&c.levelled(neg[ch], ch)) && c.levelled(neg[ch], ch) > 0.0) {
+                        continue;
+                    }
+                    let exact = c.convert(neg);
+                    let fast = c.convert_with(&t, neg);
+                    for ch in 0..3 {
+                        let d = (shown(exact[ch]) - shown(fast[ch])).abs();
+                        if d > worst {
+                            (worst, at) = (d, neg);
                         }
                     }
                 }
