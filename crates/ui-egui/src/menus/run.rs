@@ -2483,28 +2483,49 @@ fn failed_files(v: &Value) -> impl Iterator<Item = String> + '_ {
     })
 }
 
-/// What an import says about the profiles it imported (`rows`: `{existing?, note?}` each): how many are new, how
-/// many were there already, and how many came without their colour table (profiles read from XMP: not supported yet).
+/// What an import says about the profiles it imported (`rows`: `{existing?, colorTable?, note?, unmapped?}` each): how
+/// many are new, how many were there already (updated from their file), what of them can't be used — their colour
+/// table (each row's note says why: missing from its file, or not supported) and settings they don't carry over —
+/// for the new and the updated ones alike.
 fn profile_news(rows: &[Value], news: &mut ImportNews) {
     let already = rows.iter().filter(|i| i["existing"] == true).count();
     let profiles = rows.len() - already;
-    let no_table = rows.iter().filter(|i| i["existing"] != true && i["note"].is_string()).count();
+    let mut parts = Vec::new();
     if profiles > 0 {
-        let mut part = crate::i18n::tr_format!(
+        parts.push(crate::i18n::tr_format!(
             "Imported {profiles} profile{} (Profile browser → their groups)",
             crate::i18n::plural_s(profiles),
             profiles = profiles
-        );
-        if no_table == 1 && profiles == 1 {
-            part += crate::i18n::tr(" — its colour table isn't supported yet");
-        } else if no_table > 0 {
-            part += &crate::i18n::tr_format!(" — {n} without their colour table (not supported yet)", n = no_table);
-        }
-        news.parts.push(part);
+        ));
     }
     if already > 0 {
-        news.parts.push(crate::i18n::tr_format!("{already} profile{} already imported", crate::i18n::plural_s(already), already = already));
+        parts.push(crate::i18n::tr_format!("{already} profile{} already imported", crate::i18n::plural_s(already), already = already));
     }
+    let Some(last) = parts.last_mut() else { return };
+    // the colour tables that can't be used, by reason (the row's note)
+    let mut notes: Vec<(&str, usize)> = Vec::new();
+    for n in rows.iter().filter_map(|r| r["note"].as_str()) {
+        match notes.iter_mut().find(|(x, _)| *x == n) {
+            Some((_, c)) => *c += 1,
+            None => notes.push((n, 1)),
+        }
+    }
+    for (note, n) in notes {
+        if rows.len() == 1 {
+            *last += &format!(" — {}", crate::i18n::tr(note));
+        } else {
+            *last += &crate::i18n::tr_format!(" — {n} profile{}: {note}", crate::i18n::plural_s(n), n = n, note = crate::i18n::tr(note));
+        }
+    }
+    // settings of theirs that don't carry over
+    let mut skipped: Vec<&str> = rows.iter().flat_map(|r| r["unmapped"].as_array().into_iter().flatten()).filter_map(Value::as_str).collect();
+    skipped.sort_unstable();
+    skipped.dedup();
+    if !skipped.is_empty() {
+        let names: Vec<&str> = skipped.iter().take(3).copied().collect();
+        *last += &crate::i18n::tr_format!(" — not carried over: {}{}", names.join(", "), if skipped.len() > 3 { "…" } else { "" });
+    }
+    news.parts.extend(parts);
 }
 
 /// Import the `.cube` LUTs, profile XMP files and camera profiles (and those inside zips / folders) as profiles; the
@@ -2562,7 +2583,8 @@ fn presets_sentence(v: &Value, profile_news: bool) -> Option<String> {
 }
 
 /// Import the preset files; adds to what `news` reports.
-fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: &mut ImportNews) -> Result<Value, String> {
+/// (`announced`: the ids of profiles this import already reported, from the profile half: not reported twice.)
+fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], announced: &[&str], news: &mut ImportNews) -> Result<Value, String> {
     if preset_paths.is_empty() {
         return Ok(json!({"imported": [], "failed": [], "skipped": 0}));
     }
@@ -2572,9 +2594,10 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
         if v["effects"].as_array().is_some_and(|e| !e.is_empty()) {
             news.parts.push(crate::panels::mask_effects::import_toast(v));
         }
-        // profiles read from XMP among the files (a zip handed to both halves has them as already imported)
+        // profiles read from XMP among the files (a zip handed to both halves has them reported by the profile half:
+        // only those are left out; a profile file imported again on its own is reported as already imported)
         let looks = v["lookProfiles"].as_array().map_or(&[][..], Vec::as_slice);
-        let fresh: Vec<Value> = looks.iter().filter(|r| r["existing"] != true).cloned().collect();
+        let fresh: Vec<Value> = looks.iter().filter(|r| !r["id"].as_str().is_some_and(|id| announced.contains(&id))).cloned().collect();
         profile_news(&fresh, news);
         let profile_news = !news.parts.is_empty() || !news.problems.is_empty();
         news.parts.extend(presets_sentence(v, profile_news));
@@ -2630,7 +2653,8 @@ fn file_import_presets_command(app: &mut LightcraftApp, ctx: &egui::Context, id:
             !l.ends_with(".cube") && !l.ends_with(".dcp")
         })
         .collect();
-    let r = import_preset_files(app, &preset_paths, &mut news);
+    let announced: Vec<&str> = profiles["imported"].as_array().into_iter().flatten().filter_map(|r| r["id"].as_str()).collect();
+    let r = import_preset_files(app, &preset_paths, &announced, &mut news);
     toast_import_news(app, ctx, &news);
     r.map(|mut v| {
         if !lut_paths.is_empty()

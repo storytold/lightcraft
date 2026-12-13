@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
 use lightcraft_develop::controls::{self, Section};
-use lightcraft_develop::{DevelopSettings, Treatment};
+use lightcraft_develop::{DevelopSettings, Treatment, VignetteStyle};
 use lightcraft_geom::Point;
 
 pub use craft_develop::profiles::LOOK_IDS;
@@ -22,6 +22,9 @@ pub struct Look {
     bw: bool,
     /// Point curves (master, red, green, blue) that aren't the identity.
     curves: [Option<Vec<Point>>; 4],
+    /// The post-crop vignette's style, when the look has a vignette of its own in a style other
+    /// than the default (it applies with the look's vignette, at any Amount above 0).
+    vignette_style: Option<VignetteStyle>,
     /// Whether the Amount scales the look; a profile that doesn't support it always applies fully.
     supports_amount: bool,
 }
@@ -50,17 +53,54 @@ impl Look {
             })
             .collect();
         let curve = |c: &Vec<Point>| (!identity(c)).then(|| c.clone());
+        let v = &look.vignette;
+        let vignette_style = (v.style != VignetteStyle::default() && v.amount != 0.0).then_some(v.style);
         Look {
             deltas,
             bw: look.treatment == Treatment::Bw,
             curves: [curve(&look.curve.master), curve(&look.curve.red), curve(&look.curve.green), curve(&look.curve.blue)],
+            vignette_style,
             supports_amount,
         }
     }
 
     /// Whether the look changes anything.
     pub fn is_empty(&self) -> bool {
-        self.deltas.is_empty() && !self.bw && self.curves.iter().all(Option::is_none)
+        self.deltas.is_empty() && !self.bw && self.curves.iter().all(Option::is_none) && self.vignette_style.is_none()
+    }
+
+    /// The look at full strength over the default settings: what of a profile's settings it
+    /// carries (compare with them to find what it leaves out).
+    pub fn at_full(&self) -> DevelopSettings {
+        let mut d = DevelopSettings::default();
+        self.apply(&mut d, 1.0);
+        d
+    }
+
+    /// A fingerprint of the look's content (stable across runs: the same look gives the same
+    /// number), for render cache keys.
+    pub fn fingerprint(&self) -> u64 {
+        let mut h = crate::imported::Fnv::new();
+        h.str("look");
+        for (id, d) in &self.deltas {
+            h.str(id).f64(*d);
+        }
+        h.u64(u64::from(self.bw));
+        for c in &self.curves {
+            match c {
+                Some(c) => {
+                    h.u64(c.len() as u64);
+                    for p in c {
+                        h.f64(p.x).f64(p.y);
+                    }
+                }
+                None => {
+                    h.u64(u64::MAX);
+                }
+            }
+        }
+        h.u64(self.vignette_style.map_or(0, |s| s as u64 + 1)).u64(u64::from(self.supports_amount));
+        h.finish()
     }
 
     /// `s` with this look applied at `k` (the Amount as a fraction, 0–2).
@@ -72,6 +112,9 @@ impl Look {
         }
         if self.bw {
             s.treatment = Treatment::Bw;
+        }
+        if let Some(style) = self.vignette_style {
+            s.vignette.style = style;
         }
         // a curve the photo has of its own stays: two point curves don't add up
         let mine = [&mut s.curve.master, &mut s.curve.red, &mut s.curve.green, &mut s.curve.blue];

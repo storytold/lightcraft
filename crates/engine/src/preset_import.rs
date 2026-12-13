@@ -572,7 +572,8 @@ pub(crate) fn build(props: &Props, values: &crate::crs_masks::Values, name: Stri
 /// (its folder). Zip bundles are read recursively. A profile written as XMP
 /// (`crs:PresetType="Look"`) is not a preset: see [`read_presets_and_profiles`].
 pub fn read_presets(name: &str, bytes: &[u8], group: Option<String>) -> Result<Vec<Imported>, String> {
-    let (presets, profiles) = read_presets_and_profiles(name, bytes, group)?;
+    let (presets, profiles) = read_presets_and_profiles(name, bytes, group);
+    let presets = presets?;
     if presets.is_empty() && !profiles.is_empty() {
         return Err("a profile, not a preset (Import Profiles reads it)".into());
     }
@@ -581,15 +582,17 @@ pub fn read_presets(name: &str, bytes: &[u8], group: Option<String>) -> Result<V
 
 /// Read the presets in file `name` (`bytes`), and the profiles written as XMP among them (a pack
 /// mixes the two; those go to the imported profiles, never to the presets). `group` names the
-/// group when the file doesn't (its folder). Zip bundles are read recursively.
+/// group when the file doesn't (its folder). Zip bundles are read recursively. The profiles found
+/// are given even when the presets fail: a zip holding a profile and a damaged preset gives the
+/// profile, and the error names the preset.
 pub fn read_presets_and_profiles(
     name: &str,
     bytes: &[u8],
     group: Option<String>,
-) -> Result<(Vec<Imported>, Vec<crate::look_profiles::LookFile>), String> {
+) -> (Result<Vec<Imported>, String>, Vec<crate::look_profiles::LookFile>) {
     let mut profiles = Vec::new();
-    let presets = read(name, bytes, group, &mut profiles)?;
-    Ok((presets, profiles))
+    let presets = read(name, bytes, group, &mut profiles);
+    (presets, profiles)
 }
 
 fn read(name: &str, bytes: &[u8], group: Option<String>, profiles: &mut Vec<crate::look_profiles::LookFile>) -> Result<Vec<Imported>, String> {
@@ -622,7 +625,8 @@ fn read(name: &str, bytes: &[u8], group: Option<String>, profiles: &mut Vec<crat
                     Err(e) => errors.push(format!("{inner}: {e}")),
                 }
             }
-            if out.is_empty() && profiles.len() == profiles_before {
+            // (an archive of profiles only is no error, unless some of its entries couldn't be read)
+            if out.is_empty() && (profiles.len() == profiles_before || !errors.is_empty()) {
                 return Err(if errors.is_empty() { "no presets in this archive".into() } else { errors.join("; ") });
             }
             Ok(out)

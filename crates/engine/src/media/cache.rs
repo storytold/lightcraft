@@ -413,11 +413,14 @@ impl MediaCache {
         self.camera_profiles.get(id).map(|d| (format!("{id}#{:016x}", d.fingerprint), d.profile.clone()))
     }
 
-    /// What a render with profile `profile_id` adds to its cache keys: the imported camera profile's fingerprint, 0
-    /// for any other profile and for a camera profile this library no longer has (it renders without it).
+    /// What a render with profile `profile_id` adds to its cache keys: the imported camera profile's fingerprint, or
+    /// the fingerprint of what an imported creative profile (`.cube` LUT, profile read from XMP) renders with
+    /// ([`lightcraft_pipeline::imported::fingerprint`]: the same for the same content, so a profile imported again
+    /// unchanged keeps its cached renders, and a new one when it is replaced or removed); 0 for any other profile and
+    /// for a camera profile this library no longer has (it renders without it).
     pub fn camera_profile_salt(&self, profile_id: &str) -> u64 {
         if !crate::cmd::dcp_profiles::is_dcp_id(profile_id) {
-            return 0;
+            return lightcraft_pipeline::imported::fingerprint(profile_id);
         }
         self.camera_profiles.get(profile_id).map_or(0, |d| d.fingerprint)
     }

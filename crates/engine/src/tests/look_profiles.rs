@@ -49,9 +49,12 @@ pub(crate) fn look_xmp(name: &str, group: Option<&str>, uuid: &str, settings: &s
 const UUID: &str = "A1B2C3D4E5F60718293A4B5C6D7E8F90";
 const SETTINGS: &str = r#"crs:Highlights2012="-6" crs:Contrast2012="+30" crs:Saturation="-40""#;
 
-/// The profile of the issue: a pack's profile with settings and a colour table.
-fn mb1() -> String {
-    look_xmp("mb1 profile", Some("Test B&amp;W Profiles"), UUID, SETTINGS, true)
+/// The profile of the issue: a pack's profile with settings and a colour table, in a group named
+/// after `tag`. Profile ids come from group and name, and the pipeline's registries are shared by
+/// the tests running at once: each test gives its own tag, so the id it registers, replaces or
+/// deletes is its own.
+fn mb1(tag: &str) -> String {
+    look_xmp("mb1 profile", Some(&format!("Test B&amp;W Profiles {tag}")), UUID, SETTINGS, true)
 }
 
 /// A preset naming that profile (`crs:Look`), at 80 %.
@@ -90,12 +93,12 @@ const NOTE: &str = "its colour table isn't supported yet";
 #[test]
 fn profile_import_reads_a_look_xmp_as_a_profile() {
     let src = temp_dir("pimport");
-    let f = write(&src, "mb1.xmp", &mb1());
+    let f = write(&src, "mb1.xmp", &mb1("pimport"));
     let mut s = Session::with_demo();
     let r = s.execute("profile.import", &json!({"paths": [f]})).unwrap();
     assert_eq!(r["failed"], json!([]), "{r}");
     let row = &r["imported"][0];
-    assert_eq!((row["name"].as_str(), row["group"].as_str()), (Some("mb1 profile"), Some("Test B&W Profiles")), "{r}");
+    assert_eq!((row["name"].as_str(), row["group"].as_str()), (Some("mb1 profile"), Some("Test B&W Profiles pimport")), "{r}");
     assert_eq!(row["note"], NOTE, "{r}");
     assert!(!r.to_string().contains("Table_"), "no field names in the report: {r}");
     let p = the_profile(&s);
@@ -128,7 +131,7 @@ fn profile_import_reads_a_look_xmp_as_a_profile() {
 #[test]
 fn preset_import_routes_a_look_xmp_to_the_profiles() {
     let src = temp_dir("presimport");
-    let f = write(&src, "mb1.xmp", &mb1());
+    let f = write(&src, "mb1.xmp", &mb1("presimport"));
     let mut s = Session::with_demo();
     let r = s.execute("preset.import", &json!({"paths": [f]})).unwrap();
     assert_eq!(r["imported"], json!([]), "no preset: {r}");
@@ -152,7 +155,7 @@ fn preset_import_routes_a_look_xmp_to_the_profiles() {
 #[test]
 fn a_zip_of_a_preset_and_its_profile_works_in_either_order() {
     let src = temp_dir("zip");
-    let profile = mb1();
+    let profile = mb1("zip");
     let preset = preset_naming_mb1(UUID);
     let orders: [Vec<(&str, &[u8])>; 2] = [
         vec![("Pack/Profiles/mb1.xmp", profile.as_bytes()), ("Pack/Presets/mb1 preset.xmp", preset.as_bytes())],
@@ -193,7 +196,7 @@ fn a_zip_of_a_preset_and_its_profile_works_in_either_order() {
 fn presets_resolve_again_when_a_look_profile_comes_and_goes() {
     let src = temp_dir("later");
     let preset = write(&src, "preset.xmp", &preset_naming_mb1(UUID));
-    let profile = write(&src, "mb1.xmp", &mb1());
+    let profile = write(&src, "mb1.xmp", &mb1("later"));
     let mut s = Session::with_demo();
     let r = s.execute("preset.import", &json!({"paths": [preset]})).unwrap();
     assert_eq!(r["imported"][0]["unmapped"], json!(["Profile “mb1 profile” (not imported yet)"]), "{r}");
@@ -211,7 +214,7 @@ fn presets_resolve_again_when_a_look_profile_comes_and_goes() {
 #[test]
 fn a_look_profiles_settings_apply_at_its_amount() {
     let src = temp_dir("amount");
-    let f = write(&src, "mb1.xmp", &mb1());
+    let f = write(&src, "mb1.xmp", &mb1("amount"));
     let mut s = Session::with_demo();
     s.execute("profile.import", &json!({"paths": [f]})).unwrap();
     let p = the_profile(&s);
@@ -243,7 +246,7 @@ fn a_look_profiles_settings_apply_at_its_amount() {
 fn look_profiles_survive_a_restart() {
     let src = temp_dir("restartsrc");
     let lib = temp_dir("restartlib");
-    let f = write(&src, "mb1.xmp", &mb1());
+    let f = write(&src, "mb1.xmp", &mb1("restart"));
     let mut s = Session::new().with_fs();
     s.open_library(&lib, true).unwrap();
     s.execute("profile.import", &json!({"paths": [f]})).unwrap();
@@ -253,7 +256,7 @@ fn look_profiles_survive_a_restart() {
     s.close_library().unwrap();
     drop(s);
     // a new process: nothing registered until the library opens
-    lightcraft_pipeline::profiles::unregister_look(&before.id);
+    lightcraft_pipeline::imported::remove(&before.id);
     let mut d = lightcraft_develop::DevelopSettings::default();
     d.profile.id = before.id.clone();
     assert_eq!(lightcraft_pipeline::profiles::effective(&d).light.contrast, 0.0);
@@ -274,4 +277,198 @@ fn old_saved_profiles_still_load() {
     let p: crate::cmd::lut_profiles::LutProfile = serde_json::from_value(old.clone()).unwrap();
     assert!(p.look.is_none());
     assert_eq!(serde_json::to_value(&p).unwrap(), old, "a .cube profile is saved as before");
+}
+
+/// A `.cube` LUT's text: every colour to `v` (grey), 2 points per axis.
+fn cube(v: f64) -> String {
+    let mut t = String::from("LUT_3D_SIZE 2\n");
+    for _ in 0..8 {
+        t += &format!("{v} {v} {v}\n");
+    }
+    t
+}
+
+/// The id the profile registries say profile `id` is: a `.cube` LUT, a look, or nothing.
+fn kind(id: &str) -> (bool, bool) {
+    (lightcraft_pipeline::lut::get(id).is_some(), lightcraft_pipeline::profiles::look(id).is_some())
+}
+
+/// Profile ids are only unique within a library: two libraries giving the same id to a `.cube`
+/// profile and to a profile read from XMP never leave the other library's registration behind
+/// when the session switches between them (cube → look → cube), and a library without the id
+/// leaves nothing under it.
+#[test]
+fn switching_libraries_registers_each_profile_whole() {
+    let src = temp_dir("switchsrc");
+    let (a, b, c) = (temp_dir("switch-a"), temp_dir("switch-b"), temp_dir("switch-c"));
+    let pack = src.join("Kind Pack");
+    std::fs::create_dir_all(&pack).unwrap();
+    let cube_file = write(&pack, "kind.cube", &cube(0.5));
+    let look_file = write(&src, "kind.xmp", &look_xmp("kind", Some("Kind Pack"), "C0C0", SETTINGS, false));
+    let id = "lut:kind-pack-kind";
+    let mut s = Session::new().with_fs();
+    s.open_library(&a, true).unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [pack.to_string_lossy()]})).unwrap();
+    assert_eq!(r["imported"][0]["id"], id, "{r}");
+    s.close_library().unwrap();
+    s.open_library(&b, true).unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [look_file]})).unwrap();
+    assert_eq!(r["imported"][0]["id"], id, "the same id in this library: {r}");
+    assert_eq!(kind(id), (false, true), "a look now, not the other library's cube");
+    s.close_library().unwrap();
+    s.open_library(&a, false).unwrap();
+    assert_eq!(kind(id), (true, false), "library A: the cube, without B's look");
+    s.close_library().unwrap();
+    s.open_library(&b, false).unwrap();
+    assert_eq!(kind(id), (false, true), "library B: the look, without A's cube");
+    s.close_library().unwrap();
+    s.open_library(&c, true).unwrap();
+    assert_eq!(kind(id), (false, false), "a library without it: nothing under its id");
+    assert_eq!(lightcraft_pipeline::imported::fingerprint(id), 0);
+    let _ = cube_file;
+    for d in [&src, &a, &b, &c] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// A profile imported again by its UUID with other settings renders afresh (its photos' cached
+/// views and thumbnails are keyed by its content); imported again unchanged, the keys stay.
+#[test]
+fn reimporting_a_look_profile_keys_cached_renders_by_its_content() {
+    let src = temp_dir("rekey");
+    let tag = "rekey";
+    let f = write(&src, "mb1.xmp", &mb1(tag));
+    let mut s = Session::with_demo();
+    s.execute("profile.import", &json!({"paths": [f]})).unwrap();
+    let p = the_profile(&s);
+    let photo = s.catalog.photos().next().unwrap().id;
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    s.execute("develop.profile", &json!({"id": p.id, "amount": 100})).unwrap();
+    let key = |s: &Session| {
+        let ph = s.catalog.photo(photo).unwrap().clone();
+        (s.view_key(&ph, true), s.media.camera_profile_salt(&p.id))
+    };
+    let first = key(&s);
+    assert_ne!(first.1, 0, "the profile's content is part of the key");
+    // the same file again: the same keys
+    s.execute("profile.import", &json!({"paths": [f]})).unwrap();
+    assert_eq!(key(&s), first, "unchanged: the cached renders stay valid");
+    // the same UUID with other settings: new keys
+    let other = look_xmp("mb1 profile", Some(&format!("Test B&amp;W Profiles {tag}")), UUID, r#"crs:Contrast2012="+60""#, true);
+    let g = write(&src, "mb1-v2.xmp", &other);
+    s.execute("profile.import", &json!({"paths": [g]})).unwrap();
+    assert_eq!(the_profile(&s).id, p.id);
+    let second = key(&s);
+    assert_ne!(second.0, first.0, "replaced: the view renders afresh");
+    assert_ne!(second.1, first.1);
+    // and back: the first keys again (the content decides, not when it was imported)
+    s.execute("profile.import", &json!({"paths": [f]})).unwrap();
+    assert_eq!(key(&s), first);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Imported again under its UUID with another name and group, the profile keeps its id and takes
+/// the new name, group and file (the library's copy is replaced); a dry run shows that without
+/// changing anything, and presets of the dry run resolve to the updated profile.
+#[test]
+fn reimporting_by_uuid_updates_name_group_and_copy() {
+    let src = temp_dir("rename");
+    let lib = temp_dir("renamelib");
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    let f = write(&src, "mb1.xmp", &mb1("rename"));
+    s.execute("profile.import", &json!({"paths": [f]})).unwrap();
+    let before = the_profile(&s);
+    let renamed = look_xmp("mb1 renamed", Some("Renamed Pack"), UUID, r#"crs:Contrast2012="+55""#, false);
+    let g = write(&src, "renamed.xmp", &renamed);
+    // dry run: reported as the new file has it, nothing changes
+    let preset = write(&src, "preset.xmp", &preset_naming_mb1(UUID));
+    let r = s.execute("preset.import", &json!({"paths": [g, preset], "dryRun": true})).unwrap();
+    let row = &r["lookProfiles"][0];
+    assert_eq!(
+        (row["id"].as_str(), row["name"].as_str(), row["group"].as_str()),
+        (Some(before.id.as_str()), Some("mb1 renamed"), Some("Renamed Pack")),
+        "{r}"
+    );
+    assert_eq!(row["existing"], true, "{r}");
+    assert!(row.get("note").is_none(), "the new file has no table: {r}");
+    assert_eq!(r["imported"][0]["profile"]["id"], before.id.as_str(), "{r}");
+    assert_eq!(r["imported"][0]["unmapped"], json!([]), "resolved against the updated profile (no table): {r}");
+    assert_eq!(the_profile(&s), before, "a dry run changes nothing");
+    assert!(std::fs::read_to_string(&before.file).unwrap().contains("mb1 profile"));
+    // for real
+    let r = s.execute("profile.import", &json!({"paths": [g]})).unwrap();
+    assert_eq!(r["imported"][0]["existing"], true, "{r}");
+    let after = the_profile(&s);
+    assert_eq!((after.id.as_str(), after.name.as_str(), after.group.as_str()), (before.id.as_str(), "mb1 renamed", "Renamed Pack"));
+    assert_eq!(after.look.as_ref().unwrap().settings["light"]["contrast"], json!(55.0));
+    assert_eq!(std::fs::read_to_string(&after.file).unwrap(), renamed, "the library's copy is the new file");
+    let mut d = lightcraft_develop::DevelopSettings::default();
+    d.profile.id = after.id.clone();
+    assert_eq!(lightcraft_pipeline::profiles::effective(&d).light.contrast, 55.0);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// What a profile's file sets that its look can't apply (an active Point Color here) is reported
+/// on its import row, not dropped without a word; its vignette's style is part of its look.
+#[test]
+fn a_look_reports_what_it_leaves_out_and_keeps_its_vignette_style() {
+    let src = temp_dir("leftout");
+    let settings = r#"crs:Contrast2012="+20" crs:PostCropVignetteAmount="-30" crs:PostCropVignetteStyle="3""#;
+    let points = r#"<crs:PointColors><rdf:Seq><rdf:li>0.5, 0.6, 0.7, 0.2, 0.3, 0.1, 0.0, 0.5, 0.1, 0.2, 0.3, 0.4, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0</rdf:li></rdf:Seq></crs:PointColors>"#;
+    let text = look_xmp("Points", Some("Leftout Pack"), "D0D0", settings, false).replace("<crs:Description>", &format!("{points}<crs:Description>"));
+    let f = write(&src, "points.xmp", &text);
+    let mut s = Session::with_demo();
+    let r = s.execute("profile.import", &json!({"paths": [f]})).unwrap();
+    let row = &r["imported"][0];
+    let unmapped: Vec<&str> = row["unmapped"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    assert!(unmapped.iter().any(|u| u.contains("Point")), "Point Color reported: {r}");
+    assert!(!unmapped.iter().any(|u| u.contains("Support") || u.contains("Table") || u.contains("Copyright")), "no profile fields: {r}");
+    let p = the_profile(&s);
+    let mut d = lightcraft_develop::DevelopSettings::default();
+    d.profile.id = p.id.clone();
+    let e = lightcraft_pipeline::profiles::effective(&d).into_owned();
+    assert_eq!(e.vignette.amount, -30.0);
+    assert_eq!(e.vignette.style, lightcraft_develop::VignetteStyle::PaintOverlay, "the look's vignette style");
+    // a look without anything left out reports nothing
+    let g = write(&src, "plain.xmp", &look_xmp("Plain", Some("Leftout Pack"), "D1D1", SETTINGS, false));
+    let r = s.execute("profile.import", &json!({"paths": [g]})).unwrap();
+    assert!(r["imported"][0].get("unmapped").is_none(), "{r}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// XMP files that can't be read in a folder or a zip are reported (a preset XMP among them is
+/// passed over); a zip holding a profile and a damaged preset gives the profile and reports the
+/// preset.
+#[test]
+fn unreadable_xmp_files_in_folders_and_zips_are_reported() {
+    let src = temp_dir("unreadable");
+    let pack = src.join("Bad Pack");
+    std::fs::create_dir_all(&pack).unwrap();
+    write(&pack, "good.xmp", &look_xmp("Good", Some("Bad Pack"), "E0E0", SETTINGS, false));
+    write(&pack, "broken.xmp", "<x:xmpmeta><rdf:RDF");
+    write(&pack, "preset.xmp", &preset_naming_mb1(UUID));
+    let mut s = Session::with_demo();
+    let r = s.execute("profile.import", &json!({"paths": [pack.to_string_lossy()]})).unwrap();
+    assert_eq!(r["imported"].as_array().map(Vec::len), Some(1), "{r}");
+    let failed = r["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{r}");
+    assert_eq!(failed[0][0], "broken", "{r}");
+    // a zip: the same, and through Import Presets with a damaged .lcpreset
+    let look = look_xmp("Zipped", Some("Bad Zip"), "E1E1", SETTINGS, false);
+    let zip = src.join("bad.zip");
+    let entries: [(&str, &[u8]); 3] =
+        [("Bad/zipped.xmp", look.as_bytes()), ("Bad/broken.xmp", b"<x:xmpmeta><rdf:RDF"), ("Bad/damaged.lcpreset", b"{ not json")];
+    std::fs::write(&zip, crate::preset_import::tests::zip(&entries, true)).unwrap();
+    let zip = zip.to_string_lossy().to_string();
+    let mut s = Session::with_demo();
+    let r = s.execute("profile.import", &json!({"paths": [zip]})).unwrap();
+    assert!(r["failed"].as_array().unwrap().iter().any(|f| f[0] == "broken"), "{r}");
+    let mut s = Session::with_demo();
+    let r = s.execute("preset.import", &json!({"paths": [zip]})).unwrap();
+    assert_eq!(r["lookProfiles"][0]["name"], "Zipped", "the profile is imported: {r}");
+    let failed = r["failed"].to_string();
+    assert!(failed.contains("damaged.lcpreset"), "the damaged preset is reported: {r}");
+    let _ = std::fs::remove_dir_all(&src);
 }

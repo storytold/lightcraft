@@ -33,6 +33,8 @@ pub struct LookFile {
     pub info: LookInfo,
     /// The file's text: the library's copy.
     pub text: String,
+    /// What of the file's settings the profile can't apply (names for the import's report).
+    pub unmapped: Vec<String>,
 }
 
 fn first<'a>(props: &'a Props, key: &str) -> Option<&'a str> {
@@ -49,17 +51,25 @@ pub fn is_look(props: &Props) -> bool {
 pub fn from_props(props: &Props, values: &crate::crs_masks::Values, stem: &str, group: Option<String>, text: &str) -> LookFile {
     let name = first(props, "crs:Name").unwrap_or(stem).to_string();
     let group = first(props, "crs:Group").or_else(|| first(props, "crs:Cluster")).map(str::to_string).or(group).unwrap_or_else(|| "Imported".into());
-    let (mut settings, _unmapped) = crate::crs::to_partial_report(props, Some(values), crate::crs::Target::Any, crate::crs_masks::DEFAULT_ASPECT);
+    let (mut settings, mut unmapped) = crate::crs::to_partial_report(props, Some(values), crate::crs::Target::Any, crate::crs_masks::DEFAULT_ASPECT);
     if let Some(o) = settings.as_object_mut() {
         // a profile's look is tone and colour: not a profile of its own, framing or white balance
-        for k in ["profile", "crop", "geometry", "wb"] {
+        // (nor a process version: the photo's own process renders it)
+        for k in ["profile", "crop", "geometry", "wb", "process"] {
             o.remove(k);
         }
     }
     // settings that don't make develop settings are dropped rather than kept to fail later
-    if lightcraft_develop::DevelopSettings::default().merged(&settings).is_err() {
-        settings = json!({});
+    match lightcraft_develop::DevelopSettings::default().merged(&settings) {
+        Ok(d) => unmapped.extend(left_out(&d)),
+        Err(_) => {
+            settings = json!({});
+            unmapped.push("Settings".into());
+        }
     }
+    unmapped.retain(|u| !LOOK_FIELDS.contains(&u.as_str()) && !u.starts_with("Table_"));
+    unmapped.sort();
+    unmapped.dedup();
     let color_table = match first(props, "crs:RGBTable") {
         None => ColorTable::None,
         Some(id) if first(props, &format!("crs:Table_{id}")).is_some() => ColorTable::NotSupported,
@@ -67,7 +77,62 @@ pub fn from_props(props: &Props, values: &crate::crs_masks::Values, stem: &str, 
     };
     let supports_amount = first(props, "crs:SupportsAmount").is_none_or(|v| !v.eq_ignore_ascii_case("false"));
     let uuid = first(props, "crs:UUID").map(str::to_ascii_lowercase).unwrap_or_default();
-    LookFile { name, group, info: LookInfo { uuid, supports_amount, settings, color_table }, text: text.to_string() }
+    LookFile { name, group, info: LookInfo { uuid, supports_amount, settings, color_table }, text: text.to_string(), unmapped }
+}
+
+/// The fields of a profile file that describe the profile rather than its look (never reported as
+/// not carried over).
+const LOOK_FIELDS: &[&str] = &[
+    "PresetType",
+    "Cluster",
+    "Group",
+    "UUID",
+    "SupportsAmount",
+    "SupportsColor",
+    "SupportsMonochrome",
+    "SupportsHighDynamicRange",
+    "SupportsNormalDynamicRange",
+    "SupportsSceneReferred",
+    "SupportsOutputReferred",
+    "CameraModelRestriction",
+    "Copyright",
+    "ContactInfo",
+    "Version",
+    "ProcessVersion",
+    "RGBTable",
+    "HasSettings",
+    "Name",
+    "ShortName",
+    "SortName",
+    "Description",
+    "Amount",
+];
+
+/// What of `d` (a profile's settings over the defaults) its look leaves out: the settings sections
+/// that differ once the look is applied to the defaults (Point Color, masks, lens corrections…),
+/// named for the import's report.
+fn left_out(d: &lightcraft_develop::DevelopSettings) -> Vec<String> {
+    let look = lightcraft_pipeline::profiles::Look::new(d, true);
+    let (Ok(Value::Object(want)), Ok(Value::Object(got))) = (serde_json::to_value(d), serde_json::to_value(look.at_full())) else {
+        return Vec::new();
+    };
+    want.iter().filter(|(k, v)| got.get(k.as_str()) != Some(v)).map(|(k, _)| label(k)).collect()
+}
+
+/// A settings key (`pointColors`) as words (`Point colors`).
+fn label(key: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in key.chars().enumerate() {
+        if i == 0 {
+            out.extend(c.to_uppercase());
+        } else if c.is_uppercase() {
+            out.push(' ');
+            out.extend(c.to_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The profile in XMP file `name` (`bytes`); `Ok(None)` when it is an XMP file of another kind (a
@@ -99,11 +164,13 @@ pub fn files(paths: &[String]) -> (Vec<LookFile>, Vec<Value>) {
         let path = Path::new(p);
         if path.is_dir() {
             for f in crate::walk::files_in(path, None, crate::walk::Limits::default(), is_xmp).files {
-                // an XMP file in a folder may be a preset, or a sidecar: one that can't be read is
-                // passed over like the presets (`preset.import` reports those)
+                // an XMP file in a folder may be a preset, or a sidecar (passed over); one that
+                // can't be read or isn't XMP is reported
                 let read = lightcraft_catalog::safe_file::read_regular(&f, MAX_XMP_BYTES).map_err(|e| e.to_string());
-                if let Ok(Some(l)) = read.and_then(|b| read_xmp(&f.to_string_lossy(), &b, dir_group(&f))) {
-                    out.push(l);
+                match read.and_then(|b| read_xmp(&f.to_string_lossy(), &b, dir_group(&f))) {
+                    Ok(Some(l)) => out.push(l),
+                    Ok(None) => {}
+                    Err(e) => failed.push(json!([stem(&f), e])),
                 }
             }
         } else if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("zip")) {
@@ -116,8 +183,10 @@ pub fn files(paths: &[String]) -> (Vec<LookFile>, Vec<Value>) {
                 }
                 let group = ip.parent().and_then(|d| crate::preset_import::group_from_dir(&d.to_string_lossy()));
                 let group = group.or_else(|| crate::preset_import::group_from_dir(&stem(path)));
-                if let Ok(Some(l)) = read_xmp(&inner, &data, group) {
-                    out.push(l);
+                match read_xmp(&inner, &data, group) {
+                    Ok(Some(l)) => out.push(l),
+                    Ok(None) => {}
+                    Err(e) => failed.push(json!([stem(ip), e])),
                 }
             }
         } else if is_xmp(path) {
@@ -134,14 +203,24 @@ pub fn files(paths: &[String]) -> (Vec<LookFile>, Vec<Value>) {
 
 /// What [`add`] did.
 pub struct Added {
-    /// One row per profile: `{id, name, group, existing?, colorTable?, note?}`.
+    /// One row per profile: `{id, name, group, existing?, colorTable?, note?, unmapped?}`.
     pub rows: Vec<Value>,
-    /// The profiles a dry run would add (nothing is kept): what its presets resolve against.
+    /// The profiles a dry run would add or update (nothing is kept): what its presets resolve
+    /// against, in place of the session's profiles with the same id.
     pub provisional: Vec<LutProfile>,
 }
 
-/// The row an import reports for `p`.
-fn row(p: &LutProfile, existing: bool) -> Value {
+impl Added {
+    /// `luts` (the session's imported profiles) as they would be after a dry run.
+    pub fn over(&self, luts: &[LutProfile]) -> Vec<LutProfile> {
+        let mut out: Vec<LutProfile> = luts.iter().map(|p| self.provisional.iter().find(|q| q.id == p.id).unwrap_or(p).clone()).collect();
+        out.extend(self.provisional.iter().filter(|q| !luts.iter().any(|p| p.id == q.id)).cloned());
+        out
+    }
+}
+
+/// The row an import reports for `p` (`unmapped`: what of its file's settings it leaves out).
+fn row(p: &LutProfile, existing: bool, unmapped: &[String]) -> Value {
     let mut r = json!({"id": p.id, "name": p.name, "group": p.group});
     if existing {
         r["existing"] = json!(true);
@@ -150,11 +229,28 @@ fn row(p: &LutProfile, existing: bool) -> Value {
         r["colorTable"] = json!(t);
         r["note"] = json!(t.note());
     }
+    if !unmapped.is_empty() {
+        r["unmapped"] = json!(unmapped);
+    }
     r
 }
 
+/// Write `text` as the library's copy of profile `id` in `dir` (the file it had, when it had one
+/// there): the copy's path.
+fn write_copy(dir: &Path, id: &str, old: &str, text: &str) -> crate::Result<String> {
+    let f = if !old.is_empty() && Path::new(old).starts_with(dir) {
+        std::path::PathBuf::from(old)
+    } else {
+        dir.join(format!("{}.xmp", id.trim_start_matches("lut:")))
+    };
+    lightcraft_catalog::safe_file::write_atomic(&f, text.as_bytes())
+        .map_err(|e| crate::cmd::bad("profile.import", format!("{}: {e}", f.display())))?;
+    Ok(f.to_string_lossy().to_string())
+}
+
 /// Add `looks` to the imported profiles (`dry`: report only). A profile imported before (the same
-/// UUID, or the same name and group when it has none) is updated in place and reported as
+/// UUID, or the same name and group when it has none) keeps its id and is replaced: its name,
+/// group, settings and the library's copy of its file are the new file's. It is reported as
 /// `existing`, so a pack read by both import commands is imported once.
 pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Added> {
     const C: &str = "profile.import";
@@ -166,6 +262,7 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
     if let Some(d) = dir.as_ref().filter(|_| !dry) {
         std::fs::create_dir_all(d).map_err(|e| crate::cmd::bad(C, format!("{}: {e}", d.display())))?;
     }
+    let owner = s.profile_owner;
     let mut taken: std::collections::HashSet<String> = s.lut_profiles.iter().map(|x| x.id.clone()).collect();
     for l in looks {
         let same = |p: &LutProfile| {
@@ -174,18 +271,29 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
             })
         };
         // twice in one dry run (a folder and its zip)
-        if out.provisional.iter().any(same) {
+        if dry && out.provisional.iter().any(|p| same(p) && out.rows.iter().any(|r| r["id"] == p.id.as_str())) {
             continue;
         }
         if let Some(i) = s.lut_profiles.iter().position(same) {
-            if !dry && let Some(p) = s.lut_profiles.get_mut(i) {
-                p.look = Some(l.info);
-                p.register_look();
+            let Some(old) = s.lut_profiles.get(i) else { continue };
+            let mut p = old.clone();
+            p.name = l.name;
+            p.group = l.group;
+            p.look = Some(l.info);
+            if let Some(d) = dir.as_ref().filter(|_| !dry) {
+                p.file = write_copy(d, &p.id, &old.file, &l.text)?;
             }
-            if let Some(p) = s.lut_profiles.get(i)
-                && !out.rows.iter().any(|r| r["id"] == p.id.as_str())
-            {
-                out.rows.push(row(p, true));
+            if !out.rows.iter().any(|r| r["id"] == p.id.as_str()) {
+                out.rows.push(row(&p, true, &l.unmapped));
+            }
+            if dry {
+                out.provisional.retain(|q| q.id != p.id);
+                out.provisional.push(p);
+            } else {
+                p.publish(owner, None);
+                if let Some(slot) = s.lut_profiles.get_mut(i) {
+                    *slot = p;
+                }
             }
             continue;
         }
@@ -198,20 +306,15 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
         }
         taken.insert(id.clone());
         let file = match &dir {
-            Some(d) if !dry => {
-                let f = d.join(format!("{}.xmp", id.trim_start_matches("lut:")));
-                lightcraft_catalog::safe_file::write_atomic(&f, l.text.as_bytes())
-                    .map_err(|e| crate::cmd::bad(C, format!("{}: {e}", f.display())))?;
-                f.to_string_lossy().to_string()
-            }
+            Some(d) if !dry => write_copy(d, &id, "", &l.text)?,
             _ => String::new(),
         };
         let p = LutProfile { id, name: l.name, group: l.group, file, look: Some(l.info) };
-        out.rows.push(row(&p, false));
+        out.rows.push(row(&p, false, &l.unmapped));
         if dry {
             out.provisional.push(p);
         } else {
-            p.register_look();
+            p.publish(owner, None);
             s.lut_profiles.push(p);
         }
     }
