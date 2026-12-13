@@ -105,7 +105,8 @@ use tone::{HighlightCheck, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// one level (`tone::MAX_POOLED_STOPS`).
 /// 32: a look fitted to the camera JPEG is fitted and rendered at unit gain, without the file's baseline exposure on
 /// it (a Fujifilm RAF's `RawExposureBias`, +0.72 EV on an X-T50), so the fit keeps the brightest unclipped pixels.
-pub const LOOK_VERSION: u32 = 32;
+/// 33: a per-photo colour fit that tints white can retry with a neutral reference.
+pub const LOOK_VERSION: u32 = 33;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {
