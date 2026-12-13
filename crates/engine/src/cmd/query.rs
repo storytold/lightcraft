@@ -377,14 +377,14 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(read "presets.list", "List Presets", [], None, "{}", always, |s, _| {
             Ok(Value::Array(s.presets.iter().map(|p| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": p.favorite, "builtin": p.builtin})).collect()))
         }),
-        cmd!(read "profiles.list", "List Profiles", [], None, "{} — every profile (built-in, then imported LUTs and XMP profiles marked `imported`; colorTable: notSupported | missing when an XMP profile's colour table can't be used) with its group and favourite flag", always, |s, _| {
+        cmd!(read "profiles.list", "List Profiles", [], None, "{} — every profile (built-in, then imported LUTs and XMP profiles marked `imported`; colorTable: supported | notSupported | missing for an XMP profile with a colour table) with its group and favourite flag", always, |s, _| {
             let favorite = |id: &str| s.profile_favorites.iter().any(|f| f == id);
             let builtin = crate::presets::PROFILES.iter().map(|p| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": favorite(p.id)}));
             // imported LUT profiles too (#618), marked as in `profiles.menu`
-            // (a profile read from XMP whose colour table can't be used says so: `colorTable`)
+            // (a profile read from XMP with a colour table says whether it is used: `colorTable`)
             let imported = s.lut_profiles.iter().map(|p| {
                 let mut v = json!({"id": p.id, "name": p.name, "group": p.group, "favorite": favorite(&p.id), "imported": true});
-                if let Some(t) = p.missing_table() {
+                if let Some(t) = p.table_state() {
                     v["colorTable"] = json!(t);
                 }
                 v

@@ -1,0 +1,174 @@
+//! A profile's colour table in renders ([`crate::color_table`]): it applies where a `.cube` LUT
+//! does, in its own space, at the Amount (blended in that space and clamped to its range).
+
+use std::sync::Arc;
+
+use lightcraft_color::{Mat3, PROPHOTO, REC2020, SRGB};
+use lightcraft_develop::DevelopSettings;
+use lightcraft_raster::Rgb32f;
+
+use crate::color_table::decode::encode::table;
+use crate::color_table::{self, TableTransfer};
+use crate::{DeepSamples, OutputDepth, OutputSpace, RenderRequest, SourceInfo};
+
+/// Tail fields: sRGB primaries and curve, clip, Amount 0–200 %.
+const SRGB_TAIL: (u32, u32, u32, f64, f64) = (0, 1, 0, 0.0, 2.0);
+/// ProPhoto primaries, gamma 1.8, clip, Amount 0–200 %.
+const PROPHOTO_TAIL: (u32, u32, u32, f64, f64) = (2, 2, 0, 0.0, 2.0);
+
+fn swap_rg(c: [f64; 3]) -> [f64; 3] {
+    [c[1], c[0], c[2]]
+}
+
+/// A flat 16 × 8 photo.
+fn source() -> Arc<Rgb32f> {
+    Arc::new(Rgb32f::from_fn(16, 8, |_, _| [0.16, 0.11, 0.07]))
+}
+
+/// The linear sRGB colour of the photo rendered with `id` as its profile at `amount`.
+fn render(id: &str, amount: f64) -> [f64; 3] {
+    render_in(id, amount, OutputSpace::Srgb)
+}
+
+fn render_in(id: &str, amount: f64, space: OutputSpace) -> [f64; 3] {
+    let mut s = DevelopSettings::default();
+    s.profile.id = id.into();
+    s.profile.amount = amount;
+    let mut req = RenderRequest::fit(16, 8);
+    req.depth = OutputDepth::F32Linear;
+    req.space = space;
+    let r = crate::render(&source(), &SourceInfo::default(), &s, &req);
+    let Some(DeepSamples::F32(v)) = r.deep.map(|d| d.samples) else { panic!("no float render") };
+    // the middle pixel
+    let i = (4 * 16 + 8) * 3;
+    [v[i], v[i + 1], v[i + 2]].map(f64::from)
+}
+
+fn enc(c: [f64; 3]) -> [f64; 3] {
+    c.map(|v| TableTransfer::Srgb.encode(v))
+}
+fn dec(c: [f64; 3]) -> [f64; 3] {
+    c.map(|v| TableTransfer::Srgb.decode(v))
+}
+
+fn close(a: [f64; 3], b: [f64; 3], tol: f64) -> bool {
+    a.iter().zip(b).all(|(x, y)| (x - y).abs() <= tol)
+}
+
+fn with_table<T>(id: &str, text: &str, f: impl FnOnce() -> T) -> T {
+    color_table::register(id, color_table::decode(text).unwrap());
+    let out = f();
+    color_table::unregister(id);
+    out
+}
+
+#[test]
+fn a_table_that_swaps_red_and_green_applies_at_the_amount_in_its_space() {
+    let id = "lut:test-table-swap";
+    let plain = render(id, 100.0);
+    assert!(plain[0] > plain[1] + 0.05, "a colour whose swap shows: {plain:?}");
+    with_table(id, &table(17, swap_rg, SRGB_TAIL), || {
+        let e = enc(plain);
+        let full = render(id, 100.0);
+        assert!(close(full, dec(swap_rg(e)), 2e-3), "100 %: {full:?} vs {plain:?}");
+        // halfway between input and output in the table's encoding, not in linear light
+        let half = render(id, 50.0);
+        let want = dec(std::array::from_fn(|i| e[i] + (swap_rg(e)[i] - e[i]) * 0.5));
+        assert!(close(half, want, 2e-3), "50 %: {half:?} vs {want:?}");
+        assert!(!close(half, std::array::from_fn(|i| (plain[i] + full[i]) / 2.0), 2e-3), "not a linear-light blend: {half:?}");
+        assert!(close(render(id, 0.0), plain, 1e-6), "0 %");
+        // a .cube LUT registered under the same id wins (nothing else changes for `.cube` profiles)
+        crate::lut::register(id, crate::lut::Lut3d::parse_cube("LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n").unwrap());
+        let cube = render(id, 100.0);
+        crate::lut::unregister(id);
+        assert!(close(cube, plain, 2e-3), "{cube:?}");
+    });
+}
+
+#[test]
+fn a_black_and_white_table_makes_red_green_and_blue_equal() {
+    let id = "lut:test-table-bw";
+    let bw = |c: [f64; 3]| [(c[0] + c[1] + c[2]) / 3.0; 3];
+    with_table(id, &table(17, bw, SRGB_TAIL), || {
+        let out = render(id, 100.0);
+        assert!((out[0] - out[1]).abs() < 1e-3 && (out[1] - out[2]).abs() < 1e-3, "{out:?}");
+        assert!(out[0] > 0.01, "{out:?}");
+    });
+}
+
+/// Linear sRGB → the table's encoding (ProPhoto, D50 by Bradford, gamma 1.8) → the table at `k` →
+/// back: what the render should give, worked out with the colour library's matrices.
+fn through_prophoto(plain: [f64; 3], f: impl Fn([f64; 3]) -> [f64; 3], k: f64) -> [f64; 3] {
+    let to: Mat3 = REC2020.to_space(&PROPHOTO).mul(&SRGB.to_space(&REC2020));
+    let back: Mat3 = to.inverse().unwrap();
+    let e = to.apply(plain).map(|v| TableTransfer::Gamma18.encode(v));
+    let o = f(e);
+    let m: [f64; 3] = std::array::from_fn(|i| (e[i] + (o[i] - e[i]) * k).clamp(0.0, 1.0));
+    back.apply(m.map(|v| TableTransfer::Gamma18.decode(v)))
+}
+
+#[test]
+fn the_tables_space_decides_what_the_same_numbers_do() {
+    let (a, b) = ("lut:test-table-srgb", "lut:test-table-prophoto");
+    let plain = render(a, 100.0);
+    color_table::register(a, color_table::decode(&table(17, swap_rg, SRGB_TAIL)).unwrap());
+    color_table::register(b, color_table::decode(&table(17, swap_rg, PROPHOTO_TAIL)).unwrap());
+    let (in_srgb, in_prophoto, half) = (render(a, 100.0), render(b, 100.0), render(b, 50.0));
+    color_table::unregister(a);
+    color_table::unregister(b);
+    assert!(close(in_srgb, dec(swap_rg(enc(plain))), 2e-3), "{in_srgb:?}");
+    let want = through_prophoto(plain, swap_rg, 1.0);
+    assert!(want.iter().all(|v| (0.0..=1.0).contains(v)), "a colour sRGB holds after the swap: {want:?}");
+    assert!(close(in_prophoto, want, 3e-3), "{in_prophoto:?} vs {want:?}");
+    assert!(close(half, through_prophoto(plain, swap_rg, 0.5), 3e-3), "{half:?}");
+    assert!(!close(in_srgb, in_prophoto, 0.01), "{in_srgb:?} {in_prophoto:?}");
+}
+
+#[test]
+fn the_amount_is_held_to_the_tables_range_and_an_export_space_is_honoured() {
+    let id = "lut:test-table-range";
+    let plain = render(id, 100.0);
+    // locked at 100 %: every Amount renders the full table
+    with_table(id, &table(9, swap_rg, (0, 1, 0, 1.0, 1.0)), || {
+        let full = render(id, 100.0);
+        assert!(close(full, dec(swap_rg(enc(plain))), 2e-3), "{full:?}");
+        assert!(close(render(id, 0.0), full, 1e-6));
+        assert!(close(render(id, 200.0), full, 1e-6));
+    });
+    // a wide export space: the same table, the same colour (within the encodings' precision)
+    let plain_p3 = render_in(id, 100.0, OutputSpace::DisplayP3);
+    let srgb_to_p3 = SRGB.to_space(&lightcraft_color::DISPLAY_P3);
+    assert!(close(plain_p3, srgb_to_p3.apply(plain), 2e-3), "{plain_p3:?}");
+    with_table(id, &table(17, swap_rg, SRGB_TAIL), || {
+        let p3 = render_in(id, 100.0, OutputSpace::DisplayP3);
+        let want = srgb_to_p3.apply(dec(swap_rg(enc(plain))));
+        assert!(close(p3, want, 3e-3), "{p3:?} vs {want:?}");
+    });
+}
+
+#[test]
+fn extend_carries_colours_outside_the_table_space_over() {
+    use color_table::Gamut;
+    let t = color_table::decode(&table(9, |c| c, (0, 1, 1, 0.0, 2.0))).unwrap();
+    assert_eq!(t.gamut, Gamut::Extend);
+    // an identity table leaves a colour outside 0–1 as it is
+    let out = t.apply_encoded([-0.2, 0.5, 1.3], 1.0);
+    assert!(close(out, [-0.2, 0.5, 1.3], 1e-4), "{out:?}");
+    let clip = color_table::decode(&table(9, |c| c, (0, 1, 0, 0.0, 2.0))).unwrap();
+    let out = clip.apply_encoded([-0.2, 0.5, 1.3], 1.0);
+    assert!(close(out, [0.0, 0.5, 1.0], 1e-4), "{out:?}");
+    // a swap with extend: the table moves the clamped colour, the overshoot stays on its channel
+    let swap = color_table::decode(&table(9, swap_rg, (0, 1, 1, 0.0, 2.0))).unwrap();
+    let out = swap.apply_encoded([1.2, 0.25, 0.5], 1.0);
+    assert!(close(out, [0.25 + 0.2, 1.0, 0.5], 1e-4), "{out:?}");
+    let half = swap.apply_encoded([1.2, 0.25, 0.5], 0.5);
+    assert!(close(half, [1.2 + (0.45 - 1.2) * 0.5, 0.625, 0.5], 1e-4), "{half:?}");
+}
+
+#[test]
+fn amount_fraction_is_within_the_slider_and_the_tables_range() {
+    let mut t = color_table::decode(&table(2, |c| c, (0, 1, 0, 0.5, 1.5))).unwrap();
+    assert_eq!([0.0, 40.0, 100.0, 180.0, 200.0, f64::NAN].map(|a| t.amount_fraction(a)), [0.5, 0.5, 1.0, 1.5, 1.5, 1.0]);
+    t.amount = [0.0, 9.0];
+    assert_eq!(t.amount_fraction(500.0), 2.0, "never past the slider's 200 %");
+}

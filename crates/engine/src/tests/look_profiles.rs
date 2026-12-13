@@ -1,7 +1,8 @@
 //! Profiles written as XMP files (`crs:PresetType="Look"`, issue #1001): both import commands make
 //! them profiles (never presets), presets that name them resolve to them, their own settings apply
-//! at the profile's amount, and the library keeps them. Their colour table isn't read yet: the
-//! profile is kept, marked as missing it, and the import says so.
+//! at the profile's amount, their colour table applies (in its own space, at the Amount), and the
+//! library keeps them. A colour table that can't be used leaves the profile with its settings,
+//! marked with the reason, and the import says so.
 
 use std::path::{Path, PathBuf};
 
@@ -18,16 +19,21 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 const TABLE_ID: &str = "0F1E2D3C4B5A69788796A5B4C3D2E1F0";
 
-/// A profile file shaped like the third-party ones (synthetic: settings and a stand-in for the
-/// encoded colour table, which is long printable text).
-pub(crate) fn look_xmp(name: &str, group: Option<&str>, uuid: &str, settings: &str, table: bool) -> String {
-    let table = if table {
-        let blob: String =
-            (0..6000u32).map(|i| char::from(b'#' + (i.wrapping_mul(7919) % 89) as u8)).filter(|c| !matches!(c, '<' | '>' | '&')).collect();
-        format!(r#"crs:RGBTable="{TABLE_ID}" crs:Table_{TABLE_ID}="{blob}""#)
-    } else {
-        String::new()
-    };
+/// A colour table of our own (17 points per axis, sRGB, Amount 0–200 %) that turns colour into
+/// grey: equal weights of red, green and blue.
+pub(crate) fn bw_table() -> String {
+    lightcraft_pipeline::color_table::decode::encode::table(17, |c| [(c[0] + c[1] + c[2]) / 3.0; 3], (0, 1, 0, 0.0, 2.0))
+}
+
+/// Printable text that isn't a colour table (characters outside its alphabet).
+fn garbage_table() -> String {
+    (0..6000u32).map(|i| char::from(b'#' + (i.wrapping_mul(7919) % 89) as u8)).filter(|c| !matches!(c, '<' | '>' | '&')).collect()
+}
+
+/// A profile file shaped like the third-party ones (synthetic: settings and, with `table`, a
+/// colour table's text).
+pub(crate) fn look_xmp(name: &str, group: Option<&str>, uuid: &str, settings: &str, table: Option<&str>) -> String {
+    let table = table.map(|t| format!(r#"crs:RGBTable="{TABLE_ID}" crs:Table_{TABLE_ID}="{t}""#)).unwrap_or_default();
     let group = group.map(|g| format!(r#"<crs:Group><rdf:Alt><rdf:li xml:lang="x-default">{g}</rdf:li></rdf:Alt></crs:Group>"#)).unwrap_or_default();
     format!(
         r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
@@ -51,7 +57,13 @@ const SETTINGS: &str = r#"crs:Highlights2012="-6" crs:Contrast2012="+30" crs:Sat
 
 /// The profile of the issue: a pack's profile with settings and a colour table.
 fn mb1() -> String {
-    look_xmp("mb1 profile", Some("Test B&amp;W Profiles"), UUID, SETTINGS, true)
+    look_xmp("mb1 profile", Some("Test B&amp;W Profiles"), UUID, SETTINGS, Some(&bw_table()))
+}
+
+/// The same profile with a colour table that can't be read (in a group of its own: the pipeline's
+/// registries are shared by tests running at once, and ids come from group and name).
+fn mb1_damaged() -> String {
+    mb1_with(&garbage_table())
 }
 
 /// A preset naming that profile (`crs:Look`), at 80 %.
@@ -84,8 +96,12 @@ fn user_presets(s: &Session) -> Vec<String> {
     s.presets.iter().filter(|p| !p.builtin).map(|p| p.name.clone()).collect()
 }
 
-/// The note an import gives a profile whose colour table can't be used yet.
-const NOTE: &str = "its colour table isn't supported yet";
+/// The start of the note an import gives a profile whose colour table can't be used.
+const NOTE: &str = "its colour table can't be used: ";
+
+fn note(v: &Value) -> &str {
+    v["note"].as_str().unwrap_or_default()
+}
 
 #[test]
 fn profile_import_reads_a_look_xmp_as_a_profile() {
@@ -96,24 +112,25 @@ fn profile_import_reads_a_look_xmp_as_a_profile() {
     assert_eq!(r["failed"], json!([]), "{r}");
     let row = &r["imported"][0];
     assert_eq!((row["name"].as_str(), row["group"].as_str()), (Some("mb1 profile"), Some("Test B&W Profiles")), "{r}");
-    assert_eq!(row["note"], NOTE, "{r}");
+    assert_eq!(row["colorTable"], "supported", "{r}");
+    assert!(row.get("note").is_none(), "nothing to say: {r}");
     assert!(!r.to_string().contains("Table_"), "no field names in the report: {r}");
     let p = the_profile(&s);
     let look = p.look.as_ref().unwrap();
     assert_eq!(look.uuid, UUID.to_ascii_lowercase());
     assert!(look.supports_amount);
-    assert_eq!(look.color_table, crate::cmd::lut_profiles::ColorTable::NotSupported);
+    assert_eq!(look.color_table, crate::cmd::lut_profiles::ColorTable::Supported);
+    assert!(lightcraft_pipeline::color_table::get(&p.id).is_some(), "its table is registered");
     assert_eq!(look.settings["light"]["contrast"], json!(30.0), "{}", look.settings);
     assert_eq!(look.settings["light"]["highlights"], json!(-6.0));
     assert!(user_presets(&s).is_empty(), "not a preset: {:?}", user_presets(&s));
-    // it can be chosen although it has no colour table we can use
     let photo = s.catalog.photos().next().unwrap().id;
     s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
     s.execute("develop.profile", &json!({"id": p.id, "amount": 100})).unwrap();
-    // listed, marked as missing its colour table
+    // listed with its colour table
     let list = s.execute("profiles.list", &json!({})).unwrap();
     let listed = list.as_array().unwrap().iter().find(|x| x["id"] == p.id.as_str()).cloned().unwrap();
-    assert_eq!(listed["colorTable"], "notSupported", "{listed}");
+    assert_eq!(listed["colorTable"], "supported", "{listed}");
     // the same file again: nothing added
     let r = s.execute("profile.import", &json!({"paths": [f]})).unwrap();
     assert_eq!(r["imported"][0]["existing"], true, "{r}");
@@ -134,7 +151,7 @@ fn preset_import_routes_a_look_xmp_to_the_profiles() {
     assert_eq!(r["imported"], json!([]), "no preset: {r}");
     assert_eq!(r["failed"], json!([]), "{r}");
     assert_eq!(r["lookProfiles"][0]["name"], "mb1 profile", "{r}");
-    assert_eq!(r["lookProfiles"][0]["note"], NOTE, "{r}");
+    assert_eq!(r["lookProfiles"][0]["colorTable"], "supported", "{r}");
     assert!(!r.to_string().contains("RGBTable"), "{r}");
     assert!(user_presets(&s).is_empty());
     the_profile(&s);
@@ -173,7 +190,7 @@ fn a_zip_of_a_preset_and_its_profile_works_in_either_order() {
             assert_eq!(user_presets(&s), ["mb1 preset"], "order {i}, both {both}: {r}");
             let row = &r["imported"][0];
             assert_eq!(row["profile"]["id"], p.id.as_str(), "order {i}, both {both}: {r}");
-            assert_eq!(row["unmapped"], json!(["Profile “mb1 profile” (its colour table isn't supported yet)"]), "{r}");
+            assert_eq!(row["unmapped"], json!([]), "its colour table is used: nothing to report: {r}");
             assert_eq!(r["lookProfiles"][0]["existing"].as_bool().unwrap_or(false), both, "{r}");
             // applying the preset puts the profile on the photo at the preset's amount
             let photo = s.catalog.photos().next().unwrap().id;
@@ -237,8 +254,9 @@ fn a_look_profiles_settings_apply_at_its_amount() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
-/// The library keeps a profile read from XMP, with its settings and its missing colour table,
-/// across a restart.
+/// The library keeps a profile read from XMP, with its settings and its colour table, across a
+/// restart; a list saved before colour tables were read (every table "not supported") reads the
+/// table again from the library's copy.
 #[test]
 fn look_profiles_survive_a_restart() {
     let src = temp_dir("restartsrc");
@@ -258,10 +276,34 @@ fn look_profiles_survive_a_restart() {
     d.profile.id = before.id.clone();
     assert_eq!(lightcraft_pipeline::profiles::effective(&d).light.contrast, 0.0);
 
+    lightcraft_pipeline::color_table::unregister(&before.id);
     let mut s = Session::new().with_fs();
     s.open_library(&lib, false).unwrap();
     assert_eq!(the_profile(&s), before);
     assert_eq!(lightcraft_pipeline::profiles::effective(&d).light.contrast, 30.0, "its settings apply again");
+    assert!(lightcraft_pipeline::color_table::get(&before.id).is_some(), "its colour table applies again");
+
+    // the list as the first version with profile XMP files saved it
+    let look = s.lut_profiles.iter_mut().find_map(|p| p.look.as_mut()).unwrap();
+    look.color_table = crate::cmd::lut_profiles::ColorTable::NotSupported;
+    s.persist().unwrap();
+    s.close_library().unwrap();
+    drop(s);
+    lightcraft_pipeline::color_table::unregister(&before.id);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert_eq!(the_profile(&s), before, "read again: supported");
+    assert!(lightcraft_pipeline::color_table::get(&before.id).is_some());
+    // the copy gone: the profile stays, saying why its table can't be used
+    std::fs::remove_file(&before.file).unwrap();
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let p = the_profile(&s);
+    assert_eq!(p.look.as_ref().map(|l| l.color_table), Some(crate::cmd::lut_profiles::ColorTable::NotSupported));
+    assert!(p.table_note().unwrap_or_default().starts_with("its colour table can't be used: the library's copy"), "{:?}", p.table_note());
+    assert!(lightcraft_pipeline::color_table::get(&before.id).is_none());
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
 }
@@ -274,4 +316,76 @@ fn old_saved_profiles_still_load() {
     let p: crate::cmd::lut_profiles::LutProfile = serde_json::from_value(old.clone()).unwrap();
     assert!(p.look.is_none());
     assert_eq!(serde_json::to_value(&p).unwrap(), old, "a .cube profile is saved as before");
+}
+
+/// A colour table that can't be read (text outside its alphabet), or of a kind not known (a
+/// colour space code past the known ones): the profile is kept with its settings, and the import,
+/// the list and a preset naming it say why.
+#[test]
+fn a_colour_table_that_cant_be_used_is_reported_with_its_reason() {
+    let src = temp_dir("damaged");
+    let unknown_space = lightcraft_pipeline::color_table::decode::encode::table(2, |c| c, (9, 1, 0, 0.0, 2.0));
+    for (text, reason) in [(mb1_damaged(), "is not part of its encoding"), (mb1_with(&unknown_space), "colour space (9)")] {
+        let f = write(&src, "mb1.xmp", &text);
+        let preset = write(&src, "preset.xmp", &preset_naming_mb1(UUID));
+        let mut s = Session::with_demo();
+        let r = s.execute("profile.import", &json!({"paths": [f]})).unwrap();
+        let row = &r["imported"][0];
+        assert_eq!(row["colorTable"], "notSupported", "{r}");
+        assert!(note(row).starts_with(NOTE) && note(row).contains(reason), "{r}");
+        let p = the_profile(&s);
+        assert!(lightcraft_pipeline::color_table::get(&p.id).is_none());
+        let mut d = lightcraft_develop::DevelopSettings::default();
+        d.profile.id = p.id.clone();
+        assert_eq!(lightcraft_pipeline::profiles::effective(&d).light.contrast, 30.0, "its settings still apply");
+        let list = s.execute("profiles.list", &json!({})).unwrap();
+        let listed = list.as_array().unwrap().iter().find(|x| x["id"] == p.id.as_str()).cloned().unwrap();
+        assert_eq!(listed["colorTable"], "notSupported", "{listed}");
+        let r = s.execute("preset.import", &json!({"paths": [preset]})).unwrap();
+        let line = r["imported"][0]["unmapped"][0].as_str().unwrap_or_default().to_string();
+        assert!(line.starts_with("Profile “mb1 profile” (its colour table can't be used: ") && line.contains(reason), "{r}");
+        // imported again with a good table: the same profile, now with its table
+        let f = write(&src, "mb1.xmp", &mb1_with(&bw_table()));
+        let r = s.execute("profile.import", &json!({"paths": [f]})).unwrap();
+        assert_eq!((r["imported"][0]["existing"].as_bool(), r["imported"][0]["colorTable"].as_str()), (Some(true), Some("supported")), "{r}");
+        assert!(lightcraft_pipeline::color_table::get(&p.id).is_some());
+        s.execute("profile.deleteImported", &json!({"id": p.id})).unwrap();
+        assert!(lightcraft_pipeline::color_table::get(&p.id).is_none(), "deleting the profile forgets its table");
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// The profile with colour table `table`, in a group of its own (see [`mb1_damaged`]).
+fn mb1_with(table: &str) -> String {
+    look_xmp("mb1 profile", Some("Damaged Tables"), UUID, SETTINGS, Some(table))
+}
+
+/// The colour table is part of the render: a table that makes colour grey renders the photo grey
+/// at 100 %, not at 0 %; a profile without an Amount applies its table fully at any Amount.
+#[test]
+fn a_profiles_colour_table_renders() {
+    let src = temp_dir("render");
+    // no settings of its own: the table is the whole look
+    let f = write(&src, "bw.xmp", &look_xmp("Grey", Some("Tables"), "B0B0", "", Some(&bw_table())));
+    let mut s = Session::with_demo();
+    s.execute("profile.import", &json!({"paths": [f]})).unwrap();
+    let p = the_profile(&s);
+    let photo = s.catalog.photos().next().unwrap().id;
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    let spread = |s: &mut Session, amount: f64| {
+        s.execute("develop.profile", &json!({"id": p.id, "amount": amount})).unwrap();
+        let img = s.render_now(photo, 48, 32).unwrap().image;
+        img.data.iter().map(|px| px[0].max(px[1]).max(px[2]) - px[0].min(px[1]).min(px[2])).max().unwrap_or(0)
+    };
+    assert!(spread(&mut s, 0.0) > 20, "a colourful photo");
+    assert!(spread(&mut s, 100.0) <= 2, "grey through the table");
+    assert!(spread(&mut s, 50.0) > 5, "half of it");
+    // SupportsAmount="False": the table applies fully whatever the Amount
+    let fixed =
+        look_xmp("Grey", Some("Tables"), "B0B0", "", Some(&bw_table())).replace(r#"crs:SupportsAmount="True""#, r#"crs:SupportsAmount="False""#);
+    let f = write(&src, "bw.xmp", &fixed);
+    s.execute("profile.import", &json!({"paths": [f]})).unwrap();
+    assert_eq!(lightcraft_pipeline::color_table::get(&p.id).map(|t| t.amount), Some([1.0, 1.0]));
+    assert!(spread(&mut s, 30.0) <= 2);
+    let _ = std::fs::remove_dir_all(&src);
 }

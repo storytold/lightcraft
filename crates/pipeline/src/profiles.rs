@@ -116,7 +116,12 @@ pub fn effective(s: &DevelopSettings) -> Cow<'_, DevelopSettings> {
     let Some(look) = look(&s.profile.id).filter(|l| !l.is_empty()) else {
         return out;
     };
-    let k = if look.supports_amount { (s.profile.amount / 100.0).clamp(0.0, 2.0) } else { 1.0 };
+    let k = match crate::color_table::get(&s.profile.id) {
+        // a profile with a colour table applies its look within the table's Amount range
+        Some(t) if look.supports_amount => t.amount_fraction(s.profile.amount),
+        _ if look.supports_amount => (s.profile.amount / 100.0).clamp(0.0, 2.0),
+        _ => 1.0,
+    };
     if k.is_nan() || k <= 0.0 {
         return out;
     }

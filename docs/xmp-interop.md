@@ -245,8 +245,8 @@ own (`Adobe Color` → Color, `Adobe Neutral`, `Adobe Vivid`, `Adobe Landscape`,
 `Modern 10`, `Vintage 02`) can't be used here, and a third-party profile not imported yet leaves the photo's profile as it
 is; import reports either per preset (`Profile “Name” (Lightroom's own)` / `(not imported yet)` in `unmapped`).
 References are resolved again whenever profiles are imported or deleted, so a pack's profiles and presets can come in
-either order. The look's embedded `Parameters` are not read. A preset whose profile was read from XMP without its colour table says so in `unmapped`
-(`Profile “Name” (its colour table isn't supported yet)`).
+either order. The look's embedded `Parameters` are not read. A preset whose profile was read from XMP with a colour table that
+can't be used says so in `unmapped` (`Profile “Name” (its colour table can't be used: <reason>)`).
 
 **Not mapped:** camera profiles (`CameraProfile`; we have our own profile set), red eye, lens blur,
 process-version 2010 field names, AI features, and the RGB channel mixer (Lightroom has none; it is kept in LightCraft's
@@ -378,10 +378,34 @@ its name (`crs:Name`), group (`crs:Group`, else `crs:Cluster`, else the folder),
 with its develop settings (mapped like a preset's), which apply on top of the photo's sliders in proportion to the
 profile's Amount (0–200 %; a profile without `SupportsAmount` applies fully), like the built-in looks: sliders move by
 the profile's difference from their defaults, a black-and-white profile turns the photo black and white, and its point
-curves apply when the photo has none of its own. White balance, crop and geometry in such a file are ignored. Its
-colour table (`crs:RGBTable` naming a `crs:Table_<id>` field) is **not read yet**: the profile is kept with its
-settings, the import row says `colorTable: "notSupported"` with the note "its colour table isn't supported yet"
-(`"missing"` when the file names a table it doesn't hold), and `profiles.list` / `profiles.menu` mark it the same way.
+curves apply when the photo has none of its own. White balance, crop and geometry in such a file are ignored.
+
+Its colour table (`crs:RGBTable` naming a `crs:Table_<id>` field) is read and applied
+(`crates/pipeline/src/color_table.rs`; the layout below was worked out from test profiles built from our own synthetic
+tables):
+
+- the text is base-85 (5 characters → 4 bytes; alphabet `0-9 a-z A-Z` then ``.-:+=^!/*?`'|()[]{}@%$#``; the first
+  character of a group is the least significant digit, the 32-bit value little-endian; a last group of k characters
+  gives k − 1 bytes; whitespace skipped), holding a `u32` length and a zlib stream of that many bytes;
+- that holds a header `1, 1, 3, N` (N points per axis, 2–64), N³ entries of three `u16` (red index slowest, blue
+  fastest), each the output minus the grid point's identity value `round(i · 65535 / (N − 1))` modulo 2¹⁶, then the
+  table's space: primaries (sRGB, AdobeRGB-compatible (1998) primaries, ProPhoto/ROMM, Display P3, Rec.2020), tone
+  curve (sRGB, gamma 1.8, gamma 563/256, and for Rec.2020 the BT.709/BT.2020 curve, which is an **assumption**: no test
+  profile pinned it down), gamut handling (clip / extend) and the least and greatest Amount (fractions; 1 and 1 lock
+  the profile at 100 %).
+
+The table maps colour encoded in its space to encoded colour in the same space. It applies where a `.cube` LUT
+profile does, at the end of the per-pixel stage: for each render it is resampled into a LUT over the output encoding
+(through linear Rec.2020, Bradford-adapted to D50 for ProPhoto), so previews, exports in any output space and the GPU
+renderer share it. The Amount blends between the colour and the table's result *in the table's encoding*, held to the
+file's range (and the slider's 0–200 %); a profile without `SupportsAmount` applies it fully. *Clip* clamps the
+table's input and result to 0–1 of its space; *extend* looks up the clamped colour and carries the part outside 0–1
+over unchanged. The import row says `colorTable: "supported"`; a table that can't be used (damaged, or with a value
+not listed above) leaves the profile with its settings, the row says `colorTable: "notSupported"` with the note
+"its colour table can't be used: <reason>" (`"missing"` when the file names a table it doesn't hold), and
+`profiles.list` / `profiles.menu` give the same `colorTable`. The table isn't saved in the preferences: it is read
+again from the library's copy of the file when the library opens (lists saved before tables were read, which say
+`notSupported` of every table, pick them up that way).
 The same profile imported again (same `UUID`, else same name and group) is updated in place and reported as
 `existing`, so a pack given to both commands is imported once. `preset.import` lists these profiles under
 `lookProfiles`, and imports them before resolving the pack's presets. A library on disk keeps a copy of each file in

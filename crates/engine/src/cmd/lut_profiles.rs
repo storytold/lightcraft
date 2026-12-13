@@ -39,9 +39,13 @@ pub struct LookInfo {
     /// Its own develop settings (partial, like a preset's), applied at the profile's Amount.
     #[serde(default)]
     pub settings: Value,
-    /// Its colour table.
+    /// Its colour table's state. The table itself isn't saved: it is read again from the
+    /// library's copy of the file when the library opens.
     #[serde(default)]
     pub color_table: ColorTable,
+    /// Why its colour table can't be used ([`ColorTable::NotSupported`]; empty otherwise).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub table_error: String,
 }
 
 fn yes() -> bool {
@@ -55,27 +59,75 @@ pub enum ColorTable {
     /// It has none: its settings are the whole look.
     #[default]
     None,
-    /// It has one in a form LightCraft can't read yet: the profile renders without it.
+    /// It has one, read and applied ([`lightcraft_pipeline::color_table`]).
+    Supported,
+    /// It has one LightCraft can't use (damaged, or of a kind it doesn't know): the profile
+    /// renders without it. (Saved lists from before tables were read say this of every table;
+    /// the table is read again from the file when the library opens.)
     NotSupported,
     /// The file names one but doesn't hold it: the profile renders without it.
     Missing,
 }
 
-impl ColorTable {
-    /// What an import or the profile list says about it (`None`: nothing to say).
-    pub fn note(self) -> Option<&'static str> {
-        match self {
-            ColorTable::None => None,
-            ColorTable::NotSupported => Some("its colour table isn't supported yet"),
-            ColorTable::Missing => Some("its colour table is missing from its file"),
+impl LookInfo {
+    /// What an import, a preset naming it or the profile list says about its colour table
+    /// (`None`: nothing to say: it has none, or it is applied).
+    pub fn table_note(&self) -> Option<String> {
+        match self.color_table {
+            ColorTable::None | ColorTable::Supported => None,
+            ColorTable::NotSupported if self.table_error.is_empty() => Some("its colour table can't be used".into()),
+            ColorTable::NotSupported => Some(format!("its colour table can't be used: {}", self.table_error)),
+            ColorTable::Missing => Some("its colour table is missing from its file".into()),
         }
     }
 }
 
 impl LutProfile {
-    /// Its colour table, when it is a profile read from XMP that has (or names) one.
-    pub fn missing_table(&self) -> Option<ColorTable> {
+    /// Its colour table's state, when it is a profile read from XMP that has (or names) one.
+    pub fn table_state(&self) -> Option<ColorTable> {
         self.look.as_ref().map(|l| l.color_table).filter(|t| *t != ColorTable::None)
+    }
+
+    /// What is said about its colour table when it can't be used (see [`LookInfo::table_note`]).
+    pub fn table_note(&self) -> Option<String> {
+        self.look.as_ref().and_then(LookInfo::table_note)
+    }
+
+    /// Register its colour table (`None`: it has none it can use) with the pipeline. A profile
+    /// without an Amount applies its table fully.
+    pub fn register_table(&self, table: Option<lightcraft_pipeline::color_table::ColorTable>) {
+        match (table, &self.look) {
+            (Some(mut t), Some(look)) => {
+                if !look.supports_amount {
+                    t.amount = [1.0, 1.0];
+                }
+                lightcraft_pipeline::color_table::register(&self.id, t);
+            }
+            _ => lightcraft_pipeline::color_table::unregister(&self.id),
+        }
+    }
+
+    /// Read its colour table again from the library's copy of its file (a library opening), and
+    /// register it. Its state follows what is found (saved lists from before tables were read
+    /// said "not supported" of every table). Without a copy (no library on disk) it is left as
+    /// it is.
+    fn reload_table(&mut self) {
+        if self.look.as_ref().is_none_or(|l| l.color_table == ColorTable::None) || self.file.is_empty() {
+            return;
+        }
+        let read = lightcraft_catalog::safe_file::read_regular(Path::new(&self.file), crate::look_profiles::MAX_XMP_BYTES)
+            .map_err(|e| format!("the library's copy of its file can't be read ({e})"))
+            .and_then(|b| crate::look_profiles::read_xmp(&self.file, &b, None));
+        let (state, error, table) = match read {
+            Ok(Some(l)) => (l.info.color_table, l.info.table_error, l.table),
+            Ok(None) => (ColorTable::NotSupported, "the library's copy of its file is no longer a profile".into(), None),
+            Err(e) => (ColorTable::NotSupported, e, None),
+        };
+        if let Some(look) = self.look.as_mut() {
+            look.color_table = state;
+            look.table_error = error;
+        }
+        self.register_table(table);
     }
 
     /// Register its look's settings with the pipeline (nothing for a `.cube` LUT).
@@ -128,10 +180,11 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) {
             }
         }
     }
-    for p in &s.lut_profiles {
+    for p in &mut s.lut_profiles {
         if p.look.is_some() {
-            // its settings are in the list; its file is kept for its colour table
+            // its settings are in the list; its colour table is read again from its file
             p.register_look();
+            p.reload_table();
             continue;
         }
         // an entry without a file (imported with no library on disk) has only its registration
@@ -305,7 +358,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Profiles",
             [],
             None,
-            "{paths: [.cube / .xmp / .dcp file, folder or .zip]} — 3D LUTs become creative profiles (Amount 0–200 %; rendered on the CPU) in the profile browser's groups (folder / zip name, else Imported); profiles written as XMP (crs:PresetType=\"Look\") become creative profiles in their own group whose develop settings apply at the Amount (their colour tables aren't read yet: such a row has colorTable + note); DNG camera profiles (.dcp, the user's own) become camera profiles (dcp: ids, group Camera Profiles) that replace a raw file's colour model when it is decoded → {imported: [{id, name, group | cameraModel, existing?, colorTable?, note?}], failed} (existing: true when that profile was already imported and nothing was added)",
+            "{paths: [.cube / .xmp / .dcp file, folder or .zip]} — 3D LUTs become creative profiles (Amount 0–200 %; rendered on the CPU) in the profile browser's groups (folder / zip name, else Imported); profiles written as XMP (crs:PresetType=\"Look\") become creative profiles in their own group whose develop settings apply at the Amount and whose colour table, when they have one, applies too (a row has colorTable: supported | notSupported | missing, and a note when it can't be used); DNG camera profiles (.dcp, the user's own) become camera profiles (dcp: ids, group Camera Profiles) that replace a raw file's colour model when it is decoded → {imported: [{id, name, group | cameraModel, existing?, colorTable?, note?}], failed} (existing: true when that profile was already imported and nothing was added)",
             always,
             import
         ),
@@ -323,6 +376,7 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             lightcraft_pipeline::lut::unregister(&id);
             lightcraft_pipeline::profiles::unregister_look(&id);
+            lightcraft_pipeline::color_table::unregister(&id);
             s.save_prefs()?;
             crate::profile_refs::refresh(s);
             Ok(json!({"deleted": id}))

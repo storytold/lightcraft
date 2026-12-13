@@ -255,8 +255,13 @@ pub fn mask_terms(j: &LocalAdjustments) -> [f32; MASK_TERMS] {
 /// Everything the per-pixel stage computes once per render: the CPU loop below and the GPU kernel
 /// (`lightcraft-gpu`) both read their parameters from here, so the two cannot drift apart.
 pub struct FinishParams {
-    /// A LUT profile and its amount (0..2), applied to the display-encoded colour.
+    /// A LUT profile and its amount (0..2), applied to the display-encoded colour. A profile's
+    /// colour table ([`crate::color_table`]) comes here too, resampled for `to_out` with its
+    /// Amount baked in (amount 1).
     pub lut: Option<(std::sync::Arc<crate::lut::Lut3d>, f32)>,
+    /// The colour table behind `lut` and the Amount it is baked at (`lut` is baked again when
+    /// `to_out` changes, see [`Self::for_display`]).
+    pub table: Option<(std::sync::Arc<crate::color_table::ColorTable>, f64)>,
     pub tone: ToneMap,
     /// Process V4's calibrated Contrast and Blacks on the camera-look path, applied after
     /// the tone map (`None`: another process or path, or both at 0; see [`crate::light_v3`]).
@@ -361,6 +366,9 @@ impl FinishParams {
         let lr = crate::proraw::active(s, info);
         let lr_hs = lr.and_then(|_| crate::proraw::LrHs::new(l.highlights, l.shadows));
         let proraw = lr.map(|t| crate::proraw::ProRawMap::new(t, l.exposure, l.contrast, l.whites, l.blacks, lr_hs.is_some(), peak));
+        let cube = crate::lut::get(&s.profile.id).map(|l| (l, (s.profile.amount / 100.0).clamp(0.0, 2.0) as f32));
+        let table = if cube.is_some() { None } else { table_at(s) };
+        let to_out = space.from_working();
         FinishParams {
             peak,
             // the channel mixer and the calibration primaries, composed (each only when its section is on)
@@ -368,14 +376,15 @@ impl FinishParams {
             shadow_tint: if calibration { (s.calibration.shadows_tint / 100.0) as f32 } else { 0.0 },
             tone: base_tone(s, info, peak),
             light: crate::light_v3::LightOps::new(s, info),
-            lut: crate::lut::get(&s.profile.id).map(|l| (l, (s.profile.amount / 100.0).clamp(0.0, 2.0) as f32)),
+            lut: cube.or_else(|| table.as_ref().map(|(t, k)| (t.bake(&to_out, *k), 1.0))),
+            table,
             ops: ColorOps::new(s),
             curves: if s.process.process() < Process::V18 { curve_luts(&s.curve) } else { None },
             sample_at_curve_stage: false,
             curve_stage: curve_stage_for(s, proraw.is_some()),
             refine_sat: (s.curve.refine_saturation / 100.0).clamp(0.0, 1.0) as f32,
             vig: if effects { vignette(s) } else { None },
-            to_out: space.from_working(),
+            to_out,
             out_luma: space.luma(),
             out_trc: space.trc(),
             proof: None,
@@ -417,7 +426,17 @@ impl FinishParams {
         self.out_luma = d.luma;
         self.out_trc = OutputTrc::Srgb;
         self.proof = proof.map(|pr| pr.params_display(d));
+        if let Some((t, k)) = &self.table {
+            self.lut = Some((t.bake(&self.to_out, *k), 1.0));
+        }
     }
+}
+
+/// The colour table of `s`'s profile and the Amount it applies at (`None` at an Amount of 0).
+fn table_at(s: &DevelopSettings) -> Option<(std::sync::Arc<crate::color_table::ColorTable>, f64)> {
+    let t = crate::color_table::get(&s.profile.id)?;
+    let k = t.amount_fraction(s.profile.amount);
+    (k > 0.0).then_some((t, k))
 }
 
 /// How much a full global Shadows (−100 or +100) eases off from V6's strength under V13: it acts at

@@ -8,9 +8,11 @@
 //! that name it find it ([`crate::profile_refs`]).
 //!
 //! Its settings apply at the profile's Amount like the built-in profiles' looks
-//! ([`lightcraft_pipeline::profiles::Look`]). The colour table's encoding isn't read: such a profile
-//! is kept with its settings and marked as missing its table, and the import says so. The library
-//! keeps a copy of the file, so the table is there once it can be read.
+//! ([`lightcraft_pipeline::profiles::Look`]), and its colour table is decoded
+//! ([`lightcraft_pipeline::color_table::decode`]) and applied where a `.cube` LUT profile's table
+//! is. A table that can't be used (damaged, or of a kind not known) leaves the profile with its
+//! settings, marked with the reason, and the import says so. The library keeps a copy of the file
+//! and reads the table from it again when it opens.
 //!
 //! Written from the files' observable structure (ISO 16684-1 XMP); no third-party code was used.
 
@@ -23,7 +25,7 @@ use crate::cmd::lut_profiles::{ColorTable, LookInfo, LutProfile};
 use crate::crs::Props;
 
 /// Most bytes of one profile XMP file (their colour tables make them a few hundred KB).
-const MAX_XMP_BYTES: u64 = 64 << 20;
+pub(crate) const MAX_XMP_BYTES: u64 = 64 << 20;
 
 /// A profile read from an XMP file, not yet added.
 #[derive(Clone, Debug)]
@@ -33,6 +35,8 @@ pub struct LookFile {
     pub info: LookInfo,
     /// The file's text: the library's copy.
     pub text: String,
+    /// Its colour table, decoded (`None`: it has none, or none that can be used: see `info`).
+    pub table: Option<lightcraft_pipeline::color_table::ColorTable>,
 }
 
 fn first<'a>(props: &'a Props, key: &str) -> Option<&'a str> {
@@ -60,14 +64,17 @@ pub fn from_props(props: &Props, values: &crate::crs_masks::Values, stem: &str, 
     if lightcraft_develop::DevelopSettings::default().merged(&settings).is_err() {
         settings = json!({});
     }
-    let color_table = match first(props, "crs:RGBTable") {
-        None => ColorTable::None,
-        Some(id) if first(props, &format!("crs:Table_{id}")).is_some() => ColorTable::NotSupported,
-        Some(_) => ColorTable::Missing,
+    let (color_table, table_error, table) = match first(props, "crs:RGBTable") {
+        None => (ColorTable::None, String::new(), None),
+        Some(id) => match first(props, &format!("crs:Table_{id}")).map(lightcraft_pipeline::color_table::decode) {
+            Some(Ok(t)) => (ColorTable::Supported, String::new(), Some(t)),
+            Some(Err(e)) => (ColorTable::NotSupported, e, None),
+            None => (ColorTable::Missing, String::new(), None),
+        },
     };
     let supports_amount = first(props, "crs:SupportsAmount").is_none_or(|v| !v.eq_ignore_ascii_case("false"));
     let uuid = first(props, "crs:UUID").map(str::to_ascii_lowercase).unwrap_or_default();
-    LookFile { name, group, info: LookInfo { uuid, supports_amount, settings, color_table }, text: text.to_string() }
+    LookFile { name, group, info: LookInfo { uuid, supports_amount, settings, color_table, table_error }, text: text.to_string(), table }
 }
 
 /// The profile in XMP file `name` (`bytes`); `Ok(None)` when it is an XMP file of another kind (a
@@ -146,9 +153,11 @@ fn row(p: &LutProfile, existing: bool) -> Value {
     if existing {
         r["existing"] = json!(true);
     }
-    if let Some(t) = p.missing_table() {
+    if let Some(t) = p.table_state() {
         r["colorTable"] = json!(t);
-        r["note"] = json!(t.note());
+    }
+    if let Some(n) = p.table_note() {
+        r["note"] = json!(n);
     }
     r
 }
@@ -181,6 +190,7 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
             if !dry && let Some(p) = s.lut_profiles.get_mut(i) {
                 p.look = Some(l.info);
                 p.register_look();
+                p.register_table(l.table);
             }
             if let Some(p) = s.lut_profiles.get(i)
                 && !out.rows.iter().any(|r| r["id"] == p.id.as_str())
@@ -212,6 +222,7 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
             out.provisional.push(p);
         } else {
             p.register_look();
+            p.register_table(l.table);
             s.lut_profiles.push(p);
         }
     }

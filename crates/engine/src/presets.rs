@@ -611,7 +611,7 @@ impl Session {
             if let Some(d) = self.dcp_profiles.iter().find(|d| &d.id == id) {
                 v["cameraModel"] = json!(d.camera_model);
             }
-            if let Some(t) = self.lut_profiles.iter().find(|p| &p.id == id).and_then(crate::cmd::lut_profiles::LutProfile::missing_table) {
+            if let Some(t) = self.lut_profiles.iter().find(|p| &p.id == id).and_then(crate::cmd::lut_profiles::LutProfile::table_state) {
                 v["colorTable"] = json!(t);
             }
             v

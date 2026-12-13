@@ -2484,7 +2484,8 @@ fn failed_files(v: &Value) -> impl Iterator<Item = String> + '_ {
 }
 
 /// What an import says about the profiles it imported (`rows`: `{existing?, note?}` each): how many are new, how
-/// many were there already, and how many came without their colour table (profiles read from XMP: not supported yet).
+/// many were there already, and how many came with a colour table that can't be used (profiles read from XMP: a damaged
+/// table, or one of a kind not known; the row's note says why).
 fn profile_news(rows: &[Value], news: &mut ImportNews) {
     let already = rows.iter().filter(|i| i["existing"] == true).count();
     let profiles = rows.len() - already;
@@ -2496,9 +2497,9 @@ fn profile_news(rows: &[Value], news: &mut ImportNews) {
             profiles = profiles
         );
         if no_table == 1 && profiles == 1 {
-            part += crate::i18n::tr(" — its colour table isn't supported yet");
+            part += crate::i18n::tr(" — its colour table can't be used");
         } else if no_table > 0 {
-            part += &crate::i18n::tr_format!(" — {n} without their colour table (not supported yet)", n = no_table);
+            part += &crate::i18n::tr_format!(" — {n} without a colour table that can be used", n = no_table);
         }
         news.parts.push(part);
     }

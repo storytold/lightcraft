@@ -6066,6 +6066,7 @@ dependencies = [
  "lightcraft-raster",
  "lightcraft-raw",
  "lightcraft-scenes",
+ "miniz_oxide 0.9.1",
  "proptest",
  "rayon",
  "serde",
