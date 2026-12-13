@@ -130,7 +130,7 @@ pub(crate) fn finish(
     fp.sample_at_curve_stage = settings.process.process() >= Process::V18;
     fp.refine_sat = 1.0;
     // the samples, and the 8-bit pixels as `finish` dithers them at the same place in the output
-    let samples = crate::finish::finish_with(p, &fp, false, true, |x, y, e| {
+    let samples = crate::finish::finish_with(p, &fp, false, crate::finish::Stop::Curve, |x, y, e| {
         let d = crate::finish::bayer_dither_offset(x, y);
         (e, [crate::finish::enc(e[0], d), crate::finish::enc(e[1], d), crate::finish::enc(e[2], d), 255])
     });

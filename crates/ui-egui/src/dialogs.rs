@@ -1053,7 +1053,7 @@ fn can_confirm(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> bool {
     );
     let bad_rules = matches!(dlg, Dialog::SmartRules { id, rules, .. }
         if no_match_album(app, *id).is_none() && !rules.check_for(&app.session.catalog, id.map(lightcraft_catalog::AlbumId)).is_empty());
-    !rename_blocked && (informational || (!waiting && !bad_rules))
+    !dlg.waits_for_path_copy() && !rename_blocked && (informational || (!waiting && !bad_rules))
 }
 
 /// Say where a folder made on disk is: the new folder holds no photos yet, so the Folders list may not show it.
@@ -1125,7 +1125,7 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
         // (nor is a refusal to empty Recently Deleted dropped in silence)
         Err(e) if matches!(dlg, Dialog::MovePhotos { .. } | Dialog::EmptyRecentlyDeleted { .. }) => {
             app.toast(ctx, e);
-            closed = true;
+            closed = !dlg.waits_for_path_copy();
         }
         // photos whose capture time doesn't read are left as they were: say so
         Ok(r) if matches!(dlg, Dialog::CaptureTime { .. }) && r["unreadable"].as_u64().is_some_and(|n| n > 0) => {
@@ -1420,6 +1420,59 @@ fn lightroom_result_body(ui: &mut egui::Ui, dlg: &mut Dialog) {
     }
     for detail in details.iter() {
         ui.add(egui::Label::new(detail).wrap().selectable(true));
+    }
+}
+
+/// The browser can confirm or reject a copy asynchronously and can offer the same paths as a file.
+fn kept_path_buttons(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    paths: &[String],
+    copy_result: &mut Option<std::sync::Arc<std::sync::OnceLock<bool>>>,
+) {
+    if let Some(copied) = copy_result.as_ref().and_then(|result| result.get()).copied()
+        && !ui.is_sizing_pass()
+        && !craft::ui::runtime::measure::active(ui.ctx())
+    {
+        *copy_result = None;
+        if copied {
+            app.toast(ui.ctx(), crate::i18n::copied_file_paths(paths.len()));
+        } else {
+            app.toast_error(ui.ctx(), crate::i18n::tr("The browser could not copy the paths. Use Save Path List to keep a text file."));
+        }
+    }
+    if copy_result.is_some() {
+        ui.label(crate::i18n::tr("Waiting for clipboard access…"));
+    } else if dialog_button(ui, "button:copyKeptPaths", "Copy File Paths") {
+        if let Some(copy) = &app.services.copy_file_paths {
+            let result = std::sync::Arc::new(std::sync::OnceLock::new());
+            *copy_result = Some(result.clone());
+            let ctx = ui.ctx().clone();
+            copy(
+                paths,
+                Box::new(move |copied| {
+                    let _ = result.set(copied);
+                    ctx.request_repaint();
+                }),
+            );
+        } else {
+            ui.ctx().copy_text(paths.join("\n"));
+            let message = if paths.len() == 1 {
+                crate::i18n::tr("Copy requested for one file path").to_owned()
+            } else {
+                crate::i18n::tr_format!("Copy requested for {count} file paths", count = paths.len())
+            };
+            app.toast(ui.ctx(), message);
+        }
+    }
+    if app.services.copy_file_paths.is_some()
+        && let Some(write) = &mut app.services.write
+        && dialog_button(ui, "button:saveKeptPaths", "Save Path List")
+    {
+        match write("recently-deleted-paths.txt", paths.join("\n").as_bytes()) {
+            Ok(()) => app.toast(ui.ctx(), crate::i18n::tr("Path list sent for saving")),
+            Err(error) => app.toast_error(ui.ctx(), crate::i18n::tr_format!("Could not save the path list: {error}", error = error)),
+        }
     }
 }
 
@@ -2337,29 +2390,34 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
             ui.label(crate::i18n::tr_format!("Move {what} to Recently Deleted?", what = what));
             ui.label(egui::RichText::new(crate::i18n::tr("They can be restored from Recently Deleted until it is emptied.")).color(t.text_dim));
         }
-        Dialog::EmptyRecentlyDeleted { ids, files, .. } => {
+        Dialog::EmptyRecentlyDeleted { ids, files, paths, copy_result, .. } => {
             let what = if ids.len() == 1 {
                 crate::i18n::tr("this photo").to_string()
             } else {
                 crate::i18n::tr_format!("these {count} photos", count = ids.len())
             };
             ui.label(crate::i18n::tr_format!("Remove {what} from the library?", what = what));
-            // On the web the originals live in the browser's storage, out of reach of a file manager.
-            let web = cfg!(target_arch = "wasm32");
-            let kept = match (*files, web) {
-                (0, _) => None,
-                (1, false) => Some(crate::i18n::tr("Its file stays on disk. Delete it in your file manager if you no longer need it.").to_string()),
-                (1, true) => Some(crate::i18n::tr("Its file stays in the browser's storage.").to_string()),
-                (n, false) => Some(crate::i18n::tr_format!(
-                    "Their {files} files stay on disk. Delete them in your file manager if you no longer need them.",
-                    files = n
-                )),
-                (n, true) => Some(crate::i18n::tr_format!("Their {files} files stay in the browser's storage.", files = n)),
-            };
-            if let Some(kept) = kept {
+            if *files > 0 {
+                let kept = if *files == 1 {
+                    crate::i18n::tr("There is one recorded file path. Emptying Recently Deleted does not delete the original file.").to_string()
+                } else {
+                    crate::i18n::tr_format!(
+                        "There are {files} recorded file paths. Emptying Recently Deleted does not delete the original files.",
+                        files = files
+                    )
+                };
                 ui.label(egui::RichText::new(kept).color(t.text_dim));
+                let location = if cfg!(target_arch = "wasm32") {
+                    crate::i18n::tr("The browser keeps originals in its own storage.")
+                } else {
+                    crate::i18n::tr("Use your file manager to delete any originals you no longer need.")
+                };
+                ui.label(egui::RichText::new(location).color(t.text_dim));
+                if !paths.is_empty() {
+                    kept_path_buttons(app, ui, paths, copy_result);
+                }
             }
-            ui.label(egui::RichText::new(crate::i18n::tr("Undo brings them back.")).color(t.text_dim));
+            ui.label(egui::RichText::new(crate::i18n::tr("Undo returns the photos to Recently Deleted.")).color(t.text_dim));
         }
         Dialog::MovePhotos { .. } => move_photos_body(ui, t, dlg),
         d @ Dialog::SynchronizeFolder { .. } => crate::sync::body(app, ui, d),

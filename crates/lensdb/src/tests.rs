@@ -665,6 +665,19 @@ fn load_dir_refuses_a_fifo_without_blocking() {
         std::fs::remove_dir_all(&dir).unwrap();
         return;
     }
+    // Also exercise the open itself, as if a FIFO replaced an ordinary
+    // file between the pathname and handle checks.
+    let path = fifo.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(open_profile(&path).unwrap().metadata().unwrap().is_file());
+    });
+    let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+    if result.is_err() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo);
+    }
+    assert!(!result.expect("waited for a FIFO writer"));
     let (db, errs) = LensDb::load_dir(&dir).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(db.is_empty());
