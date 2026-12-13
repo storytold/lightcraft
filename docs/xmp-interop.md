@@ -387,12 +387,34 @@ settings, the import row says `colorTable: "notSupported"` with the note "its co
 The same profile imported again (same `UUID`, else same name and group) keeps its id and is replaced in place — name,
 group, settings and the library's copy of the file are the new file's — and reported as `existing`, so a pack given to
 both commands is imported once; a dry run reports (and resolves the pack's presets against) the profile as it would be,
-changing nothing. An XMP file in a folder or zip that can't be read is listed in `failed` (preset XMP files there are
-passed over), and a zip's damaged presets are reported even when the zip also holds profiles. Imported profiles are
-registered with the renderer whole (a `.cube` LUT or a look, never both under one id), per library: opening another
-library drops the registrations of the one before, so the same id meaning another profile there never leaks across.
-What a profile renders with is fingerprinted, and the fingerprint is part of every render, view and thumbnail cache
-key: a profile replaced with other content renders afresh, one imported again unchanged keeps its cached renders. `preset.import` lists these profiles under
+changing nothing. The declared type wins: a file typed `Look` is a profile even when it also carries top-level
+`crs:Local…` fields (it never becomes a mask effect), and a file typed anything but `Local` is never a local
+adjustment preset. An XMP file in a folder or zip that can't be read is listed in `failed` (preset XMP files there are
+passed over), and each damaged entry of a zip is listed in `failed` (as `zip/entry`) next to the presets, profiles and
+mask effects the zip gave, even when the rest of it could be read.
+
+`crs:CameraModelRestriction` names the camera a profile is made for: the profile is then offered (`profiles.menu`)
+only while the photo is from that camera (the catalog's camera name, maker optional, case and spacing ignored),
+`develop.profile` refuses it for another camera's photo with a message naming the camera, and a photo from another
+camera that names it anyway (a preset, settings pasted) renders without it; the import row and `profiles.list` carry
+`cameraModel` and the row's note says so. `crs:SupportsHighDynamicRange="False"` marks a profile made for standard
+dynamic range: in an HDR render it shapes the range up to SDR white and never clips the headroom above it away (its
+settings are slider offsets, which work in HDR as in SDR). `SupportsNormalDynamicRange`, `SupportsColor` and
+`SupportsMonochrome` are informational: a profile applies the same way to colour and black-and-white photos.
+
+A session keeps its own catalogue of what its imported profiles render with (a `.cube` LUT or a look, never both
+under one id), built anew from the library's list when a library opens; there is no process-wide registry, so two
+sessions (or two libraries) giving one id to different profiles never see each other's. A render or export job takes a
+snapshot of that catalogue when it is built and renders from it: a library opened, or a profile deleted or imported
+again, while an export is under way changes neither the frames still to render nor their cache keys. What a profile
+renders with is fingerprinted from the same snapshot, and the fingerprint is part of every render, view and thumbnail
+cache key: a profile replaced with other content renders afresh, one imported again unchanged keeps its cached
+renders.
+
+A photo whose profile is one read from XMP writes the profile's reference into its sidecar as `crs:Look` (name,
+group, `UUID`, amount as a fraction — the fields presets name a profile with), so the other app and LightCraft's own
+import find the profile again; for any other profile LightCraft leaves a `crs:Look` already in the sidecar as it is.
+`preset.import` lists these profiles under
 `lookProfiles`, and imports them before resolving the pack's presets. A library on disk keeps a copy of each file in
 `Profiles/`, and the list (with the settings) in its preferences.
 

@@ -136,7 +136,15 @@ fn build(name: String, values: Map<String, Value>, extra: Map<String, Value>) ->
 
 /// The local slider fields of a Camera Raw local correction preset: its top-level `crs:Local*`
 /// properties, or (a preset typed `Local` without them) its first correction's.
+///
+/// The file's declared type wins: a file typed anything but `Local` (a develop preset, a profile
+/// written as XMP, `crs:PresetType="Look"`) is never a local preset, whatever `crs:Local*` fields
+/// it also carries. Only a file that declares no type is judged by its fields.
 fn xmp_local_fields(d: &lightcraft_meta::XmpData) -> Option<Map<String, Value>> {
+    let declared = d.properties.get("crs:PresetType").and_then(|v| v.first()).map(|t| t.trim()).filter(|t| !t.is_empty());
+    if declared.is_some_and(|t| !t.eq_ignore_ascii_case("local")) {
+        return None;
+    }
     let mut out = Map::new();
     for (k, v) in &d.properties {
         if let Some(name) = k.strip_prefix("crs:").filter(|n| n.starts_with("Local") && !n.contains('/'))
@@ -148,10 +156,8 @@ fn xmp_local_fields(d: &lightcraft_meta::XmpData) -> Option<Map<String, Value>> 
     if !out.is_empty() {
         return Some(out);
     }
-    let typed_local = d.properties.get("crs:PresetType").and_then(|v| v.first()).is_some_and(|t| t.trim().eq_ignore_ascii_case("local"));
-    if !typed_local {
-        return None;
-    }
+    // (a preset typed `Local` without them: its first correction's)
+    declared?;
     let correction = crate::crs_masks::CONTAINERS.iter().find_map(|c| d.values.get(*c).and_then(|l| l.items().first()))?;
     let lightcraft_meta::XmpValue::Struct(m) = correction else { return None };
     for (k, v) in m {

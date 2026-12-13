@@ -387,6 +387,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 if let Some(t) = p.missing_table() {
                     v["colorTable"] = json!(t);
                 }
+                if let Some(m) = p.camera_model() {
+                    v["cameraModel"] = json!(m);
+                }
                 v
             });
             Ok(Value::Array(builtin.chain(imported).collect()))

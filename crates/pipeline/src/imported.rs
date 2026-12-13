@@ -1,31 +1,43 @@
-//! Imported creative profiles' registrations, kept by one owner (issue #1001).
+//! Imported creative profiles' content, resolved once per render job (issue #1001).
 //!
 //! An imported profile can render through a `.cube` LUT ([`crate::lut`]) or through develop
-//! settings of its own ([`crate::profiles::Look`]). Those registries are process-wide and keyed by
-//! profile ids, which are only unique within one library: the same id can name a `.cube` profile
-//! in one library and a look in another, or a profile whose content changed when it was imported
-//! again. So a profile is always registered whole, through [`set`]: every kind it doesn't have is
-//! cleared under its id, and a fingerprint of its content is kept. Each registration belongs to
-//! an owner (a session), and [`release`] lets an owner drop every registration it no longer lists
-//! (a library opening in place of another).
+//! settings of its own ([`crate::profiles::Look`]). Profile ids are only unique within one library
+//! (the same id can name a `.cube` profile in one library and a look in another, or a profile whose
+//! content changed when it was imported again), and a process can hold several sessions. So there
+//! is no process-wide registry: each session keeps its own catalogue ([`ImportedProfiles`]), and a
+//! render job takes a snapshot of it when the job is built ([`crate::SourceInfo::profiles`]). The
+//! render reads the profile's LUT and look from that snapshot, and the job's cache keys take the
+//! profile's [`ImportedProfile::fingerprint`] from the same snapshot: a library opened, a profile
+//! imported again or another session using the same id after the job was built changes neither
+//! the job's pixels nor its keys.
 //!
-//! [`fingerprint`] goes into the render, view and thumbnail cache keys: it stays the same for the
+//! A catalogue is shared copy-on-write: a snapshot is a reference count, and a change to the
+//! session's catalogue copies its (small) index, never the snapshots jobs hold.
+//!
+//! The fingerprint goes into the render, view and thumbnail cache keys: it stays the same for the
 //! same content (a profile imported again unchanged keeps its cached renders, also across runs) and
 //! changes when the content is replaced or removed.
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, PoisonError, RwLock};
+use std::sync::Arc;
 
 use crate::lut::Lut3d;
 use crate::profiles::Look;
 
-/// Everything one imported profile renders with.
+/// Everything one imported profile renders with, before it is resolved into a catalogue.
 #[derive(Clone, Debug, Default)]
 pub struct Registration {
     /// Its `.cube` table.
     pub lut: Option<Lut3d>,
     /// Its own develop settings.
     pub look: Option<Look>,
+    /// The camera the profile is made for (`crs:CameraModelRestriction`; `None`: any camera).
+    /// A render of a photo from another camera resolves it to nothing ([`ImportedProfiles::for_camera`]).
+    pub camera: Option<String>,
+    /// The profile says it is made for standard dynamic range only (`crs:SupportsHighDynamicRange`
+    /// false): in an HDR render it shapes the range up to SDR white and leaves the headroom above
+    /// it as it is (it never clips the headroom away).
+    pub sdr_only: bool,
 }
 
 impl Registration {
@@ -53,60 +65,129 @@ impl Registration {
             }
         }
         h.u64(self.look.as_ref().map_or(0, Look::fingerprint));
+        if self.sdr_only {
+            h.str("sdr-only");
+        }
         // (never 0 for a registration that has something)
         h.finish().max(1)
     }
 }
 
-#[derive(Clone, Copy)]
-struct Owned {
-    owner: u64,
-    fingerprint: u64,
+/// One imported profile's content as a render uses it.
+#[derive(Debug)]
+pub struct ImportedProfile {
+    /// Its `.cube` table.
+    pub lut: Option<Arc<Lut3d>>,
+    /// Its own develop settings.
+    pub look: Option<Arc<Look>>,
+    /// [`Registration::camera`].
+    pub camera: Option<String>,
+    /// [`Registration::sdr_only`].
+    pub sdr_only: bool,
+    /// [`Registration::fingerprint`] of this content (never 0).
+    pub fingerprint: u64,
 }
 
-static OWNED: LazyLock<RwLock<HashMap<String, Owned>>> = LazyLock::new(Default::default);
-
-/// Make `reg` everything profile `id` renders with, for `owner`: each kind it has is registered
-/// and each kind it hasn't is cleared (a `.cube` profile that became a look, or the reverse, never
-/// keeps the other's registration).
-pub fn set(owner: u64, id: &str, reg: Registration) {
-    let fingerprint = reg.fingerprint();
-    match reg.lut {
-        Some(l) => crate::lut::register(id, l),
-        None => crate::lut::unregister(id),
-    }
-    match reg.look {
-        Some(l) => crate::profiles::register_look(id, l),
-        None => crate::profiles::unregister_look(id),
-    }
-    OWNED.write().unwrap_or_else(PoisonError::into_inner).insert(id.to_string(), Owned { owner, fingerprint });
-}
-
-/// Profile `id` renders with nothing of its own any more (deleted).
-pub fn remove(id: &str) {
-    crate::lut::unregister(id);
-    crate::profiles::unregister_look(id);
-    OWNED.write().unwrap_or_else(PoisonError::into_inner).remove(id);
-}
-
-/// Drop every registration of `owner` whose id `keep` doesn't keep.
-pub fn release(owner: u64, keep: &dyn Fn(&str) -> bool) {
-    let gone: Vec<String> = OWNED
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .iter()
-        .filter(|(id, o)| o.owner == owner && !keep(id))
-        .map(|(id, _)| id.clone())
-        .collect();
-    for id in gone {
-        remove(&id);
+impl ImportedProfile {
+    /// Whether a photo from camera `camera` (maker and model, as the catalog has it) may use it.
+    pub fn fits_camera(&self, camera: &str) -> bool {
+        self.camera.as_deref().is_none_or(|want| camera_matches(want, camera))
     }
 }
 
-/// The fingerprint of what profile `id` renders with (`0`: not an imported profile, or one with
-/// nothing registered).
-pub fn fingerprint(id: &str) -> u64 {
-    OWNED.read().unwrap_or_else(PoisonError::into_inner).get(id).map_or(0, |o| o.fingerprint)
+/// Whether camera `camera` (maker and model, as the catalog has it) is the camera `want` names (a
+/// profile's `crs:CameraModelRestriction`: a model, with or without its maker). Case, spacing and
+/// the maker on one side only don't count.
+pub fn camera_matches(want: &str, camera: &str) -> bool {
+    let norm = |s: &str| s.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>().join(" ");
+    let (want, camera) = (norm(want), norm(camera));
+    if want.is_empty() {
+        return true;
+    }
+    // (a catalog name without the maker matches a restriction with it only when it names more than a bare
+    // model number: "EOS R5" is "Canon EOS R5", "R5" isn't)
+    !camera.is_empty() && (camera == want || camera.ends_with(&format!(" {want}")) || (camera.contains(' ') && want.ends_with(&format!(" {camera}"))))
+}
+
+/// A session's imported profiles by id: what a render can resolve a profile id to. Cloning it is a
+/// snapshot (see the module documentation).
+#[derive(Clone, Debug, Default)]
+pub struct ImportedProfiles(Arc<HashMap<String, Arc<ImportedProfile>>>);
+
+impl PartialEq for ImportedProfiles {
+    fn eq(&self, other: &ImportedProfiles) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || (self.0.len() == other.0.len() && self.0.iter().all(|(id, p)| other.0.get(id).is_some_and(|q| q.fingerprint == p.fingerprint)))
+    }
+}
+
+impl ImportedProfiles {
+    /// Profile `id`'s content.
+    pub fn get(&self, id: &str) -> Option<&Arc<ImportedProfile>> {
+        self.0.get(id)
+    }
+
+    /// Profile `id`'s `.cube` table.
+    pub fn lut(&self, id: &str) -> Option<Arc<Lut3d>> {
+        self.get(id).and_then(|p| p.lut.clone())
+    }
+
+    /// Profile `id`'s own develop settings.
+    pub fn look(&self, id: &str) -> Option<Arc<Look>> {
+        self.get(id).and_then(|p| p.look.clone())
+    }
+
+    /// The fingerprint of what profile `id` renders with (`0`: not an imported profile, or one
+    /// with nothing to render with).
+    pub fn fingerprint(&self, id: &str) -> u64 {
+        self.get(id).map_or(0, |p| p.fingerprint)
+    }
+
+    /// Make `reg` everything profile `id` renders with: whatever it had before is replaced whole
+    /// (a `.cube` profile that became a look keeps nothing of the cube). A registration with
+    /// nothing in it leaves the id with nothing.
+    pub fn set(&mut self, id: &str, reg: Registration) {
+        let fingerprint = reg.fingerprint();
+        let map = Arc::make_mut(&mut self.0);
+        if fingerprint == 0 {
+            map.remove(id);
+            return;
+        }
+        let camera = reg.camera.filter(|c| !c.trim().is_empty());
+        let p = ImportedProfile { lut: reg.lut.map(Arc::new), look: reg.look.map(Arc::new), camera, sdr_only: reg.sdr_only, fingerprint };
+        map.insert(id.to_string(), Arc::new(p));
+    }
+
+    /// Profile `id` renders with nothing of its own any more (deleted).
+    pub fn remove(&mut self, id: &str) {
+        if self.0.contains_key(id) {
+            Arc::make_mut(&mut self.0).remove(id);
+        }
+    }
+
+    /// The profiles a photo from camera `camera` can use: those made for another camera are left
+    /// out (a render job's snapshot for that photo).
+    pub fn for_camera(&self, camera: &str) -> ImportedProfiles {
+        if self.0.values().all(|p| p.fits_camera(camera)) {
+            return self.clone();
+        }
+        ImportedProfiles(Arc::new(self.0.iter().filter(|(_, p)| p.fits_camera(camera)).map(|(id, p)| (id.clone(), p.clone())).collect()))
+    }
+
+    /// [`Self::fingerprint`] of profile `id` for a photo from camera `camera` (`0` when it is made
+    /// for another camera): what [`Self::for_camera`]'s snapshot gives.
+    pub fn fingerprint_for(&self, id: &str, camera: &str) -> u64 {
+        self.get(id).filter(|p| p.fits_camera(camera)).map_or(0, |p| p.fingerprint)
+    }
+
+    /// How many profiles it holds.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 /// FNV-1a, 64 bits: stable across runs and builds (the fingerprints key caches kept on disk).
@@ -159,42 +240,67 @@ mod tests {
     /// A profile changing kind under the same id keeps nothing of the other kind, and its
     /// fingerprint follows its content.
     #[test]
-    fn a_profile_registered_whole_clears_the_other_kind() {
+    fn a_profile_set_whole_clears_the_other_kind() {
         let id = "lut:test-imported-kind";
-        set(1, id, Registration { lut: Some(lut(0.5)), look: None });
-        assert!(crate::lut::get(id).is_some());
-        let cube = fingerprint(id);
+        let mut c = ImportedProfiles::default();
+        c.set(id, Registration { lut: Some(lut(0.5)), ..Default::default() });
+        assert!(c.lut(id).is_some());
+        let cube = c.fingerprint(id);
         assert_ne!(cube, 0);
-        set(1, id, Registration { lut: None, look: Some(look(30.0)) });
-        assert!(crate::lut::get(id).is_none(), "the cube is gone");
-        assert!(crate::profiles::look(id).is_some());
-        let l30 = fingerprint(id);
+        c.set(id, Registration { look: Some(look(30.0)), ..Default::default() });
+        assert!(c.lut(id).is_none(), "the cube is gone");
+        assert!(c.look(id).is_some());
+        let l30 = c.fingerprint(id);
         assert_ne!(l30, cube);
-        set(1, id, Registration { lut: None, look: Some(look(30.0)) });
-        assert_eq!(fingerprint(id), l30, "the same content, the same fingerprint");
-        set(1, id, Registration { lut: None, look: Some(look(40.0)) });
-        assert_ne!(fingerprint(id), l30);
-        set(1, id, Registration { lut: Some(lut(0.5)), look: None });
-        assert!(crate::profiles::look(id).is_none(), "the look is gone");
-        assert_eq!(fingerprint(id), cube);
-        remove(id);
-        assert_eq!(fingerprint(id), 0);
-        assert!(crate::lut::get(id).is_none());
+        c.set(id, Registration { look: Some(look(30.0)), ..Default::default() });
+        assert_eq!(c.fingerprint(id), l30, "the same content, the same fingerprint");
+        c.set(id, Registration { look: Some(look(40.0)), ..Default::default() });
+        assert_ne!(c.fingerprint(id), l30);
+        c.set(id, Registration { lut: Some(lut(0.5)), ..Default::default() });
+        assert!(c.look(id).is_none(), "the look is gone");
+        assert_eq!(c.fingerprint(id), cube);
+        c.remove(id);
+        assert_eq!(c.fingerprint(id), 0);
+        assert!(c.get(id).is_none());
     }
 
-    /// An owner releases only its own registrations, and keeps those it still lists.
+    /// A snapshot keeps what the catalogue held when it was taken; catalogues of two sessions
+    /// using the same id are independent.
     #[test]
-    fn release_drops_only_the_owners_unlisted_profiles() {
-        set(7001, "lut:test-imported-a", Registration { lut: Some(lut(0.1)), look: None });
-        set(7001, "lut:test-imported-b", Registration { lut: None, look: Some(look(10.0)) });
-        set(7002, "lut:test-imported-c", Registration { lut: Some(lut(0.2)), look: None });
-        release(7001, &|id| id == "lut:test-imported-a");
-        assert!(crate::lut::get("lut:test-imported-a").is_some());
-        assert!(crate::profiles::look("lut:test-imported-b").is_none());
-        assert_eq!(fingerprint("lut:test-imported-b"), 0);
-        assert!(crate::lut::get("lut:test-imported-c").is_some(), "another owner's");
-        for id in ["lut:test-imported-a", "lut:test-imported-c"] {
-            remove(id);
+    fn snapshots_and_catalogues_are_independent() {
+        let id = "lut:test-imported-snapshot";
+        let mut a = ImportedProfiles::default();
+        a.set(id, Registration { lut: Some(lut(0.1)), ..Default::default() });
+        let snap = a.clone();
+        assert_eq!(snap, a);
+        a.set(id, Registration { lut: Some(lut(0.9)), ..Default::default() });
+        assert_ne!(snap, a);
+        assert_eq!(snap.lut(id).map(|l| l.data[0]), Some([0.1; 3]), "the snapshot keeps the old table");
+        let mut b = ImportedProfiles::default();
+        b.set(id, Registration { look: Some(look(10.0)), ..Default::default() });
+        assert_eq!(a.lut(id).map(|l| l.data[0]), Some([0.9; 3]), "another session's id doesn't touch this one");
+        assert!(b.lut(id).is_none());
+        b.remove(id);
+        assert!(a.get(id).is_some());
+    }
+
+    /// A profile made for one camera is left out of the snapshot of a photo from another; the
+    /// maker may or may not be part of either name.
+    #[test]
+    fn a_camera_restricted_profile_resolves_only_for_its_camera() {
+        let id = "lut:test-imported-camera";
+        let mut c = ImportedProfiles::default();
+        c.set(id, Registration { look: Some(look(20.0)), camera: Some("EOS R5".into()), ..Default::default() });
+        c.set("lut:test-any", Registration { look: Some(look(10.0)), ..Default::default() });
+        for camera in ["Canon EOS R5", "canon  eos r5", "EOS R5"] {
+            assert!(c.for_camera(camera).get(id).is_some(), "{camera}");
+            assert_ne!(c.fingerprint_for(id, camera), 0, "{camera}");
         }
+        for camera in ["Canon EOS R6", "", "Nikon Z 8", "R5"] {
+            assert!(c.for_camera(camera).get(id).is_none(), "{camera}");
+            assert_eq!(c.fingerprint_for(id, camera), 0, "{camera}");
+            assert!(c.for_camera(camera).get("lut:test-any").is_some(), "an unrestricted one stays: {camera}");
+        }
+        assert!(camera_matches("Canon EOS R5", "EOS R5"), "a restriction naming the maker, a catalog without it");
     }
 }

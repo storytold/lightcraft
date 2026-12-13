@@ -1467,9 +1467,11 @@ fn lut_profiles_match() {
         return;
     }
     let src = scene(1, 900, 600);
-    let raw = SourceInfo { raw: true, ..Default::default() };
-    lightcraft_pipeline::lut::register("lut:gpu-test-17", look_lut(17, 1.0));
-    lightcraft_pipeline::lut::register("lut:gpu-test-domain", look_lut(9, 1.2));
+    let mut raw = SourceInfo { raw: true, ..Default::default() };
+    // (the render resolves imported profiles through its source info's snapshot of them)
+    for (id, lut) in [("lut:gpu-test-17", look_lut(17, 1.0)), ("lut:gpu-test-domain", look_lut(9, 1.2))] {
+        raw.profiles.set(id, lightcraft_pipeline::imported::Registration { lut: Some(lut), ..Default::default() });
+    }
     for (id, amount) in [("lut:gpu-test-17", 100.0), ("lut:gpu-test-17", 160.0), ("lut:gpu-test-domain", 60.0)] {
         for (name, edit) in [("default", (|_| {}) as Edit), ("saturated + curves + grain", saturated as Edit)] {
             let mut s = DevelopSettings::default();
@@ -1539,7 +1541,8 @@ fn hdr_float_render_matches() {
         s.light.blacks = -30.0;
         check_hdr(&format!("{p:?} HDR typical"), &src, &raw, &s, &req, true);
     }
-    lightcraft_pipeline::lut::register("lut:gpu-test-hdr", look_lut(17, 1.0));
+    let mut with_lut = raw.clone();
+    with_lut.profiles.set("lut:gpu-test-hdr", lightcraft_pipeline::imported::Registration { lut: Some(look_lut(17, 1.0)), ..Default::default() });
     let cases: [(&str, Edit); 7] = [
         ("HDR vignette out", |s| s.vignette.amount = -40.0),
         ("HDR vignette lighten", |s| s.vignette.amount = 40.0),
@@ -1563,7 +1566,7 @@ fn hdr_float_render_matches() {
     for (name, edit) in cases {
         let mut s = hdr(Process::LATEST);
         edit(&mut s);
-        check_hdr(name, &src, &raw, &s, &req, true);
+        check_hdr(name, &src, &with_lut, &s, &req, true);
     }
     // Apple ProRAW: Lightroom's chain with the highlights lifted past white
     let proraw = SourceInfo { proraw: Some(proraw_tone()), ..raw.clone() };

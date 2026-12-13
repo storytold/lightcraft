@@ -54,8 +54,11 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             let dir_group = rel.and_then(|d| group_from_dir(&d));
             // (the profiles of a file are kept even when its presets fail: a zip with a profile
             // and a damaged preset gives the profile and reports the preset)
-            let (parsed, looks) = read_presets_and_profiles(&f, &bytes, dir_group);
-            profiles.extend(looks);
+            let read = read_presets_and_profiles(&f, &bytes, dir_group);
+            profiles.extend(read.profiles);
+            // a zip's entries that couldn't be read, next to those that could
+            failed.extend(read.entry_errors.into_iter().map(|(entry, e)| json!([format!("{f}/{entry}"), e])));
+            let parsed = read.presets;
             if local && parsed.is_err() && effects.len() + effect_failed.len() > before {
                 continue;
             }

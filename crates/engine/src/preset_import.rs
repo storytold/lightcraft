@@ -570,32 +570,51 @@ pub(crate) fn build(props: &Props, values: &crate::crs_masks::Values, name: Stri
 
 /// Read the presets in file `name` (`bytes`); `group` names the group when the file doesn't
 /// (its folder). Zip bundles are read recursively. A profile written as XMP
-/// (`crs:PresetType="Look"`) is not a preset: see [`read_presets_and_profiles`].
+/// (`crs:PresetType="Look"`) is not a preset: see [`read_presets_and_profiles`]. A zip entry that
+/// can't be read fails the whole read here; [`read_presets_and_profiles`] gives it on its own.
 pub fn read_presets(name: &str, bytes: &[u8], group: Option<String>) -> Result<Vec<Imported>, String> {
-    let (presets, profiles) = read_presets_and_profiles(name, bytes, group);
-    let presets = presets?;
-    if presets.is_empty() && !profiles.is_empty() {
+    let read = read_presets_and_profiles(name, bytes, group);
+    let presets = read.presets?;
+    if let Some((entry, e)) = read.entry_errors.first() {
+        return Err(format!("{entry}: {e}"));
+    }
+    if presets.is_empty() && !read.profiles.is_empty() {
         return Err("a profile, not a preset (Import Profiles reads it)".into());
     }
     Ok(presets)
 }
 
+/// What [`read_presets_and_profiles`] found in one file.
+pub struct ReadFile {
+    /// Its presets (`Err`: none could be read, and why).
+    pub presets: Result<Vec<Imported>, String>,
+    /// The profiles written as XMP among them, given even when the presets fail.
+    pub profiles: Vec<crate::look_profiles::LookFile>,
+    /// The entries of a zip that couldn't be read while others could: `(path inside the zip,
+    /// reason)`. Each is a failure of its own, reported next to what the zip gave.
+    pub entry_errors: Vec<(String, String)>,
+}
+
 /// Read the presets in file `name` (`bytes`), and the profiles written as XMP among them (a pack
 /// mixes the two; those go to the imported profiles, never to the presets). `group` names the
 /// group when the file doesn't (its folder). Zip bundles are read recursively. The profiles found
-/// are given even when the presets fail: a zip holding a profile and a damaged preset gives the
-/// profile, and the error names the preset.
-pub fn read_presets_and_profiles(
+/// are given even when the presets fail, and a zip's damaged entries are given one by one next to
+/// what it held that could be read (a zip holding good presets or profiles and a damaged one gives
+/// the good ones and names the damaged one).
+pub fn read_presets_and_profiles(name: &str, bytes: &[u8], group: Option<String>) -> ReadFile {
+    let mut profiles = Vec::new();
+    let mut entry_errors = Vec::new();
+    let presets = read(name, bytes, group, &mut profiles, &mut entry_errors);
+    ReadFile { presets, profiles, entry_errors }
+}
+
+fn read(
     name: &str,
     bytes: &[u8],
     group: Option<String>,
-) -> (Result<Vec<Imported>, String>, Vec<crate::look_profiles::LookFile>) {
-    let mut profiles = Vec::new();
-    let presets = read(name, bytes, group, &mut profiles);
-    (presets, profiles)
-}
-
-fn read(name: &str, bytes: &[u8], group: Option<String>, profiles: &mut Vec<crate::look_profiles::LookFile>) -> Result<Vec<Imported>, String> {
+    profiles: &mut Vec<crate::look_profiles::LookFile>,
+    entry_errors: &mut Vec<(String, String)>,
+) -> Result<Vec<Imported>, String> {
     let path = Path::new(name);
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Preset".into());
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
@@ -615,20 +634,31 @@ fn read(name: &str, bytes: &[u8], group: Option<String>, profiles: &mut Vec<crat
                 }
                 let dir_group =
                     inner.rsplit_once('/').and_then(|(d, _)| group_from_dir(d)).or_else(|| group_from_dir(&stem)).or_else(|| group.clone());
+                // a local adjustment preset is a mask effect's to read (and report), not a preset
+                if crate::cmd::mask_effect_files::parse_bytes(&inner, &data).is_some() {
+                    continue;
+                }
                 let read = if iext == "mplumpack" {
                     crate::preset_luminar::read_mplumpack_within(&inner, &data, &mut budget)
                 } else {
-                    read(&inner, &data, dir_group, profiles)
+                    // (zips inside are passed over above: no entry errors come from below)
+                    read(&inner, &data, dir_group, profiles, &mut Vec::new())
                 };
                 match read {
                     Ok(v) => out.extend(v),
-                    Err(e) => errors.push(format!("{inner}: {e}")),
+                    Err(e) => errors.push((inner, e)),
                 }
             }
-            // (an archive of profiles only is no error, unless some of its entries couldn't be read)
-            if out.is_empty() && (profiles.len() == profiles_before || !errors.is_empty()) {
-                return Err(if errors.is_empty() { "no presets in this archive".into() } else { errors.join("; ") });
+            // nothing could be read: the archive fails, with each entry's reason
+            if out.is_empty() && profiles.len() == profiles_before {
+                return Err(if errors.is_empty() {
+                    "no presets in this archive".into()
+                } else {
+                    errors.iter().map(|(i, e)| format!("{i}: {e}")).collect::<Vec<_>>().join("; ")
+                });
             }
+            // else what could be read is given, and each damaged entry is a failure of its own
+            entry_errors.extend(errors);
             Ok(out)
         }
         "lmp" => crate::preset_luminar::read_lmp(name, bytes, group).map(|i| vec![i]),

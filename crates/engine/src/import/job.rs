@@ -724,7 +724,7 @@ impl Session {
             level,
             source,
             origin: p.source.clone(),
-            info: crate::media::source_info(&p),
+            info: self.media.with_profiles_for(&p, crate::media::source_info(&p)),
             settings: p.develop.clone(),
             request: lightcraft_pipeline::RenderRequest::fit(render_edge, render_edge),
             key,

@@ -1,9 +1,8 @@
 //! Base rendering profiles, backed by `craft_develop::profiles`, and the looks of imported profiles
-//! that carry develop settings of their own ([`register_look`]).
+//! that carry develop settings of their own ([`Look`], resolved through the render's
+//! [`crate::SourceInfo::profiles`]).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
 use lightcraft_develop::controls::{self, Section};
 use lightcraft_develop::{DevelopSettings, Treatment, VignetteStyle};
@@ -128,25 +127,9 @@ impl Look {
     }
 }
 
-static LOOKS: LazyLock<RwLock<HashMap<String, Arc<Look>>>> = LazyLock::new(Default::default);
-
-/// Make `look` part of profile `id` (replacing what it had).
-pub fn register_look(id: &str, look: Look) {
-    LOOKS.write().unwrap_or_else(PoisonError::into_inner).insert(id.to_string(), Arc::new(look));
-}
-
-/// Profile `id` no longer has a look of its own.
-pub fn unregister_look(id: &str) {
-    LOOKS.write().unwrap_or_else(PoisonError::into_inner).remove(id);
-}
-
-/// The look registered for profile `id`.
-pub fn look(id: &str) -> Option<Arc<Look>> {
-    LOOKS.read().unwrap_or_else(PoisonError::into_inner).get(id).cloned()
-}
-
-/// The settings the pipeline actually renders: user settings plus the profile's look.
-pub fn effective(s: &DevelopSettings) -> Cow<'_, DevelopSettings> {
+/// The settings the pipeline actually renders: user settings plus the profile's look (an imported
+/// profile's from `info`'s snapshot of the session's imported profiles).
+pub fn effective<'a>(s: &'a DevelopSettings, info: &crate::SourceInfo) -> Cow<'a, DevelopSettings> {
     let craft = crate::bridge::to_craft_settings(s);
     let out = match craft_develop::profiles::effective(&craft) {
         Cow::Borrowed(_) => Cow::Borrowed(s),
@@ -156,7 +139,7 @@ pub fn effective(s: &DevelopSettings) -> Cow<'_, DevelopSettings> {
             Cow::Owned(out)
         }
     };
-    let Some(look) = look(&s.profile.id).filter(|l| !l.is_empty()) else {
+    let Some(look) = info.profiles.look(&s.profile.id).filter(|l| !l.is_empty()) else {
         return out;
     };
     let k = if look.supports_amount { (s.profile.amount / 100.0).clamp(0.0, 2.0) } else { 1.0 };
@@ -179,22 +162,26 @@ mod tests {
         l.color.saturation = -40.0;
         l.wb.temp = 3000.0; // never part of a look
         l.curve.master = vec![Point::new(0.0, 0.1), Point::new(1.0, 1.0)];
-        register_look("test:look-amount", Look::new(&l, true));
+        let info = |look: Look| {
+            let mut info = crate::SourceInfo::default();
+            info.profiles.set("test:look-amount", crate::imported::Registration { look: Some(look), ..Default::default() });
+            info
+        };
+        let with = info(Look::new(&l, true));
         let mut s = DevelopSettings::default();
         s.profile.id = "test:look-amount".into();
         s.light.contrast = 80.0;
         for (amount, contrast, sat, y0) in [(0.0, 80.0, 0.0, None), (50.0, 95.0, -20.0, Some(0.05)), (200.0, 100.0, -80.0, Some(0.2))] {
             s.profile.amount = amount;
-            let e = effective(&s);
+            let e = effective(&s, &with);
             assert_eq!((e.light.contrast, e.color.saturation, e.wb.temp), (contrast, sat, s.wb.temp), "{amount}");
             let y = e.curve.master.first().map(|p| p.y);
             assert!(y.zip(y0).map_or(y0.is_none() && identity(&e.curve.master), |(a, b)| (a - b).abs() < 1e-9), "{amount}: {y:?}");
         }
         // a look without Amount applies fully
-        register_look("test:look-amount", Look::new(&l, false));
+        let fixed = info(Look::new(&l, false));
         s.profile.amount = 0.0;
-        assert_eq!(effective(&s).color.saturation, -40.0);
-        unregister_look("test:look-amount");
-        assert!(matches!(effective(&s), Cow::Borrowed(_)));
+        assert_eq!(effective(&s, &fixed).color.saturation, -40.0);
+        assert!(matches!(effective(&s, &crate::SourceInfo::default()), Cow::Borrowed(_)), "a render without it: nothing");
     }
 }

@@ -74,6 +74,7 @@ impl Default for MediaCache {
             rendered: Arc::new(PreviewCache::memory(rendered_budget(budget))),
             denoise: DenoiseIndex::default(),
             camera_profiles: HashMap::new(),
+            imported_profiles: Default::default(),
         }
     }
 }
@@ -403,6 +404,18 @@ impl MediaCache {
         r
     }
 
+    /// `info` with a snapshot of this session's imported creative profiles: what a render job built now resolves an
+    /// imported profile with, whatever the session holds when the job runs.
+    pub fn with_profiles(&self, info: SourceInfo) -> SourceInfo {
+        SourceInfo { profiles: self.imported_profiles.clone(), ..info }
+    }
+
+    /// [`Self::with_profiles`] for a render of photo `p`: without the profiles made for another camera than its own
+    /// (`crs:CameraModelRestriction`).
+    pub fn with_profiles_for(&self, p: &Photo, info: SourceInfo) -> SourceInfo {
+        SourceInfo { profiles: self.imported_profiles.for_camera(&p.meta.camera), ..info }
+    }
+
     /// The imported camera profile photo `p` develops with, when its profile setting names one this library has: what a
     /// source decoded with it is tagged with (its id and the file's fingerprint), and the profile.
     pub fn camera_profile_of(&self, p: &Photo) -> Option<(String, Arc<DcpProfile>)> {
@@ -414,13 +427,15 @@ impl MediaCache {
     }
 
     /// What a render with profile `profile_id` adds to its cache keys: the imported camera profile's fingerprint, or
-    /// the fingerprint of what an imported creative profile (`.cube` LUT, profile read from XMP) renders with
-    /// ([`lightcraft_pipeline::imported::fingerprint`]: the same for the same content, so a profile imported again
-    /// unchanged keeps its cached renders, and a new one when it is replaced or removed); 0 for any other profile and
-    /// for a camera profile this library no longer has (it renders without it).
-    pub fn camera_profile_salt(&self, profile_id: &str) -> u64 {
+    /// the fingerprint of what an imported creative profile (`.cube` LUT, profile read from XMP) renders with in
+    /// [`Self::imported_profiles`] (the same for the same content, so a profile imported again unchanged keeps its
+    /// cached renders, and a new one when it is replaced or removed); 0 for any other profile and for a camera
+    /// profile this library no longer has (it renders without it), and for a creative profile made for another camera
+    /// than photo `p`'s (it renders without it). A render job reads it while it takes its snapshot of the imported
+    /// profiles ([`Self::with_profiles_for`]), so its key and its pixels come from the same content.
+    pub fn camera_profile_salt(&self, p: &Photo, profile_id: &str) -> u64 {
         if !crate::cmd::dcp_profiles::is_dcp_id(profile_id) {
-            return lightcraft_pipeline::imported::fingerprint(profile_id);
+            return self.imported_profiles.fingerprint_for(profile_id, &p.meta.camera);
         }
         self.camera_profiles.get(profile_id).map_or(0, |d| d.fingerprint)
     }
