@@ -3926,11 +3926,13 @@ fn a_file_moved_into_a_browsed_folder_and_out_again_leaves_nothing() {
     }
     assert_eq!(h.app.session.previous_active, Some(moved));
     std::fs::rename(folder.join("moved.png"), home.join("moved.png")).unwrap();
-    // ... and chosen again while the folder is read (held until then): it stays for now
+    // ... and chosen again while the folder is read (held until then): it stays for now, also when the folder is
+    // clicked once more meanwhile
     let held = || crate::import::HELD_RESOLVES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     held().push(path.clone());
     open(&mut h);
     h.app.run("library.select", json!({"ids": [moved.0]})).unwrap();
+    open(&mut h);
     held().retain(|p| *p != path);
     h.settle(SETTLE);
     assert_eq!(names(&mut h), ["moved.png", "other.png"], "a photo chosen while the folder is read stays");

@@ -419,3 +419,36 @@ fn records_on_a_disk_that_is_away_stay() {
     assert_eq!(s.forget_gone_from(&disk, false, &[], &[]), 0, "a disk that is away");
     assert!(s.catalog.photo(PhotoId(1)).is_some());
 }
+
+/// Files in a subfolder that can't be read are not taken for gone; once it can be read, those that are gone go.
+#[cfg(unix)]
+#[test]
+fn records_in_a_folder_without_access_stay() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp_dir("no-access");
+    let (a, lib) = (root.join("a"), root.join("lib"));
+    let sub = a.join("sub");
+    png(&a.join("top.png"), 1);
+    png(&sub.join("gone.png"), 2);
+    png(&sub.join("there.png"), 3);
+    let clock = Arc::new(Mutex::new("2026-08-01T10:00:00".to_string()));
+    let mut s = open(&lib, &clock);
+    let browse = |s: &mut Session| s.execute("library.browse", &json!({"path": a.to_string_lossy(), "subfolders": true})).unwrap();
+    browse(&mut s);
+    std::fs::remove_file(sub.join("gone.png")).unwrap();
+    let access = |mode: u32| std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(mode)).unwrap();
+    access(0o000);
+    if std::fs::read_dir(&sub).is_ok() {
+        access(0o755);
+        let _ = std::fs::remove_dir_all(&root);
+        lightcraft_testkit::skip!(System, "a folder without access can still be read here (running as root?)");
+        return;
+    }
+    let closed = browse(&mut s)["forgotten"].clone();
+    access(0o755);
+    assert_eq!(closed, 0, "nobody can tell whether they are gone");
+    assert_eq!(local_paths(&s), ["gone.png", "there.png", "top.png"]);
+    assert_eq!(browse(&mut s)["forgotten"], 1);
+    assert_eq!(local_paths(&s), ["there.png", "top.png"]);
+    let _ = std::fs::remove_dir_all(&root);
+}

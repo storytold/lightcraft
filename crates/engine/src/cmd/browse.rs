@@ -92,8 +92,10 @@ fn forget_gone(s: &mut Session, dir: &str, subfolders: bool, files: &[String], k
         .filter(|p| !smart.as_ref().is_some_and(|d| crate::smart::file_path(d, p).exists()))
         .filter(|p| match &p.source {
             // a file left out of the listing is checked on disk: another spelling of its path, or
-            // a listing that missed it, keeps it
-            Source::File { path } => in_folder(path, dir, subfolders) && !listed.contains(path.as_str()) && !Path::new(path).exists(),
+            // a listing that missed it, keeps it, and so does a disk that won't say (a folder without access)
+            Source::File { path } => {
+                in_folder(path, dir, subfolders) && !listed.contains(path.as_str()) && matches!(Path::new(path).try_exists(), Ok(false))
+            }
             Source::Demo { .. } => false,
         })
         .filter(|p| !volume_of(p).is_some_and(|disk| *away.entry(disk).or_insert_with_key(|disk| disk_is_away(Path::new(disk)))))

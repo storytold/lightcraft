@@ -165,6 +165,18 @@ pub fn open(app: &mut LightcraftApp, paths: Vec<String>) -> Result<Value, String
     Ok(json!({"scanning": true}))
 }
 
+/// Keep the active photo in view while a folder is read. A photo picked here was not chosen by the person; one they
+/// chose since the folder was opened still counts as chosen.
+fn keep_active_while_scanning(app: &mut LightcraftApp) {
+    let before = app.session.selection.clone();
+    app.session.keep_active_in_view();
+    if app.session.selection != before
+        && let Some(t) = app.scan.as_mut()
+    {
+        t.selected = app.session.selection.clone();
+    }
+}
+
 /// Show a folder's photos in the Local view (`library.browse` from the UI): the view switches at
 /// once, the folder is listed and read on a worker thread (a network share can take minutes),
 /// and the photos then join the view in small batches under a progress window. A browse already
@@ -186,10 +198,7 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
     if running && !through_dotdot && app.session.browse.as_ref().is_some_and(|b| b.path == dir_s && b.subfolders == subfolders) {
         // already reading this folder: clicking it again must not restart the progress
         app.session.source = lightcraft_engine::LibrarySource::Folder;
-        app.session.keep_active_in_view();
-        if let Some(t) = app.scan.as_mut() {
-            t.selected = app.session.selection.clone();
-        }
+        keep_active_while_scanning(app);
         return Ok(json!({"path": dir_s, "subfolders": subfolders, "scanning": true}));
     }
     stop_scan(app);
@@ -308,14 +317,7 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
         && let Some(b) = app.session.browse.as_mut().filter(|b| b.path != root)
     {
         b.path = root;
-        let before = app.session.selection.clone();
-        app.session.keep_active_in_view();
-        // (a photo picked here was not chosen by the person)
-        if app.session.selection != before
-            && let Some(t) = app.scan.as_mut()
-        {
-            t.selected = app.session.selection.clone();
-        }
+        keep_active_while_scanning(app);
     }
     let Some(task) = app.scan.as_ref() else { return };
     let end = match task.rx.try_recv() {
