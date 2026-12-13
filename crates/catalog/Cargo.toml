@@ -24,6 +24,7 @@ web-time = { workspace = true }
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+lightcraft-wincolor = { workspace = true }
 winapi-util = { workspace = true }
 
 [dev-dependencies]
