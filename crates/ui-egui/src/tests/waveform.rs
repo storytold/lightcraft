@@ -1,6 +1,7 @@
 //! The Waveform under the histogram (Window ▸ Waveform): shown only when asked for, on together with the
 //! vectorscope (as tabs: tests/scope_tabs.rs), measured while it is in front, and set by `view.waveform`.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
@@ -47,12 +48,12 @@ fn the_waveform_shows_under_the_histogram_only_when_asked_for() {
     let histogram = widget(&h, "histogram").expect("the histogram is on screen");
     assert!(scope.top() >= histogram.bottom(), "under the histogram: {scope:?} {histogram:?}");
     let measured = h.app.renderer.scope_measurement(Scope::Waveform).expect("measured");
-    assert!(measured.waveform().is_some_and(|w| w.total > 0));
+    assert!(measured.waveform().is_some_and(|w| w.luma.total > 0));
     h.view.ctx.enable_accesskit();
     h.step();
     h.step();
     let tree = h.view.accesskit.clone().expect("an accessibility tree");
-    let node = tree.nodes.iter().map(|(_, n)| n).find(|n| n.label().is_some_and(|l| l.starts_with("Waveform"))).expect("a Waveform node");
+    let node = tree.nodes.iter().map(|(_, n)| n).find(|n| n.label().is_some_and(|l| l == "Waveform")).expect("a Waveform node");
     assert!(node.supports_action(egui::accesskit::Action::Focus), "keyboard-focusable");
     assert_eq!(node.live(), Some(egui::accesskit::Live::Polite), "what the plot says is announced");
     assert!(node.value().is_some_and(|v| !v.is_empty()), "the plot says in words what it shows");
@@ -85,7 +86,10 @@ fn the_settings_round_trip_and_a_bad_gain_changes_nothing() {
     assert_eq!(r["ok"], true, "the settings button is on screen: {r}");
     h.settle(SETTLE);
     let text = h.painted_text();
-    assert!(["Points", "Guides", "Graticule", "Clipping", "Gain"].iter().all(|w| text.iter().any(|t| t == w)), "the menu is open: {text:?}");
+    assert!(
+        ["Channels", "Points", "Guides", "Graticule", "Clipping", "Gain"].iter().all(|w| text.iter().any(|t| t == w)),
+        "the menu is open: {text:?}"
+    );
 }
 
 /// The scopes are on together (a later one comes to the front), turning one off leaves the other, and the
@@ -112,4 +116,57 @@ fn the_waveform_and_the_vectorscope_are_on_together() {
     assert!(widget(&h, "waveform").is_none() && widget(&h, "vectorscope").is_some());
     let measured = h.app.renderer.scope_measurement(Scope::Vectorscope).expect("measured");
     assert!(measured.vectorscope(1).is_some());
+}
+
+/// The measured waveform of the active photo, once there is one.
+fn measured_waveform(h: &Headless) -> Option<Arc<lightcraft_raster::scope::Waveform>> {
+    h.app.renderer.scope_measurement(Scope::Waveform)?.waveform().cloned()
+}
+
+/// `channels` is kept and reported, a value that is none of them errors and changes nothing.
+#[test]
+fn the_channels_round_trip_and_a_bad_one_changes_nothing() {
+    let mut h = edit_panel();
+    run(&mut h, "view.waveform", json!({"show": true}));
+    assert_eq!(h.app.ui.waveform.channels, crate::state::WaveformChannels::Luma, "luma is the default");
+    let r = run(&mut h, "view.waveform", json!({"channels": "rgb"}));
+    assert_eq!(r["result"]["channels"], "rgb", "{r}");
+    assert_eq!(r["result"]["show"], true, "a setting alone keeps it shown: {r}");
+    assert_eq!(h.app.ui.waveform.channels, crate::state::WaveformChannels::Rgb);
+    let set = h.app.ui.waveform;
+    for bad in [json!({"channels": "cyan"}), json!({"channels": 3}), json!({"channels": "red", "gain": 3})] {
+        let r = run(&mut h, "view.waveform", bad.clone());
+        assert_eq!(r["ok"], false, "{bad} refused: {r}");
+        assert_eq!(h.app.ui.waveform, set, "{bad} changed nothing");
+    }
+}
+
+/// Switching channels draws the grids the measurement already holds: it is not measured again, and the
+/// plot's description says what it now shows.
+#[test]
+fn switching_channels_does_not_measure_again_and_is_described() {
+    let mut h = edit_panel();
+    run(&mut h, "view.waveform", json!({"show": true}));
+    assert!(h.step_until(SETTLE, |h| measured_waveform(h).is_some()), "the waveform is measured");
+    let before = measured_waveform(&h).expect("measured");
+    h.view.ctx.enable_accesskit();
+    let described = |h: &mut Headless| {
+        h.step();
+        h.step();
+        let tree = h.view.accesskit.clone().expect("an accessibility tree");
+        let node = tree.nodes.iter().map(|(_, n)| n).find(|n| n.label().is_some_and(|l| l == "Waveform")).expect("a Waveform node");
+        format!("{:?} {:?}", node.label(), node.description())
+    };
+    assert!(described(&mut h).contains("Brightness"), "luma says brightness");
+    for (channels, words) in [("red", "Red values"), ("rgb", "Red, green and blue values")] {
+        let r = run(&mut h, "view.waveform", json!({"channels": channels}));
+        assert_eq!(r["ok"], true, "{r}");
+        let said = described(&mut h);
+        for _ in 0..5 {
+            h.step();
+        }
+        assert!(said.contains(words), "{channels}: {said}");
+        let now = measured_waveform(&h).expect("still measured");
+        assert!(Arc::ptr_eq(&before, &now), "{channels}: not measured again");
+    }
 }

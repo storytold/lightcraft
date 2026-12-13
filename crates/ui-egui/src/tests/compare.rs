@@ -318,8 +318,23 @@ fn compare_zoom_window_tracks_the_zoomed_pane() {
     let r = h.request("engine.execute", json!({"command": "view.compare"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.app.ui.zoom = Zoom::Percent(100.0);
-    h.settle(super::ui_settle_timeout());
     let candidate = vis[1];
+    // exactly what is read below: the candidate pane's window, and its window and whole-frame
+    // textures, rendered for the current request (thumbnails elsewhere may still be rendering)
+    let ready = |h: &Headless| {
+        let id = lightcraft_catalog::PhotoId(candidate);
+        let current = |slot: Slot| {
+            h.app.renderer.textures.get(&slot).is_some_and(|t| t.photo == id && Some(t.key) == h.app.renderer.wanted(slot))
+                && !h.app.renderer.is_pending(slot)
+        };
+        h.app.compare_windows[1].is_some_and(|w| w.photo == id) && current(Slot::CompareRegion(1)) && current(Slot::Compare(1))
+    };
+    assert!(
+        h.step_until(SETTLE, ready),
+        "the candidate pane's zoom window and whole-frame render arrive: window {:?}, pending {:?}",
+        h.app.compare_windows[1],
+        h.app.renderer.pending_slots()
+    );
     let photo = h.app.session.catalog.photo(lightcraft_catalog::PhotoId(candidate)).cloned().expect("photo");
     let frame = lightcraft_pipeline::geometry::Frame::with_lens(
         photo.width.max(1) as usize,

@@ -647,6 +647,69 @@ fn a_gpu_lost_while_running_turns_the_gpu_off_next_time() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Issue #1337: the window's own device was lost (DX12 "device instance has been suspended",
+/// 0x887A0005) and wgpu-core panicked in `PendingWrites::activate` with `Err(Lost)`; the compute
+/// device never noticed, so the stop was not even recognised as a GPU loss. The panic payload says
+/// it; other panics are not mistaken for one.
+#[test]
+fn a_lost_window_device_is_recognised_from_the_panic() {
+    let payload: Box<dyn std::any::Any + Send> = Box::new("called `Result::unwrap()` on an `Err` value: Lost".to_string());
+    assert_eq!(lost_device_panic(payload.as_ref()).as_deref(), Some("the window's GPU device was lost"));
+    let payload: Box<dyn std::any::Any + Send> = Box::new("Validation Error\n\nCaused by:\n  Parent device is lost");
+    assert!(lost_device_panic(payload.as_ref()).is_some());
+    let payload: Box<dyn std::any::Any + Send> = Box::new("device lost (Unknown): Device is lost".to_string());
+    assert!(lost_device_panic(payload.as_ref()).is_some());
+    for other in ["index out of bounds: the len is 3 but the index is 7", "called `Result::unwrap()` on an `Err` value: Lost connection to peer"] {
+        let payload: Box<dyn std::any::Any + Send> = Box::new(other.to_string());
+        assert_eq!(lost_device_panic(payload.as_ref()), None, "{other}");
+    }
+    let payload: Box<dyn std::any::Any + Send> = Box::new(42u32);
+    assert_eq!(lost_device_panic(payload.as_ref()), None, "not a message");
+}
+
+/// Issue #1337: the restart keeps the options and the library the launch chose (also one named
+/// by a `catalog.snap` or folder argument), but not the files, which were imported already.
+#[test]
+fn a_gpu_loss_restart_keeps_the_options_and_the_library_not_the_files() {
+    let os = |a: &[&str]| -> Vec<std::ffi::OsString> { a.iter().map(Into::into).collect() };
+    let lib = std::path::Path::new("D:\\Lib");
+    let kept = restart_args(os(&["--control", "7980", "a.jpg", "--library", "E:\\Old", "--no-demo", "b.arw", "--", "--c.jpg"]), Some(lib));
+    assert_eq!(kept, os(&["--control", "7980", "--no-demo", "--library", "D:\\Lib"]));
+    assert_eq!(restart_args(os(&["x.arw"]), None), os(&[]), "no library chosen: the remembered one opens");
+}
+
+/// Issue #1337: a Nightly Launcher start's profile header survives the restart, with its values,
+/// and the child's own parser accepts it; the files after the Launcher's `--` do not.
+#[test]
+fn a_gpu_loss_restart_keeps_the_nightly_header_and_parses_again() {
+    let root = if cfg!(windows) { r"C:\NightlyData\profiles\lightcraft" } else { "/nightly-data/profiles/lightcraft" };
+    let library = std::path::Path::new(if cfg!(windows) { r"D:\Lib" } else { "/lib" });
+    let argv: Vec<std::ffi::OsString> =
+        ["--launch-profile", craft_nightly::NIGHTLY_V1_CONTRACT, "--profile-root", root, "--", "a.jpg"].iter().map(Into::into).collect();
+    let restarted = restart_args(argv, Some(library));
+    let launch = craft_nightly::parse_startup(
+        craft_nightly::BuildFlavor::NightlyV1,
+        &crate::profile_root::app_profile_spec(),
+        restarted,
+        &craft_nightly::StartupOptions::new(),
+    )
+    .unwrap();
+    assert!(launch.profile.is_nightly());
+    let rest = launch.passthrough_args_with_launcher_separator();
+    let at = rest.iter().position(|a| a == "--library").unwrap();
+    assert_eq!(rest.get(at + 1).map(std::path::PathBuf::from).as_deref(), Some(library));
+    assert!(!rest.iter().any(|a| a == "a.jpg"));
+}
+
+/// Issue #1337: a GPU loss soon after a GPU-loss restart is not restarted again.
+#[test]
+fn a_gpu_loss_right_after_a_restart_is_not_restarted_again() {
+    use crate::gpu_crash::{RAPID_REPEAT, lost_again_too_soon};
+    assert!(lost_again_too_soon(true, RAPID_REPEAT / 2));
+    assert!(!lost_again_too_soon(true, RAPID_REPEAT * 2));
+    assert!(!lost_again_too_soon(false, RAPID_REPEAT / 2));
+}
+
 /// Issue #136: a GPU init marker left by a crashed launch is reported once and removed.
 #[test]
 fn gpu_crash_marker_is_reported_once() {
@@ -1333,6 +1396,7 @@ fn quit_warns_when_an_ordinary_render_outlasts_the_deadline() {
             denoise: None,
             camera_profile: None,
             outliers: false,
+            lens: None,
             reduced: None,
         };
         app.renderer.request(Slot::Main, job, 1);

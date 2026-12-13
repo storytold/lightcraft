@@ -13,6 +13,10 @@ fn new_smart_rules_instance() -> u64 {
 }
 
 impl Dialog {
+    pub(crate) fn waits_for_path_copy(&self) -> bool {
+        matches!(self, Dialog::EmptyRecentlyDeleted { copy_result: Some(_), .. })
+    }
+
     /// A fresh Create Preset dialog.
     pub fn create_preset() -> Dialog {
         Dialog::CreatePreset { name: String::new(), group: "User Presets".into(), groups: default_preset_groups() }
@@ -350,6 +354,22 @@ pub enum Dialog {
     /// Confirm moving photos to Recently Deleted.
     ConfirmDelete {
         count: usize,
+    },
+    /// Confirm Empty Recently Deleted: the photos leave the library, their files stay on disk.
+    EmptyRecentlyDeleted {
+        /// What Recently Deleted held when the question was asked: if it holds anything else by
+        /// the time it is answered, nothing is removed.
+        ids: Vec<u64>,
+        files: usize,
+        /// Snapshot behind the displayed count, shared by cloned dialog frames.
+        #[serde(default)]
+        paths: std::sync::Arc<[String]>,
+        /// The browser's pending reply belongs to this open dialog only.
+        #[serde(skip)]
+        copy_result: Option<std::sync::Arc<std::sync::OnceLock<bool>>>,
+        /// The library the question was asked in (`Session::library_generation`): ids are
+        /// numbered per library, so in another one they name other photos.
+        library: u64,
     },
     /// Confirm moving photos dropped on a Folders row into that folder on disk
     /// (`photo.moveToFolder`). `name`: the folder's name, as the question says it.

@@ -170,6 +170,41 @@ fn a_narrow_window_shrinks_the_panels_without_forgetting_their_width() {
     assert_eq!(widget(&h, "panel:right_panel").width(), 480.0);
 }
 
+/// With the Library, Tools and Presets all open, a narrow window shows Presets as a tab of Tools' column so the
+/// photo keeps its width instead of the panels drawing over each other; the saved layout keeps Presets' own column.
+#[test]
+fn a_narrow_window_with_three_panels_open_tabs_the_inner_one_instead_of_overlapping() {
+    use crate::docking::{Panel, column_rect, columns};
+    use craft::behavior::dock::DockEdge;
+    let mut h = demo([1400.0, 900.0], json!({"view": "detail", "right": "edit", "leftPanel": true}));
+    h.app.run("panel.presets", json!({})).unwrap();
+    h.settle(SETTLE);
+    let end_columns =
+        |h: &Headless| columns(h.app.ui.docking.as_ref().unwrap(), DockEdge::End).into_iter().map(|(_, groups)| groups).collect::<Vec<_>>();
+    let own_columns = vec![vec![vec![Panel::Tools]], vec![vec![Panel::Presets]]];
+    assert_eq!(end_columns(&h), own_columns);
+    let column = |h: &Headless, panel| column_rect(&h.view.ctx, panel);
+    let apart = |a: egui::Rect, b: egui::Rect| a.right() <= b.left() + 0.5 || b.right() <= a.left() + 0.5;
+    assert!(column(&h, Panel::Presets).is_some_and(|presets| column(&h, Panel::Tools).is_some_and(|tools| apart(presets, tools))));
+    for width in [1000.0, 900.0] {
+        h.request("ui.resize", json!({"width": width, "height": 800.0}), T);
+        h.settle(SETTLE);
+        let photo = h.app.canvas_rect.expect("the photo area is drawn");
+        assert!(photo.width() >= MIN_PHOTO_WIDTH - 1.0, "{width}: photo {photo:?}");
+        let drawn: Vec<_> = [Panel::Library, Panel::Tools, Panel::Presets].into_iter().filter_map(|panel| column(&h, panel)).collect();
+        assert!(drawn.len() >= 2, "{width}: {drawn:?}");
+        for (at, rect) in drawn.iter().enumerate() {
+            assert!(apart(*rect, photo), "{width}: column {rect:?} overlaps the photo {photo:?}");
+            assert!(drawn[at + 1..].iter().all(|other| apart(*rect, *other)), "{width}: column {rect:?} overlaps another in {drawn:?}");
+        }
+        assert_eq!(end_columns(&h), own_columns, "{width}: the saved layout is not changed");
+    }
+    h.request("ui.resize", json!({"width": 1400.0, "height": 900.0}), T);
+    h.settle(SETTLE);
+    let (tools, presets) = (column(&h, Panel::Tools), column(&h, Panel::Presets));
+    assert!(tools.zip(presets).is_some_and(|(tools, presets)| apart(tools, presets)), "{tools:?} {presets:?}");
+}
+
 /// The left sidebar's Albums, Local, By Date and Keywords headers fold their sections; the choice
 /// is part of the saved UI state.
 #[test]
@@ -2207,7 +2242,7 @@ fn a_count_overtaken_by_edits_still_shows_a_file_that_is_gone() {
     let t0 = std::time::Instant::now();
     let mut rating = 0u8;
     while !has(&h, "source:missing") {
-        assert!(t0.elapsed() < Duration::from_secs(30), "the Missing Photos row never came while edits kept coming");
+        assert!(t0.elapsed() < crate::headless::test_wait(Duration::from_secs(30)), "the Missing Photos row never came while edits kept coming");
         rating = (rating + 1) % 5;
         h.app.session.catalog.apply(Op::SetRating { id: PhotoId(id.0), rating }).unwrap();
         h.step();
@@ -3097,6 +3132,127 @@ fn delete_permanently_shows_the_key_only_when_it_would_do_that() {
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert_eq!(hint(&h), None, "Masking takes the key");
+}
+
+/// Photo ▸ Empty Recently Deleted asks first (#4894): the photos leave the library and their files stay
+/// on disk. Cancel leaves them in Recently Deleted; confirming removes them.
+#[test]
+fn empty_recently_deleted_asks_first() {
+    let mut h = folders_app(&["/photos/b.jpg", "/photos/a.jpg"]);
+    let all = h.app.session.visible_cloned();
+    let photos = all[..2].to_vec();
+    let ids: Vec<u64> = photos.iter().map(|p| p.0).collect();
+    exec(&mut h, "library.select", json!({"ids": ids}));
+    exec(&mut h, "photo.delete", json!({"ids": ids}));
+    exec(&mut h, "library.source", json!({"kind": "recentlyDeleted"}));
+    h.settle(SETTLE);
+    let in_trash = |h: &Headless| photos.iter().all(|p| h.app.session.catalog.photo(*p).is_some_and(|p| p.deleted));
+
+    crate::menubar::run_item(&mut h.app, "library.emptyRecentlyDeleted", json!({})).unwrap();
+    h.settle(SETTLE);
+    let Some(crate::state::Dialog::EmptyRecentlyDeleted { ids: asked, .. }) = h.app.ui.dialog.clone() else {
+        panic!("the menu item asks: {:?}", h.app.ui.dialog)
+    };
+    assert_eq!(asked.len(), 2);
+    click(&mut h, "button:copyKeptPaths");
+    assert_eq!(h.view.clipboard, "/photos/a.jpg\n/photos/b.jpg");
+    let count = h.view.clipboard.lines().count().to_string();
+    assert!(h.app.ui.toast.as_ref().is_some_and(|(message, ..)| message.split_whitespace().any(|word| word == count)));
+    assert!(in_trash(&h), "asking removes nothing");
+    h.request("ui.dialog.cancel", json!({}), T);
+    assert_eq!(h.app.ui.dialog, None);
+    assert!(in_trash(&h), "Cancel keeps the photos in Recently Deleted");
+
+    crate::menubar::run_item(&mut h.app, "library.emptyRecentlyDeleted", json!({})).unwrap();
+    h.settle(SETTLE);
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(photos.iter().all(|p| h.app.session.catalog.photo(*p).is_none()), "confirming removes them from the library");
+}
+
+/// A host may refuse clipboard access. The same dialog still lets the user save the exact list.
+#[test]
+fn empty_recently_deleted_can_save_paths_without_clipboard_access() {
+    let saved = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let output = saved.clone();
+    let mut h = folders_app(&["/photos/b.jpg", "/photos/a.jpg"]);
+    let expected = ["/photos/a.jpg", "/photos/b.jpg"];
+    let reply = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let pending = reply.clone();
+    h.app.services.copy_file_paths = Some(Box::new(move |paths, finished| {
+        assert_eq!(paths, expected);
+        *pending.borrow_mut() = Some(finished);
+    }));
+    h.app.services.write = Some(Box::new(move |_, bytes| {
+        *output.borrow_mut() = bytes.to_vec();
+        Ok(())
+    }));
+    let ids = h.app.session.visible_cloned();
+    exec(&mut h, "library.select", json!({"ids": ids}));
+    exec(&mut h, "photo.delete", json!({"ids": ids}));
+    crate::menubar::run_item(&mut h.app, "library.emptyRecentlyDeleted", json!({})).unwrap();
+    h.settle(SETTLE);
+    h.app.ui.toast = None;
+    click(&mut h, "button:copyKeptPaths");
+    assert!(h.app.ui.toast.is_none(), "only the host knows whether the copy succeeded");
+    assert!(reply.borrow().is_some() && h.view.clipboard.is_empty());
+    let confirm = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(confirm["ok"], false, "Empty must wait for the clipboard outcome");
+    assert!(h.app.ui.dialog.is_some());
+    reply.borrow_mut().take().unwrap()(false);
+    h.settle(SETTLE);
+    assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("Save Path List")));
+    click(&mut h, "button:saveKeptPaths");
+    assert_eq!(&*saved.borrow(), b"/photos/a.jpg\n/photos/b.jpg");
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().deleted));
+    let confirm = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(confirm["ok"], true);
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).is_none()));
+}
+
+/// A photo trashed while the question is open (an agent, a command) was never asked about, so
+/// confirming removes nothing (#4894).
+#[test]
+fn empty_recently_deleted_removes_only_what_it_asked_about() {
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
+    let photos = h.app.session.visible_cloned()[..3].to_vec();
+    exec(&mut h, "photo.delete", json!({"ids": [photos[0].0, photos[1].0]}));
+    exec(&mut h, "library.source", json!({"kind": "recentlyDeleted"}));
+    h.settle(SETTLE);
+
+    crate::menubar::run_item(&mut h.app, "library.emptyRecentlyDeleted", json!({})).unwrap();
+    h.settle(SETTLE);
+    h.app.run("photo.delete", json!({"ids": [photos[2].0]})).unwrap();
+    h.settle(SETTLE);
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(photos.iter().all(|p| h.app.session.catalog.photo(*p).is_some_and(|p| p.deleted)), "all three stay in Recently Deleted");
+}
+
+/// Photo ids are numbered per library: a question left open while another library opens removes
+/// nothing there (#4894).
+#[test]
+fn empty_recently_deleted_left_open_while_another_library_opens_removes_nothing() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-empty-trash-switch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    session.open_library(dir.join("first"), true).unwrap();
+    let services = Services { png: None, local_places: Some(Vec::new()), ..Default::default() };
+    let mut h = Headless::new(LightcraftApp::new(session, services), [1400.0, 900.0], 1.0);
+    h.settle(SETTLE);
+    let first = h.app.session.catalog.photos().next().expect("the library is seeded").id;
+    exec(&mut h, "photo.delete", json!({"ids": [first.0]}));
+
+    crate::menubar::run_item(&mut h.app, "library.emptyRecentlyDeleted", json!({})).unwrap();
+    h.settle(SETTLE);
+    h.app.run("app.openLibrary", json!({"path": dir.join("second").to_string_lossy()})).unwrap();
+    h.settle(SETTLE);
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().unwrap_or_default().contains("Another library"), "{r}");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Outside Recently Deleted, the Delete key leaves photos that are in it already alone: it used to

@@ -5733,6 +5733,7 @@ dependencies = [
  "chrono",
  "crc32fast",
  "dhat",
+ "libc",
  "lightcraft-develop",
  "lightcraft-geom",
  "lightcraft-meta",
@@ -5945,6 +5946,7 @@ name = "lightcraft-geocode"
 version = "0.22.0"
 dependencies = [
  "craft-zip",
+ "libc",
  "serde",
 ]
 
@@ -5992,6 +5994,7 @@ name = "lightcraft-lensdb"
 version = "0.22.0"
 dependencies = [
  "craft-xml 0.1.0 (git+https://github.com/storytold/craft-libs?rev=b2d2a1e948c43d95aa769d4f0a06fe6b869edc39)",
+ "libc",
  "lightcraft-develop",
  "lightcraft-geom",
 ]
@@ -6007,6 +6010,7 @@ dependencies = [
  "lightcraft-engine",
  "lightcraft-raster",
  "log",
+ "serde",
  "serde_json",
 ]
 
@@ -6073,6 +6077,7 @@ name = "lightcraft-preview"
 version = "0.22.0"
 dependencies = [
  "craft-image-codecs",
+ "libc",
  "lightcraft-raster",
  "log",
  "siphasher",
