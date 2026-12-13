@@ -299,11 +299,21 @@ fn camera_tone_and_relative_wb() {
         s.hdr.enabled = true;
         check_hdr(&format!("{p:?} HDR chroma rebound"), &ramp, &info, &s, &req, true);
     }
+
+    // V20 leaves colours outside the destination for the proof warnings, painted alike.
+    use lightcraft_pipeline::{DisplaySpace, OutputSpace, Proof};
+    let green = Arc::new(Rgb32f::from_fn(512, 32, |x, _| [0.05, 1.0, 0.05].map(|v| v * (0.1 + x as f32 / 1280.0))));
+    let s = DevelopSettings { process: Process::V20.version(), ..Default::default() };
+    let proof = Some(Proof { space: OutputSpace::Srgb, dest_warning: true, ..Default::default() });
+    check_warned("V20 destination warning", &green, &info, &s, &RenderRequest { proof, ..req });
+    let proof = Some(Proof { space: OutputSpace::Rec2020, display_warning: true, ..Default::default() });
+    let display = DisplaySpace::of(OutputSpace::DisplayP3, 1);
+    check_warned("V20 display warning", &green, &info, &s, &RenderRequest { proof, display, ..req });
 }
 
 #[test]
 fn camera_chroma_ramps_stay_in_order_on_gpu() {
-    use lightcraft_pipeline::{DeepSamples, OutputDepth, tone::CameraTone};
+    use lightcraft_pipeline::{DeepSamples, DisplaySpace, OutputDepth, OutputSpace, tone::CameraTone};
 
     if !gpu() {
         return;
@@ -326,13 +336,24 @@ fn camera_chroma_ramps_stay_in_order_on_gpu() {
         s.detail.nr_color = 0.0;
         for hdr in [false, true] {
             s.hdr.enabled = hdr;
-            let result = lightcraft_gpu::try_render(&src, &info, &s, &req, None).unwrap();
-            let DeepSamples::F32(samples) = result.deep.unwrap().samples else { panic!("float samples") };
-            for (y, row) in samples.chunks_exact(3 * w).enumerate() {
-                assert!(row[3 * w - 3..].iter().any(|&v| v > 0.5));
-                for (a, b) in row.iter().zip(&row[3..]) {
-                    assert!(b + 1e-5 * s.hdr.peak() >= *a, "row {y}, {k:?}, HDR {hdr}: {a} to {b}");
+            for space in OutputSpace::ALL {
+                let result = lightcraft_gpu::try_render(&src, &info, &s, &RenderRequest { space, ..req }, None).unwrap();
+                let DeepSamples::F32(samples) = result.deep.unwrap().samples else { panic!("float samples") };
+                for (y, row) in samples.chunks_exact(3 * w).enumerate() {
+                    assert!(row[3 * w - 3..].iter().any(|&v| v > 0.5));
+                    for (a, b) in row.iter().zip(&row[3..]) {
+                        assert!(b + 1e-5 * s.hdr.peak() >= *a, "row {y}, {k:?}, HDR {hdr}, {space:?}: {a} to {b}");
+                    }
                 }
+            }
+        }
+        // on a display (8-bit and dithered: a level of noise)
+        s.hdr.enabled = false;
+        let display = DisplaySpace::of(OutputSpace::DisplayP3, 1);
+        let shown = lightcraft_gpu::try_render(&src, &info, &s, &RenderRequest { display, ..RenderRequest::fit(w, h) }, None).unwrap().image;
+        for (y, row) in shown.data.chunks_exact(w).enumerate() {
+            for (a, b) in row.iter().zip(&row[1..]) {
+                assert!((0..3).all(|c| b[c] >= a[c].saturating_sub(1)), "row {y}, {k:?}: {a:?} to {b:?}");
             }
         }
     }

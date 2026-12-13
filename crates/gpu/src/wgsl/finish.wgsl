@@ -37,29 +37,18 @@ fn chroma_scale(o: f32) -> f32 {
     return a + (b - a) * t;
 }
 
-// finish::monotone_chroma. Bound the slope of x*k(x) on this ray in both
-// spaces. Check each knot, the pixel and any interior quadratic minimum.
-fn monotone_chroma(ray: vec3<f32>, o: f32, peak: f32) -> vec3<f32> {
-    let dest = mul3(mat_at(F_OUT_M), ray);
-    let lo = min(ray, dest);
-    let hi = max(ray, dest);
-    let rise = 1.0 / max(-min(lo.x, min(lo.y, lo.z)), 1e-9);
-    let fall = 1.0 / max(max(hi.x, max(hi.y, hi.z)), 1e-9);
-    let n = f32(CHROMA_N - 1u);
-    let x = o * n;
-    // Preserve small endpoint scales, including the constant HDR extension.
-    let i = min(u32(min(x, n)), CHROMA_N - 2u);
-    let f = min(x, n) - f32(i);
-    let scale = (1.0 - f) * aux[TONE_N + i] + f * aux[TONE_N + i + 1u];
-    var q = min(x * scale, (peak - o) * n * fall);
-    if (rise >= pf(F_CHROMA_SLOPES) && fall >= pf(F_CHROMA_SLOPES + 1u)) {
-        return vec3<f32>(o) + ray * (q / n);
-    }
+// `finish::chroma_envelope`: bounds from each node, and from where q' = rise on a rising interval.
+fn chroma_envelope(fit: f32, x: f32, p: f32, rise: f32, fall: f32) -> f32 {
+    var q = fit;
     var prev = 0.0;
     for (var j = 0u; j < CHROMA_N; j++) {
         let t = f32(j);
         let k = aux[TONE_N + j];
-        q = min(q, t * k + select((t - x) * fall, (x - t) * rise, x >= t));
+        if (x > t) {
+            q = min(q, max(t * k + (x - t) * rise, x * k));
+        } else if (t < p) {
+            q = min(q, max(t * k + (t - x) * fall, (p - x) * (t * k) / (p - t)));
+        }
         let delta = k - prev;
         if (j > 0u && delta > 0.0 && x > t - 1.0) {
             let u = (k + t * delta - rise) / (2.0 * delta);
@@ -69,6 +58,24 @@ fn monotone_chroma(ray: vec3<f32>, o: f32, peak: f32) -> vec3<f32> {
         }
         prev = k;
     }
+    return q;
+}
+
+// `finish::monotone_chroma`: the camera chroma bounded along the colour ray.
+fn monotone_chroma(ray: vec3<f32>, o: f32, peak: f32) -> vec3<f32> {
+    let s = mul3(mat_at(F_CHROMA_REF_M), ray);
+    let rise = 1.0 / max(-min(s.x, min(s.y, s.z)), 1e-9);
+    let fall = 1.0 / max(max(s.x, max(s.y, s.z)), 1e-9);
+    let n = f32(CHROMA_N - 1u);
+    let x = o * n;
+    // Preserve small endpoint scales, including the constant HDR extension.
+    let i = min(u32(min(x, n)), CHROMA_N - 2u);
+    let f = min(x, n) - f32(i);
+    var q = x * ((1.0 - f) * aux[TONE_N + i] + f * aux[TONE_N + i + 1u]);
+    if (rise < pf(F_CHROMA_NEED) || fall < pf(F_CHROMA_NEED + 1u)) {
+        q = chroma_envelope(q, x, peak * n, rise, fall);
+    }
+    q = min(q, max(peak - o, 0.0) * n / max(max(ray.x, max(ray.y, ray.z)), 1e-9));
     return vec3<f32>(o) + ray * (q / n);
 }
 
