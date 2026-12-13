@@ -124,13 +124,11 @@ pub(crate) fn jobs_for(s: &mut Session, id: lightcraft_catalog::PhotoId, edge: O
 pub(crate) fn already_built(jobs: &[RenderJob]) -> bool {
     !jobs.is_empty()
         && jobs.iter().all(|j| {
-            if let Some((cache, key)) = &j.view_cache {
+            if j.view_cache.is_some() {
                 let want = j.request.max_w.max(j.request.max_h) as f64;
-                cache.stored_dims(*key).is_some_and(|(w, h)| w.max(h) as f64 >= want * 0.99)
-            } else if let Some((cache, key)) = &j.cache {
-                cache.stored_dims(*key).is_some()
+                j.view_reads().any(|(cache, key)| cache.stored_dims(key).is_some_and(|(w, h)| w.max(h) as f64 >= want * 0.99))
             } else {
-                false
+                j.cache_reads().any(|(cache, key)| cache.stored_dims(key).is_some())
             }
         })
 }
@@ -321,7 +319,14 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, cancel: Option<&AtomicBool>, forc
         // forced: the thumbnail job's cache is only written to, after the render (a job reads its cache first;
         // CodeRabbit on #3577)
         let rewrite = if force { j.cache.take().map(|c| (c, j.cache_generation)) } else { None };
+        let reads_file = matches!(j.source, crate::media::SourceRef::File { .. });
         let r = j.run();
+        // a Smart Preview standing in for an original that failed to read is not the original's preview; the
+        // photo's other jobs would read the same unreadable file, so they are left
+        if reads_file && r.loaded.as_ref().is_some_and(|l| l.from_proxy) {
+            ok = false;
+            break;
+        }
         if let (Some(((cache, key), generation)), Ok(img)) = (rewrite, r.rendered.as_ref())
             && !cache.put_at(generation, key, Arc::new(img.image.clone()))
         {
