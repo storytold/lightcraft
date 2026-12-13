@@ -149,8 +149,8 @@ pub fn zoom_for(radius: f64) -> f64 {
     (40_075_016.0 / (r * 2.0 * 3.0)).log2().clamp(2.0, 17.0)
 }
 
-/// A row dragged in the list (egui's drag-and-drop payload): it moves into the folder it is
-/// dropped on, or to the top level when dropped on the list's header.
+/// A row dragged in the list (egui's drag-and-drop payload, with the library it was picked up in):
+/// it moves into the folder it is dropped on, or to the top level when dropped on the list's header.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Moving {
     Location(u64),
@@ -257,6 +257,9 @@ struct Tree<'a> {
     t: &'a Tokens,
     /// Photos are carried from the filmstrip: a location row takes them (its centre becomes theirs).
     carrying: bool,
+    /// The library open ([`lightcraft_engine::Session::library_generation`]): a row's drag payload
+    /// carries it, so a row picked up before another library was opened moves nothing there.
+    library: u64,
     /// The rows drawn, in order, for the keys; and the key the focused row took this frame.
     nav: RefCell<Vec<NavRow>>,
     key: Cell<Option<(Moving, egui::Key)>>,
@@ -452,7 +455,7 @@ impl Tree<'_> {
             }
             let resp = self.name(ui, m.active_folder == Some(f.id), &f.name, count);
             crate::widgets::register_response(format!("map:folder:{}", f.id), resp.rect, &resp);
-            resp.dnd_set_drag_payload(Moving::Folder(f.id));
+            resp.dnd_set_drag_payload((self.library, Moving::Folder(f.id)));
             self.nav_row(ui, &resp, Moving::Folder(f.id), f.parent, f.open);
             if resp.clicked() {
                 *ask = Some(Ask::Folder(f.id, "pick", Value::Null));
@@ -474,9 +477,9 @@ impl Tree<'_> {
             self.count(ui, count);
         });
         // a row dropped on a folder goes into it (a folder into itself: the model refuses)
-        if let Some(p) = row.response.dnd_release_payload::<Moving>() {
-            *ask = Some(Ask::Move(*p, Some(f.id)));
-        } else if row.response.dnd_hover_payload::<Moving>().is_some() {
+        if let Some(p) = row.response.dnd_release_payload::<(u64, Moving)>().filter(|p| p.0 == self.library) {
+            *ask = Some(Ask::Move(p.1, Some(f.id)));
+        } else if row.response.dnd_hover_payload::<(u64, Moving)>().is_some_and(|p| p.0 == self.library) {
             ui.painter().rect_stroke(row.response.rect, 3.0, Stroke::new(1.5, self.t.pick), egui::StrokeKind::Inside);
         }
         // Delete… asks first
@@ -522,7 +525,7 @@ impl Tree<'_> {
             let label = if l.private { format!("🔒 {}", l.name) } else { l.name.clone() };
             let resp = self.name(ui, m.active_location == Some(l.id), &label, inside.len());
             crate::widgets::register_response(format!("map:location:{}", l.id), resp.rect, &resp);
-            resp.dnd_set_drag_payload(Moving::Location(l.id));
+            resp.dnd_set_drag_payload((self.library, Moving::Location(l.id)));
             self.nav_row(ui, &resp, Moving::Location(l.id), l.folder, false);
             if resp.clicked() {
                 *ask = Some(Ask::Location(l.id, "goto", Value::Null));
@@ -745,7 +748,8 @@ fn row_menu(ui: &egui::Ui, resp: &egui::Response, add: impl FnOnce(&mut egui::Ui
 /// An inline rename field, its id `name` its row's own: `Some(Some(name))` when committed,
 /// `Some(None)` when cancelled or left.
 fn rename_field(ui: &mut egui::Ui, name: &str, text: &mut String) -> Option<Option<String>> {
-    let r = crate::text_field::TextField::singleline(name, text).width(120.0).show(ui);
+    // what the row's controls leave, so a deep row's field ends inside a narrow navigator
+    let r = crate::text_field::TextField::singleline(name, text).width(ui.available_width().min(120.0)).show(ui);
     if !r.editing {
         crate::text_field::focus(ui.ctx(), name);
     }
@@ -782,10 +786,11 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
         });
     });
     crate::widgets::register(ui, "map:locations:header", header.response.rect);
-    // a row dropped on the header goes to the top level
-    if let Some(p) = header.response.dnd_release_payload::<Moving>() {
-        ask = Some(Ask::Move(*p, None));
-    } else if header.response.dnd_hover_payload::<Moving>().is_some() {
+    // a row dropped on the header goes to the top level (one picked up in another library: nothing)
+    let library = app.session.library_generation();
+    if let Some(p) = header.response.dnd_release_payload::<(u64, Moving)>().filter(|p| p.0 == library) {
+        ask = Some(Ask::Move(p.1, None));
+    } else if header.response.dnd_hover_payload::<(u64, Moving)>().is_some_and(|p| p.0 == library) {
         ui.painter().rect_stroke(header.response.rect, 3.0, Stroke::new(1.5, t.pick), egui::StrokeKind::Inside);
     }
     ui.add_space(6.0);
@@ -821,6 +826,7 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
         selected: &selected,
         t: &t,
         carrying: app.ui.dragging_photos.is_some(),
+        library,
         nav: RefCell::new(Vec::new()),
         key: Cell::new(None),
     };
@@ -1141,6 +1147,7 @@ mod tests {
             selected: &selected,
             t: &t,
             carrying: false,
+            library: 0,
             nav: RefCell::new(Vec::new()),
             key: Cell::new(None),
         };

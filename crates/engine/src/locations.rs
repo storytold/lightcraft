@@ -481,6 +481,23 @@ impl SavedLocations {
             f.parent = None;
             dropped += 1;
         }
+        // then loops, broken on the loop itself, so a folder hanging off one keeps its link
+        let mut done = std::collections::HashSet::new();
+        for i in 0..s.folders.len() {
+            let mut path = std::collections::HashSet::new();
+            let mut at = s.folders.get(i).map(|f| f.id);
+            while let Some(id) = at.filter(|id| !done.contains(id)) {
+                if !path.insert(id) {
+                    if let Some(f) = s.folders.iter_mut().find(|f| f.id == id) {
+                        f.parent = None;
+                    }
+                    dropped += 1;
+                    break;
+                }
+                at = s.folder(id).and_then(|f| f.parent);
+            }
+            done.extend(path);
+        }
         for i in 0..s.folders.len() {
             let Some(f) = s.folders.get(i) else { break };
             if f.parent.is_some() && s.depth(f.id).is_none() {
@@ -915,6 +932,21 @@ mod tests {
             let (s, dropped) = SavedLocations::load(file, 0);
             let at = |id: u64| s.folder(id).map(|f| f.parent);
             assert_eq!((at(1), at(2), dropped), (Some(None), Some(Some(1)), 1), "{folders}");
+        }
+    }
+
+    /// A loop is broken on the loop itself: a folder hanging off it stays where it was, whichever
+    /// record comes first.
+    #[test]
+    fn a_loop_keeps_the_folder_hanging_off_it_in_either_order() {
+        let child = json!({"id": 3, "name": "Child", "parent": 1});
+        let a = json!({"id": 1, "name": "A", "parent": 2});
+        let b = json!({"id": 2, "name": "B", "parent": 1});
+        for folders in [json!([child.clone(), a.clone(), b.clone()]), json!([a.clone(), b.clone(), child.clone()])] {
+            let file: LocationsFile = serde_json::from_value(json!({"version": 2, "locations": [], "folders": folders})).unwrap();
+            let (s, dropped) = SavedLocations::load(file, 0);
+            assert_eq!((s.folder(3).map(|f| f.parent), dropped), (Some(Some(1)), 1), "{folders}");
+            assert!(s.folders().iter().all(|f| s.depth(f.id).is_some()), "no loop left: {folders}");
         }
     }
 }

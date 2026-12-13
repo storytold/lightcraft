@@ -290,6 +290,35 @@ fn opening_another_library_forgets_the_saved_location_state() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Given a location row carried in library A, When library B (with the same ids) is opened and the
+/// row is let go over B's folder, Then B's location stays where it was.
+#[test]
+fn a_row_carried_into_another_library_moves_nothing_there() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-map-row-switch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let add = |h: &mut Headless| {
+        let folder = h.app.run("map.folder.add", json!({"name": "Trips"})).unwrap()["id"].as_u64().unwrap();
+        let home = h.app.run("map.location.add", json!({"name": "Home", "lat": 48.86, "lon": 2.33})).unwrap()["id"].as_u64().unwrap();
+        frames(h, 3);
+        (folder, home)
+    };
+    let (_, home) = add(&mut h);
+    let at = widget(&h, &format!("map:location:{home}")).expect("Home listed").center();
+    press_and_move(&mut h, at, at + egui::vec2(30.0, 0.0));
+    let r = h.app.run("app.openLibrary", json!({"path": dir.join("second").to_string_lossy()}));
+    assert!(r.is_ok(), "{r:?}");
+    let (folder, same) = add(&mut h);
+    assert_eq!(same, home, "the other library's location has the same id");
+    let onto = widget(&h, &format!("map:folder:{folder}")).expect("Trips listed").center();
+    h.app.synthetic.push(egui::Event::PointerMoved(onto));
+    h.step();
+    release(&mut h, onto);
+    assert_eq!(folder_of(&h, same), None, "the row carried from the other library moved nothing");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn folder_of(h: &Headless, location: u64) -> Option<u64> {
     h.app.session.map.locations.get(location).and_then(|l| l.folder)
 }
@@ -361,8 +390,8 @@ fn rows_move_into_folders_by_drag_and_drop_or_move_to() {
     let at = row(&h, &format!("map:folder:{trips}"));
     let onto = at + egui::vec2(30.0, 0.0);
     press_and_move(&mut h, at, onto);
-    let carried = egui::DragAndDrop::payload::<crate::panels::map::locations::Moving>(&h.view.ctx);
-    assert_eq!(carried.as_deref(), Some(&crate::panels::map::locations::Moving::Folder(trips)), "the folder is being dragged");
+    let carried = egui::DragAndDrop::payload::<(u64, crate::panels::map::locations::Moving)>(&h.view.ctx);
+    assert_eq!(carried.map(|p| p.1), Some(crate::panels::map::locations::Moving::Folder(trips)), "the folder is being dragged");
     release(&mut h, onto);
     assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("itself")), "the engine refused: {:?}", h.app.ui.toast);
     let after = (h.app.session.map.locations.folders().to_vec(), h.app.session.map.locations.list().to_vec());
@@ -551,6 +580,29 @@ fn an_album_picked_in_the_map_view_becomes_the_pins() {
     let s = state(&mut h);
     assert_eq!(s["withGps"], 2, "the album's photos: {}", s["withGps"]);
     assert_eq!(h.app.run("map.showAlbums", json!({"on": false})).unwrap()["on"], false);
+}
+
+/// Given the Library sidebar shown left of the Map view and photo counts on, When the Map view's
+/// Albums section lists an album whose name fits, Then the name is drawn whole there.
+#[test]
+fn the_map_views_album_rows_keep_a_fitting_name_beside_the_sidebar() {
+    let (mut h, _) = demo([1200.0, 1400.0]);
+    let name = "Summer Trip";
+    h.app.run("album.create", json!({"name": name})).unwrap();
+    h.app.ui.show_counts = true;
+    h.app.ui.left_panel = true;
+    h.app.run("map.showAlbums", json!({"on": true})).unwrap();
+    frames(&mut h, 4);
+    let sidebar = widget(&h, "panel:left_panel").expect("the sidebar is shown");
+    let canvas = widget(&h, "map:canvas").expect("the map");
+    let whole = h.view.painted_shapes().into_iter().any(|shape| match shape {
+        egui::epaint::Shape::Text(t) if t.pos.x > sidebar.right() && t.pos.x < canvas.left() => {
+            let drawn: String = t.galley.rows.iter().flat_map(|r| r.glyphs.iter().map(|g| g.chr)).collect();
+            drawn == name
+        }
+        _ => false,
+    });
+    assert!(whole, "the album's name is drawn whole in the Map view's list");
 }
 
 /// Given the Library sidebar hidden, When an album is dragged onto a folder in the Map view's
@@ -808,6 +860,24 @@ fn a_deeply_nested_location_stays_in_sight_at_the_narrowest_navigator() {
     }
     let check = widget(&h, &format!("map:location:check:{deep}")).unwrap();
     assert!(check.right() <= canvas.left(), "the checkbox is whole in the panel: {check:?} {canvas:?}");
+}
+
+/// Given the deepest folder renamed at the narrowest navigator, Then its name field ends in the
+/// panel, left of the map.
+#[test]
+fn a_deeply_nested_folders_name_field_stays_in_the_narrowest_navigator() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    h.app.run("map.navigatorWidth", json!({"width": 0})).unwrap();
+    let mut parent: Option<u64> = None;
+    for i in 0..lightcraft_engine::locations::MAX_DEPTH {
+        parent = h.app.run("map.folder.add", json!({"name": format!("L{i}"), "parent": parent})).unwrap()["id"].as_u64();
+    }
+    let deep = parent.expect("the deepest folder");
+    h.app.ui.map.renaming_folder = Some((deep, "A long new name".into()));
+    frames(&mut h, 4);
+    let canvas = widget(&h, "map:canvas").expect("the map");
+    let field = widget(&h, &format!("field:folderName:{deep}")).expect("the name field");
+    assert!(field.right() <= canvas.left(), "the field ends in the panel: {field:?} {canvas:?}");
 }
 
 /// Given Edit Radius… open on a 1.5 km location, When the radius is changed elsewhere and Apply is

@@ -106,6 +106,10 @@ pub struct MapUi {
     /// The hover card shown over a pin (kept while the pointer is on it). Not saved.
     #[serde(skip)]
     pub hover_card: Option<crate::panels::map::HoverCard>,
+    /// The keyboard-focused group's photos and the one its card shows, kept while another pin's
+    /// card is shown, so Shift+arrows go on from it. Not saved.
+    #[serde(skip)]
+    pub focus_card: Option<(Vec<u64>, usize)>,
     /// Photos in a private location whose Info panel map was asked for (Show Map): the photo, the
     /// location's id and its centre (bits), so another location, or another place under a reused id,
     /// asks again. Cleared when another library is opened. Not saved.
@@ -138,6 +142,7 @@ impl MapUi {
         self.editing_radius = None;
         self.radius_typed = false;
         self.hover_card = None;
+        self.focus_card = None;
         self.private_shown.clear();
         self.private_view_shown.clear();
     }
@@ -188,6 +193,7 @@ impl Default for MapUi {
             editing_radius: None,
             radius_typed: false,
             hover_card: None,
+            focus_card: None,
             private_shown: Vec::new(),
             private_view_shown: Vec::new(),
         }
