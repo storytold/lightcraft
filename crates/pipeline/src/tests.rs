@@ -1308,7 +1308,7 @@ fn camera_chroma_does_not_depend_on_the_destination() {
     let wide = linear_samples(&src, &info, &s, &RenderRequest { space: crate::OutputSpace::ProPhoto, ..req });
     let m = PROPHOTO.to_space(&SRGB).to_f32();
     let mut inside = 0;
-    for (a, w) in srgb.chunks_exact(3).zip(wide.chunks_exact(3)) {
+    for (a, w) in srgb.as_chunks::<3>().0.iter().zip(wide.as_chunks::<3>().0) {
         if a.iter().all(|v| (0.01..0.99).contains(v)) {
             inside += 1;
             for (a, row) in a.iter().zip(&m) {
