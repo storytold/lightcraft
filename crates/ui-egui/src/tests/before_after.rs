@@ -459,6 +459,44 @@ fn the_before_view_stands_in_only_pixels_of_its_settings() {
     }
 }
 
+/// Review of #3993: the bug shows when moving between photos with Before on. With two photos that both have a
+/// thumbnail and every render held back, the edited one gets no stand-in for Before and the unedited one does, each
+/// time the loupe moves to it: the rule is read for the photo shown.
+#[test]
+fn moving_between_photos_stands_in_for_before_only_on_the_unedited_one() {
+    let set = |h: &mut Headless, command: &str, params: serde_json::Value| {
+        assert_eq!(h.request("engine.execute", json!({"command": command, "params": params}), T)["ok"], true, "{command}");
+    };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    let ids = h.app.session.visible_cloned();
+    let (edited, unedited) = (ids[2], ids[3]);
+    set(&mut h, "library.select", json!({"ids": [edited.0], "active": edited.0}));
+    set(&mut h, "develop.set", json!({"control": "light.exposure", "value": 1.5}));
+    // the grid renders both thumbnails, the edited photo's with its edit
+    h.app.ui.view = ViewMode::PhotoGrid;
+    let has_thumb =
+        |h: &Headless, id: lightcraft_catalog::PhotoId| h.app.session.catalog.photo(id).is_some_and(|p| h.app.renderer.thumb_of_current(p).is_some());
+    assert!(h.step_until(SETTLE, |h| has_thumb(h, edited) && has_thumb(h, unedited)), "both thumbnails of the photos as they are");
+    // every render is held back from here on: only the thumbnails can stand in
+    h.app.renderer.set_offload(Box::new(RenderGate::new(std::rc::Rc::new(std::cell::Cell::new(false)))));
+    h.app.ui.view = ViewMode::Detail;
+    h.app.ui.before_after = BeforeAfter::Original;
+    for (id, name, stands_in) in [(edited, "edited", false), (unedited, "unedited", true), (edited, "edited again", false)] {
+        set(&mut h, "library.select", json!({"ids": [id.0], "active": id.0}));
+        for _ in 0..5 {
+            h.step();
+        }
+        assert!(h.app.renderer.textures.get(&Slot::Before).is_none_or(|t| t.photo != id), "{name}: no Before render of the photo yet");
+        let shown = h.app.loupe_shown.filter(|s| s.0 == id).map(|s| s.1);
+        if stands_in {
+            assert!(shown.is_some_and(|s| s != "none"), "{name}: a stand-in shows for Before, got {shown:?}");
+        } else {
+            assert_eq!(shown, Some("none"), "{name}: no stand-in for Before");
+        }
+    }
+}
+
 /// With no stand-in for an edited photo's Before view (#2248), the view says why it is empty while
 /// its render is on its way, as the After view does, instead of a blank frame.
 #[test]
