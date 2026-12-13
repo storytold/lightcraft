@@ -1186,6 +1186,7 @@ fn find_missing_verified_hit_must_still_match_the_recorded_content() {
         content_hash: Some(lightcraft_preview::hash_bytes(b"different file").to_string()),
         preview_only: None,
         preview_checked: String::new(),
+        file_orientation: photo.file_orientation,
     };
     s.commit("Reload", op).unwrap();
     let result = s.execute("library.findMissing", &plan.to_json()).unwrap();
