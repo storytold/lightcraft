@@ -16,8 +16,7 @@ use std::path::Path;
 /// The drive is low when less than this is free (20 GB). Not a share of the drive: 10 % of a 1 TB
 /// drive is 100 GB, years of previews, and a notice then only alarms (#4013: 76 GB free of 926 GB).
 pub const LOW_FREE_BYTES: u64 = 20 << 30;
-/// While a library is open, the free space is read at most this often (statvfs on the cache's
-/// drive: cheap, but not something for every frame or every write).
+/// While a library is open, the free space of the cache's drive is read at most this often.
 pub const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 /// A read when the library opens that hasn't answered after this long shows in the activity stack.
 const SHOW_ROW_AFTER: std::time::Duration = std::time::Duration::from_millis(200);
@@ -64,7 +63,14 @@ pub fn read(dir: &Path) -> Option<DiskSpace> {
     {
         let probe = if dir.exists() { dir } else { dir.parent().unwrap_or(dir) };
         match fs4::statvfs(probe) {
-            Ok(s) => Some(DiskSpace { available: s.available_space(), total: s.total_space() }),
+            Ok(s) => {
+                let available = s.available_space();
+                // Some volumes report zero or omit the Foundation estimate.
+                // Keep filesystem free space as the floor.
+                #[cfg(target_os = "macos")]
+                let available = available.max(lightcraft_sysmem::important_available_capacity(probe).unwrap_or_default());
+                Some(DiskSpace { available, total: s.total_space() })
+            }
             Err(e) => {
                 log::info!("disk space: can't read the free space of {}: {e}", probe.display());
                 None
