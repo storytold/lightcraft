@@ -81,6 +81,8 @@ pub fn apply(s: &mut Session, results: Vec<(Stale, std::result::Result<ProbeInfo
     let mut accepted = Vec::new();
     for (mut item, info) in results {
         let Some(id) = item.current_representative(s) else { continue };
+        // source facts reach the whole family; metadata is filled only on library photos
+        item.metadata_targets.retain(|id| s.catalog.photo(*id).is_some_and(|p| p.in_library()));
         let first = out.updated.len();
         item.read_ops(s, id, &info, &mut ops, &mut out.updated);
         if info.preview_only.is_none() {
@@ -90,7 +92,7 @@ pub fn apply(s: &mut Session, results: Vec<(Stale, std::result::Result<ProbeInfo
     }
     let result = if ops.is_empty() { Ok(()) } else { s.apply_system(Op::Batch { ops }) };
     super::reload::finish_reads(&mut s.reload_tickets, accepted, result)?;
-    out.cleared.retain(|id| s.catalog.photo(*id).is_some_and(|p| p.develops_raw()));
+    out.cleared.retain(|id| s.catalog.photo(*id).is_some_and(|p| p.develops_raw() && p.in_library()));
     for id in &out.updated {
         s.media.forget(*id);
     }

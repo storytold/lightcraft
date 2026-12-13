@@ -612,7 +612,7 @@ pub(crate) fn reload_ops(
     let mut lookup_changed = false;
     let mut stamped = Vec::new();
     // Only current same-file family members share a probe.
-    for c in targets.into_iter().filter_map(|id| cat.photo(id)).filter(|c| !c.deleted && shares_reload_source(c, ph)) {
+    for c in targets.into_iter().filter_map(|id| cat.photo(id)).filter(|c| shares_reload_source(c, ph)) {
         let metadata = if metadata_target(c.id) {
             fill_missing_meta(c.id, c, info)
         } else {
@@ -621,10 +621,7 @@ pub(crate) fn reload_ops(
             repair_legacy_shutter(&mut meta, &info.meta).then(|| Op::SetMeta { id: c.id, meta: Box::new(meta) }).into_iter().collect()
         };
         let lens = lens_ops(c.id, c, info);
-        let lookup_metadata_changed = metadata
-            .iter()
-            .any(|op| matches!(op, Op::SetMeta { meta, .. } if meta.camera != c.meta.camera || meta.lens != c.meta.lens || meta.focal_mm != c.meta.focal_mm));
-        lookup_changed |= file_changed(c, info) || !lens.is_empty() || lookup_metadata_changed;
+        lookup_changed |= file_changed(c, info) || !lens.is_empty() || lookup_meta_changed(c, &metadata);
         if !c.lens_checked.is_empty() {
             stamped.push(c.id);
         }
@@ -654,6 +651,13 @@ pub(crate) fn file_family(cat: &lightcraft_catalog::Catalog, id: lightcraft_cata
                 .filter(|m| *m != id && cat.photo(*m).is_some_and(|m| m.source == ph.source)),
         )
         .collect()
+}
+
+/// Whether `metadata`'s ops give `ph` another camera, lens or focal length: what a lens lookup reads of its metadata.
+pub(crate) fn lookup_meta_changed(ph: &lightcraft_catalog::Photo, metadata: &[Op]) -> bool {
+    metadata
+        .iter()
+        .any(|op| matches!(op, Op::SetMeta { meta, .. } if meta.camera != ph.meta.camera || meta.lens != ph.meta.lens || meta.focal_mm != ph.meta.focal_mm))
 }
 
 /// Whether a fresh probe of a photo's file (`info`) shows another file than the catalog has for `ph`, in what a
@@ -963,9 +967,11 @@ mod tests {
         assert!(lens_ops(ph.id, &ph, &info).is_empty());
     }
 
-    #[test]
-    fn reload_refreshes_offline_wb_without_changing_online_cache_keys() {
-        use crate::SourceLevel;
+    /// A Kelvin-edited raw at `/x.arw` whose Smart Preview belongs in `smart_dir`; the switches say
+    /// whether the original and the Smart Preview are there.
+    fn kelvin_raw(
+        smart_dir: &Path,
+    ) -> (Session, PhotoId, std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::Arc<std::sync::atomic::AtomicBool>) {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -979,7 +985,7 @@ mod tests {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(ph) }).unwrap();
         s.selection.ids = vec![id];
         s.selection.active = Some(id);
-        s.media.smart_dir = Some(std::path::PathBuf::from("smart-preview-key-test"));
+        s.media.smart_dir = Some(smart_dir.to_path_buf());
         let online = Arc::new(AtomicBool::new(true));
         let source_online = online.clone();
         let proxy_present = Arc::new(AtomicBool::new(false));
@@ -987,6 +993,61 @@ mod tests {
         s.media.availability.set_probe(Arc::new(move |path| {
             if path == "/x.arw" { source_online.load(Ordering::Relaxed) } else { proxy_online.load(Ordering::Relaxed) }
         }));
+        (s, id, online, proxy_present)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_offline_smart_preview_reads_the_originals_cached_renders_first() {
+        use crate::media::{OriginalKeys, QuickSource, THUMB_SIZES};
+        use lightcraft_raster::{Rgb32f, Rgba8};
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        let dir = crate::tests::TestDir::new("offline-original-keys");
+        let (mut s, id, online, proxy) = kelvin_raw(&dir);
+        let ph = s.catalog.photo(id).unwrap().clone();
+        let smart = crate::smart::sharded_file_path(&dir, &ph);
+        std::fs::create_dir_all(smart.parent().unwrap()).unwrap();
+        std::fs::write(&smart, crate::smart::encode(&Rgb32f::new(64, 64), None).unwrap()).unwrap();
+
+        let marker = crate::prep::prepared_marker(&s, 1, &[id.0]);
+        let thumb = s.thumb_job(id, THUMB_SIZES[0]).unwrap();
+        assert_eq!(thumb.original_keys, OriginalKeys::default());
+        let (cache, thumb_key) = thumb.cache.clone().unwrap();
+        let view_key = s.loupe_job(id, 64, 64, true).unwrap().view_cache.unwrap().1;
+        let thumb_image = Rgba8::from_fn(64, 64, |_, _| [7, 19, 31, 255]);
+        let view_image = Rgba8::from_fn(64, 64, |_, _| [200, 90, 10, 255]);
+        cache.put(thumb_key, Arc::new(thumb_image.clone()));
+        cache.put(view_key, Arc::new(view_image.clone()));
+
+        online.store(false, Ordering::Relaxed);
+        proxy.store(true, Ordering::Relaxed);
+        assert_eq!(crate::prep::prepared_marker(&s, 1, &[id.0]), marker, "going offline doesn't re-plan");
+        let job = s.thumb_job(id, THUMB_SIZES[0]).unwrap();
+        assert_eq!(job.original_keys.cache, Some(thumb_key));
+        assert_ne!(job.cache.as_ref().unwrap().1, thumb_key);
+        assert_eq!(job.run().rendered.unwrap().image.data, thumb_image.data);
+        assert_eq!(s.loupe_job(id, 64, 64, true).unwrap().cached_view().unwrap().data, view_image.data);
+        let quick = s.quick_view_job(id, 64, true).unwrap().run();
+        assert_eq!(quick.quick, Some(QuickSource::Cached));
+        assert_eq!(quick.rendered.unwrap().image.data, view_image.data);
+
+        // a size the original never had renders from the Smart Preview, under the salted key only
+        let other = s.thumb_job(id, THUMB_SIZES[1]).unwrap();
+        let (own, original) = (other.cache.as_ref().unwrap().1, other.original_keys.cache.unwrap());
+        assert!(other.run().rendered.is_ok());
+        assert!(cache.get(own).is_some());
+        assert!(cache.get(original).is_none());
+    }
+
+    #[test]
+    fn reload_refreshes_offline_wb_without_changing_online_cache_keys() {
+        use crate::SourceLevel;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        let (mut s, id, online, proxy_present) = kelvin_raw(Path::new("smart-preview-key-test"));
         let keys = |s: &mut Session| {
             let ph = s.catalog.photo(id).unwrap().clone();
             (

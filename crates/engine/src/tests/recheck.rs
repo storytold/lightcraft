@@ -486,6 +486,48 @@ fn overlapping_reloads_keep_distinct_metadata_targets_for_the_same_bytes() {
 }
 
 #[test]
+fn reload_refreshes_a_recently_deleted_virtual_copy() {
+    let mut x = checked_orf("deleted-copy");
+    let copy = PhotoId(x.s.execute("photo.virtualCopy", &json!({"ids": [x.id.0]})).unwrap()["ids"][0].as_u64().unwrap());
+    x.s.commit("Delete", Op::SetDeleted { id: copy, deleted: true }).unwrap();
+    replace_checked_orf(&x.file);
+    let hash = crate::cmd::reload::file_probe(&x.s).unwrap()(&x.file.to_string_lossy()).unwrap().content_hash;
+    assert_ne!(x.s.catalog.photo(copy).unwrap().content_hash, hash);
+    let r = x.s.execute("photo.reload", &json!({"ids": [x.id.0]})).unwrap();
+    assert!(r.get("failed").is_none(), "{r}");
+    x.s.commit("Restore", Op::SetDeleted { id: copy, deleted: false }).unwrap();
+    assert_eq!(x.s.catalog.photo(copy).unwrap().content_hash, hash);
+}
+
+#[test]
+fn an_older_read_that_fills_the_camera_clears_the_lens_misses() {
+    use crate::cmd::reload;
+    let mut x = checked_orf("older-lens-miss");
+    let copy = PhotoId(x.s.execute("photo.virtualCopy", &json!({"ids": [x.id.0]})).unwrap()["ids"][0].as_u64().unwrap());
+    for id in [x.id, copy] {
+        let mut meta = Box::new(x.s.catalog.photo(id).unwrap().meta.clone());
+        meta.camera.clear();
+        x.s.apply_system(Op::SetMeta { id, meta }).unwrap();
+    }
+    let older = reload::plan(&mut x.s, &json!({"ids": [x.id.0]})).unwrap();
+    let probe = reload::file_probe(&x.s).unwrap();
+    let mut old = probe(&x.file.to_string_lossy()).unwrap();
+    old.meta.camera = "Old probe".into();
+    let newer = reload::plan(&mut x.s, &json!({"ids": [copy.0]})).unwrap();
+    let mut new = probe(&x.file.to_string_lossy()).unwrap();
+    new.meta.camera = "New probe".into();
+    reload::apply(&mut x.s, newer, vec![Ok(new)]).unwrap();
+    for id in [x.id, copy] {
+        x.s.apply_system(Op::SetLensChecked { id, checked: "1:stale".into() }).unwrap();
+    }
+    reload::apply(&mut x.s, older, vec![Ok(old)]).unwrap();
+    assert_eq!(x.s.catalog.photo(x.id).unwrap().meta.camera, "Old probe");
+    for id in [x.id, copy] {
+        assert!(x.s.catalog.photo(id).unwrap().lens_checked.is_empty());
+    }
+}
+
+#[test]
 fn review_same_path_relink_invalidates_older_reads_even_when_facts_match() {
     let mut x = checked_orf("same-path");
     let listed = recheck::stale(&mut x.s, true);

@@ -40,14 +40,19 @@ impl LightcraftApp {
 
     /// Back from an external editor: pick up the files it saved. Reads `i.focused`, which
     /// `run_logic` does not refresh, so it belongs to the UI phase.
-    pub(super) fn check_external_editor(&mut self, ctx: &egui::Context) {
+    pub(crate) fn check_external_editor(&mut self, ctx: &egui::Context) {
         let focused = ctx.input(|i| i.focused);
         if focused && !self.ui.was_focused && !self.ui.external_edits.is_empty() {
             let ids = self.ui.external_edits.clone();
-            if let Ok(r) = self.session.execute("photo.reload", &serde_json::json!({"ids": ids}))
-                && r["reloaded"].as_array().is_some_and(|a| !a.is_empty())
-            {
-                self.toast(ctx, crate::i18n::tr("Updated the edits saved in the external editor"));
+            if let Ok(r) = self.session.execute("photo.reload", &serde_json::json!({"ids": ids})) {
+                if r["reloaded"].as_array().is_some_and(|a| !a.is_empty()) {
+                    self.toast(ctx, crate::i18n::tr("Updated the edits saved in the external editor"));
+                }
+                if let Some(failed) = r["failed"].as_array()
+                    && let Some(first) = failed.first()
+                {
+                    crate::reload::report_read_failures(self, ctx, failed.len(), first["error"].as_str().unwrap_or_default());
+                }
             }
         }
         self.ui.was_focused = focused;

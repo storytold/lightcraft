@@ -389,3 +389,43 @@ fn a_cancelled_reload_reports_only_what_it_did() {
         }
     }
 }
+
+/// Reload from Disk says which files it couldn't read, however many photos it was asked for.
+#[test]
+fn reload_reports_the_photos_it_could_not_read() {
+    let dir = Dir(std::env::temp_dir().join(format!("lc-ui-reload-failed-{}", std::process::id())));
+    let (mut app, id) = app_with_stale_raw(&dir.0);
+    let r = app.session.execute("photo.virtualCopy", &json!({"ids": [id.0]})).unwrap();
+    let copy = PhotoId(r["ids"][0].as_u64().unwrap());
+    std::fs::remove_file(dir.0.join("files/one.dng")).unwrap();
+    app.run("photo.reload", json!({"ids": [id.0, copy.0]})).unwrap();
+    let ctx = egui::Context::default();
+    app.install_framework(&ctx);
+    ctx.enable_accesskit();
+    let mut frame = ctx.run_pass(Default::default(), |ctx| {
+        assert!(crate::tasks::wait(&mut app, ctx, Duration::from_secs(10)));
+    });
+    let notice = app.ui.toast.as_ref().map(|(text, _, _)| text.as_str());
+    assert!(notice.is_some_and(|text| text.starts_with("Could not read 2 photos.") && text.contains("one.dng")), "{notice:?}");
+    let tree = frame.platform_output.accesskit_update.take().expect("AccessKit is on");
+    assert!(tree.nodes.iter().any(|(_, node)| {
+        node.role() == egui::accesskit::Role::Status && node.live() == Some(egui::accesskit::Live::Polite) && node.label() == notice
+    }));
+    frame.drop_without_applying_deltas();
+}
+
+#[test]
+fn returning_from_the_external_editor_reports_a_file_it_could_not_read() {
+    let dir = Dir(std::env::temp_dir().join(format!("lc-ui-reload-external-{}", std::process::id())));
+    let (mut app, id) = app_with_stale_raw(&dir.0);
+    app.ui.external_edits = vec![id.0];
+    app.ui.was_focused = false;
+    std::fs::remove_file(dir.0.join("files/one.dng")).unwrap();
+    let ctx = egui::Context::default();
+    app.install_framework(&ctx);
+    let input = egui::RawInput { focused: true, ..Default::default() };
+    let frame = ctx.run_pass(input, |ctx| app.check_external_editor(ctx));
+    let notice = app.ui.toast.as_ref().map(|(text, _, _)| text.as_str());
+    assert!(notice.is_some_and(|text| text.starts_with("Could not read this photo.")), "{notice:?}");
+    frame.drop_without_applying_deltas();
+}

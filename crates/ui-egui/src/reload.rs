@@ -24,6 +24,16 @@ pub(crate) fn report_error(app: &mut LightcraftApp, ctx: &egui::Context, message
     app.toast_error(ctx, message);
 }
 
+/// Report the photos a Reload couldn't read: how many, and the first one's error.
+pub(crate) fn report_read_failures(app: &mut LightcraftApp, ctx: &egui::Context, failed: usize, error: &str) {
+    let message = if failed == 1 {
+        crate::i18n::tr_format!("Could not read this photo. {error}", error = error)
+    } else {
+        crate::i18n::tr_format!("Could not read {n} photos. {error}", n = failed, error = error)
+    };
+    report_error(app, ctx, message);
+}
+
 /// `photo.reload` from the app: start reading the targeted files in the background →
 /// `{background: true, count}`. `None` hands the command to the engine: with `wait: true`, or when
 /// no targeted photo has a file (it then answers at once, refusing an empty selection as usual).
@@ -66,16 +76,14 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
             .collect();
         let mut cleared = 0;
         let mut still_preview_only = false;
-        let mut read_error = None;
+        let mut failed = None;
         // as the command: one undo step, the durable save and the automatic XMP sidecar write
         if let Err(e) = app.session.execute_fn("photo.reload", |s| {
             let out = reload::apply(s, items, results)?;
             cleared = out.reloaded.iter().filter(|id| preview_only.contains(id) && s.catalog.photo(**id).is_some_and(|ph| ph.develops_raw())).count();
             still_preview_only =
                 out.checked.iter().any(|id| preview_only.contains(id) && s.catalog.photo(*id).is_some_and(|ph| ph.preview_only.is_some()));
-            if count == 1 && preview_only.len() == 1 {
-                read_error = out.failed.iter().find(|failure| preview_only.contains(&failure.id)).map(|failure| failure.error.clone());
-            }
+            failed = out.failed.first().map(|failure| (out.failed.len(), failure.error.clone()));
             Ok(out.to_json())
         }) {
             return report_error(app, ctx, e.to_string());
@@ -85,17 +93,22 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
         if stopped.load(std::sync::atomic::Ordering::Relaxed) && cleared == 0 {
             return;
         }
-        if let Some(error) = read_error {
-            return report_error(app, ctx, crate::i18n::tr_format!("Could not read this photo. {error}", error = error));
-        }
         let message = match (count, preview_only.len(), cleared) {
-            (1, 1, 1) => crate::i18n::tr("This raw is now developed from its raw data").to_string(),
-            (1, 1, _) if still_preview_only => crate::i18n::tr("This raw variant still can't be decoded").to_string(),
-            (_, _, 0) => return,
-            (_, _, 1) => crate::i18n::tr("1 raw can now be developed from its raw data").to_string(),
-            (_, _, n) => crate::i18n::tr_format!("{n} raws can now be developed from their raw data", n = n),
+            (1, 1, 1) => Some(crate::i18n::tr("This raw is now developed from its raw data").to_string()),
+            (1, 1, _) if still_preview_only => Some(crate::i18n::tr("This raw variant still can't be decoded").to_string()),
+            (_, _, 0) => None,
+            (_, _, 1) => Some(crate::i18n::tr("1 raw can now be developed from its raw data").to_string()),
+            (_, _, n) => Some(crate::i18n::tr_format!("{n} raws can now be developed from their raw data", n = n)),
         };
-        app.toast(ctx, message);
+        if let Some(message) = message {
+            app.toast(ctx, message);
+        }
+        // last, so the error is the toast that stays
+        if !stopped.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some((n, error)) = failed
+        {
+            report_read_failures(app, ctx, n, &error);
+        }
     };
     if let Err(e) = crate::tasks::spawn_tracked(app, LABEL, "reload", cancel, work, done) {
         return Some(Err(e));

@@ -41,9 +41,9 @@ impl Item {
         }
         self.source_targets.retain(|id| {
             s.reload_tickets.valid(*id, self.ticket)
-                && s.catalog.photo(*id).is_some_and(|p| {
-                    !p.deleted && p.copy_of.unwrap_or(p.id) == self.family && matches!(&p.source, Source::File { path } if *path == self.path)
-                })
+                && s.catalog
+                    .photo(*id)
+                    .is_some_and(|p| p.copy_of.unwrap_or(p.id) == self.family && matches!(&p.source, Source::File { path } if *path == self.path))
         });
         self.source_targets.first().copied()
     }
@@ -64,18 +64,23 @@ impl Item {
             return true;
         }
 
+        let mut lookup = Vec::new();
         self.metadata_targets.retain(|id| {
             let Some(photo) = s.catalog.photo(*id) else { return false };
             if info.content_hash.is_none() || photo.content_hash != info.content_hash {
                 return false;
             }
             let metadata = crate::cmd::convert::fill_missing_meta(*id, photo, info);
+            if crate::cmd::convert::lookup_meta_changed(photo, &metadata) {
+                lookup.push(*id);
+            }
             if !metadata.is_empty() {
                 changed.push(*id);
                 ops.extend(metadata);
             }
             true
         });
+        ops.extend(crate::cmd::convert::clear_lens_stamps(&s.catalog, lookup));
         false
     }
 }
@@ -163,9 +168,6 @@ pub(crate) fn plan_ids(s: &mut Session, ids: Vec<PhotoId>) -> Vec<Item> {
     let library = s.library_generation();
     for id in ids.into_iter().filter(|id| seen.insert(*id)) {
         let Some(ph) = s.catalog.photo(id) else { continue };
-        if ph.deleted {
-            continue;
-        }
         let Source::File { path } = &ph.source else { continue };
         let family = ph.copy_of.unwrap_or(ph.id);
         let key = (family, path.as_str());
@@ -189,7 +191,7 @@ pub(crate) fn include_same_file_copies<'a>(s: &Session, items: impl Iterator<Ite
     if groups.is_empty() {
         return;
     }
-    for ph in s.catalog.photos().filter(|p| !p.deleted) {
+    for ph in s.catalog.photos() {
         if let Source::File { path } = &ph.source
             && let Some((id, targets)) = groups.get_mut(&(ph.copy_of.unwrap_or(ph.id), path.as_str()))
             && ph.id != *id
@@ -280,12 +282,13 @@ pub fn apply(s: &mut Session, items: Vec<Item>, results: Vec<std::result::Result
                 if !item.source_is_current(&s.reload_tickets) {
                     continue;
                 }
-                let before = out.failed.len();
-                let report = |id| ReadFailure { id, path: item.path.clone(), error: error.clone() };
-                out.failed.extend(item.metadata_targets.into_iter().filter(|id| item.source_targets.contains(id)).map(report));
-                if out.failed.len() == before {
-                    out.failed.push(ReadFailure { id, path: item.path, error });
+                // Recently Deleted members are refreshed with their family but not reported.
+                let live = |id: &PhotoId| s.catalog.photo(*id).is_some_and(|p| !p.deleted);
+                let mut ids: Vec<_> = item.metadata_targets.iter().copied().filter(|id| item.source_targets.contains(id) && live(id)).collect();
+                if ids.is_empty() {
+                    ids.extend(item.source_targets.iter().copied().find(live));
                 }
+                out.failed.extend(ids.into_iter().map(|id| ReadFailure { id, path: item.path.clone(), error: error.clone() }));
                 continue;
             }
         };

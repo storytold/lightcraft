@@ -317,10 +317,9 @@ fn old_relative_white_balance_on_a_kelvin_camera_keeps_its_look_and_learns_the_a
     assert_eq!(proxy, old, "a smart preview of an existing edit changed");
 }
 
+/// A loupe job with both caches whose original can't be read, so it renders from the Smart Preview in `dir`.
 #[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn a_smart_preview_fallback_does_not_replace_the_original_render_cache() {
-    let dir = crate::tests::TestDir::new("proxy-fallback-cache");
+fn fallback_job(dir: &std::path::Path) -> RenderJob {
     let path = dir.join("sample.lcsp");
     let image = Rgb32f::new(64, 64);
     std::fs::write(&path, crate::smart::encode(&image, None).unwrap()).unwrap();
@@ -338,11 +337,31 @@ fn a_smart_preview_fallback_does_not_replace_the_original_render_cache() {
         outliers: false,
         reduced: None,
     };
+    job
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_smart_preview_fallback_does_not_replace_the_original_render_cache() {
+    let dir = crate::tests::TestDir::new("proxy-fallback-cache");
+    let job = fallback_job(&dir);
     let (thumb_cache, thumb_key) = job.cache.clone().unwrap();
     let (view_cache, view_key) = job.view_cache.clone().unwrap();
     let result = job.run();
     assert!(result.rendered.is_ok());
     assert!(result.loaded.unwrap().from_proxy);
+    assert!(thumb_cache.get(thumb_key).is_none());
+    assert!(view_cache.get(view_key).is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_build_from_a_smart_preview_fallback_keeps_nothing() {
+    let dir = crate::tests::TestDir::new("proxy-fallback-build");
+    let job = fallback_job(&dir);
+    let (thumb_cache, thumb_key) = job.cache.clone().unwrap();
+    let (view_cache, view_key) = job.view_cache.clone().unwrap();
+    assert!(!crate::cmd::previews::run_photo(vec![job]));
     assert!(thumb_cache.get(thumb_key).is_none());
     assert!(view_cache.get(view_key).is_none());
 }
