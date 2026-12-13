@@ -239,11 +239,11 @@ impl HoverCard {
 
 /// The photo the card on the pin of photos `ids` starts from and whether it is held (see
 /// [`HoverCard::on`]); the focused group's (`own`) goes on from its own photo when another pin's
-/// card was shown since.
+/// card was shown since, unless a held card followed its photo onto the group.
 fn card_start(map_ui: &crate::state::MapUi, ids: &[u64], own: bool) -> (usize, bool) {
     let (index, held) = map_ui.hover_card.as_ref().map_or((0, false), |c| c.on(ids));
     let elsewhere = map_ui.hover_card.as_ref().is_none_or(|c| c.ids != ids);
-    let focus = map_ui.focus_card.as_ref().filter(|(g, _)| own && elsewhere && g == ids);
+    let focus = map_ui.focus_card.as_ref().filter(|(g, _)| own && elsewhere && !held && g == ids);
     (focus.map_or(index, |(_, i)| *i), held)
 }
 
