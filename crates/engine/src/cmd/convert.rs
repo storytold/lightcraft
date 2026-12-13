@@ -903,13 +903,15 @@ mod tests {
 
     #[test]
     fn reload_changes_the_offline_render_key_when_white_balance_mode_changes_without_a_measurement() {
+        const OLD_CAMERA: &str = "Unprofiled test camera";
         let id = PhotoId(1);
         let mut s = Session::new();
         s.media.smart_dir = Some("Smart Previews".into());
         s.media.availability.set_probe(std::sync::Arc::new(|path| path != "/source.arw"));
         let mut photo = Photo::new(id, Source::File { path: "/source.arw".into() }, "source.arw", "ARW", 8, 8, "");
         photo.kind = lightcraft_catalog::MediaKind::Raw;
-        photo.meta.camera = "SONY ILCE-7M2".into();
+        photo.meta.camera = OLD_CAMERA.into();
+        assert!(photo.relative_wb(), "the original catalog record must begin in relative mode");
         s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
         let old = s.render_job(id, 32, 32, false, true).unwrap();
         let mut info =
@@ -918,7 +920,7 @@ mod tests {
         let items = crate::cmd::reload::plan(&mut s, &json!({"id": id.0})).unwrap();
         crate::cmd::reload::apply(&mut s, items, vec![Ok(info)]).unwrap();
         let p = s.catalog.photo(id).unwrap();
-        assert_eq!(p.meta.camera, "SONY ILCE-7M2");
+        assert_eq!(p.meta.camera, OLD_CAMERA);
         assert!(p.as_shot_wb.is_none() && !p.relative_wb());
         let updated = s.render_job(id, 32, 32, false, true).unwrap();
         assert_eq!(old.source_key, updated.source_key, "the original decode supplies its own white balance");
