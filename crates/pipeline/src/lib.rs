@@ -138,6 +138,9 @@ pub struct SourceInfo {
     /// Noise reduction sizes its radii in the original's pixels ([`Plan::detail_scale`]), so a
     /// preview looks like the full-size render scaled down (issue #960).
     pub native_long: Option<usize>,
+    /// Exact `(w, h)` (px) of the original photo when the source is a smaller copy (so mask
+    /// limits match the original export without aspect-ratio rounding, #5527).
+    pub native_size: Option<(usize, usize)>,
 }
 
 impl Default for SourceInfo {
@@ -155,6 +158,7 @@ impl Default for SourceInfo {
             local_tone: None,
             proraw: None,
             native_long: None,
+            native_size: None,
         }
     }
 }
@@ -353,6 +357,12 @@ pub fn native_output_size(src_w: usize, src_h: usize, s: &DevelopSettings) -> (f
 /// The geometric frame `render` uses for `src` (lens data, automatic CA estimate included).
 pub fn frame_for(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, apply_crop: bool) -> geometry::Frame {
     let mut frame = geometry::Frame::with_lens(src.width, src.height, s, apply_crop, info.lens.as_ref());
+    frame.native_size = info.native_size.or_else(|| {
+        let src_long = src.width.max(src.height);
+        let nl = info.native_long.filter(|&n| n > src_long && src_long > 0)?;
+        let scale = nl as f64 / src_long as f64;
+        Some((((src.width as f64 * scale).round() as usize).max(1), ((src.height as f64 * scale).round() as usize).max(1)))
+    });
     if s.optics.remove_ca && s.section_enabled("optics") {
         frame.add_lateral_ca(optics::estimate_lateral_ca(src));
         if apply_crop {
@@ -602,7 +612,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
             // (spots grow the rendered window of 8-bit renders, the lens blur that of every
             // render; a grown window is cut back to the request)
             let work = if req.depth == OutputDepth::U8 { spots::window_for_reads(s, &frame, full_w, full_h, px_per_long, win) } else { win };
-            let mut work = lens_blur::window_for_reads(s, full_w, full_h, px_per_long, work);
+            let mut work = lens_blur::window_for_reads(s, masks::max_masks(&frame, full_w, full_h), full_w, full_h, px_per_long, work);
             if local::joint_colour_nr(s)
                 && let Some(params) = local::nrc_params(s, detail_scale)
             {

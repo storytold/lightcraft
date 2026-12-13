@@ -764,6 +764,31 @@ fn a_window_applies_the_same_masks_as_the_full_frame() {
 }
 
 #[test]
+fn a_preview_applies_the_same_masks_as_the_full_export() {
+    let f = Frame::new(6000, 4000, &Default::default(), true);
+    let export = max_masks(&f, 6000, 4000);
+    // downscaled preview of the full-resolution source
+    assert_eq!(max_masks(&f, 1600, 1067), export);
+    // proxy whose rounded aspect differs from the original (2560x1707 vs 5016x3344: 32 vs 31 if rounded)
+    let orig = Frame::new(5016, 3344, &Default::default(), true);
+    let orig_cap = max_masks(&orig, 5016, 3344);
+    let proxy = crate::frame_for(
+        &Rgb32f::new(2560, 1707),
+        &crate::SourceInfo { native_long: Some(5016), native_size: Some((5016, 3344)), ..Default::default() },
+        &Default::default(),
+        true,
+    );
+    assert_eq!(max_masks(&proxy, 2560, 1707), orig_cap);
+    // fallback when a caller only supplies native_long
+    let proxy_long =
+        crate::frame_for(&Rgb32f::new(1600, 1067), &crate::SourceInfo { native_long: Some(6000), ..Default::default() }, &Default::default(), true);
+    assert_eq!(max_masks(&proxy_long, 1600, 1067), export);
+    // an upscaled render still obeys the alpha-plane memory budget
+    let upscaled = max_masks(&f, 12_000, 8000);
+    assert!(upscaled < export && upscaled as u64 * 12_000 * 8000 * 4 <= MAX_ALPHA_BYTES);
+}
+
+#[test]
 fn evaluate_caps_visible_masks_at_max_masks() {
     let win = Frame::new(13_000, 13_000, &Default::default(), true).window(13_000, 13_000, crate::PixelWindow { x: 0, y: 0, w: 4, h: 4 });
     let shape = MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(1.0, 0.0) };

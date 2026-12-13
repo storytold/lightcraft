@@ -47,6 +47,9 @@ pub struct WireJob {
     /// The original's long edge (`SourceInfo::native_long`).
     #[serde(default)]
     pub native_long: Option<usize>,
+    /// The original's exact `(w, h)` (`SourceInfo::native_size`).
+    #[serde(default)]
+    pub native_size: Option<(usize, usize)>,
     pub settings: Arc<DevelopSettings>,
     pub max_w: usize,
     pub max_h: usize,
@@ -98,6 +101,7 @@ impl WireJob {
             as_shot_tint: job.info.as_shot_tint,
             lens: job.info.lens,
             native_long: job.info.native_long,
+            native_size: job.info.native_size,
             settings: job.settings.clone(),
             max_w: job.request.max_w,
             max_h: job.request.max_h,
@@ -122,6 +126,7 @@ impl WireJob {
             relative_wb: self.relative_wb,
             legacy_relative_wb: self.legacy_relative_wb,
             native_long: self.native_long,
+            native_size: self.native_size,
             ..Default::default()
         }
     }
@@ -610,6 +615,7 @@ mod tests {
             as_shot_tint: 0.0,
             lens: None,
             native_long: None,
+            native_size: None,
             settings: Arc::new(DevelopSettings::default()),
             max_w: 32,
             max_h: 32,

@@ -21,6 +21,9 @@ pub struct Frame {
     /// Source (EXIF-oriented) dimensions in pixels.
     pub src_w: usize,
     pub src_h: usize,
+    /// Dimensions `(w, h)` (px) of the original uncropped photo when the source buffer is a
+    /// smaller preview copy ([`crate::SourceInfo::native_size`]); `None` when the source buffer is the original.
+    pub native_size: Option<(usize, usize)>,
     /// User orientation (Rotate Left/Right, Flip) on top of the source.
     pub orient: Orientation,
     /// Oriented dimensions.
@@ -80,6 +83,7 @@ impl Frame {
         let mut f = Frame {
             src_w,
             src_h,
+            native_size: None,
             orient,
             ow,
             oh,
