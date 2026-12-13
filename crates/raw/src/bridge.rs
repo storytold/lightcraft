@@ -46,6 +46,7 @@ pub fn to_craft_color_data(c: &ColorData) -> craft_raw::ColorData {
         analog_balance: c.analog_balance,
         as_shot_neutral: c.as_shot_neutral,
         as_shot_white_xy: c.as_shot_white_xy.map(|xy| [xy.x, xy.y]),
+        balanced_with: None,
         baseline_exposure: c.baseline_exposure,
         baseline_sharpness: c.baseline_sharpness,
         profile: Default::default(),
