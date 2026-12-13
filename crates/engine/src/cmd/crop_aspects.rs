@@ -246,7 +246,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Hide Crop Aspect Ratio",
             [],
             None,
-            "{aspect: built-in key (\"4x5\"), hidden?: bool (default true)} — leaves a built-in ratio out of the aspect menu, or shows it again (Free and Original always show)",
+            "{aspect: built-in key (\"4x5\"), hidden?: bool (default true, also when null)} — leaves a built-in ratio out of the aspect menu, or shows it again (Free and Original always show)",
             always,
             hide
         ),
