@@ -439,7 +439,7 @@ fn a_profile_that_cannot_be_copied_fails_on_its_own() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A file that is neither a `.cube`, a `.dcp` nor a `.zip` is reported as failed instead of being passed over.
+/// A file that is neither a `.cube`, a `.dcp`, an `.xmp` nor a `.zip` is reported as failed instead of being passed over.
 #[test]
 fn importing_an_unsupported_profile_file_reports_it() {
     let dir = temp_dir("unsupported");
@@ -448,7 +448,7 @@ fn importing_an_unsupported_profile_file_reports_it() {
     let mut s = Session::new();
     let r = s.execute("profile.import", &json!({"paths": [notes.to_string_lossy()]})).unwrap();
     assert_eq!(r["imported"].as_array().map(Vec::len), Some(0), "{r}");
-    assert_eq!(r["failed"], json!([["notes", "not a .cube, .dcp or .zip file"]]), "{r}");
+    assert_eq!(r["failed"], json!([["notes", "not a .cube, .dcp, .xmp or .zip file"]]), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -527,7 +527,13 @@ fn a_lut_group_named_camera_profiles_joins_the_camera_profiles_group() {
     let dir = temp_dir("group");
     let (mut s, _id, dcp_id) = library_with_profile(&dir);
     for (id, group) in [("lut:a", crate::cmd::dcp_profiles::DCP_GROUP), ("lut:z", "Zebra")] {
-        s.lut_profiles.push(crate::cmd::lut_profiles::LutProfile { id: id.into(), name: id.into(), group: group.into(), file: String::new() });
+        s.lut_profiles.push(crate::cmd::lut_profiles::LutProfile {
+            id: id.into(),
+            name: id.into(),
+            group: group.into(),
+            file: String::new(),
+            look: None,
+        });
     }
     let menu = s.profile_menu();
     let groups: Vec<&str> = menu["groups"].as_array().unwrap().iter().filter_map(|g| g["name"].as_str()).collect();

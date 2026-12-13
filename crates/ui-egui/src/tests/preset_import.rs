@@ -103,3 +103,33 @@ fn curve_presets_over_the_limit_are_not_called_unreadable() {
     assert!(!t.contains("not readable"), "{t}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A profile written as XMP (`crs:PresetType="Look"`, issue #1001) is a profile, not a preset: the
+/// toast says it was imported and, in one line, that its colour table isn't supported yet (no
+/// field names).
+#[test]
+fn a_look_xmp_is_reported_as_a_profile() {
+    let dir = temp_dir("look");
+    let xmp = dir.join("mb1.xmp");
+    let table = "0F1E2D3C4B5A69788796A5B4C3D2E1F0";
+    std::fs::write(
+        &xmp,
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+ <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:PresetType="Look"
+   crs:Cluster="Test Pack" crs:UUID="A1B2C3D4E5F60718293A4B5C6D7E8F90" crs:SupportsAmount="True" crs:Highlights2012="-6"
+   crs:ConvertToGrayscale="False" crs:RGBTable="{table}" crs:Table_{table}="QmFzZTY0IGlzIG5vdCB0aGUgcmVhbCBlbmNvZGluZw" crs:HasSettings="True">
+  <crs:Name><rdf:Alt><rdf:li xml:lang="x-default">mb1 profile</rdf:li></rdf:Alt></crs:Name>
+ </rdf:Description></rdf:RDF></x:xmpmeta>"#
+        ),
+    )
+    .unwrap();
+    let mut h = app();
+    let r = import(&mut h, &[&xmp]);
+    assert_eq!(r["ok"], true, "{r}");
+    let t = toast(&h);
+    assert!(t.contains("Imported 1 profile") && t.contains("its colour table isn't supported yet"), "{t}");
+    assert!(!t.contains("preset") && !t.contains("Table"), "{t}");
+    assert!(h.app.session.presets.iter().all(|p| p.builtin), "no preset was made");
+    let _ = std::fs::remove_dir_all(&dir);
+}

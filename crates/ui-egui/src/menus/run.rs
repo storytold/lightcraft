@@ -2483,23 +2483,36 @@ fn failed_files(v: &Value) -> impl Iterator<Item = String> + '_ {
     })
 }
 
-/// Import the `.cube` LUTs (and those inside zips / folders) as profiles; the answer to report back.
+/// What an import says about the profiles it imported (`rows`: `{existing?, note?}` each): how many are new, how
+/// many were there already, and how many came without their colour table (profiles read from XMP: not supported yet).
+fn profile_news(rows: &[Value], news: &mut ImportNews) {
+    let already = rows.iter().filter(|i| i["existing"] == true).count();
+    let profiles = rows.len() - already;
+    let no_table = rows.iter().filter(|i| i["existing"] != true && i["note"].is_string()).count();
+    if profiles > 0 {
+        let mut part = crate::i18n::tr_format!(
+            "Imported {profiles} profile{} (Profile browser → their groups)",
+            crate::i18n::plural_s(profiles),
+            profiles = profiles
+        );
+        if no_table == 1 && profiles == 1 {
+            part += crate::i18n::tr(" — its colour table isn't supported yet");
+        } else if no_table > 0 {
+            part += &crate::i18n::tr_format!(" — {n} without their colour table (not supported yet)", n = no_table);
+        }
+        news.parts.push(part);
+    }
+    if already > 0 {
+        news.parts.push(crate::i18n::tr_format!("{already} profile{} already imported", crate::i18n::plural_s(already), already = already));
+    }
+}
+
+/// Import the `.cube` LUTs, profile XMP files and camera profiles (and those inside zips / folders) as profiles; the
+/// answer to report back.
 fn import_luts(app: &mut LightcraftApp, lut_paths: &[&String], news: &mut ImportNews) -> Value {
     match app.session.execute("profile.import", &json!({"paths": lut_paths})) {
         Ok(v) => {
-            let all = v["imported"].as_array().map_or(0, Vec::len);
-            let already = v["imported"].as_array().into_iter().flatten().filter(|i| i["existing"] == true).count();
-            let profiles = all - already;
-            if profiles > 0 {
-                news.parts.push(crate::i18n::tr_format!(
-                    "Imported {profiles} profile{} (Profile browser → their groups)",
-                    crate::i18n::plural_s(profiles),
-                    profiles = profiles
-                ));
-            }
-            if already > 0 {
-                news.parts.push(crate::i18n::tr_format!("{already} profile{} already imported", crate::i18n::plural_s(already), already = already));
-            }
+            profile_news(v["imported"].as_array().map_or(&[], Vec::as_slice), news);
             news.problems.extend(failed_files(&v));
             v
         }
@@ -2559,6 +2572,10 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
         if v["effects"].as_array().is_some_and(|e| !e.is_empty()) {
             news.parts.push(crate::panels::mask_effects::import_toast(v));
         }
+        // profiles read from XMP among the files (a zip handed to both halves has them as already imported)
+        let looks = v["lookProfiles"].as_array().map_or(&[][..], Vec::as_slice);
+        let fresh: Vec<Value> = looks.iter().filter(|r| r["existing"] != true).cloned().collect();
+        profile_news(&fresh, news);
         let profile_news = !news.parts.is_empty() || !news.problems.is_empty();
         news.parts.extend(presets_sentence(v, profile_news));
         if v["imported"].as_array().is_some_and(|i| !i.is_empty()) {

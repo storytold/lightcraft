@@ -32,6 +32,7 @@ fn a_folder_of_many_imported_profiles_scrolls_inside_the_window() {
             name: format!("Imported {i}"),
             group: FOLDER.into(),
             file: String::new(),
+            look: None,
         });
     }
     let mut h = Headless::new(app, [1200.0, 900.0], 1.0);

@@ -569,8 +569,30 @@ pub(crate) fn build(props: &Props, values: &crate::crs_masks::Values, name: Stri
 }
 
 /// Read the presets in file `name` (`bytes`); `group` names the group when the file doesn't
-/// (its folder). Zip bundles are read recursively.
+/// (its folder). Zip bundles are read recursively. A profile written as XMP
+/// (`crs:PresetType="Look"`) is not a preset: see [`read_presets_and_profiles`].
 pub fn read_presets(name: &str, bytes: &[u8], group: Option<String>) -> Result<Vec<Imported>, String> {
+    let (presets, profiles) = read_presets_and_profiles(name, bytes, group)?;
+    if presets.is_empty() && !profiles.is_empty() {
+        return Err("a profile, not a preset (Import Profiles reads it)".into());
+    }
+    Ok(presets)
+}
+
+/// Read the presets in file `name` (`bytes`), and the profiles written as XMP among them (a pack
+/// mixes the two; those go to the imported profiles, never to the presets). `group` names the
+/// group when the file doesn't (its folder). Zip bundles are read recursively.
+pub fn read_presets_and_profiles(
+    name: &str,
+    bytes: &[u8],
+    group: Option<String>,
+) -> Result<(Vec<Imported>, Vec<crate::look_profiles::LookFile>), String> {
+    let mut profiles = Vec::new();
+    let presets = read(name, bytes, group, &mut profiles)?;
+    Ok((presets, profiles))
+}
+
+fn read(name: &str, bytes: &[u8], group: Option<String>, profiles: &mut Vec<crate::look_profiles::LookFile>) -> Result<Vec<Imported>, String> {
     let path = Path::new(name);
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Preset".into());
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
@@ -578,6 +600,7 @@ pub fn read_presets(name: &str, bytes: &[u8], group: Option<String>) -> Result<V
         "zip" => {
             let mut out = Vec::new();
             let mut errors = Vec::new();
+            let profiles_before = profiles.len();
             let entries = read_zip(bytes)?;
             // what the archive's entries left of the unpack budget: the Luminar packs inside it
             // (archives themselves) unpack within it, not each with a budget of its own
@@ -592,14 +615,14 @@ pub fn read_presets(name: &str, bytes: &[u8], group: Option<String>) -> Result<V
                 let read = if iext == "mplumpack" {
                     crate::preset_luminar::read_mplumpack_within(&inner, &data, &mut budget)
                 } else {
-                    read_presets(&inner, &data, dir_group)
+                    read(&inner, &data, dir_group, profiles)
                 };
                 match read {
                     Ok(v) => out.extend(v),
                     Err(e) => errors.push(format!("{inner}: {e}")),
                 }
             }
-            if out.is_empty() {
+            if out.is_empty() && profiles.len() == profiles_before {
                 return Err(if errors.is_empty() { "no presets in this archive".into() } else { errors.join("; ") });
             }
             Ok(out)
@@ -617,6 +640,10 @@ pub fn read_presets(name: &str, bytes: &[u8], group: Option<String>) -> Result<V
             let text = String::from_utf8_lossy(bytes);
             let d = lightcraft_meta::parse_xmp(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
             let props = &d.properties;
+            if crate::look_profiles::is_look(props) {
+                profiles.push(crate::look_profiles::from_props(props, &d.values, &stem, group, text.trim_start_matches('\u{feff}')));
+                return Ok(Vec::new());
+            }
             let name = props.get("crs:Name").and_then(|v| v.first()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or(stem);
             build(props, &d.values, name, group, false).map(|i| vec![i]).ok_or_else(|| "no develop settings in this XMP file".into())
         }

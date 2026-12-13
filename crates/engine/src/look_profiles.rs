@@ -1,0 +1,224 @@
+//! Profiles written as XMP files (issue #1001).
+//!
+//! A third-party creative profile is an XMP file whose `crs:PresetType` is `Look`: a name, a group
+//! (`crs:Group`, else `crs:Cluster`), a UUID, whether it supports an Amount, develop settings of
+//! its own, and usually a colour table (`crs:RGBTable` naming a `crs:Table_<id>` field). It is a
+//! profile, not a preset: both `profile.import` and `preset.import` (files, folders and zips, since
+//! packs mix the two) put it in the imported profiles ([`crate::cmd::lut_profiles`]), where presets
+//! that name it find it ([`crate::profile_refs`]).
+//!
+//! Its settings apply at the profile's Amount like the built-in profiles' looks
+//! ([`lightcraft_pipeline::profiles::Look`]). The colour table's encoding isn't read: such a profile
+//! is kept with its settings and marked as missing its table, and the import says so. The library
+//! keeps a copy of the file, so the table is there once it can be read.
+//!
+//! Written from the files' observable structure (ISO 16684-1 XMP); no third-party code was used.
+
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use crate::Session;
+use crate::cmd::lut_profiles::{ColorTable, LookInfo, LutProfile};
+use crate::crs::Props;
+
+/// Most bytes of one profile XMP file (their colour tables make them a few hundred KB).
+const MAX_XMP_BYTES: u64 = 64 << 20;
+
+/// A profile read from an XMP file, not yet added.
+#[derive(Clone, Debug)]
+pub struct LookFile {
+    pub name: String,
+    pub group: String,
+    pub info: LookInfo,
+    /// The file's text: the library's copy.
+    pub text: String,
+}
+
+fn first<'a>(props: &'a Props, key: &str) -> Option<&'a str> {
+    props.get(key).and_then(|v| v.first()).map(|s| s.trim()).filter(|s| !s.is_empty())
+}
+
+/// Whether the XMP properties `props` are a profile (`crs:PresetType="Look"`) rather than a preset.
+pub fn is_look(props: &Props) -> bool {
+    first(props, "crs:PresetType").is_some_and(|t| t.eq_ignore_ascii_case("look"))
+}
+
+/// The profile in `props` (a Look XMP's properties): `stem` names it when the file doesn't, `group`
+/// (its folder) groups it when the file names no group or cluster.
+pub fn from_props(props: &Props, values: &crate::crs_masks::Values, stem: &str, group: Option<String>, text: &str) -> LookFile {
+    let name = first(props, "crs:Name").unwrap_or(stem).to_string();
+    let group = first(props, "crs:Group").or_else(|| first(props, "crs:Cluster")).map(str::to_string).or(group).unwrap_or_else(|| "Imported".into());
+    let (mut settings, _unmapped) = crate::crs::to_partial_report(props, Some(values), crate::crs::Target::Any, crate::crs_masks::DEFAULT_ASPECT);
+    if let Some(o) = settings.as_object_mut() {
+        // a profile's look is tone and colour: not a profile of its own, framing or white balance
+        for k in ["profile", "crop", "geometry", "wb"] {
+            o.remove(k);
+        }
+    }
+    // settings that don't make develop settings are dropped rather than kept to fail later
+    if lightcraft_develop::DevelopSettings::default().merged(&settings).is_err() {
+        settings = json!({});
+    }
+    let color_table = match first(props, "crs:RGBTable") {
+        None => ColorTable::None,
+        Some(id) if first(props, &format!("crs:Table_{id}")).is_some() => ColorTable::NotSupported,
+        Some(_) => ColorTable::Missing,
+    };
+    let supports_amount = first(props, "crs:SupportsAmount").is_none_or(|v| !v.eq_ignore_ascii_case("false"));
+    let uuid = first(props, "crs:UUID").map(str::to_ascii_lowercase).unwrap_or_default();
+    LookFile { name, group, info: LookInfo { uuid, supports_amount, settings, color_table }, text: text.to_string() }
+}
+
+/// The profile in XMP file `name` (`bytes`); `Ok(None)` when it is an XMP file of another kind (a
+/// preset).
+pub fn read_xmp(name: &str, bytes: &[u8], group: Option<String>) -> Result<Option<LookFile>, String> {
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.trim_start_matches('\u{feff}');
+    let d = lightcraft_meta::parse_xmp(text).map_err(|e| e.to_string())?;
+    if !is_look(&d.properties) {
+        return Ok(None);
+    }
+    let stem = Path::new(name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Profile".into());
+    Ok(Some(from_props(&d.properties, &d.values, &stem, group, text)))
+}
+
+fn is_xmp(p: &Path) -> bool {
+    p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xmp"))
+}
+
+/// The profile XMP files in `paths` (single files, folders searched, zips opened), and the files
+/// that couldn't be read (`[name, reason]`). In folders and zips, XMP files that aren't profiles
+/// (presets) are passed over; a single one is reported.
+pub fn files(paths: &[String]) -> (Vec<LookFile>, Vec<Value>) {
+    let mut out = Vec::new();
+    let mut failed = Vec::new();
+    let stem = |f: &Path| f.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let dir_group = |f: &Path| f.parent().and_then(|d| d.file_name()).and_then(|n| crate::preset_import::group_from_dir(&n.to_string_lossy()));
+    for p in paths {
+        let path = Path::new(p);
+        if path.is_dir() {
+            for f in crate::walk::files_in(path, None, crate::walk::Limits::default(), is_xmp).files {
+                // an XMP file in a folder may be a preset, or a sidecar: one that can't be read is
+                // passed over like the presets (`preset.import` reports those)
+                let read = lightcraft_catalog::safe_file::read_regular(&f, MAX_XMP_BYTES).map_err(|e| e.to_string());
+                if let Ok(Some(l)) = read.and_then(|b| read_xmp(&f.to_string_lossy(), &b, dir_group(&f))) {
+                    out.push(l);
+                }
+            }
+        } else if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("zip")) {
+            // (a zip that can't be read is reported by the `.cube` half of the import)
+            let Ok(b) = lightcraft_catalog::safe_file::read_regular(path, crate::preset_import::MAX_ZIP_TOTAL as u64) else { continue };
+            for (inner, data) in crate::preset_import::read_zip(&b).unwrap_or_default() {
+                let ip = Path::new(&inner);
+                if !is_xmp(ip) {
+                    continue;
+                }
+                let group = ip.parent().and_then(|d| crate::preset_import::group_from_dir(&d.to_string_lossy()));
+                let group = group.or_else(|| crate::preset_import::group_from_dir(&stem(path)));
+                if let Ok(Some(l)) = read_xmp(&inner, &data, group) {
+                    out.push(l);
+                }
+            }
+        } else if is_xmp(path) {
+            let read = lightcraft_catalog::safe_file::read_regular(path, MAX_XMP_BYTES).map_err(|e| e.to_string());
+            match read.and_then(|b| read_xmp(p, &b, None)) {
+                Ok(Some(l)) => out.push(l),
+                Ok(None) => failed.push(json!([stem(path), "not a profile (an XMP preset: import it with Import Presets)"])),
+                Err(e) => failed.push(json!([stem(path), e])),
+            }
+        }
+    }
+    (out, failed)
+}
+
+/// What [`add`] did.
+pub struct Added {
+    /// One row per profile: `{id, name, group, existing?, colorTable?, note?}`.
+    pub rows: Vec<Value>,
+    /// The profiles a dry run would add (nothing is kept): what its presets resolve against.
+    pub provisional: Vec<LutProfile>,
+}
+
+/// The row an import reports for `p`.
+fn row(p: &LutProfile, existing: bool) -> Value {
+    let mut r = json!({"id": p.id, "name": p.name, "group": p.group});
+    if existing {
+        r["existing"] = json!(true);
+    }
+    if let Some(t) = p.missing_table() {
+        r["colorTable"] = json!(t);
+        r["note"] = json!(t.note());
+    }
+    r
+}
+
+/// Add `looks` to the imported profiles (`dry`: report only). A profile imported before (the same
+/// UUID, or the same name and group when it has none) is updated in place and reported as
+/// `existing`, so a pack read by both import commands is imported once.
+pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Added> {
+    const C: &str = "profile.import";
+    let mut out = Added { rows: Vec::new(), provisional: Vec::new() };
+    if looks.is_empty() {
+        return Ok(out);
+    }
+    let dir = crate::cmd::lut_profiles::profiles_dir(s);
+    if let Some(d) = dir.as_ref().filter(|_| !dry) {
+        std::fs::create_dir_all(d).map_err(|e| crate::cmd::bad(C, format!("{}: {e}", d.display())))?;
+    }
+    let mut taken: std::collections::HashSet<String> = s.lut_profiles.iter().map(|x| x.id.clone()).collect();
+    for l in looks {
+        let same = |p: &LutProfile| {
+            p.look.as_ref().is_some_and(|i| {
+                if !i.uuid.is_empty() && !l.info.uuid.is_empty() { i.uuid == l.info.uuid } else { p.name == l.name && p.group == l.group }
+            })
+        };
+        // twice in one dry run (a folder and its zip)
+        if out.provisional.iter().any(same) {
+            continue;
+        }
+        if let Some(i) = s.lut_profiles.iter().position(same) {
+            if !dry && let Some(p) = s.lut_profiles.get_mut(i) {
+                p.look = Some(l.info);
+                p.register_look();
+            }
+            if let Some(p) = s.lut_profiles.get(i)
+                && !out.rows.iter().any(|r| r["id"] == p.id.as_str())
+            {
+                out.rows.push(row(p, true));
+            }
+            continue;
+        }
+        let slug = crate::presets::slug(&format!("{}-{}", l.group, l.name));
+        let mut id = format!("lut:{slug}");
+        let mut n = 2u32;
+        while taken.contains(&id) {
+            id = format!("lut:{slug}-{n}");
+            n = n.saturating_add(1);
+        }
+        taken.insert(id.clone());
+        let file = match &dir {
+            Some(d) if !dry => {
+                let f = d.join(format!("{}.xmp", id.trim_start_matches("lut:")));
+                lightcraft_catalog::safe_file::write_atomic(&f, l.text.as_bytes())
+                    .map_err(|e| crate::cmd::bad(C, format!("{}: {e}", f.display())))?;
+                f.to_string_lossy().to_string()
+            }
+            _ => String::new(),
+        };
+        let p = LutProfile { id, name: l.name, group: l.group, file, look: Some(l.info) };
+        out.rows.push(row(&p, false));
+        if dry {
+            out.provisional.push(p);
+        } else {
+            p.register_look();
+            s.lut_profiles.push(p);
+        }
+    }
+    if !dry {
+        s.save_prefs()?;
+        // presets that name these profiles use them now
+        crate::profile_refs::refresh(s);
+    }
+    Ok(out)
+}

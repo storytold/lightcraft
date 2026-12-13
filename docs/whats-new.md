@@ -9,6 +9,13 @@
 
 ## Unreleased
 
+### Profile XMP files import as profiles
+- A creative profile shipped as an XMP file (`crs:PresetType="Look"`) is now imported as a profile, from Import
+  Profiles and from Import Presets, alone, in a folder or inside a zip pack, instead of becoming a preset that
+  listed its colour table as "not carried over". Its own settings apply at the profile's Amount, and presets of the
+  same pack that name it (by UUID, else by name and group) pick it up in either order. Its colour table isn't read
+  yet: the import says so in one line, and the profile renders with its settings only (issue #1001).
+
 ### The loupe stays smooth in a big library
 - Opening the loupe and stepping through photos no longer freezes the window for seconds in a library of many photos
   (about 2.4 s at 100,000 photos). The filmstrip and the photos prepared ahead used to copy and search the whole

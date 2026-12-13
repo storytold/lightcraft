@@ -1,20 +1,157 @@
-//! Base rendering profiles, backed by `craft_develop::profiles`.
+//! Base rendering profiles, backed by `craft_develop::profiles`, and the looks of imported profiles
+//! that carry develop settings of their own ([`register_look`]).
 
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
-use lightcraft_develop::DevelopSettings;
+use lightcraft_develop::controls::{self, Section};
+use lightcraft_develop::{DevelopSettings, Treatment};
+use lightcraft_geom::Point;
 
 pub use craft_develop::profiles::LOOK_IDS;
+
+/// The develop settings an imported profile applies as part of its look, as differences from the
+/// default settings, so they add to the photo's own sliders (which don't move) in proportion to
+/// the profile's Amount, like the built-in profiles' looks.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Look {
+    /// (control id, difference from its default at 100 %).
+    deltas: Vec<(&'static str, f64)>,
+    /// The profile turns the photo black and white (at any Amount above 0).
+    bw: bool,
+    /// Point curves (master, red, green, blue) that aren't the identity.
+    curves: [Option<Vec<Point>>; 4],
+    /// Whether the Amount scales the look; a profile that doesn't support it always applies fully.
+    supports_amount: bool,
+}
+
+/// The sections whose sliders a profile's look may move: not white balance, the photo's framing,
+/// lens corrections, the profile itself or per-photo retouching.
+fn look_section(c: &controls::ControlSpec) -> bool {
+    !c.id.starts_with("wb.")
+        && !matches!(c.section, Section::Optics | Section::Geometry | Section::Profile | Section::PointColor | Section::RedEye | Section::LensBlur)
+}
+
+fn identity(c: &[Point]) -> bool {
+    c.is_empty() || (c.len() == 2 && c.iter().all(|p| (p.x - p.y).abs() < 1e-9))
+}
+
+impl Look {
+    /// The look of a profile whose settings are `look` (its partial settings over the defaults).
+    pub fn new(look: &DevelopSettings, supports_amount: bool) -> Look {
+        let base = DevelopSettings::default();
+        let deltas = controls::CONTROLS
+            .iter()
+            .filter(|c| look_section(c))
+            .filter_map(|c| {
+                let d = controls::get(look, c.id)? - controls::get(&base, c.id)?;
+                (d.is_finite() && d != 0.0).then_some((c.id, d))
+            })
+            .collect();
+        let curve = |c: &Vec<Point>| (!identity(c)).then(|| c.clone());
+        Look {
+            deltas,
+            bw: look.treatment == Treatment::Bw,
+            curves: [curve(&look.curve.master), curve(&look.curve.red), curve(&look.curve.green), curve(&look.curve.blue)],
+            supports_amount,
+        }
+    }
+
+    /// Whether the look changes anything.
+    pub fn is_empty(&self) -> bool {
+        self.deltas.is_empty() && !self.bw && self.curves.iter().all(Option::is_none)
+    }
+
+    /// `s` with this look applied at `k` (the Amount as a fraction, 0–2).
+    fn apply(&self, s: &mut DevelopSettings, k: f64) {
+        for (id, d) in &self.deltas {
+            if let Some(v) = controls::get(s, id) {
+                controls::set(s, id, v + d * k);
+            }
+        }
+        if self.bw {
+            s.treatment = Treatment::Bw;
+        }
+        // a curve the photo has of its own stays: two point curves don't add up
+        let mine = [&mut s.curve.master, &mut s.curve.red, &mut s.curve.green, &mut s.curve.blue];
+        for (theirs, mine) in self.curves.iter().zip(mine) {
+            if let Some(c) = theirs
+                && identity(mine)
+            {
+                *mine = c.iter().map(|p| Point::new(p.x, (p.x + (p.y - p.x) * k).clamp(0.0, 1.0))).collect();
+            }
+        }
+    }
+}
+
+static LOOKS: LazyLock<RwLock<HashMap<String, Arc<Look>>>> = LazyLock::new(Default::default);
+
+/// Make `look` part of profile `id` (replacing what it had).
+pub fn register_look(id: &str, look: Look) {
+    LOOKS.write().unwrap_or_else(PoisonError::into_inner).insert(id.to_string(), Arc::new(look));
+}
+
+/// Profile `id` no longer has a look of its own.
+pub fn unregister_look(id: &str) {
+    LOOKS.write().unwrap_or_else(PoisonError::into_inner).remove(id);
+}
+
+/// The look registered for profile `id`.
+pub fn look(id: &str) -> Option<Arc<Look>> {
+    LOOKS.read().unwrap_or_else(PoisonError::into_inner).get(id).cloned()
+}
 
 /// The settings the pipeline actually renders: user settings plus the profile's look.
 pub fn effective(s: &DevelopSettings) -> Cow<'_, DevelopSettings> {
     let craft = crate::bridge::to_craft_settings(s);
-    match craft_develop::profiles::effective(&craft) {
+    let out = match craft_develop::profiles::effective(&craft) {
         Cow::Borrowed(_) => Cow::Borrowed(s),
         Cow::Owned(modified) => {
             let mut out = s.clone();
             crate::bridge::apply_craft_profile_fields(&mut out, &modified);
             Cow::Owned(out)
         }
+    };
+    let Some(look) = look(&s.profile.id).filter(|l| !l.is_empty()) else {
+        return out;
+    };
+    let k = if look.supports_amount { (s.profile.amount / 100.0).clamp(0.0, 2.0) } else { 1.0 };
+    if k.is_nan() || k <= 0.0 {
+        return out;
+    }
+    let mut out = out.into_owned();
+    look.apply(&mut out, k);
+    Cow::Owned(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_registered_look_adds_to_the_sliders_at_the_amount() {
+        let mut l = DevelopSettings::default();
+        l.light.contrast = 30.0;
+        l.color.saturation = -40.0;
+        l.wb.temp = 3000.0; // never part of a look
+        l.curve.master = vec![Point::new(0.0, 0.1), Point::new(1.0, 1.0)];
+        register_look("test:look-amount", Look::new(&l, true));
+        let mut s = DevelopSettings::default();
+        s.profile.id = "test:look-amount".into();
+        s.light.contrast = 80.0;
+        for (amount, contrast, sat, y0) in [(0.0, 80.0, 0.0, None), (50.0, 95.0, -20.0, Some(0.05)), (200.0, 100.0, -80.0, Some(0.2))] {
+            s.profile.amount = amount;
+            let e = effective(&s);
+            assert_eq!((e.light.contrast, e.color.saturation, e.wb.temp), (contrast, sat, s.wb.temp), "{amount}");
+            let y = e.curve.master.first().map(|p| p.y);
+            assert!(y.zip(y0).map_or(y0.is_none() && identity(&e.curve.master), |(a, b)| (a - b).abs() < 1e-9), "{amount}: {y:?}");
+        }
+        // a look without Amount applies fully
+        register_look("test:look-amount", Look::new(&l, false));
+        s.profile.amount = 0.0;
+        assert_eq!(effective(&s).color.saturation, -40.0);
+        unregister_look("test:look-amount");
+        assert!(matches!(effective(&s), Cow::Borrowed(_)));
     }
 }

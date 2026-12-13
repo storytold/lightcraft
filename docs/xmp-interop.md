@@ -237,14 +237,16 @@ angle zero is the full image, and an explicit `HasCrop="False"` always clears th
 
 **Profiles named by presets (`Look`, issue #1001).** A preset keeps the profile it names (`crs:Look`: `Name`, `Group`,
 `UUID`, `Amount`; in `.lrtemplate` files the `Look` table) as `profile.look` in its settings. When the user has imported
-a profile of that name (`profile.import`; the name compared ignoring case and repeated spaces, the group breaking
-ties), applying the preset selects it at the look's amount (`Amount` 1 = 100 %). Lightroom's basic profiles map to our
+a profile it names (`profile.import`, or a profile XMP file among the presets: see *Profiles written as XMP* below; the
+profile with the same `UUID` first when both have one, else the name compared ignoring case and repeated spaces, the
+group breaking ties), applying the preset selects it at the look's amount (`Amount` 1 = 100 %). Lightroom's basic profiles map to our
 own (`Adobe Color` → Color, `Adobe Neutral`, `Adobe Vivid`, `Adobe Landscape`, `Adobe Portrait`, `Adobe Monochrome`
 → Monochrome). Any other `Adobe …` / `Camera …` profile and the numbered creative ones (`Artistic 01`, `B&W 05`,
 `Modern 10`, `Vintage 02`) can't be used here, and a third-party profile not imported yet leaves the photo's profile as it
 is; import reports either per preset (`Profile “Name” (Lightroom's own)` / `(not imported yet)` in `unmapped`).
 References are resolved again whenever profiles are imported or deleted, so a pack's profiles and presets can come in
-either order. The look's embedded `Parameters` are not read.
+either order. The look's embedded `Parameters` are not read. A preset whose profile was read from XMP without its colour table says so in `unmapped`
+(`Profile “Name” (its colour table isn't supported yet)`).
 
 **Not mapped:** camera profiles (`CameraProfile`; we have our own profile set), red eye, lens blur,
 process-version 2010 field names, AI features, and the RGB channel mixer (Lightroom has none; it is kept in LightCraft's
@@ -366,8 +368,24 @@ with a blend mode other than Normal or with a mask are reported, not applied. Bi
 or `.zip` bundles — as creative profiles: they appear in the profile browser under their folder's (or zip's) name and
 take the Amount slider (0–200 %) like the built-in looks. The LUT is applied to the finished, display-encoded colour
 (trilinear; `DOMAIN_MIN` / `DOMAIN_MAX` honoured; 1D LUTs are not supported); photos with a LUT profile render on the
-CPU. A library on disk keeps a copy of each file in its `Profiles/` folder. XMP camera/creative profiles with embedded
-tables are not read.
+CPU. A library on disk keeps a copy of each file in its `Profiles/` folder.
+
+## Profiles written as XMP (`PresetType="Look"`)
+
+A third-party creative profile is an XMP file with `crs:PresetType="Look"`. Both `profile.import` and `preset.import`
+(single files, folders and `.zip` packs, which mix presets and profiles) make it an imported profile, never a preset:
+its name (`crs:Name`), group (`crs:Group`, else `crs:Cluster`, else the folder), `UUID` and `SupportsAmount` are kept
+with its develop settings (mapped like a preset's), which apply on top of the photo's sliders in proportion to the
+profile's Amount (0–200 %; a profile without `SupportsAmount` applies fully), like the built-in looks: sliders move by
+the profile's difference from their defaults, a black-and-white profile turns the photo black and white, and its point
+curves apply when the photo has none of its own. White balance, crop and geometry in such a file are ignored. Its
+colour table (`crs:RGBTable` naming a `crs:Table_<id>` field) is **not read yet**: the profile is kept with its
+settings, the import row says `colorTable: "notSupported"` with the note "its colour table isn't supported yet"
+(`"missing"` when the file names a table it doesn't hold), and `profiles.list` / `profiles.menu` mark it the same way.
+The same profile imported again (same `UUID`, else same name and group) is updated in place and reported as
+`existing`, so a pack given to both commands is imported once. `preset.import` lists these profiles under
+`lookProfiles`, and imports them before resolving the pack's presets. A library on disk keeps a copy of each file in
+`Profiles/`, and the list (with the settings) in its preferences.
 
 ## Profiles: camera profiles (`.dcp`)
 
