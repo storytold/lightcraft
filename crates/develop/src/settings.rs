@@ -191,7 +191,8 @@ pub struct DevelopSettings {
     /// value that isn't a process number.
     #[serde(default = "ProcessVersion::legacy", skip_serializing_if = "ProcessVersion::is_legacy")]
     pub process: ProcessVersion,
-    /// Convert Negative: a scanned film negative rendered as a positive, before every other stage.
+    /// Convert Negative: a scanned film negative rendered as a positive, first in the scene-linear
+    /// stage (after the geometry stage).
     /// Not written while it is the default, so settings of ordinary photos keep their JSON and
     /// `hash64` (and every cached preview stays valid).
     #[serde(skip_serializing_if = "Negative::is_default")]
@@ -272,15 +273,17 @@ impl Default for DevelopSettings {
     }
 }
 
-/// Convert Negative (Photo ▸ Convert Negative): the photo is a scan of a film negative (a camera or
-/// scanner capture of colour or black-and-white film), rendered as a positive by the film model of
-/// `lightcraft-film` before every other develop stage, which then edit the positive as usual.
+/// Convert Negative: the photo is a scan of a film negative (a camera or scanner capture of colour
+/// or black-and-white film), rendered as a positive by the film model of `lightcraft-film`. The
+/// conversion opens the scene-linear stage, after the geometry stage, and the stages after it edit
+/// the positive as usual.
 ///
 /// What belongs to the scan (the film base, each channel's black and white point, the neutral
-/// balance) is measured once on the whole image when the conversion is switched on and kept in
-/// [`Negative::measured`], so every render of the photo converts with the same numbers. What
-/// belongs to the film is the [`Negative::preset`]; the sliders are the panel's. The Simple panel
-/// shows the preset and six sliders; with [`Negative::advanced`] the rest apply too.
+/// balance) is a whole-scan measurement kept in [`Negative::measured`], so every render of the
+/// photo converts with the same numbers. This part only stores and applies it; the commands that
+/// measure the scan and switch the conversion on come later. What belongs to the film is the
+/// [`Negative::preset`]; the sliders are the panel's. Without [`Negative::advanced`] the preset
+/// and the basic sliders apply; with it the rest apply too.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Negative {
@@ -321,8 +324,8 @@ pub struct Negative {
     /// Advanced: a scan colour that should come out grey (linear sRGB, 0..1).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gray: Option<[f64; 3]>,
-    /// The whole-scan measurement; `None` converts from the film base alone (the picked one, else
-    /// the preset's typical mask colour).
+    /// The whole-scan measurement; `None` converts from the film base alone (the picked one in
+    /// Advanced, else the preset's typical mask colour).
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "complete_measurement")]
     pub measured: Option<NegativeMeasurement>,
 }

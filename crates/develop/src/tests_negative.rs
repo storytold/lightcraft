@@ -1,5 +1,5 @@
 //! Convert Negative settings: omitted while default, read leniently, kept in range, and copied
-//! without what belongs to one scan.
+//! with what belongs to one scan (its measurement too).
 
 use serde_json::json;
 

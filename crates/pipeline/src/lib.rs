@@ -839,6 +839,7 @@ pub fn defringe_tap(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &
     let plan = plan(src, info, &rendition, req);
     let mut img = plan.frame.sample(src, plan.w, plan.h);
     // `lin_cpu` up to the Defringe stage: retouching and red-eye come after it
+    negative::apply_in(&mut img, &plan.settings, Some(&plan.frame));
     local_tone::apply(&mut img, info, &plan);
     local::white_balance(&mut img, info, &plan.settings);
     (img, plan.frame)

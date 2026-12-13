@@ -190,9 +190,23 @@ pub fn measure(src: &Rgb32f, border: f64) -> Result<NegativeMeasurement, String>
         return Err(format!("the border must be between 0 and 0.45 of each edge, not {border}"));
     }
     let m = to_srgb().to_f32();
-    let px: Vec<[f32; 3]> = src.data.par_iter().map(|v| m.map(|r| unit(r[0] * v[0] + r[1] * v[1] + r[2] * v[2]))).collect();
     let o = lightcraft_film::MeasureOptions { border: border as f32, ..Default::default() };
-    let m = lightcraft_film::measure::measure(&px, src.width, src.height, &o)?;
+    // The film measurement reads at most `max_samples` pixels on a regular grid: convert only a
+    // grid of that size (every `step`th pixel of every `step`th row), not the whole scan.
+    let (w, h) = (src.width, src.height);
+    let step = (((w as f64 * h as f64) / o.max_samples.max(1) as f64).sqrt().ceil() as usize).max(1);
+    let (sw, sh) = (w.div_ceil(step), h.div_ceil(step));
+    let px: Vec<[f32; 3]> = (0..sh)
+        .into_par_iter()
+        .flat_map_iter(|y| {
+            let row = &src.data[(y * step * w).min(src.data.len())..];
+            (0..sw).map(move |x| match row.get(x * step) {
+                Some(v) => m.map(|r| unit(r[0] * v[0] + r[1] * v[1] + r[2] * v[2])),
+                None => [0.0; 3],
+            })
+        })
+        .collect();
+    let m = lightcraft_film::measure::measure(&px, sw, sh, &o)?;
     let d = |v: [f32; 3]| v.map(f64::from);
     Ok(NegativeMeasurement { base: d(m.base), black: d(m.black), white: d(m.white), balance: d(m.balance) })
 }
