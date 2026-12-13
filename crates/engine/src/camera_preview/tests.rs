@@ -4289,7 +4289,7 @@ fn a_fit_from_one_hue_keeps_grey_neutral_and_a_diverse_fit_is_unchanged() {
             }
         }
     }
-    let fitted = fit_matrix(&pairs_of(&a7r3, &olive)).expect("an anchored fit is kept");
+    let fitted = fit_matrix(&pairs_of(&a7r3, &olive), true).expect("an anchored fit is kept");
     assert!(neutral_tint(&fitted) <= MAX_NEUTRAL_TINT, "grey is back near neutral: {:?}", fitted.0);
     assert!(neutral_tint(&fitted) < neutral_tint(&a7r3));
 
@@ -4305,7 +4305,7 @@ fn a_fit_from_one_hue_keeps_grey_neutral_and_a_diverse_fit_is_unchanged() {
             }
         }
     }
-    let kept = fit_matrix(&pairs_of(&z7_ii, &diverse)).expect("a neutral fit is kept");
+    let kept = fit_matrix(&pairs_of(&z7_ii, &diverse), true).expect("a neutral fit is kept");
     for (row, want) in kept.0.iter().zip(&z7_ii.0) {
         for (got, want) in row.iter().zip(want) {
             assert!((got - want).abs() < 0.03, "{:?} vs {:?}", kept.0, z7_ii.0);

@@ -237,8 +237,9 @@ fn sane_matrix(m: &Mat3) -> bool {
 /// the smallest weight (of [`ANCHOR_SHARES`]) that brings grey back: grey is pulled to neutral only as
 /// far as needed, and the colours the JPEG did measure keep as much weight as possible. A fit that
 /// already keeps grey is unchanged, and when no anchor makes a plausible, neutral matrix the fit is
-/// refused, as for an implausible one ([`plausible_matrix`]).
-pub(super) fn fit_matrix(pairs: &[([f64; 3], [f64; 3])]) -> Option<Mat3> {
+/// refused, as for an implausible one ([`plausible_matrix`]). Only a single photo's fit (`keep_grey`) is
+/// held to this: a camera profile's pairs, pooled from many photos, measure grey and the hues around it.
+pub(super) fn fit_matrix(pairs: &[([f64; 3], [f64; 3])], keep_grey: bool) -> Option<Mat3> {
     let mut gram = [[0.0; 3]; 3];
     let mut cross = [[0.0; 3]; 3];
     for (i, (x, y)) in pairs.iter().enumerate() {
@@ -270,7 +271,7 @@ pub(super) fn fit_matrix(pairs: &[([f64; 3], [f64; 3])]) -> Option<Mat3> {
         eprintln!("[profile] camera look: fitted matrix {:?} refused: a row's own weight is under {MIN_OWN_TO_CROSS}× another channel's", matrix.0);
     }
     let tint = neutral_tint(&matrix);
-    if !sane || tint <= MAX_NEUTRAL_TINT {
+    if !sane || !keep_grey || tint <= MAX_NEUTRAL_TINT {
         return (sane && plausible_matrix(&matrix)).then_some(matrix);
     }
     let anchored = ANCHOR_SHARES.iter().find_map(|&share| {
@@ -387,7 +388,7 @@ fn fit_pairs_on(
     let candidates = match colour {
         Some(given) => vec![given],
         None => {
-            let matrix = fit_matrix(&pairs)?;
+            let matrix = fit_matrix(&pairs, true)?;
             vec![(matrix, fit_hue_sat(&pairs, &matrix)), (matrix, None)]
         }
     };
@@ -540,7 +541,7 @@ fn fit_partial_on(sensor: &Rgb32f, reference: &Rgb32f, edge_limit: Option<f32>, 
     }
     let spread = |y: &[f64; 3]| y.iter().copied().fold(f64::NEG_INFINITY, f64::max) - y.iter().copied().fold(f64::INFINITY, f64::min);
     let colourful = pairs.iter().filter(|(_, y)| spread(y) > 0.05).count() >= pairs.len() / 20;
-    let matrix = match colourful.then(|| fit_matrix(&pairs)).flatten() {
+    let matrix = match colourful.then(|| fit_matrix(&pairs, true)).flatten() {
         Some(own) => Mat3(std::array::from_fn(|r| {
             std::array::from_fn(|c| Mat3::IDENTITY.0[r][c] + PARTIAL_MATRIX_WEIGHT * (own.0[r][c] - Mat3::IDENTITY.0[r][c]))
         })),
