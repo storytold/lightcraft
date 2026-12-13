@@ -148,14 +148,30 @@ impl GrainModel {
                     seed: g.seed,
                 })
             }),
-            Process::V7 | Process::V8 | Process::V10 | Process::V13 | Process::V14 | Process::V15 | Process::V16 | Process::V17 | Process::V18
+            Process::V7
+            | Process::V8
+            | Process::V10
+            | Process::V13
+            | Process::V14
+            | Process::V15
+            | Process::V16
+            | Process::V17
+            | Process::V18
+            | Process::V19
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
             }
-            Process::V7 | Process::V8 | Process::V10 | Process::V13 | Process::V14 | Process::V15 | Process::V16 | Process::V17 | Process::V18 => {
-                crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal)
-            }
+            Process::V7
+            | Process::V8
+            | Process::V10
+            | Process::V13
+            | Process::V14
+            | Process::V15
+            | Process::V16
+            | Process::V17
+            | Process::V18
+            | Process::V19 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -500,7 +516,7 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
             None => ToneMap::display_hdr(l.contrast, l.whites, l.blacks, peak),
         },
         // V17, with Whites moved out of the tone map: the curve stage applies Whites (`crate::curve_stage`)
-        Process::V18 => match info.camera_tone.as_ref().filter(|_| info.raw) {
+        Process::V18 | Process::V19 => match info.camera_tone.as_ref().filter(|_| info.raw) {
             Some(curve) => ToneMap::camera_rolloff_hdr(curve, 0.0, 0.0, 0.0, peak),
             None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
             None => ToneMap::display_hdr(l.contrast, 0.0, l.blacks, peak),
