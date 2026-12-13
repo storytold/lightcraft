@@ -2,17 +2,18 @@
 //! (`develop.targeted`: a vertical drag on the photo raises/lowers the tone-curve region or the
 //! colour-mixer bands under the pointer; the UI sends one call per drag step inside an interaction).
 //!
-//! Sampling renders a small proxy with every stage *after* the sampled one neutralized, so the
-//! picked colour is the one the adjustment will see (e.g. Point Color samples after the colour
-//! mixer, before vibrance, grading, vignette and curves).
+//! The mixer and Point Color sample working-space pixels at their own stage.
+//! Tone curve probes use the encoding of the selected process.
 
-use lightcraft_color::perceptual::{lab_to_lch, oklab_from_2020};
 use lightcraft_color::spline::MonotoneCurve;
-use lightcraft_color::transfer::srgb_to_linear;
-use lightcraft_color::{REC2020, SRGB};
 use lightcraft_develop::{DevelopSettings, MAX_POINT_COLORS, MIXER_BANDS, PointColor, ToneCurve, Treatment, controls};
 use lightcraft_geom::Point;
+use lightcraft_pipeline::colorops::ColorInput;
+use lightcraft_pipeline::curve_input::{self, CurveInput};
+use lightcraft_pipeline::{RenderRequest, SourceInfo};
+use lightcraft_raster::{Rgb32f, Rgba8};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 use super::{CommandSpec, bad, cmd, f64_req, has_active};
 use crate::media::SourceLevel;
@@ -24,15 +25,28 @@ const PROBE_EDGE: usize = 384;
 /// The sRGB-encoded colour (0..1) at normalized image point `(x, y)` of the active photo rendered
 /// with its settings changed by `neutral`, averaged over 3 × 3 proxy pixels.
 pub(crate) fn probe(s: &mut Session, c: &str, x: f64, y: f64, neutral: impl FnOnce(&mut DevelopSettings)) -> Result<[f32; 3]> {
+    probe_with(s, c, x, y, neutral, PROBE_EDGE, |src, info, d, req| Ok(lightcraft_pipeline::render(src, info, d, req).image))
+}
+
+/// [`probe`] with the proxy (`edge` px on the long side) drawn by `draw` instead of the full render.
+fn probe_with(
+    s: &mut Session,
+    c: &str,
+    x: f64,
+    y: f64,
+    neutral: impl FnOnce(&mut DevelopSettings),
+    edge: usize,
+    draw: impl FnOnce(&Arc<Rgb32f>, &SourceInfo, &DevelopSettings, &RenderRequest) -> std::result::Result<Rgba8, String>,
+) -> Result<[f32; 3]> {
     let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
     let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad(c, e))?;
     let info = s.source_info(id);
     let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
     neutral(&mut d);
-    let req = lightcraft_pipeline::RenderRequest::fit(PROBE_EDGE, PROBE_EDGE);
+    let req = RenderRequest::fit(edge, edge);
     let plan = lightcraft_pipeline::plan(&src, &info, &d, &req);
     let q = plan.frame.norm_to_out(plan.w, plan.h).apply(Point::new(x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)));
-    let img = lightcraft_pipeline::render(&src, &info, &d, &req).image;
+    let img = draw(&src, &info, &d, &req).map_err(|e| bad(c, e))?;
     let (cx, cy) = (q.x.floor() as isize, q.y.floor() as isize);
     let mut acc = [0.0f32; 3];
     let mut n = 0.0;
@@ -49,22 +63,12 @@ pub(crate) fn probe(s: &mut Session, c: &str, x: f64, y: f64, neutral: impl FnOn
     Ok(acc.map(|v| v / n))
 }
 
-/// sRGB-encoded → OkLCh (lightness, chroma, hue in radians) via linear Rec.2020.
-pub(crate) fn encoded_to_oklch(e: [f32; 3]) -> [f32; 3] {
-    let lin = SRGB.to_space(&REC2020).apply_f32(e.map(srgb_to_linear));
-    lab_to_lch(oklab_from_2020(lin))
-}
-
-/// Everything after the colour mixer, neutralized (the colour Point Color sees).
-pub(crate) fn after_mixer_neutral(d: &mut DevelopSettings) {
-    d.color.vibrance = 0.0;
-    d.color.saturation = 0.0;
-    d.point_colors.clear();
-    d.treatment = Treatment::Color;
-    d.grading = Default::default();
-    d.vignette.amount = 0.0;
-    d.grain.amount = 0.0;
-    d.curve = Default::default();
+fn color_sample(s: &mut Session, c: &str, x: f64, y: f64, input: ColorInput) -> Result<[f32; 3]> {
+    let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
+    let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad(c, e))?;
+    let d = s.develop_of(id).unwrap_or_default();
+    let pos = Point::new(x.clamp(0., 1.), y.clamp(0., 1.));
+    lightcraft_pipeline::colorops::sample(&src, &s.source_info(id), &d, pos, input).map_err(|e| bad(c, e))
 }
 
 /// The targeted adjustment tool: the controls (and their new values) a vertical drag of `delta`
@@ -84,15 +88,40 @@ fn targeted(s: &mut Session, p: &Value) -> Result<Value> {
     let label;
     match target.as_str() {
         "curve" => {
-            // the encoded value the tone curve sees there (curves and grain neutralized)
-            let e = probe(s, c, x, y, |d| {
-                d.curve = ToneCurve { refine_saturation: d.curve.refine_saturation, ..Default::default() };
-                d.grain.amount = 0.0;
-            })?;
             let channel = p.get("channel").and_then(Value::as_str).unwrap_or("parametric");
+            // the encoded value the tone curve sees there, and the luma weights of that encoding
+            let (e, luma) = if d.process.process() >= lightcraft_develop::Process::V18 {
+                // V18's curves act at the curve stage (sRGB-encoded linear ProPhoto, before the colour tools): sample
+                // its input with the curves before this one, as the curve editor's histogram does
+                let input = match channel {
+                    "parametric" => CurveInput::Parametric,
+                    "red" => CurveInput::Red,
+                    "green" => CurveInput::Green,
+                    "blue" => CurveInput::Blue,
+                    _ => CurveInput::Master,
+                };
+                let e = probe_with(
+                    s,
+                    c,
+                    x,
+                    y,
+                    |_| {},
+                    curve_input::EDGE,
+                    |src, info, d, req| curve_input::render(src, info, d, req, None, input).map(|r| r.image),
+                )?;
+                (e, lightcraft_pipeline::light_v3::PRO_Y)
+            } else {
+                // up to V17 the curves act on the encoded output (curves and grain neutralized)
+                let e = probe(s, c, x, y, |d| {
+                    d.curve = ToneCurve { refine_saturation: d.curve.refine_saturation, ..Default::default() };
+                    d.grain.amount = 0.0;
+                })?;
+                (e, [0.2126, 0.7152, 0.0722])
+            };
+            let y_of = |e: [f32; 3]| luma[0] * e[0] + luma[1] * e[1] + luma[2] * e[2];
             label = "Tone Curve";
             if channel == "parametric" {
-                let v = (0.2126 * e[0] + 0.7152 * e[1] + 0.0722 * e[2]) as f64 * 100.0;
+                let v = y_of(e) as f64 * 100.0;
                 let cv = &d.curve;
                 let region = if v < cv.split_shadows {
                     "curve.shadows"
@@ -110,7 +139,7 @@ fn targeted(s: &mut Session, p: &Value) -> Result<Value> {
                     "red" => (&mut d.curve.red, e[0]),
                     "green" => (&mut d.curve.green, e[1]),
                     "blue" => (&mut d.curve.blue, e[2]),
-                    _ => (&mut d.curve.master, 0.2126 * e[0] + 0.7152 * e[1] + 0.0722 * e[2]),
+                    _ => (&mut d.curve.master, y_of(e)),
                 };
                 let v = v as f64;
                 if pts.is_empty() {
@@ -129,16 +158,11 @@ fn targeted(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         "hue" | "sat" | "lum" => {
-            // the hue the colour mixer sees there (the mixer and everything after it neutralized)
-            let e = probe(s, c, x, y, |d| {
-                d.mixer = Default::default();
-                d.bw_mix = Default::default();
-                after_mixer_neutral(d);
-            })?;
-            let [_, _, h] = encoded_to_oklch(e);
+            // (a B&W profile, as the Color Mixer panel shows it: its B&W mix)
+            let bw = d.treatment == Treatment::Bw || d.profile.id == "lc.mono" || d.profile.id.starts_with("lc.bw.");
+            let [_, _, h] = color_sample(s, c, x, y, if bw { ColorInput::Bw } else { ColorInput::Mixer })?;
             let w = lightcraft_pipeline::colorops::band_weights(h);
             let top = w.iter().cloned().fold(0.0f32, f32::max).max(1e-6);
-            let bw = d.treatment == Treatment::Bw || d.profile.id == "lc.mono";
             label = if bw { "B&W Mix" } else { "Color Mixer" };
             for (i, band) in MIXER_BANDS.iter().enumerate() {
                 let k = (w[i] / top) as f64;
@@ -175,7 +199,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 if s.develop_of(id).is_some_and(|d| d.point_colors.len() >= MAX_POINT_COLORS) {
                     return Err(bad(c, format!("at most {MAX_POINT_COLORS} point colours")));
                 }
-                let [l, ch, h] = encoded_to_oklch(probe(s, c, x, y, after_mixer_neutral)?);
+                let [l, ch, h] = color_sample(s, c, x, y, ColorInput::Point)?;
                 let sample = PointColor { lum: l as f64, chroma: ch as f64, hue: (h as f64).to_degrees().rem_euclid(360.0), ..Default::default() };
                 let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
                 d.point_colors.push(sample);

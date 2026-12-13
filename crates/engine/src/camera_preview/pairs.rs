@@ -1,3 +1,5 @@
+use std::cell::OnceCell;
+
 use super::hue_sat::{HueSat, fit_chroma, fit_hue_sat};
 use super::proxy::DARK_FLOOR;
 #[cfg(test)]
@@ -170,6 +172,25 @@ pub(super) fn fit_tone_with_shadows(
     Some(candidate)
 }
 
+/// Whether a matrix fitted to one photo's camera JPEG can be a camera's colour: in every row the
+/// channel's own input weighs at least [`MIN_OWN_TO_CROSS`] times any other channel's positive
+/// weight. A fit on a proxy with few saturated colours can pass the holdout gates with a row such as blue = 2.97·R − 4.50·G + 2.57·B (a Canon EOS 400D CR2, #3973; also
+/// #3452), which gives a saturated orange as much blue as red and turns it magenta. Such a fit is
+/// refused by [`fit_matrix`], for every fit that uses it (the full look, the partial look's matrix,
+/// a pooled camera profile), and a stored profile's matrix is held to it too
+/// (`camera_profiles`), so the photo falls back as when no matrix can be fitted (the camera's
+/// measured spectral matrices, where there are some).
+pub(crate) fn plausible_matrix(m: &Mat3) -> bool {
+    (0..3).all(|r| (0..3).all(|c| c == r || m.0[r][c] <= 0.0 || m.0[r][r] >= MIN_OWN_TO_CROSS * m.0[r][c]))
+}
+
+/// How many times a row's own weight must exceed any positive weight of another channel's input
+/// ([`plausible_matrix`]). Measured on blue rows: the refused fits have 0.87 (#3973's refit,
+/// `[2.97, −4.50, 2.57]`), 1.15 (its fit on all pixels, `[2.07, −3.37, 2.38]`) and 0.88 (#3452,
+/// `[−1.9, 1.58, 1.39]`), and turn oranges magenta or greens blue; a Canon EOS 6D fit that renders a
+/// turquoise scene like its camera JPEG has 2.08 (`[1.86, −4.65, 3.87]`, review of #3992).
+const MIN_OWN_TO_CROSS: f64 = 1.5;
+
 /// Ridge-regularised 3×3 chromaticity matrix (luminance-normalised RGB) on the training pairs.
 pub(super) fn fit_matrix(pairs: &[([f64; 3], [f64; 3])]) -> Option<Mat3> {
     let mut gram = [[0.0; 3]; 3];
@@ -202,7 +223,11 @@ pub(super) fn fit_matrix(pairs: &[([f64; 3], [f64; 3])]) -> Option<Mat3> {
         cross[i][i] += regularization;
     }
     let matrix = Mat3(cross).mul(&Mat3(gram).inverse()?);
-    matrix.0.iter().flatten().all(|v| v.is_finite() && v.abs() < 8.0).then_some(matrix)
+    let sane = matrix.0.iter().flatten().all(|v| v.is_finite() && v.abs() < 8.0);
+    if sane && !plausible_matrix(&matrix) && lightcraft_pipeline::profiling() {
+        eprintln!("[profile] camera look: fitted matrix {:?} refused: a row's own weight is under {MIN_OWN_TO_CROSS}× another channel's", matrix.0);
+    }
+    (sane && plausible_matrix(&matrix)).then_some(matrix)
 }
 
 /// Neighbourhood luminance ratio above which a pixel counts as an edge for the second attempt
@@ -445,18 +470,31 @@ pub(super) fn rank_correlation_ties(pairs: &[([f64; 3], [f64; 3])]) -> f64 {
 /// them. The look then takes that colour instead of the generic one (no matrix of the photo's own): a scene whose
 /// full look fails is one whose colour the photo can't teach, and the generic colour is furthest from the camera's
 /// on the saturated light that makes it fail (the blue LED wall of a Canon EOS R50 photo came out blue-violet
-/// where the camera rendered it magenta).
+/// where the camera rendered it magenta). The measured colour is tried on all pixels and away from edges first;
+/// when neither passes, the generic colour is tried the same way, on the same pairs ([`partial_pairs`]).
 pub(super) fn fit_partial(sensor: &Rgb32f, reference: &Rgb32f, highlights: &HighlightCheck, measured: Option<Mat3>) -> Option<CameraLook> {
-    [None, Some(EDGE_CONTRAST)].into_iter().find_map(|edge_limit| fit_partial_on(sensor, reference, edge_limit, highlights, measured))
+    const EDGE_LIMITS: [Option<f32>; 2] = [None, Some(EDGE_CONTRAST)];
+    let cache: [OnceCell<Option<PartialPairs>>; 2] = Default::default();
+    let attempt = |measured: Option<Mat3>| {
+        EDGE_LIMITS.into_iter().zip(&cache).find_map(|(edge_limit, cell)| {
+            let evidence = cell.get_or_init(|| partial_pairs(sensor, reference, edge_limit)).as_ref()?;
+            fit_partial_on(sensor, reference, evidence, edge_limit, highlights, measured)
+        })
+    };
+    measured.and_then(|m| attempt(Some(m))).or_else(|| attempt(None))
 }
 
-fn fit_partial_on(
-    sensor: &Rgb32f,
-    reference: &Rgb32f,
-    edge_limit: Option<f32>,
-    highlights: &HighlightCheck,
-    measured: Option<Mat3>,
-) -> Option<CameraLook> {
+/// The part of a [`fit_partial`] attempt that doesn't depend on its colour.
+struct PartialPairs {
+    pairs: Pairs,
+    bright: Pairs,
+    /// Whether the scene has enough colour to learn a matrix from.
+    colourful: bool,
+}
+
+/// The preview pairs of a [`fit_partial`] look within `edge_limit`, or `None` when there are too few or the JPEG
+/// doesn't show the same picture.
+fn partial_pairs(sensor: &Rgb32f, reference: &Rgb32f, edge_limit: Option<f32>) -> Option<PartialPairs> {
     // as for a known colour model: enough signal for the tone, but no monochrome reference
     let (pairs, bright) = collect_pairs(sensor, reference, 0.005, edge_limit, false)?;
     let related = rank_correlation(&pairs);
@@ -468,6 +506,18 @@ fn fit_partial_on(
     }
     let spread = |y: &[f64; 3]| y.iter().copied().fold(f64::NEG_INFINITY, f64::max) - y.iter().copied().fold(f64::INFINITY, f64::min);
     let colourful = pairs.iter().filter(|(_, y)| spread(y) > 0.05).count() >= pairs.len() / 20;
+    Some(PartialPairs { pairs, bright, colourful })
+}
+
+fn fit_partial_on(
+    sensor: &Rgb32f,
+    reference: &Rgb32f,
+    evidence: &PartialPairs,
+    edge_limit: Option<f32>,
+    highlights: &HighlightCheck,
+    measured: Option<Mat3>,
+) -> Option<CameraLook> {
+    let PartialPairs { pairs, bright, colourful } = evidence;
     let damped = |own: Mat3| {
         Mat3(std::array::from_fn(|r| {
             std::array::from_fn(|c| Mat3::IDENTITY.0[r][c] + PARTIAL_MATRIX_WEIGHT * (own.0[r][c] - Mat3::IDENTITY.0[r][c]))
@@ -475,11 +525,11 @@ fn fit_partial_on(
     };
     let matrix = match measured {
         Some(measured) => measured,
-        None => colourful.then(|| fit_matrix(&pairs)).flatten().map_or(Mat3::IDENTITY, damped),
+        None => colourful.then(|| fit_matrix(pairs)).flatten().map_or(Mat3::IDENTITY, damped),
     };
-    let tone = fit_tone_with_shadows(ToneFit::Quantile, &pairs, sensor, reference, edge_limit, |x| matrix.apply(x))?;
+    let tone = fit_tone_with_shadows(ToneFit::Quantile, pairs, sensor, reference, edge_limit, |x| matrix.apply(x))?;
     let mut look = CameraLook { matrix, tone, hue_sat: None };
-    if let Some(tone) = fit_chroma(&bright, &look) {
+    if let Some(tone) = fit_chroma(bright, &look) {
         look.tone = tone;
     }
     let (tone, neutral) = (ToneMap::camera(&look.tone, 0.0, 0.0, 0.0), ToneMap::new(0.0, 0.0, 0.0));
