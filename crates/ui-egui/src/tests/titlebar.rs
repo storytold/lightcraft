@@ -246,7 +246,7 @@ fn a_dialog_in_the_full_screen_photo_view_has_no_title_bar_handle() {
     h.app.run("dialog.export", json!({})).unwrap();
     h.step();
     assert!(h.app.ui.fullscreen && h.app.ui.dialog.is_some());
-    let handles = [0usize, 1].map(|i| egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("dialog-title-bar").with(i)));
+    let handles = [0usize, 1].map(|i| egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("dialog-title-bar").with(i)));
     let handle = h.view.ctx.memory(|m| handles.iter().any(|layer| m.areas().visible_last_frame(layer)));
     assert!(!handle, "no title bar handle over the photo");
 }
@@ -340,20 +340,22 @@ fn the_title_bar_handle_stays_below_a_dropdown_open_in_the_dialog() {
     let handle_at = |h: &mut Headless| {
         h.events.push(egui::Event::PointerMoved(spot));
         play(h);
-        let handles = [0usize, 1].map(|i| egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("dialog-title-bar").with(i)));
+        // (the handles sit in the tooltip order, above the framework's modal dialog layer)
+        let handles = [0usize, 1].map(|i| egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("dialog-title-bar").with(i)));
         h.view.ctx.memory(|m| handles.iter().any(|layer| m.areas().visible_last_frame(layer)))
     };
     assert!(handle_at(&mut h), "without a dropdown the bar beside the dialog is the handle's");
     let r = h.request("ui.clickWidget", json!({"id": "combo:exportPreset"}), T);
     assert_eq!(r["ok"], true, "{r}");
     play(&mut h);
-    assert!(egui::Popup::is_any_open(&h.view.ctx), "the preset dropdown is open");
+    // (the preset dropdown is a framework menu above the framework dialog)
+    assert!(crate::dialogs::popup_open(&h.view.ctx), "the preset dropdown is open");
     assert!(!handle_at(&mut h), "with one open, no handle sits above it");
-    assert!(egui::Popup::is_any_open(&h.view.ctx), "(and the pointer leaving the dialog did not close it)");
+    assert!(crate::dialogs::popup_open(&h.view.ctx), "(and the pointer leaving the dialog did not close it)");
     // once the dropdown is closed the handle is back, so the bar beside the dialog moves the window again
     h.request("ui.key", json!({"key": "Escape"}), T);
     play(&mut h);
-    assert!(!egui::Popup::is_any_open(&h.view.ctx), "Escape closes the dropdown");
+    assert!(!crate::dialogs::popup_open(&h.view.ctx), "Escape closes the dropdown");
     assert!(h.app.ui.dialog.is_some(), "and leaves the dialog");
     assert!(handle_at(&mut h), "the handle is back");
 }
@@ -370,10 +372,9 @@ fn the_search_box_edges_keep_the_window_from_moving() {
         play(h);
         craft_window::title_bar::window_movable(&h.view.ctx)
     };
-    // the painted box is 28 high, centred on the field, and 10 wider on each side
-    let left_edge = egui::pos2(r.left() - 5.0, r.center().y);
-    let top_edge = egui::pos2(r.center().x, r.center().y - 12.0);
-    assert!(r.top() > top_edge.y, "the top edge point is outside the text field: {r:?}");
+    // The SDK search editor's hit target includes the painted padding, not just the text.
+    let left_edge = egui::pos2(r.left() + 2.0, r.center().y);
+    let top_edge = egui::pos2(r.center().x, r.top() + 1.0);
     assert!(!hover(&mut h, left_edge), "the box's left padding");
     assert!(!hover(&mut h, top_edge), "the box's top padding");
     assert!(!hover(&mut h, r.center()), "the text field");
@@ -381,12 +382,11 @@ fn the_search_box_edges_keep_the_window_from_moving() {
     assert!(hover(&mut h, egui::pos2(r.center().x, r.center().y - 18.0)), "the empty bar above the box moves the window");
     h.request("ui.click", json!({"x": left_edge.x, "y": left_edge.y}), T);
     play(&mut h);
-    let field = crate::text_field::id("field:search");
-    assert!(h.view.ctx.memory(|m| m.has_focus(field)), "a click on the box's edge focuses the field");
+    assert!(crate::text_field::focused(&h.view.ctx, "field:search"), "a click on the box's edge focuses the field");
     assert!(h.window_commands.is_empty(), "{:?}", h.window_commands);
     // the box takes no keyboard focus: Shift+Tab from the field goes past it
     h.request("ui.key", json!({"key": "Tab", "shift": true}), T);
     play(&mut h);
-    let focused = h.view.ctx.memory(|m| m.focused());
-    assert!(focused.is_some_and(|f| f != field && f != field.with("box")), "{focused:?}");
+    assert!(craft::ui::runtime::focus::focused_rec(&h.view.ctx).is_some(), "Tab moves to a real stop");
+    assert!(!crate::text_field::focused(&h.view.ctx, "field:search"), "Tab moves past the search field");
 }

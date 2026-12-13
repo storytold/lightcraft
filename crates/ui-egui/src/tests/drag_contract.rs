@@ -156,6 +156,21 @@ fn a_headless_screenshot_during_a_drag_leaves_the_drag() {
     assert_eq!(h.app.ui.dragging_photos.as_deref(), Some(&outside[..]), "the window's drag goes on");
 }
 
+/// The sidebar mirrors a framework drag session; the shadow's runtime must not clear the
+/// window's adopted drag just because the offscreen pass has no pointer.
+#[test]
+fn a_headless_screenshot_during_a_framework_album_drag_leaves_the_drag() {
+    let mut h = app();
+    let from = widget(&h, &format!("source:album:{GARDEN}")).center();
+    hold(&mut h, from, from + egui::vec2(0.0, 40.0));
+    assert_eq!(h.app.ui.dragging_album, Some(GARDEN));
+    let main = h.view.ctx.clone();
+    h.app.headless_screenshot(&main, false);
+    assert_eq!(h.app.ui.dragging_album, Some(GARDEN), "the shadow does not retire the sidebar drag");
+    release(&mut h, from);
+    assert_eq!(h.app.ui.dragging_album, None, "the live window still ends the drag");
+}
+
 /// Esc and the button's release in one frame: the drag is given up, and Esc's own command (Back)
 /// doesn't also run.
 #[test]

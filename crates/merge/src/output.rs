@@ -28,7 +28,7 @@ pub enum DngSamples {
     Half,
     /// 32-bit floating point, Deflate + floating-point predictor.
     Float,
-    /// 16-bit integer, Deflate + horizontal predictor (panoramas of normal-range photos).
+    /// 16-bit integer, lossless JPEG tiles (panoramas of normal-range photos).
     U16,
 }
 
@@ -117,7 +117,12 @@ pub fn write_linear_dng(
         metadata: meta,
         lens_metadata: Default::default(),
     };
-    let compression = DngCompression::Deflate { tile: 256, half: samples == DngSamples::Half };
+    // Common raw readers accept Deflate only for floating-point data, so integer data uses lossless JPEG.
+    let compression = match samples {
+        DngSamples::U16 => DngCompression::Lj92 { tile: 256 },
+        DngSamples::Half => DngCompression::Deflate { tile: 256, half: true },
+        DngSamples::Float => DngCompression::Deflate { tile: 256, half: false },
+    };
     lightcraft_raw::write_dng(&raw, &DngWriteOptions { compression, ..Default::default() }).map_err(|e| MergeError::Output(e.to_string()))
 }
 
@@ -153,6 +158,8 @@ mod tests {
             assert!((red[c] / k - want[c]).abs() < 5e-3, "{red:?} vs {want:?}");
         }
         let u16 = write_linear_dng(&img, &color, Orientation::Normal, &Metadata::default(), 0.0, DngSamples::U16, &[]).unwrap();
-        assert!(lightcraft_raw::decode(&u16).is_ok());
+        let raw16 = lightcraft_raw::decode(&u16).unwrap();
+        assert_eq!((raw16.width, raw16.height, raw16.cpp), (80, 60, 3));
+        assert!(matches!(raw16.data, lightcraft_raw::RawData::U16(_)));
     }
 }

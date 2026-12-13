@@ -71,6 +71,59 @@ fn write_png_with_metadata(path: &Path, seed: u8, exif: Option<&[u8]>, xmp: Opti
     std::fs::File::options().write(true).open(path).unwrap().set_modified(t).unwrap();
 }
 
+/// A RW2 for the import tests: the ISO fields it holds are the arguments.
+fn rw2_iso_fixture(private_iso: u16, standard_iso: Option<u16>, preview_iso: Option<u16>) -> Vec<u8> {
+    use craft_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value, tags as t};
+
+    // JpgFromRaw (IFD0 tag 0x002e) carrying the full Exif of the camera JPEG, as newer Panasonic bodies write it.
+    let jpg_from_raw = preview_iso.map(|iso| {
+        let mut exif = IfdBuilder::new();
+        exif.set(t::ISO_SPEED, Value::Short(vec![iso]));
+        let mut ifd0 = IfdBuilder::new();
+        ifd0.set_child(t::EXIF_IFD, exif);
+        let mut app1 = b"Exif\0\0".to_vec();
+        app1.extend(TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap());
+        let mut jpg = vec![0xff, 0xd8, 0xff, 0xe1];
+        jpg.extend(((app1.len() + 2) as u16).to_be_bytes());
+        jpg.extend(app1);
+        jpg.extend([0xff, 0xda, 0, 2, 0xff, 0xd9]);
+        jpg
+    });
+    let build = |raw_offset: u32| {
+        let mut exif = IfdBuilder::new();
+        if let Some(iso) = standard_iso {
+            exif.set(t::ISO_SPEED, Value::Short(vec![iso]));
+        }
+        let mut ifd0 = IfdBuilder::new();
+        for (tag, value) in [
+            (0x0002, 8),  // sensor width
+            (0x0003, 8),  // sensor height
+            (0x0009, 1),  // CFA pattern
+            (0x000a, 12), // bits per sample
+            (0x002d, 2),  // packed 12-bit raw blocks
+        ] {
+            ifd0.set(tag, Value::Short(vec![value]));
+        }
+        ifd0.set(0x0017, Value::Short(vec![private_iso]));
+        ifd0.set(0x0118, Value::Long(vec![raw_offset]));
+        if let Some(jpg) = &jpg_from_raw {
+            ifd0.set(0x002e, Value::Undefined(jpg.clone()));
+        }
+        ifd0.set(t::MAKE, Value::Ascii("Panasonic".into()));
+        ifd0.set(t::MODEL, Value::Ascii("DMC-GF6".into()));
+        ifd0.set_child(t::EXIF_IFD, exif);
+        let mut bytes = TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap();
+        bytes[2] = b'U'; // IIU\0 RW2 signature
+        bytes
+    };
+    let raw_offset = build(0).len().div_ceil(16) * 16;
+    let mut bytes = build(raw_offset as u32);
+    bytes.resize(raw_offset, 0);
+    // 8 x 8 samples in packed 12-bit blocks: ceil(64 / 10) 16-byte blocks.
+    bytes.resize(raw_offset + 7 * 16, 0);
+    bytes
+}
+
 fn ids(v: &Value, key: &str) -> usize {
     v[key].as_array().map(Vec::len).unwrap_or(0)
 }
@@ -750,30 +803,38 @@ fn a_cancelled_browse_stops_ordering_and_keeps_earlier_probes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Browsing a folder with its subfolders lists nothing inside the library's own folder (the
-/// import that follows would read it as photos), as the import's scan skips it.
+/// Browsing a folder with its subfolders lists nothing in the library's data folders (the import
+/// that follows would read its thumbnail cache as photos), as the import's scan skips them, and
+/// nothing of the library reached through a link. Photos kept in the library's folder itself (a
+/// library made in a folder of photos) are listed like any other folder's.
 #[test]
-fn browsing_with_subfolders_skips_the_librarys_own_folder() {
+fn browsing_with_subfolders_skips_the_librarys_data_folders() {
     let dir = temp_dir("browse-skip-lib");
     std::fs::create_dir_all(dir.join("lib")).unwrap();
     let mut s = Session::new().with_fs();
     s.open_library(dir.join("lib"), false).unwrap();
     write_png(&dir.join("a.png"), 1);
     write_png(&dir.join("lib").join("inside.png"), 2);
+    write_png(&dir.join("lib").join("thumbs").join("cached.png"), 4);
     let (input, _) = crate::import::ScanInput::new(&mut s, &[]);
     let root = dir.to_string_lossy().to_string();
     let names = |v: Vec<String>| v.iter().map(|f| Path::new(f).file_name().unwrap().to_string_lossy().to_string()).collect::<Vec<_>>();
-    assert_eq!(names(crate::import::browse_files(&input, &root, true).unwrap()), ["a.png"]);
+    assert_eq!(names(crate::import::browse_files(&input, &root, true).unwrap()), ["a.png", "inside.png"]);
     assert_eq!(names(crate::import::browse_files(&input, &root, false).unwrap()), ["a.png"]);
-    // the library's folder chosen itself, with or without its subfolders
+    // the library's folder chosen itself, with or without its subfolders: its photos, not its data
     let lib = dir.join("lib").to_string_lossy().to_string();
-    assert!(crate::import::browse_files(&input, &lib, false).unwrap().is_empty());
-    assert!(crate::import::browse_files(&input, &lib, true).unwrap().is_empty());
-    // the library's folder by another name: through `..`, or a symlink to it
+    assert_eq!(names(crate::import::browse_files(&input, &lib, false).unwrap()), ["inside.png"]);
+    assert_eq!(names(crate::import::browse_files(&input, &lib, true).unwrap()), ["inside.png"]);
+    // a data folder chosen itself
+    let thumbs = dir.join("lib").join("thumbs").to_string_lossy().to_string();
+    assert!(crate::import::browse_files(&input, &thumbs, false).unwrap().is_empty(), "{thumbs}");
+    assert!(crate::import::browse_files(&input, &thumbs, true).unwrap().is_empty(), "{thumbs}");
+    // the library's folder through `..` is the same folder under its one spelling
     std::fs::create_dir_all(dir.join("other")).unwrap();
     let around = dir.join("other").join("..").join("lib").to_string_lossy().to_string();
-    assert!(crate::import::browse_files(&input, &around, false).unwrap().is_empty(), "{around}");
-    assert!(crate::import::browse_files(&input, &around, true).unwrap().is_empty(), "{around}");
+    assert_eq!(names(crate::import::browse_files(&input, &around, false).unwrap()), ["inside.png"], "{around}");
+    assert_eq!(names(crate::import::browse_files(&input, &around, true).unwrap()), ["inside.png"], "{around}");
+    // the library's folder through a symlink to it: another name for photos it knows by their own
     #[cfg(unix)]
     {
         let alias = dir.join("alias");
@@ -801,6 +862,58 @@ fn browsing_with_subfolders_skips_the_librarys_own_folder() {
     let missing = dir.join("not-there").to_string_lossy().to_string();
     assert!(crate::import::browse_files(&input, &missing, false).is_err());
     assert!(crate::import::browse_files(&input, &missing, true).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A library opened under another spelling than the browsed folder's (through `..`, as a relative
+/// library folder is too): browsing with subfolders still lists the photos in the library's folder
+/// and still leaves out its data folders.
+#[test]
+fn browsing_with_subfolders_matches_a_library_named_through_dots() {
+    let dir = temp_dir("browse-lib-dots");
+    std::fs::create_dir_all(dir.join("lib")).unwrap();
+    std::fs::create_dir_all(dir.join("other")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.join("other").join("..").join("lib"), false).unwrap();
+    write_png(&dir.join("a.png"), 1);
+    write_png(&dir.join("lib").join("inside.png"), 2);
+    write_png(&dir.join("lib").join("thumbs").join("cached.png"), 4);
+    let (input, _) = crate::import::ScanInput::new(&mut s, &[]);
+    let names = |v: Vec<String>| v.iter().map(|f| Path::new(f).file_name().unwrap().to_string_lossy().to_string()).collect::<Vec<_>>();
+    let root = dir.to_string_lossy().to_string();
+    assert_eq!(names(crate::import::browse_files(&input, &root, true).unwrap()), ["a.png", "inside.png"]);
+    let lib = dir.join("lib").to_string_lossy().to_string();
+    assert_eq!(names(crate::import::browse_files(&input, &lib, true).unwrap()), ["inside.png"]);
+    // a folder in a data folder that is not there is an error, not an empty listing
+    let gone = dir.join("lib").join("thumbs").join("gone").to_string_lossy().to_string();
+    assert!(crate::import::browse_files(&input, &gone, false).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A library made in a folder of photos (the Pictures folder itself): each folder of photos inside
+/// it lists its photos in Local, with and without subfolders, and its data folders stay empty
+/// (issue #4569).
+#[test]
+fn browsing_a_folder_of_photos_inside_the_library_lists_its_photos() {
+    let dir = temp_dir("browse-in-lib");
+    let pictures = dir.join("Pictures");
+    std::fs::create_dir_all(&pictures).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(pictures.clone(), false).unwrap();
+    write_png(&pictures.join("trip").join("a.png"), 1);
+    write_png(&pictures.join("trip").join("day 2").join("b.png"), 2);
+    write_png(&pictures.join("thumbs").join("cached.png"), 3);
+    let (input, _) = crate::import::ScanInput::new(&mut s, &[]);
+    let names = |v: Vec<String>| v.iter().map(|f| Path::new(f).file_name().unwrap().to_string_lossy().to_string()).collect::<Vec<_>>();
+    let trip = pictures.join("trip").to_string_lossy().to_string();
+    assert_eq!(names(crate::import::browse_files(&input, &trip, false).unwrap()), ["a.png"]);
+    assert_eq!(names(crate::import::browse_files(&input, &trip, true).unwrap()), ["a.png", "b.png"]);
+    let day = pictures.join("trip").join("day 2").to_string_lossy().to_string();
+    assert_eq!(names(crate::import::browse_files(&input, &day, false).unwrap()), ["b.png"]);
+    let root = pictures.to_string_lossy().to_string();
+    assert_eq!(names(crate::import::browse_files(&input, &root, true).unwrap()), ["a.png", "b.png"]);
+    let thumbs = pictures.join("thumbs").to_string_lossy().to_string();
+    assert!(crate::import::browse_files(&input, &thumbs, false).unwrap().is_empty(), "{thumbs}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -923,7 +1036,7 @@ fn find_missing_planned_on_a_worker_matches_the_command() {
     use crate::cmd::missing::{find_candidates, plan_find_missing};
     let (dir, mut s) = renamed_and_ambiguous_scene("missing-worker");
     let folder = dir.join("moved").to_string_lossy().to_string();
-    let candidates = find_candidates(&s.catalog);
+    let candidates = find_candidates(&s);
     let f = folder.clone();
     let plan = std::thread::spawn(move || plan_find_missing(&candidates, &f)).join().unwrap().unwrap();
     assert_eq!((plan.found.len(), plan.missing, plan.ambiguous.len()), (2, 1, 1), "{plan:?}");
@@ -937,13 +1050,197 @@ fn find_missing_planned_on_a_worker_matches_the_command() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A second copy of A has the name B is missing. With A located elsewhere the
+/// worker can only offer it to B. Undo makes A a contender again (#5539).
+#[test]
+fn find_missing_undo_restores_a_content_claim_before_a_name_only_relink() {
+    use crate::cmd::missing::{find_candidates, plan_find_missing};
+    use lightcraft_catalog::{Op, Photo, Source};
+
+    let dir = temp_dir("missing-undo-content");
+    let folder = dir.join("found");
+    std::fs::create_dir_all(&folder).unwrap();
+    let bytes = b"original A";
+    let present = dir.join("located.png");
+    std::fs::write(&present, bytes).unwrap();
+    std::fs::copy(&present, folder.join("b.png")).unwrap();
+    let mut s = Session::new();
+    let mut add = |name: &str, hash| {
+        let id = s.catalog.alloc_photo_id();
+        let source = Source::File { path: dir.join(name).to_string_lossy().into_owned() };
+        let mut p = Photo::new(id, source, name, "PNG", 48, 32, CLOCK);
+        p.content_hash = hash;
+        p.file_size = bytes.len() as u64;
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    };
+    let a = add("a.png", Some(lightcraft_preview::hash_bytes(bytes).to_string()));
+    let b = add("b.png", None);
+    s.execute("photo.relink", &json!({"id": a.0, "path": present})).unwrap();
+    let search = |s: &Session| plan_find_missing(&find_candidates(s), &folder.to_string_lossy()).unwrap();
+    let plan = search(&s);
+    assert_eq!(plan.found.len(), 1);
+    assert_eq!(plan.found[0].id, b);
+    assert!(!plan.found[0].verified);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let revision = s.catalog.revision;
+    let result = s.execute("library.findMissing", &plan.to_json()).unwrap();
+    assert_eq!(result["found"], json!([]), "the stale name match took A's file: {result}");
+    assert_eq!(result["missing"], 1);
+    assert_eq!(s.catalog.revision, revision, "a skipped plan does not create an undo step");
+    let retry = search(&s);
+    assert_eq!(retry.found.len(), 1);
+    assert_eq!(retry.found[0].id, a);
+    assert!(retry.found[0].verified);
+    assert_eq!(retry.missing, 1);
+    // Skipping an unsafe plan must also leave Redo available.
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(a).unwrap().library_file(), present.to_str());
+    assert_eq!(s.execute("library.findMissing", &retry.to_json()).unwrap()["found"], json!([]));
+    // A redo that restores membership can revive a content claim too.
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.commit("Delete", Op::SetDeleted { id: a, deleted: true }).unwrap();
+    s.commit("Restore", Op::SetDeleted { id: a, deleted: false }).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let pending = search(&s);
+    assert_eq!(pending.found[0].id, b);
+    s.execute("edit.redo", &json!({})).unwrap();
+    let result = s.execute("library.findMissing", &pending.to_json()).unwrap();
+    assert_eq!(result["found"], json!([]));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A same-name hit can be content-verified. Keep that distinction across
+/// the worker's JSON handoff, and ignore ratings when validating the snapshot.
+#[test]
+fn find_missing_rechecks_only_unverified_matches_after_file_changes() {
+    use crate::cmd::missing::{find_candidates, plan_find_missing};
+    use lightcraft_catalog::Op;
+
+    let (dir, mut s) = renamed_and_ambiguous_scene("missing-revision");
+    let moved = dir.join("moved");
+    std::fs::rename(moved.join("Trip-001.png"), moved.join("a.png")).unwrap();
+    std::fs::remove_file(moved.join("real/c.png")).unwrap();
+    let search = |s: &Session| plan_find_missing(&find_candidates(s), &moved.to_string_lossy()).unwrap();
+    let plan = search(&s);
+    let a = plan.found.iter().find(|f| f.from.ends_with("a.png")).unwrap();
+    let b = plan.found.iter().find(|f| f.from.ends_with("b.png")).unwrap();
+    let c = plan.found.iter().find(|f| f.from.ends_with("c.png")).unwrap();
+    assert!(a.verified && !c.verified);
+    s.commit("Rating", Op::SetRating { id: c.id, rating: 3 }).unwrap();
+    let r = s.execute("library.findMissing", &plan.to_json()).unwrap();
+    assert_eq!(r["found"].as_array().unwrap().len(), 3, "{r}");
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    let plan = search(&s);
+    s.execute("photo.relink", &json!({"id": b.id.0, "path": b.to})).unwrap();
+    let r = s.execute("library.findMissing", &plan.to_json()).unwrap();
+    assert_eq!(r["found"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["found"][0]["id"], a.id.0, "{r}");
+    assert_eq!(r["missing"], 1, "{r}");
+    assert_eq!(s.catalog.photo(c.id).unwrap().library_file(), Some(c.from.as_str()));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(a.id).unwrap().library_file(), Some(a.from.as_str()));
+    assert_eq!(s.catalog.photo(b.id).unwrap().library_file(), Some(b.to.as_str()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Album, stack and Local browsing operations can invalidate catalog-wide
+/// tallies without changing any of the files in the search.
+#[test]
+fn find_missing_folder_browsing_keeps_a_name_match() {
+    use crate::cmd::missing::{find_candidates, plan_find_missing};
+    use lightcraft_catalog::Op;
+
+    let (dir, mut s) = renamed_and_ambiguous_scene("missing-browse");
+    let moved = dir.join("moved");
+    std::fs::remove_file(moved.join("real/c.png")).unwrap();
+    let mut snapshot = find_candidates(&s);
+    snapshot.retain(|c| c.path.ends_with("c.png"));
+    let plan = plan_find_missing(&snapshot, &moved.to_string_lossy()).unwrap();
+    assert_eq!(plan.found.len(), 1);
+    assert!(!plan.found[0].verified);
+    s.catalog.apply(Op::SetBrowsed { folder: "elsewhere".into(), at: Some(CLOCK.into()) }).unwrap();
+    let result = s.execute("library.findMissing", &plan.to_json()).unwrap();
+    assert_eq!(result["found"].as_array().unwrap().len(), 1, "{result}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A plan checked the previous content. Undoing a content change can
+/// restore different bytes at the same catalog path during the search.
+#[test]
+fn find_missing_verified_hit_must_still_match_the_recorded_content() {
+    use crate::cmd::missing::{find_candidates, plan_find_missing};
+    use lightcraft_catalog::Op;
+
+    let (dir, mut s) = renamed_and_ambiguous_scene("missing-reload");
+    let plan = plan_find_missing(&find_candidates(&s), &dir.join("moved").to_string_lossy()).unwrap();
+    let a = plan.found.iter().find(|f| f.from.ends_with("a.png")).unwrap();
+    assert!(a.verified);
+    let photo = s.catalog.photo(a.id).unwrap();
+    let op = Op::SetContent {
+        id: a.id,
+        width: photo.width,
+        height: photo.height,
+        file_size: photo.file_size,
+        content_hash: Some(lightcraft_preview::hash_bytes(b"different file").to_string()),
+        preview_only: None,
+        preview_checked: String::new(),
+    };
+    s.commit("Reload", op).unwrap();
+    let result = s.execute("library.findMissing", &plan.to_json()).unwrap();
+    assert_eq!(result["found"].as_array().unwrap().len(), 1, "{result}");
+    assert_eq!(result["missing"], 2);
+    assert_eq!(s.catalog.photo(a.id).unwrap().library_file(), Some(a.from.as_str()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn find_missing_worker_cannot_commit_to_another_library_with_matching_ids() {
+    use crate::cmd::missing::{find_candidates, plan_find_missing};
+
+    let (dir, s) = renamed_and_ambiguous_scene("missing-switch");
+    let plan = plan_find_missing(&find_candidates(&s), &dir.join("moved").to_string_lossy()).unwrap();
+    let mut other = Session::new();
+    other.catalog = s.catalog.clone();
+    assert!(other.execute("library.findMissing", &plan.to_json()).is_err());
+    assert_eq!(other.catalog.revision, s.catalog.revision);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn find_missing_keeps_legacy_lists_and_rejects_damaged_worker_stamps() {
+    use crate::cmd::missing::{FindPlan, find_candidates, plan_find_missing};
+
+    let (dir, mut s) = renamed_and_ambiguous_scene("missing-json");
+    let plan = plan_find_missing(&find_candidates(&s), &dir.join("moved").to_string_lossy()).unwrap();
+    let mut pending = plan.to_json();
+    assert_eq!(FindPlan::from_json(&pending), plan);
+    for field in ["snapshotLibrary", "snapshotRevision"] {
+        let mut partial = pending.clone();
+        partial.as_object_mut().unwrap().remove(field);
+        let revision = s.catalog.revision;
+        assert!(s.execute("library.findMissing", &partial).is_err(), "missing {field}");
+        assert_eq!(s.catalog.revision, revision);
+    }
+    pending["snapshotRevision"] = json!("invalid");
+    assert!(s.execute("library.findMissing", &pending).is_err());
+
+    // The explicit relink command predates worker stamps and verification.
+    let hit = &plan.found[0];
+    let legacy = json!({"found":[{"id":hit.id.0,"from":hit.from,"to":hit.to,"by":"name"}]});
+    let result = s.execute("library.findMissing", &legacy).unwrap();
+    assert_eq!(result, json!({"found":[{"id":hit.id.0,"from":hit.from,"to":hit.to,"by":"name","verified":false}],"missing":0,"ambiguous":[]}));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Issue #104: a plan made on a worker is re-checked when it is applied: a photo relinked
 /// meanwhile is left alone, and a file that is now another photo's original isn't used.
 #[test]
 fn find_missing_plan_is_rechecked_when_applied() {
     use crate::cmd::missing::{find_candidates, plan_find_missing};
     let (dir, mut s) = renamed_and_ambiguous_scene("missing-recheck");
-    let plan = plan_find_missing(&find_candidates(&s.catalog), &dir.join("moved").to_string_lossy()).unwrap();
+    let plan = plan_find_missing(&find_candidates(&s), &dir.join("moved").to_string_lossy()).unwrap();
     let to = |name: &str| plan.found.iter().find(|f| f.from.ends_with(name)).unwrap().clone();
     let (a, b) = (to("a.png"), to("b.png"));
     // meanwhile: a is relinked by hand (elsewhere), and the ambiguous c is pointed at b's file
@@ -1720,6 +2017,77 @@ fn cube_luts_become_profiles() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// A library moved to another folder keeps its imported LUTs: they are found in its own Profiles
+/// folder and still render (#4902). A LUT whose file is gone is kept in the list but refused by
+/// `develop.profile`, instead of rendering as no profile.
+#[test]
+fn cube_profiles_follow_a_moved_library() {
+    let src = temp_dir("cubemovesrc");
+    let old = temp_dir("cubemovelib");
+    let new = old.with_extension("moved");
+    let _ = std::fs::remove_dir_all(&new);
+    let mut cube = String::from("TITLE \"Move Test\"\nLUT_3D_SIZE 2\n");
+    for b in 0..2 {
+        for g in 0..2 {
+            for r in 0..2 {
+                // red up, blue down
+                cube.push_str(&format!("{} {g} {}\n", (r as f32 * 0.6 + 0.4), b as f32 * 0.25));
+            }
+        }
+    }
+    std::fs::create_dir_all(src.join("Move Looks")).unwrap();
+    std::fs::write(src.join("Move Looks/move.cube"), &cube).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&old, true).unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = r["imported"][0]["id"].as_str().unwrap().to_string();
+    let photo = s.catalog.photos().next().unwrap().id;
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    s.execute("develop.profile", &json!({"id": id, "amount": 100})).unwrap();
+    s.persist().unwrap();
+    s.close_library().unwrap();
+    drop(s);
+    // a new process: nothing registered until the library is opened
+    lightcraft_pipeline::lut::unregister(&id);
+    std::fs::rename(&old, &new).unwrap();
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&new, false).unwrap();
+    assert!(lightcraft_pipeline::lut::get(&id).is_some(), "the LUT is found in the moved library");
+    let file = s.lut_profiles.iter().find(|p| p.id == id).map(|p| PathBuf::from(&p.file)).unwrap();
+    assert!(file.starts_with(&new), "the saved path follows the library: {}", file.display());
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    let looked = s.render_now(photo, 48, 32).unwrap().image;
+    s.execute("develop.profile", &json!({"id": id, "amount": 0})).unwrap();
+    let plain = s.render_now(photo, 48, 32).unwrap().image;
+    assert_ne!(looked.data, plain.data, "the photo still renders with its LUT");
+    // a path saved on Windows or on macOS / Linux: the copy is found under its name on either
+    let name = file.file_name().unwrap().to_string_lossy().to_string();
+    for saved in [format!(r"C:\Old\Lib\Profiles\{name}"), format!("/old/lib/Profiles/{name}")] {
+        s.lut_profiles.iter_mut().find(|p| p.id == id).unwrap().file = saved.clone();
+        s.save_prefs().unwrap();
+        s.close_library().unwrap();
+        lightcraft_pipeline::lut::unregister(&id);
+        s.open_library(&new, false).unwrap();
+        assert!(lightcraft_pipeline::lut::get(&id).is_some(), "the LUT saved as {saved} is found");
+    }
+    s.close_library().unwrap();
+    drop(s);
+
+    // the copy is gone, and the library is opened again in the same process (the LUT loaded above is still in the
+    // registry): the entry stays, but choosing it is refused rather than rendering with what was loaded before
+    std::fs::remove_file(&file).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&new, false).unwrap();
+    assert!(s.lut_profiles.iter().any(|p| p.id == id), "the entry is kept");
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    let err = s.execute("develop.profile", &json!({"id": id})).unwrap_err();
+    assert!(err.to_string().contains("missing or damaged"), "{err}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&new);
+}
+
 /// Without a library on disk an imported LUT lives only in this session: no copy of it is
 /// left in the temp folder (#1952).
 #[test]
@@ -1746,6 +2114,76 @@ fn cube_import_without_a_library_leaves_no_temp_copy() {
     assert!(!leak.exists(), "{} left behind", leak.display());
     lightcraft_pipeline::lut::unregister(&id);
     let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Importing a LUT that is already imported (same name, group and table) returns the profile
+/// there is, with no second entry or copy (#4901), also from a file without a TITLE line named
+/// like the title; a changed table under the same title is a new profile.
+#[test]
+fn cube_imported_twice_is_one_profile() {
+    let src = temp_dir("cubetwice");
+    let lib = temp_dir("cubetwicelib");
+    let untitled = |red: f32| {
+        let mut c = String::from("LUT_3D_SIZE 2\n");
+        for b in 0..2 {
+            for g in 0..2 {
+                for r in 0..2 {
+                    c.push_str(&format!("{} {g} {b}\n", r as f32 * red));
+                }
+            }
+        }
+        c
+    };
+    let cube = |red: f32| format!("TITLE \"Twice Test\"\n{}", untitled(red));
+    std::fs::create_dir_all(src.join("Twice Looks")).unwrap();
+    std::fs::write(src.join("Twice Looks/look.cube"), cube(1.0)).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    let import = |s: &mut Session| s.execute("profile.import", &json!({"paths": [src.join("Twice Looks").to_string_lossy()]})).unwrap();
+    let copies = || {
+        std::fs::read_dir(lib.join("Profiles"))
+            .unwrap()
+            .filter(|e| e.as_ref().is_ok_and(|e| e.path().extension().is_some_and(|x| x == "cube")))
+            .count()
+    };
+    let first = import(&mut s);
+    let id = first["imported"][0]["id"].as_str().unwrap().to_string();
+    let again = import(&mut s);
+    assert_eq!(again["imported"][0]["id"], id.as_str(), "the profile there is: {again}");
+    assert_eq!(again["imported"][0]["existing"], true, "{again}");
+    // the same table in a file without a TITLE line, named like the title, in a folder of the same name
+    let bare = src.join("bare/Twice Looks");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::write(bare.join("Twice Test.cube"), untitled(1.0)).unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [bare.to_string_lossy()]})).unwrap();
+    assert_eq!(r["imported"][0]["id"], id.as_str(), "the profile there is: {r}");
+    assert_eq!(s.lut_profiles.len(), 1, "one entry: {:?}", s.lut_profiles);
+    assert_eq!(copies(), 1, "one copy in Profiles/");
+    // a different table under the same title and group is another profile
+    std::fs::write(src.join("Twice Looks/look.cube"), cube(0.5)).unwrap();
+    let changed = import(&mut s);
+    let other = changed["imported"][0]["id"].as_str().unwrap().to_string();
+    assert_ne!(other, id, "{changed}");
+    assert_eq!((s.lut_profiles.len(), copies()), (2, 2));
+    // the library's copy deleted: importing again writes it back instead of reporting the profile as there
+    let gone = s.lut_profiles.iter().find(|p| p.id == other).map(|p| p.file.clone()).unwrap();
+    std::fs::remove_file(&gone).unwrap();
+    let before = copies();
+    let redone = import(&mut s);
+    assert_ne!(redone["imported"][0]["existing"], true, "{redone}");
+    assert!(copies() > before, "a copy in Profiles/ again");
+    // the same LUT twice in one batch is one entry
+    let batch = s
+        .execute("profile.import", &json!({"paths": [src.join("Twice Looks").to_string_lossy(), src.join("Twice Looks").to_string_lossy()]}))
+        .unwrap();
+    assert_eq!(batch["imported"].as_array().map(Vec::len), Some(1), "{batch}");
+    let redone_id = redone["imported"][0]["id"].as_str().unwrap().to_string();
+    drop(s);
+    lightcraft_pipeline::lut::unregister(&id);
+    lightcraft_pipeline::lut::unregister(&other);
+    lightcraft_pipeline::lut::unregister(&redone_id);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
 }
 
 /// Folder rename / move on disk: files and sidecars go along, the photos are relinked and
@@ -2602,11 +3040,33 @@ fn empty_recently_deleted_removes_only_trashed_photos() {
     let keep = r["imported"][0].as_u64().unwrap();
     let r = s.execute("library.emptyRecentlyDeleted", &json!({})).unwrap();
     assert_eq!(r["deleted"], 1, "{r}");
+    assert_eq!(r["filesKept"], 1, "the result says how many files stay on disk: {r}");
+    assert!(src.join("a.png").exists(), "the file stays on disk");
     assert!(s.catalog.photo(lightcraft_catalog::PhotoId(id)).is_none());
     assert!(s.catalog.photo(lightcraft_catalog::PhotoId(keep)).is_some());
     // nothing to empty is not an error
     assert_eq!(s.execute("library.emptyRecentlyDeleted", &json!({})).unwrap()["deleted"], 0);
     s.execute("edit.undo", &json!({})).unwrap();
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A virtual copy shares its original's file: trashed together they keep one file, not two.
+#[test]
+fn empty_recently_deleted_counts_a_shared_file_once() {
+    let src = temp_dir("trash-empty-vc");
+    write_png(&src.join("a.png"), 1);
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = r["imported"][0].as_u64().unwrap();
+    s.execute("library.select", &json!({"ids": [id]})).unwrap();
+    s.execute("photo.virtualCopy", &json!({"ids": [id]})).unwrap();
+    let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+    assert_eq!(ids.len(), 2, "the photo and its virtual copy");
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    s.execute("photo.delete", &json!({"ids": ids})).unwrap();
+    let r = s.execute("library.emptyRecentlyDeleted", &json!({})).unwrap();
+    assert!(r["deleted"].as_u64().unwrap() > r["filesKept"].as_u64().unwrap(), "{r}");
+    assert_eq!(r["keptPaths"], json!([src.join("a.png")]));
     let _ = std::fs::remove_dir_all(&src);
 }
 
@@ -3029,6 +3489,31 @@ fn folder_import_picks_up_undecodable_raw_containers_as_preview_only() {
     assert_eq!(ids(&r, "imported"), 7, "{r}");
     assert_eq!(ids(&r, "failed"), 0, "{r}");
     assert!(s.catalog.photos().all(|p| p.preview_only.is_some() && p.kind == lightcraft_catalog::MediaKind::Raw && (p.width, p.height) == (40, 30)));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// RW2 ISO that the raw's short Exif lacks reaches the catalog through import: from the Panasonic IFD0 tag, or
+/// from the Exif of its JpgFromRaw, while the raw's own standard Exif keeps precedence. Source bytes stay untouched.
+#[test]
+fn rw2_iso_imports_from_private_tag_and_embedded_jpeg_exif() {
+    let src = temp_dir("rw2-iso");
+    let cases = [
+        ("private.RW2", rw2_iso_fixture(160, None, None), 160),
+        ("preview.RW2", rw2_iso_fixture(160, None, Some(320)), 320),
+        ("standard.rw2", rw2_iso_fixture(160, Some(400), Some(320)), 400),
+    ];
+    for (name, bytes, _) in &cases {
+        std::fs::write(src.join(name), bytes).unwrap();
+    }
+
+    let mut session = Session::new().with_fs();
+    let result = session.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    assert_eq!((ids(&result, "imported"), ids(&result, "failed")), (3, 0), "{result}");
+    for (name, bytes, iso) in &cases {
+        let imported = session.catalog.photos().find(|photo| photo.file_name == *name).and_then(|photo| photo.meta.iso);
+        assert_eq!(imported, Some(*iso), "{name}");
+        assert_eq!(&std::fs::read(src.join(name)).unwrap(), bytes, "{name} source bytes changed");
+    }
     let _ = std::fs::remove_dir_all(&src);
 }
 
@@ -4320,6 +4805,54 @@ fn a_file_arriving_beside_its_raws_stem_reads_its_own_sidecar() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// Issue #1905 across batches: a background import prepares its files a few at a time. The raw
+/// that arrived in an earlier batch, or one already in the library, still owns the stem sidecar
+/// when the JPEG or TIFF beside it arrives in a later batch.
+#[test]
+fn a_file_arriving_in_a_later_batch_beside_its_raw_reads_its_own_sidecar() {
+    use crate::import::{ImportJob, ImportOptions, commit_prepared};
+    use lightcraft_catalog::{MediaKind, Op, Photo, Source};
+    let sidecar = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="5"/></rdf:RDF></x:xmpmeta>"#;
+    let read = |s: &Session, name: &str| -> u8 { s.catalog.photos().find(|p| p.file_name == name).map(|p| p.rating).unwrap_or_default() };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let path = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
+
+    // one import: the raw in the first batch, the TIFF beside it in the second
+    let src = temp_dir("stem-batches");
+    write_raw(&src.join("IMG_1.NEF"));
+    write_tiff(&src.join("IMG_1.TIF"), 7);
+    std::fs::write(src.join("IMG_1.xmp"), sidecar).unwrap();
+    let mut s = Session::new().with_fs();
+    let mut job = ImportJob::new(&mut s, ImportOptions::default()).unwrap();
+    for batch in ["IMG_1.NEF", "IMG_1.TIF"] {
+        let prepared = job.prepare(&[path(src.join(batch))], &cancel);
+        commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    }
+    assert_eq!(read(&s, "IMG_1.NEF"), 5, "the raw reads the stem sidecar");
+    assert_eq!(read(&s, "IMG_1.TIF"), 0, "the TIFF of a later batch never reads the raw's packet");
+    let _ = std::fs::remove_dir_all(&src);
+
+    // the raw already in the library; the TIFF beside it arrives in the second batch
+    let src = temp_dir("stem-library-batches");
+    write_raw(&src.join("IMG_2.NEF"));
+    write_tiff(&src.join("IMG_2.TIF"), 8);
+    write_tiff(&src.join("other.TIF"), 9);
+    std::fs::write(src.join("IMG_2.xmp"), sidecar).unwrap();
+    let mut s = Session::new().with_fs();
+    let id = s.catalog.alloc_photo_id();
+    let mut raw = Photo::new(id, Source::File { path: path(src.join("IMG_2.NEF")) }, "IMG_2.NEF", "NEF", 48, 32, "2026-01-14T05:58:48");
+    raw.kind = MediaKind::Raw;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    let mut job = ImportJob::new(&mut s, ImportOptions::default()).unwrap();
+    for batch in ["other.TIF", "IMG_2.TIF"] {
+        let prepared = job.prepare(&[path(src.join(batch))], &cancel);
+        commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    }
+    assert_eq!(read(&s, "IMG_2.TIF"), 0, "the catalogued raw owns IMG_2.xmp in every batch");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 #[test]
 fn heic_exif_reaches_the_catalog_and_all_metadata() {
     use craft_heif::testdata::{Spec, build};
@@ -4504,6 +5037,42 @@ fn session_with_raw_probe() -> Session {
     s
 }
 
+#[test]
+fn importing_denoise_settings_pins_the_default_and_keeps_an_explicit_sidecar_model() {
+    use lightcraft_catalog::{Photo, Source};
+    use lightcraft_develop::DenoiseModelPin;
+
+    let src = temp_dir("denoise-import-pins");
+    let mut s = session_with_raw_probe();
+    let default = s.denoise_assignment_pin();
+    let custom = DenoiseModelPin { id: "sidecar-model".into(), version: "2".into(), sha256: Some("a".repeat(64)) };
+    let preset = s.execute("preset.saveRecipe", &json!({"name":"RAW denoise","recipe":[{"id":"enhance.denoise","value":25}]})).unwrap();
+    s.import_defaults.raw_preset = Some(preset["id"].as_str().unwrap().to_string());
+
+    for (seed, saved) in [(1, None), (2, Some(custom.clone()))] {
+        let name = format!("raw-{seed}.png");
+        let path = src.join(&name);
+        write_png(&path, seed);
+        let mut source = Photo::new(PhotoId(1), Source::File { path: name.clone() }, &name, "DNG", 48, 32, CLOCK);
+        let edit = std::sync::Arc::make_mut(&mut source.develop);
+        edit.enhance.denoise = 65.0;
+        edit.enhance.denoise_on = Some(false);
+        edit.enhance.denoise_model = saved.clone();
+        std::fs::write(path.with_extension("xmp"), crate::sidecar::sidecar_packet(&source, &s.catalog)).unwrap();
+
+        let result = s.execute("library.import", &json!({"paths":[path],"local":true,"recipe":[{"id":"light.exposure","value":0.5}]})).unwrap();
+        assert_eq!(result["sidecars"], 1);
+        let p = s.catalog.photo(PhotoId(result["imported"][0].as_u64().unwrap())).unwrap();
+        let expected = saved.as_ref().unwrap_or(&default);
+        assert_eq!(p.develop.enhance.denoise_model.as_ref(), Some(expected));
+        assert_eq!(p.develop.enhance.denoise_on, Some(false));
+        assert_eq!(p.history.last().unwrap().settings.enhance.denoise_model.as_ref(), Some(expected));
+        assert_eq!(p.import_look.as_ref().unwrap().enhance.denoise_model.as_ref(), Some(&default));
+        assert!(p.untouched_local(), "the browse baseline must include the imported selections");
+    }
+    let _ = std::fs::remove_dir_all(src);
+}
+
 fn import_one(s: &mut Session, path: &Path, recipe: Value) -> lightcraft_catalog::PhotoId {
     let r = s.execute("library.import", &json!({"paths": [path.to_string_lossy()], "recipe": recipe})).unwrap();
     lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap_or_else(|| panic!("{path:?} not imported: {r}")))
@@ -4668,7 +5237,7 @@ fn saved_recipe_presets_get_distinct_ids_and_survive_reopening() {
 }
 
 /// Both commands are in the command list with their parameters documented, which is where the
-/// control channel, the CLI and MCP's `list_commands` read them.
+/// control channel, the CLI and MCP's `command_list` read them.
 #[test]
 fn the_recipe_commands_are_listed_with_their_parameters() {
     let s = Session::new();

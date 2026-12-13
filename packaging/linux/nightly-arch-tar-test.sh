@@ -54,25 +54,16 @@ bin="$work/installed/bin"
 mv "$bin/lightcraft" "$bin/lightcraft-nightly"
 mv "$bin/lightcraft-cli" "$bin/lightcraft-nightly-cli"
 
-# The packager installs the tree as it is: no stable id may be left to rename.
-nightly_id=ai.storyteller.lightcraft.nightly-v1
+# Canonical ai.storyteller.lightcraft IDs stay intact so arch-package.sh performs the single
+# nightly rename cleanly, while the hicolor icon payload is swapped to the Nightly badge icon.
+app_id=ai.storyteller.lightcraft
 share="$work/extract/$base/share"
-test -f "$share/applications/$nightly_id.desktop"
-test ! -e "$share/applications/ai.storyteller.lightcraft.desktop"
-grep -qx "StartupWMClass=$nightly_id" "$share/applications/$nightly_id.desktop"
-grep -qx "Icon=$nightly_id" "$share/applications/$nightly_id.desktop"
-# The installed command is lightcraft-nightly (the stable launcher is renamed by the packager):
-# `Exec=lightcraft %F` would start the stable app from the Nightly menu entry, arguments intact.
-grep -qx 'Exec=lightcraft-nightly %F' "$share/applications/$nightly_id.desktop"
-# `! grep` is not a condition: errexit skips it, so a match would pass. Fail the assertion explicitly.
-if grep -q '^MimeType=' "$share/applications/$nightly_id.desktop"; then
-  echo 'FAIL: the Nightly desktop file still declares MimeType' >&2
-  exit 1
-fi
-test -f "$share/metainfo/$nightly_id.metainfo.xml"
-grep -q "<id>$nightly_id</id>" "$share/metainfo/$nightly_id.metainfo.xml"
-grep -q "<binary>lightcraft-nightly</binary>" "$share/metainfo/$nightly_id.metainfo.xml"
-test -f "$share/icons/hicolor/256x256/apps/$nightly_id.png"
+test -f "$share/applications/$app_id.desktop"
+test ! -e "$share/applications/$app_id.nightly-v1.desktop"
+test -f "$share/metainfo/$app_id.metainfo.xml"
+test ! -e "$share/metainfo/$app_id.nightly-v1.metainfo.xml"
+test -f "$share/icons/hicolor/256x256/apps/$app_id.png"
+cmp "$HERE/../../assets/app-icon/lightcraft-nightly.png" "$share/icons/hicolor/256x256/apps/$app_id.png"
 
 test ! -e "$stage/bin/.lightcraft-nightly"
 cmp "$stage/bin/lightcraft" "$bin/.lightcraft-nightly/lightcraft"
