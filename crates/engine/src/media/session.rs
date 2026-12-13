@@ -53,7 +53,10 @@ impl crate::Session {
     fn snapshot_source(&mut self, p: &Photo, settings: &Arc<DevelopSettings>, level: SourceLevel) -> (SourceRef, u64) {
         let mut q = p.clone();
         q.develop = settings.clone();
-        if settings.denoise_amount() > 0.0 && settings.enhance.denoise_model != p.develop.enhance.denoise_model {
+        // (another model, or Remove Hot Pixels switched the other way, has a denoised picture of its own: #5650)
+        if settings.denoise_amount() > 0.0
+            && (settings.enhance.denoise_model != p.develop.enhance.denoise_model || settings.removes_hot_pixels() != p.develop.removes_hot_pixels())
+        {
             self.denoise_refresh_active(false);
             let wanted = self.denoise_for_settings(&q, settings, self.denoise_auto()).ok().flatten();
             let salt = wanted.as_ref().map_or(0, |(s, _)| Hasher128::new().str(&s.key).finish().0 as u64 | 1);

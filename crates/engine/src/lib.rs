@@ -925,8 +925,12 @@ impl Session {
                         replaced.push(*id);
                     }
                 }
+                // (Remove Hot Pixels changes which denoised picture the photo has: #5650)
                 Op::SetDevelop { id, settings, .. }
-                    if self.catalog.photo(*id).is_some_and(|p| p.develop.enhance.denoise_model != settings.enhance.denoise_model) =>
+                    if self.catalog.photo(*id).is_some_and(|p| {
+                        p.develop.enhance.denoise_model != settings.enhance.denoise_model
+                            || p.develop.removes_hot_pixels() != settings.removes_hot_pixels()
+                    }) =>
                 {
                     denoise_changed.push(*id);
                 }

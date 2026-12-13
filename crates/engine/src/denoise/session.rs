@@ -3,7 +3,7 @@ use super::builtin::{builtin_card, builtin_marker};
 #[cfg(doc)]
 use super::model::Model;
 use super::model::STACK;
-use super::products::{Active, JobSpec, MakeError, Progress, eligible, make_product, product_key, product_path, products_in};
+use super::products::{Active, JobSpec, MakeError, Progress, eligible, hot_pixel_share, make_product, product_key, product_path, products_in};
 use super::settings::{DIR, SETTINGS_TTL, builtin_pin, configured_pin, installed_models, read_settings};
 use super::state::{AUTO_LOOK, Failure, MAX_QUEUE, Outcome, Pace, PhotoState, Running};
 use super::{
@@ -136,6 +136,17 @@ impl Session {
         self.denoise_resolve(settings).map(|_| ())
     }
 
+    /// The hot pixel limit changed: the pictures of photos that remove hot pixels have other names now, so the index is
+    /// made again and a job making one under its old name stops (#5650).
+    pub(crate) fn denoise_hot_pixel_limit_changed(&mut self) {
+        if let Some(r) = &self.denoise.running
+            && self.catalog.photo(r.photo).and_then(|p| self.denoise_spec(p)).is_none_or(|(_, key)| key != r.key)
+        {
+            r.progress.cancel_now();
+        }
+        self.denoise.touch();
+    }
+
     pub(crate) fn denoise_photo_changed(&mut self, id: PhotoId) {
         self.denoise_cancel(Some(id), false);
         self.media.denoise.remove(id);
@@ -157,7 +168,7 @@ impl Session {
 
     fn denoise_spec(&self, p: &Photo) -> Option<(DenoiseSpec, String)> {
         let (dir, active) = (self.denoise_products_dir()?, self.denoise_resolve(&p.develop).ok()?);
-        let key = product_key(&active.fingerprint, p);
+        let key = product_key(&active.fingerprint, p, hot_pixel_share(&p.develop));
         Some((DenoiseSpec { product: product_path(&dir, &key), key: key.clone(), make: None }, key))
     }
 
@@ -176,7 +187,7 @@ impl Session {
             if !names.is_empty() {
                 for p in self.catalog.photos().filter(|p| eligible(p) && running != Some(p.id)) {
                     let Ok(active) = self.denoise_resolve(&p.develop) else { continue };
-                    let key = product_key(&active.fingerprint, p);
+                    let key = product_key(&active.fingerprint, p, hot_pixel_share(&p.develop));
                     if names.contains(&key) {
                         now.insert(p.id, DenoiseSpec { product: product_path(&dir, &key), key, make: None });
                     }
@@ -333,7 +344,8 @@ impl Session {
     fn denoise_job_spec(&self, p: &Photo, settings: &DevelopSettings, parallel: usize) -> Option<JobSpec> {
         let Source::File { path } = &p.source else { return None };
         let active = self.denoise_resolve(settings).ok()?;
-        let key = product_key(&active.fingerprint, p);
+        let hot_pixels = hot_pixel_share(settings);
+        let key = product_key(&active.fingerprint, p, hot_pixels);
         let product = product_path(&self.denoise_products_dir()?, &key);
         Some(JobSpec {
             path: path.clone(),
@@ -347,6 +359,7 @@ impl Session {
             warm_model: self.denoise.warm_model.clone(),
             parallel,
             run_on: self.denoise.settings.run_on(),
+            hot_pixels,
         })
     }
 
@@ -638,7 +651,7 @@ impl Session {
         let active = self.denoise_resolve(settings).map_err(|why| format!("{name}: {why}"))?;
         let dir = self.denoise_products_dir().ok_or_else(|| format!("{name}: Denoise needs a library on disk to keep its pictures in"))?;
         if !make_missing {
-            let key = product_key(&active.fingerprint, p);
+            let key = product_key(&active.fingerprint, p, hot_pixel_share(settings));
             return Ok(self.denoise.products.contains(&key).then(|| (DenoiseSpec { product: product_path(&dir, &key), key, make: None }, loader)));
         }
         let Some(job) = self.denoise_job_spec(p, settings, Pace::Full.parallel(std::thread::available_parallelism().map_or(1, |n| n.get()), None))

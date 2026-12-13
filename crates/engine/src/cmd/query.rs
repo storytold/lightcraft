@@ -449,6 +449,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 if crate::files::set_hot_pixel_limit(share) {
                     // decoded with the old limit, and their render keys change
                     s.media.clear_sources();
+                    // and so do the names of the denoised pictures of photos that remove hot pixels (#5650)
+                    s.denoise_hot_pixel_limit_changed();
                 }
             }
             Ok(json!({"percent": crate::files::hot_pixel_limit() * 100.0, "default": lightcraft_raw::HOT_PIXEL_MAX_SHARE * 100.0}))

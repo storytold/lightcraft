@@ -160,10 +160,15 @@ struct Setup {
 
 /// A session with a library on disk holding one raw photo, and the stand-in model installed and chosen.
 fn setup(tag: &str, with_model: bool) -> Setup {
+    setup_with(tag, with_model, ramp_dng(192, 160, "RGGB"))
+}
+
+/// [`setup`] with the raw file `dng`.
+fn setup_with(tag: &str, with_model: bool, dng: Vec<u8>) -> Setup {
     let dir = temp_dir(tag);
     let originals = dir.join("originals");
     std::fs::create_dir_all(&originals).unwrap();
-    std::fs::write(originals.join("ramp.dng"), ramp_dng(192, 160, "RGGB")).unwrap();
+    std::fs::write(originals.join("ramp.dng"), dng).unwrap();
     let runs = Arc::new(AtomicUsize::new(0));
     let mut s = Session::new().with_fs();
     s.open_library(dir.join("library"), false).unwrap();
@@ -522,6 +527,73 @@ fn what_was_made_is_found_again_by_a_new_session_and_a_new_model_starts_over() {
     let _ = std::fs::remove_dir_all(&x.dir);
 }
 
+/// A flat grey Bayer DNG with deterministic noise (σ ≈ 30 counts) and one red photosite far above its neighbours at
+/// (`x`, `y`): a hot pixel Remove Hot Pixels replaces.
+fn hot_pixel_dng(w: usize, h: usize, (x, y): (usize, usize)) -> Vec<u8> {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut noise = || {
+        (0..4)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+            })
+            .sum::<f64>()
+            * 1.732
+    };
+    let mut data: Vec<u16> = (0..w * h).map(|_| (256.0 + 2000.0 + 30.0 * noise()).round() as u16).collect();
+    data[y * w + x] = 14000;
+    synthetic_dng_of(w, h, "RGGB", data, None, Default::default())
+}
+
+#[test]
+fn the_denoised_picture_leaves_out_the_hot_pixels_remove_hot_pixels_replaces() {
+    // (a red photosite of the RGGB mosaic, away from the edges and the tile seams)
+    let hot = (96, 80);
+    let mut x = setup_with("hot-pixels", true, hot_pixel_dng(192, 160, hot));
+    let id = photo(&x.s);
+    assert!(x.s.develop_of(id).unwrap().removes_hot_pixels(), "on for a newly imported raw");
+    set_amount(&mut x.s, 100.0);
+    let o = ExportOptions::from_json(&json!({"format": "png", "width": 192, "height": 160}));
+    // how far the brightest channel of the 5 × 5 pixels around the hot photosite stands above the median of its
+    // surroundings, and the brightness of the whole picture
+    let measure = |bytes: &[u8]| {
+        let w = lightcraft_codecs::decode(bytes, lightcraft_codecs::DecodeOptions::fit(192, 160)).unwrap().to_working();
+        assert_eq!((w.width, w.height), (192, 160), "exported at full size");
+        let at = |px: usize, py: usize, c: usize| w.data[py * w.width + px][c];
+        let dot = (0..3)
+            .map(|c| {
+                let mut ring: Vec<f32> = (hot.1 - 8..=hot.1 + 8)
+                    .flat_map(|py| (hot.0 - 8..=hot.0 + 8).map(move |px| (px, py)))
+                    .filter(|&(px, py)| px.abs_diff(hot.0) > 3 || py.abs_diff(hot.1) > 3)
+                    .map(|(px, py)| at(px, py, c))
+                    .collect();
+                ring.sort_by(f32::total_cmp);
+                let core = (hot.1 - 2..=hot.1 + 2).flat_map(|py| (hot.0 - 2..=hot.0 + 2).map(move |px| (px, py))).map(|(px, py)| at(px, py, c));
+                core.fold(f32::MIN, f32::max) - ring[ring.len() / 2]
+            })
+            .fold(f32::MIN, f32::max);
+        (dot, w.data.iter().map(|p| f64::from(p[0] + p[1] + p[2])).sum::<f64>() / w.data.len() as f64)
+    };
+    pump_until_ready(&mut x.s, 1);
+    let (removed, _) = measure(&export_photo(&mut x.s, id, &o, 1).unwrap().bytes);
+    // with Remove Hot Pixels off the photo has a picture of its own, made from the mosaic as it is; the one made with
+    // the box on stops standing in for it at once, not at the next look at the cache
+    let with_box = x.s.media.denoise.spec(id).unwrap().key.clone();
+    x.s.execute("develop.merge", &json!({"settings": {"detail": {"nr_outliers": false}}})).unwrap();
+    assert!(x.s.media.denoise.spec(id).is_none_or(|s| s.key != with_box), "the picture made with Remove Hot Pixels still stands in");
+    let (kept, denoised) = measure(&export_photo(&mut x.s, id, &o, 1).unwrap().bytes);
+    assert_eq!(std::fs::read_dir(x.dir.join("library").join("denoise")).unwrap().flatten().count(), 2, "one picture for each");
+    // (the stand-in model halves every colour: without denoise the picture is brighter)
+    set_amount(&mut x.s, 0.0);
+    let (_, plain) = measure(&export_photo(&mut x.s, id, &o, 1).unwrap().bytes);
+    assert!(denoised < plain * 0.9, "the export used the denoised picture: {denoised} vs {plain} without denoise");
+    assert!(kept > 0.1, "the hot photosite shows in the denoised picture made without Remove Hot Pixels: {kept}");
+    assert!(removed * 5.0 < kept, "Remove Hot Pixels on: {removed}, off: {kept}");
+    let _ = std::fs::remove_dir_all(&x.dir);
+}
+
 #[test]
 fn an_export_makes_its_picture_when_the_queue_has_not_and_never_comes_out_without_it() {
     let mut x = setup("export", true);
@@ -661,6 +733,7 @@ fn files_that_cannot_be_denoised_fail_with_a_reason_and_never_a_panic() {
         loader: dim_loader(&Arc::new(AtomicUsize::new(0))),
         parallel: 2,
         run_on: RunOn::Auto,
+        hot_pixels: None,
     };
     use crate::denoise::{MakeError, make_product};
     // not a file
@@ -732,6 +805,7 @@ fn two_threads_making_the_same_picture_make_it_once() {
         loader: dim_loader(&runs),
         parallel: 2,
         run_on: RunOn::Auto,
+        hot_pixels: None,
     };
     let made: Vec<bool> = std::thread::scope(|sc| {
         let hs: Vec<_> = (0..4).map(|_| sc.spawn(|| crate::denoise::make_product(&spec, None).unwrap())).collect();
