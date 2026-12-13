@@ -383,6 +383,8 @@ pub(crate) fn frame_airlight(src: &Rgb32f, info: &SourceInfo, s: &DevelopSetting
 /// more than a zoomed window holds, so a windowed render reads it from here ([`context_window`]).
 pub(crate) fn frame_context(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, proxy_w: usize, proxy_h: usize) -> Plane {
     let mut img = Rgb32f::clone(&frame_proxy(src, frame, proxy_w, proxy_h));
+    // (the positive of a negative, as the render it stands in for sees it)
+    crate::negative::apply_in(&mut img, s, Some(frame));
     // (with the camera's local tone mapping, as the whole render's source has it)
     crate::local_tone::apply_in(&mut img, info, s, frame);
     white_balance(&mut img, info, s);
@@ -467,6 +469,28 @@ mod tests {
         let want = airlight(&gaussian(&positive.map(dark_of), (0.02 * frame.px_per_long(48)).max(1.0) as f32));
         assert_eq!(converted.to_bits(), want.to_bits());
         assert_ne!(converted.to_bits(), plain.to_bits());
+    }
+
+    /// The frame context of a converted negative is read from the positive, as the whole-frame
+    /// render it stands in for does.
+    #[test]
+    fn the_context_proxy_of_a_negative_is_the_positive() {
+        let info = SourceInfo::default();
+        let scan = Rgb32f::from_fn(300, 200, |x, _| {
+            let t = 0.08 + 0.5 * x as f32 / 300.0;
+            [t, t * 0.6, t * 0.3]
+        });
+        let mut s = DevelopSettings::default();
+        let frame = crate::frame_for(&scan, &info, &s, true);
+        let plain = frame_context(&scan, &info, &s, &frame, 48, 32);
+        s.negative.enabled = true;
+        let converted = frame_context(&scan, &info, &s, &frame, 48, 32);
+        let mut positive = frame.sample(&scan, 48, 32);
+        crate::negative::apply_in(&mut positive, &s, Some(&frame));
+        white_balance(&mut positive, &info, &s);
+        let want = gaussian(&positive.map(log_lum), (crate::proraw::LR_CONTEXT_SIGMA as f64 * frame.px_per_long(48)).max(1.0) as f32);
+        assert!(converted.data.iter().zip(&want.data).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert!(converted.data.iter().zip(&plain.data).any(|(a, b)| a.to_bits() != b.to_bits()));
     }
 
     #[test]
