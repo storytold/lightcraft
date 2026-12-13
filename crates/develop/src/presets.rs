@@ -159,6 +159,19 @@ pub fn extract_groups(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
     Value::Object(out)
 }
 
+/// [`extract_groups`] for a preset made from a photo: without the negative conversion when the
+/// photo's is switched off, so applying the preset to a negative leaves its conversion alone.
+/// Copy / paste and sync still state the whole conversion.
+pub fn preset_settings(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
+    let mut out = extract_groups(s, groups);
+    if !s.negative.enabled
+        && let Some(o) = out.as_object_mut()
+    {
+        o.remove("negative");
+    }
+    out
+}
+
 /// Recursively merge `patch` into `base` (objects merge; everything else replaces).
 pub fn deep_merge(base: &mut Value, patch: &Value) {
     match (base, patch) {
@@ -366,7 +379,7 @@ pub struct Preset {
 
 impl Preset {
     pub fn from_settings(id: &str, name: &str, group: &str, s: &DevelopSettings, groups: &[SettingsGroup]) -> Preset {
-        Preset { id: id.into(), name: name.into(), group: group.into(), settings: extract_groups(s, groups), favorite: false, builtin: false }
+        Preset { id: id.into(), name: name.into(), group: group.into(), settings: preset_settings(s, groups), favorite: false, builtin: false }
     }
     /// Apply at `amount` (1.0 = 100 %), with `s` as both the photo's current and its original
     /// settings (see [`Preset::apply_on`]): right for the import default preset and for scratch

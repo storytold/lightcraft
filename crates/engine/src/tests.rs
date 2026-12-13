@@ -1474,6 +1474,34 @@ fn before_is_the_import_state_and_can_be_set_copied_and_swapped() {
     assert_ne!(k1, k2);
 }
 
+/// A preset made or updated from a photo that is not a negative leaves a negative converted;
+/// Sync states the whole conversion, so it switches it off.
+#[test]
+fn presets_from_a_plain_photo_keep_a_negative_converted() {
+    let mut s = demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
+    let (negative, plain) = (ids[0], ids[1]);
+    let converts = |s: &Session| s.develop_of(negative).unwrap().negative.enabled;
+    s.execute("library.select", &json!({"ids": [negative], "active": negative})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}}})).unwrap();
+    let from_negative = s.execute("preset.create", &json!({"name": "Film"})).unwrap()["id"].as_str().unwrap().to_string();
+
+    s.execute("library.select", &json!({"ids": [plain], "active": plain})).unwrap();
+    let from_plain = s.execute("preset.create", &json!({"name": "Plain"})).unwrap()["id"].as_str().unwrap().to_string();
+    s.execute("preset.apply", &json!({"id": from_plain, "ids": [negative]})).unwrap();
+    assert!(converts(&s), "a preset made from a plain photo");
+
+    for update in [json!({"id": from_negative}), json!({"id": from_negative, "groups": ["negative", "light"]})] {
+        s.execute("preset.update", &update).unwrap();
+        s.execute("preset.apply", &json!({"id": from_negative, "ids": [negative]})).unwrap();
+        assert!(converts(&s), "a preset updated from a plain photo: {update}");
+    }
+
+    s.execute("library.select", &json!({"ids": [plain, negative], "active": plain})).unwrap();
+    s.execute("develop.sync", &json!({})).unwrap();
+    assert!(!converts(&s), "sync");
+}
+
 #[test]
 fn presets_versions_history_and_select_by() {
     let mut s = demo();
