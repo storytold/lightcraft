@@ -3585,6 +3585,12 @@ fn a_lens_database_vignetting_reaches_the_fit_as_far_as_the_camera_jpeg_shows_it
     let (raw, bytes) = grey_raw_with_jpeg((w, h), vignetted, scene, tint);
     let (with_profile, without) = (colour_at_quarter(&raw, &bytes, Some(&database)), colour_at_quarter(&raw, &bytes, None));
     assert!(without > with_profile + 0.03, "without the profile the colour fit's curve brightens: {without} vs {with_profile}");
+
+    // a profile chosen by hand (issue #1049) describes the lens as a looked-up one does: the same share reaches the fit
+    let chosen = EmbeddedLens { source: LensSource::Chosen, ..database };
+    let (raw, bytes) = grey_raw_with_jpeg((w, h), vignetted, vignetted, [1.0; 3]);
+    let (by_hand, looked_up) = (at_quarter(&raw, &bytes, Some(&chosen)), at_quarter(&raw, &bytes, Some(&database)));
+    assert!((by_hand - looked_up).abs() < 0.01, "an uncorrected JPEG, chosen as looked up: {by_hand} vs {looked_up}");
 }
 
 /// A lens-warped sensor proxy gets the vignetting gain of the position it samples, as the render applies it: the
@@ -3872,6 +3878,11 @@ fn dng_tone_fit_takes_a_lens_database_vignetting_as_far_as_the_camera_jpeg_shows
     assert!((with_profile - without).abs() < 0.01, "an uncorrected JPEG, as without the profile: {with_profile} vs {without}");
     let (with_profile, without) = (at_quarter(&scene, Some(&database)), at_quarter(&scene, None));
     assert!(without > with_profile + 0.03, "a corrected JPEG: without the profile the curve brightens: {without} vs {with_profile}");
+
+    // a profile chosen by hand (issue #1049) describes the lens as a looked-up one does: the same share reaches the fit
+    let chosen = EmbeddedLens { source: LensSource::Chosen, ..database };
+    let (by_hand, looked_up) = (at_quarter(&vignetted, Some(&chosen)), at_quarter(&vignetted, Some(&database)));
+    assert!((by_hand - looked_up).abs() < 0.01, "an uncorrected JPEG, chosen as looked up: {by_hand} vs {looked_up}");
 
     // the file's own vignetting data is what its camera applied: it reaches the fit whole, whatever the JPEG shows
     let file = EmbeddedLens { source: LensSource::File, ..database };

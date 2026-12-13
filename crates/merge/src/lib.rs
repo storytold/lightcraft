@@ -30,7 +30,7 @@ pub mod synth;
 pub use frame::{Frame, FrameColor, RawColour, load_frame, load_frame_with};
 pub use hdr::{Deghost, HdrOptions, HdrResult, merge_hdr, merge_hdr_brackets};
 pub use output::{DngSamples, write_linear_dng};
-pub use pano::{PanoOptions, PanoResult, Projection, stitch};
+pub use pano::{PanoOptions, PanoResult, Projection, stitch, stitch_with};
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum MergeError {
@@ -44,6 +44,9 @@ pub enum MergeError {
     Decode(String),
     #[error("{0}")]
     NoOverlap(String),
+    /// The caller's check of the panorama's size refused it (see [`pano::stitch_with`]).
+    #[error("{0}")]
+    Refused(String),
     #[error("cancelled")]
     Cancelled,
     #[error("could not write the result: {0}")]
