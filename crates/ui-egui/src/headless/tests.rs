@@ -1450,6 +1450,86 @@ fn hovering_the_applied_profile_drops_the_last_hover() {
     assert!(h.app.hover_preview.is_none(), "the applied profile is shown, not the last hovered one");
 }
 
+/// Typing in the browser's search narrows the groups and cells to the matches; clearing it
+/// brings the full list back.
+#[test]
+fn profile_browser_search_narrows_the_list() {
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    for i in 0..40 {
+        h.app.session.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
+            id: format!("lut:pack-{i:03}"),
+            name: format!("Look {i:03}"),
+            group: "Film Pack".into(),
+            file: String::new(),
+        });
+    }
+    h.request("ui.set", json!({"view": "detail"}), t);
+    h.request("engine.execute", json!({"command": "panel.profiles"}), t);
+    h.settle(SETTLE);
+    // the search field registers on a real pass; wait for it under load
+    h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(w, _)| w == "profileSearch"));
+    let cells = |h: &Headless| h.app.widgets.iter().filter(|(w, _)| w.starts_with("profileCell:")).map(|(w, _)| w.clone()).collect::<Vec<_>>();
+    // the pack is below the built-ins until searched or scrolled
+    let r = h.request("ui.clickWidget", json!({"id": "profileSearch"}), t);
+    assert_eq!(r["ok"], true, "search field: {r}");
+    h.settle(SETTLE);
+    let r = h.request("ui.text", json!({"text": "Look 007"}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    h.step();
+    let filtered = cells(&h);
+    assert!(filtered.iter().any(|w| w.contains("pack-007")), "the match is listed: {filtered:?}");
+    assert!(!filtered.iter().any(|w| w.contains("pack-008")), "non-matches are hidden: {filtered:?}");
+    // Escape clears the field, so the built-ins (above the pack) are listed again
+    let r = h.request("ui.clickWidget", json!({"id": "profileSearch"}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.request("ui.key", json!({"key": "esc"}), t);
+    h.settle(SETTLE);
+    h.step();
+    let cleared = cells(&h);
+    assert!(cleared.iter().any(|w| w.contains("lc.color") || w.contains("lc.vivid")), "cleared search shows the built-ins again: {cleared:?}");
+    h.settle(SETTLE);
+}
+
+/// The search field sits in the panel chrome above the scroll: scrolling a pack does not move it
+/// out of the right panel.
+#[test]
+fn profile_browser_search_stays_pinned_while_scrolled() {
+    let mut h = demo([1400.0, 700.0]);
+    let t = Duration::from_secs(10);
+    // enough rows to scroll past the chrome; keep the pack small so every cell still builds
+    // (this branch has no virtualization — that is the large-LUT-pack PR)
+    for i in 0..24 {
+        h.app.session.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
+            id: format!("lut:pack-{i:03}"),
+            name: format!("Look {i:03}"),
+            group: "Film Pack".into(),
+            file: String::new(),
+        });
+    }
+    h.request("ui.set", json!({"view": "detail"}), t);
+    h.request("engine.execute", json!({"command": "panel.profiles"}), t);
+    // a few steps are enough for the chrome to register; do not wait for a full quiet settle
+    // (an unvirtualized pack keeps scheduling work)
+    assert!(h.step_until(Duration::from_secs(5), |h| h.app.widgets.iter().any(|(w, _)| w == "profileSearch")), "search field registers");
+    let search_rect = |h: &Headless| h.app.widgets.iter().find(|(w, _)| w == "profileSearch").map(|(_, r)| *r);
+    let before = search_rect(&h).expect("search field is registered");
+    // scroll the pack down
+    for _ in 0..20 {
+        h.request("ui.scroll", json!({"dy": -600}), t);
+        h.step();
+    }
+    let after = search_rect(&h).expect("search field is still registered after scrolling");
+    // still inside the right panel (chrome above the ScrollArea), not scrolled away with the grid
+    let panel = h.app.widgets.iter().find(|(w, _)| w == "panel:right_panel").map(|(_, r)| *r).expect("the right panel is laid out");
+    assert!(after.top() >= panel.top() - 1.0 && after.bottom() <= panel.bottom() + 1.0, "search stays in the right panel: {after:?} vs {panel:?}");
+    assert!((after.top() - before.top()).abs() < 2.0, "search does not move with the scrolled grid: before {before:?} after {after:?}");
+    // cells scrolled under it still exist (the pack is long enough to scroll)
+    let cells = h.app.widgets.iter().filter(|(w, _)| w.starts_with("profileCell:")).count();
+    assert!(cells > 0, "cells are still built after scrolling");
+}
+
 /// The preset applied to a photo is still marked (and its Amount slider back) after visiting
 /// another photo, which shows none (issue #2392); an edit to the photo drops the mark.
 #[test]

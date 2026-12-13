@@ -80,6 +80,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             ui.spacing_mut().item_spacing.y = 0.0;
             super::edit::histogram(app, ui, id);
         }
+        // the Profile Browser's title, applied profile and search stay above its scrolling grid,
+        // so a film pack of hundreds of LUTs cannot scroll the search field out of reach
+        if app.ui.right == RightPanel::Profiles {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            super::profiles::chrome(app, ui, id);
+        }
         // under it, also above the scrolling sliders: the values of the pixel under the pointer
         // (Window ▸ Pixel Values) and the scope chosen in Window ▸ Vectorscope
         if app.ui.right == RightPanel::Edit {

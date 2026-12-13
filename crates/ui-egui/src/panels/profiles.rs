@@ -19,17 +19,23 @@ use crate::{HoverPreview, LightcraftApp};
 const THUMB_EDGE: usize = 256;
 /// Thumbnail columns.
 const COLUMNS: usize = 2;
+/// Widget id of the search field (registered for tests and the control channel).
+const SEARCH: &str = "profileSearch";
 
-pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
-    show_with_thumbnail(app, ui, id, paint_thumbnail);
+/// The browser's search text, kept while the panel is open.
+#[derive(Clone, Default)]
+struct ProfileSearch {
+    query: String,
 }
 
-fn show_with_thumbnail(
-    app: &mut LightcraftApp,
-    ui: &mut egui::Ui,
-    id: PhotoId,
-    thumbnail: impl Fn(&mut LightcraftApp, &egui::Painter, PhotoId, &DevelopSettings, Rect),
-) {
+fn search_state_id() -> egui::Id {
+    egui::Id::unique("profileBrowserSearch")
+}
+
+/// The Profile Browser's chrome: back + title, the applied profile and its amount, and the
+/// search field. Drawn above the panel's `ScrollArea` (see `right.rs`), so the search stays at
+/// the top of the window while a film pack scrolls beneath it.
+pub fn chrome(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let t = Tokens::get(ui.ctx());
     let d = (*app.session.develop_of(id).unwrap_or_default()).clone();
     // header: back + title
@@ -52,6 +58,47 @@ fn show_with_thumbnail(
         ui.add_space(6.0);
     }
     divider(ui);
+    // search: narrows the groups and cells by name or group (a film pack is hundreds of rows)
+    search_field(ui);
+}
+
+/// The search field alone (also usable without the rest of the chrome).
+fn search_field(ui: &mut egui::Ui) {
+    let mut search = ui.data(|m| m.get_temp::<ProfileSearch>(search_state_id())).unwrap_or_default();
+    let search_width = (ui.available_width() - 48.0).max(80.0);
+    let _search_response = crate::text_field::TextField::singleline(SEARCH, &mut search.query)
+        .hint(crate::i18n::tr("Search Profiles"))
+        .width(search_width)
+        .select_on_focus(true)
+        .show(ui);
+    let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+    if real {
+        ui.data_mut(|m| m.insert_temp(search_state_id(), search.clone()));
+    }
+    ui.add_space(6.0);
+}
+
+fn query_from(ui: &egui::Ui) -> String {
+    ui.data(|m| m.get_temp::<ProfileSearch>(search_state_id())).unwrap_or_default().query.trim().to_lowercase()
+}
+
+pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    show_with_thumbnail(app, ui, id, paint_thumbnail);
+}
+
+/// The scrolling body: group headers and virtualized cells. The chrome (title, applied
+/// profile, search) is drawn above the scroll area — see [`chrome`].
+fn show_with_thumbnail(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    id: PhotoId,
+    thumbnail: impl Fn(&mut LightcraftApp, &egui::Painter, PhotoId, &DevelopSettings, Rect),
+) {
+    let d = (*app.session.develop_of(id).unwrap_or_default()).clone();
+    let query = query_from(ui);
+    let matches = |name: &str, group: &str| -> bool {
+        if query.is_empty() { true } else { name.to_lowercase().contains(&query) || group.to_lowercase().contains(&query) }
+    };
     // (title, cell tag, imported LUT folder, profiles)
     let mut sections: Vec<(&str, &str, bool, Vec<(String, String, String)>)> = Vec::new();
     let favs: Vec<(String, String, String)> = app
@@ -59,17 +106,21 @@ fn show_with_thumbnail(
         .profile_favorites
         .iter()
         .filter_map(|f| app.session.profile_info(f).map(|(name, group)| (f.clone(), name.to_string(), group.to_string())))
+        .filter(|(_, name, group)| matches(name, group))
         .collect();
     if !favs.is_empty() {
         sections.push(("Favorites", "fav", false, favs));
     }
     for g in profile_groups() {
-        sections.push((
-            g,
-            "",
-            false,
-            PROFILES.iter().filter(|p| p.group == g).map(|p| (p.id.to_string(), p.name.to_string(), p.group.to_string())).collect(),
-        ));
+        let list: Vec<(String, String, String)> = PROFILES
+            .iter()
+            .filter(|p| p.group == g)
+            .filter(|p| matches(p.name, p.group))
+            .map(|p| (p.id.to_string(), p.name.to_string(), p.group.to_string()))
+            .collect();
+        if !list.is_empty() {
+            sections.push((g, "", false, list));
+        }
     }
     // imported profile groups: LUT folders, then camera profiles
     let imported = app.session.imported_profiles();
@@ -80,8 +131,11 @@ fn show_with_thumbnail(
         }
     }
     for g in &lut_groups {
-        let profiles = imported.iter().filter(|p| &p.2 == g).cloned().collect();
-        sections.push((g.as_str(), "", true, profiles));
+        let profiles: Vec<(String, String, String)> =
+            imported.iter().filter(|p| &p.2 == g).filter(|(_, name, group)| matches(name, group)).cloned().collect();
+        if !profiles.is_empty() {
+            sections.push((g.as_str(), "", true, profiles));
+        }
     }
     for (title, tag, imported, list) in sections {
         if !profile_group_header(ui, title, imported, list.len()) {
