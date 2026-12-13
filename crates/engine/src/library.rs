@@ -887,13 +887,13 @@ impl Session {
     }
 
     fn save_before_switch(&mut self) -> Result<()> {
-        // the current library may be these same files: let its background snapshot land first, and
-        // what its log's thread was handed reach the file before the new journal reads it. When
-        // that can't be written, the open fails and the current library stays open with what its
-        // thread holds (retried): read now, the files would miss it (review of #3557).
-        if self.library.is_some() && !self.pending_log.is_empty() {
-            self.persist()?;
+        // Changes the log couldn't take yet are cleared with the library: save first or keep it open.
+        if !self.pending_log.is_empty()
+            && let Err(e) = self.persist()
+        {
+            return Err(EngineError::NotSaved(format!("the open library's changes aren't on disk yet, so it stays open: {e}")));
         }
+        // Let the current library's pending writes finish before opening what could be the same files.
         if let Some(old) = self.library.as_mut() {
             if let Err(e) = old.journal.wait() {
                 log::error!("library: {e}");
