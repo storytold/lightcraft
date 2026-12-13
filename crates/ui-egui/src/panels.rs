@@ -133,7 +133,12 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     };
     use craft::ui::runtime::overlay::{OpenFilter, any_open};
     if any_open(ctx, OpenFilter::Any) || egui::Popup::is_any_open(ctx) {
-        let area = egui::Area::new(toast_id()).order(egui::Order::Middle).fixed_pos(r.min).interactable(false).show(ctx, |ui| paint(ui.painter()));
+        let area = egui::Area::new(toast_id())
+            .order(egui::Order::Middle)
+            .fixed_pos(r.min)
+            .interactable(false)
+            .fade_in(false)
+            .show(ctx, |ui| paint(ui.painter()));
         ctx.move_to_top(area.response.layer_id);
     } else {
         paint(&painter);
