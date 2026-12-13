@@ -31,7 +31,7 @@ pub fn stale(s: &mut Session, all: bool) -> Vec<Stale> {
     let ids = s
         .catalog
         .photos()
-        .filter(|p| p.library_file().is_some() || (all && p.local && p.format.eq_ignore_ascii_case("orf")))
+        .filter(|p| p.library_file().is_some() || (all && p.local && !p.deleted && p.format.eq_ignore_ascii_case("orf")))
         .filter(|p| p.preview_only_stale() || (all && (p.preview_only.is_some() || p.format.eq_ignore_ascii_case("orf"))))
         .map(|p| p.id)
         .collect();
@@ -76,6 +76,10 @@ impl Rechecked {
 /// them, since a restored copy of the same file may still use the result. A completed older read leaves newer
 /// pending reads usable.
 pub fn apply(s: &mut Session, results: Vec<(Stale, std::result::Result<ProbeInfo, String>)>) -> Result<Rechecked> {
+    apply_results(s, results, false)
+}
+
+fn apply_results(s: &mut Session, results: Vec<(Stale, std::result::Result<ProbeInfo, String>)>, include_local: bool) -> Result<Rechecked> {
     let mut ops = Vec::new();
     let mut out = Rechecked::default();
     let mut results: Vec<_> = results.into_iter().filter_map(|(item, info)| info.ok().map(|info| (item, info))).collect();
@@ -94,7 +98,7 @@ pub fn apply(s: &mut Session, results: Vec<(Stale, std::result::Result<ProbeInfo
     }
     let result = if ops.is_empty() { Ok(()) } else { s.apply_system(Op::Batch { ops }) };
     super::reload::finish_reads(&mut s.reload_tickets, accepted, result)?;
-    out.cleared.retain(|id| s.catalog.photo(*id).is_some_and(|p| p.develops_raw() && p.in_library()));
+    out.cleared.retain(|id| s.catalog.photo(*id).is_some_and(|p| p.develops_raw() && !p.deleted && (include_local || !p.local)));
     for id in &out.updated {
         s.media.forget(*id);
     }
@@ -108,7 +112,7 @@ fn recheck(s: &mut Session, p: &Value) -> Result<Value> {
     let fp = file_probe(s).ok_or_else(|| bad(C, "this session has no file access"))?;
     let listed = stale(s, all);
     let n = listed.len();
-    let mut r = apply(s, probe(&fp, listed))?.to_json();
+    let mut r = apply_results(s, probe(&fp, listed), all)?.to_json();
     r["checked"] = json!(n);
     Ok(r)
 }
