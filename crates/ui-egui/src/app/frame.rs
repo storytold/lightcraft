@@ -224,6 +224,19 @@ impl LightcraftApp {
             self.ui.known_cards = None;
         }
         self.session.persist_if_dirty();
+        // what the network threads of local-network sync ask (pairing codes, a sync's work on the library):
+        // they wake the window when they ask; between, a tick for automatic sync's timers
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !self.session.peers.has_waker() {
+                let wake = ctx.clone();
+                self.session.peers.set_waker(std::sync::Arc::new(move || wake.request_repaint()));
+            }
+            if self.session.poll_peers_active() {
+                let soon = self.session.peer_badge().syncing;
+                ctx.request_repaint_after(std::time::Duration::from_millis(if soon { 100 } else { 1000 }));
+            }
+        }
         self.expire_gestures();
         self.collect_screenshots(ctx);
         self.issue_screenshots(ctx);

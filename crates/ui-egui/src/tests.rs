@@ -15,6 +15,8 @@ mod carried_right_click;
 mod carried_text_field_menu;
 mod color_mixer;
 mod compare;
+#[cfg(not(target_arch = "wasm32"))]
+mod computers;
 mod copy_paste_dialogs;
 mod covered_escape;
 mod crop_blackout;

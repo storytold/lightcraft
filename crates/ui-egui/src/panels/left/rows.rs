@@ -360,6 +360,8 @@ pub(super) struct SideRow {
     pub detail: Option<String>,
     /// A colour label's dot, before the count.
     pub mark: Option<egui::Color32>,
+    /// Shared with the other computers: a small computers icon before the count, in the dot's place.
+    pub shared: bool,
     /// What resting on the row says.
     pub tip: Option<String>,
     /// The control-channel name of the row's disclosure triangle.
@@ -388,6 +390,7 @@ impl SideRow {
             note: None,
             detail: None,
             mark: None,
+            shared: false,
             tip: None,
             toggle: None,
             register: true,
@@ -530,7 +533,7 @@ impl Pinned {
             return Pinned { cells: cells.to_vec(), label: item.label.clone(), cut: false, label_rect: rect, count: None, dot: None };
         };
         let name_w = measure(&item.label);
-        let mark_w = if item.mark.is_some() { GAP_MARK } else { 0.0 };
+        let mark_w = if item.mark.is_some() || item.shared { GAP_MARK } else { 0.0 };
         let label_left = name_cell.left() + lead;
         let visible = super::sections::visible_right_of(ctx);
         // The count's text starts here: `COUNT_EDGE_ROOM` before the visible edge while the row
@@ -578,7 +581,7 @@ impl Pinned {
             }
             None => Some(cells[at].1),
         });
-        let dot = item.mark.map(|_| {
+        let dot = (item.mark.is_some() || item.shared).then(|| {
             let x = pinned.map_or_else(
                 || gap_at.map_or_else(|| count.map_or(rect.right() - 18.0, |count| count.left() - 6.0), |at| cells[at].1.center().x),
                 |count_left| count_left - mark_w / 2.0,
@@ -849,6 +852,7 @@ fn list_row(item: &SideRow, pinned: &Pinned, tree: bool, show_counts: bool) -> L
         row = row.detail(detail.clone());
     }
     let name = item.spoken.clone().unwrap_or_else(|| item.label.clone());
+    let name = if item.shared { crate::i18n::tr_format!("{label}, shared with other computers", label = name) } else { name };
     row = match item.count {
         Some(n) => row.accessible_name(crate::i18n::tr_format!("{label}, {n} photos", label = name, n = n)),
         None => row.accessible_name(name),
@@ -953,7 +957,7 @@ pub(super) fn library_rows<R>(ui: &mut egui::Ui, salt: &str, size: egui::Vec2, m
 fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> SideOut {
     let SideSpec { salt, name, selected, show_counts, tree, focus_on_press, section_drag, album_drag, .. } = *spec;
     let has_notes = source.rows.iter().any(|row| row.note.is_some());
-    let has_marks = source.rows.iter().any(|row| row.mark.is_some());
+    let has_marks = source.rows.iter().any(|row| row.mark.is_some() || row.shared);
     let ctx = ui.ctx().clone();
     let env = Env::of(ui);
     let style = StyleCx::of_env(&ctx, &env);
@@ -1100,6 +1104,14 @@ fn register_row(ui: &egui::Ui, item: &SideRow, rect: Rect, pinned: &Pinned, chos
     if let (Some(color), Some(dot)) = (item.mark, pinned.dot) {
         ui.painter().circle_filled(dot.center(), 4.0, color);
         register(ui, format!("labelMark:{id}"), dot);
+    }
+    if item.shared
+        && let Some(dot) = pinned.dot
+    {
+        let at = Rect::from_center_size(dot.center(), vec2(12.0, 12.0));
+        let t = Tokens::get(ui.ctx());
+        crate::icons::paint(ui.painter(), at, crate::icons::Icon::Computers, if chosen { t.text } else { t.icon });
+        register(ui, format!("sharedMark:{id}"), at);
     }
 }
 

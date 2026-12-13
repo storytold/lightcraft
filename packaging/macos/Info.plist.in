@@ -69,6 +69,14 @@
        needs the apple-events entitlement in entitlements.plist). -->
   <key>NSAppleEventsUsageDescription</key>
   <string>LightCraft asks Photos to import the photos you export when you choose Add to Apple Photos in the Export dialog.</string>
+  <!-- Local-network sync (Settings > Other Computers): without these, macOS 15 and later keep the
+       local network from LightCraft without saying so. -->
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>LightCraft finds your other computers on this network and syncs your library with them, when you pair them in Settings > Other Computers.</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_lightcraft-sync._tcp</string>
+  </array>
   <key>NSHumanReadableCopyright</key>
   <string>Copyright © the LightCraft authors. MIT OR Apache-2.0.</string>
 

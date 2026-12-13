@@ -78,7 +78,7 @@ pub fn gpu_notice(reason: Option<&str>, enabled: bool) -> Option<String> {
 }
 
 /// Bytes in plain words: "12.3 GB", "850 MB" (binary units, as the cache size choices).
-fn size_words(bytes: u64) -> String {
+pub(crate) fn size_words(bytes: u64) -> String {
     const GB: f64 = (1u64 << 30) as f64;
     const MB: f64 = (1u64 << 20) as f64;
     let b = bytes as f64;

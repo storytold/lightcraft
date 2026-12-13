@@ -175,8 +175,14 @@ pub struct Library {
     /// cached in `thumbs/`.
     pub on_disk: bool,
     journal: Journal,
-    /// presets.json, view.json, prefs.json.
-    files: Box<dyn Store>,
+    /// presets.json, view.json, prefs.json, and the sync data (sync.json, sync.log).
+    pub(crate) files: Box<dyn Store>,
+    /// The library's sync data, once it has written or read a changes file (see [`crate::library_sync`]).
+    pub(crate) sync: Option<lightcraft_catalog::sync::SyncState>,
+    /// Why the sync data couldn't be read when the library opened: sync stays off, its files untouched.
+    pub(crate) sync_problem: Option<String>,
+    /// What was appended to `sync.log` since it was last folded into `sync.json`.
+    pub(crate) sync_log_bytes: u64,
     /// What happened when the catalog was loaded.
     pub report: LoadReport,
     /// Last persistence error (shown by the UI; ops stay pending and are retried).
@@ -1057,6 +1063,7 @@ impl Session {
             self.tidy_thumbnail_cache();
         }
         let view_written = self.view_json();
+        let (sync, sync_problem) = crate::library_sync::load(files.as_mut(), &self.sync_device, &dir.display().to_string(), (self.sync_clock)());
         // (a damaged log is only part of "what the library was" when opening upgraded it, and the store keeps what an upgrade replaces: a library in this format that lost its log's tail was not upgraded, and the browser's store keeps no snapshot for the log to go with)
         let kept = kept_note(&report.kept, report.damaged.as_ref().filter(|_| report.upgraded_from.is_some() && report.kept_files));
         self.library = Some(Library {
@@ -1075,11 +1082,19 @@ impl Session {
             forgot_local: None,
             presets_saved,
             view_written,
-            settings_warnings: unlocked_warning(lock.as_ref()).into_iter().chain(kept).chain(settings.warnings).collect(),
+            settings_warnings: unlocked_warning(lock.as_ref())
+                .into_iter()
+                .chain(kept)
+                .chain(settings.warnings)
+                .chain(sync_problem.iter().map(|why| format!("sync data: {why}")))
+                .collect(),
             warnings_reported: 0,
             blocked: settings.blocked,
             folder,
             lock: lock.take(),
+            sync_log_bytes: 0,
+            sync_problem,
+            sync,
         });
         // forget untouched Local records of folders not browsed for a while (journaled at once)
         if self.forget_local_days > 0 {
@@ -1196,6 +1211,8 @@ impl Session {
             self.pending_log.clear();
             lib.last_error = None;
         }
+        // (after the catalog's: sync data never runs ahead of the changes it dates)
+        crate::library_sync::persist(lib);
         poll_compaction(lib);
         // Never snapshot mid-interaction: the catalog then holds an uncommitted preview value.
         // The snapshot is written by a worker thread (natively); appends go on meanwhile.
