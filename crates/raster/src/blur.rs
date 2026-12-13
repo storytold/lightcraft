@@ -65,23 +65,55 @@ fn box_row<T: Pixel>(row: &mut [T], tmp: &mut Vec<T>, r: usize) {
     }
 }
 
-/// Rows per parallel band in the vertical pass (each band re-primes its running sums).
+/// Minimum rows per parallel band in the vertical pass (bands grow with the radius so re-priming
+/// stays a small fraction of each band's work).
 pub const BAND: usize = 32;
 
 /// One vertical box pass `src → dst` (clamped edges): a running sum per column, vectorized across
 /// the row, parallel over horizontal bands. Cache-friendly — no transposes.
 fn box_v<T: Pixel>(src: &Image<T>, dst: &mut Image<T>, r: usize) {
     let (w, h) = (src.width, src.height);
-    let inv = 1.0 / (2 * r + 1) as f32;
+    if w == 0 || h == 0 {
+        return;
+    }
+    if r == 0 {
+        let n = dst.data.len().min(src.data.len());
+        dst.data[..n].copy_from_slice(&src.data[..n]);
+        return;
+    }
+    let win = r.saturating_mul(2).saturating_add(1);
+    let inv = 1.0 / win as f32;
     let last = h - 1;
+    // Grow the band height with the window so re-priming stays a small fraction of each band's
+    // sliding work (at most a quarter of the reads at large radii) while capping at `h` so
+    // `w * band` cannot overflow even for huge radii on short images.
+    let band = BAND.max(win.saturating_mul(2)).min(h);
     let row = |y: usize| &src.data[y * w..(y + 1) * w];
-    par_rows(&mut dst.data, w * BAND, |band, out| {
-        let y0 = band * BAND;
+    par_rows(&mut dst.data, w * band, |b, out| {
+        let y0 = b * band;
         let mut acc = vec![T::zero(); w];
-        for i in 0..=2 * r {
-            let yy = (y0 + i).saturating_sub(r).min(last);
+        // Prime with [y0 - r, y0 + r] clamped to the image in O(min(2r + 1, h)) row reads,
+        // matching `box_row`: skip zero-count edges so a NaN there cannot poison windows that
+        // do not reach it.
+        let below = r.saturating_sub(y0);
+        if below > 0 {
+            let k = below as f32;
+            for (a, v) in acc.iter_mut().zip(row(0)) {
+                *a = a.madd(*v, k);
+            }
+        }
+        let lo = y0.saturating_sub(r);
+        let hi = y0.saturating_add(r).min(last);
+        for yy in lo..=hi {
             for (a, v) in acc.iter_mut().zip(row(yy)) {
                 *a = a.madd(*v, 1.0);
+            }
+        }
+        let above = y0.saturating_add(r).saturating_sub(last);
+        if above > 0 {
+            let k = above as f32;
+            for (a, v) in acc.iter_mut().zip(row(last)) {
+                *a = a.madd(*v, k);
             }
         }
         for (k, o) in out.chunks_mut(w).enumerate() {
@@ -89,7 +121,7 @@ fn box_v<T: Pixel>(src: &Image<T>, dst: &mut Image<T>, r: usize) {
             for (d, a) in o.iter_mut().zip(&acc) {
                 *d = T::zero().madd(*a, inv);
             }
-            let (add, sub) = (row((y + r + 1).min(last)), row(y.saturating_sub(r)));
+            let (add, sub) = (row(y.saturating_add(r).saturating_add(1).min(last)), row(y.saturating_sub(r)));
             for ((a, p), m) in acc.iter_mut().zip(add).zip(sub) {
                 *a = a.madd(*p, 1.0).madd(*m, -1.0);
             }
@@ -304,6 +336,96 @@ mod tests {
             for (a, b) in row.iter().zip(&want) {
                 assert!((a - b).abs() < 1e-3, "w {w} r {r}: {a} vs {b}");
             }
+        }
+    }
+
+    #[test]
+    fn box_v_matches_reference_across_radii_and_heights() {
+        fn noise(w: usize, h: usize, seed: u64, denom: u64) -> Image<f32> {
+            Image::from_fn(w, h, |x, y| {
+                let mut z = seed.wrapping_add((y * w + x) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z ^= z >> 31;
+                (z % denom) as f32 / denom as f32
+            })
+        }
+        fn ref_box_v_exact(src: &Image<f32>, r: usize) -> Image<f32> {
+            if r == 0 {
+                return src.clone();
+            }
+            let inv = 1.0 / (2 * r + 1) as f32;
+            let last = src.height as isize - 1;
+            let ri = r as isize;
+            Image::from_fn(src.width, src.height, |x, y| {
+                let mut sum = 0.0f32;
+                for j in -ri..=ri {
+                    let yy = (y as isize + j).clamp(0, last) as usize;
+                    sum += src.get(x, yy);
+                }
+                sum * inv
+            })
+        }
+        fn ref_box_v_f64(src: &Image<f32>, r: usize) -> Image<f32> {
+            if r == 0 {
+                return src.clone();
+            }
+            let last = src.height as isize - 1;
+            let ri = r as isize;
+            let div = (2 * r + 1) as f64;
+            Image::from_fn(src.width, src.height, |x, y| {
+                let mut sum = 0.0f64;
+                for j in -ri..=ri {
+                    let yy = (y as isize + j).clamp(0, last) as usize;
+                    sum += f64::from(src.get(x, yy));
+                }
+                (sum / div) as f32
+            })
+        }
+
+        let w = 13;
+        for h in [1usize, 31, 33, 257, 503] {
+            // Dyadic fractions (k / 256) sum without rounding error in f32 up to 2^16 terms,
+            // so `box_v` must match the direct window sum bit-for-bit across every band boundary.
+            let exact_src = noise(w, h, h as u64 + 1, 256);
+            // General non-dyadic floats test running-sum drift over taller bands.
+            let float_src = noise(w, h, h as u64 + 99, 10_000);
+            for r in [0usize, 1, 5, 40, 119] {
+                let mut got = Image::<f32>::new(w, h);
+                box_v(&exact_src, &mut got, r);
+                let want = ref_box_v_exact(&exact_src, r);
+                for (i, (a, b)) in got.data.iter().zip(&want.data).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "exact h={h} r={r} idx={i}: {a} vs {b}");
+                }
+
+                let mut got_f = Image::<f32>::new(w, h);
+                box_v(&float_src, &mut got_f, r);
+                let want_f = ref_box_v_f64(&float_src, r);
+                for (i, (a, b)) in got_f.data.iter().zip(&want_f.data).enumerate() {
+                    assert!((a - b).abs() < 1e-5, "float h={h} r={r} idx={i}: {a} vs {b}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn box_v_non_finite_edge_stays_out_of_windows_that_do_not_reach_it() {
+        let mut bot = Image::<f32>::filled(5, 80, 1.0);
+        for x in 0..5 {
+            bot.set(x, 79, f32::NAN);
+        }
+        let mut dst = Image::<f32>::new(5, 80);
+        box_v(&bot, &mut dst, 5);
+        for y in 0..74 {
+            assert!(dst.row(y).iter().all(|v| v.is_finite()), "bot row {y}: {:?}", dst.row(y));
+        }
+
+        let mut top = Image::<f32>::filled(5, 80, 1.0);
+        for x in 0..5 {
+            top.set(x, 0, f32::NAN);
+        }
+        box_v(&top, &mut dst, 5);
+        for y in BAND..80 {
+            assert!(dst.row(y).iter().all(|v| v.is_finite()), "top row {y}: {:?}", dst.row(y));
         }
     }
 }
