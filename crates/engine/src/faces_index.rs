@@ -178,7 +178,10 @@ impl Index {
                     Ok(n) => read += n,
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => {
-                        self.rewrite = true;
+                        // A transient I/O error is not a torn tail: leave the file on disk untouched on drop.
+                        self.entries.clear();
+                        self.file_matches = false;
+                        self.rewrite = false;
                         return;
                     }
                 }
