@@ -1,13 +1,6 @@
 # What's new in LightCraft
 
-## 2026-12-02
-
-### Lightroom catalogs with undated photos import again
-- A Lightroom Classic catalog with photos of unknown date (stored as `0000-00-00T00:00:00`) no longer stops the whole
-  import with "not a date". Those photos keep the capture time their file gives them, and the import report lists
-  each one under its warnings (issue #5001).
-
-## Unreleased
+## 0.23.0 (2026-12-13)
 
 ### The loupe stays smooth in a big library
 - Opening the loupe and stepping through photos no longer freezes the window for seconds in a library of many photos
@@ -203,11 +196,26 @@
   one under the pointer: the correction moves pixels, and the click wasn't moved back with them. Near the edges of a
   strongly corrected photo that was often the colour next to the one you clicked. It now samples the pixel you click.
 
+### Lens profiles for compact cameras that name no lens
+- Raws from compact cameras that record no lens name, such as the Canon PowerShot G7 X or the Sony RX100 II, now get
+  their lens profile when the lens database has one for that camera (issue #3855). The lens is built in, so the camera
+  tells which lens it is. Photos already in the library pick it up the next time the library is opened with the lens
+  database installed, when the database is downloaded, or when Enable Lens Corrections is ticked: untouched photos get
+  the correction switched on, edited photos keep their settings. A camera with interchangeable lenses whose file
+  records neither a lens name nor a lens specification still gets no profile, since any lens could have been on it.
+
 ### Choose a lens profile by hand
 - When LightCraft finds no lens profile for a raw (the file names no lens, or names it in a way the lens database
   doesn't know), pick it yourself: Optics ▸ Lens Profile lists the lenses that fit your camera's mount, and typing
   narrows the list. The photo's Lens field takes the profile's name, and the choice stays when the file is read
   again (issue #1049).
+
+## 2026-12-02
+
+### Lightroom catalogs with undated photos import again
+- A Lightroom Classic catalog with photos of unknown date (stored as `0000-00-00T00:00:00`) no longer stops the whole
+  import with "not a date". Those photos keep the capture time their file gives them, and the import report lists
+  each one under its warnings (issue #5001).
 
 ## 2026-12-01
 

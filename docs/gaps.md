@@ -63,6 +63,8 @@ Beta-blocking gaps (B) total **~230–430 h**; with the stability and platform w
 
 ## Closed recently (kept for calibration)
 
+- 2026-11-19: Reload refreshes same-file originals and copies together with one probe, keeps all selected metadata targets, and leaves independently relinked copies on their own file. Reload freshness follows the family and file; preview rechecks also cover copies whose parent uses another file or is already current. Edits, legacy shutter repair and one-step Undo are preserved. Existing feature hardened; no ranked gap or readiness estimate changes.
+
 - 2026-11-04: persistent ignore/restore for individual and selected faces (#1873), with catalog-only Undo/Redo and paginated review without a recognition model. People remains partial: separated unnamed clusters and per-person rejection are not included; no ranked gap or headline count closes.
 
 - 2026-10-29: the import review has a remembered 80–320 pt thumbnail-size slider, density-aware previews and bounded visible retention (#2237, part of #2056). Small sources do not reconstruct the same preview job every frame. The pre-import loupe and keyboard culling remain open in #2056; no ranked gap or headline feature count closes.
@@ -103,6 +105,7 @@ Beta-blocking gaps (B) total **~230–430 h**; with the stability and platform w
 | 2026-11-29 | patch | LRC-LIB-PEOPLE: ignored faces move to catalog format 15 after main's format-14 culling ranks; upgrade, replay and compaction retain arranged bursts and prior ignored-face catalogs; no ranked gap/count change |
 | 2026-11-28 | minor | Gap 29 shrinks: JPEG and other display-referred brackets with exposure times have the camera's tone curve recovered from the bracket (Debevec & Malik 1997) and undone before merging, when the bracket constrains a curve (#4853); brackets that don't stay linear, and AI Denoise on merged DNGs and half-float frames remain; hours 10–20 → 7–15 |
 | 2026-11-26 | minor | Gap 31 added: sidebar multi-selection — the batch album, keyword and library-folder commands (#2757) have no sidebar caller yet |
+| 2026-11-19 | patch | Reload and preview rechecks respect virtual copies’ actual source files, retain selected metadata targets and scope overlapping reads to the family and file; edits and legacy shutter repair are preserved. No ranked gap or headline number changes. |
 | 2026-11-19 | patch | LRC-LIB-PEOPLE: clarify that clients reload face lists after a sidecar refresh before submitting or retrying reviewed selections; no ranked gap/count change |
 | 2026-11-16 | patch | Gap 16: the Map module's remaining parts landed (Info panel map, location filter with counts, saved locations, track logs, keys, menus and Settings ▸ Map); LR-MAP-MODULE 🟡; ranks and hours unchanged (Book, Slideshow and publish services remain) |
 | 2026-11-14 | patch | LRC-LIB-PEOPLE: retain the catalog-only ignored region kind across the shared-metadata migration; interchange excludes ignored regions and preserves ordinary region types/geometry; no ranked gap/count change |

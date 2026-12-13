@@ -94,7 +94,20 @@ pub fn resizable_side(ui: &mut egui::Ui, side: SidePanel, add: impl FnOnce(&mut 
     Some(w.round().clamp(limits.min, max))
 }
 
+/// The layer id of the HUD toast: the foreground painter layer, or the same id as a middle-order area while
+/// something is open (see [`toast`]).
+fn toast_id() -> egui::Id {
+    egui::Id::unique("toast")
+}
+
 /// The HUD toast at the bottom centre of the canvas.
+///
+/// With nothing open it is painted on the foreground, above the canvas and Lights Out. A dialog, prompt, blocking
+/// library window or popup is a foreground area, and egui draws a bare foreground painter layer after every
+/// ordered area of the order, so the toast would cover them (the export dialog's folder row). While one is open
+/// the toast is a non-interactive middle-order area kept topmost there: above the dialog's dim backdrop and the
+/// activity stack, below every dialog and popup. (With Lights Out on, a toast over a dialog is veiled by it, as
+/// the backdrop veils it.)
 pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     let now = app.tick_now();
     let Some((text, until, label)) = app.ui.toast.clone() else { return };
@@ -105,7 +118,7 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     let Some(canvas) = app.canvas_rect else { return };
     let t = Tokens::get(ctx);
     let fade = ((until - now) / 0.25).clamp(0.0, 1.0) as f32;
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("toast")));
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, toast_id()));
     // long messages (a save warning, the web build's notices) wrap within the canvas
     let wrap = (canvas.width() - 80.0).clamp(200.0, 720.0);
     let (background, foreground) = label.map(crate::theme::label_toast_colors).unwrap_or((egui::Color32::from_black_alpha(200), t.text));
@@ -115,8 +128,22 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     // a slideshow's playback controls sit at the bottom: the toast goes to the top there, clear of them
     let y = if app.ui.slideshow.is_some() { canvas.top() + 60.0 } else { canvas.bottom() - 60.0 };
     let r = Rect::from_center_size(pos2(canvas.center().x, y), size);
-    painter.rect_filled(r, 6.0, background.gamma_multiply(fade));
-    painter.galley(r.center() - galley.size() / 2.0, galley, foreground);
+    let paint = |painter: &egui::Painter| {
+        painter.rect_filled(r, 6.0, background.gamma_multiply(fade));
+        painter.galley(r.center() - galley.size() / 2.0, galley.clone(), foreground);
+    };
+    use craft::ui::runtime::overlay::{OpenFilter, any_open};
+    if any_open(ctx, OpenFilter::Any) || egui::Popup::is_any_open(ctx) {
+        let area = egui::Area::new(toast_id())
+            .order(egui::Order::Middle)
+            .fixed_pos(r.min)
+            .interactable(false)
+            .fade_in(false)
+            .show(ctx, |ui| paint(ui.painter()));
+        ctx.move_to_top(area.response.layer_id);
+    } else {
+        paint(&painter);
+    }
     // A new toast has a new expiry, but its live node stays the same during the fade.
     // Unlike a focusable widget, the paint's accessible label does not intercept any input.
     ctx.accesskit_node_builder(egui::Id::unique(("lc-toast", until.to_bits())), |node| {
@@ -222,3 +249,6 @@ pub fn empty_state(ui: &mut egui::Ui, rect: Rect, title: &str, body: &str, actio
 
 #[cfg(test)]
 mod empty_library_action_port_tests;
+
+#[cfg(test)]
+mod toast_layer_tests;

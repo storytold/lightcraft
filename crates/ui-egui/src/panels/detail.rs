@@ -38,7 +38,7 @@ pub(crate) use crop::end_crop_gesture_off_loupe;
 #[cfg(test)]
 pub(crate) use crop::readout_rect;
 #[cfg(test)]
-use crop::{dim_outside_box, flipped_corners, outside_crop_mesh, rotate_cursor_turn};
+use crop::{crop_overlay_centre, dim_outside_box, flipped_corners, outside_crop_mesh, rotate_cursor_turn, shortest_arc};
 #[cfg(test)]
 use filmstrip::film_label;
 #[cfg(test)]
@@ -120,7 +120,20 @@ pub enum Gesture {
     },
     CropRotate {
         start_angle: f64,
-        a0: f32,
+        /// Pointer angle about `pivot` at the last frame (egui `Vec2::angle`, radians in (-π, π]).
+        last: f32,
+        /// Radians the pointer has turned about `pivot` since the press, summed frame by frame so a
+        /// sweep past the opposite side of the box carries on instead of folding back.
+        turn: f32,
+        /// On-screen point the pointer's angle is measured about, fixed when the drag began: the
+        /// centre of the crop overlay's corners in the Photoshop style (not
+        /// `map.screen(rect.center())`, which treats the straightened-frame rect as oriented-image
+        /// coords, so an off-centre box would still turn about the photo), the photo's centre in
+        /// the Lightroom style, where the photo is what turns.
+        pivot: Pos2,
+        /// The crop as it stood when the drag began, so every step shrinks from the drawn crop
+        /// rather than from the previous step's shrunken one (issue #1794).
+        start_rect: lightcraft_geom::Rect,
     },
     Pan {
         start: (f32, f32),
@@ -1760,6 +1773,27 @@ mod tests {
         };
         let r = window_cover(&[(v, w)]).unwrap();
         assert_eq!(r, Rect::from_min_max(pos2(100.0, 150.0), pos2(400.0, 350.0)), "the window's share of the drawn rect");
+    }
+
+    /// Crossing the left (atan2 branch cut) must not jump by a full turn.
+    #[test]
+    fn shortest_arc_crosses_the_left_without_a_full_spin() {
+        use std::f32::consts::PI;
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        // top-left (~-3π/4) down to just past the left axis (~π): a short counter-clockwise step, not +7π/4
+        assert!(near(super::shortest_arc(-PI + 0.05 - -3.0 * PI / 4.0), -PI / 4.0 + 0.05));
+        assert!(near(super::shortest_arc(PI - 0.05 - -3.0 * PI / 4.0), -PI / 4.0 - 0.05));
+        // bottom-left (~+3π/4) up past the left axis: a short clockwise step
+        assert!(near(super::shortest_arc(PI - 0.05 - 3.0 * PI / 4.0), PI / 4.0 - 0.05));
+        assert!(near(super::shortest_arc(-PI + 0.05 - 3.0 * PI / 4.0), PI / 4.0 + 0.05));
+        assert!(near(super::shortest_arc(0.3 - 0.2), 0.1));
+    }
+
+    #[test]
+    fn crop_overlay_centre_is_the_mean_of_the_corners() {
+        use egui::pos2;
+        let c = super::crop_overlay_centre(&[pos2(0.0, 0.0), pos2(4.0, 0.0), pos2(4.0, 2.0), pos2(0.0, 2.0)]);
+        assert!((c.x - 2.0).abs() < 1e-6 && (c.y - 1.0).abs() < 1e-6);
     }
 
     /// The rotation pointer's arc bulges away from the side of the crop box it is on, and follows

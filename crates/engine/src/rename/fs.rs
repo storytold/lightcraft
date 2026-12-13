@@ -57,7 +57,7 @@ pub(crate) trait MoveFs {
     /// override this; disk implementations stream a bounded buffer without retaining the XML.
     fn packet_version(&self, path: &Path) -> std::io::Result<PacketVersion> {
         use std::io::Read;
-        let mut file = std::fs::File::open(path)?;
+        let mut file = crate::read_file::open_for_read(path)?;
         if !file.metadata()?.is_file() {
             return Err(std::io::Error::other(format!("{} is not a regular file", path.display())));
         }
@@ -189,12 +189,14 @@ impl MoveFs for RealFs {
 /// `symlink_metadata` of `a` taken before): the path check alone can be outrun by a swap for a
 /// link, whose target the open would follow.
 fn open_regular(a: &Path, checked: &std::fs::Metadata) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    // FILE_FLAG_OPEN_REPARSE_POINT: a symbolic link is opened itself, and then refused below
+    #[cfg(not(windows))]
+    let file = crate::read_file::open_for_read(a)?;
     #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0020_0000);
-    let file = options.open(a)?;
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: inspect the link itself.
+        std::fs::File::options().read(true).custom_flags(0x0020_0000).open(a)?
+    };
     let opened = file.metadata()?;
     #[cfg(unix)]
     let same = {
@@ -354,41 +356,7 @@ fn move_across_volumes(fs: &RealFs, a: &Path, b: &Path) -> std::io::Result<()> {
     })
 }
 
-/// Whether files `a` and `b` hold the same bytes: lengths first, then 1 MiB chunks at a time, so
-/// a large raw or video is never read into memory whole.
-pub(super) fn same_contents(a: &Path, b: &Path) -> std::io::Result<bool> {
-    const CHUNK: usize = 1 << 20;
-    let (mut fa, mut fb) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
-    if fa.metadata()?.len() != fb.metadata()?.len() {
-        return Ok(false);
-    }
-    let (mut ba, mut bb) = (vec![0u8; CHUNK], vec![0u8; CHUNK]);
-    loop {
-        let n = read_full(&mut fa, &mut ba)?;
-        let m = read_full(&mut fb, &mut bb)?;
-        if n != m || ba.get(..n) != bb.get(..m) {
-            return Ok(false);
-        }
-        if n == 0 {
-            return Ok(true);
-        }
-    }
-}
-
-/// Fill `buf` from `r` as far as the file goes; the number of bytes read (less than the buffer
-/// only at the end of the file).
-fn read_full(r: &mut impl std::io::Read, buf: &mut [u8]) -> std::io::Result<usize> {
-    let mut filled = 0;
-    while let Some(rest) = buf.get_mut(filled..).filter(|r| !r.is_empty()) {
-        match r.read(rest) {
-            Ok(0) => break,
-            Ok(k) => filled = filled.saturating_add(k),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(filled)
-}
+pub(super) use crate::import_move::same_bytes as same_contents;
 
 /// `from` → `to` differs only in letter case and `to` is that very file (a case-insensitive
 /// volume): the rename must go through a temporary name.
@@ -420,7 +388,53 @@ pub(super) fn move_one(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<(
 
 #[cfg(all(test, unix))]
 mod open_regular_tests {
-    use super::open_regular;
+    use super::{MoveFs, RealFs, open_regular, same_contents};
+
+    #[test]
+    fn packet_refuses_fifo_without_a_writer() -> std::io::Result<()> {
+        check_fifo("packet", |path, _| RealFs.packet_version(path).is_err())
+    }
+
+    #[test]
+    fn copy_refuses_fifo_swapped_in_after_check() -> std::io::Result<()> {
+        check_fifo("copy", |path, regular| open_regular(path, &regular.metadata().unwrap()).is_err())
+    }
+
+    #[test]
+    fn verification_never_equates_a_fifo_with_an_empty_file() -> std::io::Result<()> {
+        check_fifo("compare", |path, regular| same_contents(regular, path).is_err())
+    }
+
+    #[test]
+    fn import_refuses_fifo_and_cleans_up_the_partial_copy() -> std::io::Result<()> {
+        check_fifo("import", |path, regular| {
+            let dst = regular.with_extension("copy");
+            crate::import_move::copy_verified(path, &dst, None).is_err() && !dst.exists()
+        })
+    }
+
+    fn check_fifo(tag: &str, refused: fn(&std::path::Path, &std::path::Path) -> bool) -> std::io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("lc-{tag}-fifo-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let fifo = dir.join("pipe");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status()?.success());
+        let path = dir.join("link");
+        std::os::unix::fs::symlink(&fifo, &path)?;
+        let regular = dir.join("empty");
+        std::fs::write(&regular, [])?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(refused(&path, &regular));
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+        if result.is_err() {
+            let _ = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo);
+        }
+        std::fs::remove_dir_all(dir)?;
+        assert!(matches!(result, Ok(true)), "FIFO should be refused without waiting: {result:?}");
+        Ok(())
+    }
 
     #[test]
     fn a_link_swapped_in_after_the_check_is_not_followed() {
