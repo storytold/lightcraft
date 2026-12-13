@@ -2144,33 +2144,20 @@ fn delete_effects_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
 
 /// The body of the MovePhotos dialog.
 fn move_photos_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
-    let Dialog::MovePhotos { name, files, local, add, dont_ask, .. } = dlg else { return };
+    let Dialog::MovePhotos { name, files, local, dont_ask, .. } = dlg else { return };
     let n = *files;
     ui.label(crate::i18n::tr_format!("Move {n} file{} to “{}”?", if n == 1 { "" } else { "s" }, name, n = n));
     ui.label(egui::RichText::new(crate::i18n::tr("Their files and XMP sidecars move on disk. Edit → Undo moves them back.")).color(t.text_dim));
     ui.add_space(4.0);
+    if *local > 0 {
+        let n = *local;
+        let joins = crate::i18n::tr_format!("{n} Local photo{} will be added to My Photos.", if n == 1 { "" } else { "s" }, n = n);
+        ui.label(egui::RichText::new(joins).color(t.text_dim));
+        ui.add_space(4.0);
+    }
     use craft::ui::choice::Checkbox;
     use craft::ui::contract::{Bind, Props as _, Show as _};
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
-    if *local > 0 {
-        let n = *local;
-        let why = crate::i18n::tr_format!(
-            "Folders shows library photos only, so {n} Local photo{} won't appear there.",
-            if n == 1 { "" } else { "s" },
-            n = n
-        );
-        ui.label(egui::RichText::new(why).color(t.text_dim));
-        let mut candidate = *add;
-        let shown =
-            Checkbox::new(Bind::bound(&mut candidate)).id_salt("moveAddToLibrary").label(crate::i18n::tr("Add to My Photos").to_owned()).show(ui);
-        if real && ui.is_enabled() {
-            *add = candidate;
-        }
-        if real {
-            crate::widgets::register_response("check:moveAddToLibrary", shown.response.rect, &shown.response);
-        }
-        ui.add_space(4.0);
-    }
     // A measuring or disabled run edits a copy only; the draft takes the real run's answer.
     let mut candidate = *dont_ask;
     let hint = crate::i18n::tr("Settings → Confirm before moving photos to another folder on disk turns it back on");

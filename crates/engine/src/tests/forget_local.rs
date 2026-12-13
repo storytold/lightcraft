@@ -373,3 +373,39 @@ fn a_move_can_add_local_photos_to_the_library_in_one_step() {
     assert!(local_paths(&s).is_empty());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Unless told otherwise, Local photos join the library when the folder they go to is listed in Folders after
+/// the move: it holds library photos, in itself or a folder inside it, or library photos move there with them.
+#[test]
+fn local_photos_join_the_library_in_a_folder_that_folders_lists() {
+    let root = temp_dir("move-listed");
+    let (from, trips) = (root.join("from"), root.join("trips"));
+    for (i, n) in ["a.png", "b.png", "c.png", "d.png"].iter().enumerate() {
+        png(&from.join(n), i as u8);
+    }
+    png(&trips.join("porto").join("p.png"), 9);
+    let (loose, mixed) = (root.join("loose"), root.join("mixed"));
+    std::fs::create_dir_all(&loose).unwrap();
+    std::fs::create_dir_all(&mixed).unwrap();
+    let clock = Arc::new(Mutex::new("2026-10-01T10:00:00".to_string()));
+    let mut s = open(&root.join("lib"), &clock);
+    for dir in [&trips.join("porto"), &from] {
+        s.execute("library.browse", &json!({"path": dir.to_string_lossy()})).unwrap();
+    }
+    let id = |s: &Session, n: &str| s.catalog.photos().find(|p| p.file_name == n).unwrap().id.0;
+    let (a, b, c, d, porto) = (id(&s, "a.png"), id(&s, "b.png"), id(&s, "c.png"), id(&s, "d.png"), id(&s, "p.png"));
+    s.execute("photo.addToLibrary", &json!({"ids": [porto, c]})).unwrap();
+    let mut go = |ids: &[u64], to: &Path, add: Option<bool>| {
+        let mut p = json!({"ids": ids, "folder": to.to_string_lossy()});
+        if let Some(add) = add {
+            p["addToLibrary"] = json!(add);
+        }
+        let r = s.execute("photo.moveToFolder", &p).unwrap();
+        (r["added"].as_u64().unwrap(), r["local"].as_u64().unwrap())
+    };
+    assert_eq!(go(&[a], &loose, None), (0, 1), "a folder Folders doesn't list");
+    assert_eq!(go(&[a], &trips, Some(false)), (0, 1), "told to stay Local");
+    assert_eq!(go(&[b], &trips, None), (1, 0), "listed for the folder inside it");
+    assert_eq!(go(&[c, d], &mixed, None), (1, 0), "listed once the library photo is there");
+    let _ = std::fs::remove_dir_all(&root);
+}

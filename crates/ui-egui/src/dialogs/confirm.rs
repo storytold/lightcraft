@@ -256,13 +256,13 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             }
             app.run("library.emptyRecentlyDeleted", json!({}))
         }
-        Dialog::MovePhotos { ids, folder, name, add, dont_ask, library, .. } => {
+        Dialog::MovePhotos { ids, folder, name, dont_ask, library, .. } => {
             // another library opened meanwhile (from the menu bar, an agent): these numbers are
             // other photos there
             if *library != app.session.library_generation() {
                 return Err(crate::i18n::tr("Another library was opened since the photos were dropped: nothing was moved").to_string());
             }
-            let moved = crate::panels::left::move_photos(app, Some(ids), folder, *add)?;
+            let moved = crate::panels::left::move_photos(app, Some(ids), folder)?;
             // only a move that began turns the question off: one refused, or that found the photos there already,
             // leaves it as it was
             if *dont_ask && moved.files > 0 {

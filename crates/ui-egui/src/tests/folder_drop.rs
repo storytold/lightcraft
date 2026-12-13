@@ -243,31 +243,30 @@ fn drop_local_beach_on(tag: &str, section: &str, row: impl Fn(&Headless, &Path) 
     assert!(hint(&h).is_some_and(|t| t.starts_with("Move 1 file to")), "{:?}", hint(&h));
     release(&mut h, target.center());
     assert!(home.join("beach.png").is_file() && !trip.join("beach.png").exists(), "moved: {}", toast(&h));
-    assert!(h.app.session.catalog.photo(lightcraft_catalog::PhotoId(beach)).unwrap().local, "not added to the library");
-    assert!(toast(&h).contains("won't appear under Folders"), "says why Folders doesn't show it: {}", toast(&h));
+    assert!(h.app.session.catalog.photo(lightcraft_catalog::PhotoId(beach)).unwrap().in_library(), "Folders lists the folder");
+    assert!(toast(&h).contains("Added 1 photo to My Photos"), "{}", toast(&h));
     let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
-fn a_local_photo_dropped_on_a_folders_row_moves_and_stays_local() {
+fn a_local_photo_dropped_on_a_folders_row_joins_the_library() {
     drop_local_beach_on("local-folders", "folders", folder_row);
 }
 
 #[test]
-fn a_local_photo_dropped_on_a_local_row_moves_and_stays_local() {
+fn a_local_photo_dropped_on_the_same_folder_in_local_joins_the_library() {
     drop_local_beach_on("local-local", "local", |h, dir| widget(h, &format!("source:local:{}", dir.to_string_lossy())));
 }
 
-/// The question offers to add a Local photo to the library with the move; one Undo takes both back.
+/// With the question on, a Local photo joins the library with the move too; one Undo takes both back.
 #[test]
-fn a_local_photo_can_join_the_library_with_the_move() {
+fn a_local_photo_joins_the_library_after_the_question() {
     let (root, trip, home) = folders("local-add");
     let (mut h, beach) = browsing_beach(&trip, &home, "folders", true);
     let is_local = |h: &Headless| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(beach)).unwrap().local;
     let target = folder_row(&h, &home).expect("the folder's row");
     drop_beach(&mut h, beach, target);
     h.step();
-    click(&mut h, "check:moveAddToLibrary");
     click(&mut h, "button:dialogOk");
     assert!(home.join("beach.png").is_file() && !is_local(&h), "moved and added: {}", toast(&h));
     assert!(toast(&h).contains("Added 1 photo to My Photos"), "{}", toast(&h));

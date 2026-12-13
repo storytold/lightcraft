@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 
 use lightcraft_catalog::query::in_folder;
-use lightcraft_catalog::{Op, PhotoId, Source};
+use lightcraft_catalog::{Filter, Op, PhotoId, Sort, Source};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, str_param};
@@ -296,7 +296,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move to Folder",
             [],
             None,
-            "{folder, ids?, addToLibrary?: bool (false)} — move the photos' files (default: the selection) with their XMP sidecars into `folder` on disk and relink them; virtual copies follow their master; across volumes the file is copied, verified and only then removed; never overwrites (a name taken in `folder` refuses the whole move); missing/offline photos are refused; Local photos move too and stay Local, unless `addToLibrary` adds them to the library in the same step; one undo step (undo moves them back) → {moved, folder, added: Local photos added, local: photos that stay Local}",
+            "{folder, ids?, addToLibrary?: bool} — move the photos' files (default: the selection) with their XMP sidecars into `folder` on disk and relink them; virtual copies follow their master; across volumes the file is copied, verified and only then removed; never overwrites (a name taken in `folder` refuses the whole move); missing/offline photos are refused; Local photos move too, and join the library in the same step when `folder` is listed in library.folders or library photos move along (`addToLibrary` true or false decides it instead), else stay Local; one undo step (undo moves them back) → {moved, folder, added: Local photos added, local: photos that stay Local}",
             always,
             move_to_folder
         ),
@@ -473,8 +473,9 @@ impl Clashes {
 
 /// `photo.moveToFolder`: move the photos' files (with their sidecars) into `folder` and relink
 /// them, as one undo step. Virtual copies follow their master's file. Local photos move like any
-/// other and stay Local, unless `addToLibrary` asks for them to join the library in the same step. Never overwrites: a name
-/// already taken in `folder` refuses the whole move.
+/// other; they join the library in the same step when Folders lists `folder` once the move is done
+/// (it shows library photos only, so they would seem to vanish there), unless `addToLibrary` says
+/// otherwise. Never overwrites: a name already taken in `folder` refuses the whole move.
 fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.moveToFolder";
     let folder = folder_param(p, "folder").ok_or_else(|| bad(C, "missing folder"))?;
@@ -487,7 +488,12 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "no photos to move: select some or give ids"));
     }
     let local: Vec<PhotoId> = ids.iter().copied().filter(|id| s.catalog.photo(*id).is_some_and(|ph| ph.local)).collect();
-    let (added, stay) = if bool_or(p, "addToLibrary", false) { (local.len(), 0) } else { (0, local.len()) };
+    let add = !local.is_empty()
+        && p.get("addToLibrary").and_then(Value::as_bool).unwrap_or_else(|| {
+            let listed = Filter { library_folder: Some(folder.to_string()), ..Default::default() };
+            ids.iter().any(|id| s.catalog.photo(*id).is_some_and(|ph| ph.in_library())) || !s.catalog.query(&listed, &Sort::default()).is_empty()
+        });
+    let (added, stay) = if add { (local.len(), 0) } else { (0, local.len()) };
     let join: Vec<Op> = local.into_iter().take(added).map(|id| Op::SetLocal { id, local: false }).collect();
     let mut plans: Vec<crate::rename::RenamePlan> = Vec::new();
     let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();

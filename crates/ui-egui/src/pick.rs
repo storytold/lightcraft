@@ -167,7 +167,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                     // as when the dialog answers at once: the photos that left the view leave the selection
                     crate::panels::left::keep_selection_visible(app);
                 }
-                if let Some(text) = answered_message(app, &p.command, &r) {
+                if let Some(text) = answered_message(&p.command, &r) {
                     app.toast(ctx, text);
                 }
             }
@@ -178,11 +178,11 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
 
 /// What `command`, run with a dialog's answer, says when it worked (`None`: its result shows
 /// for itself). The same words whether the dialog answered at once or later.
-pub fn answered_message(app: &mut LightcraftApp, command: &str, result: &Value) -> Option<String> {
+pub fn answered_message(command: &str, result: &Value) -> Option<String> {
     match command {
         "folder.move" => Some(crate::i18n::tr_format!("Moved; {} photo(s) relinked", result["relinked"])),
         "photo.moveToFolder" => {
-            let moved = crate::panels::left::Moved::of(app, result);
+            let moved = crate::panels::left::Moved::of(result);
             Some(crate::panels::left::moved_text(moved, &folder_name(result["folder"].as_str().unwrap_or_default())))
         }
         _ => None,

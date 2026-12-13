@@ -11,10 +11,10 @@
 
 ### Local photos can be moved between folders
 - Photos you only browse in Local can now be moved to another folder without adding them to My Photos first: drag them
-  onto a folder in the sidebar, or use Move to Folder…. They stay Local, with their ratings and edits, and Undo moves
-  them back. Folders under **Local** now take dropped photos too, as those under Folders did.
-- Folders lists library photos only, so when Local photos are dropped on a folder it lists, the question offers **Add to
-  My Photos** with the move (one Undo takes both back). Photos that stay Local are named in the message afterwards.
+  onto a folder in the sidebar, or use Move to Folder…. Their ratings and edits go along, and Undo moves them back.
+  Folders under **Local** now take dropped photos too, as those under Folders did.
+- Local photos moved into a folder listed under Folders are added to My Photos, so they show there. One Undo takes both
+  back. In any other folder they stay Local.
 - Moving a Local photo or its folder no longer counts as a change to the photo, so records of photos you only looked at
   are still forgotten once their folder hasn't been browsed for a while (Settings ▸ Performance ▸ Local folders).
 
