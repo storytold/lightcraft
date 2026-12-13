@@ -50,6 +50,7 @@ pub fn to_craft_color_data(c: &ColorData) -> craft_raw::ColorData {
         baseline_sharpness: c.baseline_sharpness,
         profile: Default::default(),
         kelvin_presets: None,
+        balanced_with: None,
     }
 }
 
