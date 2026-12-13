@@ -289,27 +289,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                     ops.extend(local.untouched.into_iter().map(|id| Op::RemovePhoto { id }));
                 }
-                // Copies that read this file follow its conversion. Independently relinked copies keep their own source.
-                let mut relinked = Vec::new();
-                for c in s.catalog.photos().filter(|c| c.copy_of == Some(id) && shares_reload_source(c, &ph)).chain(std::iter::once(&ph)) {
-                    relinked.push(c.id);
-                    ops.push(Op::Relink {
-                        id: c.id,
-                        file_name: file_name.clone(),
-                        source: Source::File { path: out.clone() },
-                        format: Some(info.format.clone()),
-                        kind: Some(info.kind),
-                    });
-                    ops.extend(content_facts_op(c.id, c, &info.format, &info));
-                    ops.extend(reload_wb_op(c, &info, &info.meta.camera, false));
-                    let lens = converted_lens(c, &info);
-                    if lens.as_ref() != c.embedded_lens.as_deref() {
-                        ops.push(Op::SetEmbeddedLens { id: c.id, lens: lens.map(Box::new) });
-                    }
-                }
-                // the DNG is another file than the one a lens lookup remembered finding nothing in (the decode the
-                // lookup reads may differ): the photos pointed at it are looked up again
-                ops.extend(clear_lens_stamps(&s.catalog, relinked));
+                relink_converted_source(&s.catalog, &ph, &out, &file_name, &info, &mut ops);
                 converted.push(json!({"id": id.0, "path": out, "original": path, "reused": reused}));
                 batch.push(out_ref);
             }
@@ -322,6 +302,41 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
             .map_err(|e| bad(C, e.to_string()))?;
     }
     Ok(json!({"converted": converted, "skipped": skipped}))
+}
+
+fn relink_converted_source(
+    catalog: &lightcraft_catalog::Catalog,
+    photo: &lightcraft_catalog::Photo,
+    path: &str,
+    file_name: &str,
+    info: &crate::media::ProbeInfo,
+    ops: &mut Vec<Op>,
+) {
+    // Independently relinked copies keep their own source.
+    let mut relinked = Vec::new();
+    for copy in catalog
+        .photos()
+        .filter(|copy| copy.copy_of == Some(photo.id) && shares_reload_source(copy, photo))
+        .map(|copy| copy.as_ref())
+        .chain(std::iter::once(photo))
+    {
+        relinked.push(copy.id);
+        ops.push(Op::Relink {
+            id: copy.id,
+            file_name: file_name.into(),
+            source: Source::File { path: path.into() },
+            format: Some(info.format.clone()),
+            kind: Some(info.kind),
+        });
+        ops.extend(content_facts_op(copy.id, copy, &info.format, info));
+        ops.extend(reload_wb_op(copy, info, &info.meta.camera, false));
+        let lens = converted_lens(copy, info);
+        if lens.as_ref() != copy.embedded_lens.as_deref() {
+            ops.push(Op::SetEmbeddedLens { id: copy.id, lens: lens.map(Box::new) });
+        }
+    }
+    // A lens lookup may obtain different facts from the converted file.
+    ops.extend(clear_lens_stamps(catalog, relinked));
 }
 
 pub fn specs() -> Vec<CommandSpec> {
