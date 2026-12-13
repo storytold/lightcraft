@@ -58,6 +58,15 @@ only what was added, and with the mask's Invert it gave the whole photo. Such ma
 first component, on every process. It landed in place as a bug fix: intersecting with nothing is not
 a look anyone chose.
 
+**Overlapping colour overlays** of masks add up, on the CPU and the GPU (issue #4522). Where
+several masks with a Color reached a pixel, only the last one's was applied, at that mask's alpha:
+an earlier mask's colour was cut off along the outline of a later one, however soft both were (a
+Lightroom preset with two toned graduated filters and a toned radial filter showed a hard line where
+the radial began). Each mask now shifts the colour by its own hue, strength and alpha. A photo with
+one coloured mask, or with coloured masks that don't overlap, renders as before, on every process.
+It landed in place as a bug fix: a colour that ends at another mask's outline is not a look anyone
+chose.
+
 **Lettering under Highlights and Shadows** (V8) no longer grows blocks of the wrong tone. V2's base
 is the edge-aware filter of a separable median alone. Dark lettering on a bright panel (a bus
 number, a sign) has strokes and gaps about as wide as the median's radius, so each row and column
@@ -136,6 +145,7 @@ extra field and retain their existing cached renders. No cache-version bump is n
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-13 | minor | Overlapping colour overlays of masks add up instead of the last mask's replacing the others (#4522), in place |
 | 2026-12-11 | minor | V19 filters signed RAW shadow samples before clamping (#2598). V1 to V18 keep the earlier clamp. |
 | 2026-12-03 | minor | V18: Whites and the tone curves measured against Lightroom ([curve-stage.md](curve-stage.md)); V1 to V17 keep theirs |
 | 2026-12-03 | minor | V17: fitted Apple ProRAW tone chain (#613, #4196); V1 to V16 and non-ProRAW photos remain unchanged |

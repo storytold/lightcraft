@@ -720,8 +720,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // --- local (mask) contributions
     var lt: array<f32, MASK_SUMS>;
     var tint_on = false;
-    var tint_dir = vec2<f32>(0.0, 0.0);
-    var tint_amt = 0.0;
+    // the masks' colour overlays, added up: hue direction times strength and alpha (#4522)
+    var tint_sum = vec2<f32>(0.0, 0.0);
     let nm = pu(F_NMASK);
     for (var m = 0u; m < nm; m++) {
         let a = masks[m * n + i];
@@ -734,8 +734,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         if (aux[t + MASK_SUMS] > 0.0) {
             tint_on = true;
-            tint_dir = vec2<f32>(aux[t + MASK_SUMS + 1u], aux[t + MASK_SUMS + 2u]);
-            tint_amt = a * aux[t + MASK_SUMS + 3u];
+            tint_sum += vec2<f32>(aux[t + MASK_SUMS + 1u], aux[t + MASK_SUMS + 2u]) * (a * aux[t + MASK_SUMS + 3u]);
         }
     }
     let l_exp = lt[0];
@@ -899,7 +898,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     d = color_ops(d, lt[11], lt[12]);
     if (tint_on) {
         let lab = oklab(d);
-        d = oklab_inv(vec3<f32>(lab.x, lab.y + tint_dir.x * 0.08 * tint_amt, lab.z + tint_dir.y * 0.08 * tint_amt));
+        d = oklab_inv(vec3<f32>(lab.x, lab.y + tint_sum.x * 0.08, lab.z + tint_sum.y * 0.08));
     }
 
     // --- vignette (display linear, post-crop)

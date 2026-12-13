@@ -708,9 +708,9 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
                 continue;
             }
             d = fp.ops.apply(d, l_sat, l_hue);
-            if let Some((dir, amt)) = local.tint {
+            if let Some(tint) = local.tint {
                 let lab = lightcraft_color::perceptual::oklab_from_2020(d);
-                d = lightcraft_color::perceptual::oklab_to_2020([lab[0], lab[1] + dir[0] * 0.08 * amt, lab[2] + dir[1] * 0.08 * amt]);
+                d = lightcraft_color::perceptual::oklab_to_2020([lab[0], lab[1] + tint[0] * 0.08, lab[2] + tint[1] * 0.08]);
             }
 
             // --- vignette (display linear, post-crop)
@@ -838,7 +838,9 @@ fn apply_light(
 
 struct PixelLocalTerms {
     values: [f32; MASK_SUMS],
-    tint: Option<([f32; 3], f32)>,
+    /// The masks' colour overlays as one OkLab (a, b) shift: each mask's hue direction times its
+    /// strength and alpha, added up, so overlapping overlays mix (#4522).
+    tint: Option<[f32; 2]>,
 }
 
 fn pixel_local_terms(p: &Prepared, terms: &[[f32; MASK_TERMS]], index: usize) -> PixelLocalTerms {
@@ -853,7 +855,10 @@ fn pixel_local_terms(p: &Prepared, terms: &[[f32; MASK_TERMS]], index: usize) ->
             *sum += alpha * term;
         }
         if terms[MASK_SUMS] > 0.0 {
-            tint = Some(([terms[MASK_SUMS + 1], terms[MASK_SUMS + 2], 0.0], alpha * terms[MASK_SUMS + 3]));
+            let amount = alpha * terms[MASK_SUMS + 3];
+            let sum = tint.get_or_insert([0.0; 2]);
+            sum[0] += terms[MASK_SUMS + 1] * amount;
+            sum[1] += terms[MASK_SUMS + 2] * amount;
         }
     }
     PixelLocalTerms { values, tint }

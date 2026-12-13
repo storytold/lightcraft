@@ -171,6 +171,35 @@ fn mask_brightens_only_inside() {
     assert!(r.get(50, 50)[0] > r.get(5, 5)[0] + 40);
 }
 
+// Given a colour overlay on the whole photo and a second mask with another colour in its middle,
+// the first mask's colour stays where the second one only begins: overlapping colour overlays add
+// up instead of the last mask replacing the others, which cut the first colour off along the
+// second mask's outline (issue #4522)
+#[test]
+fn overlapping_colour_overlays_add_up() {
+    use lightcraft_develop::{LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape};
+    use lightcraft_geom::Point;
+    let src = Rgb32f::filled(100, 100, [0.1, 0.1, 0.1]);
+    let radial = |rx: f64, feather: f64, color_hue: f64| Mask {
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Radial { center: Point::new(0.5, 0.5), rx, ry: rx, angle: 0.0, feather, invert: false },
+        }],
+        adjust: LocalAdjustments { color_hue, color_sat: 90.0, ..Default::default() },
+        ..Default::default()
+    };
+    // blue everywhere, then red fading out from the centre to a radius of 0.2
+    let s = DevelopSettings { masks: vec![radial(5.0, 0.0, 210.0), radial(0.2, 100.0, 9.0)], ..Default::default() };
+    let r = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(100, 100)).image;
+    let blue = |x, y| r.get(x, y)[2] as i32 - r.get(x, y)[0] as i32;
+    let (outside, rim, centre) = (blue(5, 50), blue(68, 50), blue(50, 50));
+    assert!(outside > 10, "the first overlay tints the photo blue: {outside}");
+    assert!(rim * 2 > outside, "just inside the second mask's rim the blue remains: {rim} of {outside}");
+    assert!(centre < rim, "the second overlay pulls its centre towards red: {centre} against {rim}");
+}
+
 #[test]
 #[ignore]
 fn perf_report() {
