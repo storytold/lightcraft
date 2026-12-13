@@ -131,11 +131,7 @@ impl Fixture {
             let registry = crate::widgets::take_registries(root.ctx());
             for (name, _) in registry.0.iter().filter(|(name, _)| owned(name)) {
                 assert_eq!(registry.0.iter().filter(|(other, _)| other == name).count(), 1, "one rect per ACTUAL pass: {name}");
-                assert_eq!(
-                    registry.1.iter().filter(|(other, _)| other == name).count(),
-                    usize::from(!name.starts_with("sliderThumb:")),
-                    "one actual owner per pass: {name}"
-                );
+                assert_eq!(registry.1.iter().filter(|(other, _)| other == name).count(), 1, "one actual owner per pass: {name}");
             }
             final_registry = if root.ctx().will_discard() { (vec![], vec![]) } else { registry };
         });

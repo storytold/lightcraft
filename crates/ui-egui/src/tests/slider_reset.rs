@@ -143,10 +143,11 @@ fn dragging_the_thumb_by_its_widget_id_moves_the_value() {
     assert!(value(&h, "light.exposure") > before, "{} -> {}", before, value(&h, "light.exposure"));
 }
 
-/// `ui.text` with a number is refused, not answered `ok` with nothing typed (#5589).
+/// `ui.text` or a clipboard paste with a number is refused, not answered `ok` with nothing typed, and the paste does not fall back to the system clipboard (#5589).
 #[test]
 fn text_that_is_not_a_string_is_refused_rather_than_typed_as_nothing() {
     let mut h = edit_panel();
+    h.view.clipboard = "2".into();
     set(&mut h, "light.exposure", 1.25);
     ask(&mut h, "ui.clickWidget", json!({"id": "sliderValue:light.exposure"}));
     assert_eq!(h.request("ui.text", json!({"text": 0.5}), T)["ok"], false);
