@@ -252,11 +252,10 @@ fn row(p: &LutProfile, existing: bool, unmapped: &[String]) -> Value {
 /// Write `text` as the library's copy of profile `id` in `dir` (the file it had, when it had one
 /// there): the copy's path.
 fn write_copy(dir: &Path, id: &str, old: &str, text: &str) -> crate::Result<String> {
-    let f = if !old.is_empty() && Path::new(old).starts_with(dir) {
-        std::path::PathBuf::from(old)
-    } else {
-        dir.join(format!("{}.xmp", id.trim_start_matches("lut:")))
-    };
+    // (the saved path comes from the library's prefs: only a file directly in `dir` is the library's copy, never a
+    // path that merely starts with it, `Profiles/../elsewhere`, issue #2565)
+    let own = Path::new(old).file_name().map(|n| dir.join(n)).filter(|here| !old.is_empty() && here.as_path() == Path::new(old));
+    let f = if let Some(here) = own { here } else { dir.join(format!("{}.xmp", id.trim_start_matches("lut:"))) };
     lightcraft_catalog::safe_file::write_atomic(&f, text.as_bytes())
         .map_err(|e| crate::cmd::bad("profile.import", format!("{}: {e}", f.display())))?;
     Ok(f.to_string_lossy().to_string())
@@ -337,4 +336,26 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
         crate::profile_refs::refresh(s);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    /// Issue #2565: a profile's saved copy path comes from the library's prefs, which anyone can edit. A path that
+    /// only starts with the Profiles folder lexically (`Profiles/../elsewhere.xmp`) is not the library's copy: a
+    /// reimport writes the new copy inside the folder, never through that path.
+    #[test]
+    fn a_reimport_never_writes_outside_the_profiles_folder() {
+        let root = std::env::temp_dir().join(format!("lc-look-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("Profiles");
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = dir.join("..").join("escaped.xmp");
+        let f = super::write_copy(&dir, "lut:x", &outside.to_string_lossy(), "text").unwrap();
+        assert!(!root.join("escaped.xmp").exists(), "written outside the Profiles folder");
+        assert_eq!(std::path::Path::new(&f), dir.join("x.xmp"));
+        // the library's own copy (directly in the folder) is rewritten where it is
+        let own = dir.join("kept-name.xmp");
+        assert_eq!(super::write_copy(&dir, "lut:x", &own.to_string_lossy(), "text").unwrap(), own.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -8,7 +8,7 @@
 //! otherwise the save fails.
 //!
 //! An existing sidecar is never replaced wholesale (issue #92): LightCraft's properties
-//! ([`OWNED`], [`OWNED_IF_STATED`]) are merged into it ([`lightcraft_meta::merge_xmp`]) and
+//! ([`OWNED`], [`OWNED_IF_STATED`], [`DEVELOP_OWNED`]) are merged into it ([`lightcraft_meta::merge_xmp`]) and
 //! everything else — another editor's `crs:` develop settings, `xmpMM` history, unknown
 //! namespaces — is kept byte for byte. A sidecar that can't be read as XMP is first copied to
 //! `<name>.xmp.bak-<time>` (never overwritten), then replaced. Writes are atomic (temp file,
@@ -193,6 +193,9 @@ pub struct SidecarData {
     /// Actionable diagnostics for foreign develop settings that were not fully carried over.
     /// These are surfaced in the photo import report and never persisted in the catalog.
     pub warnings: Vec<crate::import::ImportWarning>,
+    /// The profile the packet names (`crs:Look`, as [`crate::profile_refs::look_ref`] reads it), for
+    /// [`SidecarData::resolve_look`].
+    pub look: Option<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -244,6 +247,7 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
         // (only what the regions need: a packet that says nothing else still says nothing)
         orientation: m.orientation.filter(|_| stored_regions || hint.flatten().is_some()),
         captured: m.capture_time.map(|d| d.to_iso()),
+        look: crate::profile_refs::look_ref(&d.properties),
         ..Default::default()
     };
     if let Some(r) = m.rating {
@@ -404,6 +408,30 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
 }
 
 impl SidecarData {
+    /// Find the imported profile our develop settings (`lc:settings`) name in this library (`luts`): their profile id
+    /// is the id the profile had in the library that wrote the sidecar, which in this one may be another profile's or
+    /// no profile's. The packet's `crs:Look` (written beside them, [`with_look`]) names the profile by UUID, name and
+    /// group, and is resolved like a preset's reference ([`crate::profile_refs::resolve`]); the profile it finds here
+    /// replaces the id when it is another. A reference that finds no imported profile here, or settings that name one
+    /// of our built-in profiles, leave the settings as they are.
+    pub fn resolve_look(mut self, luts: &[crate::cmd::lut_profiles::LutProfile]) -> Self {
+        let (Some(look), Some(DevelopPatch::Full(s))) = (&self.look, &mut self.develop) else { return self };
+        if !s.profile.id.starts_with("lut:") {
+            return self;
+        }
+        if let crate::profile_refs::Resolved::Imported(id) = crate::profile_refs::resolve(look, luts)
+            && id != s.profile.id
+        {
+            // (a profile without an Amount applies fully, as a preset naming it does)
+            let fixed = luts.iter().find(|p| p.id == id).and_then(|p| p.look.as_ref()).is_some_and(|l| !l.supports_amount);
+            s.profile.id = id;
+            if fixed {
+                s.profile.amount = 100.0;
+            }
+        }
+        self
+    }
+
     /// Read the label through the catalog's label names: other editors write the label's name
     /// (a custom set's "To Do" as well as "Red"); unknown names clear the label.
     pub fn resolve_label(mut self, cat: &lightcraft_catalog::Catalog) -> Self {
@@ -489,6 +517,8 @@ impl SidecarData {
         }
         if other.develop.is_some() {
             self.develop = other.develop;
+            // (the profile reference goes with the settings it stands beside)
+            self.look = other.look;
             self.warnings = other.warnings;
         } else {
             self.warnings.extend(other.warnings);
@@ -910,10 +940,29 @@ pub const OWNED: &[&str] = &[
 /// Properties replaced only when LightCraft has a value (capture time; GPS, which LightCraft
 /// doesn't read from sidecars): otherwise the sidecar's own value stays. Anything else LightCraft
 /// writes (`xmp:CreatorTool`) goes only into new sidecars.
-///
-/// `crs:Look` is one of them: LightCraft writes it for a photo whose profile is one read from an XMP file
-/// ([`with_look`]); for any other profile the sidecar keeps the reference another app wrote there.
-pub const OWNED_IF_STATED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCreated", "exif:GPSLatitude", "exif:GPSLongitude", "crs:Look"];
+pub const OWNED_IF_STATED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCreated", "exif:GPSLatitude", "exif:GPSLongitude"];
+
+/// The other app's properties that stand beside LightCraft's develop settings, added to [`OWNED`] whenever the
+/// packet written carries those settings (`lc:settings`, itself owned and replaced on every save): the profile
+/// reference (`crs:Look`, [`with_look`]) is then LightCraft's, written when the photo's profile has one and removed
+/// when it hasn't, so a reference to a profile the photo no longer uses never stays behind (the other app would keep
+/// showing it, and LightCraft's own read would take it back, [`SidecarData::resolve_look`]). A packet without
+/// develop settings of ours leaves another app's reference as it is.
+pub const DEVELOP_OWNED: &[&str] = &["crs:Look"];
+
+/// The properties a save of `fresh` replaces in an existing sidecar: [`OWNED`], plus [`GPS_OWNED`] /
+/// [`CAPTURED_OWNED`] for a photo whose position / capture time is LightCraft's, plus [`DEVELOP_OWNED`] when `fresh`
+/// carries LightCraft's develop settings.
+pub fn owned_properties(fresh: &str, gps_owned: bool, captured_owned: bool) -> Vec<&'static str> {
+    let develop_owned = lightcraft_meta::parse_xmp(fresh).is_ok_and(|d| d.lc_settings.is_some());
+    OWNED
+        .iter()
+        .chain(if gps_owned { GPS_OWNED } else { &[] })
+        .chain(if captured_owned { CAPTURED_OWNED } else { &[] })
+        .chain(if develop_owned { DEVELOP_OWNED } else { &[] })
+        .copied()
+        .collect()
+}
 
 /// GPS properties added to [`OWNED`] for a photo whose position was set or cleared in LightCraft
 /// ([`Session::gps_edited`]): its position is LightCraft's, so one cleared (or a geotag undone) is
@@ -984,8 +1033,7 @@ fn sidecar_contents(
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok((fresh, false, None));
     }
-    let owned: Vec<&str> =
-        OWNED.iter().chain(if gps_owned { GPS_OWNED } else { &[] }).chain(if captured_owned { CAPTURED_OWNED } else { &[] }).copied().collect();
+    let owned = owned_properties(&fresh, gps_owned, captured_owned);
     let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: OWNED_IF_STATED };
     let why = match std::str::from_utf8(&bytes) {
         Ok(old) => match lightcraft_meta::merge_xmp(old, &fresh, rules) {
@@ -1535,7 +1583,7 @@ impl Session {
     /// thread) to photo `id`: the sidecar wins. No file is read.
     pub fn sidecar_op(&self, id: PhotoId, sc: SidecarData) -> Result<Op> {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
-        let sc = sc.resolve_label(&self.catalog);
+        let sc = sc.resolve_label(&self.catalog).resolve_look(&self.lut_profiles);
         let mut q = (**p).clone();
         let develop_changed = merge_into(&mut q, &sc, &(self.clock)());
         let mut ops = vec![

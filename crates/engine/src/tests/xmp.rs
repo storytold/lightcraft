@@ -2676,7 +2676,7 @@ fn dngs_of_raws_without_colour_matrices_carry_the_colour_they_open_with() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn write_jpeg(path: &Path, capture: Option<&str>) {
+pub(crate) fn write_jpeg(path: &Path, capture: Option<&str>) {
     let (w, h) = (32usize, 24usize);
     let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 7) as u8, (i / w * 9) as u8, 90, 255]).collect();
     let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
