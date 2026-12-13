@@ -319,8 +319,23 @@ pub struct Negative {
     pub gray: Option<[f64; 3]>,
     /// The whole-scan measurement; `None` converts from the film base alone (the picked one, else
     /// the preset's typical mask colour).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "complete_measurement")]
     pub measured: Option<NegativeMeasurement>,
+}
+
+/// A measurement that states all of `base`, `black` and `white` (the balance defaults to none);
+/// one that leaves a level out is no measurement, as a missing level would read as an extreme
+/// point nobody measured.
+fn complete_measurement<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<NegativeMeasurement>, D::Error> {
+    #[derive(Deserialize)]
+    struct Stated {
+        base: Option<[f64; 3]>,
+        black: Option<[f64; 3]>,
+        white: Option<[f64; 3]>,
+        balance: Option<[f64; 3]>,
+    }
+    let stated = Option::<Stated>::deserialize(d)?;
+    Ok(stated.and_then(|m| Some(NegativeMeasurement { base: m.base?, black: m.black?, white: m.white?, balance: m.balance.unwrap_or([1.0; 3]) })))
 }
 
 impl Default for Negative {

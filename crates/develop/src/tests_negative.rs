@@ -125,9 +125,12 @@ fn a_copy_states_the_conversion_even_when_it_is_off_or_has_no_picks() {
 #[test]
 fn a_partial_measurement_replaces_the_photos_whole() {
     let s = on();
-    let m = s.merged(&json!({"negative": {"measured": {"base": [0.6, 0.5, 0.4]}}})).unwrap().negative.measured.unwrap();
-    assert_eq!(m.base, [0.6, 0.5, 0.4]);
-    // the fields it leaves out take their defaults, not the photo's black and white
-    assert_eq!((m.black, m.white, m.balance), ([0.0; 3], [0.0; 3], [1.0; 3]));
-    assert_eq!(s.merged(&json!({"negative": {"measured": null}})).unwrap().negative.measured, None);
+    let merged = |m: serde_json::Value| s.merged(&json!({"negative": {"measured": m}})).unwrap().negative.measured;
+    // a measurement that leaves a level out is none, not the photo's old levels or zeros
+    assert_eq!(merged(json!({"base": [0.6, 0.5, 0.4]})), None);
+    assert_eq!(merged(json!({})), None);
+    // a missing balance is none, and the rest replaces the photo's measurement whole
+    let m = merged(json!({"base": [0.6, 0.5, 0.4], "black": [0.5, 0.4, 0.3], "white": [0.0, 0.1, 0.2]})).unwrap();
+    assert_eq!((m.base, m.black, m.white, m.balance), ([0.6, 0.5, 0.4], [0.5, 0.4, 0.3], [0.0, 0.1, 0.2], [1.0; 3]));
+    assert_eq!(merged(json!(null)), None);
 }
