@@ -271,8 +271,9 @@ fn interpolate_object(base: Option<&Map<String, Value>>, patch: &Map<String, Val
                     bv.cloned()
                 }
             }
-            // A model's id, version and digest are one discrete choice.
-            Value::Object(_) if k == "denoise_model" => interpolate_leaf(bv, pv, t),
+            // A model's id, version and digest are one discrete choice, and so is a negative's
+            // measurement (a half-blended one would be a measurement nobody made).
+            Value::Object(_) if k == "denoise_model" || k == "measured" => interpolate_leaf(bv, pv, t),
             Value::Object(p) => Some(Value::Object(interpolate_object(bv.and_then(Value::as_object), p, t))),
             _ => interpolate_leaf(bv, pv, t),
         };
@@ -975,6 +976,24 @@ mod tests {
         let out = p.apply_on(&current, &DevelopSettings::default(), 0.25);
         assert!((out.negative.exposure - 0.75).abs() < 1e-9, "{}", out.negative.exposure);
         assert!(p.apply_on(&current, &DevelopSettings::default(), 0.0).negative.is_default());
+    }
+
+    /// A negative's measurement is one choice: below half amount a photo without one keeps none
+    /// (not an empty object), from half amount up it takes the preset's.
+    #[test]
+    fn apply_on_takes_a_negative_measurement_whole() {
+        let current = DevelopSettings::default();
+        let m = crate::NegativeMeasurement { base: [0.6, 0.5, 0.4], black: [0.5; 3], white: [0.1; 3], balance: [1.0; 3] };
+        let p = Preset {
+            id: "p".into(),
+            name: "P".into(),
+            group: "G".into(),
+            settings: json!({"negative": {"enabled": true, "measured": m}}),
+            favorite: false,
+            builtin: false,
+        };
+        assert_eq!(p.apply_on(&current, &DevelopSettings::default(), 0.25).negative.measured, None);
+        assert_eq!(p.apply_on(&current, &DevelopSettings::default(), 0.75).negative.measured, Some(m));
     }
 
     /// Pixel repairs are the photo's own: a preset's are patched in, and one without them never
