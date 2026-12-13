@@ -432,6 +432,15 @@ impl FinishParams {
     }
 }
 
+impl FinishParams {
+    /// Whether `lut` is a colour table that clips to its space ([`crate::color_table::Gamut::Clip`]):
+    /// in HDR its result stays as it is (within the table's space), where a `.cube` LUT or an
+    /// extending table carries the part of the colour above SDR white over.
+    pub fn lut_clips(&self) -> bool {
+        self.table.as_ref().is_some_and(|(t, _)| t.gamut == crate::color_table::Gamut::Clip)
+    }
+}
+
 /// The colour table of `s`'s profile and the Amount it applies at (`None` at an Amount of 0).
 fn table_at(s: &DevelopSettings) -> Option<(std::sync::Arc<crate::color_table::ColorTable>, f64)> {
     let t = crate::color_table::get(&s.profile.id)?;
@@ -633,6 +642,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
 ) -> Vec<T> {
     let (w, h) = (p.img.width, p.img.height);
     let p_lut = fp.lut.clone();
+    let lut_clips = fp.lut_clips();
     let FinishParams { light, curves, vig, to_out, out_luma, .. } = fp;
     let terms: Vec<[f32; MASK_TERMS]> = p.masks.iter().map(|m| mask_terms(&m.adjust)).collect();
     let [vx, vy, vw, vh] = fp.view;
@@ -805,10 +815,12 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
             e = add_grain(fp, &crystal_row, x, y, e, hdr);
             let e = match &p_lut {
                 Some((l, k)) if hdr => {
-                    // the LUT sees SDR values; the part above SDR white is carried over
+                    // the LUT sees SDR values; the part above SDR white is carried over, except
+                    // through a colour table that clips to its space (its result is all there is)
                     let c = e.map(|v| v.clamp(0.0, 1.0));
                     let m = l.apply(c);
-                    [e[0] + (m[0] - c[0]) * k, e[1] + (m[1] - c[1]) * k, e[2] + (m[2] - c[2]) * k]
+                    let base = if lut_clips { c } else { e };
+                    [base[0] + (m[0] - c[0]) * k, base[1] + (m[1] - c[1]) * k, base[2] + (m[2] - c[2]) * k]
                 }
                 Some((l, k)) => {
                     let m = l.apply(e.map(|v| v.clamp(0.0, 1.0)));

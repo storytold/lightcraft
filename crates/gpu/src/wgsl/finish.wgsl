@@ -1004,8 +1004,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let lc = clamp(e, vec3<f32>(0.0), vec3<f32>(1.0));
         let m = lut_apply(lc);
         if (hdr) {
-            // the LUT sees SDR values; the part above SDR white is carried over
-            e = e + (m - lc) * pf(F_LUT_AMT);
+            // the LUT sees SDR values; the part above SDR white is carried over, except through a
+            // colour table that clips to its space (its result is all there is)
+            let base = select(e, lc, pu(F_LUT_CLIP) != 0u);
+            e = base + (m - lc) * pf(F_LUT_AMT);
         } else {
             e = e + (m - e) * pf(F_LUT_AMT);
         }

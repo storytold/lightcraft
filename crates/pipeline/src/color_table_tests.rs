@@ -172,3 +172,34 @@ fn amount_fraction_is_within_the_slider_and_the_tables_range() {
     t.amount = [0.0, 9.0];
     assert_eq!(t.amount_fraction(500.0), 2.0, "never past the slider's 200 %");
 }
+
+/// The middle pixel of a bright flat photo rendered in HDR (float output, values above SDR white
+/// kept) with `id` as its profile at 100 %.
+fn render_hdr(id: &str) -> [f64; 3] {
+    let mut s = DevelopSettings::default();
+    s.profile.id = id.into();
+    s.hdr.enabled = true;
+    s.hdr.max_ev = 3.0;
+    s.light.exposure = 2.0;
+    let mut req = RenderRequest::fit(16, 8);
+    req.depth = OutputDepth::F32Hdr;
+    let src = Arc::new(Rgb32f::from_fn(16, 8, |_, _| [0.9, 0.85, 0.8]));
+    let r = crate::render(&src, &SourceInfo::default(), &s, &req);
+    let Some(DeepSamples::F32(v)) = r.deep.map(|d| d.samples) else { panic!("no float render") };
+    let i = (4 * 16 + 8) * 3;
+    [v[i], v[i + 1], v[i + 2]].map(f64::from)
+}
+
+/// In HDR the part of a colour above SDR white is carried past a `.cube` LUT, and past a table
+/// that extends its space; a table that clips to its space gives its own result there too, so the
+/// colour stays within it.
+#[test]
+fn in_hdr_a_clipping_table_clips_and_an_extending_one_carries_the_overshoot() {
+    let plain = render_hdr("lut:test-table-hdr-none");
+    assert!(plain.iter().all(|v| *v > 1.05), "a colour above SDR white: {plain:?}");
+    let grey = |_: [f64; 3]| [0.5; 3];
+    let clip = with_table("lut:test-table-hdr-clip", &table(9, grey, (0, 1, 0, 0.0, 2.0)), || render_hdr("lut:test-table-hdr-clip"));
+    assert!(close(clip, dec([0.5; 3]), 0.02), "a clipping table: its result, nothing carried over: {clip:?}");
+    let extend = with_table("lut:test-table-hdr-extend", &table(9, grey, (0, 1, 1, 0.0, 2.0)), || render_hdr("lut:test-table-hdr-extend"));
+    assert!(extend.iter().all(|v| *v > dec([0.5; 3])[0] + 0.2), "an extending table carries the overshoot: {extend:?}");
+}

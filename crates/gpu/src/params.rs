@@ -99,6 +99,7 @@ const FIELDS: &[(&str, usize)] = &[
     ("LUT_OFF", 1),
     ("LUT_N", 1),
     ("LUT_AMT", 1),
+    ("LUT_CLIP", 1),
     ("LUT_MIN", 3),
     ("LUT_MAX", 3),
     // soft proofing (matrix proofs; `ProofParams`): working → proof RGB, its luma, proof → output, warnings
@@ -446,6 +447,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
         p.u("LUT_OFF", lut_off as u32);
         p.u("LUT_N", l.size as u32);
         p.f("LUT_AMT", *amount);
+        p.b("LUT_CLIP", fp.lut_clips());
         p.fs("LUT_MIN", &l.domain_min);
         p.fs("LUT_MAX", &l.domain_max);
     }

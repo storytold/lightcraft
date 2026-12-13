@@ -1540,7 +1540,14 @@ fn hdr_float_render_matches() {
         check_hdr(&format!("{p:?} HDR typical"), &src, &raw, &s, &req, true);
     }
     lightcraft_pipeline::lut::register("lut:gpu-test-hdr", look_lut(17, 1.0));
-    let cases: [(&str, Edit); 7] = [
+    // profiles' colour tables: one that clips to its space (nothing above SDR white carried over),
+    // one that extends it
+    let swap = |c: [f64; 3]| [c[1], c[0], c[2]];
+    for (id, gamut) in [("lut:gpu-test-hdr-clip", 0), ("lut:gpu-test-hdr-extend", 1)] {
+        let text = lightcraft_pipeline::color_table::decode::encode::table(9, swap, (0, 1, gamut, 0.0, 2.0));
+        lightcraft_pipeline::color_table::register(id, lightcraft_pipeline::color_table::decode(&text).unwrap());
+    }
+    let cases: [(&str, Edit); 9] = [
         ("HDR vignette out", |s| s.vignette.amount = -40.0),
         ("HDR vignette lighten", |s| s.vignette.amount = 40.0),
         ("HDR saturated", saturated),
@@ -1557,6 +1564,14 @@ fn hdr_float_render_matches() {
         ("HDR LUT", |s| {
             s.profile.id = "lut:gpu-test-hdr".into();
             s.profile.amount = 80.0;
+        }),
+        ("HDR colour table that clips", |s| {
+            s.profile.id = "lut:gpu-test-hdr-clip".into();
+            s.profile.amount = 100.0;
+        }),
+        ("HDR colour table that extends", |s| {
+            s.profile.id = "lut:gpu-test-hdr-extend".into();
+            s.profile.amount = 100.0;
         }),
         ("HDR peak 1 stop", |s| s.hdr.max_ev = 1.0),
     ];

@@ -402,7 +402,8 @@ profile does, at the end of the per-pixel stage: for each render it is resampled
 renderer share it. The Amount blends between the colour and the table's result *in the table's encoding*, held to the
 file's range (and the slider's 0–200 %); a profile without `SupportsAmount` applies it fully. *Clip* clamps the
 table's input and result to 0–1 of its space; *extend* looks up the clamped colour and carries the part outside 0–1
-over unchanged. The import row says `colorTable: "supported"`; a table that can't be used (damaged, or with a value
+over unchanged (also when rendering in HDR: a *clip* table's result stays within its space there too, while an
+*extend* table carries the part above SDR white over). The import row says `colorTable: "supported"`; a table that can't be used (damaged, or with a value
 not listed above) leaves the profile with its settings, the row says `colorTable: "notSupported"` with the note
 "its colour table can't be used: <reason>" (`"missing"` when the file names a table it doesn't hold), and
 `profiles.list` / `profiles.menu` give the same `colorTable`. The table isn't saved in the preferences: it is read
