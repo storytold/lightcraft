@@ -93,6 +93,8 @@ pub struct HeadlessView {
     pub clipboard: String,
     /// Events the host owes the next frame (a paste request's paste, as a desktop host sends it).
     pub(crate) owed: Vec<egui::Event>,
+    #[cfg(test)]
+    pub(crate) cursor_image: Option<egui::CustomCursorImage>,
     /// The last frame's AccessKit tree, once a test has turned AccessKit on (`ctx.enable_accesskit()`).
     #[cfg(test)]
     pub(crate) accesskit: Option<egui::accesskit::TreeUpdate>,
@@ -124,6 +126,8 @@ impl HeadlessView {
             owed: vec![],
             #[cfg(test)]
             accesskit: None,
+            #[cfg(test)]
+            cursor_image: None,
         }
     }
 
@@ -173,6 +177,7 @@ impl HeadlessView {
         #[cfg(test)]
         {
             self.accesskit = out.platform_output.accesskit_update.take();
+            self.cursor_image = out.platform_output.cursor_image.take();
         }
         for c in &out.platform_output.commands {
             if let egui::OutputCommand::CopyText(text) = c {
@@ -304,6 +309,14 @@ pub(crate) const COVERAGE_SLOWDOWN: u32 = 5;
 #[cfg(test)]
 pub(crate) fn coverage_timeout(timeout: Duration, coverage: bool) -> Duration {
     if coverage { timeout.saturating_mul(COVERAGE_SLOWDOWN) } else { timeout }
+}
+
+/// `timeout` for a wait a test runs itself (a loop on `Instant::elapsed` around work the app does:
+/// renders, an import, a model), with the [`COVERAGE_SLOWDOWN`] allowance [`Headless::settle`] and
+/// [`Headless::step_until`] get. Not for a bound a test asserts on purpose ("answered at once").
+#[cfg(test)]
+pub(crate) fn test_wait(timeout: Duration) -> Duration {
+    coverage_timeout(timeout, coverage_run())
 }
 
 /// A coverage run: `cargo llvm-cov` sets `LLVM_PROFILE_FILE` for the tests it runs.

@@ -151,14 +151,15 @@ fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
 // u64: the byte counts do not fit a 32-bit usize for large frames
 const MAX_ALPHA_BYTES: u64 = 2 << 30;
 
-fn cap_for(w: usize, h: usize) -> usize {
+pub(crate) fn cap_for(w: usize, h: usize) -> usize {
     let plane = (w as u64).saturating_mul(h as u64).saturating_mul(4).max(1);
     usize::try_from(MAX_ALPHA_BYTES / plane).unwrap_or(usize::MAX).max(1)
 }
 
-/// How many masks of a `w` × `h` render of `frame` are evaluated (the first ones, in order). The cap is defined on the
-/// frame's full output size, so a preview or window applies the same masks as the export; the alpha-plane byte bound is
-/// then enforced separately on the window actually rendered (never tighter than the full frame's, as a window is no larger).
+/// How many visible, nonempty masks to evaluate, in order, for this output.
+/// A zoom window shares its full output's limit, even when enlarged for blur reads.
+/// A separately fitted preview and export can have different output sizes and thus
+/// different limits (#5527). The rendered region must also fit the plane budget.
 pub fn max_masks(frame: &Frame, w: usize, h: usize) -> usize {
     let full = frame.view.map_or(cap_for(w, h), |v| cap_for(v.full_w as usize, v.full_h as usize));
     full.min(cap_for(w, h))
@@ -166,7 +167,12 @@ pub fn max_masks(frame: &Frame, w: usize, h: usize) -> usize {
 
 /// The visible masks with components that fit within [`max_masks`] for a `w` × `h` render of `frame`, in order.
 pub fn evaluated<'a>(masks: &'a [Mask], frame: &Frame, w: usize, h: usize) -> impl Iterator<Item = &'a Mask> + use<'a> {
-    masks.iter().filter(|m| m.visible && !m.components.is_empty()).take(max_masks(frame, w, h))
+    evaluated_up_to(masks, max_masks(frame, w, h))
+}
+
+/// Select the same prefix during window planning, before the window's frame exists.
+pub(crate) fn evaluated_up_to(masks: &[Mask], limit: usize) -> impl Iterator<Item = &Mask> {
+    masks.iter().filter(|m| m.visible && !m.components.is_empty()).take(limit)
 }
 
 /// The visible masks with components, evaluated in order (`mattes`: the source's, see [`Mattes`]).

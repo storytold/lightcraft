@@ -132,12 +132,14 @@ pub enum Process {
     /// blue curves per channel, before the colour stage (`lightcraft_pipeline::curve_stage`,
     /// `docs/curve-stage.md`).
     V18,
+    /// V18 with signed shadow samples retained through RAW joint colour noise reduction.
+    V19,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10).
-    pub const ALL: [Process; 15] = [
+    pub const ALL: [Process; 16] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -153,8 +155,9 @@ impl Process {
         Process::V16,
         Process::V17,
         Process::V18,
+        Process::V19,
     ];
-    pub const LATEST: Process = Process::V18;
+    pub const LATEST: Process = Process::V19;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -173,6 +176,7 @@ impl Process {
             Process::V16 => ProcessVersion(16),
             Process::V17 => ProcessVersion(17),
             Process::V18 => ProcessVersion(18),
+            Process::V19 => ProcessVersion(19),
         }
     }
 }
@@ -885,11 +889,19 @@ pub enum LensSource {
     File,
     /// A profile from a lensfun-format lens database, matched by the lens named in the file.
     Database,
+    /// A lens database profile the user chose for the photo (issue #1049): kept when the file is read again or the
+    /// database is looked up again, and preferred to the file's own correction.
+    Chosen,
 }
 
 impl LensSource {
     pub fn is_file(&self) -> bool {
         *self == LensSource::File
+    }
+
+    /// A profile the catalog holds for the photo (looked up in or chosen from a lens database), not the file's own.
+    pub fn from_database(&self) -> bool {
+        matches!(self, LensSource::Database | LensSource::Chosen)
     }
 }
 
