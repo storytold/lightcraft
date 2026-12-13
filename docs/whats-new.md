@@ -78,6 +78,14 @@
   opened about 1.5 stops too dark. Lightroom's default look for ProRAW applies the map as well. Photos already in
   your library keep their settings: turn the option on in the Profile panel.
 
+### Gradients go where you drag
+- Picking Linear or Radial with the pointer, under Create New Mask or in a mask's Add, Subtract and Intersect menus,
+  no longer drops a gradient at a fixed spot (issue #2311). You drag on the photo, as in Lightroom: a linear gradient
+  runs from the press to the release, a radial one is centred on the press. ⇧ keeps a linear gradient horizontal or
+  vertical and makes a radial one a circle, and ⌥ (Alt) draws a linear one out both ways or a radial one from a
+  corner. Esc puts the tool down, and one Undo removes the drawn gradient. By keyboard, and with L and R, a gradient
+  is still placed at once.
+
 ### Rights metadata per export
 - Exports from the command line, automation and saved presets can set the creator, copyright notice and status, usage
   terms and copyright URL written into the files, for a client delivery or a publication's credit, without changing the
@@ -194,6 +202,20 @@
 - With lens or perspective correction on, the White Balance Selector read the photo's colour at another spot than the
   one under the pointer: the correction moves pixels, and the click wasn't moved back with them. Near the edges of a
   strongly corrected photo that was often the colour next to the one you clicked. It now samples the pixel you click.
+
+### Lens profiles for compact cameras that name no lens
+- Raws from compact cameras that record no lens name, such as the Canon PowerShot G7 X or the Sony RX100 II, now get
+  their lens profile when the lens database has one for that camera (issue #3855). The lens is built in, so the camera
+  tells which lens it is. Photos already in the library pick it up the next time the library is opened with the lens
+  database installed, when the database is downloaded, or when Enable Lens Corrections is ticked: untouched photos get
+  the correction switched on, edited photos keep their settings. A camera with interchangeable lenses whose file
+  records neither a lens name nor a lens specification still gets no profile, since any lens could have been on it.
+
+### Choose a lens profile by hand
+- When LightCraft finds no lens profile for a raw (the file names no lens, or names it in a way the lens database
+  doesn't know), pick it yourself: Optics ▸ Lens Profile lists the lenses that fit your camera's mount, and typing
+  narrows the list. The photo's Lens field takes the profile's name, and the choice stays when the file is read
+  again (issue #1049).
 
 ## 2026-12-01
 

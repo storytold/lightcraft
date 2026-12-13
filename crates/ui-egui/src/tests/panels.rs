@@ -170,6 +170,41 @@ fn a_narrow_window_shrinks_the_panels_without_forgetting_their_width() {
     assert_eq!(widget(&h, "panel:right_panel").width(), 480.0);
 }
 
+/// With the Library, Tools and Presets all open, a narrow window shows Presets as a tab of Tools' column so the
+/// photo keeps its width instead of the panels drawing over each other; the saved layout keeps Presets' own column.
+#[test]
+fn a_narrow_window_with_three_panels_open_tabs_the_inner_one_instead_of_overlapping() {
+    use crate::docking::{Panel, column_rect, columns};
+    use craft::behavior::dock::DockEdge;
+    let mut h = demo([1400.0, 900.0], json!({"view": "detail", "right": "edit", "leftPanel": true}));
+    h.app.run("panel.presets", json!({})).unwrap();
+    h.settle(SETTLE);
+    let end_columns =
+        |h: &Headless| columns(h.app.ui.docking.as_ref().unwrap(), DockEdge::End).into_iter().map(|(_, groups)| groups).collect::<Vec<_>>();
+    let own_columns = vec![vec![vec![Panel::Tools]], vec![vec![Panel::Presets]]];
+    assert_eq!(end_columns(&h), own_columns);
+    let column = |h: &Headless, panel| column_rect(&h.view.ctx, panel);
+    let apart = |a: egui::Rect, b: egui::Rect| a.right() <= b.left() + 0.5 || b.right() <= a.left() + 0.5;
+    assert!(column(&h, Panel::Presets).is_some_and(|presets| column(&h, Panel::Tools).is_some_and(|tools| apart(presets, tools))));
+    for width in [1000.0, 900.0] {
+        h.request("ui.resize", json!({"width": width, "height": 800.0}), T);
+        h.settle(SETTLE);
+        let photo = h.app.canvas_rect.expect("the photo area is drawn");
+        assert!(photo.width() >= MIN_PHOTO_WIDTH - 1.0, "{width}: photo {photo:?}");
+        let drawn: Vec<_> = [Panel::Library, Panel::Tools, Panel::Presets].into_iter().filter_map(|panel| column(&h, panel)).collect();
+        assert!(drawn.len() >= 2, "{width}: {drawn:?}");
+        for (at, rect) in drawn.iter().enumerate() {
+            assert!(apart(*rect, photo), "{width}: column {rect:?} overlaps the photo {photo:?}");
+            assert!(drawn[at + 1..].iter().all(|other| apart(*rect, *other)), "{width}: column {rect:?} overlaps another in {drawn:?}");
+        }
+        assert_eq!(end_columns(&h), own_columns, "{width}: the saved layout is not changed");
+    }
+    h.request("ui.resize", json!({"width": 1400.0, "height": 900.0}), T);
+    h.settle(SETTLE);
+    let (tools, presets) = (column(&h, Panel::Tools), column(&h, Panel::Presets));
+    assert!(tools.zip(presets).is_some_and(|(tools, presets)| apart(tools, presets)), "{tools:?} {presets:?}");
+}
+
 /// The left sidebar's Albums, Local, By Date and Keywords headers fold their sections; the choice
 /// is part of the saved UI state.
 #[test]
@@ -2207,7 +2242,7 @@ fn a_count_overtaken_by_edits_still_shows_a_file_that_is_gone() {
     let t0 = std::time::Instant::now();
     let mut rating = 0u8;
     while !has(&h, "source:missing") {
-        assert!(t0.elapsed() < Duration::from_secs(30), "the Missing Photos row never came while edits kept coming");
+        assert!(t0.elapsed() < crate::headless::test_wait(Duration::from_secs(30)), "the Missing Photos row never came while edits kept coming");
         rating = (rating + 1) % 5;
         h.app.session.catalog.apply(Op::SetRating { id: PhotoId(id.0), rating }).unwrap();
         h.step();

@@ -188,10 +188,25 @@ fn bool_param(command: &str, p: &Value, key: &str) -> Result<Option<bool>, Strin
     }
 }
 
-/// `view.vectorscope {show?, skinTones?, rings?, targets?, zoom?: 1 | 2 | 4, color?, extents?, brightness?: low | normal | high}`:
+/// An optional `space` parameter, the colour space the scopes measure in: absent or null is `None`, one of
+/// `srgb`, `displayP3`, `adobeRgb` or `rec2020` is that space, anything else is refused.
+fn scope_space_param(command: &str, p: &Value) -> Result<Option<lightcraft_engine::pipeline::OutputSpace>, String> {
+    match p.get("space") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_str()
+            .and_then(lightcraft_engine::pipeline::OutputSpace::parse)
+            .filter(|s| crate::state::SCOPE_SPACES.contains(s))
+            .map(Some)
+            .ok_or_else(|| format!("{command}: `space` must be srgb, displayP3, adobeRgb or rec2020")),
+    }
+}
+
+/// `view.vectorscope {show?, skinTones?, rings?, targets?, zoom?: 1 | 2 | 4, color?, extents?, brightness?: low | normal | high, space?: "srgb" | "displayP3" | "adobeRgb" | "rec2020"}`:
 /// turns the vectorscope on or off under the histogram (on, it comes to the front) and sets how it draws. With no
-/// params it toggles; a setting alone leaves it on or off as it is. A bad value changes nothing. The result says
-/// `show` (on) and `front` (in front).
+/// params it toggles; a setting alone leaves it on or off as it is. A bad value changes nothing. `space` is the
+/// colour space the scopes measure in (the waveform and the pixel readout too: one setting shared by all). The
+/// result says `show` (on), `front` (in front) and `space`.
 fn vectorscope_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     const COMMAND: &str = "view.vectorscope";
     let mut set = app.ui.vectorscope;
@@ -220,15 +235,19 @@ fn vectorscope_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
         set.brightness = serde_json::from_value(b.clone()).map_err(|_| format!("{COMMAND}: `brightness` must be low, normal or high"))?;
         changed = true;
     }
+    let space = scope_space_param(COMMAND, p)?;
+    changed |= space.is_some();
     let show = scope_shown_after(app, COMMAND, p, crate::state::Scope::Vectorscope, changed)?;
     app.ui.vectorscope = set;
+    app.ui.scope_space = space.unwrap_or(app.ui.scope_space);
     scope_set(app, crate::state::Scope::Vectorscope, show);
     Ok(scope_result(app, crate::state::Scope::Vectorscope, set))
 }
 
-/// `view.waveform {show?, channels?: "luma" | "rgb" | "red" | "green" | "blue", color?, graticule?, clipping?, gain?: 0.25 | 0.5 | 1 | 2 | 4}`: shows or hides the waveform
+/// `view.waveform {show?, channels?: "luma" | "rgb" | "red" | "green" | "blue", color?, graticule?, clipping?, gain?: 0.25 | 0.5 | 1 | 2 | 4, space?: "srgb" | "displayP3" | "adobeRgb" | "rec2020"}`: shows or hides the waveform
 /// under the histogram and sets how it draws, as `view.vectorscope` does: with no params it toggles, a setting alone
-/// leaves it on or off as it is, and a bad value changes nothing. It and the vectorscope can be on together.
+/// leaves it on or off as it is, and a bad value changes nothing. `space` is the one colour space all the scopes
+/// measure in, as for `view.vectorscope`. It and the vectorscope can be on together.
 fn waveform_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     const COMMAND: &str = "view.waveform";
     let mut set = app.ui.waveform;
@@ -251,8 +270,11 @@ fn waveform_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String>
             .ok_or_else(|| format!("{COMMAND}: `gain` must be 0.25, 0.5, 1, 2 or 4"))?;
         changed = true;
     }
+    let space = scope_space_param(COMMAND, p)?;
+    changed |= space.is_some();
     let show = scope_shown_after(app, COMMAND, p, crate::state::Scope::Waveform, changed)?;
     app.ui.waveform = set;
+    app.ui.scope_space = space.unwrap_or(app.ui.scope_space);
     scope_set(app, crate::state::Scope::Waveform, show);
     Ok(scope_result(app, crate::state::Scope::Waveform, set))
 }
@@ -273,12 +295,14 @@ fn scope_set(app: &mut LightcraftApp, scope: crate::state::Scope, show: bool) {
     }
 }
 
-/// A scope command's result: its settings, whether it is on (`show`), and whether it is in front (`front`).
+/// A scope command's result: its settings, whether it is on (`show`), whether it is in front (`front`) and the
+/// colour space the scopes measure in (`space`).
 fn scope_result(app: &LightcraftApp, scope: crate::state::Scope, set: impl serde::Serialize) -> Value {
     let mut out = serde_json::to_value(set).unwrap_or_default();
     if let Some(o) = out.as_object_mut() {
         o.insert("show".into(), json!(app.ui.scopes.is_on(scope)));
         o.insert("front".into(), json!(app.ui.scopes.front() == Some(scope)));
+        o.insert("space".into(), json!(app.ui.scope_space.id()));
     }
     out
 }
@@ -1398,7 +1422,7 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
 }
 
 /// Part 8 of 12 of the UI commands; `None` means the id is not one of this part's.
-fn ui_commands_8(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Value) -> Option<Result<Value, String>> {
+fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let r: Result<Value, String> = match id {
         s if s.starts_with("section.") => bool_param(s, p, "solo").and_then(|solo| {
             // only the Edit sections listed above: an unknown one would close the real ones
@@ -1418,6 +1442,25 @@ fn ui_commands_8(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
         }),
         s if s.starts_with("tool.") => {
             let tool = &s["tool.".len()..];
+            // a gradient picked for drawing: a bad `draw` or `op` is refused before anything changes (a held stroke
+            // included), and so is an `op` without `draw`, which would place a new mask instead of a component
+            let gradient = matches!(tool, "linear" | "radial");
+            let draw = match bool_param(s, p, "draw") {
+                Ok(draw) => gradient && draw == Some(true),
+                Err(e) if gradient => return Some(Err(e)),
+                Err(_) => false,
+            };
+            let draw_op = match p.get("op") {
+                _ if !gradient => None,
+                None | Some(Value::Null) => None,
+                Some(_) if !draw => return Some(Err(format!("{s}: `op` needs `draw: true` (mask.addComponent places a component at once)"))),
+                Some(Value::String(op)) if matches!(op.as_str(), "add" | "subtract" | "intersect") => Some(op.as_str()),
+                Some(other) => return Some(Err(format!("{s}: unknown op {other} (add|subtract|intersect)"))),
+            };
+            // (and a component with no mask to go into, as `mask.addComponent` refuses it)
+            if draw_op.is_some() && app.session.active_mask.is_none() {
+                return Some(Err(format!("{s}: no mask selected")));
+            }
             // a Brush stroke ends before another tool takes over (its release would go unseen: the next
             // stroke would carry on from it), and before a Brush request that makes a new mask or component
             // (what was painted stays on the mask it was painted on); a live one closes its undo step, so a
@@ -1467,11 +1510,38 @@ fn ui_commands_8(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
                     app.ui.view = ViewMode::Detail;
                     app.ui.tool = "brush".into();
                 }
-                "linear" | "radial" => {
+                // a gradient placed at once, as ever: the result is `mask.add`'s (`activeMask`). No tool is left
+                // on (one picked for drawing is put down), so the next Esc isn't spent putting down nothing
+                "linear" | "radial" if !draw => {
                     app.ui.right = RightPanel::Masking;
                     app.ui.view = ViewMode::Detail;
-                    app.ui.tool = tool.into();
+                    app.ui.tool.clear();
                     return Some(app.session.execute("mask.add", &json!({"kind": tool})).map_err(|e| e.to_string()));
+                }
+                "linear" | "radial" => {
+                    // {draw: true, op?: add | subtract | intersect}: nothing is made yet; the next drag on the
+                    // photo draws a new mask (or, with `op`, a component of the selected one), as in Lightroom
+                    // (#2311)
+                    // a handle drag still held (automation: the pointer is busy) ends where it is, its own undo
+                    // step: the gradient tool takes the photo's drags from now on and never sees its release
+                    if matches!(app.gesture, Some(crate::panels::detail::Gesture::MaskHandle { .. })) {
+                        app.gesture = None;
+                        let _ = app.run("develop.endInteraction", json!({}));
+                    }
+                    app.ui.right = RightPanel::Masking;
+                    app.ui.view = ViewMode::Detail;
+                    app.ui.tool = draw_op.map_or_else(|| format!("draw:{tool}"), |op| format!("draw:{tool}:{op}"));
+                    ctx.data_mut(|d| d.remove::<egui::Pos2>(crate::panels::detail::gradient_press()));
+                    // a press already down (a gradient's key in the middle of a Brush stroke) draws nothing:
+                    // the drag that draws starts with a press after the pick (and a wait left from an earlier pick
+                    // that was put down before its press ended is forgotten)
+                    let wait = crate::panels::detail::gradient_wait_release();
+                    if ctx.input(|i| i.pointer.any_down()) {
+                        ctx.data_mut(|d| d.insert_temp(wait, true));
+                    } else {
+                        ctx.data_mut(|d| d.remove::<bool>(wait));
+                    }
+                    app.toast(ctx, crate::i18n::tr("Drag on the photo to draw the gradient · Esc cancels"));
                 }
                 "wbPicker" => {
                     app.ui.right = RightPanel::Edit;
@@ -2217,6 +2287,45 @@ fn find_missing_done(app: &mut LightcraftApp, ctx: &egui::Context, plan: Result<
     }
 }
 
+/// `library.findMissing {folder}` from the control channel, searched the way the menu searches: the
+/// engine's command would hold the UI thread for minutes on a network share.
+pub(crate) fn find_missing_for_control(app: &mut LightcraftApp, folder: String, reply: std::sync::mpsc::Sender<Value>) -> crate::control::Outcome {
+    use crate::control::{Outcome, failure, success};
+    const LABEL: &str = "Find Missing Photos";
+    if app.tasks.is_running(LABEL) {
+        return Outcome::Done(failure("Find Missing Photos is already searching"));
+    }
+    let candidates = lightcraft_engine::cmd::missing::find_candidates(&app.session);
+    let library = app.session.library_generation();
+    #[cfg(test)]
+    let test_delay = app.ui.find_missing_test_delay;
+    let work = move || {
+        #[cfg(test)]
+        if let Some(d) = test_delay {
+            std::thread::sleep(d);
+        }
+        lightcraft_engine::cmd::missing::plan_find_missing(&candidates, &folder)
+    };
+    let answer = reply.clone();
+    let done = move |app: &mut LightcraftApp, ctx: &egui::Context, plan| {
+        let result = if app.session.library_generation() == library {
+            find_missing_done(app, ctx, plan);
+            app.ui.last_find_missing_result.take().unwrap_or_else(|| Err("Find Missing Photos: no result".into()))
+        } else {
+            Err("Find Missing Photos: another library was opened before the search ended".into())
+        };
+        // (a caller that gave up waiting has no one to send to; the relink is done all the same)
+        let _ = answer.send(match result {
+            Ok(v) => success(v),
+            Err(e) => failure(e),
+        });
+    };
+    match crate::tasks::spawn(app, LABEL, Some("findMissing"), work, done) {
+        Ok(()) => Outcome::Later,
+        Err(e) => Outcome::Done(failure(e)),
+    }
+}
+
 /// The `photo.locate` command.
 fn photo_locate_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     let Some(id) = app.session.active() else { return Err("no photo selected".into()) };
@@ -2258,7 +2367,7 @@ fn file_find_missing_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Re
     if app.tasks.is_running(LABEL) {
         return Err("Find Missing Photos is already searching".into());
     }
-    let mut candidates = lightcraft_engine::cmd::missing::find_candidates(&app.session.catalog);
+    let mut candidates = lightcraft_engine::cmd::missing::find_candidates(&app.session);
     if let Some(within) = within {
         candidates.retain(|candidate| lightcraft_catalog::query::folder_within(&candidate.path, &within));
     }
