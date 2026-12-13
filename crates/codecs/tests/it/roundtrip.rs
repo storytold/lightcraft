@@ -860,6 +860,31 @@ fn pq_png_is_16_bit_rec2020_pq_with_cicp_and_content_light() {
     assert!(!bytes.windows(4).any(|w| w == b"iCCP"), "no ICC profile next to cICP");
 }
 
+/// An HDR PNG (PQ, tagged only by `cICP`, as LightCraft's own HDR export writes it) opens as the
+/// linear Rec. 2020 picture it holds, highlights above SDR white kept: not as untagged sRGB.
+#[test]
+fn pq_png_decodes_back_to_linear_rec2020() {
+    let (w, h) = (64u32, 2u32);
+    let rgb: Vec<f32> = (0..w * h)
+        .flat_map(|i| {
+            let v = 0.01 * 1.11f32.powi((i % w) as i32);
+            [v, v * 0.5, v * 0.25]
+        })
+        .collect();
+    let bytes = encode_png_pq(w, h, &rgb, &EncodeMeta::default(), PngCompression::Fast).unwrap();
+    let d = decode(&bytes, DecodeOptions::default()).unwrap();
+    assert_eq!(d.space.named, Some(NamedSpace::Rec2020), "{:?}", d.space);
+    assert_eq!(d.space.trc, Some([Trc::Linear, Trc::Linear, Trc::Linear]), "{:?}", d.space);
+    for x in [0usize, 20, 40, 63] {
+        let got = d.image.row(0)[x];
+        for c in 0..3 {
+            let want = rgb[x * 3 + c];
+            assert!((got[c] - want).abs() <= want * 0.02 + 0.002, "x {x} c {c}: {} vs {want}", got[c]);
+        }
+    }
+    assert!(d.image.row(0)[63][0] > 1.0, "highlights above SDR white are kept");
+}
+
 #[test]
 fn pq_png_rejects_short_buffers_and_survives_hostile_samples() {
     assert!(encode_png_pq(4, 4, &[1.0; 3], &EncodeMeta::default(), PngCompression::Fast).is_err());

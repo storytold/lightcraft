@@ -131,6 +131,7 @@ impl Surface {
             Mark::Copy => ("copy", "film:copy"),
             Mark::Preview => ("badge:previewOnly", "film:previewOnly"),
             Mark::Failed => ("badge:failed", "film:failed"),
+            Mark::Offline => ("badge:offline", "film:offline"),
         };
         format!("{}:{}", if self == Surface::Grid { grid } else { film }, id.0)
     }
@@ -142,6 +143,7 @@ enum Mark {
     Copy,
     Preview,
     Failed,
+    Offline,
 }
 
 // ------------------------------------------------------------------------ the marks row
@@ -457,8 +459,17 @@ pub(crate) fn overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb) ->
     let stack = th.stack.and_then(|(sid, pos)| stack_badge(app, ui, th, &t, sid, pos));
     let stack_rect = stack.as_ref().map(|(r, _)| *r);
     let mut hard: Vec<Rect> = stack_rect.into_iter().collect();
+    let mut copy = None;
     if let Some(name) = &photo.copy_name {
-        hard.extend(copy_tag(ui, th, &t, name, stack_rect.map(|r| r.width())));
+        copy = copy_tag(ui, th, &t, name, stack_rect.map(|r| r.width()));
+        hard.extend(copy);
+    }
+    // a thumbnail that drew from the cache says nothing of its original: the mark does, as Lightroom's "!"
+    // (a failed one already says it in its failure mark)
+    if th.failure.is_none()
+        && let Some(smart) = offline_original(app, photo)
+    {
+        hard.extend(offline_mark(ui, th, &t, smart, copy, stack_rect));
     }
     if let Some(why) = &photo.preview_only {
         preview_pill(ui, th, &t, why, stack_rect, &hard, bar.as_slice());
@@ -485,6 +496,61 @@ fn failure_mark(app: &LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Tokens, 
     let text = failure_text(offline, error);
     let resp = ui.interact(target, egui::Id::unique((th.surface, "thumb-failed", id.0)), Sense::hover()).on_hover_text(&text);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text.replace('\n', ": ")));
+}
+
+/// Whether the photo's original is offline (a cached answer, checked off the UI thread; unknown counts as
+/// online) and, when it is, whether a smart preview stands in for it.
+pub(crate) fn offline_original(app: &LightcraftApp, photo: &Photo) -> Option<bool> {
+    let lightcraft_catalog::Source::File { path } = &photo.source else { return None };
+    let avail = &app.session.media.availability;
+    if !avail.is_offline(path) {
+        return None;
+    }
+    Some(app.session.media.smart_dir.as_ref().is_some_and(|d| {
+        let shard = lightcraft_engine::smart::sharded_file_path(d, photo);
+        let legacy = d.join(lightcraft_engine::smart::file_name(photo));
+        avail.exists(&shard.to_string_lossy()) == Some(true) || avail.exists(&legacy.to_string_lossy()) == Some(true)
+    }))
+}
+
+/// What the offline mark and the loupe say: the original is offline, and whether edits go to a smart preview.
+pub(crate) fn offline_headline(smart: bool) -> &'static str {
+    crate::i18n::tr(if smart { "Original offline · editing the smart preview" } else { "Original offline · no smart preview" })
+}
+
+/// The offline mark at the photo's top right (left of the virtual-copy tag), clear of the stack badge;
+/// returns where it is, when it fits.
+/// Where the offline mark goes on a tile: left of the copy tag in the top row (the top right corner without
+/// one), else under the copy tag when the top row is full (a narrow tile with a stack badge and "Copy 1").
+/// `None` when neither place is free.
+fn offline_mark_rect(tile: Rect, m: &Metrics, copy: Option<Rect>, stack: Option<Rect>) -> Option<Rect> {
+    let side = m.badge;
+    let top_row = {
+        let right = copy.map_or(tile.right() - m.inset, |c| c.left() - 3.0);
+        Rect::from_min_size(pos2(right - side, tile.top() + m.inset), vec2(side, side))
+    };
+    let under_copy = copy.map(|c| Rect::from_min_size(pos2(tile.right() - m.inset - side, c.bottom() + 3.0), vec2(side, side)));
+    [Some(top_row), under_copy]
+        .into_iter()
+        .flatten()
+        .find(|r| tile.contains_rect(*r) && !stack.is_some_and(|s| s.expand(2.0).intersects(*r)) && !copy.is_some_and(|c| c.intersects(*r)))
+}
+
+fn offline_mark(ui: &mut egui::Ui, th: &Thumb, t: &Tokens, smart: bool, copy: Option<Rect>, stack: Option<Rect>) -> Option<Rect> {
+    let m = th.surface.metrics();
+    let side = m.badge;
+    let br = offline_mark_rect(th.rect, &m, copy, stack)?;
+    let p = clipped(ui, th);
+    p.rect_filled(br, side / 2.0, Color32::from_black_alpha(165));
+    let icon = side * 0.62;
+    paint(&p, Rect::from_center_size(br.center(), vec2(icon, icon)), Icon::Warning, t.caution);
+    let id = th.photo.id;
+    register(ui, th.surface.widget(Mark::Offline, id), br);
+    let tip = format!("{}\n{}", offline_headline(smart), crate::i18n::tr("Right-click ▸ Locate Missing File… to find it again."));
+    ui.interact(br, egui::Id::unique((th.surface, "offline-mark", id.0)), Sense::hover())
+        .on_hover_text(&tip)
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, tip.replace('\n', ": ")));
+    Some(br)
 }
 
 /// Draws the marks row; returns the strip it covers, if it drew anything.
@@ -790,6 +856,26 @@ mod tests {
         assert_eq!(copy_tag_layout(124.0, Some(stack_w), name_w, &m), CopyTag::Full);
         assert_eq!(copy_tag_layout(edge, Some(stack_w), name_w, &m), CopyTag::Full);
         assert_eq!(copy_tag_layout(edge - 0.5, Some(stack_w), name_w, &m), CopyTag::IconOnly);
+    }
+
+    /// The review case: a 124 pt tile with a "2/2" badge and "Copy 1" in the top row has no room left of
+    /// the tag; the offline mark goes under it instead of being dropped.
+    #[test]
+    fn the_offline_mark_goes_under_the_copy_tag_when_the_top_row_is_full() {
+        let m = Surface::Grid.metrics();
+        let tile = Rect::from_min_size(pos2(0.0, 0.0), vec2(124.0, 124.0));
+        let row = |x0: f32, x1: f32| Rect::from_min_max(pos2(x0, m.inset), pos2(x1, m.inset + m.badge));
+        let (stack, copy) = (row(5.0, 53.0), row(59.0, 119.0));
+        let r = offline_mark_rect(tile, &m, Some(copy), Some(stack)).expect("the mark keeps a place");
+        assert!(r.top() > copy.bottom() && tile.contains_rect(r) && !r.intersects(stack.expand(2.0)), "{r:?}");
+        // room in the top row: left of the tag, as before
+        let r = offline_mark_rect(tile, &m, Some(row(90.0, 119.0)), Some(row(5.0, 30.0))).unwrap();
+        assert_eq!((r.top(), r.right()), (m.inset, 87.0));
+        // no copy tag: the top right corner
+        let r = offline_mark_rect(tile, &m, None, Some(stack)).unwrap();
+        assert_eq!(r.right(), tile.right() - m.inset);
+        // a tile too small for anything
+        assert_eq!(offline_mark_rect(Rect::from_min_size(pos2(0.0, 0.0), vec2(8.0, 8.0)), &m, None, None), None);
     }
 
     #[test]

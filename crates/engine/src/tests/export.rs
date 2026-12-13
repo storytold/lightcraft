@@ -41,7 +41,7 @@ fn a_video_in_an_export_batch_is_skipped_with_a_warning() {
         written += 1;
         Ok(())
     };
-    let files = crate::export::run_batch(items, &o, &to, &mut write, &|_| false, true, &mut |_, _| true).unwrap();
+    let files = crate::export::run_batch(items, &o, &to, &mut write, crate::export::Disk::with_exists(&|_| false), true, &mut |_, _| true).unwrap();
     assert_eq!(written, 1, "the still is written, the clip is not");
     let warning = files.iter().find(|f| f.get("warning").is_some()).expect("the clip's warning");
     assert_eq!(warning["file"], "clip.mp4");
@@ -122,7 +122,7 @@ fn original_video_location_removal_refuses_native_gps_but_allows_location_free_c
             &private,
             &Destination { dir: "out".into(), exact: None },
             &mut |_, _| panic!("a private video must not be written"),
-            &|_| false,
+            crate::export::Disk::with_exists(&|_| false),
             false,
             &mut |_, _| true,
         )
@@ -154,7 +154,7 @@ fn a_streamed_original_preflight_runs_before_its_sidecars() {
         &o,
         &to,
         &mut |_, _| panic!("nothing may be downloaded or written"),
-        &|_| false,
+        crate::export::Disk::with_exists(&|_| false),
         true,
         &mut |_, _| true,
         Some(&mut crate::export::copy_original),
@@ -329,7 +329,7 @@ fn original_video_buffers_use_current_size_and_streaming_preserves_the_clip() {
         &private,
         &Destination { dir: String::new(), exact: Some(destination.clone()) },
         &mut crate::export::write_file,
-        &|p| std::path::Path::new(p).exists(),
+        crate::export::Disk::with_exists(&|p| std::path::Path::new(p).exists()),
         true,
         &mut |_, _| true,
         Some(&mut crate::export::copy_original),
@@ -542,7 +542,7 @@ fn presets_conflicts_and_subfolders() {
             written.push(p.to_string());
             Ok(())
         };
-        let files = export_batch(s, ids, o, &to, &mut write, &|p| existing.contains(&p.to_string())).unwrap();
+        let files = export_batch(s, ids, o, &to, &mut write, crate::export::Disk::with_exists(&|p| existing.contains(&p.to_string()))).unwrap();
         (files, written)
     };
     let o = ExportOptions::from_json(&json!({"format": "png", "width": 32, "subfolder": "Sub", "naming": "LC01347"}));
@@ -631,7 +631,7 @@ fn a_subfolder_never_leaves_the_destination_folder() {
             written.push(p.to_string());
             Ok(())
         };
-        export_batch(s, &[id], &o, &to, &mut write, &|_| false).unwrap();
+        export_batch(s, &[id], &o, &to, &mut write, crate::export::Disk::with_exists(&|_| false)).unwrap();
         written
     };
     for (sub, want) in [
@@ -750,7 +750,7 @@ fn export_batch_subfolder_expansion_in_and_outside_album_view() {
         written.push(p.to_string());
         Ok(())
     };
-    export_batch(&mut s, &[id], &opts, &to, &mut write, &|_| false).unwrap();
+    export_batch(&mut s, &[id], &opts, &to, &mut write, crate::export::Disk::with_exists(&|_| false)).unwrap();
     assert_eq!(written.len(), 1);
     assert!(written[0].starts_with("out/Holiday_ Spain/"), "actual: {}", written[0]);
     assert!(!written[0].contains("{date}"), "date not expanded: {}", written[0]);
@@ -763,7 +763,7 @@ fn export_batch_subfolder_expansion_in_and_outside_album_view() {
         written_multi.push(p.to_string());
         Ok(())
     };
-    export_batch(&mut s, &[id, id], &opts, &to, &mut write_multi, &|_| false).unwrap();
+    export_batch(&mut s, &[id, id], &opts, &to, &mut write_multi, crate::export::Disk::with_exists(&|_| false)).unwrap();
     assert_eq!(written_multi.len(), 2);
     // Both items must have identical subfolder paths
     let sub0 = written_multi[0].strip_prefix("out/Holiday_ Spain/").unwrap_or("");
@@ -784,7 +784,7 @@ fn export_batch_subfolder_expansion_in_and_outside_album_view() {
         written_outside.push(p.to_string());
         Ok(())
     };
-    export_batch(&mut s, &[id], &opts, &to, &mut write_outside, &|_| false).unwrap();
+    export_batch(&mut s, &[id], &opts, &to, &mut write_outside, crate::export::Disk::with_exists(&|_| false)).unwrap();
     assert_eq!(written_outside.len(), 1);
     assert!(!written_outside[0].contains("Holiday"), "outside album view should not use album name: {}", written_outside[0]);
     assert!(!written_outside[0].contains("//"), "clean_subfolder prevents double slashes: {}", written_outside[0]);
@@ -808,7 +808,7 @@ fn prepared_exports_run_on_another_thread() {
             Ok(())
         };
         // cancel after the first photo
-        crate::export::run_batch(items, &o, &to, &mut write, &|_| false, false, &mut |done, name| {
+        crate::export::run_batch(items, &o, &to, &mut write, crate::export::Disk::with_exists(&|_| false), false, &mut |done, name| {
             seen2.lock().unwrap().push((done, name.to_string()));
             done < 1
         })
@@ -1013,7 +1013,7 @@ fn disk_batch(
     o: &ExportOptions,
     to: &crate::export::Destination,
 ) -> Result<Vec<serde_json::Value>, String> {
-    crate::export::export_batch(s, &[id], o, to, &mut crate::export::write_file, &|p| std::path::Path::new(p).exists())
+    crate::export::export_batch(s, &[id], o, to, &mut crate::export::write_file, crate::export::Disk::native())
 }
 
 /// Issue #93: exporting into the photo's own folder as `{name}` with "Overwrite" replaced the
@@ -1109,7 +1109,7 @@ fn a_failed_sidecar_write_keeps_the_previous_clip_and_metadata() {
         &mut |path, bytes| {
             if path.ends_with(".xmp") { Err("injected sidecar failure".to_string()) } else { crate::export::write_file(path, bytes) }
         },
-        &|p| std::path::Path::new(p).exists(),
+        crate::export::Disk::with_exists(&|p| std::path::Path::new(p).exists()),
     )
     .unwrap_err();
     assert!(err.contains("injected sidecar failure"), "{err}");
@@ -1505,7 +1505,7 @@ fn remove_location_original_place_refusal_writes_no_files() {
         std::fs::write(path, bytes).map_err(|error| error.to_string())
     };
     let exists = |path: &str| std::path::Path::new(path).exists();
-    let result = run_batch(items, &options, &destination, &mut write, &exists, true, &mut |_, _| true);
+    let result = run_batch(items, &options, &destination, &mut write, crate::export::Disk::with_exists(&exists), true, &mut |_, _| true);
 
     let error = result.unwrap_err();
     assert!(error.contains("place names"), "{error}");
@@ -2293,7 +2293,8 @@ fn same_folder_as_original_exports_next_to_each_photo() {
     let to = Destination { dir: dir.join("unused").to_string_lossy().to_string(), exact: None };
     let o = ExportOptions { destination_mode: DestinationMode::SameAsOriginal, subfolder: "Exports".into(), ..Default::default() };
     let exists = |p: &str| std::path::Path::new(p).exists();
-    let files = crate::export::export_batch(&mut s, &ids, &o, &to, &mut crate::export::write_file, &exists).unwrap();
+    let files =
+        crate::export::export_batch(&mut s, &ids, &o, &to, &mut crate::export::write_file, crate::export::Disk::with_exists(&exists)).unwrap();
     let written: Vec<&str> = files.iter().map(|f| f["path"].as_str().unwrap()).collect();
     // `export` joins the subfolder and name with `/` (`join_path`), on Windows too.
     let mut want = vec![format!("{}/Exports/IMG_1.jpg", a.to_string_lossy()), format!("{}/Exports/IMG_1.jpg", b.to_string_lossy())];
@@ -2303,14 +2304,17 @@ fn same_folder_as_original_exports_next_to_each_photo() {
     assert_eq!(got, want);
     assert!(!dir.join("unused").exists(), "nothing written to the specific folder");
     // again: each folder's own collision gets the next free name
-    let files = crate::export::export_batch(&mut s, &ids, &o, &to, &mut crate::export::write_file, &exists).unwrap();
+    let files =
+        crate::export::export_batch(&mut s, &ids, &o, &to, &mut crate::export::write_file, crate::export::Disk::with_exists(&exists)).unwrap();
     assert!(files.iter().all(|f| f["path"].as_str().unwrap().ends_with("Exports/IMG_1-2.jpg")), "{files:?}");
     // no subfolder: next to the original, which is never written over
     let beside = ExportOptions { subfolder: String::new(), conflict: Conflict::Overwrite, ..o.clone() };
-    let err = crate::export::export_batch(&mut s, &ids, &beside, &to, &mut crate::export::write_file, &exists).unwrap_err();
+    let err = crate::export::export_batch(&mut s, &ids, &beside, &to, &mut crate::export::write_file, crate::export::Disk::with_exists(&exists))
+        .unwrap_err();
     assert!(err.contains("original of IMG_1.jpg"), "{err}");
     let unique = ExportOptions { conflict: Conflict::Unique, ..beside };
-    let files = crate::export::export_batch(&mut s, &ids, &unique, &to, &mut crate::export::write_file, &exists).unwrap();
+    let files =
+        crate::export::export_batch(&mut s, &ids, &unique, &to, &mut crate::export::write_file, crate::export::Disk::with_exists(&exists)).unwrap();
     assert!(files.iter().all(|f| f["path"].as_str().unwrap().ends_with("IMG_1-2.jpg")), "{files:?}");
     for (d, bytes) in &originals {
         assert_eq!(&std::fs::read(d.join("IMG_1.jpg")).unwrap(), bytes, "the original is untouched");
@@ -2336,11 +2340,11 @@ fn same_folder_as_original_refuses_photos_without_a_folder() {
             written.push(p.to_string());
             Ok(())
         };
-        let err = crate::export::export_batch(&mut s, &ids, &o, &to, &mut write, &|_| false).unwrap_err();
+        let err = crate::export::export_batch(&mut s, &ids, &o, &to, &mut write, crate::export::Disk::with_exists(&|_| false)).unwrap_err();
         assert!(err.contains("no folder on disk"), "{err}");
         // without stopping: one error per photo, nothing written
         let items = crate::export::prepare_batch(&mut s, &ids, &o).unwrap();
-        crate::export::run_batch(items, &o, &to, &mut write, &|_| false, false, &mut |_, _| true).unwrap()
+        crate::export::run_batch(items, &o, &to, &mut write, crate::export::Disk::with_exists(&|_| false), false, &mut |_, _| true).unwrap()
     };
     assert_eq!(files.len(), 2);
     for (f, id) in files.iter().zip(&ids) {
@@ -2355,7 +2359,7 @@ fn same_folder_as_original_refuses_photos_without_a_folder() {
     let gone = dir.to_string_lossy().to_string();
     let exists = |p: &str| p != gone && !p.starts_with(&format!("{gone}/"));
     let mut write = |p: &str, _: &[u8]| -> Result<(), String> { Err(format!("wrote {p}")) };
-    let files = crate::export::run_batch(items, &o, &to, &mut write, &exists, false, &mut |_, _| true).unwrap();
+    let files = crate::export::run_batch(items, &o, &to, &mut write, crate::export::Disk::with_exists(&exists), false, &mut |_, _| true).unwrap();
     let e = files[0]["error"].as_str().unwrap();
     assert!(e.contains("folder is missing") && e.contains(&gone), "{e}");
     let _ = std::fs::remove_dir_all(&dir);

@@ -39,6 +39,10 @@ pub struct ImportJob {
     /// whether a photo in Recently Deleted is passed over (an import that replaces such photos,
     /// as the options said when the import was set up).
     pub(super) library: Option<(lightcraft_catalog::Catalog, bool)>,
+    /// The library's files and the ones earlier batches brought in, by stem: what each batch's
+    /// files are ranked against for the shared stem sidecars ([`crate::sidecar::ImportStems::against`]).
+    /// Made with the first files, from the library as it was then.
+    stem_rivals: Option<crate::sidecar::StemRivals>,
     /// path → (photo, a Local browse record?)
     pub(super) by_path: HashMap<String, (PhotoId, bool, Option<String>)>,
     /// path → the size the record of a browsed (Local) file has: a file of another size has been replaced since
@@ -252,6 +256,7 @@ impl ImportJob {
             copy_root,
             backup_root,
             library: Some((s.catalog.clone(), fresh)),
+            stem_rivals: None,
             by_path: HashMap::new(),
             local_sizes: HashMap::new(),
             by_hash: HashMap::new(),
@@ -405,7 +410,9 @@ impl ImportJob {
     pub fn prepare_files(&mut self, files: Vec<String>, cancel: &std::sync::atomic::AtomicBool) -> Prepared {
         use std::sync::atomic::Ordering::Relaxed;
         // the library as it was, kept for the ownership of the shared stem sidecars below
-        let library = self.look_up_library();
+        if let Some(library) = self.look_up_library() {
+            self.stem_rivals = Some(crate::sidecar::StemRivals::of_library(&library));
+        }
         self.listed.new_batch();
         let opts = self.opts.clone();
         let mode = self.mode;
@@ -438,11 +445,11 @@ impl ImportJob {
         crate::memory::release();
         // Who owns the shared stem sidecar (`IMG_0001.xmp`) among the library's files and the ones
         // arriving with this import: a JPEG or a TIFF arriving beside its raw reads its own sidecar
-        // and never the raw's packet (issue #1905).
-        let stems = crate::sidecar::ImportStems::for_import(
-            library.as_ref(),
-            todo.iter().zip(&probed).filter_map(|(path, info)| info.as_ref().ok().map(|i| (path.as_str(), i.kind))),
-        );
+        // and never the raw's packet (issue #1905), in this batch or a later one.
+        let arriving = || todo.iter().zip(&probed).filter_map(|(path, info)| info.as_ref().ok().map(|i| (path.as_str(), i.kind)));
+        let rivals = self.stem_rivals.get_or_insert_default();
+        let stems = crate::sidecar::ImportStems::against(rivals, arriving());
+        rivals.add(arriving());
         // The sidecar of every file that was probed, looked up for the batch at once: each is a few
         // names asked of the disk, which on a network share made a folder of thousands of photos wait
         // a round trip per name, one name after another.
@@ -619,7 +626,7 @@ impl ImportJob {
                         }
                     }
                     let how = if mode == ImportMode::Move && !crate::import_move::is_symlink(Path::new(&path)) {
-                        How::Place { name: name.unwrap_or(own) }
+                        How::Place { name: name.unwrap_or(own), owns_stem: stems.owns(&path) }
                     } else {
                         if mode == ImportMode::Move {
                             let reason = "a symbolic link: the file it points to was copied, the link and its target stay";

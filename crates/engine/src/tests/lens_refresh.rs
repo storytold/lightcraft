@@ -140,9 +140,28 @@ fn photos_get_their_profile_when_the_database_arrives() {
     assert!(p(3).embedded_lens.is_none());
     assert!(s.undo.is_empty(), "bookkeeping, not an undo step");
     // the Optics panel's words
-    assert_eq!(crate::cmd::lens_refresh::no_profile_reason(&p(3)).as_deref(), Some("No lens profile found for 300mm F4."));
-    assert_eq!(crate::cmd::lens_refresh::no_profile_reason(&p(4)).as_deref(), Some("This file names no lens."));
-    assert_eq!(crate::cmd::lens_refresh::no_profile_reason(&p(1)), None);
+    use crate::cmd::lens_refresh::{NoProfile, no_profile_reason};
+    let reason = |p: &Photo| no_profile_reason(p).map(|r| r.message());
+    assert_eq!(reason(&p(3)).as_deref(), Some("No lens profile found for 300mm F4."));
+    assert_eq!(reason(&p(4)).as_deref(), Some("This file names no lens."));
+    assert_eq!(no_profile_reason(&p(1)), None);
+    // a rendered image (a camera JPEG or HEIF) is never "no profile found for" its lens
+    let mut jpeg = (*p(3)).clone();
+    (jpeg.kind, jpeg.format) = (lightcraft_catalog::MediaKind::Image, "JPG".into());
+    assert_eq!(no_profile_reason(&jpeg), Some(NoProfile::RenderedImage));
+    jpeg.format = "HIF".into();
+    assert_eq!(no_profile_reason(&jpeg), Some(NoProfile::RenderedImage));
+    // a raw whose kind was never probed (`Image`, the default: an offline SRW from a Lightroom catalog) is not
+    let mut unprobed = (*p(3)).clone();
+    (unprobed.kind, unprobed.format) = (lightcraft_catalog::MediaKind::Image, "SRW".into());
+    assert_eq!(no_profile_reason(&unprobed), Some(NoProfile::NotFound("300mm F4".into())));
+    // a raw shown from its embedded preview, and a video, have reasons of their own
+    let mut preview_only = (*p(3)).clone();
+    preview_only.preview_only = Some("a coding not decoded yet".into());
+    assert_eq!(no_profile_reason(&preview_only), Some(NoProfile::PreviewOnly));
+    let mut video = (*p(3)).clone();
+    video.kind = lightcraft_catalog::MediaKind::Video;
+    assert_eq!(no_profile_reason(&video), Some(NoProfile::Video));
     // a result read from a file the photo no longer has (moved meanwhile) is dropped, for its virtual copies too
     let mut copy = raw(5, "300mm F4", false);
     copy.copy_of = Some(PhotoId(3));
@@ -689,6 +708,103 @@ fn virtual_copies_share_their_originals_search() {
     });
     assert_eq!(searched, [("Testcam TC-1".to_string(), "50mm F1.8".to_string())]);
     assert_eq!(listed.iter().map(|m| m.id.0).collect::<Vec<_>>(), [1], "the original, listed once");
+}
+
+/// [`DB`] with two compacts: C1 has the lens alone and with a converter on its mount, C2 one profile.
+fn compacts() -> lightcraft_lensdb::LensDb {
+    lightcraft_lensdb::LensDb::parse(&DB.replace(
+        "</lensdatabase>",
+        r#"<camera><maker>Testcam</maker><model>Testcam Compact C1</model><mount>testcamC1</mount><cropfactor>2.7</cropfactor></camera>
+  <lens><maker>Testcam</maker><model>Testcam Compact C1 &amp; compatibles</model><mount>testcamC1</mount><cropfactor>2.7</cropfactor>
+    <calibration><distortion model="poly3" focal="8.8" k1="-0.03" /></calibration></lens>
+  <lens><maker>Testcam</maker><model>Testcam Compact C1 with tele converter</model><mount>testcamC1</mount><cropfactor>2.7</cropfactor>
+    <calibration><distortion model="poly3" focal="62" k1="0.01" /></calibration></lens>
+  <camera><maker>Testcam</maker><model>Compact C2</model><mount>testcamC2</mount><cropfactor>2.7</cropfactor></camera>
+  <lens><maker>Testcam</maker><model>Compact C2 &amp; compatibles</model><mount>testcamC2</mount><cropfactor>2.7</cropfactor>
+    <calibration><distortion model="poly3" focal="8.8" k1="-0.03" /></calibration></lens></lensdatabase>"#,
+    ))
+    .unwrap()
+}
+
+/// A raw of compact C1 that names no lens.
+fn compact(id: u64) -> Photo {
+    let mut p = raw(id, "", false);
+    p.meta.camera = "Testcam Compact C1".into();
+    p
+}
+
+/// A compact's raw that names no lens is looked up too, by its camera's built-in lens; a body's isn't, since any
+/// lens could have been on it (issue #3855). With the lens alone and with a converter on the compact's mount, the
+/// file's lens specification picks one when it is read, so the photo is listed.
+#[test]
+fn an_unnamed_lens_is_looked_up_when_the_camera_has_a_built_in_lens() {
+    let db = compacts();
+    let mut s = Session::new();
+    for p in [compact(1), raw(2, "", false), with_lens(compact(3), Some(lens(-0.03)), true)] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let listed = crate::cmd::lens_refresh::missing(&s.catalog, &db, None, false);
+    assert_eq!(listed.iter().map(|m| m.id.0).collect::<Vec<_>>(), [1], "the compact without a profile, not the body");
+    assert!(crate::lens_profiles::has_built_in_lens(&db, "Testcam Compact C1"));
+    // a make of several words, as the library joins EXIF make "Testcam Imaging" and model "Compact C2"
+    assert!(crate::lens_profiles::has_built_in_lens(&db, "Testcam Imaging Compact C2"));
+    // a file with no EXIF make: the library keeps the model alone
+    assert!(crate::lens_profiles::has_built_in_lens(&db, "Compact C2"));
+    assert!(!crate::lens_profiles::has_built_in_lens(&db, "Testcam TC-1") && !crate::lens_profiles::has_built_in_lens(&db, ""));
+}
+
+/// A compact's raw that names no lens and was read in vain is stamped like any other miss (#3767): the next start
+/// doesn't read it again, while the user asking, `all` and a changed database do.
+#[test]
+fn an_unnamed_compact_read_in_vain_is_not_read_at_every_start() {
+    use crate::cmd::lens_refresh::{Missing, apply, missing};
+    let ids = |v: &[Missing]| v.iter().map(|m| m.id.0).collect::<Vec<_>>();
+    let db = compacts();
+    let mut s = Session::new();
+    for p in [compact(1), compact(2)] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let listed = missing(&s.catalog, &db, None, false);
+    assert_eq!(ids(&listed), [1, 2]);
+    // photo 2's drive is offline
+    let results = listed.into_iter().map(|m| if m.id.0 == 2 { (m, Err("offline".into())) } else { (m, Ok(Default::default())) }).collect();
+    assert!(apply(&mut s, results).unwrap().is_empty());
+    assert_eq!(ids(&missing(&s.catalog, &db, None, false)), [2], "read in vain: not again; unread: tried again");
+    assert_eq!(ids(&missing(&s.catalog, &db, Some(&[PhotoId(1)]), false)), [1], "the user asked");
+    assert_eq!(ids(&missing(&s.catalog, &db, None, true)), [1, 2], "every photo");
+    let mut other = compacts();
+    other.extend(lightcraft_lensdb::LensDb::parse(DB).unwrap());
+    assert_eq!(ids(&missing(&s.catalog, &other, None, false)), [1, 2], "other data");
+}
+
+/// A compact's raw that records only its lens's specification is catalogued as "8.8-36.8 mm f/1.8-2.8". Its built-in
+/// lens's profile may be named by focal length after the camera: the file's lookup takes it, a search by name doesn't
+/// (the camera's "1" is not in the specification). The library-wide lookup lists the photo all the same, and the Optics
+/// panel names that profile.
+#[test]
+fn a_compact_that_records_only_its_lens_specification_is_looked_up() {
+    let mut db = compacts();
+    let alone = db.lenses.iter_mut().find(|l| l.models.iter().any(|m| m == "Testcam Compact C1 & compatibles")).unwrap();
+    alone.models = vec!["Testcam C1 8.8-36.8 mm f/1.8-2.8".into()];
+    let spec = [8.8, 36.8, 1.8, 2.8];
+    let name = lightcraft_meta::lens_spec_name(spec).unwrap();
+    let mut p = compact(1);
+    p.meta.lens = name.clone();
+    let mut s = Session::new();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let file = lightcraft_meta::Metadata {
+        make: Some("Testcam".into()),
+        model: Some("Testcam Compact C1".into()),
+        lens_spec: Some(spec),
+        focal_length: Some(8.8),
+        f_number: Some(1.8),
+        ..Default::default()
+    };
+    let found = crate::lens_profiles::lookup(&db, &file, 600.0, 400.0, lightcraft_geom::Orientation::Normal);
+    assert!(found.is_some(), "the file's lookup finds it");
+    let listed = crate::cmd::lens_refresh::missing(&s.catalog, &db, None, false);
+    assert_eq!(listed.iter().map(|m| m.id.0).collect::<Vec<_>>(), [1], "so the library-wide lookup reads the file");
+    assert_eq!(crate::lens_profiles::profile_name(&db, "Testcam Compact C1", &name).as_deref(), Some("Testcam C1 8.8-36.8 mm f/1.8-2.8"));
 }
 
 fn with_lens(mut p: Photo, l: Option<EmbeddedLens>, on: bool) -> Photo {

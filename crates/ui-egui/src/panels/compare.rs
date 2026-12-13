@@ -43,7 +43,7 @@ pub fn compare_pair(app: &mut LightcraftApp) -> Option<(PhotoId, PhotoId)> {
             return Some((a, b));
         }
     }
-    let vis = app.session.visible_cloned();
+    let vis = app.session.visible_shared().1;
     let sel = app.session.active().or(vis.first().copied())?;
     let cand = app.session.selection.ids.iter().copied().find(|x| *x != sel).or_else(|| {
         let i = vis.iter().position(|x| *x == sel)?;
@@ -215,8 +215,24 @@ fn request_tile_renders(app: &mut LightcraftApp, id: PhotoId, slot: Slot, want: 
 }
 
 /// Ask for the thumbnail a tile shows until its render is there.
-fn request_thumb(app: &mut LightcraftApp, id: PhotoId) {
+pub(crate) fn request_thumb(app: &mut LightcraftApp, id: PhotoId) {
+    let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
+    let bucket = lightcraft_engine::media::thumb_bucket(256);
+    // (a thumbnail already failed at this size is not asked again: asking would replace the filmstrip's failure with the same one)
+    if app.renderer.thumb_failed_as_is(&photo, bucket) {
+        return;
+    }
+    // A thumbnail already shown, or one on its way at another size (the filmstrip's, 512 px on a 2x
+    // display), is a stand-in good enough for the tile until its render is there. Asking for 256 px
+    // regardless replaced the filmstrip's request, which asked again once the 256 px one arrived,
+    // so both sizes were rendered every frame.
+    let shown = app.renderer.thumb(id).is_some();
+    if app.renderer.thumb_current(&photo, bucket, 30) || app.renderer.thumb_pending_other_bucket(&photo, bucket, if shown { 0 } else { 30 }) {
+        return;
+    }
     if let Some(job) = app.session.thumb_job(id, 256) {
+        // recorded as the grid records its own, so a failure here is held for this size like the grid's
+        app.renderer.remember_thumb(&photo, bucket, job.key, false, 30);
         app.renderer.request(Slot::Thumb(id), job, 30);
     }
 }

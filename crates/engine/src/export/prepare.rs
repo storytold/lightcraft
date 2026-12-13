@@ -641,8 +641,8 @@ pub fn export_batch(
     o: &ExportOptions,
     to: &Destination,
     write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
-    exists: &dyn Fn(&str) -> bool,
+    disk: super::Disk<'_>,
 ) -> Result<Vec<serde_json::Value>, String> {
     let items = prepare_batch(session, ids, o)?;
-    run_batch(items, o, to, write, exists, true, &mut |_, _| true)
+    run_batch(items, o, to, write, disk, true, &mut |_, _| true)
 }

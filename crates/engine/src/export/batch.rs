@@ -1,14 +1,19 @@
 use super::ExportOptions;
-use super::place::Placer;
+use super::place::{Disk, Placer};
 use super::prepare::{Destination, PreparedExport};
 use super::{OriginalCheck, OriginalCopier, Ran};
 
 /// Run prepared exports in order: pick each one's path, and hand the bytes (and sidecars) to
-/// `write`. `exists` tells whether a path is taken. The conflict policy applies to a file and its
-/// sidecars as one: with Unique both get the same free name, with Skip the photo is skipped when
-/// either is taken. A path that is a catalogued original (or its sidecar) is refused whatever the
-/// policy. `progress(done, next file)` is called before each photo; returning false cancels the
-/// rest. Returns one JSON object per photo: `{path, width, height, bytes, sidecars}`,
+/// `write`. `disk` tells whether a path is taken, and whether two paths are one file. The conflict
+/// policy applies to a file and its sidecars as one: with Unique both get the same free name, with
+/// Skip the photo is skipped when either is taken. Two photos of the batch with the same name both
+/// get written, the later one numbered, whatever the policy: Overwrite and Skip are for files that
+/// were already there. So are two names that differ only in letter case or Unicode form where
+/// `disk` says they are one file (`Sunset.jpg` and `sunset.jpg` on a disk that doesn't tell case
+/// apart, a composed and a decomposed `Café.jpg` on APFS). A
+/// path that is a catalogued original (or its sidecar) is refused whatever the policy.
+/// `progress(done, next file)` is called before each photo; returning false cancels the rest.
+/// Returns one JSON object per photo: `{path, width, height, bytes, sidecars}`,
 /// `{skipped: path}` or (unless `stop_on_error`) `{photo, file, error}`.
 ///
 /// Several photos render side by side ([`export_parallelism`], within the memory of
@@ -20,11 +25,11 @@ pub fn run_batch(
     o: &ExportOptions,
     to: &Destination,
     write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
-    exists: &dyn Fn(&str) -> bool,
+    disk: Disk<'_>,
     stop_on_error: bool,
     progress: &mut dyn FnMut(usize, &str) -> bool,
 ) -> Result<Vec<serde_json::Value>, String> {
-    run_batch_with_copy(items, o, to, write, exists, stop_on_error, progress, None)
+    run_batch_with_copy(items, o, to, write, disk, stop_on_error, progress, None)
 }
 
 /// [`run_batch`] with a host capable of copying Original videos without buffering their bytes.
@@ -34,12 +39,12 @@ pub fn run_batch_with_copy<'a>(
     o: &'a ExportOptions,
     to: &'a Destination,
     write: &'a mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
-    exists: &'a dyn Fn(&str) -> bool,
+    disk: Disk<'a>,
     stop_on_error: bool,
     progress: &mut dyn FnMut(usize, &str) -> bool,
     copy: Option<&'a mut OriginalCopier<'a>>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    run_batch_with_copy_and_check(items, o, to, write, exists, stop_on_error, progress, copy, None)
+    run_batch_with_copy_and_check(items, o, to, write, disk, stop_on_error, progress, copy, None)
 }
 
 /// [`run_batch_with_copy`] with a host preflight run before an Original's sidecars are written:
@@ -51,14 +56,14 @@ pub fn run_batch_with_copy_and_check<'a>(
     o: &'a ExportOptions,
     to: &'a Destination,
     write: &'a mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
-    exists: &'a dyn Fn(&str) -> bool,
+    disk: Disk<'a>,
     stop_on_error: bool,
     progress: &mut dyn FnMut(usize, &str) -> bool,
     copy: Option<&'a mut OriginalCopier<'a>>,
     check: Option<&'a OriginalCheck<'a>>,
 ) -> Result<Vec<serde_json::Value>, String> {
     let lanes = export_parallelism(items.len());
-    let mut placer = Placer::new(o, to, write, exists, stop_on_error);
+    let mut placer = Placer::new(o, to, write, disk, stop_on_error);
     placer.copy = copy;
     placer.check = check;
     run_batch_with(items, &mut placer, progress, lanes)

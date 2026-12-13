@@ -74,7 +74,7 @@ pub fn start(
             &opts,
             &to,
             &mut w,
-            &|path| std::path::Path::new(path).exists(),
+            lightcraft_engine::export::Disk::native(),
             false,
             &mut |done, name| {
                 if let Ok(mut g) = p.lock() {

@@ -60,10 +60,11 @@ fn lookup_key(cat: &Catalog, p: &Photo, copies: &std::collections::HashMap<Photo
         .join(";")
 }
 
-/// Library raws with a file, no lens profile and a lens the database `db` knows by name (`ids`: only these; virtual
-/// copies follow the photo they were copied from). With `again` (the database's files were replaced, or an agent
-/// asked for every photo), also the raws whose profile came from the database (the new data may give another one, or
-/// none) and the raws whose file named no lens when they were imported (a newer LightCraft may read their lens).
+/// Library raws with a file, no lens profile and a lens the database `db` knows by name, or no lens name and a camera
+/// whose built-in lens it knows (`ids`: only these; virtual copies follow the photo they were copied from). With
+/// `again` (the database's files were replaced, or an agent asked for every photo), also the raws whose profile came
+/// from the database (the new data may give another one, or none) and the other raws whose file named no lens when
+/// they were imported (a newer LightCraft may read their lens).
 ///
 /// A library-wide listing (`ids` `None`, not `again`) leaves out the photos whose file was already read against
 /// this database and gave no profile ([`Photo::lens_checked`], issue #3767): knowing a lens by name here doesn't
@@ -72,14 +73,18 @@ fn lookup_key(cat: &Catalog, p: &Photo, copies: &std::collections::HashMap<Photo
 /// every time a library opens. Photos asked for by id (Enable Lens Corrections ticked) are read regardless.
 /// No file-system calls.
 pub fn missing(cat: &Catalog, db: &lightcraft_lensdb::LensDb, ids: Option<&[PhotoId]>, again: bool) -> Vec<Missing> {
-    missing_with(cat, ids, again, &crate::lens_profiles::stamp(db), |camera, lens| crate::lens_profiles::profile_name(db, camera, lens).is_some())
+    missing_with(cat, ids, again, &crate::lens_profiles::stamp(db), |camera, lens| match lens {
+        "" => crate::lens_profiles::has_built_in_lens(db, camera),
+        _ => crate::lens_profiles::profile_name(db, camera, lens).is_some(),
+    })
 }
 
 /// [`missing`], with `checked` the database's stamp ([`crate::lens_profiles::stamp`]) and `known(camera, lens)` saying
-/// whether the database knows a lens by name. `known` is asked once per distinct (camera, lens) pair in a call, hit or
-/// miss, and its answer reused for every photo with that pair, virtual copies included: each search scores every lens
-/// in the database, and a large library shares a handful of pairs (#3999). The answers live only for this call, so
-/// the next call (a database loaded or replaced meanwhile) asks again.
+/// whether the database knows a lens by name, or for an empty `lens` the camera's built-in lens. `known` is asked once
+/// per distinct (camera, lens) pair in a call, hit or miss, and its answer reused for every photo with that pair,
+/// virtual copies included: each search scores every lens in the database, and a large library shares a handful of
+/// pairs (#3999). The answers live only for this call, so the next call (a database loaded or replaced meanwhile) asks
+/// again.
 pub(crate) fn missing_with(
     cat: &Catalog,
     ids: Option<&[PhotoId]>,
@@ -101,7 +106,7 @@ pub(crate) fn missing_with(
         .filter(|&p| {
             let (camera, lens) = (p.meta.camera.as_str(), p.meta.lens.trim());
             match &p.embedded_lens {
-                None if lens.is_empty() => again,
+                None if lens.is_empty() && again => true,
                 None if sweep && p.lens_checked == checked => false,
                 None => *pairs.entry((camera, lens)).or_insert_with(|| known(camera, lens)),
                 Some(_) => again && from_database(p),
@@ -188,13 +193,58 @@ pub fn apply(s: &mut Session, results: Vec<(Missing, std::result::Result<ProbeIn
     Ok(found)
 }
 
-/// Why a photo has no lens profile, in words for the Optics panel: `None` when it has one.
-pub fn no_profile_reason(p: &Photo) -> Option<String> {
+/// Why a photo has no lens profile ([`no_profile_reason`]). The Optics panel words each case (and translates it);
+/// [`NoProfile::message`] is the English.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoProfile {
+    /// A rendered image (a JPEG or HEIF the camera made, a PNG, a TIFF): it never takes one, whatever its lens. Any
+    /// correction the camera applied is already in its pixels, so "no profile found" would send the reader looking
+    /// for a profile that could not be used.
+    RenderedImage,
+    /// A raw shown from its embedded preview (a coding not decoded yet): there is no raw development to correct.
+    PreviewOnly,
+    /// A video.
+    Video,
+    /// A raw whose file names no lens.
+    NoLens,
+    /// A raw whose lens the database has no profile for (the lens, trimmed).
+    NotFound(String),
+}
+
+impl NoProfile {
+    pub fn message(&self) -> String {
+        match self {
+            NoProfile::RenderedImage => "Lens profiles apply to raw files only. Any correction the camera made is already in this image.".into(),
+            NoProfile::PreviewOnly => "Lens profiles apply to raws LightCraft develops. This one is shown from its embedded preview.".into(),
+            NoProfile::Video => "Lens profiles apply to photos only.".into(),
+            NoProfile::NoLens => "This file names no lens.".into(),
+            NoProfile::NotFound(lens) => format!("No lens profile found for {lens}."),
+        }
+    }
+}
+
+/// The formats of rendered images, as the catalog names them (the file's extension, upper case). Decided by format,
+/// not by [`Photo::kind`] alone: `kind` defaults to `Image`, so a raw whose kind was never probed (an offline SRW or
+/// 3FR from a Lightroom catalog, which marks only a fixed list of raw formats) would otherwise be called rendered.
+const RENDERED_FORMATS: &[&str] = &["JPG", "JPEG", "PNG", "TIF", "TIFF", "WEBP", "HEIC", "HEIF", "HIF", "AVIF", "JXL", "GIF", "BMP", "PSD", "PSB"];
+
+/// Why a photo has no lens profile, for the Optics panel: `None` when it has one.
+pub fn no_profile_reason(p: &Photo) -> Option<NoProfile> {
+    use lightcraft_catalog::MediaKind;
     if p.embedded_lens.is_some() {
         return None;
     }
+    if p.kind == MediaKind::Video {
+        return Some(NoProfile::Video);
+    }
+    if p.kind == MediaKind::Raw && p.preview_only.is_some() {
+        return Some(NoProfile::PreviewOnly);
+    }
+    if p.kind == MediaKind::Image && RENDERED_FORMATS.contains(&p.format.to_ascii_uppercase().as_str()) {
+        return Some(NoProfile::RenderedImage);
+    }
     let lens = p.meta.lens.trim();
-    Some(if lens.is_empty() { "This file names no lens.".to_string() } else { format!("No lens profile found for {lens}.") })
+    Some(if lens.is_empty() { NoProfile::NoLens } else { NoProfile::NotFound(lens.to_string()) })
 }
 
 fn refresh(s: &mut Session, p: &Value) -> Result<Value> {

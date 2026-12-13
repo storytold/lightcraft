@@ -40,7 +40,7 @@ pub use params::{
 #[cfg(test)]
 use place::Placer;
 pub use place::{
-    OriginalCheck, OriginalCopier, SharedOriginalCopier, clean_album_name, clean_subfolder, copy_original, expand_subfolder, write_file,
+    Disk, OriginalCheck, OriginalCopier, SharedOriginalCopier, clean_album_name, clean_subfolder, copy_original, expand_subfolder, write_file,
     write_file_durable, write_file_new,
 };
 pub use prepare::{

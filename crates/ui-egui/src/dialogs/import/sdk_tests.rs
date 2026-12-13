@@ -130,6 +130,20 @@ fn sdk_import_selection_identity_survives_slider_and_check_all() {
 }
 
 #[test]
+fn sdk_import_check_all_with_short_checked() {
+    for len in [0, 1, 3] {
+        let mut r = Review::new([1400.0, 1300.0]);
+        let paths = draft(&r.h).selected_paths();
+        let Some(Dialog::Import { opts }) = &mut r.h.app.ui.dialog else { panic!("review closed") };
+        opts.checked.truncate(len);
+        click(&mut r.h, "button:importAll");
+        assert_eq!(draft(&r.h).checked, vec![true, true, false, false]);
+        assert_eq!(draft(&r.h).selected_paths(), paths);
+        r.unchanged_files();
+    }
+}
+
+#[test]
 fn sdk_import_destination_picker_draft_and_cancel_write_nothing() {
     let mut r = Review::new([1600.0, 1500.0]);
     let count = Arc::new(AtomicUsize::new(0));

@@ -1035,6 +1035,46 @@ mod imp {
             let _ = std::fs::remove_dir_all(&d);
         }
 
+        /// Issue #5392: a content update that keeps the photo's content hash (Convert to DNG records the DNG's size) is no
+        /// new file: the faces embedded from it and the record that it was searched stay, so faces the user deleted
+        /// don't come back.
+        #[test]
+        fn a_content_update_with_the_same_hash_keeps_the_faces() {
+            let (mut s, d) = loaded("same-content");
+            let (a, _) = two_photos(&s);
+            // the photo's content hash on record, as an import from a file gives it
+            let p = s.catalog.photo(a).unwrap().clone();
+            let hashed = Op::SetContent {
+                id: a,
+                width: p.width,
+                height: p.height,
+                file_size: p.file_size,
+                content_hash: Some("raw".into()),
+                preview_only: p.preview_only.clone(),
+                preview_checked: p.preview_checked.clone(),
+                duration: p.duration,
+            };
+            s.catalog.apply(hashed).unwrap();
+            let rect = region(0.2, None).rect;
+            s.faces.index.insert(a.0, &rect, unit(&[(0, 1.0)]));
+            s.faces.scanned.insert(a.0);
+            let p = s.catalog.photo(a).unwrap().clone();
+            let resized = Op::SetContent {
+                id: a,
+                width: p.width,
+                height: p.height,
+                file_size: p.file_size + 1000,
+                content_hash: p.content_hash.clone(),
+                preview_only: p.preview_only.clone(),
+                preview_checked: p.preview_checked.clone(),
+                duration: p.duration,
+            };
+            s.commit("Convert 1 Photo to DNG", resized).unwrap();
+            assert!(s.faces.index.get(a.0, &rect).is_some() && s.faces.scanned.contains(a.0), "the faces stay");
+            assert!(!needs_search(&s, s.catalog.photo(a).unwrap()), "the photo isn't searched again");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
         /// A Reload that finds the file replaced (an outside edit) gives the photo other pixels: what a worker made from
         /// the old file is dropped when it comes back, the faces already embedded from it are forgotten and the photo is
         /// searched again (issue #1524).

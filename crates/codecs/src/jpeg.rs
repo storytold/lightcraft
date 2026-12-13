@@ -19,6 +19,41 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
 
 const MAX_APP1: u32 = 128;
 
+/// APP1 segments other than Extended XMP fragments. Those are bounded separately by the marker
+/// inspection, and the pixel decode does not need them, so they don't count toward [`MAX_APP1`].
+fn non_extended_app1_count(bytes: &[u8]) -> u32 {
+    let mut count = 0u32;
+    let mut p = 2usize;
+    while let Some(skip) = bytes.get(p..).and_then(|s| s.iter().position(|&b| b == 0xff)) {
+        p = p.saturating_add(skip);
+        let Some(&marker) = bytes.get(p.saturating_add(1)) else { break };
+        match marker {
+            0xd9 => break,
+            0xff => p = p.saturating_add(1),
+            0x00 | 0x01 | 0xd0..=0xd8 => p = p.saturating_add(2),
+            _ => {
+                let Some(len) = bytes.get(p.saturating_add(2)..p.saturating_add(4)).map(|s| usize::from(u16::from_be_bytes([s[0], s[1]]))) else {
+                    break;
+                };
+                if len < 2 {
+                    break;
+                }
+                if marker == 0xe1 {
+                    let end = p.saturating_add(2).saturating_add(len).min(bytes.len());
+                    if !bytes.get(p.saturating_add(4)..end).unwrap_or(&[]).starts_with(b"http://ns.adobe.com/xmp/extension/\0") {
+                        count = count.saturating_add(1);
+                        if count > MAX_APP1 {
+                            return count;
+                        }
+                    }
+                }
+                p = p.saturating_add(2).saturating_add(len);
+            }
+        }
+    }
+    count
+}
+
 /// Stored dimensions and EXIF orientation from the markers, without decoding the scan data. The
 /// file is refused, as a decode would refuse it, when it has no frame header, an unsupported frame
 /// type or component count, or when its markers don't run to an end-of-image marker after the
@@ -51,8 +86,9 @@ pub(crate) fn decode_with_fallback(bytes: &[u8], opts: &DecodeOptions, fallback:
     }
     check_size(F, m.width as u64, m.height as u64, opts)?;
     // The allocating decoders below parse the markers again, all of them: the count is capped so
-    // their quadratic/unbounded handling of APP1 metadata stays linear in file size.
-    if m.app1 > MAX_APP1 {
+    // their quadratic/unbounded handling of APP1 metadata stays linear in file size. Extended
+    // XMP fragments are bounded separately by the inspection and don't count toward the cap.
+    if non_extended_app1_count(bytes) > MAX_APP1 {
         return Err(Error::Malformed(F, "too many APP1 markers".into()));
     }
     let raw = decode_via_craft_codecs(bytes, opts)?;
@@ -162,7 +198,7 @@ pub(crate) fn decode_codes8(bytes: &[u8]) -> Result<(usize, usize, usize, Vec<u8
         return Err(Error::Malformed(F, "no frame header".into()));
     }
     check_size(F, m.width as u64, m.height as u64, &DecodeOptions::default())?;
-    if m.app1 > MAX_APP1 {
+    if non_extended_app1_count(bytes) > MAX_APP1 {
         return Err(Error::Malformed(F, "too many APP1 markers".into()));
     }
     if !matches!(m.components, 1 | 3) || m.precision != 8 {
@@ -485,6 +521,32 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
     }
+
+    /// Extended XMP fragments are bounded separately when the markers are inspected, and the
+    /// pixel decode does not need them: more fragments than the APP1 cap still decodes.
+    #[test]
+    fn extended_xmp_over_app1_cap_still_decodes() {
+        use crate::{ChromaSubsampling, EncodeImage, EncodeMeta, Samples, encode_jpeg};
+        let pixels = [180, 60, 40, 180, 60, 40, 180, 60, 40, 180, 60, 40];
+        let base = encode_jpeg(&EncodeImage::new(2, 2, 3, Samples::U8(&pixels)), 100, ChromaSubsampling::S444, &EncodeMeta::default()).unwrap();
+        let chunk = [0xabu8; 16];
+        let mut jpeg = base[..2].to_vec();
+        for i in 0..200u32 {
+            let mut payload = b"http://ns.adobe.com/xmp/extension/\0".to_vec();
+            payload.extend_from_slice(b"0123456789abcdef0123456789abcdef");
+            payload.extend_from_slice(&(200 * chunk.len() as u32).to_be_bytes());
+            payload.extend_from_slice(&(i * chunk.len() as u32).to_be_bytes());
+            payload.extend_from_slice(&chunk);
+            jpeg.extend_from_slice(&[0xff, 0xe1]);
+            jpeg.extend_from_slice(&u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
+            jpeg.extend_from_slice(&payload);
+        }
+        jpeg.extend_from_slice(&base[2..]);
+        match crate::decode(&jpeg, DecodeOptions::default()) {
+            Ok(d) => assert_eq!((d.width, d.height), (2, 2)),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
 }
 
 /// [`crate::decode_jpeg_srgb8_fit`]: a plain 8-bit sRGB JPEG decoded (DCT-scaled when that still
@@ -507,8 +569,8 @@ pub(crate) fn srgb8_fit(bytes: &[u8], max_w: u32, max_h: u32) -> Result<Option<(
     }
     let budget = DecodeOptions::default();
     check_size(F, m.width as u64, m.height as u64, &budget)?;
-    // as in the general decode: the decoders below walk every APP1 again
-    if m.app1 > MAX_APP1 {
+    // as in the general decode: the decoders below walk every APP1 again (Extended XMP excluded)
+    if non_extended_app1_count(bytes) > MAX_APP1 {
         return Err(Error::Malformed(F, "too many APP1 markers".into()));
     }
     let raw = decode_via_craft_codecs(bytes, &budget)?;

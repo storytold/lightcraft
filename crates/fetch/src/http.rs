@@ -110,6 +110,9 @@ impl Limits<'_> {
 const TICK: Duration = Duration::from_millis(250);
 /// Longest status line + headers accepted.
 const MAX_HEAD: usize = 64 * 1024;
+/// Most interim (1xx) responses read before the final one. A server sends one or two (100 Continue, 103 Early
+/// Hints); one that keeps sending them would otherwise hold the request in its heads.
+const MAX_INTERIM: usize = 16;
 
 enum Stream {
     Plain(TcpStream),
@@ -503,28 +506,39 @@ pub fn get(url: &Url, headers: &[(&str, String)], limits: &Limits) -> Result<Res
     let mut stream = Stream::connect(url, limits)?;
     stream.write_all(req.as_bytes(), limits)?;
     let mut conn = Conn { stream, buf: Vec::new(), pos: 0 };
-    let status_line = conn.line(MAX_HEAD, limits)?;
-    let mut parts = status_line.split_whitespace();
-    let version = parts.next().unwrap_or_default();
-    if !version.starts_with("HTTP/1.") {
-        return Err(HttpError::Protocol(format!("not an HTTP/1.x response: {}", status_line.chars().take(60).collect::<String>())));
-    }
-    let status = parts.next().and_then(|s| s.parse::<u16>().ok()).ok_or_else(|| HttpError::Protocol("bad status line".into()))?;
-    let mut headers = Vec::new();
-    let mut total = status_line.len();
-    loop {
-        let line = conn.line(MAX_HEAD, limits)?;
-        if line.is_empty() {
-            break;
+    let mut interim = 0;
+    let (status, headers) = loop {
+        let status_line = conn.line(MAX_HEAD, limits)?;
+        let mut parts = status_line.split_whitespace();
+        let version = parts.next().unwrap_or_default();
+        if !version.starts_with("HTTP/1.") {
+            return Err(HttpError::Protocol(format!("not an HTTP/1.x response: {}", status_line.chars().take(60).collect::<String>())));
         }
-        total = total.saturating_add(line.len());
-        if total > MAX_HEAD || headers.len() > 200 {
-            return Err(HttpError::Protocol("response headers too large".into()));
+        let status = parts.next().and_then(|s| s.parse::<u16>().ok()).ok_or_else(|| HttpError::Protocol("bad status line".into()))?;
+        let mut headers = Vec::new();
+        let mut total = status_line.len();
+        loop {
+            let line = conn.line(MAX_HEAD, limits)?;
+            if line.is_empty() {
+                break;
+            }
+            total = total.saturating_add(line.len());
+            if total > MAX_HEAD || headers.len() > 200 {
+                return Err(HttpError::Protocol("response headers too large".into()));
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                headers.push((k.trim().to_string(), v.trim().to_string()));
+            }
         }
-        if let Some((k, v)) = line.split_once(':') {
-            headers.push((k.trim().to_string(), v.trim().to_string()));
+        if (100..200).contains(&status) && status != 101 {
+            interim += 1;
+            if interim > MAX_INTERIM {
+                return Err(HttpError::Protocol(format!("more than {MAX_INTERIM} interim (1xx) responses")));
+            }
+            continue;
         }
-    }
+        break (status, headers);
+    };
     let find = |name: &str| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
     let body = if status == 204 || status == 304 || (100..200).contains(&status) {
         BodyMode::Done
@@ -577,6 +591,39 @@ mod tests_connect {
         assert!(matches!(r, Err(HttpError::TooSlow)), "{:?}", r.err());
         assert!(t.elapsed() < Duration::from_secs(3), "stopped near the deadline: {:?}", t.elapsed());
         drop(server);
+    }
+
+    /// A server that answers with interim (1xx) heads one after another is refused after a few, rather than kept
+    /// reading heads for as long as it sends them (issue #5372); a couple of Early Hints are still followed.
+    #[test]
+    fn endless_interim_responses_are_refused() {
+        use std::io::{BufRead, Write};
+        let serve = |interim: usize| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut request = std::io::BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                while request.read_line(&mut line).unwrap_or(0) > 0 && !line.trim().is_empty() {
+                    line.clear();
+                }
+                for _ in 0..interim {
+                    if s.write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n").is_err() {
+                        return;
+                    }
+                }
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            });
+            let cancel = AtomicBool::new(false);
+            let url = Url::parse(&format!("http://127.0.0.1:{port}/t")).unwrap();
+            let r = get(&url, &[], &limits(&cancel)).map(|r| r.status);
+            let _ = server.join();
+            r
+        };
+        assert_eq!(serve(2).unwrap(), 200, "a couple of Early Hints, then the response");
+        let r = serve(10_000);
+        assert!(matches!(&r, Err(HttpError::Protocol(m)) if m.contains("interim")), "{r:?}");
     }
 
     /// A name lookup that hangs is given up on at the connect timeout, and Cancel stops it at once (issue #1532).
