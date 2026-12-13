@@ -5,14 +5,11 @@ use lightcraft_develop::VignetteStyle;
 use lightcraft_pipeline::colorops::{POINT_WORDS, PointK};
 use lightcraft_pipeline::finish::{FinishParams, GrainModel, MASK_TERMS, srgb_lut};
 
+use crate::MAX_MASK_POINTS;
 use crate::ctx::{FailKind, fail};
 
 /// Entries per tone-curve table (`lightcraft_pipeline::finish` builds them at this size).
 pub const CURVE_N: u32 = 1024;
-
-/// Most Point Color samples the masks of one render may carry together (the table [`finish_block`] puts in `aux`);
-/// [`crate::draws`] sends a photo with more to the CPU.
-pub const MAX_MASK_POINTS: usize = 128;
 
 /// Set on every word of a float render's output: the values are at least 0, so the sign bit is
 /// free, and it tells a written 0 from a word the kernel never reached.

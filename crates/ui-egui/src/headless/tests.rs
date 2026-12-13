@@ -3610,7 +3610,7 @@ fn grain_size_is_enabled_by_local_grain() {
     h.settle(SETTLE);
     let size = |h: &Headless| h.app.session.develop_of(h.app.session.active().unwrap()).unwrap().grain.size;
     let nudge = |h: &mut Headless| {
-        assert_eq!(h.request("ui.hoverWidget", json!({"id": "slider:grain.size"}), t)["ok"], true);
+        assert_eq!(h.request("ui.hoverWidget", json!({"id": "sliderValue:grain.size"}), t)["ok"], true);
         h.request("ui.key", json!({"key": "Up"}), t);
         h.settle(SETTLE);
     };

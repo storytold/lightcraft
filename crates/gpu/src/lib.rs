@@ -629,8 +629,12 @@ pub fn handles(depth: lightcraft_pipeline::OutputDepth, device_proof: bool, over
         && overlay != lightcraft_pipeline::Overlay::HdrRange
 }
 
+/// Most Point Color samples the masks of one render may carry together (the table `params::finish_block` puts in `aux`);
+/// [`draws`] sends a photo with more to the CPU.
+const MAX_MASK_POINTS: usize = 128;
+
 /// Whether the GPU draws everything in `s` that its render would draw: false when the visible masks carry more
-/// Point Color samples of their own than the kernel's table holds (`params::MAX_MASK_POINTS`), which the CPU renders
+/// Point Color samples of their own than the kernel's table holds (`MAX_MASK_POINTS`), which the CPU renders
 /// instead. [`try_render`] refuses such settings ([`Fallback::NotTried`]) and the loupe sizes its slider-drag drafts by
 /// it together with [`handles`], so the two can't drift apart.
 pub fn draws(s: &DevelopSettings) -> bool {
@@ -644,7 +648,7 @@ pub fn draws(s: &DevelopSettings) -> bool {
             .map(|m| m.point_colors.iter().take(lightcraft_develop::MAX_POINT_COLORS).filter(|p| !p.is_neutral()).count())
             .sum()
     };
-    samples <= params::MAX_MASK_POINTS
+    samples <= MAX_MASK_POINTS
 }
 
 /// [`render`], reporting why this render made no GPU image: [`Fallback::NotTried`] when the GPU
