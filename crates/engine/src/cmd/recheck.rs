@@ -71,8 +71,9 @@ impl Rechecked {
 
 /// Apply [`probe`]'s results as Reload would, keeping copies' independent metadata, in one batch that is
 /// journaled but isn't an undo step. A file that can't be read (missing, offline) changes nothing,
-/// so it is tried again next time. Relink, removal and source history invalidate pending reads;
-/// a completed older read leaves newer pending reads usable.
+/// so it is tried again next time. Relinking and source history invalidate pending reads; removing a photo keeps
+/// them, since a restored copy of the same file may still use the result. A completed older read leaves newer
+/// pending reads usable.
 pub fn apply(s: &mut Session, results: Vec<(Stale, std::result::Result<ProbeInfo, String>)>) -> Result<Rechecked> {
     let mut ops = Vec::new();
     let mut out = Rechecked::default();
@@ -117,7 +118,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Recheck Preview-Only Raws",
         [],
         None,
-        "{all?: bool} — probe again preview-only raws and ORFs whose support another app version checked (the app does this in the background when a library opens; `all` rechecks every preview-only raw and ORF in the library), and refresh their source facts; not an undo step, virtual-copy metadata, develop settings, and history are kept; files that can't be read are left for next time → {checked, updated: [ids], cleared: [ids] (develop from their raw data now)}",
+        "{all?: bool} — probe again preview-only raws and ORFs whose support another app version checked (the app does this in the background when a library opens; `all` rechecks every preview-only raw and ORF in the library), and refresh their source facts; not an undo step, virtual-copy metadata (except a legacy shutter text, which is repaired), develop settings, and history are kept; files that can't be read are left for next time → {checked, updated: [ids], cleared: [ids] (develop from their raw data now)}",
         always,
         recheck
     )]

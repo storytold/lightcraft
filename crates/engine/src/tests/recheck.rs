@@ -175,7 +175,19 @@ fn reload_reports_file_read_errors_while_a_target_is_current() {
     assert_eq!(x.s.catalog.photo(x.id).unwrap(), &before);
     let items = reload::plan(&mut x.s, &json!({"id": x.id.0})).unwrap();
     x.s.commit("Delete", Op::SetDeleted { id: x.id, deleted: true }).unwrap();
-    assert!(reload::apply(&mut x.s, items, vec![Err("drive offline".into())]).unwrap().failed.is_empty());
+    let failed = reload::apply(&mut x.s, items, vec![Err("drive offline".into())]).unwrap().failed;
+    assert_eq!(failed.iter().map(|f| f.id).collect::<Vec<_>>(), [x.id], "a Reload asked for on a deleted photo still reports its failure");
+}
+
+#[test]
+fn reload_failure_skips_deleted_family_members_that_were_not_selected() {
+    use crate::cmd::reload;
+    let mut x = library("unreadable-deleted-copy");
+    let copy = PhotoId(x.s.execute("photo.virtualCopy", &json!({"ids": [x.id.0]})).unwrap()["ids"][0].as_u64().unwrap());
+    let items = reload::plan(&mut x.s, &json!({"id": x.id.0})).unwrap();
+    x.s.commit("Delete", Op::SetDeleted { id: copy, deleted: true }).unwrap();
+    let failed = reload::apply(&mut x.s, items, vec![Err("drive offline".into())]).unwrap().failed;
+    assert_eq!(failed.iter().map(|f| f.id).collect::<Vec<_>>(), [x.id]);
 }
 
 #[test]

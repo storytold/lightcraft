@@ -321,10 +321,11 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, cancel: Option<&AtomicBool>, forc
         let rewrite = if force { j.cache.take().map(|c| (c, j.cache_generation)) } else { None };
         let reads_file = matches!(j.source, crate::media::SourceRef::File { .. });
         let r = j.run();
-        // a Smart Preview standing in for an original that failed to read is not the original's preview
+        // a Smart Preview standing in for an original that failed to read is not the original's preview; the
+        // photo's other jobs would read the same unreadable file, so they are left
         if reads_file && r.loaded.as_ref().is_some_and(|l| l.from_proxy) {
             ok = false;
-            continue;
+            break;
         }
         if let (Some(((cache, key), generation)), Ok(img)) = (rewrite, r.rendered.as_ref())
             && !cache.put_at(generation, key, Arc::new(img.image.clone()))

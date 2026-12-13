@@ -5,8 +5,10 @@
 //! of it as one undo step. The command itself (agents, CLI, MCP) does all three at once.
 //!
 //! Reloads can overlap (the user picks Reload from Disk again while a first one still reads), so
-//! each [`plan`] takes a ticket and [`apply`] drops a photo's result when a reload planned later
-//! has already been applied to it: an older read never replaces a newer one.
+//! each [`plan`] takes a ticket and [`apply`] drops a family's result for a file when a reload planned
+//! later has already been applied to that family and file: an older read never replaces a newer one.
+//! A superseded read still fills missing metadata on selected targets whose recorded content hash matches
+//! the bytes it read.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -282,9 +284,11 @@ pub fn apply(s: &mut Session, items: Vec<Item>, results: Vec<std::result::Result
                 if !item.source_is_current(&s.reload_tickets) {
                     continue;
                 }
-                // Recently Deleted members are refreshed with their family but not reported.
+                // Explicitly selected photos are reported even in Recently Deleted; Recently Deleted family members
+                // that were not selected are refreshed with their family but not reported.
                 let live = |id: &PhotoId| s.catalog.photo(*id).is_some_and(|p| !p.deleted);
-                let mut ids: Vec<_> = item.metadata_targets.iter().copied().filter(|id| item.source_targets.contains(id) && live(id)).collect();
+                let mut ids: Vec<_> =
+                    item.metadata_targets.iter().copied().filter(|id| item.source_targets.contains(id) && s.catalog.photo(*id).is_some()).collect();
                 if ids.is_empty() {
                     ids.extend(item.source_targets.iter().copied().find(live));
                 }

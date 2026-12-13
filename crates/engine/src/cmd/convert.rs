@@ -1047,6 +1047,18 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::Ordering;
 
+        // The keys hash the process-wide lens database generation, which other tests bump by reloading it, so
+        // the comparisons run alone in a child process.
+        const CHILD: &str = "LIGHTCRAFT_TEST_RELOAD_WB_KEYS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "cmd::convert::tests::reload_refreshes_offline_wb_without_changing_online_cache_keys", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
         let (mut s, id, online, proxy_present) = kelvin_raw(Path::new("smart-preview-key-test"));
         let keys = |s: &mut Session| {
             let ph = s.catalog.photo(id).unwrap().clone();

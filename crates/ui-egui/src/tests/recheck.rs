@@ -183,7 +183,7 @@ fn a_negative_reload_notice_requires_an_accepted_probe_even_when_unchanged() {
         let ctx = egui::Context::default();
         app.install_framework(&ctx);
         ctx.enable_accesskit();
-        let mut frame = ctx.run_pass(Default::default(), |ctx| {
+        let frame = ctx.run_pass(Default::default(), |ctx| {
             assert!(crate::tasks::wait(&mut app, ctx, Duration::from_secs(10)));
         });
         assert_eq!(app.session.catalog.photo(id).unwrap(), &before);
@@ -192,10 +192,7 @@ fn a_negative_reload_notice_requires_an_accepted_probe_even_when_unchanged() {
         match case {
             "unreadable" => {
                 assert!(notice.is_some_and(|text| text.starts_with("Could not read this photo.") && text.contains("preview.dng")), "{notice:?}");
-                let tree = frame.platform_output.accesskit_update.take().expect("AccessKit is on");
-                assert!(tree.nodes.iter().any(|(_, node)| {
-                    node.role() == egui::accesskit::Role::Status && node.live() == Some(egui::accesskit::Live::Polite) && node.label() == notice
-                }));
+                assert_eq!(live_toast_nodes(&mut app, &ctx), 1, "one live node announces the failure");
             }
             "unchanged" => assert_eq!(notice, Some("This raw variant still can't be decoded")),
             _ => assert_eq!(notice, None, "{case}"),
@@ -390,6 +387,16 @@ fn a_cancelled_reload_reports_only_what_it_did() {
     }
 }
 
+/// Show the current toast for a frame and count the polite live nodes in the tree that carry its text.
+fn live_toast_nodes(app: &mut LightcraftApp, ctx: &egui::Context) -> usize {
+    let text = app.ui.toast.as_ref().map(|(text, _, _)| text.clone()).expect("a toast is showing");
+    app.canvas_rect = Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0)));
+    let mut frame = ctx.run_pass(Default::default(), |ctx| crate::panels::toast(app, ctx));
+    let tree = frame.platform_output.accesskit_update.take().expect("AccessKit is on");
+    frame.drop_without_applying_deltas();
+    tree.nodes.iter().filter(|(_, node)| node.live() == Some(egui::accesskit::Live::Polite) && node.value() == Some(text.as_str())).count()
+}
+
 /// Reload from Disk says which files it couldn't read, however many photos it was asked for.
 #[test]
 fn reload_reports_the_photos_it_could_not_read() {
@@ -402,15 +409,12 @@ fn reload_reports_the_photos_it_could_not_read() {
     let ctx = egui::Context::default();
     app.install_framework(&ctx);
     ctx.enable_accesskit();
-    let mut frame = ctx.run_pass(Default::default(), |ctx| {
+    let frame = ctx.run_pass(Default::default(), |ctx| {
         assert!(crate::tasks::wait(&mut app, ctx, Duration::from_secs(10)));
     });
     let notice = app.ui.toast.as_ref().map(|(text, _, _)| text.as_str());
     assert!(notice.is_some_and(|text| text.starts_with("Could not read 2 photos.") && text.contains("one.dng")), "{notice:?}");
-    let tree = frame.platform_output.accesskit_update.take().expect("AccessKit is on");
-    assert!(tree.nodes.iter().any(|(_, node)| {
-        node.role() == egui::accesskit::Role::Status && node.live() == Some(egui::accesskit::Live::Polite) && node.label() == notice
-    }));
+    assert_eq!(live_toast_nodes(&mut app, &ctx), 1, "one live node announces the failure");
     frame.drop_without_applying_deltas();
 }
 

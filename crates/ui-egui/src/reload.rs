@@ -8,7 +8,6 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use craft::ui::runtime::access::{Politeness, announce};
 use lightcraft_engine::EngineError;
 use lightcraft_engine::cmd::reload;
 use serde_json::{Value, json};
@@ -18,9 +17,9 @@ use crate::LightcraftApp;
 /// The activity stack's label while the files are read (the menu item's name, already translated).
 pub const LABEL: &str = "Reload from Disk";
 
-/// Report a Reload error while leaving keyboard focus on the original control.
+/// Report a Reload error while leaving keyboard focus on the original control. The toast carries the
+/// polite live node screen readers announce.
 pub(crate) fn report_error(app: &mut LightcraftApp, ctx: &egui::Context, message: String) {
-    announce(ctx, message.clone(), Politeness::Polite);
     app.toast_error(ctx, message);
 }
 
