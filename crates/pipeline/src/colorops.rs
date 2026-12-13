@@ -16,6 +16,8 @@ pub enum ColorInput {
     /// A new Point Color entry follows any existing entries.
     Point,
     Bw,
+    /// The masks' own Point Color: after the photo's colour tools, and the Point Color the masks in the settings hold.
+    MaskPoint,
 }
 
 /// OkLCh from mean OkLab over a 3×3 footprint of the SDR proxy, at normalized photo coordinates.
@@ -49,7 +51,9 @@ pub fn sample(
     // Truncate after profile expansion, which can itself add curves, mixer edits and grading.
     let ops = &mut fp.ops.0;
     ops.bw = None;
-    ops.grading = None;
+    if input != ColorInput::MaskPoint {
+        ops.grading = None;
+    }
     if input == ColorInput::Point {
         ops.vibrance = 0.;
         ops.saturation = 0.;

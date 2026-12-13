@@ -618,10 +618,10 @@ fn op_variants_are_versioned() {
             Op::SetLensChecked { .. } => 16,
         }
     }
-    /// v17: `EmbeddedLens.source = chosen` (v16: `Photo.lens_checked`; v15: `Enhance.denoise_model`; v14: `Analysis.rank`;
+    /// v18: `LocalAdjustments.grain`, `Mask.disabled_sections`, `Mask.point_colors` (v17: `EmbeddedLens.source = chosen`; v16: `Photo.lens_checked`; v15: `Enhance.denoise_model`; v14: `Analysis.rank`;
     /// v13: Lens Blur; v12: `Catalog.grids` and `SegMask.grid`; v11: `EmbeddedLens.source`; v10: `Mask.on_photo`; v9:
     /// `Photo.preview_checked` and `Op::SetContent.preview_checked`).
-    const NEWEST_FIELDS: u32 = 17;
+    const NEWEST_FIELDS: u32 = 18;
     let newest = since(&Op::SetLensChecked { id: PhotoId(1), checked: String::new() });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
