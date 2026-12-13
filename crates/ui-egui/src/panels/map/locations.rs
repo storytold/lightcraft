@@ -265,7 +265,7 @@ impl<'a> Tree<'a> {
             if let Some((id, text)) = m.renaming_folder.as_mut()
                 && *id == f.id
             {
-                if let Some(done) = rename_field(ui, text) {
+                if let Some(done) = rename_field(ui, "field:folderName", text) {
                     *ask = Some(Ask::Folder(f.id, "rename", done.map_or(Value::Null, |n| json!(n))));
                 }
                 return;
@@ -327,7 +327,7 @@ impl<'a> Tree<'a> {
             if let Some((id, text)) = m.renaming.as_mut()
                 && *id == l.id
             {
-                if let Some(done) = rename_field(ui, text) {
+                if let Some(done) = rename_field(ui, "field:locationName", text) {
                     *ask = Some(Ask::Location(l.id, "rename", done.map_or(Value::Null, |n| json!(n))));
                 }
                 return;
@@ -440,11 +440,11 @@ fn row_menu(ui: &egui::Ui, resp: &egui::Response, add: impl FnOnce(&mut egui::Ui
     popup.show(add);
 }
 
-/// An inline rename field: `Some(Some(name))` when committed, `Some(None)` when cancelled or left.
-fn rename_field(ui: &mut egui::Ui, text: &mut String) -> Option<Option<String>> {
-    let r = crate::text_field::TextField::singleline("field:locationName", text).width(120.0).show(ui);
+/// An inline rename field `id`: `Some(Some(name))` when committed, `Some(None)` when cancelled or left.
+fn rename_field(ui: &mut egui::Ui, id: &str, text: &mut String) -> Option<Option<String>> {
+    let r = crate::text_field::TextField::singleline(id, text).width(120.0).show(ui);
     if !r.editing {
-        crate::text_field::focus(ui.ctx(), "field:locationName");
+        crate::text_field::focus(ui.ctx(), id);
     }
     if r.committed() {
         Some(Some(text.clone()))
@@ -490,6 +490,14 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
     if app.session.map.locations.is_incomplete() {
         ui.horizontal_wrapped(|ui| {
             ui.add_space(8.0);
+            // a file unreadable at open can't be kept as it is (map.locations.confirm refuses): it is read again on reopening
+            if app.session.locations_writable().is_err() {
+                let note = crate::i18n::tr(
+                    "Saved locations couldn't be read, so exports leave out the location of every photo that has one. Make locations.json readable and reopen the library.",
+                );
+                ui.label(egui::RichText::new(note).small().color(t.text));
+                return;
+            }
             let note = crate::i18n::tr("Some saved locations couldn't be read, so exports leave out the location of every photo that has one.");
             ui.label(egui::RichText::new(note).small().color(t.text));
             let b = ui.small_button(crate::i18n::tr("Keep This List"));
@@ -585,6 +593,7 @@ fn new_location(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, cen
             reveal(app, ctx, v["folder"].as_u64());
             m.active_location = v["id"].as_u64();
             m.renaming = m.active_location.map(|id| (id, name));
+            m.renaming_folder = None;
         }
         Err(e) => app.toast(ctx, e),
     }
@@ -604,8 +613,8 @@ fn reveal(app: &mut LightcraftApp, ctx: &egui::Context, folder: Option<u64>) {
     }
 }
 
-/// The folder button and New Folder Inside: a folder in `parent` (which opens, with those above it), picked
-/// and named in place.
+/// The folder button and New Folder Inside: a folder in `parent` (which opens, with those above it),
+/// named in place. The folder picked stays as it was, so the next row still goes where it went.
 fn new_folder(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, parent: Option<u64>) {
     let n = app.session.map.locations.folders().len() + 1;
     let name = crate::i18n::tr_format!("Folder {n}", n = n);
@@ -613,8 +622,8 @@ fn new_folder(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, paren
     match app.run("map.folder.add", json!({"name": name, "parent": parent})) {
         Ok(v) => {
             reveal(app, ctx, parent);
-            m.active_folder = v["id"].as_u64();
-            m.renaming_folder = m.active_folder.map(|id| (id, name));
+            m.renaming_folder = v["id"].as_u64().map(|id| (id, name));
+            m.renaming = None;
         }
         Err(e) => app.toast(ctx, e),
     }
@@ -624,7 +633,8 @@ fn new_folder(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, paren
 fn act_folder(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, id: u64, what: &str, v: Value) {
     let r = match what {
         "pick" => {
-            m.active_folder = Some(id);
+            // the picked one again: unpicked, so new rows go to the top level
+            m.active_folder = (m.active_folder != Some(id)).then_some(id);
             Ok(Value::Null)
         }
         "open" => app.run("map.folder.update", json!({"id": id, "open": v})),
@@ -635,6 +645,9 @@ fn act_folder(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, id: u
                 Some((cur, _)) if cur == id => None,
                 _ => app.session.map.locations.folder(id).map(|f| (id, f.name.clone())),
             };
+            if m.renaming_folder.is_some() {
+                m.renaming = None;
+            }
             Ok(Value::Null)
         }
         "rename" => {
@@ -701,6 +714,9 @@ fn act(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, view: (&mut 
                 Some((cur, _)) if cur == id => None,
                 _ => app.session.map.locations.get(id).map(|l| (id, l.name.clone())),
             };
+            if m.renaming.is_some() {
+                m.renaming_folder = None;
+            }
             Ok(Value::Null)
         }
         "rename" => {

@@ -661,7 +661,7 @@ impl Session {
     /// Whether the saved locations can be saved: not when `locations.json` couldn't be read at open
     /// (it is never overwritten then). Location commands check it before changing anything, so no
     /// edit lives only in memory.
-    pub(crate) fn locations_writable(&self) -> Result<()> {
+    pub fn locations_writable(&self) -> Result<()> {
         if self.library.as_ref().is_some_and(|l| l.blocked.contains(&crate::locations::FILE)) {
             return Err(EngineError::Other(format!(
                 "{0} couldn't be read when the library opened, so it isn't overwritten; reopen the library to change saved locations",

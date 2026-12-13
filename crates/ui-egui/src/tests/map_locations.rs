@@ -418,3 +418,76 @@ fn a_saved_location_rows_menu_opens_by_keyboard() {
     key(&mut h, "F10", true);
     assert!(widget(&h, "map:location:menu:rename").is_some(), "Shift+F10 opens it too");
 }
+
+/// Given no folder picked, When the folder button is clicked twice, Then both folders are made at
+/// the top level (a new folder isn't picked); a folder picked by a click is unpicked by another.
+#[test]
+fn new_folders_stay_where_they_were_asked_and_a_picked_folder_unpicks() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let button = widget(&h, "icon:map:folder:new").expect("the folder button").center();
+    for _ in 0..2 {
+        click(&mut h, button, egui::PointerButton::Primary);
+        h.app.ui.map.renaming_folder = None;
+        frames(&mut h, 2);
+    }
+    let folders = h.app.session.map.locations.folders().to_vec();
+    assert_eq!(folders.len(), 2);
+    assert!(folders.iter().all(|f| f.parent.is_none()), "both at the top level: {folders:?}");
+    let row = widget(&h, &format!("map:folder:{}", folders[0].id)).expect("the folder's row").center();
+    click(&mut h, row, egui::PointerButton::Primary);
+    assert_eq!(h.app.ui.map.active_folder, Some(folders[0].id), "picked");
+    click(&mut h, row, egui::PointerButton::Primary);
+    assert!(h.app.ui.map.active_folder.is_none(), "picked again: unpicked");
+}
+
+/// One rename at a time, each kind in its own field: a new folder named in place ends a
+/// location's rename, and a new location ends a folder's.
+#[test]
+fn a_location_and_a_folder_are_never_renamed_at_once() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    h.app.run("library.select", json!({"ids": []})).unwrap();
+    frames(&mut h, 2);
+    let plus = widget(&h, "map:location:new").unwrap().center();
+    click(&mut h, plus, egui::PointerButton::Primary);
+    assert!(h.app.ui.map.renaming.is_some() && widget(&h, "field:locationName").is_some(), "the location is named in place");
+    let button = widget(&h, "icon:map:folder:new").unwrap().center();
+    click(&mut h, button, egui::PointerButton::Primary);
+    assert!(h.app.ui.map.renaming_folder.is_some() && h.app.ui.map.renaming.is_none(), "the folder's rename ended the location's");
+    assert!(widget(&h, "field:folderName").is_some() && widget(&h, "field:locationName").is_none(), "in the folder's own field");
+    click(&mut h, plus, egui::PointerButton::Primary);
+    assert!(h.app.ui.map.renaming.is_some() && h.app.ui.map.renaming_folder.is_none(), "and the other way round");
+}
+
+/// A library at `dir` with a locations.json made by `make`, on the Map view.
+fn library_with_locations(tag: &str, make: impl FnOnce(&std::path::Path)) -> (Headless, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("lc-ui-map-locations-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    make(&dir.join("locations.json"));
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    session.open_library(&dir, true).unwrap();
+    let mut h = Headless::new(LightcraftApp::new(session, Services { png: None, ..Default::default() }), [1200.0, 1000.0], 1.0);
+    h.app.run("view.map", json!({})).unwrap();
+    frames(&mut h, 4);
+    (h, dir)
+}
+
+/// Keep This List is offered when entries of locations.json were left out, not when the file
+/// couldn't be read at all (map.locations.confirm refuses that; reopening reads it again).
+#[test]
+fn keep_this_list_is_offered_only_when_it_can_work() {
+    let (h, dir) = library_with_locations("dropped", |f| {
+        std::fs::write(f, br#"{"version": 1, "locations": [{"id": 1, "name": "", "lat": 48.85, "lon": 2.35, "radius": 500}]}"#).unwrap();
+    });
+    assert!(h.app.session.map.locations.is_incomplete());
+    assert!(widget(&h, "map:locations:confirm").is_some(), "entries left out: the list can be kept");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+    // a folder where the file should be: reading fails
+    let (mut h, dir) = library_with_locations("unreadable", |f| std::fs::create_dir_all(f).unwrap());
+    assert!(h.app.session.map.locations.is_incomplete());
+    assert!(h.app.run("map.locations.confirm", json!({})).is_err(), "the list can't be kept");
+    assert!(widget(&h, "map:locations:confirm").is_none(), "so no button offers it");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
