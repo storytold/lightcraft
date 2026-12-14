@@ -1001,12 +1001,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     if (pu(F_LUT) != 0u) {
-        let lc = clamp(e, vec3<f32>(0.0), vec3<f32>(1.0));
+        let clips = hdr && pu(F_LUT_CLIP) != 0u;
+        // (`lut_hdr` in finish.rs) a colour table that clips to its space is baked over that space
+        // past SDR white: the colour is held to the bake's domain, never to SDR white first
+        let lo = select(vec3<f32>(0.0), vec3<f32>(pf(F_LUT_MIN), pf(F_LUT_MIN + 1u), pf(F_LUT_MIN + 2u)), clips);
+        let hi = select(vec3<f32>(1.0), max(vec3<f32>(pf(F_LUT_MAX), pf(F_LUT_MAX + 1u), pf(F_LUT_MAX + 2u)), lo), clips);
+        let lc = clamp(e, lo, hi);
         let m = lut_apply(lc);
         if (hdr) {
             // the LUT sees SDR values; the part above SDR white is carried over, except through a
             // colour table that clips to its space (its result is all there is)
-            let base = select(e, lc, pu(F_LUT_CLIP) != 0u);
+            let base = select(e, lc, clips);
             e = base + (m - lc) * pf(F_LUT_AMT);
         } else {
             e = e + (m - e) * pf(F_LUT_AMT);

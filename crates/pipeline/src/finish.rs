@@ -393,7 +393,7 @@ impl FinishParams {
             shadow_tint: if calibration { (s.calibration.shadows_tint / 100.0) as f32 } else { 0.0 },
             tone: base_tone(s, info, peak),
             light: crate::light_v3::LightOps::new(s, info),
-            lut: cube.or_else(|| table.as_ref().and_then(|t| t.table.bake(&to_out, t.k)).map(|l| (l, 1.0))),
+            lut: cube.or_else(|| table.as_ref().and_then(|t| t.table.bake(&to_out, t.k, t.top(peak))).map(|l| (l, 1.0))),
             table,
             ops: ColorOps::new(s),
             curves: if s.process.process() < Process::V18 { curve_luts(&s.curve) } else { None },
@@ -443,8 +443,8 @@ impl FinishParams {
         self.out_luma = d.luma;
         self.out_trc = OutputTrc::Srgb;
         self.proof = proof.map(|pr| pr.params_display(d));
-        if let Some(TableAt { table: t, k, .. }) = &self.table {
-            self.lut = t.bake(&self.to_out, *k).map(|l| (l, 1.0));
+        if let Some(t) = &self.table {
+            self.lut = t.table.bake(&self.to_out, t.k, t.top(self.peak)).map(|l| (l, 1.0));
         }
     }
 }
@@ -467,6 +467,16 @@ pub struct TableAt {
     pub k: f64,
     /// Its profile is made for SDR only (see [`FinishParams::lut_clips`]).
     pub sdr_only: bool,
+}
+
+impl TableAt {
+    /// The brightest linear output its bake covers in a render whose peak is `peak`
+    /// ([`crate::color_table::ColorTable::bake`]): the peak, so a table that clips keeps the
+    /// headroom of colours inside its space; SDR white for a profile made for SDR only (its table
+    /// sees SDR values and the part above is carried over).
+    pub fn top(&self, peak: f32) -> f32 {
+        if self.sdr_only { 1.0 } else { peak }
+    }
 }
 
 /// The colour table of `s`'s profile (from `info`'s snapshot of the imported profiles) and the
@@ -844,14 +854,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
             }
             e = add_grain(fp, &crystal_row, x, y, e, hdr);
             let e = match &p_lut {
-                Some((l, k)) if hdr => {
-                    // the LUT sees SDR values; the part above SDR white is carried over, except
-                    // through a colour table that clips to its space (its result is all there is)
-                    let c = e.map(|v| v.clamp(0.0, 1.0));
-                    let m = l.apply(c);
-                    let base = if lut_clips { c } else { e };
-                    [base[0] + (m[0] - c[0]) * k, base[1] + (m[1] - c[1]) * k, base[2] + (m[2] - c[2]) * k]
-                }
+                Some((l, k)) if hdr => lut_hdr(l, *k, e, lut_clips),
                 Some((l, k)) => {
                     let m = l.apply(e.map(|v| v.clamp(0.0, 1.0)));
                     [e[0] + (m[0] - e[0]) * k, e[1] + (m[1] - e[1]) * k, e[2] + (m[2] - e[2]) * k]
@@ -862,6 +865,19 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
         }
     });
     out
+}
+
+/// LUT `l` at `k` on an HDR render's encoded colour `e` (above 1: above SDR white). A `.cube` LUT
+/// or a table that extends its space sees SDR values and the part above SDR white is carried
+/// over. A colour table that clips to its space (`clips`) gives all there is: its bake covers its
+/// own space past SDR white ([`crate::color_table::ColorTable::domain`]), so the colour is held to
+/// that (never to SDR white first) and the table clips only what its space can't hold.
+pub(crate) fn lut_hdr(l: &crate::lut::Lut3d, k: f32, e: [f32; 3], clips: bool) -> [f32; 3] {
+    let c: [f32; 3] =
+        if clips { std::array::from_fn(|i| e[i].clamp(l.domain_min[i], l.domain_max[i].max(l.domain_min[i]))) } else { e.map(|v| v.clamp(0.0, 1.0)) };
+    let m = l.apply(c);
+    let base = if clips { c } else { e };
+    [base[0] + (m[0] - c[0]) * k, base[1] + (m[1] - c[1]) * k, base[2] + (m[2] - c[2]) * k]
 }
 
 #[inline]

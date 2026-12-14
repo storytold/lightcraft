@@ -1662,46 +1662,77 @@ fn hdr_float_render_matches() {
     }
     let mut with_lut = raw.clone();
     with_lut.profiles.set("lut:gpu-test-hdr", lightcraft_pipeline::imported::Registration { lut: Some(look_lut(17, 1.0)), ..Default::default() });
-    // profiles' colour tables: one that clips to its space (nothing above SDR white carried over),
-    // one that extends it
+    // profiles' colour tables: one that clips to its space (sRGB: nothing above SDR white is
+    // inside it), one that extends it, and one that clips to a wider space than the output's
+    // (Rec. 2020: an HDR colour inside it keeps its headroom, baked past SDR white)
     let swap = |c: [f64; 3]| [c[1], c[0], c[2]];
-    for (id, gamut) in [("lut:gpu-test-hdr-clip", 0), ("lut:gpu-test-hdr-extend", 1)] {
-        let text = lightcraft_pipeline::color_table::decode::encode::table(9, swap, (0, 1, gamut, 0.0, 2.0));
+    for (id, primaries, gamut) in [("lut:gpu-test-hdr-clip", 0, 0), ("lut:gpu-test-hdr-extend", 0, 1), ("lut:gpu-test-hdr-clip-2020", 4, 0)] {
+        let text = lightcraft_pipeline::color_table::decode::encode::table(9, swap, (primaries, 1, gamut, 0.0, 2.0));
         let table = lightcraft_pipeline::color_table::decode(&text).unwrap();
         with_lut.profiles.set(id, lightcraft_pipeline::imported::Registration { table: Some(table), ..Default::default() });
     }
-    let cases: [(&str, Edit); 9] = [
-        ("HDR vignette out", |s| s.vignette.amount = -40.0),
-        ("HDR vignette lighten", |s| s.vignette.amount = 40.0),
-        ("HDR saturated", saturated),
-        ("HDR curves", |s| {
-            s.curve.master = vec![Point::new(0.0, 0.05), Point::new(0.5, 0.55), Point::new(1.0, 0.95)];
-            s.curve.blue = vec![Point::new(0.0, 0.0), Point::new(0.5, 0.45), Point::new(1.0, 1.0)];
-            s.curve.refine_saturation = 20.0;
-        }),
-        ("HDR grain", |s| {
-            s.grain.amount = 50.0;
-            s.grain.size = 40.0;
-            s.grain.roughness = 60.0;
-        }),
-        ("HDR LUT", |s| {
-            s.profile.id = "lut:gpu-test-hdr".into();
-            s.profile.amount = 80.0;
-        }),
-        ("HDR colour table that clips", |s| {
-            s.profile.id = "lut:gpu-test-hdr-clip".into();
-            s.profile.amount = 100.0;
-        }),
-        ("HDR colour table that extends", |s| {
-            s.profile.id = "lut:gpu-test-hdr-extend".into();
-            s.profile.amount = 100.0;
-        }),
-        ("HDR peak 1 stop", |s| s.hdr.max_ev = 1.0),
+    // (name, edit, whether samples leave SDR)
+    let cases: [(&str, Edit, bool); 10] = [
+        ("HDR vignette out", |s| s.vignette.amount = -40.0, true),
+        ("HDR vignette lighten", |s| s.vignette.amount = 40.0, true),
+        ("HDR saturated", saturated, true),
+        (
+            "HDR curves",
+            |s| {
+                s.curve.master = vec![Point::new(0.0, 0.05), Point::new(0.5, 0.55), Point::new(1.0, 0.95)];
+                s.curve.blue = vec![Point::new(0.0, 0.0), Point::new(0.5, 0.45), Point::new(1.0, 1.0)];
+                s.curve.refine_saturation = 20.0;
+            },
+            true,
+        ),
+        (
+            "HDR grain",
+            |s| {
+                s.grain.amount = 50.0;
+                s.grain.size = 40.0;
+                s.grain.roughness = 60.0;
+            },
+            true,
+        ),
+        (
+            "HDR LUT",
+            |s| {
+                s.profile.id = "lut:gpu-test-hdr".into();
+                s.profile.amount = 80.0;
+            },
+            true,
+        ),
+        (
+            "HDR colour table that clips",
+            |s| {
+                s.profile.id = "lut:gpu-test-hdr-clip".into();
+                s.profile.amount = 100.0;
+            },
+            false,
+        ),
+        // a Rec. 2020 table that clips, in sRGB output: colours inside its space keep their headroom
+        (
+            "HDR colour table that clips to a wider space",
+            |s| {
+                s.profile.id = "lut:gpu-test-hdr-clip-2020".into();
+                s.profile.amount = 100.0;
+            },
+            true,
+        ),
+        (
+            "HDR colour table that extends",
+            |s| {
+                s.profile.id = "lut:gpu-test-hdr-extend".into();
+                s.profile.amount = 100.0;
+            },
+            true,
+        ),
+        ("HDR peak 1 stop", |s| s.hdr.max_ev = 1.0, true),
     ];
-    for (name, edit) in cases {
+    for (name, edit, over) in cases {
         let mut s = hdr(Process::LATEST);
         edit(&mut s);
-        check_hdr(name, &src, &with_lut, &s, &req, true);
+        check_hdr(name, &src, &with_lut, &s, &req, over);
     }
     // Apple ProRAW: Lightroom's chain with the highlights lifted past white
     let proraw = SourceInfo { proraw: Some(proraw_tone()), ..raw.clone() };

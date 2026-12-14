@@ -291,13 +291,21 @@ impl ColorTable {
 
     /// The table as a LUT over the per-pixel stage's output encoding (the sRGB curve on the linear
     /// RGB that `to_out` takes linear Rec.2020 to), at Amount `k` (the LUT is then used at 1).
+    ///
+    /// `top` is the brightest linear output the LUT must cover: 1 (SDR white) unless an HDR render
+    /// keeps what a table that clips gives above it ([`Self::domain`]); then its grid reaches past
+    /// SDR white as far as the table's own space does (at most `top`), so a colour inside that
+    /// space keeps its headroom and only one outside it is clipped (in the table's space, at each
+    /// grid point, never in the output space first).
     /// Results are kept in the shared cache: an Amount drag re-blends without looking the table up
     /// again. Nothing is computed under the cache's lock (two threads may compute the same result
     /// once each; the second one kept wins), so bakes on several threads, and bakes from inside the
     /// thread pool the work itself runs on, never wait on one another. `None`: the table's text no
     /// longer decodes.
-    pub fn bake(&self, to_out: &[[f32; 3]; 3], k: f64) -> Option<Arc<Lut3d>> {
+    pub fn bake(&self, to_out: &[[f32; 3]; 3], k: f64, top: f32) -> Option<Arc<Lut3d>> {
         let m = to_out.map(|r| r.map(f32::to_bits));
+        let dom = self.domain(to_out, top);
+        let m = (m, dom.map(f32::to_bits));
         let key = CacheKey::Baked(self.text.clone(), m, k.to_bits());
         if let Some(Cached::Baked(l)) = cache_get(&key) {
             return Some(l);
@@ -307,7 +315,7 @@ impl ColorTable {
             e
         } else {
             let lut = self.lut()?;
-            let e = Arc::new(self.grid_ends(&lut, to_out));
+            let e = Arc::new(self.grid_ends(&lut, to_out, dom));
             cache_put(ends_key, Cached::Ends(e.clone()));
             e
         };
@@ -331,14 +339,33 @@ impl ColorTable {
                 })
             })
             .collect();
-        let lut = Arc::new(Lut3d { size: n, data, domain_min: [0.0; 3], domain_max: [1.0; 3], title: None });
+        let lut = Arc::new(Lut3d { size: n, data, domain_min: [0.0; 3], domain_max: dom, title: None });
         cache_put(key, Cached::Baked(lut.clone()));
         Some(lut)
     }
 
-    /// For every point of the output grid: what the Amount blends between, in the table's
-    /// encoding, and the matrix back to linear output RGB.
-    fn grid_ends(&self, lut: &Lut3d, to_out: &[[f32; 3]; 3]) -> GridEnds {
+    /// The encoded output values a bake covers, per channel (from 0): SDR white (1) when `top` is 1
+    /// or less, else as far as the brightest colour of the table's own space reaches in that
+    /// channel of the output (the most of each row of the matrix from the table's linear RGB to
+    /// the output's, over the table's cube), at most `top`, never below 1. Clipping in the output
+    /// space before the table (the grid's 0–1) would flatten an HDR colour the table's space holds.
+    pub fn domain(&self, to_out: &[[f32; 3]; 3], top: f32) -> [f32; 3] {
+        if top.is_nan() || top <= 1.0 || self.gamut != Gamut::Clip {
+            return [1.0; 3];
+        }
+        let to_out = Mat3(to_out.map(|r| r.map(f64::from)));
+        let back = to_out.mul(&self.primaries.space().to_space(&REC2020));
+        let white = self.transfer.decode(1.0);
+        std::array::from_fn(|i| {
+            let reach = back.0[i].iter().map(|v| v.max(0.0)).sum::<f64>() * white;
+            let reach = if reach.is_finite() { reach.min(f64::from(top)) } else { 1.0 };
+            (srgb_enc(reach) as f32).max(1.0)
+        })
+    }
+
+    /// For every point of the output grid (over `dom`, see [`Self::domain`]): what the Amount
+    /// blends between, in the table's encoding, and the matrix back to linear output RGB.
+    fn grid_ends(&self, lut: &Lut3d, to_out: &[[f32; 3]; 3], dom: [f32; 3]) -> GridEnds {
         let to_out = Mat3(to_out.map(|r| r.map(f64::from)));
         let out_to_2020 = to_out.inverse().unwrap_or(Mat3::IDENTITY);
         let space = self.primaries.space();
@@ -350,7 +377,8 @@ impl ColorTable {
         let pairs = (0..n * n * n)
             .into_par_iter()
             .map(|i| {
-                let e = [i % n, i / n % n, i / (n * n)].map(|x| x as f64 / d);
+                let e = [i % n, i / n % n, i / (n * n)];
+                let e: [f64; 3] = std::array::from_fn(|c| e[c] as f64 / d * f64::from(dom[c]));
                 let t = into.apply(e.map(srgb_dec)).map(|x| self.transfer.encode(x));
                 self.ends(lut, t)
             })
@@ -375,10 +403,26 @@ pub const CACHE_BUDGET: usize = 96 << 20;
 enum CacheKey {
     /// A table's decoded values.
     Table(Arc<str>),
-    /// A table's grid ends for an output matrix.
-    Ends(Arc<str>, [[u32; 3]; 3]),
-    /// A baked LUT for an output matrix and an Amount.
-    Baked(Arc<str>, [[u32; 3]; 3], u64),
+    /// A table's grid ends for an output matrix and the grid's domain ([`ColorTable::domain`]).
+    Ends(Arc<str>, ([[u32; 3]; 3], [u32; 3])),
+    /// A baked LUT for an output matrix, the grid's domain and an Amount.
+    Baked(Arc<str>, ([[u32; 3]; 3], [u32; 3]), u64),
+}
+
+impl CacheKey {
+    /// What the key keeps alive: its table text, charged to every entry that holds it (an entry
+    /// may be the text's last holder once the profile is gone, so the budget bounds texts too).
+    fn bytes(&self) -> usize {
+        let text = match self {
+            CacheKey::Table(t) | CacheKey::Ends(t, _) | CacheKey::Baked(t, ..) => t.len(),
+        };
+        text.saturating_add(std::mem::size_of::<CacheKey>())
+    }
+}
+
+/// What an entry is charged against [`CACHE_BUDGET`]: its value and its key.
+fn entry_bytes(key: &CacheKey, value: &Cached) -> usize {
+    key.bytes().saturating_add(value.bytes())
 }
 
 #[derive(Clone)]
@@ -431,7 +475,7 @@ fn cache_peek(key: &CacheKey) -> Option<Cached> {
 }
 
 fn cache_put(key: CacheKey, value: Cached) {
-    let size = value.bytes();
+    let size = entry_bytes(&key, &value);
     // (more than the whole budget: used once, not kept)
     if size > CACHE_BUDGET {
         return;
@@ -441,12 +485,12 @@ fn cache_put(key: CacheKey, value: Cached) {
     let tick = c.tick;
     if let Some(i) = c.entries.iter().position(|e| e.0 == key) {
         let old = c.entries.swap_remove(i);
-        c.bytes = c.bytes.saturating_sub(old.1.bytes());
+        c.bytes = c.bytes.saturating_sub(entry_bytes(&old.0, &old.1));
     }
     while c.bytes.saturating_add(size) > CACHE_BUDGET {
         let Some(i) = c.entries.iter().enumerate().min_by_key(|(_, e)| e.2).map(|(i, _)| i) else { break };
         let old = c.entries.swap_remove(i);
-        c.bytes = c.bytes.saturating_sub(old.1.bytes());
+        c.bytes = c.bytes.saturating_sub(entry_bytes(&old.0, &old.1));
     }
     c.entries.push((key, value, tick));
     c.bytes = c.bytes.saturating_add(size);
@@ -456,6 +500,14 @@ fn cache_put(key: CacheKey, value: Cached) {
 pub fn cache_usage() -> (usize, usize) {
     let c = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     (c.bytes, c.entries.len())
+}
+
+/// What the shared cache keeps alive now, counted afresh from its entries (not from its own tally): each entry's
+/// value and key text.
+#[cfg(test)]
+pub(crate) fn cache_retained() -> usize {
+    let c = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    c.entries.iter().map(|(k, v, _)| entry_bytes(k, v)).sum()
 }
 
 impl ColorTable {

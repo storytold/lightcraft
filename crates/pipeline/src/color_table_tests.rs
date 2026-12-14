@@ -255,7 +255,7 @@ fn bakes_from_many_pool_tasks_at_once_finish() {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         pool.install(|| {
             (0..16).into_par_iter().for_each(|i| {
-                let _ = worker.bake(&to_out, 0.1 + f64::from(i) * 0.05);
+                let _ = worker.bake(&to_out, 0.1 + f64::from(i) * 0.05, 1.0);
             })
         });
         let _ = tx.send(());
@@ -271,19 +271,19 @@ fn bakes_from_many_pool_tasks_at_once_finish() {
 fn a_cached_bake_doesnt_wait_for_another_being_computed() {
     let t = Arc::new(color_table::decode(&table(17, swap_rg, SRGB_TAIL)).unwrap());
     let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    let made = t.bake(&id, 0.5).unwrap();
+    let made = t.bake(&id, 0.5, 1.0).unwrap();
     let answered = Arc::new(std::sync::Mutex::new(None));
     let (other, seen) = (t.clone(), answered.clone());
     color_table::computing::on_next(move || {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(other.bake(&id, 0.5));
+            let _ = tx.send(other.bake(&id, 0.5, 1.0));
         });
         // (a bound for a broken build only: the answer needs no work, and comes at once when the lock is free)
         *seen.lock().unwrap() = Some(rx.recv_timeout(std::time::Duration::from_secs(60)).ok().flatten());
     });
     let e = 0.03f32;
-    assert!(t.bake(&[[1.0 - e, e, 0.0], [0.0, 1.0 - e, e], [e, 0.0, 1.0 - e]], 0.7).is_some());
+    assert!(t.bake(&[[1.0 - e, e, 0.0], [0.0, 1.0 - e, e], [e, 0.0, 1.0 - e]], 0.7, 1.0).is_some());
     let got = answered.lock().unwrap().take().expect("the bake computed");
     let got = got.expect("the made bake was served while the other was computed");
     assert_eq!(got.data, made.data, "the bake made before");
@@ -301,7 +301,7 @@ fn the_table_cache_stays_within_its_budget() {
     for (i, t) in tables.iter().enumerate().skip(1) {
         let e = 0.002 * (i as f32 + 1.0);
         for k in [0.3, 0.6, 1.0] {
-            assert!(t.bake(&[[1.0 - e, e, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], k).is_some());
+            assert!(t.bake(&[[1.0 - e, e, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], k, 1.0).is_some());
             let (bytes, _) = color_table::cache_usage();
             assert!(bytes <= color_table::CACHE_BUDGET, "{bytes} bytes held");
         }
@@ -339,5 +339,68 @@ fn tables_whose_digests_collide_keep_their_own_values() {
     let c = [0.2, 0.7, 0.4];
     assert!(!close(a.apply_encoded(c, 1.0), b.apply_encoded(c, 1.0), 0.05), "each its own values");
     let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    assert_ne!(a.bake(&id, 1.0).unwrap().data, b.bake(&id, 1.0).unwrap().data, "and its own bake");
+    assert_ne!(a.bake(&id, 1.0, 1.0).unwrap().data, b.bake(&id, 1.0, 1.0).unwrap().data, "and its own bake");
+}
+
+/// In HDR a table that clips to its space clips only what that space can't hold: a colour above
+/// the output's SDR white that is inside the table's space keeps its headroom. The render's LUT
+/// step ([`crate::finish::lut_hdr`] over the table's bake) matches the table evaluated directly in
+/// its own space, for an output and a table in different spaces. Clamping to the output's 0–1
+/// before the table (as the bake over 0–1 did) gives red 1.0 for an sRGB red of 1.2 that a
+/// Rec. 2020 table holds.
+#[test]
+fn an_hdr_colour_inside_a_clipping_tables_space_keeps_its_headroom() {
+    // (output space, table primaries and curve, what the table does in its encoding)
+    let cases: [(OutputSpace, (u32, u32), fn([f64; 3]) -> [f64; 3]); 3] = [
+        (OutputSpace::Srgb, (4, 1), |c| c),
+        (OutputSpace::Srgb, (4, 4), |c| [c[0] * 0.9, c[1], c[2] * 0.95]),
+        (OutputSpace::DisplayP3, (2, 2), |c| [c[0], c[1] * 0.92, c[2]]),
+    ];
+    let peak = 8.0f32;
+    for (space, (primaries, transfer), f) in cases {
+        let t = color_table::decode(&table(33, f, (primaries, transfer, 0, 0.0, 2.0))).unwrap();
+        let to_out = space.from_working();
+        let out = Mat3(to_out.map(|r| r.map(f64::from)));
+        let into_table = REC2020.to_space(&t.primaries.space()).mul(&out.inverse().unwrap());
+        let back = out.mul(&t.primaries.space().to_space(&REC2020));
+        let lut = t.bake(&to_out, 1.0, peak).unwrap();
+        // the table applied where it is defined: the output colour taken to the table's encoding
+        let direct = |e: [f64; 3]| {
+            let te = into_table.apply(dec(e)).map(|v| t.transfer.encode(v));
+            let r = t.apply_encoded(te, 1.0).map(|v| t.transfer.decode(v));
+            enc(back.apply(r))
+        };
+        for e in [[1.2, 0.4, 0.3], [1.2, 0.0, 0.0], [1.1, 0.9, 0.2], [1.6, 1.6, 1.6], [0.5, 0.4, 0.3]] {
+            let got = crate::finish::lut_hdr(&lut, 1.0, e.map(|v| v as f32), true).map(f64::from);
+            let want = direct(e);
+            assert!(close(got, want, 0.01), "{space:?} table {primaries}/{transfer}, {e:?}: {got:?}, directly {want:?}");
+        }
+        // an sRGB red of 1.2 is inside these tables' spaces: it keeps headroom
+        let red = crate::finish::lut_hdr(&lut, 1.0, [1.2, 0.4, 0.3], true);
+        assert!(red[0] > 1.05, "{space:?} table {primaries}/{transfer}: {red:?}");
+    }
+    // an SDR render (top 1) and a table in the output's own space bake over 0–1 as before
+    let t = color_table::decode(&table(9, |c| c, (4, 1, 0, 0.0, 2.0))).unwrap();
+    assert_eq!(t.bake(&OutputSpace::Srgb.from_working(), 1.0, 1.0).unwrap().domain_max, [1.0; 3]);
+    let srgb = color_table::decode(&table(9, |c| c, (0, 1, 0, 0.0, 2.0))).unwrap();
+    let d = srgb.domain(&OutputSpace::Srgb.from_working(), peak);
+    assert!(d.iter().all(|v| (v - 1.0).abs() < 1e-4), "{d:?}");
+    // an extending table keeps its 0–1 bake and carries the rest over
+    let ext = color_table::decode(&table(9, |c| c, (4, 1, 1, 0.0, 2.0))).unwrap();
+    assert_eq!(ext.domain(&OutputSpace::Srgb.from_working(), peak), [1.0; 3]);
+}
+
+/// The cache's budget counts the table text each entry keeps alive: tables padded with whitespace (which reading
+/// skips) to 16 MiB each, more of them than the budget holds, never keep more than the budget in texts and values.
+#[test]
+fn the_table_cache_counts_the_text_its_keys_keep() {
+    let pad = " ".repeat(16 << 20);
+    for i in 0..8 {
+        let text = format!("{}{pad}", table(5, |c| [c[0], c[1], c[2] * (0.3 + f64::from(i) * 0.05)], SRGB_TAIL));
+        let t = color_table::decode(&text).unwrap();
+        drop(text);
+        assert!(t.lut().is_some());
+        let held = color_table::cache_retained();
+        assert!(held <= color_table::CACHE_BUDGET, "{held} bytes held after {} tables", i + 1);
+    }
 }
