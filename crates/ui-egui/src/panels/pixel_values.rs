@@ -37,7 +37,7 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     // the middle of the first line
     let line = r.top() + HEIGHT / 2.0;
     let p = ui.painter().clone();
-    p.rect_filled(r, 0.0, t.button);
+    p.rect_filled(r, 0.0, t.field);
     p.line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, t.divider));
     let live = crate::panels::detail::host::live(ui);
     let format = app.ui.pixel_format;
