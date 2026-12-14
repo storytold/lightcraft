@@ -171,19 +171,25 @@ pub fn camera_matches(want: &str, camera: &str) -> bool {
 /// A session's imported profiles by id: what a render can resolve a profile id to. Cloning it is a
 /// snapshot (see the module documentation).
 #[derive(Clone, Debug, Default)]
-pub struct ImportedProfiles(Arc<HashMap<String, Arc<ImportedProfile>>>);
+pub struct ImportedProfiles {
+    map: Arc<HashMap<String, Arc<ImportedProfile>>>,
+    /// How many of them are made for one camera: with none (every `.cube` profile), a snapshot for a photo
+    /// ([`Self::for_camera`]) is the catalogue itself, taken without looking at each profile (a profile browser
+    /// builds one job per profile, so a scan per job grows with the square of the profiles imported).
+    restricted: usize,
+}
 
 impl PartialEq for ImportedProfiles {
     fn eq(&self, other: &ImportedProfiles) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-            || (self.0.len() == other.0.len() && self.0.iter().all(|(id, p)| other.0.get(id).is_some_and(|q| q.fingerprint == p.fingerprint)))
+        Arc::ptr_eq(&self.map, &other.map)
+            || (self.map.len() == other.map.len() && self.map.iter().all(|(id, p)| other.map.get(id).is_some_and(|q| q.fingerprint == p.fingerprint)))
     }
 }
 
 impl ImportedProfiles {
     /// Profile `id`'s content.
     pub fn get(&self, id: &str) -> Option<&Arc<ImportedProfile>> {
-        self.0.get(id)
+        self.map.get(id)
     }
 
     /// Profile `id`'s `.cube` table.
@@ -212,9 +218,8 @@ impl ImportedProfiles {
     /// nothing in it leaves the id with nothing.
     pub fn set(&mut self, id: &str, reg: Registration) {
         let fingerprint = reg.fingerprint();
-        let map = Arc::make_mut(&mut self.0);
+        self.remove(id);
         if fingerprint == 0 {
-            map.remove(id);
             return;
         }
         let camera = reg.camera.filter(|c| !c.trim().is_empty());
@@ -226,28 +231,34 @@ impl ImportedProfiles {
             sdr_only: reg.sdr_only,
             fingerprint,
         };
-        map.insert(id.to_string(), Arc::new(p));
+        self.restricted += usize::from(p.camera.is_some());
+        Arc::make_mut(&mut self.map).insert(id.to_string(), Arc::new(p));
     }
 
     /// A catalogue of just profile `id` with `p`'s content: a render worker's snapshot for one job.
     pub fn only(id: &str, p: Arc<ImportedProfile>) -> ImportedProfiles {
-        ImportedProfiles(Arc::new(HashMap::from([(id.to_string(), p)])))
+        let restricted = usize::from(p.camera.is_some());
+        ImportedProfiles { map: Arc::new(HashMap::from([(id.to_string(), p)])), restricted }
     }
 
     /// Profile `id` renders with nothing of its own any more (deleted).
     pub fn remove(&mut self, id: &str) {
-        if self.0.contains_key(id) {
-            Arc::make_mut(&mut self.0).remove(id);
+        if self.map.contains_key(id)
+            && let Some(gone) = Arc::make_mut(&mut self.map).remove(id)
+        {
+            self.restricted = self.restricted.saturating_sub(usize::from(gone.camera.is_some()));
         }
     }
 
     /// The profiles a photo from camera `camera` can use: those made for another camera are left
     /// out (a render job's snapshot for that photo).
     pub fn for_camera(&self, camera: &str) -> ImportedProfiles {
-        if self.0.values().all(|p| p.fits_camera(camera)) {
+        if self.restricted == 0 || self.map.values().all(|p| p.fits_camera(camera)) {
             return self.clone();
         }
-        ImportedProfiles(Arc::new(self.0.iter().filter(|(_, p)| p.fits_camera(camera)).map(|(id, p)| (id.clone(), p.clone())).collect()))
+        let map: HashMap<_, _> = self.map.iter().filter(|(_, p)| p.fits_camera(camera)).map(|(id, p)| (id.clone(), p.clone())).collect();
+        let restricted = map.values().filter(|p| p.camera.is_some()).count();
+        ImportedProfiles { map: Arc::new(map), restricted }
     }
 
     /// [`Self::fingerprint`] of profile `id` for a photo from camera `camera` (`0` when it is made
@@ -258,11 +269,11 @@ impl ImportedProfiles {
 
     /// How many profiles it holds.
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.map.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.map.is_empty()
     }
 }
 
@@ -444,5 +455,35 @@ mod tests {
         assert_ne!(c.fingerprint(id), with_grey);
         c.set(id, Registration { lut: Some(lut(0.3)), ..Default::default() });
         assert!(c.table(id).is_none() && c.look(id).is_none());
+    }
+
+    /// A catalogue keeps count of its camera-restricted profiles through every change, so a photo's
+    /// snapshot of one with none is the catalogue itself (no scan of its profiles per render job),
+    /// and one with some still leaves them out for other cameras.
+    #[test]
+    fn a_snapshot_without_camera_restricted_profiles_is_the_catalogue_itself() {
+        let mut c = ImportedProfiles::default();
+        for i in 0..50 {
+            c.set(&format!("lut:test-many-{i}"), Registration { lut: Some(lut(i as f32 / 50.0)), ..Default::default() });
+        }
+        assert_eq!(c.restricted, 0);
+        assert!(Arc::ptr_eq(&c.for_camera("Nikon Z 8").map, &c.map), "the same catalogue, not a copy");
+        let id = "lut:test-many-3";
+        c.set(id, Registration { look: Some(look(20.0)), camera: Some("EOS R5".into()), ..Default::default() });
+        assert_eq!(c.restricted, 1);
+        assert!(c.for_camera("Nikon Z 8").get(id).is_none(), "left out for another camera");
+        assert_eq!(c.for_camera("Nikon Z 8").restricted, 0, "the snapshot counts what it kept");
+        assert!(c.for_camera("Canon EOS R5").get(id).is_some());
+        // replaced by an unrestricted profile under the same id, then restricted again and removed
+        c.set(id, Registration { lut: Some(lut(0.3)), ..Default::default() });
+        assert_eq!(c.restricted, 0);
+        c.set(id, Registration { look: Some(look(20.0)), camera: Some("EOS R5".into()), ..Default::default() });
+        c.set(id, Registration::default());
+        assert_eq!(c.restricted, 0, "a registration with nothing in it leaves nothing counted");
+        c.set(id, Registration { look: Some(look(20.0)), camera: Some("EOS R5".into()), ..Default::default() });
+        c.remove(id);
+        assert_eq!(c.restricted, 0);
+        assert!(Arc::ptr_eq(&c.for_camera("Nikon Z 8").map, &c.map));
+        assert_eq!(c.len(), 49);
     }
 }
