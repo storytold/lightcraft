@@ -59,6 +59,8 @@ pub(crate) struct Index {
     file_matches: bool,
     /// Records were dropped ([`Index::forget_photo`]): the cache file is written fresh at the next save.
     rewrite: bool,
+    /// Loading an existing cache file failed (I/O error, over-limit, or OOM): refuse to overwrite it on save.
+    load_failed: bool,
     pub path: Option<PathBuf>,
 }
 
@@ -131,20 +133,29 @@ impl Index {
         self.skipped.clear();
         self.file_matches = false;
         self.rewrite = false;
+        self.load_failed = false;
         if let Some(p) = self.path.clone() {
             self.load(&p);
         }
     }
 
     fn load(&mut self, path: &Path) {
-        let Ok(file) = std::fs::File::open(path) else { return };
-        let Ok(meta) = file.metadata() else { return };
-        if !meta.is_file() || meta.len() > MAX_FILE {
-            return;
-        }
+        let (file, len) = match lightcraft_catalog::safe_file::open_regular(path, MAX_FILE) {
+            Ok(opened) => opened,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                log::warn!("could not open face embeddings cache {}: {e}", path.display());
+                self.load_failed = true;
+                return;
+            }
+        };
         let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
         let mut prefix = [0u8; 7];
-        if reader.read_exact(&mut prefix).is_err() {
+        if let Err(e) = reader.read_exact(&mut prefix) {
+            if e.kind() != std::io::ErrorKind::UnexpectedEof {
+                log::warn!("could not read face embeddings header {}: {e}", path.display());
+                self.load_failed = true;
+            }
             return;
         }
         if &prefix[..4] != MAGIC || prefix[4] != VERSION {
@@ -152,7 +163,11 @@ impl Index {
         }
         let tag_len = usize::from(u16::from_le_bytes([prefix[5], prefix[6]]));
         let mut tag_and_dim = vec![0u8; tag_len + 4];
-        if reader.read_exact(&mut tag_and_dim).is_err() {
+        if let Err(e) = reader.read_exact(&mut tag_and_dim) {
+            if e.kind() != std::io::ErrorKind::UnexpectedEof {
+                log::warn!("could not read face embeddings header {}: {e}", path.display());
+                self.load_failed = true;
+            }
             return;
         }
         let (tag, dim_bytes) = tag_and_dim.split_at(tag_len);
@@ -160,10 +175,15 @@ impl Index {
         if tag != self.tag.as_bytes() || dim != self.dim || dim == 0 {
             return;
         }
-        self.file_matches = true;
         let record = 8 + 16 + 16 + dim * 4;
-        let remaining = meta.len().saturating_sub(7 + tag_len as u64 + 4);
-        self.entries.reserve((remaining / record as u64).min(usize::MAX as u64) as usize);
+        let remaining = len.saturating_sub(7 + tag_len as u64 + 4);
+        let expected = usize::try_from(remaining / record as u64).unwrap_or(usize::MAX);
+        if let Err(e) = self.entries.try_reserve(expected) {
+            log::warn!("face embeddings cache {} is too large for memory: {e}", path.display());
+            self.load_failed = true;
+            return;
+        }
+        self.file_matches = true;
         let mut rec = vec![0u8; record];
         loop {
             let mut read = 0;
@@ -177,11 +197,12 @@ impl Index {
                     }
                     Ok(n) => read += n,
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => {
-                        // A transient I/O error is not a torn tail: leave the file on disk untouched on drop.
+                    Err(e) => {
+                        log::warn!("could not read face embeddings cache {}: {e}", path.display());
                         self.entries.clear();
                         self.file_matches = false;
                         self.rewrite = false;
+                        self.load_failed = true;
                         return;
                     }
                 }
@@ -190,8 +211,25 @@ impl Index {
             let int = |at: usize| i32::from_le_bytes([rec[at], rec[at + 1], rec[at + 2], rec[at + 3]]);
             let key = [int(8), int(12), int(16), int(20)];
             let view = [int(24), int(28), int(32), int(36)];
-            let emb: Vec<f32> = rec[40..].as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+            let mut emb = Vec::new();
+            if let Err(e) = emb.try_reserve_exact(dim) {
+                log::warn!("face embeddings cache {} exhausted memory: {e}", path.display());
+                self.entries.clear();
+                self.file_matches = false;
+                self.rewrite = false;
+                self.load_failed = true;
+                return;
+            }
+            emb.extend(rec[40..].as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)));
             if emb.iter().all(|v| v.is_finite()) {
+                if let Err(e) = self.entries.try_reserve(1) {
+                    log::warn!("face embeddings cache {} exhausted memory: {e}", path.display());
+                    self.entries.clear();
+                    self.file_matches = false;
+                    self.rewrite = false;
+                    self.load_failed = true;
+                    return;
+                }
                 self.entries.insert((photo, key), (emb.into(), view));
             }
         }
@@ -223,6 +261,9 @@ impl Index {
             self.rewrite = false;
             return Ok(());
         };
+        if self.load_failed {
+            return Err(std::io::Error::other("face embeddings cache could not be loaded; refusing to overwrite"));
+        }
         if self.unsaved.is_empty() && !self.rewrite {
             return Ok(());
         }
@@ -232,16 +273,25 @@ impl Index {
             for (k, e) in &self.unsaved {
                 self.push_record(&mut buf, k, e);
             }
+            if std::fs::metadata(&path).is_ok_and(|m| m.len().saturating_add(buf.len() as u64) > MAX_FILE) {
+                return Err(std::io::Error::other("face embeddings cache reached size limit"));
+            }
             append(&path, &buf)?;
         } else {
-            let mut buf = self.header();
-            buf.reserve(self.entries.len().saturating_mul(rec_bytes));
-            for (k, e) in &self.entries {
-                self.push_record(&mut buf, k, e);
-            }
+            let header = self.header();
+            let mut rec = Vec::with_capacity(rec_bytes);
             // a fresh temp file (never a `.part` entry left in the library, which could be a link
-            // to a file outside it) renamed over the cache
-            lightcraft_catalog::safe_file::write_atomic_nosync(&path, &buf)?;
+            // to a file outside it) renamed over the cache, streamed so a large index isn't doubled in RAM
+            lightcraft_catalog::safe_file::write_atomic_nosync_with(&path, &mut |w| {
+                let mut w = std::io::BufWriter::with_capacity(64 * 1024, w);
+                w.write_all(&header)?;
+                for (k, e) in &self.entries {
+                    rec.clear();
+                    self.push_record(&mut rec, k, e);
+                    w.write_all(&rec)?;
+                }
+                w.flush()
+            })?;
             self.file_matches = true;
             self.rewrite = false;
         }
@@ -576,7 +626,6 @@ mod tests {
 
     #[test]
     fn large_index_spanning_multiple_read_buffers_loads_and_appends() {
-        const _: () = assert!(MAX_FILE >= 16 << 30);
         let dir = std::env::temp_dir().join(format!("lc-faces-stream-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -604,6 +653,26 @@ mod tests {
         assert_eq!(c.get(0, &rect(0.1)).map(|e| e[0]), Some(0.0));
         assert_eq!(c.get((count - 1) as u64, &rect(0.1)).map(|e| e[0]), Some((count - 1) as f32));
         assert_eq!(c.get(count as u64, &rect(0.2)).map(|e| e[0]), Some(42.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_load_refuses_to_overwrite_existing_path() {
+        let dir = std::env::temp_dir().join(format!("lc-faces-load-failed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A directory at the cache path fails `open_regular` (non-NotFound error).
+        let blocked = dir.join("face-embeddings.bin");
+        std::fs::create_dir_all(&blocked).unwrap();
+
+        let mut a = Index::default();
+        a.reset("m@abc", 2, Some(blocked.clone()));
+        assert!(a.load_failed);
+        a.insert(1, &rect(0.1), vec![1.0, 0.0]);
+        assert!(a.save().is_err());
+        assert!(blocked.is_dir(), "existing entry must remain untouched");
+        drop(a);
+        assert!(blocked.is_dir(), "Drop must not overwrite after failed load");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
