@@ -74,13 +74,15 @@ pub(super) fn cursor(app: &mut LightcraftApp, ui: &mut egui::Ui, map: &CanvasMap
     };
     let (x, y) = (x.clamp(lo.0, hi.0), y.clamp(lo.1, hi.1));
     let screen = |x: f64, y: f64| pos2(shown.left() + x as f32 * shown.width(), shown.top() + y as f32 * shown.height());
-    let keys = crate::canvas_keys::handle(ui, CURSOR_KEY, crate::i18n::tr(p.cursor), crate::canvas_keys::position_text(x, y), screen(x, y));
+    // read the keys first: the stand-in (accessible value, ring) and the crosshair show the moved place
+    let keys = crate::canvas_keys::read_keys(ui, CURSOR_KEY);
     let (x, y) = match keys.delta {
         Some((dx, dy)) => ((x + dx).clamp(lo.0, hi.0), (y + dy).clamp(lo.1, hi.1)),
         None => (x, y),
     };
     // after the move, so a move and Return in one frame pick where the cursor ends up
     let at = screen(x, y);
+    crate::canvas_keys::show(ui, CURSOR_KEY, crate::i18n::tr(p.cursor), crate::canvas_keys::position_text(x, y), at);
     ui.data_mut(|d| d.insert_temp(key, (tool.to_string(), x, y)));
     if ui.memory(|m| m.has_focus(crate::canvas_keys::id(CURSOR_KEY))) {
         // the arrows move the cursor: egui must not also take an unshifted arrow to move the

@@ -319,3 +319,26 @@ fn an_arrow_and_return_in_one_frame_pick_the_moved_position() {
     o.step();
     assert_ne!(by_keys, develop(&o).wb, "and not the pick at the old position");
 }
+
+/// In the frame of an arrow press, the cursor's accessible value and its registered rectangle are at the
+/// moved place, not one frame behind.
+#[test]
+fn the_cursor_stand_in_is_at_the_moved_place_in_the_frame_of_the_arrow() {
+    let ev = |pressed: bool| egui::Event::Key {
+        key: egui::Key::ArrowRight,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::SHIFT,
+    };
+    let mut h = edit();
+    arm(&mut h, "wbPicker");
+    tab_to_cursor(&mut h);
+    let before = cursor_at(&h);
+    let img = h.app.image_rect.expect("the photo on screen");
+    h.app.synthetic.extend([ev(true), ev(false)]);
+    h.step();
+    assert_eq!(cursor_node(&h).expect("the cursor").1, "x 55%, y 50%", "the value is the moved place in the same frame");
+    let moved = cursor_at(&h).x - before.x;
+    assert!((moved - 0.05 * img.width()).abs() < 1.5, "the stand-in moved {moved} of {} in the same frame", 0.05 * img.width());
+}
