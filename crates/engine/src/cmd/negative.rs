@@ -76,7 +76,10 @@ fn measure_scan(
     let angle = d.crop.geometry.angle;
     if angle.is_finite() && angle != 0.0 {
         // A turned crop is not a box of the scan: sample the straightened crop, as the render does.
-        let frame = lightcraft_pipeline::frame_for(src, &lightcraft_pipeline::SourceInfo::default(), d, true);
+        // Only the orientation and the crop frame it: lens corrections, perspective and vignetting
+        // change what the scan reads and are not part of the film's measurement.
+        let framing = DevelopSettings { orientation: d.orientation, crop: d.crop, ..Default::default() };
+        let frame = lightcraft_pipeline::frame_for(src, &lightcraft_pipeline::SourceInfo::default(), &framing, true);
         let r = frame.crop.rect_px(frame.ow, frame.oh);
         let side = |v: f64| (v.round() as usize).clamp(1, 16384);
         let straightened = frame.sample(src, side(r.x1 - r.x0), side(r.y1 - r.y0));

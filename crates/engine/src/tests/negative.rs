@@ -1100,6 +1100,19 @@ fn the_measurement_follows_a_straightened_crop() {
     assert!(turned.base.iter().chain(&turned.black).chain(&turned.white).chain(&turned.balance).all(|v| v.is_finite()));
 }
 
+/// Lens and perspective adjustments are not part of the film: a turned crop is measured from the
+/// same pixels with or without them.
+#[test]
+fn a_straightened_measurement_ignores_optics() {
+    let mut s = Session::with_demo();
+    s.execute("crop.set", &json!({"rect": [0.1, 0.1, 0.9, 0.9], "angle": 12.0})).unwrap();
+    s.execute("develop.negative", &json!({"on": false, "measure": true})).unwrap();
+    let plain = negative(&s).measured.unwrap();
+    s.execute("develop.set", &json!({"control": "optics.vignetting", "value": 100})).unwrap();
+    s.execute("develop.negative", &json!({"on": false, "measure": true})).unwrap();
+    assert_eq!(negative(&s).measured.unwrap(), plain);
+}
+
 /// A scan with a colour cast, as `the_mixer_neutral_pick_reads_the_positive` makes one.
 fn cast_scan() -> Session {
     let mut s = Session::with_demo();
