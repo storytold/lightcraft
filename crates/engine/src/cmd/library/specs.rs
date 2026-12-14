@@ -114,17 +114,70 @@ fn folder_paths(v: &Value, c: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// The photos in Recently Deleted and their distinct recorded paths, including unavailable originals.
+/// Compare source spellings without opening files or waiting on offline volumes. Path equality
+/// handles separators and interior dots. Resolve relative paths and parent components as the
+/// browser does before its worker checks links. This is a count of paths, not file identities.
+#[cfg(any(test, not(target_arch = "wasm32")))]
+fn source_path_key(path: &str, fold: bool) -> std::borrow::Cow<'_, std::path::Path> {
+    use std::{borrow::Cow, path::Path};
+    let mut key = Cow::Borrowed(Path::new(path));
+    if (key.is_relative() || path.contains(".."))
+        && let Ok(absolute) = crate::import::browse_spelling(&key)
+    {
+        key = Cow::Owned(absolute);
+    }
+    // On Windows and macOS undercount on case-sensitive volumes rather than suggest a
+    // surviving source is unused. Use the same Unicode equivalences as export.
+    if fold && let Some(name) = key.to_str() {
+        let folded = if name.is_ascii() { name.to_ascii_uppercase() } else { crate::export::fold_key(name) };
+        return Cow::Owned(folded.into());
+    }
+    key
+}
+
+#[test]
+fn source_keys_respect_case_and_unicode_policy() {
+    let a = "/photos/Café.NEF";
+    let b = "/photos/cafe\u{301}.nef";
+    assert_eq!(source_path_key(a, true), source_path_key(b, true));
+    assert_ne!(source_path_key(a, false), source_path_key(b, false));
+    assert_ne!(source_path_key(a, true), source_path_key("/other/Café.NEF", true));
+}
+
+/// The photos in Recently Deleted and the recorded spellings of the distinct source paths the library
+/// will stop using, sorted. The confirmation and the command must list the same paths.
 pub fn recently_deleted_files(catalog: &lightcraft_catalog::Catalog) -> (Vec<PhotoId>, Vec<String>) {
     let mut ids = Vec::new();
-    let mut files = std::collections::BTreeSet::new();
+    let mut files = std::collections::HashMap::new();
+    // Browser storage uses opaque keys, not native paths.
+    #[cfg(target_arch = "wasm32")]
+    let key = String::as_str;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn key(path: &str) -> std::borrow::Cow<'_, std::path::Path> {
+        source_path_key(path, cfg!(any(windows, target_os = "macos")))
+    }
     for p in catalog.photos().filter(|p| p.deleted) {
         ids.push(p.id);
         if let lightcraft_catalog::Source::File { path } = &p.source {
-            files.insert(path.as_str());
+            files.entry(key(path)).or_insert(path.as_str());
         }
     }
-    (ids, files.into_iter().map(str::to_owned).collect())
+    // A surviving original, virtual copy or independently imported record can
+    // still need a file. Compare recorded paths even for offline photos. Keep
+    // only trash candidates in memory, regardless of the size of the library.
+    if !files.is_empty() {
+        for p in catalog.photos().filter(|p| !p.deleted) {
+            if let lightcraft_catalog::Source::File { path } = &p.source {
+                files.remove(&key(path));
+                if files.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    let mut paths: Vec<String> = files.into_values().map(str::to_owned).collect();
+    paths.sort_unstable();
+    (ids, paths)
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -804,7 +857,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Empty Recently Deleted",
             ["Photo"],
             None,
-            "{} → {deleted, filesKept, keptPaths} — removes the photos from the library and leaves original files alone. keptPaths lists distinct recorded source paths, including unavailable paths. filesKept counts them.",
+            "{} → {deleted, filesKept, keptPaths} — removes every photo in Recently Deleted from the library. All files stay on disk. keptPaths lists, sorted, the distinct recorded source paths no remaining photo uses, including unavailable paths. filesKept counts them.",
             always,
             |s, _| {
                 let (ids, files_kept) = recently_deleted_files(&s.catalog);
