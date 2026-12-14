@@ -41,9 +41,31 @@ fn main() {
              CRAFT_FONTS_DIR=../craft-fonts"
         );
     }
-    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default()).join("craft_fonts.rs");
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default());
+    let out = out_dir.join("craft_fonts.rs");
     if let Err(e) = std::fs::write(&out, src) {
         println!("cargo::error=writing {}: {e}", out.display());
+    }
+    let wasm = std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|a| a == "wasm32");
+    if wasm {
+        let dir = std::env::var_os("CRAFT_FONTS_DIR").filter(|d| !d.is_empty()).map(PathBuf::from).map(resolve);
+        let mut embed = craft_fonts_build::Embed::new().required(required);
+        if let Some(dir) = dir {
+            embed = embed.dir(dir);
+        }
+        let served = embed
+            .filter(|f| {
+                !matches!(
+                    (f.family.as_str(), f.style.as_str()),
+                    ("BIZ UDPGothic" | "Noto Sans Thai" | "Noto Sans Georgian" | "Noto Sans Hebrew" | "Noto Sans CJK SC", "Regular")
+                )
+            })
+            .serve(out_dir.join("served"), "fonts/ui/")
+            .write("craft_fonts_served.rs");
+        match served {
+            Ok(_) | Err(craft_fonts_build::Error::NoFaces { .. }) => {}
+            Err(e) => println!("cargo::error=served craft-fonts: {e}"),
+        }
     }
 }
 

@@ -5859,6 +5859,7 @@ dependencies = [
  "chrono",
  "craft-control",
  "craft-docpath 0.1.0 (git+https://github.com/storytold/craft-libs?rev=b2d2a1e948c43d95aa769d4f0a06fe6b869edc39)",
+ "craft-fonts-build",
  "craft-heif",
  "craft-jxl",
  "craft-mime",
@@ -6170,6 +6171,7 @@ name = "lightcraft-ui-egui"
 version = "0.22.0"
 dependencies = [
  "craft",
+ "craft-fonts-build",
  "craft-update 0.1.0 (git+https://github.com/storytold/craft-libs?rev=b2d2a1e948c43d95aa769d4f0a06fe6b869edc39)",
  "craft-window 0.1.0 (git+https://github.com/storytold/craft-libs?rev=b2d2a1e948c43d95aa769d4f0a06fe6b869edc39)",
  "egui",
@@ -6203,6 +6205,7 @@ dependencies = [
 name = "lightcraft-web"
 version = "0.22.0"
 dependencies = [
+ "craft",
  "crc32fast",
  "eframe",
  "egui",

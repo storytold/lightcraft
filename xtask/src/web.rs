@@ -74,6 +74,68 @@ fn copy_chinese_font(out: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Faces embedded in the wasm module or shipped separately as `lightcraft_zh_hans.otf`.
+fn is_excluded_from_served(family: &str, style: &str) -> bool {
+    matches!((family, style), ("BIZ UDPGothic" | "Noto Sans Thai" | "Noto Sans Georgian" | "Noto Sans Hebrew" | "Noto Sans CJK SC", "Regular"))
+}
+
+/// Copy non-embedded craft-fonts faces into `<out>/fonts/ui/<rel>` (matching `Embed::serve` in
+/// `crates/engine/build.rs`), publishing each licence file as `.txt`.
+fn copy_served_fonts(out: &Path) -> Result<usize, String> {
+    let served_dir = out.join("fonts/ui");
+    match std::fs::remove_dir_all(&served_dir) {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(format!("{}: {e}", served_dir.display())),
+    }
+    let Some(dir) = std::env::var_os("CRAFT_FONTS_DIR").filter(|d| !d.is_empty()) else {
+        return Ok(0);
+    };
+    let dir = PathBuf::from(dir);
+    let dir = if dir.is_absolute() { dir } else { root().join(dir) };
+    copy_served_fonts_from(&dir, &served_dir)
+}
+
+fn copy_served_fonts_from(dir: &Path, served_dir: &Path) -> Result<usize, String> {
+    let manifest_path = dir.join("fonts/manifest.txt");
+    let manifest = std::fs::read_to_string(&manifest_path).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+    let canonical_root = std::fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut copied = 0usize;
+    for line in manifest.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let fields: Vec<_> = line.split(" | ").map(str::trim).collect();
+        let (Some(&family), Some(&style), Some(&file), Some(&licence)) = (fields.first(), fields.get(1), fields.get(2), fields.get(5)) else {
+            return Err(format!("malformed manifest line: {line}"));
+        };
+        if is_excluded_from_served(family, style) {
+            continue;
+        }
+        let rel = file.strip_prefix("fonts/").ok_or_else(|| format!("{file}: expected path under fonts/"))?;
+        let src = std::fs::canonicalize(dir.join(file)).map_err(|e| format!("{file}: {e}"))?;
+        if !src.starts_with(&canonical_root) || !src.is_file() {
+            return Err(format!("{file}: not a file inside {}", canonical_root.display()));
+        }
+        let dest = served_dir.join(rel);
+        let parent = dest.parent().ok_or_else(|| format!("{}: no parent directory", dest.display()))?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        std::fs::copy(&src, &dest).map_err(|e| format!("{} → {}: {e}", src.display(), dest.display()))?;
+        let lic_rel = licence.strip_prefix("fonts/").ok_or_else(|| format!("{licence}: expected path under fonts/"))?;
+        let lic_src = std::fs::canonicalize(dir.join(licence)).map_err(|e| format!("{licence}: {e}"))?;
+        if !lic_src.starts_with(&canonical_root) || !lic_src.is_file() {
+            return Err(format!("{licence}: not a file inside {}", canonical_root.display()));
+        }
+        let lic_dest = served_dir.join(lic_rel).with_extension("txt");
+        if let Some(lic_parent) = lic_dest.parent() {
+            std::fs::create_dir_all(lic_parent).map_err(|e| format!("{}: {e}", lic_parent.display()))?;
+        }
+        std::fs::copy(&lic_src, &lic_dest).map_err(|e| format!("{} → {}: {e}", lic_src.display(), lic_dest.display()))?;
+        copied += 1;
+    }
+    if copied > 0 {
+        println!("web served fonts: copied {copied} face(s) into {}", served_dir.display());
+    }
+    Ok(copied)
+}
+
 /// The `wasm-bindgen` version pinned in Cargo.lock (the CLI must match it exactly).
 fn locked_bindgen_version() -> Result<String, String> {
     let lock = std::fs::read_to_string(root().join("Cargo.lock")).map_err(|e| format!("Cargo.lock: {e}"))?;
@@ -139,6 +201,7 @@ pub fn run(args: &[&str]) -> Result<(), String> {
         std::fs::copy(root().join("apps/lightcraft-web").join(f), out.join(f)).map_err(|e| format!("copy {f}: {e}"))?;
     }
     let chinese_font = copy_chinese_font(&out)?;
+    copy_served_fonts(&out)?;
 
     // precompressed copies (skipped for --dev: they'd only slow the edit loop down)
     println!("\n{:<26} {:>12} {:>12} {:>12}", "file", "bytes", "gzip -9", "brotli -11");
@@ -194,6 +257,7 @@ fn mime(path: &Path) -> &'static str {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "otf" => "font/otf",
+        "ttf" => "font/ttf",
         "txt" => "text/plain; charset=utf-8",
         "svg" => "image/svg+xml",
         _ => "application/octet-stream",
@@ -350,6 +414,35 @@ mod tests {
             Noto Sans CJK SC | Regular | fonts/noto/NotoSansCJKsc-Regular.otf | Hans,Latn | OFL-1.1 | fonts/noto/OFL.txt\n";
         assert_eq!(chinese_font_in_manifest(manifest), Some(("fonts/noto/NotoSansCJKsc-Regular.otf", "fonts/noto/OFL.txt")));
         assert_eq!(chinese_font_in_manifest("BIZ UDPGothic | Regular | fonts/biz.ttf | Jpan,Latn | OFL-1.1 | fonts/biz/OFL.txt"), None);
+    }
+
+    #[test]
+    fn copy_served_fonts_stages_non_embedded_faces_and_text_licences() {
+        let base = std::env::temp_dir().join(format!("lightcraft-served-fonts-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("craft-fonts");
+        let deva = dir.join("fonts/noto-sans-devanagari");
+        let thai = dir.join("fonts/noto-sans-thai");
+        std::fs::create_dir_all(&deva).unwrap();
+        std::fs::create_dir_all(&thai).unwrap();
+        std::fs::write(deva.join("NotoSansDevanagari-Regular.ttf"), b"deva").unwrap();
+        std::fs::write(deva.join("OFL.html"), b"licence").unwrap();
+        std::fs::write(thai.join("NotoSansThai.ttf"), b"thai").unwrap();
+        std::fs::write(thai.join("OFL.txt"), b"thai-lic").unwrap();
+        std::fs::write(
+            dir.join("fonts/manifest.txt"),
+            "Noto Sans Thai | Regular | fonts/noto-sans-thai/NotoSansThai.ttf | Thai | OFL-1.1 | fonts/noto-sans-thai/OFL.txt | 0 | x\n\
+             Noto Sans Devanagari | Regular | fonts/noto-sans-devanagari/NotoSansDevanagari-Regular.ttf | Deva | OFL-1.1 | fonts/noto-sans-devanagari/OFL.html | 0 | x\n",
+        )
+        .unwrap();
+        let out = base.join("site/fonts/ui");
+        let copied = copy_served_fonts_from(&dir, &out).unwrap();
+        assert_eq!(copied, 1);
+        assert!(out.join("noto-sans-devanagari/NotoSansDevanagari-Regular.ttf").is_file());
+        assert!(out.join("noto-sans-devanagari/OFL.txt").is_file());
+        assert!(!out.join("noto-sans-devanagari/OFL.html").exists());
+        assert!(!out.join("noto-sans-thai/NotoSansThai.ttf").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

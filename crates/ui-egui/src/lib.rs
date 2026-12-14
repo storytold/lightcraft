@@ -288,6 +288,9 @@ pub struct LightcraftApp {
     /// installed system fonts, or a fixed list in tests so they never depend on the machine.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) os_font_candidates: std::sync::Arc<dyn craft::ui::fonts::FontCandidates>,
+    /// Browser fetcher for served craft-fonts faces (`fonts/ui/`) on WASM.
+    #[cfg(target_arch = "wasm32")]
+    font_fetcher: Option<std::sync::Arc<dyn craft::ui::fonts::FontFetcher>>,
     fonts_ready: bool,
     last_time: f64,
     /// Rect of the photo canvas and the displayed image (screen points) from the last frame.
