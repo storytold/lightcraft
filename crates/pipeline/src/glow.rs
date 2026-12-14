@@ -755,4 +755,28 @@ mod integration_tests {
         let other = crate::plan(&src, &info, &s, &wr);
         assert_ne!(other.glow_key, keys[0], "a Glow edit must not reuse the old field");
     }
+
+    /// Dehaze in a window of a large frame reads the whole frame's airlight after Glow, as a render of
+    /// the whole frame does; a window of a small frame renders it whole and keeps its own airlight.
+    #[test]
+    fn a_window_estimates_the_airlight_after_glow() {
+        let (w, h) = (2000, 1400);
+        let src = Arc::new(Rgb32f::from_fn(w, h, |x, _| [0.1 + 0.00005 * x as f32; 3]));
+        let info = SourceInfo::default();
+        let mut s = DevelopSettings::default();
+        s.effects.dehaze = 50.0;
+        s.effects.glow.range = 100.0;
+        let mut req = RenderRequest::fit(w, h);
+        req.window = Some(PixelWindow { x: 560, y: 380, w: 300, h: 260 });
+        let air = |s: &DevelopSettings| crate::plan(&src, &info, s, &req).fixed_air.expect("a window of a large frame has an airlight proxy");
+        let unlit = air(&s);
+        s.effects.glow.amount = 100.0;
+        assert!(air(&s) > unlit, "Glow brightens the frame Dehaze reads");
+        let small = Arc::new(Rgb32f::from_fn(384, 384, |_, _| [0.1; 3]));
+        let mut req = RenderRequest::fit(384, 384);
+        req.window = Some(PixelWindow { x: 100, y: 100, w: 64, h: 64 });
+        let plan = crate::plan(&small, &info, &s, &req);
+        assert_eq!((plan.w, plan.h), (384, 384), "Glow renders a small frame whole");
+        assert!(plan.fixed_air.is_none(), "a render of the whole frame estimates its own airlight");
+    }
 }

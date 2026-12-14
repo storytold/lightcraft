@@ -592,8 +592,9 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     let native_long = info.native_long.unwrap_or(0).max(src_long).max(1);
     let detail_scale = local::detail_scale(px_per_long, native_long);
     let lr_tone = proraw::active(s, info).is_some();
-    let mut fixed_air = None;
-    let mut frame_context = None;
+    // sizes of the small renders a window estimates the whole frame's airlight and ProRAW neighbourhood on
+    let mut air_proxy = None;
+    let mut context_proxy = None;
     let mut keep = None;
     let mut origin = (0, 0);
     let mut glow_proxy = false;
@@ -605,14 +606,6 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
                 let k = (edge as f64 / full_w.max(full_h) as f64).min(1.0);
                 (((full_w as f64 * k).round() as usize).max(1), ((full_h as f64 * k).round() as usize).max(1))
             };
-            if s.section_enabled("effects") && (s.effects.dehaze != 0.0 || s.masks.iter().any(|m| m.adjust.dehaze != 0.0)) {
-                let (pw, ph) = proxy(AIRLIGHT_PROXY_EDGE);
-                fixed_air = Some(local::frame_airlight(src, info, s, &frame, pw, ph));
-            }
-            if lr_tone && local::plane_sigmas(s, px_per_long, native_long as f64, req.quality, true).base.is_some() {
-                let (pw, ph) = proxy(CONTEXT_PROXY_EDGE);
-                frame_context = Some(local::frame_context(src, info, s, &frame, pw, ph));
-            }
             // (spots grow the rendered window of 8-bit renders, the lens blur that of every
             // render; a grown window is cut back to the request)
             let work = if req.depth == OutputDepth::U8 { spots::window_for_reads(s, &frame, full_w, full_h, px_per_long, win) } else { win };
@@ -625,6 +618,15 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
                     work = PixelWindow { x: 0, y: 0, w: full_w, h: full_h };
                 } else {
                     glow_proxy = (work.w, work.h) != (full_w, full_h);
+                }
+            }
+            // A window that is the whole frame sees the whole frame itself, as a render of it does.
+            if (work.w, work.h) != (full_w, full_h) {
+                if s.section_enabled("effects") && (s.effects.dehaze != 0.0 || s.masks.iter().any(|m| m.adjust.dehaze != 0.0)) {
+                    air_proxy = Some(proxy(AIRLIGHT_PROXY_EDGE));
+                }
+                if lr_tone && local::plane_sigmas(s, px_per_long, native_long as f64, req.quality, true).base.is_some() {
+                    context_proxy = Some(proxy(CONTEXT_PROXY_EDGE));
                 }
             }
             origin = (work.x, work.y);
@@ -697,7 +699,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     });
     let lens_subject = lens_blur::subject_estimate(src, s, info.mattes.as_deref()).map(Arc::new);
     let noise_key = hash_of((pre_nr_base, [d.nr_luminance, d.nr_detail, d.nr_contrast].map(f64::to_bits), detail_scale.to_bits()));
-    Plan {
+    let mut plan = Plan {
         settings,
         frame,
         w,
@@ -712,16 +714,25 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         pre_nr_key,
         noise_key,
         eyes,
-        fixed_air,
+        fixed_air: None,
         keep,
         mattes: info.mattes.clone(),
         lens_subject,
         full,
         lr_tone,
-        frame_context,
+        frame_context: None,
         origin,
         glow_key,
+    };
+    if air_proxy.is_some() || context_proxy.is_some() {
+        // (Glow brightens what Dehaze and the neighbourhood see: the proxies take the whole frame's light)
+        let field = glow_field(src, info, &plan);
+        let (s, frame, field) = (&*plan.settings, &plan.full.0, field.as_deref());
+        let air = air_proxy.map(|(pw, ph)| local::frame_airlight(src, info, s, frame, pw, ph, field));
+        let context = context_proxy.map(|(pw, ph)| local::frame_context(src, info, s, frame, pw, ph, field));
+        (plan.fixed_air, plan.frame_context) = (air, context);
     }
+    plan
 }
 
 /// How many Glow light fields [`glow_field`] keeps (one per photo and view being zoomed into).
