@@ -160,6 +160,11 @@ fn the_measurement_is_taken_inside_the_crop_and_orientation() {
     let cropped = negative(&s).measured.unwrap();
     assert_ne!(whole, cropped, "the measurement follows the crop");
     assert!(cropped.base.iter().chain(&cropped.black).chain(&cropped.white).all(|v| v.is_finite()));
+    // the crop is in the oriented photo: the same box after a turn covers other pixels of the scan
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    s.execute("develop.negative", &json!({"on": false, "measure": true})).unwrap();
+    let turned = negative(&s).measured.unwrap();
+    assert_ne!(cropped, turned, "the measurement follows the orientation");
 }
 
 #[test]
@@ -313,7 +318,8 @@ fn auto_sync_white_balance_follows_a_conversion_switched_off() {
     assert_eq!(wb(&s), alone);
 }
 
-/// didn't change; an active photo without one leaves them their own.
+/// Auto Sync switching the conversion on carries the active photo's measurement to the other selected photos, though
+/// no measurement leaf of the edit changed; an active photo without one leaves them their own.
 #[test]
 fn auto_sync_switching_on_carries_the_active_measurement() {
     use super::autosync_wb::three_raws;
@@ -1125,7 +1131,9 @@ fn a_straightened_measurement_ignores_optics() {
     s.execute("crop.set", &json!({"rect": [0.1, 0.1, 0.9, 0.9], "angle": 12.0})).unwrap();
     s.execute("develop.negative", &json!({"on": false, "measure": true})).unwrap();
     let plain = negative(&s).measured.unwrap();
-    s.execute("develop.set", &json!({"control": "optics.vignetting", "value": 100})).unwrap();
+    for (control, value) in [("optics.vignetting", 100), ("optics.distortion", 50), ("geometry.vertical", 40)] {
+        s.execute("develop.set", &json!({"control": control, "value": value})).unwrap();
+    }
     s.execute("develop.negative", &json!({"on": false, "measure": true})).unwrap();
     assert_eq!(negative(&s).measured.unwrap(), plain);
 }
@@ -1159,13 +1167,16 @@ fn the_balance_choice_measures_the_scan_again_in_one_edit() {
     assert_ne!(m, m2);
     // the conversion renders differently, so a cached render of the other choice is not reused
     let hash = |n: lightcraft_develop::Negative| lightcraft_develop::DevelopSettings { negative: n, ..Default::default() }.hash64();
+    // (the same Negative but for the choice: the measurements differ too, which would tell the hashes apart alone)
+    let choice_alone = lightcraft_develop::Negative { measure_neutral: false, ..neutral.clone() };
+    assert_ne!(hash(neutral.clone()), hash(choice_alone));
     assert_ne!(hash(neutral.clone()), hash(scene));
 
     // one undo step: back to the neutral choice and its measurement
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(negative(&s), neutral);
 
-    // the same choice again changes nothing (no new measurement, no edit)
+    // the same choice again leaves the settings as they are (the command is an edit all the same, with no change in it)
     s.execute("develop.negative", &json!({"balance": "neutral"})).unwrap();
     assert_eq!(negative(&s), neutral);
 }
@@ -1181,6 +1192,11 @@ fn measuring_again_and_switching_on_keep_the_stored_balance() {
     // off keeps the choice, and switching on again does not reset it
     s.execute("develop.negative", &json!({"on": false})).unwrap();
     assert!(!negative(&s).measure_neutral);
+    s.execute("develop.negative", &json!({})).unwrap();
+    let n = negative(&s);
+    assert!(n.enabled && !n.measure_neutral, "switching on again keeps the choice");
+    assert_eq!(n.measured.unwrap().balance, [1.0; 3], "and the measurement it made");
+    s.execute("develop.negative", &json!({"on": false})).unwrap();
     // a change while off measures too
     s.execute("develop.negative", &json!({"on": false, "balance": "neutral"})).unwrap();
     let n = negative(&s);

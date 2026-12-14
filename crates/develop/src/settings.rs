@@ -280,8 +280,9 @@ impl Default for DevelopSettings {
 ///
 /// What belongs to the scan (the film base, each channel's black and white point, the neutral
 /// balance) is a whole-scan measurement kept in [`Negative::measured`], so every render of the
-/// photo converts with the same numbers. This part only stores and applies it; the commands that
-/// measure the scan and switch the conversion on come later. What belongs to the film is the
+/// photo converts with the same numbers. This crate only stores and applies it; the engine's
+/// `develop.negative` and `develop.negativePick` measure the scan and switch the conversion on.
+/// What belongs to the film is the
 /// [`Negative::preset`]; the sliders are the panel's. Without [`Negative::advanced`] the preset
 /// and the basic sliders apply; with it the rest apply too.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

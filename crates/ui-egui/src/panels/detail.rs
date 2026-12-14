@@ -1361,7 +1361,9 @@ fn prefetch_slot(at: usize) -> Slot {
 /// culling a folder or browsing the library.
 pub fn prep_mode(app: &LightcraftApp) -> lightcraft_engine::prep::Mode {
     match app.ui.right {
-        RightPanel::Edit | RightPanel::Crop | RightPanel::Remove | RightPanel::Masking | RightPanel::RedEye => lightcraft_engine::prep::Mode::Develop,
+        RightPanel::Edit | RightPanel::Crop | RightPanel::Remove | RightPanel::Masking | RightPanel::RedEye | RightPanel::Negative => {
+            lightcraft_engine::prep::Mode::Develop
+        }
         _ => lightcraft_engine::prep::Mode::of(&app.session),
     }
 }
@@ -1635,6 +1637,12 @@ fn general_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::
         "negGray" => Some("gray"),
         _ => None,
     } {
+        // (the selector belongs to the Convert Negative panel's Advanced rows: anywhere else a click would
+        // switch the shown photo's conversion on)
+        if app.ui.right != RightPanel::Negative || !super::negative::selectors_available(app) {
+            app.ui.tool.clear();
+            return;
+        }
         if resp.clicked()
             && let Some(q) = resp.interact_pointer_pos()
         {

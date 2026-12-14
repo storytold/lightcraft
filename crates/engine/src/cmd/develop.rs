@@ -1553,7 +1553,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 // (`Session::preset_composed`, issues #2159 and #2910); the commit works an Auto white balance out
                 let Some(mut next) = s.preset_composed(id, &preset, amount) else { continue };
                 // (a preset that names only the balance choice measures the scan again)
-                super::negative::measure_for_preset_choice(s, id, &before, &mut next, &preset.settings, "preset.apply")?;
+                // (a photo whose scan can't be measured keeps its own settings, as its preview shows, and doesn't stop the others)
+                if let Err(e) = super::negative::measure_for_preset_choice(s, id, &before, &mut next, &preset.settings, "preset.apply") {
+                    log::warn!("Measuring photo {} for preset {}: {e}", id.0, preset.id);
+                    continue;
+                }
                 ops.extend(s.develop_op(id, next, &format!("Preset: {}", preset.name)));
             }
             s.commit(&format!("Preset: {}", preset.name), Op::Batch { ops })?;

@@ -200,7 +200,8 @@ impl Session {
             return Some(d);
         }
         let profiles = self.media.camera_profiles_stamp();
-        if self.auto_wb_memo_at != self.catalog.revision || self.auto_wb_memo_profiles != profiles {
+        let denoised = self.denoise.generation;
+        if self.auto_wb_memo_at != self.catalog.revision || self.auto_wb_memo_profiles != profiles || self.auto_wb_memo_denoise != denoised {
             self.auto_wb_memo.clear();
         }
         // (a failed one is dropped once it is old enough, to be tried again)
@@ -235,6 +236,7 @@ impl Session {
         // (the decode may have recorded an as-shot white, which is a change: the revision is read after it)
         self.auto_wb_memo_at = self.catalog.revision;
         self.auto_wb_memo_profiles = profiles;
+        self.auto_wb_memo_denoise = denoised;
         self.auto_wb_memo.push((id, asked, d.clone(), failed, remeasure));
         Some(d)
     }

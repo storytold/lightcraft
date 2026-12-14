@@ -143,8 +143,18 @@ fn picker_row(app: &mut LightcraftApp, ui: &mut egui::Ui, tool: &str, label: &st
     });
 }
 
+/// Whether the active photo converts and shows its Film Base and Gray Point rows: the conversion is
+/// on in Advanced and its section is shown (the eye is on). The selector tools need all of it, so a
+/// click can't switch another photo's conversion on.
+pub fn selectors_available(app: &LightcraftApp) -> bool {
+    app.session
+        .active()
+        .and_then(|id| app.session.develop_of(id))
+        .is_some_and(|d| d.negative.enabled && d.negative.advanced && d.section_enabled("negative"))
+}
+
 /// Puts away an armed Film Base or Gray Point selector (its row is gone, or the conversion is off).
-fn put_selector_away(app: &mut LightcraftApp) {
+pub fn put_selector_away(app: &mut LightcraftApp) {
     if matches!(app.ui.tool.as_str(), "negBase" | "negGray") {
         app.ui.tool.clear();
     }
@@ -162,12 +172,15 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let n = d.negative.clone();
     let t = Tokens::get(ui.ctx());
     // an armed selector belongs to the photo it was armed on: another photo's panel may have no row for it
-    if !n.enabled || !n.advanced {
+    // (the renderer converts only while the section's eye is on too, so the panel shows that as on)
+    let hidden = n.enabled && !d.section_enabled("negative");
+    let shown = n.enabled && !hidden;
+    if !shown || !n.advanced {
         put_selector_away(app);
     }
     header(ui, "Convert Negative");
     padded(ui, |ui| {
-        let mut on = n.enabled;
+        let mut on = shown;
         let r = ui.checkbox(&mut on, crate::i18n::tr("Film negative"));
         register(ui, "check:negativeOn", r.rect);
         if r.changed() {
@@ -177,20 +190,24 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             set(app, ui, json!({"on": on}));
         }
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            for (label, advanced) in [("Simple", false), ("Advanced", true)] {
-                let key = if advanced { "negativeMode-advanced" } else { "negativeMode-simple" };
-                if text_button(ui, key, label, n.advanced == advanced).clicked() && n.advanced != advanced {
-                    if !advanced {
-                        put_selector_away(app);
+        // (a conversion whose section is hidden keeps its mode until it is shown: a mode change sends
+        // `on`, and either value would change more than the mode)
+        ui.add_enabled_ui(!hidden, |ui| {
+            ui.horizontal(|ui| {
+                for (label, advanced) in [("Simple", false), ("Advanced", true)] {
+                    let key = if advanced { "negativeMode-advanced" } else { "negativeMode-simple" };
+                    if text_button(ui, key, label, n.advanced == advanced).clicked() && n.advanced != advanced {
+                        if !advanced {
+                            put_selector_away(app);
+                        }
+                        // (the mode alone: a conversion that is off stays off)
+                        set(app, ui, json!({"advanced": advanced, "on": n.enabled}));
                     }
-                    // (the mode alone: a conversion that is off stays off)
-                    set(app, ui, json!({"advanced": advanced, "on": n.enabled}));
                 }
-            }
+            });
         });
     });
-    if !n.enabled {
+    if !shown {
         padded(ui, |ui| {
             ui.label(egui::RichText::new(crate::i18n::tr("Switch on to render this scan of a film negative as a positive.")).color(t.text_dim));
             ui.add_space(6.0);

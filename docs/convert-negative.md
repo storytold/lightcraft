@@ -36,8 +36,9 @@ saved in a preset and undone, and previews and exports convert with the same num
    Switching back to Simple ignores the advanced settings without forgetting them. Measure is the
    exception: the stored measurement, made with the chosen Measure, still applies in Simple.
 4. **Measure Again** after cropping to the frame (or when the first measurement took in the holder).
-   **Done** (or Return) goes back to the Edit panel. Everything else in the Edit panel then edits the
-   positive.
+   **Done** (or Return) goes back to the panel the Convert Negative panel replaced when Photo ▸
+   Convert Negative opened it (the Edit panel when none is known). Everything else in the Edit panel then
+   edits the positive.
 
 The **Film negative** box switches the conversion off and on again without losing its settings, as does
 the section's eye (`develop.sectionEnabled` with `negative`); resetting the section switches the whole
@@ -104,11 +105,11 @@ nothing changes):
 | `look` | string | unchanged | `neutral`, `lab_warm`, `lab_cool`, `print`, `clean`; `""` = the preset's |
 | `wb` | string | unchanged | `as_is`, `warm`, `cool`, `tungsten_film`; `""` = As Shot |
 | `balance` | string | unchanged (`neutral`) | `neutral`: the measurement brings the channel medians together, a grey scene average. `scene`: the scene keeps its own colour. A change measures the scan again in the same edit (also while off); Measure Again and switching on use the stored choice. The result states it as `balance` |
-| `measure` | bool | `false` | Measure the scan again (also while off) |
-| `border` | number | 8 | % of each edge the measurement leaves out, 0 … 45 |
+| `measure` | bool | `false`, or `true` when `border` is stated | Measure the scan again (also while off). `false` together with `border` is an error |
+| `border` | number | 8 | % of each edge the measurement leaves out, 0 … 45. Stating it measures the scan again |
 | `clearBase`, `clearGray` | bool | `false` | Forget the picked film base or gray point |
 
-Switching on measures the scan when it has no measurement yet.
+Switching on measures the scan when it has no measurement yet; one that already has a measurement keeps it.
 
 ```sh
 lightcraft-cli run --import scan.tif develop.negative preset=portra400 app.export path=positive.jpg

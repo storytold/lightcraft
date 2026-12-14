@@ -87,13 +87,28 @@ pub fn params(n: &Negative) -> (Params, Analysis) {
     let analysis = match measured {
         Some((a, balance)) => {
             // (a picked gray point states what is neutral: the scene-average balance, which acts
-            // on the mid-tones after the white balance, would tint it again)
-            p.balance = if n.advanced && n.gray.is_some() { [1.0; 3] } else { balance };
+            // on the mid-tones after the white balance, would tint it again. One that can't be made
+            // gray, on the film base for one, is ignored by the converter, and the balance stays)
+            p.balance = if gray_used(n, &a, &p) { [1.0; 3] } else { balance };
             a
         }
         None => Analysis::from_base(picked.unwrap_or_else(|| preset.base_linear()), p.film_gamma),
     };
     (p, analysis)
+}
+
+/// Whether the converter uses the picked gray point of `n` (Advanced) to make that colour gray: it
+/// can't for a sample that levels to black in a channel.
+fn gray_used(n: &Negative, a: &Analysis, p: &Params) -> bool {
+    n.advanced && n.gray.is_some_and(|g| Converter::new(a, p, Encoding::Linear, Some(f32x3(g))).neutral_used())
+}
+
+/// Whether the picked gray point of `n` replaces the measured balance: it is used (Advanced, and it
+/// can be made gray).
+pub fn gray_overrides_balance(n: &Negative) -> bool {
+    let n = &n.sanitized();
+    let (p, a) = params(n);
+    gray_used(n, &a, &p)
 }
 
 fn measurement_of(m: &NegativeMeasurement) -> Measurement {
@@ -379,6 +394,24 @@ mod tests {
         let mut balanced = raw.clone();
         apply(&mut balanced, &s);
         assert!(spread(balanced.data[at]) > 0.02, "{:?}", balanced.data[at]);
+    }
+
+    /// A gray point that can't be made gray (the film base levels to black) is ignored by the converter, so it
+    /// leaves the measured balance as it is.
+    #[test]
+    fn a_gray_point_that_cannot_neutralise_keeps_the_measured_balance() {
+        let raw = scan(60, 40);
+        let mut measured = measure(&raw, 0.12, true).unwrap();
+        measured.balance = [0.8, 1.0, 1.25];
+        let base = measured.base.map(f64::from);
+        let mut n = Negative { enabled: true, advanced: true, measured: Some(measured), gray: Some(base), ..Negative::default() };
+        assert!(!gray_overrides_balance(&n), "the base is black: nothing to make gray");
+        assert_eq!(params(&n).0.balance, f32x3([0.8, 1.0, 1.25].map(f64::from)));
+        n.gray = Some(scan_colour(raw.data[60 * 40 / 2 + 20]));
+        assert!(gray_overrides_balance(&n));
+        assert_eq!(params(&n).0.balance, [1.0; 3]);
+        n.advanced = false;
+        assert!(!gray_overrides_balance(&n), "Simple ignores the gray point");
     }
 
     #[test]

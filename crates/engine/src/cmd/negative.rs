@@ -258,8 +258,8 @@ fn read_by_conversion(n: &lightcraft_develop::Negative) -> lightcraft_develop::N
         simple.advanced = false;
         return simple;
     }
-    if n.gray.is_some() {
-        // (a picked gray point states what is neutral: the renderer ignores the measured balance)
+    if lightcraft_pipeline::negative::gray_overrides_balance(&n) {
+        // (a picked gray point that can be made gray states what is neutral: the renderer ignores the measured balance)
         if let Some(m) = n.measured.as_mut() {
             m.balance = [1.0; 3];
         }
@@ -274,7 +274,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert Negative",
             [],
             None,
-            "{on?: bool (default true; false changes the other choices and leaves the conversion off), advanced?: bool, preset?: film preset name, tone?, look?: names (\"\" = the preset's), wb?: name (\"\" = As Shot: presets set none), balance?: \"neutral\" (default: the measurement brings the channel medians together) | \"scene\" (the scene keeps its own colour); a change measures the scan again, also while off, measure?: bool (measure the scan again, also while off), border?: 0..45 (% of each edge the measurement leaves out, default 8; stating it measures the scan again, not with measure: false; the result's `border` is the one used), clearBase?: bool, clearGray?: bool} — the photo is a film negative, converted to a positive; switching it on measures the scan; an Auto white balance is worked out again on the positive → the conversion",
+            "{on?: bool (default true; false changes the other choices and leaves the conversion off), advanced?: bool, preset?: film preset name, tone?, look?: names (\"\" = the preset's), wb?: name (\"\" = As Shot: presets set none), balance?: \"neutral\" (default: the measurement brings the channel medians together) | \"scene\" (the scene keeps its own colour); a change measures the scan again, also while off, measure?: bool (measure the scan again, also while off), border?: 0..45 (% of each edge the measurement leaves out, default 8; stating it measures the scan again, not with measure: false; the result's `border` is the one used), clearBase?: bool, clearGray?: bool} — the photo is a film negative, converted to a positive; switching it on measures the scan when it has no measurement yet; an Auto white balance is worked out again on the positive → the conversion",
             has_active,
             |s, p| {
                 let c = "develop.negative";
@@ -288,13 +288,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 let look = choice(p, "look", c, |n| Look::parse(n).is_some())?;
                 let wb = choice(p, "wb", c, |n| WbPreset::parse(n).is_some())?;
                 let stated = !matches!(p.get("border"), None | Some(Value::Null));
-                let border = match p.get("border") {
-                    None | Some(Value::Null) => DEFAULT_BORDER,
+                // (in percent as stated: the result reports it as it came, not as a share turned back into a percent)
+                let border_percent = match p.get("border") {
+                    None | Some(Value::Null) => DEFAULT_BORDER * 100.0,
                     Some(v) => match v.as_f64() {
-                        Some(b) if b.is_finite() && (0.0..=45.0).contains(&b) => b / 100.0,
+                        Some(b) if b.is_finite() && (0.0..=45.0).contains(&b) => b,
                         _ => return Err(bad(c, "`border` must be a number from 0 to 45 (%)")),
                     },
                 };
+                let border = if stated { border_percent / 100.0 } else { DEFAULT_BORDER };
                 let new_balance = balance(p, c)?;
                 let current = s.develop_of(id).unwrap_or_default().negative.clone();
                 let on = flag(p, "on", c)?.unwrap_or(true);
@@ -346,7 +348,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let mut out = state(n, c)?;
                 if measuring {
-                    out["border"] = json!(border * 100.0);
+                    out["border"] = json!(border_percent);
                 }
                 s.set_develop(id, d, "Convert Negative")?;
                 Ok(out)
