@@ -1363,6 +1363,11 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             }
             app.ui.right = RightPanel::Negative;
             app.ui.view = ViewMode::Detail;
+            // (full-screen preview and a slideshow show only the photo: the panel would not appear)
+            if app.ui.slideshow.is_some() {
+                crate::panels::slideshow::end(app);
+            }
+            app.ui.fullscreen = false;
             if !app.ui.tool.starts_with("neg") {
                 app.ui.tool.clear();
             }

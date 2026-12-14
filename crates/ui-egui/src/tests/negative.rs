@@ -211,3 +211,15 @@ fn the_measure_menu_chooses_how_the_measurement_balances_colour() {
     click(&mut h, "negative-balance:neutral");
     assert_eq!(negative(&h), before);
 }
+
+/// Full-screen preview draws no panels: the command leaves it, so the panel it opens is shown.
+#[test]
+fn the_command_leaves_full_screen_for_the_panel() {
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    h.app.ui.fullscreen = true;
+    let r = h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(!h.app.ui.fullscreen);
+    assert_eq!(h.app.ui.right, RightPanel::Negative);
+}
