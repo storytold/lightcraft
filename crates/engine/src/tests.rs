@@ -1941,6 +1941,18 @@ fn a_default_sync_leaves_the_other_photos_lens_blur_alone() {
 #[test]
 fn the_hot_pixel_limit_renders_afresh_only_the_photos_that_remove_hot_pixels() {
     use lightcraft_catalog::PhotoId;
+    // The limit is process-wide, and the render keys and denoised pictures of the tests running beside this one
+    // depend on it: it is changed in a child process only.
+    const CHILD: &str = "LIGHTCRAFT_TEST_HOT_PIXEL_LIMIT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::the_hot_pixel_limit_renders_afresh_only_the_photos_that_remove_hot_pixels", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
     let mut s = demo();
     let ids: Vec<PhotoId> = s.catalog.photos().take(2).map(|p| p.id).collect();
     let mut d = (*s.develop_of(ids[0]).unwrap()).clone();
@@ -1953,7 +1965,6 @@ fn the_hot_pixel_limit_renders_afresh_only_the_photos_that_remove_hot_pixels() {
     assert!(s.execute("app.hotPixelLimit", &json!({"percent": "1"})).is_err());
     let r = s.execute("app.hotPixelLimit", &json!({"percent": 1.5}));
     let after = keys(&mut s);
-    // (process-wide: back to the default before anything can fail)
     s.execute("app.hotPixelLimit", &json!({"percent": 0.2f32})).unwrap();
     assert_eq!(r.unwrap()["percent"], 1.5);
     assert_ne!(after[0], before[0], "a photo that removes hot pixels renders with the new limit");
