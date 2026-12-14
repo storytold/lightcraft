@@ -66,6 +66,8 @@ pub struct Vig {
     pub power: f32,
     pub highlights: f32,
     pub style: VignetteStyle,
+    /// A positive amount of the Paint Overlay style blends towards white (process V3 and later).
+    pub paint_white: bool,
 }
 
 fn vignette(s: &DevelopSettings) -> Option<Vig> {
@@ -80,6 +82,7 @@ fn vignette(s: &DevelopSettings) -> Option<Vig> {
             power: if r >= 0.0 { 2.0 } else { 2.0 + (-r) * 6.0 },
             highlights: (v.highlights / 100.0) as f32,
             style: v.style,
+            paint_white: v.style == VignetteStyle::PaintOverlay && s.process.process() >= Process::V3,
         }
     })
 }
@@ -281,7 +284,7 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
     let l = &s.light;
     match s.process.process() {
         // V2 changes the Highlights/Shadows base (`local::tone_base`), not the tone map
-        Process::V1 | Process::V2 => match info.camera_tone.as_ref().filter(|_| info.raw) {
+        Process::V1 | Process::V2 | Process::V3 => match info.camera_tone.as_ref().filter(|_| info.raw) {
             Some(curve) => ToneMap::camera_hdr(curve, l.contrast, l.whites, l.blacks, peak),
             None if info.raw => ToneMap::hdr(l.contrast, l.whites, l.blacks, peak),
             None => ToneMap::display_hdr(l.contrast, l.whites, l.blacks, peak),
@@ -562,22 +565,21 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
                 let t = smooth(v.start, v.start + v.width, dist);
                 if t > 0.0 {
                     let lum = luminance_2020(d).clamp(0.0, 1.0);
-                    if v.style == VignetteStyle::PaintOverlay {
-                        // Paint is a flat overlay. Color and Highlight Priority stay a multiply
-                        // or a lift, so the style tabs differ once Amount leaves 0 (#905).
-                        let w = v.amount.abs() * t;
-                        if v.amount < 0.0 {
-                            d = d.map(|c| c * (1.0 - w));
-                        } else {
-                            // lift towards SDR white; never pull HDR highlights down to it
-                            d = d.map(|c| c + (1.0 - c).max(0.0) * w);
-                        }
-                    } else if v.amount < 0.0 {
+                    if v.amount < 0.0 {
                         let mut f = 1.0 + v.amount * t;
                         if v.style == VignetteStyle::HighlightPriority {
                             f += (1.0 - f) * v.highlights * smooth(0.4, 1.0, lum);
                         }
-                        d = d.map(|c| c * f);
+                        if v.style == VignetteStyle::PaintOverlay {
+                            d = d.map(|c| c * (1.0 - (-v.amount) * t) + 0.0);
+                        } else {
+                            d = d.map(|c| c * f);
+                        }
+                    } else if v.paint_white {
+                        // Paint is a flat overlay towards white (process V3, #905); Color and Highlight
+                        // Priority stay a lift. Never pull HDR highlights down to SDR white.
+                        let w = v.amount * t;
+                        d = d.map(|c| c + (1.0 - c).max(0.0) * w);
                     } else if hdr {
                         // lighten towards SDR white; never pull HDR highlights down to it
                         d = d.map(|c| c + (1.0 - c).max(0.0) * v.amount * t * 0.85);

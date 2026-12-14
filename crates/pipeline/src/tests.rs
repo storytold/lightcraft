@@ -108,6 +108,24 @@ fn paint_overlay_vignette_lifts_a_corner_toward_white() {
 }
 
 #[test]
+fn positive_paint_vignette_keeps_its_old_look_on_older_processes() {
+    use lightcraft_develop::{Process, VignetteStyle};
+    let src = Rgb32f::filled(48, 48, [0.18, 0.18, 0.18]);
+    let corner = |style: VignetteStyle, process: Process| {
+        let mut s = DevelopSettings { process: process.version(), ..DevelopSettings::default() };
+        s.vignette.amount = 100.0;
+        s.vignette.midpoint = 0.0;
+        s.vignette.feather = 10.0;
+        s.vignette.style = style;
+        render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(48, 48)).image.data[0][0]
+    };
+    for p in [Process::V1, Process::V2] {
+        assert_eq!(corner(VignetteStyle::PaintOverlay, p), corner(VignetteStyle::ColorPriority, p), "{p:?}");
+    }
+    assert!(corner(VignetteStyle::PaintOverlay, Process::V3) > corner(VignetteStyle::ColorPriority, Process::V3));
+}
+
+#[test]
 fn crop_and_straighten_output_size() {
     let mut s = DevelopSettings::default();
     s.crop.geometry = lightcraft_geom::crop_fit_angle(240.0, 160.0, 8.0, Some(1.0));

@@ -461,6 +461,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 } else {
                     d = d * f;
                 }
+            } else if (pu(F_VIG_PAINT_WHITE) != 0u) {
+                d = d + max(1.0 - d, vec3<f32>(0.0)) * amount * t;
             } else {
                 d = d + (1.0 - d) * amount * t * 0.85;
             }
