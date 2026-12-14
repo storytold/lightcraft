@@ -203,9 +203,12 @@ RGB space.
   forecast needs it and, for a panorama smaller than its photos' resolution, *Merge at the smaller size* is ticked):
   the floor is then 1 MP, as a preview's, and a merge whose memory can't hold even that is refused. A panorama is
   never made under 40 MP to fit memory unasked: the dialog asks, and Merge with Last Settings and the commands without
-  `fitMemory` refuse. The preview's `forecast` takes the panorama's own resolution from the preview's stitch (scaled
-  to the photos' pixels) and plans the full merge as it will run, so the size it names is an estimate: the full-size
-  frames' overlap may differ a little from the preview's, and the result's `megapixels` is the size made.
+  `fitMemory` refuse. The preview's `forecast` takes the panorama's own size (its canvas at the photos' resolution)
+  from the preview's stitch, scaled to the photos' pixels, and runs the full merge's plan and the checks its stitch
+  makes against that canvas (the floor, then a panorama of smaller frames under it): at the 40 MP floor, and only when
+  the stitch would refuse that, at 1 MP (`fitMemory: true`). So it names no size the merge then refuses, and no
+  refusal the merge wouldn't make; the size is an estimate: the full-size frames' overlap may differ a little from the
+  preview's, and the result's `megapixels` is the size made.
 - Before any photo is decoded (only the header of a photo the catalog has no size for is read first) a merge is
   refused only when its decode and merges don't fit; the stitch, which knows the canvas, checks the panorama's floor.
   A panorama whose photos' decode and merges fit at full size is decoded at full size, whatever its floor: smaller
