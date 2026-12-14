@@ -2335,6 +2335,69 @@ fn dng_colour_renders_like_the_raws_starting_colour() {
     }
 }
 
+/// A fitted tone whose middle segment is far steeper than its neighbours must reach the render and the DNG tags
+/// with that jump spread out: a narrow steep segment passes `starting_colour_at` and `dng_colour` unchanged today and
+/// renders as a posterised step.
+#[test]
+fn fitted_tone_steep_segment_is_smoothed() {
+    use lightcraft_raw::color::camera_transform_of;
+
+    // A smooth base tone with one knot jumped upward: the segment into the jump is far steeper
+    // (elasticity ~14) than the base (~1) and than the segment after it.
+    let base = |x: f32| 0.3 * x / (x + 0.18);
+    let xs: [f32; 32] = std::array::from_fn(|i| 0.005 * 1.13f32.powi(i as i32));
+    let stepped: [[f32; 2]; 32] = std::array::from_fn(|i| {
+        let y = base(xs[i]) * if i >= 17 { 5.0 } else { 1.0 };
+        [xs[i], y.min(0.95)]
+    });
+    let fitted_tone = CameraTone::new(stepped).unwrap();
+    let fitted = CameraLook { matrix: Mat3::IDENTITY, tone: fitted_tone, hue_sat: None };
+    // The fit is accepted unchanged today: the steep segment's elasticity is ~14, far above the smooth base's ~1.
+    let elasticity = |w: &[[f32; 2]]| {
+        ((f64::from(w[1][1]) + ELASTICITY_BLACK) / (f64::from(w[0][1]) + ELASTICITY_BLACK)).ln() / (f64::from(w[1][0]) / f64::from(w[0][0])).ln()
+    };
+    let peak = fitted.tone.knots().windows(2).map(elasticity).fold(0.0f64, f64::max);
+    assert!(peak > 8.0, "the synthetic curve must reproduce the steep segment: {peak}");
+    let smooth_peak =
+        stepped.windows(2).filter(|w| !(w[0] == [xs[16], stepped[16][1]] || w[0] == [xs[17], stepped[17][1]])).map(elasticity).fold(0.0f64, f64::max);
+    assert!(smooth_peak < 4.0, "away from the jump the base curve is not steep: {smooth_peak}");
+
+    // 1. The render: `starting_colour_at` must not hand the fitted tone through unchanged.
+    let t = camera_transform_of(&ColorData::default(), Xy::new(0.36, 0.37));
+    let mut raw = raw_of(RawFormat::Cr2, "Canon", "Canon EOS 600D", Default::default());
+    let fitted_for_render = fitted.clone();
+    let (xy, fitted_t, look) = starting_colour_at(
+        false,
+        &mut raw,
+        |_, _| (Some(fitted_for_render), false),
+        |_, _| panic!("no monochrome fit after an accepted fit"),
+        |_, _| panic!("no dark tone fit after an accepted fit"),
+    );
+    let _ = (xy, fitted_t);
+    // The way this fix is verified may be `starting_colour_at` (module-internal) smoothing the look, or
+    // `dng_colour` smoothing it for the tags; the render path is pinned here, and the tags are pinned below.
+    let rendered = look.expect("the fitted look reaches the render").tone;
+    let rendered_knots = rendered.knots();
+    let worst_change = rendered_knots.windows(3).map(|w| (elasticity(&[w[1], w[2]]) - elasticity(&[w[0], w[1]])).abs()).fold(0.0f64, f64::max);
+    assert!(
+        worst_change < 6.0,
+        "a narrow steep segment reaches the render unsmoothed: adjacent-segment elasticity changes by {worst_change} (segment elasticities {:?})",
+        rendered_knots.windows(2).map(elasticity).collect::<Vec<_>>()
+    );
+
+    // 2. The DNG tags: `dng_colour`'s tone curve must not carry the steep segment to the file unchanged.
+    let dng = dng_colour(&ColorData::default(), &crate::files::DngWhite::At(t.white_xy), &t, Some(&fitted)).unwrap();
+    let tagged =
+        crate::files::dng_tone_curve(dng.profile.tone_curve.as_ref().expect("the look's tone curve as tags")).expect("the tagged tone curve");
+    let tagged_knots = tagged.knots();
+    let tagged_change = tagged_knots.windows(3).map(|w| (elasticity(&[w[1], w[2]]) - elasticity(&[w[0], w[1]])).abs()).fold(0.0f64, f64::max);
+    assert!(
+        tagged_change < 6.0,
+        "a narrow steep segment reaches the DNG tags unsmoothed: adjacent-segment elasticity changes by {tagged_change} (segment elasticities {:?})",
+        tagged_knots.windows(2).map(elasticity).collect::<Vec<_>>()
+    );
+}
+
 /// The merged DNG declares the white balance its source shows, also when the look's matrix doesn't keep white
 /// neutral, as fitted looks often don't, and renders at As Shot as the source does. Real ARW merges declared their
 /// colour matrix from the look: As Shot about 7000 K / +115 where the ARWs show 4800 K / +8.

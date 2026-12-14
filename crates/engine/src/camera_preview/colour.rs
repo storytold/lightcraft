@@ -1,6 +1,7 @@
 use super::look_fit::{fit_dng_tone, fit_preview, look_proxies};
 use super::mono::{fit_dark_tone, monochrome_look};
 use super::proxy::LensGeometry;
+use super::tone::limit_elasticity;
 use super::{CameraLook, CameraTone, CameraTransform, ColorData, D50, D65, Mat3, ProfileLook, REC2020, RawFormat, RawImage, ToneCurve, Xy, bradford};
 use lightcraft_raw::profile::ToneCurveEval;
 
@@ -155,7 +156,7 @@ pub(super) fn starting_colour_at(
     let fitted_at = if keep_baseline { t } else { CameraTransform { baseline_exposure: 0.0, ..t } };
     let (look, black_and_white) = fit(raw, &fitted_at);
     if let Some(look) = look {
-        return (xy, fitted_at, Some(look));
+        return (xy, fitted_at, Some(smoothed_look(look)));
     }
     let (xy, t) = match raw.metadata.model.as_deref().and_then(|model| lightcraft_raw::spectral::find(raw.metadata.make.as_deref(), model)) {
         Some(camera) => {
@@ -169,12 +170,27 @@ pub(super) fn starting_colour_at(
     };
     // A black-and-white JPEG first tries its existing tone fit on the chosen colour.
     let look = if black_and_white { monochrome(raw, &t) } else { None };
-    (xy, t, look.or_else(|| dark(raw, &t)))
+    (xy, t, look.or_else(|| dark(raw, &t)).map(smoothed_look))
 }
 
 /// Resolve the file or database correction before the pooled and DNG colour fits remove lens opcodes.
 pub(crate) fn correspondence_correction(raw: &RawImage, bytes: &[u8]) -> Option<lightcraft_develop::EmbeddedLens> {
     crate::lens_profiles::for_raw(&raw.info(), || lightcraft_meta::extract(bytes))
+}
+
+/// `look.tone` held to the same segment elasticity the fits use ([`limit_elasticity`]), chroma kept: a curve
+/// below that bound (a look assembled elsewhere, a pooled curve, a synthetic one) passes unchanged, since the
+/// bound is met. With no pairs to weigh a window that reaches either end against leaving that end free, the pinned
+/// window is kept; when it can't be brought under the bound the curve is kept as it is.
+fn smoothed_tone(tone: &CameraTone) -> CameraTone {
+    let Some(knots) = limit_elasticity(*tone.knots(), &[]) else { return *tone };
+    CameraTone::new(knots).and_then(|smoothed| smoothed.with_chroma(*tone.chroma())).unwrap_or(*tone)
+}
+
+/// `look` with [`smoothed_tone`] as its tone curve.
+fn smoothed_look(mut look: CameraLook) -> CameraLook {
+    look.tone = smoothed_tone(&look.tone);
+    look
 }
 
 /// The colour a raw starts from ([`starting_colour`]) as DNG colour tags, for a DNG of the raw's camera RGB (Photo
@@ -294,9 +310,16 @@ fn declaring(xy: Xy, neutral: [f64; 3]) -> Option<Mat3> {
 /// 12 stops below white, the range the curve is read back over (`files::dng_tone_curve`).
 fn dng_tone_curve(tone: &CameraTone) -> Option<ToneCurve> {
     const N: usize = 256;
+    // Smooth at the tag's own 32-knot resolution as well as at the source's: resampling onto 12 stops can
+    // re-concentrate a jump the source spread out, so the curve sampled below is the limited one.
+    let resampled: [[f32; 2]; 32] = std::array::from_fn(|i| {
+        let x = 2f32.powf(-12.0 + 12.0 * i as f32 / 31.0);
+        [x, tone.apply(x).min(0.9995)]
+    });
+    let resampled = CameraTone::new(resampled).map(|t| smoothed_tone(&t)).unwrap_or(*tone);
     let samples = (0..=N).map(|i| {
         let x = 2f32.powf(-12.0 + 12.0 * i as f32 / N as f32);
-        [x, tone.apply(x).min(1.0)]
+        [x, resampled.apply(x).min(1.0)]
     });
     let flat: Vec<f64> = std::iter::once([0.0, 0.0]).chain(samples).flatten().map(f64::from).collect();
     ToneCurve::from_tag(&flat)
