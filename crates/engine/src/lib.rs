@@ -1608,7 +1608,8 @@ impl Session {
         // masks this edit kept, under the photo's settings before it (a geometry edit then moves
         // the photo, not them); masks it brought in (paste, sync, a preset, a history step, a
         // sidecar), under the settings they came with, where they render now. Kept masks also
-        // turn with an orientation change the edit makes (a sync or paste of the Crop group).
+        // turn with an orientation change the edit makes (a sync or paste of the Crop group), and
+        // so do kept heal spots and red-eye corrections, which are in the same oriented frame.
         let before = match &self.interaction {
             Some(i) if i.photo == id => Some(i.original.clone()),
             _ => self.develop_of(id),
@@ -1624,6 +1625,25 @@ impl Session {
                 }
                 if let (true, Some(t)) = (kept, turn) {
                     lightcraft_pipeline::mask_space::turn(m, t);
+                }
+            }
+        }
+        // Spots and red eyes turn from the photo's current settings, not `before`: an open
+        // interaction's original is stale once an edit is committed mid-drag (Rotate Right then
+        // Left would then be Normal to Normal), and `rotate()` reads `develop_of` too.
+        if let Some(now) = self.develop_of(id)
+            && let Some(t) = orientation_change(now.orientation, settings.orientation)
+        {
+            let kept_spot = |s: &lightcraft_develop::Spot| now.spots.contains(s);
+            let kept_eye = |e: &lightcraft_develop::RedEye| now.red_eye.contains(e);
+            if (settings.spots.iter().any(kept_spot) || settings.red_eye.iter().any(kept_eye))
+                && let (Some(old), Some(new)) = (self.mask_frame(id, &now), self.mask_frame(id, &settings))
+            {
+                for spot in settings.spots.iter_mut().filter(|s| kept_spot(s)) {
+                    lightcraft_pipeline::mask_space::turn_spot(spot, t, &old, &new);
+                }
+                for eye in settings.red_eye.iter_mut().filter(|e| kept_eye(e)) {
+                    lightcraft_pipeline::mask_space::turn_red_eye(eye, t, &old, &new);
                 }
             }
         }
