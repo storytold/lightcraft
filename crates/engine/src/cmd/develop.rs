@@ -1339,16 +1339,27 @@ pub fn specs() -> Vec<CommandSpec> {
             let amount = f64_or(p, "amount", 100.0).clamp(0.0, 200.0) / 100.0;
             // `id` names the preset here: the photos are `ids`, else the selection
             let ids = s.targets(&json!({"ids": p.get("ids")}))?;
+            let (mut kept, mut masks_skipped) = (0usize, 0usize);
             let ops = ids
                 .iter()
                 .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
                 .filter_map(|(id, _)| {
                     // the same composition, white balance preparation and final scale as previews and import
                     // (`Session::preset_applied`, issues #2159 and #2910)
-                    let next = s.preset_applied(id, &preset, amount)?;
+                    let (next, fallbacks) = s.preset_applied_reporting(id, &preset, amount)?;
+                    kept += usize::from(fallbacks.merge_failed);
+                    masks_skipped += fallbacks.masks_skipped;
                     s.develop_op(id, next, &format!("Preset: {}", preset.name))
                 })
                 .collect::<Vec<_>>();
+            // Reported here, once per apply, never by the previews (the panel composes every visible
+            // row on every frame): fixed categories and counts only, no preset values, names or paths.
+            if kept > 0 {
+                log::debug!("preset.apply: settings did not merge; {kept} photo(s) kept their current settings");
+            }
+            if masks_skipped > 0 {
+                log::debug!("preset.apply: {masks_skipped} preset mask(s) did not parse and were skipped");
+            }
             s.commit(&format!("Preset: {}", preset.name), Op::Batch { ops })?;
             ok()
         }),

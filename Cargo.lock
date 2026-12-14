@@ -5835,7 +5835,6 @@ dependencies = [
  "craft-mime",
  "lightcraft-color",
  "lightcraft-geom",
- "log",
  "miniz_oxide 0.9.1",
  "proptest",
  "serde",
