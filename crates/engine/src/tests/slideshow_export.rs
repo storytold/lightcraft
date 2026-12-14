@@ -172,6 +172,28 @@ fn jpeg_sequence_is_numbered_in_a_folder() {
     // a name of its own, and a portrait-free square check: the long side is the size
     let r = export(&mut s, json!({"format": "jpeg", "path": out, "size": 64, "name": "Slide", "ids": [ids[0]]}));
     assert_eq!(r["files"][0].as_str().unwrap(), Path::new(&out).join("Slide-001.jpg").to_string_lossy());
+    assert_eq!(r["warnings"], json!([]));
+    // a folder whose name can't name files (too long once `-001.jpg.part` is added) gives
+    // "Slideshow", as print's JPEG files give "Print"
+    let long = dir.path(&"é".repeat(101));
+    let r = export(&mut s, json!({"format": "jpeg", "path": long, "size": 64, "ids": [ids[0]]}));
+    assert_eq!(r["files"][0].as_str().unwrap(), Path::new(&long).join("Slideshow-001.jpg").to_string_lossy());
+}
+
+/// A slideshow's JPEG files and a print's never write one folder at once (#4676 review): while a
+/// print holds the folder, the slideshow is refused and writes nothing there.
+#[test]
+fn a_jpeg_sequence_waits_for_a_print_into_the_same_folder() {
+    let dir = Scratch::new("jpeg-claim");
+    let (mut s, ids) = session(1);
+    let out = dir.path("Trip");
+    let held = crate::slideshow_export::claim_folder(Path::new(&out)).unwrap();
+    let e = s.execute("slideshow.export", &json!({"format": "jpeg", "path": out, "size": 64, "ids": ids, "wait": true})).unwrap_err();
+    assert!(e.to_string().contains("another export is writing JPEG files"), "{e}");
+    assert!(dir.files("Trip").is_empty(), "nothing written");
+    drop(held);
+    export(&mut s, json!({"format": "jpeg", "path": out, "size": 64, "ids": ids}));
+    assert_eq!(dir.files("Trip"), vec!["Trip-001.jpg"]);
 }
 
 /// MP4 boxes of a byte range: (type, body range).
