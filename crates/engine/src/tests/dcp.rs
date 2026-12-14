@@ -224,6 +224,32 @@ fn render_keys(s: &mut Session, id: PhotoId) -> [lightcraft_preview::Hash128; 3]
     ]
 }
 
+/// A preset preview remembered for a photo is worked out again when an imported camera profile changes under the
+/// same id: the catalog and the settings stay as they were, but the profile decodes to other colour.
+#[test]
+fn a_remembered_preset_preview_is_dropped_when_its_camera_profile_is_replaced() {
+    let dir = temp_dir("preview-replace");
+    let (mut s, id, dcp_id) = library_with_profile(&dir);
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    let mut preset = s.presets[0].clone();
+    preset.settings = json!({"negative": {"enabled": true}, "profile": {"id": dcp_id}});
+    s.preset_applied(id, &preset, 1.0).unwrap();
+    assert_eq!(s.auto_wb_memo.len(), 1, "worked out and remembered");
+    s.auto_wb_memo[0].2.light.exposure = 3.0;
+    assert_eq!(s.preset_applied(id, &preset, 1.0).unwrap().light.exposure, 3.0, "remembered while nothing changes");
+    s.execute("profile.deleteImported", &json!({"id": dcp_id})).unwrap();
+    let other_dir = dir.join("files").join("b");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let mut other = swapping_profile("Swap");
+    other.color.color_matrix = [Some(Mat3([[3.2406, -1.5372, -0.4986], [-0.9689, 1.8758, 0.0415], [0.0557, -0.2040, 1.0570]])), None];
+    std::fs::write(other_dir.join("Swap.dcp"), write_dcp(&other).unwrap()).unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [other_dir.join("Swap.dcp").to_string_lossy()]})).unwrap();
+    assert_eq!(r["imported"][0]["id"], dcp_id.as_str(), "{r}");
+    assert_eq!(s.auto_wb_memo_at, s.catalog.revision, "the catalog did not change, so only the profile can drop the memo");
+    assert_ne!(s.preset_applied(id, &preset, 1.0).unwrap().light.exposure, 3.0, "worked out again with the new profile");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A camera profile deleted, or replaced by a different file under the same id, never has renders or decoded
 /// sources made with the old one stand in: before, the cache keys followed only the profile id, which the photo keeps.
 #[test]

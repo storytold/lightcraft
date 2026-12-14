@@ -449,6 +449,9 @@ pub struct Session {
     /// The catalog revision [`Session::auto_wb_memo`] was worked out at: a change of any kind (a commit, a source
     /// re-read that forgets decoded media) drops it.
     pub(crate) auto_wb_memo_at: u64,
+    /// [`media::MediaCache::camera_profiles_stamp`] when [`Session::auto_wb_memo`] was worked out: a profile that
+    /// changed under the same id, with the catalog as it was, drops it too.
+    pub(crate) auto_wb_memo_profiles: u64,
     /// The order of Reload from Disk runs, so an older one finishing late is dropped ([`cmd::reload`]).
     pub(crate) reload_tickets: cmd::reload::Tickets,
     /// Photos whose automatic XMP sidecar write failed (their folder offline, read-only or full), written again by
@@ -715,6 +718,7 @@ impl Session {
             auto_wb_kept: Vec::new(),
             auto_wb_memo: Vec::new(),
             auto_wb_memo_at: 0,
+            auto_wb_memo_profiles: 0,
             reload_tickets: Default::default(),
             unsaved_sidecars: Default::default(),
             denoise: Default::default(),

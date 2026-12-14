@@ -196,7 +196,8 @@ impl Session {
         if d.wb.mode != lightcraft_develop::WbMode::Auto || crate::cmd::converts_alike(&current, &d) {
             return Some(d);
         }
-        if self.auto_wb_memo_at != self.catalog.revision {
+        let profiles = self.media.camera_profiles_stamp();
+        if self.auto_wb_memo_at != self.catalog.revision || self.auto_wb_memo_profiles != profiles {
             self.auto_wb_memo.clear();
         }
         // (a failed one is dropped once it is old enough, to be tried again)
@@ -219,6 +220,7 @@ impl Session {
         }
         // (the decode may have recorded an as-shot white, which is a change: the revision is read after it)
         self.auto_wb_memo_at = self.catalog.revision;
+        self.auto_wb_memo_profiles = profiles;
         self.auto_wb_memo.push((id, asked, d.clone(), failed));
         Some(d)
     }
