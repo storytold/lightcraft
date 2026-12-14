@@ -601,22 +601,56 @@ impl Session {
         self.profile_recent.truncate(RECENT_PROFILES);
     }
 
-    /// The camera of the photo the profile menu is for (the active one): a creative profile made for another camera
-    /// is left out of it.
-    fn menu_camera(&self) -> Option<String> {
-        let id = self.selection.active.or_else(|| self.selection.ids.first().copied())?;
-        self.catalog.photo(id).map(|p| p.meta.camera.clone())
+    /// The photo the profile menu is for (the active one): a creative profile made for another camera is left out of
+    /// it.
+    fn menu_photo(&self) -> Option<lightcraft_catalog::PhotoId> {
+        self.selection.active.or_else(|| self.selection.ids.first().copied()).filter(|id| self.catalog.photo(*id).is_some())
+    }
+
+    /// Whether profile `id` can go on photo `photo`: every profile but an imported one made for another camera than the
+    /// photo's (`crs:CameraModelRestriction`), which would render as no profile there. The one rule the profile lists
+    /// ([`Self::offered_profiles`], [`Self::offered_shortcuts`]), `develop.profile` and the edits that carry a profile
+    /// to other photos (Auto Sync, Sync and Paste Settings, [`Self::keep_fitting_profile`]) go by.
+    pub fn profile_fits_photo(&self, id: &str, photo: lightcraft_catalog::PhotoId) -> bool {
+        let camera = self.catalog.photo(photo).map(|p| p.meta.camera.as_str()).unwrap_or_default();
+        self.lut_profiles.iter().find(|p| p.id == id).is_none_or(|p| p.fits_camera(camera))
+    }
+
+    /// `after` (photo `photo`'s settings once another photo's edit is carried over them, `before` its settings until
+    /// then) without a profile that can't go on it ([`Self::profile_fits_photo`]): the photo keeps its own profile
+    /// and Amount, and takes the rest of the edit.
+    pub fn keep_fitting_profile(
+        &self,
+        photo: lightcraft_catalog::PhotoId,
+        before: &lightcraft_develop::DevelopSettings,
+        after: &mut lightcraft_develop::DevelopSettings,
+    ) {
+        if after.profile.id != before.profile.id && !self.profile_fits_photo(&after.profile.id, photo) {
+            after.profile = before.profile.clone();
+        }
     }
 
     /// [`Self::imported_profiles`] as the profile menu and browser offer them for the active photo: without those
     /// made for another camera than its own.
     pub fn offered_profiles(&self) -> Vec<(String, String, String)> {
-        let camera = self.menu_camera();
         let mut imported = self.imported_profiles();
-        if let Some(c) = camera.as_deref() {
-            imported.retain(|(id, _, _)| self.lut_profiles.iter().find(|p| &p.id == id).is_none_or(|p| p.fits_camera(c)));
+        if let Some(photo) = self.menu_photo() {
+            imported.retain(|(id, _, _)| self.profile_fits_photo(id, photo));
         }
         imported
+    }
+
+    /// The profiles of `ids` (the favourites or the recent ones) the profile menu and browser offer for the active
+    /// photo, as (id, name, group): built-in profiles and those of [`Self::offered_profiles`]. The list itself is
+    /// kept: a profile made for another camera comes back while a photo from its camera is active.
+    pub fn offered_shortcuts(&self, ids: &[String]) -> Vec<(String, String, String)> {
+        let imported = self.offered_profiles();
+        ids.iter()
+            .filter_map(|id| match profile(id) {
+                Some(p) => Some((p.id.to_string(), p.name.to_string(), p.group.to_string())),
+                None => imported.iter().find(|p| &p.0 == id).cloned(),
+            })
+            .collect()
     }
 
     /// What is said about imported profile `id` in the profile menu and browser: its colour table's state and why,

@@ -149,13 +149,15 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
             }
         }
     };
-    for (title, key, ids) in [("Favorites", "fav", app.session.profile_favorites.clone()), ("Recent", "recent", app.session.profile_recent.clone())] {
-        let list: Vec<_> = ids.iter().filter_map(|id| app.session.profile_info(id).map(|(name, _)| (id.as_str(), name))).collect();
+    // (the profiles this photo can take: an imported one made for another camera is left out of every list, its
+    // favourite kept for a photo from its camera)
+    for (title, key, ids) in [("Favorites", "fav", &app.session.profile_favorites), ("Recent", "recent", &app.session.profile_recent)] {
+        let list = app.session.offered_shortcuts(ids);
         if list.is_empty() {
             continue;
         }
         let _ = MenuItem::heading(crate::i18n::tr(title).to_owned()).id_salt(("profile-heading", key)).show(ui);
-        for (id, name) in list {
+        for (id, name, _) in &list {
             item(ui, key, id, name, &mut pick);
         }
         crate::widgets::menu_divider(ui);

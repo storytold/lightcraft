@@ -174,3 +174,37 @@ fn hdr_histogram_shows_the_range_above_sdr_white_on_a_fixed_scale() {
     // the SDR rendition's own histogram has nothing above white
     assert!(render(&src, &raw(), &hdr_on(3.0), &req).histogram.hdr.is_none());
 }
+
+/// A profile made for SDR only (`crs:SupportsHighDynamicRange="False"`) shapes the range up to SDR white: in an HDR
+/// render its look's darkening vignette (a Paint Overlay at -100) darkens that part and leaves the excess above it,
+/// where an ordinary profile's look darkens the whole value as before.
+#[test]
+fn an_sdr_only_looks_vignette_keeps_the_hdr_headroom() {
+    let (w, h) = (96, 64);
+    let mut src = Rgb32f::new(w, h);
+    src.data.fill([6.0, 6.0, 6.0]);
+    let mut look = DevelopSettings::default();
+    look.vignette.amount = -100.0;
+    look.vignette.style = lightcraft_develop::VignetteStyle::PaintOverlay;
+    let corner_and_centre = |sdr_only: bool| {
+        let mut info = raw();
+        let reg = crate::imported::Registration { look: Some(crate::profiles::Look::new(&look, true)), sdr_only, ..Default::default() };
+        info.profiles.set("test:sdr-only-vignette", reg);
+        let mut s = hdr_on(3.0);
+        s.profile.id = "test:sdr-only-vignette".into();
+        s.profile.amount = 100.0;
+        let req = RenderRequest { depth: OutputDepth::F32Hdr, ..RenderRequest::fit(w, h) };
+        let out = render(&src, &info, &s, &req);
+        let (ow, oh) = (out.image.width, out.image.height);
+        let Some(DeepSamples::F32(v)) = out.deep.map(|d| d.samples) else { panic!("float samples") };
+        let at = |x: usize, y: usize| v[(y * ow + x) * 3];
+        (at(0, 0), at(ow / 2, oh / 2))
+    };
+    let (corner, centre) = corner_and_centre(true);
+    assert!(centre > 1.5, "the centre is above SDR white: {centre}");
+    assert!(corner < centre, "the vignette darkens: {corner} vs {centre}");
+    assert!(corner >= centre - 1.0 - 1e-3, "the excess above SDR white stays: corner {corner}, centre {centre}");
+    let (plain_corner, plain_centre) = corner_and_centre(false);
+    assert!((plain_centre - centre).abs() < 1e-4, "{plain_centre} vs {centre}");
+    assert!(plain_corner < 0.05, "an ordinary look darkens the whole value: {plain_corner}");
+}

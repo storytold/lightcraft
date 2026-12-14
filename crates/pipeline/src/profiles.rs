@@ -22,7 +22,8 @@ pub struct Look {
     /// Point curves (master, red, green, blue) that aren't the identity.
     curves: [Option<Vec<Point>>; 4],
     /// The post-crop vignette's style, when the look has a vignette of its own in a style other
-    /// than the default (it applies with the look's vignette, at any Amount above 0).
+    /// than the default, or in a style its settings state ([`Look::with_style_stated`]): it applies
+    /// with the look's vignette, at any Amount above 0.
     vignette_style: Option<VignetteStyle>,
     /// Whether the Amount scales the look; a profile that doesn't support it always applies fully.
     supports_amount: bool,
@@ -52,6 +53,12 @@ fn identity(c: &[Point]) -> bool {
 impl Look {
     /// The look of a profile whose settings are `look` (its partial settings over the defaults).
     pub fn new(look: &DevelopSettings, supports_amount: bool) -> Look {
+        Look::with_style_stated(look, supports_amount, false)
+    }
+
+    /// [`Look::new`] for a profile whose settings state their vignette's style (`style_stated`): with a vignette of
+    /// its own, the look then puts that style on the photo even when it is the default one, as it does any other.
+    pub fn with_style_stated(look: &DevelopSettings, supports_amount: bool, style_stated: bool) -> Look {
         let base = DevelopSettings::default();
         let deltas = controls::CONTROLS
             .iter()
@@ -63,7 +70,7 @@ impl Look {
             .collect();
         let curve = |c: &Vec<Point>| (!identity(c)).then(|| c.clone());
         let v = &look.vignette;
-        let vignette_style = (v.style != VignetteStyle::default() && v.amount != 0.0).then_some(v.style);
+        let vignette_style = ((style_stated || v.style != VignetteStyle::default()) && v.amount != 0.0).then_some(v.style);
         Look {
             deltas,
             bw: look.treatment == Treatment::Bw,

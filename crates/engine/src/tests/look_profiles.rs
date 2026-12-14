@@ -1075,3 +1075,227 @@ fn opening_a_library_decodes_no_table_until_one_renders() {
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
 }
+
+/// A demo photo from camera `model`, and one from any other camera.
+fn photos_of(s: &Session, model: &str) -> (lightcraft_catalog::PhotoId, lightcraft_catalog::PhotoId) {
+    let of = |want: bool| s.catalog.photos().find(|p| (p.meta.camera.contains(model)) == want).map(|p| p.id).unwrap();
+    (of(true), of(false))
+}
+
+/// A profile file made for camera `camera` only.
+fn made_for(name: &str, group: &str, camera: &str) -> String {
+    look_xmp(name, Some(group), &format!("{name}-uuid"), SETTINGS, None)
+        .replace(r#"crs:CameraModelRestriction="""#, &format!(r#"crs:CameraModelRestriction="{camera}""#))
+}
+
+/// A zip entry that can't be unpacked (a damaged compressed stream) fails the zip: both readers of a profile import
+/// (`.cube` files and profile XMP files) report it, once, instead of passing the zip over as if it were empty.
+#[test]
+fn a_zip_entry_that_cant_be_unpacked_is_reported() {
+    let src = temp_dir("zipinflate");
+    let look = look_xmp("Inflate Good", Some("Inflate Pack"), "E3E3", SETTINGS, None);
+    let name = "Inflate Pack/damaged.xmp";
+    let mut zip = crate::preset_import::tests::zip(&[(name, look.as_bytes()), ("Inflate Pack/good.xmp", look.as_bytes())], true);
+    // the first entry's compressed data starts after its 30-byte local header and name: a reserved block type
+    zip[30 + name.len()] = 0xFF;
+    let path = src.join("inflate.zip");
+    std::fs::write(&path, zip).unwrap();
+    let mut s = Session::with_demo();
+    let r = s.execute("profile.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+    let failed = r["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "reported once: {r}");
+    assert_eq!(failed[0][0], "inflate", "{r}");
+    assert!(failed[0][1].as_str().is_some_and(|e| e.contains("damaged.xmp")), "the entry is named: {r}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A library's prefs are anyone's to edit: a saved profile whose id isn't one file name (`lut:../escaped`) with no
+/// copy path is left out when the library opens, with a note, so a later import of the same profile (its UUID) adds
+/// it under an id of its own and never writes the copy outside the Profiles folder. Ordinary ids load as before.
+#[test]
+fn a_saved_profile_id_that_cant_name_a_file_is_refused_when_the_library_opens() {
+    let src = temp_dir("badid");
+    let lib = temp_dir("badid-lib");
+    let f = write(&src, "mb1.xmp", &mb1("badid"));
+    let cube_file = write(&src, "warm.cube", &cube(0.5));
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    s.execute("profile.import", &json!({"paths": [f.clone(), cube_file]})).unwrap();
+    let good = s.lut_profiles.iter().find(|p| p.look.is_none()).unwrap().clone();
+    let id = the_profile(&s).id;
+    s.persist().unwrap();
+    s.close_library().unwrap();
+    drop(s);
+    // the prefs edited: the look's id escapes the folder and its copy path is gone
+    let prefs = lib.join("prefs.json");
+    let text = std::fs::read_to_string(&prefs).unwrap();
+    let mut v: Value = serde_json::from_str(&text).unwrap();
+    fn edit(v: &mut Value, id: &str) -> bool {
+        match v {
+            Value::Object(o) if o.get("id").and_then(Value::as_str) == Some(id) => {
+                o.insert("id".into(), json!("lut:../escaped"));
+                o.insert("file".into(), json!(""));
+                true
+            }
+            Value::Object(o) => o.values_mut().any(|x| edit(x, id)),
+            Value::Array(a) => a.iter_mut().any(|x| edit(x, id)),
+            _ => false,
+        }
+    }
+    assert!(edit(&mut v, &id), "the profile is in {text}");
+    std::fs::write(&prefs, serde_json::to_string(&v).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(s.lut_profiles.iter().all(|p| p.id != "lut:../escaped"), "{:?}", s.lut_profiles);
+    assert!(s.lut_profiles.contains(&good), "an ordinary id loads as before");
+    assert!(s.take_library_warnings().iter().any(|w| w.contains("lut:../escaped")), "the person is told");
+    s.execute("profile.import", &json!({"paths": [f]})).unwrap();
+    assert!(!lib.join("escaped.xmp").exists(), "written outside the Profiles folder");
+    let p = the_profile(&s);
+    assert!(Path::new(&p.file).parent() == Some(lib.join("Profiles").as_path()), "{}", p.file);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// A pack holding two versions of one profile (the same UUID, `Old` then `New`) imports the last one, and a dry run
+/// says the same: one row, describing `New` (no colour table, where `Old` has a supported one), and a preset naming `New` (no UUID)
+/// resolves in both.
+#[test]
+fn two_versions_of_a_profile_in_one_pack_keep_the_last_dry_or_not() {
+    let src = temp_dir("twoversions");
+    let group = "Test B&amp;W Profiles";
+    let old = look_xmp("Old", Some(group), "ABAB", SETTINGS, Some(&bw_table()));
+    let new = look_xmp("New", Some(group), "ABAB", SETTINGS, None);
+    let preset = preset_naming_mb1(UUID).replace(r#"crs:Name="mb1 profile""#, r#"crs:Name="New""#).replace(&format!(r#" crs:UUID="{UUID}""#), "");
+    let zip = src.join("versions.zip");
+    let entries: [(&str, &[u8]); 3] =
+        [("Pack/1-old.xmp", old.as_bytes()), ("Pack/2-new.xmp", new.as_bytes()), ("Pack/preset.xmp", preset.as_bytes())];
+    std::fs::write(&zip, crate::preset_import::tests::zip(&entries, true)).unwrap();
+    let zip = zip.to_string_lossy().to_string();
+    let mut answers = Vec::new();
+    for dry in [true, false] {
+        let mut s = Session::with_demo();
+        let r = s.execute("preset.import", &json!({"paths": [zip], "dryRun": dry})).unwrap();
+        let rows = r["lookProfiles"].as_array().unwrap().clone();
+        assert_eq!(rows.len(), 1, "one row (dry: {dry}): {r}");
+        assert_eq!(rows[0]["name"], "New", "the version kept (dry: {dry}): {r}");
+        assert!(rows[0].get("colorTable").is_none(), "New's table, not Old's (dry: {dry}): {r}");
+        let preset_row = r["imported"].as_array().unwrap().iter().find(|x| x["name"] == "mb1 preset").cloned().unwrap();
+        assert_eq!(preset_row["profile"]["id"], rows[0]["id"], "the preset finds New (dry: {dry}): {r}");
+        if !dry {
+            let p = the_profile(&s);
+            assert_eq!(p.name, "New");
+            assert!(s.media.imported_profiles.table(&p.id).is_none(), "the kept version renders without Old's table");
+        }
+        answers.push((rows, preset_row["profile"].clone()));
+    }
+    assert_eq!(answers[0], answers[1], "a dry run says what the import does");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A profile made for one camera stays out of every list for a photo from another (groups, Favorites, Recent:
+/// [`Session::offered_shortcuts`]) while it stays a favourite, and comes back for a photo from its camera.
+#[test]
+fn favourites_and_recent_offer_a_camera_profile_only_for_its_camera() {
+    let src = temp_dir("camerafav");
+    let mut s = Session::with_demo();
+    let (s1, x2) = photos_of(&s, "Synthetic S1");
+    s.execute("profile.import", &json!({"paths": [write(&src, "s1.xmp", &made_for("S1 Only", "Fav Pack", "Synthetic S1"))]})).unwrap();
+    let id = the_profile(&s).id;
+    s.execute("library.select", &json!({"ids": [s1.0]})).unwrap();
+    s.execute("develop.profile", &json!({"id": id, "amount": 100})).unwrap();
+    s.execute("profile.favorite", &json!({"id": id, "favorite": true})).unwrap();
+    s.execute("profile.favorite", &json!({"id": "lc.color", "favorite": true})).unwrap();
+    let ids = |l: Vec<(String, String, String)>| l.into_iter().map(|p| p.0).collect::<Vec<_>>();
+    assert!(ids(s.offered_shortcuts(&s.profile_favorites)).contains(&id));
+    assert!(ids(s.offered_shortcuts(&s.profile_recent)).contains(&id));
+    s.execute("library.select", &json!({"ids": [x2.0]})).unwrap();
+    assert_eq!(ids(s.offered_shortcuts(&s.profile_favorites)), vec!["lc.color".to_string()], "only what this photo can take");
+    assert!(!ids(s.offered_shortcuts(&s.profile_recent)).contains(&id));
+    assert!(!ids(s.offered_profiles()).contains(&id));
+    assert!(s.profile_favorites.contains(&id), "still a favourite");
+    s.execute("library.select", &json!({"ids": [s1.0]})).unwrap();
+    assert!(ids(s.offered_shortcuts(&s.profile_favorites)).contains(&id), "back for its camera");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// With Auto Sync on, applying a profile made for camera S1 to the active S1 photo carries it to the other selected
+/// S1 photos only: a selected photo from another camera keeps its own profile (the render couldn't use the new one,
+/// and couldn't give its old one back), and the whole change is one undo step.
+#[test]
+fn auto_sync_leaves_other_cameras_photos_their_profile() {
+    let src = temp_dir("camerasync");
+    let mut s = Session::with_demo();
+    let (s1, x2) = photos_of(&s, "Synthetic S1");
+    let s1b = s.catalog.photos().find(|p| p.meta.camera.contains("Synthetic S1") && p.id != s1).map(|p| p.id).unwrap();
+    s.execute("profile.import", &json!({"paths": [write(&src, "s1.xmp", &made_for("S1 Sync", "Sync Pack", "Synthetic S1"))]})).unwrap();
+    let id = the_profile(&s).id;
+    s.execute("library.select", &json!({"ids": [x2.0]})).unwrap();
+    s.execute("develop.profile", &json!({"id": "lc.vivid", "amount": 60})).unwrap();
+    let x2_before = s.develop_of(x2).unwrap().profile.clone();
+    s.auto_sync = true;
+    s.execute("library.select", &json!({"ids": [s1.0, s1b.0, x2.0], "active": s1.0})).unwrap();
+    assert_eq!(s.active(), Some(s1));
+    let undo = s.undo.len();
+    s.execute("develop.profile", &json!({"id": id, "amount": 70})).unwrap();
+    assert_eq!(s.develop_of(s1).unwrap().profile.id, id);
+    assert_eq!(s.develop_of(s1b).unwrap().profile.id, id, "a matching photo takes it");
+    assert_eq!(s.develop_of(x2).unwrap().profile, x2_before, "another camera's photo keeps its profile");
+    assert_eq!(s.undo.len(), undo + 1, "one undo step");
+    // Sync Settings the same
+    s.execute("develop.sync", &json!({})).unwrap();
+    assert_eq!(s.develop_of(x2).unwrap().profile, x2_before);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A sidecar's profile reference (`crs:Look`) that finds no profile in this library is all that names the photo's
+/// profile: a later save (a rating) keeps it rather than removing it with nothing in its place, and a switch to a
+/// built-in profile still removes it.
+#[test]
+fn a_sidecar_keeps_an_unresolved_look_reference_until_the_profile_changes() {
+    let src = temp_dir("unresolvedlook");
+    let lib = temp_dir("unresolvedlook-lib");
+    super::xmp::write_jpeg(&src.join("photo.jpg"), None);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.join("photo.jpg").to_string_lossy()]})).unwrap();
+    let photo = s.catalog.photos().next().unwrap().id;
+    // the photo names an imported profile this library doesn't have, and its sidecar names that profile
+    let mut d = (*s.develop_of(photo).unwrap()).clone();
+    d.profile.id = "lut:missing".into();
+    d.profile.amount = 80.0;
+    s.set_develop(photo, d, "Profile").unwrap();
+    let theirs = json!({"name": "Their Profile", "group": "Their Pack", "uuid": "feedfacefeedfacefeedfacefeedface", "amount": 80.0});
+    let packet = crate::sidecar::with_look(s.sidecar_packet_of(s.catalog.photo(photo).unwrap()), Some(&theirs));
+    let lightcraft_catalog::Source::File { path } = &s.catalog.photo(photo).unwrap().source else { panic!("not a file") };
+    let file = crate::sidecar::sidecar_path(path, crate::sidecar::SidecarNaming::Stem);
+    std::fs::write(&file, packet).unwrap();
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    s.execute("photo.increaseRating", &json!({})).unwrap();
+    s.save_sidecar(photo).unwrap();
+    let kept = sidecar_look_on_disk(&s, photo);
+    assert_eq!(kept.as_ref().and_then(|l| l["name"].as_str()), Some("Their Profile"), "kept: {kept:?}");
+    s.execute("develop.profile", &json!({"id": "lc.color", "amount": 100})).unwrap();
+    s.save_sidecar(photo).unwrap();
+    assert_eq!(sidecar_look_on_disk(&s, photo), None, "an explicit switch removes it");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// A profile whose file states its vignette style keeps it, the default one too: a look with Highlight Priority
+/// (`PostCropVignetteStyle="1"`) on a photo with Paint Overlay renders its vignette in Highlight Priority.
+#[test]
+fn a_look_keeps_a_stated_default_vignette_style() {
+    let src = temp_dir("defaultstyle");
+    let settings = r#"crs:PostCropVignetteAmount="-30" crs:PostCropVignetteStyle="1""#;
+    let f = write(&src, "hp.xmp", &look_xmp("Highlight Priority", Some("Style Pack"), "D2D2", settings, None));
+    let mut s = Session::with_demo();
+    s.execute("profile.import", &json!({"paths": [f]})).unwrap();
+    let mut d = lightcraft_develop::DevelopSettings::default();
+    d.profile.id = the_profile(&s).id;
+    d.vignette.style = lightcraft_develop::VignetteStyle::PaintOverlay;
+    let e = lightcraft_pipeline::profiles::effective(&d, &info(&s)).into_owned();
+    assert_eq!(e.vignette.amount, -30.0);
+    assert_eq!(e.vignette.style, lightcraft_develop::VignetteStyle::HighlightPriority, "the look's stated style");
+    let _ = std::fs::remove_dir_all(&src);
+}
