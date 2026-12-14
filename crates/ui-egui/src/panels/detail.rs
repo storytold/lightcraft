@@ -23,6 +23,7 @@ mod info;
 mod lens_blur;
 mod look_ahead;
 mod masks;
+mod point_pick;
 pub(crate) use masks::{gradient_press, gradient_tool, gradient_wait_release};
 mod retouch;
 mod window;
@@ -1569,64 +1570,11 @@ struct PhotoPlacement {
 
 fn general_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, placement: &PhotoPlacement) {
     let PhotoPlacement { img, canvas, native, aspect } = *placement;
-    if app.ui.tool == "wbPicker" {
+    if point_pick::is_picker(&app.ui.tool) {
         if resp.clicked()
             && let Some(q) = resp.interact_pointer_pos()
         {
-            // the selector samples the photo's own pixels, so the point clicked goes back through
-            // lens and perspective correction to the pixel shown under the pointer
-            let n = map.photo_point(q);
-            let _ = app.run("develop.wbPick", json!({"x": n.x, "y": n.y}));
-            app.ui.tool.clear();
-        }
-        return;
-    }
-    if app.ui.tool == "mixerPicker" {
-        if resp.clicked()
-            && let Some(q) = resp.interact_pointer_pos()
-        {
-            // the pick samples the photo's own pixels, so the point clicked goes back through lens
-            // and perspective correction to the pixel shown under the pointer
-            let n = map.photo_point(q);
-            // a spot the maths refuses (too dark, too saturated) says why; a mixer scaled down to
-            // fit the sliders left the photo darker, and says by how much (Exposure is the
-            // photographer's: the picker never changes it)
-            let mut pick_again = false;
-            match app.run_typed("develop.mixerNeutralPick", json!({"x": n.x, "y": n.y})) {
-                Ok(r) => {
-                    let darker = r["darker"].as_f64().unwrap_or(0.0);
-                    if darker >= 0.05 {
-                        app.toast(
-                            ui.ctx(),
-                            crate::i18n::tr_format!("Darker by {ev:.1} EV to fit the mix in range: raise Exposure if needed", ev = darker),
-                        );
-                    }
-                }
-                Err(e) => {
-                    // the maths' refusals (bad parameters) show the picker's advice — a mixer no
-                    // spot can fix its own, spot-dependent one the plain advice; anything else (a
-                    // source that could not be loaded) says its own message
-                    if e.kind == lightcraft_engine::ErrorKind::BadParams {
-                        if e.message.contains(lightcraft_engine::pipeline::colorops::MIXER_IMPOSSIBLE_ERROR) {
-                            app.toast_error(
-                                ui.ctx(),
-                                crate::i18n::tr(
-                                    "The Channel Mixer's current mix can't be made neutral at any spot: change or reset the mixer, then pick again",
-                                ),
-                            );
-                        } else {
-                            app.toast_error(ui.ctx(), crate::i18n::tr("This spot can't be made neutral: pick a brighter, less saturated area"));
-                            // the advice is to pick another spot: the eyedropper stays armed for it
-                            pick_again = true;
-                        }
-                    } else {
-                        app.toast_error(ui.ctx(), e.message);
-                    }
-                }
-            }
-            if !pick_again {
-                app.ui.tool.clear();
-            }
+            point_pick::pick_at(app, ui, map, q);
         }
         return;
     }
@@ -1636,18 +1584,6 @@ fn general_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::
     }
     if app.ui.tool == "colorRange" {
         color_range_pick(app, ui, resp, map);
-        return;
-    }
-    if app.ui.tool == "pointColor" {
-        if resp.clicked()
-            && let Some(q) = resp.interact_pointer_pos()
-        {
-            let n = map.norm(q);
-            if let Ok(r) = app.run("pointColor.pick", json!({"x": n.x, "y": n.y})) {
-                app.ui.point_color = r["index"].as_u64().unwrap_or(0) as usize;
-            }
-            app.ui.tool.clear();
-        }
         return;
     }
     click_zoom_and_pan(app, resp, img, canvas);
