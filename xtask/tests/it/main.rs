@@ -137,8 +137,8 @@ fn a_filter_that_counts_other_modules_does_not_inflate_the_split_budget() {
     ws.fake_cargo(&[("sample", "printf '%s\\n' 'big::child::a: test' 'big::b: test' 'tests::c: test' 'a::tests::d: test'")]);
     // Synthetic cached times keep the split decision independent of the test machine's speed.
     // Counting `tests::` again would make the budget large enough to keep `big` whole.
-    let fingerprint = Sha256::digest(fs::read(ws.0.join("sample")).unwrap());
-    let key = format!("fixture/test/sample|{fingerprint:x}");
+    let fingerprint: String = Sha256::digest(fs::read(ws.0.join("sample")).unwrap()).iter().map(|b| format!("{b:02x}")).collect();
+    let key = format!("fixture/test/sample|{fingerprint}");
     let cache = json!({(key): {
         "big::": 12,
         "big::child::": 10,

@@ -506,16 +506,17 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 }
                 // the import review, the rule editor and the one-line prompts stay open on an error, as with their buttons
                 if (r.is_err()
-                    && matches!(
-                        d,
-                        crate::state::Dialog::Import { .. }
-                            | crate::state::Dialog::SamModel { .. }
-                            | crate::state::Dialog::SmartRules { .. }
-                            | crate::state::Dialog::SaveEffect { .. }
-                            | crate::state::Dialog::CaptureTime { .. }
-                            | crate::state::Dialog::LensDatabase { .. }
-                            | crate::state::Dialog::TextPrompt { .. }
-                    ))
+                    && (d.waits_for_path_copy()
+                        || matches!(
+                            d,
+                            crate::state::Dialog::Import { .. }
+                                | crate::state::Dialog::SamModel { .. }
+                                | crate::state::Dialog::SmartRules { .. }
+                                | crate::state::Dialog::SaveEffect { .. }
+                                | crate::state::Dialog::CaptureTime { .. }
+                                | crate::state::Dialog::LensDatabase { .. }
+                                | crate::state::Dialog::TextPrompt { .. }
+                        )))
                     || (r.is_ok() && crate::panels::dialogs::keeps_open(app, &d))
                     || (r.is_err() && crate::lightroom_destination::keeps_open_on_error(app, &d))
                 {
@@ -913,7 +914,8 @@ pub(crate) fn gesture_events_at(
             Ok(GestureOutcome::done(Value::Null))
         }
         "ui.text" => {
-            app.synthetic.push(egui::Event::Text(s("text").unwrap_or("").to_string()));
+            let Some(text) = s("text") else { return Err("ui.text: `text` must be a string".into()) };
+            app.synthetic.push(egui::Event::Text(text.to_string()));
             ctx.request_repaint();
             Ok(GestureOutcome::done(Value::Null))
         }
@@ -929,6 +931,9 @@ pub(crate) fn gesture_events_at(
             // below cannot promise dispatch or delivery. With `text`, the synthetic
             // Event::Paste is filtered and canceled like other injected input.
             // The exact request's successful own-output witness already passed this one eligibility engine.
+            if p.get("text").is_some_and(|text| !text.is_string()) {
+                return Err("ui.clipboard: `text` must be a string".into());
+            }
             if !(matches!(paste, PasteDispatch::OwnOutput(true)) && s("action") == Some("paste") && s("text").is_none()) {
                 clipboard.check()?;
             }

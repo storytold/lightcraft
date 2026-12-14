@@ -89,6 +89,74 @@ fn lru_evicts_least_recent_by_cost() {
     assert!(l.is_empty());
 }
 
+#[cfg(unix)]
+#[test]
+fn disk_cache_misses_a_fifo_without_a_writer() {
+    check_fifo("fifo", disk::EXT, |cache, key| cache.get(key).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn disk_cache_dims_misses_a_fifo_without_a_writer() {
+    check_fifo("dims-fifo", disk::EXT, |cache, key| cache.dims(key).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn disk_cache_dims_misses_a_legacy_fifo_without_a_writer() {
+    check_fifo("old-fifo", "jpg", |cache, key| cache.dims(key).is_none());
+}
+
+#[cfg(unix)]
+fn check_fifo(tag: &str, ext: &str, misses: fn(&DiskCache, Hash128) -> bool) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = temp_dir(tag);
+    let cache = DiskCache::new(&dir, 40_000);
+    let key = hash_bytes(b"fifo");
+    let hex = key.to_string();
+    let shard = dir.join(&hex[..2]);
+    std::fs::create_dir_all(&shard).unwrap();
+    let fifo = shard.join(format!("{hex}.{ext}"));
+    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(misses(&cache, key));
+    });
+    let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+    if result.is_err() {
+        // Release a blocked open on regression without waiting for a reader ourselves.
+        let _ = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(result.expect("waited for a FIFO writer"));
+}
+
+#[cfg(unix)]
+#[test]
+fn stale_hit_does_not_touch_a_replacement() {
+    let dir = temp_dir("stale-swap");
+    let cache = DiskCache::new(&dir, 40_000);
+    let key = hash_bytes(b"swap");
+    let hex = key.to_string();
+    let path = dir.join(&hex[..2]).join(format!("{hex}.{}", disk::EXT));
+    assert!(cache.put(key, &gradient(160, 100, 1)));
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 24 * 3600);
+    std::fs::File::open(&path).unwrap().set_modified(old).unwrap();
+    // Swap the name between the stale check and the timestamp update. Reopening it
+    // for writing could touch an unrelated file or wait forever on a FIFO.
+    let replacement = dir.join("other");
+    std::fs::File::create(&replacement).unwrap().set_modified(old).unwrap();
+    let before = modified(&replacement);
+    let target = path.clone();
+    cache.set_gate(Arc::new(move || {
+        std::fs::rename(&replacement, &target).unwrap();
+        true
+    }));
+    assert!(cache.get(key).is_some());
+    assert_eq!(modified(&path), before);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn disk_cache_roundtrip_and_prune() {
     let dir = temp_dir("disk");
