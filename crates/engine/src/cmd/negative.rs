@@ -65,6 +65,25 @@ fn measure(s: &mut Session, id: crate::PhotoId, border: f64, neutral: bool, c: &
     measure_scan(&src, &d, border, neutral, c)
 }
 
+/// Whether the crop `px` (a rectangle of the frame the scan of `ow` x `oh` pixels is turned
+/// `angle` degrees in) overlaps the turned scan. The sampler reads the edge pixel for a tap outside
+/// the scan, so a crop clear of it would measure the edge. Separating-axis test of two convex
+/// quads: the axes are the crop's own and the turned scan's.
+fn crop_meets_scan(px: &lightcraft_geom::Rect, ow: f64, oh: f64, angle: f64) -> bool {
+    use lightcraft_geom::{Affine, Point, Rect};
+    let angle = angle.clamp(-45.0, 45.0).to_radians();
+    let turn = Affine::rotate_about(angle, Point::new(ow / 2.0, oh / 2.0));
+    let scan = Rect::new(0.0, 0.0, ow, oh).corners().map(|p| turn.apply(p));
+    let crop = px.corners();
+    let (sin, cos) = angle.sin_cos();
+    [(1.0, 0.0), (0.0, 1.0), (cos, sin), (-sin, cos)].iter().all(|&(ax, ay)| {
+        let span =
+            |q: &[Point; 4]| q.iter().map(|p| p.x * ax + p.y * ay).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+        let (a, b) = (span(&scan), span(&crop));
+        a.0 < b.1 && b.0 < a.1
+    })
+}
+
 /// [`measure`] of a scan already read, with the photo's settings `d`.
 fn measure_scan(
     src: &lightcraft_raster::Rgb32f,
@@ -81,15 +100,9 @@ fn measure_scan(
         // A crop with no overlap with the turned scan is too small to measure: the frame would
         // stand the whole scan in for it.
         let (ow, oh) = if d.orientation.swaps_axes() { (src.height as f64, src.width as f64) } else { (src.width as f64, src.height as f64) };
-        let (sin, cos) = angle.clamp(-45.0, 45.0).to_radians().sin_cos();
-        let bbox = lightcraft_geom::Rect::from_center(
-            lightcraft_geom::Point::new(ow / 2.0, oh / 2.0),
-            ow * cos.abs() + oh * sin.abs(),
-            ow * sin.abs() + oh * cos.abs(),
-        );
         let px = d.crop.geometry.rect_px(ow, oh);
         let finite = [px.x0, px.y0, px.x1, px.y1].iter().all(|v| v.is_finite());
-        if finite && !px.is_empty() && px.intersect(&bbox).is_empty() {
+        if finite && !px.is_empty() && !crop_meets_scan(&px, ow, oh, angle) {
             return Err(bad(c, "the crop is too small to measure: it has no pixels at the size of the scan"));
         }
         let framing = DevelopSettings { orientation: d.orientation, crop: d.crop, ..Default::default() };
@@ -334,4 +347,41 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use lightcraft_geom::Rect;
+    use lightcraft_raster::Rgb32f;
+
+    use super::*;
+
+    /// A scan whose colour changes along both axes, so a measurement depends on where it reads.
+    fn scan(w: usize, h: usize) -> Rgb32f {
+        Rgb32f::from_fn(w, h, |x, y| {
+            let (u, v) = (x as f32 / w as f32, y as f32 / h as f32);
+            [0.2 + 0.6 * u, 0.3 + 0.5 * v, 0.2 + 0.3 * u * v]
+        })
+    }
+
+    fn settings(rect: [f64; 4], angle: f64) -> DevelopSettings {
+        let mut d = DevelopSettings::default();
+        d.crop.geometry.rect = Rect::new(rect[0], rect[1], rect[2], rect[3]);
+        d.crop.geometry.angle = angle;
+        d
+    }
+
+    /// A turned crop is measured only where it overlaps the turned scan: the bounding box of the
+    /// turned scan has corners no scan pixel reaches, and the sampler would read the edge there.
+    #[test]
+    fn a_turned_crop_must_overlap_the_turned_scan() {
+        let src = scan(100, 100);
+        let missing = settings([0.0, 0.0, 0.1, 0.1], 45.0);
+        let e = measure_scan(&src, &missing, 0.0, true, "t").expect_err("no scan pixels under the crop");
+        assert!(e.to_string().contains("too small"), "{e}");
+        // a crop in the same corner that reaches the scan is measured
+        assert!(measure_scan(&src, &settings([0.0, 0.0, 0.3, 0.3], 45.0), 0.0, true, "t").is_ok());
+        assert!(measure_scan(&src, &settings([0.0, 0.0, 0.1, 0.1], -45.0), 0.0, true, "t").is_err());
+        assert!(measure_scan(&src, &settings([0.9, 0.9, 1.0, 1.0], 45.0), 0.0, true, "t").is_err());
+    }
 }

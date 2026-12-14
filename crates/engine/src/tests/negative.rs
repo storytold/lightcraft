@@ -1396,3 +1396,21 @@ fn the_preset_preview_measures_for_a_changed_choice() {
     s.preset_applied(id, &preset, 1.0).unwrap();
     assert!(s.auto_wb_memo.is_empty());
 }
+
+/// The picker's first measurement refuses a turned crop clear of the scan too, and stores nothing.
+#[test]
+fn the_picker_does_not_measure_a_turned_crop_clear_of_the_scan() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let src = s.source_now(id, crate::media::SourceLevel::Preview).unwrap();
+    let (w, h) = (src.width as f64, src.height as f64);
+    // a small box at the corner of the bounding box of the scan turned 45 degrees, where no scan pixel is
+    let bw = (w + h) * std::f64::consts::FRAC_1_SQRT_2;
+    let (bx, by) = ((w - bw) / 2.0, (h - bw) / 2.0);
+    let rect = [bx / w, by / h, (bx + 0.02 * bw) / w, (by + 0.02 * bw) / h];
+    s.execute("develop.merge", &json!({"settings": {"crop": {"geometry": {"rect": rect, "angle": 45.0}}}})).unwrap();
+    let before = negative(&s);
+    let e = s.execute("develop.negativePick", &json!({"x": 0.5, "y": 0.5})).expect_err("nothing to measure under the crop");
+    assert!(e.to_string().contains("too small"), "{e}");
+    assert_eq!(negative(&s), before);
+}
