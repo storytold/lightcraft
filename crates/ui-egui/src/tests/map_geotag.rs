@@ -624,3 +624,19 @@ fn lock_markers_leaves_placed_photos_alone_when_pasting_coordinates() {
     h.app.run("library.select", json!({"ids": [placed]})).unwrap();
     assert!(h.app.run("map.pasteCoordinates", json!({})).is_err(), "nothing to place is said");
 }
+
+/// `"ids": null` is no ids: the lock still applies.
+#[test]
+fn a_null_ids_pastes_coordinates_like_no_ids_under_lock_markers() {
+    let (mut h, _) = demo();
+    let all = ids_all(&mut h);
+    let placed = *all.iter().find(|id| gps(&h, **id).is_some()).expect("a placed photo");
+    let untagged = *all.iter().find(|id| gps(&h, **id).is_none()).expect("an untagged photo");
+    let before = gps(&h, placed);
+    h.app.ui.map.copied_gps = Some((10.0, 20.0));
+    h.app.ui.map.locked = true;
+    h.app.run("library.select", json!({"ids": [placed, untagged]})).unwrap();
+    h.app.run("map.pasteCoordinates", json!({"ids": null})).unwrap();
+    assert_eq!(gps(&h, placed), before, "the placed photo keeps its position");
+    assert_eq!(gps(&h, untagged), Some((10.0, 20.0)), "the untagged photo is placed");
+}
