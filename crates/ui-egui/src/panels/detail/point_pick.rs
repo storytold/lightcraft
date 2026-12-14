@@ -9,7 +9,7 @@
 //! stand-in takes it when its tool opens; the user Tabs to the cursor. Once the picker ends, by a
 //! pick or by Escape, focus goes back to the button that armed it ([`restore_focus`]).
 
-use super::{CanvasMap, LightcraftApp, Point, Pos2, json, vec2};
+use super::{CanvasMap, LightcraftApp, Point, Pos2, json, pos2, vec2};
 
 /// A point picker: the tool's name (`LightcraftApp::ui.tool`), the automation name of the button
 /// that arms it (`icon:<button>`), and what a screen reader calls its cursor (English key).
@@ -54,12 +54,16 @@ fn focused_key() -> egui::Id {
 pub(super) fn cursor(app: &mut LightcraftApp, ui: &mut egui::Ui, map: &CanvasMap) {
     let Some(p) = picker(&app.ui.tool) else { return };
     let (tool, key) = (p.tool, place_key());
+    // the displayed photo's rectangle; the place is a fraction of it, so crop and flips are
+    // already in it and `pick_at` maps the screen point back through them
+    let shown = map.rect;
     let (x, y) = match ui.data(|d| d.get_temp::<(String, f64, f64)>(key)) {
         Some((t, x, y)) if t == tool => (x, y),
         _ => (0.5, 0.5),
     };
-    let at = map.screen(Point::new(x, y));
-    let keys = crate::canvas_keys::handle(ui, CURSOR_KEY, crate::i18n::tr(p.cursor), crate::canvas_keys::position_text(x, y), at);
+    let screen = |x: f64, y: f64| pos2(shown.left() + x as f32 * shown.width(), shown.top() + y as f32 * shown.height());
+    let at = screen(x, y);
+    let keys = crate::canvas_keys::handle(ui, CURSOR_KEY, crate::i18n::tr(p.cursor), crate::canvas_keys::position_text(x, y), screen(x, y));
     let (x, y) = match keys.delta {
         Some((dx, dy)) => ((x + dx).clamp(0.0, 1.0), (y + dy).clamp(0.0, 1.0)),
         None => (x, y),

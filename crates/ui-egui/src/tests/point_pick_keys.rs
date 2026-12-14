@@ -194,3 +194,57 @@ fn the_arrows_move_the_cursor_and_not_the_photo() {
     assert_eq!(h.app.ui.tool, "wbPicker", "and Return was not needed to keep it armed");
     assert_eq!(cursor_node(&h).expect("the cursor").1, "x 50%, y 50%", "the arrows came back to the center");
 }
+
+/// The cursor's center on screen (its stand-in's rectangle).
+fn cursor_at(h: &Headless) -> egui::Pos2 {
+    crate::control::widget_rect(&h.app, "canvasHandle:pick").expect("the cursor is on the canvas").center()
+}
+
+fn edit_with(commands: &[(&str, serde_json::Value)]) -> Headless {
+    let mut h = edit();
+    for (command, params) in commands {
+        let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    h.step();
+    h.step();
+    h
+}
+
+fn click_at(h: &mut Headless, q: egui::Pos2) {
+    let r = h.request("ui.click", json!({"x": q.x, "y": q.y}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+}
+
+/// With a crop the cursor starts at the center of the displayed photo, and its pick is a click's
+/// at the cursor's screen point.
+#[test]
+fn a_cropped_photo_has_its_cursor_at_the_displayed_center_and_picks_as_a_click_there() {
+    let crop = [("crop.set", json!({"rect": [0.6, 0.0, 1.0, 1.0]}))];
+    let mut h = edit_with(&crop);
+    arm(&mut h, "wbPicker");
+    tab_to_cursor(&mut h);
+    let img = h.app.image_rect.expect("the photo on screen");
+    let at = cursor_at(&h);
+    assert!((at - img.center()).length() < 2.0, "the cursor {at:?} starts at the displayed photo's center {:?}", img.center());
+    assert_eq!(cursor_node(&h).expect("the cursor").1, "x 50%, y 50%");
+    key(&mut h, "enter", false);
+    let by_keys = develop(&h).wb;
+
+    let mut c = edit_with(&crop);
+    arm(&mut c, "wbPicker");
+    click_at(&mut c, at);
+    assert_eq!(c.app.ui.tool, "");
+    assert_eq!(by_keys, develop(&c).wb, "the same pick as a click at the cursor's point");
+}
+
+#[test]
+fn on_a_flipped_photo_right_moves_the_cursor_right_on_screen() {
+    let mut h = edit_with(&[("photo.flipHorizontal", json!({}))]);
+    arm(&mut h, "wbPicker");
+    tab_to_cursor(&mut h);
+    let before = cursor_at(&h);
+    key(&mut h, "right", true);
+    assert!(cursor_at(&h).x > before.x + 1.0, "Right moved the cursor from {before:?} to {:?}", cursor_at(&h));
+}
