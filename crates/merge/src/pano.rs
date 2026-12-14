@@ -310,7 +310,7 @@ pub fn stitch_with(
         .collect();
 
     // resample every used frame onto its tile
-    let tiles: Vec<Option<Tile>> = (0..n)
+    let mut tiles: Vec<Option<Tile>> = (0..n)
         .into_par_iter()
         .map(|i| {
             let c = cams[i]?;
@@ -381,28 +381,50 @@ pub fn stitch_with(
     }
     check(progress, 0.7, "Blending")?;
     let mut blender = Blender::new(pw, ph, levels);
-    for (i, t) in tiles.into_iter().enumerate() {
-        let Some(t) = t else { continue };
+    for i in 0..tiles.len() {
+        // the weights become the fill weights in place; only the other tiles' colours are read below
+        let Some(mut wgt) = tiles[i].as_mut().map(|t| std::mem::take(&mut t.wgt)) else { continue };
+        let Some(t) = &tiles[i] else { continue };
         let g = gains[i] as f32;
         let mut vals = Buf::new(t.w, t.h, 3);
         let mut mask = Buf::new(t.w, t.h, 1);
-        vals.data.par_chunks_mut(t.w * 3).zip(mask.data.par_chunks_mut(t.w)).enumerate().for_each(|(ty, (values, mask))| {
-            for tx in 0..t.w {
-                let k = ty * t.w + tx;
-                if t.wgt[k] > 0.0 {
-                    for c in 0..3 {
-                        values[tx * 3 + c] = (t.rgb[k][c] * g).max(1e-6).ln();
+        vals.data.par_chunks_mut(t.w * 3).zip(mask.data.par_chunks_mut(t.w)).zip(wgt.par_chunks_mut(t.w)).enumerate().for_each(
+            |(ty, ((values, mask), wgt))| {
+                for tx in 0..t.w {
+                    let (x, y) = (t.x0 + tx, t.y0 + ty);
+                    let l = label[y * pw + x];
+                    // outside its frame, a tile takes the seam owner's value rather than its own push-pull
+                    // fill: near a seam both pyramids then hold the same picture and their bands cancel
+                    // instead of overshooting brighter than every input
+                    let src = if wgt[tx] > 0.0 {
+                        Some((t.rgb[ty * t.w + tx], g))
+                    } else if let Some(Some(o)) = tiles.get(l as usize)
+                        && x >= o.x0
+                        && y >= o.y0
+                        && x < o.x0 + o.w
+                        && y < o.y0 + o.h
+                    {
+                        wgt[tx] = 1.0;
+                        Some((o.rgb[(y - o.y0) * o.w + x - o.x0], gains[l as usize] as f32))
+                    } else {
+                        None
+                    };
+                    if let Some((p, g)) = src {
+                        for c in 0..3 {
+                            values[tx * 3 + c] = (p[c] * g).max(1e-6).ln();
+                        }
+                    }
+                    if l == i as u16 {
+                        mask[tx] = 1.0;
                     }
                 }
-                if label[(t.y0 + ty) * pw + t.x0 + tx] == i as u16 {
-                    mask[tx] = 1.0;
-                }
-            }
-        });
-        push_pull(&mut vals, &t.wgt);
+            },
+        );
+        push_pull(&mut vals, &wgt);
         blender.add(t.x0, t.y0, vals, mask);
         check(progress, 0.7 + 0.2 * (i + 1) as f32 / n as f32, "Blending")?;
     }
+    drop(tiles);
     let out = blender.finish();
     let mut image = Rgb32f::new(cw, ch);
     let mut alpha = Plane::new(cw, ch);
