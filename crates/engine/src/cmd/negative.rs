@@ -137,9 +137,26 @@ pub(crate) fn measure_for_choice(
     partial: &Value,
     c: &str,
 ) -> Result<()> {
-    let (b, a) = (&before.negative, &after.negative);
     let names_measurement = partial.get("negative").and_then(Value::as_object).is_some_and(|n| n.contains_key("measured"));
-    if !names_measurement && b.measured.is_some() && a.measure_neutral != b.measure_neutral {
+    remeasure_for_choice(s, id, before, after, names_measurement, c)
+}
+
+/// Whether [`remeasure_for_choice`] would measure: the edit names no measurement, the photo has one,
+/// and the balance choice changes.
+pub(crate) fn choice_needs_measuring(before: &DevelopSettings, after: &DevelopSettings, names_measurement: bool) -> bool {
+    !names_measurement && before.negative.measured.is_some() && after.negative.measure_neutral != before.negative.measure_neutral
+}
+
+/// [`measure_for_choice`] for an edit known to name a measurement or not.
+pub(crate) fn remeasure_for_choice(
+    s: &mut Session,
+    id: crate::PhotoId,
+    before: &DevelopSettings,
+    after: &mut DevelopSettings,
+    names_measurement: bool,
+    c: &str,
+) -> Result<()> {
+    if choice_needs_measuring(before, after, names_measurement) {
         // the scan as `after` would decode it (its camera profile), not as the catalog has it now
         let asked = [(id, Some(std::sync::Arc::new(after.clone())))];
         let (_, src) = s.sources_with(&asked, SCAN).pop().ok_or_else(|| bad(c, "no such photo"))?;

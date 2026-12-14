@@ -1366,3 +1366,33 @@ fn auto_sync_a_choice_without_a_measurement_leaves_a_measured_photo_whole() {
     assert!(of(&s, a).measured.is_none());
     assert!(of(&s, b).measured.is_none(), "cleared on A, cleared on B");
 }
+
+/// A preset that names only the balance choice measures the scan again in its preview, as applying it
+/// does: hover and click show the same colors. The preview is remembered; one that does not change the
+/// choice decodes nothing.
+#[test]
+fn the_preset_preview_measures_for_a_changed_choice() {
+    let mut s = cast_scan();
+    let id = s.active().unwrap();
+    s.execute("develop.negative", &json!({})).unwrap();
+    let before = s.develop_of(id).unwrap();
+    assert!(before.negative.measure_neutral);
+    let mut preset = s.presets[0].clone();
+    preset.id = "test.scene".into();
+    preset.name = "Scene balance".into();
+    preset.settings = json!({"negative": {"measure_neutral": false}});
+    s.presets.push(preset.clone());
+    let shown = s.preset_applied(id, &preset, 1.0).unwrap();
+    assert!(!shown.negative.measure_neutral);
+    assert_ne!(shown.negative.measured, before.negative.measured, "the preview has the other choice's measurement");
+    assert_eq!(s.auto_wb_memo.len(), 1);
+    assert_eq!(s.preset_applied(id, &preset, 1.0).unwrap(), shown);
+    assert_eq!(s.auto_wb_memo.len(), 1, "worked out once");
+    s.execute("preset.apply", &json!({"id": preset.id})).unwrap();
+    assert_eq!(*s.develop_of(id).unwrap(), shown, "a click commits what the hover showed");
+    // a preset that leaves the choice alone costs nothing
+    s.auto_wb_memo.clear();
+    preset.settings = json!({"light": {"exposure": 1.0}});
+    s.preset_applied(id, &preset, 1.0).unwrap();
+    assert!(s.auto_wb_memo.is_empty());
+}

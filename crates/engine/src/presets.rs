@@ -193,7 +193,10 @@ impl Session {
         const MEMO: usize = 64;
         let current = self.develop_of(id)?;
         let mut d = self.preset_composed(id, preset, amount)?;
-        if d.wb.mode != lightcraft_develop::WbMode::Auto || crate::cmd::converts_alike(&current, &d) {
+        // a preset that names only the balance choice measures the scan again, as `preset.apply` does
+        let names = preset.settings.get("negative").and_then(serde_json::Value::as_object).is_some_and(|n| n.contains_key("measured"));
+        let remeasure = crate::cmd::choice_needs_measuring(&current, &d, names);
+        if !remeasure && (d.wb.mode != lightcraft_develop::WbMode::Auto || crate::cmd::converts_alike(&current, &d)) {
             return Some(d);
         }
         let profiles = self.media.camera_profiles_stamp();
@@ -208,12 +211,19 @@ impl Session {
         let asked = d.clone();
         // (a photo whose pixels don't load is remembered too, with the white balance it had: it is tried once
         // for a few seconds, not on every frame the panel draws)
-        let failed = match self.refresh_auto_wb(id, &current, &mut d) {
-            Ok(()) => None,
-            Err(e) => {
-                log::warn!("Auto white balance on photo {}: {e}", id.0);
-                Some(web_time::Instant::now())
-            }
+        let failed = if let Err(e) = crate::cmd::remeasure_for_choice(self, id, &current, &mut d, names, "preset.apply") {
+            // nothing to show but the photo's own settings
+            log::warn!("Measuring photo {} for a preview: {e}", id.0);
+            d = (*current).clone();
+            Some(web_time::Instant::now())
+        } else if d.wb.mode == lightcraft_develop::WbMode::Auto
+            && !crate::cmd::converts_alike(&current, &d)
+            && let Err(e) = self.refresh_auto_wb(id, &current, &mut d)
+        {
+            log::warn!("Auto white balance on photo {}: {e}", id.0);
+            Some(web_time::Instant::now())
+        } else {
+            None
         };
         if self.auto_wb_memo.len() >= MEMO {
             self.auto_wb_memo.remove(0);
