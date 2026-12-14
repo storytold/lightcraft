@@ -1170,10 +1170,17 @@ fn measuring_again_and_switching_on_keep_the_stored_balance() {
     assert!(!n.enabled && n.measure_neutral);
     assert_ne!(n.measured.unwrap().balance, [1.0; 3]);
     // the picker's first measurement uses the stored choice too
+    // (the choice is stored without a measurement, so the picker measures first)
     let mut t = cast_scan();
-    t.execute("develop.negative", &json!({"on": false, "balance": "scene"})).unwrap();
+    t.execute("develop.merge", &json!({"settings": {"negative": {"measure_neutral": false}}})).unwrap();
+    assert!(!negative(&t).measure_neutral && negative(&t).measured.is_none());
     t.execute("develop.negativePick", &json!({"x": 0.5, "y": 0.5})).unwrap();
-    assert_eq!(negative(&t).measured.unwrap().balance, [1.0; 3]);
+    let scene = negative(&t).measured.unwrap().balance;
+    let mut u = cast_scan();
+    u.execute("develop.negativePick", &json!({"x": 0.5, "y": 0.5})).unwrap();
+    assert!(negative(&u).measure_neutral);
+    assert_ne!(scene, negative(&u).measured.unwrap().balance);
+    assert!(!negative(&t).measure_neutral);
 }
 
 #[test]
