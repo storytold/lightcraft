@@ -13,7 +13,7 @@ use crate::{DeepSamples, OutputDepth, PixelWindow, RenderRequest, SourceInfo, re
 
 /// A ProRAW-like curve: the same curve at 32 knots on luminance (the camera-curve path every
 /// process before V17 takes) and at 128 knots for Lightroom's chain.
-fn proraw_info() -> SourceInfo {
+pub(crate) fn proraw_info() -> SourceInfo {
     let f = |x: f32| (x.powf(0.6) * 0.98).min(0.9995);
     let at = |i: usize, n: usize| 2f32.powf(-12.0 + 12.0 * i as f32 / (n - 1) as f32);
     let camera = CameraTone::new(std::array::from_fn(|i| [at(i, 32), f(at(i, 32))])).unwrap();
@@ -73,6 +73,18 @@ fn v17_renders_everything_else_as_v16() {
     for info in [SourceInfo::default(), raw, camera] {
         assert!(deep(&info, &edited(Process::V16)) == deep(&info, &edited(Process::V17)), "{info:?}");
     }
+}
+
+/// V18's curve stage leaves Whites to the ProRAW chain, which applies it itself: Whites alone renders a ProRAW
+/// photo as on V17, where a second Whites would brighten it again.
+#[test]
+fn v18_leaves_proraw_whites_to_the_chain() {
+    let info = proraw_info();
+    let mut s = DevelopSettings::for_raw(5200.0, 4.0);
+    controls::set(&mut s, "light.whites", 40.0);
+    let at = |p: Process| deep(&info, &DevelopSettings { process: p.version(), ..s.clone() });
+    assert!(at(Process::V18) == at(Process::V17), "Whites applies once");
+    assert!(at(Process::V17) != deep(&info, &DevelopSettings { process: Process::V17.version(), ..DevelopSettings::for_raw(5200.0, 4.0) }));
 }
 
 #[test]

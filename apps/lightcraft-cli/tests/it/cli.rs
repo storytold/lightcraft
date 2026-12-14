@@ -814,6 +814,37 @@ fn run_script_params_validate_before_any_commands() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// Issue #2570: `curve.importPresets` refuses an oversized file, a device and a FIFO instead of reading
+/// them whole or waiting on them.
+#[test]
+fn run_curve_import_refuses_hostile_files_without_hanging() {
+    let dir = tmp("curve-import-hostile");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let big = dir.join("big.lccurve");
+    std::fs::File::create(&big).unwrap().set_len(2 << 20).unwrap();
+    let mut paths = vec![big.to_string_lossy().to_string()];
+    // A device exists only on unix; extending with an option keeps `paths` mutated on every platform.
+    paths.extend(cfg!(unix).then(|| "/dev/zero".to_string()));
+    #[cfg(target_os = "linux")]
+    {
+        let fifo = dir.join("pipe.lccurve");
+        if Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()) {
+            paths.push(fifo.to_string_lossy().to_string());
+        } else {
+            eprintln!("skipped the FIFO: no mkfifo");
+        }
+    }
+    let script = format!("{}\n", json!({"command": "curve.importPresets", "params": {"paths": paths}}));
+    let (ok, lines, err) = run_cli(&["--script", "-"], Some(&script));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(ok, "{err}");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["ok"], true, "{lines:?}");
+    assert!(lines[0]["result"]["imported"].as_array().is_some_and(Vec::is_empty), "{lines:?}");
+    assert_eq!(lines[0]["result"]["failed"].as_array().map(Vec::len), Some(paths.len()), "{lines:?}");
+}
+
 #[test]
 fn run_failed_import_never_edits_existing_selection() {
     let dir = tmp("failed-import");
@@ -1086,6 +1117,54 @@ fn a_library_open_in_another_process_is_refused() {
     assert!(!ok);
     assert!(stderr.contains("already open in lightcraft-cli") && stderr.contains(&format!("process {}", holder.id())), "{stderr}");
     assert!(stderr.contains("mcp --connect"), "{stderr}");
+
+    // A second stdio connection from the same client may never display stderr (#579).
+    // Keep its input open until it replies, just like a client waiting for initialization.
+    let mut second = Command::new(binary())
+        .args(["mcp", "--library", lib_s, "--compact"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = second.stdin.take().unwrap();
+    let init = json!({"jsonrpc":"2.0","method":"initialize","id":"chat-B","params":{
+        "protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"cli-test","version":"1"}
+    }});
+    writeln!(input, "{init}").unwrap();
+    assert_eq!(super::mcp_shutdown::wait_with_open_input(&mut second).code(), Some(1));
+    let out = second.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(&format!("process {}", holder.id())), "{stderr}");
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("no initialization error: {e}, stderr: {stderr}"));
+    assert_eq!(reply["jsonrpc"], "2.0");
+    assert_eq!(reply["id"], "chat-B");
+    assert_eq!(reply["error"]["code"], -32000);
+    assert!(reply.get("result").is_none(), "{reply}");
+    let why = reply["error"]["message"].as_str().unwrap();
+    assert!(why.contains("lightcraft-cli") && why.contains(&format!("process {}", holder.id())), "{why}");
+    assert!(why.contains("mcp --connect") && why.contains("--library"), "{why}");
+    // A stalled client can keep stdin open without sending anything, stop
+    // midway through a frame, or fail to drain a reply larger than its pipe.
+    let large = json!({"jsonrpc":"2.0","method":"initialize","id":"x".repeat(800_000)}).to_string() + "\n";
+    for request in ["", r#"{"jsonrpc":"2.0","method":"initialize","id":0"#, large.as_str()] {
+        let mut stalled = Command::new(binary())
+            .args(["mcp", "--library", lib_s])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = stalled.stdin.take().unwrap();
+        pipe.write_all(request.as_bytes()).unwrap();
+        assert_eq!(super::mcp_shutdown::wait_with_open_input(&mut stalled).code(), Some(1));
+        let output = stalled.wait_with_output().unwrap();
+        assert!(String::from_utf8_lossy(&output.stderr).contains(&format!("process {}", holder.id())));
+        if !request.ends_with('\n') {
+            assert!(output.stdout.is_empty());
+        }
+    }
+    assert!(!run_cli(&["--library", lib_s, "library.info"], None).0, "the first process must still own the library");
 
     drop(holder.stdin.take()); // EOF: the server exits and lets go of the library
     assert!(holder.wait().unwrap().success());

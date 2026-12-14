@@ -169,6 +169,10 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
                 stored = dng;
                 converted = true;
                 info.format = "DNG".into();
+                // the photo records the DNG's length, not the raw's: a folder scan compares the file on disk with it
+                if let Ok(m) = std::fs::metadata(&stored) {
+                    info.file_size = m.len();
+                }
             }
             Err(e) => log::warn!("import {path}: copy as DNG: {e}"),
         }
@@ -292,7 +296,8 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
             PreparedItem::Promote(id, fresh) => {
                 // the file was replaced since it was browsed: the record takes what it is now before it joins the library
                 if let Some(info) = &fresh {
-                    crate::cmd::convert::reload_ops(&s.catalog, id, info, &mut ops, &mut Vec::new());
+                    let targets = s.catalog.photos().filter(|p| p.id == id || p.copy_of == Some(id)).map(|p| p.id);
+                    crate::cmd::convert::reload_ops(&s.catalog, id, info, &mut ops, &mut Vec::new(), targets, |target| target == id);
                 }
                 if s.catalog.photo(id).is_some_and(|p| p.local) {
                     ops.push(Op::SetLocal { id, local: false });

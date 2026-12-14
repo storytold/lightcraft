@@ -17,7 +17,7 @@ All algorithms are our own implementations from published papers (cited in the m
   one exposure is skipped), one after the other in the activity stack.
 - **Commands** (CLI, MCP, control channel):
   - `merge.hdr {ids?, align=true, deghost=none|low|medium|high, autoSettings=true, stack=false, preview=false, showOverlay=false, previewPath?}`
-  - `merge.panorama {ids?, projection=auto|spherical|cylindrical|perspective, boundaryWarp=0..100, autoCrop=false, fillEdges=false, autoSettings=true, maxMegapixels (default: the photos' own resolution), preview, previewPath?}`
+  - `merge.panorama {ids?, projection=auto|spherical|cylindrical|perspective, boundaryWarp=0..100, autoCrop=false, fillEdges=false, autoSettings=true, maxMegapixels=512 (also the most: a larger one, or 0 or less, is taken as 512; the output keeps the photos' own resolution up to it), preview, previewPath?}`
   - `merge.hdrPanorama {ids?, bracket=0 (from EXIF), …both sets of options}`
   - `merge.hdrBatch {ids?, align, deghost, autoSettings, stack}` → `{merged: [{id, path, …}], failed: [{photos, error}]}`
 - **CLI:** `lightcraft-cli merge hdr|panorama|hdr-panorama|hdr-batch [options] FILES…` (`hdr-batch` finds the brackets
@@ -67,7 +67,22 @@ clean control registers all three frames.
 reference. Auto Align: features on exposure-normalised luminance, RANSAC translation / similarity /
 homography (the simplest model that explains ≥ 97 % of the matches). Frames are resampled with Lanczos-3, held to
 the range of their 4 × 4 neighbours so edges don't ring (`lightcraft_raster::sample`); bilinear lost a third of the
-finest detail. Exposure ratios are measured
+finest detail. JPEG and other display-referred brackets (integer-coded files no brighter than white; an HDR AVIF,
+PQ or HLG, decodes above 1.0 and is not one) carry the camera's tone curve, which the codecs don't undo: when every
+frame has an exposure time and they are not all within 0.1 EV of the first, the curve is recovered from the bracket
+itself (Debevec & Malik 1997, `response.rs`: thousands of flat sample pixels, their radiances eliminated from the
+normal equations, one curve per channel) and undone before anything below, through a 4,096-point table per channel.
+The fit runs on the frames box-filtered to at most 1,024 px, the size the dialog's preview runs at, so the preview
+and the final merge decide alike. All three channels are scaled at the middle level, which keeps the value the sRGB
+curve gives it: the top level carries no data, and scaling each channel by its own gave neutral greys a cast. The
+mid-tones keep the brightness the linear assumption gave them; the rest of the range moves with the curve. The
+curve is used only when there are at least 1,000 samples, they cover at least a quarter of the 256 levels in each
+channel, and it leaves less than half the squared residual the linear assumption does (a ratio below 0.5). Both
+residuals are taken with each frame's exposure moved by up to a third of a stop to fit that curve best, so nominal
+EXIF values (1/60 s for 1/64 s) don't count against the linear assumption alone. A bracket that fails any of these
+tests, or one without exposure times, is taken as linear, as before; the merge's info says which (`responseCurve`)
+and why (`linearReason`), and the dialog says so under the preview. An HDR panorama's brackets get one curve fitted
+from all of them, or all stay linear, so neighbouring positions don't differ in tone. Exposure ratios are measured
 (median log ratio of well-exposed pixels between brightness neighbours), EXIF is the fallback.
 Radiance is a weighted mean in linear light, weight `k · (1 − smoothstep(0.8·clip, 0.96·clip, max
 channel within 1 px))`: a pixel next to clipped photosites was demosaiced from them and reads low in the clipped
@@ -120,13 +135,30 @@ RGB space.
   360° wrap-around; flat (translating-camera) scans are fitted with the rotation model. Panoramas and HDR
   panoramas carry no lens corrections, nor does an HDR whose frames don't share an orientation (they are turned
   before merging).
-- No camera response calibration for JPEG brackets (sRGB decoding is taken as linear light).
+- JPEG brackets without EXIF exposure times, and those whose curve can't be recovered (exposures all within 0.1 EV,
+  fewer than 1,000 samples, too few distinct levels as in a bracket of flat patches, or a fit that leaves half or
+  more of the linear assumption's residual, even when that is better than linear), are taken as linear light once
+  the file's transfer function is undone; the recovered curve is one per channel for the whole bracket (for the
+  whole set in an HDR panorama). Exposure times are corrected by up to a third of a stop only for the gain test: the
+  fit itself takes them as EXIF gives them, so their errors can still bend the curve slightly.
 - AI Denoise doesn't run on merged DNGs (they are linear RGB; the denoiser takes Bayer raws), unlike Lightroom's.
 - Boundary Warp is a separable stretch, not a content-preserving mesh warp; Fill Edges is diffusion,
   not patch synthesis.
 - *Create Stack*: the result goes on top of a collapsed stack of its sources (`Catalog::stack_with_ops`); its
   caption also lists them.
-- Panorama output is limited to `maxMegapixels` (default 40) — blending memory is ~25 bytes/pixel.
+- Panorama output keeps the photos' resolution, up to `maxMegapixels` (default and most 512: a larger one, or 0 or
+  less, is taken as 512), a longest edge of 65,000 px, and what fits in the merge's memory (three-quarters of the RAM,
+  less the cache budget): the blend peaks at ~68 bytes per output pixel, and projecting needs ~36 beside the photos'
+  12. When the result comes out smaller than the photos' resolution, `limit` says why: `"memory"` when what fits in
+  memory is below both the `maxMegapixels` asked for and the photos' resolution; otherwise `"asked"` when a
+  `maxMegapixels` below 512 is below the photos' resolution (so `maxMegapixels: 20` with 50 MP fitting in memory and
+  100 MP of photos says `"asked"`); otherwise `"size"`, the 512 MP or 65,000 px cap. It is made no smaller than its floor: 40 MP, or the smaller `maxMegapixels` asked
+  for (a positive `maxMegapixels` below 0.1 is refused: the stitch keeps no smaller size limit), or the panorama's own
+  size when that is less (its canvas at the photos' resolution, known once the stitch has laid it out: overlapping photos
+  make it smaller than the sum of their pixels), even under 0.1 MP (the stitch never scales photos up). A merge whose memory can't hold the floor is
+  refused with the memory it needs and the merge's budget (that share of the RAM: closing other apps doesn't raise
+  it), and, when a smaller `maxMegapixels` would fit, the largest that does (issue #3708; until then the 40 MP floor was
+  kept whatever the memory, and could run out of it).
 - HDR memory: every frame is held as 32-bit float RGB (~0.86 GB per 67 MP frame at the peak, plus ~1.2 GB); full-size
   photos are decoded one at a time. Measured on 67 MP raws: 3 frames 3.8 GB, 4 frames 4.7 GB, 5 frames 5.5 GB (was
   4.8 / 6.3 GB for 3 / 4). Half-float frames would halve the per-frame share.

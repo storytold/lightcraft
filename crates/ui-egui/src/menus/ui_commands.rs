@@ -135,6 +135,9 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.histogram", "Histogram", Some("Cmd+Shift+H"), "Window"),
     ("view.pixelValues", "Pixel Values", None, "Window"),
     ("view.vectorscope", "Vectorscope", None, "Window"),
+    ("view.waveform", "Waveform", None, "Window"),
+    // {scope: vectorscope | waveform}: the scope in front of the tabs under the histogram (one that is on)
+    ("view.scopeFront", "Bring Scope to Front", None, ""),
     ("view.maskOverlay", "Mask Overlay", Some("O"), "View>Mask Overlay"),
     // Ctrl+Shift+O / Cmd+Shift+O: every mask's region at once, not just the selected one
     ("view.maskOverlayAll", "All Mask Overlays", Some("Cmd+Shift+O"), "View>Mask Overlay"),
@@ -198,12 +201,15 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("section.optics", "Optics", Some("Cmd+5"), "Window>Edit Sections"),
     ("section.lensBlur", "Lens Blur", Some("Cmd+6"), "Window>Edit Sections"),
     ("section.calibration", "Calibration", None, ""),
+    ("section.channelMixer", "Channel Mixer", None, ""),
     // {on?}; no params toggles. Opening one Edit section closes the others.
     ("view.soloSections", "Solo Mode", None, "Window>Edit Sections"),
     ("tool.brush", "Brush", Some("B"), "Window>Tools"),
     ("tool.linear", "Linear Gradient", Some("L"), "Window>Tools"),
     ("tool.radial", "Radial Gradient", Some("R"), "Window>Tools"),
     ("tool.wbPicker", "White Balance Selector", Some("W"), "Window>Tools"),
+    // the Channel Mixer's eyedropper (its button is in the section itself)
+    ("tool.mixerPicker", "Channel Mixer Neutral", None, "Window>Tools"),
     ("tool.none", "No Tool", None, ""),
     // brush size / feather of the active brush (Masking brush, Remove tool and its selected spot)
     ("brush.smaller", "Decrease Brush Size", Some("["), "Window>Tools"),

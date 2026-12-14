@@ -86,7 +86,8 @@ fn hidden_with_metadata(path: &Path, metadata: impl FnOnce() -> std::io::Result<
 /// What a folder's listing says an entry is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryKind {
-    File,
+    /// A regular file and its size when already available during enumeration.
+    File(Option<u64>),
     Folder,
     /// A link, or an entry whose kind the listing did not say.
     Other,
@@ -370,7 +371,12 @@ fn walk(
             let p = e.path();
             // (a hidden entry's kind is only asked for when the listing is wanted; every other
             // entry's is asked once)
-            let is_hidden = is_hidden_entry(&e);
+            let mut size = None;
+            let is_hidden = hidden_with_metadata(&p, || {
+                let metadata = e.metadata()?;
+                size = Some(metadata.len());
+                Ok(metadata)
+            });
             if is_hidden && listed.is_none() {
                 continue;
             }
@@ -379,7 +385,7 @@ fn walk(
                 let kind = match &ft {
                     Ok(t) if t.is_symlink() => EntryKind::Other,
                     Ok(t) if t.is_dir() => EntryKind::Folder,
-                    Ok(t) if t.is_file() => EntryKind::File,
+                    Ok(t) if t.is_file() => EntryKind::File(size),
                     _ => EntryKind::Other,
                 };
                 listed.push((e.file_name(), kind));
@@ -560,18 +566,21 @@ mod tests {
         std::os::unix::fs::symlink(root.join("a.jpg"), root.join("link.jpg")).unwrap();
         let mut noted: Vec<(PathBuf, Vec<(String, EntryKind)>, bool)> = Vec::new();
         let walked = files_in_noting(&root, None, Limits::default(), |_| true, &mut |dir, entries, complete, _| {
-            let mut entries: Vec<(String, EntryKind)> = entries.into_iter().map(|(n, k)| (n.to_string_lossy().to_string(), k)).collect();
+            let mut entries: Vec<(String, EntryKind)> = entries
+                .into_iter()
+                .map(|(n, k)| (n.to_string_lossy().to_string(), if matches!(k, EntryKind::File(_)) { EntryKind::File(None) } else { k }))
+                .collect();
             entries.sort_by(|a, b| a.0.cmp(&b.0));
             noted.push((dir.to_path_buf(), entries, complete));
             true
         });
         assert_eq!(walked, files_in(&root, None, Limits::default(), |_| true), "the same walk, noted or not");
         let named = |n: &str, k: EntryKind| (n.to_string(), k);
-        let mut top = vec![named(".hidden", EntryKind::File), named("a.jpg", EntryKind::File), named("sub", EntryKind::Folder)];
+        let mut top = vec![named(".hidden", EntryKind::File(None)), named("a.jpg", EntryKind::File(None)), named("sub", EntryKind::Folder)];
         if cfg!(unix) {
             top.insert(2, named("link.jpg", EntryKind::Other));
         }
-        assert_eq!(noted, [(root.clone(), top, true), (root.join("sub"), vec![named("b.jpg", EntryKind::File)], true)]);
+        assert_eq!(noted, [(root.clone(), top, true), (root.join("sub"), vec![named("b.jpg", EntryKind::File(None))], true)]);
 
         // stopped inside the first folder: its listing is not all of it
         let mut cut = Vec::new();

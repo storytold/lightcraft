@@ -317,6 +317,13 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
                 &[],
             ),
             tool(
+                "reveal_widget",
+                "Reveal widget",
+                "Scroll a Keyword List row into view by automation id (`keywordRow:<keyword>`, or its `keywordRowToggle:`, `keywordCheck:` or `keywordShow:` control), opening the levels above it. Only the rows near the view are built and listed, so reveal a far row before clicking it.",
+                json!({"widget": {"type": "string"}}),
+                &["widget"],
+            ),
+            tool(
                 "click",
                 "Click",
                 "Click a widget by automation id (`widget`, see list_widgets) or a screen point (`x`, `y`). `count: 2` double-clicks.",
@@ -1044,6 +1051,10 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
         "ui_inspect" => ToolResult::from(b.call("ui.inspect", json!({}))),
         "set_ui" => ToolResult::from(b.call("ui.set", args.get("state").cloned().unwrap_or(json!({})))),
         "list_widgets" => ToolResult::from(b.call("ui.widgets", obj(args, &["filter"]))),
+        "reveal_widget" => match s("widget") {
+            Some(w) => ToolResult::from(b.call("ui.revealWidget", json!({"id": w}))),
+            None => ToolResult::error("give `widget`"),
+        },
         "click" => {
             let mut p = obj(args, &["x", "y", "count", "button"]);
             match s("widget") {
