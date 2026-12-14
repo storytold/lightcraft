@@ -84,6 +84,34 @@ fn crop_meets_scan(px: &lightcraft_geom::Rect, ow: f64, oh: f64, angle: f64) -> 
     })
 }
 
+/// Whether the measurement of a `w x h` framing of the turned scan reads a sample inside the scan.
+/// It reads what `pipeline::negative::measure` and `film::measure` keep: every `step`th pixel of
+/// every `step`th row (for at most `max_samples`), then the grid inside `border` of each edge,
+/// again every `step`th. A kept pixel `(x, y)` is read at its center `(x + 0.5, y + 0.5)` of the
+/// framing, which `frame` maps to the oriented scan (rotation about its center, the inverse of
+/// `crop_quad_norm`); the sampler reads the edge pixel for a center outside `[0, ow) x [0, oh)`.
+/// Stops at the first sample inside the scan, and allocates nothing.
+fn samples_reach_scan(frame: &lightcraft_pipeline::geometry::Frame, w: usize, h: usize, border: f64) -> bool {
+    let max_samples = lightcraft_pipeline::negative::film::MeasureOptions::default().max_samples.max(1) as f64;
+    let step1 = (((w as f64 * h as f64) / max_samples).sqrt().ceil() as usize).max(1);
+    let (sw, sh) = (w.div_ceil(step1), h.div_ceil(step1));
+    let border = if border.is_finite() { (border as f32).clamp(0.0, 0.45) } else { 0.0 };
+    let (bx, by) = ((sw as f32 * border) as usize, (sh as f32 * border) as usize);
+    let (x0, x1, y0, y1) = (bx, sw.saturating_sub(bx), by, sh.saturating_sub(by));
+    if x1 <= x0 || y1 <= y0 {
+        return false;
+    }
+    let area = (x1 - x0).saturating_mul(y1 - y0);
+    let step2 = ((area as f64 / max_samples).sqrt().ceil() as usize).max(1);
+    let to_scan = frame.out_to_oriented(w, h);
+    (y0..y1).step_by(step2).any(|y| {
+        (x0..x1).step_by(step2).any(|x| {
+            let p = to_scan.apply(lightcraft_geom::Point::new((x * step1) as f64 + 0.5, (y * step1) as f64 + 0.5));
+            p.x >= 0.0 && p.x < frame.ow && p.y >= 0.0 && p.y < frame.oh
+        })
+    })
+}
+
 /// [`measure`] of a scan already read, with the photo's settings `d`.
 fn measure_scan(
     src: &lightcraft_raster::Rgb32f,
@@ -116,6 +144,9 @@ fn measure_scan(
         let side = |v: f64| if v.is_finite() { v.round().clamp(0.0, 16384.0) as usize } else { 0 };
         let (w, h) = (side(r.x1 - r.x0), side(r.y1 - r.y0));
         if w == 0 || h == 0 {
+            return Err(bad(c, "the crop is too small to measure: it has no pixels at the size of the scan"));
+        }
+        if !samples_reach_scan(&frame, w, h, border) {
             return Err(bad(c, "the crop is too small to measure: it has no pixels at the size of the scan"));
         }
         let straightened = frame.sample(src, w, h);
@@ -423,12 +454,24 @@ mod tests {
     #[test]
     fn a_turned_crop_must_reach_the_scan_inside_the_border() {
         let src = scan(100, 100);
-        let tip = settings([0.0, 0.0, 0.15, 0.15], 45.0);
+        let tip = settings([0.0, 0.0, 0.16, 0.16], 45.0);
         assert!(measure_scan(&src, &tip, 0.0, true, "t").is_ok());
         let e = measure_scan(&src, &tip, DEFAULT_BORDER, true, "t").expect_err("the border leaves no scan pixels");
         assert!(e.to_string().contains("too small"), "{e}");
         // a crop with scan pixels inside the border is still measured
         assert!(measure_scan(&src, &settings([0.0, 0.0, 0.4, 0.4], 45.0), DEFAULT_BORDER, true, "t").is_ok());
+    }
+
+    /// A crop can overlap the turned scan inside the border and still have no sample center in it:
+    /// the samples are a grid of pixel centers, and the sampler reads the edge for the rest.
+    #[test]
+    fn a_turned_crop_needs_a_sample_inside_the_scan() {
+        let src = scan(100, 100);
+        let corner = settings([0.0, 0.0, 0.16, 0.16], 45.0);
+        let e = measure_scan(&src, &corner, DEFAULT_BORDER, true, "t").expect_err("no sample center in the scan");
+        assert!(e.to_string().contains("too small"), "{e}");
+        // a crop that reaches a few centers is measured
+        assert!(measure_scan(&src, &settings([0.0, 0.0, 0.2, 0.2], 45.0), DEFAULT_BORDER, true, "t").is_ok());
     }
 
     /// With a gray point in Advanced the renderer ignores the measured balance, so a change of it
