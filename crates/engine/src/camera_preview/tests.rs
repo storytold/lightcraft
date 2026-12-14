@@ -4267,6 +4267,52 @@ fn a_fitted_matrix_led_by_another_channel_is_refused() {
     assert!(plausible_matrix(&Mat3([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])));
 }
 
+/// #5230: a Sony ILCE-7RM3 frame that was almost all olive and yellow bokeh fitted a matrix that passed every
+/// holdout gate but tinted grey by 1.45 (cream whites, grey blues). Training pairs spanning only those hues,
+/// made by that matrix, are fitted with grey pulled back to neutral; the same kind of fit from a diverse
+/// scene (a Nikon Z 7II's) is kept as the least-squares solution.
+#[test]
+fn a_fit_from_one_hue_keeps_grey_neutral_and_a_diverse_fit_is_unchanged() {
+    use super::pairs::{MAX_NEUTRAL_TINT, fit_matrix, neutral_tint};
+    let pairs_of = |m: &Mat3, inputs: &[[f64; 3]]| -> Vec<([f64; 3], [f64; 3])> { inputs.iter().map(|x| (*x, m.apply(*x))).collect() };
+    let a7r3 = Mat3([[2.1826, -1.3582, 0.2936], [-0.5026, 1.6480, -0.1712], [0.5071, -1.3923, 1.6567]]);
+    assert!(neutral_tint(&a7r3) > 1.4, "the reported fit tints grey");
+    // olive and yellow hues only, at three brightness levels
+    let mut olive = Vec::new();
+    for level in [0.15, 0.4, 0.8] {
+        for r in 0..5 {
+            for g in 0..5 {
+                for b in 0..5 {
+                    let (r, g, b) = (0.8 + 0.1 * f64::from(r), 0.9 + 0.05 * f64::from(g), 0.2 + 0.075 * f64::from(b));
+                    olive.push([level * r, level * g, level * b]);
+                }
+            }
+        }
+    }
+    let fitted = fit_matrix(&pairs_of(&a7r3, &olive), true).expect("an anchored fit is kept");
+    assert!(neutral_tint(&fitted) <= MAX_NEUTRAL_TINT, "grey is back near neutral: {:?}", fitted.0);
+    assert!(neutral_tint(&fitted) < neutral_tint(&a7r3));
+
+    let z7_ii = Mat3([[1.791, -0.633, -0.149], [-0.305, 1.390, -0.089], [-0.020, -1.653, 2.675]]);
+    assert!(neutral_tint(&z7_ii) <= MAX_NEUTRAL_TINT);
+    let levels = [0.1, 0.35, 0.7, 1.0];
+    let mut diverse = Vec::new();
+    for r in levels {
+        for g in levels {
+            for b in levels {
+                diverse.push([r, g, b]);
+                diverse.push([0.5 * r + 0.05, 0.5 * g + 0.05, 0.5 * b + 0.05]);
+            }
+        }
+    }
+    let kept = fit_matrix(&pairs_of(&z7_ii, &diverse), true).expect("a neutral fit is kept");
+    for (row, want) in kept.0.iter().zip(&z7_ii.0) {
+        for (got, want) in row.iter().zip(want) {
+            assert!((got - want).abs() < 0.03, "{:?} vs {:?}", kept.0, z7_ii.0);
+        }
+    }
+}
+
 /// Build camera JPEGs that apply none, some, or all of an off-centre database vignette before distortion and
 /// framing. Both the file look and the pooled colour and tone samples must follow the JPEG in the default crop.
 #[test]

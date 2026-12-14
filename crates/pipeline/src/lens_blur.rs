@@ -282,7 +282,9 @@ pub fn subject_estimate(src: &Rgb32f, s: &DevelopSettings, mattes: Option<&Matte
     if w == 0 || h == 0 {
         return None;
     }
-    let img = frame.sample(src, w, h);
+    let mut img = frame.sample(src, w, h);
+    // the subject of a negative is the positive's
+    crate::negative::apply_in(&mut img, s, Some(&frame));
     let log_l = img.map(crate::local::log_lum);
     let mut plane = masks::shape_alpha(&MaskShape::Subject, &frame, w, h, &img, &log_l, 0.0, None);
     // the saliency heuristic gives a flat centre about 0.5: in focus too
@@ -302,7 +304,9 @@ pub fn subject_point(src: &Rgb32f, s: &DevelopSettings, mattes: Option<&Mattes>)
     if w == 0 || h == 0 {
         return None;
     }
-    let img = frame.sample(src, w, h);
+    let mut img = frame.sample(src, w, h);
+    // the subject of a negative is the positive's
+    crate::negative::apply_in(&mut img, s, Some(&frame));
     let log_l = img.map(crate::local::log_lum);
     let a = masks::shape_alpha(&MaskShape::Subject, &frame, w, h, &img, &log_l, 0.0, mattes);
     let (i, _) = a.data.iter().enumerate().filter(|(_, v)| v.is_finite()).max_by(|x, y| x.1.total_cmp(y.1))?;
@@ -793,6 +797,48 @@ mod tests {
 
         let (_, _, lw, lh) = level_grid(w, h, r, (w - 1, h - 1));
         assert!(lw.saturating_mul(lh) <= MAX_CELLS, "offset window: {lw} × {lh}");
+    }
+
+    #[test]
+    fn a_negatives_subject_is_estimated_on_the_positive() {
+        use crate::negative::{positive, scan_of};
+        // stripes on the scan that both convert to white: contrast everywhere on the scan, none
+        // in the positive
+        let (a, b) = (scan_of([1.0; 3]), scan_of([1.4; 3]));
+        let scan = Rgb32f::from_fn(384, 256, |x, _| if x % 8 < 4 { a } else { b });
+        let off = on(50.0);
+        let mut converting = off.clone();
+        converting.negative.enabled = true;
+        let estimate = |img: &Rgb32f, s: &DevelopSettings| subject_estimate(img, s, None).unwrap().plane.data;
+        let apart = |p: &[f32], q: &[f32]| p.iter().zip(q).map(|(p, q)| (p - q).abs()).fold(0.0f32, f32::max);
+        let of_positive = estimate(&positive(&scan, &converting), &off);
+        assert!(apart(&of_positive, &estimate(&scan, &off)) > 0.5, "the fixture tells the scan from the positive");
+        assert!(apart(&estimate(&scan, &converting), &of_positive) < 0.05);
+    }
+
+    #[test]
+    fn a_negatives_subject_point_is_found_on_the_positive() {
+        use crate::negative::{positive, scan_of};
+        // stripes on the scan that both convert to white, and one off-centre square that stays
+        // grey: the positive's only contrast is the square
+        let (a, b, square) = (scan_of([1.0; 3]), scan_of([1.4; 3]), scan_of([0.5; 3]));
+        let scan = Rgb32f::from_fn(384, 256, |x, y| {
+            if (276..346).contains(&x) && (141..205).contains(&y) {
+                square
+            } else if x % 8 < 4 {
+                a
+            } else {
+                b
+            }
+        });
+        let off = on(50.0);
+        let mut converting = off.clone();
+        converting.negative.enabled = true;
+        let point = |img: &Rgb32f, s: &DevelopSettings| subject_point(img, s, None).unwrap();
+        let apart = |p: Point, q: Point| (p.x - q.x).hypot(p.y - q.y);
+        let of_positive = point(&positive(&scan, &converting), &off);
+        assert!(apart(of_positive, point(&scan, &off)) > 0.1, "the fixture tells the scan from the positive");
+        assert!(apart(point(&scan, &converting), of_positive) < 0.05);
     }
 
     /// Switched off, at Amount 0 or with the section's eye closed, the photo is untouched.
