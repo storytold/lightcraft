@@ -607,12 +607,16 @@ fn main() -> eframe::Result {
     // (issue #136) — before anything can create it
     let gpu_crash = gpu_crash_check(in_memory);
     let gpu_lost = if gpu_crash.is_none() { gpu_lost_check_at(gpu_lost_marker_path().as_deref(), in_memory) } else { None };
-    // started again after the window's GPU device was lost
+    // started again after the window's GPU device was lost (read once into process state before
+    // anything can spawn; spawned children strip these one-shot markers via `window_gpu::strip_relaunch_env`)
+    let relaunch_env = window_gpu::init_relaunch_env();
     let restart_notice = gpu_lost_restart_check();
     let gpu_crash = gpu_crash.or(gpu_lost);
     let gpu_on = prefs.as_ref().is_none_or(|u| u.settings.gpu) && gpu_crash.is_none();
-    // a failed start never saves the switched-off preference: its renderer retry keeps the GPU off itself
-    let gpu_off_unsaved = gpu_crash.is_some();
+    // `cpu_only` for a renderer retry: the GPU is off for a crash or loss marker removed above, or
+    // because the relaunch that started this process set `LIGHTCRAFT_GPU=0` (children no longer
+    // inherit it, so the retry has to set it again)
+    let gpu_off_unsaved = gpu_crash.is_some() || relaunch_env.relaunch_set_gpu_off;
     lightcraft_engine::gpu::set_enabled(gpu_on);
     // the window's renderer: probed (Windows) and with a fallback chain, so a driver that can't
     // build egui's pipeline never kills the start-up
@@ -836,7 +840,7 @@ fn main() -> eframe::Result {
             // choosing a library afterwards would import nothing. Without a marker on disk
             // (`LIGHTCRAFT_NO_PREFS`, a failed write) the restart is told to use the CPU itself.
             let files_held = LAUNCH_FILES_HELD.load(std::sync::atomic::Ordering::Relaxed);
-            let too_soon = lost_again_too_soon(window_gpu::relaunched_after_gpu_lost(), started_at.elapsed());
+            let too_soon = lost_again_too_soon(relaunch_env.after_gpu_lost, started_at.elapsed());
             if window_lost.is_some() && too_soon {
                 log::warn!("window: the GPU was lost again right after a restart; not restarting");
             }
