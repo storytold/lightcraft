@@ -260,6 +260,9 @@ fn a_locations_file_that_cant_be_read_is_never_overwritten() {
     let mut s = Session::new().with_fs();
     s.open_library(&dir, false).unwrap();
     assert!(listed(&mut s).is_empty());
+    // nothing was lost (the read error says what happened): no advice to Mark Complete, which can't save
+    let w = s.take_library_warnings();
+    assert!(w.iter().all(|w| !w.contains("Mark Complete")), "{w:?}");
     // a change is refused before anything changes (it could never be saved), and says why
     let e = s.execute("map.location.add", &json!({"name": "Home", "lat": 1.0, "lon": 1.0})).unwrap_err();
     assert!(e.to_string().contains("reopen the library"), "{e}");

@@ -163,7 +163,8 @@ Earth's surface, so a circle across ±180° or around a pole holds what it shoul
   right-click menu has Go To, Select Photos, Rename…, Edit Radius…, Private, and Delete…, which asks first.
 - **Edit Radius…** opens a field under the row: type the radius in metres, kilometres, feet or miles (the unit
   is remembered in `ui.json`) and press Return or Apply. It is kept in metres (`map.location.update {radius}`);
-  past 1 m–1000 km it is refused and the field stays open.
+  past 1 m–1000 km it is refused and the field stays open. Applied untouched, the radius stays as it is now. A comma
+  followed by three digits ("1,500") could be a thousands separator or a decimal comma, so it is refused.
 - **Drop photos on a location.** Photos dragged from the filmstrip and let go on a location's row get its centre,
   overwriting a position they had: one undo step, "Set GPS Coordinates" (`photo.setGps` with the location's
   `lat` and `lon`). A folder's row takes nothing. Place names aren't filled in; Fill Location from GPS does that.
@@ -204,7 +205,8 @@ Earth's surface, so a circle across ±180° or around a pole holds what it shoul
   no longer known: every export then leaves out location info, as if Remove location info were on, also after
   reopening (the file keeps `"incomplete": true`). Each open says so, and the Saved Locations list shows a note
   with **Mark Complete**: check the list (add back what is missing), then choose it to end that
-  (`map.locations.markComplete`).
+  (`map.locations.markComplete`). A `locations.json` that couldn't be read at all lost nothing: exports stay
+  protected, and the note says to reopen the library once the file can be read (no Mark Complete).
 - **Older libraries.** Builds of this branch before kept saved locations in `prefs.json` (`savedLocations`). On
   first open they are written to `locations.json`, read back to confirm, and only then left out of `prefs.json`
   (from its next save). Until confirmed, and when `locations.json` is damaged, `prefs.json` keeps them. Their ids

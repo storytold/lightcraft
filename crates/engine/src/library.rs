@@ -603,8 +603,9 @@ impl Session {
     /// `prefs.json` (by its next save). Until confirmed they stay in `prefs.json`.
     fn load_locations(&mut self, files: &mut dyn Store, settings: &mut SettingsLoad, legacy: Vec<serde_json::Value>) {
         self.read_locations(files, settings, legacy);
-        // said on every open: the mark stays until the person clears it
-        if self.map.locations.is_incomplete() {
+        // said on every open: the mark stays until the person clears it (not for a file that couldn't
+        // be read: nothing was lost, the read error says so, and Mark Complete can't save until it is read)
+        if self.map.locations.is_incomplete() && !settings.blocked.contains(&crate::locations::FILE) {
             settings.warnings.push(format!(
                 "saved locations were lost from {} earlier, so exports leave out every photo's location; check the saved locations on the Map view, then choose Mark Complete there",
                 crate::locations::FILE
@@ -671,7 +672,7 @@ impl Session {
     /// Whether the saved locations can be saved: not when `locations.json` couldn't be read at open
     /// (it is never overwritten then). Location commands check it before changing anything, so no
     /// edit lives only in memory.
-    pub(crate) fn locations_writable(&self) -> Result<()> {
+    pub fn locations_writable(&self) -> Result<()> {
         if self.library.as_ref().is_some_and(|l| l.blocked.contains(&crate::locations::FILE)) {
             return Err(EngineError::Other(format!(
                 "{0} couldn't be read when the library opened, so it isn't overwritten; reopen the library to change saved locations",

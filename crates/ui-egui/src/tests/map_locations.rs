@@ -655,3 +655,132 @@ fn photos_let_go_over_a_scrolled_out_location_row_are_not_placed() {
     drag(&mut h, from, hidden.center());
     assert_eq!(gps(&h), Some((10.0, 5.0)), "a hidden row takes nothing");
 }
+
+/// Given location A being renamed (text typed), When Rename… is chosen on location B, Then B's
+/// rename opens and A keeps what was typed; choosing a folder's Rename… then closes B's the same way:
+/// one rename field at a time, each kind with its own field.
+#[test]
+fn rename_on_another_row_keeps_the_open_one_and_opens_the_new_one() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let add = |h: &mut Headless, name: &str| {
+        h.app.run("map.location.add", json!({"name": name, "lat": 48.86, "lon": 2.33, "radius": 1500})).unwrap()["id"].as_u64().unwrap()
+    };
+    let (a, b) = (add(&mut h, "Aaa"), add(&mut h, "Bbb"));
+    let trips = h.app.run("map.folder.add", json!({"name": "Trips"})).unwrap()["id"].as_u64().unwrap();
+    h.app.ui.map.renaming = Some((a, "Typed".into()));
+    frames(&mut h, 3);
+    let at = |h: &Headless, id: &str| widget(h, id).unwrap_or_else(|| panic!("{id} drawn")).center();
+    let row = at(&h, &format!("map:location:{b}"));
+    click(&mut h, row, egui::PointerButton::Secondary);
+    let item = at(&h, "map:location:menu:rename");
+    click(&mut h, item, egui::PointerButton::Primary);
+    assert_eq!(h.app.ui.map.renaming.as_ref().map(|(id, _)| *id), Some(b), "B's rename opened");
+    assert_eq!(location(&mut h, a)["name"], "Typed", "A kept what was typed");
+    let row = at(&h, &format!("map:folder:{trips}"));
+    click(&mut h, row, egui::PointerButton::Secondary);
+    let item = at(&h, "map:folder:menu:rename");
+    click(&mut h, item, egui::PointerButton::Primary);
+    assert_eq!(h.app.ui.map.renaming_folder.as_ref().map(|(id, _)| *id), Some(trips), "the folder's rename opened");
+    assert!(h.app.ui.map.renaming.is_none(), "B's closed: one field at a time");
+}
+
+/// Given F2 on a location's row, When Esc is pressed with the name untouched, Then the rename closes
+/// and the row has the keyboard again.
+#[test]
+fn esc_on_an_untouched_rename_closes_it_and_the_row_takes_the_focus_back() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let spot = h.app.run("map.location.add", json!({"name": "Spot", "lat": 48.86, "lon": 2.33, "radius": 1500})).unwrap()["id"].as_u64().unwrap();
+    h.app.ui.map.renaming = None;
+    frames(&mut h, 3);
+    let key = |h: &mut Headless, k: &str| {
+        let r = h.request("ui.key", json!({"key": k}), std::time::Duration::from_secs(20));
+        assert_eq!(r["ok"], true, "{k}: {r}");
+        frames(h, 3);
+    };
+    let row_id = |h: &Headless| {
+        let rows: Vec<(String, egui::Id)> = h.view.ctx.data(|d| d.get_temp(crate::panels::map::locations::rows_focus_id())).expect("the rows");
+        rows.iter().find(|(n, _)| *n == format!("map:location:{spot}")).map(|r| r.1)
+    };
+    let id = row_id(&h).expect("the row listed");
+    h.view.ctx.memory_mut(|m| m.request_focus(id));
+    frames(&mut h, 2);
+    key(&mut h, "F2");
+    assert!(h.app.ui.map.renaming.is_some(), "F2 opened the rename");
+    key(&mut h, "Escape");
+    assert!(h.app.ui.map.renaming.is_none(), "Esc closed the untouched rename");
+    assert_eq!(h.view.ctx.memory(|m| m.focused()), row_id(&h), "the row has the keyboard again");
+}
+
+/// Given Edit Radius… open on a 1.5 km location, When the radius changes by command and Apply is
+/// pressed untouched, Then the new radius stays; "1,500" typed in metres is refused, not read as 1.5.
+#[test]
+fn edit_radius_keeps_a_radius_changed_while_open_and_refuses_a_thousands_comma() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let spot = h.app.run("map.location.add", json!({"name": "Spot", "lat": 48.86, "lon": 2.33, "radius": 1500})).unwrap()["id"].as_u64().unwrap();
+    frames(&mut h, 3);
+    let at = |h: &Headless, id: &str| widget(h, id).unwrap_or_else(|| panic!("{id} drawn")).center();
+    let open = |h: &mut Headless| {
+        let row = at(h, &format!("map:location:{spot}"));
+        click(h, row, egui::PointerButton::Secondary);
+        let item = at(h, "map:location:menu:radius");
+        click(h, item, egui::PointerButton::Primary);
+    };
+    open(&mut h);
+    h.app.run("map.location.update", json!({"id": spot, "radius": 3000})).unwrap();
+    frames(&mut h, 2);
+    let apply = at(&h, "map:location:radiusApply");
+    click(&mut h, apply, egui::PointerButton::Primary);
+    assert_eq!(location(&mut h, spot)["radius"].as_f64(), Some(3000.0), "the radius set meanwhile stays");
+    h.app.ui.map.radius_unit = "m".into();
+    open(&mut h);
+    h.app.synthetic.push(egui::Event::Text("1,500".into()));
+    frames(&mut h, 2);
+    let apply = at(&h, "map:location:radiusApply");
+    click(&mut h, apply, egui::PointerButton::Primary);
+    assert_eq!(location(&mut h, spot)["radius"].as_f64(), Some(3000.0), "1,500 isn't read as 1.5");
+    assert!(h.app.ui.map.editing_radius.is_some(), "the editor stays open to correct it");
+}
+
+/// Clicking the picked folder again unpicks it: + makes the next location at the top level.
+#[test]
+fn a_picked_folder_is_unpicked_by_a_second_click() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let trips = h.app.run("map.folder.add", json!({"name": "Trips"})).unwrap()["id"].as_u64().unwrap();
+    h.app.ui.map.renaming_folder = None;
+    h.app.ui.map.active_folder = None;
+    frames(&mut h, 3);
+    let row = widget(&h, &format!("map:folder:{trips}")).expect("the folder row").center();
+    click(&mut h, row, egui::PointerButton::Primary);
+    assert_eq!(h.app.ui.map.active_folder, Some(trips), "picked");
+    click(&mut h, row, egui::PointerButton::Primary);
+    assert_eq!(h.app.ui.map.active_folder, None, "unpicked");
+}
+
+/// Given a location row's menu opened by Shift+F10, When Down is pressed, Then the focus does not
+/// move to the next row under the open menu: the arrows are no longer the tree's.
+#[test]
+fn arrows_leave_the_tree_alone_while_a_rows_menu_is_open() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let add = |h: &mut Headless, name: &str| {
+        h.app.run("map.location.add", json!({"name": name, "lat": 48.86, "lon": 2.33, "radius": 1500})).unwrap()["id"].as_u64().unwrap()
+    };
+    let (a, b) = (add(&mut h, "Aaa"), add(&mut h, "Bbb"));
+    h.app.ui.map.renaming = None;
+    frames(&mut h, 3);
+    let key = |h: &mut Headless, k: &str, shift: bool| {
+        let r = h.request("ui.key", json!({"key": k, "shift": shift}), std::time::Duration::from_secs(20));
+        assert_eq!(r["ok"], true, "{k}: {r}");
+        frames(h, 3);
+    };
+    let row_id = |h: &Headless, id: u64| {
+        let rows: Vec<(String, egui::Id)> = h.view.ctx.data(|d| d.get_temp(crate::panels::map::locations::rows_focus_id())).expect("the rows");
+        rows.iter().find(|(n, _)| *n == format!("map:location:{id}")).map(|r| r.1)
+    };
+    let first = row_id(&h, a).expect("A listed");
+    h.view.ctx.memory_mut(|m| m.request_focus(first));
+    frames(&mut h, 2);
+    key(&mut h, "F10", true);
+    assert!(widget(&h, "map:location:menu:rename").is_some(), "the menu is open");
+    key(&mut h, "ArrowDown", false);
+    assert_ne!(h.view.ctx.memory(|m| m.focused()), row_id(&h, b), "Down didn't move along the tree under the menu");
+}
