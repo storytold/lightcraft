@@ -1213,6 +1213,25 @@ fn a_crop_without_pixels_is_not_measured_as_the_whole_scan() {
     }
 }
 
+/// A crop narrower than a pixel is rejected by its extent, not by where its endpoints round to:
+/// 0.2 px wide across a pixel boundary has endpoints that round to a one-column crop.
+#[test]
+fn a_crop_narrower_than_a_pixel_is_not_measured_with_or_without_straightening() {
+    for angle in [0.0, 12.0] {
+        let mut s = Session::with_demo();
+        s.execute("develop.negative", &json!({})).unwrap();
+        let before = negative(&s);
+        let id = s.active().unwrap();
+        let w = s.source_now(id, crate::media::SourceLevel::Preview).unwrap().width as f64;
+        let (x0, x1) = (100.4 / w, 100.6 / w);
+        let crop = json!({"crop": {"geometry": {"rect": [x0, 0.2, x1, 0.8], "angle": angle}}});
+        s.execute("develop.merge", &json!({"settings": crop})).unwrap();
+        let e = s.execute("develop.negative", &json!({"measure": true})).expect_err("too small to measure");
+        assert!(e.to_string().contains("too small"), "angle {angle}: {e}");
+        assert_eq!(negative(&s), before, "nothing changed at angle {angle}");
+    }
+}
+
 /// Switching on measures a scan that has no measurement: with such a crop it is an error too.
 #[test]
 fn switching_on_with_a_crop_without_pixels_is_an_error() {

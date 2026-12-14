@@ -94,14 +94,19 @@ fn measure_scan(
     let (w, h) = (o.width as f64, o.height as f64);
     let at = |v: f64, n: f64| if v.is_finite() { (v.clamp(0.0, 1.0) * n).round() as usize } else { 0 };
     let (x0, y0, x1, y1) = (at(r.x0, w), at(r.y0, h), at(r.x1, w), at(r.y1, h));
-    // (an empty or non-finite rectangle is the whole scan; a crop with an area that rounds to no
-    // pixels at this size is too small to measure, not the whole scan)
-    let framed = if x1 > x0 && y1 > y0 {
-        o.crop(x0, y0, x1 - x0, y1 - y0)
-    } else if r.is_empty() || ![r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite()) {
+    // (an empty or non-finite rectangle is the whole scan; a crop narrower than half a pixel at
+    // this size is too small to measure, not the whole scan: the extent is checked before the
+    // endpoints are rounded, as for a turned crop)
+    let finite = [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite());
+    let extent = |a: f64, b: f64, n: f64| (b.clamp(0.0, 1.0) - a.clamp(0.0, 1.0)) * n;
+    let framed = if !finite || r.is_empty() {
         o
-    } else {
+    } else if extent(r.x0, r.x1, w).round() < 1.0 || extent(r.y0, r.y1, h).round() < 1.0 {
         return Err(bad(c, "the crop is too small to measure: it has no pixels at the size of the scan"));
+    } else {
+        // (rounded endpoints can meet for an extent of half a pixel: keep one pixel)
+        let (x1, y1) = (x1.max(x0 + 1), y1.max(y0 + 1));
+        o.crop(x0, y0, x1 - x0, y1 - y0)
     };
     lightcraft_pipeline::negative::measure(&framed, border, neutral).map_err(|e| bad(c, e))
 }
