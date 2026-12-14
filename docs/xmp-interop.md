@@ -392,8 +392,16 @@ in the import: one profile row, describing that version, and the pack's presets 
 a UUID is the profile with its name and group and keeps that profile's UUID, so presets naming it by its UUID still
 find it. One without a UUID whose name and group two profiles with different UUIDs share (in the library or the
 batch) could be either: a file is left out (`[file, "not imported: …"]`), and a profile of the library is replaced by
-neither file (each is added). What an import keeps is therefore the same in any order of its files, and no profile
-with a UUID is lost to a namesake; importing them one at a time gives the same profiles.
+neither file (each is added). The files a batch takes for one profile are decided together: the version kept (the
+last one read) takes the profile's UUID and replaces the profile of the library its files replace; when they replace
+two (one by its UUID, another by its name) it replaces the one with its UUID, and when neither has it, none of them
+is imported (`[file, "not imported: …"]`). The library a batch leaves (which profiles it holds, their ids, names and
+UUIDs) is therefore the same in any order of its files, no two of its profiles share a UUID, and no profile with a
+UUID is lost to a namesake. Importing the files one at a time can give other profiles, as each file then meets the
+library the files before it left: a profile of the library without a UUID that two files with different UUIDs both
+match by name and group is replaced by the first one imported (a batch replaces it with neither), and a file without
+a UUID imported before the version that renames its profile to its name is added on its own (a batch takes it for
+that profile).
 Every file read has one row: each file a later one stands in for is listed in `skipped` (`profile.import`) or
 `lookProfilesSkipped` (`preset.import`) as `[file, "replaced by <file>"]`. A dry run reports (and resolves the pack's presets against) the profile as it would be,
 changing nothing. The declared type wins: a file typed `Look` is a profile even when it also carries top-level

@@ -951,7 +951,6 @@ impl Drop for LightcraftApp {
 #[cfg(not(target_arch = "wasm32"))]
 const WARM_UP_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// "Found 3 faces in 2 photos" for a `faces.detect` result.
 /// The photos a command's result says kept their own profile (`keptOwnProfile`, at its top or in its `report`, as a
 /// catalog import gives it): 0 when none did.
 pub(crate) fn kept_own_profile_count(v: &Value) -> usize {
@@ -973,6 +972,7 @@ pub(crate) fn kept_own_profile_text(n: usize) -> Option<String> {
     })
 }
 
+/// "Found 3 faces in 2 photos" for a `faces.detect` result.
 pub(crate) fn detect_summary(v: &Value) -> String {
     let photos = v["photos"].as_array().map(Vec::as_slice).unwrap_or_default();
     let counts: Vec<usize> = photos.iter().map(|p| p["faces"].as_array().map_or(0, Vec::len)).collect();
