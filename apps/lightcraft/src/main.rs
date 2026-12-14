@@ -50,6 +50,11 @@ mod reduce_motion;
 mod screen_profile;
 #[cfg(windows)]
 mod win_screen_profile;
+// plain arithmetic: only macOS calls it, and its tests build and run on every platform
+#[cfg(any(target_os = "macos", test))]
+mod traffic_layout;
+#[cfg(target_os = "macos")]
+mod traffic_lights;
 mod window_gpu;
 
 use lightcraft_engine::Session;
@@ -255,6 +260,16 @@ impl eframe::App for App {
             std::process::exit(0);
         }
         self.0.logic(ctx);
+        // AppKit lays the traffic lights out for its own 28 pt title bar and resets that on resize,
+        // full screen and appearance changes: keep them centred on our taller top bar, at the
+        // height it was drawn at last frame (egui points; AppKit's are `zoom_factor` times as many).
+        // No bar drawn (the full-screen photo preview): AppKit's own layout, so the strip where a
+        // drag moves the window stays 28 pt tall.
+        #[cfg(target_os = "macos")]
+        if self.0.integrated_titlebar {
+            let bar = self.0.widgets.iter().find(|(id, _)| id == lightcraft_ui_egui::panels::topbar::TITLEBAR_REGION);
+            traffic_lights::centre_on_bar(bar.map(|(_, bar)| bar.height() * ctx.zoom_factor()));
+        }
         self.1.tick(&mut self.0, ctx);
     }
     /// Forwards the host's raw-input pass to the app's hook before egui processes it, keeping
