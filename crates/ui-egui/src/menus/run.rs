@@ -708,14 +708,25 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 None => Err("map.copyCoordinates: the photo has no GPS position".into()),
             }
         }
-        // {ids?} (default: the selection): the copied position, one undo step (photo.setGps)
+        // {ids?} (default: the selection; with Lock Markers on, only its photos without a position, as
+        // from the map's menu): the copied position, one undo step (photo.setGps)
         "map.pasteCoordinates" => match app.ui.map.copied_gps {
             Some((lat, lon)) => {
                 let mut q = json!({"lat": lat, "lon": lon});
-                if let Some(ids) = p.get("ids") {
-                    q["ids"] = ids.clone();
+                // `"ids": null` is the same as no ids: the selection
+                let given = p.get("ids").filter(|v| !v.is_null());
+                let ids = match given {
+                    Some(ids) => Some(ids.clone()),
+                    None => crate::panels::map::gps_targets(app, app.ui.map.locked).map(|t| json!(t)),
+                };
+                if given.is_none() && ids.as_ref().and_then(Value::as_array).is_some_and(Vec::is_empty) {
+                    Err(crate::i18n::tr("Every selected photo already has a position, and Lock Markers leaves those alone").to_string())
+                } else {
+                    if let Some(ids) = ids {
+                        q["ids"] = ids;
+                    }
+                    app.run("photo.setGps", q)
                 }
-                app.run("photo.setGps", q)
             }
             None => Err("map.pasteCoordinates: copy a photo's coordinates first (Copy Coordinates)".into()),
         },
