@@ -318,6 +318,27 @@ fn auto_sync_switching_on_carries_the_active_measurement() {
     assert!(!of(&s, c).enabled);
 }
 
+/// The section eye is a way to switch the conversion on: the targets get the active photo's
+/// measurement then too, though no `negative` leaf changed.
+#[test]
+fn auto_sync_section_eye_on_carries_the_active_measurement() {
+    use super::autosync_wb::three_raws;
+    let (mut s, [a, b, _]) = three_raws();
+    let of = |s: &Session, id: lightcraft_catalog::PhotoId| s.develop_of(id).unwrap().negative.clone();
+    // each photo alone: converting, measured on its own scan, the section eye off
+    for (id, border) in [(a, 5.0), (b, 20.0)] {
+        s.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
+        s.execute("develop.negative", &json!({"border": border})).unwrap();
+        s.execute("develop.sectionEnabled", &json!({"section": "negative", "enabled": false})).unwrap();
+    }
+    let active = of(&s, a).measured;
+    assert!(active.is_some() && of(&s, b).measured != active);
+    s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    s.execute("develop.negative", &json!({})).unwrap();
+    assert!(lightcraft_pipeline::negative::enabled(&s.develop_of(b).unwrap()));
+    assert_eq!(of(&s, b).measured, active);
+}
+
 /// An Auto white balance is worked out again when the conversion commands change the positive, in
 /// the same undo step.
 #[test]

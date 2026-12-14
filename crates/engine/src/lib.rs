@@ -1544,12 +1544,17 @@ impl Session {
             }
             // A measurement is one scan's, and `merged` takes a partial one as the whole: send the active
             // photo's whole measurement (null when it was cleared), never the leaves that changed.
-            // Switching the conversion on sends it too (a roll converts with the active frame's);
-            // an active photo without one sends none, so the targets keep their own.
-            if let Some(n) = o.get_mut("negative").and_then(Value::as_object_mut)
-                && (n.contains_key("measured") || (n.get("enabled") == Some(&Value::Bool(true)) && new.negative.measured.is_some()))
-            {
-                n.insert("measured".into(), new_json["negative"]["measured"].clone());
+            // Switching the conversion on sends it too, also through the section eye, where the
+            // `negative` leaves do not change (a roll converts with the active frame's); an active
+            // photo without one sends none, so the targets keep their own.
+            let switched_on =
+                !lightcraft_pipeline::negative::enabled(old) && lightcraft_pipeline::negative::enabled(new) && new.negative.measured.is_some();
+            let carries = switched_on || o.get("negative").and_then(Value::as_object).is_some_and(|n| n.contains_key("measured"));
+            if carries {
+                let n = o.entry("negative").or_insert_with(|| Value::Object(Default::default()));
+                if let Some(n) = n.as_object_mut() {
+                    n.insert("measured".into(), new_json["negative"]["measured"].clone());
+                }
             }
             if o.is_empty() {
                 return None;
