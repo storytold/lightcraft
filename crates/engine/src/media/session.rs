@@ -4,6 +4,24 @@ use super::settings_hash::with_process;
 use super::source::{PreviewLoader, RENDER_CACHE_VERSION, SourceLevel, SourceRef, THUMB_SIZES, face_edge, source_edge_needed, thumb_bucket};
 use super::{Arc, DevelopSettings, Hash128, Hasher128, MediaKind, Op, Photo, PhotoId, RenderRequest, Rendered, Rgb32f, Source, SourceInfo};
 
+/// What a profile salt ([`crate::media::MediaCache::camera_profile_salt`]) adds to a 128-bit cache key: its low half, as a camera
+/// profile's 64-bit fingerprint always did, and its high half when it has one (an imported creative profile's 128-bit
+/// fingerprint), so the keys of renders with a camera profile stay as they were. Nothing for no profile.
+fn salt_profile(k: &mut Hasher128, salt: u128) {
+    if salt != 0 {
+        k.str("dcp").u64(salt as u64);
+        let high = (salt >> 64) as u64;
+        if high != 0 {
+            k.u64(high);
+        }
+    }
+}
+
+/// A profile salt folded into the 64 bits of an in-memory request key.
+fn fold_salt(salt: u128) -> u64 {
+    salt as u64 ^ (salt >> 64) as u64
+}
+
 impl crate::Session {
     /// A legacy Smart Preview can use the catalog's as-shot WB for its pixels. The original's
     /// decoder supplies its own WB, so leave the keys of online RAW sources and renders alone.
@@ -115,7 +133,7 @@ impl crate::Session {
             ^ content.rotate_left(17)
             ^ salt
             ^ self.denoise.texture_epoch(denoise_salt)
-            ^ profile_salt.rotate_left(29)
+            ^ fold_salt(profile_salt).rotate_left(29)
             ^ lens.rotate_left(37)
             ^ decoder.rotate_left(43)
             ^ smart_wb.rotate_left(47);
@@ -128,9 +146,7 @@ impl crate::Session {
                 k.u64(salt);
             }
             // (likewise an imported camera profile's file: deleted or replaced, the thumbnail renders afresh)
-            if profile_salt != 0 {
-                k.str("dcp").u64(profile_salt);
-            }
+            salt_profile(&mut k, profile_salt);
             // (likewise a database lens profile: thumbnails of every other photo keep their keys)
             if lens != 0 {
                 k.u64(lens);
@@ -205,7 +221,7 @@ impl crate::Session {
             ^ ((max_h as u64) << 20)
             ^ (apply_crop as u64)
             ^ (job.level as u64) << 60
-            ^ profile_salt.rotate_left(29)
+            ^ fold_salt(profile_salt).rotate_left(29)
             ^ lens.rotate_left(37)
             ^ decoder.rotate_left(43)
             ^ self.smart_wb_key(&p).rotate_left(47)
@@ -228,7 +244,7 @@ impl crate::Session {
 
     /// Cache key of a variant thumbnail ([`Self::variant_job`]).
     /// `profile_salt`: [`MediaCache::camera_profile_salt`] of `settings`' profile.
-    pub fn variant_key(p: &Photo, settings: &DevelopSettings, edge: usize, profile_salt: u64) -> Hash128 {
+    pub fn variant_key(p: &Photo, settings: &DevelopSettings, edge: usize, profile_salt: u128) -> Hash128 {
         let mut k = Hasher128::new();
         k.str(&content_key(p))
             .str("variant")
@@ -236,9 +252,7 @@ impl crate::Session {
             .u64(edge as u64)
             .u64(RENDER_CACHE_VERSION);
         with_process(&mut k, settings).u64(crate::camera_profiles::cache_key());
-        if profile_salt != 0 {
-            k.str("dcp").u64(profile_salt);
-        }
+        salt_profile(&mut k, profile_salt);
         let lens = super::quick::lens_key(p);
         if lens != 0 {
             k.u64(lens);
@@ -417,9 +431,7 @@ impl crate::Session {
         if salt != 0 {
             k.u64(salt);
         }
-        if profile_salt != 0 {
-            k.str("dcp").u64(profile_salt);
-        }
+        salt_profile(&mut k, profile_salt);
         let lens = super::quick::lens_key(p);
         if lens != 0 {
             k.u64(lens);
@@ -557,7 +569,7 @@ impl crate::Session {
             .u64(p.develop.hash64() ^ crate::files::hot_pixel_key(&p.develop))
             .u64(apply_crop as u64)
             .u64(id.0)
-            .u64(profile_salt)
+            .u64(fold_salt(profile_salt))
             .finish();
         let key = h.0 as u64 ^ super::quick::decoder_key(&p).rotate_left(43) ^ self.smart_wb_key(&p).rotate_left(47);
         let embedded = self.embedded_of(&p).map(|(path, l)| (path, l, max_edge.clamp(1, SourceLevel::Preview.max_edge())));

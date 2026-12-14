@@ -28,6 +28,16 @@ pub struct Look {
     supports_amount: bool,
 }
 
+/// A [`Look`]'s content as plain data ([`Look::parts`]).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LookParts {
+    deltas: Vec<(String, f64)>,
+    bw: bool,
+    curves: [Option<Vec<Point>>; 4],
+    vignette_style: Option<VignetteStyle>,
+    supports_amount: bool,
+}
+
 /// The sections whose sliders a profile's look may move: not white balance, the photo's framing,
 /// lens corrections, the profile itself or per-photo retouching.
 fn look_section(c: &controls::ControlSpec) -> bool {
@@ -61,6 +71,28 @@ impl Look {
             vignette_style,
             supports_amount,
         }
+    }
+
+    /// Its content as plain data ([`LookParts`]): what crosses to a render worker, which has no session to build it
+    /// from. [`Look::from_parts`] gives the same look back.
+    pub fn parts(&self) -> LookParts {
+        LookParts {
+            deltas: self.deltas.iter().map(|(id, d)| ((*id).to_string(), *d)).collect(),
+            bw: self.bw,
+            curves: self.curves.clone(),
+            vignette_style: self.vignette_style,
+            supports_amount: self.supports_amount,
+        }
+    }
+
+    /// The look [`Look::parts`] was taken from (a control id this build doesn't know is left out).
+    pub fn from_parts(p: LookParts) -> Look {
+        let deltas = p
+            .deltas
+            .iter()
+            .filter_map(|(id, d)| controls::CONTROLS.iter().find(|c| c.id == id.as_str() && look_section(c)).map(|c| (c.id, *d)))
+            .collect();
+        Look { deltas, bw: p.bw, curves: p.curves, vignette_style: p.vignette_style, supports_amount: p.supports_amount }
     }
 
     /// Whether the look changes anything.

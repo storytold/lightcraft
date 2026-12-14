@@ -23,6 +23,7 @@ lightcraft-film = { workspace = true }
 lightcraft-raw = { workspace = true }
 lightcraft-inpaint = { workspace = true }
 miniz_oxide = { workspace = true }
+sha2 = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }
 

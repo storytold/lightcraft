@@ -409,19 +409,27 @@ clips the headroom, whatever its table's rule). The import row says `colorTable:
 Rec.2020-curve table; a table that can't be used (damaged, or with a value not listed above) leaves the profile with
 its settings, the row says `colorTable: "notSupported"`, `tableError` (the reason) and the note "its colour table
 can't be used: <reason>" (`"missing"` when the file names a table it doesn't hold). `profiles.list` and
-`profiles.menu` items carry the same fields and `note`; the app's profile menu and browser show the note on hover
-(and mark the tile), and the import toast builds its sentence from the state and the reason. The table isn't saved
+`profiles.menu` items carry the same fields and `note`; the app's profile browser puts the note in the tile's
+accessible description and its hover text, and marks the tile with a warning only when the profile loses something
+(`notSupported`, `missing`, `unreadable`; not for an assumed curve or a camera restriction), and the import toast builds its sentence from the state and the reason. The table isn't saved
 in the preferences: it is read again from the library's copy of the file when the library opens (lists saved before
 tables were read, which say `notSupported` of every table, pick them up that way). A copy that can't be read then (an
 offline volume, permissions) gives `colorTable: "unreadable"` — not `notSupported`: nothing is judged about the
 table — with the note "its colour table can't be read now: <reason>", and a notice once when the library opens; the
 profile renders without its table, and a later open that can read the copy decodes it again.
 
-Tables are kept small in memory: a profile keeps only its table's text and facts. The decoded table, and what renders
+Tables are kept small in memory: a profile keeps only its table's text and facts. Reading a table (an import, a library
+opening) checks its layout — stated length, header, grid size, the data ending where the grid says, the facts after it
+— without decoding its values; the first render that needs them decodes them. Should that fail, the profile renders
+without its table and its rows say `notSupported` with the reason, once, without decoding again for every render. The
+cache is keyed by each table's whole text (never by a hash of it), and a table's fingerprint is a 128-bit digest. The
+decoded table, and what renders
 bake from it (its values resampled for an output space at an Amount), live in one cache shared by all tables and
 bounded by bytes (96 MB), least recently used first out, so a library with many profiles holds only the tables in
 use; a table that left the cache is decoded again when a render needs it. Nothing is computed under the cache's lock:
-bakes on several threads never wait on one another.
+bakes on several threads never wait on one another. On the web, a render worker gets the job's snapshot of its
+profile with the job (content and fingerprint; a worker keeps the last few profiles it was sent, so a large table
+crosses once), so a worker's render and the main thread's inline one are the same pixels under the same keys.
 The same profile imported again (same `UUID`, else same name and group) keeps its id and is replaced in place — name,
 group, settings, colour table and the library's copy of the file are the new file's — and reported as `existing`, so a
 pack given to both commands is imported once; a dry run reports (and resolves the pack's presets against) the profile as it would be,

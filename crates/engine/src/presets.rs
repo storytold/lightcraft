@@ -625,7 +625,7 @@ impl Session {
     pub fn imported_profile_report(&self, id: &str) -> Option<Value> {
         let p = self.lut_profiles.iter().find(|p| p.id == id)?;
         let mut v = json!({"id": p.id});
-        p.report_fields(&mut v);
+        p.report_fields_in(&mut v, &self.media.imported_profiles);
         Some(v)
     }
 
@@ -643,7 +643,7 @@ impl Session {
             }
             // (its colour table's state and why, the camera it is made for, and all of it in words: `note`)
             if let Some(p) = self.lut_profiles.iter().find(|p| &p.id == id) {
-                p.report_fields(&mut v);
+                p.report_fields_in(&mut v, &self.media.imported_profiles);
             }
             v
         };

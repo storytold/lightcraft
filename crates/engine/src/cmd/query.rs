@@ -384,7 +384,7 @@ pub fn specs() -> Vec<CommandSpec> {
             // (a profile read from XMP with a colour table says whether it is used: `colorTable`)
             let imported = s.lut_profiles.iter().map(|p| {
                 let mut v = json!({"id": p.id, "name": p.name, "group": p.group, "favorite": favorite(&p.id), "imported": true});
-                p.report_fields(&mut v);
+                p.report_fields_in(&mut v, &s.media.imported_profiles);
                 v
             });
             Ok(Value::Array(builtin.chain(imported).collect()))

@@ -433,11 +433,11 @@ impl MediaCache {
     /// profile this library no longer has (it renders without it), and for a creative profile made for another camera
     /// than photo `p`'s (it renders without it). A render job reads it while it takes its snapshot of the imported
     /// profiles ([`Self::with_profiles_for`]), so its key and its pixels come from the same content.
-    pub fn camera_profile_salt(&self, p: &Photo, profile_id: &str) -> u64 {
+    pub fn camera_profile_salt(&self, p: &Photo, profile_id: &str) -> u128 {
         if !crate::cmd::dcp_profiles::is_dcp_id(profile_id) {
             return self.imported_profiles.fingerprint_for(profile_id, &p.meta.camera);
         }
-        self.camera_profiles.get(profile_id).map_or(0, |d| d.fingerprint)
+        self.camera_profiles.get(profile_id).map_or(0, |d| u128::from(d.fingerprint))
     }
 
     /// A cached decoded source may stand in for photo `p` developed with camera profile `wanted`.

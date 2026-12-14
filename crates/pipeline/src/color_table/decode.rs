@@ -86,18 +86,18 @@ pub fn identity(i: usize, n: usize) -> u16 {
     (i as f64 * 65535.0 / d).round().clamp(0.0, 65535.0) as u16
 }
 
-/// Read a colour table from its text (the value of `crs:Table_<id>`): the whole table is decoded
-/// to check it, and the [`ColorTable`] given keeps its facts and its text; its values go to the
-/// shared, bounded cache ([`ColorTable::lut`] decodes them again once they have left it).
+/// Read a colour table from its text (the value of `crs:Table_<id>`): its facts (grid, space, curve, gamut rule,
+/// Amount range) are read and its layout checked (stated length, header, the data ending where its grid says, the
+/// tail) without decoding its values. The [`ColorTable`] keeps its text; its values are decoded by the first render
+/// that needs them ([`ColorTable::lut`]) into the shared, bounded cache, so a library with many profiles decodes
+/// only those in use.
 pub fn decode(text: &str) -> Result<ColorTable, String> {
-    let (lut, t) = decode_values(text)?;
-    let lut = std::sync::Arc::new(lut);
-    super::cache_put(super::CacheKey::Table(t.content), super::Cached::Table(lut));
-    Ok(t)
+    let (data, n) = unpack(text)?;
+    facts(text, &data, n)
 }
 
-/// The table's values (encoded → encoded in its space; red fastest, domain 0–1) and its facts.
-pub(crate) fn decode_values(text: &str) -> Result<(Lut3d, ColorTable), String> {
+/// The table's text as its uncompressed bytes, checked for its stated length, header and size; and its grid.
+fn unpack(text: &str) -> Result<(Vec<u8>, usize), String> {
     let bytes = base85(text)?;
     let len = u32_at(&bytes, 0).ok_or("it is too short to hold its length")? as usize;
     if len > MAX_BYTES {
@@ -117,11 +117,31 @@ pub(crate) fn decode_values(text: &str) -> Result<(Lut3d, ColorTable), String> {
     if !GRID.contains(&n) {
         return Err(format!("its grid of {n} points per axis is outside {}–{}", GRID.start(), GRID.end()));
     }
-    let count = n * n * n;
-    let tail_at = HEADER + count * 6;
-    if data.len() < tail_at + TAIL {
-        return Err(format!("it ends early: {} bytes for a grid of {n} needing {}", data.len(), tail_at + TAIL));
+    let need = HEADER + n * n * n * 6 + TAIL;
+    if data.len() < need {
+        return Err(format!("it ends early: {} bytes for a grid of {n} needing {need}", data.len()));
     }
+    Ok((data, n))
+}
+
+/// The facts in the tail of a table's bytes (`data`, of a grid of `n`, from [`unpack`]).
+fn facts(text: &str, data: &[u8], n: usize) -> Result<ColorTable, String> {
+    let tail_at = HEADER + n * n * n * 6;
+    let field = |i: usize| u32_at(data, tail_at + i * 4).unwrap_or(u32::MAX);
+    let primaries = TablePrimaries::from_code(field(0)).ok_or_else(|| format!("its colour space ({}) is one LightCraft doesn't know", field(0)))?;
+    let transfer = TableTransfer::from_code(field(1)).ok_or_else(|| format!("its tone curve ({}) is one LightCraft doesn't know", field(1)))?;
+    let gamut = Gamut::from_code(field(2)).ok_or_else(|| format!("its gamut handling ({}) is one LightCraft doesn't know", field(2)))?;
+    let (lo, hi) = (f64_at(data, tail_at + 12).unwrap_or(f64::NAN), f64_at(data, tail_at + 20).unwrap_or(f64::NAN));
+    if !(lo.is_finite() && hi.is_finite() && 0.0 <= lo && lo <= hi) {
+        return Err(format!("its Amount range ({lo} to {hi}) isn't a range"));
+    }
+    Ok(ColorTable::from_parts(text, n, primaries, transfer, gamut, [lo, hi]))
+}
+
+/// The table's values (encoded → encoded in its space; red fastest, domain 0–1).
+pub(crate) fn decode_values(text: &str) -> Result<Lut3d, String> {
+    let (data, n) = unpack(text)?;
+    let count = n * n * n;
     let ids: Vec<u16> = (0..n).map(|i| identity(i, n)).collect();
     // `Lut3d` keeps red fastest; the file keeps blue fastest
     let mut lut = vec![[0f32; 3]; count];
@@ -134,7 +154,8 @@ pub(crate) fn decode_values(text: &str) -> Result<(Lut3d, ColorTable), String> {
                     let s: Option<[u8; 2]> = data.get(at + i * 2..at + i * 2 + 2).and_then(|s| s.try_into().ok());
                     s.map_or(0, u16::from_le_bytes)
                 };
-                let base = [ids[r], ids[g], ids[bl]];
+                let (Some(&ir), Some(&ig), Some(&ib)) = (ids.get(r), ids.get(g), ids.get(bl)) else { continue };
+                let base = [ir, ig, ib];
                 let v: [f32; 3] = std::array::from_fn(|i| f32::from(ch(i).wrapping_add(base[i])) / 65535.0);
                 if let Some(slot) = lut.get_mut(r + n * (g + n * bl)) {
                     *slot = v;
@@ -142,16 +163,7 @@ pub(crate) fn decode_values(text: &str) -> Result<(Lut3d, ColorTable), String> {
             }
         }
     }
-    let field = |i: usize| u32_at(&data, tail_at + i * 4).unwrap_or(u32::MAX);
-    let primaries = TablePrimaries::from_code(field(0)).ok_or_else(|| format!("its colour space ({}) is one LightCraft doesn't know", field(0)))?;
-    let transfer = TableTransfer::from_code(field(1)).ok_or_else(|| format!("its tone curve ({}) is one LightCraft doesn't know", field(1)))?;
-    let gamut = Gamut::from_code(field(2)).ok_or_else(|| format!("its gamut handling ({}) is one LightCraft doesn't know", field(2)))?;
-    let (lo, hi) = (f64_at(&data, tail_at + 12).unwrap_or(f64::NAN), f64_at(&data, tail_at + 20).unwrap_or(f64::NAN));
-    if !(lo.is_finite() && hi.is_finite() && 0.0 <= lo && lo <= hi) {
-        return Err(format!("its Amount range ({lo} to {hi}) isn't a range"));
-    }
-    let values = Lut3d { size: n, data: lut, domain_min: [0.0; 3], domain_max: [1.0; 3], title: None };
-    Ok((values, ColorTable::from_parts(text, n, primaries, transfer, gamut, [lo, hi])))
+    Ok(Lut3d { size: n, data: lut, domain_min: [0.0; 3], domain_max: [1.0; 3], title: None })
 }
 
 /// Encoding, the inverse of [`decode`]: what tests here and in other crates build their tables with.

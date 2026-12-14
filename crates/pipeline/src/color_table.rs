@@ -164,6 +164,13 @@ impl Gamut {
     }
 }
 
+/// A [`ColorTable`] as plain data ([`ColorTable::parts`]).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TableParts {
+    text: String,
+    amount: [f64; 2],
+}
+
 /// A profile's colour table: what it is (its space, curve, gamut rule and Amount range) and the
 /// text it is decoded from. The table's values aren't held here: they are decoded when a render
 /// needs them and kept, with what renders bake from them, in one cache bounded by bytes across all
@@ -179,17 +186,46 @@ pub struct ColorTable {
     pub gamut: Gamut,
     /// The least and greatest Amount, as fractions (0 and 2: the slider's whole 0–200 %).
     pub amount: [f64; 2],
-    /// A fingerprint of `text` (stable across runs).
-    content: u64,
+    /// A 128-bit digest of `text` (stable across runs): what [`Self::fingerprint`] is made from. The in-memory
+    /// cache is keyed by the text itself, never by a digest, so two tables can't share an entry.
+    content: u128,
 }
 
 impl ColorTable {
-    /// A fingerprint of the table's content (stable across runs), for render cache keys.
-    pub fn fingerprint(&self) -> u64 {
-        let mut h = crate::imported::Fnv::new();
-        h.str("color-table-v2").u64(self.content).u64(self.size as u64);
+    /// A fingerprint of the table's content (stable across runs), for render cache keys: a 128-bit digest, so a table
+    /// crafted to share another's fingerprint is out of reach.
+    pub fn fingerprint(&self) -> u128 {
+        let mut h = crate::imported::Digest::new();
+        h.str("color-table-v3").u128(self.content).u64(self.size as u64);
         h.u64(self.primaries as u64).u64(self.transfer as u64).u64(self.gamut as u64).f64(self.amount[0]).f64(self.amount[1]);
         h.finish()
+    }
+
+    /// Its text and Amount range ([`TableParts`]): what crosses to a render worker. [`ColorTable::from_parts_checked`]
+    /// reads the same table back.
+    pub fn parts(&self) -> TableParts {
+        TableParts { text: self.text.to_string(), amount: self.amount }
+    }
+
+    /// The table [`Self::parts`] was taken from: its text read again ([`decode`]), with the Amount range it had (a
+    /// profile without an Amount narrows it to full strength).
+    pub fn from_parts_checked(p: TableParts) -> Result<ColorTable, String> {
+        let mut t = decode(&p.text)?;
+        t.amount = p.amount;
+        Ok(t)
+    }
+
+    /// Whether its values are in the shared cache now (decoded by a render, and not pushed out since).
+    pub fn is_decoded(&self) -> bool {
+        matches!(cache_peek(&CacheKey::Table(self.text.clone())), Some(Cached::Table(_)))
+    }
+
+    /// Why its values couldn't be decoded when a render first needed them (`None`: they could, or no render has
+    /// needed them yet). Its facts were checked when it was read ([`decode`]), so this is not expected; a table it
+    /// happens to stays failed (it isn't decoded again for every render) and renders without it.
+    pub fn decode_error(&self) -> Option<String> {
+        let failed = FAILED.lock().unwrap_or_else(PoisonError::into_inner);
+        failed.iter().find(|(t, _)| *t == self.text).map(|(_, e)| e.to_string())
     }
 
     /// Whether its tone curve is one LightCraft assumes rather than knows ([`TableTransfer::Rec2020`]):
@@ -205,17 +241,31 @@ impl ColorTable {
     }
 
     /// The table's values (encoded → encoded in its space; red fastest, domain 0–1), decoded now
-    /// or taken from the cache (`None`: its text no longer decodes, which [`decode`] rules out).
+    /// (the first render that needs them) or taken from the cache. `None`: they don't decode
+    /// ([`Self::decode_error`] says why; the render goes on without the table).
     pub fn lut(&self) -> Option<Arc<Lut3d>> {
-        let key = CacheKey::Table(self.content);
+        let key = CacheKey::Table(self.text.clone());
         if let Some(Cached::Table(l)) = cache_get(&key) {
             return Some(l);
         }
+        if self.decode_error().is_some() {
+            return None;
+        }
         // decoded outside the cache's lock
-        let (lut, _) = decode::decode_values(&self.text).ok()?;
-        let lut = Arc::new(lut);
-        cache_put(key, Cached::Table(lut.clone()));
-        Some(lut)
+        match decode::decode_values(&self.text) {
+            Ok(lut) => {
+                let lut = Arc::new(lut);
+                cache_put(key, Cached::Table(lut.clone()));
+                Some(lut)
+            }
+            Err(e) => {
+                let mut failed = FAILED.lock().unwrap_or_else(PoisonError::into_inner);
+                if failed.len() < MAX_FAILED && !failed.iter().any(|(t, _)| *t == self.text) {
+                    failed.push((self.text.clone(), Arc::from(e.as_str())));
+                }
+                None
+            }
+        }
     }
 
     /// The table applied at Amount `k` to `c`, encoded in its own space.
@@ -248,11 +298,11 @@ impl ColorTable {
     /// longer decodes.
     pub fn bake(&self, to_out: &[[f32; 3]; 3], k: f64) -> Option<Arc<Lut3d>> {
         let m = to_out.map(|r| r.map(f32::to_bits));
-        let key = CacheKey::Baked(self.content, m, k.to_bits());
+        let key = CacheKey::Baked(self.text.clone(), m, k.to_bits());
         if let Some(Cached::Baked(l)) = cache_get(&key) {
             return Some(l);
         }
-        let ends_key = CacheKey::Ends(self.content, m);
+        let ends_key = CacheKey::Ends(self.text.clone(), m);
         let ends = if let Some(Cached::Ends(e)) = cache_get(&ends_key) {
             e
         } else {
@@ -261,6 +311,8 @@ impl ColorTable {
             cache_put(ends_key, Cached::Ends(e.clone()));
             e
         };
+        #[cfg(test)]
+        computing::now();
         let (n, back) = (ends.n, ends.back);
         let gamut = self.gamut;
         let transfer = self.transfer;
@@ -317,14 +369,16 @@ struct GridEnds {
 /// is about 3 MB, a 65-point grid's ends about 13 MB, a baked LUT about 3 MB).
 pub const CACHE_BUDGET: usize = 96 << 20;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// What the cache holds an entry for: keyed by the table's whole text (shared, compared by content on lookup, at
+/// once when it is the same allocation), so no two tables can ever share an entry, whatever their text.
+#[derive(Clone, PartialEq, Eq)]
 enum CacheKey {
-    /// A table's decoded values (by its content).
-    Table(u64),
+    /// A table's decoded values.
+    Table(Arc<str>),
     /// A table's grid ends for an output matrix.
-    Ends(u64, [[u32; 3]; 3]),
+    Ends(Arc<str>, [[u32; 3]; 3]),
     /// A baked LUT for an output matrix and an Amount.
-    Baked(u64, [[u32; 3]; 3], u64),
+    Baked(Arc<str>, [[u32; 3]; 3], u64),
 }
 
 #[derive(Clone)]
@@ -355,6 +409,12 @@ struct Cache {
 
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
 
+/// Tables whose values didn't decode when a render first needed them, and why (kept apart from the cache, so a
+/// failure is remembered, and said, once: never pushed out and decoded again for every render). At most
+/// [`MAX_FAILED`]; a table its facts were checked for ([`decode`]) isn't expected here at all.
+static FAILED: LazyLock<Mutex<Vec<(Arc<str>, Arc<str>)>>> = LazyLock::new(Default::default);
+const MAX_FAILED: usize = 64;
+
 fn cache_get(key: &CacheKey) -> Option<Cached> {
     let mut c = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     c.tick = c.tick.wrapping_add(1);
@@ -362,6 +422,12 @@ fn cache_get(key: &CacheKey) -> Option<Cached> {
     let e = c.entries.iter_mut().find(|e| e.0 == *key)?;
     e.2 = tick;
     Some(e.1.clone())
+}
+
+/// [`cache_get`] without counting as a use.
+fn cache_peek(key: &CacheKey) -> Option<Cached> {
+    let c = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    c.entries.iter().find(|e| e.0 == *key).map(|e| e.1.clone())
 }
 
 fn cache_put(key: CacheKey, value: Cached) {
@@ -402,8 +468,46 @@ impl ColorTable {
         gamut: Gamut,
         amount: [f64; 2],
     ) -> ColorTable {
-        let mut h = crate::imported::Fnv::new();
+        let mut h = crate::imported::Digest::new();
         h.str(text);
-        ColorTable { text: Arc::from(text), size, primaries, transfer, gamut, amount, content: h.finish() }
+        let content = h.finish();
+        #[cfg(test)]
+        let content = computing::digest(content);
+        ColorTable { text: Arc::from(text), size, primaries, transfer, gamut, amount, content }
+    }
+}
+
+/// A test's look inside a bake while it computes (on the thread that bakes, before the bake's work).
+#[cfg(test)]
+pub(crate) mod computing {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    }
+
+    /// Run `f` (once) the next time a bake on this thread computes.
+    pub(crate) fn on_next(f: impl FnOnce() + 'static) {
+        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+
+    thread_local! {
+        static DIGEST: std::cell::Cell<Option<u128>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Tables read on this thread from now on get digest `d` whatever their text (`None`: their own): two tables
+    /// whose digests collide, as a crafted text could make a weaker one do.
+    pub(crate) fn force_digest(d: Option<u128>) {
+        DIGEST.with(|c| c.set(d));
+    }
+
+    pub(super) fn digest(own: u128) -> u128 {
+        DIGEST.with(|c| c.get()).unwrap_or(own)
+    }
+
+    pub(super) fn now() {
+        if let Some(f) = HOOK.with(|h| h.borrow_mut().take()) {
+            f();
+        }
     }
 }

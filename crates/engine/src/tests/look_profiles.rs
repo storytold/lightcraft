@@ -1038,3 +1038,40 @@ fn a_table_with_an_assumed_curve_is_supported_with_a_note() {
     assert!(r["imported"][0]["unmapped"].to_string().contains("assumed"), "{r}");
     let _ = std::fs::remove_dir_all(&src);
 }
+
+/// Opening a library checks each profile's colour table (its layout and facts) without decoding its values: a library
+/// with many table profiles decodes none of them until a render needs one, and then only that one.
+#[test]
+fn opening_a_library_decodes_no_table_until_one_renders() {
+    let src = temp_dir("lazyopen");
+    let lib = temp_dir("lazyopen-lib");
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    // tables of their own (texts no other test uses), so what the shared cache holds of them is theirs alone
+    let paths: Vec<String> = (0..6)
+        .map(|i| {
+            let k = 0.31 + f64::from(i) * 0.07;
+            let t = lightcraft_pipeline::color_table::decode::encode::table(13, move |c| [c[0] * k, c[1], c[2]], (0, 1, 0, 0.0, 2.0));
+            write(&src, &format!("lazy{i}.xmp"), &look_xmp(&format!("Lazy {i}"), Some("Lazy open"), &format!("C0FFEE0{i}"), "", Some(&t)))
+        })
+        .collect();
+    s.execute("profile.import", &json!({"paths": paths})).unwrap();
+    s.persist().unwrap();
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let ids: Vec<String> = s.lut_profiles.iter().map(|p| p.id.clone()).collect();
+    assert_eq!(ids.len(), 6);
+    let tables: Vec<_> = ids.iter().map(|id| s.media.imported_profiles.table(id).expect("its table is registered")).collect();
+    assert!(tables.iter().all(|t| !t.is_decoded()), "the open decoded a table");
+    // a render with one of them decodes that one only
+    let mut d = lightcraft_develop::DevelopSettings::default();
+    d.profile.id = ids[2].clone();
+    let img = lightcraft_raster::Rgb32f::new(4, 4);
+    let _ = lightcraft_pipeline::render(&img, &info(&s), &d, &lightcraft_pipeline::RenderRequest::fit(4, 4));
+    assert!(tables[2].is_decoded(), "the render decoded its table");
+    assert!(tables.iter().enumerate().all(|(i, t)| i == 2 || !t.is_decoded()), "and no other");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}

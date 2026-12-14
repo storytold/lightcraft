@@ -43,13 +43,14 @@ pub struct Registration {
 }
 
 impl Registration {
-    /// The fingerprint of this content (`0`: nothing to render with).
-    pub fn fingerprint(&self) -> u64 {
+    /// The fingerprint of this content (`0`: nothing to render with): a 128-bit digest, as strong as the colour
+    /// table's own ([`crate::color_table::ColorTable::fingerprint`]).
+    pub fn fingerprint(&self) -> u128 {
         if self.lut.is_none() && self.look.is_none() && self.table.is_none() {
             return 0;
         }
-        let mut h = Fnv::new();
-        h.str("imported-profile-v1");
+        let mut h = Digest::new();
+        h.str("imported-profile-v2");
         match &self.lut {
             Some(l) => {
                 h.str("lut").u64(l.size as u64);
@@ -67,7 +68,7 @@ impl Registration {
             }
         }
         h.u64(self.look.as_ref().map_or(0, Look::fingerprint));
-        h.u64(self.table.as_ref().map_or(0, crate::color_table::ColorTable::fingerprint));
+        h.u128(self.table.as_ref().map_or(0, crate::color_table::ColorTable::fingerprint));
         if self.sdr_only {
             h.str("sdr-only");
         }
@@ -90,10 +91,63 @@ pub struct ImportedProfile {
     /// [`Registration::sdr_only`].
     pub sdr_only: bool,
     /// [`Registration::fingerprint`] of this content (never 0).
-    pub fingerprint: u64,
+    pub fingerprint: u128,
+}
+
+/// Everything one imported profile renders with, as plain data ([`ImportedProfile::content`]): what a render job's
+/// snapshot of its profile becomes to cross to a render worker (a separate instance with no session), where
+/// [`ProfileContent::registration`] gives the same content, and the same [`Registration::fingerprint`], back.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ProfileContent {
+    lut: Option<LutParts>,
+    look: Option<crate::profiles::LookParts>,
+    table: Option<crate::color_table::TableParts>,
+    camera: Option<String>,
+    sdr_only: bool,
+}
+
+/// A `.cube` table as plain data.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct LutParts {
+    size: usize,
+    data: Vec<[f32; 3]>,
+    domain_min: [f32; 3],
+    domain_max: [f32; 3],
+    title: Option<String>,
+}
+
+impl ProfileContent {
+    /// The content back as a registration (its colour table's text is read again).
+    pub fn registration(self) -> Result<Registration, String> {
+        let lut = self.lut.map(|l| Lut3d { size: l.size, data: l.data, domain_min: l.domain_min, domain_max: l.domain_max, title: l.title });
+        if let Some(l) = &lut
+            && l.data.len() != l.size.saturating_mul(l.size).saturating_mul(l.size)
+        {
+            return Err(format!("a LUT of size {} with {} entries", l.size, l.data.len()));
+        }
+        let table = self.table.map(crate::color_table::ColorTable::from_parts_checked).transpose()?;
+        Ok(Registration { lut, look: self.look.map(Look::from_parts), table, camera: self.camera, sdr_only: self.sdr_only })
+    }
 }
 
 impl ImportedProfile {
+    /// Its content as plain data ([`ProfileContent`]).
+    pub fn content(&self) -> ProfileContent {
+        ProfileContent {
+            lut: self.lut.as_deref().map(|l| LutParts {
+                size: l.size,
+                data: l.data.clone(),
+                domain_min: l.domain_min,
+                domain_max: l.domain_max,
+                title: l.title.clone(),
+            }),
+            look: self.look.as_deref().map(Look::parts),
+            table: self.table.as_deref().map(crate::color_table::ColorTable::parts),
+            camera: self.camera.clone(),
+            sdr_only: self.sdr_only,
+        }
+    }
+
     /// Whether a photo from camera `camera` (maker and model, as the catalog has it) may use it.
     pub fn fits_camera(&self, camera: &str) -> bool {
         self.camera.as_deref().is_none_or(|want| camera_matches(want, camera))
@@ -149,7 +203,7 @@ impl ImportedProfiles {
 
     /// The fingerprint of what profile `id` renders with (`0`: not an imported profile, or one
     /// with nothing to render with).
-    pub fn fingerprint(&self, id: &str) -> u64 {
+    pub fn fingerprint(&self, id: &str) -> u128 {
         self.get(id).map_or(0, |p| p.fingerprint)
     }
 
@@ -175,6 +229,11 @@ impl ImportedProfiles {
         map.insert(id.to_string(), Arc::new(p));
     }
 
+    /// A catalogue of just profile `id` with `p`'s content: a render worker's snapshot for one job.
+    pub fn only(id: &str, p: Arc<ImportedProfile>) -> ImportedProfiles {
+        ImportedProfiles(Arc::new(HashMap::from([(id.to_string(), p)])))
+    }
+
     /// Profile `id` renders with nothing of its own any more (deleted).
     pub fn remove(&mut self, id: &str) {
         if self.0.contains_key(id) {
@@ -193,7 +252,7 @@ impl ImportedProfiles {
 
     /// [`Self::fingerprint`] of profile `id` for a photo from camera `camera` (`0` when it is made
     /// for another camera): what [`Self::for_camera`]'s snapshot gives.
-    pub fn fingerprint_for(&self, id: &str, camera: &str) -> u64 {
+    pub fn fingerprint_for(&self, id: &str, camera: &str) -> u128 {
         self.get(id).filter(|p| p.fits_camera(camera)).map_or(0, |p| p.fingerprint)
     }
 
@@ -204,6 +263,49 @@ impl ImportedProfiles {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+}
+
+/// A 128-bit digest (SHA-256, cut to its first 16 bytes): stable across runs and builds, and out of reach of
+/// content crafted to collide with other content (the fingerprints key caches kept on disk).
+pub(crate) struct Digest(sha2::Sha256);
+
+impl Digest {
+    pub(crate) fn new() -> Digest {
+        use sha2::Digest as _;
+        Digest(sha2::Sha256::new())
+    }
+
+    pub(crate) fn bytes(&mut self, b: &[u8]) -> &mut Digest {
+        use sha2::Digest as _;
+        self.0.update(b);
+        self
+    }
+
+    pub(crate) fn u64(&mut self, v: u64) -> &mut Digest {
+        self.bytes(&v.to_le_bytes())
+    }
+
+    pub(crate) fn u128(&mut self, v: u128) -> &mut Digest {
+        self.bytes(&v.to_le_bytes())
+    }
+
+    pub(crate) fn f64(&mut self, v: f64) -> &mut Digest {
+        self.u64(v.to_bits())
+    }
+
+    pub(crate) fn str(&mut self, s: &str) -> &mut Digest {
+        self.u64(s.len() as u64).bytes(s.as_bytes())
+    }
+
+    pub(crate) fn finish(&self) -> u128 {
+        use sha2::Digest as _;
+        let d = self.0.clone().finalize();
+        let mut b = [0u8; 16];
+        for (o, i) in b.iter_mut().zip(d.iter()) {
+            *o = *i;
+        }
+        u128::from_le_bytes(b)
     }
 }
 

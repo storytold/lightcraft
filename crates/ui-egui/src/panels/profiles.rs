@@ -290,10 +290,10 @@ fn cell_ui(
     let fav = app.session.profile_favorites.iter().any(|f| f == p_id);
     // Reserve the unchanged face below the SDK controls so their keyboard focus rings stay visible.
     let face = craft::ui::primitives::PaintSlot::reserve(ui.painter());
-    let controls = profile_cell_controls(ui, tag, p_id, p_name, cell, star, applied, fav);
-    // what can't be used of an imported profile (its colour table, and why) or the camera it is for: on hover, and
-    // a mark in the tile's corner
-    let note = app.session.imported_profile_report(p_id).as_ref().and_then(crate::menus::profile_row_note);
+    // what is said of an imported profile (its colour table, and why; the camera it is for): in the tile's accessible
+    // description and on hover, with a warning mark in its corner when the profile loses something
+    let note = app.session.imported_profile_report(p_id).as_ref().and_then(profile_tile_note);
+    let controls = profile_cell_controls(ui, tag, p_id, p_name, cell, star, applied, fav, note.as_ref().map(|n| n.text.as_str()));
     let painted = craft::ui::primitives::PaintSlot::reserve(ui.painter());
     let hovered = controls.tile.hovered() || controls.star.hovered();
     let over_star = controls.star.hovered();
@@ -332,16 +332,38 @@ fn cell_ui(
         crate::i18n::builtin_label(p_group, lightcraft_engine::presets::profile(p_id).is_some())
     );
     if let Some(note) = &note {
-        // a mark in the tile's corner, and the note under the name on hover
-        let mark = pos2(thumb.left() + 11.0, thumb.top() + 11.0);
-        ui.painter().circle_filled(mark, 7.0, Color32::from_black_alpha(140));
-        ui.painter().text(mark, egui::Align2::CENTER_CENTER, "!", t.font(11.0), Color32::WHITE);
+        // a warning mark in the tile's corner (sized like the favourite star's, in the theme's caution colour on its
+        // chrome) when the profile loses something; the note under the name on hover either way
+        if note.warns {
+            let r = star.height() * 0.4;
+            let mark = pos2(thumb.left() + star.height() * 0.55, thumb.top() + star.height() * 0.55);
+            ui.painter().circle(mark, r, t.chrome, Stroke::new((r * 0.2).max(1.0), t.caution));
+            ui.painter().text(mark, egui::Align2::CENTER_CENTER, "!", t.font(r * 1.6), t.caution);
+        }
         tooltip.push('\n');
-        tooltip.push_str(note);
+        tooltip.push_str(&note.text);
     }
     let _ = controls.tile.clone().on_hover_text(tooltip.clone());
     let _ = controls.star.clone().on_hover_text(tooltip);
     profile_cell_apply(app, ui, p_id, controls.intent);
+}
+
+/// What a profile tile says about an imported profile ([`profile_tile_note`]).
+#[derive(Debug, PartialEq)]
+struct TileNote {
+    /// The note in words (the tile's accessible description and its hover text).
+    text: String,
+    /// The profile loses something (its colour table can't be used, is missing or can't be read now): the tile shows a
+    /// warning mark. A table applied with an assumed curve, or a profile made for one camera, is noted without one.
+    warns: bool,
+}
+
+/// What a profile tile says about the imported profile `report` describes
+/// ([`lightcraft_engine::Session::imported_profile_report`]); `None`: nothing to say.
+fn profile_tile_note(report: &serde_json::Value) -> Option<TileNote> {
+    let text = crate::menus::profile_row_note(report)?;
+    let warns = matches!(report["colorTable"].as_str(), Some("notSupported" | "missing" | "unreadable"));
+    Some(TileNote { text, warns })
 }
 
 /// The two independent owners for one cell. The later star wins the overlapping pointer
@@ -370,6 +392,7 @@ fn profile_cell_controls(
     star: Rect,
     applied: bool,
     fav: bool,
+    note: Option<&str>,
 ) -> ProfileCellControls {
     use craft::ui::contract::{Props as _, Show as _};
     let tile_key = if tag.is_empty() { format!("profileCell:{p_id}") } else { format!("profileCell:{tag}:{p_id}") };
@@ -378,7 +401,10 @@ fn profile_cell_controls(
     let tile = cell_action::ProfileCellAction::new(ui)
         .id_salt(("profile-tile", tile_key.as_str()))
         .label(label.clone())
-        .description(crate::i18n::tr(if applied { "On" } else { "Off" }).to_string())
+        .description(match note {
+            Some(note) => format!("{}; {note}", crate::i18n::tr(if applied { "On" } else { "Off" })),
+            None => crate::i18n::tr(if applied { "On" } else { "Off" }).to_string(),
+        })
         .selected(applied)
         .show_at(ui, cell);
     let star_out = cell_action::ProfileCellAction::new(ui)
@@ -480,3 +506,7 @@ mod cell_action {
 #[cfg(test)]
 #[path = "profile_tile_favorite_tests.rs"]
 mod profile_tile_favorite_tests;
+
+#[cfg(test)]
+#[path = "profile_tile_note_tests.rs"]
+mod profile_tile_note_tests;

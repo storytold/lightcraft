@@ -263,53 +263,42 @@ fn bakes_from_many_pool_tasks_at_once_finish() {
     assert!(rx.recv_timeout(std::time::Duration::from_secs(120)).is_ok(), "the bakes deadlocked");
 }
 
-/// A bake already made returns at once while other bakes of the same table are being computed
-/// on another thread: the work isn't done under the cache's lock.
+/// A bake already made is served while another bake of the same table is being computed: the work isn't done
+/// under the cache's lock. Checked from inside the computation (no timing): while this thread computes a new bake,
+/// another thread asks for one already made and must get it before the computation goes on. Were the lock held
+/// across the work, that thread would wait for the work to finish and the check would see no answer.
 #[test]
 fn a_cached_bake_doesnt_wait_for_another_being_computed() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::{Duration, Instant};
-    let t = Arc::new(color_table::decode(&table(64, swap_rg, SRGB_TAIL)).unwrap());
+    let t = Arc::new(color_table::decode(&table(17, swap_rg, SRGB_TAIL)).unwrap());
     let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    let _ = t.bake(&id, 0.5);
-    // another output space each time: its grid is computed afresh
-    let fresh = |i: u32| {
-        let e = 0.01 * f64::from(i % 50 + 1) as f32;
-        [[1.0 - e, e, 0.0], [0.0, 1.0 - e, e], [e, 0.0, 1.0 - e]]
-    };
-    let at = Instant::now();
-    let _ = t.bake(&fresh(1000), 0.7);
-    let one = at.elapsed();
-    let stop = Arc::new(AtomicBool::new(false));
-    let (worker, flag) = (t.clone(), stop.clone());
-    let slow = std::thread::spawn(move || {
-        let mut i = 0;
-        while !flag.load(Ordering::SeqCst) {
-            let _ = worker.bake(&fresh(i), 0.7);
-            i += 1;
-        }
+    let made = t.bake(&id, 0.5).unwrap();
+    let answered = Arc::new(std::sync::Mutex::new(None));
+    let (other, seen) = (t.clone(), answered.clone());
+    color_table::computing::on_next(move || {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(other.bake(&id, 0.5));
+        });
+        // (a bound for a broken build only: the answer needs no work, and comes at once when the lock is free)
+        *seen.lock().unwrap() = Some(rx.recv_timeout(std::time::Duration::from_secs(60)).ok().flatten());
     });
-    std::thread::sleep(one / 4);
-    let mut worst = Duration::ZERO;
-    for _ in 0..20 {
-        let at = Instant::now();
-        let _ = t.bake(&id, 0.5);
-        worst = worst.max(at.elapsed());
-        std::thread::sleep(one / 7);
-    }
-    stop.store(true, Ordering::SeqCst);
-    slow.join().unwrap();
-    assert!(worst < one / 3, "a cached bake waited {worst:?}; one bake takes {one:?}");
+    let e = 0.03f32;
+    assert!(t.bake(&[[1.0 - e, e, 0.0], [0.0, 1.0 - e, e], [e, 0.0, 1.0 - e]], 0.7).is_some());
+    let got = answered.lock().unwrap().take().expect("the bake computed");
+    let got = got.expect("the made bake was served while the other was computed");
+    assert_eq!(got.data, made.data, "the bake made before");
 }
 
-/// Decoded tables and their bakes share one cache bounded by bytes: baking many tables in many
-/// output spaces never holds more than the budget, and a table pushed out is decoded again when
-/// it is needed.
+/// Decoded tables and their bakes share one cache bounded by bytes: baking many tables in many output spaces never
+/// holds more than the budget, the table used least recently is pushed out first, and one pushed out is decoded again
+/// when it is needed, to the same values.
 #[test]
 fn the_table_cache_stays_within_its_budget() {
     let tables: Vec<color_table::ColorTable> =
         (0..12).map(|i| color_table::decode(&table(48, |c| [c[1], c[0], c[2] * (0.5 + f64::from(i) * 0.04)], SRGB_TAIL)).unwrap()).collect();
-    for (i, t) in tables.iter().enumerate() {
+    let first = tables[0].lut().unwrap();
+    assert!(tables[0].is_decoded());
+    for (i, t) in tables.iter().enumerate().skip(1) {
         let e = 0.002 * (i as f32 + 1.0);
         for k in [0.3, 0.6, 1.0] {
             assert!(t.bake(&[[1.0 - e, e, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], k).is_some());
@@ -317,10 +306,10 @@ fn the_table_cache_stays_within_its_budget() {
             assert!(bytes <= color_table::CACHE_BUDGET, "{bytes} bytes held");
         }
     }
-    // the first table's values left the cache long ago: decoded again, the same
+    assert!(!tables[0].is_decoded(), "the table used least recently left the cache");
     let again = tables[0].lut().unwrap();
-    assert_eq!(again.size, 48);
-    assert_eq!(tables[0].apply_encoded([0.2, 0.6, 0.4], 1.0).map(|v| (v * 1000.0).round()), [600.0, 200.0, 200.0]);
+    assert!(!Arc::ptr_eq(&again, &first), "decoded afresh");
+    assert_eq!(again.data, first.data, "to the same values");
 }
 
 /// A profile made for SDR only (`crs:SupportsHighDynamicRange="False"`) never clips an HDR
@@ -335,4 +324,20 @@ fn an_sdr_only_profile_keeps_the_hdr_headroom() {
     let out = render_hdr(id);
     unregister(id);
     assert!(out.iter().all(|v| *v > 1.05), "the headroom stays: {out:?}");
+}
+
+/// The shared cache keys a table by its whole text, never by a digest of it: two tables whose digests collide (as a
+/// text crafted against a weak hash could make them) still get their own values and bakes.
+#[test]
+fn tables_whose_digests_collide_keep_their_own_values() {
+    color_table::computing::force_digest(Some(7));
+    let a = color_table::decode(&table(5, swap_rg, SRGB_TAIL));
+    let b = color_table::decode(&table(5, |c| c, SRGB_TAIL));
+    color_table::computing::force_digest(None);
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(a.fingerprint(), b.fingerprint(), "the test needs their digests to collide");
+    let c = [0.2, 0.7, 0.4];
+    assert!(!close(a.apply_encoded(c, 1.0), b.apply_encoded(c, 1.0), 0.05), "each its own values");
+    let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    assert_ne!(a.bake(&id, 1.0).unwrap().data, b.bake(&id, 1.0).unwrap().data, "and its own bake");
 }

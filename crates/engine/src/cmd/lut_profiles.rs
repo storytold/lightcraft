@@ -148,6 +148,29 @@ impl LutProfile {
     /// its id, name and group: `colorTable` (its state), `tableError` (why it can't be used, or
     /// read now), `curveAssumed`, `cameraModel` and `note` (all of it in words).
     pub fn report_fields(&self, v: &mut Value) {
+        self.report_fields_as(v);
+    }
+
+    /// [`Self::report_fields`] as it renders in `profiles` (the session's catalogue): a colour table whose values
+    /// failed to decode when a render first needed them is reported as not supported, with why
+    /// ([`lightcraft_pipeline::color_table::ColorTable::decode_error`]), like a table that can't be read; the render
+    /// goes on without it.
+    pub fn report_fields_in(&self, v: &mut Value, profiles: &lightcraft_pipeline::imported::ImportedProfiles) {
+        match profiles.table(&self.id).and_then(|t| t.decode_error()) {
+            Some(e) => {
+                let mut failed = self.clone();
+                if let Some(l) = failed.look.as_mut() {
+                    l.color_table = ColorTable::NotSupported;
+                    l.table_error = e;
+                    l.curve_assumed = false;
+                }
+                failed.report_fields_as(v);
+            }
+            None => self.report_fields_as(v),
+        }
+    }
+
+    fn report_fields_as(&self, v: &mut Value) {
         if let Some(t) = self.table_state() {
             v["colorTable"] = json!(t);
         }
