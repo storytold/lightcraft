@@ -194,7 +194,7 @@ impl Default for Tokens {
             tool_active: Color32::from_rgb(0x3f, 0x3f, 0x3f),
             text: Color32::from_rgb(0xe2, 0xe2, 0xe2),
             text_label: Color32::from_rgb(0xbc, 0xbc, 0xbc),
-            text_dim: Color32::from_rgb(0x8e, 0x8e, 0x8e),
+            text_dim: Color32::from_rgb(0x94, 0x94, 0x94),
             text_disabled: Color32::from_rgb(0x5c, 0x5c, 0x5c),
             icon: Color32::from_rgb(0x9a, 0x9a, 0x9a),
             track: Color32::from_rgb(0x5a, 0x5a, 0x5a),
@@ -255,6 +255,7 @@ impl Tokens {
                 hover: rgb(0x2e2e2e),
                 pressed: rgb(0x343434),
                 tool_active: rgb(0x343434),
+                text_dim: rgb(0x8e8e8e),
                 ..base
             },
             ThemeKind::Silver => Tokens {
@@ -278,7 +279,7 @@ impl Tokens {
                 tool_active: rgb(0xcacaca),
                 text: rgb(0x1c1c1c),
                 text_label: rgb(0x383838),
-                text_dim: rgb(0x6a6a6a),
+                text_dim: rgb(0x565656),
                 text_disabled: rgb(0xa2a2a2),
                 icon: rgb(0x555555),
                 track: rgb(0xa8a8a8),
@@ -312,7 +313,7 @@ impl Tokens {
                 tool_active: rgb(0xe2e2e2),
                 text: rgb(0x161616),
                 text_label: rgb(0x343434),
-                text_dim: rgb(0x707070),
+                text_dim: rgb(0x686868),
                 text_disabled: rgb(0xababab),
                 icon: rgb(0x585858),
                 track: rgb(0xbdbdbd),
@@ -708,6 +709,22 @@ mod tests {
             }
             // the thin inner line of the active ring is the ring's opposite: it parts the ring from the photo's edge
             assert!(contrast(t.ring_inner, t.ring_active) >= 3.0, "{kind:?}: inner line against the active ring");
+        }
+    }
+
+    /// #5668: text reaches 4.5:1 on every surface it is written on (panels, cells, insets, fields
+    /// and buttons), in every theme, so dim secondary text stays readable.
+    #[test]
+    fn text_is_legible_on_every_surface_in_every_theme() {
+        for kind in ThemeKind::ALL {
+            let t = Tokens::for_kind(kind);
+            let surfaces = [("chrome", t.chrome), ("cell", t.cell), ("inset", t.inset), ("field", t.field), ("button", t.button)];
+            for (name, ink) in [("text", t.text), ("text_label", t.text_label), ("text_dim", t.text_dim)] {
+                for (what, surface) in surfaces {
+                    let ratio = contrast(ink, surface);
+                    assert!(ratio >= 4.5, "{kind:?}: {name} on {what}: {ratio:.2}");
+                }
+            }
         }
     }
 

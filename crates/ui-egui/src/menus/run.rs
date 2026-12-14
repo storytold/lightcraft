@@ -28,7 +28,7 @@ fn panel(app: &mut LightcraftApp, ctx: &egui::Context, p: RightPanel, name: &str
         app.ui.tool.clear();
     }
     app.ui.note_right();
-    let _ = app.session.end_interaction();
+    app.end_drag();
 }
 
 /// `view.colorMixer`: the Color Mixer's tab, Adjust mode, HSL group and Color-mode band, each
@@ -68,7 +68,7 @@ fn color_mixer_layout(app: &mut LightcraftApp, p: &Value) -> Result<Value, Strin
     }
     crate::panels::edit::drop_hidden_mixer_tool(app);
     // (a drag in Remove or Masking is finished first, so later edits aren't previews of it)
-    let _ = app.session.end_interaction();
+    app.end_drag();
     app.ui.right = RightPanel::Edit;
     app.ui.view = ViewMode::Detail;
     // (full-screen preview and a slideshow show only the photo: the mixer would not appear)
@@ -481,7 +481,7 @@ fn ui_commands_1(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     if !picker_alive(&app.ui.tool) {
                         app.ui.tool.clear();
                     }
-                    let _ = app.session.end_interaction();
+                    app.end_drag();
                     if app.ui.section_folded("keywording") {
                         app.ui.toggle_folded("keywording");
                     }
@@ -789,7 +789,7 @@ fn ui_commands_3(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 app.ui.fullscreen = true;
                 app.ui.zoom = Zoom::Fit;
                 app.ui.tool.clear();
-                let _ = app.session.end_interaction();
+                app.end_drag();
             }
             Ok(json!({"fullscreen": app.ui.fullscreen}))
         }
@@ -1414,7 +1414,7 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 if app.ui.right == Crop {
                     app.apply_crop_preview();
                 }
-                let _ = app.session.end_interaction();
+                app.end_drag();
                 app.ui.tool.clear();
                 // back to the panel shown before the tool (hidden if it was)
                 app.ui.right = app.ui.leave_tool();
@@ -2828,7 +2828,7 @@ fn hide_right_panel(app: &mut LightcraftApp) {
     if !picker_alive(&app.ui.tool) {
         app.ui.tool.clear();
     }
-    let _ = app.session.end_interaction();
+    app.end_drag();
 }
 
 /// Bring back the right panel F8 (or Hide All Panels) hid; Edit when none was. F8 opens an edit
