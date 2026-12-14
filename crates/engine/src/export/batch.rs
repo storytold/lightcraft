@@ -34,9 +34,15 @@ pub fn run_batch(
 
 /// How many photos of a batch of `n` render side by side. Each render already spreads its rows
 /// over every core; the others fill the cores while it decodes, encodes or waits for the GPU.
-/// One on wasm32 (no threads).
+/// One on wasm32 (no threads), and one on a small machine (≤ 8 GiB): a batch's peak is then a
+/// large share of RAM and side-by-side lanes freeze the desktop (issue #1726).
 pub fn export_parallelism(n: usize) -> usize {
     if cfg!(target_arch = "wasm32") {
+        return 1;
+    }
+    if let Some(ram) = crate::memory::total_ram()
+        && ram <= 8usize << 30
+    {
         return 1;
     }
     let cores = std::thread::available_parallelism().map_or(1, |c| c.get());
@@ -104,11 +110,14 @@ impl Drop for StopOnDrop<'_> {
 }
 
 /// Run one photo's export holding its working memory from [`crate::memory::export_gate`]; a panic
-/// becomes that photo's error, not the batch's end.
+/// becomes that photo's error, not the batch's end. The allocator's freed pages are handed back
+/// after each photo so the next starts from a low resident size (issue #1726).
 fn run_gated(item: PreparedExport) -> Result<Exported, String> {
     let _held = crate::memory::export_gate().acquire(item.weight);
     let what = format!("exporting {}", item.file_name);
-    crate::guard::catch(&what, || item.run()).and_then(|r| r)
+    let r = crate::guard::catch(&what, || item.run()).and_then(|r| r);
+    crate::memory::release();
+    r
 }
 
 /// The photos of a batch shared by its lanes: each lane takes the next one, at most

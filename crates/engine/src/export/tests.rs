@@ -1758,6 +1758,50 @@ fn export_weights_follow_the_source_and_output_sizes() {
     assert!(render_weight(usize::MAX, 1, SourceLevel::Full, usize::MAX) > 0, "no overflow");
 }
 
+#[test]
+fn export_weight_extras_are_relations_not_exact_bytes() {
+    use lightcraft_pipeline::OutputDepth;
+    let out = 6000 * 4000;
+    let plain = export_weight_extras(out, false, OutputDepth::U8, false, false);
+    let gain_map = export_weight_extras(out, true, OutputDepth::U8, false, false);
+    let deep = export_weight_extras(out, false, OutputDepth::F32Hdr, false, false);
+    let denoise = export_weight_extras(out, false, OutputDepth::U8, true, false);
+    let gpu = export_weight_extras(out, false, OutputDepth::U8, false, true);
+    assert_eq!(plain, 0, "an ordinary 8-bit CPU JPEG has no extras");
+    assert!(gain_map > plain, "a gain-map JPEG holds a second render");
+    assert!(deep > plain, "float output keeps deep samples");
+    assert!(denoise > plain, "a denoised source is mixed with the plain one");
+    assert!(gpu > plain, "a GPU render holds device buffers");
+    assert!(export_weight_extras(0, true, OutputDepth::U16, true, true) == 0, "no pixels, no extras");
+    assert!(export_weight_extras(usize::MAX, true, OutputDepth::F32Hdr, true, true) > 0, "no overflow");
+}
+
+#[test]
+fn export_parallelism_is_one_on_a_small_machine() {
+    // Side-by-side lanes freeze an 8 GB desktop (issue #1726); the relation holds whenever
+    // this machine is at or below that size, which is the case on a small CI runner or laptop.
+    if let Some(ram) = crate::memory::total_ram()
+        && ram <= 8usize << 30
+    {
+        assert_eq!(crate::export::export_parallelism(16), 1);
+        assert_eq!(crate::export::export_parallelism(1), 1);
+    }
+}
+
+#[test]
+fn export_gate_limit_stays_below_the_machine() {
+    let (_, limit) = crate::memory::export_gate().usage();
+    let budget = crate::memory::budget();
+    if let Some(ram) = crate::memory::total_ram() {
+        assert!(limit <= ram / 2, "the batch must not take more than half the machine ({limit} vs {ram})");
+        if ram <= 8usize << 30 {
+            assert!(limit <= 1usize << 30, "a small machine gets at most 1 GiB of export work");
+        } else {
+            assert!(limit >= budget, "one photo's peak still has to fit on a large machine");
+        }
+    }
+}
+
 /// A raw's linear Rec.2020 near black as decoding leaves it since it stopped clamping channels at zero: a flat dark
 /// patch with sensor noise through a saturating camera matrix (a NIKON D780 profile's), so many channels are
 /// negative, and a few strongly out-of-gamut pixels. `clamped` is the same frame as decoding left it before.

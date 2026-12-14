@@ -252,53 +252,57 @@ fn prepare_guarded(
         o
     };
     let (full_px, long) = ((p.width as usize).saturating_mul(p.height as usize), p.width.max(p.height) as usize);
-    let (work, weight) = if o.format.is_rendered() {
-        let (w, h) = output_size(p, o);
-        let (nw, nh) = lightcraft_pipeline::native_output_size(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop);
-        let native_px = (nw.round().max(1.0) * nh.round().max(1.0)) as usize;
-        let label = p.file_name.clone();
-        let meta = export_metadata(p, &session.catalog, o);
-        let gain_map = o.hdr_output() && o.format == ExportFormat::Jpeg;
-        let mut job = session.export_job(id, w, h, o.effective_space(), o.effective_depth())?;
-        job.request.exact_size = true;
-        job.key ^= 0x86e2_fadc_0917_b435;
-        let spot_copies = session.catalog.photo(id).map_or(0, |p| spot_snapshot_bytes(p, &job.settings, job.request.apply_crop, (w, h)));
-        let weight = render_weight(full_px, long, job.level, w.saturating_mul(h)).saturating_add(spot_copies);
-        if let Some(why) = too_big_for_memory((w, h), native_px, weight, crate::memory::total_ram()) {
-            return Err(format!("{label}: {why}"));
-        }
-        let hdr_job = if gain_map {
-            let mut hdr = session.export_job(id, w, h, o.effective_space(), OutputDepth::F32Hdr)?;
-            hdr.request.exact_size = true;
-            hdr.key ^= 0x86e2_fadc_0917_b435;
-            Some(hdr)
+    let (work, weight) =
+        if o.format.is_rendered() {
+            let (w, h) = output_size(p, o);
+            let (nw, nh) = lightcraft_pipeline::native_output_size(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop);
+            let native_px = (nw.round().max(1.0) * nh.round().max(1.0)) as usize;
+            let label = p.file_name.clone();
+            let denoise = p.develop.denoise_amount() > 0.0;
+            let meta = export_metadata(p, &session.catalog, o);
+            let gain_map = o.hdr_output() && o.format == ExportFormat::Jpeg;
+            let mut job = session.export_job(id, w, h, o.effective_space(), o.effective_depth())?;
+            job.request.exact_size = true;
+            job.key ^= 0x86e2_fadc_0917_b435;
+            let spot_copies = session.catalog.photo(id).map_or(0, |p| spot_snapshot_bytes(p, &job.settings, job.request.apply_crop, (w, h)));
+            let weight = render_weight(full_px, long, job.level, w.saturating_mul(h))
+                .saturating_add(spot_copies)
+                .saturating_add(export_weight_extras(w.saturating_mul(h), gain_map, o.effective_depth(), denoise, lightcraft_gpu::ready()));
+            if let Some(why) = too_big_for_memory((w, h), native_px, weight, crate::memory::total_ram()) {
+                return Err(format!("{label}: {why}"));
+            }
+            let hdr_job = if gain_map {
+                let mut hdr = session.export_job(id, w, h, o.effective_space(), OutputDepth::F32Hdr)?;
+                hdr.request.exact_size = true;
+                hdr.key ^= 0x86e2_fadc_0917_b435;
+                Some(hdr)
+            } else {
+                None
+            };
+            (Work::Render(Box::new(RenderWork { job, hdr_job, meta, opts: o.clone() })), weight)
         } else {
-            None
+            let lightcraft_catalog::Source::File { path } = &p.source else {
+                return Err(format!("{} is a generated demo photo: it has no original file to export", p.file_name));
+            };
+            let dng = (o.format == ExportFormat::Dng).then_some(o.dng_compression);
+            // the file's bytes; a DNG also decodes the raw data (16-bit samples) and writes it again
+            let weight = (p.file_size as usize).saturating_add(if dng.is_some() { full_px.saturating_mul(6) } else { 0 });
+            let work = Work::File {
+                path: path.clone(),
+                read: session.media.file_bytes.clone(),
+                packet: crate::sidecar::sidecar_packet_with(p, &session.catalog, removes_location(p, &session.catalog, o), o.rights.as_deref()),
+                dng,
+                quality: o.quality,
+                lossy_edge: o.resize.is_some().then(|| {
+                    let (w, h) = output_size(p, o);
+                    u32::try_from(w.max(h)).unwrap_or(u32::MAX)
+                }),
+                remove_location: removes_location(p, &session.catalog, o),
+                label: p.file_name.clone(),
+                size: (p.width as usize, p.height as usize),
+            };
+            (work, weight)
         };
-        (Work::Render(Box::new(RenderWork { job, hdr_job, meta, opts: o.clone() })), weight)
-    } else {
-        let lightcraft_catalog::Source::File { path } = &p.source else {
-            return Err(format!("{} is a generated demo photo: it has no original file to export", p.file_name));
-        };
-        let dng = (o.format == ExportFormat::Dng).then_some(o.dng_compression);
-        // the file's bytes; a DNG also decodes the raw data (16-bit samples) and writes it again
-        let weight = (p.file_size as usize).saturating_add(if dng.is_some() { full_px.saturating_mul(6) } else { 0 });
-        let work = Work::File {
-            path: path.clone(),
-            read: session.media.file_bytes.clone(),
-            packet: crate::sidecar::sidecar_packet_with(p, &session.catalog, removes_location(p, &session.catalog, o), o.rights.as_deref()),
-            dng,
-            quality: o.quality,
-            lossy_edge: o.resize.is_some().then(|| {
-                let (w, h) = output_size(p, o);
-                u32::try_from(w.max(h)).unwrap_or(u32::MAX)
-            }),
-            remove_location: removes_location(p, &session.catalog, o),
-            label: p.file_name.clone(),
-            size: (p.width as usize, p.height as usize),
-        };
-        (work, weight)
-    };
     Ok(PreparedExport { photo: id, file_name, source_dir, subfolder, work, guard, weight })
 }
 
@@ -344,6 +348,32 @@ pub(super) fn render_weight(full_px: usize, long: usize, level: crate::media::So
     src_px.saturating_mul(12).saturating_add(out_px.saturating_mul(36))
 }
 
+/// Working memory [`render_weight`] does not count for this export: a gain-map JPEG holds two
+/// full renders (SDR + HDR) at once, a high-bit-depth file keeps float/16-bit samples beside the
+/// 8-bit image, AI Denoise holds the denoised picture with the plain one, and a GPU render keeps
+/// device buffers (shared with system RAM on an iGPU) for the source and intermediates.
+pub(super) fn export_weight_extras(out_px: usize, gain_map: bool, depth: lightcraft_pipeline::OutputDepth, denoise: bool, gpu: bool) -> usize {
+    let mut extra = 0usize;
+    if gain_map {
+        // a second full-size render, measured the same way as the first
+        extra = extra.saturating_add(out_px.saturating_mul(36));
+    }
+    match depth {
+        lightcraft_pipeline::OutputDepth::U8 => {}
+        lightcraft_pipeline::OutputDepth::U16 => extra = extra.saturating_add(out_px.saturating_mul(6)),
+        _ => extra = extra.saturating_add(out_px.saturating_mul(12)), // F32Linear / F32Hdr
+    }
+    if denoise {
+        // the denoised picture is mixed with the plain one at source size
+        extra = extra.saturating_add(out_px.saturating_mul(12));
+    }
+    if gpu {
+        // one storage pass over the frame (source-sized RGB f32) beside the CPU buffers
+        extra = extra.saturating_add(out_px.saturating_mul(12));
+    }
+    extra
+}
+
 /// Working memory the spots of `s` add to rendering photo `p` at `out` pixels: the copies of what
 /// they read from the image before any of them ran ([`lightcraft_pipeline::spots::snapshot_bytes`]).
 fn spot_snapshot_bytes(p: &lightcraft_catalog::Photo, s: &lightcraft_develop::DevelopSettings, apply_crop: bool, out: (usize, usize)) -> usize {
@@ -362,8 +392,11 @@ impl PreparedExport {
             Work::Render(w) => {
                 let RenderWork { job, hdr_job, meta, opts } = *w;
                 let result = job.run();
-                let r = result.rendered?;
-                let gpu_fallback = result.gpu_fallback;
+                let crate::media::RenderResult { rendered, gpu_fallback, loaded, .. } = result;
+                // The decoded source is not needed for encoding: drop it now so a batch on a
+                // small machine does not hold source + pipeline output + encoder copies at once.
+                drop(loaded);
+                let r = rendered?;
                 let bytes = match hdr_job {
                     Some(hj) => {
                         let hr = hj.run().rendered?;

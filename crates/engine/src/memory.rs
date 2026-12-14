@@ -19,9 +19,10 @@ use serde::Serialize;
 /// - an eighth for the GPU renderer's pool of recycled buffers (trimmed when the app is idle).
 ///
 /// The rest is headroom for what isn't cached (renders in progress, textures, the UI). An export
-/// batch may, in addition, hold up to twice the budget in photos rendering side by side
-/// ([`export_gate`]): transient memory, given back when the batch ends. Default:
-/// a quarter of the machine's RAM, at most 1.5 GiB (`LIGHTCRAFT_MEMORY_MB` overrides it).
+/// batch may, in addition, hold working memory in photos rendering side by side
+/// ([`export_gate`]; twice the budget, less on a small machine): transient memory, given back
+/// when the batch ends. Default: a quarter of the machine's RAM, at most 1.5 GiB
+/// (`LIGHTCRAFT_MEMORY_MB` overrides it).
 pub fn default_budget() -> usize {
     if let Some(mb) = std::env::var("LIGHTCRAFT_MEMORY_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|m| *m >= 64) {
         return mb << 20;
@@ -34,12 +35,17 @@ pub fn default_budget() -> usize {
 }
 
 /// Physical memory (bytes), when the platform tells us without native calls.
+///
+/// On Linux the cgroup v2 `memory.max` is honoured when it is lower than the host total
+/// (containers, Flatpak scopes, systemd `MemoryMax`): the process may get far less than the
+/// machine has, and sizing the budgets from `MemTotal` alone would overcommit (issue #3072).
 pub(crate) fn total_ram() -> Option<usize> {
     #[cfg(target_os = "linux")]
     {
         let s = std::fs::read_to_string("/proc/meminfo").ok()?;
         let kb: usize = s.lines().find(|l| l.starts_with("MemTotal:"))?.split_whitespace().nth(1)?.parse().ok()?;
-        Some(kb * 1024)
+        let host = kb * 1024;
+        Some(cgroup_memory_max().map_or(host, |c| host.min(c)))
     }
     #[cfg(target_os = "macos")]
     {
@@ -55,6 +61,35 @@ pub(crate) fn total_ram() -> Option<usize> {
     {
         None
     }
+}
+
+/// The tightest cgroup v2 `memory.max` along this process's cgroup path, when one is set
+/// (a value other than `max`). `None` when the files are absent or every level says `max`.
+#[cfg(target_os = "linux")]
+fn cgroup_memory_max() -> Option<usize> {
+    let cg = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let rel = cg.lines().find_map(|l| l.strip_prefix("0::"))?.trim().to_string();
+    let mut dir = std::path::PathBuf::from("/sys/fs/cgroup");
+    if !rel.is_empty() && rel != "/" {
+        for part in rel.trim_start_matches('/').split('/') {
+            dir.push(part);
+        }
+    }
+    let mut tightest: Option<usize> = None;
+    loop {
+        if let Ok(s) = std::fs::read_to_string(dir.join("memory.max")) {
+            let s = s.trim();
+            if s != "max"
+                && let Ok(n) = s.parse::<usize>()
+            {
+                tightest = Some(tightest.map_or(n, |t: usize| t.min(n)));
+            }
+        }
+        if !dir.pop() || dir.as_os_str().is_empty() {
+            break;
+        }
+    }
+    tightest
 }
 
 static BUDGET: AtomicUsize = AtomicUsize::new(0);
@@ -186,15 +221,32 @@ pub fn work_gate() -> &'static WorkGate {
 static GATE: OnceLock<WorkGate> = OnceLock::new();
 
 /// The process-wide gate for the photos of an export batch rendering side by side
-/// ([`crate::export::run_batch`]; limit: twice the budget). Separate from [`work_gate`], which the
-/// decodes inside each export take: one gate held across the other's acquire could deadlock.
+/// ([`crate::export::run_batch`]). Separate from [`work_gate`], which the decodes inside each
+/// export take: one gate held across the other's acquire could deadlock.
+///
+/// The limit is the batch's share of working memory: twice the budget on a large machine, and
+/// never more than [`export_share`] allows on a small one (the desktop and the UI need the rest).
 pub fn export_gate() -> &'static WorkGate {
     EXPORT_GATE.get_or_init(|| WorkGate::new(export_share(budget())))
 }
 
-fn export_share(budget: usize) -> usize {
-    budget.saturating_mul(2)
+/// Bytes an export batch may hold in working memory beside the caches.
+///
+/// Twice the budget when the machine can give it; on a small machine (≤ 8 GiB) at most 1 GiB,
+/// so a batch of many full-size photos does not freeze the desktop (issue #1726). The first
+/// holder of a gate proceeds whatever its size, so one photo's peak still runs alone on a
+/// small machine (where [`crate::export::export_parallelism`] is 1).
+pub fn export_share(budget: usize) -> usize {
+    let unbounded = budget.saturating_mul(2);
+    match total_ram() {
+        Some(ram) if ram <= SMALL_MACHINE => unbounded.min(1usize << 30),
+        Some(ram) => unbounded.min(ram / 2),
+        None => unbounded,
+    }
 }
+
+/// Machines at or below this much RAM get a tighter export gate and a single export lane.
+const SMALL_MACHINE: usize = 8 << 30;
 
 static EXPORT_GATE: OnceLock<WorkGate> = OnceLock::new();
 
