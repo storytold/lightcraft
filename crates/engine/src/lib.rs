@@ -1489,9 +1489,15 @@ impl Session {
         if d.wb.mode != WbMode::Auto || cmd::converts_alike(before, d) {
             return Ok(());
         }
-        // (the facts after the decode: before it a raw has only its header's, and Auto would take the fallback calculation)
-        let src = self.source_now(id, crate::media::SourceLevel::Thumb).map_err(EngineError::Other)?;
-        let info = self.source_info(id);
+        // the pixels with the facts the decoder gave, read before the cache can evict the entry
+        // (a header's facts alone lack a raw's camera colour, and Auto would take the fallback calculation)
+        let (src, info) = self
+            .sources_now(&[id], crate::media::SourceLevel::Thumb)
+            .into_iter()
+            .next()
+            .ok_or_else(|| EngineError::Other("no such photo".into()))?
+            .1
+            .map_err(EngineError::Other)?;
         let (t, tint) = lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src, d), &info);
         lightcraft_pipeline::local::normalize_wb(d, &info);
         d.wb.mode = WbMode::Auto;
