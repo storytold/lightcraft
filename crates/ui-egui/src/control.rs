@@ -678,7 +678,7 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
     let background = p.get("background").and_then(Value::as_bool).unwrap_or(false) && app.services.write_shared.is_some();
     // `{album}` in the subfolder that comes out empty: in the result, and in what the background export says when
     // it ends (the Export dialog, Export with Previous, Export with Preset)
-    let warning = lightcraft_engine::export::subfolder_album_warning(&app.session, &opts, Some(&to), ids.len());
+    let warning = lightcraft_engine::export::subfolder_album_warning_for(&app.session, &opts, &to, &ids);
     let mut out = if background {
         let items = lightcraft_engine::export::prepare_batch(&mut app.session, &ids, &opts)?;
         crate::export_task::start(app, items, opts, to, after, warning.clone())?
