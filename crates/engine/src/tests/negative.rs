@@ -1414,6 +1414,43 @@ fn the_preset_preview_measures_for_a_changed_choice() {
     assert!(s.auto_wb_memo.is_empty());
 }
 
+/// Two presets can compose to the same settings while only one measures again: one that names the current
+/// measurement keeps it, one that only switches the balance choice measures the scan. Each preview is what
+/// applying that preset commits, whichever was previewed first.
+#[test]
+fn previews_of_presets_that_measure_differently_are_not_mixed_up() {
+    let converted = || {
+        let mut s = cast_scan();
+        s.execute("develop.negative", &json!({})).unwrap();
+        s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+        s
+    };
+    let mut s = converted();
+    let id = s.active().unwrap();
+    let measured = s.develop_of(id).unwrap().negative.measured;
+    let mut switch = s.presets[0].clone();
+    switch.id = "test.switch".into();
+    switch.settings = json!({"negative": {"measure_neutral": false, "temp": -40}});
+    let mut names = switch.clone();
+    names.id = "test.names".into();
+    names.settings = json!({"negative": {"measure_neutral": false, "temp": -40, "measured": measured}});
+    s.presets.push(switch.clone());
+    s.presets.push(names.clone());
+    let shown_switch = s.preset_applied(id, &switch, 1.0).unwrap();
+    let shown_names = s.preset_applied(id, &names, 1.0).unwrap();
+    assert_ne!(shown_switch.negative.measured, shown_names.negative.measured, "only one measures again");
+    // (previewed again in the other order, each entry is reused)
+    assert_eq!(s.preset_applied(id, &names, 1.0).unwrap(), shown_names);
+    assert_eq!(s.preset_applied(id, &switch, 1.0).unwrap(), shown_switch);
+    assert_eq!(s.auto_wb_memo.len(), 2);
+    for (preset, shown) in [(&switch, shown_switch), (&names, shown_names)] {
+        let mut fresh = converted();
+        fresh.presets.push(preset.clone());
+        fresh.execute("preset.apply", &json!({"id": preset.id})).unwrap();
+        assert_eq!(*fresh.develop_of(id).unwrap(), shown, "{}", preset.id);
+    }
+}
+
 /// The picker's first measurement refuses a turned crop clear of the scan too, and stores nothing.
 #[test]
 fn the_picker_does_not_measure_a_turned_crop_clear_of_the_scan() {

@@ -204,8 +204,12 @@ impl Session {
             self.auto_wb_memo.clear();
         }
         // (a failed one is dropped once it is old enough, to be tried again)
-        self.auto_wb_memo.retain(|(_, _, _, failed)| failed.is_none_or(|at| at.elapsed() < AUTO_WB_RETRY));
-        if let Some((_, _, done, _)) = self.auto_wb_memo.iter().find(|(photo, asked, _, _)| *photo == id && *asked == d) {
+        self.auto_wb_memo.retain(|(_, _, _, failed, _)| failed.is_none_or(|at| at.elapsed() < AUTO_WB_RETRY));
+        // (keyed by whether the scan is measured again too: a preset that names the current measurement composes to
+        // the same settings as one that doesn't, and only the second one measures)
+        if let Some((_, _, done, _, _)) =
+            self.auto_wb_memo.iter().find(|(photo, asked, _, _, again)| *photo == id && *asked == d && *again == remeasure)
+        {
             return Some(done.clone());
         }
         let asked = d.clone();
@@ -231,7 +235,7 @@ impl Session {
         // (the decode may have recorded an as-shot white, which is a change: the revision is read after it)
         self.auto_wb_memo_at = self.catalog.revision;
         self.auto_wb_memo_profiles = profiles;
-        self.auto_wb_memo.push((id, asked, d.clone(), failed));
+        self.auto_wb_memo.push((id, asked, d.clone(), failed, remeasure));
         Some(d)
     }
 
