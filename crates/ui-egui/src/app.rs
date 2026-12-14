@@ -892,6 +892,8 @@ impl LightcraftApp {
         self.draw_window(ui);
         crate::shortcuts::finish_deferred(self, &ctx);
         self.capture_ui_completion(&ctx);
+        // Layout can start the first new render after logic polls the last job.
+        self.renderer.schedule_poll(&ctx);
     }
 }
 

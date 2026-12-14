@@ -158,3 +158,25 @@ fn an_hdr_window_sets_the_monitor_profile_aside() {
     assert_eq!(h.request("engine.execute", query, t)["result"], selected);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_second_window_render_queued_during_layout_wakes_the_root() {
+    use crate::render::Slot;
+    let mut h = demo([1000.0, 700.0]);
+    h.app.ui.second_window = true;
+    assert!(h.settle(SETTLE));
+    let next_poll = |h: &mut Headless| {
+        let raw = HeadlessView::raw_input(h.size, h.pixels_per_point, h.time, vec![]);
+        let mut out = h.view.ctx.run_ui(raw, |ui| {
+            h.app.logic(ui.ctx());
+            h.app.ui(ui);
+        });
+        out.textures_delta.clear();
+        out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    let idle = next_poll(&mut h);
+    h.app.renderer.forget(Slot::Second);
+    let pending = next_poll(&mut h);
+    assert!(h.app.renderer.is_pending(Slot::Second));
+    assert!(pending < idle, "the first new job must wake the root before its idle timer: {pending:?} vs {idle:?}");
+}
