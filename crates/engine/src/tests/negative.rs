@@ -506,6 +506,45 @@ mod auto_wb_follows {
         scan(s, mode)
     }
 
+    /// A photo on Auto whose file is missing: nothing to decode, so a refresh that tries to read it fails.
+    pub(super) fn unreadable_auto() -> (Session, lightcraft_catalog::PhotoId) {
+        use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+        let mut s = Session::new();
+        let id = PhotoId(1);
+        let p = Photo::new(
+            id,
+            Source::File { path: "/lightcraft-no-such-dir/IMG_001.jpg".into() },
+            "IMG_001.jpg",
+            "JPEG",
+            600,
+            400,
+            "2026-01-01T00:00:00",
+        );
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        d.wb.mode = lightcraft_develop::WbMode::Auto;
+        d.wb.temp = 5500.0;
+        d.wb.tint = 3.0;
+        s.catalog.apply(Op::SetDevelop { id, settings: std::sync::Arc::new(d), label: "x".into(), edited: None }).unwrap();
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        (s, id)
+    }
+
+    /// In Simple the Advanced-only choices don't reach the positive: changing one doesn't work Auto out again (the
+    /// photo is unreadable, so a refresh attempt would be named); in Advanced it does.
+    #[test]
+    fn an_advanced_only_choice_in_simple_leaves_auto_alone() {
+        let (mut s, _) = unreadable_auto();
+        let merge = |s: &mut Session, n: serde_json::Value| s.execute("develop.merge", &json!({"settings": {"negative": n}})).unwrap();
+        assert!(merge(&mut s, json!({"enabled": true, "advanced": false})).get("autoWbKept").is_some(), "switching it on converts");
+        let r = merge(&mut s, json!({"tone": "cinematic", "base": [0.5, 0.4, 0.3], "range": 5.0}));
+        assert!(r.get("autoWbKept").is_none(), "{r}");
+        let r = merge(&mut s, json!({"advanced": true}));
+        assert!(r.get("autoWbKept").is_some(), "Advanced applies them: {r}");
+        let r = merge(&mut s, json!({"tone": "linear"}));
+        assert!(r.get("autoWbKept").is_some(), "{r}");
+    }
+
     /// Runs `change`: the stored white balance is then what Auto gives on the new positive, it
     /// moved, and one undo gives the previous one back.
     fn follows(mut s: Session, change: impl FnOnce(&mut Session)) {
