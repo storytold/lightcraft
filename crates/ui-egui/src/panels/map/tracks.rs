@@ -496,7 +496,7 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
         }
         "map.trackLog.autoTag" => {
             let Some(track) = app.session.map.track.as_ref() else {
-                return Some(Err("map.trackLog.autoTag: no track log is loaded (Tracklog ▸ Load Tracklog…)".into()));
+                return Some(Err("map.trackLog.autoTag: no track log is loaded (Tracklog → Load Tracklog…)".into()));
             };
             let has_offset = track.offset_minutes.is_some();
             let mut params = p.as_object().cloned().unwrap_or_default();

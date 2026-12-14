@@ -338,7 +338,7 @@ fn a_named_photo_needs_no_selection() {
     if let Err(EngineError::BadParams { msg, .. }) = &chose
         && msg.contains("no lens database")
     {
-        assert!(msg.contains("Settings ▸ General ▸ Lens profiles"), "{msg}");
+        assert!(msg.contains("Settings → General → Lens profiles"), "{msg}");
     }
     for (cmd, params) in [("lens.profiles", json!({"id": 9})), ("photo.chooseLensProfile", json!({"ids": [1, 9], "lens": "Testcam 50mm f/1.8"}))] {
         match s.execute(cmd, &params) {
