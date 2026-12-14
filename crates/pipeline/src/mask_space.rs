@@ -142,6 +142,44 @@ pub fn turn(m: &mut Mask, turn: Orientation) {
     remap(m, &fwd, &back, delta, true);
 }
 
+/// A normalized point of the oriented photo, moved by `turn`.
+fn turned(turn: Orientation, p: Point) -> Point {
+    let (x, y) = turn.map(p.x, p.y, 1.0, 1.0);
+    Point::new(x, y)
+}
+
+/// A normalized offset (a vector, not a place) under `turn`: the image of its tip less the
+/// image of the origin, so a flip or quarter turn changes its direction but not where it starts.
+fn turned_offset(turn: Orientation, v: Point) -> Point {
+    let (o, t) = (turned(turn, Point::new(0.0, 0.0)), turned(turn, v));
+    Point::new(t.x - o.x, t.y - o.y)
+}
+
+/// Follow `turn` (the change of the user orientation) for a heal spot: its target points and
+/// source offset are on the oriented photo like masks, so they turn with it. Its size (a
+/// long-edge fraction) doesn't change.
+pub fn turn_spot(spot: &mut lightcraft_develop::Spot, turn: Orientation) {
+    if turn == Orientation::Normal {
+        return;
+    }
+    spot.points.iter_mut().for_each(|p| *p = turned(turn, *p));
+    spot.source_offset = spot.source_offset.map(|o| turned_offset(turn, o));
+}
+
+/// Follow `turn` for a red-eye correction: its centre turns with the photo, its radii (long-edge
+/// fractions along x and y) swap when the axes do, and the catchlight offset (in pupil radii,
+/// the same unit on both axes) turns as a vector.
+pub fn turn_red_eye(eye: &mut lightcraft_develop::RedEye, turn: Orientation) {
+    if turn == Orientation::Normal {
+        return;
+    }
+    eye.center = turned(turn, eye.center);
+    if turn.swaps_axes() {
+        std::mem::swap(&mut eye.rx, &mut eye.ry);
+    }
+    eye.catchlight = eye.catchlight.map(|c| turned_offset(turn, c));
+}
+
 /// Move every place `m` stores: `fwd` maps an old point to the new frame, `back` a new point to
 /// the old one (for resampling segmentations); radial angles change by `delta` degrees. With
 /// `gradients` false, linear and radial gradients are left to the caller.

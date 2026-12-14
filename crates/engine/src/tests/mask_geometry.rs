@@ -4,7 +4,7 @@
 //! (no lens corrections, Upright, Transform, crop or flips), so changing those leaves the AI
 //! selections as they are.
 
-use lightcraft_develop::{DevelopSettings, Mask, MaskComponent, MaskOp, MaskShape};
+use lightcraft_develop::{DevelopSettings, Mask, MaskComponent, MaskOp, MaskShape, RedEye, Spot};
 use lightcraft_geom::Point;
 use serde_json::json;
 
@@ -50,6 +50,32 @@ fn rotating_the_photo_turns_its_masks_with_it() {
     s.execute("photo.rotateLeft", &json!({})).unwrap();
     let (c, a) = centre(&active_dev(&s));
     assert!((c.x - p.x).abs() < 1e-9 && (c.y - p.y).abs() < 1e-9 && a == 20.0, "{c:?} {a}");
+}
+
+#[test]
+fn rotating_the_photo_turns_its_spots_and_red_eyes_with_it() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let mut d = active_dev(&s);
+    d.spots = vec![Spot { points: vec![Point::new(0.2, 0.3)], source_offset: Some(Point::new(0.1, 0.0)), ..Default::default() }];
+    d.red_eye = vec![RedEye { center: Point::new(0.2, 0.3), rx: 0.03, ry: 0.01, catchlight: Some(Point::new(0.5, 0.0)), ..Default::default() }];
+    s.set_develop(id, d, "Spots").unwrap();
+    let near = |p: Point, x: f64, y: f64| (p.x - x).abs() < 1e-9 && (p.y - y).abs() < 1e-9;
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    let d = active_dev(&s);
+    // a quarter turn clockwise: (x, y) → (1 − y, x); offsets turn as vectors
+    let (spot, eye) = (&d.spots[0], &d.red_eye[0]);
+    assert!(near(spot.points[0], 0.7, 0.2), "{:?}", spot.points);
+    assert!(near(spot.source_offset.unwrap(), 0.0, 0.1), "{:?}", spot.source_offset);
+    assert!(near(eye.center, 0.7, 0.2), "{:?}", eye.center);
+    assert!(eye.rx < eye.ry, "radii swap with the axes: {} {}", eye.rx, eye.ry);
+    assert!(near(eye.catchlight.unwrap(), 0.0, 0.5), "{:?}", eye.catchlight);
+    s.execute("photo.rotateLeft", &json!({})).unwrap();
+    let d = active_dev(&s);
+    let (spot, eye) = (&d.spots[0], &d.red_eye[0]);
+    assert!(near(spot.points[0], 0.2, 0.3) && near(spot.source_offset.unwrap(), 0.1, 0.0));
+    assert!(near(eye.center, 0.2, 0.3) && near(eye.catchlight.unwrap(), 0.5, 0.0));
+    assert!((eye.rx - 0.03).abs() < 1e-9 && (eye.ry - 0.01).abs() < 1e-9);
 }
 
 #[test]

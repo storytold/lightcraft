@@ -1608,7 +1608,8 @@ impl Session {
         // masks this edit kept, under the photo's settings before it (a geometry edit then moves
         // the photo, not them); masks it brought in (paste, sync, a preset, a history step, a
         // sidecar), under the settings they came with, where they render now. Kept masks also
-        // turn with an orientation change the edit makes (a sync or paste of the Crop group).
+        // turn with an orientation change the edit makes (a sync or paste of the Crop group), and
+        // so do kept heal spots and red-eye corrections, which are in the same oriented frame.
         let before = match &self.interaction {
             Some(i) if i.photo == id => Some(i.original.clone()),
             _ => self.develop_of(id),
@@ -1625,6 +1626,14 @@ impl Session {
                 if let (true, Some(t)) = (kept, turn) {
                     lightcraft_pipeline::mask_space::turn(m, t);
                 }
+            }
+        }
+        if let (Some(t), Some(b)) = (turn, before.as_ref()) {
+            for spot in settings.spots.iter_mut().filter(|s| b.spots.contains(s)) {
+                lightcraft_pipeline::mask_space::turn_spot(spot, t);
+            }
+            for eye in settings.red_eye.iter_mut().filter(|e| b.red_eye.contains(e)) {
+                lightcraft_pipeline::mask_space::turn_red_eye(eye, t);
             }
         }
         let settings = Arc::new(settings);
