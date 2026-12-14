@@ -451,67 +451,77 @@ fn a_display_render_bakes_its_table_once() {
     });
 }
 
-/// How long baking a 64-point table that clips to a wider space than the output takes per Amount, SDR and HDR
+/// A bake takes its powers over whole batches of grid points (`color_table::batch`) instead of with the platform's
+/// `powf` one point at a time: its values are those of the per-point bake within an `f32`'s last bit (or `f64` noise
+/// next to 0), for every
+/// table curve, a table that clips or extends, SDR and HDR bakes and Amounts within and past full strength.
+#[test]
+fn a_bake_is_the_per_point_bake() {
+    let curved = |c: [f64; 3]| [c[0].powf(1.4), (0.75 * c[1] + 0.25 * c[2]).sqrt(), c[2] * (0.55 + 0.45 * c[0])];
+    // (primaries, curve, gamut): every curve with Rec. 2020 primaries, ProPhoto with gamma 1.8, an extending table
+    let kinds = [(4, 1, 0), (4, 2, 0), (4, 3, 0), (4, 4, 0), (2, 2, 0), (4, 4, 1)];
+    // (within the last bit, or, next to 0 where the matrix back cancels, within `f64` noise)
+    let near = |a: f32, b: f32| (a.signum() == b.signum() && a.to_bits().abs_diff(b.to_bits()) <= 1) || (a - b).abs() <= 1e-12;
+    for (primaries, transfer, gamut) in kinds {
+        let t = color_table::decode(&table(9, curved, (primaries, transfer, gamut, 0.0, 2.0))).unwrap();
+        for space in [OutputSpace::Srgb, OutputSpace::DisplayP3] {
+            let to_out = space.from_working();
+            for top in [1.0f32, 8.0] {
+                for k in [0.0, 0.45, 1.7] {
+                    let got = t.bake(&to_out, k, top).unwrap();
+                    let want = t.bake_per_point(&to_out, k, top).unwrap();
+                    assert_eq!((got.size, got.domain_max), (want.size, want.domain_max));
+                    for (i, (g, w)) in got.data.iter().zip(&want.data).enumerate() {
+                        assert!(
+                            (0..3).all(|c| near(g[c], w[c])),
+                            "{primaries}/{transfer}/{gamut} {space:?} top {top} Amount {k}, point {i}: {g:?}, per point {w:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// How long baking a table that clips to a wider space than the output takes per Amount, SDR and HDR, for a 32- and
+/// a 64-point table: one Amount change, and a drag of ten Amount steps one after another
 /// (`cargo test -p lightcraft-pipeline --release -- --ignored --nocapture bake_timing`).
 #[test]
 #[ignore]
 fn bake_timing() {
     let curved = |c: [f64; 3]| [c[0].powf(1.3), (0.7 * c[1] + 0.3 * c[2]).sqrt(), c[2] * (0.6 + 0.4 * c[0])];
-    let t = color_table::decode(&table(64, curved, (4, 1, 0, 0.0, 2.0))).unwrap();
     let to_out = OutputSpace::Srgb.from_working();
-    let _ = t.bake(&to_out, 0.999, 1.0);
-    let _ = t.bake(&to_out, 0.999, 8.0);
-    for (label, top) in [("SDR", 1.0f32), ("HDR", 8.0)] {
-        let mut ms: Vec<f64> = (0..15)
-            .map(|i| {
-                let start = std::time::Instant::now();
-                let _ = t.bake(&to_out, 0.3 + f64::from(i) * 0.01 + f64::from(top) * 1e-4, top);
-                start.elapsed().as_secs_f64() * 1e3
-            })
-            .collect();
-        ms.sort_by(f64::total_cmp);
-        println!("{label} re-bake per Amount: median {:.1} ms (min {:.1})", ms[ms.len() / 2], ms[0]);
+    let ms = |s: std::time::Instant| s.elapsed().as_secs_f64() * 1e3;
+    for size in [32, 64] {
+        let t = color_table::decode(&table(size, curved, (4, 1, 0, 0.0, 2.0))).unwrap();
+        for (label, top) in [("SDR", 1.0f32), ("HDR", 8.0)] {
+            // (the Amount-independent part once, as the first render with the table makes it)
+            let _ = t.bake(&to_out, 0.999, top);
+            let mut one: Vec<f64> = (0..15)
+                .map(|i| {
+                    let start = std::time::Instant::now();
+                    let _ = t.bake(&to_out, 0.3 + f64::from(i) * 0.01, top);
+                    ms(start)
+                })
+                .collect();
+            one.sort_by(f64::total_cmp);
+            let mut drags: Vec<f64> = (0..5)
+                .map(|d| {
+                    let start = std::time::Instant::now();
+                    for step in 0..10 {
+                        let _ = t.bake(&to_out, 0.6 + f64::from(d) * 0.1 + f64::from(step) * 0.005, top);
+                    }
+                    ms(start)
+                })
+                .collect();
+            drags.sort_by(f64::total_cmp);
+            println!(
+                "{size}-point {label}: one Amount change median {:.1} ms (min {:.1}); 10-step drag median {:.1} ms ({:.1} ms a step)",
+                one[one.len() / 2],
+                one[0],
+                drags[drags.len() / 2],
+                drags[drags.len() / 2] / 10.0
+            );
+        }
     }
-    // a render into a display (the app's case) at an Amount not baked yet
-    let id = "lut:test-table-timing";
-    let text = table(64, curved, (4, 1, 0, 0.0, 2.0));
-    with_table(id, &text, || {
-        let mut s = DevelopSettings::default();
-        s.profile.id = id.into();
-        let mut req = RenderRequest::fit(16, 8);
-        req.display = crate::DisplaySpace::of(OutputSpace::DisplayP3, 7);
-        let mut ms: Vec<f64> = (0..10)
-            .map(|i| {
-                s.profile.amount = 40.0 + f64::from(i);
-                let start = std::time::Instant::now();
-                let _ = crate::render(&source(), &info(), &s, &req);
-                start.elapsed().as_secs_f64() * 1e3
-            })
-            .collect();
-        ms.sort_by(f64::total_cmp);
-        println!("SDR display render per Amount: median {:.1} ms", ms[ms.len() / 2]);
-        s.hdr.enabled = true;
-        let mut ms: Vec<f64> = (0..10)
-            .map(|i| {
-                s.profile.amount = 70.0 + f64::from(i);
-                let start = std::time::Instant::now();
-                let _ = crate::render(&source(), &info(), &s, &req);
-                start.elapsed().as_secs_f64() * 1e3
-            })
-            .collect();
-        ms.sort_by(f64::total_cmp);
-        println!("HDR display render per Amount: median {:.1} ms", ms[ms.len() / 2]);
-        req.display = None;
-        req.depth = OutputDepth::F32Linear;
-        let mut ms: Vec<f64> = (0..10)
-            .map(|i| {
-                s.profile.amount = 90.0 + f64::from(i);
-                let start = std::time::Instant::now();
-                let _ = crate::render(&source(), &info(), &s, &req);
-                start.elapsed().as_secs_f64() * 1e3
-            })
-            .collect();
-        ms.sort_by(f64::total_cmp);
-        println!("HDR float render per Amount: median {:.1} ms", ms[ms.len() / 2]);
-    });
 }

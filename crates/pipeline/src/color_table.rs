@@ -17,6 +17,7 @@
 //! the table sees the clamped value and the part outside 0–1 is carried over unchanged (added back
 //! to the table's output), so colours the space can't hold aren't flattened.
 
+mod batch;
 pub mod decode;
 
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -321,27 +322,38 @@ impl ColorTable {
         };
         #[cfg(test)]
         computing::now();
-        let (n, back) = (ends.n, ends.back);
-        let gamut = self.gamut;
-        let transfer = self.transfer;
-        let data: Vec<[f32; 3]> = ends
+        let (n, back, clip, transfer) = (ends.n, ends.back, self.gamut == Gamut::Clip, self.transfer);
+        let mut data = vec![[0f32; 3]; ends.pairs.len()];
+        data.par_chunks_mut(batch::BATCH)
+            .zip(ends.pairs.par_chunks(batch::BATCH))
+            .for_each(|(out, pairs)| batch::bake_batch(pairs, out, k, clip, transfer, &back));
+        let lut = Arc::new(Lut3d { size: n, data, domain_min: [0.0; 3], domain_max: dom, title: None });
+        cache_put(key, Cached::Baked(lut.clone()));
+        Some(lut)
+    }
+
+    /// [`Self::bake`]'s values worked out one grid point at a time with the platform's `powf` (as bakes were before
+    /// [`batch`]), not cached: what checks compare the bake with.
+    #[cfg(test)]
+    pub(crate) fn bake_per_point(&self, to_out: &[[f32; 3]; 3], k: f64, top: f32) -> Option<Lut3d> {
+        let dom = self.domain(to_out, top);
+        let ends = self.grid_ends(&*self.lut()?, to_out, dom);
+        let data = ends
             .pairs
-            .par_iter()
+            .iter()
             .map(|(b, t)| {
                 let mut v: [f64; 3] = std::array::from_fn(|i| b[i] + (t[i] - b[i]) * k);
-                if gamut == Gamut::Clip {
+                if self.gamut == Gamut::Clip {
                     v = v.map(|x| x.clamp(0.0, 1.0));
                 }
-                let lin = back.apply(v.map(|x| transfer.decode(x)));
+                let lin = ends.back.apply(v.map(|x| self.transfer.decode(x)));
                 lin.map(|x| {
                     let e = srgb_enc(x) as f32;
                     if e.is_finite() { e } else { 0.0 }
                 })
             })
             .collect();
-        let lut = Arc::new(Lut3d { size: n, data, domain_min: [0.0; 3], domain_max: dom, title: None });
-        cache_put(key, Cached::Baked(lut.clone()));
-        Some(lut)
+        Some(Lut3d { size: ends.n, data, domain_min: [0.0; 3], domain_max: dom, title: None })
     }
 
     /// The encoded output values a bake covers, per channel (from 0): SDR white (1) when `top` is 1
