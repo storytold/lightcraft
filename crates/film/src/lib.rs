@@ -227,10 +227,13 @@ impl Converter {
             let base = if a.base[ch].is_finite() { a.base[ch].max(film::MIN_TRANSMITTANCE) } else { film::MIN_TRANSMITTANCE };
             t_black[ch] = base / libm::powf(black, NEGATIVE_GAMMA);
         }
+        // The neutral pick leaves the exposure gain out: the gains it yields are ratios, and with
+        // the gain in, a spot past white would hit the cap at high Exposure and lose its ratios.
+        let pick_scale = 1.0 / (libm::exp2f(stops) - 1.0);
         let levelled = |neg: [f32; 3]| {
             let mut out = [0.0; 3];
             for ch in 0..3 {
-                out[ch] = levelled_positive(neg[ch], enc, t_black[ch], exponent[ch], scale);
+                out[ch] = levelled_positive(neg[ch], enc, t_black[ch], exponent[ch], pick_scale);
             }
             out
         };
@@ -774,6 +777,26 @@ mod tests {
                 let neg = enc.encode3([v; 3]);
                 let (want, got) = (plain.convert(neg), picked.convert(neg));
                 assert!((0..3).all(|ch| (want[ch] - got[ch]).abs() < 1e-4), "{enc:?} at {v}: {got:?} vs {want:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_neutral_pick_gives_the_same_gains_at_any_exposure() {
+        // A spot past white: at a display range of 3 and a high Exposure, the exposure gain alone
+        // would push these channels over the cap and flatten their ratios.
+        for enc in [Encoding::Linear, Encoding::Srgb] {
+            let a = Analysis::manual(BASE);
+            let pick = enc.encode3([0.15, 0.1, 0.07]);
+            let gains = |exposure: f32| {
+                let p = Params { range: 3.0, exposure, ..Params::default() };
+                Converter::new(&a, &p, enc, Some(pick)).colour.gains
+            };
+            let want = gains(0.0);
+            assert!(want[0] != want[2], "{enc:?}: the pick has a cast to correct: {want:?}");
+            for exposure in [-5.0, 2.0, 5.0, 10.0] {
+                let got = gains(exposure);
+                assert!((0..3).all(|ch| (want[ch] - got[ch]).abs() < 1e-4), "{enc:?} at {exposure}: {got:?} vs {want:?}");
             }
         }
     }
