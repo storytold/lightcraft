@@ -41,16 +41,12 @@ impl WgpuConfiguration {
             return Err(crate::WgpuError::DeviceLost);
         }
         let output = configure();
-        // A destroyed device rejects configure before wgpu drains its queue and delivers
-        // the loss callback. A successful native configure already waited for that queue.
-        // Bound any extra wait by the surface retry interval. wgpu 30 can panic on loss.
+        // Native configure already waits for earlier submissions. Dispatch ready loss
+        // callbacks without waiting for new work on the shared queue. wgpu 30 can panic on loss.
         #[cfg(not(target_arch = "wasm32"))]
         if !lost.is_lost() {
             let poll = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                device.poll(wgpu::PollType::Wait {
-                    submission_index: None,
-                    timeout: Some(hdr::REFRESH_INTERVAL),
-                })
+                device.poll(wgpu::PollType::Poll)
             }));
             match poll {
                 Ok(Ok(_)) => {}
