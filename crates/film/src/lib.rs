@@ -388,8 +388,9 @@ impl Converter {
     /// the same positive to within the tables' interpolation (under a thousandth of the range)
     /// with no transcendental call per sample, which is what counts under an interpreter. The
     /// darkest inputs, where a steep gamma or a dense highlight outruns any table, take the
-    /// exact path: few pixels, so little cost. So does every input of a channel whose measured
-    /// range is so narrow that its rise spans under [`MIN_TRANSITION_ENTRIES`] entries.
+    /// exact path: few pixels, so little cost. So does every input of a channel whose rise spans
+    /// under [`MIN_TRANSITION_ENTRIES`] entries: a narrow measured range, or a high Exposure,
+    /// which reaches the cap sooner. The result is the same, only slower.
     pub fn convert_with(&self, t: &Tables, neg: [f32; 3]) -> [f32; 3] {
         let index = match self.enc {
             Encoding::Srgb => neg,
