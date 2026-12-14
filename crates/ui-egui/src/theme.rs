@@ -1200,6 +1200,21 @@ mod tests {
         url: &'static str,
         bytes: &'static [u8],
         fetched: Arc<std::sync::Mutex<Vec<&'static str>>>,
+        pending: std::sync::Mutex<Vec<(&'static str, craft::ui::fonts::FetchDone)>>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl FakeFetcher {
+        fn flush(&self) {
+            let queued = self.pending.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
+            for (url, done) in queued {
+                if url == self.url {
+                    done(Ok(self.bytes.to_vec()));
+                } else {
+                    done(Err(format!("unexpected font URL: {url}")));
+                }
+            }
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1208,10 +1223,8 @@ mod tests {
             if let Ok(mut list) = self.fetched.lock() {
                 list.push(url);
             }
-            if url == self.url {
-                done(Ok(self.bytes.to_vec()));
-            } else {
-                done(Err(format!("unexpected font URL: {url}")));
+            if let Ok(mut pending) = self.pending.lock() {
+                pending.push((url, done));
             }
         }
         fn now(&self) -> f64 {
@@ -1247,21 +1260,23 @@ mod tests {
             coverage,
         }]));
         let fetched = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let fetcher = Arc::new(FakeFetcher { url, bytes: face.bytes, fetched: Arc::clone(&fetched) });
+        let fetcher = Arc::new(FakeFetcher { url, bytes: face.bytes, fetched: Arc::clone(&fetched), pending: std::sync::Mutex::default() });
         set_language(Locale::En);
         let ctx = egui::Context::default();
-        install_fonts_with_served(&ctx, None, &[], served, Some(fetcher));
+        install_fonts_with_served(&ctx, None, &[], served, Some(Arc::clone(&fetcher) as Arc<dyn craft::ui::fonts::FontFetcher>));
         let text = "नमस्ते दुनिया";
         let families = [FontFamily::Proportional, FontFamily::Name(FONT_SEMIBOLD.into()), FontFamily::Monospace];
         // Before drawing Hindi, the served face has not been fetched yet.
         let mut frame = ctx.run_ui(egui::RawInput::default(), |_| {});
         frame.textures_delta.clear();
         assert!(fetched.lock().map(|f| f.is_empty()).unwrap_or(false), "served face should not be fetched before Hindi is drawn");
-        // Drawing Hindi triggers the on-demand fetch synchronously in FakeFetcher.
+        // Drawing Hindi queues the on-demand fetch; deliver it between frames (as browser async fetch does)
+        // so `Loader::arrived` does not re-enter `egui::Context` while `run_ui` holds its lock.
         let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.label(text);
         });
         frame.textures_delta.clear();
+        fetcher.flush();
         let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.label(text);
         });
