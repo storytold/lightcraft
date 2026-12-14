@@ -21,4 +21,4 @@ egui-wgpu = { workspace = true }
 egui-wgpu = { workspace = true, features = ["wayland-hdr"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-naga = { workspace = true }
+naga = { workspace = true, features = ["glsl-out"] }

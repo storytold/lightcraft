@@ -283,6 +283,21 @@ impl Renderer {
             options.dithering = false;
         }
 
+        if output_color_format.is_srgb() {
+            log::warn!(
+                "Detected a linear (sRGBA aware) framebuffer {output_color_format:?}. egui prefers Rgba8Unorm or Bgra8Unorm"
+            );
+        }
+        let linear = output_color_format.is_srgb()
+            || output_color_format == wgpu::TextureFormat::Rgba16Float;
+        let fragment = if !linear {
+            "fs_main_gamma_framebuffer"
+        } else if device.adapter_info().backend == wgpu::Backend::Gl {
+            "fs_main_linear_framebuffer_gl"
+        } else {
+            "fs_main_linear_framebuffer"
+        };
+
         let shader = wgpu::ShaderModuleDescriptor {
             label: Some("egui"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("egui.wgsl"))),
@@ -429,15 +444,7 @@ impl Renderer {
 
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
-                    // A float target (an scRGB HDR surface, see `WgpuConfiguration::prefer_hdr`) is linear too.
-                    entry_point: Some(if output_color_format == wgpu::TextureFormat::Rgba16Float {
-                        "fs_main_linear_framebuffer"
-                    } else if output_color_format.is_srgb() {
-                        log::warn!("Detected a linear (sRGBA aware) framebuffer {output_color_format:?}. egui prefers Rgba8Unorm or Bgra8Unorm");
-                        "fs_main_linear_framebuffer"
-                    } else {
-                        "fs_main_gamma_framebuffer" // this is what we prefer
-                    }),
+                    entry_point: Some(fragment),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: output_color_format,
                         blend: Some(wgpu::BlendState {
@@ -882,7 +889,7 @@ impl Renderer {
             sampler_descriptor.address_mode_v,
         ]
         .map(address_mode_wrap_flag);
-        let sampling = native_sampling(&sampler_descriptor);
+        let sampling = native_sampling(device, texture, &sampler_descriptor);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             compare: None,
             ..sampler_descriptor
@@ -956,7 +963,7 @@ impl Renderer {
             sampler_descriptor.address_mode_v,
         ]
         .map(address_mode_wrap_flag);
-        let sampling = native_sampling(&sampler_descriptor);
+        let sampling = native_sampling(device, texture, &sampler_descriptor);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             compare: None,
             ..sampler_descriptor
@@ -1191,7 +1198,17 @@ enum Sampling {
     Mixed = 2,
 }
 
-fn native_sampling(sampler: &wgpu::SamplerDescriptor<'_>) -> Sampling {
+fn native_sampling(
+    device: &wgpu::Device,
+    texture: &wgpu::TextureView,
+    sampler: &wgpu::SamplerDescriptor<'_>,
+) -> Sampling {
+    // GLES lacks textureQueryLevels. Let the sampler honor the bound view when
+    // the parent has mipmaps. Other backends can query the exact view in WGSL.
+    if texture.texture().mip_level_count() > 1 && device.adapter_info().backend == wgpu::Backend::Gl
+    {
+        return Sampling::Hardware;
+    }
     let mixed = sampler.min_filter != sampler.mag_filter;
     // A clamped LOD can select a different filter from the footprint alone, even at one mip.
     let clamped_filter = mixed && (sampler.lod_min_clamp > 0.0 || sampler.lod_max_clamp == 0.0);

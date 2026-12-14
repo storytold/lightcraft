@@ -138,9 +138,8 @@ fn sample_texel(coords: vec2i, linear: bool) -> vec4f {
     return texel;
 }
 
-fn sample_texture(in: VertexOutput, linear: bool) -> vec4<f32> {
-    // Only the mip levels in the bound view participate in filtering.
-    let hardware = r_tex_flags.y == 1u || textureNumLevels(r_tex_color) > 1u;
+fn sample_texture(in: VertexOutput, linear: bool, multi_mip: bool) -> vec4<f32> {
+    let hardware = r_tex_flags.y == 1u || multi_mip;
     if r_locals.predictable_texture_filtering == 0 && (!linear || hardware) {
         // Hardware filtering: fast, but varies across GPUs and drivers.
         let texel = textureSample(r_tex_color, r_tex_sampler, in.tex_coord);
@@ -187,9 +186,8 @@ fn sample_texture(in: VertexOutput, linear: bool) -> vec4<f32> {
     }
 }
 
-@fragment
-fn fs_main_linear_framebuffer(in: VertexOutput) -> @location(0) vec4<f32> {
-    let c = in.color * sample_texture(in, true);
+fn linear_color(in: VertexOutput, multi_mip: bool) -> vec4f {
+    let c = in.color * sample_texture(in, true, multi_mip);
     if r_locals.dithering == 0 || c.a == 0.0 {
         return c;
     }
@@ -200,10 +198,22 @@ fn fs_main_linear_framebuffer(in: VertexOutput) -> @location(0) vec4<f32> {
     return vec4f(linear_from_gamma_rgb(dithered) * c.a + (c.rgb - covered), c.a);
 }
 
+// Keep the view query in this entry point. Naga checks shared functions even
+// when it translates a different entry point for OpenGL ES.
+@fragment
+fn fs_main_linear_framebuffer(in: VertexOutput) -> @location(0) vec4f {
+    return linear_color(in, textureNumLevels(r_tex_color) > 1u);
+}
+
+@fragment
+fn fs_main_linear_framebuffer_gl(in: VertexOutput) -> @location(0) vec4f {
+    return linear_color(in, false);
+}
+
 @fragment
 fn fs_main_gamma_framebuffer(in: VertexOutput) -> @location(0) vec4<f32> {
     // We expect "normal" textures that are NOT sRGB-aware.
-    let tex_gamma = sample_texture(in, false);
+    let tex_gamma = sample_texture(in, false, false);
     var out_color_gamma = in.color * tex_gamma;
     // Dither the float color down to eight bits to reduce banding.
     // This step is optional for egui backends.

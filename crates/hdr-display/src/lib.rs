@@ -300,6 +300,23 @@ mod tests {
     }
 
     #[test]
+    fn the_egui_shaders_translate_to_gles() {
+        use naga::{ShaderStage, back::glsl};
+        let module = naga::front::wgsl::parse_str(include_str!("../../../vendor/egui-wgpu/src/egui.wgsl")).unwrap();
+        let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module).unwrap();
+        let options = glsl::Options { version: glsl::Version::new_gles(300), ..Default::default() };
+        for (shader_stage, name) in [
+            (ShaderStage::Vertex, "vs_main"),
+            (ShaderStage::Vertex, "vs_linear"),
+            (ShaderStage::Fragment, "fs_main_gamma_framebuffer"),
+            (ShaderStage::Fragment, "fs_main_linear_framebuffer_gl"),
+        ] {
+            let pipeline = glsl::PipelineOptions { shader_stage, entry_point: name.into(), multiview: None };
+            glsl::Writer::new(&mut String::new(), &module, &info, &options, &pipeline, Default::default()).unwrap().write().unwrap();
+        }
+    }
+
+    #[test]
     fn roll_off_eases_highlights_into_the_headroom_and_keeps_hue() {
         // unknown headroom: as they are
         assert_eq!(roll_off([3.0, 1.5, 0.5], 0.0), [3.0, 1.5, 0.5]);
