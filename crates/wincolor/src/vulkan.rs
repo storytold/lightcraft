@@ -32,9 +32,13 @@ pub fn open_device(adapter: &wgpu::Adapter, desc: &wgpu::DeviceDescriptor<'_>) -
                     }
                 })),
             )
+            .inspect_err(|err| log::warn!("Cannot open Vulkan device with VK_EXT_hdr_metadata ({err}). Retrying without HDR peak metadata."))
             .ok()?;
         drop(hal);
-        adapter.create_device_from_hal(open, desc).ok()
+        adapter
+            .create_device_from_hal(open, desc)
+            .inspect_err(|err| log::warn!("Cannot import Vulkan device with VK_EXT_hdr_metadata ({err}). Retrying without HDR peak metadata."))
+            .ok()
     }
 }
 

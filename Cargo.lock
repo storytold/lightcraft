@@ -6235,6 +6235,7 @@ version = "0.22.0"
 dependencies = [
  "ash",
  "lightcraft-testkit",
+ "log",
  "raw-window-handle",
  "wayland-client",
  "wayland-protocols",
