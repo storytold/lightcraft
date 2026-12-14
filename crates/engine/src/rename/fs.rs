@@ -491,16 +491,23 @@ mod open_regular_tests {
     #[test]
     fn a_copy_keeps_the_original_s_permissions() -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
+        /// The scratch folder goes away with the test, also when it fails.
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let dir = std::env::temp_dir().join(format!("lc-copy-mode-{}", std::process::id()));
         std::fs::create_dir(&dir)?;
-        let (a, b) = (dir.join("a.raw"), dir.join("b.raw"));
+        let guard = Scratch(dir);
+        let (a, b) = (guard.0.join("a.raw"), guard.0.join("b.raw"));
         std::fs::write(&a, b"photo")?;
         // (a mode no usual umask gives a new file)
         std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o604))?;
         RealFs.copy_no_replace(&a, &b)?;
         let mode = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.permissions().mode() & 0o777);
         let (from, to) = (mode(&a)?, mode(&b)?);
-        std::fs::remove_dir_all(dir)?;
         assert_eq!(to, from, "the copy is no more open than the original");
         Ok(())
     }

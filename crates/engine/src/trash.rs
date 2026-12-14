@@ -54,7 +54,9 @@ pub trait Bin: Send + Sync {
     /// tells (then [`Bin::put_back`] can undo it); `Ok(None)`: in the Trash, somewhere.
     fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError>;
 
-    /// Move a trashed file from `at` back to `to`, never replacing what is at `to` now.
+    /// Move a trashed file from `at` back to `to`, never replacing what is at `to` now. (Where
+    /// neither the kernel's no-replace rename nor a hard link works, a plain rename after a check
+    /// is used, and a file that appears at `to` in between can be replaced.)
     fn put_back(&self, at: &Path, to: &Path) -> std::io::Result<()> {
         move_back(at, to)
     }
@@ -273,6 +275,8 @@ fn system_trash(_path: &Path) -> Result<Option<PathBuf>, BinError> {
 /// LightCraft does (it puts back only what it trashed), and there is one fewer shared folder to trust.
 #[cfg(unix)]
 pub mod xdg {
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
 
@@ -611,7 +615,7 @@ pub mod xdg {
         // in a disk's own Trash the path is written from the disk's top
         let original = relative_to.as_deref().and_then(|top| path.strip_prefix(top).ok()).unwrap_or(&path);
         let record = format!("[Trash Info]\nPath={}\nDeletionDate={}\n", encoded(original), places.now);
-        move_in(&path, &name.to_string_lossy(), &files, &info, &record)
+        move_in(&path, name, &files, &info, &record)
     }
 
     /// The longest name a file may have on the usual file systems, in bytes.
@@ -627,29 +631,44 @@ pub mod xdg {
     /// extension (`photo.1.jpg`), as GLib's file managers name them, so the copy keeps its type; a
     /// name without an extension (no dot, or one only at its start or end) takes it at the end. A
     /// name too long to have a note beside it is cut short (`Path=` in the note keeps it whole).
-    fn candidate(base: &str, n: u64) -> String {
-        let (stem, ext) = match base.rsplit_once('.') {
-            Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => (stem, Some(ext)),
+    fn candidate(base: &OsStr, n: u64) -> OsString {
+        // (the name's own bytes: a name that is not UTF-8 keeps them in the Trash)
+        let base = base.as_bytes();
+        let (stem, ext) = match base.iter().rposition(|&b| b == b'.') {
+            Some(dot) if dot > 0 && dot + 1 < base.len() => (&base[..dot], Some(&base[dot + 1..])),
             _ => (base, None),
         };
-        let number = if n == 0 { String::new() } else { format!(".{n}") };
+        let number = if n == 0 { Vec::new() } else { format!(".{n}").into_bytes() };
         let room = NAME_MAX - NOTE.len();
-        let tail = ext.map_or_else(|| number.clone(), |ext| format!("{number}.{ext}"));
+        let tail = ext.map_or_else(
+            || number.clone(),
+            |ext| {
+                let mut tail = number.clone();
+                tail.push(b'.');
+                tail.extend_from_slice(ext);
+                tail
+            },
+        );
         if stem.len() + tail.len() <= room {
-            return format!("{stem}{tail}");
+            let mut name = stem.to_vec();
+            name.extend_from_slice(&tail);
+            return OsString::from_vec(name);
         }
         // (an "extension" that long is no type to keep)
         let (stem, tail) = if ext.is_some_and(|ext| ext.len() > 32) { (base, number) } else { (stem, tail) };
         let mut end = stem.len().min(room.saturating_sub(tail.len()));
-        while !stem.is_char_boundary(end) {
+        // (not in the middle of a UTF-8 character)
+        while end > 0 && stem.get(end).is_some_and(|&b| b & 0xC0 == 0x80) {
             end -= 1;
         }
-        format!("{}{tail}", stem.get(..end).unwrap_or_default())
+        let mut name = stem.get(..end).unwrap_or_default().to_vec();
+        name.extend_from_slice(&tail);
+        OsString::from_vec(name)
     }
 
     /// Moves `path` into `files` under a name of its own, its note `record` in `info`. The info
     /// file is made first and never replaces one (the specification's way of reserving the name).
-    fn move_in(path: &Path, base: &str, files: &Path, info: &Path, record: &str) -> Result<PathBuf, BinError> {
+    fn move_in(path: &Path, base: &OsStr, files: &Path, info: &Path, record: &str) -> Result<PathBuf, BinError> {
         use std::hash::BuildHasher;
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
@@ -659,7 +678,9 @@ pub mod xdg {
         let drawn = (0..DRAWN).map(|k| std::collections::hash_map::RandomState::new().hash_one(k) % 1_000_000_000);
         for n in (0..IN_ORDER).chain(drawn) {
             let unique = candidate(base, n);
-            let (info_file, to) = (info.join(format!("{unique}{NOTE}")), files.join(&unique));
+            let mut note = unique.clone();
+            note.push(NOTE);
+            let (info_file, to) = (info.join(note), files.join(&unique));
             // (mode 600: the note holds an original path)
             match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&info_file) {
                 Ok(mut f) => {
@@ -671,7 +692,9 @@ pub mod xdg {
                         Err(e) => {
                             // nothing went: the reservation goes too
                             drop(f);
-                            let _ = std::fs::remove_file(&info_file);
+                            if let Err(removed) = std::fs::remove_file(&info_file) {
+                                log::warn!("{}: the note that reserved a name in the Trash can't be removed: {removed}", info_file.display());
+                            }
                             // (a file of that name left in the Trash without its note: the next name)
                             if e.kind() == std::io::ErrorKind::AlreadyExists {
                                 continue;
@@ -710,7 +733,7 @@ pub mod xdg {
             return TrashHere::Yes;
         }
         match top.map(Path::to_path_buf).or_else(|| top_of_disk(dir)) {
-            // (a link or a folder that isn't ours and private is no Trash: `trash` reports why)
+            // (a link or a folder that isn't ours and private is not known to be a Trash: `trash` reports why)
             Some(top)
                 if !top_allows_replacement(&top, places.uid).unwrap_or(true)
                     && check(&top.join(format!(".Trash-{}", places.uid)), places.uid, Need::Private).is_ok() =>
@@ -730,7 +753,13 @@ pub mod xdg {
     /// was put back.
     pub fn info_of(at: &Path) -> Option<PathBuf> {
         let (files, name) = (at.parent()?, at.file_name()?);
-        (files.file_name()? == "files").then(|| files.parent().map(|bin| bin.join("info").join(format!("{}.trashinfo", name.to_string_lossy()))))?
+        (files.file_name()? == "files").then(|| {
+            files.parent().map(|bin| {
+                let mut note = name.to_os_string();
+                note.push(NOTE);
+                bin.join("info").join(note)
+            })
+        })?
     }
 }
 
@@ -1107,7 +1136,7 @@ mod tests {
     }
 
     /// A symlink, a plain file, a folder others can enter and a folder of someone else are all
-    /// refused, and `trash_here` does not call them a Trash.
+    /// refused.
     #[test]
     fn an_unsafe_disk_trash_is_refused() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
