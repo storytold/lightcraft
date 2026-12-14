@@ -9,7 +9,7 @@
 //! stand-in takes it when its tool opens; the user Tabs to the cursor. Once the picker ends, by a
 //! pick or by Escape, focus goes back to the button that armed it ([`restore_focus`]).
 
-use super::{CanvasMap, LightcraftApp, Point, Pos2, json, pos2, vec2};
+use super::{CanvasMap, LightcraftApp, Point, Pos2, Rect, json, pos2, vec2};
 
 /// A point picker: the tool's name (`LightcraftApp::ui.tool`), the automation name of the button
 /// that arms it (`icon:<button>`), and what a screen reader calls its cursor (English key).
@@ -50,22 +50,34 @@ fn focused_key() -> egui::Id {
 }
 
 /// The keyboard cursor of the armed picker: one stand-in on the photo, announced as the picker's
-/// "... point" with its position. Return picks at it through [`pick_at`].
-pub(super) fn cursor(app: &mut LightcraftApp, ui: &mut egui::Ui, map: &CanvasMap) {
+/// "... point" with its position. Return picks at it through [`pick_at`]. `visible` is the part
+/// of the displayed photo that shows on the canvas: the cursor stays inside it.
+pub(super) fn cursor(app: &mut LightcraftApp, ui: &mut egui::Ui, map: &CanvasMap, visible: Rect) {
     let Some(p) = picker(&app.ui.tool) else { return };
     let (tool, key) = (p.tool, place_key());
     // the displayed photo's rectangle; the place is a fraction of it, so crop and flips are
     // already in it and `pick_at` maps the screen point back through them
     let shown = map.rect;
+    if !(shown.is_positive() && visible.is_positive()) {
+        return;
+    }
+    let frac = |q: Pos2| ((q.x - shown.left()) / shown.width(), (q.y - shown.top()) / shown.height());
+    let (lo, hi) = (frac(visible.min), frac(visible.max));
+    let (lo, hi) = ((lo.0 as f64, lo.1 as f64), (hi.0 as f64, hi.1 as f64));
     let (x, y) = match ui.data(|d| d.get_temp::<(String, f64, f64)>(key)) {
         Some((t, x, y)) if t == tool => (x, y),
-        _ => (0.5, 0.5),
+        // the photo's center, or the visible part's when the zoom has moved the center out of view
+        _ => {
+            let c = frac(visible.center());
+            if visible.contains(shown.center()) { (0.5, 0.5) } else { (c.0 as f64, c.1 as f64) }
+        }
     };
+    let (x, y) = (x.clamp(lo.0, hi.0), y.clamp(lo.1, hi.1));
     let screen = |x: f64, y: f64| pos2(shown.left() + x as f32 * shown.width(), shown.top() + y as f32 * shown.height());
     let at = screen(x, y);
     let keys = crate::canvas_keys::handle(ui, CURSOR_KEY, crate::i18n::tr(p.cursor), crate::canvas_keys::position_text(x, y), screen(x, y));
     let (x, y) = match keys.delta {
-        Some((dx, dy)) => ((x + dx).clamp(0.0, 1.0), (y + dy).clamp(0.0, 1.0)),
+        Some((dx, dy)) => ((x + dx).clamp(lo.0, hi.0), (y + dy).clamp(lo.1, hi.1)),
         None => (x, y),
     };
     ui.data_mut(|d| d.insert_temp(key, (tool.to_string(), x, y)));

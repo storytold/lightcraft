@@ -248,3 +248,26 @@ fn on_a_flipped_photo_right_moves_the_cursor_right_on_screen() {
     key(&mut h, "right", true);
     assert!(cursor_at(&h).x > before.x + 1.0, "Right moved the cursor from {before:?} to {:?}", cursor_at(&h));
 }
+
+/// Zoomed in with the photo's center out of view, the cursor starts and stays on the visible
+/// canvas.
+#[test]
+fn a_zoomed_photo_keeps_the_cursor_on_the_visible_canvas() {
+    let mut h = edit();
+    h.app.ui.zoom = crate::state::Zoom::Percent(400.0);
+    h.app.ui.pan = (0.0, 0.0);
+    h.step();
+    h.step();
+    let (img, canvas) = (h.app.image_rect.expect("photo"), h.app.canvas_rect.expect("canvas"));
+    assert!(!canvas.contains(img.center()), "the photo's center is out of view");
+    arm(&mut h, "wbPicker");
+    tab_to_cursor(&mut h);
+    let inside = |h: &Headless| canvas.expand(1.0).contains(cursor_at(h));
+    assert!(inside(&h), "the cursor starts on the canvas, at {:?} of {canvas:?}", cursor_at(&h));
+    for k in ["right", "down", "left", "up", "left", "up"] {
+        for _ in 0..30 {
+            key(&mut h, k, true);
+        }
+        assert!(inside(&h), "after {k} the cursor is on the canvas, at {:?} of {canvas:?}", cursor_at(&h));
+    }
+}

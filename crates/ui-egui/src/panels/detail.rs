@@ -1574,7 +1574,7 @@ fn general_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::
         point_pick::restore_focus(app, ui);
     }
     if point_pick::is_picker(&app.ui.tool) {
-        point_pick::cursor(app, ui, map);
+        point_pick::cursor(app, ui, map, img.intersect(canvas));
         if resp.clicked()
             && let Some(q) = resp.interact_pointer_pos()
         {
