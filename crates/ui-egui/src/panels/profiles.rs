@@ -128,7 +128,7 @@ fn show_with_thumbnail(
         let list: Vec<(String, String, String)> = PROFILES
             .iter()
             .filter(|p| p.group == g)
-            .filter(|p| matches(p.id.as_str(), p.name, p.group))
+            .filter(|p| matches(p.id, p.name, p.group))
             .map(|p| (p.id.to_string(), p.name.to_string(), p.group.to_string()))
             .collect();
         if !list.is_empty() {
