@@ -188,3 +188,17 @@ fn a_preset_with_its_own_tint_on_a_jpeg_carries_that_tint() {
     s.execute("develop.wb", &json!({"mode": "shade"})).unwrap();
     assert!(close(wb(&s, b), (6500.0 * 7500.0 / 5500.0, 10.0)), "b: {:?}", wb(&s, b));
 }
+
+/// Auto Sync to Auto names a selected photo whose pixels don't load (it keeps its white balance mode).
+#[test]
+fn auto_sync_to_auto_names_the_photos_it_could_not_read() {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let (mut s, [a, b, _]) = three_raws();
+    let gone = PhotoId(9999);
+    let p = Photo::new(gone, Source::File { path: "/lightcraft-no-such-dir/IMG_9.jpg".into() }, "IMG_9.jpg", "JPEG", 600, 400, "2026-01-01T00:00:00");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    s.execute("library.select", &json!({"ids": [a.0, b.0, gone.0], "active": a.0})).unwrap();
+    let r = s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    assert_eq!(r["autoWbKept"], json!([gone.0]), "{r}");
+    assert_eq!(s.develop_of(b).unwrap().wb.mode, WbMode::Auto, "the readable photo follows");
+}

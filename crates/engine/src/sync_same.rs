@@ -107,7 +107,7 @@ pub(crate) fn synced_wb(
 impl Session {
     /// Each other selected photo's own Auto white balance, worked out on its own pixels, when
     /// Auto Sync is about to carry the active photo's (`id`) switch to Auto (`new`) over. Empty
-    /// otherwise. A photo whose pixels don't load is left out (it keeps its white balance). (A photo
+    /// otherwise. A photo whose pixels don't load is left out (it keeps its white balance) and noted in [`Session::auto_wb_kept`]. (A photo
     /// the sync converts differently has its Auto worked out again when the sync is committed:
     /// [`Session::refresh_auto_wb`].)
     pub(crate) fn own_auto_wb(&mut self, id: PhotoId, new: &DevelopSettings, label: &str) -> HashMap<PhotoId, (f64, f64)> {
@@ -140,7 +140,10 @@ impl Session {
                     Ok((src, info)) => {
                         own.insert(*x, lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src, d), &info));
                     }
-                    Err(e) => log::warn!("Auto Sync: Auto white balance on photo {}: {e}", x.0),
+                    Err(e) => {
+                        log::warn!("Auto Sync: Auto white balance on photo {}: {e}", x.0);
+                        self.auto_wb_kept.push(*x);
+                    }
                 }
             }
         }
