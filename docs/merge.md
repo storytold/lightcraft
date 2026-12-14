@@ -163,8 +163,9 @@ RGB space.
   looks changed since import, so its folder needs synchronizing).
 - A preview's photos are planned at full size too (a JPEG other than a lossless one may decode at a smaller DCT scale;
   the plan keeps the full size as a margin), and decoded several at once: one at a time when several don't fit, and the
-  preview is refused when not even that, or the merge or stitch of its small frames after it, fits. A preview's
-  panorama is made down to 1 MP (or its frames' size, when less), not to the floor of the panorama it previews.
+  preview is refused when not even that, or the merge of its small frames after it, fits. A preview's panorama is
+  made down to 1 MP (or its frames' size, when less), not to the floor of the panorama it previews; its stitch checks
+  that floor.
 - HDR memory: every frame is held as 32-bit float RGB (~0.86 GB per 67 MP frame at the peak, plus ~1.2 GB); full-size
   photos are decoded one at a time. Measured on 67 MP raws: 3 frames 3.8 GB, 4 frames 4.7 GB, 5 frames 5.5 GB (was
   4.8 / 6.3 GB for 3 / 4). Planned as 17 bytes a pixel of every frame and 12 of the largest, plus deghosting's 2048 px
@@ -185,17 +186,24 @@ RGB space.
   merge whose memory can't hold the floor is refused with the memory it needs and the merge's budget (that share of the
   RAM: closing other apps doesn't raise it), and, when a smaller `maxMegapixels` would fit, the largest that does
   (issue #3708; until then the 40 MP floor was kept whatever the memory, and could run out of it).
-- Photos for a panorama that don't fit at full size are decoded smaller, but only while the stitch still reaches
-  its floor (which follows the photos' own size, not the smaller frames'); a merge that would have to go below it is
-  refused before any photo is decoded (only the header of a photo the catalog has no size for is read first). They keep at least twice the floor's pixels (a panorama is taken to keep half
-  its frames' pixels, their overlap aside; for an HDR panorama, in whichever bracket makes the fewest), and a
-  panorama of smaller frames that still comes out under its floor (the overlap is known only after the stitch) is
-  refused then, when the memory is known; on a guessed memory it is kept, below its floor. They are decoded as large as fits and still leaves the panorama as large as
-  memory allows (frames above about 1/25 of the memory in pixels leave less room for projecting it), and never under
-  1024 px on the long side (the preview's frames): the result says `limit: "memory"` (or `"asked"`, when a
-  smaller `maxMegapixels` holds it below what memory allows), and `nativeMegapixels` is still the photos' own
-  resolution. On a guessed memory a panorama the stitch would refuse is made at its floor, as
-  before merges were planned. An HDR panorama holds all its brackets' photos and aligns every bracket before it
+- Before any photo is decoded (only the header of a photo the catalog has no size for is read first) a merge is
+  refused only when its decode and merges don't fit; the stitch, which knows the canvas, checks the panorama's floor.
+  A panorama whose photos' decode and merges fit at full size is decoded at full size, whatever its floor: smaller
+  frames make a smaller canvas, and when overlap puts the canvas under 40 MP its floor is the canvas's own size, which
+  any smaller frames fall under, so at full size the stitch decides as it did before merges were planned. (Such a
+  panorama isn't made from smaller frames to leave room for a larger one.) Photos whose decode and merges don't fit
+  at full size are decoded smaller, never under 1024 px on the long side (the preview's frames), and while the stitch
+  still reaches its floor as the plan estimates it, from the sum of the photos' own pixels (not the smaller frames'),
+  which overlap makes larger than the panorama's own size; when that estimate fits at no size, as large as their
+  decode and merges fit. The estimate decides how small the frames are made, never a refusal. Frames made smaller for
+  it keep at least twice the floor's pixels (a panorama is taken to keep half its frames' pixels, their overlap aside;
+  for an HDR panorama, in whichever bracket makes the fewest), and a panorama of smaller frames that still comes out
+  under its floor (the overlap is known only after the stitch) is refused then, when the memory is known; on a
+  guessed memory it is kept, below its floor. They are decoded as large as fits and still leaves the panorama as large
+  as memory allows (frames above about 1/25 of the memory in pixels leave less room for projecting it): the result
+  says `limit: "memory"` (or `"asked"`, when a smaller `maxMegapixels` holds it below what memory allows), and
+  `nativeMegapixels` is still the photos' own resolution. On a guessed memory a panorama the stitch would refuse is
+  made at its floor, as before merges were planned. An HDR panorama holds all its brackets' photos and aligns every bracket before it
   merges any (each aligned frame keeps which of its pixels are valid until its bracket is merged); it then merges
   them one bracket at a time, each beside the photos not merged yet and the brackets merged before it (with
   deghosting, each keeps its full-size overlay until the last is merged). With the bracket left to EXIF, every size

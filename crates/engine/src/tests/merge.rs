@@ -498,71 +498,134 @@ fn hdr_panorama(bracket: usize) -> crate::merge::MergeKind {
 
 /// Issue #3708: a panorama is planned before its photos are decoded. Five 24 MP photos decoded one
 /// at a time peak at ~2.05 GB (four frames held, 12 bytes a pixel, beside the fifth decoding: 36
-/// bytes a pixel and its file), and their stitch at its 40 MP floor needs 2.72 GB (68 bytes a
-/// pixel), or their 120 MP of frames and 36 bytes a pixel of it (2.88 GB): with 2.9 GB they run at
-/// full size; with 2.8 GB they are decoded a little smaller, so the stitch still reaches its floor;
-/// with 2.0 GB or 400 MB not even the floor fits, and the merge is refused with the memory it needs
-/// and has, rather than made smaller than its floor.
+/// bytes a pixel and its file): with that much they are decoded at full size, as before, whatever
+/// their floor (the stitch checks it). With 2.0 GB they are decoded smaller, as large as their
+/// decode fits: the 40 MP floor of their summed pixels, the plan's estimate, fits at no size (its
+/// stitch needs 2.72 GB), and the stitch decides (here it refuses them, whether or not they
+/// overlap). With 400 MB not even one photo decodes: refused with the memory it needs and has.
 #[test]
 fn a_panorama_is_planned_before_its_photos_are_decoded() {
-    use crate::merge::plan_memory;
+    use crate::merge::{MIN_PLANNED_EDGE, below_floor, check_decoded, holds, plan_memory};
     let photos = photos_24mp(5);
-    assert_eq!(plan_memory(&panorama(), &photos, 2.9e9), Ok(None), "fits: full size, as before");
-    assert_eq!(plan_memory(&panorama(), &photos, 1e12), Ok(None));
-    let edge = plan_memory(&panorama(), &photos, 2.8e9).unwrap().expect("made smaller");
-    // ~110 MP of frames leave room for the stitch as large as memory allows (41 MP): 6000 × √(110 / 120)
-    assert!((5600..6000).contains(&edge), "{edge}");
-    for room in [2.0e9, 0.4e9] {
-        let e = plan_memory(&panorama(), &photos, room).unwrap_err();
-        assert!(e.starts_with("not enough memory for this panorama"), "{e}");
-        // made no smaller than keeps 80 MP of frames for a 40 MP panorama: 6000 × √(80 / 120)
-        assert!(e.contains("made 4899 px on the long side and the panorama 40 MP, the smallest it is made,"), "{e}");
-        assert!(e.contains("needs about 2594 MB"), "{e}");
+    for room in [1e12, 2.9e9, 2.4e9, 2.1e9] {
+        assert_eq!(plan_memory(&panorama(), &photos, room), Ok(None), "{room}: full size, as before");
     }
-    // photos no larger than the smallest frames can't be made smaller: refused at the stitch's
-    // floor, their own 2.4 MP
+    let large = plan_memory(&panorama(), &photos, 2.0e9).unwrap().expect("made smaller, not refused");
+    assert_eq!(holds(&panorama(), &photos, 2.0e9, Some(large), None), Ok(()));
+    assert!(holds(&panorama(), &photos, 2.0e9, Some(large + 1), None).is_err(), "as large as the decode fits");
+    // the stitch: their own size as the canvas (no overlap) doesn't fit its 40 MP floor, and a
+    // smaller canvas (overlap) is its own floor, which the smaller frames fall under
+    let frame = photos[0].decoded(Some(large));
+    let areas = vec![(24e6, frame); 5];
+    let pano = lightcraft_merge::PanoOptions::default();
+    assert!(check_decoded(&pano, 5.0 * frame, 5.0 * frame / 1e6, &areas, known(2.0e9), false).is_err());
+    let shrink = 24e6 / frame;
+    assert!(below_floor(25.0 / shrink, shrink, 25.0));
+    let e = plan_memory(&panorama(), &photos, 0.4e9).unwrap_err();
+    assert!(e.starts_with(&format!("not enough memory for this panorama: even with its photos made {MIN_PLANNED_EDGE} px on the long side,")), "{e}");
+    // the last decode (6000 × 4000 × 48 bytes and its file) beside four 1024 × 683 frames
+    assert!(e.contains("needs about 1160 MB") && e.contains("budget is 381 MB"), "{e}");
+    // photos no larger than the smallest frames can't be made smaller: refused when their decode
+    // doesn't fit
     let small = vec![crate::merge::PhotoSize::new(1000, 800, 1_000_000).unwrap(); 3];
     assert_eq!(plan_memory(&panorama(), &small, 1e9), Ok(None));
     let e = plan_memory(&panorama(), &small, 20e6).unwrap_err();
-    assert!(
-        e.contains("even with the panorama 2.4 MP, the smallest it is made,")
-            && e.contains("needs about 156 MB")
-            && e.contains("the merge's budget is 19 MB"),
-        "{e}"
-    );
+    assert!(e.contains("with its 3 photos at full size, it needs about 47 MB") && e.contains("the merge's budget is 19 MB"), "{e}");
     for room in [0.0, -1.0, f64::NAN] {
         assert!(plan_memory(&panorama(), &photos, room).unwrap_err().contains("budget is 0 MB"), "{room}");
     }
 }
 
-/// Photos under the stitch's least cap (two of 250 × 100 px, 0.05 MP) are planned against their own
-/// size as the floor, which they can make, not 0.1 MP, which they can't: 5 MB holds their stitch
-/// (68 bytes a pixel, 3.4 MB) but not a 0.1 MP one (6.8 MB), and 3 MB is refused naming 0.05 MP.
+/// Photos that overlap may make a panorama far smaller than the sum of their pixels: five 24 MP
+/// photos whose canvas is 25 MP have that as their floor, which 2.4 or 2.6 GB holds beside them at
+/// full size (26.7 or 32 MP of tiles beside their 120 MP), though not the 40 MP floor of their sum.
+/// Their decode fits at full size, so they are decoded at it, and the stitch decides as it did
+/// before merges were planned: frames made smaller, as frames that kept the sum's floor would be
+/// (with 2.6 GB that floor would fit beside smaller frames), would make a canvas under its own size.
 #[test]
-fn photos_under_the_least_cap_are_planned_at_their_own_size() {
-    use crate::merge::plan_memory;
-    let tiny = vec![crate::merge::PhotoSize::new(250, 100, 20_000).unwrap(); 2];
-    assert_eq!(plan_memory(&panorama(), &tiny, 5e6), Ok(None));
-    let e = plan_memory(&panorama(), &tiny, 3e6).unwrap_err();
-    assert!(e.contains("the panorama 0.05 MP, the smallest it is made,") && e.contains("needs about 4 MB"), "{e}");
-}
-
-/// A panorama's photos are decoded smaller only while its stitch still reaches its floor, which
-/// follows the photos' own size (smaller frames don't lower it); one that would have to go below it
-/// is refused before any photo is read.
-#[test]
-fn a_panorama_is_decoded_smaller_only_while_it_reaches_its_floor() {
-    use crate::merge::{fit_with_floor, plan_memory};
-    use std::sync::atomic::Ordering;
+fn photos_that_decode_at_full_size_are_not_made_smaller_for_their_estimated_floor() {
+    use crate::merge::{below_floor, check_decoded, plan_memory};
     let photos = photos_24mp(5);
     let pano = lightcraft_merge::PanoOptions::default();
-    let edge = plan_memory(&panorama(), &photos, 2.8e9).unwrap().expect("made smaller");
-    let frames = 5.0 * photos[0].decoded(Some(edge));
-    assert!(fit_with_floor(&pano, frames, 40.0, 2.8e9).unwrap().max_megapixels >= 40.0, "the stitch reaches its floor");
-    // smaller frames could hold a smaller stitch, but not one of 40 MP: refused, nothing read
-    let (job, reads) = counted_job(panorama(), photos.into_iter().map(Some).collect(), None, 2.0e9);
+    for room in [2.4e9, 2.6e9] {
+        assert_eq!(plan_memory(&panorama(), &photos, room), Ok(None), "{room}");
+        assert!(check_decoded(&pano, 120e6, 120.0, &[], known(room), false).is_err(), "{room}: the floor of their sum doesn't fit");
+        assert_eq!(check_decoded(&pano, 120e6, 25.0, &[], known(room), false), Ok(()), "{room}: their canvas's does");
+    }
+    assert!(!below_floor(25.0, 1.0, 25.0), "at full size the canvas is its own floor");
+    // frames keeping 80 MP for the sum's 40 MP floor: the canvas falls under its own size
+    assert!(below_floor(25.0 * 80.0 / 120.0, 1.5, 25.0));
+}
+
+/// A panorama whose estimated floor fits at no edge and whose decode doesn't fit at full size is
+/// decoded as large as its decode and merges fit, not at the smallest frames the plan makes: an HDR
+/// panorama of twelve 24 MP photos with the bracket left to EXIF (brackets of six make two frames
+/// that can't keep the floor's pixels) with 4.0 GB, and five 24 MP photos with 2.0 GB.
+#[test]
+fn photos_whose_summed_floor_fits_nowhere_are_decoded_as_large_as_their_decode_fits() {
+    use crate::merge::{MIN_PLANNED_EDGE, holds, plan_memory};
+    for (kind, photos, room) in [(hdr_panorama(0), photos_24mp(12), 4.0e9), (panorama(), photos_24mp(5), 2.0e9)] {
+        let edge = plan_memory(&kind, &photos, room).unwrap().expect("made smaller");
+        assert!(edge > MIN_PLANNED_EDGE, "{kind:?}: {edge}");
+        assert_eq!(holds(&kind, &photos, room, Some(edge), None), Ok(()), "{kind:?}");
+        assert!(holds(&kind, &photos, room, Some(edge + 1), None).is_err(), "{kind:?}: the largest that fits");
+    }
+}
+
+/// Photos under the stitch's least cap (two of 250 × 100 px, 0.05 MP) are held to their own size as
+/// the floor once decoded, which they can make, not 0.1 MP, which they can't: 5 MB holds their
+/// stitch (68 bytes a pixel, 3.4 MB) but not a 0.1 MP one (6.8 MB), and 3 MB is refused naming
+/// 0.05 MP. (Before decoding the plan refuses no panorama for its floor.)
+#[test]
+fn decoded_photos_under_the_least_cap_are_floored_at_their_own_size() {
+    use crate::merge::check_decoded;
+    let (pano, px) = (lightcraft_merge::PanoOptions::default(), 2.0 * 250.0 * 100.0);
+    assert_eq!(check_decoded(&pano, px, px / 1e6, &[], known(5e6), false), Ok(()));
+    let e = check_decoded(&pano, px, px / 1e6, &[], known(3e6), false).unwrap_err();
+    assert!(e.contains("at 0.05 MP, the smallest it is made") && e.contains("needs about 4 MB"), "{e}");
+}
+
+/// A panorama whose photos don't decode at full size is decoded smaller only while its stitch still
+/// reaches its floor as the plan estimates it, from the photos' own size (smaller frames don't
+/// lower it): three 100 MP photos with 6 GB. One whose estimated floor would need smaller frames
+/// still isn't refused for it before its photos are read (five 24 MP photos with 2.0 GB): overlap
+/// may make the real floor lower, and the stitch checks that.
+#[test]
+fn a_panorama_is_decoded_smaller_only_while_it_reaches_its_estimated_floor() {
+    use crate::merge::{PhotoSize, fit_with_floor, plan_memory};
+    use std::sync::atomic::Ordering;
+    let photos = vec![PhotoSize::new(10_000, 10_000, 100_000_000).unwrap(); 3];
+    let pano = lightcraft_merge::PanoOptions::default();
+    let edge = plan_memory(&panorama(), &photos, 6e9).unwrap().expect("made smaller");
+    let frames = 3.0 * photos[0].decoded(Some(edge));
+    assert!(fit_with_floor(&pano, frames, 40.0, 6e9).unwrap().max_megapixels >= 40.0, "the stitch reaches its floor");
+    // smaller frames could hold a smaller stitch, but not one of 40 MP: on to the photos anyway
+    let (job, reads) = counted_job(panorama(), photos_24mp(5).into_iter().map(Some).collect(), None, 2.0e9);
+    assert_eq!(job.run(&|_, _| true).err().as_deref(), Some("/photos/0.ARW: read"));
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "its photos are read");
+}
+
+/// Photos that overlap make a panorama smaller than the sum of their pixels, and its floor with it:
+/// four 12 MP photos overlapping by ~40% make a ~30 MP canvas. Their 48 MP sum puts the plan's
+/// estimate of the floor at 40 MP, which 2.4 GB can't hold beside them, but their own 30 MP fits:
+/// they aren't refused before they are read (as #3714 doesn't refuse them at the stitch). A memory
+/// their decode doesn't fit in is still refused before any photo is read.
+#[test]
+fn overlapping_photos_are_not_refused_for_their_summed_floor() {
+    use crate::merge::{PhotoSize, check_floor, plan_memory};
+    use std::sync::atomic::Ordering;
+    let photos = vec![PhotoSize::new(4000, 3000, 12_000_000).unwrap(); 4];
+    let (summed, room) = (4.0 * 12e6, 2.4e9);
+    let pano = lightcraft_merge::PanoOptions::default();
+    assert!(check_floor(&pano, summed, room, summed / 1e6).is_err(), "the floor of their sum doesn't fit");
+    assert_eq!(check_floor(&pano, summed, room, 30.0), Ok(()), "their canvas's does");
+    assert!(plan_memory(&panorama(), &photos, room).is_ok());
+    let (job, reads) = counted_job(panorama(), photos.iter().copied().map(Some).collect(), None, room);
+    assert_eq!(job.run(&|_, _| true).err().as_deref(), Some("/photos/0.ARW: read"));
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "its photos are read");
+    let (job, reads) = counted_job(panorama(), photos.into_iter().map(Some).collect(), None, 0.3e9);
     let e = job.run(&|_, _| true).err().unwrap_or_default();
-    assert!(e.starts_with("not enough memory for this panorama") && e.contains("40 MP, the smallest it is made"), "{e}");
+    assert!(e.starts_with("not enough memory for this panorama: even with its photos made 1024 px on the long side,"), "{e}");
     assert_eq!(reads.load(Ordering::SeqCst), 0, "no photo read");
 }
 
@@ -587,29 +650,29 @@ fn an_hdr_is_planned_before_its_photos_are_decoded_and_never_made_smaller() {
 /// An HDR panorama holds every bracket's photos before it merges them: twelve 24 MP photos peak at
 /// ~4.25 GB merging the first bracket of three beside the others' aligned photos. With 4.0 GB they are
 /// decoded smaller (each bracket's merge is a stitch frame, and the four keep enough pixels for
-/// the stitch to reach its 40 MP floor); with 2.0 GB the floor doesn't fit and the merge is
-/// refused. A bracket left to EXIF is planned as every size it could be (2, 3, 4 or 6 here): in
-/// brackets of six they make two 24 MP frames, which can't be made smaller and still reach the
-/// floor, so with 4.0 GB that merge is refused.
+/// the stitch to reach its 40 MP floor); with 2.0 GB that floor, the plan's estimate, doesn't fit,
+/// and they are decoded as large as their decode and merges fit, the stitch left to check the real
+/// floor (overlap may make it lower). A bracket left to EXIF is planned as every size it could be
+/// (2, 3, 4 or 6 here): in brackets of six they make two 24 MP frames, which can't be made smaller
+/// and still keep the estimate's pixels, so with 4.0 GB that merge is decoded as large as fits too.
 #[test]
 fn an_hdr_panorama_is_planned_before_its_photos_are_decoded() {
-    use crate::merge::plan_memory;
+    use crate::merge::{holds, plan_memory};
     let photos = photos_24mp(12);
     for bracket in [0, 2, 3] {
-        assert_eq!(plan_memory(&hdr_panorama(bracket), &photos, 1e12), Ok(None), "{bracket}");
-        let e = plan_memory(&hdr_panorama(bracket), &photos, 2.0e9).unwrap_err();
-        assert!(
-            e.starts_with("not enough memory for this HDR panorama") && e.contains("the panorama 40 MP") && e.contains("budget is 1907 MB"),
-            "{bracket}: {e}"
-        );
+        let kind = hdr_panorama(bracket);
+        assert_eq!(plan_memory(&kind, &photos, 1e12), Ok(None), "{bracket}");
+        let edge = plan_memory(&kind, &photos, 2.0e9).unwrap().expect("made smaller, not refused");
+        assert_eq!(holds(&kind, &photos, 2.0e9, Some(edge), None), Ok(()), "{bracket}");
+        assert!(holds(&kind, &photos, 2.0e9, Some(edge + 1), None).is_err(), "{bracket}: as large as fits");
     }
     assert_eq!(plan_memory(&hdr_panorama(3), &photos, 4.3e9), Ok(None));
     // pairs make more stitch frames than threes: the frames are made no larger
     let pairs = plan_memory(&hdr_panorama(2), &photos, 4.0e9).unwrap().expect("made smaller");
     let threes = plan_memory(&hdr_panorama(3), &photos, 4.0e9).unwrap().expect("made smaller");
     assert!((1024..6000).contains(&threes) && pairs <= threes, "{pairs} {threes}");
-    let e = plan_memory(&hdr_panorama(0), &photos, 4.0e9).unwrap_err();
-    assert!(e.contains("even with the panorama 40 MP, the smallest it is made,"), "{e}");
+    let either = plan_memory(&hdr_panorama(0), &photos, 4.0e9).unwrap().expect("made smaller, not refused");
+    assert!(either > crate::merge::MIN_PLANNED_EDGE, "{either}");
 }
 
 /// An HDR panorama aligns every bracket before it merges any (`lightcraft_merge::merge_hdr_brackets`),
@@ -654,7 +717,8 @@ fn a_merge_preview_is_planned_through_the_merge_after_its_decode() {
     assert!(e.starts_with("not enough memory for this merge preview: even decoding one photo at a time,") && e.contains("needs about 400 MB"), "{e}");
     // their 21 MP panorama would need 1.4 GB at its floor; its preview is made down to 1 MP
     assert_eq!(plan_preview(&panorama(), &photos, 3.5e8, 1), Ok(true), "a panorama of them stitches in less");
-    assert!(crate::merge::plan_memory(&panorama(), &photos, 3.5e8).is_err(), "the panorama itself is refused");
+    // the panorama itself goes on to its stitch, which refuses it unless overlap makes it smaller
+    assert_eq!(crate::merge::plan_memory(&panorama(), &photos, 3.5e8), Ok(None));
     assert_eq!(plan_preview(&hdr(), &photos, 5e8, 4), Ok(true));
 }
 
@@ -936,9 +1000,9 @@ fn a_guessed_memory_never_refuses_a_merge() {
         }
     }
     // what the guess allows is still planned: smaller frames, previews in parallel
-    let (job, _) = counted_job(panorama(), photos_24mp(5).into_iter().map(Some).collect(), None, 2.8e9);
-    assert_eq!(job.plan(guess(2.8e9)).map(|(l, _)| l.edge), job.plan(known(2.8e9)).map(|(l, _)| l.edge));
-    assert!(job.plan(guess(2.8e9)).unwrap().0.edge.is_some());
+    let (job, _) = counted_job(panorama(), photos_24mp(5).into_iter().map(Some).collect(), None, 2.0e9);
+    assert_eq!(job.plan(guess(2.0e9)).map(|(l, _)| l.edge), job.plan(known(2.0e9)).map(|(l, _)| l.edge));
+    assert!(job.plan(guess(2.0e9)).unwrap().0.edge.is_some());
     let (job, _) = counted_job(panorama(), photos_24mp(6).into_iter().map(Some).collect(), Some(crate::merge::PREVIEW_EDGE), 1e12);
     assert!(job.plan(guess(1e12)).unwrap().0.parallel);
 }
@@ -1013,14 +1077,14 @@ fn an_avif_is_planned_from_its_headers() {
 }
 
 /// A panorama whose decode is just over its memory is decoded only as much smaller as it must be:
-/// ten 24 MP photos peak at ~3.77 GB, so with 3.7 GB they are made smaller, but not halved (the
-/// plan used to keep all frames under the blend's memory, 3.7 GB / 68 bytes = 54 MP: ~2850 px).
-/// Frames up to ~145 MP still leave the stitch as large as memory allows (3.7 GB / 68 bytes);
-/// larger ones would leave less room for its projected tiles and make the panorama smaller.
+/// ten 24 MP photos decode at full size in ~3.49 GB, so with 3.4 GB they are made smaller, but not
+/// halved (the plan used to keep all frames under the blend's memory, 3.4 GB / 68 bytes = 50 MP:
+/// ~2740 px). Frames up to ~133 MP still leave the stitch as large as memory allows (3.4 GB / 68
+/// bytes); larger ones would leave less room for its projected tiles and make the panorama smaller.
 #[test]
 fn a_panorama_just_over_its_memory_is_made_only_a_little_smaller() {
     use crate::merge::{fit_with_floor, plan_memory};
-    let (photos, room) = (photos_24mp(10), 3.7e9);
+    let (photos, room) = (photos_24mp(10), 3.4e9);
     let edge = plan_memory(&panorama(), &photos, room).unwrap().expect("made smaller");
     assert!((4300..6000).contains(&edge), "{edge}");
     let frames = |edge: usize| 10.0 * photos[0].decoded(Some(edge));
@@ -1054,21 +1118,22 @@ fn native_megapixels_come_only_from_real_sizes() {
     assert_eq!(photo_areas(&[big, small, small, None], &[1e6, 2e6], 2), vec![(24e6, 1e6), (2e6, 2e6)]);
 }
 
-/// Frames made smaller for memory keep enough pixels for the panorama to reach its floor: three
-/// 100 MP photos with 5 GB would fit only as ~12 MP of frames (one photo's decode alone holds
-/// ~4.9 GB), far under a 40 MP panorama, so the merge is refused rather than stitched below it.
-/// With 6 GB they are decoded smaller, to at least 80 MP of frames (the floor's pixels over the
-/// half a panorama is taken to keep of its frames). After the stitch, a panorama of smaller frames
-/// still under its floor (their overlap known only then) is refused too.
+/// Frames made smaller for memory keep enough pixels for the panorama to reach its floor: with
+/// 6 GB three 100 MP photos are decoded smaller, to at least 80 MP of frames (the floor's pixels
+/// over the half a panorama is taken to keep of its frames). With 5 GB they would fit only as
+/// ~12 MP of frames (one photo's decode alone holds ~4.9 GB), under that: their floor is known
+/// only once their overlap is, so they are decoded as large as fits, and after the stitch a
+/// panorama of smaller frames still under its floor is refused.
 #[test]
 fn frames_made_smaller_keep_enough_pixels_for_the_floor() {
-    use crate::merge::{PhotoSize, below_floor, plan_memory};
+    use crate::merge::{PhotoSize, below_floor, holds, plan_memory};
     let photos = vec![PhotoSize::new(10_000, 10_000, 100_000_000).unwrap(); 3];
     assert_eq!(plan_memory(&panorama(), &photos, 8e9), Ok(None));
     let edge = plan_memory(&panorama(), &photos, 6e9).unwrap().expect("made smaller");
     assert!(3.0 * photos[0].decoded(Some(edge)) >= 80e6, "{edge}");
-    let e = plan_memory(&panorama(), &photos, 5e9).unwrap_err();
-    assert!(e.starts_with("not enough memory for this panorama") && e.contains("the panorama 40 MP"), "{e}");
+    let large = plan_memory(&panorama(), &photos, 5e9).unwrap().expect("made smaller, not refused");
+    assert!(3.0 * photos[0].decoded(Some(large)) < 80e6, "{large}");
+    assert!(holds(&panorama(), &photos, 5e9, Some(large + 1), None).is_err(), "as large as fits");
     // after the stitch: 30 MP from frames four times smaller than the photos is under 40 MP
     assert!(below_floor(30.0, 4.0, 40.0));
     assert!(!below_floor(40.0, 4.0, 40.0) && !below_floor(45.0, 4.0, 40.0));

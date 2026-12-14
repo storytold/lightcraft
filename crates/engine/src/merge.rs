@@ -23,6 +23,8 @@ use crate::{EngineError, Result, Session};
 
 mod plan;
 use plan::FRAME_BYTES;
+#[cfg(test)]
+pub(crate) use plan::MIN_PLANNED_EDGE;
 pub use plan::PhotoSize;
 pub(crate) use plan::{fill_unknown, holds, plan_memory, plan_preview};
 
@@ -703,7 +705,7 @@ fn fit_decoded(pano: &PanoOptions, frame_px: f64, areas: &[(f64, f64)], memory: 
 /// (`areas`, [`photo_pixels`]), so frames the plan made smaller don't lower it, and a `preview`'s
 /// is at most [`MIN_PREVIEW_MEGAPIXELS`] ([`floor_options`]). Never refused on a guessed memory
 /// ([`fit_decoded`]).
-fn check_decoded(
+pub(crate) fn check_decoded(
     pano: &PanoOptions,
     frame_px: f64,
     canvas_mp: f64,
@@ -714,7 +716,9 @@ fn check_decoded(
     if !memory.known {
         return Ok(());
     }
-    let own_mp = canvas_mp * photo_pixels(frame_px, areas) / frame_px.max(1.0);
+    // scaled by all the frames: `stitch_with` gives only the canvas's size, not the frames it used
+    // (`reaches_floor` checks those after the stitch)
+    let own_mp = canvas_mp * (photo_pixels(frame_px, areas) / frame_px.max(1.0)).max(1.0);
     check_floor(&floor_options(pano, preview), frame_px, memory.bytes, own_mp)
 }
 
@@ -748,7 +752,7 @@ fn below_least_cap(v: f64) -> String {
 
 /// `mp` megapixels as the refusals name them: to 0.1 MP, or two significant digits below 0.1 MP
 /// (a floor of tiny photos), so `0.05` isn't named as 0.1 MP.
-pub(crate) fn round_megapixels(mp: f64) -> f64 {
+fn round_megapixels(mp: f64) -> f64 {
     if !(mp > 0.0 && mp < 0.1) {
         return (mp * 10.0).round() / 10.0;
     }
@@ -771,7 +775,7 @@ pub(crate) const MIN_PANORAMA_MEGAPIXELS: f64 = 40.0;
 /// A preview's floor (megapixels): it shows how the merge will look, so it is made down to this
 /// (or less, as [`panorama_floor`] allows) rather than refused for the floor of the panorama it
 /// previews.
-pub(crate) const MIN_PREVIEW_MEGAPIXELS: f64 = 1.0;
+const MIN_PREVIEW_MEGAPIXELS: f64 = 1.0;
 
 /// Bytes in MB (MiB).
 fn mb(bytes: f64) -> f64 {
