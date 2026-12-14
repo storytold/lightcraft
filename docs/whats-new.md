@@ -9,7 +9,8 @@
   same pack that name it (by UUID, else by name and group) pick it up in either order. Its colour table isn't read
   yet: the import says so in one line, and the profile renders with its settings only (issue #1001).
 - A profile file that also carries local adjustment fields stays a profile; a zip's damaged entry is reported next to
-  what the zip gave; a profile made for one camera is offered for that camera's photos only; a photo using such a
+  what the zip gave; a profile made for one camera is offered for that camera's photos only, and Sync, Paste, Auto Sync and presets leave
+  other cameras' photos their own profile and say how many; a photo using such a
   profile names it in its XMP sidecar; and an export under way keeps its profiles when another library opens.
 
 ### The loupe stays smooth in a big library

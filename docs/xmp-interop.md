@@ -388,22 +388,28 @@ settings, the import row says `colorTable: "notSupported"` with the note "its co
 The same profile imported again (same `UUID`, else same name and group) keeps its id and is replaced in place — name,
 group, settings and the library's copy of the file are the new file's — and reported as `existing`, so a pack given to
 both commands is imported once. A batch holding two versions of one profile keeps the last one read, in a dry run as
-in the import: one row, describing that version, and the pack's presets resolve against it. A dry run reports (and resolves the pack's presets against) the profile as it would be,
+in the import: one row, describing that version, and the pack's presets resolve against it; two files that would
+replace the same profile (it has no UUID, they have different ones) give one row too, the last one read. A dry run reports (and resolves the pack's presets against) the profile as it would be,
 changing nothing. The declared type wins: a file typed `Look` is a profile even when it also carries top-level
 `crs:Local…` fields (it never becomes a mask effect), and a file typed anything but `Local` is never a local
 adjustment preset. An XMP file in a folder or zip that can't be read is listed in `failed` (preset XMP files there are
 passed over), and each damaged entry of a zip is listed in `failed` (as `zip/entry`) next to the presets, profiles and
 mask effects the zip gave, even when the rest of it could be read (`profile.import` lists a zip with an entry that
-can't be unpacked once, under the zip's name). A saved profile whose id can't name one file in `Profiles/` (a prefs
-file edited by hand: `lut:../x`) is left out when the library opens, with a note, and a copy is never written through
-an id.
+can't be unpacked once, under the zip's name). A file whose copy in `Profiles/` can't be written (disk full, no
+access) is listed in `failed`; the rest of the batch is imported and saved. Every imported profile's id (`.cube`, XMP
+or `.dcp`) is minted by one rule: a slug of group and name of at most 96 bytes, then `-2`, `-3`… to keep it unique,
+so any title gives an id that names its copy. When the library opens, a saved id of another shape than the app ever
+minted (a prefs file edited by hand: `lut:../x`, `lut:My LUT`) is left out with a note; a long id saved by an earlier
+version (whose slugs had no cap) loads as it is, and a new copy for it is named by the start of its slug and a hash of
+the id. A copy is never written through an id.
 
 `crs:CameraModelRestriction` names the camera a profile is made for: the profile is then offered (`profiles.menu`, the
 app's profile dropdown and browser, their Favorites and Recent too — the favourite itself is kept) only while the photo
 is from that camera (the catalog's camera name, maker optional, case and spacing ignored), `develop.profile` refuses it
-for another camera's photo with a message naming the camera, Auto Sync, Sync Settings and Paste carry it only to photos
-from that camera (the others keep their own profile, in the same undo step), and a photo from another camera that names
-it anyway (a preset) renders without it; the import row and `profiles.list` carry
+for another camera's photo with a message naming the camera, Auto Sync, Sync Settings, Paste and `preset.apply` carry
+it only to photos from that camera (the others keep their own profile and take the rest of the edit, in the same undo
+step; the command's result counts them as `keptOwnProfile` and the app says so in a toast), and a photo from another
+camera that names it anyway (a sidecar) renders without it; the import row and `profiles.list` carry
 `cameraModel` and the row's note says so. `crs:SupportsHighDynamicRange="False"` marks a profile made for standard
 dynamic range: in an HDR render it shapes the range up to SDR white and never clips the headroom above it away (its
 settings are slider offsets, which work in HDR as in SDR; a darkening post-crop vignette darkens the part up to SDR

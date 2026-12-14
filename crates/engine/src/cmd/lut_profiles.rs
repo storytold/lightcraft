@@ -140,22 +140,73 @@ impl LutProfile {
     }
 }
 
-/// The file name stem an imported profile's copy in `Profiles/` takes from its id `lut:<stem>`: `None` when the id
-/// can't name one file there (empty, a path, `.` or `..`, characters a file system refuses). Ids made on import are
-/// slugs ([`crate::presets::slug`]) and always can; an id read from a library's prefs is checked with this when the
-/// library opens ([`trusted`]) and again wherever a copy is written, so a copy is never written outside the
-/// folder through an id.
-pub(crate) fn copy_stem(id: &str) -> Option<&str> {
-    let stem = id.strip_prefix("lut:")?;
-    let bad = |c: char| c.is_control() || matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*');
-    (!stem.is_empty() && stem.len() <= 200 && stem != "." && stem != ".." && !stem.chars().any(bad) && stem.trim() == stem).then_some(stem)
+/// Longest slug an imported profile's id is minted with, in bytes (slugs are ASCII). With its `-n`
+/// uniqueness suffix a minted id stays within [`MAX_COPY_STEM`], so it names its copy as it is.
+const MAX_ID_SLUG: usize = 96;
+
+/// Longest file stem of a profile's copy in `Profiles/` (file systems take 255 bytes per name).
+const MAX_COPY_STEM: usize = 128;
+
+/// Whether `id` has the shape every version of the app has minted imported profile ids in: `prefix`
+/// and a non-empty slug of lower-case ASCII letters, digits and `-` ([`crate::presets::slug`], then
+/// a `-n` suffix). Earlier versions didn't cap its length, so a long one is still well formed. This
+/// one check is what [`mint_id`] holds its ids to and what a library's prefs (anyone's to edit) are
+/// held to when the library opens ([`trusted`]): an id of another shape (a path, characters a file
+/// system refuses) was never minted.
+pub(crate) fn well_formed(id: &str, prefix: &str) -> bool {
+    id.strip_prefix(prefix).is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
 }
 
-/// The imported profiles of a library's prefs (`list`) a session can use, and a note for each it can't: one whose id
-/// can't name its copy in `Profiles/` ([`copy_stem`]). The prefs file is anyone's to edit, so this is where its ids
-/// become the session's.
+/// A new id for an imported profile named `text` (`group-name`): `prefix` and its slug capped at
+/// [`MAX_ID_SLUG`] bytes, with `-2`, `-3`… when `taken` holds it (`next`: the next suffix per slug,
+/// so a bundle of same-named profiles doesn't probe from 2 for each one). It is added to `taken`.
+/// `None` only when no well-formed id is left (never, in practice): the caller reports the file.
+pub(crate) fn mint_id(
+    prefix: &str,
+    text: &str,
+    taken: &mut std::collections::HashSet<String>,
+    next: &mut std::collections::HashMap<String, u32>,
+) -> Option<String> {
+    let full = crate::presets::slug(text);
+    // (a slug is ASCII: any byte length is a char boundary)
+    let slug = full.get(..MAX_ID_SLUG).unwrap_or(&full).trim_end_matches('-');
+    let slug = if slug.is_empty() { "profile" } else { slug };
+    let n = next.entry(slug.to_string()).or_insert(2);
+    let mut id = format!("{prefix}{slug}");
+    while taken.contains(&id) {
+        id = format!("{prefix}{slug}-{n}");
+        *n = n.checked_add(1)?;
+    }
+    if !well_formed(&id, prefix) {
+        return None;
+    }
+    taken.insert(id.clone());
+    Some(id)
+}
+
+/// The file stem of imported profile `id`'s copy in `Profiles/`: its slug, or for a long id (an
+/// earlier version minted them without a cap) the start of its slug and a hash of the whole id, so
+/// every well-formed id names one file there and two ids never name the same one. `None` when `id`
+/// isn't well formed ([`well_formed`]): it never names a file. The copy's path is checked against
+/// this wherever a copy is written, whatever the id came from.
+pub(crate) fn copy_stem(id: &str, prefix: &str) -> Option<String> {
+    if !well_formed(id, prefix) {
+        return None;
+    }
+    let stem = id.get(prefix.len()..)?;
+    if stem.len() <= MAX_COPY_STEM {
+        return Some(stem.to_string());
+    }
+    let hash = lightcraft_denoise_core::hash::sha256_hex(id.as_bytes());
+    Some(format!("{}-{}", stem.get(..MAX_COPY_STEM - 17)?.trim_end_matches('-'), hash.get(..16)?))
+}
+
+/// The imported profiles of a library's prefs (`list`) a session can use, and a note for each it
+/// can't: one whose id isn't well formed ([`well_formed`]), so it was never minted and can't name its
+/// copy in `Profiles/`. The prefs file is anyone's to edit, so this is where its ids become the
+/// session's. A long id an earlier version minted is kept (its copy name is [`copy_stem`]'s).
 pub fn trusted(list: Vec<LutProfile>) -> (Vec<LutProfile>, Vec<String>) {
-    let (out, refused): (Vec<_>, Vec<_>) = list.into_iter().partition(|p| copy_stem(&p.id).is_some());
+    let (out, refused): (Vec<_>, Vec<_>) = list.into_iter().partition(|p| well_formed(&p.id, LUT_PREFIX));
     let notes = refused
         .iter()
         .map(|p| {
@@ -164,6 +215,9 @@ pub fn trusted(list: Vec<LutProfile>) -> (Vec<LutProfile>, Vec<String>) {
         .collect();
     (out, notes)
 }
+
+/// The prefix of an imported (`.cube` or XMP) profile's id.
+pub(crate) const LUT_PREFIX: &str = "lut:";
 
 pub(crate) fn profiles_dir(s: &Session) -> Option<PathBuf> {
     s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join("Profiles"))
@@ -335,20 +389,26 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             }
             continue;
         }
-        let slug = crate::presets::slug(&format!("{group}-{display}"));
-        let mut id = format!("lut:{slug}");
-        let n = next_suffix.entry(slug.clone()).or_insert(2);
-        while taken.contains(&id) {
-            id = format!("lut:{slug}-{n}");
-            *n += 1;
-        }
-        taken.insert(id.clone());
+        let Some(id) = mint_id(LUT_PREFIX, &format!("{group}-{display}"), &mut taken, &mut next_suffix) else {
+            failed.push(json!([name, "no free profile id is left for it"]));
+            continue;
+        };
         let file = match &dir {
             Some(d) => {
-                let f = d.join(format!("{}.cube", id.trim_start_matches("lut:")));
+                let Some(stem) = copy_stem(&id, LUT_PREFIX) else {
+                    taken.remove(&id);
+                    failed.push(json!([name, format!("profile id `{}` can't name a file", id.escape_debug())]));
+                    continue;
+                };
+                let f = d.join(format!("{stem}.cube"));
                 // a new file renamed into place: an entry already under the name (a link planted
-                // in the Profiles folder) is replaced, never written through
-                lightcraft_catalog::safe_file::write_atomic(&f, text.as_bytes()).map_err(|e| bad(C, format!("{}: {e}", f.display())))?;
+                // in the Profiles folder) is replaced, never written through. A copy that can't be
+                // written (disk full, no access) fails this file only: the batch goes on
+                if let Err(e) = lightcraft_catalog::safe_file::write_atomic(&f, text.as_bytes()) {
+                    taken.remove(&id);
+                    failed.push(json!([name, format!("{}: {e}", f.display())]));
+                    continue;
+                }
                 f.to_string_lossy().to_string()
             }
             // no library on disk: the registered LUT is all this session needs (a copy would only
@@ -370,6 +430,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let looks = crate::look_profiles::add(s, looks, false)?;
     imported.extend(looks.rows);
+    failed.extend(looks.failed);
     // camera profiles (.dcp) among them
     let (cameras, camera_failed) = super::dcp_profiles::import_files(s, &paths)?;
     imported.extend(cameras);

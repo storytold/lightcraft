@@ -1026,3 +1026,218 @@ fn a_look_keeps_a_stated_default_vignette_style() {
     assert_eq!(e.vignette.style, lightcraft_develop::VignetteStyle::HighlightPriority, "the look's stated style");
     let _ = std::fs::remove_dir_all(&src);
 }
+
+/// The saved profile entries of library `lib`'s prefs file.
+fn saved_profiles(lib: &Path) -> Vec<Value> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(lib.join("prefs.json")).unwrap()).unwrap();
+    fn find(v: &Value, out: &mut Vec<Value>) {
+        match v {
+            Value::Object(o) if o.get("id").and_then(Value::as_str).is_some_and(|id| id.starts_with("lut:")) => out.push(v.clone()),
+            Value::Object(o) => o.values().for_each(|x| find(x, out)),
+            Value::Array(a) => a.iter().for_each(|x| find(x, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    find(&v, &mut out);
+    out
+}
+
+/// A `.cube` titled with 205 characters and a profile file named with 200 import under ids that name their copies, in
+/// a dry run as in the import, and are still there when the library opens again (the id minted on import is one the
+/// library trusts when it opens). Before, the `.cube` imported and was dropped on reopening, and the profile file
+/// failed the whole command.
+#[test]
+fn profiles_with_long_names_import_and_survive_a_reopen() {
+    let src = temp_dir("longname");
+    let lib = temp_dir("longname-lib");
+    let long = "Long".repeat(50);
+    let cube_file = write(&src, "long.cube", &format!("TITLE \"{}x\"\n{}", "C".repeat(204), cube(0.4)));
+    let look_file = write(&src, "long.xmp", &look_xmp(&long, Some("Long Pack"), "D0D0", SETTINGS, false));
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    let dry = s.execute("preset.import", &json!({"paths": [look_file], "dryRun": true})).unwrap();
+    assert_eq!(dry["lookProfiles"].as_array().map(Vec::len), Some(1), "{dry}");
+    let r = s.execute("profile.import", &json!({"paths": [cube_file, look_file]})).unwrap();
+    assert_eq!(r["failed"], json!([]), "{r}");
+    assert_eq!(r["imported"].as_array().map(Vec::len), Some(2), "{r}");
+    let before = s.lut_profiles.clone();
+    for p in &before {
+        assert!(Path::new(&p.file).is_file(), "its copy: {}", p.file);
+        assert!(Path::new(&p.file).file_name().unwrap().len() < 200, "{}", p.file);
+    }
+    s.persist().unwrap();
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert_eq!(s.lut_profiles, before, "both still there");
+    assert!(s.take_library_warnings().is_empty());
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// A file whose copy can't be written (here a folder stands where its copy goes) is a `failed` row of its own: the
+/// files before and after it are imported, and saved, so the library has them when it opens again. Before, the whole
+/// command failed after registering the profiles before it, without saving them.
+#[test]
+fn a_copy_that_cant_be_written_fails_that_file_only() {
+    let src = temp_dir("copyfail");
+    let lib = temp_dir("copyfail-lib");
+    let pack = src.join("Copy Fail");
+    std::fs::create_dir_all(&pack).unwrap();
+    for (name, v) in [("a-first.cube", 0.2), ("b-blocked.cube", 0.3), ("c-last.cube", 0.6)] {
+        write(&pack, name, &cube(v));
+    }
+    let look_blocked = write(&src, "blocked.xmp", &look_xmp("Blocked", Some("Copy Fail"), "E0E0", SETTINGS, false));
+    let look_ok = write(&src, "fine.xmp", &look_xmp("Fine", Some("Copy Fail"), "E1E1", SETTINGS, false));
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    let profiles = lib.join("Profiles");
+    std::fs::create_dir_all(profiles.join("copy-fail-b-blocked.cube")).unwrap();
+    std::fs::create_dir_all(profiles.join("copy-fail-blocked.xmp")).unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [pack.to_string_lossy(), look_blocked, look_ok]})).unwrap();
+    let failed: Vec<&str> = r["failed"].as_array().unwrap().iter().filter_map(|f| f[0].as_str()).collect();
+    assert_eq!(failed, vec!["b-blocked", "Blocked"], "{r}");
+    let ids: Vec<&str> = r["imported"].as_array().unwrap().iter().filter_map(|i| i["id"].as_str()).collect();
+    assert_eq!(ids, vec!["lut:copy-fail-a-first", "lut:copy-fail-c-last", "lut:copy-fail-fine"], "{r}");
+    assert_eq!(s.lut_profiles.len(), 3);
+    let saved: Vec<String> = saved_profiles(&lib).iter().filter_map(|p| p["id"].as_str().map(str::to_string)).collect();
+    assert_eq!(saved, ids, "saved with the batch");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// A long id an earlier version saved (its slugs had no length cap) loads as it is, and a new copy for it gets a name a
+/// file system takes; an id the app never minted (a path, upper case, a space) is left out with a note.
+#[test]
+fn a_long_saved_id_loads_and_gets_a_copy_name_that_fits() {
+    let src = temp_dir("longid");
+    let lib = temp_dir("longid-lib");
+    let f = write(&src, "mb1.xmp", &mb1("longid"));
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    s.execute("profile.import", &json!({"paths": [f.clone()]})).unwrap();
+    let id = the_profile(&s).id;
+    s.persist().unwrap();
+    s.close_library().unwrap();
+    drop(s);
+    let long = format!("lut:{}", "a-long-pack-name".repeat(16));
+    assert!(long.len() > 250);
+    let prefs = lib.join("prefs.json");
+    let text = std::fs::read_to_string(&prefs).unwrap();
+    let mut v: Value = serde_json::from_str(&text).unwrap();
+    fn edit(v: &mut Value, id: &str, to: &str) -> bool {
+        match v {
+            Value::Object(o) if o.get("id").and_then(Value::as_str) == Some(id) => {
+                o.insert("id".into(), json!(to));
+                o.insert("file".into(), json!(""));
+                true
+            }
+            Value::Object(o) => o.values_mut().any(|x| edit(x, id, to)),
+            Value::Array(a) => a.iter_mut().any(|x| edit(x, id, to)),
+            _ => false,
+        }
+    }
+    assert!(edit(&mut v, &id, &long), "{text}");
+    // and two entries the app never minted
+    let mut odd = saved_profiles(&lib).into_iter().next().unwrap();
+    let list = v.pointer_mut("/lutProfiles").and_then(Value::as_array_mut).expect("the prefs' profile list");
+    for bad in ["lut:My LUT", "lut:a/b"] {
+        odd["id"] = json!(bad);
+        list.push(odd.clone());
+    }
+    std::fs::write(&prefs, serde_json::to_string(&v).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let ids: Vec<&str> = s.lut_profiles.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, vec![long.as_str()], "the long id is kept, the others left out");
+    let notes = s.take_library_warnings();
+    assert!(notes.iter().any(|w| w.contains("lut:My LUT")) && notes.iter().any(|w| w.contains("lut:a/b")), "{notes:?}");
+    // imported again (its UUID): replaced under its id, with a copy in Profiles/ whose name fits
+    let r = s.execute("profile.import", &json!({"paths": [f]})).unwrap();
+    assert_eq!(r["failed"], json!([]), "{r}");
+    assert_eq!(r["imported"][0]["id"], long.as_str(), "{r}");
+    let p = the_profile(&s);
+    let copy = Path::new(&p.file);
+    assert_eq!(copy.parent(), Some(lib.join("Profiles").as_path()), "{}", p.file);
+    assert!(copy.is_file() && copy.file_name().unwrap().len() <= 140, "{}", p.file);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// The library holds a profile without a UUID; a batch brings two files with its name and group and different UUIDs.
+/// Both are that profile: one row (`existing`), and the last one read replaces it, as two versions of one profile in a
+/// batch do. Before, both gave a row with the same id and the second overwrote the first.
+#[test]
+fn two_files_replacing_one_profile_give_one_row() {
+    let src = temp_dir("onetarget");
+    let mut s = Session::with_demo();
+    let plain = write(&src, "plain.xmp", &look_xmp("Target", Some("One Target"), "", SETTINGS, false));
+    s.execute("profile.import", &json!({"paths": [plain]})).unwrap();
+    let id = the_profile(&s).id;
+    assert!(the_profile(&s).look.unwrap().uuid.is_empty());
+    let a = write(&src, "a.xmp", &look_xmp("Target", Some("One Target"), "AAA1", SETTINGS, false));
+    let b = write(&src, "b.xmp", &look_xmp("Target", Some("One Target"), "BBB2", SETTINGS, false));
+    for dry in [true, false] {
+        let r = s.execute("preset.import", &json!({"paths": [a, b], "dryRun": dry})).unwrap();
+        let rows = r["lookProfiles"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "one row (dry: {dry}): {r}");
+        assert_eq!((rows[0]["id"].as_str(), rows[0]["existing"].as_bool()), (Some(id.as_str()), Some(true)), "{r}");
+    }
+    assert_eq!(the_profile(&s).look.unwrap().uuid, "bbb2", "the last one read");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A profile imported again with only its camera changed renders for other photos: the session's catalogue is not
+/// the one before (what tells the grid and filmstrip their thumbnails are stale); imported again unchanged, it is.
+#[test]
+fn reimporting_with_only_another_camera_changes_the_catalogue() {
+    let src = temp_dir("recamera");
+    let mut s = Session::with_demo();
+    let s1 = write(&src, "s1.xmp", &made_for("Recamera", "Recamera Pack", "Synthetic S1"));
+    let x2 = write(&src, "x2.xmp", &made_for("Recamera", "Recamera Pack", "Synthetic X2"));
+    s.execute("profile.import", &json!({"paths": [s1.clone()]})).unwrap();
+    let before = s.media.imported_profiles.clone();
+    s.execute("profile.import", &json!({"paths": [s1]})).unwrap();
+    assert!(s.media.imported_profiles == before, "unchanged: the same content");
+    let r = s.execute("profile.import", &json!({"paths": [x2]})).unwrap();
+    assert_eq!(r["imported"][0]["existing"], true, "{r}");
+    assert!(s.media.imported_profiles != before, "only the camera changed: other content");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Sync, Paste, Auto Sync and a preset carried to a mixed-camera selection leave the other camera's photo its own
+/// profile, and say how many photos did so (`keptOwnProfile`); a carry every photo takes whole says nothing.
+#[test]
+fn carrying_a_camera_profile_reports_the_photos_that_kept_theirs() {
+    let src = temp_dir("keptcount");
+    let mut s = Session::with_demo();
+    let (s1, x2) = photos_of(&s, "Synthetic S1");
+    s.execute("profile.import", &json!({"paths": [write(&src, "s1.xmp", &made_for("S1 Kept", "Kept Pack", "Synthetic S1"))]})).unwrap();
+    let id = the_profile(&s).id;
+    s.execute("library.select", &json!({"ids": [x2.0]})).unwrap();
+    s.execute("develop.profile", &json!({"id": "lc.vivid", "amount": 60})).unwrap();
+    let own = s.develop_of(x2).unwrap().profile.clone();
+    s.execute("library.select", &json!({"ids": [s1.0]})).unwrap();
+    s.execute("develop.profile", &json!({"id": id, "amount": 70})).unwrap();
+    s.execute("preset.create", &json!({"name": "Kept preset"})).unwrap();
+    let preset = s.presets.iter().find(|p| p.name == "Kept preset").unwrap().id.clone();
+    s.execute("develop.copy", &json!({})).unwrap();
+    s.execute("library.select", &json!({"ids": [s1.0, x2.0], "active": s1.0})).unwrap();
+    for (cmd, p) in [("develop.sync", json!({})), ("develop.paste", json!({})), ("preset.apply", json!({"id": preset}))] {
+        let r = s.execute(cmd, &p).unwrap();
+        assert_eq!(r["keptOwnProfile"], 1, "{cmd}: {r}");
+        assert_eq!(s.develop_of(x2).unwrap().profile, own, "{cmd}: the other camera's photo keeps its profile");
+    }
+    // Auto Sync: a built-in profile goes on every photo (nothing to say), the camera's one only on its photos (said)
+    s.auto_sync = true;
+    let r = s.execute("develop.profile", &json!({"id": "lc.color", "amount": 100})).unwrap();
+    assert!(r.get("keptOwnProfile").is_none(), "{r}");
+    let own = s.develop_of(x2).unwrap().profile.clone();
+    assert_eq!(own.id, "lc.color");
+    let r = s.execute("develop.profile", &json!({"id": id, "amount": 40})).unwrap();
+    assert_eq!(r["keptOwnProfile"], 1, "{r}");
+    assert_eq!(s.develop_of(x2).unwrap().profile, own);
+    let _ = std::fs::remove_dir_all(&src);
+}

@@ -409,6 +409,20 @@ impl LightcraftApp {
                 self.ui.toast = Some((message, now + TOAST_SECONDS, None));
             }
         }
+        // an edit carried to photos (Sync, Paste, Auto Sync, a preset) that some of them couldn't take whole: their
+        // profile is made for another camera, so they kept their own. Said, not passed over as a full success
+        if let Ok(n) = r.as_ref().map(|v| v.get("keptOwnProfile").and_then(Value::as_u64).unwrap_or(0))
+            && n > 0
+        {
+            let now = self.tick_now();
+            let text = i18n::tr_format!(
+                "{n} photo{} kept {} own profile: the profile is made for another camera",
+                if n == 1 { "" } else { "s" },
+                if n == 1 { "its" } else { "their" },
+                n = n
+            );
+            self.ui.toast = Some((text, now + TOAST_SECONDS, None));
+        }
         if r.is_ok() && matches!(id, "photo.label" | "photo.clearLabel") {
             // Clear Color Label takes no colour: whatever `label` it is given, the photo's label is cleared
             let label = params.get("label").and_then(Value::as_str).and_then(lightcraft_catalog::ColorLabel::parse).filter(|_| id == "photo.label");

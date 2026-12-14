@@ -1549,7 +1549,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 .filter_map(|(id, _)| {
                     // the same composition, white balance preparation and final scale as previews and import
                     // (`Session::preset_applied`, issues #2159 and #2910)
-                    let next = s.preset_applied(id, &preset, amount)?;
+                    // (a profile made for another camera than this photo's stays off it, counted for the report)
+                    let (next, kept) = s.preset_applied_kept(id, &preset, amount)?;
+                    if kept {
+                        s.kept_own_profile.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     s.develop_op(id, next, &format!("Preset: {}", preset.name))
                 })
                 .collect::<Vec<_>>();
