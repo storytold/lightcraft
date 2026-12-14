@@ -279,6 +279,10 @@ impl Index {
             append(&path, &buf)?;
         } else {
             let header = self.header();
+            let total_bytes = (header.len() as u64).saturating_add((self.entries.len() as u64).saturating_mul(rec_bytes as u64));
+            if total_bytes > MAX_FILE {
+                return Err(std::io::Error::other("face embeddings cache reached size limit"));
+            }
             let mut rec = Vec::with_capacity(rec_bytes);
             // a fresh temp file (never a `.part` entry left in the library, which could be a link
             // to a file outside it) renamed over the cache, streamed so a large index isn't doubled in RAM
@@ -707,6 +711,8 @@ pub(crate) struct FacesState {
     pub task: Option<crate::activity::TaskGuard>,
     /// The most photos left at once since the scan last finished (the row's whole).
     pub peak: u64,
+    /// Last error from saving `index` (surfaced to CLI/UI until a later save succeeds or the library changes).
+    pub last_save_error: Option<String>,
 }
 
 impl FacesState {
@@ -723,6 +729,7 @@ impl FacesState {
         self.in_flight.clear();
         self.retry_at = None;
         self.saved_at = None;
+        self.last_save_error = None;
         self.epoch = self.epoch.wrapping_add(1);
     }
 

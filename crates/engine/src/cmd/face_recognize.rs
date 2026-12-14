@@ -490,9 +490,18 @@ mod imp {
             let (e, f) = embed_photo(s, *id, &embedder)?;
             (embedded, failed, done) = (embedded + e, failed + f, done + 1);
         }
-        if let Err(e) = s.faces.index.save() {
-            log::warn!("could not save the face embeddings: {e}");
-        }
+        let save_error = match s.faces.index.save() {
+            Ok(()) => {
+                s.faces.last_save_error = None;
+                None
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                log::warn!("could not save the face embeddings: {msg}");
+                s.faces.last_save_error = Some(msg.clone());
+                Some(msg)
+            }
+        };
         Ok(json!({
             "model": s.faces.index.tag,
             "embedded": embedded,
@@ -501,6 +510,7 @@ mod imp {
             "pendingPhotos": todo.len().saturating_sub(done),
             "indexedFaces": s.faces.index.len(),
             "ms": started.elapsed().as_secs_f64() * 1000.0,
+            "saveError": save_error,
         }))
     }
 
@@ -657,8 +667,13 @@ mod imp {
         s.faces.retry_at = None;
         let (embedded, _) = collect(s);
         if (s.faces.index.has_unsaved() || s.faces.scanned.has_unsaved()) && s.faces.saved_at.is_none_or(|t| t.elapsed() >= SAVE_EVERY) {
-            if let Err(e) = s.faces.index.save() {
-                log::warn!("could not save the face embeddings: {e}");
+            match s.faces.index.save() {
+                Ok(()) => s.faces.last_save_error = None,
+                Err(e) => {
+                    let msg = e.to_string();
+                    log::warn!("could not save the face embeddings: {msg}");
+                    s.faces.last_save_error = Some(msg);
+                }
             }
             if let Err(e) = s.faces.scanned.save() {
                 log::warn!("could not save the list of searched photos: {e}");
@@ -703,6 +718,7 @@ mod imp {
             "searchedPhotos": s.faces.scanned.len(),
             "workers": target,
             "embedded": embedded,
+            "saveError": s.faces.last_save_error,
         }))
     }
 
