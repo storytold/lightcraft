@@ -113,6 +113,12 @@ pub(crate) fn relink_op(id: PhotoId, path: &str) -> Op {
     Op::Relink { id, file_name, source: Source::File { path: path.to_string() }, format: None, kind: None }
 }
 
+/// The name a relink gives a photo: the file's, unless it has none, or the file is the same content and the
+/// catalog already has one (which may be the person's correction).
+fn source_name<'a>(file: &'a str, catalog: &'a str, same_content: bool) -> &'a str {
+    if file.is_empty() || (same_content && !catalog.is_empty()) { catalog } else { file }
+}
+
 fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.relink";
     let id = super::photo_id(p, C)?.or(s.active()).ok_or_else(|| bad(C, "no photo (give `id`)"))?;
@@ -140,23 +146,29 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let format = if known_type { &info.format } else { &ph.format };
         ops.extend(crate::cmd::convert::content_facts_op(id, ph, format, &info));
-        let camera = if info.meta.camera.is_empty() { &ph.meta.camera } else { &info.meta.camera };
-        let make = if info.meta.make.is_empty() { &ph.meta.make } else { &info.meta.make };
-        let lens = if info.meta.lens.is_empty() { &ph.meta.lens } else { &info.meta.lens };
-        let lens_make = if info.meta.lens_make.is_empty() { &ph.meta.lens_make } else { &info.meta.lens_make };
-        if *camera != ph.meta.camera || *make != ph.meta.make || *lens != ph.meta.lens || *lens_make != ph.meta.lens_make {
+        // the same bytes at a new place keep the person's corrected names (only empty fields are filled);
+        // a replacement is another file, and its facts win
+        let same_content = confirmed;
+        let camera = source_name(&info.meta.camera, &ph.meta.camera, same_content);
+        let make = source_name(&info.meta.make, &ph.meta.make, same_content);
+        let lens = source_name(&info.meta.lens, &ph.meta.lens, same_content);
+        let lens_make = source_name(&info.meta.lens_make, &ph.meta.lens_make, same_content);
+        if camera != ph.meta.camera || make != ph.meta.make || lens != ph.meta.lens || lens_make != ph.meta.lens_make {
             let mut meta = ph.meta.clone();
-            meta.camera.clone_from(camera);
-            meta.make.clone_from(make);
-            meta.lens.clone_from(lens);
-            meta.lens_make.clone_from(lens_make);
+            meta.camera = camera.to_string();
+            meta.make = make.to_string();
+            meta.lens = lens.to_string();
+            meta.lens_make = lens_make.to_string();
             ops.push(Op::SetMeta { id, meta: Box::new(meta) });
         }
         let same_path = matches!(&ph.source, Source::File { path } if *path == abs);
         ops.extend(crate::cmd::convert::reload_wb_op(ph, &info, camera, same_path));
         confirmed &= !ops.iter().any(|op| matches!(op, Op::SetMeta { .. }));
-        confirmed &= info.embedded_lens.as_ref() == ph.embedded_lens.as_deref();
-        if info.embedded_lens.as_ref() != ph.embedded_lens.as_deref() {
+        // a profile the user chose stays whatever the file says (as in Reload)
+        let chosen = ph.embedded_lens.as_ref().is_some_and(|l| l.source == lightcraft_develop::LensSource::Chosen);
+        let lens_differs = !chosen && info.embedded_lens.as_ref() != ph.embedded_lens.as_deref();
+        confirmed &= !lens_differs;
+        if lens_differs {
             ops.push(Op::SetEmbeddedLens { id, lens: info.embedded_lens.map(Box::new) });
         }
     }
@@ -661,7 +673,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Locate Photo",
             [],
             None,
-            "{id?, path} — point a photo at its file's new location (undo never moves files)",
+            "{id?, path} — point a photo at its file's new location; the file's kind and type, white balance and lens profile follow it, and camera and lens names too when it is another file (undo never moves files, and restores the earlier facts)",
             always,
             relink
         ),

@@ -200,6 +200,9 @@ pub struct Library {
     log_held: Option<(usize, String)>,
     /// When the frame loop may retry a failed append ([`Session::persist_if_dirty`] backs off).
     retry_at: Option<web_time::Instant>,
+    /// When a failed format-upgrade snapshot may be tried again: until then [`Session::persist`] keeps the ops
+    /// queued instead of cloning and writing the whole catalog on every command.
+    snapshot_retry_at: Option<web_time::Instant>,
     /// What forgetting untouched Local records did when the library opened.
     pub forgot_local: Option<lightcraft_catalog::ForgetPlan>,
     /// What presets.json holds (see [`PresetsSaved`]).
@@ -1098,6 +1101,7 @@ impl Session {
             locations_error: None,
             log_held: None,
             retry_at: None,
+            snapshot_retry_at: None,
             forgot_local: None,
             presets_saved,
             view_written,
@@ -1206,7 +1210,12 @@ impl Session {
     pub fn persist(&mut self) -> Result<()> {
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         if !self.pending_log.is_empty() {
-            let saved = if lib.journal.needs_snapshot_for(&self.pending_log) {
+            let upgrade = lib.journal.needs_snapshot_for(&self.pending_log);
+            if upgrade && lib.snapshot_retry_at.is_some_and(|t| web_time::Instant::now() < t) {
+                // the last snapshot failed a moment ago: the ops stay queued, the retry waits
+                return Err(EngineError::NotSaved(lib.unsaved_error.clone().unwrap_or_default()));
+            }
+            let saved = if upgrade {
                 let unlogged = self.pending_log.len() as u64;
                 let before = lib.journal.seq();
                 let result = snapshot_for_upgrade(&mut lib.journal, &self.catalog, unlogged, self.interaction.as_ref());
@@ -1227,12 +1236,14 @@ impl Session {
                 lib.last_error = Some(reason.clone());
                 lib.unsaved_error = Some(reason.clone());
                 lib.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
+                lib.snapshot_retry_at = upgrade.then(|| web_time::Instant::now() + RETRY_BACKOFF);
                 return Err(EngineError::NotSaved(reason));
             }
             if lib.unsaved_error.take().is_some() {
                 log::info!("library: queued changes written to disk");
             }
             lib.retry_at = None;
+            lib.snapshot_retry_at = None;
             self.pending_log.clear();
             lib.last_error = None;
         }
@@ -1387,6 +1398,7 @@ impl Session {
             self.pending_log.clear();
             lib.unsaved_error = None;
             lib.retry_at = None;
+            lib.snapshot_retry_at = None;
             lib.last_error = None;
         }
         let result = match (persisted, snapshot) {

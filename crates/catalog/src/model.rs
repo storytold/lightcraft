@@ -586,7 +586,9 @@ impl Photo {
     }
     /// White balance relative to the camera's as-shot look, as for rendered photographs: a
     /// [`Photo::fitted_look`] raw whose camera has no colour matrices measured either
-    /// ([`relative_wb_camera`]). Other raws edit white balance in Kelvin.
+    /// ([`relative_wb_camera`]). Other raws edit white balance in Kelvin. A scale stored from a verified
+    /// read of the file ([`Photo::source_relative_wb`], set by Reload and Relink) overrides that
+    /// rule of format and camera.
     pub fn relative_wb(&self) -> bool {
         self.develops_raw() && self.source_relative_wb.unwrap_or_else(|| relative_wb_camera(&self.format, &self.meta.camera))
     }

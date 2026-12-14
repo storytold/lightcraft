@@ -305,6 +305,8 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                         kind: Some(lightcraft_catalog::MediaKind::Raw),
                     });
                     ops.extend(dng_size.and_then(|n| size_op(c, n)));
+                    // a DNG edits in Kelvin: the raw's stored scale does not follow
+                    ops.extend(c.source_relative_wb.map(|_| Op::SetSourceWb { id: c.id, wb: c.as_shot_wb, relative: None }));
                 }
                 ops.push(Op::Relink {
                     id,
@@ -314,6 +316,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                     kind: Some(lightcraft_catalog::MediaKind::Raw),
                 });
                 ops.extend(dng_size.and_then(|n| size_op(&ph, n)));
+                ops.extend(ph.source_relative_wb.map(|_| Op::SetSourceWb { id, wb: ph.as_shot_wb, relative: None }));
                 relinked.push(id);
                 // the DNG is another file than the one a lens lookup remembered finding nothing in (the decode the
                 // lookup reads may differ): the photos pointed at it are looked up again
@@ -575,6 +578,17 @@ pub(crate) fn fill_missing_meta(id: lightcraft_catalog::PhotoId, ph: &lightcraft
         ops.push(Op::SetCaptured { id, captured: info.captured.clone() });
     }
     ops
+}
+
+/// A change to a metadata field the decode of the file may read (what the cached decode of a photo was made with).
+pub(crate) fn decoded_metadata_changed(old: &lightcraft_catalog::Meta, new: &lightcraft_catalog::Meta) -> bool {
+    old.camera != new.camera
+        || old.make != new.make
+        || old.lens != new.lens
+        || old.lens_make != new.lens_make
+        || old.shutter != new.shutter
+        || old.exposure_time != new.exposure_time
+        || old.focal_mm != new.focal_mm
 }
 
 /// A change to any metadata field a pending file probe could write back.

@@ -952,15 +952,16 @@ impl Session {
                         if !photo.meta.regions.iter().filter(|r| detector_made(r)).eq(meta.regions.iter().filter(|r| detector_made(r))) {
                             detector_regions_changed.push(*id);
                         }
-                        if cmd::convert::render_metadata_changed(&photo.meta, meta) {
+                        if cmd::convert::decoded_metadata_changed(&photo.meta, meta) {
                             invalidated.push((*id, true));
-                        } else if invalidate_reads && photo.meta.gps != meta.gps {
+                        } else if invalidate_reads && (cmd::convert::render_metadata_changed(&photo.meta, meta) || photo.meta.gps != meta.gps) {
+                            // (fields the decode does not read: they cancel pending reads, the cached decode stays)
                             reads_only.push(*id);
                         }
                     }
                 }
-                Op::SetCaptured { id, captured } if self.catalog.photo(*id).is_some_and(|p| p.captured != *captured) => {
-                    invalidated.push((*id, true));
+                Op::SetCaptured { id, captured } if invalidate_reads && self.catalog.photo(*id).is_some_and(|p| p.captured != *captured) => {
+                    reads_only.push(*id);
                 }
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
