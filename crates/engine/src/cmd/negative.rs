@@ -76,8 +76,9 @@ fn refresh_auto_wb(s: &mut Session, id: crate::PhotoId, before: &DevelopSettings
     if d.wb.mode != WbMode::Auto || converts_alike(before, d) {
         return Ok(());
     }
-    let info = s.source_info(id);
+    // (the facts after the decode: before it a raw has only its header's, and Auto would take the fallback calculation)
     let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad(c, e))?;
+    let info = s.source_info(id);
     let (t, tint) = lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src, d), &info);
     lightcraft_pipeline::local::normalize_wb(d, &info);
     d.wb.mode = WbMode::Auto;
