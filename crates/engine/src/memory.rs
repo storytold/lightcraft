@@ -57,6 +57,27 @@ pub(crate) fn total_ram() -> Option<usize> {
     }
 }
 
+/// The `MemAvailable` line of a `/proc/meminfo` text (in kB) as bytes.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn mem_available(meminfo: &str) -> Option<u64> {
+    let kb: u64 = meminfo.lines().find(|l| l.starts_with("MemAvailable:"))?.split_whitespace().nth(1)?.parse().ok()?;
+    kb.checked_mul(1024)
+}
+
+/// Memory the system can give now without swapping (bytes), when the platform tells us without native calls: free and
+/// reclaimable memory on Linux, the installed memory elsewhere ([`total_ram`]; macOS compresses and purges memory, so
+/// "free" says little there). `None` when it is not known: there is then no bound to apply.
+pub(crate) fn available_ram() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        mem_available(&std::fs::read_to_string("/proc/meminfo").ok()?)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        total_ram().map(|b| b as u64)
+    }
+}
+
 static BUDGET: AtomicUsize = AtomicUsize::new(0);
 
 /// The current budget (bytes).
