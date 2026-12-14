@@ -359,9 +359,16 @@ mod tests {
         let raw = scan(w, h);
         let mut measured = measure(&raw, 0.12).unwrap();
         measured.balance = [0.8, 1.0, 1.25];
-        let mut s = DevelopSettings::default();
-        s.negative =
-            Negative { enabled: true, advanced: true, measured: Some(measured), gray: Some(scan_colour(raw.data[at])), ..Negative::default() };
+        let mut s = DevelopSettings {
+            negative: Negative {
+                enabled: true,
+                advanced: true,
+                measured: Some(measured),
+                gray: Some(scan_colour(raw.data[at])),
+                ..Negative::default()
+            },
+            ..DevelopSettings::default()
+        };
         let spread = |c: [f32; 3]| c.iter().cloned().fold(f32::MIN, f32::max) - c.iter().cloned().fold(f32::MAX, f32::min);
         let mut img = raw.clone();
         apply(&mut img, &s);
