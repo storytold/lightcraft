@@ -231,11 +231,17 @@ impl Converter {
         // the gain in, a spot past white would hit the cap at high Exposure and lose its ratios.
         let pick_scale = 1.0 / (libm::exp2f(stops) - 1.0);
         let levelled = |neg: [f32; 3]| {
-            let mut out = [0.0; 3];
+            let mut free = [0.0; 3];
+            let mut capped = [0.0; 3];
             for ch in 0..3 {
-                out[ch] = levelled_positive(neg[ch], enc, t_black[ch], exponent[ch], pick_scale);
+                let e = film::exposure_encoded(neg[ch], enc, t_black[ch], exponent[ch]);
+                free[ch] = ((e - 1.0) * pick_scale).max(0.0);
+                capped[ch] = free[ch].min(LEVELS_CAP);
             }
-            out
+            // Within the cap at some Exposure, the ratios are the ones the conversion sees there.
+            // Past that the conversion clips the sample at every Exposure, and the capped values
+            // keep a spot past white from tinting.
+            if free.iter().all(|v| *v <= PICK_REACH) { free } else { capped }
         };
         // Brightness, the profile's mid-tone gamma and the per-channel balance as one exponent per
         // channel on the linear positive (a gamma in encoded space is close to the same gamma on
@@ -425,9 +431,13 @@ pub const TABLE_SIZE: usize = 2048;
 /// then zeroes the other two.
 const LEVELS_CAP: f32 = 16.0;
 
-/// The levelled linear positive of one scan value, capped at [`LEVELS_CAP`]: the conversion and
-/// the neutral pick in [`Converter::new`] both go through it, so the colour stage sees the same
-/// values from either.
+/// Largest exposure-free level the neutral pick keeps uncapped: [`LEVELS_CAP`] at the lowest
+/// Exposure (-10 stops), the least gain at which the conversion still reaches that level.
+const PICK_REACH: f32 = LEVELS_CAP * 1024.0;
+
+/// The levelled linear positive of one scan value, capped at [`LEVELS_CAP`]. The neutral pick in
+/// [`Converter::new`] builds the same levels without the exposure gain, and caps them only past
+/// [`PICK_REACH`].
 fn levelled_positive(v: f32, enc: Encoding, t_black: f32, exponent: f32, scale: f32) -> f32 {
     let e = film::exposure_encoded(v, enc, t_black, exponent);
     ((e - 1.0) * scale).clamp(0.0, LEVELS_CAP)
@@ -800,6 +810,18 @@ mod tests {
                 assert!((0..3).all(|ch| (want[ch] - got[ch]).abs() < 1e-4), "{enc:?} at {exposure}: {got:?} vs {want:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_picked_sample_converts_to_grey_at_low_exposure() {
+        // At -10 stops the conversion keeps this sample under the cap, while without the exposure
+        // gain the pick is far over it: the gains must still equalize the channels.
+        let a = Analysis::manual([0.6; 3]);
+        let p = Params { exposure: -10.0, tone: Tone::Linear, ..Params::default() };
+        let pick = [0.0001, 0.0002, 0.0003];
+        let out = Converter::new(&a, &p, Encoding::Linear, Some(pick)).convert(pick);
+        let (lo, hi) = out.iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
+        assert!(hi > 0.0 && hi - lo < 0.01 * hi, "{out:?}");
     }
 
     #[test]
