@@ -324,7 +324,9 @@ pub fn check_pipeline(device: &wgpu::Device, build: impl FnOnce(&wgpu::Device)) 
 /// before the new process exists, so a resource the new process must own (the Nightly session
 /// lease) is released first. `cpu_only` sets `LIGHTCRAFT_GPU=0` for the new process: this start
 /// turned GPU compute off for a crash or loss marker it removed, and the switched-off preference is
-/// saved only once the app is created, which a failed start never reached.
+/// saved only once the app is created, which a failed start never reached. If this start was itself
+/// a GPU-loss restart, the retry carries that marker forward so the window that comes up still
+/// shows the reset notice and keeps the repeat-loss guard.
 pub fn relaunch_after_failure(files: &Files, cpu_only: bool, before_spawn: impl FnOnce()) -> bool {
     if !files.armed() {
         return false;
@@ -334,7 +336,7 @@ pub fn relaunch_after_failure(files: &Files, cpu_only: bool, before_spawn: impl 
     files.release_for_relaunch();
     log::warn!("window: the renderer failed to start; starting again with the next one");
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    respawn(&args, false, cpu_only, before_spawn)
+    respawn(&args, RespawnReason::RendererFailure, cpu_only, before_spawn)
 }
 
 /// The window stopped on a lost GPU device (issue #1337): start the app again with `args`, which
@@ -344,7 +346,7 @@ pub fn relaunch_after_failure(files: &Files, cpu_only: bool, before_spawn: impl 
 /// could not be recorded in the settings folder.
 pub fn relaunch_after_gpu_lost(args: Vec<std::ffi::OsString>, cpu_only: bool, before_spawn: impl FnOnce()) -> bool {
     log::warn!("window: the GPU device was lost; starting again");
-    respawn(&args, true, cpu_only, before_spawn)
+    respawn(&args, RespawnReason::GpuLost, cpu_only, before_spawn)
 }
 
 /// Set on the process [`relaunch_after_gpu_lost`] starts, so it can say why it restarted.
@@ -419,23 +421,35 @@ fn is_gpu_disabled_value(value: Option<&str>) -> bool {
     value.is_some_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"))
 }
 
+/// Why LightCraft is relaunching itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RespawnReason {
+    /// Pre-app renderer startup failed: try the next renderer, carrying [`GPU_LOST_VAR`] forward
+    /// when this start was itself a GPU-loss restart.
+    RendererFailure,
+    /// The running window lost its GPU device: mark the restart with [`GPU_LOST_VAR`].
+    GpuLost,
+}
+
 /// Build the relaunch command: strip inherited one-shot markers first, then set the retry counter
-/// and any markers needed for the new launch. When the user already disabled GPU compute via
-/// `LIGHTCRAFT_GPU`, leave that variable alone without setting [`RELAUNCH_CPU_ONLY_VAR`] so later
-/// children keep the user's setting.
+/// and any markers needed for the new launch. A pre-app renderer retry after a GPU-loss restart
+/// keeps [`GPU_LOST_VAR`] so the window that opens still shows the reset notice and keeps the
+/// repeat-loss guard; an ordinary renderer retry does not. When the user already disabled GPU
+/// compute via `LIGHTCRAFT_GPU`, leave that variable alone without setting
+/// [`RELAUNCH_CPU_ONLY_VAR`] so later children keep the user's setting.
 fn build_respawn_command(
     exe: &std::path::Path,
     args: &[std::ffi::OsString],
     tries: u32,
     current: RelaunchEnv,
     current_gpu_var: Option<&str>,
-    gpu_lost: bool,
+    reason: RespawnReason,
     cpu_only: bool,
 ) -> std::process::Command {
     let mut command = std::process::Command::new(exe);
     current.strip_from(&mut command);
     command.args(args).env(RETRY_VAR, (tries + 1).to_string());
-    if gpu_lost {
+    if reason == RespawnReason::GpuLost || current.after_gpu_lost {
         command.env(GPU_LOST_VAR, "1");
     }
     if cpu_only {
@@ -454,7 +468,7 @@ fn retries() -> u32 {
 /// Start this program again with `args`, counting the relaunch. `before_spawn` runs once the
 /// decision is made and before the new process exists, so a resource the new process must own (the
 /// Nightly session lease) is released first.
-fn respawn(args: &[std::ffi::OsString], gpu_lost: bool, cpu_only: bool, before_spawn: impl FnOnce()) -> bool {
+fn respawn(args: &[std::ffi::OsString], reason: RespawnReason, cpu_only: bool, before_spawn: impl FnOnce()) -> bool {
     let tries = retries();
     if tries >= MAX_RETRIES {
         log::error!("window: relaunched {tries} times already; not again");
@@ -463,7 +477,7 @@ fn respawn(args: &[std::ffi::OsString], gpu_lost: bool, cpu_only: bool, before_s
     let Ok(exe) = std::env::current_exe() else { return false };
     before_spawn();
     let current_gpu_var = std::env::var(GPU_VAR).ok();
-    let mut command = build_respawn_command(&exe, args, tries, relaunch_env(), current_gpu_var.as_deref(), gpu_lost, cpu_only);
+    let mut command = build_respawn_command(&exe, args, tries, relaunch_env(), current_gpu_var.as_deref(), reason, cpu_only);
     command.spawn().map_err(|e| log::error!("window: could not start again: {e}")).is_ok()
 }
 
@@ -758,30 +772,60 @@ mod tests {
         let args = [std::ffi::OsString::from("--no-demo")];
 
         // GPU-loss relaunch when the loss could not be recorded and the user did not set LIGHTCRAFT_GPU.
-        let cmd = build_respawn_command(exe, &args, 0, RelaunchEnv::from_env(None, None), None, true, true);
+        let cmd = build_respawn_command(exe, &args, 0, RelaunchEnv::from_env(None, None), None, RespawnReason::GpuLost, true);
         assert_eq!(cmd_env(&cmd, GPU_LOST_VAR), Some(Some(std::ffi::OsStr::new("1"))));
         assert_eq!(cmd_env(&cmd, GPU_VAR), Some(Some(std::ffi::OsStr::new("0"))));
         assert_eq!(cmd_env(&cmd, RELAUNCH_CPU_ONLY_VAR), Some(Some(std::ffi::OsStr::new("1"))));
         assert_eq!(cmd_env(&cmd, RETRY_VAR), Some(Some(std::ffi::OsStr::new("1"))));
 
         // GPU-loss relaunch when the user already set LIGHTCRAFT_GPU=0: preserve the user's setting.
-        let cmd = build_respawn_command(exe, &args, 0, RelaunchEnv::from_env(None, None), Some("0"), true, true);
+        let cmd = build_respawn_command(exe, &args, 0, RelaunchEnv::from_env(None, None), Some("0"), RespawnReason::GpuLost, true);
         assert_eq!(cmd_env(&cmd, GPU_LOST_VAR), Some(Some(std::ffi::OsStr::new("1"))));
         assert_eq!(cmd_env(&cmd, RELAUNCH_CPU_ONLY_VAR), Some(None), "do not claim ownership of user's LIGHTCRAFT_GPU");
         assert_eq!(cmd_env(&cmd, GPU_VAR), None, "user's LIGHTCRAFT_GPU is inherited untouched");
 
-        // Renderer-failure relaunch after a cpu_only GPU-loss restart with cpu_only=false strips all three.
+        // Renderer-failure relaunch after a cpu_only GPU-loss restart with cpu_only=false strips
+        // the cpu-only markers while preserving the GPU-loss restart marker.
         let inherited = RelaunchEnv::from_env(Some("1"), Some("1"));
-        let cmd = build_respawn_command(exe, &args, 1, inherited, Some("0"), false, false);
-        assert_eq!(cmd_env(&cmd, GPU_LOST_VAR), Some(None));
+        let cmd = build_respawn_command(exe, &args, 1, inherited, Some("0"), RespawnReason::RendererFailure, false);
+        assert_eq!(cmd_env(&cmd, GPU_LOST_VAR), Some(Some(std::ffi::OsStr::new("1"))));
         assert_eq!(cmd_env(&cmd, RELAUNCH_CPU_ONLY_VAR), Some(None));
         assert_eq!(cmd_env(&cmd, GPU_VAR), Some(None));
 
-        // Renderer-failure relaunch with cpu_only=true keeps GPU off and keeps the relaunch marker,
-        // while dropping the stale GPU-loss restart notice marker.
-        let cmd = build_respawn_command(exe, &args, 1, inherited, Some("0"), false, true);
-        assert_eq!(cmd_env(&cmd, GPU_LOST_VAR), Some(None));
+        // Renderer-failure relaunch with cpu_only=true keeps GPU off, keeps the cpu-only marker,
+        // and preserves the GPU-loss restart marker.
+        let cmd = build_respawn_command(exe, &args, 1, inherited, Some("0"), RespawnReason::RendererFailure, true);
+        assert_eq!(cmd_env(&cmd, GPU_LOST_VAR), Some(Some(std::ffi::OsStr::new("1"))));
         assert_eq!(cmd_env(&cmd, GPU_VAR), Some(Some(std::ffi::OsStr::new("0"))));
         assert_eq!(cmd_env(&cmd, RELAUNCH_CPU_ONLY_VAR), Some(Some(std::ffi::OsStr::new("1"))));
+    }
+
+    /// A pre-app renderer retry after a GPU-loss restart preserves `LIGHTCRAFT_GPU_LOST_RESTART`
+    /// so the window that comes up still shows the reset notice and keeps the repeat-loss guard;
+    /// an ordinary renderer retry or a spawned child process strips it.
+    #[test]
+    fn renderer_retry_keeps_gpu_loss_marker_only_after_loss_restart() {
+        let exe = std::path::Path::new("lightcraft");
+        let args = [std::ffi::OsString::from("--no-demo")];
+
+        // Retry after a GPU-loss restart keeps the loss marker (both with and without cpu-only).
+        let after_loss = RelaunchEnv::from_env(Some("1"), None);
+        let cmd = build_respawn_command(exe, &args, 1, after_loss, None, RespawnReason::RendererFailure, true);
+        assert_eq!(cmd_env(&cmd, GPU_LOST_VAR), Some(Some(std::ffi::OsStr::new("1"))));
+
+        let after_loss_cpu_only = RelaunchEnv::from_env(Some("1"), Some("1"));
+        let cmd = build_respawn_command(exe, &args, 1, after_loss_cpu_only, Some("0"), RespawnReason::RendererFailure, true);
+        assert_eq!(cmd_env(&cmd, GPU_LOST_VAR), Some(Some(std::ffi::OsStr::new("1"))));
+
+        // An ordinary renderer retry does not set the loss marker (and strips any stale value).
+        for ordinary in [RelaunchEnv::from_env(None, None), RelaunchEnv::from_env(Some("0"), None)] {
+            let cmd = build_respawn_command(exe, &args, 0, ordinary, None, RespawnReason::RendererFailure, false);
+            assert_eq!(cmd_env(&cmd, GPU_LOST_VAR), Some(None));
+        }
+
+        // Ordinary children spawned by a GPU-loss restart still strip the loss marker.
+        let mut child = std::process::Command::new("editor");
+        after_loss.strip_from(&mut child);
+        assert_eq!(cmd_env(&child, GPU_LOST_VAR), Some(None));
     }
 }
