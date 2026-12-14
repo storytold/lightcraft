@@ -206,8 +206,9 @@ pub struct Library {
     presets_saved: PresetsSaved,
     view_written: Vec<u8>,
     /// Settings files that were unreadable or damaged when the library opened (`library.info` →
-    /// `settingsWarnings`; shown by the UI once, see [`Session::take_library_warnings`]).
-    pub settings_warnings: Vec<String>,
+    /// `settingsWarnings`), what opening or a snapshot upgraded, and a lock that couldn't be taken;
+    /// shown by the UI once, see [`Session::take_library_notices`].
+    pub settings_warnings: Vec<LibraryWarning>,
     warnings_reported: usize,
     /// Settings files that couldn't be read or set aside: never overwritten this session.
     blocked: Vec<&'static str>,
@@ -472,7 +473,7 @@ fn poll_compaction(lib: &mut Library) {
 fn note_upgrade_kept(lib: &mut Library) {
     let kept = lib.journal.take_kept();
     if let Some(note) = kept_note(&kept, None) {
-        lib.settings_warnings.push(note);
+        lib.settings_warnings.push(LibraryWarning { kind: LibraryWarningKind::Upgraded, text: note });
         lib.report.kept.extend(kept);
     }
 }
@@ -518,6 +519,24 @@ struct SettingsLoad {
     warnings: Vec<String>,
     /// Files not to overwrite this session.
     blocked: Vec<&'static str>,
+}
+
+/// What a library warning is about, so a front end can head it (issue #5658).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryWarningKind {
+    /// Opening (or a later snapshot) upgraded the library; the files it was are kept.
+    Upgraded,
+    /// The `catalog.lock` couldn't be taken.
+    Unlocked,
+    /// A settings file was damaged, unreadable, or partly unusable.
+    Settings,
+}
+
+/// A warning about the open library: what it is about, and the text to show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibraryWarning {
+    pub kind: LibraryWarningKind,
+    pub text: String,
 }
 
 /// What to tell the person when opening the library upgraded it: the files it was are kept
@@ -1076,7 +1095,12 @@ impl Session {
             forgot_local: None,
             presets_saved,
             view_written,
-            settings_warnings: unlocked_warning(lock.as_ref()).into_iter().chain(kept).chain(settings.warnings).collect(),
+            settings_warnings: unlocked_warning(lock.as_ref())
+                .into_iter()
+                .map(|text| LibraryWarning { kind: LibraryWarningKind::Unlocked, text })
+                .chain(kept.map(|text| LibraryWarning { kind: LibraryWarningKind::Upgraded, text }))
+                .chain(settings.warnings.into_iter().map(|text| LibraryWarning { kind: LibraryWarningKind::Settings, text }))
+                .collect(),
             warnings_reported: 0,
             blocked: settings.blocked,
             folder,
@@ -1572,9 +1596,16 @@ impl Session {
         written.map_err(EngineError::Other)
     }
 
-    /// Warnings about the open library not handed out yet: its settings files, and a lock that
-    /// couldn't be taken (the UI shows each once; the CLI and MCP print them on stderr).
+    /// Warnings about the open library not handed out yet: its settings files, an upgrade that
+    /// kept the files it was, and a lock that couldn't be taken (the UI shows each once; the CLI
+    /// and MCP print them on stderr).
     pub fn take_library_warnings(&mut self) -> Vec<String> {
+        self.take_library_notices().into_iter().map(|w| w.text).collect()
+    }
+
+    /// [`Session::take_library_warnings`] with what each one is about, so a front end can head it
+    /// (issue #5658). Shares the same cursor: each warning is handed out once by either.
+    pub fn take_library_notices(&mut self) -> Vec<LibraryWarning> {
         let Some(lib) = self.library.as_mut() else { return vec![] };
         let new = lib.settings_warnings[lib.warnings_reported..].to_vec();
         lib.warnings_reported = lib.settings_warnings.len();
