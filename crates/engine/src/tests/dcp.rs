@@ -561,3 +561,56 @@ fn an_oversized_camera_profile_is_refused_while_it_is_read() {
     assert_eq!(r["failed"][0][1], json!("the camera profile is larger than 64 MiB"), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A merge that turns the conversion on and chooses an imported camera profile works the Auto white balance out on the
+/// positive of the photo developed with that profile, as choosing the profile first and then converting does.
+#[test]
+fn a_merge_choosing_a_profile_and_converting_reads_the_new_profile() {
+    let dir = temp_dir("merge-profile");
+    let (mut s, id, dcp_id) = library_with_profile(&dir);
+    let wb = |s: &Session| {
+        let d = s.develop_of(id).unwrap();
+        (d.wb.temp, d.wb.tint)
+    };
+    let convert = json!({"negative": {"enabled": true}});
+    // the photo's colour with the profile, converted
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    s.execute("develop.merge", &json!({"settings": convert})).unwrap();
+    let with = wb(&s);
+    // the same in one merge, the photo not having the profile yet
+    s.execute("develop.negative", &json!({"on": false})).unwrap();
+    s.execute("develop.profile", &json!({"id": "lc.color"})).unwrap();
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    s.execute("develop.merge", &json!({"settings": convert})).unwrap();
+    let without = wb(&s);
+    assert_ne!(with, without, "the profile changes the Auto result, or the test shows nothing");
+    s.execute("develop.negative", &json!({"on": false})).unwrap();
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}, "profile": {"id": dcp_id}}})).unwrap();
+    assert_eq!(wb(&s), with);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A command that could not work an Auto white balance out (the pixels did not load) still succeeds, keeps the
+/// white balance, and names the photo in its result.
+#[test]
+fn a_command_names_the_photos_whose_auto_white_balance_was_kept() {
+    let dir = temp_dir("kept");
+    let (mut s, id, _) = library_with_profile(&dir);
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    let before = s.develop_of(id).unwrap().wb;
+    let fine = s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+    assert!(fine.get("autoWbKept").is_none(), "{fine}");
+    s.media.forget(id);
+    std::fs::remove_file(dir.join("files").join("IMG_0003.dng")).unwrap();
+    let r = s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}}})).unwrap();
+    assert_eq!(r["autoWbKept"], json!([id.0]), "{r}");
+    assert!(s.develop_of(id).unwrap().negative.enabled);
+    assert_eq!(s.develop_of(id).unwrap().wb, before);
+    let r = s.execute("develop.negative", &json!({"on": false})).unwrap();
+    assert!(r.get("autoWbKept").is_some(), "{r}");
+    // the next command starts clean
+    let r = s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+    assert!(r.get("autoWbKept").is_none(), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

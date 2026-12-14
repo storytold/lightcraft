@@ -98,6 +98,7 @@ pub mod tracklog;
 mod view;
 pub mod walk;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
@@ -295,6 +296,65 @@ fn filter_depends_on_clock(filter: &Filter, catalog: &Catalog) -> bool {
 static VISIBLE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static LIBRARY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Work out the Auto white balance of the positive `d` draws from `src` (decoded with `info`) and store it in `d`.
+fn work_out_auto_wb(src: &lightcraft_raster::Rgb32f, info: &lightcraft_pipeline::SourceInfo, d: &mut DevelopSettings) {
+    let (t, tint) = lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(src, d), info);
+    lightcraft_pipeline::local::normalize_wb(d, info);
+    d.wb.mode = lightcraft_develop::WbMode::Auto;
+    d.wb.temp = t.clamp(2000.0, 50000.0);
+    d.wb.tint = tint.clamp(-150.0, 150.0);
+}
+
+/// Call `f` on every `SetDevelop` of `op`, through nested batches, in order.
+fn visit_set_develop(op: &Op, f: &mut impl FnMut(&Op)) {
+    match op {
+        Op::Batch { ops } => ops.iter().for_each(|o| visit_set_develop(o, f)),
+        Op::SetDevelop { .. } => f(op),
+        _ => {}
+    }
+}
+
+/// Put `changed` (the settings of the `SetDevelop` ops by their order in [`visit_set_develop`]) into `op`. The History
+/// step a batch pushes after a changed `SetDevelop` for the settings it set takes the new ones too.
+fn write_refreshed(op: &mut Op, at: &mut usize, changed: &HashMap<usize, Arc<DevelopSettings>>) {
+    match op {
+        Op::Batch { ops } => {
+            // per photo: (index of the op, settings before, settings after)
+            let mut set: HashMap<PhotoId, Vec<(usize, Arc<DevelopSettings>, Arc<DevelopSettings>)>> = HashMap::new();
+            for (i, o) in ops.iter_mut().enumerate() {
+                match o {
+                    Op::SetDevelop { id, settings, .. } => {
+                        if let Some(next) = changed.get(at) {
+                            set.entry(*id).or_default().push((i, std::mem::replace(settings, next.clone()), next.clone()));
+                        }
+                        *at += 1;
+                    }
+                    Op::Batch { .. } => write_refreshed(o, at, changed),
+                    _ => {}
+                }
+            }
+            if set.is_empty() {
+                return;
+            }
+            for (j, o) in ops.iter_mut().enumerate() {
+                if let Op::PushHistory { id, step } = o
+                    && let Some(sets) = set.get(id)
+                    && let Some((_, _, next)) = sets.iter().find(|(i, old, _)| *i < j && *step.settings == **old)
+                {
+                    step.settings = next.clone();
+                }
+            }
+        }
+        Op::SetDevelop { settings, .. } => {
+            if let Some(next) = changed.get(at) {
+                *settings = next.clone();
+            }
+            *at += 1;
+        }
+        _ => {}
+    }
+}
+
 /// What an edit does with an Auto white balance when it converts a negative differently.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AutoWb {
@@ -365,6 +425,9 @@ pub struct Session {
     /// Set by a command whose change must not rewrite the photo's XMP sidecar even with auto-write on
     /// (a catalog-only edit of data the sidecar writer does not emit); consumed when the command ends.
     pub(crate) skip_auto_write: bool,
+    /// The photos whose Auto white balance a command left as it was because their pixels didn't load
+    /// ([`Session::refresh_auto_wb_in`]); the command's result names them (`autoWbKept`).
+    pub(crate) auto_wb_kept: Vec<PhotoId>,
     /// The order of Reload from Disk runs, so an older one finishing late is dropped ([`cmd::reload`]).
     pub(crate) reload_tickets: cmd::reload::Tickets,
     /// Photos whose automatic XMP sidecar write failed (their folder offline, read-only or full), written again by
@@ -510,7 +573,7 @@ pub struct Session {
     pub recent_keywords: Vec<String>,
     /// Before/After: the "before" settings chosen per photo (this session; default: the photo's
     /// import state). See `cmd/before.rs`.
-    pub before: std::collections::HashMap<PhotoId, Arc<DevelopSettings>>,
+    pub before: HashMap<PhotoId, Arc<DevelopSettings>>,
     /// File probes from the last import review (`library.importPreview`), reused by the import.
     pub import_probes: std::collections::HashMap<String, media::ProbeInfo>,
     /// The last Synchronize Folder scan, which `folder.synchronize` acts on while it is current
@@ -520,7 +583,7 @@ pub struct Session {
     /// its detector-made regions ([`cmd::face_detect::detector_made`]); photos never so changed are absent. Background
     /// detection is not one of them. A saved folder scan ignores a photo's detector-made regions only while its count
     /// stays as it was when the scan began.
-    pub(crate) detector_region_edits: std::collections::HashMap<PhotoId, u64>,
+    pub(crate) detector_region_edits: HashMap<PhotoId, u64>,
     /// Background tasks in flight (imports, exports, preview builds…), for the activity stack and
     /// `activity.list` / `activity.cancel`.
     pub activity: activity::Activity,
@@ -627,6 +690,7 @@ impl Session {
             interaction: None,
             interaction_serial: 0,
             skip_auto_write: false,
+            auto_wb_kept: Vec::new(),
             reload_tickets: Default::default(),
             unsaved_sidecars: Default::default(),
             denoise: Default::default(),
@@ -799,10 +863,27 @@ impl Session {
     fn run_command(&mut self, id: &str, journal: Option<&Value>, f: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
         let log_start = self.pending_log.len();
         let was_active = self.active();
+        if self.depth == 0 {
+            self.auto_wb_kept.clear();
+        }
         self.depth += 1;
         // last-resort guard: a panic in a command is that command's error, not a crash
-        let r = guard::catch(&format!("`{id}`"), || f(self)).unwrap_or_else(|e| Err(EngineError::Other(e)));
+        let mut r = guard::catch(&format!("`{id}`"), || f(self)).unwrap_or_else(|e| Err(EngineError::Other(e)));
         self.depth -= 1;
+        // an Auto white balance that stayed as it was (its photo's pixels didn't load) is told, not only logged
+        if self.depth == 0 && !self.auto_wb_kept.is_empty() {
+            let mut kept: Vec<u64> = std::mem::take(&mut self.auto_wb_kept).iter().map(|p| p.0).collect();
+            kept.sort_unstable();
+            kept.dedup();
+            r = r.map(|v| match v {
+                Value::Null => serde_json::json!({"autoWbKept": kept}),
+                Value::Object(mut o) => {
+                    o.insert("autoWbKept".into(), serde_json::json!(kept));
+                    Value::Object(o)
+                }
+                other => other,
+            });
+        }
         if self.depth == 0 && was_active.is_some() && self.active() != was_active {
             self.previous_active = was_active;
             if let Some(left) = was_active {
@@ -1103,7 +1184,7 @@ impl Session {
     /// is decided by the library when the merged step is undone, as before.
     fn merged_stem_shares(&self, fs: &dyn rename::MoveFs, steps: &[UndoEntry]) -> Option<rename::StemShares> {
         // per photo: its path before each step that sets it, in order
-        let mut paths: std::collections::HashMap<PhotoId, Vec<(usize, String)>> = std::collections::HashMap::new();
+        let mut paths: HashMap<PhotoId, Vec<(usize, String)>> = std::collections::HashMap::new();
         for (i, step) in steps.iter().enumerate() {
             for (id, before) in rename::file_sources(&step.op) {
                 paths.entry(id).or_default().push((i, before));
@@ -1516,65 +1597,71 @@ impl Session {
     /// An Auto white balance belongs to the pixels it was worked out on: when the change from
     /// `before` to `d` converts photo `id` differently (a film negative's positive), work it out
     /// again on the new positive. Nothing is decoded for a photo not on Auto, or converted alike.
+    /// The photo is read as `d` would have it (its camera profile too).
     pub(crate) fn refresh_auto_wb(&mut self, id: PhotoId, before: &DevelopSettings, d: &mut DevelopSettings) -> Result<()> {
-        use lightcraft_develop::WbMode;
-        if d.wb.mode != WbMode::Auto || cmd::converts_alike(before, d) {
+        if d.wb.mode != lightcraft_develop::WbMode::Auto || cmd::converts_alike(before, d) {
             return Ok(());
         }
         // the pixels with the facts the decoder gave, read before the cache can evict the entry
         // (a header's facts alone lack a raw's camera colour, and Auto would take the fallback calculation)
         let (src, info) = self
-            .sources_now(&[id], crate::media::SourceLevel::Thumb)
+            .sources_with(&[(id, Some(Arc::new(d.clone())))], crate::media::SourceLevel::Thumb)
             .into_iter()
             .next()
             .ok_or_else(|| EngineError::Other("no such photo".into()))?
             .1
             .map_err(EngineError::Other)?;
-        let (t, tint) = lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src, d), &info);
-        lightcraft_pipeline::local::normalize_wb(d, &info);
-        d.wb.mode = WbMode::Auto;
-        d.wb.temp = t.clamp(2000.0, 50000.0);
-        d.wb.tint = tint.clamp(-150.0, 150.0);
+        work_out_auto_wb(&src, &info, d);
         Ok(())
     }
 
-    /// [`Session::refresh_auto_wb`] for every photo `op` sets (a batch's ops one by one, each
-    /// against the photo as it is now). A history or snapshot restore and a read of a sidecar bring
-    /// their own white balance and keep it. A photo whose pixels don't load keeps its white balance.
+    /// [`Session::refresh_auto_wb`] for every photo `op` sets, through nested batches: each
+    /// against the photo as it is now. Only the ops that need it are read: their photos are decoded
+    /// in parallel, as their new settings leave them, and the History steps a batch pushes for
+    /// them carry the refreshed settings too. A photo whose pixels don't load keeps its white
+    /// balance and is noted in [`Session::auto_wb_kept`]. (The edits that bring their own white
+    /// balance don't come here: [`AutoWb::Keep`].)
     fn refresh_auto_wb_in(&mut self, op: &mut Op) {
-        match op {
-            Op::Batch { ops } => {
-                for i in 0..ops.len() {
-                    let old = match &ops[i] {
-                        Op::SetDevelop { id, settings, .. } => Some((*id, settings.clone())),
-                        _ => None,
-                    };
-                    self.refresh_auto_wb_in(&mut ops[i]);
-                    let (Some((photo, old)), Op::SetDevelop { settings: new, .. }) = (old, &ops[i]) else { continue };
-                    let new = new.clone();
-                    // the History step the batch pushes for these settings carries the refreshed ones too
-                    for later in &mut ops[i + 1..] {
-                        if let Op::PushHistory { id, step } = later
-                            && *id == photo
-                            && *step.settings == *old
-                        {
-                            step.settings = new.clone();
+        use lightcraft_develop::WbMode;
+        let mut needy: Vec<(usize, PhotoId, Arc<DevelopSettings>)> = Vec::new();
+        let mut at = 0;
+        visit_set_develop(op, &mut |o| {
+            if let Op::SetDevelop { id, settings, .. } = o {
+                if settings.wb.mode == WbMode::Auto
+                    && let Some(before) = self.develop_of(*id)
+                    && !cmd::converts_alike(&before, settings)
+                {
+                    needy.push((at, *id, settings.clone()));
+                }
+                at += 1;
+            }
+        });
+        if needy.is_empty() {
+            return;
+        }
+        // a core's worth of thumbnails at a time (as [`Session::own_auto_wb`])
+        let batch = rayon::current_num_threads().clamp(1, 16);
+        let mut changed: HashMap<usize, Arc<DevelopSettings>> = HashMap::new();
+        for chunk in needy.chunks(batch) {
+            let asked: Vec<(PhotoId, Option<Arc<DevelopSettings>>)> = chunk.iter().map(|(_, id, d)| (*id, Some(d.clone()))).collect();
+            for ((at, id, d), (_, src)) in chunk.iter().zip(self.sources_with(&asked, crate::media::SourceLevel::Thumb)) {
+                match src {
+                    Ok((src, info)) => {
+                        let mut next = (**d).clone();
+                        work_out_auto_wb(&src, &info, &mut next);
+                        if next != **d {
+                            changed.insert(*at, Arc::new(next));
                         }
+                    }
+                    Err(e) => {
+                        log::warn!("Auto white balance on photo {}: {e}", id.0);
+                        self.auto_wb_kept.push(*id);
                     }
                 }
             }
-            Op::SetDevelop { id, settings, .. } => {
-                let Some(before) = self.develop_of(*id) else { return };
-                if settings.wb.mode != lightcraft_develop::WbMode::Auto || cmd::converts_alike(&before, settings) {
-                    return;
-                }
-                let mut d = (**settings).clone();
-                match self.refresh_auto_wb(*id, &before, &mut d) {
-                    Ok(()) => *settings = Arc::new(d),
-                    Err(e) => log::warn!("Auto white balance on photo {}: {e}", id.0),
-                }
-            }
-            _ => {}
+        }
+        if !changed.is_empty() {
+            write_refreshed(op, &mut 0, &changed);
         }
     }
 
@@ -1684,7 +1771,7 @@ impl Session {
     /// White balance goes on each photo as the active photo's mode or value on the photo's own
     /// scale ([`sync_same`]): As Shot its own camera white, Auto its own (`own_auto`, worked out on
     /// its pixels), a Temp or Tint the same number, only the slider that moved.
-    fn auto_sync_ops(&self, id: PhotoId, new: &DevelopSettings, label: &str, own_auto: &std::collections::HashMap<PhotoId, (f64, f64)>) -> Vec<Op> {
+    fn auto_sync_ops(&self, id: PhotoId, new: &DevelopSettings, label: &str, own_auto: &HashMap<PhotoId, (f64, f64)>) -> Vec<Op> {
         if !self.auto_sync_applies(id, label) {
             return Vec::new();
         }

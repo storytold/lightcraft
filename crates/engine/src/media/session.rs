@@ -767,11 +767,14 @@ impl crate::Session {
 
     /// Prefer decoder facts to header-only metadata for pixel-statistics commands.
     pub fn source_info(&self, id: PhotoId) -> SourceInfo {
-        let photo = self.catalog.photo(id);
-        let header = photo.map(|p| source_info(p)).unwrap_or_default();
-        let profile = photo.and_then(|p| self.media.camera_profile_of(p)).map(|(tag, _)| tag);
-        let lens = photo.and_then(|p| super::cache::chosen_lens(p));
-        self.media.source_facts(id, header, profile.as_deref(), lens.as_deref())
+        self.catalog.photo(id).map_or_else(SourceInfo::default, |p| self.source_info_of(p))
+    }
+
+    /// [`Session::source_info`] of photo `photo` as given (its develop settings may not be the catalog's).
+    fn source_info_of(&self, photo: &Photo) -> SourceInfo {
+        let profile = self.media.camera_profile_of(photo).map(|(tag, _)| tag);
+        let lens = super::cache::chosen_lens(photo);
+        self.media.source_facts(photo.id, source_info(photo), profile.as_deref(), lens.as_deref())
     }
 
     /// The source proxy for pixel-statistics commands (auto tone/WB), loading synchronously.
@@ -792,14 +795,40 @@ impl crate::Session {
     /// not one after another. In the order of `ids`. Callers pass a few at a time (all of them are
     /// held decoded until this returns).
     pub(crate) fn sources_now(&mut self, ids: &[PhotoId], level: SourceLevel) -> Vec<(PhotoId, Result<(Arc<Rgb32f>, SourceInfo), String>)> {
+        let asked: Vec<_> = ids.iter().map(|&id| (id, None)).collect();
+        self.sources_with(&asked, level)
+    }
+
+    /// [`Session::sources_now`] with each photo read as its develop settings (when given) would have
+    /// it: the camera profile and the hot-pixel setting a source is decoded with come from them.
+    pub(crate) fn sources_with(
+        &mut self,
+        asked: &[(PhotoId, Option<Arc<DevelopSettings>>)],
+        level: SourceLevel,
+    ) -> Vec<(PhotoId, Result<(Arc<Rgb32f>, SourceInfo), String>)> {
         use rayon::prelude::*;
+        let photos: Vec<(PhotoId, Option<Arc<Photo>>)> = asked
+            .iter()
+            .map(|(id, develop)| {
+                let photo = self.catalog.photo(*id).map(|p| match develop {
+                    Some(d) if !Arc::ptr_eq(&p.develop, d) => {
+                        let mut q = (**p).clone();
+                        q.develop = d.clone();
+                        Arc::new(q)
+                    }
+                    _ => p.clone(),
+                });
+                (*id, photo)
+            })
+            .collect();
         let refs: Vec<(PhotoId, Option<SourceRef>)> =
-            ids.iter().map(|&id| (id, self.catalog.photo(id).cloned().map(|p| self.media.source_ref(&p, level)))).collect();
+            photos.iter().map(|(id, photo)| (*id, photo.as_ref().map(|p| self.media.source_ref(p, level)))).collect();
         let loaded: Vec<(PhotoId, Result<super::source::DecodedSource, String>)> =
             refs.into_par_iter().map(|(id, r)| (id, r.ok_or_else(|| "no such photo".to_string()).and_then(|r| r.load_source()))).collect();
         loaded
             .into_iter()
-            .map(|(id, r)| {
+            .zip(photos)
+            .map(|((id, r), (_, photo))| {
                 let r = r.map(|r| {
                     let image = r.image.clone();
                     if let Some(info) = &r.info {
@@ -808,8 +837,8 @@ impl crate::Session {
                     // read before the insert: the cache's budget may evict this very entry, and
                     // the header facts alone lack the decoder's camera colour
                     let facts = match r.info {
-                        Some(_) => r.info_or(self.catalog.photo(id).map(|p| source_info(p)).unwrap_or_default()),
-                        None => self.source_info(id),
+                        Some(_) => r.info_or(photo.as_deref().map(source_info).unwrap_or_default()),
+                        None => photo.as_deref().map(|p| self.source_info_of(p)).unwrap_or_default(),
                     };
                     self.media.insert_source(id, level, r);
                     (image, facts)

@@ -11,6 +11,7 @@
 //! no "same" number and moves by as much as the active photo instead.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use lightcraft_catalog::PhotoId;
 use lightcraft_develop::{DevelopSettings, WbMode};
@@ -128,15 +129,16 @@ impl Session {
         // decoded thumbnails at once than that, whatever the cache keeps
         let batch = rayon::current_num_threads().clamp(1, 16);
         for chunk in others.chunks(batch) {
-            for (x, src) in self.sources_now(chunk, crate::media::SourceLevel::Thumb) {
+            // on the positive when that photo converts a negative, with its own settings and the
+            // conversion fields the sync changes, and decoded as the sync leaves it (its camera profile too)
+            let asked: Vec<(PhotoId, Arc<DevelopSettings>)> =
+                chunk.iter().map(|&x| (x, Arc::new(after(&self.develop_of(x).unwrap_or_default())))).collect();
+            let with: Vec<(PhotoId, Option<Arc<DevelopSettings>>)> = asked.iter().map(|(x, d)| (*x, Some(d.clone()))).collect();
+            for ((x, d), (_, src)) in asked.iter().zip(self.sources_with(&with, crate::media::SourceLevel::Thumb)) {
                 match src {
                     // with the facts its own decoder gave
                     Ok((src, info)) => {
-                        // on the positive when that photo converts a negative, with its own settings
-                        // and the conversion fields the sync changes
-                        let d = self.develop_of(x).unwrap_or_default();
-                        let d = after(&d);
-                        own.insert(x, lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src, &d), &info));
+                        own.insert(*x, lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src, d), &info));
                     }
                     Err(e) => log::warn!("Auto Sync: Auto white balance on photo {}: {e}", x.0),
                 }
