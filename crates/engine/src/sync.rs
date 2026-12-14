@@ -929,7 +929,7 @@ impl SyncCommit {
                 }
                 let n = ops.len();
                 if n > 0 {
-                    match s.commit("Read Metadata from File", Op::Batch { ops }) {
+                    match s.commit_keeping_wb("Read Metadata from File", Op::Batch { ops }) {
                         Ok(()) => report.read += n,
                         Err(e) => report.failed.push((String::new(), e.to_string())),
                     }

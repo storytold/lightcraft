@@ -1658,7 +1658,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let id = active(s, "version.restore")?;
             let i = index_req(p, "index", "version.restore")?;
             let v = s.catalog.photo(id).and_then(|ph| ph.versions.get(i).cloned()).ok_or_else(|| bad("version.restore", "no such version"))?;
-            s.set_develop(id, (*v.settings).clone(), &format!("Restore {}", v.name))?;
+            s.set_develop_keeping_wb(id, (*v.settings).clone(), &format!("Restore {}", v.name))?;
             ok()
         }),
         cmd!("version.delete", "Delete Version", [], None, "{index}", has_active, |s, p| {
@@ -1747,7 +1747,7 @@ fn go_to_history_step(s: &mut Session, c: &str, id: PhotoId, i: usize) -> Result
     let cursor = (i.saturating_add(1) < ph.history.len()).then_some(i);
     let label = format!("History: {}", st.label);
     let edited = Some((s.clock)());
-    s.commit(
+    s.commit_keeping_wb(
         &label,
         Op::Batch { ops: vec![Op::SetDevelop { id, settings: st.settings, label: label.clone(), edited }, Op::SetHistoryCursor { id, cursor }] },
     )?;

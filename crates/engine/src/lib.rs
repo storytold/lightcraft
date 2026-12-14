@@ -295,6 +295,15 @@ fn filter_depends_on_clock(filter: &Filter, catalog: &Catalog) -> bool {
 static VISIBLE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static LIBRARY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// What an edit does with an Auto white balance when it converts a negative differently.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AutoWb {
+    /// Work it out again on the new positive.
+    Refresh,
+    /// Keep the one the edit carries (a restore brings its own).
+    Keep,
+}
+
 pub struct Session {
     library_generation: u64,
     /// Auto Sync: edits to the active photo also change the other selected photos (the settings
@@ -850,10 +859,20 @@ impl Session {
         self.commit_with_read_invalidation(label, op, true)
     }
 
+    /// [`Session::commit`] for an op that brings its own white balance (a History step or version
+    /// restore, a read of a sidecar): an Auto one is kept as it comes, not worked out again.
+    pub(crate) fn commit_keeping_wb(&mut self, label: &str, op: Op) -> Result<()> {
+        self.commit_op(label, op, true, AutoWb::Keep)
+    }
+
     /// A completed source read must leave newer pending reads usable.
-    pub(crate) fn commit_with_read_invalidation(&mut self, label: &str, mut op: Op, invalidate_reads: bool) -> Result<()> {
+    pub(crate) fn commit_with_read_invalidation(&mut self, label: &str, op: Op, invalidate_reads: bool) -> Result<()> {
+        self.commit_op(label, op, invalidate_reads, AutoWb::Refresh)
+    }
+
+    fn commit_op(&mut self, label: &str, mut op: Op, invalidate_reads: bool, auto_wb: AutoWb) -> Result<()> {
         // an edit that converts a negative differently takes its Auto white balance along, in its own undo step
-        if !(label.starts_with("History:") || label.starts_with("Restore ") || label == "Read Metadata from File") {
+        if auto_wb == AutoWb::Refresh {
             self.refresh_auto_wb_in(&mut op);
         }
         let album_order = self.album_removal_order(&op);
@@ -1450,7 +1469,16 @@ impl Session {
 
     /// Change a photo's develop settings. During an interaction the change is previewed without an
     /// undo step; otherwise it is committed with a history entry.
-    pub fn set_develop(&mut self, id: PhotoId, mut settings: DevelopSettings, label: &str) -> Result<()> {
+    pub fn set_develop(&mut self, id: PhotoId, settings: DevelopSettings, label: &str) -> Result<()> {
+        self.set_develop_with(id, settings, label, AutoWb::Refresh)
+    }
+
+    /// [`Session::set_develop`] for settings that bring their own white balance (a version restore).
+    pub(crate) fn set_develop_keeping_wb(&mut self, id: PhotoId, settings: DevelopSettings, label: &str) -> Result<()> {
+        self.set_develop_with(id, settings, label, AutoWb::Keep)
+    }
+
+    fn set_develop_with(&mut self, id: PhotoId, mut settings: DevelopSettings, label: &str, auto_wb: AutoWb) -> Result<()> {
         self.pin_denoiser(id, &mut settings);
         let now = (self.clock)();
         // Auto Sync carries the edit as asked; each photo then fits its own crop (review of #1990)
@@ -1462,7 +1490,8 @@ impl Session {
             // it is compared with the preview shown now, whose stored white balance is the one `settings` carries
             let shown_now = self.develop_of(id).unwrap_or_default();
             let mut shown = (*settings).clone();
-            let settings = match self.refresh_auto_wb(id, &shown_now, &mut shown) {
+            let refreshed = if auto_wb == AutoWb::Keep { Ok(()) } else { self.refresh_auto_wb(id, &shown_now, &mut shown) };
+            let settings = match refreshed {
                 Ok(()) => Arc::new(shown),
                 Err(e) => {
                     log::warn!("Auto white balance on photo {}: {e}", id.0);
@@ -1478,7 +1507,10 @@ impl Session {
         let mut ops = vec![self.develop_op(id, (*settings).clone(), label).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?];
         ops.extend(self.auto_sync_ops(id, &requested, label, &own_auto));
         let op = if ops.len() == 1 { ops.remove(0) } else { Op::Batch { ops } };
-        self.commit(label, op)
+        match auto_wb {
+            AutoWb::Refresh => self.commit(label, op),
+            AutoWb::Keep => self.commit_keeping_wb(label, op),
+        }
     }
 
     /// An Auto white balance belongs to the pixels it was worked out on: when the change from

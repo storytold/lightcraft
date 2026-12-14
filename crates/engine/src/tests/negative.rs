@@ -577,6 +577,23 @@ mod auto_wb_follows {
         stays(scan(converted(), "asShot"), change);
     }
 
+    /// A merge's label says nothing about its white balance: one that starts like a restore's still works Auto out again.
+    #[test]
+    fn a_merge_labelled_like_a_restore() {
+        let merge = |label: Option<&str>| {
+            let mut s = scan(converted(), "auto");
+            let mut args = json!({"settings": {"negative": {"enabled": true}}});
+            if let Some(label) = label {
+                args["label"] = json!(label);
+            }
+            s.execute("develop.merge", &args).unwrap();
+            wb(&s)
+        };
+        let default = merge(None);
+        assert_eq!(merge(Some("Restore film look")), default);
+        assert_eq!(merge(Some("History: film look")), default);
+    }
+
     #[test]
     fn a_preset_with_a_conversion() {
         let change = |s: &mut Session| {
