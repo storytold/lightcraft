@@ -715,60 +715,62 @@ impl ExportOptions {
             return clean_subfolder(&self.subfolder);
         }
 
-        // Share the naming engine's byte budget across all tokens, literal text and separators.
-        let mut expanded = String::new();
-        let mut append = |s: &str| {
-            let room = craft_naming::MAX_EXPANDED_BYTES - expanded.len();
-            expanded.push_str(&s[..s.floor_char_boundary(room)]);
-            s.len() < room
-        };
+        let input = crate::rename::name_input(&self.with_creator_override(p));
+        self.expand_subfolder_for(&input, seq, album, now)
+    }
+
+    pub(super) fn expand_subfolder_for(
+        &self,
+        input: &craft_naming::NameInput,
+        seq: usize,
+        album: Option<&str>,
+        now: Option<chrono::NaiveDateTime>,
+    ) -> String {
         let seq = self.sequence_number(seq);
-        let photo = self.with_creator_override(p);
+        let now = now.or_else(super::place::local_now).unwrap_or_default();
         let extra = |name: &str, arg: Option<&str>, _: &str| match (name, arg) {
-            ("album" | "date" | "hour", None) => Some(super::place::expand_subfolder(&format!("{{{name}}}"), album, now)),
+            ("album", None) => Some(album.map(super::clean_album_name).unwrap_or_default()),
+            ("date", None) => Some(now.format("%Y%m%d").to_string()),
+            ("hour", None) => Some(now.format("%H%M").to_string()),
             _ => None,
         };
-        let mut rest = self.subfolder.as_str();
-        loop {
-            let Some(i) = rest.find('{') else {
-                append(rest);
-                break;
-            };
-            if !append(&rest[..i]) {
-                break;
-            }
-            rest = &rest[i..];
-            // A slash inside a complete token (e.g. {date:%Y/%m}) belongs to its format.
-            let Some((offset, delimiter)) = rest[1..].char_indices().find(|(_, ch)| matches!(ch, '{' | '}')) else {
-                append(rest);
-                break;
-            };
-            let end = if delimiter == '}' {
-                offset + 2
-            } else if rest[1..offset + 1].split_once(':').is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("date")) {
-                // Inside a date format an opening brace is literal, as in {date:%Y{Q}}.
-                let Some(close) = rest.find('}') else {
-                    append(rest);
-                    break;
-                };
-                close + 1
-            } else {
-                // Keep an unclosed prefix and give the following token its own opening brace.
-                if !append(&rest[..offset + 1]) {
-                    break;
+
+        // Charge the raw expansion to the shared budget even when a level is shortened.
+        let mut room = craft_naming::MAX_EXPANDED_BYTES;
+        let mut path = String::new();
+        let mut level = String::new();
+        let mut first_token = None;
+        for part in subfolder_parts(&self.subfolder) {
+            let value;
+            let text = match part {
+                FolderPart::Text(s) => s,
+                FolderPart::Token(tag) => {
+                    let expanded = craft_naming::expand_tokens_with(tag, input, seq, 1, &extra);
+                    if expanded == tag {
+                        tag
+                    } else {
+                        first_token.get_or_insert(level.len());
+                        value = crate::rename::replace_reserved(&expanded);
+                        &value
+                    }
                 }
-                rest = &rest[offset + 1..];
-                continue;
             };
-            let (token, tail) = rest.split_at(end);
-            let value = crate::rename::expand_tokens_with(token, &photo, seq, 1, &extra);
-            let value = if value == token { value } else { crate::rename::replace_reserved(&value) };
-            if !append(&value) {
+            let n = text.floor_char_boundary(room);
+            for (i, chunk) in text[..n].split('/').enumerate() {
+                if i != 0 {
+                    push_level(&mut path, &level, first_token);
+                    level.clear();
+                    first_token = None;
+                }
+                level.push_str(chunk);
+            }
+            room -= n;
+            if n < text.len() || room == 0 {
                 break;
             }
-            rest = tail;
         }
-        clean_subfolder(&expanded)
+        push_level(&mut path, &level, first_token);
+        path
     }
 
     /// `p`, or a copy whose creator is the export's creator override (which `{creator}` expands to).
@@ -787,4 +789,82 @@ impl ExportOptions {
     fn sequence_number(&self, seq: usize) -> usize {
         seq + self.start_number.max(1) as usize - 1
     }
+}
+
+// Only the template can supply a separator. Check the assembled name, since adjacent
+// tokens can spell a device name together or overflow a component even if neither does alone.
+fn push_level(path: &mut String, level: &str, first_token: Option<usize>) {
+    // A dot typed before a token (as in .archive-{date}) is intentional.
+    let metadata_prefix = first_token.is_some_and(|i| level[..i].trim().is_empty());
+    let clean = clean_subfolder(level);
+    let mut level = clean.as_str();
+    let room = craft_naming::MAX_EXPANDED_BYTES.saturating_sub(path.len() + usize::from(!path.is_empty()));
+    let limit = if first_token.is_some() { room.min(255) } else { room };
+    let trim = |c: char| c.is_whitespace() || c == '.';
+    if metadata_prefix {
+        level = level.trim_start_matches(trim);
+    }
+    level = level[..level.floor_char_boundary(limit)].trim_end();
+    let mut safe;
+    if first_token.is_some() {
+        level = level.trim_end_matches(trim);
+        if crate::sync::asks_the_disk(level) {
+            safe = level.to_owned();
+            safe.insert(level.find('.').unwrap_or(level.len()), '_');
+            // Keep the device suffix even at the very end of the overall budget.
+            if safe.len() > limit && !safe.contains('.') {
+                return;
+            }
+            level = safe[..safe.floor_char_boundary(limit)].trim_end_matches(trim);
+        }
+    }
+    if !matches!(level, "" | "." | "..") {
+        if !path.is_empty() {
+            path.push('/');
+        }
+        path.push_str(level);
+    }
+}
+
+pub(super) enum FolderPart<'a> {
+    Text(&'a str),
+    Token(&'a str),
+}
+
+// Leave token expansion to craft-naming. We only need the boundaries to distinguish
+// a slash in a date format from a slash typed between two folders.
+pub(super) fn subfolder_parts(mut rest: &str) -> impl Iterator<Item = FolderPart<'_>> {
+    // Several incomplete prefixes can share a closing brace. Look for it only once.
+    let mut closing = None;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let mut end = rest.find('{').unwrap_or(rest.len());
+        let mut token = false;
+        if end == 0 {
+            end = rest[1..].find(['{', '}']).map_or(rest.len(), |i| i + 1);
+            if rest[end..].starts_with('}') {
+                end += 1;
+                token = true;
+            } else if let Some((key, format)) = rest[1..end].split_once(':')
+                && key.trim().eq_ignore_ascii_case("date")
+                && end < rest.len()
+            {
+                // Opening braces in a date format are literal until the first closing brace.
+                // Recover a new level after an incomplete prefix such as {date:%Y/{title}.
+                let close = *closing.get_or_insert_with(|| rest.find('}').unwrap_or(rest.len()));
+                if close == rest.len() {
+                    end = rest.len();
+                } else if !format.ends_with('/') || rest[close + 1..].starts_with('}') {
+                    end = close + 1;
+                    token = true;
+                }
+            }
+        }
+        closing = closing.and_then(|i| i.checked_sub(end));
+        let (part, tail) = rest.split_at(end);
+        rest = tail;
+        Some(if token { FolderPart::Token(part) } else { FolderPart::Text(part) })
+    })
 }

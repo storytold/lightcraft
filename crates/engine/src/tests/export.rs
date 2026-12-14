@@ -1996,6 +1996,33 @@ fn album_warning_wording_differs_when_other_subfolder_parts_remain() {
     assert_eq!(warn("{album}/2024").unwrap(), mixed);
 }
 
+#[test]
+fn album_warning_tracks_each_photos_subfolder() {
+    use crate::export::{SUBFOLDER_NO_ALBUM_PART, SUBFOLDER_NO_ALBUM_TO_FOLDER, subfolder_album_warning};
+    let mut s = Session::with_demo();
+    let ids = s.visible()[..2].to_vec();
+    for (&id, title) in ids.iter().zip(["", "Proofs"]) {
+        let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+        meta.title = title.into();
+        s.catalog.apply(lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    }
+    let warn =
+        |s: &Session, subfolder: &str| subfolder_album_warning(s, &ExportOptions { subfolder: subfolder.into(), ..Default::default() }, None, 0);
+    s.selection.ids = vec![ids[0]];
+    for template in ["{ALBUM}", "{ Album }", "{ album }/{title}"] {
+        assert_eq!(warn(&s, template).as_deref(), Some(SUBFOLDER_NO_ALBUM_TO_FOLDER), "{template}");
+    }
+    assert_eq!(warn(&s, "{album:unused}"), None);
+    s.selection.ids = vec![ids[1]];
+    assert_eq!(warn(&s, "{album}/{title}").as_deref(), Some(SUBFOLDER_NO_ALBUM_PART));
+    let o = ExportOptions { subfolder: "{album}/{title}".into(), ..Default::default() };
+    let to = crate::export::Destination { dir: "out".into(), exact: None };
+    let requested = crate::export::subfolder_album_warning_for(&s, &o, &to, &ids[..1]);
+    assert_eq!(requested.as_deref(), Some(SUBFOLDER_NO_ALBUM_TO_FOLDER));
+    s.selection.ids = ids;
+    assert_eq!(warn(&s, "{album}/{title}").as_deref(), Some(SUBFOLDER_NO_ALBUM_PART));
+}
+
 /// One photo to an exact file path ignores the subfolder, so the `{album}` warning would be noise; a folder export
 /// or several photos still use it.
 #[test]
