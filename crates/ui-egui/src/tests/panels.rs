@@ -3238,6 +3238,7 @@ fn empty_recently_deleted_rechecks_the_source_count() {
     let path = "/offline/x.jpg";
     let mut h = folders_app(&[path]);
     let id = h.app.session.catalog.photos().next().unwrap().id;
+    exec(&mut h, "library.select", json!({"ids": [id.0]}));
     exec(&mut h, "photo.delete", json!({"ids": [id.0]}));
     crate::menubar::run_item(&mut h.app, "library.emptyRecentlyDeleted", json!({})).unwrap();
     h.settle(SETTLE);
