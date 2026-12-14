@@ -1532,6 +1532,22 @@ fn a_focused_profile_cell_stays_built_when_scrolled_out_of_view() {
         }
     }
     assert!(after.iter().any(|w| w.starts_with("profileCell:lut:")), "the scroll reached the pack (the wheel hit the browser): {after:?}");
+    // "Still built" only proves `Held` retention if the target is *outside* the expanded band
+    // (`clip_rect` expanded by the 48 pt overscan in `visible`). The panel body is the scroll
+    // viewport stand-in: keep scrolling until the registered rect clears it by that overscan.
+    let rect = |h: &Headless| h.app.widgets.iter().find(|(w, _)| w == &target).map(|(_, r)| *r);
+    let panel = h.app.widgets.iter().find(|(w, _)| w == "panel:right_panel").map(|(_, r)| *r).expect("the right panel is laid out");
+    for _ in 0..50 {
+        let Some(tr) = rect(&h) else { break };
+        if tr.bottom() <= panel.top() - 48.0 {
+            break;
+        }
+        h.request("ui.scroll", json!({"dy": -800}), t);
+        h.step();
+        after = cells(&h);
+    }
+    let tr = rect(&h).expect("the focused cell is still registered (Held)");
+    assert!(tr.bottom() <= panel.top() - 48.0, "the target row is outside the expanded band (48 pt overscan): {tr:?} panel {panel:?}");
     assert!(after.contains(&target), "the focused cell is still built after scrolling out of view: {target}; cells: {after:?}");
 }
 

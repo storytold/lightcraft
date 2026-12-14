@@ -18,15 +18,16 @@ use crate::{HoverPreview, LightcraftApp};
 /// Thumbnail columns.
 const COLUMNS: usize = 2;
 
-/// Texture long edge (px) for a `cw` × `th`-point cell at `ppp`, for a photo `w` × `h`, snapped
+/// Texture long edge (px) for a `cw` × `th`-point cell at `ppp`, for the photo's **shown** size
+/// `w` × `h` (`Photo::shown_size`: orientation and crop applied, as `variant_job` renders), snapped
 /// to the engine thumb buckets (`media::source::THUMB_SIZES`) so a window resize does not re-key
 /// every variant. Capped at the engine's Thumb max (512).
 ///
-/// `variant_job` fits the photo into `edge`×`edge`, and `cover_uv` fills the (always landscape)
-/// cell, so both cover axes matter: a portrait's texture width is `edge * (w/h)` and must still
-/// cover `cw * ppp`, and a landscape's height must cover `th * ppp`.
-fn thumb_edge(cw: f32, th: f32, ppp: f32, w: u32, h: u32) -> usize {
-    let (w, h) = (w.max(1) as f32, h.max(1) as f32);
+/// `variant_job` fits the photo into `edge`×`edge` with `apply_crop: true`, and `cover_uv` fills
+/// the (always landscape) cell, so both cover axes matter: a portrait's texture width is
+/// `edge * (w/h)` and must still cover `cw * ppp`, and a landscape's height must cover `th * ppp`.
+fn thumb_edge(cw: f32, th: f32, ppp: f32, w: f64, h: f64) -> usize {
+    let (w, h) = (w.max(1.0) as f32, h.max(1.0) as f32);
     let need = (cw * ppp * (h / w).max(1.0)).max(th * ppp * (w / h).max(1.0)).ceil().max(16.0);
     lightcraft_engine::media::thumb_bucket(need as usize)
 }
@@ -140,7 +141,9 @@ fn show_with_thumbnail(
         let gap = 8.0;
         let cw = ((ui.available_width() - 44.0 - gap * (COLUMNS as f32 - 1.0)) / COLUMNS as f32).max(40.0);
         let th = (cw * 0.75).round();
-        let (pw, ph) = app.session.catalog.photo(id).map(|p| (p.width, p.height)).unwrap_or((1, 1));
+        // Shown size (oriented + cropped), the geometry `variant_job` renders — raw catalog w/h
+        // would pick the wrong bucket for a rotated or cropped photo.
+        let (pw, ph) = app.session.catalog.photo(id).map(|p| p.shown_size()).unwrap_or((1.0, 1.0));
         let edge = thumb_edge(cw, th, ppp, pw, ph);
         let row_h = th + 30.0;
         let nrows = list.len().div_ceil(COLUMNS);
@@ -579,19 +582,25 @@ mod thumb_edge_tests {
     /// Snapped to the engine buckets: a resize reuses the same cache key until the next bucket.
     #[test]
     fn thumb_edge_snaps_to_engine_buckets() {
+        // Inputs are the photo's shown size (`Photo::shown_size`), not raw catalog w/h.
         // 109 × 82 pt cell; square photo at 1× → 128
-        assert_eq!(thumb_edge(109.0, 82.0, 1.0, 1000, 1000), 128);
+        assert_eq!(thumb_edge(109.0, 82.0, 1.0, 1000.0, 1000.0), 128);
         // square at 2× needs ~218 px → 256
-        assert_eq!(thumb_edge(109.0, 82.0, 2.0, 1000, 1000), 256);
+        assert_eq!(thumb_edge(109.0, 82.0, 2.0, 1000.0, 1000.0), 256);
         // 3:2 landscape at 2×: height cover needs ~1.125 × 218 → 256
-        assert_eq!(thumb_edge(109.0, 82.0, 2.0, 3000, 2000), 256);
+        assert_eq!(thumb_edge(109.0, 82.0, 2.0, 3000.0, 2000.0), 256);
         // 2:3 portrait at 2×: width cover needs 1.5 × 218 = 327 → 384
-        assert_eq!(thumb_edge(109.0, 82.0, 2.0, 2000, 3000), 384);
+        // (a 3000×2000 source rotated upright is shown as this)
+        assert_eq!(thumb_edge(109.0, 82.0, 2.0, 2000.0, 3000.0), 384);
         // 234 pt cell at 2× landscape: 1.125 × 468 ≈ 527 → 512 (engine Thumb max)
-        assert_eq!(thumb_edge(234.0, 176.0, 2.0, 3000, 2000), 512);
+        assert_eq!(thumb_edge(234.0, 176.0, 2.0, 3000.0, 2000.0), 512);
         // never below the first bucket
-        assert_eq!(thumb_edge(40.0, 30.0, 1.0, 1000, 1000), 128);
+        assert_eq!(thumb_edge(40.0, 30.0, 1.0, 1000.0, 1000.0), 128);
         // huge ppp still caps at 512
-        assert_eq!(thumb_edge(520.0, 390.0, 4.0, 2000, 3000), 512);
+        assert_eq!(thumb_edge(520.0, 390.0, 4.0, 2000.0, 3000.0), 512);
+        // a crop that changes the shown aspect: 4:3 landscape still covers the height at 256
+        assert_eq!(thumb_edge(109.0, 82.0, 2.0, 2000.0, 1500.0), 256);
+        // a tighter portrait crop covers the width at 384, not the source's 256
+        assert_eq!(thumb_edge(109.0, 82.0, 2.0, 1500.0, 2000.0), 384);
     }
 }
