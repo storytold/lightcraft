@@ -102,7 +102,12 @@ fn measure_scan(
         let (ow, oh) = if d.orientation.swaps_axes() { (src.height as f64, src.width as f64) } else { (src.width as f64, src.height as f64) };
         let px = d.crop.geometry.rect_px(ow, oh);
         let finite = [px.x0, px.y0, px.x1, px.y1].iter().all(|v| v.is_finite());
-        if finite && !px.is_empty() && !crop_meets_scan(&px, ow, oh, angle) {
+        // (the measurement leaves `border` out of each edge of the crop, as `film::measure` does:
+        // only the rectangle inside it has to reach the scan)
+        let inset = if border.is_finite() { border.clamp(0.0, 0.45) } else { 0.0 };
+        let (bx, by) = ((px.x1 - px.x0) * inset, (px.y1 - px.y0) * inset);
+        let inner = lightcraft_geom::Rect::new(px.x0 + bx, px.y0 + by, px.x1 - bx, px.y1 - by);
+        if finite && !px.is_empty() && !crop_meets_scan(&inner, ow, oh, angle) {
             return Err(bad(c, "the crop is too small to measure: it has no pixels at the size of the scan"));
         }
         let framing = DevelopSettings { orientation: d.orientation, crop: d.crop, ..Default::default() };
@@ -390,6 +395,18 @@ mod tests {
         assert!(measure_scan(&src, &settings([0.0, 0.0, 0.3, 0.3], 45.0), 0.0, true, "t").is_ok());
         assert!(measure_scan(&src, &settings([0.0, 0.0, 0.1, 0.1], -45.0), 0.0, true, "t").is_err());
         assert!(measure_scan(&src, &settings([0.9, 0.9, 1.0, 1.0], 45.0), 0.0, true, "t").is_err());
+    }
+
+    /// The border the measurement leaves out can remove the only part of a crop that reaches the scan.
+    #[test]
+    fn a_turned_crop_must_reach_the_scan_inside_the_border() {
+        let src = scan(100, 100);
+        let tip = settings([0.0, 0.0, 0.15, 0.15], 45.0);
+        assert!(measure_scan(&src, &tip, 0.0, true, "t").is_ok());
+        let e = measure_scan(&src, &tip, DEFAULT_BORDER, true, "t").expect_err("the border leaves no scan pixels");
+        assert!(e.to_string().contains("too small"), "{e}");
+        // a crop with scan pixels inside the border is still measured
+        assert!(measure_scan(&src, &settings([0.0, 0.0, 0.4, 0.4], 45.0), DEFAULT_BORDER, true, "t").is_ok());
     }
 
     /// A crop on the last half pixel of the scan keeps that pixel instead of starting past the end.
