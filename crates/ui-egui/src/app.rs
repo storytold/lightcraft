@@ -657,14 +657,12 @@ impl LightcraftApp {
     pub fn toast_for(&mut self, _ctx: &egui::Context, text: impl Into<String>, secs: f64) {
         let t = self.tick_now();
         let mut text = text.into();
-        let mut until = t + secs;
-        // the warning that a command's photo could not be read stays: this toast comes before it (a new expiry, so the
-        // live region announces the pair)
-        if let Some((warning, shown_until)) = self.ui.kept_wb_toast.clone().filter(|(_, u)| *u >= t) {
+        let until = t + secs;
+        // the warning that a command's photo could not be read stays while it shows: this toast comes before it. The
+        // warning keeps the expiry it was given, so later toasts can't keep an old read failure announced
+        if let Some((warning, _)) = self.ui.kept_wb_toast.as_ref().filter(|(_, u)| *u >= t) {
             let sep = if text.ends_with(['.', '!', '?']) { " " } else { ". " };
             text = format!("{text}{sep}{warning}");
-            until = until.max(shown_until + 0.01);
-            self.ui.kept_wb_toast = Some((warning, until));
         }
         self.ui.toast = Some((text, until, None));
     }

@@ -85,3 +85,23 @@ fn a_drag_ended_by_done_toasts_what_it_kept() {
     let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
     assert!(toast.contains("Auto white balance kept on 1 photo"), "{toast}");
 }
+
+/// A later toast carries the warning while it shows, without moving its expiry: once it has expired, other toasts
+/// don't bring it back.
+#[test]
+fn a_later_toast_does_not_extend_the_kept_warning() {
+    let mut h = Headless::new(LightcraftApp::new(unreadable_with_preset(), Services { png: None, ..Default::default() }), [1200.0, 800.0], 1.0);
+    h.step();
+    h.app.set_simulated_clock(Some(100.0));
+    h.app.run("develop.merge", json!({"settings": {"negative": {"enabled": true}}})).unwrap();
+    let (_, expiry) = h.app.ui.kept_wb_toast.clone().expect("the warning is kept");
+    let ctx = egui::Context::default();
+    h.app.set_simulated_clock(Some(100.0 + 1.0));
+    h.app.toast(&ctx, "Keyword added");
+    assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("Auto white balance kept")), "carried while it shows");
+    assert_eq!(h.app.ui.kept_wb_toast.as_ref().map(|k| k.1), Some(expiry), "its expiry is unchanged");
+    h.app.set_simulated_clock(Some(expiry + 0.5));
+    h.app.toast(&ctx, "Keyword removed");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(!toast.contains("Auto white balance kept"), "{toast}");
+}
