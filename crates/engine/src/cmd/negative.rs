@@ -71,15 +71,20 @@ pub(crate) fn converts_alike(a: &DevelopSettings, b: &DevelopSettings) -> bool {
 }
 
 /// `n` as the conversion reads it: out of range numbers fitted, and the Advanced-only choices
-/// (including the picked base and gray point) left out in Simple.
+/// (including the picked base and gray point) left out in Simple. Advanced with all of them at their
+/// defaults converts as Simple does, so the flag alone is left out too.
 fn read_by_conversion(n: &lightcraft_develop::Negative) -> lightcraft_develop::Negative {
-    let mut n = n.sanitized();
-    if !n.advanced {
-        let d = lightcraft_develop::Negative::default();
-        (n.tone, n.look, n.wb) = (d.tone, d.look, d.wb);
-        (n.highlights, n.shadows, n.whites, n.blacks, n.fade, n.glow, n.range) =
-            (d.highlights, d.shadows, d.whites, d.blacks, d.fade, d.glow, d.range);
-        (n.base, n.gray) = (None, None);
+    let n = n.sanitized();
+    let mut simple = n.clone();
+    let d = lightcraft_develop::Negative::default();
+    (simple.tone, simple.look, simple.wb) = (d.tone, d.look, d.wb);
+    (simple.highlights, simple.shadows, simple.whites, simple.blacks, simple.fade, simple.glow, simple.range) =
+        (d.highlights, d.shadows, d.whites, d.blacks, d.fade, d.glow, d.range);
+    (simple.base, simple.gray) = (None, None);
+    let advanced_only_at_defaults = lightcraft_develop::Negative { advanced: true, ..simple.clone() } == n;
+    if !n.advanced || advanced_only_at_defaults {
+        simple.advanced = false;
+        return simple;
     }
     n
 }

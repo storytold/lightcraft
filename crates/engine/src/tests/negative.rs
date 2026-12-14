@@ -545,6 +545,19 @@ mod auto_wb_follows {
         assert!(r.get("autoWbKept").is_some(), "{r}");
     }
 
+    /// The Advanced flag alone gives the same positive, so toggling only it doesn't work Auto out again.
+    #[test]
+    fn toggling_only_the_advanced_flag_leaves_auto_alone() {
+        let (mut s, id) = unreadable_auto();
+        let before = s.develop_of(id).unwrap().wb;
+        s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}}})).unwrap();
+        for advanced in [true, false] {
+            let r = s.execute("develop.merge", &json!({"settings": {"negative": {"advanced": advanced}}})).unwrap();
+            assert!(r.get("autoWbKept").is_none(), "{advanced}: {r}");
+            assert_eq!(s.develop_of(id).unwrap().wb, before);
+        }
+    }
+
     /// When the pixels don't load, the edit commits with the white balance the photo had (as the result says),
     /// not the Auto values the edit brought (History steps included).
     #[test]

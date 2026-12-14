@@ -367,6 +367,22 @@ mod tests {
         assert_ne!(run(true).data, plain.data);
     }
 
+    /// The Advanced flag alone changes nothing: with every Advanced-only choice at its default, Advanced converts as
+    /// Simple does (what lets a flag-only edit leave an Auto white balance alone).
+    #[test]
+    fn the_advanced_flag_alone_leaves_the_positive_alone() {
+        let raw = scan(60, 40);
+        for preset in lightcraft_film::PRESETS.iter() {
+            let run = |advanced: bool| {
+                let mut img = raw.clone();
+                let negative = Negative { enabled: true, advanced, preset: preset.name.into(), ..Negative::default() };
+                apply(&mut img, &DevelopSettings { negative, ..DevelopSettings::default() });
+                img
+            };
+            assert_eq!(run(true).data, run(false).data, "{}", preset.name);
+        }
+    }
+
     #[test]
     fn the_sections_eye_switches_the_conversion_off_and_keeps_it() {
         let raw = scan(30, 20);
