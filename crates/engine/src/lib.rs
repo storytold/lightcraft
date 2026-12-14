@@ -1809,6 +1809,14 @@ impl Session {
         if !i.crop_edited {
             last.crop.geometry = start.crop.geometry;
         }
+        // the previews rewrote an Auto white balance for the positive they drew: committed as it is, Auto Sync would
+        // read that as a white balance edit. The commit works the Auto of the final conversion out again.
+        if start.wb.mode == lightcraft_develop::WbMode::Auto
+            && last.wb.mode == lightcraft_develop::WbMode::Auto
+            && !cmd::converts_alike(&start, &last)
+        {
+            last.wb = start.wb;
+        }
         self.set_develop(i.photo, last, &i.label)
     }
 

@@ -627,6 +627,42 @@ mod auto_wb_follows {
         assert!(s.undo.len() <= undo + 1);
     }
 
+    /// Dragging a conversion slider on an Auto photo leaves the other selected photos' white balance
+    /// modes alone (as a typed value does), and the dragged photo ends where a typed value puts it.
+    #[test]
+    fn a_drag_with_auto_sync_leaves_the_other_photos_white_balance_mode() {
+        use super::super::autosync_wb::three_raws;
+        let setup = |b_mode: &str| {
+            let (mut s, [a, b, _]) = three_raws();
+            raw_as_shot(&mut s, a, 5200.0, 4.0, false, 1.2);
+            s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+            s.execute("develop.negative", &json!({})).unwrap();
+            s.execute("library.select", &json!({"ids": [b.0], "active": b.0})).unwrap();
+            if b_mode == "custom" {
+                s.execute("develop.wb", &json!({"mode": "custom", "temp": 4000.0, "tint": 0.0})).unwrap();
+            } else {
+                s.execute("develop.wb", &json!({"mode": b_mode})).unwrap();
+            }
+            s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+            (s, a, b)
+        };
+        for b_mode in ["custom", "asShot"] {
+            let (mut direct, a, b) = setup(b_mode);
+            direct.execute("develop.set", &json!({"control": "negative.temp", "value": 40})).unwrap();
+            let (mut dragged, _, _) = setup(b_mode);
+            let b_before = dragged.develop_of(b).unwrap().wb;
+            dragged.execute("develop.beginInteraction", &json!({"label": "Temp"})).unwrap();
+            for v in [10.0, 25.0, 40.0] {
+                dragged.execute("develop.set", &json!({"control": "negative.temp", "value": v})).unwrap();
+            }
+            dragged.execute("develop.endInteraction", &json!({})).unwrap();
+            let (db, kb) = (dragged.develop_of(b).unwrap(), direct.develop_of(b).unwrap());
+            assert_eq!(db.wb, b_before, "{b_mode}: B keeps its white balance");
+            assert_eq!(db.wb, kb.wb, "{b_mode}: B as after a typed value");
+            assert_eq!(dragged.develop_of(a).unwrap().wb, direct.develop_of(a).unwrap().wb, "{b_mode}: A as after a typed value");
+        }
+    }
+
     /// The History step an edit pushes holds the settings the edit left, white balance included, so
     /// going back to it reproduces the edit.
     #[test]
