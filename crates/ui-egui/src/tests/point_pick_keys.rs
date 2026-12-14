@@ -289,3 +289,33 @@ fn a_picker_armed_again_starts_at_the_center() {
         assert_eq!(cursor_node(&h).expect("the cursor").1, "x 50%, y 50%", "after {end}");
     }
 }
+
+/// An arrow and Return in one frame pick where the arrow moved the cursor.
+#[test]
+fn an_arrow_and_return_in_one_frame_pick_the_moved_position() {
+    // one batch is the events up to the first key release, so the arrow and Return arrive together
+    let ev = |k: egui::Key, pressed: bool| egui::Event::Key { key: k, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::SHIFT };
+    let mut h = edit();
+    arm(&mut h, "wbPicker");
+    tab_to_cursor(&mut h);
+    let moved = [ev(egui::Key::ArrowRight, true), ev(egui::Key::Enter, true), ev(egui::Key::ArrowRight, false), ev(egui::Key::Enter, false)];
+    h.app.synthetic.extend(moved);
+    h.step();
+    h.step();
+    assert_eq!(h.app.ui.tool, "", "the pick ended the tool");
+    let by_keys = develop(&h).wb;
+
+    let mut c = edit();
+    arm(&mut c, "wbPicker");
+    let r = c.request("ui.clickWidget", json!({"id": "canvas:image", "fx": 0.55, "fy": 0.5}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    c.step();
+    assert_eq!(by_keys, develop(&c).wb, "the pick is a click at 55%, 50%, where the arrow took the cursor");
+
+    let mut o = edit();
+    arm(&mut o, "wbPicker");
+    let r = o.request("ui.clickWidget", json!({"id": "canvas:image", "fx": 0.5, "fy": 0.5}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    o.step();
+    assert_ne!(by_keys, develop(&o).wb, "and not the pick at the old position");
+}
