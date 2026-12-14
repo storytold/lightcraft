@@ -140,7 +140,10 @@ pub(crate) fn measure_for_choice(
     let (b, a) = (&before.negative, &after.negative);
     let names_measurement = partial.get("negative").and_then(Value::as_object).is_some_and(|n| n.contains_key("measured"));
     if !names_measurement && b.measured.is_some() && a.measure_neutral != b.measure_neutral {
-        let src = s.source_now(id, SCAN).map_err(|e| bad(c, e))?;
+        // the scan as `after` would decode it (its camera profile), not as the catalog has it now
+        let asked = [(id, Some(std::sync::Arc::new(after.clone())))];
+        let (_, src) = s.sources_with(&asked, SCAN).pop().ok_or_else(|| bad(c, "no such photo"))?;
+        let (src, _) = src.map_err(|e| bad(c, e))?;
         let m = measure_scan(&src, after, DEFAULT_BORDER, after.negative.measure_neutral, c)?;
         after.negative.measured = Some(m);
     }
