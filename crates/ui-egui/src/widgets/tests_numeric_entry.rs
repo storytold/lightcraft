@@ -15,10 +15,13 @@ struct Harness {
 }
 impl Harness {
     fn new() -> Self {
+        Self::on("light.exposure", 0.71)
+    }
+    fn on(control: &str, value: f64) -> Self {
         let mut h = Self {
             view: HeadlessView::new(),
-            spec: *controls::find("light.exposure").unwrap(),
-            value: 0.71,
+            spec: *controls::find(control).unwrap(),
+            value,
             enabled: true,
             time: 0.0,
             rect: Rect::NOTHING,
@@ -172,6 +175,19 @@ fn scrubbing_back_and_with_shift() {
     h.scrub(width / 5.0, 10, true);
     assert!((h.value - 0.91).abs() < 0.015, "fine scrub to {}", h.value);
     assert!(((h.value / 0.01).round() * 0.01 - h.value).abs() < 1e-9, "on the 0.01 steps");
+}
+
+#[test]
+fn scrubbing_the_temperature_moves_it_no_farther_than_the_thumb() {
+    // the Kelvin track is not linear: near daylight the thumb moves 100 K per 1 % of the track, far less than the
+    // 2000–50000 K range over the track's width
+    let mut h = Harness::on("wb.temp", 6500.0);
+    let width = h.track_width();
+    h.scrub(width / 20.0, 5, false);
+    let thumb = h.spec.value_at(h.spec.position(6500.0) + 1.0 / 20.0) - 6500.0;
+    let scrubbed = h.value - 6500.0;
+    assert!(scrubbed > 0.0, "the scrub raised the temperature ({})", h.value);
+    assert!(scrubbed <= thumb * 1.1, "a scrub of {scrubbed} K where the thumb moves {thumb} K");
 }
 
 #[test]

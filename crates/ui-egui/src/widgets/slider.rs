@@ -173,10 +173,11 @@ fn field_named(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>) -> Shown {
     let spec = row.spec;
     let name = crate::i18n::tr(row.label.unwrap_or(spec.label)).to_owned();
     let id = ui.scope_id().with(("lc-slider", spec.id, row.salt));
-    // A scrub of the value moves it as far as the same drag on the thumb: the range over the track's value span
-    // (as the last pass laid it out; before that, the row's width less its margins and a thumb).
+    // A scrub of the value moves it as far as the same drag on the thumb near the default: the track's slope there
+    // over the track's value span (as the last pass laid it out; before that, the row's width less its margins and
+    // a thumb).
     let span = ui.data(|data| data.get_temp::<f32>(id.with("span"))).unwrap_or(ui.available_width() - 46.0 - 14.0).max(1.0);
-    let scrub_rate = (spec.max - spec.min) / f64::from(span);
+    let scrub_rate = track_slope(spec) / f64::from(span);
     let mut sent = Vec::new();
     let props = RowProps {
         spec: *spec,
@@ -531,6 +532,15 @@ fn hint(ui: &Ui, owner: egui::Id, area: Rect, text: Option<&str>) {
 }
 
 /// Lightroom's Kelvin track: 2000–7000 K over the left half, logarithmic up to 50000 K ([`ControlSpec::position`]).
+/// How far the value moves over a whole track at the thumb's pace near the control's default: the range on a linear
+/// track. On the Kelvin temperature it is the slope of the even left half (100 K per 1 % of the track), not the
+/// whole 2000–50000 K range, which made a scrub near daylight about five times coarser than the thumb.
+fn track_slope(spec: &ControlSpec) -> f64 {
+    let at = spec.position(spec.default);
+    let (low, high) = ((at - 0.01).max(0.0), (at + 0.01).min(1.0));
+    (spec.value_at(high) - spec.value_at(low)) / (high - low)
+}
+
 fn kelvin_position(value: f64, _min: f64, _max: f64) -> f64 {
     lightcraft_develop::controls::find("wb.temp").map_or(0.0, |spec| spec.position(value))
 }
