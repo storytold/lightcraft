@@ -180,6 +180,9 @@ pub fn expand_preset_paths(paths: &[String]) -> Vec<String> {
     out
 }
 
+/// How long a preview whose photo didn't load stands before the photo is read again.
+pub(crate) const AUTO_WB_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl Session {
     /// The settings after applying `preset` to photo `id` at `amount`: [`Session::preset_composed`], and
     /// for a photo on Auto that the preset converts differently, the Auto white balance of that positive
@@ -196,21 +199,27 @@ impl Session {
         if self.auto_wb_memo_at != self.catalog.revision {
             self.auto_wb_memo.clear();
         }
-        if let Some((_, _, done)) = self.auto_wb_memo.iter().find(|(photo, asked, _)| *photo == id && *asked == d) {
+        // (a failed one is dropped once it is old enough, to be tried again)
+        self.auto_wb_memo.retain(|(_, _, _, failed)| failed.is_none_or(|at| at.elapsed() < AUTO_WB_RETRY));
+        if let Some((_, _, done, _)) = self.auto_wb_memo.iter().find(|(photo, asked, _, _)| *photo == id && *asked == d) {
             return Some(done.clone());
         }
         let asked = d.clone();
         // (a photo whose pixels don't load is remembered too, with the white balance it had: it is tried once
-        // until the catalog changes, not on every frame the panel draws)
-        if let Err(e) = self.refresh_auto_wb(id, &current, &mut d) {
-            log::warn!("Auto white balance on photo {}: {e}", id.0);
-        }
+        // for a few seconds, not on every frame the panel draws)
+        let failed = match self.refresh_auto_wb(id, &current, &mut d) {
+            Ok(()) => None,
+            Err(e) => {
+                log::warn!("Auto white balance on photo {}: {e}", id.0);
+                Some(web_time::Instant::now())
+            }
+        };
         if self.auto_wb_memo.len() >= MEMO {
             self.auto_wb_memo.remove(0);
         }
         // (the decode may have recorded an as-shot white, which is a change: the revision is read after it)
         self.auto_wb_memo_at = self.catalog.revision;
-        self.auto_wb_memo.push((id, asked, d.clone()));
+        self.auto_wb_memo.push((id, asked, d.clone(), failed));
         Some(d)
     }
 

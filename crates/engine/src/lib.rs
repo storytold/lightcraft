@@ -439,8 +439,10 @@ pub struct Session {
     /// ([`Session::refresh_auto_wb_in`]); the command's result names them (`autoWbKept`).
     pub(crate) auto_wb_kept: Vec<PhotoId>,
     /// Auto white balances [`Session::preset_applied`] worked out lately, as (photo, settings asked,
-    /// settings with the white balance), newest last: a preset panel asks for the same ones every frame.
-    pub(crate) auto_wb_memo: Vec<(PhotoId, DevelopSettings, DevelopSettings)>,
+    /// settings with the white balance, when its pixels didn't load), newest last: a preset panel asks for the same
+    /// ones every frame. A failed one is tried again after [`presets::AUTO_WB_RETRY`] (a file can come back without
+    /// any catalog change).
+    pub(crate) auto_wb_memo: Vec<(PhotoId, DevelopSettings, DevelopSettings, Option<web_time::Instant>)>,
     /// The catalog revision [`Session::auto_wb_memo`] was worked out at: a change of any kind (a commit, a source
     /// re-read that forgets decoded media) drops it.
     pub(crate) auto_wb_memo_at: u64,

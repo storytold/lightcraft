@@ -727,6 +727,24 @@ mod auto_wb_follows {
         assert_ne!(s.preset_applied(id, &preset, 1.0).unwrap().wb, before, "tried again after a change");
     }
 
+    /// A failed preview is tried again once it is old enough: a file that comes back without a catalog change shows
+    /// its Auto after a few seconds.
+    #[test]
+    fn a_failed_preview_is_tried_again_when_it_is_old() {
+        let (mut s, id) = unreadable_auto();
+        let mut preset = s.presets[0].clone();
+        preset.settings = json!({"negative": {"enabled": true}});
+        let before = s.develop_of(id).unwrap().wb;
+        assert_eq!(s.preset_applied(id, &preset, 1.0).unwrap().wb, before);
+        // a catalog change would drop the memo: only the age may bring the retry
+        raw_as_shot(&mut s, id, 5200.0, 4.0, false, 1.3);
+        assert_eq!(s.preset_applied(id, &preset, 1.0).unwrap().wb, before, "not again at once");
+        let old = web_time::Instant::now().checked_sub(crate::presets::AUTO_WB_RETRY * 2).expect("an instant in the past");
+        s.auto_wb_memo[0].3 = Some(old);
+        assert_ne!(s.preset_applied(id, &preset, 1.0).unwrap().wb, before, "tried again when old");
+        assert!(s.auto_wb_memo.iter().all(|m| m.3.is_none()), "the new answer is a success");
+    }
+
     #[test]
     fn a_paste() {
         let change = |s: &mut Session| {
