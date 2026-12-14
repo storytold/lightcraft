@@ -20,12 +20,6 @@ pub fn exposure(t: f32, t_base: f32) -> f32 {
     libm::powf(t_base / t, 1.0 / NEGATIVE_GAMMA)
 }
 
-/// `t_base^(1/γ)`: the factor that turns `t^(−1/γ)` into [`exposure`].
-pub fn base_factor(t_base: f32) -> f32 {
-    let t_base = if t_base.is_finite() { t_base.max(MIN_TRANSMITTANCE) } else { MIN_TRANSMITTANCE };
-    libm::powf(t_base, 1.0 / NEGATIVE_GAMMA)
-}
-
 /// `(t_black / t)^exponent` for a scan value `v` in its host encoding, where `t` is `v` decoded to
 /// linear light and `t_black` is the linear scan value at which the result is 1: one `powf` per
 /// sample for a linear host, two for an sRGB one above its knee. With `exponent = 1/γ` and
