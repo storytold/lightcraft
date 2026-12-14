@@ -20,15 +20,34 @@ pub use craft_develop::local::{
 
 /// White balance (relative to the source's as-shot white) and exposure, in place.
 pub fn scene_linear_pre(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings) {
-    wb_gain(img, info, s, 2f32.powf(s.light.exposure as f32));
+    wb_gain(img, info, s, 2f32.powf(s.light.exposure as f32), false);
 }
 
 /// White balance only (exposure is applied by the per-pixel stage, see [`crate::Prepared`]).
 pub fn white_balance(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings) {
-    wb_gain(img, info, s, 1.0);
+    wb_gain(img, info, s, 1.0, false);
 }
 
-fn wb_gain(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings, gain: f32) {
+/// Keep the negative half of the sensor noise until the joint colour filter has averaged it.
+pub(crate) fn white_balance_for_nr(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings, retain_signed: bool) {
+    if retain_signed {
+        wb_gain(img, info, s, 1.0, true);
+    } else {
+        white_balance(img, info, s);
+    }
+}
+
+/// The colour filter operates on signed samples, but stages after it still take nonnegative RGB.
+pub(crate) fn clamp_after_nr(img: &mut Rgb32f) {
+    let w = img.width;
+    crate::for_rows(&mut img.data, w, |_, row| {
+        for p in row {
+            *p = p.map(|v| v.max(0.0));
+        }
+    });
+}
+
+fn wb_gain(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings, gain: f32, retain_signed: bool) {
     let m = wb_matrix_for(info, s);
     let w = img.width;
     crate::for_rows(&mut img.data, w, |_, row| {
@@ -41,7 +60,7 @@ fn wb_gain(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings, gain: f32) 
                     m[2][0] * c[0] + m[2][1] * c[1] + m[2][2] * c[2],
                 ];
             }
-            *p = [(c[0] * gain).max(0.0), (c[1] * gain).max(0.0), (c[2] * gain).max(0.0)];
+            *p = if retain_signed { c.map(|v| v * gain) } else { c.map(|v| (v * gain).max(0.0)) };
         }
     });
 }
@@ -136,9 +155,18 @@ pub fn nr_lum_keep(delta: f32, contrast: f32) -> f32 {
 }
 
 /// Luminance noise reduction with the contrast weight applied to the residual.
+///
+/// The guide is the log luminance of the pixel clamped to black, and a pixel whose luminance is at
+/// or below zero keeps a gain of 1: both only matter for the signed samples process V19 keeps for
+/// joint colour noise reduction (`Plan::signed_nr`). On nonnegative pixels (every process before
+/// V19, and V19 without joint RAW colour noise reduction) this is the historical filter, bit for
+/// bit. With the signed log luminance as the guide, a pixel at or below zero read as about 21 stops
+/// below black (a pixel just above zero almost as far), the filter pulled it toward its
+/// neighbours, and a gain of many stops multiplied whatever channel was positive into a bright
+/// speck (#2598).
 fn apply_luminance(img: &mut Rgb32f, nr: NrLum, contrast: f32) {
     let w = img.width;
-    let l = img.map(log_lum);
+    let l = img.map(|p| log_lum(p.map(|v| v.max(0.0))));
     let f = guided(&l, nr.sigma, nr.eps);
     crate::for_rows(&mut img.data, w, |y, row| {
         for (x, p) in row.iter_mut().enumerate() {
@@ -146,23 +174,21 @@ fn apply_luminance(img: &mut Rgb32f, nr: NrLum, contrast: f32) {
             let delta = f.data[i] - l.data[i];
             let d = delta * nr.k * nr_lum_keep(delta, contrast);
             let g = d.exp2();
-            *p = p.map(|v| v * g);
+            // (no gain where the signed luminance is at or below zero: there is no level to move)
+            if lightcraft_color::luminance_2020(*p) > 0.0 {
+                *p = p.map(|v| v * g);
+            }
         }
     });
 }
 
 pub fn denoise(img: &mut Rgb32f, s: &DevelopSettings, scale: f32, colour_noise: Option<&crate::nrc_joint::JointNoise>) {
-    let contrast = nr_contrast_weight(s);
-    // Contrast 0 is the shared developer's blend, unchanged, including joint colour NR.
-    if contrast == 0.0 {
-        let mut craft = crate::bridge::take_craft_rgb32f(img);
-        craft_develop::local::denoise(&mut craft, &crate::bridge::to_craft_settings(s), scale, colour_noise);
-        crate::bridge::put_craft_rgb32f(img, craft);
-        return;
-    }
+    // The shared developer's blend with its luminance step here ([`apply_luminance`]: at Contrast 0
+    // the same filter, which also keeps V19's signed samples from turning into specks), then its
+    // colour step, unchanged, including joint colour NR.
     let (lum, _) = nr_params(s, scale);
     if let Some(nr) = lum {
-        apply_luminance(img, nr, contrast);
+        apply_luminance(img, nr, nr_contrast_weight(s));
     }
     let mut rest = s.clone();
     rest.detail.nr_luminance = 0.0;
@@ -171,12 +197,8 @@ pub fn denoise(img: &mut Rgb32f, s: &DevelopSettings, scale: f32, colour_noise: 
     crate::bridge::put_craft_rgb32f(img, craft);
 }
 
-/// Luminance noise reduction for the colour-noise model. Contrast 0 uses [`apply_nr`].
+/// Luminance noise reduction for the colour-noise model ([`apply_luminance`]).
 pub(crate) fn apply_luminance_nr(img: &mut Rgb32f, lum: Option<NrLum>, contrast: f32) {
-    if contrast == 0.0 {
-        apply_nr(img, lum, None);
-        return;
-    }
     if let Some(nr) = lum {
         apply_luminance(img, nr, contrast);
     }
@@ -370,6 +392,8 @@ pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mu
 /// The airlight of the whole output frame, estimated on a small render of it (`proxy_w` px wide).
 pub(crate) fn frame_airlight(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, proxy_w: usize, proxy_h: usize) -> f32 {
     let mut img = Rgb32f::clone(&frame_proxy(src, frame, proxy_w, proxy_h));
+    // (the positive of a negative, as the render it stands in for sees it)
+    crate::negative::apply_in(&mut img, s, Some(frame));
     white_balance(&mut img, info, s);
     let sigma = (0.02 * frame.px_per_long(proxy_w)).max(1.0) as f32;
     airlight(&gaussian(&img.map(dark_of), sigma))
@@ -381,6 +405,8 @@ pub(crate) fn frame_airlight(src: &Rgb32f, info: &SourceInfo, s: &DevelopSetting
 /// more than a zoomed window holds, so a windowed render reads it from here ([`context_window`]).
 pub(crate) fn frame_context(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, proxy_w: usize, proxy_h: usize) -> Plane {
     let mut img = Rgb32f::clone(&frame_proxy(src, frame, proxy_w, proxy_h));
+    // (the positive of a negative, as the render it stands in for sees it)
+    crate::negative::apply_in(&mut img, s, Some(frame));
     // (with the camera's local tone mapping, as the whole render's source has it)
     crate::local_tone::apply_in(&mut img, info, s, frame);
     white_balance(&mut img, info, s);
@@ -444,6 +470,50 @@ pub fn airlight(dark: &Plane) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A zoomed window of a converted negative estimates the airlight from the positive, as the
+    /// whole-frame render it stands in for does.
+    #[test]
+    fn the_airlight_proxy_of_a_negative_is_the_positive() {
+        let info = SourceInfo::default();
+        let scan = Rgb32f::from_fn(300, 200, |x, _| {
+            let t = 0.08 + 0.5 * x as f32 / 300.0;
+            [t, t * 0.6, t * 0.3]
+        });
+        let mut s = DevelopSettings::default();
+        let frame = crate::frame_for(&scan, &info, &s, true);
+        let plain = frame_airlight(&scan, &info, &s, &frame, 48, 32);
+        s.negative.enabled = true;
+        let converted = frame_airlight(&scan, &info, &s, &frame, 48, 32);
+        let mut positive = frame.sample(&scan, 48, 32);
+        crate::negative::apply_in(&mut positive, &s, Some(&frame));
+        white_balance(&mut positive, &info, &s);
+        let want = airlight(&gaussian(&positive.map(dark_of), (0.02 * frame.px_per_long(48)).max(1.0) as f32));
+        assert_eq!(converted.to_bits(), want.to_bits());
+        assert_ne!(converted.to_bits(), plain.to_bits());
+    }
+
+    /// The frame context of a converted negative is read from the positive, as the whole-frame
+    /// render it stands in for does.
+    #[test]
+    fn the_context_proxy_of_a_negative_is_the_positive() {
+        let info = SourceInfo::default();
+        let scan = Rgb32f::from_fn(300, 200, |x, _| {
+            let t = 0.08 + 0.5 * x as f32 / 300.0;
+            [t, t * 0.6, t * 0.3]
+        });
+        let mut s = DevelopSettings::default();
+        let frame = crate::frame_for(&scan, &info, &s, true);
+        let plain = frame_context(&scan, &info, &s, &frame, 48, 32);
+        s.negative.enabled = true;
+        let converted = frame_context(&scan, &info, &s, &frame, 48, 32);
+        let mut positive = frame.sample(&scan, 48, 32);
+        crate::negative::apply_in(&mut positive, &s, Some(&frame));
+        white_balance(&mut positive, &info, &s);
+        let want = gaussian(&positive.map(log_lum), (crate::proraw::LR_CONTEXT_SIGMA as f64 * frame.px_per_long(48)).max(1.0) as f32);
+        assert!(converted.data.iter().zip(&want.data).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert!(converted.data.iter().zip(&plain.data).any(|(a, b)| a.to_bits() != b.to_bits()));
+    }
 
     #[test]
     fn nr_lum_keep_pins_the_contrast_curve() {
