@@ -238,9 +238,11 @@ fn glow(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings, owner: 
     for c in ["effects.glow.range", "effects.glow.spread", "effects.glow.warmth"] {
         control(app, ui, d, c, on);
     }
-    if matches!(style, G::Motion | G::Streak) {
-        for c in ["effects.glow.direction", "effects.glow.softness"] {
+    for c in ["effects.glow.direction", "effects.glow.softness"] {
+        if matches!(style, G::Motion | G::Streak) {
             control(app, ui, d, c, on);
+        } else {
+            sliders::retire_hidden(app, c);
         }
     }
 }

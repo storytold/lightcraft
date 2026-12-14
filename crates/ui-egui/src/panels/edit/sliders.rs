@@ -58,6 +58,17 @@ fn release(app: &mut LightcraftApp) {
     app.ui.dragging_interaction = None;
 }
 
+/// A slider row hidden mid-drag never sees its release: end the interaction its drag began, keeping the
+/// settings as they are (the command that hid the row may have changed them).
+pub(crate) fn retire_hidden(app: &mut LightcraftApp, id: &str) {
+    if app.ui.dragging_control.as_deref() == Some(id) {
+        if owns_live(app) {
+            let _ = app.run("develop.endInteraction", json!({}));
+        }
+        release(app);
+    }
+}
+
 pub(crate) fn control(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings, id: &str, enabled: bool) {
     control_override(app, ui, d, id, enabled, None);
 }
