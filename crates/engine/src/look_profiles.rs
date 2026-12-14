@@ -237,8 +237,9 @@ pub struct Added {
     /// The files that couldn't be added (`[file, reason]`: their copy couldn't be written).
     pub failed: Vec<Value>,
     /// The files a later file of the batch stands in for (`[file, "replaced by <file>"]`): the same profile, or the
-    /// same profile of the library, which the last file read replaces. With [`Self::rows`] and [`Self::failed`],
-    /// every file read has one row.
+    /// same profile of the library, which the last file read replaces; and the files without a UUID that two profiles
+    /// with different UUIDs share a name and group with (`[file, "not imported: …"]`). With [`Self::rows`] and
+    /// [`Self::failed`], every file read has one row.
     pub skipped: Vec<Value>,
 }
 
@@ -294,9 +295,11 @@ fn same_profile(a: (&str, &str, &str), b: (&str, &str, &str)) -> bool {
 /// `same_target` says they replace the same profile of the library, or when one without a UUID has the other's name
 /// and group ([`same_profile`]), as long as that doesn't make one profile of two that have different UUIDs. That is
 /// an equivalence (the groups are joined, never chained pairwise): no profile is left out for a namesake's, and each
-/// file left out is a `skipped` row naming the file its group keeps. A batch then adds, reports and resolves the same
-/// version in a dry run as in the import itself: what is replaced, the row that describes it and what a preset naming
-/// it finds.
+/// file left out is a `skipped` row naming the file its group keeps. A kept file without a UUID takes its group's
+/// (the version of a profile without one is still that profile, as when it is imported after it). A batch then adds,
+/// reports and resolves the same version in a dry run as in the import itself: what is replaced, the row that
+/// describes it and what a preset naming it finds. ([`add`] leaves out a file without a UUID that is the namesake of
+/// two, so which groups form never depends on the order the files are read in.)
 fn last_of_each<T>(looks: Vec<(LookFile, T)>, same_target: impl Fn(&T, &T) -> bool) -> (Vec<(LookFile, T)>, Vec<Value>) {
     let n = looks.len();
     // union-find over the files; each group's UUIDs (more than one only through a library profile they all replace)
@@ -359,8 +362,15 @@ fn last_of_each<T>(looks: Vec<(LookFile, T)>, same_target: impl Fn(&T, &T) -> bo
     let keeper: Vec<usize> = roots.iter().enumerate().map(|(i, r)| last.get(*r).copied().unwrap_or(i)).collect();
     let names: Vec<String> = keeper.iter().map(|k| looks.get(*k).map(|l| l.0.file.clone()).unwrap_or_default()).collect();
     let (mut kept, mut skipped) = (Vec::new(), Vec::new());
-    for (i, (l, by)) in looks.into_iter().zip(names).enumerate() {
+    let group_uuid: Vec<Option<String>> =
+        roots.iter().map(|r| uuids.get(*r).filter(|u| u.len() == 1).and_then(|u| u.first()).map(|u| (*u).to_string())).collect();
+    for (i, ((mut l, by), uuid)) in looks.into_iter().zip(names).zip(group_uuid).enumerate() {
         if keeper.get(i) == Some(&i) {
+            if l.0.info.uuid.is_empty()
+                && let Some(u) = uuid
+            {
+                l.0.info.uuid = u;
+            }
             kept.push(l);
         } else {
             skipped.push(json!([l.0.file, format!("replaced by {by}")]));
@@ -386,18 +396,49 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
     let mut next = std::collections::HashMap::new();
     let same =
         |p: &LutProfile, l: &LookFile| p.look.as_ref().is_some_and(|i| same_profile((&p.name, &p.group, &i.uuid), (&l.name, &l.group, &l.info.uuid)));
-    // each file with the profile it replaces; two files that replace the same one (it has no UUID, they have
-    // different ones) keep the last, as two versions of one profile in a batch do: one replacement, and the earlier
-    // file's row says which file replaced it
-    let looks: Vec<(LookFile, Option<usize>)> = looks
-        .into_iter()
-        .map(|l| {
-            let target = s.lut_profiles.iter().position(|p| same(p, &l));
-            (l, target)
-        })
+    // The UUIDs of the profiles named `name` in `group`, the library's and the batch's. One without a UUID is the
+    // same profile as a namesake with one; the namesake of two different UUIDs could be either, so it joins neither:
+    // a file is left out (its row says why), a profile of the library is replaced by neither. Which profile each file
+    // is, and so what the import keeps, is then the same whatever order the files are read in, and no profile with a
+    // UUID is lost to a namesake.
+    let mut with_uuid: Vec<(String, String, String)> = s
+        .lut_profiles
+        .iter()
+        .filter_map(|p| p.look.as_ref().map(|i| (p.name.clone(), p.group.clone(), i.uuid.clone())))
+        .chain(looks.iter().map(|l| (l.name.clone(), l.group.clone(), l.info.uuid.clone())))
+        .filter(|x| !x.2.is_empty())
         .collect();
-    let (looks, skipped) = last_of_each(looks, |ta, tb| ta.is_some() && ta == tb);
-    out.skipped = skipped;
+    with_uuid.sort_unstable();
+    with_uuid.dedup();
+    let uuids_named =
+        |name: &str, group: &str| -> Vec<&str> { with_uuid.iter().filter(|x| x.0 == name && x.1 == group).map(|x| x.2.as_str()).collect() };
+    // each file with the profile it replaces: the one with its UUID, else its namesake without one (that isn't
+    // another UUID's namesake too); for a file without a UUID, its namesake with the UUID first
+    let mut looks_with_target: Vec<(LookFile, Option<usize>)> = Vec::new();
+    for l in looks {
+        let uuid = |p: &LutProfile| p.look.as_ref().map(|i| i.uuid.clone()).unwrap_or_default();
+        let target = if l.info.uuid.is_empty() {
+            let named = uuids_named(&l.name, &l.group);
+            if named.len() > 1 {
+                out.skipped.push(json!([
+                    l.file,
+                    format!("not imported: {} profiles with different UUIDs ({}) have its name and group", named.len(), named.join(", "))
+                ]));
+                continue;
+            }
+            s.lut_profiles.iter().position(|p| same(p, &l) && !uuid(p).is_empty()).or_else(|| s.lut_profiles.iter().position(|p| same(p, &l)))
+        } else {
+            s.lut_profiles
+                .iter()
+                .position(|p| uuid(p) == l.info.uuid && p.look.is_some())
+                .or_else(|| s.lut_profiles.iter().position(|p| same(p, &l) && uuid(p).is_empty() && uuids_named(&p.name, &p.group).len() <= 1))
+        };
+        looks_with_target.push((l, target));
+    }
+    // two files that replace the same profile keep the last, as two versions of one profile in a batch do: one
+    // replacement, and the earlier file's row says which file replaced it
+    let (looks, skipped) = last_of_each(looks_with_target, |ta, tb| ta.is_some() && ta == tb);
+    out.skipped.extend(skipped);
     let mut changed = false;
     for (l, target) in looks {
         let (mut p, existing) = match target.and_then(|i| s.lut_profiles.get(i)) {
@@ -405,7 +446,13 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
                 let mut p = old.clone();
                 p.name = l.name.clone();
                 p.group = l.group.clone();
+                // (a version without a UUID is still the profile it replaces, which keeps its UUID for the presets
+                // that name it by it)
+                let uuid = p.look.as_ref().map(|i| i.uuid.clone()).filter(|_| l.info.uuid.is_empty());
                 p.look = Some(l.info.clone());
+                if let (Some(u), Some(i)) = (uuid, p.look.as_mut()) {
+                    i.uuid = u;
+                }
                 (p, true)
             }
             None => {

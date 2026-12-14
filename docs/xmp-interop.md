@@ -437,11 +437,15 @@ crosses once), so a worker's render and the main thread's inline one are the sam
 The same profile imported again (same `UUID`, else same name and group) keeps its id and is replaced in place — name,
 group, settings, colour table and the library's copy of the file are the new file's — and reported as `existing`, so a
 pack given to both commands is imported once. A batch holding two versions of one profile keeps the last one read, in a
-dry run as in the import: one profile row, describing that version, and the pack's presets resolve against it; two files
-that would replace the same profile (it has no UUID, they have different ones) give one profile row too, the last one
-read. Every file read has one row: each file a later one stands in for is listed in `skipped` (`profile.import`) or
-`lookProfilesSkipped` (`preset.import`) as `[file, "replaced by <file>"]`. A dry run reports (and resolves the pack's
-presets against) the profile as it would be,
+dry run as in the import: one profile row, describing that version, and the pack's presets resolve against it. A
+version without a UUID is the profile with its name and group and keeps that profile's UUID, so presets naming it by
+its UUID still find it. One without a UUID whose name and group two profiles with different UUIDs share (in the
+library or the batch) could be either: a file is left out (`[file, "not imported: …"]`), and a profile of the library
+is replaced by neither file (each is added). What an import keeps is therefore the same in any order of its files, and
+no profile with a UUID is lost to a namesake; importing them one at a time gives the same profiles. Every file read
+has one row: each file a later one stands in for is listed in `skipped` (`profile.import`) or `lookProfilesSkipped`
+(`preset.import`) as `[file, "replaced by <file>"]`. A dry run reports (and resolves the pack's presets against) the
+profile as it would be,
 changing nothing. The declared type wins: a file typed `Look` is a profile even when it also carries top-level
 `crs:Local…` fields (it never becomes a mask effect), and a file typed anything but `Local` is never a local
 adjustment preset. An XMP file in a folder or zip that can't be read is listed in `failed` (preset XMP files there are
@@ -468,7 +472,8 @@ preset or a default preset, and reading a sidecar — carries it only to photos 
 own profile and Amount (the whole profile group, also when the edit carried only the Amount) and take the rest of the
 edit, in the same undo step, since refusing would hold back the rest of the edit from every photo. The decision is
 whether the carried profile fits the photo, made in one place for all of them; the command's result (and the import's
-report) counts those photos as `keptOwnProfile` and the app says so in a toast. A photo from another camera that names
+report, a catalog import's too) counts those photos as `keptOwnProfile` and the app says so, in one wording: in a toast,
+the file import's summary, or the catalog import's result window. A photo from another camera that names
 it anyway (settings written by an earlier version) renders without it; the import row and `profiles.list` carry
 `cameraModel` and the row's note says so. `crs:SupportsHighDynamicRange="False"` marks a profile made for standard
 dynamic range: in an HDR render it shapes the range up to SDR white and never clips the headroom above it away (its
