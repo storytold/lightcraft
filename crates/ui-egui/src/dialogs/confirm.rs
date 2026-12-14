@@ -238,18 +238,20 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
         Dialog::Import { opts } => crate::import::start(app, opts),
         Dialog::ConfirmDelete { .. } => app.run("photo.delete", json!({})),
         Dialog::EmptyRecentlyDeleted { .. } if dlg.waits_for_path_copy() => Err(crate::i18n::tr("Waiting for clipboard access…").to_owned()),
-        Dialog::EmptyRecentlyDeleted { ids, library, .. } => {
+        Dialog::EmptyRecentlyDeleted { ids, library, paths, .. } => {
             // another library opened, or photos trashed or restored meanwhile (an agent, a command):
             // the question no longer says what would be removed
             if *library != app.session.library_generation() {
                 return Err(crate::i18n::tr("Another library was opened since you were asked: nothing was removed").to_string());
             }
-            let (now, _) = lightcraft_engine::cmd::library::recently_deleted_files(&app.session.catalog);
+            // Other photos can start or stop using a path while the trash ids stay the same: compare the
+            // listed paths, not only their number.
+            let (now, unused) = lightcraft_engine::cmd::library::recently_deleted_files(&app.session.catalog);
             let mut now: Vec<u64> = now.into_iter().map(|p| p.0).collect();
             let mut asked = ids.clone();
             now.sort_unstable();
             asked.sort_unstable();
-            if now != asked {
+            if now != asked || unused.as_slice() != &paths[..] {
                 return Err(crate::i18n::tr(
                     "Recently Deleted changed since you were asked: nothing was removed. Choose Empty Recently Deleted again to see what it holds now.",
                 )

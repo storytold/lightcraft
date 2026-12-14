@@ -2397,25 +2397,25 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
                 crate::i18n::tr_format!("these {count} photos", count = ids.len())
             };
             ui.label(crate::i18n::tr_format!("Remove {what} from the library?", what = what));
-            if *files > 0 {
-                let kept = if *files == 1 {
-                    crate::i18n::tr("There is one recorded file path. Emptying Recently Deleted does not delete the original file.").to_string()
-                } else {
-                    crate::i18n::tr_format!(
-                        "There are {files} recorded file paths. Emptying Recently Deleted does not delete the original files.",
-                        files = files
-                    )
-                };
-                ui.label(egui::RichText::new(kept).color(t.text_dim));
-                let location = if cfg!(target_arch = "wasm32") {
-                    crate::i18n::tr("The browser keeps originals in its own storage.")
-                } else {
-                    crate::i18n::tr("Use your file manager to delete any originals you no longer need.")
-                };
-                ui.label(egui::RichText::new(location).color(t.text_dim));
-                if !paths.is_empty() {
-                    kept_path_buttons(app, ui, paths, copy_result);
+            // Even distinct source paths can be aliases. A path count is never advice to erase a file.
+            let storage = if cfg!(target_arch = "wasm32") {
+                crate::i18n::tr("No files will be deleted from browser storage.")
+            } else {
+                crate::i18n::tr("No files will be deleted from disk.")
+            };
+            ui.label(egui::RichText::new(storage).color(t.text_dim));
+            match *files {
+                0 => {}
+                1 => {
+                    ui.label(egui::RichText::new(crate::i18n::tr("This library will stop using one source path.")).color(t.text_dim));
                 }
+                n => {
+                    let count = crate::i18n::tr_format!("This library will stop using {files} source paths.", files = n);
+                    ui.label(egui::RichText::new(count).color(t.text_dim));
+                }
+            }
+            if !paths.is_empty() {
+                kept_path_buttons(app, ui, paths, copy_result);
             }
             ui.label(egui::RichText::new(crate::i18n::tr("Undo returns the photos to Recently Deleted.")).color(t.text_dim));
         }
