@@ -1685,6 +1685,8 @@ impl Session {
             for ((at, id, d, before), (_, src)) in chunk.iter().zip(self.sources_with(&asked, crate::media::SourceLevel::Thumb)) {
                 match src {
                     Ok((src, info)) => {
+                        // (a photo an Auto Sync read named as kept, read again here: it has its Auto after all)
+                        self.auto_wb_kept.retain(|kept| kept != id);
                         let mut next = (**d).clone();
                         work_out_auto_wb(&src, &info, &mut next);
                         if next != **d {
