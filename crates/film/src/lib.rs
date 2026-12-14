@@ -429,11 +429,12 @@ const LEVELS_CAP: f32 = 16.0;
 const EXACT_BELOW: f32 = 8.0 / (TABLE_SIZE - 1) as f32;
 
 /// Fewest entries a `levels` row must spend rising from the black point to [`LEVELS_CAP`] for
-/// [`Converter::convert_with`] to interpolate it; a channel with fewer takes the exact path. An
-/// ordinary range spends several hundred. Black and white points 1% apart in scan value spend
-/// 11 to 16, where the tables stray by up to 0.025, and a range narrower than a table step
-/// spends one. 32 is twice the widest of those.
-const MIN_TRANSITION_ENTRIES: usize = 32;
+/// [`Converter::convert_with`] to interpolate it; a channel with fewer takes the exact path.
+/// Measured on black 0.5, base 0.6 and whites 0.4999 to 0.2: the tables stay within 0.001 from
+/// about 55 entries under a neutral rendition and about 370 under the steepest output (brightness
+/// 50, balance 0.4, display range 1 stop or exposure -2), and within 4e-4 from 512. The
+/// base-only and dense test analyses spend 615 or more at every display range and exposure.
+const MIN_TRANSITION_ENTRIES: usize = 512;
 
 /// The per-channel transfer functions of a [`Converter`] sampled over their input range, so that
 /// a sample costs an interpolation per channel and stage instead of a `powf`. 48 KiB: keep one
@@ -659,6 +660,9 @@ mod tests {
             Params { brightness: 50.0, balance: [0.4, 1.0, 2.5], contrast: 50.0, ..Params::default() },
             Params { brightness: -50.0, balance: [2.5, 1.0, 0.4], whites: 30.0, blacks: -20.0, ..Params::default() },
             Params { tone: Tone::Linear, ..Params::default() },
+            // The steepest output two stops darker: its rise spends more entries, so it strays at
+            // counts the plain steep case does not reach.
+            Params { brightness: 50.0, balance: [0.4, 1.0, 2.5], contrast: 50.0, exposure: -2.0, ..Params::default() },
         ];
         for enc in [Encoding::Srgb, Encoding::Linear] {
             // The base alone, and a measurement whose blue highlight sits two entries from black.
@@ -666,10 +670,14 @@ mod tests {
             let analyses = [Analysis::manual(BASE), Analysis::from_scan_values(enc.encode3(BASE), enc.encode3(BASE), dense, enc).unwrap()];
             // Measured ranges narrower than a table step: the grid below steps over them, so
             // each also gets scans spread from just above its black point to just below its white.
-            let narrow = [([0.6; 3], [0.5; 3], [0.495; 3]), ([0.6; 3], [0.5; 3], [0.49975; 3])].map(|(base, black, white)| {
+            // The tables stray most within the first percent above the black point, so the scans
+            // start there. Under the steepest params 0.44 spends 235 to 248 entries on the rise
+            // and 0.42 spends 311 to 327, where the tables stray past 0.001 (0.42 on a linear
+            // host): a lower cutoff fails here. 0.33 spends 527 to 545 by default, just over it.
+            let narrow = [0.495, 0.49975, 0.485, 0.44, 0.42, 0.33].map(|w| ([0.6; 3], [0.5; 3], [w; 3])).map(|(base, black, white)| {
                 let a = Analysis::from_scan_values(enc.encode3(base), enc.encode3(black), enc.encode3(white), enc).unwrap();
-                let scans: std::vec::Vec<[f32; 3]> =
-                    (0..=20).map(|i| enc.encode3([black[0] - (black[0] - white[0]) * (0.02 + 0.96 * i as f32 / 20.0); 3])).collect();
+                let fractions = [0.001, 0.003, 0.01].into_iter().chain((0..=20).map(|i| 0.02 + 0.96 * i as f32 / 20.0));
+                let scans: std::vec::Vec<[f32; 3]> = fractions.map(|f| enc.encode3([black[0] - (black[0] - white[0]) * f; 3])).collect();
                 (a, scans)
             });
             let analyses: std::vec::Vec<(&Analysis, &[[f32; 3]])> =
