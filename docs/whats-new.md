@@ -1,13 +1,6 @@
 # What's new in LightCraft
 
-## 2026-12-02
-
-### Lightroom catalogs with undated photos import again
-- A Lightroom Classic catalog with photos of unknown date (stored as `0000-00-00T00:00:00`) no longer stops the whole
-  import with "not a date". Those photos keep the capture time their file gives them, and the import report lists
-  each one under its warnings (issue #5001).
-
-## Unreleased
+## 0.23.0 (2026-12-13)
 
 ### The loupe stays smooth in a big library
 - Opening the loupe and stepping through photos no longer freezes the window for seconds in a library of many photos
@@ -23,6 +16,13 @@
   towards red: the point curve keeps colours' hue, and the red, green and blue curves act on their channel after it.
   This is rendering process 18: new photos (and Reset) get it, photos you already edited keep their look until you
   choose Photo ▸ Update to Current Process. See [Whites and the tone curves](curve-stage.md).
+
+### Folders sits right under Albums
+- The sidebar now lists Albums, Folders, Local, By Date and Keywords: the folders your photos were imported from come
+  right after Albums, ahead of Local, which stays the way to browse any folder on this computer. A sidebar still in
+  the previous usual order is moved once, the first time this version opens it, keeping what you hid or folded; one
+  you arranged yourself is left as it is, and a Folders you drag back below Local stays there. Reset Sidebar Sections
+  gives the new order.
 
 ### Zoom to 1600 %
 - The detail view now zooms to 1600 % instead of stopping at 800 %: zoom in, pinch, the wheel, the bottom bar's zoom
@@ -154,6 +154,9 @@
   of that name, or else the file whose name sorts first) keeps its edits under its own `<file>.xmp` name rather than
   in that photo's sidecar.
 
+### macOS: the traffic lights are centred on the top bar
+- The red, yellow and green window buttons now sit in the middle of the top bar's height, in line with its buttons and search field. Before, they kept macOS's own title-bar position and sat about 4 points higher. They stay centred when the window is resized, leaves full screen or changes appearance.
+
 ### Skip the update check at startup
 - In Stable, turn off **Check for updates at start** under Settings ▸ General ▸ Startup. Use
   `--no-update-check` to skip it for one launch. **Help ▸ Check for Updates…** still checks on request.
@@ -216,6 +219,13 @@
   doesn't know), pick it yourself: Optics ▸ Lens Profile lists the lenses that fit your camera's mount, and typing
   narrows the list. The photo's Lens field takes the profile's name, and the choice stays when the file is read
   again (issue #1049).
+
+## 2026-12-02
+
+### Lightroom catalogs with undated photos import again
+- A Lightroom Classic catalog with photos of unknown date (stored as `0000-00-00T00:00:00`) no longer stops the whole
+  import with "not a date". Those photos keep the capture time their file gives them, and the import report lists
+  each one under its warnings (issue #5001).
 
 ## 2026-12-01
 
@@ -490,6 +500,11 @@
   curve already reaches white at the sensor's white renders as before. This is rendering
   process 5: new photos (and Reset) get it, photos you already edited keep their look until you choose Photo ▸ Update
   to Current Process. See [process versions](process-versions.md).
+
+### A synchronize canceled at the very end says it finished
+- Canceling Synchronize Folder when it had already handed over its last piece of work still showed "Stopped · Imported N",
+  although every photo had come in. "Stopped" now appears only when something was left undone; a Cancel that
+  arrives too late to stop anything shows the normal result.
 
 ### No point added on top of another on the point curve
 - Clicking the point curve's graph level with a point, but away from it, added a second point at the same spot in the
