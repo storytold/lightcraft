@@ -230,6 +230,12 @@ fn read_by_conversion(n: &lightcraft_develop::Negative) -> lightcraft_develop::N
         simple.advanced = false;
         return simple;
     }
+    if n.gray.is_some() {
+        // (a picked gray point states what is neutral: the renderer ignores the measured balance)
+        if let Some(m) = n.measured.as_mut() {
+            m.balance = [1.0; 3];
+        }
+    }
     n
 }
 
@@ -423,6 +429,32 @@ mod tests {
         assert!(e.to_string().contains("too small"), "{e}");
         // a crop with scan pixels inside the border is still measured
         assert!(measure_scan(&src, &settings([0.0, 0.0, 0.4, 0.4], 45.0), DEFAULT_BORDER, true, "t").is_ok());
+    }
+
+    /// With a gray point in Advanced the renderer ignores the measured balance, so a change of it
+    /// alone converts alike. In Simple, or with no gray point, it reaches the positive.
+    #[test]
+    fn the_balance_is_ignored_only_with_a_gray_point_in_advanced() {
+        let measured = |balance: [f64; 3]| lightcraft_develop::NegativeMeasurement { base: [0.9; 3], black: [0.9; 3], white: [0.2; 3], balance };
+        let with = |advanced: bool, gray: Option<[f64; 3]>, balance: [f64; 3]| {
+            let mut d = DevelopSettings::default();
+            d.negative.enabled = true;
+            d.negative.advanced = advanced;
+            d.negative.gray = gray;
+            d.negative.measured = Some(measured(balance));
+            d
+        };
+        let (a, b) = ([1.0; 3], [0.8, 1.0, 1.25]);
+        let gray = Some([0.5, 0.4, 0.3]);
+        assert!(converts_alike(&with(true, gray, a), &with(true, gray, b)), "ignored with a gray point");
+        assert!(!converts_alike(&with(true, None, a), &with(true, None, b)), "used without one");
+        assert!(!converts_alike(&with(false, gray, a), &with(false, gray, b)), "used in Simple");
+        // the levels still count
+        let mut other = with(true, gray, a);
+        if let Some(m) = other.negative.measured.as_mut() {
+            m.white = [0.3; 3];
+        }
+        assert!(!converts_alike(&with(true, gray, a), &other));
     }
 
     /// A crop on the last half pixel of the scan keeps that pixel instead of starting past the end.
