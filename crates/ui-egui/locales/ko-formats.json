@@ -113,6 +113,7 @@
   "It is taken off {count} photo{}, with the keywords below it. Undo brings it back.": "사진 {count}장{:.0}에서 하위 키워드와 함께 제거됩니다. 실행 취소하면 되돌릴 수 있습니다.",
   "Keywords of {n} selected photos": "선택한 사진 {n}장의 키워드",
   "Label Set: {name}": "라벨 세트: {name}",
+  "LightCraft can correct distortion and vignetting for many lenses using the open lens database (lensfun, about {size} MB).": "공개 렌즈 데이터베이스(lensfun, 약 {size} MB)를 사용하면 다양한 렌즈의 왜곡과 비네팅을 교정할 수 있습니다.",
   "LightCraft can't decode this raw variant yet ({}). You're editing the camera's embedded JPEG preview, which already includes the camera's picture style (e.g. Monochrome) and white balance.": "LightCraft에서 아직 이 RAW 형식({})을 디코딩할 수 없습니다. 카메라에 내장된 JPEG 미리 보기를 편집하고 있으며, 여기에는 카메라의 픽처 스타일(예: 모노크롬)과 화이트 밸런스가 이미 적용되어 있습니다.",
   "LightCraft could not open its window: {e}": "LightCraft 창을 열지 못했습니다: {e}",
   "LightCraft could not open its window: {e}\n\nThe log file has the details: {path}": "LightCraft 창을 열지 못했습니다: {e}\n\n자세한 내용은 로그 파일을 확인하세요: {path}",
