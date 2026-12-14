@@ -1,10 +1,33 @@
 use super::quick::{QuickJob, content_key, embedded_thumb_key, source_info};
-use super::render::{RenderJob, RenderResult};
+use super::render::{OriginalKeys, RenderJob, RenderResult};
 use super::settings_hash::with_process;
 use super::source::{PreviewLoader, RENDER_CACHE_VERSION, SourceLevel, SourceRef, THUMB_SIZES, face_edge, source_edge_needed, thumb_bucket};
 use super::{Arc, DevelopSettings, Hash128, Hasher128, MediaKind, Op, Photo, PhotoId, RenderRequest, Rendered, Rgb32f, Source, SourceInfo};
 
 impl crate::Session {
+    /// A legacy Smart Preview can use the catalog's as-shot WB for its pixels. The original's
+    /// decoder supplies its own WB, so leave the keys of online RAW sources and renders alone.
+    fn smart_wb_key(&self, p: &Photo) -> u64 {
+        let (Some(dir), Source::File { path }) = (&self.media.smart_dir, &p.source) else { return 0 };
+        if !p.develops_raw() || p.relative_wb() || !self.media.availability.is_offline(path) {
+            return 0;
+        }
+        let sharded = crate::smart::sharded_file_path(dir, p);
+        let legacy = dir.join(crate::smart::file_name(p));
+        if self.media.availability.exists(&sharded.to_string_lossy()) != Some(true)
+            && self.media.availability.exists(&legacy.to_string_lossy()) != Some(true)
+        {
+            // Keep the original's cached render available when there is no Smart Preview.
+            return 0;
+        }
+        let (temp, tint) = p.as_shot_wb.unwrap_or((5500.0, 0.0));
+        Hasher128::new().str("smart-preview-wb").u64(temp.to_bits()).u64(tint.to_bits()).finish().0 as u64 | 1
+    }
+
+    fn with_smart_wb(ck: Hash128, smart_wb: u64) -> Hash128 {
+        if smart_wb == 0 { ck } else { Hasher128::new().u64(ck.0 as u64).u64((ck.0 >> 64) as u64).str("smart-preview-wb").u64(smart_wb).finish() }
+    }
+
     /// Build a render job for `id` fitting `max_w × max_h`. `before` renders the unedited look.
     pub fn render_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, before: bool, apply_crop: bool) -> Option<RenderJob> {
         self.build_job(id, max_w, max_h, before, apply_crop, None)
@@ -82,6 +105,7 @@ impl crate::Session {
         let salt = denoise_salt ^ ai_defringe.as_ref().map_or(0, |a| a.key().rotate_left(11));
         let profile_salt = self.media.camera_profile_salt(&settings.profile.id);
         let lens = super::quick::lens_key(&p);
+        let smart_wb = self.smart_wb_key(&p);
         let key = settings_hash
             ^ ((max_w as u64) << 40)
             ^ ((max_h as u64) << 20)
@@ -93,7 +117,8 @@ impl crate::Session {
             ^ self.denoise.texture_epoch(denoise_salt)
             ^ profile_salt.rotate_left(29)
             ^ lens.rotate_left(37)
-            ^ decoder.rotate_left(43);
+            ^ decoder.rotate_left(43)
+            ^ smart_wb.rotate_left(47);
         let thumb_key = |b: usize| {
             let mut k = Hasher128::new();
             k.str(&content_key).u64(settings_hash).u64(b as u64).u64(RENDER_CACHE_VERSION);
@@ -115,14 +140,18 @@ impl crate::Session {
             }
             k.finish()
         };
-        let cache = thumb_bucket.map(|b| (self.media.rendered.clone(), thumb_key(b)));
+        let cache = thumb_bucket.map(|b| (self.media.rendered.clone(), Self::with_smart_wb(thumb_key(b), smart_wb)));
+        let original_keys = OriginalKeys { cache: thumb_bucket.filter(|_| smart_wb != 0).map(&thumb_key), view: None };
         // an online-only original is never read for a thumbnail: that would download it, and a grid scrolled through
         // a synced library would download it photo by photo (Build Previews still renders it). Whether it is one is
         // asked where the job runs, whatever source the job holds. What Build Previews kept, the largest size, may
         // answer a smaller one
         let cache_only = thumb_bucket.map(|b| {
             let largest = THUMB_SIZES[THUMB_SIZES.len() - 1];
-            super::render::CacheOnly { check: self.media.online_only, larger: (b < largest).then(|| thumb_key(largest)) }
+            super::render::CacheOnly {
+                check: self.media.online_only,
+                larger: (b < largest).then(|| Self::with_smart_wb(thumb_key(largest), smart_wb)),
+            }
         });
         Some(RenderJob {
             request_id: 0,
@@ -139,6 +168,7 @@ impl crate::Session {
             cache,
             stages: None,
             view_cache: None,
+            original_keys,
             display: None,
             on_screen: false,
             slide: None,
@@ -178,6 +208,7 @@ impl crate::Session {
             ^ profile_salt.rotate_left(29)
             ^ lens.rotate_left(37)
             ^ decoder.rotate_left(43)
+            ^ self.smart_wb_key(&p).rotate_left(47)
             ^ job.ai_defringe.as_ref().map_or(0, |a| a.key().rotate_left(11));
         Some(job)
     }
@@ -233,13 +264,16 @@ impl crate::Session {
         p.develop = settings.clone();
         // with AI Defringe's correction when these settings use it and it is made
         let ai_defringe = self.aidefringe_for_render(&p, &settings, false).ok().flatten();
-        let mut ck = Self::with_ai_defringe(
+        let base = Self::with_ai_defringe(
             Self::variant_key(&p, &settings, edge, self.media.camera_profile_salt(&settings.profile.id)),
             ai_defringe.as_ref(),
         );
-        if denoise_salt != 0 {
-            ck = Hasher128::new().u64(ck.0 as u64).u64((ck.0 >> 64) as u64).str("denoise").u64(denoise_salt).finish();
-        }
+        let smart_wb = self.smart_wb_key(&p);
+        let denoised = |ck: Hash128| {
+            if denoise_salt == 0 { ck } else { Hasher128::new().u64(ck.0 as u64).u64((ck.0 >> 64) as u64).str("denoise").u64(denoise_salt).finish() }
+        };
+        let ck = denoised(Self::with_smart_wb(base, smart_wb));
+        let original_keys = OriginalKeys { cache: (smart_wb != 0).then(|| denoised(base)), view: None };
         Some(RenderJob {
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
@@ -255,6 +289,7 @@ impl crate::Session {
             cache: Some((self.media.rendered.clone(), ck)),
             stages: None,
             view_cache: None,
+            original_keys,
             display: None,
             on_screen: false,
             slide: None,
@@ -299,10 +334,13 @@ impl crate::Session {
         let source = self.media.source_ref(&p, level);
         // the photo's own look, so with its AI Defringe correction when it is on and made
         let ai_defringe = self.aidefringe_for_render(&p, &settings, false).ok().flatten();
-        let ck = Self::with_ai_defringe(
+        let base = Self::with_ai_defringe(
             Self::variant_key(&p, &settings, edge, self.media.camera_profile_salt(&settings.profile.id)),
             ai_defringe.as_ref(),
         );
+        let smart_wb = self.smart_wb_key(&p);
+        let ck = Self::with_smart_wb(base, smart_wb);
+        let original_keys = OriginalKeys { cache: (smart_wb != 0).then_some(base), view: None };
         // (a raw's embedded preview has no correction: a corrected tile is rendered)
         let preview_cut = if ai_defringe.is_some() { None } else { self.face_preview_cut(&p, rect, edge, needed as usize) };
         Some(RenderJob {
@@ -320,6 +358,7 @@ impl crate::Session {
             cache: Some((self.media.rendered.clone(), ck)),
             stages: None,
             view_cache: None,
+            original_keys,
             display: None,
             on_screen: false,
             slide: None,
@@ -347,24 +386,29 @@ impl crate::Session {
         Some(crate::face_tiles::PreviewCut { path, loader, want, min, rect, aspect, edge })
     }
 
-    /// Size-independent cache key of a photo's view render (loupe) for its current settings. The
-    /// denoised picture, camera profile and lens profile in use are part of it (as of the render's own
-    /// key, [`Self::variant_key`]): a view rendered before the photo's AI Denoise result was there is
-    /// not shown as the denoised one.
+    /// Size-independent cache key of a photo's view render (loupe) for its current settings, and the
+    /// original's key when that one is salted for an offline Smart Preview. The denoised picture, camera
+    /// profile and lens profile in use are part of it (as of the render's own key, [`Self::variant_key`]):
+    /// a view rendered before the photo's AI Denoise result was there is not shown as the denoised one.
+    pub(crate) fn view_keys(&self, p: &Photo, apply_crop: bool) -> (Hash128, Option<Hash128>) {
+        let settings_hash = p.develop.hash64() ^ crate::files::hot_pixel_key(&p.develop);
+        let original = self.original_view_key(p, apply_crop, settings_hash, self.aidefringe_salt(p));
+        let smart_wb = self.smart_wb_key(p);
+        (Self::with_smart_wb(original, smart_wb), (smart_wb != 0).then_some(original))
+    }
+
+    /// The first of [`Self::view_keys`]: where a render of `p` as it is now is kept.
+    #[cfg(test)]
     pub(crate) fn view_key(&self, p: &Photo, apply_crop: bool) -> Hash128 {
-        self.view_key_with(p, apply_crop, p.develop.hash64() ^ crate::files::hot_pixel_key(&p.develop))
+        self.view_keys(p, apply_crop).0
     }
 
-    /// [`Self::view_key`] with the hash of `p`'s settings (`hash64() ^ hot_pixel_key`) already
-    /// worked out: for the keys of many photos, most of which share their settings.
-    pub(crate) fn view_key_with(&self, p: &Photo, apply_crop: bool, settings_hash: u64) -> Hash128 {
-        self.view_key_defringed(p, apply_crop, settings_hash, self.aidefringe_salt(p))
-    }
-
-    /// [`Self::view_key_with`] with what AI Defringe adds given: the renderer's key takes
-    /// [`Self::aidefringe_salt`] (the correction in memory now); what is kept across sessions takes
-    /// [`Self::aidefringe_identity`] (the correction, wherever it is).
-    pub(crate) fn view_key_defringed(&self, p: &Photo, apply_crop: bool, settings_hash: u64, defringe: u64) -> Hash128 {
+    /// The original's view key, the same whether or not it is offline, with the hash of `p`'s settings
+    /// (`hash64() ^ hot_pixel_key`) already worked out: for the keys of many photos, most of which share their
+    /// settings. `defringe` is what AI Defringe adds: the renderer's key takes [`Self::aidefringe_salt`] (the
+    /// correction in memory now); what is kept across sessions takes [`Self::aidefringe_identity`] (the
+    /// correction, wherever it is).
+    pub(crate) fn original_view_key(&self, p: &Photo, apply_crop: bool, settings_hash: u64, defringe: u64) -> Hash128 {
         let salt = self.media.denoise_salt(p.id, &p.develop) ^ defringe.rotate_left(11);
         let profile_salt = self.media.camera_profile_salt(&p.develop.profile.id);
         let mut k = Hasher128::new();
@@ -392,7 +436,9 @@ impl crate::Session {
     pub fn loupe_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, apply_crop: bool) -> Option<RenderJob> {
         let mut job = self.render_job(id, max_w, max_h, false, apply_crop)?;
         let p = self.catalog.photo(id)?;
-        job.view_cache = Some((self.media.rendered.clone(), self.view_key(p, apply_crop)));
+        let (key, original) = self.view_keys(p, apply_crop);
+        job.view_cache = Some((self.media.rendered.clone(), key));
+        job.original_keys.view = original;
         Some(job)
     }
 
@@ -502,7 +548,8 @@ impl crate::Session {
         let small = self.thumb_job(id, THUMB_SIZES[THUMB_SIZES.len() - 1])?;
         // (the thumbnail job itself starts with the cached thumbnail, after the sharper embedded preview)
         let profile_salt = self.media.camera_profile_salt(&p.develop.profile.id);
-        let cached = vec![(self.media.rendered.clone(), self.view_key(&p, apply_crop))];
+        let (salted, original) = self.view_keys(&p, apply_crop);
+        let cached = original.into_iter().chain([salted]).map(|k| (self.media.rendered.clone(), k)).collect();
         // (the photo too: a virtual copy shares the file and, unedited, the settings)
         let h = Hasher128::new()
             .str(&content_key(&p))
@@ -512,7 +559,7 @@ impl crate::Session {
             .u64(id.0)
             .u64(profile_salt)
             .finish();
-        let key = h.0 as u64 ^ super::quick::decoder_key(&p).rotate_left(43);
+        let key = h.0 as u64 ^ super::quick::decoder_key(&p).rotate_left(43) ^ self.smart_wb_key(&p).rotate_left(47);
         let embedded = self.embedded_of(&p).map(|(path, l)| (path, l, max_edge.clamp(1, SourceLevel::Preview.max_edge())));
         let embedded_cache = embedded.as_ref().map(|(_, _, edge)| {
             let cache = self.media.rendered.clone();
@@ -569,11 +616,11 @@ impl crate::Session {
             request_id: 0,
             photo: job.photo,
             key: job.key,
-            cached: job.cache.clone().into_iter().collect(),
+            cached: job.cache_reads().map(|(c, k)| (c.clone(), k)).collect(),
             embedded: Some((path, l, edge)),
             // the camera JPEG is this thumbnail (an unedited raw): kept with the rendered ones, under
             // a key of its own, so the folder's next visit reads it from the thumbnail cache
-            embedded_cache: job.cache.as_ref().map(|(c, k)| (c.clone(), embedded_thumb_key(*k), c.generation())),
+            embedded_cache: job.cache.as_ref().map(|(c, k)| (c.clone(), embedded_thumb_key(job.original_keys.cache.unwrap_or(*k)), c.generation())),
             embedded_on_disk: true,
             minimum_embedded_edge: None,
             small: Some(Box::new(job.clone())),
@@ -723,7 +770,8 @@ impl crate::Session {
         let photo = self.catalog.photo(id);
         let header = photo.map(|p| source_info(p)).unwrap_or_default();
         let profile = photo.and_then(|p| self.media.camera_profile_of(p)).map(|(tag, _)| tag);
-        self.media.source_facts(id, header, profile.as_deref())
+        let lens = photo.and_then(|p| super::cache::chosen_lens(p));
+        self.media.source_facts(id, header, profile.as_deref(), lens.as_deref())
     }
 
     /// The source proxy for pixel-statistics commands (auto tone/WB), loading synchronously.

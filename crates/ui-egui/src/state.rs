@@ -111,6 +111,13 @@ impl ScopeStack {
     }
 }
 
+/// The colour spaces the scopes can measure in, in the order the settings menus list them
+/// ([`UiState::scope_space`]): the one table the menus and the commands read.
+pub const SCOPE_SPACES: [lightcraft_engine::pipeline::OutputSpace; 4] = {
+    use lightcraft_engine::pipeline::OutputSpace;
+    [OutputSpace::Srgb, OutputSpace::DisplayP3, OutputSpace::AdobeRgb, OutputSpace::Rec2020]
+};
+
 /// How the vectorscope draws (its settings menu, `view.vectorscope`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -371,6 +378,9 @@ pub struct UiState {
     pub legacy_scope: Option<Scope>,
     pub vectorscope: VectorscopeSettings,
     pub waveform: WaveformSettings,
+    /// The colour space both scopes and the pixel readout measure in ([`SCOPE_SPACES`]); sRGB unless
+    /// chosen (either scope's settings menu, `view.vectorscope` / `view.waveform` `space`).
+    pub scope_space: lightcraft_engine::pipeline::OutputSpace,
     /// The strip under the histogram with the values of the pixel under the pointer (Window ▸
     /// Pixel Values), and how it writes them.
     pub pixel_values: bool,
@@ -471,9 +481,13 @@ pub struct UiState {
     /// Local sidebar locations hidden with “Remove from Local” (folders on disk are untouched).
     pub hidden_locations: Vec<String>,
     /// Copies opened in an external editor this session (reloaded when the window is focused
-    /// again), and whether the window had focus last frame.
+    /// again).
     #[serde(skip)]
     pub external_edits: Vec<u64>,
+    /// Those whose read failure has been reported, so each focus doesn't report it again.
+    #[serde(skip)]
+    pub external_failed: Vec<u64>,
+    /// Whether the window had focus last frame.
     #[serde(skip)]
     pub was_focused: bool,
     /// When the watched folder was last scanned (monotonic app time, so a hidden window keeps
@@ -505,6 +519,11 @@ pub struct UiState {
     /// preview ([`lightcraft_pipeline::Overlay::for_control`]).
     #[serde(skip)]
     pub alt_held: bool,
+    /// The crop as it stood when a Straighten slider or Angle field drag began, so every step of
+    /// that drag is measured against the drawn crop rather than the previous step's shrunken one
+    /// (issue #1794).
+    #[serde(skip)]
+    pub crop_angle_from: Option<lightcraft_geom::CropGeometry>,
     pub search: String,
     /// Focus the search field on the next frame (Edit → Find…).
     #[serde(skip)]
@@ -571,6 +590,8 @@ pub struct UiState {
     pub grading_hidden: Option<(lightcraft_catalog::PhotoId, [bool; 3])>,
     /// Active on-canvas tool: "", "brush", "linear", "radial", "wbPicker", "mixerPicker", "straighten", "remove",
     /// "lensBlurFocus" / "lensBlurBlur" (Lens Blur Brush Refinement, in the Edit panel).
+    /// "draw:linear" / "draw:radial": picked, the next drag on the photo draws one ("draw:linear:subtract",
+    /// …: as a component of the selected mask).
     pub tool: String,
     /// Guided Upright: the selected guide (photo id + index) while the tool is open. A Delete /
     /// Backspace on it removes that guide alone; a click away or leaving the tool clears it.
@@ -869,6 +890,7 @@ impl Default for UiState {
             legacy_scope: None,
             vectorscope: VectorscopeSettings::default(),
             waveform: WaveformSettings::default(),
+            scope_space: lightcraft_engine::pipeline::OutputSpace::Srgb,
             pixel_values: true,
             pixel_format: PixelFormat::default(),
             soft_proof: false,
@@ -910,7 +932,9 @@ impl Default for UiState {
             dragging_control: None,
             dragging_interaction: None,
             alt_held: false,
+            crop_angle_from: None,
             external_edits: Vec::new(),
+            external_failed: Vec::new(),
             was_focused: true,
             auto_import_at: 0.0,
             auto_import_error: None,
@@ -1136,6 +1160,10 @@ impl UiState {
         self.dialog = None;
         self.fullscreen = false;
         self.show_clipping = false;
+        // (a hand-edited settings file may name a space the scopes don't offer)
+        if !SCOPE_SPACES.contains(&self.scope_space) {
+            self.scope_space = lightcraft_engine::pipeline::OutputSpace::Srgb;
+        }
         // (a settings file from before several scopes could be on: its one scope is on, and in front)
         if let Some(legacy) = self.legacy_scope.take()
             && self.scopes.is_empty()

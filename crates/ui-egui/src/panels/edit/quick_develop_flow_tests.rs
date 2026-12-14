@@ -109,7 +109,8 @@ impl Review {
                 photo.kind = MediaKind::Raw;
                 photo.format = "ARW".into();
                 photo.file_name = format!("quick-{id}.arw");
-                photo.meta.camera = if id == 103 { "SONY ILCE-7M2" } else { "SONY ILCE-7M3" }.into();
+                // 103 names no camera, so neither matrices nor presets give its file a Kelvin scale.
+                photo.meta.camera = if id == 103 { "" } else { "SONY ILCE-7M3" }.into();
                 photo.as_shot_wb = Some(if id == 101 {
                     (4986.0, -2.0)
                 } else if id == 102 {

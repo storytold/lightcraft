@@ -1933,13 +1933,13 @@ fn a_file_system_check_that_panics_is_not_pending_for_ever() {
     };
     check(&mut h);
     let t0 = Instant::now();
-    while crate::panels::left::fs_cached_running(&h.view.ctx) > 0 && t0.elapsed() < SETTLE {
+    while crate::panels::left::fs_cached_running(&h.view.ctx) > 0 && t0.elapsed() < crate::headless::test_wait(SETTLE) {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(crate::panels::left::fs_cached_running(&h.view.ctx), 0, "the dead check no longer counts as running");
     check(&mut h);
     let t0 = Instant::now();
-    while ASKED.load(Ordering::SeqCst) < 2 && t0.elapsed() < SETTLE {
+    while ASKED.load(Ordering::SeqCst) < 2 && t0.elapsed() < crate::headless::test_wait(SETTLE) {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(ASKED.load(Ordering::SeqCst), 2, "and it is asked again, not stuck as running");
@@ -2017,7 +2017,7 @@ fn export_dialog_previews_the_watermark() {
         opts.watermark = Some(lightcraft_engine::export::Watermark { text: "© LightCraft".into(), ..Default::default() });
     }
     let t0 = Instant::now();
-    while preview(&mut h).is_none() && t0.elapsed() < Duration::from_secs(30) {
+    while preview(&mut h).is_none() && t0.elapsed() < crate::headless::test_wait(Duration::from_secs(30)) {
         h.step();
     }
     let rect = preview(&mut h).expect("the watermark preview is shown");
@@ -2117,7 +2117,7 @@ fn export_dialog_rights_under_metadata_none() {
         let r = h.request("ui.dialog.confirm", json!({}), t);
         assert_eq!(r["ok"], true, "{format:?}: {r}");
         let t0 = Instant::now();
-        while h.app.export.is_some() && t0.elapsed() < Duration::from_secs(60) {
+        while h.app.export.is_some() && t0.elapsed() < crate::headless::test_wait(Duration::from_secs(60)) {
             h.step();
         }
         let last = h.app.last_export_result.clone().unwrap_or_default();
@@ -2189,7 +2189,7 @@ fn export_dialog_runs_in_the_background() {
     // …and as a row in the activity stack (issue #345)
     assert_eq!(running["result"]["activity"][0]["kind"], "export", "{}", running["result"]["activity"]);
     let t0 = Instant::now();
-    while h.app.export.is_some() && t0.elapsed() < Duration::from_secs(60) {
+    while h.app.export.is_some() && t0.elapsed() < crate::headless::test_wait(Duration::from_secs(60)) {
         h.step();
     }
     assert!(h.app.export.is_none(), "finished");
@@ -2240,7 +2240,7 @@ fn export_dialog_adds_to_apple_photos_on_macos() {
     let r = h.request("ui.dialog.confirm", json!({}), t);
     assert_eq!(r["ok"], true, "{r}");
     let t0 = Instant::now();
-    while h.app.export.is_some() && t0.elapsed() < Duration::from_secs(60) {
+    while h.app.export.is_some() && t0.elapsed() < crate::headless::test_wait(Duration::from_secs(60)) {
         h.step();
     }
     let last = h.request("ui.inspect", json!({}), t)["result"]["export"]["last"].clone();
@@ -2299,7 +2299,7 @@ fn the_photos_progress_line_is_in_the_users_language() {
     assert_eq!((row.detail.as_str(), row.cancellable), ("Wird zu Apple Fotos hinzugefügt…", false), "{row:?}");
     release.send(()).unwrap();
     let t0 = Instant::now();
-    while h.app.export.is_some() && t0.elapsed() < Duration::from_secs(90) {
+    while h.app.export.is_some() && t0.elapsed() < crate::headless::test_wait(Duration::from_secs(90)) {
         h.step();
     }
     let last = h.app.last_export_result.clone().expect("the export reports");
@@ -2336,7 +2336,7 @@ fn a_slow_photos_import_never_blocks_the_window() {
     assert_eq!(r["result"]["running"], true, "{r}");
     go.send(()).unwrap();
     while !h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("Apple Photos")) {
-        assert!(t0.elapsed() < Duration::from_secs(20), "the outcome is announced");
+        assert!(t0.elapsed() < crate::headless::test_wait(Duration::from_secs(20)), "the outcome is announced");
         h.step();
     }
     assert_eq!(h.app.ui.toast.as_ref().unwrap().0, "1 added to Apple Photos album “Slow”");
@@ -2349,7 +2349,7 @@ fn a_slow_photos_import_never_blocks_the_window() {
         assert_eq!(r["result"]["applePhotos"]["job"], 2, "{r}");
         go.send(()).unwrap();
         while !h.app.ui.toast.as_ref().is_some_and(|t| t.0.starts_with("1 added to Apple Photos") && !t.0.contains("Slow")) {
-            assert!(t1.elapsed() < Duration::from_secs(20), "the outcome is announced");
+            assert!(t1.elapsed() < crate::headless::test_wait(Duration::from_secs(20)), "the outcome is announced");
             h.step();
         }
     }
@@ -2460,7 +2460,7 @@ fn a_background_export_holds_photos_while_it_writes() {
     go.send(()).unwrap();
     let t0 = Instant::now();
     while h.app.export.is_some() {
-        assert!(t0.elapsed() < Duration::from_secs(20), "the export finishes");
+        assert!(t0.elapsed() < crate::headless::test_wait(Duration::from_secs(20)), "the export finishes");
         h.step();
     }
     let last = h.app.last_export_result.clone().unwrap();
@@ -4236,7 +4236,7 @@ fn import_review_offers_recently_deleted_files() {
         assert_eq!(r["ok"], true, "{r}");
         // frames until the import has finished, so its (timed) toast is read before it expires
         let t0 = std::time::Instant::now();
-        while h.app.import.is_some() && t0.elapsed() < Duration::from_secs(30) {
+        while h.app.import.is_some() && t0.elapsed() < crate::headless::test_wait(Duration::from_secs(30)) {
             h.step();
         }
         assert!(h.app.import.is_none(), "finished");
@@ -4309,7 +4309,7 @@ fn import_review_checks_a_recently_deleted_file_by_hand() {
     let r = h.request("ui.dialog.confirm", json!({}), t);
     assert_eq!(r["ok"], true, "{r}");
     let t0 = std::time::Instant::now();
-    while h.app.import.is_some() && t0.elapsed() < Duration::from_secs(30) {
+    while h.app.import.is_some() && t0.elapsed() < crate::headless::test_wait(Duration::from_secs(30)) {
         h.step();
     }
     assert!(h.app.import.is_none(), "finished");
@@ -4393,7 +4393,7 @@ fn readding_a_deleted_photo_shows_it_in_recently_deleted() {
     // frames until the import has finished, so its (timed) toast is read before it expires
     let finish_import = |h: &mut Headless| {
         let t0 = std::time::Instant::now();
-        while h.app.import.is_some() && t0.elapsed() < Duration::from_secs(30) {
+        while h.app.import.is_some() && t0.elapsed() < crate::headless::test_wait(Duration::from_secs(30)) {
             h.step();
         }
         assert!(h.app.import.is_none(), "import finished");

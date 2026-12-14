@@ -571,47 +571,51 @@ fn pinned_ops_protect_a_library_until_its_current_snapshot_is_durable() {
     }
 }
 
-/// v16 stores a gain as five coefficients. While an upgrade is deferred, the new measured
-/// attenuation must make a v16 reader refuse the journal record instead of interpreting it as gain.
+/// Both automatic and hand-picked profiles used five gain coefficients before v18. If the upgrade
+/// is deferred, an older reader must reject measured attenuation in the journal rather than read it as gain.
 #[test]
-fn v16_vignette_gain_and_deferred_attenuation_replay() {
+fn vignette_gain_and_deferred_attenuation_replay() {
+    use lightcraft_develop::LensSource;
     use serde_json::json;
-    let (base, _, _) = legacy_parts();
-    let id = base.photos().next().unwrap().id;
-    let key = id.0.to_string();
-    let mut snap = json!({"format":"lightcraft-catalog", "version":16, "seq":2, "catalog":base});
-    let gain = json!([0.5, 0.0, 0.0, 0.0, 0.0]);
-    let mut lens = json!({"vignette":{"k":gain, "center":{"x":0.5, "y":0.5}, "radius":0.6}, "source":"database"});
-    snap["catalog"]["photos"][&key]["embedded_lens"] = lens.clone();
-    let files = MemStore::new();
-    files.set(SNAPSHOT, serde_json::to_vec(&snap).unwrap());
+    for (version, source) in [(16_u32, LensSource::Database), (17, LensSource::Chosen)] {
+        let (base, _, _) = legacy_parts();
+        let id = base.photos().next().unwrap().id;
+        let key = id.0.to_string();
+        let mut snap = json!({"format":"lightcraft-catalog", "version":version, "seq":2, "catalog":base});
+        let gain = json!([0.5, 0.0, 0.0, 0.0, 0.0]);
+        let mut lens = json!({"vignette":{"k":gain, "center":{"x":0.5, "y":0.5}, "radius":0.6}, "source":source});
+        snap["catalog"]["photos"][&key]["embedded_lens"] = lens.clone();
+        let files = MemStore::new();
+        files.set(SNAPSHOT, serde_json::to_vec(&snap).unwrap());
 
-    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
-    let (mut journal, catalog, report) = Journal::open(Box::new(store)).unwrap();
-    assert_eq!(report.upgraded_from, None);
-    assert_eq!(snapshot_version(&files), 16);
-    let loaded = catalog.photo(id).unwrap().embedded_lens.as_deref().unwrap();
-    assert_eq!(loaded.vignette.unwrap().gain_at_radius_squared(1.0), 1.5);
-    assert_eq!(serde_json::to_value(loaded).unwrap()["vignette"]["k"], gain);
+        let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+        let (mut journal, catalog, report) = Journal::open(Box::new(store)).unwrap();
+        assert_eq!(report.upgraded_from, None);
+        assert_eq!(snapshot_version(&files), u64::from(version));
+        let loaded = catalog.photo(id).unwrap().embedded_lens.as_deref().unwrap();
+        assert_eq!(loaded.vignette.unwrap().gain_at_radius_squared(1.0), 1.5);
+        assert_eq!(serde_json::to_value(loaded).unwrap()["vignette"]["k"], gain);
 
-    lens["vignette"]["k"] = json!({"attenuation":[-0.8, -0.3, 0.05]});
-    let change = Op::SetEmbeddedLens { id, lens: Some(serde_json::from_value(lens).unwrap()) };
-    journal.append(std::slice::from_ref(&change)).unwrap();
-    drop(journal);
-    let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
-    assert_eq!(journal::decode_record(log.trim_end()), Some((3, change)));
-    let record: serde_json::Value = serde_json::from_str(&log).unwrap();
-    let k = &record["op"]["lens"]["vignette"]["k"];
-    assert_eq!(k, &json!({"attenuation":[-0.8, -0.3, 0.05]}));
-    assert!(serde_json::from_value::<[f64; 5]>(k.clone()).is_err(), "v16 must reject the new coefficient shape");
+        lens["vignette"]["k"] = json!({"attenuation":[-0.8, -0.3, 0.05]});
+        let change = Op::SetEmbeddedLens { id, lens: Some(serde_json::from_value(lens).unwrap()) };
+        journal.append(std::slice::from_ref(&change)).unwrap();
+        drop(journal);
+        let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
+        assert_eq!(journal::decode_record(log.trim_end()), Some((3, change)));
+        let record: serde_json::Value = serde_json::from_str(&log).unwrap();
+        let k = &record["op"]["lens"]["vignette"]["k"];
+        assert_eq!(k, &json!({"attenuation":[-0.8, -0.3, 0.05]}));
+        assert!(serde_json::from_value::<[f64; 5]>(k.clone()).is_err(), "older readers must reject the new coefficient shape");
 
-    let (_, replayed, report) = Journal::open(Box::new(files.clone())).unwrap();
-    assert_eq!((report.upgraded_from, report.replayed), (Some(16), 1));
-    assert_eq!(snapshot_version(&files), u64::from(VERSION));
-    let restored = replayed.photo(id).unwrap().embedded_lens.as_deref().unwrap();
-    assert_eq!(restored.vignette.unwrap().gain_at_radius_squared(1.0), 20.0);
-    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
-    assert_eq!(reopened.photo(id).unwrap().embedded_lens.as_deref(), Some(restored));
+        let (_, replayed, report) = Journal::open(Box::new(files.clone())).unwrap();
+        assert_eq!((report.upgraded_from, report.replayed), (Some(version), 1));
+        assert_eq!(snapshot_version(&files), u64::from(VERSION));
+        let restored = replayed.photo(id).unwrap().embedded_lens.as_deref().unwrap();
+        assert_eq!(restored.source, source);
+        assert_eq!(restored.vignette.unwrap().gain_at_radius_squared(1.0), 20.0);
+        let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+        assert_eq!(reopened.photo(id).unwrap().embedded_lens.as_deref(), Some(restored));
+    }
 }
 
 /// Guard for the version rule (see `journal` → *Format versions*): adding an [`Op`] variant breaks
@@ -661,10 +665,10 @@ fn op_variants_are_versioned() {
             Op::SetLensChecked { .. } => 16,
         }
     }
-    /// v17: `EmbeddedVignette.k` attenuation (v16: `Photo.lens_checked`; v15: `Enhance.denoise_model`; v14: `Analysis.rank`; v13: Lens Blur; v12: `Catalog.grids` and
-    /// `SegMask.grid`; v11: `EmbeddedLens.source`; v10: `Mask.on_photo`; v9: `Photo.preview_checked` and
-    /// `Op::SetContent.preview_checked`).
-    const NEWEST_FIELDS: u32 = 17;
+    /// v18: `EmbeddedVignette.k` attenuation (v17: `EmbeddedLens.source = chosen`; v16: `Photo.lens_checked`;
+    /// v15: `Enhance.denoise_model`; v14: `Analysis.rank`; v13: Lens Blur; v12: `Catalog.grids` and `SegMask.grid`;
+    /// v11: `EmbeddedLens.source`; v10: `Mask.on_photo`; v9: `Photo.preview_checked` and `Op::SetContent.preview_checked`).
+    const NEWEST_FIELDS: u32 = 18;
     let newest = since(&Op::SetLensChecked { id: PhotoId(1), checked: String::new() });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -1253,4 +1257,28 @@ fn the_report_says_whether_the_store_keeps_files() {
     let (m, _, _) = v6_library();
     let (_, _, r) = Journal::open(Box::new(m)).unwrap();
     assert!(r.kept_files);
+}
+
+/// A lens profile chosen by hand (#1049) is a value of `EmbeddedLens.source` that builds before format 17 can't read:
+/// a library from one is upgraded (its files kept, so the older build refuses the new one as newer instead of
+/// misreading it), and the chosen profile is there when the library is opened again.
+#[test]
+fn a_library_before_chosen_lens_profiles_is_upgraded() {
+    use lightcraft_develop::{EmbeddedLens, LensSource};
+    for older in [15, 16] {
+        let (base, _, _) = legacy_parts();
+        let m = MemStore::new();
+        m.set(
+            SNAPSHOT,
+            format!("{{\"format\":\"lightcraft-catalog\",\"version\":{older},\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes(),
+        );
+        let (mut j, c, r) = Journal::open(Box::new(m.clone())).unwrap();
+        assert_eq!(r.upgraded_from, Some(older), "v{older}");
+        assert!(!r.kept.is_empty(), "v{older}: the files it was are kept");
+        let id = c.photos().next().unwrap().id;
+        j.append(&[Op::SetEmbeddedLens { id, lens: Some(Box::new(EmbeddedLens { source: LensSource::Chosen, ..Default::default() })) }]).unwrap();
+        drop(j);
+        let (_, c, _) = Journal::open(Box::new(m)).unwrap();
+        assert_eq!(c.photo(id).unwrap().embedded_lens.as_ref().map(|l| l.source), Some(LensSource::Chosen), "v{older}");
+    }
 }
