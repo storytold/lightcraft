@@ -275,13 +275,17 @@ pub fn mask_terms(j: &LocalAdjustments) -> [f32; MASK_TERMS] {
 /// Everything the per-pixel stage computes once per render: the CPU loop below and the GPU kernel
 /// (`lightcraft-gpu`) both read their parameters from here, so the two cannot drift apart.
 pub struct FinishParams {
-    /// A LUT profile and its amount (0..2), applied to the display-encoded colour. A profile's
-    /// colour table ([`crate::color_table`]) comes here too, resampled for `to_out` with its
-    /// Amount baked in (amount 1).
+    /// A `.cube` LUT profile and its amount (0..2), applied to the display-encoded colour. A
+    /// profile's colour table is baked into one only when the render reads it ([`Self::lut`]).
     pub lut: Option<(std::sync::Arc<crate::lut::Lut3d>, f32)>,
-    /// The colour table behind `lut` and the Amount it is baked at (`lut` is baked again when
-    /// `to_out` changes, see [`Self::for_display`]).
+    /// The colour table of the profile and the Amount it is baked at: [`Self::lut`] resamples it
+    /// for `to_out` with its Amount baked in (amount 1), once `to_out` is final.
     pub table: Option<TableAt>,
+    /// [`Self::table`]'s bake, made on first use ([`Self::lut`]) and forgotten when `to_out` changes
+    /// ([`Self::for_display`]): a bake per Amount is what an Amount drag costs, so parameters built for
+    /// the output space and then turned to a display's (or never asked for their LUT: colour
+    /// sampling, curve input) don't bake one they don't use.
+    baked: std::sync::OnceLock<Option<(std::sync::Arc<crate::lut::Lut3d>, f32)>>,
     pub tone: ToneMap,
     /// Process V4's calibrated Contrast and Blacks on the camera-look path, applied after
     /// the tone map (`None`: another process or path, or both at 0; see [`crate::light_v3`]).
@@ -397,8 +401,9 @@ impl FinishParams {
             shadow_tint: if calibration { (s.calibration.shadows_tint / 100.0) as f32 } else { 0.0 },
             tone: base_tone(s, info, peak),
             light: crate::light_v3::LightOps::new(s, info),
-            lut: cube.or_else(|| table.as_ref().and_then(|t| t.table.bake(&to_out, t.k, t.top(peak))).map(|l| (l, 1.0))),
+            lut: cube,
             table,
+            baked: std::sync::OnceLock::new(),
             ops: ColorOps::new(s),
             curves: if s.process.process() < Process::V18 { curve_luts(&s.curve) } else { None },
             sample_at_curve_stage: false,
@@ -454,9 +459,16 @@ impl FinishParams {
         self.out_luma = d.luma;
         self.out_trc = OutputTrc::Srgb;
         self.proof = proof.map(|pr| pr.params_display(d));
-        if let Some(t) = &self.table {
-            self.lut = t.table.bake(&self.to_out, t.k, t.top(self.peak)).map(|l| (l, 1.0));
-        }
+        // (the table is baked for the display when the render reads it)
+        self.baked = std::sync::OnceLock::new();
+    }
+
+    /// The LUT the render applies, with its amount: the `.cube` profile's, else the colour table's baked
+    /// for `to_out` ([`crate::color_table::ColorTable::bake`]), made on first use.
+    pub fn lut(&self) -> Option<&(std::sync::Arc<crate::lut::Lut3d>, f32)> {
+        self.lut.as_ref().or_else(|| {
+            self.baked.get_or_init(|| self.table.as_ref().and_then(|t| t.table.bake(&self.to_out, t.k, t.top(self.peak))).map(|l| (l, 1.0))).as_ref()
+        })
     }
 }
 
@@ -692,7 +704,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
     store: impl Fn(usize, usize, [f32; 3]) -> T + Sync + Send,
 ) -> Vec<T> {
     let (w, h) = (p.img.width, p.img.height);
-    let p_lut = fp.lut.clone();
+    let p_lut = fp.lut().cloned();
     let lut_clips = fp.lut_clips();
     let FinishParams { light, curves, vig, to_out, out_luma, .. } = fp;
     let terms: Vec<[f32; MASK_TERMS]> = p.masks.iter().map(|m| mask_terms(&m.adjust)).collect();

@@ -334,7 +334,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
     let mut p = Block::new();
     proraw_fields(&mut p, &mut aux, fp);
     let lut_off = aux.len();
-    if let Some((l, _)) = &fp.lut {
+    if let Some((l, _)) = fp.lut() {
         aux.extend(l.data.iter().flatten());
     }
     // the crystal grain's tables follow `aux` on the GPU without being part of it: they stay
@@ -445,7 +445,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
     let (trc, gamma) = fp.out_trc.code();
     p.u("OUT_TRC", trc);
     p.f("OUT_GAMMA", gamma);
-    if let Some((l, amount)) = &fp.lut {
+    if let Some((l, amount)) = fp.lut() {
         p.b("LUT", true);
         p.u("LUT_OFF", lut_off as u32);
         p.u("LUT_N", l.size as u32);

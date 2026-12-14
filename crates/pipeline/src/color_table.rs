@@ -595,7 +595,17 @@ pub(crate) mod computing {
         DIGEST.with(|c| c.get()).unwrap_or(own)
     }
 
+    thread_local! {
+        static COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// How many bakes this thread has computed (not served from the cache).
+    pub(crate) fn count() -> usize {
+        COUNT.with(std::cell::Cell::get)
+    }
+
     pub(super) fn now() {
+        COUNT.with(|c| c.set(c.get().saturating_add(1)));
         if let Some(f) = HOOK.with(|h| h.borrow_mut().take()) {
             f();
         }

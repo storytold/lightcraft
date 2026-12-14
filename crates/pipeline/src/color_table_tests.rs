@@ -430,3 +430,88 @@ fn an_in_range_colour_renders_the_same_in_sdr_and_hdr() {
     // and past SDR white the bake still reaches as far as before
     assert_eq!(hdr.domain_max, t.domain(&to_out, 8.0));
 }
+
+/// A render into a display's space bakes the profile's colour table once, for the display: the parameters built for
+/// the output space and then turned to the display's no longer bake it for the output space first (a bake per Amount
+/// is the costly part of an Amount drag; before, a display render made two, one thrown away).
+#[test]
+fn a_display_render_bakes_its_table_once() {
+    let id = "lut:test-table-display-once";
+    // (a table of this test's own: no other test's bake of it is in the shared cache)
+    let text = table(17, |c| [c[0] * 0.83, c[1], c[2] * 0.91 + 0.02], (4, 1, 0, 0.0, 2.0));
+    with_table(id, &text, || {
+        let mut s = DevelopSettings::default();
+        s.profile.id = id.into();
+        s.profile.amount = 61.0;
+        let mut req = RenderRequest::fit(16, 8);
+        req.display = crate::DisplaySpace::of(OutputSpace::DisplayP3, 7);
+        let before = color_table::computing::count();
+        let _ = crate::render(&source(), &info(), &s, &req);
+        assert_eq!(color_table::computing::count() - before, 1, "one bake, for the display");
+    });
+}
+
+/// How long baking a 64-point table that clips to a wider space than the output takes per Amount, SDR and HDR
+/// (`cargo test -p lightcraft-pipeline --release -- --ignored --nocapture bake_timing`).
+#[test]
+#[ignore]
+fn bake_timing() {
+    let curved = |c: [f64; 3]| [c[0].powf(1.3), (0.7 * c[1] + 0.3 * c[2]).sqrt(), c[2] * (0.6 + 0.4 * c[0])];
+    let t = color_table::decode(&table(64, curved, (4, 1, 0, 0.0, 2.0))).unwrap();
+    let to_out = OutputSpace::Srgb.from_working();
+    let _ = t.bake(&to_out, 0.999, 1.0);
+    let _ = t.bake(&to_out, 0.999, 8.0);
+    for (label, top) in [("SDR", 1.0f32), ("HDR", 8.0)] {
+        let mut ms: Vec<f64> = (0..15)
+            .map(|i| {
+                let start = std::time::Instant::now();
+                let _ = t.bake(&to_out, 0.3 + f64::from(i) * 0.01 + f64::from(top) * 1e-4, top);
+                start.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        ms.sort_by(f64::total_cmp);
+        println!("{label} re-bake per Amount: median {:.1} ms (min {:.1})", ms[ms.len() / 2], ms[0]);
+    }
+    // a render into a display (the app's case) at an Amount not baked yet
+    let id = "lut:test-table-timing";
+    let text = table(64, curved, (4, 1, 0, 0.0, 2.0));
+    with_table(id, &text, || {
+        let mut s = DevelopSettings::default();
+        s.profile.id = id.into();
+        let mut req = RenderRequest::fit(16, 8);
+        req.display = crate::DisplaySpace::of(OutputSpace::DisplayP3, 7);
+        let mut ms: Vec<f64> = (0..10)
+            .map(|i| {
+                s.profile.amount = 40.0 + f64::from(i);
+                let start = std::time::Instant::now();
+                let _ = crate::render(&source(), &info(), &s, &req);
+                start.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        ms.sort_by(f64::total_cmp);
+        println!("SDR display render per Amount: median {:.1} ms", ms[ms.len() / 2]);
+        s.hdr.enabled = true;
+        let mut ms: Vec<f64> = (0..10)
+            .map(|i| {
+                s.profile.amount = 70.0 + f64::from(i);
+                let start = std::time::Instant::now();
+                let _ = crate::render(&source(), &info(), &s, &req);
+                start.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        ms.sort_by(f64::total_cmp);
+        println!("HDR display render per Amount: median {:.1} ms", ms[ms.len() / 2]);
+        req.display = None;
+        req.depth = OutputDepth::F32Linear;
+        let mut ms: Vec<f64> = (0..10)
+            .map(|i| {
+                s.profile.amount = 90.0 + f64::from(i);
+                let start = std::time::Instant::now();
+                let _ = crate::render(&source(), &info(), &s, &req);
+                start.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        ms.sort_by(f64::total_cmp);
+        println!("HDR float render per Amount: median {:.1} ms", ms[ms.len() / 2]);
+    });
+}
