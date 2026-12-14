@@ -545,6 +545,22 @@ mod auto_wb_follows {
         assert!(r.get("autoWbKept").is_some(), "{r}");
     }
 
+    /// When the pixels don't load, the edit commits with the white balance the photo had (as the result says),
+    /// not the Auto values the edit brought (History steps included).
+    #[test]
+    fn a_failed_refresh_commits_the_white_balance_it_kept() {
+        let (mut s, id) = unreadable_auto();
+        let before = s.develop_of(id).unwrap().wb;
+        let r = s
+            .execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}, "wb": {"mode": "auto", "temp": 7000.0, "tint": 20.0}}}))
+            .unwrap();
+        assert_eq!(r["autoWbKept"], json!([id.0]), "{r}");
+        let d = s.develop_of(id).unwrap();
+        assert!(d.negative.enabled);
+        assert_eq!(d.wb, before);
+        assert!(s.catalog.photo(id).unwrap().history.iter().all(|h| h.settings.wb == before), "the History steps carry it too");
+    }
+
     /// Runs `change`: the stored white balance is then what Auto gives on the new positive, it
     /// moved, and one undo gives the previous one back.
     fn follows(mut s: Session, change: impl FnOnce(&mut Session)) {

@@ -305,6 +305,13 @@ fn work_out_auto_wb(src: &lightcraft_raster::Rgb32f, info: &lightcraft_pipeline:
     d.wb.tint = tint.clamp(-150.0, 150.0);
 }
 
+/// `d` keeps the white balance a photo on Auto had before the edit: the one it was worked out for.
+fn keep_wb(before: &DevelopSettings, d: &mut DevelopSettings) {
+    if before.wb.mode == lightcraft_develop::WbMode::Auto {
+        d.wb = before.wb;
+    }
+}
+
 /// Call `f` on every `SetDevelop` of `op`, through nested batches, in order.
 fn visit_set_develop(op: &Op, f: &mut impl FnMut(&Op)) {
     match op {
@@ -1577,14 +1584,12 @@ impl Session {
             // it is compared with the preview shown now, whose stored white balance is the one `settings` carries
             let shown_now = self.develop_of(id).unwrap_or_default();
             let mut shown = (*settings).clone();
-            let refreshed = if auto_wb == AutoWb::Keep { Ok(()) } else { self.refresh_auto_wb(id, &shown_now, &mut shown) };
-            let settings = match refreshed {
-                Ok(()) => Arc::new(shown),
-                Err(e) => {
-                    log::warn!("Auto white balance on photo {}: {e}", id.0);
-                    settings
-                }
-            };
+            if auto_wb == AutoWb::Refresh
+                && let Err(e) = self.refresh_auto_wb(id, &shown_now, &mut shown)
+            {
+                log::warn!("Auto white balance on photo {}: {e}", id.0);
+            }
+            let settings = Arc::new(shown);
             if let Some(i) = &mut self.interaction {
                 i.crop_edited |= crop_edited;
             }
@@ -1603,22 +1608,30 @@ impl Session {
     /// An Auto white balance belongs to the pixels it was worked out on: when the change from
     /// `before` to `d` converts photo `id` differently (a film negative's positive), work it out
     /// again on the new positive. Nothing is decoded for a photo not on Auto, or converted alike.
-    /// The photo is read as `d` would have it (its camera profile too).
+    /// The photo is read as `d` would have it (its camera profile too). When its pixels don't load, `d` gets the
+    /// white balance `before` had (a photo that was on Auto) along with the error.
     pub(crate) fn refresh_auto_wb(&mut self, id: PhotoId, before: &DevelopSettings, d: &mut DevelopSettings) -> Result<()> {
         if d.wb.mode != lightcraft_develop::WbMode::Auto || cmd::converts_alike(before, d) {
             return Ok(());
         }
         // the pixels with the facts the decoder gave, read before the cache can evict the entry
         // (a header's facts alone lack a raw's camera colour, and Auto would take the fallback calculation)
-        let (src, info) = self
+        let read = self
             .sources_with(&[(id, Some(Arc::new(d.clone())))], crate::media::SourceLevel::Thumb)
             .into_iter()
             .next()
             .ok_or_else(|| EngineError::Other("no such photo".into()))?
-            .1
-            .map_err(EngineError::Other)?;
-        work_out_auto_wb(&src, &info, d);
-        Ok(())
+            .1;
+        match read {
+            Ok((src, info)) => {
+                work_out_auto_wb(&src, &info, d);
+                Ok(())
+            }
+            Err(e) => {
+                keep_wb(before, d);
+                Err(EngineError::Other(e))
+            }
+        }
     }
 
     /// [`Session::refresh_auto_wb`] for every photo `op` sets, through nested batches: each
@@ -1629,7 +1642,7 @@ impl Session {
     /// balance don't come here: [`AutoWb::Keep`].)
     fn refresh_auto_wb_in(&mut self, op: &mut Op) {
         use lightcraft_develop::WbMode;
-        let mut needy: Vec<(usize, PhotoId, Arc<DevelopSettings>)> = Vec::new();
+        let mut needy: Vec<(usize, PhotoId, Arc<DevelopSettings>, Arc<DevelopSettings>)> = Vec::new();
         let mut at = 0;
         visit_set_develop(op, &mut |o| {
             if let Op::SetDevelop { id, settings, .. } = o {
@@ -1637,7 +1650,7 @@ impl Session {
                     && let Some(before) = self.develop_of(*id)
                     && !cmd::converts_alike(&before, settings)
                 {
-                    needy.push((at, *id, settings.clone()));
+                    needy.push((at, *id, settings.clone(), before));
                 }
                 at += 1;
             }
@@ -1649,8 +1662,8 @@ impl Session {
         let batch = rayon::current_num_threads().clamp(1, 16);
         let mut changed: HashMap<usize, Arc<DevelopSettings>> = HashMap::new();
         for chunk in needy.chunks(batch) {
-            let asked: Vec<(PhotoId, Option<Arc<DevelopSettings>>)> = chunk.iter().map(|(_, id, d)| (*id, Some(d.clone()))).collect();
-            for ((at, id, d), (_, src)) in chunk.iter().zip(self.sources_with(&asked, crate::media::SourceLevel::Thumb)) {
+            let asked: Vec<(PhotoId, Option<Arc<DevelopSettings>>)> = chunk.iter().map(|(_, id, d, _)| (*id, Some(d.clone()))).collect();
+            for ((at, id, d, before), (_, src)) in chunk.iter().zip(self.sources_with(&asked, crate::media::SourceLevel::Thumb)) {
                 match src {
                     Ok((src, info)) => {
                         let mut next = (**d).clone();
@@ -1662,6 +1675,12 @@ impl Session {
                     Err(e) => {
                         log::warn!("Auto white balance on photo {}: {e}", id.0);
                         self.auto_wb_kept.push(*id);
+                        // what the edit brought is not this photo's Auto (the result says it was kept)
+                        let mut next = (**d).clone();
+                        keep_wb(before, &mut next);
+                        if next != **d {
+                            changed.insert(*at, Arc::new(next));
+                        }
                     }
                 }
             }
