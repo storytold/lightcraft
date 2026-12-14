@@ -1192,3 +1192,32 @@ fn a_bad_balance_is_an_error_and_changes_nothing() {
         assert_eq!(negative(&s), before, "{p}");
     }
 }
+
+/// A crop with an area that has no pixels at the size of the scan (a hair-thin one from
+/// `develop.merge`) is an error, not a measurement of the whole scan; nothing changes.
+#[test]
+fn a_crop_without_pixels_is_not_measured_as_the_whole_scan() {
+    for angle in [0.0, 12.0] {
+        let mut s = Session::with_demo();
+        s.execute("develop.negative", &json!({})).unwrap();
+        let before = negative(&s);
+        let crop = json!({"crop": {"geometry": {"rect": [0.5, 0.5, 0.5001, 0.5001], "angle": angle}}});
+        s.execute("develop.merge", &json!({"settings": crop})).unwrap();
+        let tiny = s.develop_of(s.active().unwrap()).unwrap().crop.geometry.rect;
+        assert!(!tiny.is_empty(), "the merge kept the crop: {tiny:?}");
+        for p in [json!({"measure": true}), json!({"on": false, "measure": true}), json!({"balance": "scene"})] {
+            let e = s.execute("develop.negative", &p).expect_err("too small to measure");
+            assert!(e.to_string().contains("too small"), "{e}");
+            assert_eq!(negative(&s), before, "nothing changed by {p}");
+        }
+    }
+}
+
+/// Switching on measures a scan that has no measurement: with such a crop it is an error too.
+#[test]
+fn switching_on_with_a_crop_without_pixels_is_an_error() {
+    let mut s = Session::with_demo();
+    s.execute("develop.merge", &json!({"settings": {"crop": {"geometry": {"rect": [0.5, 0.5, 0.5001, 0.5001]}}}})).unwrap();
+    assert!(s.execute("develop.negative", &json!({})).is_err());
+    assert!(!negative(&s).enabled && negative(&s).measured.is_none());
+}

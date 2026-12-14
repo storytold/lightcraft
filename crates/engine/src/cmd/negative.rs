@@ -81,8 +81,12 @@ fn measure_scan(
         let framing = DevelopSettings { orientation: d.orientation, crop: d.crop, ..Default::default() };
         let frame = lightcraft_pipeline::frame_for(src, &lightcraft_pipeline::SourceInfo::default(), &framing, true);
         let r = frame.crop.rect_px(frame.ow, frame.oh);
-        let side = |v: f64| (v.round() as usize).clamp(1, 16384);
-        let straightened = frame.sample(src, side(r.x1 - r.x0), side(r.y1 - r.y0));
+        let side = |v: f64| if v.is_finite() { v.round().clamp(0.0, 16384.0) as usize } else { 0 };
+        let (w, h) = (side(r.x1 - r.x0), side(r.y1 - r.y0));
+        if w == 0 || h == 0 {
+            return Err(bad(c, "the crop is too small to measure: it has no pixels at the size of the scan"));
+        }
+        let straightened = frame.sample(src, w, h);
         return lightcraft_pipeline::negative::measure(&straightened, border, neutral).map_err(|e| bad(c, e));
     }
     let o = src.oriented(d.orientation);
@@ -90,7 +94,15 @@ fn measure_scan(
     let (w, h) = (o.width as f64, o.height as f64);
     let at = |v: f64, n: f64| if v.is_finite() { (v.clamp(0.0, 1.0) * n).round() as usize } else { 0 };
     let (x0, y0, x1, y1) = (at(r.x0, w), at(r.y0, h), at(r.x1, w), at(r.y1, h));
-    let framed = if x1 > x0 && y1 > y0 { o.crop(x0, y0, x1 - x0, y1 - y0) } else { o };
+    // (an empty or non-finite rectangle is the whole scan; a crop with an area that rounds to no
+    // pixels at this size is too small to measure, not the whole scan)
+    let framed = if x1 > x0 && y1 > y0 {
+        o.crop(x0, y0, x1 - x0, y1 - y0)
+    } else if r.is_empty() || ![r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite()) {
+        o
+    } else {
+        return Err(bad(c, "the crop is too small to measure: it has no pixels at the size of the scan"));
+    };
     lightcraft_pipeline::negative::measure(&framed, border, neutral).map_err(|e| bad(c, e))
 }
 
