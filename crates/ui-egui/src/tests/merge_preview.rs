@@ -228,8 +228,10 @@ fn agreeing_to_a_smaller_panorama_holds_only_for_the_size_named() {
     set_forecast(&mut h, smaller());
     agree(&mut h);
     assert!(h.app.merge.smaller_agreed && crate::merge::holdup(&h.app, &opts).is_none());
-    // the memory budget changes (Settings, an agent), the merge's memory with it
-    lightcraft_engine::memory::set_budget(lightcraft_engine::memory::budget() + (64 << 20));
+    // the memory budget changes (Settings, an agent), the merge's memory with it: the preview was
+    // made with another budget (changing the process-wide one here would last through the redo,
+    // under the other tests' previews)
+    h.app.merge.preview_budget += 64 << 20;
     assert!(crate::merge::holdup(&h.app, &opts).is_some(), "Merge waits for a preview of this memory");
     h.step();
     assert!(h.step_until(T, |h| h.app.merge.preview_task.is_none() && crate::merge::holdup(&h.app, &opts).is_none()), "redone");

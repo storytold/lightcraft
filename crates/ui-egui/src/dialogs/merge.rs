@@ -514,12 +514,12 @@ fn forecast<'a>(app: &'a LightcraftApp, opts: &MergeDialog) -> &'a Value {
     }
 }
 
-/// The latest preview is of `opts` and the photos the dialog merges, made with the memory budget
-/// the app has now.
+/// The latest preview is of `opts` and the photos the dialog merges, and, for a panorama, made with
+/// the memory budget the app has now (its forecast depends on it; an HDR preview doesn't).
 fn previewed(app: &LightcraftApp, opts: &MergeDialog) -> bool {
     app.merge.preview.as_ref().is_some_and(|p| &p.2 == opts)
         && app.merge.preview_ids == app.merge.ids
-        && app.merge.preview_budget == lightcraft_engine::memory::budget()
+        && (!opts.is_pano() || app.merge.preview_budget == lightcraft_engine::memory::budget())
 }
 
 /// What the dialog says under the preview when the panorama won't fit memory at its full size
