@@ -1556,12 +1556,24 @@ fn profile_browser_search_stays_pinned_while_scrolled() {
     // (an unvirtualized pack keeps scheduling work)
     assert!(h.step_until(Duration::from_secs(5), |h| h.app.widgets.iter().any(|(w, _)| w == "profileSearch")), "search field registers");
     let search_rect = |h: &Headless| h.app.widgets.iter().find(|(w, _)| w == "profileSearch").map(|(_, r)| *r);
+    let cell_rect = |h: &Headless, id: &str| h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r);
     let before = search_rect(&h).expect("search field is registered");
+    // ui.scroll is a wheel at the pointer: hover a browser cell so the right panel takes it
+    let hover = h.app.widgets.iter().find(|(w, _)| w.starts_with("profileCell:")).map(|(w, _)| w.clone()).expect("a profile cell is on screen");
+    let r = h.request("ui.hoverWidget", json!({"id": hover.clone()}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    let cell_before = cell_rect(&h, &hover).expect("hovered cell is registered");
     // scroll the pack down
+    let mut scrolled = false;
     for _ in 0..20 {
         h.request("ui.scroll", json!({"dy": -600}), t);
         h.step();
+        if cell_rect(&h, &hover).is_some_and(|r| (r.top() - cell_before.top()).abs() > 2.0) {
+            scrolled = true;
+            break;
+        }
     }
+    assert!(scrolled, "the wheel moved the grid (the pointer is over the browser): {hover} was {cell_before:?}");
     let after = search_rect(&h).expect("search field is still registered after scrolling");
     // still inside the right panel (chrome above the ScrollArea), not scrolled away with the grid
     let panel = h.app.widgets.iter().find(|(w, _)| w == "panel:right_panel").map(|(_, r)| *r).expect("the right panel is laid out");

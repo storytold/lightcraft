@@ -170,16 +170,22 @@ fn show_with_thumbnail(
     let last_hover_id = egui::Id::unique("last-profile-hover");
     let pointer_in_profiles = ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|pos| ui.max_rect().contains(pos));
     if pointer_in_profiles {
+        // A profile the search filter hides must not come back in the loupe: the cell that saved
+        // the hover is gone, so nothing would clear the entry as the query narrows.
         if app.hover_preview.is_none()
             && let Some((saved_id, saved_profile_id)) = ui.data(|m| m.get_temp::<(PhotoId, String)>(last_hover_id))
             && saved_id == id
-            && let Some((p_name, _)) = app.session.profile_info(&saved_profile_id)
+            && let Some((p_name, p_group)) = app.session.profile_info(&saved_profile_id)
         {
-            let s = with_profile_id(&d, &saved_profile_id);
-            app.hover_preview = Some(HoverPreview {
-                label: crate::i18n::tr_format!("Profile: {}", crate::i18n::profile_label(&saved_profile_id, p_name)),
-                settings: s,
-            });
+            if matches(&saved_profile_id, p_name, p_group) {
+                let s = with_profile_id(&d, &saved_profile_id);
+                app.hover_preview = Some(HoverPreview {
+                    label: crate::i18n::tr_format!("Profile: {}", crate::i18n::profile_label(&saved_profile_id, p_name)),
+                    settings: s,
+                });
+            } else {
+                ui.data_mut(|m| m.remove::<(PhotoId, String)>(last_hover_id));
+            }
         }
     } else {
         ui.data_mut(|m| m.remove::<(PhotoId, String)>(last_hover_id));
