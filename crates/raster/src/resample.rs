@@ -85,6 +85,9 @@ pub fn weights(src: usize, dst: usize, filter: Filter) -> Vec<(usize, Vec<f32>)>
 pub trait Pixel: Copy + Default + Send + Sync {
     fn zero() -> Self;
     fn madd(self, o: Self, w: f32) -> Self;
+    fn is_finite(self) -> bool {
+        true
+    }
 }
 
 impl Pixel for f32 {
@@ -94,6 +97,10 @@ impl Pixel for f32 {
     #[inline]
     fn madd(self, o: Self, w: f32) -> Self {
         self + o * w
+    }
+    #[inline]
+    fn is_finite(self) -> bool {
+        f32::is_finite(self)
     }
 }
 
@@ -105,6 +112,10 @@ impl Pixel for [f32; 3] {
     fn madd(self, o: Self, w: f32) -> Self {
         [self[0] + o[0] * w, self[1] + o[1] * w, self[2] + o[2] * w]
     }
+    #[inline]
+    fn is_finite(self) -> bool {
+        self[0].is_finite() && self[1].is_finite() && self[2].is_finite()
+    }
 }
 
 impl Pixel for [f32; 4] {
@@ -114,6 +125,10 @@ impl Pixel for [f32; 4] {
     #[inline]
     fn madd(self, o: Self, w: f32) -> Self {
         [self[0] + o[0] * w, self[1] + o[1] * w, self[2] + o[2] * w, self[3] + o[3] * w]
+    }
+    #[inline]
+    fn is_finite(self) -> bool {
+        self[0].is_finite() && self[1].is_finite() && self[2].is_finite() && self[3].is_finite()
     }
 }
 

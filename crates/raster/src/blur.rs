@@ -65,9 +65,37 @@ fn box_row<T: Pixel>(row: &mut [T], tmp: &mut Vec<T>, r: usize) {
     }
 }
 
-/// Minimum rows per parallel band in the vertical pass (bands grow with the radius so re-priming
-/// stays a small fraction of each band's work).
+/// Rows per running-sum band in the vertical pass. Re-priming every `BAND` rows bounds running-sum
+/// drift and keeps finite results bit-identical to the reference band-primed pass.
 pub const BAND: usize = 32;
+
+/// Re-prime one column's accumulator for row `y` in the exact clamped `[-r, r]` order.
+#[inline]
+fn prime_pixel<T: Pixel>(src: &Image<T>, x: usize, y: usize, r: usize) -> T {
+    let w = src.width;
+    let last = src.height - 1;
+    let mut acc = T::zero();
+    let below = r.saturating_sub(y);
+    if below > 0 {
+        let v = src.data[x];
+        for _ in 0..below {
+            acc = acc.madd(v, 1.0);
+        }
+    }
+    let lo = y.saturating_sub(r);
+    let hi = y.saturating_add(r).min(last);
+    for yy in lo..=hi {
+        acc = acc.madd(src.data[yy * w + x], 1.0);
+    }
+    let above = y.saturating_add(r).saturating_sub(last);
+    if above > 0 {
+        let v = src.data[last * w + x];
+        for _ in 0..above {
+            acc = acc.madd(v, 1.0);
+        }
+    }
+    acc
+}
 
 /// One vertical box pass `src → dst` (clamped edges): a running sum per column, vectorized across
 /// the row, parallel over horizontal bands. Cache-friendly — no transposes.
@@ -84,46 +112,74 @@ fn box_v<T: Pixel>(src: &Image<T>, dst: &mut Image<T>, r: usize) {
     let win = r.saturating_mul(2).saturating_add(1);
     let inv = 1.0 / win as f32;
     let last = h - 1;
-    // Grow the band height with the window so re-priming stays a small fraction of each band's
-    // sliding work (at most a quarter of the reads at large radii) while capping at `h` so
-    // `w * band` cannot overflow even for huge radii on short images.
-    let band = BAND.max(win.saturating_mul(2)).min(h);
     let row = |y: usize| &src.data[y * w..(y + 1) * w];
-    par_rows(&mut dst.data, w * band, |b, out| {
-        let y0 = b * band;
+    par_rows(&mut dst.data, w * BAND, |b, out| {
+        let y0 = b * BAND;
         let mut acc = vec![T::zero(); w];
-        // Prime with [y0 - r, y0 + r] clamped to the image in O(min(2r + 1, h)) row reads,
-        // matching `box_row`: skip zero-count edges so a NaN there cannot poison windows that
-        // do not reach it.
+        // Prime with [y0 - r, y0 + r] clamped to the image in exact base order:
+        // keep edge pixels in registers instead of re-reading row 0 / row `last`,
+        // without changing addition order or using multiplication.
         let below = r.saturating_sub(y0);
         if below > 0 {
-            let k = below as f32;
-            for (a, v) in acc.iter_mut().zip(row(0)) {
-                *a = a.madd(*v, k);
+            for (a, &v) in acc.iter_mut().zip(row(0)) {
+                for _ in 0..below {
+                    *a = a.madd(v, 1.0);
+                }
             }
         }
         let lo = y0.saturating_sub(r);
         let hi = y0.saturating_add(r).min(last);
         for yy in lo..=hi {
-            for (a, v) in acc.iter_mut().zip(row(yy)) {
-                *a = a.madd(*v, 1.0);
+            for (a, &v) in acc.iter_mut().zip(row(yy)) {
+                *a = a.madd(v, 1.0);
             }
         }
         let above = y0.saturating_add(r).saturating_sub(last);
         if above > 0 {
-            let k = above as f32;
-            for (a, v) in acc.iter_mut().zip(row(last)) {
-                *a = a.madd(*v, k);
+            for (a, &v) in acc.iter_mut().zip(row(last)) {
+                for _ in 0..above {
+                    *a = a.madd(v, 1.0);
+                }
             }
         }
-        for (k, o) in out.chunks_mut(w).enumerate() {
+        let rows = out.len() / w;
+        if rows == 0 {
+            return;
+        }
+        let last_k = rows - 1;
+        for (k, o) in out[..last_k * w].chunks_mut(w).enumerate() {
             let y = y0 + k;
-            for (d, a) in o.iter_mut().zip(&acc) {
+            let add = row(y.saturating_add(r).saturating_add(1).min(last));
+            let sub = row(y.saturating_sub(r));
+            for (((d, a), &p), &m) in o.iter_mut().zip(&mut acc).zip(add).zip(sub) {
                 *d = T::zero().madd(*a, inv);
+                *a = a.madd(p, 1.0).madd(m, -1.0);
             }
-            let (add, sub) = (row(y.saturating_add(r).saturating_add(1).min(last)), row(y.saturating_sub(r)));
-            for ((a, p), m) in acc.iter_mut().zip(add).zip(sub) {
-                *a = a.madd(*p, 1.0).madd(*m, -1.0);
+        }
+        // Final row of the band: write output without a dead accumulator slide.
+        for (d, &a) in out[last_k * w..rows * w].iter_mut().zip(&acc) {
+            *d = T::zero().madd(a, inv);
+        }
+        // Any non-finite sample entering a column's running sum keeps `acc[x]` non-finite through
+        // the end of the band because subtraction cannot clear NaN/Inf. Check once per band and
+        // replay only the affected columns, re-priming whenever a non-finite sample leaves.
+        if last_k > 0 && acc.iter().any(|a| !a.is_finite()) {
+            for (x, &final_acc) in acc.iter().enumerate() {
+                if !final_acc.is_finite() {
+                    let mut a = prime_pixel(src, x, y0, r);
+                    for k in 0..last_k {
+                        let y = y0 + k;
+                        out[k * w + x] = T::zero().madd(a, inv);
+                        let add = src.data[y.saturating_add(r).saturating_add(1).min(last) * w + x];
+                        let sub = src.data[y.saturating_sub(r) * w + x];
+                        if !sub.is_finite() {
+                            a = prime_pixel(src, x, y + 1, r);
+                        } else {
+                            a = a.madd(add, 1.0).madd(sub, -1.0);
+                        }
+                    }
+                    out[last_k * w + x] = T::zero().madd(a, inv);
+                }
             }
         }
     });
@@ -407,6 +463,97 @@ mod tests {
         }
     }
 
+    /// Reference copy of `upstream/main`'s vertical box pass (re-primed every 32 rows).
+    fn box_v_base<T: Pixel>(src: &Image<T>, dst: &mut Image<T>, r: usize) {
+        let (w, h) = (src.width, src.height);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let inv = 1.0 / (2 * r + 1) as f32;
+        let last = h - 1;
+        let row = |y: usize| &src.data[y * w..(y + 1) * w];
+        const BASE_BAND: usize = 32;
+        par_rows(&mut dst.data, w * BASE_BAND, |b, out| {
+            let y0 = b * BASE_BAND;
+            let mut acc = vec![T::zero(); w];
+            for j in -(r as isize)..=r as isize {
+                let yy = (y0 as isize + j).clamp(0, last as isize) as usize;
+                for (a, v) in acc.iter_mut().zip(row(yy)) {
+                    *a = a.madd(*v, 1.0);
+                }
+            }
+            for (k, o) in out.chunks_mut(w).enumerate() {
+                let y = y0 + k;
+                for (d, a) in o.iter_mut().zip(&acc) {
+                    *d = T::zero().madd(*a, inv);
+                }
+                let (add, sub) = (row((y + r + 1).min(last)), row(y.saturating_sub(r)));
+                for ((a, p), m) in acc.iter_mut().zip(add).zip(sub) {
+                    *a = a.madd(*p, 1.0).madd(*m, -1.0);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn box_v_is_bit_identical_to_base_on_general_f32() {
+        // Explicit non-dyadic edge-clamping case from review: 1×1 `0.1f32` with `r = 4`.
+        let one = Image::<f32>::filled(1, 1, 0.1f32);
+        let mut got_one = Image::<f32>::new(1, 1);
+        let mut base_one = Image::<f32>::new(1, 1);
+        box_v(&one, &mut got_one, 4);
+        box_v_base(&one, &mut base_one, 4);
+        assert_eq!(got_one.data[0].to_bits(), 0x3dccccce);
+        assert_eq!(got_one.data[0].to_bits(), base_one.data[0].to_bits());
+
+        fn lcg_plane(w: usize, h: usize, mut state: u64) -> Image<f32> {
+            let data = (0..w * h)
+                .map(|_| {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((state >> 40) as f32) / 10_000.0 - 0.37
+                })
+                .collect();
+            Image { width: w, height: h, data }
+        }
+
+        // Cover single-pixel, sub-band, multi-band, and tall sizes, including radii where a scaled
+        // band would exceed 32 rows.
+        for (w, h) in [(1usize, 1usize), (5, 31), (7, 33), (13, 200), (300, 257), (520, 540)] {
+            let src = lcg_plane(w, h, (w as u64) * 997 + (h as u64) * 31 + 1);
+            for r in [1usize, 4, 15, 20, 40, 119] {
+                let mut got = Image::<f32>::new(w, h);
+                let mut base = Image::<f32>::new(w, h);
+                box_v(&src, &mut got, r);
+                box_v_base(&src, &mut base, r);
+                for (i, (a, b)) in got.data.iter().zip(&base.data).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "f32 {w}x{h} r={r} idx={i}: {a} ({:#010x}) vs {b} ({:#010x})", a.to_bits(), b.to_bits());
+                }
+            }
+        }
+
+        // Also check 3-channel RGB pixels across multiple bands and radii > 32.
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next_f32 = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 40) as f32) / 10_000.0
+        };
+        for (w, h) in [(300usize, 200usize), (17, 540)] {
+            let data = (0..w * h).map(|_| [next_f32(), next_f32(), next_f32()]).collect();
+            let src = Image::<[f32; 3]> { width: w, height: h, data };
+            for r in [20usize, 40] {
+                let mut got = Image::<[f32; 3]>::new(w, h);
+                let mut base = Image::<[f32; 3]>::new(w, h);
+                box_v(&src, &mut got, r);
+                box_v_base(&src, &mut base, r);
+                for (i, (a, b)) in got.data.iter().zip(&base.data).enumerate() {
+                    for c in 0..3 {
+                        assert_eq!(a[c].to_bits(), b[c].to_bits(), "rgb {w}x{h} r={r} idx={i} ch={c}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn box_v_non_finite_edge_stays_out_of_windows_that_do_not_reach_it() {
         let mut bot = Image::<f32>::filled(5, 80, 1.0);
@@ -418,14 +565,102 @@ mod tests {
         for y in 0..74 {
             assert!(dst.row(y).iter().all(|v| v.is_finite()), "bot row {y}: {:?}", dst.row(y));
         }
+        for y in 74..80 {
+            assert!(dst.row(y).iter().all(|v| v.is_nan()), "bot row {y}: {:?}", dst.row(y));
+        }
 
         let mut top = Image::<f32>::filled(5, 80, 1.0);
         for x in 0..5 {
             top.set(x, 0, f32::NAN);
         }
         box_v(&top, &mut dst, 5);
-        for y in BAND..80 {
-            assert!(dst.row(y).iter().all(|v| v.is_finite()), "top row {y}: {:?}", dst.row(y));
+        for y in 0..=5 {
+            assert!(dst.row(y).iter().all(|v| v.is_nan()), "top row {y}: {:?}", dst.row(y));
+        }
+        for y in 6..80 {
+            assert!(dst.row(y).iter().all(|v| v.is_finite() && *v == 1.0), "top row {y}: {:?}", dst.row(y));
+        }
+
+        // Thread 1 case: 1×200, row 0 NaN, rest 1.0, r = 20.
+        // Rows 0..=20 contain row 0 in their window -> NaN.
+        // Rows 21..200 no longer contain row 0 -> finite and equal to the reference (1.0).
+        // `box_v_base` itself leaves rows 21..32 NaN because it only re-primes every 32 rows;
+        // on all rows where `box_v_base` is finite (32..200), output matches its bits exactly.
+        let mut tall = Image::<f32>::filled(1, 200, 1.0);
+        tall.set(0, 0, f32::NAN);
+        let mut got = Image::<f32>::new(1, 200);
+        let mut base = Image::<f32>::new(1, 200);
+        box_v(&tall, &mut got, 20);
+        box_v_base(&tall, &mut base, 20);
+        let expected_finite = (41.0f32 * (1.0f32 / 41.0f32)).to_bits();
+        for y in 0..=20 {
+            assert!(got.get(0, y).is_nan(), "tall r=20 row {y} should be NaN");
+        }
+        for y in 21..200 {
+            let v = got.get(0, y);
+            assert!(v.is_finite(), "tall r=20 row {y} should be finite, got {v}");
+            assert_eq!(v.to_bits(), expected_finite, "tall r=20 row {y}");
+            if base.get(0, y).is_finite() {
+                assert_eq!(v.to_bits(), base.get(0, y).to_bits(), "tall r=20 row {y} vs base");
+            }
+        }
+        assert!((21..32).all(|y| base.get(0, y).is_nan()), "base leaves 21..32 NaN until next 32-row band");
+        assert!((32..200).all(|y| base.get(0, y).is_finite()), "base is finite from row 32 onward");
+    }
+
+    #[test]
+    fn box_v_non_finite_recovery_matches_base_order_for_non_dyadic_inf_and_interior() {
+        let mut got = Image::<f32>::new(1, 200);
+        let mut base = Image::<f32>::new(1, 200);
+
+        // Non-dyadic fill with NaN at row 0 (r = 20): recovery uses base addition order.
+        let mut tall_nd = Image::<f32>::filled(1, 200, 0.1f32);
+        tall_nd.set(0, 0, f32::NAN);
+        box_v(&tall_nd, &mut got, 20);
+        box_v_base(&tall_nd, &mut base, 20);
+        let mut sum41 = 0.0f32;
+        for _ in 0..41 {
+            sum41 += 0.1f32;
+        }
+        let expected_row21 = (sum41 * (1.0f32 / 41.0f32)).to_bits();
+        assert_eq!(got.get(0, 21).to_bits(), expected_row21, "recovered row 21 matches base prime order");
+        for y in 21..200 {
+            assert!(got.get(0, y).is_finite(), "non-dyadic row {y} should be finite");
+            if base.get(0, y).is_finite() {
+                assert_eq!(got.get(0, y).to_bits(), base.get(0, y).to_bits(), "non-dyadic row {y} vs base");
+            }
+        }
+
+        // Larger radius (r = 40, crossing band boundary 32) and ±Inf leaving the window.
+        let mut tall = Image::<f32>::filled(1, 200, 1.0);
+        tall.set(0, 0, f32::NAN);
+        box_v(&tall, &mut got, 40);
+        box_v_base(&tall, &mut base, 40);
+        assert!((0..=40).all(|y| got.get(0, y).is_nan()), "tall r=40 rows 0..=40");
+        assert!((41..200).all(|y| got.get(0, y).is_finite()), "tall r=40 rows 41..200");
+        assert!((41..200).filter(|&y| base.get(0, y).is_finite()).all(|y| got.get(0, y).to_bits() == base.get(0, y).to_bits()));
+
+        let expected_finite = (41.0f32 * (1.0f32 / 41.0f32)).to_bits();
+        let mut infs = Image::<f32>::filled(1, 200, 1.0);
+        infs.set(0, 0, f32::INFINITY);
+        infs.set(0, 5, f32::NEG_INFINITY);
+        box_v(&infs, &mut got, 20);
+        assert!((0..=25).all(|y| !got.get(0, y).is_finite()), "infs rows 0..=25");
+        assert!((26..200).all(|y| got.get(0, y).to_bits() == expected_finite), "infs rows 26..200");
+
+        // Interior NaN in one column must not affect other columns or rows outside its window.
+        let mut mid = Image::<f32>::filled(3, 200, 1.0);
+        mid.set(1, 40, f32::NAN);
+        let mut got3 = Image::<f32>::new(3, 200);
+        box_v(&mid, &mut got3, 20);
+        for y in 0..200 {
+            assert_eq!(got3.get(0, y).to_bits(), expected_finite, "col 0 row {y}");
+            assert_eq!(got3.get(2, y).to_bits(), expected_finite, "col 2 row {y}");
+            if (20..=60).contains(&y) {
+                assert!(got3.get(1, y).is_nan(), "col 1 row {y} should be NaN");
+            } else {
+                assert_eq!(got3.get(1, y).to_bits(), expected_finite, "col 1 row {y} should be finite");
+            }
         }
     }
 }
