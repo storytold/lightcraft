@@ -638,3 +638,20 @@ fn a_read_with_another_camera_profile_does_not_record_the_as_shot_white() {
     assert_ne!(s.catalog.photo(id).unwrap().as_shot_wb, sentinel);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A read of the photo with a camera profile it doesn't have (a preset's preview) doesn't take the place of the decode
+/// the photo itself uses: when the original is gone, a read of the photo as it is still gets its pixels.
+#[test]
+fn a_read_with_another_camera_profile_leaves_the_photos_cached_decode() {
+    use crate::media::SourceLevel;
+    let dir = temp_dir("substitute-cache");
+    let (mut s, id, _) = library_with_profile(&dir);
+    assert!(s.sources_with(&[(id, None)], SourceLevel::Preview)[0].1.is_ok());
+    let mut with = (*s.develop_of(id).unwrap()).clone();
+    with.profile.id = "lc.color".into();
+    assert!(s.sources_with(&[(id, Some(std::sync::Arc::new(with)))], SourceLevel::Preview)[0].1.is_ok());
+    std::fs::remove_file(dir.join("files").join("IMG_0003.dng")).unwrap();
+    let again = s.sources_with(&[(id, None)], SourceLevel::Preview);
+    assert!(again[0].1.is_ok(), "{:?}", again[0].1.as_ref().err());
+    let _ = std::fs::remove_dir_all(&dir);
+}

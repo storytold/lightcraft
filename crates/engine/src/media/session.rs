@@ -804,30 +804,34 @@ impl crate::Session {
         use rayon::prelude::*;
         // (`learns`: whether the decode is of the photo as it is, so what it reads of the file is the file's: a camera
         // profile the photo doesn't have yet changes the as-shot white a decode reads)
-        let photos: Vec<(PhotoId, Option<Arc<Photo>>, bool)> = asked
+        // (`stores`: whether the decode may take the photo's place in the cache. One made with another camera profile or
+        // hot-pixel setting than the photo has would evict the decode that stands in for it, and the next read of the photo
+        // as it is would decode again, from a file that may be gone)
+        let photos: Vec<(PhotoId, Option<Arc<Photo>>, bool, bool)> = asked
             .iter()
             .map(|(id, develop)| {
-                let mut learns = true;
+                let (mut learns, mut stores) = (true, true);
                 let photo = self.catalog.photo(*id).map(|p| match develop {
                     Some(d) if !Arc::ptr_eq(&p.develop, d) => {
                         let mut q = (**p).clone();
                         q.develop = d.clone();
                         learns = self.media.camera_profile_of(p).map(|c| c.0) == self.media.camera_profile_of(&q).map(|c| c.0);
+                        stores = learns && p.develop.removes_hot_pixels() == q.develop.removes_hot_pixels();
                         Arc::new(q)
                     }
                     _ => p.clone(),
                 });
-                (*id, photo, learns)
+                (*id, photo, learns, stores)
             })
             .collect();
         let refs: Vec<(PhotoId, Option<SourceRef>)> =
-            photos.iter().map(|(id, photo, _)| (*id, photo.as_ref().map(|p| self.media.source_ref(p, level)))).collect();
+            photos.iter().map(|(id, photo, _, _)| (*id, photo.as_ref().map(|p| self.media.source_ref(p, level)))).collect();
         let loaded: Vec<(PhotoId, Result<super::source::DecodedSource, String>)> =
             refs.into_par_iter().map(|(id, r)| (id, r.ok_or_else(|| "no such photo".to_string()).and_then(|r| r.load_source()))).collect();
         loaded
             .into_iter()
             .zip(photos)
-            .map(|((id, r), (_, photo, learns))| {
+            .map(|((id, r), (_, photo, learns, stores))| {
                 let r = r.map(|r| {
                     let image = r.image.clone();
                     if learns && let Some(info) = &r.info {
@@ -839,7 +843,9 @@ impl crate::Session {
                         Some(_) => r.info_or(photo.as_deref().map(source_info).unwrap_or_default()),
                         None => photo.as_deref().map(|p| self.source_info_of(p)).unwrap_or_default(),
                     };
-                    self.media.insert_source(id, level, r);
+                    if stores {
+                        self.media.insert_source(id, level, r);
+                    }
                     (image, facts)
                 });
                 (id, r)
