@@ -681,6 +681,37 @@ mod auto_wb_follows {
         assert!(s.auto_wb_memo.is_empty());
     }
 
+    /// The remembered previews are dropped when the catalog changes without a commit of the photo (a source re-read
+    /// forgets decoded media through a system op): the preview works Auto out on the pixels now there.
+    #[test]
+    fn a_preview_is_worked_out_again_after_a_source_change() {
+        let mut s = scan_with_saved_look("auto");
+        let id = s.active().unwrap();
+        let preset = s.presets.iter().find(|p| p.name == "Cold roll").unwrap().clone();
+        let shown = s.preset_applied(id, &preset, 1.0).unwrap();
+        raw_as_shot(&mut s, id, 5200.0, 4.0, false, 0.7);
+        assert_eq!(s.preset_applied(id, &preset, 1.0).unwrap(), shown, "remembered while nothing changed");
+        s.apply_system(lightcraft_catalog::Op::SetAsShotWb { id, wb: Some((5200.0, 4.0)) }).unwrap();
+        let again = s.preset_applied(id, &preset, 1.0).unwrap();
+        assert!(!close((again.wb.temp, again.wb.tint), (shown.wb.temp, shown.wb.tint)), "{:?} vs {:?}", again.wb, shown.wb);
+    }
+
+    /// A preview of a photo whose pixels don't load keeps its white balance and is tried once, until the catalog changes.
+    #[test]
+    fn a_failed_preview_is_tried_once() {
+        let (mut s, id) = unreadable_auto();
+        let mut preset = s.presets[0].clone();
+        preset.settings = json!({"negative": {"enabled": true}});
+        let before = s.develop_of(id).unwrap().wb;
+        assert_eq!(s.preset_applied(id, &preset, 1.0).unwrap().wb, before);
+        assert_eq!(s.auto_wb_memo.len(), 1, "the failure is remembered");
+        // the pixels become readable: the remembered answer stands until something changes
+        raw_as_shot(&mut s, id, 5200.0, 4.0, false, 1.3);
+        assert_eq!(s.preset_applied(id, &preset, 1.0).unwrap().wb, before);
+        s.apply_system(lightcraft_catalog::Op::SetAsShotWb { id, wb: Some((5200.0, 4.0)) }).unwrap();
+        assert_ne!(s.preset_applied(id, &preset, 1.0).unwrap().wb, before, "tried again after a change");
+    }
+
     #[test]
     fn a_paste() {
         let change = |s: &mut Session| {

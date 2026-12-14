@@ -438,6 +438,9 @@ pub struct Session {
     /// Auto white balances [`Session::preset_applied`] worked out lately, as (photo, settings asked,
     /// settings with the white balance), newest last: a preset panel asks for the same ones every frame.
     pub(crate) auto_wb_memo: Vec<(PhotoId, DevelopSettings, DevelopSettings)>,
+    /// The catalog revision [`Session::auto_wb_memo`] was worked out at: a change of any kind (a commit, a source
+    /// re-read that forgets decoded media) drops it.
+    pub(crate) auto_wb_memo_at: u64,
     /// The order of Reload from Disk runs, so an older one finishing late is dropped ([`cmd::reload`]).
     pub(crate) reload_tickets: cmd::reload::Tickets,
     /// Photos whose automatic XMP sidecar write failed (their folder offline, read-only or full), written again by
@@ -702,6 +705,7 @@ impl Session {
             skip_auto_write: false,
             auto_wb_kept: Vec::new(),
             auto_wb_memo: Vec::new(),
+            auto_wb_memo_at: 0,
             reload_tickets: Default::default(),
             unsaved_sidecars: Default::default(),
             denoise: Default::default(),

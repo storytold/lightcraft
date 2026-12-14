@@ -193,17 +193,23 @@ impl Session {
         if d.wb.mode != lightcraft_develop::WbMode::Auto || crate::cmd::converts_alike(&current, &d) {
             return Some(d);
         }
+        if self.auto_wb_memo_at != self.catalog.revision {
+            self.auto_wb_memo.clear();
+        }
         if let Some((_, _, done)) = self.auto_wb_memo.iter().find(|(photo, asked, _)| *photo == id && *asked == d) {
             return Some(done.clone());
         }
         let asked = d.clone();
+        // (a photo whose pixels don't load is remembered too, with the white balance it had: it is tried once
+        // until the catalog changes, not on every frame the panel draws)
         if let Err(e) = self.refresh_auto_wb(id, &current, &mut d) {
             log::warn!("Auto white balance on photo {}: {e}", id.0);
-            return Some(d);
         }
         if self.auto_wb_memo.len() >= MEMO {
             self.auto_wb_memo.remove(0);
         }
+        // (the decode may have recorded an as-shot white, which is a change: the revision is read after it)
+        self.auto_wb_memo_at = self.catalog.revision;
         self.auto_wb_memo.push((id, asked, d.clone()));
         Some(d)
     }
