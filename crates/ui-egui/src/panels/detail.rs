@@ -1161,10 +1161,11 @@ fn camera_jpeg_shown(app: &LightcraftApp, photo: &lightcraft_catalog::Photo, sho
 fn reject_undersized_cached_view(job: &mut lightcraft_engine::media::RenderJob) {
     // Read the cached view's dimensions directly from the cache handle instead of calling
     // `cached_view()`: that would run `fit_cached` (a Lanczos shrink of the pixels) merely
-    // to inspect width and height, and the resized pixels are then thrown away.
+    // to inspect width and height, and the resized pixels are then thrown away. `dims` reads
+    // the size from memory or the file header, so no JPEG is decoded on the UI thread.
     let Some((cache, key)) = job.view_cache.as_ref() else { return };
-    let Some(cached) = cache.get_at(job.cache_generation, *key) else { return };
-    let cached_long = cached.width.max(cached.height);
+    let Some((cached_w, cached_h)) = cache.dims(*key) else { return };
+    let cached_long = cached_w.max(cached_h);
     let requested_long = job.request.max_w.max(job.request.max_h);
     // Apply the same 1% tolerance that `fit_cached` uses for reuse decisions.
     // This avoids rejecting a cached view that the engine would accept.
