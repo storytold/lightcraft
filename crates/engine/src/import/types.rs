@@ -244,6 +244,14 @@ pub struct ImportReport {
     /// Per-photo diagnostics from foreign XMP develop settings that could not be fully carried over.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ImportWarning>,
+    /// Photos that kept their own profile because the import's preset (or default preset, or sidecar) names one made
+    /// for another camera, as commands report `keptOwnProfile`.
+    #[serde(rename = "keptOwnProfile", skip_serializing_if = "is_zero")]
+    pub kept_own_profile: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// A structured diagnostic from foreign XMP develop settings.

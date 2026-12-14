@@ -1470,7 +1470,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             // as a file import of it: its file's metadata and capture time, the import defaults
             // (as-shot white balance, embedded lens corrections, the default preset), its XMP
             // sidecar; the catalog's settings and metadata apply on top
-            crate::import::start_from_file(s, &mut p, file, &now);
+            // (a profile the photo keeps over one made for another camera: the catalog's own settings apply on top)
+            crate::import::start_from_file(s, &mut p, file, &now, &mut false);
             p
         } else {
             let id = s.catalog.alloc_photo_id();

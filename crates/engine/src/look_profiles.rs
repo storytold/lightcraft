@@ -28,6 +28,8 @@ const MAX_XMP_BYTES: u64 = 64 << 20;
 /// A profile read from an XMP file, not yet added.
 #[derive(Clone, Debug)]
 pub struct LookFile {
+    /// The file it was read from (its stem), as the import's `failed` and `skipped` rows name it.
+    pub file: String,
     pub name: String,
     pub group: String,
     pub info: LookInfo,
@@ -81,7 +83,7 @@ pub fn from_props(props: &Props, values: &crate::crs_masks::Values, stem: &str, 
     let camera_model = first(props, "crs:CameraModelRestriction").unwrap_or_default().to_string();
     let sdr_only = first(props, "crs:SupportsHighDynamicRange").is_some_and(|v| v.eq_ignore_ascii_case("false"));
     let info = LookInfo { uuid, supports_amount, settings, color_table, camera_model, sdr_only };
-    LookFile { name, group, info, text: text.to_string(), unmapped }
+    LookFile { file: stem.to_string(), name, group, info, text: text.to_string(), unmapped }
 }
 
 /// The fields of a profile file that describe the profile rather than its look (never reported as
@@ -224,8 +226,12 @@ pub struct Added {
     /// The profiles a dry run would add or update (nothing is kept): what its presets resolve
     /// against, in place of the session's profiles with the same id.
     pub provisional: Vec<LutProfile>,
-    /// The files that couldn't be added (`[name, reason]`: their copy couldn't be written).
+    /// The files that couldn't be added (`[file, reason]`: their copy couldn't be written).
     pub failed: Vec<Value>,
+    /// The files a later file of the batch stands in for (`[file, "replaced by <file>"]`): the same profile, or the
+    /// same profile of the library, which the last file read replaces. With [`Self::rows`] and [`Self::failed`],
+    /// every file read has one row.
+    pub skipped: Vec<Value>,
 }
 
 impl Added {
@@ -263,7 +269,7 @@ fn row(p: &LutProfile, existing: bool, unmapped: &[String]) -> Value {
 
 /// Write `text` as the library's copy of profile `id` in `dir` (the file it had, when it had one
 /// there): the copy's path, or why it couldn't be written (the file's `failed` row).
-fn write_copy(dir: &Path, id: &str, old: &str, text: &str) -> Result<String, String> {
+fn write_copy(dir: &Path, id: &str, old: &str, text: &str, dir_error: Option<&str>) -> Result<String, String> {
     // (the saved path comes from the library's prefs: only a file directly in `dir` is the library's copy, never a
     // path that merely starts with it, `Profiles/../elsewhere`, issue #2565)
     let own = Path::new(old).file_name().map(|n| dir.join(n)).filter(|here| !old.is_empty() && here.as_path() == Path::new(old));
@@ -276,7 +282,7 @@ fn write_copy(dir: &Path, id: &str, old: &str, text: &str) -> Result<String, Str
                 .ok_or_else(|| format!("profile id `{}` can't name a file", id.escape_debug()))?
         )),
     };
-    lightcraft_catalog::safe_file::write_atomic(&f, text.as_bytes()).map_err(|e| format!("{}: {e}", f.display()))?;
+    crate::cmd::lut_profiles::write_profile_copy(&f, text.as_bytes(), dir_error)?;
     Ok(f.to_string_lossy().to_string())
 }
 
@@ -286,22 +292,26 @@ fn same_profile(a: (&str, &str, &str), b: (&str, &str, &str)) -> bool {
     if !a.2.is_empty() && !b.2.is_empty() { a.2 == b.2 } else { a.0 == b.0 && a.1 == b.1 }
 }
 
-/// `looks` with one version of each profile ([`same_profile`]): the last one read, where the last one would stand
-/// after the import anyway. A batch that holds a profile twice (a folder and its zip, two versions in a pack) then
-/// adds, reports and resolves the same version in a dry run as in the import itself: what is replaced, the row that
-/// describes it and what a preset naming it finds.
-fn last_of_each(looks: Vec<LookFile>) -> Vec<LookFile> {
-    let key = |l: &LookFile| (l.name.clone(), l.group.clone(), l.info.uuid.clone());
-    let keys: Vec<_> = looks.iter().map(key).collect();
-    looks
-        .into_iter()
+/// `looks` with one file for each profile: the last one read, where the last one would stand after the import
+/// anyway. Two files stand for one profile when `same(earlier, later)`: they are the same profile ([`same_profile`],
+/// a folder and its zip, two versions in a pack), or both replace the same profile of the library. A batch then adds,
+/// reports and resolves the same version in a dry run as in the import itself: what is replaced, the row that
+/// describes it and what a preset naming it finds. Each file left out is a `skipped` row naming the file that stands
+/// in for it.
+fn last_of_each<T>(looks: Vec<(LookFile, T)>, same: impl Fn(&(LookFile, T), &(LookFile, T)) -> bool) -> (Vec<(LookFile, T)>, Vec<Value>) {
+    let later: Vec<Option<String>> = looks
+        .iter()
         .enumerate()
-        .filter(|(i, _)| {
-            let Some(me) = keys.get(*i) else { return true };
-            !keys.iter().skip(i.saturating_add(1)).any(|later| same_profile((&me.0, &me.1, &me.2), (&later.0, &later.1, &later.2)))
-        })
-        .map(|(_, l)| l)
-        .collect()
+        .map(|(i, me)| looks.iter().skip(i.saturating_add(1)).filter(|l| same(me, l)).last().map(|l| l.0.file.clone()))
+        .collect();
+    let (mut kept, mut skipped) = (Vec::new(), Vec::new());
+    for (l, by) in looks.into_iter().zip(later) {
+        match by {
+            Some(by) => skipped.push(json!([l.0.file, format!("replaced by {by}")])),
+            None => kept.push(l),
+        }
+    }
+    (kept, skipped)
 }
 
 /// Add `looks` to the imported profiles (`dry`: report only). A profile imported before (the same
@@ -310,32 +320,31 @@ fn last_of_each(looks: Vec<LookFile>) -> Vec<LookFile> {
 /// `existing`, so a pack read by both import commands is imported once. A file whose copy can't be
 /// written is a `failed` row ([`Added::failed`]): the others are still added, and saved.
 pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Added> {
-    let mut out = Added { rows: Vec::new(), provisional: Vec::new(), failed: Vec::new() };
+    let mut out = Added { rows: Vec::new(), provisional: Vec::new(), failed: Vec::new(), skipped: Vec::new() };
     if looks.is_empty() {
         return Ok(out);
     }
     let dir = crate::cmd::lut_profiles::profiles_dir(s);
     // (a folder that can't be made fails each file's copy, reported with them)
-    let dir_error = dir.as_ref().filter(|_| !dry).and_then(|d| std::fs::create_dir_all(d).err().map(|e| format!("{}: {e}", d.display())));
+    let dir_error = if dry { None } else { crate::cmd::lut_profiles::ready_profiles_dir(dir.as_deref()) };
     let mut taken: std::collections::HashSet<String> = s.lut_profiles.iter().map(|x| x.id.clone()).collect();
     let mut next = std::collections::HashMap::new();
     let same =
         |p: &LutProfile, l: &LookFile| p.look.as_ref().is_some_and(|i| same_profile((&p.name, &p.group, &i.uuid), (&l.name, &l.group, &l.info.uuid)));
     // each file with the profile it replaces; two files that replace the same one (it has no UUID, they have
-    // different ones) keep the last, as two versions of one profile in a batch do: one row, one replacement
-    let looks: Vec<(LookFile, Option<usize>)> = last_of_each(looks)
+    // different ones) keep the last, as two versions of one profile in a batch do: one replacement, and the earlier
+    // file's row says which file replaced it
+    let looks: Vec<(LookFile, Option<usize>)> = looks
         .into_iter()
         .map(|l| {
             let target = s.lut_profiles.iter().position(|p| same(p, &l));
             (l, target)
         })
         .collect();
-    let targets: Vec<Option<usize>> = looks.iter().map(|(_, i)| *i).collect();
-    let looks = looks
-        .into_iter()
-        .enumerate()
-        .filter(|(k, (_, i))| i.is_none() || !targets.iter().skip(k.saturating_add(1)).any(|later| later == i))
-        .map(|(_, l)| l);
+    let (looks, skipped) = last_of_each(looks, |(a, ta), (b, tb)| {
+        same_profile((&a.name, &a.group, &a.info.uuid), (&b.name, &b.group, &b.info.uuid)) || (ta.is_some() && ta == tb)
+    });
+    out.skipped = skipped;
     let mut changed = false;
     for (l, target) in looks {
         let (mut p, existing) = match target.and_then(|i| s.lut_profiles.get(i)) {
@@ -353,17 +362,14 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
                     &mut taken,
                     &mut next,
                 ) else {
-                    out.failed.push(json!([l.name, "no free profile id is left for it"]));
+                    out.failed.push(json!([l.file, "no free profile id is left for it"]));
                     continue;
                 };
                 (LutProfile { id, name: l.name.clone(), group: l.group.clone(), file: String::new(), look: Some(l.info.clone()) }, false)
             }
         };
         if let Some(d) = dir.as_ref().filter(|_| !dry) {
-            let written = match &dir_error {
-                Some(e) => Err(e.clone()),
-                None => write_copy(d, &p.id, &p.file, &l.text),
-            };
+            let written = write_copy(d, &p.id, &p.file, &l.text, dir_error.as_deref());
             match written {
                 Ok(f) => p.file = f,
                 // this file only: the profiles before and after it are still added
@@ -371,7 +377,7 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
                     if !existing {
                         taken.remove(&p.id);
                     }
-                    out.failed.push(json!([l.name, e]));
+                    out.failed.push(json!([l.file, e]));
                     continue;
                 }
             }
@@ -409,12 +415,12 @@ mod tests {
         let dir = root.join("Profiles");
         std::fs::create_dir_all(&dir).unwrap();
         let outside = dir.join("..").join("escaped.xmp");
-        let f = super::write_copy(&dir, "lut:x", &outside.to_string_lossy(), "text").unwrap();
+        let f = super::write_copy(&dir, "lut:x", &outside.to_string_lossy(), "text", None).unwrap();
         assert!(!root.join("escaped.xmp").exists(), "written outside the Profiles folder");
         assert_eq!(std::path::Path::new(&f), dir.join("x.xmp"));
         // the library's own copy (directly in the folder) is rewritten where it is
         let own = dir.join("kept-name.xmp");
-        assert_eq!(super::write_copy(&dir, "lut:x", &own.to_string_lossy(), "text").unwrap(), own.to_string_lossy());
+        assert_eq!(super::write_copy(&dir, "lut:x", &own.to_string_lossy(), "text", None).unwrap(), own.to_string_lossy());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -427,12 +433,12 @@ mod tests {
         let dir = root.join("Profiles");
         std::fs::create_dir_all(&dir).unwrap();
         for id in ["lut:../escaped", "lut:", "lut:..", "lut:a/b", "lut:a\\b", "../escaped"] {
-            assert!(super::write_copy(&dir, id, "", "text").is_err(), "{id}");
+            assert!(super::write_copy(&dir, id, "", "text", None).is_err(), "{id}");
         }
         assert!(!root.join("escaped.xmp").exists(), "written outside the Profiles folder");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         // ordinary slug ids name it as before
-        assert_eq!(std::path::Path::new(&super::write_copy(&dir, "lut:pack-name-2", "", "text").unwrap()), dir.join("pack-name-2.xmp"));
+        assert_eq!(std::path::Path::new(&super::write_copy(&dir, "lut:pack-name-2", "", "text", None).unwrap()), dir.join("pack-name-2.xmp"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

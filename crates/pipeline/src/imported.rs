@@ -117,7 +117,7 @@ pub fn camera_matches(want: &str, camera: &str) -> bool {
         return true;
     }
     // (a catalog name without the maker matches a restriction with it only when it names more than a bare
-    // model number: "EOS R5" is "Canon EOS R5", "R5" isn't)
+    // model number: "Synthetic S1" is "Testmaker Synthetic S1", "S1" isn't)
     !camera.is_empty() && (camera == want || camera.ends_with(&format!(" {want}")) || (camera.contains(' ') && want.ends_with(&format!(" {camera}"))))
 }
 
@@ -312,18 +312,18 @@ mod tests {
     fn a_camera_restricted_profile_resolves_only_for_its_camera() {
         let id = "lut:test-imported-camera";
         let mut c = ImportedProfiles::default();
-        c.set(id, Registration { look: Some(look(20.0)), camera: Some("EOS R5".into()), ..Default::default() });
+        c.set(id, Registration { look: Some(look(20.0)), camera: Some("Synthetic S1".into()), ..Default::default() });
         c.set("lut:test-any", Registration { look: Some(look(10.0)), ..Default::default() });
-        for camera in ["Canon EOS R5", "canon  eos r5", "EOS R5"] {
+        for camera in ["Testmaker Synthetic S1", "testmaker  synthetic s1", "Synthetic S1"] {
             assert!(c.for_camera(camera).get(id).is_some(), "{camera}");
             assert_ne!(c.fingerprint_for(id, camera), 0, "{camera}");
         }
-        for camera in ["Canon EOS R6", "", "Nikon Z 8", "R5"] {
+        for camera in ["Testmaker Synthetic X2", "", "Othermaker Q 9", "S1"] {
             assert!(c.for_camera(camera).get(id).is_none(), "{camera}");
             assert_eq!(c.fingerprint_for(id, camera), 0, "{camera}");
             assert!(c.for_camera(camera).get("lut:test-any").is_some(), "an unrestricted one stays: {camera}");
         }
-        assert!(camera_matches("Canon EOS R5", "EOS R5"), "a restriction naming the maker, a catalog without it");
+        assert!(camera_matches("Testmaker Synthetic S1", "Synthetic S1"), "a restriction naming the maker, a catalog without it");
     }
 
     /// A catalogue keeps count of its camera-restricted profiles through every change, so a photo's
@@ -336,23 +336,23 @@ mod tests {
             c.set(&format!("lut:test-many-{i}"), Registration { lut: Some(lut(i as f32 / 50.0)), ..Default::default() });
         }
         assert_eq!(c.restricted, 0);
-        assert!(Arc::ptr_eq(&c.for_camera("Nikon Z 8").map, &c.map), "the same catalogue, not a copy");
+        assert!(Arc::ptr_eq(&c.for_camera("Othermaker Q 9").map, &c.map), "the same catalogue, not a copy");
         let id = "lut:test-many-3";
-        c.set(id, Registration { look: Some(look(20.0)), camera: Some("EOS R5".into()), ..Default::default() });
+        c.set(id, Registration { look: Some(look(20.0)), camera: Some("Synthetic S1".into()), ..Default::default() });
         assert_eq!(c.restricted, 1);
-        assert!(c.for_camera("Nikon Z 8").get(id).is_none(), "left out for another camera");
-        assert_eq!(c.for_camera("Nikon Z 8").restricted, 0, "the snapshot counts what it kept");
-        assert!(c.for_camera("Canon EOS R5").get(id).is_some());
+        assert!(c.for_camera("Othermaker Q 9").get(id).is_none(), "left out for another camera");
+        assert_eq!(c.for_camera("Othermaker Q 9").restricted, 0, "the snapshot counts what it kept");
+        assert!(c.for_camera("Testmaker Synthetic S1").get(id).is_some());
         // replaced by an unrestricted profile under the same id, then restricted again and removed
         c.set(id, Registration { lut: Some(lut(0.3)), ..Default::default() });
         assert_eq!(c.restricted, 0);
-        c.set(id, Registration { look: Some(look(20.0)), camera: Some("EOS R5".into()), ..Default::default() });
+        c.set(id, Registration { look: Some(look(20.0)), camera: Some("Synthetic S1".into()), ..Default::default() });
         c.set(id, Registration::default());
         assert_eq!(c.restricted, 0, "a registration with nothing in it leaves nothing counted");
-        c.set(id, Registration { look: Some(look(20.0)), camera: Some("EOS R5".into()), ..Default::default() });
+        c.set(id, Registration { look: Some(look(20.0)), camera: Some("Synthetic S1".into()), ..Default::default() });
         c.remove(id);
         assert_eq!(c.restricted, 0);
-        assert!(Arc::ptr_eq(&c.for_camera("Nikon Z 8").map, &c.map));
+        assert!(Arc::ptr_eq(&c.for_camera("Othermaker Q 9").map, &c.map));
         assert_eq!(c.len(), 49);
     }
 
@@ -364,13 +364,13 @@ mod tests {
         let id = "lut:test-imported-recamera";
         let reg = |camera: Option<&str>| Registration { look: Some(look(20.0)), camera: camera.map(str::to_string), ..Default::default() };
         let mut c = ImportedProfiles::default();
-        c.set(id, reg(Some("EOS R5")));
+        c.set(id, reg(Some("Synthetic S1")));
         let before = c.clone();
-        c.set(id, reg(Some("eos  R5")));
+        c.set(id, reg(Some("synthetic  S1")));
         assert_eq!(c, before, "the same camera, spelled otherwise: the same content");
-        c.set(id, reg(Some("EOS R6")));
+        c.set(id, reg(Some("Synthetic X2")));
         assert_ne!(c, before, "another camera: other content");
-        assert_ne!(c.fingerprint_for(id, "Canon EOS R6"), before.fingerprint_for(id, "Canon EOS R6"));
+        assert_ne!(c.fingerprint_for(id, "Testmaker Synthetic X2"), before.fingerprint_for(id, "Testmaker Synthetic X2"));
         c.set(id, reg(None));
         assert_ne!(c, before, "no restriction: other content");
         let mut d = ImportedProfiles::default();

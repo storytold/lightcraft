@@ -32,6 +32,8 @@ pub struct ImportTask {
     /// With a backup folder: photos backed up, and photos imported without a backup copy.
     pub backed_up: usize,
     pub no_backup: usize,
+    /// Photos that kept their own profile: the import's preset names one made for another camera (`keptOwnProfile`).
+    pub kept_own_profile: usize,
     /// Structured diagnostics from foreign XMP develop settings.
     pub warnings: Vec<ImportWarning>,
     undo0: usize,
@@ -391,6 +393,7 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
             task.kept += len("kept");
             task.backed_up += len("backups");
             task.no_backup += len("backupFailed");
+            task.kept_own_profile += v["keptOwnProfile"].as_u64().map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
             for k in v["backupFailed"].as_array().into_iter().flatten() {
                 log::warn!("import: no backup copy of {}: {}", k["path"].as_str().unwrap_or(""), k["reason"].as_str().unwrap_or(""));
             }
@@ -518,7 +521,8 @@ fn quiet_finish(app: &mut LightcraftApp, ctx: &egui::Context, task: &ImportTask)
     if !task.warnings.is_empty() {
         app.toast_for(ctx, xmp_warnings_text(&task.warnings), 8.0);
     } else if task.auto && task.imported > 0 {
-        app.toast(ctx, crate::i18n::tr_format!("Auto Import: added {} photo{}", task.imported, crate::i18n::plural_s(task.imported)));
+        let added = crate::i18n::tr_format!("Auto Import: added {} photo{}", task.imported, crate::i18n::plural_s(task.imported));
+        app.toast(ctx, added + &kept_own_profile_text(task));
     } else if !task.auto && task.failed > 0 {
         app.toast(ctx, crate::i18n::tr_format!("{} photo{} not readable", task.failed, crate::i18n::plural_s(task.failed)));
     }
@@ -558,7 +562,23 @@ fn import_summary(app: &LightcraftApp, task: &ImportTask) -> String {
     if task.failed > 0 {
         msg.push_str(&crate::i18n::tr_format!(" · {} not readable", task.failed));
     }
+    msg.push_str(&kept_own_profile_text(task));
     msg
+}
+
+/// The photos that kept their own profile, as the summary says it (empty when none did): their preset's profile is
+/// made for another camera, so the import didn't give them all of it.
+fn kept_own_profile_text(task: &ImportTask) -> String {
+    let n = task.kept_own_profile;
+    if n == 0 {
+        return String::new();
+    }
+    crate::i18n::tr_format!(
+        " · {n} photo{} kept {} own profile: the profile is made for another camera",
+        crate::i18n::plural_s(n),
+        if n == 1 { "its" } else { "their" },
+        n = n
+    )
 }
 
 /// The photos among `ids` that are in Recently Deleted (each once).
