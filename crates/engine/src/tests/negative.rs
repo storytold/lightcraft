@@ -946,6 +946,23 @@ mod auto_wb_follows {
         assert_eq!(s.undo.len(), undo, "no step for a drag that came back");
     }
 
+    /// A merge whose `wb` holds no white balance field changes none, so it doesn't replace the Auto the drag asked for
+    /// with the Custom the preview shows.
+    #[test]
+    fn an_empty_wb_object_in_a_merge_does_not_name_a_white_balance() {
+        let (mut s, id) = unreadable_auto();
+        s.execute("develop.wb", &json!({"mode": "custom", "temp": 4300.0, "tint": -7.0})).unwrap();
+        let custom = s.develop_of(id).unwrap().wb;
+        s.execute("develop.beginInteraction", &json!({"label": "Convert"})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}, "wb": {"mode": "auto"}}})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": false}, "wb": {}}})).unwrap();
+        super::super::autosync_wb::raw_as_shot(&mut s, id, 5200.0, 4.0, false, 1.3);
+        s.execute("develop.endInteraction", &json!({})).unwrap();
+        let d = s.develop_of(id).unwrap();
+        assert_eq!(d.wb.mode, lightcraft_develop::WbMode::Auto, "the drag still asks for Auto");
+        assert_ne!(d.wb, custom);
+    }
+
     /// When the pixels still don't load at the end, the commit keeps the start's white balance and says so.
     #[test]
     fn a_drag_that_cannot_read_at_its_end_keeps_the_start_white_balance() {

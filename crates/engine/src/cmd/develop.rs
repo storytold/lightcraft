@@ -186,6 +186,12 @@ pub(crate) fn prepare_photo_for_wb_partial(d: &DevelopSettings, partial: &Value,
     Some(d)
 }
 
+/// Whether `partial`'s white balance holds a field of [`lightcraft_develop::WhiteBalance`]: an empty or null `wb`
+/// changes nothing, so it names no white balance.
+fn wb_partial_names_a_field(partial: &Value) -> bool {
+    partial.get("wb").and_then(Value::as_object).is_some_and(|wb| ["mode", "temp", "tint", "scale"].iter().any(|k| wb.contains_key(*k)))
+}
+
 /// Whether `partial`'s white balance names one of the two numbers, and not both or neither: the partials
 /// [`prepare_photo_for_wb_partial`] prepares the photo for.
 pub(crate) fn wb_partial_names_one_field(partial: &Value) -> bool {
@@ -426,7 +432,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let label = str_param(p, "label").unwrap_or("Edit").to_string();
             let id = active(s, "develop.merge")?;
             let info = s.source_info(id);
-            let names_wb = partial.get("wb").is_some_and(|w| !w.is_null());
+            let names_wb = wb_partial_names_a_field(&partial);
             edit_naming_wb(s, "develop.merge", &label, names_wb, |d| {
                 *d = merge_settings_for_photo(d, &partial, &info).map_err(|e| bad("develop.merge", e.to_string()))?;
                 Ok(())
