@@ -601,11 +601,56 @@ impl Session {
         self.profile_recent.truncate(RECENT_PROFILES);
     }
 
-    /// The camera of the photo the profile menu is for (the active one): a creative profile made for another camera
-    /// is left out of it.
-    fn menu_camera(&self) -> Option<String> {
-        let id = self.selection.active.or_else(|| self.selection.ids.first().copied())?;
-        self.catalog.photo(id).map(|p| p.meta.camera.clone())
+    /// The photo the profile menu is for (the active one): a creative profile made for another camera is left out of
+    /// it.
+    fn menu_photo(&self) -> Option<lightcraft_catalog::PhotoId> {
+        self.selection.active.or_else(|| self.selection.ids.first().copied()).filter(|id| self.catalog.photo(*id).is_some())
+    }
+
+    /// Whether profile `id` can go on photo `photo`: every profile but an imported one made for another camera than the
+    /// photo's (`crs:CameraModelRestriction`), which would render as no profile there. The one rule the profile lists
+    /// ([`Self::offered_profiles`], [`Self::offered_shortcuts`]), `develop.profile` and the edits that carry a profile
+    /// to other photos (Auto Sync, Sync and Paste Settings, [`Self::keep_fitting_profile`]) go by.
+    pub fn profile_fits_photo(&self, id: &str, photo: lightcraft_catalog::PhotoId) -> bool {
+        let camera = self.catalog.photo(photo).map(|p| p.meta.camera.as_str()).unwrap_or_default();
+        self.lut_profiles.iter().find(|p| p.id == id).is_none_or(|p| p.fits_camera(camera))
+    }
+
+    /// `after` (photo `photo`'s settings once another photo's edit is carried over them, `before` its settings until
+    /// then) without a profile that can't go on it ([`Self::profile_fits_photo`]): the photo keeps its own profile
+    /// and Amount, and takes the rest of the edit.
+    pub fn keep_fitting_profile(
+        &self,
+        photo: lightcraft_catalog::PhotoId,
+        before: &lightcraft_develop::DevelopSettings,
+        after: &mut lightcraft_develop::DevelopSettings,
+    ) {
+        if after.profile.id != before.profile.id && !self.profile_fits_photo(&after.profile.id, photo) {
+            after.profile = before.profile.clone();
+        }
+    }
+
+    /// [`Self::imported_profiles`] as the profile menu and browser offer them for the active photo: without those
+    /// made for another camera than its own.
+    pub fn offered_profiles(&self) -> Vec<(String, String, String)> {
+        let mut imported = self.imported_profiles();
+        if let Some(photo) = self.menu_photo() {
+            imported.retain(|(id, _, _)| self.profile_fits_photo(id, photo));
+        }
+        imported
+    }
+
+    /// The profiles of `ids` (the favourites or the recent ones) the profile menu and browser offer for the active
+    /// photo, as (id, name, group): built-in profiles and those of [`Self::offered_profiles`]. The list itself is
+    /// kept: a profile made for another camera comes back while a photo from its camera is active.
+    pub fn offered_shortcuts(&self, ids: &[String]) -> Vec<(String, String, String)> {
+        let imported = self.offered_profiles();
+        ids.iter()
+            .filter_map(|id| match profile(id) {
+                Some(p) => Some((p.id.to_string(), p.name.to_string(), p.group.to_string())),
+                None => imported.iter().find(|p| &p.0 == id).cloned(),
+            })
+            .collect()
     }
 
     /// The profile menu: favourites, recent, then every group (`profiles.menu`). An imported profile made for one camera
@@ -613,10 +658,8 @@ impl Session {
     pub fn profile_menu(&self) -> Value {
         let item =
             |p: &ProfileInfo| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": self.profile_favorites.iter().any(|f| f == p.id)});
-        let camera = self.menu_camera();
-        let fits = |id: &str| camera.as_deref().is_none_or(|c| self.lut_profiles.iter().find(|p| p.id == id).is_none_or(|p| p.fits_camera(c)));
-        let mut imported = self.imported_profiles();
-        imported.retain(|p| fits(&p.0));
+        let imported = self.offered_profiles();
+        let fits = |id: &str| imported.iter().any(|p| p.0 == id);
         let imported_item = |(id, name, group): &(String, String, String)| {
             let mut v = json!({"id": id, "name": name, "group": group, "favorite": self.profile_favorites.contains(id), "imported": true});
             if let Some(d) = self.dcp_profiles.iter().find(|d| &d.id == id) {

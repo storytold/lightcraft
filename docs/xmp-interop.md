@@ -378,7 +378,8 @@ its name (`crs:Name`), group (`crs:Group`, else `crs:Cluster`, else the folder),
 with its develop settings (mapped like a preset's), which apply on top of the photo's sliders in proportion to the
 profile's Amount (0–200 %; a profile without `SupportsAmount` applies fully), like the built-in looks: sliders move by
 the profile's difference from their defaults, a black-and-white profile turns the photo black and white, and its point
-curves apply when the photo has none of its own, and its post-crop vignette keeps its style. White balance, crop,
+curves apply when the photo has none of its own, and its post-crop vignette keeps its style (the default style too,
+when the file states it). White balance, crop,
 geometry and process version in such a file are ignored; other settings a look can't apply (Point Color, masks, lens
 corrections…) are listed in the import row's `unmapped` and named in the app's toast. Its
 colour table (`crs:RGBTable` naming a `crs:Table_<id>` field) is **not read yet**: the profile is kept with its
@@ -386,20 +387,27 @@ settings, the import row says `colorTable: "notSupported"` with the note "its co
 (`"missing"` when the file names a table it doesn't hold), and `profiles.list` / `profiles.menu` mark it the same way.
 The same profile imported again (same `UUID`, else same name and group) keeps its id and is replaced in place — name,
 group, settings and the library's copy of the file are the new file's — and reported as `existing`, so a pack given to
-both commands is imported once; a dry run reports (and resolves the pack's presets against) the profile as it would be,
+both commands is imported once. A batch holding two versions of one profile keeps the last one read, in a dry run as
+in the import: one row, describing that version, and the pack's presets resolve against it. A dry run reports (and resolves the pack's presets against) the profile as it would be,
 changing nothing. The declared type wins: a file typed `Look` is a profile even when it also carries top-level
 `crs:Local…` fields (it never becomes a mask effect), and a file typed anything but `Local` is never a local
 adjustment preset. An XMP file in a folder or zip that can't be read is listed in `failed` (preset XMP files there are
 passed over), and each damaged entry of a zip is listed in `failed` (as `zip/entry`) next to the presets, profiles and
-mask effects the zip gave, even when the rest of it could be read.
+mask effects the zip gave, even when the rest of it could be read (`profile.import` lists a zip with an entry that
+can't be unpacked once, under the zip's name). A saved profile whose id can't name one file in `Profiles/` (a prefs
+file edited by hand: `lut:../x`) is left out when the library opens, with a note, and a copy is never written through
+an id.
 
-`crs:CameraModelRestriction` names the camera a profile is made for: the profile is then offered (`profiles.menu`)
-only while the photo is from that camera (the catalog's camera name, maker optional, case and spacing ignored),
-`develop.profile` refuses it for another camera's photo with a message naming the camera, and a photo from another
-camera that names it anyway (a preset, settings pasted) renders without it; the import row and `profiles.list` carry
+`crs:CameraModelRestriction` names the camera a profile is made for: the profile is then offered (`profiles.menu`, the
+app's profile dropdown and browser, their Favorites and Recent too — the favourite itself is kept) only while the photo
+is from that camera (the catalog's camera name, maker optional, case and spacing ignored), `develop.profile` refuses it
+for another camera's photo with a message naming the camera, Auto Sync, Sync Settings and Paste carry it only to photos
+from that camera (the others keep their own profile, in the same undo step), and a photo from another camera that names
+it anyway (a preset) renders without it; the import row and `profiles.list` carry
 `cameraModel` and the row's note says so. `crs:SupportsHighDynamicRange="False"` marks a profile made for standard
 dynamic range: in an HDR render it shapes the range up to SDR white and never clips the headroom above it away (its
-settings are slider offsets, which work in HDR as in SDR). `SupportsNormalDynamicRange`, `SupportsColor` and
+settings are slider offsets, which work in HDR as in SDR; a darkening post-crop vignette darkens the part up to SDR
+white and leaves the excess above it). `SupportsNormalDynamicRange`, `SupportsColor` and
 `SupportsMonochrome` are informational: a profile applies the same way to colour and black-and-white photos.
 
 A session keeps its own catalogue of what its imported profiles render with (a `.cube` LUT or a look, never both
@@ -416,7 +424,9 @@ group, `UUID`, amount as a fraction — the fields presets name a profile with),
 import find the profile again. The reference stands beside LightCraft's develop settings (`lc:settings`), so it is
 LightCraft's whenever a save writes them: written when the photo's profile has one, removed when it hasn't (a photo
 switched to another profile leaves no stale reference behind, also none another app wrote); only a packet without
-LightCraft's develop settings leaves another app's `crs:Look` as it is. Read back (import, Read Metadata from File,
+LightCraft's develop settings leaves another app's `crs:Look` as it is, and so does a save of a photo whose profile is
+an imported one this library doesn't have (the reference is then all that names it: it stays until the profile is
+imported or the photo is given another profile). Read back (import, Read Metadata from File,
 Synchronize Folder), the reference is resolved against this library's imported profiles by UUID first, then name and
 group, like a preset's, and wins over the imported-profile id in `lc:settings`, which is only unique within the
 library that wrote it.

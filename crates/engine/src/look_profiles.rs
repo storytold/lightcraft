@@ -180,9 +180,19 @@ pub fn files(paths: &[String]) -> (Vec<LookFile>, Vec<Value>) {
                 }
             }
         } else if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("zip")) {
-            // (a zip that can't be read is reported by the `.cube` half of the import)
-            let Ok(b) = lightcraft_catalog::safe_file::read_regular(path, crate::preset_import::MAX_ZIP_TOTAL as u64) else { continue };
-            for (inner, data) in crate::preset_import::read_zip(&b).unwrap_or_default() {
+            // a zip that can't be read, or holds an entry that can't be unpacked, is reported (`profile.import`
+            // reads it for its `.cube` files too, and reports the same failure once)
+            let entries = lightcraft_catalog::safe_file::read_regular(path, crate::preset_import::MAX_ZIP_TOTAL as u64)
+                .map_err(|e| e.to_string())
+                .and_then(|b| crate::preset_import::read_zip(&b));
+            let entries = match entries {
+                Ok(e) => e,
+                Err(e) => {
+                    failed.push(json!([stem(path), e]));
+                    continue;
+                }
+            };
+            for (inner, data) in entries {
                 let ip = Path::new(&inner);
                 if !is_xmp(ip) {
                     continue;
@@ -255,10 +265,42 @@ fn write_copy(dir: &Path, id: &str, old: &str, text: &str) -> crate::Result<Stri
     // (the saved path comes from the library's prefs: only a file directly in `dir` is the library's copy, never a
     // path that merely starts with it, `Profiles/../elsewhere`, issue #2565)
     let own = Path::new(old).file_name().map(|n| dir.join(n)).filter(|here| !old.is_empty() && here.as_path() == Path::new(old));
-    let f = if let Some(here) = own { here } else { dir.join(format!("{}.xmp", id.trim_start_matches("lut:"))) };
+    let f = match own {
+        Some(here) => here,
+        // (the id names the copy only when it is one file name, whatever the prefs it came from say)
+        None => dir.join(format!(
+            "{}.xmp",
+            crate::cmd::lut_profiles::copy_stem(id)
+                .ok_or_else(|| crate::cmd::bad("profile.import", format!("profile id `{}` can't name a file", id.escape_debug())))?
+        )),
+    };
     lightcraft_catalog::safe_file::write_atomic(&f, text.as_bytes())
         .map_err(|e| crate::cmd::bad("profile.import", format!("{}: {e}", f.display())))?;
     Ok(f.to_string_lossy().to_string())
+}
+
+/// Whether two profiles read from XMP, `(name, group, uuid)` each, are the same profile: the same UUID, or the same
+/// name and group when either has none.
+fn same_profile(a: (&str, &str, &str), b: (&str, &str, &str)) -> bool {
+    if !a.2.is_empty() && !b.2.is_empty() { a.2 == b.2 } else { a.0 == b.0 && a.1 == b.1 }
+}
+
+/// `looks` with one version of each profile ([`same_profile`]): the last one read, where the last one would stand
+/// after the import anyway. A batch that holds a profile twice (a folder and its zip, two versions in a pack) then
+/// adds, reports and resolves the same version in a dry run as in the import itself: what is replaced, the row that
+/// describes it and what a preset naming it finds.
+fn last_of_each(looks: Vec<LookFile>) -> Vec<LookFile> {
+    let key = |l: &LookFile| (l.name.clone(), l.group.clone(), l.info.uuid.clone());
+    let keys: Vec<_> = looks.iter().map(key).collect();
+    looks
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| {
+            let Some(me) = keys.get(*i) else { return true };
+            !keys.iter().skip(i.saturating_add(1)).any(|later| same_profile((&me.0, &me.1, &me.2), (&later.0, &later.1, &later.2)))
+        })
+        .map(|(_, l)| l)
+        .collect()
 }
 
 /// Add `looks` to the imported profiles (`dry`: report only). A profile imported before (the same
@@ -276,16 +318,8 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
         std::fs::create_dir_all(d).map_err(|e| crate::cmd::bad(C, format!("{}: {e}", d.display())))?;
     }
     let mut taken: std::collections::HashSet<String> = s.lut_profiles.iter().map(|x| x.id.clone()).collect();
-    for l in looks {
-        let same = |p: &LutProfile| {
-            p.look.as_ref().is_some_and(|i| {
-                if !i.uuid.is_empty() && !l.info.uuid.is_empty() { i.uuid == l.info.uuid } else { p.name == l.name && p.group == l.group }
-            })
-        };
-        // twice in one dry run (a folder and its zip)
-        if dry && out.provisional.iter().any(|p| same(p) && out.rows.iter().any(|r| r["id"] == p.id.as_str())) {
-            continue;
-        }
+    for l in last_of_each(looks) {
+        let same = |p: &LutProfile| p.look.as_ref().is_some_and(|i| same_profile((&p.name, &p.group, &i.uuid), (&l.name, &l.group, &l.info.uuid)));
         if let Some(i) = s.lut_profiles.iter().position(same) {
             let Some(old) = s.lut_profiles.get(i) else { continue };
             let mut p = old.clone();
@@ -295,9 +329,7 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
             if let Some(d) = dir.as_ref().filter(|_| !dry) {
                 p.file = write_copy(d, &p.id, &old.file, &l.text)?;
             }
-            if !out.rows.iter().any(|r| r["id"] == p.id.as_str()) {
-                out.rows.push(row(&p, true, &l.unmapped));
-            }
+            out.rows.push(row(&p, true, &l.unmapped));
             if dry {
                 out.provisional.retain(|q| q.id != p.id);
                 out.provisional.push(p);
@@ -356,6 +388,24 @@ mod tests {
         // the library's own copy (directly in the folder) is rewritten where it is
         let own = dir.join("kept-name.xmp");
         assert_eq!(super::write_copy(&dir, "lut:x", &own.to_string_lossy(), "text").unwrap(), own.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A saved id that isn't one file name never names the copy: with no copy path of its own, the write is refused
+    /// rather than made at `Profiles/../escaped.xmp`.
+    #[test]
+    fn an_id_that_isnt_one_file_name_never_names_the_copy() {
+        let root = std::env::temp_dir().join(format!("lc-look-copy-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("Profiles");
+        std::fs::create_dir_all(&dir).unwrap();
+        for id in ["lut:../escaped", "lut:", "lut:..", "lut:a/b", "lut:a\\b", "../escaped"] {
+            assert!(super::write_copy(&dir, id, "", "text").is_err(), "{id}");
+        }
+        assert!(!root.join("escaped.xmp").exists(), "written outside the Profiles folder");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        // ordinary slug ids name it as before
+        assert_eq!(std::path::Path::new(&super::write_copy(&dir, "lut:pack-name-2", "", "text").unwrap()), dir.join("pack-name-2.xmp"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

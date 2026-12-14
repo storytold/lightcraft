@@ -913,8 +913,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 && let Some(model) = p.camera_model()
             {
                 let photo = active(s, "develop.profile")?;
-                let camera = s.catalog.photo(photo).map(|ph| ph.meta.camera.clone()).unwrap_or_default();
-                if !p.fits_camera(&camera) {
+                if !s.profile_fits_photo(&id, photo) {
+                    let camera = s.catalog.photo(photo).map(|ph| ph.meta.camera.clone()).unwrap_or_default();
                     let from = if camera.trim().is_empty() { "a camera that isn't recorded".to_string() } else { camera };
                     return Err(bad("develop.profile", format!("profile “{}” is made for the {model} only; this photo is from {from}", p.name)));
                 }
@@ -1357,7 +1357,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 let ops = ids
                     .iter()
                     .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
-                    .filter_map(|(id, d)| s.develop_op(id, lightcraft_develop::apply_partial(&d, &partial, 1.0), "Paste from Previous"))
+                    .filter_map(|(id, d)| {
+                        // (a profile made for another camera than this photo's stays off it)
+                        let mut next = lightcraft_develop::apply_partial(&d, &partial, 1.0);
+                        s.keep_fitting_profile(id, &d, &mut next);
+                        s.develop_op(id, next, "Paste from Previous")
+                    })
                     .collect::<Vec<_>>();
                 let n = ops.len();
                 // nothing to change: no empty undo step, which would clear the redo history
@@ -1387,7 +1392,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 let ops = ids
                     .iter()
                     .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
-                    .filter_map(|(id, d)| s.develop_op(id, lightcraft_develop::apply_partial(&d, &clip, 1.0), "Paste Settings"))
+                    .filter_map(|(id, d)| {
+                        // (a profile made for another camera than this photo's stays off it)
+                        let mut next = lightcraft_develop::apply_partial(&d, &clip, 1.0);
+                        s.keep_fitting_profile(id, &d, &mut next);
+                        s.develop_op(id, next, "Paste Settings")
+                    })
                     .collect::<Vec<_>>();
                 let n = ops.len();
                 // nothing to change: no empty undo step, which would clear the redo history
@@ -1417,7 +1427,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     .into_iter()
                     .filter(|x| *x != id)
                     .filter_map(|x| s.develop_of(x).map(|d| (x, d)))
-                    .filter_map(|(x, dd)| s.develop_op(x, lightcraft_develop::apply_partial(&dd, &partial, 1.0), "Sync Settings"))
+                    .filter_map(|(x, dd)| {
+                        // (a profile made for another camera than this photo's stays off it)
+                        let mut next = lightcraft_develop::apply_partial(&dd, &partial, 1.0);
+                        s.keep_fitting_profile(x, &dd, &mut next);
+                        s.develop_op(x, next, "Sync Settings")
+                    })
                     .collect::<Vec<_>>();
                 let n = ops.len();
                 // nothing to change: no empty undo step, which would clear the redo history

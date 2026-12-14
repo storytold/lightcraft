@@ -2483,28 +2483,30 @@ fn failed_files(v: &Value) -> impl Iterator<Item = String> + '_ {
     })
 }
 
-/// What an import says about the profiles it imported (`rows`: `{existing?, colorTable?, note?, unmapped?}` each): how
-/// many are new, how many were there already (updated from their file), what of them can't be used — their colour
-/// table (each row's note says why: missing from its file, or not supported) and settings they don't carry over —
-/// for the new and the updated ones alike.
+/// What an import says about the profiles it imported (`rows`: `{existing?, colorTable?, cameraModel?, unmapped?}`
+/// each, see [`profile_row_note`]): how many are new, how many were there already (updated from their file), and for
+/// each of the two what of them can't be used — their colour table (missing from its file, or not supported), the
+/// camera they are made for — and the settings they don't carry over. Each clause speaks of its own profiles only.
 fn profile_news(rows: &[Value], news: &mut ImportNews) {
-    let already = rows.iter().filter(|i| i["existing"] == true).count();
-    let profiles = rows.len() - already;
-    let mut parts = Vec::new();
-    if profiles > 0 {
-        parts.push(crate::i18n::tr_format!(
-            "Imported {profiles} profile{} (Profile browser → their groups)",
-            crate::i18n::plural_s(profiles),
-            profiles = profiles
-        ));
+    let (old, new): (Vec<&Value>, Vec<&Value>) = rows.iter().partition(|i| i["existing"] == true);
+    if !new.is_empty() {
+        let n = new.len();
+        let head = crate::i18n::tr_format!("Imported {profiles} profile{} (Profile browser → their groups)", crate::i18n::plural_s(n), profiles = n);
+        news.parts.push(head + &profile_notes(&new));
     }
-    if already > 0 {
-        parts.push(crate::i18n::tr_format!("{already} profile{} already imported", crate::i18n::plural_s(already), already = already));
+    if !old.is_empty() {
+        let n = old.len();
+        let head = crate::i18n::tr_format!("{already} profile{} already imported", crate::i18n::plural_s(n), already = n);
+        news.parts.push(head + &profile_notes(&old));
     }
-    let Some(last) = parts.last_mut() else { return };
-    // the colour tables that can't be used, by reason (the row's note)
-    let mut notes: Vec<(&str, usize)> = Vec::new();
-    for n in rows.iter().filter_map(|r| r["note"].as_str()) {
+}
+
+/// What can't be used of `rows` (one category of an import's profiles), as clauses to follow its count: each note
+/// once with how many it is about (no count for one profile), then the settings they don't carry over.
+fn profile_notes(rows: &[&Value]) -> String {
+    let mut out = String::new();
+    let mut notes: Vec<(String, usize)> = Vec::new();
+    for n in rows.iter().filter_map(|r| profile_row_note(r)) {
         match notes.iter_mut().find(|(x, _)| *x == n) {
             Some((_, c)) => *c += 1,
             None => notes.push((n, 1)),
@@ -2512,9 +2514,9 @@ fn profile_news(rows: &[Value], news: &mut ImportNews) {
     }
     for (note, n) in notes {
         if rows.len() == 1 {
-            *last += &format!(" — {}", crate::i18n::tr(note));
+            out += &format!(" — {note}");
         } else {
-            *last += &crate::i18n::tr_format!(" — {n} profile{}: {note}", crate::i18n::plural_s(n), n = n, note = crate::i18n::tr(note));
+            out += &crate::i18n::tr_format!(" — {n} profile{}: {note}", crate::i18n::plural_s(n), n = n, note = note);
         }
     }
     // settings of theirs that don't carry over
@@ -2523,9 +2525,25 @@ fn profile_news(rows: &[Value], news: &mut ImportNews) {
     skipped.dedup();
     if !skipped.is_empty() {
         let names: Vec<&str> = skipped.iter().take(3).copied().collect();
-        *last += &crate::i18n::tr_format!(" — not carried over: {}{}", names.join(", "), if skipped.len() > 3 { "…" } else { "" });
+        out += &crate::i18n::tr_format!(" — not carried over: {}{}", names.join(", "), if skipped.len() > 3 { "…" } else { "" });
     }
-    news.parts.extend(parts);
+    out
+}
+
+/// What the toast says about one imported profile's row (`{colorTable?, cameraModel?}`): fixed messages with the
+/// camera as a parameter, so each is one translatable message (the row's English `note` is for the control channel,
+/// never looked up). `None`: nothing to say.
+pub(crate) fn profile_row_note(r: &Value) -> Option<String> {
+    let mut said: Vec<String> = Vec::new();
+    match r["colorTable"].as_str() {
+        Some("notSupported") => said.push(crate::i18n::tr("its colour table isn't supported yet").to_string()),
+        Some("missing") => said.push(crate::i18n::tr("its colour table is missing from its file").to_string()),
+        _ => {}
+    }
+    if let Some(camera) = r["cameraModel"].as_str().filter(|c| !c.trim().is_empty()) {
+        said.push(crate::i18n::tr_format!("made for the {camera} only: offered for its photos alone", camera = camera));
+    }
+    (!said.is_empty()).then(|| said.join("; "))
 }
 
 /// Import the `.cube` LUTs, profile XMP files and camera profiles (and those inside zips / folders) as profiles; the
@@ -2875,3 +2893,7 @@ fn show_right_panel(app: &mut LightcraftApp, to_detail: bool) {
     }
     remove_brush(app);
 }
+
+#[cfg(test)]
+#[path = "run_profile_news_tests.rs"]
+mod profile_news_tests;

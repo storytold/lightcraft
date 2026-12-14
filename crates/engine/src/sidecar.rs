@@ -1017,12 +1017,17 @@ pub struct SidecarSaved {
 
 /// The new contents for the sidecar at `path`: `fresh` merged into the existing file, if any.
 /// Returns (contents, merged, backup).
+///
+/// `look_owned`: the photo's profile is one this library knows (see [`Session::profile_reference_known`]), so the
+/// profile reference beside develop settings of ours ([`DEVELOP_OWNED`]) is replaced as they are; otherwise the
+/// existing reference is kept.
 fn sidecar_contents(
     path: &Path,
     fresh: String,
     stamp: &str,
     gps_owned: bool,
     captured_owned: bool,
+    look_owned: bool,
 ) -> std::io::Result<(String, bool, Option<PathBuf>)> {
     let bytes = match crate::read_file::read_regular(path, SIDECAR_READ_MAX) {
         Ok(b) => b,
@@ -1033,7 +1038,10 @@ fn sidecar_contents(
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok((fresh, false, None));
     }
-    let owned = owned_properties(&fresh, gps_owned, captured_owned);
+    let mut owned = owned_properties(&fresh, gps_owned, captured_owned);
+    if !look_owned {
+        owned.retain(|p| !DEVELOP_OWNED.contains(p));
+    }
     let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: OWNED_IF_STATED };
     let why = match std::str::from_utf8(&bytes) {
         Ok(old) => match lightcraft_meta::merge_xmp(old, &fresh, rules) {
@@ -1546,10 +1554,22 @@ impl Session {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let err = |e: std::io::Error| EngineError::Other(format!("{}: {e}", path.display()));
         let (gps_owned, captured_owned) = (self.gps_edited.contains(&id), self.captured_edited.contains(&id));
-        let (data, merged, backup) = sidecar_contents(&path, self.sidecar_packet_of(p), &(self.clock)(), gps_owned, captured_owned).map_err(err)?;
+        let look_owned = self.profile_reference_known(&p.develop);
+        let (data, merged, backup) =
+            sidecar_contents(&path, self.sidecar_packet_of(p), &(self.clock)(), gps_owned, captured_owned, look_owned).map_err(err)?;
         write_atomic(&path, data.as_bytes()).map_err(err)?;
         self.note_sidecar_write(&path, data.as_bytes());
         Ok(SidecarSaved { path, merged, backup })
+    }
+
+    /// Whether a sidecar save of settings `d` knows what to say of the profile reference (`crs:Look`) beside them: their
+    /// profile is ours, a camera profile or a profile imported in this library. An imported profile's id this library
+    /// doesn't have (a sidecar read before its profile was imported, or after it was deleted) is the one case where the
+    /// existing reference is all that names the profile: it is kept, and replaced once the profile resolves or the
+    /// photo is given another profile.
+    pub fn profile_reference_known(&self, d: &lightcraft_develop::DevelopSettings) -> bool {
+        let id = d.profile.id.as_str();
+        !id.starts_with("lut:") || self.lut_profiles.iter().any(|p| p.id == id)
     }
 
     /// The sidecar packet of photo `p`, with its profile's reference ([`with_look`]) when it uses a profile read
@@ -2036,7 +2056,7 @@ mod tests {
         let path = dir.join("a.xmp");
         std::fs::write(&path, &old).unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
-        assert!(super::sidecar_contents(&path, fresh, "t", false, false).is_err());
+        assert!(super::sidecar_contents(&path, fresh, "t", false, false, true).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no backup was made");
         std::fs::remove_dir_all(dir).unwrap();
@@ -2051,7 +2071,7 @@ mod tests {
         let path = dir.join("a.xmp");
         std::fs::write(&path, "not xml at all").unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
-        let (data, merged, backup) = super::sidecar_contents(&path, fresh.clone(), "t", false, false).unwrap();
+        let (data, merged, backup) = super::sidecar_contents(&path, fresh.clone(), "t", false, false, true).unwrap();
         assert!(!merged && data == fresh);
         assert!(backup.is_some_and(|b| std::fs::read_to_string(b).unwrap() == "not xml at all"));
         std::fs::remove_dir_all(dir).unwrap();
@@ -2071,7 +2091,7 @@ mod tests {
         let path = dir.join("a.xmp");
         std::fs::write(&path, &old).unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
-        assert!(super::sidecar_contents(&path, fresh, "t", false, false).is_err());
+        assert!(super::sidecar_contents(&path, fresh, "t", false, false, true).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no backup was made");
         std::fs::remove_dir_all(dir).unwrap();

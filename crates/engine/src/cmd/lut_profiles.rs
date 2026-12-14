@@ -116,7 +116,9 @@ impl LutProfile {
         } else {
             lightcraft_develop::DevelopSettings::default()
         };
-        Some(lightcraft_pipeline::profiles::Look::new(&d, look.supports_amount))
+        // (a style the file states is the look's even when it is the default one)
+        let style_stated = look.settings.pointer("/vignette/style").is_some();
+        Some(lightcraft_pipeline::profiles::Look::with_style_stated(&d, look.supports_amount, style_stated))
     }
 
     /// Make everything it renders with its entry in `catalogue` (a session's imported profiles),
@@ -136,6 +138,31 @@ impl LutProfile {
     pub fn usable(&self, catalogue: &lightcraft_pipeline::imported::ImportedProfiles) -> bool {
         self.look.is_some() || catalogue.lut(&self.id).is_some()
     }
+}
+
+/// The file name stem an imported profile's copy in `Profiles/` takes from its id `lut:<stem>`: `None` when the id
+/// can't name one file there (empty, a path, `.` or `..`, characters a file system refuses). Ids made on import are
+/// slugs ([`crate::presets::slug`]) and always can; an id read from a library's prefs is checked with this when the
+/// library opens ([`trusted`]) and again wherever a copy is written, so a copy is never written outside the
+/// folder through an id.
+pub(crate) fn copy_stem(id: &str) -> Option<&str> {
+    let stem = id.strip_prefix("lut:")?;
+    let bad = |c: char| c.is_control() || matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*');
+    (!stem.is_empty() && stem.len() <= 200 && stem != "." && stem != ".." && !stem.chars().any(bad) && stem.trim() == stem).then_some(stem)
+}
+
+/// The imported profiles of a library's prefs (`list`) a session can use, and a note for each it can't: one whose id
+/// can't name its copy in `Profiles/` ([`copy_stem`]). The prefs file is anyone's to edit, so this is where its ids
+/// become the session's.
+pub fn trusted(list: Vec<LutProfile>) -> (Vec<LutProfile>, Vec<String>) {
+    let (out, refused): (Vec<_>, Vec<_>) = list.into_iter().partition(|p| copy_stem(&p.id).is_some());
+    let notes = refused
+        .iter()
+        .map(|p| {
+            format!("imported profile “{}” was left out: its id `{}` can't name a file in the library's Profiles folder", p.name, p.id.escape_debug())
+        })
+        .collect();
+    (out, notes)
 }
 
 pub(crate) fn profiles_dir(s: &Session) -> Option<PathBuf> {
@@ -216,7 +243,15 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
                     continue;
                 }
             };
-            for (inner, data) in crate::preset_import::read_zip(&b).unwrap_or_default() {
+            // an entry that can't be unpacked fails the zip: reported, never passed over as empty
+            let entries = match crate::preset_import::read_zip(&b) {
+                Ok(e) => e,
+                Err(e) => {
+                    failed.push(json!([stem(path), e]));
+                    continue;
+                }
+            };
+            for (inner, data) in entries {
                 if inner.to_ascii_lowercase().ends_with(".cube") {
                     let ip = Path::new(&inner);
                     if data.len() as u64 > MAX_CUBE_BYTES {
@@ -327,7 +362,12 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // profiles written as XMP (`crs:PresetType="Look"`) among them
     let (looks, look_failed) = crate::look_profiles::files(&paths);
-    failed.extend(look_failed);
+    // (a zip both halves read fails the same way in each: reported once)
+    for f in look_failed {
+        if !failed.contains(&f) {
+            failed.push(f);
+        }
+    }
     let looks = crate::look_profiles::add(s, looks, false)?;
     imported.extend(looks.rows);
     // camera profiles (.dcp) among them
