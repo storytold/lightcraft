@@ -28,10 +28,10 @@ fn panel(app: &mut LightcraftApp, ctx: &egui::Context, p: RightPanel, name: &str
 /// What a command that needs a file (or folder) dialog says on a host that has none, such as the
 /// browser build (#3655), instead of doing nothing; a dialog that was cancelled stays quiet.
 const NO_FILE_DIALOG: &str = "no file dialog on this platform; supply path";
-const NO_FOLDER_DIALOG: &str = "no folder dialog on this platform; supply the folder";
 
 /// Ask for a folder for command `id` (its answer arrives as `key`): the folder chosen now, `None`
-/// when the dialog answers later or was cancelled, and an error on a host with no folder dialog.
+/// when the dialog answers later or was cancelled, and an error naming `key` on a host with no
+/// folder dialog.
 fn ask_folder(app: &mut LightcraftApp, id: &str, p: &Value, key: &'static str, title: &str) -> Result<Option<String>, String> {
     // a folder dialog that opened and was cancelled answers an empty list: quiet, even after the background one failed
     match crate::pick::ask(app, id, p, key, PickRequest::folder(crate::i18n::tr(title)), |s| {
@@ -39,7 +39,7 @@ fn ask_folder(app: &mut LightcraftApp, id: &str, p: &Value, key: &'static str, t
     }) {
         Picked::Now(v) => Ok(v.into_iter().next()),
         Picked::Failed(e) => Err(format!("the folder dialog couldn't open: {e}")),
-        Picked::Unavailable => Err(NO_FOLDER_DIALOG.into()),
+        Picked::Unavailable => Err(format!("no folder dialog on this platform; supply {key}")),
         Picked::Later => Ok(None),
     }
 }
