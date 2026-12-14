@@ -189,6 +189,11 @@
   the photos' exposure times and a bracket with a range of tones; when the curve can't be worked out, the bracket
   merges as before and the dialog says why. An HDR panorama's brackets share one curve (#4853).
 
+### Clear the copied edit settings
+- Once you copied edit settings, the bottom bar's button stayed on Paste Edit Settings until you pasted. A × beside
+  it, and Edit ▸ Clear Copied Settings (`develop.clearCopied`), now forget the copy, so the button copies again and
+  picks up adjustments made since (issue #4511).
+
 ### Brush Feather works on strokes (process 16)
 - A brush stroke's edge now fades over the Feather you set. Overlapping dabs used to pile their soft edges up into an
   almost hard one: at Feather 100 and Flow 100, halfway out from a stroke's centre line was 90 % covered, and is
