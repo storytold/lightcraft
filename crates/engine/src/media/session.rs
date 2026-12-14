@@ -802,31 +802,35 @@ impl crate::Session {
         level: SourceLevel,
     ) -> Vec<(PhotoId, Result<(Arc<Rgb32f>, SourceInfo), String>)> {
         use rayon::prelude::*;
-        let photos: Vec<(PhotoId, Option<Arc<Photo>>)> = asked
+        // (`learns`: whether the decode is of the photo as it is, so what it reads of the file is the file's: a camera
+        // profile the photo doesn't have yet changes the as-shot white a decode reads)
+        let photos: Vec<(PhotoId, Option<Arc<Photo>>, bool)> = asked
             .iter()
             .map(|(id, develop)| {
+                let mut learns = true;
                 let photo = self.catalog.photo(*id).map(|p| match develop {
                     Some(d) if !Arc::ptr_eq(&p.develop, d) => {
                         let mut q = (**p).clone();
                         q.develop = d.clone();
+                        learns = self.media.camera_profile_of(p).map(|c| c.0) == self.media.camera_profile_of(&q).map(|c| c.0);
                         Arc::new(q)
                     }
                     _ => p.clone(),
                 });
-                (*id, photo)
+                (*id, photo, learns)
             })
             .collect();
         let refs: Vec<(PhotoId, Option<SourceRef>)> =
-            photos.iter().map(|(id, photo)| (*id, photo.as_ref().map(|p| self.media.source_ref(p, level)))).collect();
+            photos.iter().map(|(id, photo, _)| (*id, photo.as_ref().map(|p| self.media.source_ref(p, level)))).collect();
         let loaded: Vec<(PhotoId, Result<super::source::DecodedSource, String>)> =
             refs.into_par_iter().map(|(id, r)| (id, r.ok_or_else(|| "no such photo".to_string()).and_then(|r| r.load_source()))).collect();
         loaded
             .into_iter()
             .zip(photos)
-            .map(|((id, r), (_, photo))| {
+            .map(|((id, r), (_, photo, learns))| {
                 let r = r.map(|r| {
                     let image = r.image.clone();
-                    if let Some(info) = &r.info {
+                    if learns && let Some(info) = &r.info {
                         self.learn_as_shot_wb(id, info);
                     }
                     // read before the insert: the cache's budget may evict this very entry, and

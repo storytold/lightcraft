@@ -614,3 +614,27 @@ fn a_command_names_the_photos_whose_auto_white_balance_was_kept() {
     assert!(r.get("autoWbKept").is_none(), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A read of the photo as an edit would leave it (a hover preview, a refresh of Auto white balance) with a camera
+/// profile the photo doesn't have records no as-shot white balance: that is outside Undo, and it is the profile's
+/// reading, not the file's.
+#[test]
+fn a_read_with_another_camera_profile_does_not_record_the_as_shot_white() {
+    use crate::media::SourceLevel;
+    let dir = temp_dir("as-shot-substitute");
+    let (mut s, id, dcp_id) = library_with_profile(&dir);
+    s.execute("develop.profile", &json!({"id": "lc.color"})).unwrap();
+    let sentinel = Some((4000.0, 3.0));
+    s.apply_system(lightcraft_catalog::Op::SetAsShotWb { id, wb: sentinel }).unwrap();
+    let mut with = (*s.develop_of(id).unwrap()).clone();
+    with.profile.id = dcp_id;
+    s.media.forget(id);
+    let read = s.sources_with(&[(id, Some(std::sync::Arc::new(with)))], SourceLevel::Thumb);
+    assert!(read[0].1.is_ok());
+    assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, sentinel, "the substituted read teaches the catalog nothing");
+    // the photo as it is does
+    s.media.forget(id);
+    s.sources_with(&[(id, None)], SourceLevel::Thumb);
+    assert_ne!(s.catalog.photo(id).unwrap().as_shot_wb, sentinel);
+    let _ = std::fs::remove_dir_all(&dir);
+}
