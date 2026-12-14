@@ -192,3 +192,19 @@ fn the_group_menu_opens_from_the_keyboard_on_an_imported_group_only() {
     h.run_steps(3);
     assert!(h.query_by_label("Rename Group…").is_none(), "a built-in group offers none");
 }
+
+#[test]
+fn a_move_the_group_refuses_is_shown_to_the_user() {
+    let (mut h, id) = harness();
+    let name = h.state().session.profile_info(&id).map(|(n, _)| n.to_string()).unwrap();
+    let twin = lightcraft_engine::cmd::lut_profiles::LutProfile { id: "lut:twin".into(), name, group: "Other".into(), file: String::new() };
+    h.state_mut().session.lut_profiles.push(twin);
+    h.run_steps(3);
+    right_click(&mut h, &format!("profileCell:{id}"));
+    h.get_by_label("Move to Group").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(egui::accesskit::Role::MenuItem, "Other").click();
+    h.run_steps(3);
+    assert!(h.state().ui.toast.is_some(), "the refusal is told");
+    assert_ne!(h.state().session.profile_info(&id).map(|(_, g)| g.to_string()).as_deref(), Some("Other"));
+}

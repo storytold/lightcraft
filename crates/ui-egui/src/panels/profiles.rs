@@ -376,8 +376,10 @@ pub(crate) fn profile_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, t
         // (worked out only while the menu is open: the browser draws one of these per tile, every frame)
         let imported = lightcraft_engine::presets::profile(p_id).is_none();
         let fav = app.session.profile_favorites.iter().any(|f| f == p_id);
-        if MenuItem::new(crate::i18n::tr(if fav { "Remove from Favorites" } else { "Add to Favorites" })).show(ui).ran {
-            let _ = app.run("profile.favorite", json!({"id": p_id}));
+        if MenuItem::new(crate::i18n::tr(if fav { "Remove from Favorites" } else { "Add to Favorites" })).show(ui).ran
+            && let Err(e) = app.run("profile.favorite", json!({"id": p_id}))
+        {
+            app.toast_error(ui.ctx(), e);
         }
         if !imported {
             return;
@@ -399,7 +401,10 @@ pub(crate) fn profile_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, t
             Menu::submenu_row(ui, crate::i18n::tr("Move to Group"), |ui, _| {
                 for g in &other_groups {
                     if MenuItem::new(g.clone()).show(ui).ran {
-                        let _ = app.run("profile.moveImported", json!({"id": p_id, "group": g}));
+                        // (refused when the group already has a profile of that name)
+                        if let Err(e) = app.run("profile.moveImported", json!({"id": p_id, "group": g})) {
+                            app.toast_error(ui.ctx(), e);
+                        }
                     }
                 }
                 if MenuItem::new(crate::i18n::tr("New Group…")).show(ui).ran {
@@ -417,7 +422,9 @@ pub(crate) fn profile_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, t
         }
         craft::ui::display::Divider::horizontal().show(ui);
         if MenuItem::new(crate::i18n::tr("Delete Profile")).show(ui).ran {
-            let _ = app.run("profile.deleteImported", json!({"id": p_id}));
+            if let Err(e) = app.run("profile.deleteImported", json!({"id": p_id})) {
+                app.toast_error(ui.ctx(), e);
+            }
         }
     });
 }

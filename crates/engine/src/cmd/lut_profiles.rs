@@ -245,12 +245,14 @@ fn destination_group(s: &Session, p: &Value, key: &str, c: &str, ignore: impl Fn
 /// presets name profiles by name, so they could not tell the two apart.
 fn name_clash(s: &Session, moving: &[(String, String)], target: &str) -> Option<String> {
     use crate::profile_refs::norm;
-    moving.iter().find_map(|(_, name)| {
-        s.lut_profiles
-            .iter()
-            .find(|y| y.group == target && !moving.iter().any(|(id, _)| *id == y.id) && norm(&y.name) == norm(name))
-            .map(|y| y.name.clone())
-    })
+    let moving_ids: std::collections::HashSet<&str> = moving.iter().map(|(id, _)| id.as_str()).collect();
+    let there: std::collections::HashMap<String, &str> = s
+        .lut_profiles
+        .iter()
+        .filter(|y| y.group == target && !moving_ids.contains(y.id.as_str()))
+        .map(|y| (norm(&y.name), y.name.as_str()))
+        .collect();
+    moving.iter().find_map(|(_, name)| there.get(&norm(name)).map(|n| (*n).to_string()))
 }
 
 /// Profile id prefix of imported LUT profiles.
