@@ -193,13 +193,9 @@ pub struct SidecarData {
     /// Actionable diagnostics for foreign develop settings that were not fully carried over.
     /// These are surfaced in the photo import report and never persisted in the catalog.
     pub warnings: Vec<crate::import::ImportWarning>,
-    /// The profile the packet names (`crs:Look`, as [`crate::profile_refs::look_ref`] reads it), for
-    /// [`SidecarData::resolve_look`].
+    /// The profile the packet names (`crs:Look`, as [`crate::profile_refs::look_ref`] reads it), which [`merge_into`]
+    /// resolves in the library ([`resolved_develop`]).
     pub look: Option<Value>,
-    /// The profile the develop settings name is made for another camera than the photo's
-    /// ([`SidecarData::resolve_look`]): [`merge_into`] keeps the photo's own profile and Amount, and the read counts it
-    /// (`keptOwnProfile`).
-    pub keep_own_profile: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -343,9 +339,22 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
     Ok(out)
 }
 
+/// What [`merge_into`] did to a photo's develop settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Merged {
+    /// The develop settings changed.
+    pub develop: bool,
+    /// The settings named a profile made for another camera than the photo's, and the photo kept its own profile and
+    /// Amount ([`crate::presets::kept_own_profile`]): the read counts it (`keptOwnProfile`).
+    pub kept_own_profile: bool,
+}
+
 /// Apply sidecar data to a photo record (the sidecar wins, except that a capture time embedded in
-/// the file is kept). Returns true if develop changed.
-pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
+/// the file is kept). The develop settings are read in the library's imported profiles `luts`
+/// ([`resolved_develop`]) and keep the camera rule ([`crate::presets::fit_profile`]): every read of a
+/// sidecar (Read Metadata from File, an import, Synchronize Folder's look for news, a catalogue
+/// import) comes here, so all of them agree on what the photo ends with.
+pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profiles::LutProfile], now: &str) -> Merged {
     if p.captured.is_none() {
         p.captured = sc.captured.clone();
     }
@@ -392,7 +401,7 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
             lightcraft_meta::upright_regions(&mut m.regions, frame, sc.regions_drawn_on, o, Some(stored));
         }
     }
-    let develop = match &sc.develop {
+    let mut develop = match resolved_develop(sc, luts).as_ref() {
         Some(DevelopPatch::Full(s)) => (**s).clone(),
         Some(DevelopPatch::Partial(v)) => {
             let mut v = v.clone();
@@ -401,54 +410,43 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
             }
             lightcraft_develop::apply_partial(&p.develop, &v, 1.0)
         }
-        None => return false,
+        None => return Merged::default(),
     };
-    // a profile made for another camera than the photo's stays off it ([`SidecarData::resolve_look`])
-    let mut develop = develop;
-    if sc.keep_own_profile {
-        develop.profile = p.develop.profile.clone();
-    }
+    // a profile made for another camera than the photo's stays off it
+    let kept_own_profile = crate::presets::fit_profile(luts, &p.meta.camera, &p.develop.profile, &mut develop);
     if develop == *p.develop {
-        return false;
+        return Merged { develop: false, kept_own_profile };
     }
     p.develop = Arc::new(develop);
     p.edited = Some(now.to_string());
-    true
+    Merged { develop: true, kept_own_profile }
+}
+
+/// The develop settings of `sc` as this library reads them: our own settings (`lc:settings`) name a profile by the id
+/// it had in the library that wrote the sidecar, which in this one may be another profile's or no profile's. The
+/// packet's `crs:Look` (written beside them, [`with_look`]) names the profile by UUID, name and group, and is resolved
+/// like a preset's reference ([`crate::profile_refs::resolve`]); the profile it finds among `luts` replaces the id when
+/// it is another. A reference that finds no imported profile here, or settings that name one of our built-in
+/// profiles, leave the settings as they are.
+fn resolved_develop<'a>(sc: &'a SidecarData, luts: &[crate::cmd::lut_profiles::LutProfile]) -> std::borrow::Cow<'a, Option<DevelopPatch>> {
+    if let (Some(look), Some(DevelopPatch::Full(s))) = (&sc.look, &sc.develop)
+        && s.profile.id.starts_with("lut:")
+        && let crate::profile_refs::Resolved::Imported(id) = crate::profile_refs::resolve(look, luts)
+        && id != s.profile.id
+    {
+        // (a profile without an Amount applies fully, as a preset naming it does)
+        let fixed = luts.iter().find(|p| p.id == id).and_then(|p| p.look.as_ref()).is_some_and(|l| !l.supports_amount);
+        let mut s = s.clone();
+        s.profile.id = id;
+        if fixed {
+            s.profile.amount = 100.0;
+        }
+        return std::borrow::Cow::Owned(Some(DevelopPatch::Full(s)));
+    }
+    std::borrow::Cow::Borrowed(&sc.develop)
 }
 
 impl SidecarData {
-    /// Find the imported profile our develop settings (`lc:settings`) name in this library (`luts`): their profile id
-    /// is the id the profile had in the library that wrote the sidecar, which in this one may be another profile's or
-    /// no profile's. The packet's `crs:Look` (written beside them, [`with_look`]) names the profile by UUID, name and
-    /// group, and is resolved like a preset's reference ([`crate::profile_refs::resolve`]); the profile it finds here
-    /// replaces the id when it is another. A reference that finds no imported profile here, or settings that name one
-    /// of our built-in profiles, leave the settings as they are.
-    ///
-    /// A profile (found so, or named) that is made for another camera than the photo's (`camera`,
-    /// [`crate::presets::profile_fits`]) would render as no profile there: [`Self::keep_own_profile`] is set, and the
-    /// photo keeps its own profile, as when another photo's settings are carried onto it.
-    pub fn resolve_look(mut self, luts: &[crate::cmd::lut_profiles::LutProfile], camera: &str) -> Self {
-        if let (Some(look), Some(DevelopPatch::Full(s))) = (&self.look, &mut self.develop)
-            && s.profile.id.starts_with("lut:")
-            && let crate::profile_refs::Resolved::Imported(id) = crate::profile_refs::resolve(look, luts)
-            && id != s.profile.id
-        {
-            // (a profile without an Amount applies fully, as a preset naming it does)
-            let fixed = luts.iter().find(|p| p.id == id).and_then(|p| p.look.as_ref()).is_some_and(|l| !l.supports_amount);
-            s.profile.id = id;
-            if fixed {
-                s.profile.amount = 100.0;
-            }
-        }
-        let named = match &self.develop {
-            Some(DevelopPatch::Full(s)) => Some(s.profile.id.as_str()),
-            Some(DevelopPatch::Partial(v)) => v.get("profile").and_then(|g| g.get("id")).and_then(Value::as_str),
-            None => None,
-        };
-        self.keep_own_profile = named.is_some_and(|id| !crate::presets::profile_fits(luts, id, camera));
-        self
-    }
-
     /// Read the label through the catalog's label names: other editors write the label's name
     /// (a custom set's "To Do" as well as "Red"); unknown names clear the label.
     pub fn resolve_label(mut self, cat: &lightcraft_catalog::Catalog) -> Self {
@@ -963,7 +961,7 @@ pub const OWNED_IF_STATED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateC
 /// packet written carries those settings (`lc:settings`, itself owned and replaced on every save): the profile
 /// reference (`crs:Look`, [`with_look`]) is then LightCraft's, written when the photo's profile has one and removed
 /// when it hasn't, so a reference to a profile the photo no longer uses never stays behind (the other app would keep
-/// showing it, and LightCraft's own read would take it back, [`SidecarData::resolve_look`]). A packet without
+/// showing it, and LightCraft's own read would take it back, [`merge_into`]). A packet without
 /// develop settings of ours leaves another app's reference as it is.
 pub const DEVELOP_OWNED: &[&str] = &["crs:Look"];
 
@@ -1620,12 +1618,12 @@ impl Session {
     /// thread) to photo `id`: the sidecar wins. No file is read.
     pub fn sidecar_op(&self, id: PhotoId, sc: SidecarData) -> Result<Op> {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
-        let sc = sc.resolve_label(&self.catalog).resolve_look(&self.lut_profiles, &p.meta.camera);
-        if sc.keep_own_profile {
+        let sc = sc.resolve_label(&self.catalog);
+        let mut q = (**p).clone();
+        let merged = merge_into(&mut q, &sc, &self.lut_profiles, &(self.clock)());
+        if merged.kept_own_profile {
             self.kept_own_profile.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let mut q = (**p).clone();
-        let develop_changed = merge_into(&mut q, &sc, &(self.clock)());
         let mut ops = vec![
             Op::SetRating { id, rating: q.rating },
             Op::SetFlag { id, flag: q.flag },
@@ -1635,7 +1633,7 @@ impl Session {
         if q.captured != p.captured {
             ops.push(Op::SetCaptured { id, captured: q.captured.clone() });
         }
-        if develop_changed {
+        if merged.develop {
             ops.extend(self.develop_op(id, (*q.develop).clone(), "Read Metadata from File"));
         }
         Ok(Op::Batch { ops })
@@ -2192,7 +2190,7 @@ mod tests {
         let mut q = Photo::new(PhotoId(7), p.source.clone(), "IMG_1.jpg", "JPEG", 40, 30, "2026-01-01T00:00:00");
         q.captured = p.captured.clone();
         q.meta.gps = p.meta.gps;
-        assert!(merge_into(&mut q, &sc, "now"));
+        assert!(merge_into(&mut q, &sc, &[], "now").develop);
         assert_eq!(q.develop, p.develop);
         assert_eq!(q.meta, p.meta);
         assert_eq!((q.rating, q.flag, q.label), (p.rating, p.flag, p.label));
@@ -2239,7 +2237,7 @@ mod tests {
         develop.light.exposure = 1.25;
         develop.wb.temp = 7000.0;
         develop.geometry.upright = lightcraft_develop::Upright::Level;
-        assert!(merge_into(&mut p, &sc, "t"));
+        assert!(merge_into(&mut p, &sc, &[], "t").develop);
         assert_eq!(p.develop.light.exposure, 1.25);
         assert_eq!(p.develop.wb.temp, 7000.0);
         assert_eq!(p.develop.geometry.upright, lightcraft_develop::Upright::Level);
@@ -2256,7 +2254,7 @@ mod tests {
         assert_eq!((sc.rating, sc.flag, sc.label), (Some(0), Some(Flag::Reject), Some(Some(ColorLabel::Green))));
         let mut p = photo();
         let before = p.develop.clone();
-        assert!(merge_into(&mut p, &sc, "t"));
+        assert!(merge_into(&mut p, &sc, &[], "t").develop);
         assert_eq!(p.develop.light.exposure, -0.4);
         assert_eq!(p.develop.color.vibrance, 12.0);
         assert_eq!(p.develop.effects.clarity, before.effects.clarity, "crs partial keeps unrelated settings");

@@ -1324,7 +1324,14 @@ struct XmpShape {
     offline: bool,
 }
 
-fn merge_catalog_xmp(p: &mut Photo, xmp: &str, frame: lightcraft_meta::RegionFrame, shape: XmpShape, now: &str) -> Result<(), String> {
+fn merge_catalog_xmp(
+    p: &mut Photo,
+    xmp: &str,
+    frame: lightcraft_meta::RegionFrame,
+    shape: XmpShape,
+    luts: &[crate::cmd::lut_profiles::LutProfile],
+    now: &str,
+) -> Result<crate::sidecar::Merged, String> {
     let XmpShape { orientation, stored_aspect, offline } = shape;
     let mut sc = crate::sidecar::parse_sidecar_with(xmp, crate::crs::Target::for_photo(p), frame)?;
     // regions read as drawn on the stored photo turn by the orientation the catalog gives it, whatever the packet's
@@ -1344,11 +1351,11 @@ fn merge_catalog_xmp(p: &mut Photo, xmp: &str, frame: lightcraft_meta::RegionFra
         strip_xmp_sentinels(partial);
         catalog_xmp_masks(partial, in_photo_frame(orientation, p.develop.orientation), stored_aspect, p);
     }
-    crate::sidecar::merge_into(p, &sc, now);
+    let merged = crate::sidecar::merge_into(p, &sc, luts, now);
     if upright {
         std::mem::swap(&mut p.width, &mut p.height);
     }
-    Ok(())
+    Ok(merged)
 }
 
 /// Turn the read catalog into library records in one undo step and return the import report
@@ -1373,6 +1380,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let mut promoted = HashSet::new();
     let mut unmapped = BTreeMap::new();
     let mut preserved = 0;
+    let mut kept_own_profile = 0usize;
     // Library photos in Recently Deleted that a catalog photo matched: they stay there (only an
     // import of the files themselves brings a photo back, see `OnDeleted`), and the report says so.
     let mut in_trash = HashSet::new();
@@ -1403,6 +1411,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         let existing_id = indexed.or_else(|| if master == 0 { by_path.get(&key(&src.path)).copied() } else { None });
         // (set when the record is made from the catalog's own row alone: its size is the file's, as stored)
         let mut offline = false;
+        // (the photo kept its own profile over one made for another camera: the import's `keptOwnProfile`)
+        let mut kept = false;
         let mut p = if let Some(id) = existing_id.and_then(|id| s.catalog.photo(id)) {
             if id.deleted {
                 in_trash.insert(id.id);
@@ -1470,8 +1480,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             // as a file import of it: its file's metadata and capture time, the import defaults
             // (as-shot white balance, embedded lens corrections, the default preset), its XMP
             // sidecar; the catalog's settings and metadata apply on top
-            // (a profile the photo keeps over one made for another camera: the catalog's own settings apply on top)
-            crate::import::start_from_file(s, &mut p, file, &now, &mut false);
+            crate::import::start_from_file(s, &mut p, file, &now, &mut kept);
             p
         } else {
             let id = s.catalog.alloc_photo_id();
@@ -1513,8 +1522,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                     && p.width != p.height
                     && (i64::from(p.width), i64::from(p.height)) == (number(&src.image, "fileWidth"), number(&src.image, "fileHeight")));
             let shape = XmpShape { orientation, stored_aspect, offline: stored_sized };
-            if let Err(e) = merge_catalog_xmp(&mut p, &src.xmp, stored_frame, shape, &now) {
-                warnings.push(format!("image {} XMP: {e}", src.source_id));
+            let before = p.develop.profile.clone();
+            match merge_catalog_xmp(&mut p, &src.xmp, stored_frame, shape, &s.lut_profiles, &now) {
+                Ok(merged) => kept = crate::presets::still_kept(kept, &before, &p.develop.profile, merged.kept_own_profile),
+                Err(e) => warnings.push(format!("image {} XMP: {e}", src.source_id)),
             }
         }
         p.rating = number(&src.image, "rating").clamp(0, 5) as u8;
@@ -1543,7 +1554,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 p.develop.orientation,
             ) {
                 Ok((partial, unknown)) => {
-                    p.develop = Arc::new(lightcraft_develop::apply_partial(&p.develop, &partial, 1.0));
+                    let mut next = lightcraft_develop::apply_partial(&p.develop, &partial, 1.0);
+                    let fitted = crate::presets::fit_profile(&s.lut_profiles, &p.meta.camera, &p.develop.profile, &mut next);
+                    kept = crate::presets::still_kept(kept, &p.develop.profile, &next.profile, fitted);
+                    p.develop = Arc::new(next);
                     p.edited = Some(now.clone());
                     if !unknown.is_empty() {
                         unmapped.insert(src.source_id, unknown);
@@ -1554,7 +1568,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         }
         if keep_develop {
             (p.develop, p.edited) = previous_develop;
+            // (nothing was carried onto the record's own settings)
+            kept = false;
         }
+        kept_own_profile += usize::from(kept);
         s.pin_import_denoisers(&mut p, &mut default_denoiser);
         // Missing files bypass normal-file preparation, including its Local promotion.
         // Import still joins the library, and a virtual copy must inherit that membership.
@@ -1606,10 +1623,13 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         s.commit("Import Lightroom Catalog", Op::Batch { ops })?;
     }
     s.merge_undo(s.undo.len().saturating_sub(undo0), "Import Lightroom Catalog");
-    Ok(AppliedImport {
-        report: json!({"source":data.source,"photos":ids.len(),"imported":imported,"library":s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy()),"collections":album_count,"preservedExistingEdits":preserved,"inRecentlyDeleted":in_trash.len(),"missing":missing,"failed":files.failed,"warnings":warnings,"skipped":data.skipped,"unmapped":unmapped,"archive":archive_path,"mapping":ids}),
-        index: index.clone(),
-    })
+    let mut report = json!({"source":data.source,"photos":ids.len(),"imported":imported,"library":s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy()),"collections":album_count,"preservedExistingEdits":preserved,"inRecentlyDeleted":in_trash.len(),"missing":missing,"failed":files.failed,"warnings":warnings,"skipped":data.skipped,"unmapped":unmapped,"archive":archive_path,"mapping":ids});
+    // (photos that kept their own profile, the one the default preset, the sidecar or the catalogue carried being made
+    // for another camera, as a file import says)
+    if kept_own_profile > 0 {
+        report["keptOwnProfile"] = Value::from(kept_own_profile);
+    }
+    Ok(AppliedImport { report, index: index.clone() })
 }
 
 /// The collection set a Lightroom collection's album goes into (`None`: the top level), and whether that isn't its

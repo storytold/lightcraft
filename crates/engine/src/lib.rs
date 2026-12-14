@@ -302,7 +302,7 @@ pub struct Session {
     /// that changed, nothing else).
     pub auto_sync: bool,
     /// How many photos the running command left on their own profile because the profile it carried to them is made
-    /// for another camera ([`Session::carried_profile`]): Sync, Paste, Auto Sync and presets on a mixed-camera
+    /// for another camera ([`Session::carried_onto`], [`Session::develop_op`]): Sync, Paste, Auto Sync and presets on a mixed-camera
     /// selection. [`Session::run_command`] reports it as the command's `keptOwnProfile`.
     pub(crate) kept_own_profile: std::sync::atomic::AtomicUsize,
     pub catalog: Catalog,
@@ -1594,7 +1594,7 @@ impl Session {
             .filter_map(|(x, d)| {
                 // a profile made for another camera than this photo's stays off it: it keeps its own profile and
                 // Amount, also when the edit changed only the active photo's Amount
-                let mut synced = lightcraft_develop::apply_partial(&d, &self.carried_profile(x, Some(&new.profile.id), &delta), 1.0);
+                let mut synced = self.carried_onto(x, Some(&new.profile.id), &d, &delta);
                 if wb_changed {
                     sync_same::synced_wb(&ainfo, &old, new, &self.source_info(x), &d, own_auto.get(&x).copied(), &mut synced);
                 }
@@ -1623,9 +1623,17 @@ impl Session {
     }
 
     /// The op that sets a photo's develop settings and appends a History entry (for batches).
+    ///
+    /// Every edit commits through here, so the camera rule holds whatever the edit: a profile made for another camera
+    /// than the photo's doesn't go on it, and it keeps its own ([`presets::fit_profile`], counted for the running
+    /// command's `keptOwnProfile`). A request naming such a profile for one photo is refused before it gets here
+    /// ([`Session::profile_misfit`]); edits that carry settings leave it out first ([`Session::carried_onto`]).
     pub fn develop_op(&self, id: PhotoId, settings: DevelopSettings, label: &str) -> Option<Op> {
-        self.catalog.photo(id)?;
+        let photo = self.catalog.photo(id)?;
         let mut settings = settings;
+        if presets::fit_profile(&self.lut_profiles, &photo.meta.camera, &photo.develop.profile, &mut settings) {
+            self.kept_own_profile.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         self.pin_denoiser(id, &mut settings);
         // old masks (on the corrected frame) go onto the photo, from the frame they were drawn on:
         // masks this edit kept, under the photo's settings before it (a geometry edit then moves
