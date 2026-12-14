@@ -432,7 +432,10 @@ impl Painter {
         }
         state.output = next;
         state.needs_reconfigure = false;
-        if viewport == ViewportId::ROOT {
+        if matches!(result, Err(crate::WgpuError::DeviceLost)) {
+            // All viewports share the device, even when a secondary surface fails first.
+            *render.display_output.write() = Default::default();
+        } else if viewport == ViewportId::ROOT {
             state.publish_output(render);
         }
         state.recreate_after = match &result {
@@ -603,9 +606,7 @@ impl Painter {
         viewport_id: ViewportId,
         size: winit::dpi::PhysicalSize<u32>,
     ) -> Result<(), crate::WgpuError> {
-        if self.config.device_is_lost() {
-            return Err(crate::WgpuError::DeviceLost);
-        }
+        self.check_device()?;
         // The device is kept for `catch_errors` below.
         let render_state = match self.render_state.take() {
             Some(render_state) => render_state,
@@ -742,9 +743,7 @@ impl Painter {
     ) -> Result<(), crate::WgpuError> {
         profiling::function_scope!();
 
-        if self.config.device_is_lost() {
-            return Err(crate::WgpuError::DeviceLost);
-        }
+        self.check_device()?;
         // Configure the surface, and size the depth and MSAA textures,
         // within the device's limit; `surface_fit` keeps a non-zero side non-zero.
         let max_side = self.max_surface_side();
@@ -906,36 +905,38 @@ impl Painter {
         /// This may happen, for example, if no output frame is resolved.
         /// See <https://github.com/emilk/egui/pull/7928> for full context.
         struct RendererQueueGuard<'q> {
-            queue: &'q wgpu::Queue,
+            render: &'q RenderState,
             config: &'q WgpuConfiguration,
             commands_submitted: bool,
         }
 
         impl Drop for RendererQueueGuard<'_> {
             fn drop(&mut self) {
-                // Only submit an empty command buffer array if no commands were
-                // explicitly submitted.
                 if !self.commands_submitted
                     && !self.config.device_is_lost()
                     && !std::thread::panicking()
                 {
-                    self.queue.submit([]);
+                    self.render.queue.submit([]);
+                }
+                // Cover all exits, including loss during acquisition or submission.
+                if self.config.device_is_lost() {
+                    *self.render.display_output.write() = Default::default();
                 }
             }
         }
 
-        if self.config.device_is_lost() {
+        if self.check_device().is_err() {
             textures_delta.clear();
             return 0.0;
         }
         let mut vsync_sec = 0.0;
 
-        let Some(render_state) = self.render_state.as_mut() else {
+        let Some(render_state) = self.render_state.as_ref() else {
             return vsync_sec;
         };
 
         let mut render_queue_guard = RendererQueueGuard {
-            queue: &render_state.queue,
+            render: render_state,
             config: &self.config,
             commands_submitted: false,
         };
@@ -1344,6 +1345,14 @@ impl Painter {
         vsync_sec
     }
 
+    fn check_device(&self) -> Result<(), crate::WgpuError> {
+        if self.config.device_is_lost() {
+            self.clear_root_output();
+            return Err(crate::WgpuError::DeviceLost);
+        }
+        Ok(())
+    }
+
     fn clear_root_output(&self) {
         if let Some(render) = &self.render_state {
             *render.display_output.write() = Default::default();
@@ -1436,6 +1445,47 @@ mod tests {
             Some(&"host callback")
         );
         config.configure_if_live(&gpu.device, || Ok(())).unwrap();
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn loss_on_another_viewport_clears_the_shared_output() {
+        let Some(gpu) = test_gpu() else { return };
+        let loss = std::sync::Arc::new(crate::DeviceLoss::default());
+        let config = super::WgpuConfiguration {
+            wgpu_setup: gpu.into(),
+            device_lost: Some(loss.clone()),
+            ..Default::default()
+        };
+        let mut painter = pollster::block_on(super::Painter::new(
+            Default::default(),
+            config,
+            false,
+            Default::default(),
+        ));
+        let render = pollster::block_on(crate::RenderState::create(
+            &painter.config,
+            &painter.instance,
+            None,
+            painter.options,
+        ))
+        .unwrap();
+        let output = render.display_output.clone();
+        painter.render_state = Some(render);
+        *output.write() = crate::DisplayOutput {
+            format: Some(wgpu::TextureFormat::Rgba16Float),
+            color_space: Some(wgpu::SurfaceColorSpace::ExtendedSrgbLinear),
+            headroom: Some(2.0),
+        };
+        loss.notify();
+        let size = std::num::NonZeroU32::MIN;
+        let result = painter.resize_and_generate_depth_texture_view_and_msaa_view(
+            egui::ViewportId::from_hash_of("second"),
+            size,
+            size,
+        );
+        assert!(matches!(result, Err(crate::WgpuError::DeviceLost)));
+        assert_eq!(*output.read(), crate::DisplayOutput::default());
     }
 
     #[test]
