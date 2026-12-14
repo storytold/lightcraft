@@ -58,9 +58,13 @@ Shippori Mincho, Noto Sans CJK SC, Noto Sans Arabic, Noto Sans Thai, Noto Sans G
 NanumGothic, Noto Sans Symbols, Noto Sans Symbols 2, Noto Sans Hebrew and
 Noto Sans Devanagari), under the SIL Open Font License 1.1. The opt-in LXGW WenKai Lite face
 (fonts/simplified-chinese-manifest.txt in craft-fonts) is not embedded. The web build embeds
-BIZ UDPGothic Regular, Noto Sans Thai Regular, Noto Sans Georgian Regular and Noto Sans Hebrew
-Regular, and loads Noto Sans CJK SC separately. Release packages include each font's licence as
+BIZ UDPGothic Regular, Noto Sans Thai Regular, Noto Sans Georgian Regular, Noto Sans Hebrew
+Regular and NanumGothic Regular, and loads Noto Sans CJK SC separately. Release packages include each font's licence as
 OFL-<family>.txt; Windows installers include their texts in FONT-LICENCES.txt.
+
+The Korean interface catalogs adapt translations by yunbin (@sksdl) in LightCraft PR #1728
+(commit 7f2624dc2fca19e0a4712368bb666c2eff0c36da), with changes by @FriOct. They are
+licensed under MIT OR Apache-2.0. See assets/ATTRIBUTION.md.
 
 Place names for reverse geocoding (Photo > Metadata > Fill Location from GPS) are not part of LightCraft and
 are never distributed with it. On the user's request (Photo > Metadata > Download Place Names) the app

@@ -11387,6 +11387,7 @@ dependencies = [
  "lightcraft-sysmem",
  "serde_json",
  "sha2 0.11.3",
+ "tempfile",
 ]
 
 [[package]]
