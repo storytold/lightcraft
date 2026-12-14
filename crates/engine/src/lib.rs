@@ -379,6 +379,9 @@ pub struct Session {
     /// Auto Sync: edits to the active photo also change the other selected photos (the settings
     /// that changed, nothing else).
     pub auto_sync: bool,
+    /// Set by `cmd::develop::edit_naming_wb` right before `set_develop`: the edit names its white balance, so
+    /// an interaction preview records it as requested even when it equals the one shown.
+    names_wb: bool,
     pub catalog: Catalog,
     pub source: LibrarySource,
     pub filter: Filter,
@@ -679,6 +682,7 @@ impl Session {
         Session {
             library_generation: LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             auto_sync: false,
+            names_wb: false,
             catalog: Catalog::new(),
             source: LibrarySource::All,
             filter: Filter::default(),
@@ -1583,6 +1587,8 @@ impl Session {
     }
 
     fn set_develop_with(&mut self, id: PhotoId, mut settings: DevelopSettings, label: &str, auto_wb: AutoWb) -> Result<()> {
+        // taken first, so no path leaves the marker for a later edit
+        let names_wb = std::mem::take(&mut self.names_wb);
         // settings that bring their own white balance are a step of their own: after the drag's, not a preview in it
         // (the drag's end would work the Auto of its start out again over them)
         if auto_wb == AutoWb::Keep && self.interaction.as_ref().is_some_and(|i| i.photo == id) {
@@ -1598,9 +1604,9 @@ impl Session {
             // a preview shows the Auto white balance of the positive it draws (about 2 ms on a thumbnail, so on every step);
             // it is compared with the preview shown now, whose stored white balance is the one `settings` carries
             let shown_now = self.develop_of(id).unwrap_or_default();
-            // an edit that leaves the white balance shown as it is doesn't ask for another one
+            // an edit that leaves the white balance shown as it is doesn't ask for another one, unless it names it
             if let Some(i) = &mut self.interaction
-                && requested.wb != shown_now.wb
+                && (names_wb || requested.wb != shown_now.wb)
             {
                 i.requested_wb = requested.wb;
             }

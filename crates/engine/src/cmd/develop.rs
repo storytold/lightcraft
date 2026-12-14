@@ -17,9 +17,22 @@ fn active(s: &Session, c: &str) -> Result<PhotoId> {
 
 /// Modify the active photo's settings with `f` and commit (or preview during an interaction).
 pub(super) fn edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut DevelopSettings) -> Result<()>) -> Result<Value> {
+    edit_naming_wb(s, c, label, false, f)
+}
+
+/// [`edit`] for a command that may name a white balance (`names_wb`): during a drag the preview then records it as
+/// the requested one even when it equals the white balance shown, which an edit that doesn't name it carries along.
+pub(super) fn edit_naming_wb(
+    s: &mut Session,
+    c: &str,
+    label: &str,
+    names_wb: bool,
+    f: impl FnOnce(&mut DevelopSettings) -> Result<()>,
+) -> Result<Value> {
     let id = active(s, c)?;
     let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
     f(&mut d)?;
+    s.names_wb = names_wb;
     s.set_develop(id, d, label)?;
     ok()
 }
@@ -379,7 +392,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 let id = active(s, "develop.set")?;
                 let info = s.source_info(id);
                 let dims = crop_dims(s, id);
-                edit(s, "develop.set", &label, |d| {
+                let names_wb = vals.iter().any(|(k, _)| k.starts_with("wb."));
+                edit_naming_wb(s, "develop.set", &label, names_wb, |d| {
                     apply(d, &info, dims);
                     Ok(())
                 })
@@ -391,7 +405,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let delta = f64_req(p, "delta", "develop.adjust")?;
             let id = active(s, "develop.adjust")?;
             let (info, dims) = (s.source_info(id), crop_dims(s, id));
-            edit(s, "develop.adjust", spec.label, |d| {
+            edit_naming_wb(s, "develop.adjust", spec.label, c.starts_with("wb."), |d| {
                 let before = d.crop.geometry;
                 if c == "wb.temp" || c == "wb.tint" {
                     lightcraft_pipeline::local::normalize_wb(d, &info);
@@ -412,7 +426,8 @@ pub fn specs() -> Vec<CommandSpec> {
             let label = str_param(p, "label").unwrap_or("Edit").to_string();
             let id = active(s, "develop.merge")?;
             let info = s.source_info(id);
-            edit(s, "develop.merge", &label, |d| {
+            let names_wb = partial.get("wb").is_some_and(|w| !w.is_null());
+            edit_naming_wb(s, "develop.merge", &label, names_wb, |d| {
                 *d = merge_settings_for_photo(d, &partial, &info).map_err(|e| bad("develop.merge", e.to_string()))?;
                 Ok(())
             })
@@ -493,7 +508,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_active,
             |s, p| {
                 let sec = section_param(p, "develop.resetSection")?;
-                edit(s, "develop.resetSection", &format!("Reset {}", sec.label()), |d| {
+                edit_naming_wb(s, "develop.resetSection", &format!("Reset {}", sec.label()), sec == Section::Color, |d| {
                     d.reset_section(sec);
                     Ok(())
                 })
@@ -503,7 +518,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let c = str_param(p, "control").ok_or_else(|| bad("develop.resetControl", "missing control"))?.to_string();
             let spec = controls::find(&c).ok_or_else(|| bad("develop.resetControl", "unknown control"))?;
             let dims = crop_dims(s, active(s, "develop.resetControl")?);
-            edit(s, "develop.resetControl", spec.label, |d| {
+            edit_naming_wb(s, "develop.resetControl", spec.label, c.starts_with("wb."), |d| {
                 let before = d.crop.geometry;
                 controls::set(d, &c, spec.default);
                 refit_crop_angle(c == CROP_ANGLE, before, d, dims);
@@ -767,7 +782,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 tint = f64_or(p, "tint", tint);
                 // The resolved temperature/tint is stored, so rendering never depends on the mode; the
                 // mode is kept for the UI's WB dropdown.
-                edit(s, "develop.wb", "White Balance", |d| {
+                edit_naming_wb(s, "develop.wb", "White Balance", true, |d| {
                     lightcraft_pipeline::local::normalize_wb(d, &info);
                     d.wb.mode = mode;
                     d.wb.temp = t.clamp(2000.0, 50000.0);
@@ -786,7 +801,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let positive = lightcraft_pipeline::negative::pixel_converter(&d);
             let patch = lightcraft_raster::Rgb32f::filled(4, 4, sample_point_with(&src, &d, x, y, positive));
             let (t, tint) = lightcraft_pipeline::auto::auto_wb(&patch, &info);
-            edit(s, "develop.wbPick", "White Balance", |d| {
+            edit_naming_wb(s, "develop.wbPick", "White Balance", true, |d| {
                 lightcraft_pipeline::local::normalize_wb(d, &info);
                 d.wb.mode = WbMode::Custom;
                 d.wb.temp = t;

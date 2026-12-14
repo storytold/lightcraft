@@ -925,6 +925,27 @@ mod auto_wb_follows {
         assert_ne!((d.wb.temp, d.wb.tint), (7000.0, 20.0), "worked out on the pixels, not taken from the edit");
     }
 
+    /// An edit that names the white balance already shown still asks for it: restoring the drag's start white balance
+    /// in a later step replaces the Auto an earlier step asked for, so the end adds no step.
+    #[test]
+    fn a_drag_keeps_the_white_balance_restored_explicitly_to_the_one_shown() {
+        let (mut s, id) = unreadable_auto();
+        s.execute("develop.wb", &json!({"mode": "custom", "temp": 4300.0, "tint": -7.0})).unwrap();
+        let custom = s.develop_of(id).unwrap().wb;
+        let undo = s.undo.len();
+        s.execute("develop.beginInteraction", &json!({"label": "Convert"})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}, "wb": {"mode": "auto", "temp": 7000.0, "tint": 20.0}}}))
+            .unwrap();
+        assert_eq!(s.develop_of(id).unwrap().wb, custom, "the preview could not work Auto out");
+        let wb = serde_json::to_value(custom).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": false}, "wb": wb}})).unwrap();
+        s.execute("develop.endInteraction", &json!({})).unwrap();
+        let d = s.develop_of(id).unwrap();
+        assert!(!d.negative.enabled);
+        assert_eq!(d.wb, custom);
+        assert_eq!(s.undo.len(), undo, "no step for a drag that came back");
+    }
+
     /// When the pixels still don't load at the end, the commit keeps the start's white balance and says so.
     #[test]
     fn a_drag_that_cannot_read_at_its_end_keeps_the_start_white_balance() {
