@@ -696,12 +696,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
             if opts.is_pano() && !previewed(app, opts) && !last_failed_matches(app, opts) {
                 ui.label(egui::RichText::new(crate::i18n::tr("Merge waits for the preview, which works out the panorama's size")).color(t.text_dim));
             }
-            if let Some(notice) = smaller_notice(forecast(app, opts)) {
-                ui.label(egui::RichText::new(notice).color(t.text));
-                if forecast(app, opts)["refused"].is_null() {
-                    check(ui, "check:merge.fitMemory", "Merge at the smaller size", &mut app.merge.smaller_agreed, true);
-                }
-            }
+            smaller_size(app, ui, opts);
         });
         ui.add_space(12.0);
         // Options edit only the dialog draft. Preview invalidation and final merge remain in poll/start_final.
@@ -710,6 +705,23 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
             options(ui, opts, app.merge.ids.len());
         });
     });
+}
+
+/// What the dialog says under the preview when the panorama won't fit memory at its full size
+/// ([`smaller_notice`]) and, when it can be made smaller, the box that agrees to that
+/// ([`MergeState::smaller_agreed`]). A measuring run edits nothing: only a real one answers for the
+/// user, as [`options`] writes only the draft of a real one.
+fn smaller_size(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &MergeDialog) {
+    let Some(notice) = smaller_notice(forecast(app, opts)) else { return };
+    let t = crate::theme::Tokens::get(ui.ctx());
+    ui.label(egui::RichText::new(notice).color(t.text));
+    if forecast(app, opts)["refused"].is_null() {
+        let mut agreed = app.merge.smaller_agreed;
+        check(ui, "check:merge.fitMemory", "Merge at the smaller size", &mut agreed, true);
+        if !measuring(ui) {
+            app.merge.smaller_agreed = agreed;
+        }
+    }
 }
 
 /// What the dialog says when JPEG (or other display-encoded) brackets are merged without undoing the camera's tone
