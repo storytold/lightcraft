@@ -91,6 +91,8 @@ impl UnixDisplay {
                 | eframe::Error::Wgpu(
                     WgpuError::RequestAdapterError(_)
                         | WgpuError::CustomNativeAdapterSelectionError(_)
+                        | WgpuError::RequestDeviceError(_)
+                        | WgpuError::CreateRenderer(_)
                         | WgpuError::NoSurfaceFormatsAvailable
                         | WgpuError::CreateSurfaceError(_)
                         | WgpuError::ConfigureSurface(_)
@@ -177,14 +179,20 @@ mod tests {
     }
 
     #[test]
-    fn automatic_wayland_retries_surface_failures_on_x11() {
+    fn automatic_wayland_retries_window_initialization_failures_on_x11() {
         use eframe::egui_wgpu::WgpuError;
         let no_surface = eframe::Error::Wgpu(WgpuError::NoSurfaceFormatsAvailable);
         assert!(UnixDisplay::WaylandWithX11Fallback.retry_on_x11(&no_surface));
         let no_adapter = eframe::Error::Wgpu(WgpuError::CustomNativeAdapterSelectionError("no compatible adapter".into()));
         assert!(UnixDisplay::WaylandWithX11Fallback.retry_on_x11(&no_adapter));
+        let no_renderer = eframe::Error::Wgpu(WgpuError::CreateRenderer(eframe::wgpu::Error::Internal {
+            source: "pipeline creation failed".into(),
+            description: "window renderer".into(),
+        }));
+        assert!(UnixDisplay::WaylandWithX11Fallback.retry_on_x11(&no_renderer));
         for display in [UnixDisplay::Wayland, UnixDisplay::X11, UnixDisplay::Default] {
             assert!(!display.retry_on_x11(&no_surface));
+            assert!(!display.retry_on_x11(&no_renderer));
         }
         assert!(!UnixDisplay::WaylandWithX11Fallback.retry_on_x11(&eframe::Error::AppCreation("library failed".into())));
     }

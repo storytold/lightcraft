@@ -910,7 +910,8 @@ fn main() -> eframe::Result {
             let mut retry = std::process::Command::new(exe);
             retry.args(std::env::args_os().skip(1)).env("LIGHTCRAFT_WAYLAND", "0");
             if gpu_off_unsaved {
-                retry.env("LIGHTCRAFT_GPU", "0").env(gpu_crash::X11_RECOVERY, std::process::id().to_string());
+                // The notice turns off compute at startup. Leave the user's runtime toggle usable.
+                retry.env(gpu_crash::X11_RECOVERY, std::process::id().to_string());
             }
             let error = retry.exec();
             log::error!("Could not restart on X11: {error}");
