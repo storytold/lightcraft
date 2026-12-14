@@ -793,12 +793,14 @@ fn main() -> eframe::Result {
         // window's renderer after the graphics driver reset the GPU (issue #1337: egui-wgpu panics
         // on the lost device). Not a failed start: no other renderer is tried, and the message
         // says what happened. The panic names a lost device when the window's own device was
-        // lost, which the compute pipeline may never have seen.
+        // lost, which the compute pipeline may never have seen. When the compute pipeline runs on
+        // the window's device and saw it lost, any panic counts (issue #5566: egui-wgpu's
+        // "Failed to create staging buffer" names no loss).
         let mut window_lost = None;
         let stopped = match started {
             Ok(r) => r,
             Err(payload) => {
-                window_lost = lost_device_panic(payload.as_ref());
+                window_lost = lost_device_panic(payload.as_ref(), lightcraft_engine::gpu::window_device_lost());
                 Err(eframe::Error::AppCreation("its window stopped drawing (the renderer panicked)".into()))
             }
         };
