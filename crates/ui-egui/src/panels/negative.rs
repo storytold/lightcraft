@@ -59,26 +59,25 @@ fn set(app: &mut LightcraftApp, ui: &egui::Ui, p: Value) {
 /// `from_preset` names what the preset uses; picking one sets `key`.
 fn choice(app: &mut LightcraftApp, ui: &mut egui::Ui, key: &str, label: &str, current: &str, options: &[(&str, &str)], from_preset: Option<&str>) {
     let t = Tokens::get(ui.ctx());
-    let shown = match (current, from_preset) {
-        ("", Some(p)) => format!("{} ({})", crate::i18n::tr("From Preset"), crate::i18n::tr(p)),
-        (v, _) => crate::i18n::tr(options.iter().find(|(k, _)| *k == v).map_or("From Preset", |(_, l)| *l)).to_string(),
-    };
+    let from = from_preset.map(|p| format!("{} ({})", crate::i18n::tr("From Preset"), crate::i18n::tr(p)));
+    let mut items: Vec<(&str, &str, &str)> = Vec::with_capacity(options.len() + 1);
+    if let Some(from) = &from {
+        items.push(("", from, "preset"));
+    }
+    items.extend(options.iter().map(|(value, name)| (*value, *name, *value)));
     padded(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(crate::i18n::tr(label)).font(t.font(13.0)).color(t.text_dim));
-            let r = crate::widgets::dropdown(ui, &format!("negative-{key}"), &shown, t.font(14.0), t.text_label);
-            egui::Popup::menu(&r).show(|ui| {
-                if from_preset.is_some() && ui.selectable_label(current.is_empty(), crate::i18n::tr("From Preset")).clicked() {
-                    set(app, ui, json!({ key: "" }));
-                }
-                for (value, name) in options {
-                    if ui.selectable_label(current == *value, crate::i18n::tr(name)).clicked() {
-                        set(app, ui, json!({ key: value }));
-                    }
-                }
-            });
+            if let Some(value) = crate::widgets::menu_dropdown(ui, &format!("negative-{key}"), label, "", &items, current) {
+                set(app, ui, json!({ key: value }));
+            }
         });
     });
+}
+
+/// A linear channel as 0–255 sRGB, as a colour picker reports it.
+fn enc(v: f64) -> u8 {
+    (lightcraft_color::transfer::linear_to_srgb(v.clamp(0.0, 1.0) as f32) * 255.0).round() as u8
 }
 
 /// The film base / gray point row: a swatch of the picked colour (none: what is used instead),
@@ -89,14 +88,24 @@ fn picker_row(app: &mut LightcraftApp, ui: &mut egui::Ui, tool: &str, label: &st
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(crate::i18n::tr(label)).font(t.font(13.0)).color(t.text_dim));
             let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+            // (the swatch is painted: its node carries the name and the colour's numbers)
+            let name = crate::i18n::tr(if tool == "negBase" { "Film Base color" } else { "Gray Point color" });
+            let value = match picked {
+                Some(c) => format!("RGB {} {} {}", enc(c[0]), enc(c[1]), enc(c[2])),
+                None => crate::i18n::tr(fallback).to_string(),
+            };
+            ui.ctx().accesskit_node_builder(resp.id, |node| {
+                node.set_role(egui::accesskit::Role::Image);
+                node.set_label(name);
+                node.set_value(value.clone());
+            });
             match picked {
                 Some(c) => {
-                    let enc = |v: f64| (lightcraft_color::transfer::linear_to_srgb(v.clamp(0.0, 1.0) as f32) * 255.0).round() as u8;
                     let colour = Color32::from_rgb(enc(c[0]), enc(c[1]), enc(c[2]));
                     ui.painter().rect_filled(r, 4.0, colour);
                     ui.painter().rect_stroke(r, 4.0, egui::Stroke::new(1.0, t.text_dim), egui::StrokeKind::Inside);
                     // (the numbers of the colour shown, 0–255 sRGB, as a colour picker reports them)
-                    resp.on_hover_text(format!("RGB {} {} {}", enc(c[0]), enc(c[1]), enc(c[2])));
+                    resp.on_hover_text(value);
                 }
                 None => {
                     ui.painter().rect_stroke(r, 4.0, egui::Stroke::new(1.0, t.text_dim), egui::StrokeKind::Inside);
@@ -105,8 +114,10 @@ fn picker_row(app: &mut LightcraftApp, ui: &mut egui::Ui, tool: &str, label: &st
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let active = app.ui.tool == tool;
-                let tip = if tool == "negBase" { "Pick the film base from the unexposed border" } else { "Pick something that should be gray" };
-                if crate::widgets::icon_button(ui, tool, Icon::Picker, vec2(28.0, 28.0), active, true, tip).clicked() {
+                // (named by the row's label, the instruction as its hint)
+                let how = if tool == "negBase" { "Pick the film base from the unexposed border" } else { "Pick something that should be gray" };
+                let tip = format!("{} ({})", crate::i18n::tr(label), crate::i18n::tr(how));
+                if crate::widgets::icon_button(ui, tool, Icon::Picker, vec2(28.0, 28.0), active, true, &tip).clicked() {
                     if active {
                         app.ui.tool.clear();
                     } else if let Err(e) = app.run(&format!("tool.{tool}"), json!({})) {
@@ -114,8 +125,14 @@ fn picker_row(app: &mut LightcraftApp, ui: &mut egui::Ui, tool: &str, label: &st
                     }
                 }
                 let clear = if tool == "negBase" { "clearBase" } else { "clearGray" };
-                if picked.is_some() && text_button(ui, &format!("negative-{clear}"), "Clear", false).clicked() {
-                    set(app, ui, json!({ clear: true }));
+                if picked.is_some() {
+                    let b = text_button(ui, &format!("negative-{clear}"), "Clear", false);
+                    // (the visible text stays "Clear"; the name says which row it clears)
+                    let name = if tool == "negBase" { "Clear Film Base" } else { "Clear Gray Point" };
+                    crate::widgets::screen_reader_name(ui.ctx(), b.response.id, crate::i18n::tr(name));
+                    if b.clicked() {
+                        set(app, ui, json!({ clear: true }));
+                    }
                 }
             });
         });
@@ -177,14 +194,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     padded(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(crate::i18n::tr("Film")).font(t.font(13.0)).color(t.text_dim));
-            let r = crate::widgets::dropdown(ui, "negative-preset", preset.name, t.font(14.0), t.text_label);
-            egui::Popup::menu(&r).show(|ui| {
-                for p in &PRESETS {
-                    if ui.selectable_label(p.name == preset.name, p.name).clicked() {
-                        set(app, ui, json!({"preset": p.name}));
-                    }
-                }
-            });
+            let items: Vec<(&str, &str, &str)> = PRESETS.iter().map(|p| (p.name, p.name, p.name)).collect();
+            if let Some(name) = crate::widgets::menu_dropdown(ui, "negative-preset", "Film", "", &items, preset.name) {
+                set(app, ui, json!({"preset": name}));
+            }
         });
     });
     if n.advanced {
