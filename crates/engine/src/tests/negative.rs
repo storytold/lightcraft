@@ -1451,6 +1451,31 @@ fn previews_of_presets_that_measure_differently_are_not_mixed_up() {
     }
 }
 
+/// A preview whose measurement failed (the scan did not load) measures again once its entry is old, and shows the
+/// measurement then.
+#[test]
+fn a_preview_whose_measurement_failed_measures_again_when_old() {
+    let (mut s, id) = super::negative::auto_wb_follows::unreadable_auto();
+    let mut measured = cast_scan();
+    measured.execute("develop.negative", &json!({})).unwrap();
+    let mut d = (*s.develop_of(id).unwrap()).clone();
+    d.negative = measured.develop_of(measured.active().unwrap()).unwrap().negative.clone();
+    s.catalog.apply(lightcraft_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(d), label: "x".into(), edited: None }).unwrap();
+    let mut preset = s.presets[0].clone();
+    preset.settings = json!({"negative": {"measure_neutral": false}});
+    let before = s.develop_of(id).unwrap();
+    let shown = s.preset_applied(id, &preset, 1.0).unwrap();
+    assert_eq!(shown.negative.measured, before.negative.measured, "nothing measured, the photo's own settings");
+    assert!(s.auto_wb_memo.iter().all(|m| m.3.is_some()), "the failure is remembered");
+    super::autosync_wb::raw_as_shot(&mut s, id, 5200.0, 0.0, false, 1.3);
+    assert_eq!(s.preset_applied(id, &preset, 1.0).unwrap(), shown, "not again at once");
+    let old = web_time::Instant::now().checked_sub(crate::presets::AUTO_WB_RETRY * 2).expect("an instant in the past");
+    s.auto_wb_memo[0].3 = Some(old);
+    let again = s.preset_applied(id, &preset, 1.0).unwrap();
+    assert_ne!(again.negative.measured, before.negative.measured, "measured when old");
+    assert!(s.auto_wb_memo.iter().all(|m| m.3.is_none()), "the new answer is a success");
+}
+
 /// The picker's first measurement refuses a turned crop clear of the scan too, and stores nothing.
 #[test]
 fn the_picker_does_not_measure_a_turned_crop_clear_of_the_scan() {
