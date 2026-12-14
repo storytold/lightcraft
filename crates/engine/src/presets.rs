@@ -215,7 +215,7 @@ impl Session {
         let asked = d.clone();
         // (a photo whose pixels don't load is remembered too, with the white balance it had: it is tried once
         // for a few seconds, not on every frame the panel draws)
-        let failed = if let Err(e) = crate::cmd::remeasure_for_choice(self, id, &current, &mut d, names, "preset.apply") {
+        let failed = if let Err(e) = crate::cmd::remeasure_for_choice(self, id, &current, &mut d, names, false, "preset.apply") {
             // nothing to show but the photo's own settings
             log::warn!("Measuring photo {} for a preview: {e}", id.0);
             d = (*current).clone();

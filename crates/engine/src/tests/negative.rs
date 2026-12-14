@@ -1271,6 +1271,30 @@ fn a_preset_of_the_balance_choice_alone_measures_again() {
     assert_eq!(n.measured, negative(&t).measured);
 }
 
+/// `preset.apply` stores a constrained crop as composed, so a measurement it makes is of that
+/// crop: Measure Again then reads the same rectangle and gives the same numbers.
+#[test]
+fn a_preset_measures_the_crop_it_stores() {
+    let mut s = cast_scan();
+    let id = s.active().unwrap();
+    s.execute("develop.negative", &json!({})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"crop": {"geometry": {"rect": [0.0, 0.0, 1.0, 1.0]}}}})).unwrap();
+    s.presets.push(lightcraft_develop::Preset {
+        id: "user.shrunk".into(),
+        name: "Shrunk".into(),
+        group: "Test".into(),
+        settings: json!({"geometry": {"constrain_crop": true, "scale": 50.0}, "negative": {"measure_neutral": false}}),
+        favorite: false,
+        builtin: false,
+    });
+    s.execute("preset.apply", &json!({"id": "user.shrunk"})).unwrap();
+    let applied = s.develop_of(id).unwrap();
+    assert!(applied.geometry.constrain_crop && !applied.negative.measure_neutral);
+    let stored = applied.negative.measured;
+    s.execute("develop.negative", &json!({"measure": true})).unwrap();
+    assert_eq!(negative(&s).measured, stored, "Measure Again reads the crop the preset stored");
+}
+
 /// A crop with an area that has no pixels at the size of the scan (a hair-thin one from
 /// `develop.merge`) is an error, not a measurement of the whole scan; nothing changes.
 #[test]

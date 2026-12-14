@@ -158,7 +158,21 @@ pub(crate) fn measure_for_choice(
     c: &str,
 ) -> Result<()> {
     let names_measurement = partial.get("negative").and_then(Value::as_object).is_some_and(|n| n.contains_key("measured"));
-    remeasure_for_choice(s, id, before, after, names_measurement, c)
+    remeasure_for_choice(s, id, before, after, names_measurement, true, c)
+}
+
+/// [`measure_for_choice`] for a preset: it stores its settings as composed (`preset.apply` does
+/// not fit a constrained crop to the warp), so the measurement reads the crop as stored.
+pub(crate) fn measure_for_preset_choice(
+    s: &mut Session,
+    id: crate::PhotoId,
+    before: &DevelopSettings,
+    after: &mut DevelopSettings,
+    preset: &Value,
+    c: &str,
+) -> Result<()> {
+    let names_measurement = preset.get("negative").and_then(Value::as_object).is_some_and(|n| n.contains_key("measured"));
+    remeasure_for_choice(s, id, before, after, names_measurement, false, c)
 }
 
 /// Whether [`remeasure_for_choice`] would measure: the edit names no measurement, the photo has one,
@@ -167,19 +181,21 @@ pub(crate) fn choice_needs_measuring(before: &DevelopSettings, after: &DevelopSe
     !names_measurement && before.negative.measured.is_some() && after.negative.measure_neutral != before.negative.measure_neutral
 }
 
-/// [`measure_for_choice`] for an edit known to name a measurement or not.
+/// [`measure_for_choice`] for an edit known to name a measurement or not. `fit`: the edit is stored
+/// through `set_develop`, which fits a constrained crop to the warp; the measurement belongs to the
+/// crop that is stored.
 pub(crate) fn remeasure_for_choice(
     s: &mut Session,
     id: crate::PhotoId,
     before: &DevelopSettings,
     after: &mut DevelopSettings,
     names_measurement: bool,
+    fit: bool,
     c: &str,
 ) -> Result<()> {
     if choice_needs_measuring(before, after, names_measurement) {
-        // the crop the edit will store: `set_develop` fits a constrained crop to the warp, and the
-        // measurement belongs to the pixels that crop keeps (`after` itself stays as asked)
-        let fitted = s.fit_constrained_crop(id, after.clone());
+        // the crop the edit will store (`after` itself stays as asked)
+        let fitted = if fit { s.fit_constrained_crop(id, after.clone()) } else { after.clone() };
         // the scan as `after` would decode it (its camera profile), not as the catalog has it now
         let asked = [(id, Some(std::sync::Arc::new(fitted.clone())))];
         let (_, src) = s.sources_with(&asked, SCAN).pop().ok_or_else(|| bad(c, "no such photo"))?;
