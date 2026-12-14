@@ -67,12 +67,37 @@ pub fn validate_url(s: &str) -> std::result::Result<&str, &'static str> {
     if host.is_empty() || host.contains('@') || host.contains('[') || host.contains(']') {
         return Err("must have a non-empty host");
     }
+    if !hostport.starts_with('[') && !is_valid_reg_name(host) {
+        return Err("must have a valid host");
+    }
     if let Some(p) = port
         && !p.bytes().all(|b| b.is_ascii_digit())
     {
         return Err("must have a valid port");
     }
     Ok(url)
+}
+
+/// An unbracketed host: no WHATWG forbidden host code points (C0 controls, space, `<`, `>`, `^`, `|`, `%` outside a
+/// valid escape, DEL, ...) and every `%` followed by two hex digits.
+fn is_valid_reg_name(host: &str) -> bool {
+    let b = host.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' => {
+                if !b.get(i + 1..i + 3).is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit)) {
+                    return false;
+                }
+                i += 3;
+                continue;
+            }
+            0..=0x20 | 0x7f | b'<' | b'>' | b'^' | b'|' => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Returns the trimmed URL when `s` is a valid non-empty metadata URL, or `None` when empty or
@@ -299,6 +324,8 @@ mod tests {
         assert_eq!(validate_url("http://[::1]:8080/rights"), Ok("http://[::1]:8080/rights"));
         assert_eq!(validate_url("https://[::1]:8080/rights"), Ok("https://[::1]:8080/rights"));
         assert_eq!(validate_url("https://[2001:db8::1]/rights"), Ok("https://[2001:db8::1]/rights"));
+        assert_eq!(validate_url("https://ex%41mple.com/rights"), Ok("https://ex%41mple.com/rights"));
+        assert_eq!(validate_url("https://sub-1.example.co.uk:443/rights"), Ok("https://sub-1.example.co.uk:443/rights"));
         let prefix = "https://example.com/";
         let exact = format!("{prefix}{}", "a".repeat(MAX_URL_BYTES - prefix.len()));
         assert_eq!(exact.len(), MAX_URL_BYTES);
@@ -341,6 +368,13 @@ mod tests {
             "https://example.com/a\nb",
             "https://exa\r\nmple.com",
             "https://example.com/\0",
+            "https://exa<mple.com/rights",
+            "https://exa>mple.com",
+            "https://exa|mple.com",
+            "https://exa^mple.com",
+            "https://exa%zzmple.com",
+            "https://example.com%4",
+            "https://exa\u{7f}mple.com",
             too_long.as_str(),
         ] {
             assert!(validate_url(bad).is_err(), "expected rejection for {bad:?}");
