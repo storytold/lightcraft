@@ -351,6 +351,11 @@ pub enum Dialog {
     DeleteEffects {
         names: Vec<String>,
     },
+    /// Confirm deleting every imported LUT profile of a group (the profile browser's group menu).
+    DeleteProfileGroup {
+        group: String,
+        count: usize,
+    },
     /// Confirm moving photos to Recently Deleted.
     ConfirmDelete {
         count: usize,

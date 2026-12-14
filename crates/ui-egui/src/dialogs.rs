@@ -882,6 +882,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::ManageEffects { .. } => "Manage Effect Presets",
         Dialog::DeleteEffects { names } if names.len() == 1 => "Delete Effect Preset",
         Dialog::DeleteEffects { .. } => "Delete Effect Presets",
+        Dialog::DeleteProfileGroup { .. } => "Delete Profile Group",
         Dialog::RemoveFolder { disk: true, .. } => "Remove Disk from Library",
         Dialog::RemoveFolder { .. } => "Remove Folder from Library",
         Dialog::SynchronizeFolder { .. } => "Synchronize Folder",
@@ -978,7 +979,7 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         Dialog::DenoiseModel { .. } if !informational => "Install",
         Dialog::FaceModel { info, .. } if !informational && info["download"].is_string() => "Download",
         Dialog::FaceModel { .. } if !informational => "Install",
-        Dialog::ConfirmDelete { .. } | Dialog::DeleteKeyword { .. } | Dialog::DeleteEffects { .. } => "Delete",
+        Dialog::ConfirmDelete { .. } | Dialog::DeleteKeyword { .. } | Dialog::DeleteEffects { .. } | Dialog::DeleteProfileGroup { .. } => "Delete",
         Dialog::EmptyRecentlyDeleted { .. } => "Empty",
         Dialog::SaveEffect { .. }
         | Dialog::NewAlbum { .. }
@@ -2198,6 +2199,20 @@ fn delete_effects_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     ui.label(egui::RichText::new(crate::i18n::tr("Masks keep their sliders. Export presets first to keep a copy.")).color(t.text_dim));
 }
 
+/// The body of the DeleteProfileGroup dialog.
+fn delete_profile_group_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
+    let Dialog::DeleteProfileGroup { group, count } = dlg else { return };
+    ui.label(if *count == 1 {
+        crate::i18n::tr_format!("Delete the group “{group}” and its profile?", group = group)
+    } else {
+        crate::i18n::tr_format!("Delete the group “{group}” and its {n} profiles?", group = group, n = *count)
+    });
+    ui.label(
+        egui::RichText::new(crate::i18n::tr("Photos using them develop with their own colour again. The files you imported stay where they are."))
+            .color(t.text_dim),
+    );
+}
+
 /// The body of the MovePhotos dialog.
 fn move_photos_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     let Dialog::MovePhotos { name, files, dont_ask, .. } = dlg else { return };
@@ -2384,6 +2399,7 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
             crate::panels::mask_effects::manage_body(app, ui, search, selected, rename, confirm_delete, new_group)
         }
         Dialog::DeleteEffects { .. } => delete_effects_body(ui, t, dlg),
+        Dialog::DeleteProfileGroup { .. } => delete_profile_group_body(ui, t, dlg),
         Dialog::ConfirmDelete { count } => {
             let what =
                 if *count == 1 { crate::i18n::tr("this photo").to_string() } else { crate::i18n::tr_format!("these {count} photos", count = count) };

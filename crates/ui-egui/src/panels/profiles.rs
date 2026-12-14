@@ -38,6 +38,11 @@ fn show_with_thumbnail(
     if icon_button(&mut back, "profilesBack", Icon::ChevronLeft, vec2(28.0, 28.0), false, true, "Back to Edit").clicked() {
         app.ui.right = RightPanel::Edit;
     }
+    // import: only profiles (File ▸ Import Profiles & Presets… takes presets too)
+    let mut import = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(hr.right() - 40.0, hr.top() + 9.0), vec2(28.0, 28.0))));
+    if icon_button(&mut import, "profilesImport", Icon::Plus, vec2(28.0, 28.0), false, true, "Import Profiles…").clicked() {
+        let _ = app.run("file.importProfiles", json!({}));
+    }
     ui.painter().text(pos2(hr.left() + 46.0, hr.center().y + 2.0), Align2::LEFT_CENTER, crate::i18n::tr("Profiles"), t.semibold(15.0), t.text);
     divider(ui);
     // the applied profile and its amount
@@ -84,7 +89,11 @@ fn show_with_thumbnail(
         sections.push((g.as_str(), "", true, profiles));
     }
     for (title, tag, imported, list) in sections {
-        if !profile_group_header(ui, title, imported, list.len()) {
+        let (open, header) = profile_group_header_response(ui, title, imported, list.len());
+        if imported {
+            profile_group_menu(app, ui, &header, title, list.len());
+        }
+        if !open {
             continue;
         }
         let gap = 8.0;
@@ -120,7 +129,8 @@ fn show_with_thumbnail(
 }
 
 /// A full-width profile header. State remains view-only and keyed exactly as before.
-fn profile_group_header(ui: &mut egui::Ui, title: &str, imported: bool, count: usize) -> bool {
+/// A full-width profile header and its response (for its context menu).
+fn profile_group_header_response(ui: &mut egui::Ui, title: &str, imported: bool, count: usize) -> (bool, egui::Response) {
     use craft::ui::contract::{Bind, Props as _, Show as _};
 
     let open_id = egui::Id::unique(("profile-group", imported, title));
@@ -138,7 +148,25 @@ fn profile_group_header(ui: &mut egui::Ui, title: &str, imported: bool, count: u
         }
     }
     // Keep the existing expansion timing: this frame's body follows its starting open state.
-    open
+    (open, out.response)
+}
+
+/// Right-click menu of an imported profile group's header: rename it, or delete it with its profiles.
+/// Nothing for the camera profiles' group (not a folder of LUTs) or while only measuring.
+pub(crate) fn profile_group_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, header: &egui::Response, title: &str, count: usize) {
+    use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
+    use craft::ui::menu::{Menu, MenuItem};
+    if title == lightcraft_engine::cmd::dcp_profiles::DCP_GROUP || ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
+        return;
+    }
+    Menu::context(title.to_owned(), header).id_salt(("profile-group-context-menu", header.id)).show(ui, |ui, _| {
+        if MenuItem::new(crate::i18n::tr("Rename Group…")).show(ui).ran {
+            crate::panels::dialogs::prompt(app, "Rename Profile Group", "Group name", title, "profile.renameGroup", json!({"group": title}), "name");
+        }
+        if MenuItem::new(crate::i18n::tr("Delete Group…")).show(ui).ran {
+            app.ui.dialog = Some(crate::state::Dialog::DeleteProfileGroup { group: title.to_string(), count });
+        }
+    });
 }
 
 /// The SDK Disclosure centers its glyph in its hit rectangle. A glyph-sized instance would
@@ -330,6 +358,66 @@ fn cell_ui(
     let _ = controls.tile.clone().on_hover_text(tooltip.clone());
     let _ = controls.star.clone().on_hover_text(tooltip);
     profile_cell_apply(app, ui, p_id, controls.intent);
+    profile_context_menu(app, ui, &controls.tile, p_id, p_name);
+}
+
+/// Right-click menu of a profile cell: favourite for every profile; rename and delete only for
+/// the user's imported ones (LUT and camera profiles), like the user presets. The built-in
+/// profiles stay as they are. Shared by the browser's tiles and the profile dropdown's rows.
+pub(crate) fn profile_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, tile: &egui::Response, p_id: &str, p_name: &str) {
+    use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
+    use craft::ui::menu::{Menu, MenuItem};
+    if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) || crate::widgets::carrying(ui.ctx()) {
+        return;
+    }
+    Menu::context(crate::i18n::profile_label(p_id, p_name).to_string(), tile).id_salt(("profile-context-menu", tile.id)).show(ui, |ui, _| {
+        // (worked out only while the menu is open: the browser draws one of these per tile, every frame)
+        let imported = lightcraft_engine::presets::profile(p_id).is_none();
+        let fav = app.session.profile_favorites.iter().any(|f| f == p_id);
+        if MenuItem::new(crate::i18n::tr(if fav { "Remove from Favorites" } else { "Add to Favorites" })).show(ui).ran {
+            let _ = app.run("profile.favorite", json!({"id": p_id}));
+        }
+        if !imported {
+            return;
+        }
+        craft::ui::display::Divider::horizontal().show(ui);
+        if MenuItem::new(crate::i18n::tr("Rename…")).show(ui).ran {
+            crate::panels::dialogs::prompt(app, "Rename Profile", "Profile name", p_name, "profile.renameImported", json!({"id": p_id}), "name");
+        }
+        // only imported LUT profiles change group (camera profiles keep theirs)
+        if lightcraft_engine::cmd::lut_profiles::is_lut_id(p_id) {
+            // the groups of imported LUT profiles other than the profile's own
+            let own = app.session.profile_info(p_id).map(|(_, g)| g.to_string()).unwrap_or_default();
+            let mut other_groups: Vec<String> = Vec::new();
+            for x in &app.session.lut_profiles {
+                if x.group != own && !other_groups.contains(&x.group) {
+                    other_groups.push(x.group.clone());
+                }
+            }
+            Menu::submenu_row(ui, crate::i18n::tr("Move to Group"), |ui, _| {
+                for g in &other_groups {
+                    if MenuItem::new(g.clone()).show(ui).ran {
+                        let _ = app.run("profile.moveImported", json!({"id": p_id, "group": g}));
+                    }
+                }
+                if MenuItem::new(crate::i18n::tr("New Group…")).show(ui).ran {
+                    crate::panels::dialogs::prompt(
+                        app,
+                        "Move Profile to New Group",
+                        "Group name",
+                        "",
+                        "profile.moveImported",
+                        json!({"id": p_id}),
+                        "group",
+                    );
+                }
+            });
+        }
+        craft::ui::display::Divider::horizontal().show(ui);
+        if MenuItem::new(crate::i18n::tr("Delete Profile")).show(ui).ran {
+            let _ = app.run("profile.deleteImported", json!({"id": p_id}));
+        }
+    });
 }
 
 /// The two independent owners for one cell. The later star wins the overlapping pointer
@@ -468,3 +556,7 @@ mod cell_action {
 #[cfg(test)]
 #[path = "profile_tile_favorite_tests.rs"]
 mod profile_tile_favorite_tests;
+
+#[cfg(test)]
+#[path = "profile_context_menu_tests.rs"]
+mod profile_context_menu_tests;

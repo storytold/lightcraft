@@ -135,6 +135,10 @@ fn import_choose_cache_persist_and_delete() {
     assert!(s.media.camera_profiles.contains_key(&dcp_id));
     assert_eq!(s.catalog.photo(id).unwrap().develop.profile.id, dcp_id);
     assert_eq!(s.profile_info(&dcp_id).map(|(_, g)| g), Some("Camera Profiles"));
+    // renamed: the id, so photos keep the profile
+    s.execute("profile.renameImported", &json!({"id": dcp_id, "name": "My D750"})).unwrap();
+    assert_eq!(s.profile_info(&dcp_id).map(|(n, _)| n), Some("My D750"));
+    assert_eq!(s.catalog.photo(id).unwrap().develop.profile.id, dcp_id);
     // deleted: photos using it develop with their file's own colour, the library's copy goes
     let file = s.dcp_profiles[0].file.clone();
     s.execute("profile.deleteImported", &json!({"id": dcp_id})).unwrap();

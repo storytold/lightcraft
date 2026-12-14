@@ -127,7 +127,7 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
     let cur = d.profile.id.as_str();
     // (clicked, hovered)
     let mut pick: (Option<String>, Option<String>) = (None, None);
-    let item = |ui: &mut egui::Ui, key: &str, id: &str, name: &str, pick: &mut (Option<String>, Option<String>)| {
+    let item = |app: &mut LightcraftApp, ui: &mut egui::Ui, key: &str, id: &str, name: &str, pick: &mut (Option<String>, Option<String>)| {
         let row = MenuItem::new(crate::i18n::profile_label(id, name).to_string()).id_salt(("profile-row", key, id)).entry_checked(id == cur).show(ui);
         if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
             crate::widgets::register_response(format!("profileMenu:{key}:{id}"), row.response.rect, &row.response);
@@ -137,16 +137,18 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
             if row.response.hovered() {
                 pick.1 = Some(id.to_string());
             }
+            super::super::profiles::profile_context_menu(app, ui, &row.response, id, name);
         }
     };
     for (title, key, ids) in [("Favorites", "fav", app.session.profile_favorites.clone()), ("Recent", "recent", app.session.profile_recent.clone())] {
-        let list: Vec<_> = ids.iter().filter_map(|id| app.session.profile_info(id).map(|(name, _)| (id.as_str(), name))).collect();
+        let list: Vec<(String, String)> =
+            ids.iter().filter_map(|id| app.session.profile_info(id).map(|(name, _)| (id.clone(), name.to_string()))).collect();
         if list.is_empty() {
             continue;
         }
         let _ = MenuItem::heading(crate::i18n::tr(title).to_owned()).id_salt(("profile-heading", key)).show(ui);
         for (id, name) in list {
-            item(ui, key, id, name, &mut pick);
+            item(app, ui, key, &id, &name, &mut pick);
         }
         crate::widgets::menu_divider(ui);
     }
@@ -154,7 +156,7 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
         let row = ui.push_id(("profile-group", g), |ui| {
             Menu::submenu_row(ui, crate::i18n::tr(g).to_owned(), |ui, _| {
                 for p in PROFILES.iter().filter(|p| p.group == g) {
-                    item(ui, "group", p.id, p.name, &mut pick);
+                    item(app, ui, "group", p.id, p.name, &mut pick);
                 }
                 publish_level(ui, 2);
             })
@@ -176,13 +178,18 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
         let row = ui.push_id(("profile-lut-group", g.as_str()), |ui| {
             Menu::submenu_row(ui, g.clone(), |ui, _| {
                 for (id, name, _) in imported.iter().filter(|p| &p.2 == g) {
-                    item(ui, "group", id, name, &mut pick);
+                    item(app, ui, "group", id, name, &mut pick);
                 }
                 publish_level(ui, 2);
             })
         });
         if real {
             crate::widgets::register_response(format!("profileMenu:lutGroupMenu:{g}"), row.inner.response.rect, &row.inner.response);
+        }
+        // an imported folder of LUT profiles: Rename Group… / Delete Group…, as in the browser (not the camera profiles' group)
+        if real {
+            let count = imported.iter().filter(|p| &p.2 == g).count();
+            super::super::profiles::profile_group_menu(app, ui, &row.inner.response, g, count);
         }
     }
     crate::widgets::menu_divider(ui);
@@ -199,6 +206,10 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
     }
     if crate::widgets::menu_row(ui, "profile-browse", Some("profileMenu:browse"), crate::i18n::tr("Browse…"), None, false, true) {
         let _ = app.run("panel.profiles", json!({}));
+    }
+    // only profiles: .cube and .dcp files, folders and zips (File ▸ Import Profiles & Presets… takes presets too)
+    if crate::widgets::menu_row(ui, "profile-import", Some("profileMenu:import"), crate::i18n::tr("Import Profiles…"), None, false, true) {
+        let _ = app.run("file.importProfiles", json!({}));
     }
     if !real {
         return;

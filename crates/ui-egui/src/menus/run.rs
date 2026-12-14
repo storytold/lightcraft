@@ -1927,6 +1927,7 @@ fn ui_commands_11(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             }
         }
         "file.importPresets" => file_import_presets_command(app, ctx, id, p),
+        "file.importProfiles" => file_import_profiles_command(app, ctx, id, p),
         "file.importKeywords" => file_import_keywords_command(app, ctx, id, p),
         "file.exportKeywords" => file_export_keywords_command(app, ctx, id, p),
         "dialog.saveMaskEffect" => {
@@ -2596,13 +2597,7 @@ fn file_import_presets_command(app: &mut LightcraftApp, ctx: &egui::Context, id:
         Err(answer) => return answer,
     };
     // .cube LUTs (and those inside zips / folders) become profiles, .dcp files camera profiles
-    let lut_paths: Vec<&String> = paths
-        .iter()
-        .filter(|p| {
-            let l = p.to_ascii_lowercase();
-            l.ends_with(".cube") || l.ends_with(".dcp") || l.ends_with(".zip") || std::path::Path::new(p.as_str()).is_dir()
-        })
-        .collect();
+    let lut_paths: Vec<&String> = paths.iter().filter(|p| crate::pick::is_profile_path(p)).collect();
     let mut news = ImportNews::default();
     let profiles = if lut_paths.is_empty() { Value::Null } else { import_luts(app, &lut_paths, &mut news) };
     // (.dcp camera profiles went to profile.import above)
@@ -2623,6 +2618,30 @@ fn file_import_presets_command(app: &mut LightcraftApp, ctx: &egui::Context, id:
         }
         v
     })
+}
+
+/// The `file.importProfiles` command: `.cube` LUTs and `.dcp` camera profiles, alone or in zips and folders. A file of
+/// another kind (a preset) is not imported: it is reported as skipped, with the way to import it.
+fn file_import_profiles_command(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Value) -> Result<Value, String> {
+    let request = PickRequest::files(Some(crate::i18n::tr("Import Profiles").into()), crate::i18n::tr("Profiles"), crate::pick::PROFILE_EXTENSIONS);
+    let paths = match paths_or_pick(app, id, p, request, |s| s.pick_preset_files.as_mut().map(|f| f())) {
+        Ok(paths) => paths,
+        Err(answer) => return answer,
+    };
+    let (profile_paths, others): (Vec<&String>, Vec<&String>) = paths.iter().partition(|p| crate::pick::is_profile_path(p));
+    let mut news = ImportNews::default();
+    for other in &others {
+        let name = std::path::Path::new(other.as_str()).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| other.to_string());
+        news.problems.push(format!("{name}: {}", crate::i18n::tr("not a profile, use Import Presets…")));
+    }
+    let profiles = if profile_paths.is_empty() { Value::Null } else { import_luts(app, &profile_paths, &mut news) };
+    // a zip or folder is taken as it comes: one without a single profile in it is most likely presets
+    let found_nothing = profiles["imported"].as_array().is_some_and(Vec::is_empty) && profiles["failed"].as_array().is_none_or(Vec::is_empty);
+    if found_nothing {
+        news.problems.push(crate::i18n::tr("No profiles found in what you chose; presets go in with Import Presets…").to_string());
+    }
+    toast_import_news(app, ctx, &news);
+    Ok(json!({"profiles": profiles, "skipped": others.len()}))
 }
 
 /// The `file.importKeywords` command.

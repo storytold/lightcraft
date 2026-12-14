@@ -59,6 +59,14 @@ impl PickRequest {
 
 /// What File ▸ Import Profiles & Presets… opens.
 pub const PRESET_EXTENSIONS: &[&str] = &["lcpreset", "xmp", "lrtemplate", "zip", "dng", "lmp", "mplumpack", "cube", "dcp", "lceffect"];
+/// What Import Profiles… opens: LUTs and camera profiles, alone or in a zip or folder; no presets.
+pub const PROFILE_EXTENSIONS: &[&str] = &["cube", "dcp", "zip"];
+
+/// Does `path` name something Import Profiles… takes: a `.cube`, `.dcp` or `.zip` file, or a folder?
+pub fn is_profile_path(path: &str) -> bool {
+    let l = path.to_ascii_lowercase();
+    PROFILE_EXTENSIONS.iter().any(|e| l.ends_with(&format!(".{e}"))) || std::path::Path::new(path).is_dir()
+}
 /// What Import Point Curve Presets… opens.
 pub const CURVE_PRESET_EXTENSIONS: &[&str] = &["lccurve", "json"];
 

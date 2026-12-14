@@ -280,6 +280,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("dialog.keywordShortcut", "Set Keyword Shortcut…", Some("Cmd+Alt+Shift+K"), ""),
     ("app.quit", "Quit LightCraft", Some("Cmd+Q"), "File"),
     ("file.importPresets", "Import Profiles & Presets…", None, "File"),
+    // the profile menu's and browser's Import Profiles…: only .cube and .dcp files (alone, in a zip or in a folder)
+    ("file.importProfiles", "Import Profiles…", None, ""),
     ("file.exportPresets", "Export Presets…", None, "File"),
     // Masking panel ▸ Effect menu
     ("dialog.saveMaskEffect", "Save Current Settings as New Effect Preset…", None, ""),

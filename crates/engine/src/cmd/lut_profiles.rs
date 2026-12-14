@@ -209,6 +209,48 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"imported": imported, "failed": failed}))
 }
 
+/// A required text parameter: trimmed and not empty.
+fn text_param(p: &Value, key: &str, c: &str) -> Result<String> {
+    str_param(p, key).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).ok_or_else(|| bad(c, format!("missing {key}")))
+}
+
+/// A group name from `p[key]`: also not the camera profiles' group (that one is not a folder of LUTs).
+fn group_param(p: &Value, key: &str, c: &str) -> Result<String> {
+    let name = text_param(p, key, c)?;
+    if name == super::dcp_profiles::DCP_GROUP {
+        return Err(bad(c, format!("`{name}` is the camera profiles' group")));
+    }
+    Ok(name)
+}
+
+/// Profile id prefix of imported LUT profiles.
+pub const LUT_PREFIX: &str = "lut:";
+
+/// Is `id` an imported LUT profile id?
+pub fn is_lut_id(id: &str) -> bool {
+    id.starts_with(LUT_PREFIX)
+}
+
+/// The spelling of an existing group that `name` matches ignoring case (as the effect presets' groups do), else `name`.
+/// Profiles for which `ignore` is true don't count, so a group can still change its own capitalisation.
+fn canonical_group(s: &Session, name: String, ignore: impl Fn(&LutProfile) -> bool) -> String {
+    s.lut_profiles.iter().filter(|x| !ignore(x)).find(|x| x.group.eq_ignore_ascii_case(&name)).map_or(name, |x| x.group.clone())
+}
+
+/// Forget imported LUT profile `id` and delete the library's copy of its file (never a file outside the library).
+/// `false` when there is none by that id. The caller saves the prefs.
+fn remove_lut(s: &mut Session, id: &str) -> bool {
+    let Some(i) = s.lut_profiles.iter().position(|x| x.id == id) else { return false };
+    let gone = s.lut_profiles.remove(i);
+    if profiles_dir(s).is_some_and(|d| Path::new(&gone.file).starts_with(d)) {
+        let _ = std::fs::remove_file(&gone.file);
+    }
+    lightcraft_pipeline::lut::unregister(id);
+    s.profile_favorites.retain(|f| f != id);
+    s.profile_recent.retain(|f| f != id);
+    true
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -220,22 +262,118 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             import
         ),
+        cmd!(
+            "profile.renameImported",
+            "Rename Imported Profile",
+            [],
+            None,
+            "{id: lut:… | dcp:…, name} — the id stays, so photos keep their profile",
+            always,
+            |s, p| {
+                const C: &str = "profile.renameImported";
+                let id = text_param(p, "id", C)?;
+                let name = text_param(p, "name", C)?;
+                // a name another imported profile of the same group has would make presets resolve to either of them
+                let taken = |same: bool, other: &str| same && other.eq_ignore_ascii_case(&name);
+                if let Some(group) = s.lut_profiles.iter().find(|x| x.id == id).map(|x| x.group.clone()) {
+                    if s.lut_profiles.iter().any(|x| x.id != id && taken(x.group == group, &x.name)) {
+                        return Err(bad(C, format!("the group `{group}` already has a profile named `{name}`")));
+                    }
+                    if let Some(x) = s.lut_profiles.iter_mut().find(|x| x.id == id) {
+                        x.name = name;
+                    }
+                } else if s.dcp_profiles.iter().any(|x| x.id == id) {
+                    if s.dcp_profiles.iter().any(|x| x.id != id && taken(true, &x.name)) {
+                        return Err(bad(C, format!("there is already a camera profile named `{name}`")));
+                    }
+                    if let Some(x) = s.dcp_profiles.iter_mut().find(|x| x.id == id) {
+                        x.name = name;
+                    }
+                } else {
+                    return Err(bad(C, format!("no imported profile `{id}`")));
+                }
+                s.save_prefs()?;
+                // presets name profiles by name: they resolve against the new one
+                crate::profile_refs::refresh(s);
+                Ok(json!({"renamed": id}))
+            }
+        ),
         cmd!("profile.deleteImported", "Delete Imported Profile", [], None, "{id: lut:… | dcp:…}", always, |s, p| {
             let id = str_param(p, "id").ok_or_else(|| bad("profile.deleteImported", "missing id"))?.to_string();
             if super::dcp_profiles::is_dcp_id(&id) {
                 return s.execute("profile.deleteCamera", p);
             }
-            let Some(i) = s.lut_profiles.iter().position(|x| x.id == id) else {
+            if !remove_lut(s, &id) {
                 return Err(bad("profile.deleteImported", format!("no imported profile `{id}`")));
-            };
-            let gone = s.lut_profiles.remove(i);
-            if profiles_dir(s).is_some_and(|d| Path::new(&gone.file).starts_with(d)) {
-                let _ = std::fs::remove_file(&gone.file);
             }
-            lightcraft_pipeline::lut::unregister(&id);
             s.save_prefs()?;
             crate::profile_refs::refresh(s);
             Ok(json!({"deleted": id}))
         }),
+        cmd!(
+            "profile.moveImported",
+            "Move Imported Profile to Group",
+            [],
+            None,
+            "{id: lut:…, group} — a new group name makes the group; camera and built-in profiles stay where they are",
+            always,
+            |s, p| {
+                const C: &str = "profile.moveImported";
+                let id = text_param(p, "id", C)?;
+                let group = group_param(p, "group", C)?;
+                let group = canonical_group(s, group, |x| x.id == id);
+                let Some(x) = s.lut_profiles.iter_mut().find(|x| x.id == id) else {
+                    return Err(bad(C, format!("`{id}` is not an imported LUT profile; only those can change group")));
+                };
+                x.group = group;
+                s.save_prefs()?;
+                // presets prefer the profile of their own group
+                crate::profile_refs::refresh(s);
+                Ok(json!({"moved": id}))
+            }
+        ),
+        cmd!(
+            "profile.renameGroup",
+            "Rename Imported Profile Group",
+            [],
+            None,
+            "{group, name} — the imported LUT profiles in `group` go to `name` (joining a group of that name, ignoring case)",
+            always,
+            |s, p| {
+                const C: &str = "profile.renameGroup";
+                let group = text_param(p, "group", C)?;
+                let name = group_param(p, "name", C)?;
+                let name = canonical_group(s, name, |x| x.group == group);
+                let renamed = s.lut_profiles.iter_mut().filter(|x| x.group == group).map(|x| x.group = name.clone()).count();
+                if renamed == 0 {
+                    return Err(bad(C, format!("no imported profile group `{group}`")));
+                }
+                s.save_prefs()?;
+                crate::profile_refs::refresh(s);
+                Ok(json!({"renamed": renamed, "group": name}))
+            }
+        ),
+        cmd!(
+            "profile.deleteGroup",
+            "Delete Imported Profile Group",
+            [],
+            None,
+            "{group} — deletes every imported LUT profile in `group` (the library's copies; the original files stay)",
+            always,
+            |s, p| {
+                const C: &str = "profile.deleteGroup";
+                let group = text_param(p, "group", C)?;
+                let ids: Vec<String> = s.lut_profiles.iter().filter(|x| x.group == group).map(|x| x.id.clone()).collect();
+                if ids.is_empty() {
+                    return Err(bad(C, format!("no imported profile group `{group}`")));
+                }
+                for id in &ids {
+                    remove_lut(s, id);
+                }
+                s.save_prefs()?;
+                crate::profile_refs::refresh(s);
+                Ok(json!({"deleted": ids}))
+            }
+        ),
     ]
 }
