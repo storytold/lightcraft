@@ -131,7 +131,9 @@ fn measure_scan(
     } else if extent(r.x0, r.x1, w).round() < 1.0 || extent(r.y0, r.y1, h).round() < 1.0 {
         return Err(bad(c, "the crop is too small to measure: it has no pixels at the size of the scan"));
     } else {
-        // (rounded endpoints can meet for an extent of half a pixel: keep one pixel)
+        // (rounded endpoints can meet for an extent of half a pixel, and past the last pixel when
+        // the start rounds to the far edge: start inside the scan and keep one pixel)
+        let (x0, y0) = (x0.min(o.width.saturating_sub(1)), y0.min(o.height.saturating_sub(1)));
         let (x1, y1) = (x1.max(x0 + 1), y1.max(y0 + 1));
         o.crop(x0, y0, x1 - x0, y1 - y0)
     };
@@ -383,5 +385,18 @@ mod tests {
         assert!(measure_scan(&src, &settings([0.0, 0.0, 0.3, 0.3], 45.0), 0.0, true, "t").is_ok());
         assert!(measure_scan(&src, &settings([0.0, 0.0, 0.1, 0.1], -45.0), 0.0, true, "t").is_err());
         assert!(measure_scan(&src, &settings([0.9, 0.9, 1.0, 1.0], 45.0), 0.0, true, "t").is_err());
+    }
+
+    /// A crop on the last half pixel of the scan keeps that pixel instead of starting past the end.
+    #[test]
+    fn a_crop_on_the_last_half_pixel_keeps_the_last_pixel() {
+        let src = scan(64, 32);
+        let right = settings([63.5 / 64.0, 0.0, 1.0, 1.0], 0.0);
+        assert!(measure_scan(&src, &right, 0.0, true, "t").is_ok());
+        let bottom = settings([0.0, 31.5 / 32.0, 1.0, 1.0], 0.0);
+        assert!(measure_scan(&src, &bottom, 0.0, true, "t").is_ok());
+        // an extent under half a pixel is still too small
+        let thin = settings([63.7 / 64.0, 0.0, 1.0, 1.0], 0.0);
+        assert!(measure_scan(&src, &thin, 0.0, true, "t").is_err());
     }
 }
