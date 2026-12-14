@@ -62,8 +62,10 @@ a look anyone chose.
 several masks with a Color reached a pixel, only the last one's was applied, at that mask's alpha:
 an earlier mask's colour was cut off along the outline of a later one, however soft both were (a
 Lightroom preset with two toned graduated filters and a toned radial filter showed a hard line where
-the radial began). Each mask now shifts the colour by its own hue, strength and alpha. A photo with
-one coloured mask, or with coloured masks that don't overlap, renders as before, on every process.
+the radial began). Each mask now shifts the colour by its own hue, strength and alpha, and the sum
+is capped at the shift of one mask at full strength, so stacked masks of one colour do no more than
+a single mask could before. A photo with one coloured mask, or with coloured masks that don't
+overlap, renders as before, on every process.
 It landed in place as a bug fix: a colour that ends at another mask's outline is not a look anyone
 chose.
 

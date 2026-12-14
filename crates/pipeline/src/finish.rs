@@ -839,7 +839,8 @@ fn apply_light(
 struct PixelLocalTerms {
     values: [f32; MASK_SUMS],
     /// The masks' colour overlays as one OkLab (a, b) shift: each mask's hue direction times its
-    /// strength and alpha, added up, so overlapping overlays mix (#4522).
+    /// strength and alpha, added up, so overlapping overlays mix (#4522). No longer than 1, the
+    /// shift of one mask at full strength.
     tint: Option<[f32; 2]>,
 }
 
@@ -859,6 +860,13 @@ fn pixel_local_terms(p: &Prepared, terms: &[[f32; MASK_TERMS]], index: usize) ->
             let sum = tint.get_or_insert([0.0; 2]);
             sum[0] += terms[MASK_SUMS + 1] * amount;
             sum[1] += terms[MASK_SUMS + 2] * amount;
+        }
+    }
+    // overlays that agree stay within what one mask at full strength does
+    if let Some(sum) = tint.as_mut() {
+        let length = sum[0].hypot(sum[1]);
+        if length > 1.0 {
+            *sum = [sum[0] / length, sum[1] / length];
         }
     }
     PixelLocalTerms { values, tint }

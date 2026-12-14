@@ -737,6 +737,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             tint_sum += vec2<f32>(aux[t + MASK_SUMS + 1u], aux[t + MASK_SUMS + 2u]) * (a * aux[t + MASK_SUMS + 3u]);
         }
     }
+    // overlays that agree stay within what one mask at full strength does
+    let tint_len = length(tint_sum);
+    if (tint_len > 1.0) {
+        tint_sum = tint_sum / tint_len;
+    }
     let l_exp = lt[0];
     let l_temp = lt[1];
     let l_tint = lt[2];
