@@ -178,16 +178,18 @@ fn scrubbing_back_and_with_shift() {
 }
 
 #[test]
-fn scrubbing_the_temperature_moves_it_no_farther_than_the_thumb() {
+fn scrubbing_the_temperature_moves_it_about_as_far_as_the_thumb() {
     // the Kelvin track is not linear: near daylight the thumb moves 100 K per 1 % of the track, far less than the
-    // 2000–50000 K range over the track's width
-    let mut h = Harness::on("wb.temp", 6500.0);
-    let width = h.track_width();
-    h.scrub(width / 20.0, 5, false);
-    let thumb = h.spec.value_at(h.spec.position(6500.0) + 1.0 / 20.0) - 6500.0;
-    let scrubbed = h.value - 6500.0;
-    assert!(scrubbed > 0.0, "the scrub raised the temperature ({})", h.value);
-    assert!(scrubbed <= thumb * 1.1, "a scrub of {scrubbed} K where the thumb moves {thumb} K");
+    // 2000–50000 K range over the track's width, and in the logarithmic right half it moves far more
+    for from in [6500.0, 30000.0] {
+        let mut h = Harness::on("wb.temp", from);
+        let width = h.track_width();
+        h.scrub(width / 20.0, 5, false);
+        let thumb = h.spec.value_at(h.spec.position(from) + 1.0 / 20.0) - from;
+        let scrubbed = h.value - from;
+        assert!(scrubbed >= thumb * 0.7, "from {from} K, a scrub of {scrubbed} K where the thumb moves {thumb} K");
+        assert!(scrubbed <= thumb * 1.1, "from {from} K, a scrub of {scrubbed} K where the thumb moves {thumb} K");
+    }
 }
 
 #[test]
