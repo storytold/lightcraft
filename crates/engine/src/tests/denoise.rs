@@ -583,8 +583,13 @@ fn the_denoised_picture_leaves_out_the_hot_pixels_remove_hot_pixels_replaces() {
     let with_box = x.s.media.denoise.spec(id).unwrap().key.clone();
     x.s.execute("develop.merge", &json!({"settings": {"detail": {"nr_outliers": false}}})).unwrap();
     assert!(x.s.media.denoise.spec(id).is_none_or(|s| s.key != with_box), "the picture made with Remove Hot Pixels still stands in");
+    // (counted before and after, not in all: the hot pixel limit is process-wide, and a test that changes it for a
+    // moment can leave this photo one more picture made with the box on)
+    let products = x.dir.join("library").join("denoise");
+    let pictures = || std::fs::read_dir(&products).unwrap().flatten().count();
+    let before = pictures();
     let (kept, denoised) = measure(&export_photo(&mut x.s, id, &o, 1).unwrap().bytes);
-    assert_eq!(std::fs::read_dir(x.dir.join("library").join("denoise")).unwrap().flatten().count(), 2, "one picture for each");
+    assert!(pictures() > before, "the export made a picture of its own");
     // (the stand-in model halves every colour: without denoise the picture is brighter)
     set_amount(&mut x.s, 0.0);
     let (_, plain) = measure(&export_photo(&mut x.s, id, &o, 1).unwrap().bytes);

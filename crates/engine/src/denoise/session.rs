@@ -137,14 +137,15 @@ impl Session {
     }
 
     /// The hot pixel limit changed: the pictures of photos that remove hot pixels have other names now, so the index is
-    /// made again and a job making one under its old name stops (#5650).
+    /// made again and a job making one under its old name stops (#5650). The index is made here, not at the next pump:
+    /// a render asked for before that pump would still get the picture made with the old limit.
     pub(crate) fn denoise_hot_pixel_limit_changed(&mut self) {
         if let Some(r) = &self.denoise.running
             && self.catalog.photo(r.photo).and_then(|p| self.denoise_spec(p)).is_none_or(|(_, key)| key != r.key)
         {
             r.progress.cancel_now();
         }
-        self.denoise.touch();
+        self.denoise_reindex();
     }
 
     pub(crate) fn denoise_photo_changed(&mut self, id: PhotoId) {
