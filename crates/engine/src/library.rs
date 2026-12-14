@@ -565,6 +565,17 @@ impl Session {
     /// doesn't exist they are written there first, read back to confirm, and only then left out of
     /// `prefs.json` (by its next save). Until confirmed they stay in `prefs.json`.
     fn load_locations(&mut self, files: &mut dyn Store, settings: &mut SettingsLoad, legacy: Vec<serde_json::Value>) {
+        self.read_locations(files, settings, legacy);
+        // said on every open: the mark stays until the person clears it
+        if self.map.locations.is_incomplete() {
+            settings.warnings.push(format!(
+                "saved locations were lost from {} earlier, so exports leave out every photo's location; check the saved locations on the Map view, then choose Mark Complete there",
+                crate::locations::FILE
+            ));
+        }
+    }
+
+    fn read_locations(&mut self, files: &mut dyn Store, settings: &mut SettingsLoad, legacy: Vec<serde_json::Value>) {
         use crate::locations::{FILE, LocationsFile, SavedLocations};
         let revision = self.map.locations.revision();
         let exists = matches!(files.read(FILE), Ok(Some(_)) | Err(_));

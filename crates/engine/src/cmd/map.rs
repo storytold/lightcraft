@@ -288,7 +288,19 @@ fn locations(s: &mut Session, _: &Value) -> Result<Value> {
     let t0 = web_time::Instant::now();
     let (library, view) = (library_index(s), view_index(s));
     let list: Vec<Value> = s.map.locations.list().iter().map(|l| with_counts(l, &library, &view)).collect();
-    Ok(json!({"locations": list, "count": list.len(), "countMs": t0.elapsed().as_secs_f64() * 1000.0}))
+    Ok(json!({"locations": list, "count": list.len(), "incomplete": s.map.locations.is_incomplete(), "countMs": t0.elapsed().as_secs_f64() * 1000.0}))
+}
+
+fn locations_mark_complete(s: &mut Session, _: &Value) -> Result<Value> {
+    const C: &str = "map.locations.markComplete";
+    s.locations_writable().map_err(|e| bad(C, e.to_string()))?;
+    s.map.locations.mark_complete();
+    s.locations_incomplete = false;
+    let mut v = json!({"incomplete": false});
+    if let Err(e) = s.save_locations() {
+        v["notSaved"] = json!(e.to_string());
+    }
+    Ok(v)
 }
 
 /// Where a new location goes when made from photos: the middle of their positions, and a radius
@@ -453,7 +465,16 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             crate::tracklog::track_log
         ),
-        cmd!(query "map.locations", "Saved Locations", [], None, "{} → the library's saved locations: {locations: [{id, name, lat, lon, radius (metres), private, photos (in the library inside it), inView (of the photos in view)}], count, countMs}", always, locations),
+        cmd!(query "map.locations", "Saved Locations", [], None, "{} → the library's saved locations: {locations: [{id, name, lat, lon, radius (metres), private, photos (in the library inside it), inView (of the photos in view)}], count, incomplete (entries were lost from locations.json: exports leave out every photo's location until map.locations.markComplete), countMs}", always, locations),
+        cmd!(
+            "map.locations.markComplete",
+            "Mark Saved Locations Complete",
+            [],
+            None,
+            "{} — clear the mark set when entries were lost from locations.json (incomplete in map.locations), once the list was checked: exports then leave out only private locations' GPS again (not an undo step) → {incomplete: false}",
+            always,
+            locations_mark_complete
+        ),
         cmd!(query "map.savedLocations.list", "List Saved Locations", [], None, "{} → the older name of map.locations (same answer)", always, locations),
         cmd!(
             "map.location.add",

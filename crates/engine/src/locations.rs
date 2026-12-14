@@ -242,8 +242,14 @@ impl SavedLocations {
     }
 
     /// Whether the saved file lost entries: its locations may not be all of the library's.
-    pub(crate) fn is_incomplete(&self) -> bool {
+    pub fn is_incomplete(&self) -> bool {
         self.incomplete
+    }
+
+    /// The person checked the list: exports go back to removing only private locations' GPS.
+    pub(crate) fn mark_complete(&mut self) {
+        self.incomplete = false;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Replace them all (a library opened, or one with none).

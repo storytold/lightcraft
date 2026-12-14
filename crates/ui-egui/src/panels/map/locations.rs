@@ -161,6 +161,26 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
             }
         });
     });
+    // entries were lost from locations.json: every export leaves location out until the list is checked
+    if app.session.map.locations.is_incomplete() {
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(crate::i18n::tr(
+                    "Some saved locations were lost, so exports leave out every photo's location. Check the list, then:",
+                ))
+                .small()
+                .color(t.text),
+            );
+            let b = ui.small_button(crate::i18n::tr("Mark Complete"));
+            crate::widgets::register(ui, "map:locations:markComplete", b.rect);
+            if b.clicked()
+                && let Err(e) = app.run("map.locations.markComplete", json!({}))
+            {
+                app.toast(ui.ctx(), e);
+            }
+        });
+    }
     ui.add_space(6.0);
     let selected: std::collections::HashSet<u64> = app.session.selection.ids.iter().map(|p| p.0).collect();
     // which photos each location holds: found again only when the points or the locations change

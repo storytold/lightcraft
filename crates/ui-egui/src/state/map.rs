@@ -91,6 +91,7 @@ impl MapUi {
         self.fitted = false;
         self.pin_drag = None;
         self.menu_for.clear();
+        self.menu_at = None;
         self.active_location = None;
         self.location_drag = None;
         self.renaming = None;
