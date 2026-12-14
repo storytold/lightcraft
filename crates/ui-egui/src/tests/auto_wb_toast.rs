@@ -105,3 +105,16 @@ fn a_later_toast_does_not_extend_the_kept_warning() {
     let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
     assert!(!toast.contains("Auto white balance kept"), "{toast}");
 }
+
+/// `ui.set` rebuilds the UI state and keeps the warning with the toast that shows it.
+#[test]
+fn ui_set_keeps_the_kept_warning() {
+    let mut h = Headless::new(LightcraftApp::new(unreadable_with_preset(), Services { png: None, ..Default::default() }), [1200.0, 800.0], 1.0);
+    h.step();
+    h.app.run("develop.merge", json!({"settings": {"negative": {"enabled": true}}})).unwrap();
+    let kept = h.app.ui.kept_wb_toast.clone();
+    assert!(kept.is_some());
+    let r = h.request("ui.set", json!({"view": "detail"}), std::time::Duration::from_secs(10));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.ui.kept_wb_toast, kept);
+}
