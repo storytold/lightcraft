@@ -1511,7 +1511,26 @@ impl Session {
     /// their own white balance and keep it. A photo whose pixels don't load keeps its white balance.
     fn refresh_auto_wb_in(&mut self, op: &mut Op) {
         match op {
-            Op::Batch { ops } => ops.iter_mut().for_each(|o| self.refresh_auto_wb_in(o)),
+            Op::Batch { ops } => {
+                for i in 0..ops.len() {
+                    let old = match &ops[i] {
+                        Op::SetDevelop { id, settings, .. } => Some((*id, settings.clone())),
+                        _ => None,
+                    };
+                    self.refresh_auto_wb_in(&mut ops[i]);
+                    let (Some((photo, old)), Op::SetDevelop { settings: new, .. }) = (old, &ops[i]) else { continue };
+                    let new = new.clone();
+                    // the History step the batch pushes for these settings carries the refreshed ones too
+                    for later in &mut ops[i + 1..] {
+                        if let Op::PushHistory { id, step } = later
+                            && *id == photo
+                            && *step.settings == *old
+                        {
+                            step.settings = new.clone();
+                        }
+                    }
+                }
+            }
             Op::SetDevelop { id, settings, .. } => {
                 let Some(before) = self.develop_of(*id) else { return };
                 if settings.wb.mode != lightcraft_develop::WbMode::Auto || cmd::converts_alike(&before, settings) {

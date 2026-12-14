@@ -626,4 +626,24 @@ mod auto_wb_follows {
         assert!(close(wb(&s), before), "committed {:?} vs {before:?}", wb(&s));
         assert!(s.undo.len() <= undo + 1);
     }
+
+    /// The History step an edit pushes holds the settings the edit left, white balance included, so
+    /// going back to it reproduces the edit.
+    #[test]
+    fn the_history_step_holds_the_refreshed_white_balance() {
+        let mut s = scan(converted(), "auto");
+        let id = s.active().unwrap();
+        let scan_wb = wb(&s);
+        s.execute("develop.negative", &json!({})).unwrap();
+        let after = wb(&s);
+        assert!(!close(after, scan_wb), "{after:?} vs {scan_wb:?}");
+        let photo = s.catalog.photo(id).unwrap();
+        let last = photo.history.len() - 1;
+        let step = photo.history[last].settings.clone();
+        assert_eq!(*step, *s.develop_of(id).unwrap());
+        s.execute("history.restore", &json!({"index": last - 1})).unwrap();
+        assert!(close(wb(&s), scan_wb));
+        s.execute("history.restore", &json!({"index": last})).unwrap();
+        assert!(close(wb(&s), after), "restored {:?} vs {after:?}", wb(&s));
+    }
 }
