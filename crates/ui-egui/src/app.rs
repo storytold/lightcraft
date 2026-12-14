@@ -2,11 +2,11 @@ use super::clock::{AppClock, monotonic_ms};
 use super::services::Services;
 use super::state::{GestureFrame, InjectedDrop, InjectedPress};
 use super::{
-    AiModel, Caches, CommandError, ControlRequest, ControlResponse, ErrorKind, GESTURE_TIMEOUT_MS, LightcraftApp, MAX_PENDING_GESTURES,
-    MAX_PENDING_SHOTS, MAX_SHOT_BYTES, MAX_SHOT_TOTAL_BYTES, MAX_TEXTURE_SIDE, PendingGesture, PendingShot, Perf, Receiver, SCREEN_PROFILE,
-    SCREENSHOT_FALLBACK_MS, SCREENSHOT_SETTLE_MS, SHOT_FORCE_BUSY_MS, SHOT_SETTLE_FRAMES, SHOT_SETTLE_MS, Sender, Session, ShotGeometry,
-    TOAST_SECONDS, UiState, Value, docking, drop_overlay, export_task, focus_scan, frame_rate, headless, i18n, import, lightroom_import, menus,
-    merge, panels, pick, recheck, render, shortcuts, slideshow_export, state, sync, tasks, theme, updates_ui, widgets,
+    AiModel, Caches, CommandError, ControlRequest, ControlResponse, ERROR_TOAST_SECONDS, ErrorKind, GESTURE_TIMEOUT_MS, LightcraftApp,
+    MAX_PENDING_GESTURES, MAX_PENDING_SHOTS, MAX_SHOT_BYTES, MAX_SHOT_TOTAL_BYTES, MAX_TEXTURE_SIDE, PendingGesture, PendingShot, Perf, Receiver,
+    SCREEN_PROFILE, SCREENSHOT_FALLBACK_MS, SCREENSHOT_SETTLE_MS, SHOT_FORCE_BUSY_MS, SHOT_SETTLE_FRAMES, SHOT_SETTLE_MS, Sender, Session,
+    ShotGeometry, TOAST_SECONDS, UiState, Value, docking, drop_overlay, export_task, focus_scan, frame_rate, headless, i18n, import,
+    lightroom_import, menus, merge, panels, pick, recheck, render, shortcuts, slideshow_export, state, sync, tasks, theme, updates_ui, widgets,
 };
 use craft::host::target::{Caps, ShellInfo};
 
@@ -418,6 +418,11 @@ impl LightcraftApp {
                 }
             }
             Ok(v) if id == "faces.detect" => self.ui.status = detect_summary(v),
+            Ok(v) if id == "photo.readMetadataFromFile" => {
+                if let Some(message) = metadata_read_failures(v) {
+                    self.ui.toast = Some((message, self.tick_now() + ERROR_TOAST_SECONDS, None));
+                }
+            }
             Ok(v) if id == "faces.renamePerson" => {
                 let to = v["to"].as_str().unwrap_or("").to_string();
                 let from = params.get("from").and_then(Value::as_str).unwrap_or("");
@@ -757,10 +762,10 @@ impl LightcraftApp {
         }
     }
 
-    /// A toast for an error the user has to read and act on (stays 6 s).
+    /// A toast for an error the user has to read and act on (stays [`ERROR_TOAST_SECONDS`]).
     pub fn toast_error(&mut self, _ctx: &egui::Context, text: impl Into<String>) {
         let t = self.tick_now();
-        self.ui.toast = Some((text.into(), t + 6.0, None));
+        self.ui.toast = Some((text.into(), t + ERROR_TOAST_SECONDS, None));
     }
 
     /// The process is about to end (settings and library are saved by then): make sure nothing is
@@ -918,6 +923,14 @@ pub(crate) fn detect_summary(v: &Value) -> String {
         (f, 1) => format!("Found {}", plural(f, "face")),
         (f, _) => format!("Found {} in {}", plural(f, "face"), plural(with, "photo")),
     }
+}
+
+/// How many photos `photo.readMetadataFromFile` couldn't read, and the first one's reason; `None` when it read them all.
+fn metadata_read_failures(v: &Value) -> Option<String> {
+    let failed = v["failed"].as_array()?;
+    let reason = failed.first()?["error"].as_str().unwrap_or_default();
+    let n = failed.len();
+    Some(i18n::tr_format!("Couldn't read metadata for {n} photo{}: {reason}", i18n::plural_s(n), n = n, reason = reason))
 }
 
 /// What to say when a SAM 3 download ended while its dialog was closed: the text, and whether it is

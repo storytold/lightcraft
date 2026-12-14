@@ -207,9 +207,10 @@ pub fn preview_window(path: &str, max_edge: usize) -> Result<Option<(Vec<u8>, Ve
     // When the prefix already covers the range (the usual case: the prefix was grown to the declared
     // extent), take the window out of it. Reading those bytes twice would double a 5.6 MB preview.
     let prefix_len = prefix.len() as u64;
-    let from_prefix = usize::try_from(range.offset).ok().and_then(|start| prefix.get(start..start.checked_add(len)?)).map(<[u8]>::to_vec);
+    let from_prefix = usize::try_from(range.offset).ok().and_then(|start| prefix.get(start..start.checked_add(len)?));
     let (window, bytes_read) = match from_prefix {
-        Some(window) => (window, prefix_len),
+        // (copied fallibly: grown to a RAF's declared extent, the prefix can be as large as the file)
+        Some(window) => (crate::read_file::read_exactly(window, len as u64).map_err(|e| format!("{path}: {e}"))?, prefix_len),
         None => {
             file.seek(SeekFrom::Start(range.offset)).map_err(|e| format!("{path}: {e}"))?;
             let window = crate::read_file::read_exactly(&mut file, len as u64).map_err(|e| format!("{path}: {e}"))?;

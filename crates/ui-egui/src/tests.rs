@@ -148,4 +148,5 @@ pub(super) mod fixtures;
 pub(super) mod render_fixtures;
 
 mod port_screenshots;
+mod read_metadata;
 mod real_journey;

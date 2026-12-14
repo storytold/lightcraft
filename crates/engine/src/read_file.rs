@@ -48,6 +48,19 @@ pub(crate) fn open_for_read(path: impl AsRef<Path>) -> io::Result<std::fs::File>
     options.open(path)
 }
 
+/// [`open_for_read`], refusing anything but a regular file, for a caller that reads only part of it.
+pub(crate) fn open_regular(path: impl AsRef<Path>) -> io::Result<std::fs::File> {
+    let file = open_for_read(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(not_regular());
+    }
+    Ok(file)
+}
+
+fn not_regular() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "not a regular file")
+}
+
 /// The whole of the regular file at `path`, at most `max` bytes.
 pub(crate) fn read_regular(path: impl AsRef<Path>, max: u64) -> io::Result<Vec<u8>> {
     read_open(open_for_read(path)?, max)
@@ -57,7 +70,7 @@ pub(crate) fn read_regular(path: impl AsRef<Path>, max: u64) -> io::Result<Vec<u
 pub(crate) fn read_open(file: std::fs::File, max: u64) -> io::Result<Vec<u8>> {
     let meta = file.metadata()?;
     if !meta.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+        return Err(not_regular());
     }
     if meta.len() > max {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} bytes is more than the {max} allowed", meta.len())));
@@ -92,9 +105,10 @@ fn memory_len(len: u64) -> io::Result<usize> {
 /// untouched, which a reserve-then-fill would not (it writes every page), but it aborts when the allocation fails, and
 /// std has no stable fallible zeroed allocation. So the same length is reserved first and released: a length the
 /// allocator can't give (a 32-bit address space, a huge length) fails here. Memory taken by another thread between
-/// the two can still abort below; the check catches the size that can never fit, not a race.
+/// the two can still abort below; the check catches the size that can never fit, not a race. The compiler may drop an
+/// allocation nothing uses and take it as having succeeded: `black_box` keeps the reservation.
 pub(crate) fn zeroed(len: u64) -> io::Result<Vec<u8>> {
-    drop(buffer_for(len)?);
+    drop(std::hint::black_box(buffer_for(len)?));
     Ok(vec![0u8; memory_len(len)?])
 }
 

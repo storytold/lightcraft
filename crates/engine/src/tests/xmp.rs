@@ -1636,7 +1636,8 @@ fn embedded_jpeg_xmp_reread_non_utf8_sidecar_preserves_state_and_undo() {
     assert_eq!(read["read"], json!([]), "an existing non-UTF-8 sidecar must not fall back to embedded JPEG XMP: {read}");
     assert_eq!(read["failed"].as_array().unwrap().len(), 1, "{read}");
     assert_eq!(read["failed"][0]["id"], id.0);
-    assert!(!read["failed"][0]["error"].as_str().unwrap().is_empty());
+    let error = read["failed"][0]["error"].as_str().unwrap();
+    assert!(error.contains("photo.xmp") && !error.contains("no XMP"), "the sidecar is there but unreadable: {error}");
     let photo = s.catalog.photo(id).unwrap();
     assert_eq!((photo.rating, &photo.meta.title), (before.rating, &before.meta.title));
     assert_eq!(photo.develop, before.develop);

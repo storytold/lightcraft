@@ -1042,20 +1042,24 @@ fn file_path(p: &Photo) -> Option<&str> {
 }
 
 /// The XMP packet that describes a photo on disk: its sidecar, else embedded raw/DNG or JPEG XMP. `Ok(None)` when
-/// the files hold none; a file that can't be opened or read is an error naming it, not "no XMP".
+/// the files hold none; a file that can't be opened or read, or a sidecar that isn't UTF-8 text, is an error naming
+/// it, not "no XMP".
 pub fn read_packet(original: &str, kind: MediaKind, lookup: SidecarLookup) -> std::result::Result<Option<(String, PathBuf)>, String> {
     let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
     if let Some(sc) = lookup.find(original) {
         // A discovered sidecar keeps precedence even when reading it fails.
         let bytes = crate::read_file::read_regular(&sc, SIDECAR_READ_MAX).map_err(|e| failed(&sc, e))?;
-        return Ok(String::from_utf8(bytes).ok().map(|s| (s, sc)));
+        return match String::from_utf8(bytes) {
+            Ok(packet) => Ok(Some((packet, sc))),
+            Err(_) => Err(format!("{}: the sidecar isn't UTF-8 text", sc.display())),
+        };
     }
     if kind == MediaKind::Raw {
         let bytes = crate::read_file::read_regular(original, crate::read_file::MAX_MEDIA_BYTES).map_err(|e| failed(Path::new(original), e))?;
         return Ok(lightcraft_meta::embedded(&bytes).xmp.map(|x| (x, PathBuf::from(original))));
     }
     if kind == MediaKind::Image {
-        let mut file = std::fs::File::open(original).map_err(|e| failed(Path::new(original), e))?;
+        let mut file = crate::read_file::open_regular(original).map_err(|e| failed(Path::new(original), e))?;
         let xmp = read_jpeg_xmp(&mut file, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS).map_err(|e| failed(Path::new(original), e))?;
         return Ok(xmp.map(|x| (x, PathBuf::from(original))));
     }
@@ -1617,6 +1621,30 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    /// A JPEG whose path is now a FIFO with no writer is an error, not a wait for one (#5535). Read on a thread, so
+    /// that a regression fails here instead of hanging the run.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_jpeg_that_became_a_fifo_is_refused_without_blocking() {
+        let dir = crate::tests_xmp::temp_dir("jpeg-fifo");
+        let fifo = dir.join("photo.jpg");
+        // (no unsafe code in this crate: the coreutils tool makes the FIFO)
+        if !std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()) {
+            eprintln!("skipped: no mkfifo");
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let original = fifo.to_string_lossy().to_string();
+        std::thread::spawn(move || {
+            let lookup = super::SidecarLookup { naming: Default::default(), owns_stem: true, region_frame: Default::default() };
+            let _ = tx.send(super::read_packet(&original, lightcraft_catalog::MediaKind::Image, lookup));
+        });
+        let read = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the read waits for a writer");
+        let error = read.unwrap_err();
+        assert!(error.contains("photo.jpg"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Under the stored frame, replacing the regions replaces what describes them too: a packet with no size or
     /// orientation of its own (`mwg-rs:Rotation`, or no `AppliedToDimensions`) is not turned by the packet it replaces.
     #[test]
