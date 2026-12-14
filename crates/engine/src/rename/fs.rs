@@ -165,7 +165,7 @@ impl MoveFs for RealFs {
         }
         let copied = (|| {
             let mut from = open_regular(a, &checked)?;
-            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&partial)?;
+            let mut f = partial_options().open(&partial)?;
             crate::import_move::copy_in_chunks(&mut from, &mut f)?;
             // after the bytes, so a read-only original can't stop the writes
             keep_permissions(&f, &checked)?;
@@ -185,6 +185,16 @@ impl MoveFs for RealFs {
     fn stem_sibling(&self, sidecar: &Path) -> Option<String> {
         crate::import_move::sibling_photo(sidecar)
     }
+}
+
+/// How a copy's temporary file is made: new, and on Unix private until it is whole, so a private
+/// original is never readable by others while it is copied.
+fn partial_options() -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
 }
 
 /// Gives the copy `f` the permissions of the original (`of`), so a private file stays private. A

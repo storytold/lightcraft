@@ -439,9 +439,12 @@ pub mod xdg {
         drop(folder);
         match fixed {
             Ok(()) => Ok(()),
-            Err(_) => {
+            // (the disk refuses or ignores the mode, or shows another owner: no Trash)
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported) => {
                 taken_away(dir, std::io::Error::new(std::io::ErrorKind::Unsupported, format!("{} can't be made private on this disk", dir.display())))
             }
+            // (anything else, such as a read or write error, may pass: a failure, so nothing is erased)
+            Err(e) => taken_away(dir, std::io::Error::other(format!("{} can't be made private: {e}", dir.display()))),
         }
     }
 
