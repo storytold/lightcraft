@@ -305,11 +305,10 @@ fn work_out_auto_wb(src: &lightcraft_raster::Rgb32f, info: &lightcraft_pipeline:
     d.wb.tint = tint.clamp(-150.0, 150.0);
 }
 
-/// `d` keeps the white balance a photo on Auto had before the edit: the one it was worked out for.
+/// `d` keeps the white balance the photo had before the edit, whatever its mode: what the edit brought for Auto
+/// was not worked out on this photo's pixels.
 fn keep_wb(before: &DevelopSettings, d: &mut DevelopSettings) {
-    if before.wb.mode == lightcraft_develop::WbMode::Auto {
-        d.wb = before.wb;
-    }
+    d.wb = before.wb;
 }
 
 /// Call `f` on every `SetDevelop` of `op`, through nested batches, in order.
@@ -1618,7 +1617,7 @@ impl Session {
     /// `before` to `d` converts photo `id` differently (a film negative's positive), work it out
     /// again on the new positive. Nothing is decoded for a photo not on Auto, or converted alike.
     /// The photo is read as `d` would have it (its camera profile too). When its pixels don't load, `d` gets the
-    /// white balance `before` had (a photo that was on Auto) along with the error.
+    /// white balance `before` had, in any mode, along with the error.
     pub(crate) fn refresh_auto_wb(&mut self, id: PhotoId, before: &DevelopSettings, d: &mut DevelopSettings) -> Result<()> {
         if d.wb.mode != lightcraft_develop::WbMode::Auto || cmd::converts_alike(before, d) {
             return Ok(());

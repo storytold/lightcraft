@@ -561,6 +561,21 @@ mod auto_wb_follows {
         assert!(s.catalog.photo(id).unwrap().history.iter().all(|h| h.settings.wb == before), "the History steps carry it too");
     }
 
+    /// A photo on Custom that is asked for Auto while its pixels don't load keeps its Custom white balance.
+    #[test]
+    fn a_failed_refresh_keeps_a_custom_white_balance() {
+        let (mut s, id) = unreadable_auto();
+        s.execute("develop.wb", &json!({"mode": "custom", "temp": 4300.0, "tint": -7.0})).unwrap();
+        let before = s.develop_of(id).unwrap().wb;
+        assert_eq!(before.mode, lightcraft_develop::WbMode::Custom);
+        let r = s
+            .execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}, "wb": {"mode": "auto", "temp": 7000.0, "tint": 20.0}}}))
+            .unwrap();
+        assert_eq!(r["autoWbKept"], json!([id.0]), "{r}");
+        assert_eq!(s.develop_of(id).unwrap().wb, before);
+        assert!(s.catalog.photo(id).unwrap().history.iter().all(|h| h.settings.wb.temp != 7000.0), "no History step carries the refused Auto");
+    }
+
     /// Runs `change`: the stored white balance is then what Auto gives on the new positive, it
     /// moved, and one undo gives the previous one back.
     fn follows(mut s: Session, change: impl FnOnce(&mut Session)) {
