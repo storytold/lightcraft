@@ -60,9 +60,14 @@ fn crop_corner_moves_with_the_arrows_and_shift_moves_further() {
     key(&mut h, "left", false);
     let r1 = develop(&h).crop.geometry.rect;
     assert!(r1.x1 < r0.x1 - 0.001 && (r1.x0 - r0.x0).abs() < 1e-9, "{r0:?} -> {r1:?}");
+    // crop:2 is the bottom-right corner: the plain press and Shift+Up act on the same handle
+    assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(canvas_keys::id("crop:2")), "the corner keeps the focus");
     key(&mut h, "up", true);
     let r2 = develop(&h).crop.geometry.rect;
-    assert!(r2.y1 < r1.y1 - 0.03, "Shift is a big step: {r1:?} -> {r2:?}");
+    // (the default crop keeps its aspect ratio, so the corner moves the right edge along with the bottom one)
+    assert!(r1.y1 - r2.y1 > 5.0 * (r0.y1 - r1.y1), "Shift moves further than a plain press: {r0:?} -> {r1:?} -> {r2:?}");
+    assert!((r2.x0 - r1.x0).abs() < 1e-9 && (r2.y0 - r1.y0).abs() < 1e-9, "the opposite corner stays: {r1:?} -> {r2:?}");
+    assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(canvas_keys::id("crop:2")), "the corner keeps the focus");
     // the arrows moved the handle, not to another photo
     assert_eq!(h.app.session.active(), photo);
     // one undo step a press
@@ -74,6 +79,53 @@ fn crop_corner_moves_with_the_arrows_and_shift_moves_further() {
     key(&mut h, "right", false);
     let after = develop(&h).crop.geometry.rect;
     assert!((after.x1 - after.x0 - (before.x1 - before.x0)).abs() < 1e-6, "{before:?} -> {after:?}");
+}
+
+/// #5693: a plain arrow moves the handle and leaves the focus on it, press after press (egui otherwise
+/// takes an unshifted arrow as a move to the nearest widget), and never changes the photo.
+#[test]
+fn plain_arrows_keep_the_focus_on_every_kind_of_handle() {
+    let mut h = detail("panel.crop");
+    let photo = h.app.session.active();
+    let snapshot = |h: &Headless| format!("{:?}", develop(h));
+    // a crop corner, then (with room to move) the box
+    focus(&mut h, "crop:0");
+    key(&mut h, "right", true);
+    key(&mut h, "down", true);
+    let mut cases: Vec<(String, &str)> = vec![("crop:2".into(), "left"), ("crop:8".into(), "left"), ("crop:8".into(), "down")];
+    let run = |h: &mut Headless, stand_in: &str, k: &str| {
+        focus(h, stand_in);
+        for n in 1..=2 {
+            let before = snapshot(h);
+            key(h, k, false);
+            assert_ne!(snapshot(h), before, "{stand_in} {k} press {n} moves it");
+            assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(canvas_keys::id(stand_in)), "{stand_in} keeps the focus after {k} press {n}");
+            assert_eq!(h.app.session.active(), photo, "{k} stays on the photo");
+        }
+    };
+    for (s, k) in cases.drain(..) {
+        run(&mut h, &s, k);
+    }
+    // a spot's target
+    exec(&mut h, "panel.remove", json!({}));
+    h.step();
+    focus(&mut h, "spot:new");
+    key(&mut h, "enter", false);
+    for k in ["left", "right", "up", "down"] {
+        run(&mut h, "spot:0:target", k);
+    }
+    // a gradient's end and a mask pin
+    exec(&mut h, "panel.masking", json!({}));
+    exec(&mut h, "mask.add", json!({"kind": "linear", "start": [0.5, 0.2], "end": [0.5, 0.7]}));
+    h.step();
+    let mid = h.app.session.active_mask.expect("a selected mask");
+    let r = h.request("ui.set", json!({"maskPins": true}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    for k in ["left", "right", "up", "down"] {
+        run(&mut h, &format!("mask:{mid}:0:2"), k);
+        run(&mut h, &format!("mask:{mid}:0:0"), k);
+    }
 }
 
 #[test]

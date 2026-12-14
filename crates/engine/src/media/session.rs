@@ -767,15 +767,15 @@ impl crate::Session {
 
     /// Prefer decoder facts to header-only metadata for pixel-statistics commands.
     pub fn source_info(&self, id: PhotoId) -> SourceInfo {
-        let photo = self.catalog.photo(id);
-        let header = photo.map(|p| source_info(p)).unwrap_or_default();
-        let profile = photo.and_then(|p| self.media.camera_profile_of(p)).map(|(tag, _)| tag);
-        let lens = photo.and_then(|p| super::cache::chosen_lens(p));
-        let facts = self.media.source_facts(id, header, profile.as_deref(), lens.as_deref());
-        match photo {
-            Some(p) => self.media.with_profiles_for(p, facts),
-            None => facts,
-        }
+        self.catalog.photo(id).map_or_else(SourceInfo::default, |p| self.source_info_of(p))
+    }
+
+    /// [`Session::source_info`] of photo `photo` as given (its develop settings may not be the catalog's).
+    fn source_info_of(&self, photo: &Photo) -> SourceInfo {
+        let profile = self.media.camera_profile_of(photo).map(|(tag, _)| tag);
+        let lens = super::cache::chosen_lens(photo);
+        let facts = self.media.source_facts(photo.id, source_info(photo), profile.as_deref(), lens.as_deref());
+        self.media.with_profiles_for(photo, facts)
     }
 
     /// The source proxy for pixel-statistics commands (auto tone/WB), loading synchronously.
@@ -793,33 +793,93 @@ impl crate::Session {
     /// [`Session::source_now`] for several photos at once, each with the facts its decoder gave
     /// ([`Session::source_info`], read before another photo can push it out of the cache): the
     /// ones not in memory are decoded in parallel, so a selection costs about one decode per core,
-    /// not one after another. In the order of `ids`. Callers pass a few at a time (all of them are
-    /// held decoded until this returns).
-    pub(crate) fn sources_now(&mut self, ids: &[PhotoId], level: SourceLevel) -> Vec<(PhotoId, Result<(Arc<Rgb32f>, SourceInfo), String>)> {
+    /// not one after another. In the order of `asked`. Callers pass a few at a time (all of them are
+    /// held decoded until this returns). Each photo is read as its develop settings (when given)
+    /// would have it: the camera profile and the hot-pixel setting a source is decoded with come
+    /// from them.
+    pub(crate) fn sources_with(
+        &mut self,
+        asked: &[(PhotoId, Option<Arc<DevelopSettings>>)],
+        level: SourceLevel,
+    ) -> Vec<(PhotoId, Result<(Arc<Rgb32f>, SourceInfo), String>)> {
         use rayon::prelude::*;
-        let refs: Vec<(PhotoId, Option<SourceRef>)> =
-            ids.iter().map(|&id| (id, self.catalog.photo(id).cloned().map(|p| self.media.source_ref(&p, level)))).collect();
-        let loaded: Vec<(PhotoId, Result<super::source::DecodedSource, String>)> =
-            refs.into_par_iter().map(|(id, r)| (id, r.ok_or_else(|| "no such photo".to_string()).and_then(|r| r.load_source()))).collect();
+        // (`learns`: whether the decode is of the photo as it is, so what it reads of the file is the file's: a camera
+        // profile the photo doesn't have yet changes the as-shot white a decode reads)
+        // (`stores`: whether the decode may take the photo's place in the cache. One made with another camera profile or
+        // hot-pixel setting than the photo has would evict the decode that stands in for it, and the next read of the photo
+        // as it is would decode again, from a file that may be gone)
+        let photos: Vec<(PhotoId, Option<Arc<Photo>>, bool, bool, bool)> = asked
+            .iter()
+            .map(|(id, develop)| {
+                let (mut learns, mut stores, mut profiled) = (true, true, false);
+                let photo = self.catalog.photo(*id).map(|p| match develop {
+                    Some(d) if !Arc::ptr_eq(&p.develop, d) => {
+                        let mut q = (**p).clone();
+                        q.develop = d.clone();
+                        learns = self.media.camera_profile_of(p).map(|c| c.0) == self.media.camera_profile_of(&q).map(|c| c.0);
+                        profiled = !learns && self.media.camera_profile_of(&q).is_some();
+                        stores = learns && p.develop.removes_hot_pixels() == q.develop.removes_hot_pixels();
+                        Arc::new(q)
+                    }
+                    _ => p.clone(),
+                });
+                (*id, photo, learns, stores, profiled)
+            })
+            .collect();
+        // (a smart preview keeps the file's own colour, no camera profile: a read made with another profile than the
+        // photo's isn't served from it, whether it stands in for an offline original or an unreadable file)
+        let refs: Vec<(PhotoId, Option<SourceRef>, bool)> =
+            photos.iter().map(|(id, photo, _, _, profiled)| (*id, photo.as_ref().map(|p| self.media.source_ref(p, level)), *profiled)).collect();
+        let loaded: Vec<(PhotoId, Result<super::source::DecodedSource, String>)> = refs
+            .into_par_iter()
+            .map(|(id, r, other_profile)| {
+                let r = r.ok_or_else(|| "no such photo".to_string()).and_then(|mut r| {
+                    if other_profile {
+                        without_proxy(&mut r)?;
+                    }
+                    r.load_source()
+                });
+                (id, r)
+            })
+            .collect();
         loaded
             .into_iter()
-            .map(|(id, r)| {
+            .zip(photos)
+            .map(|((id, r), (_, photo, learns, stores, _))| {
                 let r = r.map(|r| {
                     let image = r.image.clone();
-                    if let Some(info) = &r.info {
+                    if learns && let Some(info) = &r.info {
                         self.learn_as_shot_wb(id, info);
                     }
                     // read before the insert: the cache's budget may evict this very entry, and
                     // the header facts alone lack the decoder's camera colour
                     let facts = match r.info {
-                        Some(_) => r.info_or(self.catalog.photo(id).map(|p| self.media.with_profiles_for(p, source_info(p))).unwrap_or_default()),
-                        None => self.source_info(id),
+                        Some(_) => r.info_or(photo.as_deref().map(|p| self.media.with_profiles_for(p, source_info(p))).unwrap_or_default()),
+                        None => photo.as_deref().map(|p| self.source_info_of(p)).unwrap_or_default(),
                     };
-                    self.media.insert_source(id, level, r);
+                    if stores {
+                        self.media.insert_source(id, level, r);
+                    }
                     (image, facts)
                 });
                 (id, r)
             })
             .collect()
+    }
+}
+
+/// Take away what would serve a read from a smart preview: its file, a decoded source made from one. An error when
+/// nothing else is left to read, so the read fails with a reason.
+fn without_proxy(r: &mut SourceRef) -> Result<(), String> {
+    const WHY: &str = "only a smart preview is available, and it can't show the camera profile asked for";
+    match r {
+        SourceRef::Smart { .. } => Err(WHY.into()),
+        SourceRef::Loaded(d) if d.from_proxy => Err(WHY.into()),
+        SourceRef::Fit { from, .. } if from.from_proxy => Err(WHY.into()),
+        SourceRef::File { fallback, .. } => {
+            *fallback = None;
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }
