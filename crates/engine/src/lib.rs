@@ -257,6 +257,9 @@ pub struct Interaction {
     /// out on the positive they draw, or keep the last one for a photo that doesn't load: only what is shown changes
     /// then, and the end commits this one against the start.
     pub requested_wb: lightcraft_develop::WhiteBalance,
+    /// `requested_wb` is an Auto that no preview worked out (its reads failed, or none was made) while the preview
+    /// shows another white balance: the end works it out on the final positive, whether or not the conversion changed.
+    pub auto_unresolved: bool,
 }
 
 /// Whether `op` sets photo `id`'s develop settings, itself or inside a batch.
@@ -1613,6 +1616,7 @@ impl Session {
                 && (names_wb || requested.wb != shown_now.wb)
             {
                 i.requested_wb = requested.wb;
+                i.auto_unresolved = requested.wb.mode == lightcraft_develop::WbMode::Auto;
             }
             let mut shown = (*settings).clone();
             if auto_wb == AutoWb::Refresh {
@@ -1629,7 +1633,12 @@ impl Session {
                 }
                 let read = pending.is_none() || !cmd::converts_alike(&shown_now, &wanted);
                 match self.refresh_auto_wb(id, &shown_now, &mut wanted) {
-                    Ok(()) if read => shown = wanted,
+                    Ok(()) if read => {
+                        shown = wanted;
+                        if let Some(i) = &mut self.interaction {
+                            i.auto_unresolved = false;
+                        }
+                    }
                     Ok(()) => {}
                     // without a pending request the white balance kept is the shown one, which `wanted` carries
                     Err(e) => {
@@ -1643,6 +1652,8 @@ impl Session {
             let settings = Arc::new(shown);
             if let Some(i) = &mut self.interaction {
                 i.crop_edited |= crop_edited;
+                // an Auto request that the preview shows as itself has nothing left to work out
+                i.auto_unresolved &= settings.wb != i.requested_wb;
             }
             return self.apply_silent(Op::SetDevelop { id, settings, label: label.into(), edited: Some(now) });
         }
@@ -1974,6 +1985,7 @@ impl Session {
             label: label.into(),
             photo: id,
             requested_wb: original.wb,
+            auto_unresolved: false,
             original,
             original_edited,
             crop_edited: false,
@@ -2007,6 +2019,24 @@ impl Session {
         last.wb = i.requested_wb;
         if !i.crop_edited {
             last.crop.geometry = start.crop.geometry;
+        }
+        if i.auto_unresolved && last.wb.mode == lightcraft_develop::WbMode::Auto {
+            // an Auto that no preview worked out is worked out here even when the conversion didn't change, so the
+            // commit doesn't store values that were never worked out on pixels (it keeps the start's, and says so)
+            let read = self.sources_with(&[(i.photo, Some(Arc::new(last.clone())))], crate::media::SourceLevel::Thumb).into_iter().next();
+            match read.map(|r| r.1) {
+                Some(Ok((src, info))) => {
+                    self.auto_wb_kept.retain(|kept| *kept != i.photo);
+                    work_out_auto_wb(&src, &info, &mut last);
+                }
+                other => {
+                    if let Some(Err(e)) = other {
+                        log::warn!("Auto white balance on photo {}: {e}", i.photo.0);
+                    }
+                    self.auto_wb_kept.push(i.photo);
+                    keep_wb(&start, &mut last);
+                }
+            }
         }
         if last == *start {
             // Live previews can change only the timestamp (or the white balance shown) when a drag returns to its start.

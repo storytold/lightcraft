@@ -963,6 +963,43 @@ mod auto_wb_follows {
         assert_ne!(d.wb, custom);
     }
 
+    /// An Auto request no preview worked out is worked out at the end although the conversion is the start's again.
+    fn unresolved_auto_drag(
+        readable_at_the_end: bool,
+    ) -> (Session, lightcraft_catalog::PhotoId, lightcraft_develop::WhiteBalance, serde_json::Value) {
+        let (mut s, id) = unreadable_auto();
+        s.execute("develop.wb", &json!({"mode": "custom", "temp": 4300.0, "tint": -7.0})).unwrap();
+        let custom = s.develop_of(id).unwrap().wb;
+        s.execute("develop.beginInteraction", &json!({"label": "Convert"})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}, "wb": {"mode": "auto", "temp": 7000.0, "tint": 20.0}}}))
+            .unwrap();
+        assert_eq!(s.develop_of(id).unwrap().wb, custom, "the preview could not work Auto out");
+        s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": false}, "wb": {}}})).unwrap();
+        if readable_at_the_end {
+            super::super::autosync_wb::raw_as_shot(&mut s, id, 5200.0, 4.0, false, 1.3);
+        }
+        let r = s.execute("develop.endInteraction", &json!({})).unwrap();
+        (s, id, custom, r)
+    }
+
+    #[test]
+    fn an_unresolved_auto_is_not_committed_unworked_when_the_photo_stays_unreadable() {
+        let (s, id, custom, r) = unresolved_auto_drag(false);
+        assert_eq!(r["autoWbKept"], json!([id.0]), "{r}");
+        assert_eq!(s.develop_of(id).unwrap().wb, custom, "the start white balance stays");
+    }
+
+    #[test]
+    fn an_unresolved_auto_is_worked_out_at_the_end_when_the_photo_reads() {
+        let (s, id, custom, r) = unresolved_auto_drag(true);
+        assert!(r.get("autoWbKept").is_none(), "{r}");
+        let d = s.develop_of(id).unwrap();
+        assert!(!d.negative.enabled);
+        assert_eq!(d.wb.mode, lightcraft_develop::WbMode::Auto);
+        assert_ne!(d.wb, custom);
+        assert_ne!((d.wb.temp, d.wb.tint), (7000.0, 20.0), "worked out on the pixels, not taken from the edit");
+    }
+
     /// A preview that fell back to the Custom white balance tries the pending Auto request again when it can read
     /// the photo, though the edit carries the Custom one shown.
     #[test]
