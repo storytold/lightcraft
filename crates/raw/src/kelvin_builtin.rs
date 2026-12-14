@@ -9,7 +9,9 @@
 //! left out.
 //!
 //! Sources: own photos of each body listed (a reporter's samples, never committed), the camera's own stated
-//! temperatures, and the ExifTool Nikon tag-name documentation (prose). No matrices or third-party data.
+//! temperatures, and the ExifTool Nikon tag-name documentation (prose). The D90 is the exception to the camera's own
+//! temperatures: it writes no `ColorTemperatureAuto`, so its points sit at the nominal temperatures of the white-balance
+//! table in its user manual (fine-tune 0). No matrices or third-party data.
 use crate::kelvin_presets::KelvinPresets;
 
 /// One body: its make's first word, its Exif model without the make, and five (Kelvin, R/G, B/G) points.
@@ -34,16 +36,17 @@ const BUILTINS: &[Builtin] = &[
             (8000.0, 2.097_656_3, 1.089_843_8),
         ],
     },
-    // Nikon D90: Incandescent 3000 K, Direct sunlight 5200 K, the Kelvin setting at 5500 K, Cloudy 6000 K, Shade 8000 K.
+    // Nikon D90 (issue #5185): Incandescent 3000 K, the Kelvin setting at 5000 K, Direct sunlight 5200 K, Cloudy 6000 K,
+    // Shade 8000 K (nominal temperatures from the D90 user manual, fine-tune 0; the D90 writes no `ColorTemperatureAuto`).
     Builtin {
         make: "NIKON",
         model: "D90",
         points: [
-            (3000.0, 1.134_765_6, 2.068_359_4),
-            (5200.0, 1.714_843_8, 1.350_585_9),
-            (5500.0, 1.791_015_6, 1.294_921_9),
-            (6000.0, 1.869_140_6, 1.218_75),
-            (8000.0, 2.158_203_1, 1.095_703_1),
+            (3000.0, 1.179_687_5, 2.097_656_3),
+            (5000.0, 1.761_718_8, 1.347_656_3),
+            (5200.0, 1.800_781_3, 1.308_593_8),
+            (6000.0, 1.917_968_8, 1.187_5),
+            (8000.0, 2.183_593_8, 1.062_5),
         ],
     },
 ];
@@ -108,6 +111,17 @@ mod tests {
             assert!((t - k as f64).abs() < 1.0 && tint.abs() < 1.0, "{k}: {t} {tint}");
         }
         assert!(covers(None, "D90") && covers(Some("Nikon"), "nikon d90"));
+    }
+
+    #[test]
+    fn d90_builtin_reads_held_out_shots_in_range() {
+        let p = find(Some("NIKON CORPORATION"), "NIKON D90").unwrap();
+        // Flash (nominal 5400 K, not in the table) sits between Cloudy and Shade
+        let (t, _) = p.temp_tint([1.976_562_5, 1.0, 1.152_343_75]).unwrap();
+        assert!((6000.0..=8000.0).contains(&t), "{t}");
+        // Auto in a tungsten-lit room reads at or below Incandescent
+        let (t, _) = p.temp_tint([1.089_843_75, 1.0, 2.148_437_5]).unwrap();
+        assert!(t <= 3000.0, "{t}");
     }
 
     #[test]
