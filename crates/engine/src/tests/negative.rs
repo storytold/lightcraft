@@ -925,6 +925,35 @@ mod auto_wb_follows {
         assert_ne!((d.wb.temp, d.wb.tint), (7000.0, 20.0), "worked out on the pixels, not taken from the edit");
     }
 
+    /// A History step restored during the drag brings its own white balance, which the end keeps: the Auto request
+    /// no preview worked out was replaced by that commit.
+    #[test]
+    fn a_history_step_restored_in_a_drag_keeps_its_white_balance() {
+        let (mut s, id) = unreadable_auto();
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        d.wb.temp = 6100.0;
+        d.wb.tint = 9.0;
+        let auto = d.wb;
+        let settings = std::sync::Arc::new(d);
+        let step = lightcraft_catalog::HistoryStep { label: "Auto step".into(), settings: settings.clone() };
+        let ops = vec![
+            lightcraft_catalog::Op::SetDevelop { id, settings, label: "Auto step".into(), edited: None },
+            lightcraft_catalog::Op::PushHistory { id, step },
+        ];
+        s.commit_keeping_wb("Auto step", lightcraft_catalog::Op::Batch { ops }).unwrap();
+        s.execute("develop.wb", &json!({"mode": "custom", "temp": 4300.0, "tint": -7.0})).unwrap();
+        let step = s.catalog.photo(id).unwrap().history.iter().position(|h| h.settings.wb == auto).expect("a step with the Auto white balance");
+        s.execute("develop.beginInteraction", &json!({"label": "Convert"})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}, "wb": {"mode": "auto", "temp": 7000.0, "tint": 20.0}}}))
+            .unwrap();
+        s.execute("history.restore", &json!({"index": step})).unwrap();
+        let undo = s.undo.len();
+        let r = s.execute("develop.endInteraction", &json!({})).unwrap();
+        assert!(r.get("autoWbKept").is_none(), "{r}");
+        assert_eq!(s.develop_of(id).unwrap().wb, auto, "the restored step's white balance");
+        assert_eq!(s.undo.len(), undo, "the end adds no step");
+    }
+
     /// An edit that names the white balance already shown still asks for it: restoring the drag's start white balance
     /// in a later step replaces the Auto an earlier step asked for, so the end adds no step.
     #[test]

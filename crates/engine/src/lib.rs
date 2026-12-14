@@ -1011,6 +1011,8 @@ impl Session {
             let edited = self.catalog.photo(id).and_then(|photo| photo.edited.clone());
             if let (Some(after), Some(i)) = (after, self.interaction.as_mut()) {
                 i.requested_wb = after.wb;
+                // this commit resolved the white balance: a Keep one brought its own, a Refresh one worked Auto out
+                i.auto_unresolved = false;
                 i.superseded = Some((after, edited));
             }
         }
