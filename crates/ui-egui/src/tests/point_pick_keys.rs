@@ -271,3 +271,21 @@ fn a_zoomed_photo_keeps_the_cursor_on_the_visible_canvas() {
         assert!(inside(&h), "after {k} the cursor is on the canvas, at {:?} of {canvas:?}", cursor_at(&h));
     }
 }
+
+/// Arming the same picker again starts at the center, after a pick and after Escape.
+#[test]
+fn a_picker_armed_again_starts_at_the_center() {
+    for end in ["enter", "escape"] {
+        let mut h = edit();
+        arm(&mut h, "wbPicker");
+        tab_to_cursor(&mut h);
+        key(&mut h, "right", true);
+        key(&mut h, "down", true);
+        assert_ne!(cursor_node(&h).expect("the cursor").1, "x 50%, y 50%");
+        key(&mut h, end, false);
+        assert_eq!(h.app.ui.tool, "", "{end} ended the picker");
+        arm(&mut h, "wbPicker");
+        tab_to_cursor(&mut h);
+        assert_eq!(cursor_node(&h).expect("the cursor").1, "x 50%, y 50%", "after {end}");
+    }
+}

@@ -108,6 +108,8 @@ pub(super) fn cursor(app: &mut LightcraftApp, ui: &mut egui::Ui, map: &CanvasMap
 /// the button that armed it, where a keyboard user can go on. Called each pass while no picker
 /// is armed.
 pub(super) fn restore_focus(app: &LightcraftApp, ui: &egui::Ui) {
+    // an unarmed picker's next session starts at the center again
+    ui.data_mut(|d| d.remove_temp::<(String, f64, f64)>(place_key()));
     let Some(tool) = ui.data_mut(|d| d.remove_temp::<String>(focused_key())) else { return };
     let focused = ui.memory(|m| m.focused());
     if focused.is_some_and(|f| f != crate::canvas_keys::id(CURSOR_KEY)) {
