@@ -696,7 +696,7 @@ fn main() -> eframe::Result {
                 lightcraft_ui_egui::i18n::set_language(app.ui.language);
                 app.integrated_titlebar = cfg!(target_os = "macos");
                 app.notices.extend(prefs_warning.map(|text| Notice::new(notices::SETTINGS_FILE_PROBLEM, text)));
-                app.notices.extend(launch_notices.into_iter().map(|text| Notice::new(notices::LIBRARY_NOT_OPENED, text)));
+                app.notices.extend(launch_notices);
                 app.notices.extend(window_notice.map(|text| Notice::new(notices::GRAPHICS_PROBLEM, text)));
                 app.notices.extend(restart_notice.map(|text| Notice::new(notices::GRAPHICS_PROBLEM, text)));
                 app.gpu_notice = true;
