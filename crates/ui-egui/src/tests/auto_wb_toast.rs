@@ -65,3 +65,23 @@ fn a_preset_click_keeps_the_kept_warning_in_the_toast() {
     let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
     assert!(toast.contains("Preset: Convert") && toast.contains("Auto white balance kept on 1 photo"), "{toast}");
 }
+
+/// A drag ended by leaving a tool (Done) says what the commit kept, as a slider release does; a cancelled drag is silent.
+#[test]
+fn a_drag_ended_by_done_toasts_what_it_kept() {
+    let mut h = Headless::new(LightcraftApp::new(unreadable_with_preset(), Services { png: None, ..Default::default() }), [1200.0, 800.0], 1.0);
+    h.step();
+    let drag = |h: &mut Headless| {
+        h.app.run("develop.beginInteraction", json!({"label": "Convert"})).unwrap();
+        h.app.run("develop.merge", json!({"settings": {"negative": {"enabled": true}}})).unwrap();
+    };
+    h.app.ui.right = crate::state::RightPanel::Masking;
+    drag(&mut h);
+    h.app.ui.toast = None;
+    h.app.run("develop.cancelInteraction", json!({})).unwrap();
+    assert!(h.app.ui.toast.is_none(), "a cancelled drag keeps nothing");
+    drag(&mut h);
+    h.app.run("tool.done", json!({})).unwrap();
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("Auto white balance kept on 1 photo"), "{toast}");
+}
