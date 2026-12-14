@@ -70,6 +70,18 @@ pub fn slider_named(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, 
     summarize(&shown.events, value)
 }
 
+/// [`slider_salted`] that paints `short` and is heard by its control's own label: the Channel Mixer draws "Red",
+/// "Green" and "Blue" under each output's sub-title, and a screen reader hears "Blue from Red" (issue #2158).
+pub(crate) fn slider_short(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, short: &str, salt: egui::Id) -> SliderOut {
+    let spoken = crate::i18n::tr(spec.label).to_owned();
+    let row = Row { spec, value, enabled, label: Some(short), salt, record: None };
+    let shown = field_named(ui, &row, Some(&spoken));
+    if !real(ui) {
+        return SliderOut::default();
+    }
+    summarize(&shown.events, value)
+}
+
 /// [`slider`], its state kept apart per `salt` (the photo it edits).
 pub(crate) fn slider_salted(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label: Option<&str>, salt: egui::Id) -> SliderOut {
     slider_row(ui, &Row { spec, value, enabled, label, salt, record: None })
@@ -441,7 +453,7 @@ fn publish(
                     // thumbs. Naming that span keeps a fraction along `slider:` the same fraction of the scale.
                     target = rect.shrink2(egui::vec2((thumb.bounds.width() * 0.5).min(rect.width() * 0.5), 0.0));
                     ctx.data_mut(|data| data.insert_temp(id.with("span"), target.width()));
-                    super::register_geometry(ctx, format!("sliderThumb:{}", spec.id), thumb.bounds);
+                    super::register_hit(ctx, format!("sliderThumb:{}", spec.id), thumb.bounds, hit);
                     hint(ui, element.id, thumb.bounds, row.enabled.then_some(reset_hint.as_str()));
                 }
                 if let Some(focus) = focus

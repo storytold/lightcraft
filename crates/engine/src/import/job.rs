@@ -369,6 +369,9 @@ pub(super) struct Reprepare {
 #[derive(Debug, Default)]
 pub struct Prepared {
     pub scanned: usize,
+    /// A Cancel left files of the batch undone (they have no item): the batch is not the whole of
+    /// what was asked. A Cancel that came after the last file was prepared leaves this `false`.
+    pub cut_short: bool,
     /// What [`ImportJob::prepare`]'s folder walk left out.
     pub skipped: super::types::Skipped,
     pub(super) items: Vec<PreparedItem>,
@@ -1115,6 +1118,7 @@ impl ImportJob {
         let mut plan = Plan::default();
         for (path, info) in todo.into_iter().zip(probed) {
             if cancel.load(Relaxed) {
+                out.cut_short = true;
                 break;
             }
             let mut info = match info {
@@ -1135,6 +1139,7 @@ impl ImportJob {
             {
                 self.run_plan(&mut plan, &mut out, cancel);
                 if cancel.load(Relaxed) {
+                    out.cut_short = true;
                     break;
                 }
             }
@@ -1158,7 +1163,6 @@ impl ImportJob {
             // the XMP sidecar (or a file's embedded XMP), read before copying: its capture time files
             // and names the copy when the file itself has none (a skipped duplicate needs only that time)
             let raw = info.kind == MediaKind::Raw;
-            let has_embedded_xmp = raw || matches!(info.format.to_ascii_uppercase().as_str(), "JPEG" | "JPG" | "TIFF" | "TIF" | "PNG" | "WEBP");
             let skip_sidecar = duplicate_of.is_some() && info.captured.is_some() && !opts.read_duplicates;
             let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
             let frame = self.region_frame;
@@ -1166,7 +1170,7 @@ impl ImportJob {
             let mut embedded_sidecar = if skip_sidecar {
                 None
             } else {
-                info.xmp.as_deref().filter(|_| has_embedded_xmp).and_then(|x| match crate::sidecar::parse_sidecar_with(x, target, frame) {
+                info.xmp.as_deref().and_then(|x| match crate::sidecar::parse_sidecar_with(x, target, frame) {
                     Ok(sc) => Some(sc),
                     Err(e) => {
                         log::warn!("import {path}: embedded XMP: {e}");
@@ -1174,7 +1178,7 @@ impl ImportJob {
                     }
                 })
             };
-            // Embedded XMP on a rendered file (JPEG, TIFF, PNG, WebP) has develop adjustments
+            // Embedded XMP on a rendered file (JPEG, TIFF, PNG, WebP, HEIF, PSD, JPEG XL) has develop adjustments
             // already baked into the pixels; only raws/DNGs keep foreign develop settings from embedded XMP.
             if !raw && let Some(sc) = &mut embedded_sidecar {
                 sc.develop = None;
@@ -1268,6 +1272,7 @@ impl ImportJob {
                     if plan.pending_families.contains(&family) {
                         self.run_plan(&mut plan, &mut out, cancel);
                         if cancel.load(Relaxed) {
+                            out.cut_short = true;
                             break;
                         }
                     }
@@ -1318,6 +1323,8 @@ impl ImportJob {
             }))));
         }
         self.run_plan(&mut plan, &mut out, cancel);
+        // (`cut_short` says whether a Cancel stopped a file from being prepared: the flag itself may
+        // have been set after the last one was)
         out
     }
 
@@ -1332,7 +1339,10 @@ impl ImportJob {
                 Slot::Item(it) => it,
                 Slot::Transfer => match done.next().flatten() {
                     Some(it) => it,
-                    None => continue,
+                    None => {
+                        out.cut_short = true;
+                        continue;
+                    }
                 },
             };
             if let PreparedItem::Ready(r) = &item {
@@ -1393,6 +1403,7 @@ impl Session {
             cache: None,
             stages: None,
             view_cache: None,
+            original_keys: Default::default(),
             display: None,
             on_screen: false,
             slide: None,

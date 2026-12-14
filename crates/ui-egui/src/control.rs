@@ -396,6 +396,7 @@ fn set_ui(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value) -> Outcome {
             }
             u.collapsed_sidebar.clear();
             u.toast = app.ui.toast.clone();
+            u.kept_wb_toast = app.ui.kept_wb_toast.clone();
             // the panel a tool panel took the place of, to put back when it closes, survives a ui.set
             u.tool_return = app.ui.tool_return;
             u.right_seen = app.ui.right_seen;
@@ -410,6 +411,8 @@ fn set_ui(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value) -> Outcome {
             u.crop_pan_norm = app.ui.crop_pan_norm;
             u.crop_pan_rect = app.ui.crop_pan_rect;
             u.crop_pan_photo = app.ui.crop_pan_photo;
+            // the crop a Straighten drag began with: the drag's next step does not begin it again
+            u.crop_angle_from = app.ui.crop_angle_from;
             let right_changed = u.right != app.ui.right;
             crate::docking::cancel_replaced_gesture(app, u.docking.as_deref());
             app.ui = u;
@@ -439,6 +442,15 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             if id == "library.missing" {
                 // looks at every photo's file: on a worker thread, answered when it is done
                 let started = crate::missing_sweep::ask(app, req.reply.clone());
+                ctx.request_repaint();
+                return started;
+            }
+            if id == "library.findMissing"
+                && !params.get("found").is_some_and(Value::is_array)
+                && let Some(folder) = params.get("folder").and_then(Value::as_str)
+            {
+                // checks every photo's file and walks `folder`: on a worker thread, answered when it is done
+                let started = crate::menus::find_missing_for_control(app, folder.to_string(), req.reply.clone());
                 ctx.request_repaint();
                 return started;
             }
@@ -534,7 +546,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                         | crate::state::Dialog::LensDatabase { .. }
                         | crate::state::Dialog::TextPrompt { .. }
                 );
-                if (r.is_err() && (err_keep || crate::lightroom_destination::keeps_open_on_error(app, &d))) || keep {
+                if (r.is_err() && (err_keep || d.waits_for_path_copy() || crate::lightroom_destination::keeps_open_on_error(app, &d))) || keep {
                     // `start_import` clears the error through `app.ui.dialog`, but this handler
                     // holds the dialog it is confirming: a successful retry clears it here.
                     #[cfg(not(target_arch = "wasm32"))]
@@ -658,6 +670,19 @@ pub fn default_export_dir() -> String {
         .unwrap_or_default()
 }
 
+/// The selection in export order, used for both immediate and deferred exports.
+pub(crate) fn export_selection(app: &mut LightcraftApp) -> Vec<lightcraft_catalog::PhotoId> {
+    if app.session.selection.ids.is_empty() {
+        return app.session.active().into_iter().collect();
+    }
+    // Batch order (and `{seq}`) follows the grid order.
+    let sel: std::collections::HashSet<_> = app.session.selection.ids.iter().copied().collect();
+    let mut ids: Vec<_> = app.session.visible().iter().copied().filter(|id| sel.contains(id)).collect();
+    let shown: std::collections::HashSet<_> = ids.iter().copied().collect();
+    ids.extend(app.session.selection.ids.iter().filter(|id| !shown.contains(id)));
+    ids
+}
+
 /// Export the selected photos (UI command `app.export`). Params: see
 /// [`lightcraft_engine::export::ExportOptions::from_json`], plus `dir` (output folder) or `path`
 /// (exact output file, single photo), `ids` (default: the selection, else the active photo).
@@ -674,15 +699,7 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
             .iter()
             .map(|v| v.as_u64().map(lightcraft_catalog::PhotoId).ok_or("app.export: `ids` must be photo ids (whole numbers)"))
             .collect::<Result<_, _>>()?,
-        None if !app.session.selection.ids.is_empty() => {
-            // Batch order (and `{seq}`) follows the grid order.
-            let sel: std::collections::HashSet<_> = app.session.selection.ids.iter().copied().collect();
-            let mut v: Vec<_> = app.session.visible().iter().copied().filter(|id| sel.contains(id)).collect();
-            let shown: std::collections::HashSet<_> = v.iter().copied().collect();
-            v.extend(app.session.selection.ids.iter().filter(|id| !shown.contains(id)));
-            v
-        }
-        None => app.session.active().into_iter().collect(),
+        None => export_selection(app),
     };
     if ids.is_empty() {
         return Err("no photo selected".into());
@@ -953,7 +970,8 @@ pub(crate) fn gesture_events_at(
             Ok(GestureOutcome::done(Value::Null))
         }
         "ui.text" => {
-            app.synthetic.push(egui::Event::Text(s("text").unwrap_or("").to_string()));
+            let Some(text) = s("text") else { return Err("ui.text: `text` must be a string".into()) };
+            app.synthetic.push(egui::Event::Text(text.to_string()));
             ctx.request_repaint();
             Ok(GestureOutcome::done(Value::Null))
         }
@@ -969,6 +987,9 @@ pub(crate) fn gesture_events_at(
             // below cannot promise dispatch or delivery. With `text`, the synthetic
             // Event::Paste is filtered and canceled like other injected input.
             // The exact request's successful own-output witness already passed this one eligibility engine.
+            if p.get("text").is_some_and(|text| !text.is_string()) {
+                return Err("ui.clipboard: `text` must be a string".into());
+            }
             if !(matches!(paste, PasteDispatch::OwnOutput(true)) && s("action") == Some("paste") && s("text").is_none()) {
                 clipboard.check()?;
             }

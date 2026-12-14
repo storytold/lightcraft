@@ -58,6 +58,27 @@ fn the_grid_is_opt_in_and_bad_parameters_are_refused() {
     }
 }
 
+/// The scopes say which space they measured in, plot the same photo differently in another, and
+/// refuses a space it can't measure.
+#[test]
+fn a_scope_space_is_echoed_changes_the_plot_and_a_bad_one_is_refused() {
+    let mut s = demo();
+    let srgb = s.execute("photo.vectorscope", &json!({"size": 128})).unwrap();
+    let p3 = s.execute("photo.vectorscope", &json!({"size": 128, "space": "displayP3"})).unwrap();
+    assert_eq!(srgb["space"], json!("srgb"));
+    assert_eq!(p3["space"], json!("displayP3"));
+    assert!(p3["total"].as_u64().unwrap() > 0, "{p3}");
+    let w = s.execute("photo.waveform", &json!({"size": 64, "space": "rec2020"})).unwrap();
+    assert_eq!(w["space"], json!("rec2020"));
+    // the same photo's pixels are the same colours, so the cells held in each space differ
+    let mut cells = |space: &str| s.execute("photo.vectorscope", &json!({"size": 128, "space": space, "cells": true})).unwrap()["counts"].clone();
+    assert_ne!(cells("srgb"), cells("rec2020"));
+    for bad in [json!({"space": "prophoto"}), json!({"space": 3}), json!({"space": "nonsense"})] {
+        assert!(s.execute("photo.vectorscope", &bad).is_err(), "{bad}");
+        assert!(s.execute("photo.waveform", &bad).is_err(), "{bad}");
+    }
+}
+
 /// A read keeps the file it decoded for the next render, as a render for the screen does.
 #[test]
 fn the_decoded_photo_is_kept_for_the_next_render() {
