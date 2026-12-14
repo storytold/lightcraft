@@ -417,6 +417,41 @@ pub enum SurfaceErrorAction {
     RecreateSurface,
 }
 
+/// A terminal signal for one window device. A lost surface alone does not set it.
+#[derive(Debug, Default)]
+pub struct DeviceLoss {
+    lost: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "winit")]
+    wake: std::sync::OnceLock<std::sync::Weak<egui::Context>>,
+}
+
+impl DeviceLoss {
+    /// Wake the root even when the window is idle. The host owns the context.
+    #[cfg(feature = "winit")]
+    pub fn wake_on_loss(&self, ctx: &Arc<egui::Context>) {
+        let _ = self.wake.set(Arc::downgrade(ctx));
+        if self.is_lost() {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
+
+    /// Forward a loss if a host replaces the painter's device callback.
+    pub fn notify(&self) {
+        if self.lost.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        #[cfg(feature = "winit")]
+        if let Some(ctx) = self.wake.get().and_then(std::sync::Weak::upgrade) {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
+
+    /// A lost device cannot accept any more work.
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 /// Configuration for using wgpu with eframe or the egui-wgpu winit feature.
 #[derive(Clone)]
 pub struct WgpuConfiguration {
@@ -448,10 +483,10 @@ pub struct WgpuConfiguration {
     /// Set this to the host's fallback interval. By default, requests wait until recovery.
     pub deferred_capture_timeout: Option<web_time::Duration>,
 
-    /// Opt into a device-lost callback for the native painter. Supply a fresh flag per
-    /// device. If the host replaces the callback it must also set this flag on loss.
+    /// Opt into a device-lost callback for the native painter. Supply one signal per
+    /// device. If the host replaces the callback it must also notify this signal.
     /// The default leaves any callback on a supplied device untouched.
-    pub device_lost: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub device_lost: Option<Arc<DeviceLoss>>,
 }
 
 // Compile-time check that `WgpuConfiguration` is `Send + Sync`.

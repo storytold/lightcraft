@@ -561,10 +561,7 @@ impl Gpu {
         // wgpu reports a lost device (driver reset, GPU hang, watchdog) only here — never as an
         // error — so without this callback a lost device went unnoticed.
         device.set_device_lost_callback(move |reason, msg| {
-            if window {
-                crate::window_device_loss().store(true, Ordering::Release);
-            }
-            DEVICE_LOST.store(true, Ordering::Relaxed);
+            note_device_loss(window);
             log::error!("gpu: device lost ({reason:?}): {msg}");
             crate::mark_broken(&format!("device lost ({reason:?}): {msg}"));
         });
@@ -991,6 +988,13 @@ fn capped(mut limits: wgpu::Limits, cap: Option<(u64, u64)>) -> wgpu::Limits {
     limits
 }
 
+fn note_device_loss(window: bool) {
+    DEVICE_LOST.store(true, Ordering::Relaxed);
+    if window && let Some(notify) = crate::WINDOW_DEVICE_LOST.get() {
+        notify();
+    }
+}
+
 /// `device.poll` that never panics: see [`Gpu::poll`]. [`read_texture`] uses it too: its device
 /// (the window's, when adopted) shares the device-lost flag.
 fn poll_device(device: &wgpu::Device, t: wgpu::PollType) -> Result<wgpu::PollStatus, String> {
@@ -1007,7 +1011,8 @@ fn poll_device(device: &wgpu::Device, t: wgpu::PollType) -> Result<wgpu::PollSta
     match polled {
         Ok(r) => r.map_err(|e| e.to_string()),
         Err(_) => {
-            DEVICE_LOST.store(true, Ordering::Relaxed);
+            // A driver reset can make poll panic before wgpu delivers its callback.
+            note_device_loss(crate::existing_device().is_some_and(|gpu| gpu.window && &gpu.device == device));
             crate::mark_broken("device lost: Device::poll failed");
             Err("the device is lost (Device::poll failed)".into())
         }
@@ -1499,6 +1504,35 @@ mod tests {
         println!("CHILD: survived");
     }
 
+    #[test]
+    fn a_window_device_poll_failure_notifies_the_host() {
+        if run_child("window_poll_child").is_none() {
+            lightcraft_testkit::skip!(Gpu, "no window device");
+        }
+    }
+
+    #[test]
+    #[ignore = "run in its own process by a_window_device_poll_failure_notifies_the_host"]
+    fn window_poll_child() {
+        let Some((device, queue, info)) = test_device() else {
+            println!("CHILD: no GPU");
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::set_window_device_lost_callback(move || {
+            let _ = tx.send(());
+        });
+        if crate::adopt_window_device(device, queue, info).is_err() {
+            println!("CHILD: no GPU");
+            return;
+        }
+        let g = crate::existing_device().unwrap();
+        super::SIMULATED_LOST_POLL.with(|c| c.set(true));
+        assert!(g.poll(wgpu::PollType::Poll).is_err());
+        assert!(rx.try_recv().is_ok());
+        println!("CHILD: survived");
+    }
+
     /// A Metal device really lost (its command buffers exhausted) is never polled again.
     #[test]
     fn a_really_lost_device_is_not_polled_again() {
@@ -1644,6 +1678,10 @@ mod tests {
             println!("CHILD: no GPU");
             return;
         };
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::set_window_device_lost_callback(move || {
+            let _ = tx.send(());
+        });
         let src = g.upload(&[1u32; 1024]);
         drop(g.upload(&[2u32; 1024])); // pooled: trimming it polls
         super::SIMULATED_LOST_POLL.with(|c| c.set(true));
@@ -1656,6 +1694,7 @@ mod tests {
         assert!(r.is_ok(), "the lost device fails the render without a panic");
         assert!(super::failed(), "the render failed, so it is redone on the CPU");
         assert!(!crate::available(), "the GPU is not used again");
+        assert!(rx.try_recv().is_err(), "loss of a separate compute device must not close the window");
         // a render that panics for another reason still unwinds through a destructor that polls
         drop(g.upload(&[3u32; 1024]));
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

@@ -302,12 +302,14 @@ static WARM_UP: exit::Gate = exit::Gate::new();
 #[cfg(not(target_arch = "wasm32"))]
 static WINDOW_PENDING: AtomicBool = AtomicBool::new(false);
 
-/// LightCraft has one window device per process. When compute adopts it, wgpu replaces
-/// the painter's loss callback. Both owners must notify the same surface configuration code.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn window_device_loss() -> Arc<AtomicBool> {
-    static LOST: std::sync::LazyLock<Arc<AtomicBool>> = std::sync::LazyLock::new(Arc::default);
-    Arc::clone(&LOST)
+static WINDOW_DEVICE_LOST: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+/// Register the host's loss signal before adoption. LightCraft has one window device per
+/// process. When compute adopts it, wgpu replaces the painter's device callback.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_window_device_lost_callback(notify: impl Fn() + Send + Sync + 'static) {
+    let _ = WINDOW_DEVICE_LOST.set(Box::new(notify));
 }
 
 /// Announce (before spawning it) that [`adopt_window_device`] will run, or withdraw that when it

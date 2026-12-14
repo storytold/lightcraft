@@ -35,6 +35,37 @@ fn no_update_check_is_a_single_launch_option() {
 }
 
 #[test]
+fn window_device_loss_closes_the_root_once_even_without_a_panic() {
+    let recovery = WindowRecovery::for_test();
+    let ctx = std::sync::Arc::new(egui::Context::default());
+    let (tx, rx) = std::sync::mpsc::channel();
+    ctx.set_request_repaint_callback(move |request| {
+        let _ = tx.send(request.viewport_id);
+    });
+    recovery.loss.wake_on_loss(&ctx);
+    let mut raw = egui::RawInput::default();
+    assert!(!recovery.close_if_lost(&mut raw));
+    assert!(recovery.window_loss(true).is_none());
+    std::thread::scope(|scope| {
+        scope.spawn(|| recovery.loss.notify());
+    });
+    recovery.loss.notify();
+    assert_eq!(rx.try_recv(), Ok(egui::ViewportId::ROOT));
+    assert!(rx.try_recv().is_err());
+    assert!(recovery.window_loss(false).is_none(), "ordinary device teardown must not relaunch");
+    assert!(recovery.window_loss(true).is_some(), "a later unrelated wgpu panic can hide device loss");
+    raw.viewport_id = egui::ViewportId::from_hash_of("second");
+    assert!(recovery.close_if_lost(&mut raw));
+    assert!(recovery.window_loss(false).is_none());
+    raw.viewport_id = egui::ViewportId::ROOT;
+    assert!(recovery.close_if_lost(&mut raw));
+    assert!(recovery.close_if_lost(&mut raw));
+    assert!(raw.viewport().close_requested());
+    assert_eq!(raw.viewport().events.len(), 1);
+    assert!(recovery.window_loss(false).is_some());
+}
+
+#[test]
 fn desktop_clear_color_matches_the_framebuffer_with_a_modal_open() {
     let mut app = App(
         LightcraftApp::new(Session::new(), Services::default()),
@@ -52,7 +83,7 @@ fn desktop_clear_color_matches_the_framebuffer_with_a_modal_open() {
     let linear = egui::Rgba::from(background).to_array();
     for (target_format, expected) in [(None, gamma), (Some(F::Bgra8Unorm), gamma), (Some(F::Bgra8UnormSrgb), linear), (Some(F::Rgba16Float), linear)]
     {
-        app.2 = Some(HostWindow { ctx: egui::Context::default(), textures: None, target_format });
+        app.2 = Some(HostWindow { ctx: Default::default(), textures: None, target_format, recovery: WindowRecovery::for_test() });
         for visuals in [egui::Visuals::dark(), egui::Visuals::light()] {
             assert_eq!(eframe::App::clear_color(&app, &visuals), expected);
         }

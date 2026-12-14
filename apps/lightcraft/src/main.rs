@@ -126,7 +126,8 @@ struct App(LightcraftApp, PrefsWriter, Option<HostWindow>, NightlyExit, #[cfg(ta
 /// Host ownership, not a Context retained by its own plugin; the legacy `None` constructor remains valid.
 struct HostWindow {
     target_format: Option<eframe::wgpu::TextureFormat>,
-    ctx: egui::Context,
+    ctx: std::sync::Arc<egui::Context>,
+    recovery: std::sync::Arc<WindowRecovery>,
     textures: Option<WindowTextures>,
 }
 
@@ -249,6 +250,10 @@ impl eframe::App for App {
     }
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         note_for_restart(&self.0);
+        if self.2.as_ref().is_some_and(|window| window.recovery.loss.is_lost()) {
+            // The window cannot draw a close prompt. Let eframe save and shut down.
+            return;
+        }
         self.0.drain_ui_completions(ctx);
         #[cfg(target_os = "macos")]
         if let Some(m) = self.4.as_mut()
@@ -267,10 +272,18 @@ impl eframe::App for App {
     /// Forwards the host's raw-input pass to the app's hook before egui processes it, keeping
     /// modal/prompt input barriers and queued synthetic or dropped input ahead of the panels.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(window) = &self.2
+            && window.recovery.close_if_lost(raw)
+        {
+            return;
+        }
         self.0.drain_ui_completions(ctx);
         self.0.raw_input_hook(ctx, raw);
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if self.2.as_ref().is_some_and(|window| window.recovery.loss.is_lost()) {
+            return;
+        }
         self.0.perf.host_frame_ms = frame.info().cpu_usage.map(|s| f64::from(s) * 1000.0);
         // the GPU renderer adopted the window's device: its renders can be drawn as they are
         if lightcraft_engine::gpu::on_window_device()
@@ -307,6 +320,13 @@ impl eframe::App for App {
         // Everything is saved and background work has stopped: a controlled quit is a clean exit.
         // (On macOS this must come before the `exit(0)` below, which never returns.)
         self.3.finish();
+        // On macOS the event loop never returns to the normal recovery path.
+        #[cfg(target_os = "macos")]
+        if let Some(window) = &self.2
+            && let Some(reason) = window.recovery.window_loss(false)
+        {
+            window.recovery.handle_stop("its window stopped drawing", Some(reason), || {});
+        }
         // macOS (#1331): end the process here, before eframe tears the window down, as Quit from
         // the menu bar already does (PR #444). AccessKit's macOS adapter subclasses the window's
         // content view and restores its class on teardown; AppKit's Touch Bar support observes
@@ -621,7 +641,16 @@ fn main() -> eframe::Result {
     let hdr_display =
         hdr_override.unwrap_or_else(|| prefs.as_ref().map_or(lightcraft_ui_egui::state::HDR_DISPLAY_DEFAULT, |u| u.settings.hdr_display));
     wgpu_options.prefer_hdr = hdr_display;
-    wgpu_options.device_lost = Some(lightcraft_engine::gpu::window_device_loss());
+    let recovery = std::sync::Arc::new(WindowRecovery {
+        loss: Default::default(),
+        closing: Default::default(),
+        in_memory,
+        started_at,
+        restart_library,
+        log_file: log_file.clone(),
+    });
+    let app_recovery = recovery.clone();
+    wgpu_options.device_lost = Some(recovery.loss.clone());
     wgpu_options.deferred_capture_timeout = Some(lightcraft_ui_egui::SCREENSHOT_FALLBACK);
     win_files.arm(window_renderer);
     let win_files_app = win_files.clone();
@@ -814,12 +843,16 @@ fn main() -> eframe::Result {
                 // (LIGHTCRAFT_GPU_WINDOW=0: a device of its own, renders read back - for comparison or a driver
                 // that misbehaves with compute and drawing on one device)
                 let window_device = std::env::var_os("LIGHTCRAFT_GPU_WINDOW").is_none_or(|v| v != "0");
+                let ctx = std::sync::Arc::new(cc.egui_ctx.clone());
+                app_recovery.loss.wake_on_loss(&ctx);
+                let loss = app_recovery.loss.clone();
+                lightcraft_engine::gpu::set_window_device_lost_callback(move || loss.notify());
                 let window_textures =
                     cc.wgpu_render_state.as_ref().filter(|_| gpu_on && window_device).map(|rs| adopt_window_device(rs, &cc.egui_ctx));
                 Ok(Box::new(App(
                     app,
                     writer,
-                    Some(HostWindow { target_format: state.map(|s| s.target_format), ctx: cc.egui_ctx.clone(), textures: window_textures }),
+                    Some(HostWindow { target_format: state.map(|s| s.target_format), ctx, recovery: app_recovery, textures: window_textures }),
                     NightlyExit { session: session_state_in_callback, notice_shown: notice_shown_in_callback },
                     #[cfg(target_os = "macos")]
                     menu,
@@ -841,38 +874,18 @@ fn main() -> eframe::Result {
                 Err(eframe::Error::AppCreation("its window stopped drawing (the renderer panicked)".into()))
             }
         };
-        if let Err(e) = &stopped {
-            let lost = gpu_lost_reason().or(window_lost.clone());
-            // recorded first: the next start (the restart below, or the user's) renders on the CPU
-            let mut recorded = false;
-            if let Some(reason) = &lost
-                && !in_memory
-            {
-                recorded = record_gpu_lost(gpu_lost_marker_path().as_deref(), reason);
-            }
-            // the window is gone but the library is saved: start again rather than stop
-            // (the Nightly record is finished first, so the new process owns its own session
-            // instead of joining this one's doomed record as a secondary)
+        // A device callback can close the window cleanly, or precede a different wgpu panic.
+        let window_lost = window_lost.or_else(|| recovery.window_loss(stopped.is_err()));
+        if stopped.is_err() || window_lost.is_some() {
+            let what = match &stopped {
+                Ok(()) => "its window stopped drawing".to_string(),
+                Err(eframe::Error::AppCreation(m)) => m.to_string(),
+                Err(e) => e.to_string(),
+            };
             let finish = || nightly_session::finish_once(&session_state, notice_shown.load(std::sync::atomic::Ordering::Relaxed));
-            // Not while launch files wait for the library chooser: the restart would drop them, and
-            // choosing a library afterwards would import nothing. Without a marker on disk
-            // (`LIGHTCRAFT_NO_PREFS`, a failed write) the restart is told to use the CPU itself.
-            let files_held = LAUNCH_FILES_HELD.load(std::sync::atomic::Ordering::Relaxed);
-            let too_soon = lost_again_too_soon(window_gpu::relaunched_after_gpu_lost(), started_at.elapsed());
-            if window_lost.is_some() && too_soon {
-                log::warn!("window: the GPU was lost again right after a restart; not restarting");
-            }
-            // the library open now, else the launch's choice
-            let library = RESTART_LIBRARY.lock().map_or_else(|_| restart_library.clone(), |l| l.clone());
-            if window_lost.is_some() && !in_memory && !files_held && !too_soon && restart_after_gpu_lost(library.as_deref(), !recorded, finish) {
+            if recovery.handle_stop(&what, window_lost, finish) {
                 return Ok(());
             }
-            // (not "app creation error: …": the app had been created)
-            let what = match e {
-                eframe::Error::AppCreation(m) => m.to_string(),
-                e => e.to_string(),
-            };
-            stopped_while_running(&stopped_text(&what, lost.as_deref()), log_file.as_deref());
         }
         nightly_session::finish_once(&session_state, notice_shown.load(std::sync::atomic::Ordering::Relaxed));
         return stopped;
@@ -913,6 +926,70 @@ fn main() -> eframe::Result {
     started
 }
 
+/// The callbacks only signal loss. The event loop owns library shutdown and relaunch.
+struct WindowRecovery {
+    loss: std::sync::Arc<eframe::egui_wgpu::DeviceLoss>,
+    closing: std::sync::atomic::AtomicBool,
+    in_memory: bool,
+    started_at: std::time::Instant,
+    restart_library: Option<std::path::PathBuf>,
+    log_file: Option<std::path::PathBuf>,
+}
+
+impl WindowRecovery {
+    /// eframe checks this event after the input hook, even for a hidden root window.
+    fn close_if_lost(&self, raw: &mut egui::RawInput) -> bool {
+        if !self.loss.is_lost() {
+            return false;
+        }
+        if raw.viewport_id == egui::ViewportId::ROOT {
+            self.closing.store(true, std::sync::atomic::Ordering::Release);
+            let root = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+            if !root.close_requested() {
+                root.events.push(egui::ViewportEvent::Close);
+            }
+        }
+        true
+    }
+
+    fn window_loss(&self, failed: bool) -> Option<String> {
+        // A device destroyed during ordinary teardown must not restart the app.
+        (self.closing.load(std::sync::atomic::Ordering::Acquire) || (failed && self.loss.is_lost()))
+            .then(|| "the window's GPU device was lost".to_string())
+    }
+
+    fn handle_stop(&self, what: &str, window_lost: Option<String>, finish: impl FnOnce()) -> bool {
+        let lost = gpu_lost_reason().or_else(|| window_lost.clone());
+        // Write the CPU fallback marker before the new process can read it.
+        let recorded = !self.in_memory && lost.as_ref().is_some_and(|reason| record_gpu_lost(gpu_lost_marker_path().as_deref(), reason));
+        let files_held = LAUNCH_FILES_HELD.load(std::sync::atomic::Ordering::Relaxed);
+        let too_soon = lost_again_too_soon(window_gpu::relaunched_after_gpu_lost(), self.started_at.elapsed());
+        if window_lost.is_some() && too_soon {
+            log::warn!("window: the GPU was lost again right after a restart; not restarting");
+        }
+        // A restart would discard the files in the library chooser. With no marker the
+        // child must select the CPU itself. Finish the Nightly session before spawn.
+        let library = RESTART_LIBRARY.lock().map_or_else(|_| self.restart_library.clone(), |l| l.clone());
+        if window_lost.is_some() && !self.in_memory && !files_held && !too_soon && restart_after_gpu_lost(library.as_deref(), !recorded, finish) {
+            return true;
+        }
+        stopped_while_running(&stopped_text(what, lost.as_deref()), self.log_file.as_deref());
+        false
+    }
+
+    #[cfg(test)]
+    fn for_test() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            loss: Default::default(),
+            closing: Default::default(),
+            started_at: std::time::Instant::now(),
+            in_memory: true,
+            log_file: None,
+            restart_library: None,
+        })
+    }
+}
+
 /// Launch files are held for the library chooser (`pending_import`), not yet imported.
 static LAUNCH_FILES_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -948,8 +1025,12 @@ fn native_exit_drains_the_final_owned_output_before_shutdown() {
         let ctx = egui::Context::default();
         let inner = LightcraftApp::new(Session::new(), Services::default());
         inner.install_framework(&ctx);
-        let mut app =
-            App(inner, PrefsWriter::default(), Some(HostWindow { target_format: None, ctx: ctx.clone(), textures: None }), NightlyExit::none());
+        let mut app = App(
+            inner,
+            PrefsWriter::default(),
+            Some(HostWindow { target_format: None, ctx: ctx.clone().into(), textures: None, recovery: WindowRecovery::for_test() }),
+            NightlyExit::none(),
+        );
         for _ in 0..3 {
             ctx.run_ui(egui::RawInput::default(), |ui| {
                 app.0.logic(ui.ctx());

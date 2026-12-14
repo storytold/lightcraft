@@ -12,10 +12,16 @@ use std::sync::Arc;
 pub(crate) mod hdr;
 
 impl WgpuConfiguration {
+    fn device_is_lost(&self) -> bool {
+        self.device_lost
+            .as_ref()
+            .is_some_and(|signal| signal.is_lost())
+    }
+
     pub(crate) fn watch_device(&self, device: &wgpu::Device) {
         if let Some(lost) = self.device_lost.clone() {
             device.set_device_lost_callback(move |reason, message| {
-                lost.store(true, std::sync::atomic::Ordering::Release);
+                lost.notify();
                 log::error!("Window device lost ({reason:?}): {message}");
             });
         }
@@ -31,15 +37,15 @@ impl WgpuConfiguration {
         let Some(lost) = &self.device_lost else {
             return configure();
         };
-        if lost.load(std::sync::atomic::Ordering::Acquire) {
+        if lost.is_lost() {
             return Err(crate::WgpuError::DeviceLost);
         }
-        let output = configure()?;
+        let output = configure();
         // A destroyed device rejects configure before wgpu drains its queue and delivers
         // the loss callback. A successful native configure already waited for that queue.
         // Bound any extra wait by the surface retry interval. wgpu 30 can panic on loss.
         #[cfg(not(target_arch = "wasm32"))]
-        if !lost.load(std::sync::atomic::Ordering::Acquire) {
+        if !lost.is_lost() {
             let poll = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 device.poll(wgpu::PollType::Wait {
                     submission_index: None,
@@ -48,14 +54,17 @@ impl WgpuConfiguration {
             }));
             match poll {
                 Ok(Ok(_)) => {}
-                Ok(Err(err)) => return Err(crate::WgpuError::PollSurfaceDevice(err)),
-                Err(_) => lost.store(true, std::sync::atomic::Ordering::Release),
+                Ok(Err(err)) if !lost.is_lost() => {
+                    return Err(crate::WgpuError::PollSurfaceDevice(err));
+                }
+                Ok(Err(_)) => {}
+                Err(_) => lost.notify(),
             }
         }
-        if lost.load(std::sync::atomic::Ordering::Acquire) {
+        if lost.is_lost() {
             return Err(crate::WgpuError::DeviceLost);
         }
-        Ok(output)
+        output
     }
 }
 
@@ -429,10 +438,13 @@ impl Painter {
         if viewport == ViewportId::ROOT {
             state.publish_output(render);
         }
-        state.recreate_after = result.as_ref().err().map(|err| {
-            log::warn!("Cannot configure {viewport:?}: {err}");
-            web_time::Instant::now() + hdr::REFRESH_INTERVAL
-        });
+        state.recreate_after = match &result {
+            Ok(_) | Err(crate::WgpuError::DeviceLost) => None,
+            Err(err) => {
+                log::warn!("Cannot configure {viewport:?}: {err}");
+                Some(web_time::Instant::now() + hdr::REFRESH_INTERVAL)
+            }
+        };
         result.map(|_| ())
     }
 
@@ -594,6 +606,9 @@ impl Painter {
         viewport_id: ViewportId,
         size: winit::dpi::PhysicalSize<u32>,
     ) -> Result<(), crate::WgpuError> {
+        if self.config.device_is_lost() {
+            return Err(crate::WgpuError::DeviceLost);
+        }
         // The device is kept for `catch_errors` below.
         let render_state = match self.render_state.take() {
             Some(render_state) => render_state,
@@ -730,6 +745,9 @@ impl Painter {
     ) -> Result<(), crate::WgpuError> {
         profiling::function_scope!();
 
+        if self.config.device_is_lost() {
+            return Err(crate::WgpuError::DeviceLost);
+        }
         // Configure the surface, and size the depth and MSAA textures,
         // within the device's limit; `surface_fit` keeps a non-zero side non-zero.
         let max_side = self.max_surface_side();
@@ -892,6 +910,7 @@ impl Painter {
         /// See <https://github.com/emilk/egui/pull/7928> for full context.
         struct RendererQueueGuard<'q> {
             queue: &'q wgpu::Queue,
+            config: &'q WgpuConfiguration,
             commands_submitted: bool,
         }
 
@@ -899,12 +918,19 @@ impl Painter {
             fn drop(&mut self) {
                 // Only submit an empty command buffer array if no commands were
                 // explicitly submitted.
-                if !self.commands_submitted {
+                if !self.commands_submitted
+                    && !self.config.device_is_lost()
+                    && !std::thread::panicking()
+                {
                     self.queue.submit([]);
                 }
             }
         }
 
+        if self.config.device_is_lost() {
+            textures_delta.clear();
+            return 0.0;
+        }
         let mut vsync_sec = 0.0;
 
         let Some(render_state) = self.render_state.as_mut() else {
@@ -913,6 +939,7 @@ impl Painter {
 
         let mut render_queue_guard = RendererQueueGuard {
             queue: &render_state.queue,
+            config: &self.config,
             commands_submitted: false,
         };
 
@@ -1015,6 +1042,10 @@ impl Painter {
             let _ = Self::configure_surface(viewport_id, surface_state, render_state, &self.config);
         }
 
+        if self.config.device_is_lost() {
+            textures_delta.clear();
+            return 0.0;
+        }
         if !capture_data.is_empty() || !surface_state.pending_captures.is_empty() {
             queue_captures(
                 &mut surface_state.pending_captures,
@@ -1046,7 +1077,9 @@ impl Painter {
             surface_state.publish_output(render_state);
         }
         let mut skip_frame = || {
-            render_state.queue.submit([]);
+            if !self.config.device_is_lost() {
+                render_state.queue.submit([]);
+            }
             render_queue_guard.commands_submitted = true;
             let mut renderer = render_state.renderer.write();
             for id in textures_delta.free.drain() {
@@ -1081,6 +1114,10 @@ impl Painter {
             output_frame
         };
 
+        if self.config.device_is_lost() {
+            textures_delta.clear();
+            return 0.0;
+        }
         // Occluded windows can capture offscreen. A lost or outdated surface must first
         // select its output again so the UI uses the rendition for the current display.
         let output_frame = match output_frame {
@@ -1257,6 +1294,10 @@ impl Painter {
             encoder.finish()
         };
 
+        if self.config.device_is_lost() {
+            textures_delta.clear();
+            return 0.0;
+        }
         // Submit the commands: both the main buffer and user-defined ones.
         {
             profiling::scope!("Queue::submit");
@@ -1348,6 +1389,7 @@ mod tests {
             ..Default::default()
         };
         config.watch_device(&device);
+        assert!(!config.device_is_lost());
         let format = wgpu::TextureFormat::Rgba16Float;
         assert_eq!(
             config.configure_if_live(&device, || Ok(format)).unwrap(),
@@ -1358,6 +1400,7 @@ mod tests {
             Ok(format)
         });
         assert!(matches!(result, Err(crate::WgpuError::DeviceLost)));
+        assert!(config.device_is_lost());
         assert!(matches!(
             config.configure_if_live::<()>(&device, || panic!("configured a lost device")),
             Err(crate::WgpuError::DeviceLost)
