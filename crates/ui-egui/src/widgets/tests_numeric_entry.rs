@@ -184,8 +184,11 @@ fn scrubbing_the_temperature_moves_it_about_as_far_as_the_thumb() {
     for from in [6500.0, 30000.0] {
         let mut h = Harness::on("wb.temp", from);
         let width = h.track_width();
-        h.scrub(width / 20.0, 5, false);
+        let outs = h.scrub(width / 20.0, 5, false);
         let thumb = h.spec.value_at(h.spec.position(from) + 1.0 / 20.0) - from;
+        // the release, with the pointer where the last move left it, keeps the value the drag showed
+        let dragged = outs[..outs.len() - 2].iter().rev().find_map(|out| out.value);
+        assert_eq!(dragged, Some(h.value), "from {from} K, the release moved the value");
         let scrubbed = h.value - from;
         assert!(scrubbed >= thumb * 0.7, "from {from} K, a scrub of {scrubbed} K where the thumb moves {thumb} K");
         assert!(scrubbed <= thumb * 1.1, "from {from} K, a scrub of {scrubbed} K where the thumb moves {thumb} K");
