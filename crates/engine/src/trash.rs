@@ -165,8 +165,10 @@ fn rename_no_replace(a: &Path, b: &Path) -> std::io::Result<()> {
     crate::rename::RealFs.rename_no_replace(a, b)
 }
 
-/// A folder is never moved to the Trash, only a file (a link goes as the link): a folder found
-/// where a photo's file was, such as at a redo after the file was replaced, stays where it is.
+/// A folder is not moved to the Trash, only a file (a link goes as the link): a folder found
+/// where a photo's file was, such as at a redo after the file was replaced, is refused before the
+/// move and stays where it is. One put there during the move itself goes to the Trash whole, and
+/// can be put back: neither system can be asked to move only a file.
 #[cfg(unix)]
 fn refuse_folder(path: &Path) -> Result<(), BinError> {
     match std::fs::symlink_metadata(path) {
@@ -402,31 +404,53 @@ pub mod xdg {
     ///
     /// A disk that can't hold a private folder of ours (it ignores the mode or shows another
     /// owner: some network shares and FAT-like disks, mounted with a fixed mode and owner) makes
-    /// the folder just made fail the check. Making it private afterwards is tried; when that
-    /// fails too, the folder is taken away again and the disk has no Trash (`Unsupported`),
-    /// every time and the same way. A folder that was already there is never loosened or
-    /// removed, and never taken for a disk without a Trash, whatever the disk: it is refused,
-    /// with how to put it right (including removing it).
+    /// the folder just made fail the check: see [`make_private`]. A folder that was already there
+    /// is never loosened or removed, and never taken for a disk without a Trash, whatever the
+    /// disk: it is refused, with how to put it right (including removing it).
     fn make(dir: &Path, uid: u32, need: Need) -> std::io::Result<()> {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::os::unix::fs::DirBuilderExt;
         let made = match std::fs::DirBuilder::new().mode(0o700).create(dir) {
             Ok(()) => true,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
             Err(e) => return Err(e),
         };
         match check(dir, uid, need) {
-            Err(e) if made && need == Need::Private && e.kind() == std::io::ErrorKind::PermissionDenied => {
-                // (only a folder the disk shows as ours is changed: never one it shows as another's)
-                let fixed = open_folder(dir)
-                    .and_then(|f| if f.metadata()?.uid() == uid { f.set_permissions(std::fs::Permissions::from_mode(0o700)) } else { Err(e) })
-                    .and_then(|()| check(dir, uid, need));
-                if fixed.is_ok() {
-                    return Ok(());
-                }
-                let _ = std::fs::remove_dir(dir);
-                Err(std::io::Error::new(std::io::ErrorKind::Unsupported, format!("{} can't be made private on this disk", dir.display())))
-            }
+            Err(e) if made && need == Need::Private && e.kind() == std::io::ErrorKind::PermissionDenied => make_private(dir, uid, e),
             other => other,
+        }
+    }
+
+    /// A private Trash folder just made that [`check`] refused (`refused`): made private when the
+    /// disk shows it as ours, else taken away. Only a disk that shows another owner, or refuses or
+    /// ignores the mode, has no Trash (`Unsupported`). A folder this process can't open (a umask
+    /// that took its own bits) is a failure.
+    fn make_private(dir: &Path, uid: u32, refused: std::io::Error) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let (folder, meta) = match open_folder(dir).and_then(|f| f.metadata().map(|m| (f, m))) {
+            Ok(opened) => opened,
+            Err(e) => return taken_away(dir, std::io::Error::other(format!("{} was just made but can't be opened: {e}", dir.display()))),
+        };
+        // (only a folder the disk shows as ours is changed: never one it shows as another's)
+        let fixed = if meta.uid() == uid {
+            folder.set_permissions(std::fs::Permissions::from_mode(0o700)).and_then(|()| check(dir, uid, Need::Private))
+        } else {
+            Err(refused)
+        };
+        drop(folder);
+        match fixed {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                taken_away(dir, std::io::Error::new(std::io::ErrorKind::Unsupported, format!("{} can't be made private on this disk", dir.display())))
+            }
+        }
+    }
+
+    /// Takes away a folder just made that can't be used, then answers `why`. One that can't be
+    /// taken away is a failure (an unusable folder is left there), never "no Trash".
+    fn taken_away(dir: &Path, why: std::io::Error) -> std::io::Result<()> {
+        match std::fs::remove_dir(dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(std::io::Error::other(format!("{why}; it can't be taken away again: {e}"))),
+            _ => Err(why),
         }
     }
 
@@ -584,30 +608,61 @@ pub mod xdg {
         // in a disk's own Trash the path is written from the disk's top
         let original = relative_to.as_deref().and_then(|top| path.strip_prefix(top).ok()).unwrap_or(&path);
         let record = format!("[Trash Info]\nPath={}\nDeletionDate={}\n", encoded(original), places.now);
-        // a name of its own: the info file is made first and never replaces one (the
-        // specification's way of reserving the name)
-        let base = name.to_string_lossy().to_string();
-        // the number goes before the extension (`photo.1.jpg`), as GLib's file managers name them, so the
-        // copy keeps its type; a name without an extension (no dot, or one only at its start or end) takes it at the end
+        move_in(&path, &name.to_string_lossy(), &files, &info, &record)
+    }
+
+    /// The longest name a file may have on the usual file systems, in bytes.
+    const NAME_MAX: usize = 255;
+    /// What a note's name adds to the name of its file.
+    const NOTE: &str = ".trashinfo";
+    /// Names numbered in order (`photo.1.jpg`, `photo.2.jpg`…) before numbers are drawn at random.
+    const IN_ORDER: u64 = 100;
+    /// Random numbers tried after those.
+    const DRAWN: u64 = 32;
+
+    /// The name in the Trash for `base`, numbered `n` (0: as it is). The number goes before the
+    /// extension (`photo.1.jpg`), as GLib's file managers name them, so the copy keeps its type; a
+    /// name without an extension (no dot, or one only at its start or end) takes it at the end. A
+    /// name too long to have a note beside it is cut short (`Path=` in the note keeps it whole).
+    fn candidate(base: &str, n: u64) -> String {
         let (stem, ext) = match base.rsplit_once('.') {
             Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => (stem, Some(ext)),
-            _ => (base.as_str(), None),
+            _ => (base, None),
         };
-        for n in 0..10_000u32 {
-            let unique = match (n, ext) {
-                (0, _) => base.clone(),
-                (n, Some(ext)) => format!("{stem}.{n}.{ext}"),
-                (n, None) => format!("{stem}.{n}"),
-            };
-            let (info_file, to) = (info.join(format!("{unique}.trashinfo")), files.join(&unique));
+        let number = if n == 0 { String::new() } else { format!(".{n}") };
+        let room = NAME_MAX - NOTE.len();
+        let tail = ext.map_or_else(|| number.clone(), |ext| format!("{number}.{ext}"));
+        if stem.len() + tail.len() <= room {
+            return format!("{stem}{tail}");
+        }
+        // (an "extension" that long is no type to keep)
+        let (stem, tail) = if ext.is_some_and(|ext| ext.len() > 32) { (base, number) } else { (stem, tail) };
+        let mut end = stem.len().min(room.saturating_sub(tail.len()));
+        while !stem.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}{tail}", stem.get(..end).unwrap_or_default())
+    }
+
+    /// Moves `path` into `files` under a name of its own, its note `record` in `info`. The info
+    /// file is made first and never replaces one (the specification's way of reserving the name).
+    fn move_in(path: &Path, base: &str, files: &Path, info: &Path, record: &str) -> Result<PathBuf, BinError> {
+        use std::hash::BuildHasher;
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let failed = |what: &str, e: std::io::Error| BinError::Failed(format!("{}: {what}: {e}", path.display()));
+        // (numbers in order first, then random ones: a folder holding very many files of one
+        // name is not walked through one by one)
+        let drawn = (0..DRAWN).map(|k| std::collections::hash_map::RandomState::new().hash_one(k) % 1_000_000_000);
+        for n in (0..IN_ORDER).chain(drawn) {
+            let unique = candidate(base, n);
+            let (info_file, to) = (info.join(format!("{unique}{NOTE}")), files.join(&unique));
             // (mode 600: the note holds an original path)
-            use std::os::unix::fs::OpenOptionsExt;
             match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&info_file) {
                 Ok(mut f) => {
-                    use std::io::Write;
                     // (never replacing a file of that name in the Trash, even one that came
                     // after the note was made)
-                    let moved = f.write_all(record.as_bytes()).and_then(|()| f.sync_all()).and_then(|()| super::rename_no_replace(&path, &to));
+                    let moved = f.write_all(record.as_bytes()).and_then(|()| f.sync_all()).and_then(|()| super::rename_no_replace(path, &to));
                     match moved {
                         Ok(()) => return Ok(to),
                         Err(e) => {
@@ -736,12 +791,21 @@ mod tests {
         assert!(!a.exists() && std::fs::read_to_string(&b).unwrap() == "a");
     }
 
+    /// A new scratch folder (never one that was there) with a `photos` folder in it.
     fn scratch(tag: &str) -> (Scratch, Places) {
-        let dir = std::env::temp_dir().join(format!("lc-xdg-trash-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("photos")).unwrap();
-        let places = Places { home_trash: dir.join("data/Trash"), uid: 1000, now: "2026-10-11T12:00:00".into() };
-        (Scratch(dir), places)
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = (0..1000)
+            .find_map(|_| {
+                let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let dir = std::env::temp_dir().join(format!("lc-xdg-trash-{tag}-{}-{n}", std::process::id()));
+                std::fs::create_dir(&dir).ok().map(|()| dir)
+            })
+            .expect("a new scratch folder");
+        // (the guard first, so a panic below still cleans up)
+        let dir = Scratch(dir);
+        std::fs::create_dir(dir.0.join("photos")).unwrap();
+        let places = Places { home_trash: dir.0.join("data/Trash"), uid: 1000, now: "2026-10-11T12:00:00".into() };
+        (dir, places)
     }
 
     /// A file goes to `files/`, with an info file that says where it was and when; a second file
@@ -821,6 +885,54 @@ mod tests {
         assert_eq!(at.parent(), Some(files.as_path()));
         assert_eq!(std::fs::read_to_string(places.home_trash.join("files/a.jpg")).unwrap(), "left");
         assert_eq!(std::fs::read_to_string(&at).unwrap(), "new");
+    }
+
+    /// Feature: moving a file to the Trash
+    ///   Scenario: a long name goes to the Trash with a note that fits beside it
+    ///     Given a photo whose name is nearly as long as a disk takes
+    ///     When it is moved to the Trash, and then another of the same name
+    ///     Then both go, each under a name of its own that is still a .jpg
+    ///     And each note's name fits the disk and says the photo's whole name
+    #[test]
+    fn a_long_name_goes_to_the_trash_with_a_note_that_fits_beside_it() {
+        let (dir, places) = scratch("long-name");
+        let name = format!("{}.jpg", "x".repeat(246));
+        let photo = dir.0.join("photos").join(&name);
+        let mut seen = Vec::new();
+        for contents in ["one", "two"] {
+            std::fs::write(&photo, contents).unwrap();
+            let at = trash(&photo, &places).unwrap();
+            let note = info_of(&at).unwrap();
+            assert!(note.file_name().unwrap().len() <= 255, "{note:?}");
+            assert_eq!(at.extension(), photo.extension());
+            let info = std::fs::read_to_string(&note).unwrap();
+            assert!(info.lines().nth(1).is_some_and(|path| path.ends_with(&format!("/{name}"))), "{info}");
+            assert_eq!(std::fs::read_to_string(&at).unwrap(), contents);
+            seen.push(at);
+        }
+        assert_ne!(seen.first(), seen.last());
+    }
+
+    /// Feature: moving a file to the Trash
+    ///   Scenario: a Trash with very many files of one name still takes one more
+    ///     Given the Trash has notes for "a.jpg" and for 10000 numbered copies of it
+    ///     When another "a.jpg" is moved to the Trash
+    ///     Then it goes, under a name none of them has
+    #[test]
+    fn a_trash_with_many_files_of_one_name_still_takes_one_more() {
+        let (dir, places) = scratch("many-names");
+        let info = places.home_trash.join("info");
+        std::fs::create_dir_all(&info).unwrap();
+        std::fs::write(info.join("a.jpg.trashinfo"), "").unwrap();
+        for n in 1..=10_000 {
+            std::fs::write(info.join(format!("a.{n}.jpg.trashinfo")), "").unwrap();
+        }
+        let photo = dir.0.join("photos/a.jpg");
+        std::fs::write(&photo, "x").unwrap();
+        let at = trash(&photo, &places).unwrap();
+        assert!(!photo.exists() && at.exists(), "{at:?}");
+        // (its note was made by this move, not one of the empty ones)
+        assert!(std::fs::metadata(info_of(&at).unwrap()).unwrap().len() > 0, "{at:?}");
     }
 
     /// Feature: finding the disk a folder is on
@@ -918,28 +1030,16 @@ mod tests {
     }
 
     /// A home Trash that can't be written to is a failure to put right, never "no Trash": the
-    /// file is then not offered for erasing.
+    /// file is then not offered for erasing. A file stands where the Trash needs a folder: no
+    /// permission is involved, so this holds for root too.
     #[test]
     fn a_home_trash_that_can_t_be_written_is_a_failure_not_a_missing_trash() {
-        use std::os::unix::fs::PermissionsExt;
-        let (dir, places) = scratch("readonly-home");
+        let (dir, places) = scratch("unwritable-home");
         let photo = dir.0.join("photos/a.jpg");
         std::fs::write(&photo, "x").unwrap();
-        // the Trash folder is there but takes nothing
-        std::fs::create_dir_all(&places.home_trash).unwrap();
-        std::fs::set_permissions(&places.home_trash, std::fs::Permissions::from_mode(0o555)).unwrap();
-        // restored even if the test panics, so the scratch folder can be removed
-        struct Restore(std::path::PathBuf);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
-            }
-        }
-        let _restore = Restore(places.home_trash.clone());
-        // running as root ignores permissions: nothing to check there
-        if std::fs::write(places.home_trash.join("probe"), "x").is_ok() {
-            return;
-        }
+        // the Trash folder is there but takes no note
+        std::fs::create_dir_all(places.home_trash.join("files")).unwrap();
+        std::fs::write(places.home_trash.join("info"), "").unwrap();
         let e = trash(&photo, &places);
         assert!(matches!(e, Err(BinError::Failed(_))), "{e:?}");
         assert!(photo.exists());
@@ -1279,15 +1379,13 @@ mod tests {
     #[ignore]
     #[cfg(target_os = "macos")]
     fn the_system_trash_takes_a_file_and_says_where_it_went() {
-        let dir = std::env::temp_dir().join(format!("lc-system-trash-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let photo = dir.join("lightcraft-trash-test.jpg");
+        let (dir, _) = scratch("system");
+        let photo = dir.0.join("lightcraft-trash-test.jpg");
         std::fs::write(&photo, "x").unwrap();
         let at = SystemBin.trash(&photo).unwrap().expect("the Finder's Trash says where");
         assert!(!photo.exists() && at.exists(), "{at:?}");
         SystemBin.put_back(&at, &photo).unwrap();
         assert!(photo.exists() && !at.exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The Finder says a folder of the startup disk has a Trash (run by hand, like the test above).
@@ -1298,9 +1396,25 @@ mod tests {
         assert_eq!(SystemBin.trash_here(&std::env::temp_dir()), TrashHere::Yes);
     }
 
+    /// The bytes a percent-encoded `Path=` value stands for.
+    fn decoded(value: &str) -> Vec<u8> {
+        let mut bytes = value.bytes();
+        let mut out = Vec::new();
+        while let Some(b) = bytes.next() {
+            if b == b'%' {
+                let hex = [bytes.next().unwrap(), bytes.next().unwrap()];
+                out.push(u8::from_str_radix(std::str::from_utf8(&hex).unwrap(), 16).unwrap());
+            } else {
+                out.push(b);
+            }
+        }
+        out
+    }
+
     /// A folder reached through a link is judged, and written in the note, as the folder it is.
     #[test]
     fn a_folder_reached_through_a_link_is_noted_by_its_real_path() {
+        use std::os::unix::ffi::OsStrExt;
         let (dir, places) = scratch("link");
         let real = dir.0.join("photos").canonicalize().unwrap();
         let link = dir.0.join("shortcut");
@@ -1310,7 +1424,10 @@ mod tests {
         let at = trash(&photo, &places).unwrap();
         let info = std::fs::read_to_string(info_of(&at).unwrap()).unwrap();
         let path = info.lines().nth(1).unwrap();
-        assert_eq!(path, format!("Path={}/a%20b.jpg", real.display()), "{path}");
+        let value = path.strip_prefix("Path=").expect(path);
+        // (compared decoded: the temporary folder's own name may need escapes too)
+        assert_eq!(decoded(value), real.join("a b.jpg").as_os_str().as_bytes(), "{path}");
+        assert!(value.ends_with("/a%20b.jpg"), "the space is escaped: {path}");
         assert!(!real.join("a b.jpg").exists());
     }
 }
