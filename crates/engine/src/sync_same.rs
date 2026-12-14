@@ -121,7 +121,9 @@ impl Session {
                 match src {
                     // with the facts its own decoder gave
                     Ok((src, info)) => {
-                        own.insert(x, lightcraft_pipeline::auto::auto_wb(&src, &info));
+                        // on the positive when that photo converts a negative, with its own settings
+                        let d = self.develop_of(x).unwrap_or_default();
+                        own.insert(x, lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src, &d), &info));
                     }
                     Err(e) => log::warn!("Auto Sync: Auto white balance on photo {}: {e}", x.0),
                 }

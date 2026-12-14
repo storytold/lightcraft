@@ -212,6 +212,29 @@ fn the_mixer_neutral_pick_reads_the_positive() {
     assert_ne!(run(false), run(true));
 }
 
+/// Auto Sync's Auto white balance is worked out on each photo's positive: a negative beside it gets
+/// what `develop.wb` Auto gives it alone.
+#[test]
+fn auto_sync_white_balance_reads_each_photos_positive() {
+    use super::autosync_wb::three_raws;
+    let (mut s, [a, b, _]) = three_raws();
+    let wb = |s: &Session| {
+        let d = s.develop_of(b).unwrap();
+        (d.wb.temp, d.wb.tint)
+    };
+    // what Auto gives the converted negative on its own
+    s.execute("library.select", &json!({"ids": [b.0], "active": b.0})).unwrap();
+    s.execute("develop.negative", &json!({})).unwrap();
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    let alone = wb(&s);
+    s.execute("develop.wb", &json!({"mode": "asShot"})).unwrap();
+    assert_ne!(wb(&s), alone);
+    // the same photo reached through the active photo's switch to Auto
+    s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    assert_eq!(wb(&s), alone);
+}
+
 /// A recipe that resets a Convert Negative slider to its default is a recipe, as for any slider
 /// (the conversion is left out of stored settings at its defaults).
 #[test]
