@@ -188,8 +188,7 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
         }
         // an imported folder of LUT profiles: Rename Group… / Delete Group…, as in the browser (not the camera profiles' group)
         if real {
-            let count = imported.iter().filter(|p| &p.2 == g).count();
-            super::super::profiles::profile_group_menu(app, ui, &row.inner.response, g, count);
+            super::super::profiles::profile_group_menu(app, ui, &row.inner.response, g);
         }
     }
     crate::widgets::menu_divider(ui);

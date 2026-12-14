@@ -91,7 +91,7 @@ fn show_with_thumbnail(
     for (title, tag, imported, list) in sections {
         let (open, header) = profile_group_header_response(ui, title, imported, list.len());
         if imported {
-            profile_group_menu(app, ui, &header, title, list.len());
+            profile_group_menu(app, ui, &header, title);
         }
         if !open {
             continue;
@@ -153,7 +153,7 @@ fn profile_group_header_response(ui: &mut egui::Ui, title: &str, imported: bool,
 
 /// Right-click menu of an imported profile group's header: rename it, or delete it with its profiles.
 /// Nothing for the camera profiles' group (not a folder of LUTs) or while only measuring.
-pub(crate) fn profile_group_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, header: &egui::Response, title: &str, count: usize) {
+pub(crate) fn profile_group_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, header: &egui::Response, title: &str) {
     use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
     use craft::ui::menu::{Menu, MenuItem};
     if title == lightcraft_engine::cmd::dcp_profiles::DCP_GROUP || ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
@@ -164,8 +164,9 @@ pub(crate) fn profile_group_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, hea
             crate::panels::dialogs::prompt(app, "Rename Profile Group", "Group name", title, "profile.renameGroup", json!({"group": title}), "name");
         }
         if MenuItem::new(crate::i18n::tr("Delete Group…")).show(ui).ran {
+            let ids = app.session.lut_profiles.iter().filter(|x| x.group == title).map(|x| x.id.clone()).collect();
             app.ui.dialog =
-                Some(crate::state::Dialog::DeleteProfileGroup { group: title.to_string(), count, library: app.session.library_generation() });
+                Some(crate::state::Dialog::DeleteProfileGroup { group: title.to_string(), ids, library: app.session.library_generation() });
         }
     });
 }

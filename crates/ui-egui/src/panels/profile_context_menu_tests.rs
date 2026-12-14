@@ -102,7 +102,29 @@ fn imported_group_header_offers_rename_and_delete_but_built_in_ones_do_not() {
     assert!(h.query_by_label("Rename Group…").is_some());
     h.get_by_label("Delete Group…").click();
     h.run_steps(3);
-    assert!(matches!(&h.state().ui.dialog, Some(crate::state::Dialog::DeleteProfileGroup { group, count: 1, .. }) if group == "Imported"));
+    assert!(
+        matches!(&h.state().ui.dialog, Some(crate::state::Dialog::DeleteProfileGroup { group, ids, .. }) if group == "Imported" && ids.len() == 1)
+    );
+}
+
+#[test]
+fn group_delete_confirmation_refuses_a_group_that_changed_since_it_was_asked() {
+    let (mut h, id) = harness();
+    h.run_steps(3);
+    right_click(&mut h, "profileGroup:lut:Imported");
+    h.get_by_label("Delete Group…").click();
+    h.run_steps(3);
+    let dlg = h.state().ui.dialog.clone().expect("the question");
+    // another profile joins the group while the question is open
+    let other = lightcraft_engine::cmd::lut_profiles::LutProfile {
+        id: "lut:late".into(),
+        name: "Late".into(),
+        group: "Imported".into(),
+        file: String::new(),
+    };
+    h.state_mut().session.lut_profiles.push(other);
+    assert!(crate::dialogs::confirm_dialog(h.state_mut(), &dlg).is_err());
+    assert!(h.state().session.lut_profiles.iter().any(|p| p.id == id), "nothing was deleted");
 }
 
 #[test]

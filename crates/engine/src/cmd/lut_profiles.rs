@@ -229,6 +229,30 @@ fn group_param(p: &Value, key: &str, c: &str) -> Result<String> {
     Ok(name)
 }
 
+/// The group a profile moves to: `p[key]` as an existing group is stored (spaces at the edges and all), else the name
+/// trimmed (see `group_param`) and spelled like a group that differs only in case.
+/// Profiles for which `ignore` is true don't count for the case match, so a group can still change its own capitalisation.
+fn destination_group(s: &Session, p: &Value, key: &str, c: &str, ignore: impl Fn(&LutProfile) -> bool) -> Result<String> {
+    let stored = str_param(p, key)
+        .filter(|raw| !raw.trim().eq_ignore_ascii_case(super::dcp_profiles::DCP_GROUP) && s.lut_profiles.iter().any(|x| x.group == *raw));
+    if let Some(raw) = stored {
+        return Ok(raw.to_string());
+    }
+    Ok(canonical_group(s, group_param(p, key, c)?, ignore))
+}
+
+/// The name of a profile already in `target` that one of the `moving` profiles (id, name) would share a name with there:
+/// presets name profiles by name, so they could not tell the two apart.
+fn name_clash(s: &Session, moving: &[(String, String)], target: &str) -> Option<String> {
+    use crate::profile_refs::norm;
+    moving.iter().find_map(|(_, name)| {
+        s.lut_profiles
+            .iter()
+            .find(|y| y.group == target && !moving.iter().any(|(id, _)| *id == y.id) && norm(&y.name) == norm(name))
+            .map(|y| y.name.clone())
+    })
+}
+
 /// Profile id prefix of imported LUT profiles.
 pub const LUT_PREFIX: &str = "lut:";
 
@@ -329,12 +353,16 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 const C: &str = "profile.moveImported";
                 let id = text_param(p, "id", C)?;
-                let group = group_param(p, "group", C)?;
-                let group = canonical_group(s, group, |x| x.id == id);
-                let Some(x) = s.lut_profiles.iter_mut().find(|x| x.id == id) else {
+                let group = destination_group(s, p, "group", C, |x| x.id == id)?;
+                let Some(moving) = s.lut_profiles.iter().find(|x| x.id == id).map(|x| (x.id.clone(), x.name.clone())) else {
                     return Err(bad(C, format!("`{id}` is not an imported LUT profile; only those can change group")));
                 };
-                x.group = group;
+                if let Some(other) = name_clash(s, &[moving], &group) {
+                    return Err(bad(C, format!("the group `{group}` already has a profile named `{other}`")));
+                }
+                if let Some(x) = s.lut_profiles.iter_mut().find(|x| x.id == id) {
+                    x.group = group;
+                }
                 // presets prefer the profile of their own group
                 crate::profile_refs::refresh(s);
                 s.save_prefs()?;
@@ -351,8 +379,12 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 const C: &str = "profile.renameGroup";
                 let group = existing_group_param(p, "group", C)?;
-                let name = group_param(p, "name", C)?;
-                let name = canonical_group(s, name, |x| x.group == group);
+                let name = destination_group(s, p, "name", C, |x| x.group == group)?;
+                let moving: Vec<(String, String)> =
+                    s.lut_profiles.iter().filter(|x| x.group == group).map(|x| (x.id.clone(), x.name.clone())).collect();
+                if let Some(other) = name_clash(s, &moving, &name) {
+                    return Err(bad(C, format!("the group `{name}` already has a profile named `{other}`")));
+                }
                 let renamed = s.lut_profiles.iter_mut().filter(|x| x.group == group).map(|x| x.group = name.clone()).count();
                 if renamed == 0 {
                     return Err(bad(C, format!("no imported profile group `{group}`")));

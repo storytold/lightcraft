@@ -2201,11 +2201,12 @@ fn delete_effects_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
 
 /// The body of the DeleteProfileGroup dialog.
 fn delete_profile_group_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
-    let Dialog::DeleteProfileGroup { group, count, .. } = dlg else { return };
-    ui.label(if *count == 1 {
+    let Dialog::DeleteProfileGroup { group, ids, .. } = dlg else { return };
+    let count = ids.len();
+    ui.label(if count == 1 {
         crate::i18n::tr_format!("Delete the group “{group}” and its profile?", group = group)
     } else {
-        crate::i18n::tr_format!("Delete the group “{group}” and its {n} profiles?", group = group, n = *count)
+        crate::i18n::tr_format!("Delete the group “{group}” and its {n} profiles?", group = group, n = count)
     });
     ui.label(
         egui::RichText::new(crate::i18n::tr("Photos using them develop with their own colour again. The files you imported stay where they are."))

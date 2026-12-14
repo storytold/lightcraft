@@ -5798,9 +5798,22 @@ fn imported_lut_profiles_change_group_and_groups_rename_and_delete() {
     assert!(s.execute("profile.renameImported", &json!({"id": "lut:w2", "name": "warm  film"})).is_err());
     s.lut_profiles.retain(|p| !p.id.starts_with("lut:w"));
 
+    // moving or joining a group must not put two profiles of one name in it
+    s.lut_profiles.push(LutProfile { name: "Warm Film".into(), ..lut("m1", "Negatives") });
+    s.lut_profiles.push(LutProfile { name: "warm film".into(), ..lut("m2", "Clash") });
+    assert!(s.execute("profile.moveImported", &json!({"id": "lut:m2", "group": "Negatives"})).is_err());
+    assert!(s.execute("profile.renameGroup", &json!({"group": "Clash", "name": "negatives"})).is_err());
+    assert_eq!(group_of(&s, "lut:m2").as_deref(), Some("Clash"));
+    s.lut_profiles.retain(|p| !p.id.starts_with("lut:m"));
+
     // a group is found by its name as it is stored, spaces at the edges and all
     s.lut_profiles.push(lut("p1", " Padded "));
     s.lut_profiles.push(lut("p2", "Padded"));
+    // moving into a group whose stored name has spaces at its edges joins it, not a trimmed twin
+    s.lut_profiles.push(lut("p3", "Other"));
+    s.execute("profile.moveImported", &json!({"id": "lut:p3", "group": " Padded "})).unwrap();
+    assert_eq!(group_of(&s, "lut:p3").as_deref(), Some(" Padded "));
+    s.lut_profiles.retain(|p| p.id != "lut:p3");
     s.execute("profile.renameGroup", &json!({"group": " Padded ", "name": "Spaced"})).unwrap();
     assert_eq!((group_of(&s, "lut:p1").as_deref(), group_of(&s, "lut:p2").as_deref()), (Some("Spaced"), Some("Padded")));
     s.execute("profile.deleteGroup", &json!({"group": "Padded"})).unwrap();
