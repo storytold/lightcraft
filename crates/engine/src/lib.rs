@@ -949,7 +949,10 @@ impl Session {
                 Op::SetMeta { id, meta } => {
                     if let Some(photo) = self.catalog.photo(*id) {
                         use cmd::face_detect::detector_made;
-                        if !photo.meta.regions.iter().filter(|r| detector_made(r)).eq(meta.regions.iter().filter(|r| detector_made(r))) {
+                        // (the background scan's own regions, applied by `apply_system`, are not counted)
+                        if invalidate_reads
+                            && !photo.meta.regions.iter().filter(|r| detector_made(r)).eq(meta.regions.iter().filter(|r| detector_made(r)))
+                        {
                             detector_regions_changed.push(*id);
                         }
                         if cmd::convert::decoded_metadata_changed(&photo.meta, meta) {
