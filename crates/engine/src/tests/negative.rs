@@ -260,3 +260,30 @@ fn switching_on_turns_the_section_eye_back_on() {
     s.execute("develop.negativePick", &json!({"x": 0.01, "y": 0.01})).unwrap();
     assert!(eye(&s), "a pick switches the conversion on and shows it");
 }
+
+/// An edit that switches the conversion off and Auto on reads each photo's own (unconverted)
+/// pixels, as Auto alone does with the conversion off.
+#[test]
+fn auto_sync_white_balance_follows_a_conversion_switched_off() {
+    use super::autosync_wb::three_raws;
+    let (mut s, [a, b, _]) = three_raws();
+    let wb = |s: &Session| {
+        let d = s.develop_of(b).unwrap();
+        (d.wb.temp, d.wb.tint)
+    };
+    // what Auto gives the photo with the conversion off
+    s.execute("library.select", &json!({"ids": [b.0], "active": b.0})).unwrap();
+    s.execute("develop.negative", &json!({"on": false})).unwrap();
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    let alone = wb(&s);
+    // the same photo converted, with As Shot
+    s.execute("develop.negative", &json!({})).unwrap();
+    s.execute("develop.wb", &json!({"mode": "asShot"})).unwrap();
+    assert_ne!(wb(&s), alone);
+    s.execute("library.select", &json!({"ids": [a.0], "active": a.0})).unwrap();
+    s.execute("develop.negative", &json!({})).unwrap();
+    s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": false}, "wb": {"mode": "auto"}}})).unwrap();
+    assert!(!s.develop_of(b).unwrap().negative.enabled);
+    assert_eq!(wb(&s), alone);
+}

@@ -109,9 +109,12 @@ impl Session {
     /// otherwise. A photo whose pixels don't load is left out (it keeps its white balance).
     pub(crate) fn own_auto_wb(&mut self, id: PhotoId, new: &DevelopSettings, label: &str) -> HashMap<PhotoId, (f64, f64)> {
         let mut own = HashMap::new();
-        if !self.auto_sync_applies(id, label) || new.wb.mode != WbMode::Auto || self.develop_of(id).is_some_and(|old| old.wb == new.wb) {
+        let Some(old) = self.develop_of(id) else { return own };
+        if !self.auto_sync_applies(id, label) || new.wb.mode != WbMode::Auto || old.wb == new.wb {
             return own;
         }
+        // each photo is read as the sync leaves it (its conversion included), not as it is now
+        let delta = Self::auto_sync_delta(&old, new);
         let others: Vec<PhotoId> = self.selection.ids.iter().copied().filter(|x| *x != id).collect();
         // decoded in parallel, a core's worth at a time: a big selection never holds more
         // decoded thumbnails at once than that, whatever the cache keeps
@@ -122,7 +125,9 @@ impl Session {
                     // with the facts its own decoder gave
                     Ok((src, info)) => {
                         // on the positive when that photo converts a negative, with its own settings
+                        // and the conversion fields the sync changes
                         let d = self.develop_of(x).unwrap_or_default();
+                        let d = delta.as_ref().map_or_else(|| (*d).clone(), |delta| lightcraft_develop::apply_partial(&d, delta, 1.0));
                         own.insert(x, lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src, &d), &info));
                     }
                     Err(e) => log::warn!("Auto Sync: Auto white balance on photo {}: {e}", x.0),

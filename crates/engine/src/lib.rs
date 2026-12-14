@@ -1497,20 +1497,10 @@ impl Session {
         d
     }
 
-    /// With Auto Sync on, the ops that carry an edit of the active photo `id` (to `new`, as asked,
-    /// before its crop is fitted) over to the other selected photos: only the settings that changed;
-    /// never spot removal or red eye (they belong to one photo's pixels), nor the rendering process
-    /// (Sync doesn't carry it either), nor history / snapshot restores. Constrain Crop then fits each
-    /// photo's own crop: the active photo's fitted crop is never copied over another's.
-    ///
-    /// White balance goes on each photo as the active photo's mode or value on the photo's own
-    /// scale ([`sync_same`]): As Shot its own camera white, Auto its own (`own_auto`, worked out on
-    /// its pixels), a Temp or Tint the same number, only the slider that moved.
-    fn auto_sync_ops(&self, id: PhotoId, new: &DevelopSettings, label: &str, own_auto: &std::collections::HashMap<PhotoId, (f64, f64)>) -> Vec<Op> {
-        if !self.auto_sync_applies(id, label) {
-            return Vec::new();
-        }
-        let Some(old) = self.develop_of(id) else { return Vec::new() };
+    /// What an edit of the active photo (`old` to `new`, as asked) hands the other selected photos
+    /// under Auto Sync: only the settings that changed, less what stays with each photo. `None`
+    /// when nothing is left to carry.
+    pub(crate) fn auto_sync_delta(old: &DevelopSettings, new: &DevelopSettings) -> Option<Value> {
         // (Remove Hot Pixels, omitted when off, and an identity channel mixer, omitted from stored
         // JSON, are stated on both sides as `hdr` below: switching either back is a change the synced
         // photos receive, not a key the delta silently drops)
@@ -1526,7 +1516,7 @@ impl Session {
         // Lens Blur is compared as stored, defaults left out, as on main: to_json_for_merge states them for copying only (issue #5190)
         old_json["lens_blur"] = serde_json::json!(old.lens_blur);
         new_json["lens_blur"] = serde_json::json!(new.lens_blur);
-        let Some(mut delta) = json_delta(&old_json, &new_json) else { return Vec::new() };
+        let mut delta = json_delta(&old_json, &new_json)?;
         if let Some(o) = delta.as_object_mut() {
             for k in ["spots", "red_eye", "version", "process"] {
                 o.remove(k);
@@ -1560,9 +1550,27 @@ impl Session {
                 n.insert("measured".into(), new_json["negative"]["measured"].clone());
             }
             if o.is_empty() {
-                return Vec::new();
+                return None;
             }
         }
+        Some(delta)
+    }
+
+    /// With Auto Sync on, the ops that carry an edit of the active photo `id` (to `new`, as asked,
+    /// before its crop is fitted) over to the other selected photos: only the settings that changed;
+    /// never spot removal or red eye (they belong to one photo's pixels), nor the rendering process
+    /// (Sync doesn't carry it either), nor history / snapshot restores. Constrain Crop then fits each
+    /// photo's own crop: the active photo's fitted crop is never copied over another's.
+    ///
+    /// White balance goes on each photo as the active photo's mode or value on the photo's own
+    /// scale ([`sync_same`]): As Shot its own camera white, Auto its own (`own_auto`, worked out on
+    /// its pixels), a Temp or Tint the same number, only the slider that moved.
+    fn auto_sync_ops(&self, id: PhotoId, new: &DevelopSettings, label: &str, own_auto: &std::collections::HashMap<PhotoId, (f64, f64)>) -> Vec<Op> {
+        if !self.auto_sync_applies(id, label) {
+            return Vec::new();
+        }
+        let Some(old) = self.develop_of(id) else { return Vec::new() };
+        let Some(delta) = Self::auto_sync_delta(&old, new) else { return Vec::new() };
         let ainfo = self.source_info(id);
         let wb_changed = old.wb != new.wb;
         self.selection
