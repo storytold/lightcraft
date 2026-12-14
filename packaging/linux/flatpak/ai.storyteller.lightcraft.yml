@@ -73,6 +73,7 @@ modules:
       - install -Dm644 packaging/linux/ai.storyteller.lightcraft.mime.xml /app/share/mime/packages/ai.storyteller.lightcraft.xml
       - mkdir -p /app/share/icons && cp -R assets/app-icon/hicolor /app/share/icons/
       - install -Dm644 NOTICE /app/share/doc/lightcraft/NOTICE
+      - install -Dm644 LICENSE-APACHE /app/share/doc/lightcraft/LICENSE-APACHE
       - install -Dm644 assets/ATTRIBUTION.md /app/share/doc/lightcraft/ATTRIBUTION.md
       - install -Dm644 assets/fonts/OFL-Inter.txt /app/share/doc/lightcraft/OFL-Inter.txt
       - >-

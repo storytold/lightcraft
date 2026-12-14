@@ -5989,3 +5989,5 @@ fn desktop_host_asks_the_os_fallback_for_bengali() {
     assert!(h.painted_text().iter().any(|t| t.contains("নমস্কার")), "Bengali search text was painted");
     assert!(asked.asked("Beng"), "desktop host asked the OS fallback for a Bengali face");
 }
+
+mod hdr_display;

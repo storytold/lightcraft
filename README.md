@@ -356,7 +356,7 @@ LightCraft is young and moving fast: **alpha**. **Where we honestly stand** (det
     optional SAM 3 model. AI Denoise supports Bayer RAW with separately installed weights, while X-Trans and
     linear-RGB denoise and Super Resolution remain missing; see [AI masks](docs/ai-masks.md) and [AI Denoise](docs/denoise.md);
   - **network libraries:** a preview reads the raw's header — or, for a CR3 or a TIFF raw whose preview tag sits past it, exactly the ranges the sparse planner names — and its embedded JPEG only (56.5 MB → 5.9 MB, 10 s → 1 s on the test share), but the *developed* picture still needs the sensor data over the wire; see [docs/raw-preview-reads.md](docs/raw-preview-reads.md);
-  - **on-screen HDR display, video import/editing, and the Book / Map module views.** Print layouts and
+  - **HDR in Compare and the secondary window, video import/editing, and the Book / Map module views.** Print layouts and
     colour-managed PDF output work; direct printer output and page overlays remain missing. Slideshow playback
     and export work, with a dedicated module editor and music still missing.
 - **What's next:** see [the ranked gaps](docs/gaps.md) and [the roadmap](docs/roadmap.md).
@@ -375,7 +375,7 @@ LightCraft is young and moving fast: **alpha**. **Where we honestly stand** (det
 | Detail: sharpening, luminance + colour noise reduction | ✅ · AI Denoise 🚧 (Bayer, user-installed weights; [setup](docs/denoise.md)), Super Resolution ⬜ |
 | Remove / Heal / Clone spots (auto source), non-generative Fill, editable spot pins, Visualize Spots, Red Eye and Pet Eye | ✅ · Fill uses PatchMatch; no generative fill |
 | Export: JPEG / PNG / TIFF / flat PSD / WebP / AVIF / JPEG XL / raw or rendered DNG / original, sizing, file-size limit, output sharpening, naming templates, batch, metadata policy, text or image watermark | ✅ |
-| HDR: HDR editing with a headroom limit, SDR rendition, Visualize HDR; gain map JPEG, PQ/HLG AVIF, PQ PNG/JPEG XL and float TIFF export | ✅ · HDR display ⬜ |
+| HDR: HDR editing with a headroom limit, SDR rendition, Visualize HDR; gain map JPEG, PQ/HLG AVIF, PQ PNG/JPEG XL and float TIFF export | ✅ · [HDR Develop preview](docs/hdr-display.md) 🟡 |
 | Library persistence (crash-safe op log + snapshots, background compaction, failed saves reported), disk thumbnail cache | ✅ |
 | Import: Add in place / Copy / Move, rename and folder templates, devices, duplicate detection, watched folders; Local folder browsing | ✅ |
 | MCP server (headless or live app, persistent libraries), CLI, control channel | ✅ |
@@ -644,8 +644,12 @@ The binary links directly to glibc (2.35 or later) and libgcc_s. Windowing and G
 
 RISC-V (riscv64): `lightcraft-<ver>-linux-riscv64.tar.gz`, a tarball only (glibc 2.39 or newer, e.g. Ubuntu 24.04+).
 
-On a Wayland desktop LightCraft runs through XWayland when it is available, because only X11 gives
-windows file drag-and-drop; set `LIGHTCRAFT_WAYLAND=1` to use native Wayland (sharper fractional scaling, no drop).
+On Linux, enable **Show HDR photos in HDR on HDR displays** in Settings ▸ Performance.
+Restart LightCraft to request native Wayland when WGPU uses Vulkan. The setting defaults to off. LightCraft uses XWayland when
+available if HDR is off, if the renderer uses OpenGL, or if automatic Wayland startup cannot open the display or create a compatible GPU surface.
+Native Wayland supports HDR and fractional scaling. To drag photos from the file manager into LightCraft, use XWayland.
+On native Wayland, use **Import** to open the files.
+`LIGHTCRAFT_WAYLAND=1` forces native Wayland. `LIGHTCRAFT_WAYLAND=0` selects XWayland when X11 is available.
 
 ### FreeBSD
 

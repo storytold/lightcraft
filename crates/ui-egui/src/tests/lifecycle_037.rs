@@ -624,6 +624,7 @@ fn hidden_slideshow_pauses_and_keeps_its_remaining_time() {
                 first_pixel: None,
                 pixels: None,
                 slide_photo: None,
+                hdr: None,
             },
         );
     }

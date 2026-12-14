@@ -6,6 +6,19 @@ fn session() -> crate::Session {
     s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     s
 }
+
+#[test]
+fn second_preview_uses_a_smaller_cached_thumbnail_without_the_original() {
+    let mut s = session();
+    let id = PhotoId(1);
+    let (cache, key) = s.thumb_job(id, 384).unwrap().cache.unwrap();
+    cache.put(key, Arc::new(Rgba8 { width: 384, height: 256, data: vec![[9, 21, 7, 255]; 384 * 256] }));
+    let result = s.second_preview_job(id, 1600).unwrap().run();
+    let image = result.rendered.unwrap().image;
+    assert_eq!((image.width, image.height), (384, 256));
+    assert_eq!(image.data[0], [9, 21, 7, 255]);
+}
+
 /// PERF-CULL: an unedited raw's camera JPEG is read once for the loupe and kept in memory for a
 /// step back; the full-size one (zoomed in) is made at the size asked for and kept nowhere; an
 /// edited raw or another file has none.

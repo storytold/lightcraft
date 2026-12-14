@@ -42,6 +42,10 @@ fn display_renders_match_readback_renders() {
         lightcraft_testkit::skip!(Gpu, "software adapter");
         return;
     }
+    let (send, loss) = std::sync::mpsc::channel();
+    lightcraft_gpu::set_window_device_lost_callback(move || {
+        let _ = send.send(());
+    });
     lightcraft_gpu::adopt_window_device(device.clone(), queue.clone(), info).expect("adopted");
     assert!(lightcraft_gpu::on_window_device());
     let raw = SourceInfo { raw: true, ..Default::default() };
@@ -77,4 +81,8 @@ fn display_renders_match_readback_renders() {
         Some(Output::Image(r)) => assert_eq!((r.image.width, r.image.height), (500, 400)),
         _ => panic!("a grown window comes back as pixels"),
     }
+    assert!(loss.try_recv().is_err());
+    device.destroy();
+    let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(60)) });
+    assert!(loss.try_recv().is_ok(), "the adopted device must also wake the window");
 }

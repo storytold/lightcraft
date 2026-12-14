@@ -302,6 +302,16 @@ static WARM_UP: exit::Gate = exit::Gate::new();
 #[cfg(not(target_arch = "wasm32"))]
 static WINDOW_PENDING: AtomicBool = AtomicBool::new(false);
 
+#[cfg(not(target_arch = "wasm32"))]
+static WINDOW_DEVICE_LOST: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+/// Register the host's loss signal before adoption. LightCraft has one window device per
+/// process. When compute adopts it, wgpu replaces the painter's device callback.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_window_device_lost_callback(notify: impl Fn() + Send + Sync + 'static) {
+    let _ = WINDOW_DEVICE_LOST.set(Box::new(notify));
+}
+
 /// Announce (before spawning it) that [`adopt_window_device`] will run, or withdraw that when it
 /// can't (`false`). Until it has finished, renders take the CPU path and [`warm_up`] does nothing.
 pub fn set_window_device_pending(pending: bool) {

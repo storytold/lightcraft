@@ -27,6 +27,7 @@ mod appearance;
 mod controls;
 mod display;
 mod general;
+mod hdr_display;
 mod import;
 mod libraries;
 mod map;

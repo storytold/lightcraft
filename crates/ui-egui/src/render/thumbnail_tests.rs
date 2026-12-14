@@ -331,6 +331,7 @@ fn larger_texture_for_another_key_does_not_count_as_current() {
         full_res: false,
         first_pixel: None,
         pixels: None,
+        hdr: None,
         native: None,
         slide_photo: None,
     };

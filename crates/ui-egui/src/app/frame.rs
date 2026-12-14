@@ -436,6 +436,9 @@ impl LightcraftApp {
 
     /// Presentation only: the window's panels, dialogs and overlays.
     pub(super) fn draw_window(&mut self, ui: &mut egui::Ui) {
+        if !self.drawing_offscreen {
+            self.loupe_hdr_drawn = false;
+        }
         let ctx = ui.ctx().clone();
         let t0 = monotonic_ms();
         panels::notices::begin_draw(self);
@@ -497,6 +500,9 @@ impl LightcraftApp {
         // (and the mask pin or component row under the pointer: the overlay shows that mask)
         self.ui.mask_hover_prev = self.ui.mask_hover.take();
         if self.ui.fullscreen {
+            // The fullscreen loupe bypasses the docked view's cache preparation.
+            let loupe_photo = self.session.active().filter(|_| self.ui.slideshow.is_none());
+            self.session.media.set_on_screen(loupe_photo);
             // full-screen preview: the photo alone on black
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))

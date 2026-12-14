@@ -567,8 +567,10 @@ egui 前端是一個可替換的 crate；它之下沒有任何東西知道 UI �
 
 RISC-V（riscv64）：`lightcraft-<ver>-linux-riscv64.tar.gz`，僅提供壓縮檔（glibc 2.39 或更新版本，例如 Ubuntu 24.04+）。
 
-在 Wayland 桌面環境中，LightCraft 會在可用時透過 XWayland 執行，因為只有 X11 支援
-視窗的檔案拖放；設定 `LIGHTCRAFT_WAYLAND=1` 可改用原生 Wayland（更清晰的小數縮放，但無法拖放）。
+在 Linux 上，HDR 顯示預設為關閉。在「設定」的「效能」頁面啟用 HDR 顯示後，請重新啟動 LightCraft。
+使用 Vulkan 時，LightCraft 會優先使用原生 Wayland。若未啟用 HDR、使用 OpenGL，或自動啟動時無法開啟 Wayland 顯示或建立相容的 GPU 繪圖表面，LightCraft 會在可用時改用 XWayland。
+原生 Wayland 支援 HDR 與分數縮放。若要從檔案管理員將相片拖入 LightCraft，請使用 XWayland。在原生 Wayland 下，請使用「匯入」開啟檔案。
+設定 `LIGHTCRAFT_WAYLAND=1` 可強制使用原生 Wayland；設定 `LIGHTCRAFT_WAYLAND=0` 可在 X11 可用時使用 XWayland。
 
 ### FreeBSD
 

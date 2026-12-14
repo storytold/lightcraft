@@ -747,6 +747,7 @@ impl Session {
             slide: None,
             preview_cut: None,
             display_fit: None,
+            hdr_display: false,
             ai_defringe: None,
             curve_input: None,
             cache_only: None,

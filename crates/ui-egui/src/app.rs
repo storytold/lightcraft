@@ -91,6 +91,8 @@ impl LightcraftApp {
             caches: Caches::default(),
             integrated_titlebar: false,
             window_movable: None,
+            hdr_presenter: None,
+            hdr_display_override: None,
             native_menu: false,
             native_shortcuts: Default::default(),
             recording_shortcut: None,
@@ -166,6 +168,7 @@ impl LightcraftApp {
             space_hand: None,
             brush_live: None,
             loupe_shown: None,
+            loupe_hdr_drawn: false,
             loupe_timing: Default::default(),
             prep_synced: false,
             look_ahead: Default::default(),
@@ -898,6 +901,8 @@ impl LightcraftApp {
         self.draw_window(ui);
         crate::shortcuts::finish_deferred(self, &ctx);
         self.capture_ui_completion(&ctx);
+        // Layout can start the first new render after logic polls the last job.
+        self.renderer.schedule_poll(&ctx);
     }
 }
 
