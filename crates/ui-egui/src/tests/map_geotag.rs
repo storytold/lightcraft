@@ -808,6 +808,57 @@ fn the_hover_card_takes_the_pointer_sits_clear_of_the_filter_bar_and_closes_with
     assert!(state(&mut h)["hoverCard"].is_null(), "no card without the Map view");
 }
 
+/// The wheel on a group's hover card doesn't zoom the map, and a pin lying under the card doesn't take the
+/// card over.
+#[test]
+fn a_pin_and_the_wheel_under_the_hover_card_are_the_cards() {
+    let (mut h, ids) = demo();
+    h.app.run("photo.setGps", json!({"ids": &ids[..3], "lat": 46.2, "lon": 6.15})).unwrap();
+    view(&mut h, 46.2, 6.15, 8.0);
+    let group = ids_of(&pin_of(&state(&mut h), ids[0]));
+    let pin = xy(&pin_of(&state(&mut h), ids[0]));
+    h.app.synthetic.push(egui::Event::PointerMoved(pin));
+    frames(&mut h, 3);
+    let card = widget(&h, "map:hoverThumb").expect("the card is drawn");
+    // a one-photo pin under the card's middle
+    let under = card.center();
+    let at = place_at(&state(&mut h), under);
+    h.app.run("photo.setGps", json!({"ids": [ids[3]], "lat": at.lat, "lon": at.lon})).unwrap();
+    frames(&mut h, 2);
+    h.app.synthetic.push(egui::Event::PointerMoved(under));
+    frames(&mut h, 3);
+    let s = state(&mut h);
+    let mut card_ids: Vec<u64> = s["hoverCard"]["ids"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+    card_ids.sort_unstable();
+    assert_eq!(card_ids, group, "the pin under the card didn't replace it: {s}");
+    // the wheel on the card
+    let zoom = s["zoom"].as_f64().unwrap();
+    h.app.synthetic.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, 80.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    });
+    frames(&mut h, 3);
+    assert_eq!(state(&mut h)["zoom"].as_f64(), Some(zoom), "the wheel on the card doesn't zoom the map");
+}
+
+/// Return on a focused single pin opens its loupe, though the pin's focus card was drawn the frame before.
+#[test]
+fn return_on_a_focused_single_pin_opens_its_loupe() {
+    let (mut h, ids) = demo();
+    view(&mut h, PLACES[5].0, PLACES[5].1, 8.0);
+    h.view.ctx.memory_mut(|m| m.request_focus(crate::panels::map::pin_focus_id(ids[5])));
+    frames(&mut h, 3);
+    assert!(widget(&h, "map:hoverThumb").is_some(), "the focused pin shows its preview");
+    let r = h.request("ui.key", json!({"key": "Enter"}), std::time::Duration::from_secs(20));
+    assert_eq!(r["ok"], true, "{r}");
+    frames(&mut h, 6);
+    assert!(h.painted_text().iter().any(|text| text == "Open in Detail"), "the loupe is drawn");
+    assert!(widget(&h, "map:hoverThumb").is_none(), "its card gave way");
+}
+
 /// `map.hoverCard` checks every parameter before it changes anything.
 #[test]
 fn map_hover_card_validates_all_its_parameters_first() {

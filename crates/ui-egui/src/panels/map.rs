@@ -749,7 +749,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             let group_card = focused.as_ref().is_some_and(|(ids, _)| ids.len() > 1 && ids.contains(&active_id.0));
             // …and so does a card kept open for the pin (the pointer moved from the pin onto it): the loupe
             // would be under it, with a live button
-            let kept_card = map_ui.hover_card.as_ref().is_some_and(|c| c.ids.contains(&active_id.0));
+            // (a card shown only for the pin's keyboard focus is not: the loupe takes its place)
+            let pointer = ui.input(|i| i.pointer.hover_pos());
+            let kept_card =
+                map_ui.hover_card.as_ref().is_some_and(|c| c.ids.contains(&active_id.0) && (c.held || pointer.is_some_and(|p| c.keep.contains(p))));
             if canvas_rect.contains(pin_pos) && hovered.is_none() && map_ui.pin_drag.is_none() && !group_card && !kept_card {
                 render_loupe_popover(app, ui, pin_pos, active_id, &mut map_ui);
                 loupe_shown = Some(active_id.0);
@@ -886,10 +889,7 @@ fn show_hover_card(
     let had_card = map_ui.hover_card.is_some();
     let held_card = map_ui.hover_card.clone().filter(|c| c.held && hidden);
     // the part of the map the filter bar and the toolbar leave free: the card goes above its pin there, or below
-    let free = Rect::from_min_max(
-        pos2(canvas_rect.left(), canvas_rect.top() + if map_ui.show_filter_bar { FILTER_BAR_H } else { 0.0 }),
-        pos2(canvas_rect.right(), canvas_rect.bottom() - TOOLBAR_H),
-    );
+    let free = card_free(canvas_rect, map_ui.show_filter_bar);
     map_ui.hover_card = match pointer_card.or(kept).or(focus_card).filter(|_| !hidden) {
         Some((ids, at)) => {
             let same = map_ui.hover_card.as_ref().filter(|c| c.ids == ids);
@@ -963,7 +963,7 @@ fn navigate(
         } else if !map_ui.locked
             && !busy
             && !carrying
-            && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+            && let Some(origin) = ui.input(|i| i.pointer.press_origin()).filter(|o| !on_open_card(map_ui, carrying, *o))
             && let Some(c) = pin_at(&before, local(origin))
             && let [id] = c.ids[..]
         {
@@ -1006,7 +1006,9 @@ fn navigate(
 
     // Scroll wheel zoom anchored to cursor; a double-click on the empty map zooms in
     let hovered_before = pointer.filter(|p| canvas_rect.contains(*p)).and_then(|p| pin_at(&before, local(p)));
-    if canvas_response.hovered() {
+    // (the open hover card takes the wheel and the double-click)
+    let on_card = pointer.is_some_and(|p| on_open_card(map_ui, carrying, p));
+    if canvas_response.hovered() && !on_card {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         let delta_zoom = if canvas_response.double_clicked() && hovered_before.is_none() {
             1.0
@@ -1312,7 +1314,9 @@ fn draw_pins(
     (canvas, canvas_response): (Rect, &egui::Response),
     map_ui: &crate::state::MapUi,
 ) -> PinInput {
-    let pointer = canvas_response.hover_pos();
+    // (a pin under the open hover card isn't hovered: the pointer is the card's)
+    let carrying = app.ui.dragging_photos.is_some();
+    let pointer = canvas_response.hover_pos().filter(|p| !on_open_card(map_ui, carrying, *p));
     let mut input = PinInput {
         clicked: None,
         double_clicked_photo: None,
@@ -1495,7 +1499,9 @@ fn pin_menu(
     (local, to_lat_lon): (impl Fn(Pos2) -> Point, impl Fn(Pos2) -> LatLon),
     map_ui: &mut crate::state::MapUi,
 ) {
-    if resp.secondary_clicked() {
+    // (a right-click on the open hover card isn't the map's)
+    let carrying = app.ui.dragging_photos.is_some();
+    if resp.secondary_clicked() && !resp.interact_pointer_pos().is_some_and(|p| on_open_card(map_ui, carrying, p)) {
         let at = resp.interact_pointer_pos();
         map_ui.menu_for = at.map(&local).and_then(|p| pin_at(clusters, p)).map(|c| c.ids.clone()).unwrap_or_default();
         map_ui.menu_at = at.map(&to_lat_lon).map(|c| (c.lat, c.lon));
@@ -1575,6 +1581,21 @@ fn pin_menu(
     }
 }
 
+/// The part of the map the filter bar and the toolbar leave free (where a hover card is placed).
+fn card_free(canvas_rect: Rect, filter_bar: bool) -> Rect {
+    Rect::from_min_max(
+        pos2(canvas_rect.left(), canvas_rect.top() + if filter_bar { FILTER_BAR_H } else { 0.0 }),
+        pos2(canvas_rect.right(), canvas_rect.bottom() - TOOLBAR_H),
+    )
+}
+
+/// Whether `p` is on the open hover card (as last frame drew it, unless `hidden`): the pointer is the card's
+/// then, not the map's or a pin's under it.
+fn on_open_card(map_ui: &crate::state::MapUi, hidden: bool, p: Pos2) -> bool {
+    let Some(canvas) = map_ui.last_canvas.filter(|_| !hidden && map_ui.pin_drag.is_none()) else { return false };
+    map_ui.hover_card.as_ref().is_some_and(|c| !c.ids.is_empty() && card_rect(c.at, card_free(canvas, map_ui.show_filter_bar)).contains(p))
+}
+
 /// Where the hover card of a pin drawn at `at` goes: above it, or below it when the room above is short
 /// (the filter bar is over the top of the map), as long as the room below is there (`free`: the part of the
 /// map the bars leave).
@@ -1598,7 +1619,8 @@ fn hover_thumbnail(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, (at, 
     app.map_drawn.hover_photo = Some(shown);
     // over the map, under its buttons: registered before them, so a button is the one hit where they overlap
     // (clicks only, not focus: Tab goes past the card, and Shift+arrows step it from the keyboard)
-    let on_card = ui.interact(card, egui::Id::unique("map-hover-card"), Sense::CLICK);
+    // (drags too: a drag that starts on the card doesn't pan the map)
+    let on_card = ui.interact(card, egui::Id::unique("map-hover-card"), Sense::click_and_drag());
     // a screen reader gets the card as a group named by what it shows, and a step (or another pin's
     // card) is read out through a live region
     let name = if ids.len() > 1 {
