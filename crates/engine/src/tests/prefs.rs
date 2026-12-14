@@ -186,7 +186,15 @@ fn the_face_region_frame_persists_with_the_library() {
     std::fs::write(lib.join("prefs.json"), r#"{"xmp": {"autoWrite": true, "naming": "full", "regionFrame": "sideways"}, "cacheMb": 321}"#).unwrap();
     let mut s = Session::new().with_fs();
     s.open_library(&lib, false).unwrap();
-    assert_eq!(s.xmp, crate::sidecar::XmpPrefs { auto_write: true, naming: crate::sidecar::SidecarNaming::Full, region_frame: RegionFrame::Detect });
+    assert_eq!(
+        s.xmp,
+        crate::sidecar::XmpPrefs {
+            auto_write: true,
+            naming: crate::sidecar::SidecarNaming::Full,
+            region_frame: RegionFrame::Detect,
+            reread_changed: false
+        }
+    );
     assert_eq!(s.cache_mb, 321);
     let warnings = s.take_library_warnings();
     assert!(!warnings.iter().any(|w| w.contains("prefs.json")), "{warnings:?}");

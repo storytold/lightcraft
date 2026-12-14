@@ -122,6 +122,7 @@ mod scope_space;
 mod scope_tabs;
 mod scroll;
 mod sidebar_reveal;
+mod sidecar_watch;
 mod slider_cancel;
 mod slider_reset;
 mod slideshow;
