@@ -1200,6 +1200,60 @@ fn a_bad_balance_is_an_error_and_changes_nothing() {
     }
 }
 
+/// A merge that changes only the balance choice measures the scan again with it, as
+/// `develop.negative` does, so the stored measurement stays the one its choice makes. One that
+/// carries its own measurement keeps it, and without a measurement the choice is just stored.
+#[test]
+fn a_merge_of_the_balance_choice_alone_measures_again() {
+    let choice = |neutral: bool| json!({"settings": {"negative": {"measure_neutral": neutral}}});
+    let mut s = cast_scan();
+    s.execute("develop.negative", &json!({})).unwrap();
+    let neutral = negative(&s);
+    s.execute("develop.merge", &choice(false)).unwrap();
+    let merged = negative(&s);
+    assert!(!merged.measure_neutral);
+    assert_ne!(merged.measured, neutral.measured, "the neutral measurement was replaced");
+    let mut t = cast_scan();
+    t.execute("develop.negative", &json!({"balance": "scene"})).unwrap();
+    assert_eq!(merged.measured, negative(&t).measured, "as develop.negative with that balance measures");
+    // and back
+    s.execute("develop.merge", &choice(true)).unwrap();
+    assert_eq!(negative(&s).measured, neutral.measured);
+    // a complete pair is kept as it comes
+    let pair = json!({"settings": {"negative": {"measure_neutral": false, "measured": neutral.measured}}});
+    s.execute("develop.merge", &pair).unwrap();
+    let n = negative(&s);
+    assert_eq!((n.measure_neutral, n.measured), (false, neutral.measured));
+    // without a measurement the choice is stored and nothing is measured
+    let mut u = cast_scan();
+    u.execute("develop.merge", &choice(false)).unwrap();
+    let n = negative(&u);
+    assert!(!n.measure_neutral && n.measured.is_none() && !n.enabled);
+}
+
+/// A preset that names only the balance choice acts as a merge of it.
+#[test]
+fn a_preset_of_the_balance_choice_alone_measures_again() {
+    let mut s = cast_scan();
+    s.execute("develop.negative", &json!({})).unwrap();
+    let neutral = negative(&s);
+    s.presets.push(lightcraft_develop::Preset {
+        id: "user.scene".into(),
+        name: "Scene".into(),
+        group: "Test".into(),
+        settings: json!({"negative": {"measure_neutral": false}}),
+        favorite: false,
+        builtin: false,
+    });
+    s.execute("preset.apply", &json!({"id": "user.scene"})).unwrap();
+    let n = negative(&s);
+    assert!(!n.measure_neutral);
+    assert_ne!(n.measured, neutral.measured);
+    let mut t = cast_scan();
+    t.execute("develop.negative", &json!({"balance": "scene"})).unwrap();
+    assert_eq!(n.measured, negative(&t).measured);
+}
+
 /// A crop with an area that has no pixels at the size of the scan (a hair-thin one from
 /// `develop.merge`) is an error, not a measurement of the whole scan; nothing changes.
 #[test]

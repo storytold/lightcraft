@@ -111,6 +111,28 @@ fn measure_scan(
     lightcraft_pipeline::negative::measure(&framed, border, neutral).map_err(|e| bad(c, e))
 }
 
+/// Keeps a stored measurement the one its balance choice makes. An edit (`partial`, a merge or a
+/// preset's settings) that changes `measure_neutral` without naming a `measured` measures `after`
+/// again with the new choice, as `develop.negative` does; one that carries a measurement of its
+/// own, and a photo without a measurement, are left as they are.
+pub(crate) fn measure_for_choice(
+    s: &mut Session,
+    id: crate::PhotoId,
+    before: &DevelopSettings,
+    after: &mut DevelopSettings,
+    partial: &Value,
+    c: &str,
+) -> Result<()> {
+    let (b, a) = (&before.negative, &after.negative);
+    let names_measurement = partial.get("negative").and_then(Value::as_object).is_some_and(|n| n.contains_key("measured"));
+    if !names_measurement && b.measured.is_some() && a.measure_neutral != b.measure_neutral {
+        let src = s.source_now(id, SCAN).map_err(|e| bad(c, e))?;
+        let m = measure_scan(&src, after, DEFAULT_BORDER, after.negative.measure_neutral, c)?;
+        after.negative.measured = Some(m);
+    }
+    Ok(())
+}
+
 /// Whether `a` and `b` give the same positive of a scan.
 pub(crate) fn converts_alike(a: &DevelopSettings, b: &DevelopSettings) -> bool {
     use lightcraft_pipeline::negative::enabled;
