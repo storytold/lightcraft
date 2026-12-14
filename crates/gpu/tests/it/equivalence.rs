@@ -1602,8 +1602,9 @@ fn lut_profiles_match() {
     }
 }
 
-/// Profiles with a colour table render on the GPU as on the CPU, the table baked for the render's output: in SDR and
-/// HDR, into the output space and into a display's (`lut_profiles_match` covers `.cube` LUTs only). Tables that clip
+/// Profiles with a colour table render on the GPU as on the CPU, the table baked for the render's output: in SDR into
+/// the output space and into a display's, and in HDR into the output space (the float HDR render doesn't go into a
+/// display's space, so there is no display case for it; `lut_profiles_match` covers `.cube` LUTs only). Tables that clip
 /// to their space (sRGB, and Rec. 2020: wider than the output, baked past SDR white in HDR) and one that extends it,
 /// at Amounts within and past full strength.
 #[test]
@@ -1636,7 +1637,6 @@ fn colour_table_profiles_match() {
             s.light.exposure = 1.5;
             let over = !id.ends_with("-clip");
             check_hdr(&format!("{id} {amount} HDR"), &src, &info, &s, &req, over);
-            check_hdr(&format!("{id} {amount} HDR on a display"), &src, &info, &s, &display, over);
         }
     }
 }
