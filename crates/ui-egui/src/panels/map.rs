@@ -1733,13 +1733,16 @@ mod tests {
         let fake = fake_tiles();
         let mut session = session_with_fake_tiles("ui-parent", fake.clone());
         let center = LatLon::new(48.8566, 2.3522).unwrap();
+        // the transport is held during each draw that expects nothing loaded yet, so a tile can't
+        // arrive mid-draw (the draw hands its tiles to the service before looking them up)
+        fake.hold.store(true, std::sync::atomic::Ordering::Release);
         let first = draw_once(&mut session, center, 10.0);
+        fake.hold.store(false, std::sync::atomic::Ordering::Release);
         assert!(first.missing > 0 && first.tiles == 0, "{first:?}");
         wait_idle(&session);
         let loaded = draw_once(&mut session, center, 10.0);
         assert!(loaded.tiles > 0 && loaded.missing == 0, "{loaded:?}");
-        // two zooms in: none of those tiles is loaded yet, but their zoom-10 ancestors are; the
-        // transport is held during the draw so a zoom-12 tile can't arrive mid-draw
+        // two zooms in: none of those tiles is loaded yet, but their zoom-10 ancestors are
         fake.hold.store(true, std::sync::atomic::Ordering::Release);
         let deeper = draw_once(&mut session, center, 12.0);
         fake.hold.store(false, std::sync::atomic::Ordering::Release);
