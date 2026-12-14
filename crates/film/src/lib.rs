@@ -230,8 +230,7 @@ impl Converter {
         let levelled = |neg: [f32; 3]| {
             let mut out = [0.0; 3];
             for ch in 0..3 {
-                let e = film::exposure_encoded(neg[ch], enc, t_black[ch], exponent[ch]);
-                out[ch] = ((e - 1.0) * scale).max(0.0);
+                out[ch] = levelled_positive(neg[ch], enc, t_black[ch], exponent[ch], scale);
             }
             out
         };
@@ -271,8 +270,7 @@ impl Converter {
     /// The levelled linear positive of channel `ch`'s scan value, exposure folded in, capped at
     /// [`LEVELS_CAP`].
     fn levelled(&self, v: f32, ch: usize) -> f32 {
-        let e = film::exposure_encoded(v, self.enc, self.t_black[ch], self.exponent[ch]);
-        ((e - 1.0) * self.scale).clamp(0.0, LEVELS_CAP)
+        levelled_positive(v, self.enc, self.t_black[ch], self.exponent[ch], self.scale)
     }
 
     /// The white and black points on a linear positive, clamped to 0..1.
@@ -422,6 +420,14 @@ pub const TABLE_SIZE: usize = 2048;
 /// Without it a scan value near zero puts a channel at 10⁸ and the colour stage's rounding
 /// then zeroes the other two.
 const LEVELS_CAP: f32 = 16.0;
+
+/// The levelled linear positive of one scan value, capped at [`LEVELS_CAP`]: the conversion and
+/// the neutral pick in [`Converter::new`] both go through it, so the colour stage sees the same
+/// values from either.
+fn levelled_positive(v: f32, enc: Encoding, t_black: f32, exponent: f32, scale: f32) -> f32 {
+    let e = film::exposure_encoded(v, enc, t_black, exponent);
+    ((e - 1.0) * scale).clamp(0.0, LEVELS_CAP)
+}
 
 /// Inputs below this (the tables' first eight entries) take the exact path in
 /// [`Converter::convert_with`]: a gamma of 0.2 or a highlight denser than the second entry
@@ -749,6 +755,25 @@ mod tests {
                 let (past_black, past_white) = (out[0][1], out[scans.len() - 1][1]);
                 assert!(past_white > past_black, "{enc:?} path {path}: past the white point is brighter: {out:?}");
                 assert!(out.windows(2).all(|w| w[1][1] >= w[0][1] - 1e-3), "{enc:?} path {path}: darker scans are brighter: {out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_neutral_picked_past_the_white_point_adds_no_cast() {
+        // On a narrow range the exposure of a scan past the white point overflows to f32::MAX in
+        // some channels and stays finite in others; the pick must see the cap, where all three
+        // channels read as clipped and equal, so that it neither tints nor is dropped.
+        let (base, black, white) = ([0.6; 3], [0.5; 3], [0.495; 3]);
+        for enc in [Encoding::Linear, Encoding::Srgb] {
+            let a = Analysis::from_scan_values(enc.encode3(base), enc.encode3(black), enc.encode3(white), enc).unwrap();
+            let pick = enc.encode3([0.3, 0.45, 0.485]);
+            let plain = Converter::new(&a, &Params::default(), enc, None);
+            let picked = Converter::new(&a, &Params::default(), enc, Some(pick));
+            for v in [0.4985, 0.497, 0.4955] {
+                let neg = enc.encode3([v; 3]);
+                let (want, got) = (plain.convert(neg), picked.convert(neg));
+                assert!((0..3).all(|ch| (want[ch] - got[ch]).abs() < 1e-4), "{enc:?} at {v}: {got:?} vs {want:?}");
             }
         }
     }
