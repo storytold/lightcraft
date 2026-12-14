@@ -609,4 +609,21 @@ mod auto_wb_follows {
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(wb(&s), before);
     }
+
+    #[test]
+    fn a_drag_back_to_the_start_restores_its_white_balance() {
+        let mut s = converted();
+        s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+        let before = wb(&s);
+        let undo = s.undo.len();
+        s.begin_interaction("Temp").unwrap();
+        s.execute("develop.set", &json!({"control": "negative.temp", "value": 40})).unwrap();
+        let away = wb(&s);
+        assert!(!close(away, before), "{away:?} vs {before:?}");
+        s.execute("develop.set", &json!({"control": "negative.temp", "value": 0})).unwrap();
+        assert!(close(wb(&s), before), "preview back at the start: {:?} vs {before:?}", wb(&s));
+        s.end_interaction().unwrap();
+        assert!(close(wb(&s), before), "committed {:?} vs {before:?}", wb(&s));
+        assert!(s.undo.len() <= undo + 1);
+    }
 }

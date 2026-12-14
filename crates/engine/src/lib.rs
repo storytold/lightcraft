@@ -1457,10 +1457,12 @@ impl Session {
         let requested = settings;
         let settings = Arc::new(self.fit_constrained_crop(id, requested.clone()));
         let crop_edited = self.develop_of(id).is_some_and(|d| d.crop.geometry != requested.crop.geometry);
-        if let Some(original) = self.interaction.as_ref().filter(|i| i.photo == id).map(|i| i.original.clone()) {
-            // a preview shows the Auto white balance of the positive it draws (about 2 ms on a thumbnail, so on every step)
+        if self.interaction.as_ref().is_some_and(|i| i.photo == id) {
+            // a preview shows the Auto white balance of the positive it draws (about 2 ms on a thumbnail, so on every step);
+            // it is compared with the preview shown now, whose stored white balance is the one `settings` carries
+            let shown_now = self.develop_of(id).unwrap_or_default();
             let mut shown = (*settings).clone();
-            let settings = match self.refresh_auto_wb(id, &original, &mut shown) {
+            let settings = match self.refresh_auto_wb(id, &shown_now, &mut shown) {
                 Ok(()) => Arc::new(shown),
                 Err(e) => {
                     log::warn!("Auto white balance on photo {}: {e}", id.0);
