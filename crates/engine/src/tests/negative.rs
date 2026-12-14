@@ -872,4 +872,63 @@ mod auto_wb_follows {
         s.execute("history.restore", &json!({"index": last})).unwrap();
         assert!(close(wb(&s), after), "restored {:?} vs {after:?}", wb(&s));
     }
+
+    /// A drag whose previews could not read the photo still asks for what its edits asked: at the end the pixels load
+    /// and the Auto white balance is worked out, as the same merge does outside a drag.
+    #[test]
+    fn a_drag_that_could_not_read_works_auto_out_at_its_end() {
+        let (mut s, id) = unreadable_auto();
+        s.execute("develop.wb", &json!({"mode": "custom", "temp": 4300.0, "tint": -7.0})).unwrap();
+        let custom = s.develop_of(id).unwrap().wb;
+        s.execute("develop.beginInteraction", &json!({"label": "Convert"})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}, "wb": {"mode": "auto", "temp": 7000.0, "tint": 20.0}}}))
+            .unwrap();
+        assert_eq!(s.develop_of(id).unwrap().wb, custom, "the preview could not work Auto out");
+        super::super::autosync_wb::raw_as_shot(&mut s, id, 5200.0, 4.0, false, 1.3);
+        let r = s.execute("develop.endInteraction", &json!({})).unwrap();
+        assert!(r.get("autoWbKept").is_none(), "{r}");
+        let d = s.develop_of(id).unwrap();
+        assert!(d.negative.enabled);
+        assert_eq!(d.wb.mode, lightcraft_develop::WbMode::Auto);
+        assert_ne!(d.wb, custom);
+        assert_ne!((d.wb.temp, d.wb.tint), (7000.0, 20.0), "worked out on the pixels, not taken from the edit");
+    }
+
+    /// When the pixels still don't load at the end, the commit keeps the start's white balance and says so.
+    #[test]
+    fn a_drag_that_cannot_read_at_its_end_keeps_the_start_white_balance() {
+        let (mut s, id) = unreadable_auto();
+        s.execute("develop.wb", &json!({"mode": "custom", "temp": 4300.0, "tint": -7.0})).unwrap();
+        let custom = s.develop_of(id).unwrap().wb;
+        s.execute("develop.beginInteraction", &json!({"label": "Convert"})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}, "wb": {"mode": "auto"}}})).unwrap();
+        let r = s.execute("develop.endInteraction", &json!({})).unwrap();
+        assert_eq!(r["autoWbKept"], json!([id.0]), "{r}");
+        assert_eq!(s.develop_of(id).unwrap().wb, custom);
+    }
+
+    /// A stored Auto that differs from Auto on the photo's pixels survives a drag that returns to its start, and
+    /// the other photos Auto Sync carries it to are not set to Auto.
+    #[test]
+    fn a_drag_back_to_the_start_keeps_a_stored_auto_that_the_pixels_do_not_give() {
+        use super::super::autosync_wb::three_raws;
+        let (mut s, [a, b, _]) = three_raws();
+        s.execute("develop.negative", &json!({})).unwrap();
+        s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+        s.execute("library.select", &json!({"ids": [b.0], "active": b.0})).unwrap();
+        s.execute("develop.wb", &json!({"mode": "custom", "temp": 4000.0, "tint": 0.0})).unwrap();
+        s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+        let mut d = (*s.develop_of(a).unwrap()).clone();
+        (d.wb.temp, d.wb.tint) = (4321.0, 7.0);
+        s.catalog.apply(lightcraft_catalog::Op::SetDevelop { id: a, settings: std::sync::Arc::new(d), label: "x".into(), edited: None }).unwrap();
+        let (a_before, b_before, undo) = (s.develop_of(a).unwrap().wb, s.develop_of(b).unwrap().wb, s.undo.len());
+        s.execute("develop.beginInteraction", &json!({"label": "Temp"})).unwrap();
+        for v in [40.0, 0.0] {
+            s.execute("develop.set", &json!({"control": "negative.temp", "value": v})).unwrap();
+        }
+        s.execute("develop.endInteraction", &json!({})).unwrap();
+        assert_eq!(s.develop_of(a).unwrap().wb, a_before);
+        assert_eq!(s.develop_of(b).unwrap().wb, b_before);
+        assert_eq!(s.undo.len(), undo, "no step for a drag that came back");
+    }
 }

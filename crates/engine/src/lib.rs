@@ -253,6 +253,10 @@ pub struct Interaction {
     /// untouched — the interaction is still told apart by it — so ending or cancelling the
     /// interaction comes back to this state, not to the settings from before the drag.
     pub superseded: Option<(Arc<DevelopSettings>, Option<String>)>,
+    /// The white balance the edits of the interaction ask for. The previews show another one when they work an Auto
+    /// out on the positive they draw, or keep the last one for a photo that doesn't load: only what is shown changes
+    /// then, and the end commits this one against the start.
+    pub requested_wb: lightcraft_develop::WhiteBalance,
 }
 
 /// Whether `op` sets photo `id`'s develop settings, itself or inside a batch.
@@ -993,6 +997,7 @@ impl Session {
             let after = self.develop_of(id);
             let edited = self.catalog.photo(id).and_then(|photo| photo.edited.clone());
             if let (Some(after), Some(i)) = (after, self.interaction.as_mut()) {
+                i.requested_wb = after.wb;
                 i.superseded = Some((after, edited));
             }
         }
@@ -1591,6 +1596,12 @@ impl Session {
             // a preview shows the Auto white balance of the positive it draws (about 2 ms on a thumbnail, so on every step);
             // it is compared with the preview shown now, whose stored white balance is the one `settings` carries
             let shown_now = self.develop_of(id).unwrap_or_default();
+            // an edit that leaves the white balance shown as it is doesn't ask for another one
+            if let Some(i) = &mut self.interaction
+                && requested.wb != shown_now.wb
+            {
+                i.requested_wb = requested.wb;
+            }
             let mut shown = (*settings).clone();
             if auto_wb == AutoWb::Refresh
                 && let Err(e) = self.refresh_auto_wb(id, &shown_now, &mut shown)
@@ -1924,8 +1935,16 @@ impl Session {
         let original = self.develop_of(id).unwrap_or_default();
         self.interaction_serial = self.interaction_serial.wrapping_add(1);
         let serial = self.interaction_serial;
-        self.interaction =
-            Some(Interaction { serial, label: label.into(), photo: id, original, original_edited, crop_edited: false, superseded: None });
+        self.interaction = Some(Interaction {
+            serial,
+            label: label.into(),
+            photo: id,
+            requested_wb: original.wb,
+            original,
+            original_edited,
+            crop_edited: false,
+            superseded: None,
+        });
         Ok(())
     }
 
@@ -1946,29 +1965,26 @@ impl Session {
             Some((settings, edited)) => (settings, edited),
             None => (i.original, i.original_edited),
         };
-        if *cur == *start {
-            // Live previews can change only the timestamp when a drag returns to its start.
-            if self.catalog.photo(i.photo).is_some_and(|photo| photo.edited != start_edited) {
+        // What the edits asked for: the previews may show another white balance (the Auto of the positive they drew, or
+        // the last one for pixels that didn't load). A crop nobody edited goes back to the original's: Constrain Crop
+        // fits it again for the final warp, and Auto Sync carries the edit, not the active photo's fitted crop
+        // (review of #1990).
+        let mut last = (*cur).clone();
+        last.wb = i.requested_wb;
+        if !i.crop_edited {
+            last.crop.geometry = start.crop.geometry;
+        }
+        if last == *start {
+            // Live previews can change only the timestamp (or the white balance shown) when a drag returns to its start.
+            if self.catalog.photo(i.photo).is_some_and(|photo| photo.edited != start_edited) || *cur != *start {
                 self.apply_silent(Op::SetDevelop { id: i.photo, settings: start, label: i.label, edited: start_edited })?;
             }
             return Ok(());
         }
-        // Restore the start silently, then commit the final value as one step. A crop nobody
-        // edited goes back to the original's: Constrain Crop fits it again for the final warp, and
-        // Auto Sync carries the edit, not the active photo's fitted crop (review of #1990).
+        // Restore the start silently, then commit the final value as one step. A conversion that changed works its Auto
+        // out on the final positive there (or keeps the start's and says so), one that didn't keeps the requested white
+        // balance: Auto Sync reads a white balance change off this commit.
         self.apply_silent(Op::SetDevelop { id: i.photo, settings: start.clone(), label: i.label.clone(), edited: start_edited })?;
-        let mut last = (*cur).clone();
-        if !i.crop_edited {
-            last.crop.geometry = start.crop.geometry;
-        }
-        // the previews rewrote an Auto white balance for the positive they drew: committed as it is, Auto Sync would
-        // read that as a white balance edit. The commit works the Auto of the final conversion out again.
-        if start.wb.mode == lightcraft_develop::WbMode::Auto
-            && last.wb.mode == lightcraft_develop::WbMode::Auto
-            && !cmd::converts_alike(&start, &last)
-        {
-            last.wb = start.wb;
-        }
         self.set_develop(i.photo, last, &i.label)
     }
 
