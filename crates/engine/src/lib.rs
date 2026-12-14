@@ -1845,7 +1845,13 @@ impl Session {
             if carries {
                 let n = o.entry("negative").or_insert_with(|| Value::Object(Default::default()));
                 if let Some(n) = n.as_object_mut() {
+                    // (no measurement before or after is no change to it: only the choice goes, and
+                    // a target that has a measurement keeps its choice, see `auto_sync_ops`)
+                    let unmeasured = old.negative.measured.is_none() && new.negative.measured.is_none();
                     for k in ["measured", "measure_neutral"] {
+                        if k == "measured" && unmeasured {
+                            continue;
+                        }
                         n.insert(k.into(), new_json["negative"][k].clone());
                     }
                 }
@@ -1881,6 +1887,11 @@ impl Session {
             .filter_map(|x| self.develop_of(*x).map(|d| (*x, d)))
             .filter_map(|(x, d)| {
                 let mut synced = lightcraft_develop::apply_partial(&d, &delta, 1.0);
+                // a choice sent without a measurement leaves a measured photo's pair together
+                let choice_only = delta.get("negative").and_then(Value::as_object).is_some_and(|n| !n.contains_key("measured"));
+                if choice_only && d.negative.measured.is_some() {
+                    synced.negative.measure_neutral = d.negative.measure_neutral;
+                }
                 if wb_changed {
                     sync_same::synced_wb(&ainfo, &old, new, &self.source_info(x), &d, own_auto.get(&x).copied(), &mut synced);
                 }

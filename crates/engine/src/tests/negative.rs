@@ -1338,3 +1338,31 @@ fn a_turned_crop_outside_the_scan_is_not_measured() {
     assert!(e.to_string().contains("too small"), "{e}");
     assert_eq!(negative(&s), before);
 }
+
+/// A choice changed on a photo without a measurement does not clear another photo's measurement,
+/// which keeps the choice it was made with; a photo without one takes the new choice. Clearing a
+/// measurement on the active photo clears it on the others.
+#[test]
+fn auto_sync_a_choice_without_a_measurement_leaves_a_measured_photo_whole() {
+    use super::autosync_wb::three_raws;
+    let (mut s, [a, b, c]) = three_raws();
+    let of = |s: &Session, id: lightcraft_catalog::PhotoId| s.develop_of(id).unwrap().negative.clone();
+    s.execute("library.select", &json!({"ids": [b.0], "active": b.0})).unwrap();
+    s.execute("develop.negative", &json!({})).unwrap();
+    let own = of(&s, b);
+    assert!(own.measured.is_some() && own.measure_neutral);
+    s.execute("library.select", &json!({"ids": [a.0, b.0, c.0], "active": a.0})).unwrap();
+    assert!(of(&s, a).measured.is_none());
+    s.execute("develop.merge", &json!({"settings": {"negative": {"measure_neutral": false}}})).unwrap();
+    assert!(!of(&s, a).measure_neutral);
+    assert_eq!(of(&s, b).measured, own.measured, "B keeps its measurement");
+    assert!(of(&s, b).measure_neutral, "and the choice it was made with");
+    assert!(!of(&s, c).measure_neutral, "a photo without one takes the choice");
+    // a real clear on the active photo clears the others
+    s.execute("library.select", &json!({"ids": [a.0], "active": a.0})).unwrap();
+    s.execute("develop.negative", &json!({"measure": true})).unwrap();
+    s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"negative": {"measured": null}}})).unwrap();
+    assert!(of(&s, a).measured.is_none());
+    assert!(of(&s, b).measured.is_none(), "cleared on A, cleared on B");
+}
