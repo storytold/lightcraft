@@ -665,6 +665,17 @@ fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, buttons: &[(&s
 /// Draw the prompt owning input, if any, and act on its answer: quit-while-tasks cancels jobs
 /// and re-checks for unsaved changes; quit-with-unsaved retries, quits or cancels; a settings
 /// notice is removed when acknowledged. Returns without drawing when no prompt is up.
+/// The notice the window shows now, if any: none while a quit prompt is up (it is drawn instead), nor a
+/// low-disk notice of the library open before, which [`show`] leaves undrawn until [`logic`] drops it.
+pub(crate) fn shown_notice(app: &LightcraftApp) -> Option<&Notice> {
+    if app.quit_prompt.is_some() {
+        return None;
+    }
+    let notice = app.notices.first()?;
+    let stale = app.disk_notice.as_ref().is_some_and(|(generation, text)| *text == notice.text && *generation != app.session.library_generation());
+    (!stale).then_some(notice)
+}
+
 pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     if let Some(QuitPrompt::Tasks(text)) = app.quit_prompt.clone() {
         let buttons = [("quitAnyway", "Quit Anyway", Choice::QuitAnyway), ("quitCancel", "Cancel", Choice::Cancel)];
@@ -763,8 +774,11 @@ mod tests {
         out.textures_delta.clear();
         assert_eq!(app.notices.len(), 1, "not answered");
         assert!(app.ui.dialog.is_none(), "Settings didn't open");
+        // nor reported as the notice on screen (`ui.inspect`'s `noticeHeading`, CodeRabbit on #5706)
+        assert!(super::shown_notice(&app).is_none(), "not on screen");
         // the current library's: drawn and answered
         app.disk_notice = app.disk_notice.take().map(|(_, t)| (app.session.library_generation(), t));
+        assert!(super::shown_notice(&app).is_some(), "on screen");
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| super::show(&mut app, ui.ctx()));
         out.textures_delta.clear();
         assert!(app.notices.is_empty(), "answered");

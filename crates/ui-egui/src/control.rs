@@ -149,9 +149,9 @@ pub fn inspect(app: &LightcraftApp, ctx: &egui::Context) -> Value {
         "status": app.ui.status,
         "copied": app.copied,
         "notices": app.notices.iter().map(|n| &n.text).collect::<Vec<_>>(),
-        // the heading (English key) of the notice on screen, the first in the queue; a quit prompt is
-        // drawn instead of it while one is up
-        "noticeHeading": app.notices.first().filter(|_| app.quit_prompt.is_none()).map(|n| n.heading),
+        // the heading (English key) of the notice on screen, the first in the queue unless a quit prompt
+        // or the previous library's low-disk notice keeps it off screen
+        "noticeHeading": crate::panels::notices::shown_notice(app).map(|n| n.heading),
         "quitPrompt": app.quit_prompt.as_ref().map(crate::QuitPrompt::text),
         // how hard the background face scan may work right now, and why it is judged so (see `panels::faces::scan_pace`)
         "faceScan": {"pace": app.caches.faces_pace, "focused": app.caches.faces_in_front, "pending": app.caches.faces_pending, "indexed": app.caches.faces_indexed},
