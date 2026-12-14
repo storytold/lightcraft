@@ -760,8 +760,9 @@ fn none_message(app: &LightcraftApp, ui: &egui::Ui, p: &egui::Painter, canvas: R
     match app.renderer.failure_of(slot, id) {
         Some(e) if slot == Slot::Before => before_failed(app, ui, p, canvas, id, e),
         Some(e) => {
-            p.text(canvas.center() - vec2(0.0, 10.0), Align2::CENTER_CENTER, crate::i18n::tr("This photo can't be opened"), t.semibold(14.0), t.text);
-            p.text(canvas.center() + vec2(0.0, 12.0), Align2::CENTER_CENTER, e, t.font(12.0), t.text_dim);
+            // wrapped and clipped to `canvas`, which is the After side of a wipe: a long error stays off the Before side
+            let heading = crate::i18n::tr("This photo can't be opened");
+            centred_lines(p, canvas, &[(heading, t.semibold(14.0), t.text), (e, t.font(12.0), t.text_dim)], 4.0);
         }
         None if app.ui.settings.loupe_messages => {
             p.text(canvas.center(), Align2::CENTER_CENTER, crate::i18n::tr("Rendering…"), t.font(13.0), t.text_dim);
@@ -778,27 +779,36 @@ fn before_failed(app: &LightcraftApp, ui: &egui::Ui, p: &egui::Painter, canvas: 
     let offline = app.session.catalog.photo(id).is_some_and(|ph| crate::thumb::offline_original(app, ph).is_some());
     // (no UI font has ▸, issue #1950: it reads as →, as in the translations)
     let hint = crate::thumb::failure_hint(offline).replace('▸', "→");
-    let wrap = (canvas.width() - 24.0).max(1.0);
-    let lines = [error, hint.as_str()].map(|s| {
-        let mut job = egui::text::LayoutJob::simple(s.to_string(), t.font(12.0), t.text_dim, wrap);
-        job.halign = Align2::CENTER_CENTER.x();
-        p.layout_job(job)
-    });
-    let gap = 6.0;
-    let height = lines[0].size().y + gap + lines[1].size().y;
-    let p = p.with_clip_rect(canvas.intersect(p.clip_rect()));
-    let mut y = canvas.center().y - height / 2.0;
-    let mut r = Rect::NOTHING;
-    for g in lines {
-        let at = pos2(canvas.center().x, y);
-        r = r.union(Rect::from_min_size(pos2(at.x - g.size().x / 2.0, y), g.size()));
-        y += g.size().y + gap;
-        p.galley(at, g, t.text_dim);
-    }
+    let r = centred_lines(p, canvas, &[(error, t.font(12.0), t.text_dim), (&hint, t.font(12.0), t.text_dim)], 6.0);
     let said = format!("{error}\n{hint}");
     let resp = ui.interact(r.intersect(canvas), egui::Id::unique(("loupe-before-failed", id.0)), egui::Sense::hover());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, said.clone()));
     crate::widgets::announce_live(&resp);
+}
+
+/// Paints `lines` one under the other, `gap` apart, centred in `canvas`, each wrapped to its width and clipped to it
+/// (a narrow pane or wipe side). Returns where they were painted.
+fn centred_lines(p: &egui::Painter, canvas: Rect, lines: &[(&str, egui::FontId, Color32)], gap: f32) -> Rect {
+    let wrap = (canvas.width() - 24.0).max(1.0);
+    let galleys: Vec<_> = lines
+        .iter()
+        .map(|(s, font, color)| {
+            let mut job = egui::text::LayoutJob::simple(s.to_string(), font.clone(), *color, wrap);
+            job.halign = Align2::CENTER_CENTER.x();
+            (p.layout_job(job), *color)
+        })
+        .collect();
+    let height = galleys.iter().map(|(g, _)| g.size().y).sum::<f32>() + gap * galleys.len().saturating_sub(1) as f32;
+    let p = p.with_clip_rect(canvas.intersect(p.clip_rect()));
+    let mut y = canvas.center().y - height / 2.0;
+    let mut r = Rect::NOTHING;
+    for (g, color) in galleys {
+        let at = pos2(canvas.center().x, y);
+        r = r.union(Rect::from_min_size(pos2(at.x - g.size().x / 2.0, y), g.size()));
+        y += g.size().y + gap;
+        p.galley(at, g, color);
+    }
+    r
 }
 
 /// The render failed while a stand-in is up: what is on screen is all there will be (also while a

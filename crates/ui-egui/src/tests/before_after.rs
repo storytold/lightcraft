@@ -586,6 +586,53 @@ fn a_failed_before_render_says_so_in_its_pane() {
     }
 }
 
+/// Review of #3993: in a wipe, a photo that can't be opened says so on the After side of the line. Its error was one
+/// unwrapped line clipped only to the canvas, so a long one ran over the line onto the Before side and past the
+/// canvas edge. It is now wrapped and clipped to its side, as the Before side's message is.
+#[test]
+fn a_long_error_stays_on_the_after_side_of_a_wipe() {
+    use crate::render::RenderOffload;
+    use lightcraft_engine::RenderJob;
+    use lightcraft_engine::media::RenderResult;
+    const ERROR: &str = "can't read D:/Photos/2026/Trips/A long folder name/Another long folder name/One more folder/IMG_20260101_123456.CR3";
+    /// Runs every job and fails it, thumbnails too, so nothing stands in for the photo. The Before side's render
+    /// fails with a short error of its own, so only the After side shows the long one.
+    struct AllFail(Vec<(Slot, RenderResult, f64)>);
+    impl RenderOffload for AllFail {
+        fn try_start(&mut self, slot: Slot, job: RenderJob) -> Option<RenderJob> {
+            let mut r = job.run();
+            r.rendered = Err(if matches!(slot, Slot::Before | Slot::RegionBefore) { "Before fails" } else { ERROR }.into());
+            self.0.push((slot, r, 0.0));
+            None
+        }
+        fn finished(&mut self) -> Vec<(Slot, RenderResult, f64)> {
+            std::mem::take(&mut self.0)
+        }
+    }
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    app.renderer.set_offload(Box::new(AllFail(Vec::new())));
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    let id = h.app.session.visible_cloned()[2];
+    assert_eq!(h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0], "active": id.0}}), T)["ok"], true);
+    h.app.ui.view = ViewMode::Detail;
+    h.app.ui.before_after = BeforeAfter::Split;
+    let error_shape = |h: &Headless| {
+        h.view.shapes.iter().find_map(|c| match &c.shape {
+            egui::epaint::Shape::Text(t) if t.galley.text().replace('\n', " ").contains("IMG_20260101_123456") => Some(t.visual_bounding_rect()),
+            _ => None,
+        })
+    };
+    assert!(
+        h.step_until(SETTLE, |h| h.app.renderer.failure_of(Slot::Main, id).is_some() && error_shape(h).is_some()),
+        "the After side says the photo can't be opened"
+    );
+    // (checked on the frame that paints it)
+    let (img, canvas) = (h.app.image_rect.expect("image"), h.app.canvas_rect.expect("canvas"));
+    let after_side = crate::region::window_clip(BeforeAfter::Split, false, canvas, canvas, img);
+    let text = error_shape(&h).expect("the error is painted");
+    assert!(after_side.expand(0.5).contains_rect(text), "the error {text:?} stays on the After side {after_side:?}");
+}
+
 /// Review of #3993: a wipe (Split, Top/Bottom wipe) drew the edited After view across the whole canvas and covered
 /// its Before side only once the Before render was there, so the edits showed on the Before side until then. The
 /// After view now stays on its side of the line, and the Before side follows the Before view's rule: with the Before
