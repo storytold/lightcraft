@@ -875,6 +875,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A worker renders a photo that uses an imported `.cube` LUT profile as the main thread's inline path does: the
+    /// LUT crosses with the job (a worker instance has no session, so nothing else could give it the table).
+    #[test]
+    fn a_worker_renders_the_jobs_cube_profile() {
+        let dir = std::env::temp_dir().join(format!("lc-web-wire-cube-{}", std::process::id()));
+        let pack = dir.join("Web Cube Looks");
+        let _ = std::fs::create_dir_all(&pack);
+        let mut cube = String::from("LUT_3D_SIZE 2\n");
+        for b in 0..2 {
+            for g in 0..2 {
+                for r in 0..2 {
+                    cube += &format!("{g} {r} {}\n", f64::from(b) * 0.3);
+                }
+            }
+        }
+        std::fs::write(pack.join("swap.cube"), cube).unwrap();
+        let mut s = Session::with_demo();
+        let r = s.execute("profile.import", &serde_json::json!({"paths": [pack.to_string_lossy()]})).unwrap();
+        let profile = r["imported"][0]["id"].as_str().expect("imported").to_string();
+        let id = s.visible_cloned()[0];
+        s.execute("library.select", &serde_json::json!({"ids": [id.0]})).unwrap();
+        let plain = s.thumb_job(id, 96).unwrap();
+        s.execute("develop.profile", &serde_json::json!({"id": profile, "amount": 100})).unwrap();
+        let job = s.thumb_job(id, 96).unwrap();
+        let mut wire = WireJob::from_job(&job, false, "Thumb");
+        assert!(wire.profile.as_ref().is_some_and(|p| p.content.is_some()), "the LUT goes with the job");
+        wire.ship_profile(&mut ProfileSlots::default());
+        let wire: WireJob = serde_json::from_str(&serde_json::to_string(&wire).unwrap()).unwrap();
+        let mut core = WorkerCore::default();
+        core.receive_profile(&wire).unwrap();
+        let remote = core.render(&wire, None).unwrap();
+        let source = job.source.load_source().unwrap();
+        let native = lightcraft_engine::pipeline::render(&source.image, &source.info_or(job.info.clone()), &job.settings, &job.request);
+        let without = lightcraft_engine::pipeline::render(&source.image, &source.info_or(plain.info.clone()), &plain.settings, &plain.request);
+        assert_ne!(native.image.data, without.image.data, "the LUT changes the photo");
+        assert_eq!(remote.image.data, native.image.data, "the worker renders the LUT as the inline path does");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The job's profile crosses with its fingerprint and comes out the same (the same fingerprint, rebuilt from its
     /// content); a worker sent it once holds it, so the next job sends only its id and fingerprint and still renders it.
     #[test]
