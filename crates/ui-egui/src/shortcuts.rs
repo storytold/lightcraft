@@ -426,6 +426,15 @@ fn matches(i: &egui::InputState, m: Modifiers, k: Key) -> bool {
     matches_with(i, &[], m, k)
 }
 
+/// Whether this pass has a fresh (non-repeat) press of `m` + `k`. A held chord keeps emitting
+/// `repeat: true` key events; [`matches_with`] accepts those, which is wrong for a toggle.
+fn fresh_press(i: &egui::InputState, m: Modifiers, k: Key) -> bool {
+    i.events.iter().any(|e| match e {
+        egui::Event::Key { key, physical_key, pressed: true, repeat: false, modifiers, .. } => key_matches(*key, *physical_key, *modifiers, m, k),
+        _ => false,
+    })
+}
+
 /// [`matches`] over the input's events and `extra`: the clipboard events the runtime routed to the window as edit
 /// commands (it keeps them from the raw input when no framework component takes them).
 fn matches_with(i: &egui::InputState, extra: &[egui::Event], m: Modifiers, k: Key) -> bool {
@@ -786,7 +795,9 @@ fn pressed_in(
                     if !space_repeat {
                         aliased.push(("view.zoomToggle", json!({})));
                     }
-                } else {
+                } else if id != "panel.profiles" || fresh_press(i, m, k) {
+                    // panel.profiles toggles Profiles ⇄ Edit: a held chord's key-repeat ticks must
+                    // not flicker the browser closed before the keys are released
                     fire.push(id.to_string());
                 }
             }

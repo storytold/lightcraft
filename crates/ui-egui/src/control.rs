@@ -907,6 +907,8 @@ pub(crate) fn gesture_events_at(
                 other => return Err(format!("ui.key: action {other:?} (press, down or up)")),
             };
             for pressed in [down.then_some(true), up.then_some(false)].into_iter().flatten() {
+                // egui overwrites `repeat` from its keys_down set: a first down is not a repeat,
+                // later downs while the key is held are (see egui InputState::begin_pass).
                 app.synthetic.push(egui::Event::Key { key: k, physical_key: None, pressed, repeat: false, modifiers: m });
             }
             ctx.request_repaint();

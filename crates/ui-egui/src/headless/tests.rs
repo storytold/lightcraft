@@ -1465,6 +1465,37 @@ fn alt_shift_p_opens_the_profile_browser() {
     h.settle(SETTLE);
 }
 
+/// Holding Alt+Shift+P past key-repeat must not flicker the browser: `panel.profiles` toggles
+/// Profiles ⇄ Edit, so only a fresh press may fire it. egui marks `repeat` from `keys_down`
+/// (first down is not a repeat; later downs while the key is held are), so the chord is held
+/// across the ticks rather than released between them.
+#[test]
+fn alt_shift_p_ignores_key_repeat() {
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    h.request("ui.set", json!({"view": "detail"}), t);
+    h.settle(SETTLE);
+    // first down opens (egui: not a repeat); no up yet — the chord stays held
+    h.request("ui.key", json!({"key": "p", "alt": true, "shift": true, "action": "down"}), t);
+    h.settle(SETTLE);
+    h.step();
+    assert_eq!(h.app.ui.right, crate::state::RightPanel::Profiles, "the first press opens the browser");
+    // further downs while the key is held are key-repeat ticks and must not toggle
+    for i in 0..5 {
+        h.request("ui.key", json!({"key": "p", "alt": true, "shift": true, "action": "down"}), t);
+        h.settle(SETTLE);
+        h.step();
+        assert_eq!(h.app.ui.right, crate::state::RightPanel::Profiles, "key repeat {i} must not toggle the browser closed while the chord is held");
+    }
+    // release, then a fresh press still toggles
+    h.request("ui.key", json!({"key": "p", "alt": true, "shift": true, "action": "up"}), t);
+    h.settle(SETTLE);
+    h.request("ui.key", json!({"key": "p", "alt": true, "shift": true}), t);
+    h.settle(SETTLE);
+    h.step();
+    assert_eq!(h.app.ui.right, crate::state::RightPanel::Edit, "a second press toggles back to Edit when Tools is exposed");
+}
+
 /// The preset applied to a photo is still marked (and its Amount slider back) after visiting
 /// another photo, which shows none (issue #2392); an edit to the photo drops the mark.
 #[test]
