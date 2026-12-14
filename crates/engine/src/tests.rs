@@ -16,6 +16,8 @@ mod color;
 mod constrain_crop;
 mod crop_angle;
 mod crop_aspect;
+mod cube_browser_bench;
+mod cube_profiles;
 mod dcp;
 mod dcp_corpus;
 mod denoise;
