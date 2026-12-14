@@ -16,6 +16,7 @@ fn with_limit(preview_limit: u32) -> AppSettings {
 fn default_is_automatic() {
     assert_eq!(AppSettings::default().preview_limit, 0);
     assert_eq!(PREVIEW_LIMITS[0], 0, "Automatic is the first choice");
+    assert_eq!(AppSettings::default().preview_percent, 100, "default quality is unchanged");
 }
 
 // Given Automatic, when a 24 MP photo is shown at 1:1, then the render is the photo's own width
@@ -123,15 +124,15 @@ fn an_old_saved_preview_edge_does_not_pin_the_cap() {
     assert_eq!(s.preview_limit, 0);
 }
 
-// A saved limit is kept; an unknown one (hand-edited file) falls back to Automatic
+// Arbitrary positive pixel caps now round-trip alongside the old fixed choices.
 #[test]
-fn saved_limits_round_trip_and_unknown_ones_are_reset() {
+fn saved_limits_round_trip_including_custom_values() {
     let mut ui = crate::UiState::default();
     ui.settings.preview_limit = 3840;
     let back = serde_json::from_str::<crate::UiState>(&serde_json::to_string(&ui).unwrap()).unwrap().sanitized();
     assert_eq!(back.settings.preview_limit, 3840);
     ui.settings.preview_limit = 123;
-    assert_eq!(ui.sanitized().settings.preview_limit, 0);
+    assert_eq!(ui.sanitized().settings.preview_limit, 123);
 }
 
 // ---- Behaviour in the running UI -------------------------------------------------------------
@@ -1671,4 +1672,6 @@ fn standard_build_keeps_the_standard_size_before_a_loupe_was_drawn() {
     assert_eq!(standard_build_params(&with_limit(0), 2400), json!({"size": "standard"}));
     assert_eq!(standard_build_params(&with_limit(3840), 0), json!({"size": "standard", "edge": 3840}));
     assert_eq!(standard_build_params(&with_limit(3840), 2400), json!({"size": "standard", "edge": 3840}));
+    let custom = AppSettings { preview_limit: 113, preview_percent: 37, ..Default::default() };
+    assert_eq!(standard_build_params(&custom, 2400), json!({"size": "standard", "edge": 113, "percent": 37}));
 }

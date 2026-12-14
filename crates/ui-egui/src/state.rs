@@ -1184,9 +1184,7 @@ impl UiState {
         {
             self.scopes.show(legacy);
         }
-        if !crate::state::PREVIEW_LIMITS.contains(&self.settings.preview_limit) {
-            self.settings.preview_limit = AppSettings::default().preview_limit;
-        }
+        self.settings.preview_percent = self.settings.preview_percent.min(100);
         match self.settings.startup_view {
             StartupView::Last => {}
             StartupView::Grid => self.view = ViewMode::PhotoGrid,

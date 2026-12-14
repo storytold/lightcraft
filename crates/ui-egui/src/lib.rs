@@ -42,6 +42,7 @@ mod missing_sweep;
 pub mod motion;
 pub mod panels;
 pub mod pick;
+mod preview_size;
 pub mod recheck;
 pub mod region;
 pub mod reload;
