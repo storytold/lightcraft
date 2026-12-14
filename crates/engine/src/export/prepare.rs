@@ -16,6 +16,10 @@ pub struct Exported {
     /// Set when the render was tried on the GPU and fell back to the CPU: why (see
     /// `docs/gpu-pipeline.md`). The file holds the CPU render either way.
     pub gpu_fallback: Option<String>,
+    /// Set when the location was taken out of this export only because the saved locations aren't
+    /// all known (which are private can't be told): why. A location removed by the options or by a
+    /// private location it is inside is not reported.
+    pub location_removed: Option<String>,
 }
 
 /// Output size of photo `p` under `o` (its cropped full size when `o.resize` is `None`).
@@ -60,7 +64,15 @@ struct RenderWork {
     hdr_job: Option<crate::media::RenderJob>,
     meta: Option<Metadata>,
     opts: ExportOptions,
+    /// The location is removed because the saved locations aren't all known: why (as in [`Work::File`]).
+    locations_unknown: Option<&'static str>,
 }
+
+/// Why the location is removed while locations.json is blocked (it couldn't be read, or a copy of
+/// it couldn't be kept) and the list may be missing entries.
+const LOCATIONS_UNREADABLE: &str = "the location is removed because locations.json couldn't be read or kept safe when the library opened, so which saved locations are private isn't known; make the file readable and its folder writable, then reopen the library";
+/// Why the location is removed while the saved locations lost entries.
+const LOCATIONS_INCOMPLETE: &str = "the location is removed because some saved locations couldn't be read, so which are private isn't known; check the saved locations on the Map view, then Keep This List (map.locations.confirm)";
 
 enum Work {
     Render(Box<RenderWork>),
@@ -76,6 +88,9 @@ enum Work {
         lossy_edge: Option<u32>,
         /// The original must not carry a location ([`removes_location`]).
         remove_location: bool,
+        /// It must because the saved locations aren't all known: why, and what to do (said when
+        /// the original is refused, and in the result).
+        locations_unknown: Option<&'static str>,
         label: String,
         size: (usize, usize),
     },
@@ -243,9 +258,16 @@ fn prepare_guarded(
         o
     };
     // a photo inside a private saved location is exported without its location, as if "Remove
-    // location info" were on for it (LRC-MAP-LOCATIONS, from PR #906)
+    // location info" were on for it (LRC-MAP-LOCATIONS, from PR #906); every photo with a position
+    // is, while the saved locations may be missing some (which locations are private isn't known;
+    // a photo without a position is inside none of them either way). A locations.json that could be
+    // read whole but not set aside is blocked, yet loses no location: only an incomplete list counts.
     let private_opts;
-    let o = if !o.remove_location && session.map.locations.private_at(p.meta.gps).is_some() {
+    let unknown = session.map.locations.is_incomplete() && lightcraft_catalog::rules::valid_gps(p.meta.gps).is_some();
+    // a blocked file can't be kept as it is (map.locations.confirm refuses it): it is read again on reopening
+    let locations_unknown =
+        (!o.remove_location && unknown).then_some(if session.locations_writable().is_err() { LOCATIONS_UNREADABLE } else { LOCATIONS_INCOMPLETE });
+    let o = if !o.remove_location && (unknown || session.map.locations.private_at(p.meta.gps).is_some()) {
         private_opts = ExportOptions { remove_location: true, ..o.clone() };
         &private_opts
     } else {
@@ -275,7 +297,7 @@ fn prepare_guarded(
         } else {
             None
         };
-        (Work::Render(Box::new(RenderWork { job, hdr_job, meta, opts: o.clone() })), weight)
+        (Work::Render(Box::new(RenderWork { job, hdr_job, meta, opts: o.clone(), locations_unknown })), weight)
     } else {
         let lightcraft_catalog::Source::File { path } = &p.source else {
             return Err(format!("{} is a generated demo photo: it has no original file to export", p.file_name));
@@ -294,6 +316,7 @@ fn prepare_guarded(
                 u32::try_from(w.max(h)).unwrap_or(u32::MAX)
             }),
             remove_location: removes_location(p, &session.catalog, o),
+            locations_unknown,
             label: p.file_name.clone(),
             size: (p.width as usize, p.height as usize),
         };
@@ -360,7 +383,7 @@ impl PreparedExport {
         let file_name = self.file_name;
         match self.work {
             Work::Render(w) => {
-                let RenderWork { job, hdr_job, meta, opts } = *w;
+                let RenderWork { job, hdr_job, meta, opts, locations_unknown } = *w;
                 let result = job.run();
                 let r = result.rendered?;
                 let gpu_fallback = result.gpu_fallback;
@@ -372,9 +395,17 @@ impl PreparedExport {
                     }
                     None => encode_rendered(&r, &opts, meta.as_ref())?,
                 };
-                Ok(Exported { file_name, bytes, width: r.image.width, height: r.image.height, sidecars: Vec::new(), gpu_fallback })
+                Ok(Exported {
+                    file_name,
+                    bytes,
+                    width: r.image.width,
+                    height: r.image.height,
+                    sidecars: Vec::new(),
+                    gpu_fallback,
+                    location_removed: locations_unknown.map(str::to_string),
+                })
             }
-            Work::File { path, read, packet, dng, quality, lossy_edge, label, size, remove_location } => {
+            Work::File { path, read, packet, dng, quality, lossy_edge, label, size, remove_location, locations_unknown } => {
                 let bytes = match &read {
                     Some(r) => r(&path)?,
                     None => std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?,
@@ -382,13 +413,14 @@ impl PreparedExport {
                 let Some(dng) = dng else {
                     // the file is copied byte for byte: refuse rather than leak a location it embeds
                     if remove_location {
+                        let why = locations_unknown.map(|w| format!(" ({w})")).unwrap_or_default();
                         let metadata = lightcraft_meta::try_extract(&bytes)
-                            .map_err(|e| format!("{label}: can't verify location metadata in this original file: {e}"))?;
+                            .map_err(|e| format!("{label}: can't verify location metadata in this original file{why}: {e}"))?;
                         if !bytes.starts_with(b"8BPS") {
                             let embedded = lightcraft_meta::embedded(&bytes);
                             if let Some(xmp) = embedded.xmp.as_deref() {
                                 lightcraft_meta::parse_xmp(xmp).map_err(|e| {
-                                    format!("{label}: can't verify location metadata in this original file: malformed embedded XMP: {e}")
+                                    format!("{label}: can't verify location metadata in this original file{why}: malformed embedded XMP: {e}")
                                 })?;
                             }
                         }
@@ -400,7 +432,7 @@ impl PreparedExport {
                         if metadata.gps.is_some() || embeds_place_name || lightcraft_meta::embeds_location(&bytes) {
                             let instead = if lightcraft_raw::probe(&bytes).is_some() { "JPEG, TIFF or DNG" } else { "JPEG or TIFF" };
                             return Err(format!(
-                                "{label}: can't remove the location from this original file: it contains GPS or place names, or its location metadata could not be fully checked; export as {instead} instead"
+                                "{label}: can't remove the location from this original file{why}: it contains GPS or place names, or its location metadata could not be fully checked; export as {instead} instead"
                             ));
                         }
                     }
@@ -411,6 +443,7 @@ impl PreparedExport {
                         height: size.1,
                         sidecars: vec![("xmp", packet.into_bytes())],
                         gpu_fallback: None,
+                        location_removed: locations_unknown.map(str::to_string),
                     });
                 };
                 if lightcraft_raw::probe(&bytes).is_none() {
@@ -432,7 +465,15 @@ impl PreparedExport {
                     &lightcraft_raw::DngWriteOptions { xmp: Some(packet), compression, ..Default::default() },
                 )
                 .map_err(|e| e.to_string())?;
-                Ok(Exported { file_name, bytes, width, height, sidecars: Vec::new(), gpu_fallback: None })
+                Ok(Exported {
+                    file_name,
+                    bytes,
+                    width,
+                    height,
+                    sidecars: Vec::new(),
+                    gpu_fallback: None,
+                    location_removed: locations_unknown.map(str::to_string),
+                })
             }
         }
     }
