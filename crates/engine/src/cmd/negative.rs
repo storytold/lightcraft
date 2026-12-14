@@ -195,7 +195,9 @@ pub(crate) fn converts_alike(a: &DevelopSettings, b: &DevelopSettings) -> bool {
 /// (including the picked base and gray point) left out in Simple. Advanced with all of them at their
 /// defaults converts as Simple does, so the flag alone is left out too.
 fn read_by_conversion(n: &lightcraft_develop::Negative) -> lightcraft_develop::Negative {
-    let n = n.sanitized();
+    let mut n = n.sanitized();
+    // (the balance choice reaches the positive only through the measurement it made, compared as stored)
+    n.measure_neutral = Negative::default().measure_neutral;
     let mut simple = n.clone();
     let d = lightcraft_develop::Negative::default();
     (simple.tone, simple.look, simple.wb) = (d.tone, d.look, d.wb);

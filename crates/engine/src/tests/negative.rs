@@ -529,6 +529,23 @@ mod auto_wb_follows {
         (s, id)
     }
 
+    /// The balance choice alone does not change the positive: the measurement it made does. Stored
+    /// without a measurement, a change of it leaves Auto alone (the photo is unreadable, so a
+    /// refresh attempt would be named).
+    #[test]
+    fn the_balance_choice_alone_leaves_auto_alone() {
+        let (mut s, _) = unreadable_auto();
+        let merge = |s: &mut Session, n: serde_json::Value| s.execute("develop.merge", &json!({"settings": {"negative": n}})).unwrap();
+        assert!(merge(&mut s, json!({"enabled": true})).get("autoWbKept").is_some(), "switching it on converts");
+        let r = merge(&mut s, json!({"measure_neutral": false}));
+        assert!(r.get("autoWbKept").is_none(), "{r}");
+        let r = merge(
+            &mut s,
+            json!({"measured": {"base": [0.5, 0.4, 0.3], "black": [0.1, 0.1, 0.1], "white": [0.9, 0.9, 0.9], "balance": [1.0, 1.0, 1.0]}}),
+        );
+        assert!(r.get("autoWbKept").is_some(), "a measurement changes the positive: {r}");
+    }
+
     /// In Simple the Advanced-only choices don't reach the positive: changing one doesn't work Auto out again (the
     /// photo is unreadable, so a refresh attempt would be named); in Advanced it does.
     #[test]
