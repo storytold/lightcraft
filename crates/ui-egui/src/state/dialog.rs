@@ -355,6 +355,9 @@ pub enum Dialog {
     DeleteProfileGroup {
         group: String,
         count: usize,
+        /// The library the question was asked in (`Session::library_generation`): in another one the
+        /// name is another group.
+        library: u64,
     },
     /// Confirm moving photos to Recently Deleted.
     ConfirmDelete {

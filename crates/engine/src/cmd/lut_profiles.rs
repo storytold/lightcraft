@@ -214,10 +214,16 @@ fn text_param(p: &Value, key: &str, c: &str) -> Result<String> {
     str_param(p, key).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).ok_or_else(|| bad(c, format!("missing {key}")))
 }
 
+/// The name of an existing group from `p[key]`, exactly as it is stored (a folder's name may have spaces at its
+/// edges): only not empty.
+fn existing_group_param(p: &Value, key: &str, c: &str) -> Result<String> {
+    str_param(p, key).filter(|n| !n.trim().is_empty()).map(str::to_string).ok_or_else(|| bad(c, format!("missing {key}")))
+}
+
 /// A group name from `p[key]`: also not the camera profiles' group (that one is not a folder of LUTs).
 fn group_param(p: &Value, key: &str, c: &str) -> Result<String> {
     let name = text_param(p, key, c)?;
-    if name == super::dcp_profiles::DCP_GROUP {
+    if name.eq_ignore_ascii_case(super::dcp_profiles::DCP_GROUP) {
         return Err(bad(c, format!("`{name}` is the camera profiles' group")));
     }
     Ok(name)
@@ -274,7 +280,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 let id = text_param(p, "id", C)?;
                 let name = text_param(p, "name", C)?;
                 // a name another imported profile of the same group has would make presets resolve to either of them
-                let taken = |same: bool, other: &str| same && other.eq_ignore_ascii_case(&name);
+                // (as the presets' resolver tells names apart: not by case or the spaces between words)
+                let key = crate::profile_refs::norm(&name);
+                let taken = |same: bool, other: &str| same && crate::profile_refs::norm(other) == key;
                 if let Some(group) = s.lut_profiles.iter().find(|x| x.id == id).map(|x| x.group.clone()) {
                     if s.lut_profiles.iter().any(|x| x.id != id && taken(x.group == group, &x.name)) {
                         return Err(bad(C, format!("the group `{group}` already has a profile named `{name}`")));
@@ -292,9 +300,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 } else {
                     return Err(bad(C, format!("no imported profile `{id}`")));
                 }
-                s.save_prefs()?;
-                // presets name profiles by name: they resolve against the new one
+                // presets name profiles by name: they resolve against the new one (before saving, so a failed save
+                // cannot leave them behind the profiles in memory)
                 crate::profile_refs::refresh(s);
+                s.save_prefs()?;
                 Ok(json!({"renamed": id}))
             }
         ),
@@ -326,9 +335,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     return Err(bad(C, format!("`{id}` is not an imported LUT profile; only those can change group")));
                 };
                 x.group = group;
-                s.save_prefs()?;
                 // presets prefer the profile of their own group
                 crate::profile_refs::refresh(s);
+                s.save_prefs()?;
                 Ok(json!({"moved": id}))
             }
         ),
@@ -341,15 +350,15 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             |s, p| {
                 const C: &str = "profile.renameGroup";
-                let group = text_param(p, "group", C)?;
+                let group = existing_group_param(p, "group", C)?;
                 let name = group_param(p, "name", C)?;
                 let name = canonical_group(s, name, |x| x.group == group);
                 let renamed = s.lut_profiles.iter_mut().filter(|x| x.group == group).map(|x| x.group = name.clone()).count();
                 if renamed == 0 {
                     return Err(bad(C, format!("no imported profile group `{group}`")));
                 }
-                s.save_prefs()?;
                 crate::profile_refs::refresh(s);
+                s.save_prefs()?;
                 Ok(json!({"renamed": renamed, "group": name}))
             }
         ),
@@ -362,7 +371,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             |s, p| {
                 const C: &str = "profile.deleteGroup";
-                let group = text_param(p, "group", C)?;
+                let group = existing_group_param(p, "group", C)?;
                 let ids: Vec<String> = s.lut_profiles.iter().filter(|x| x.group == group).map(|x| x.id.clone()).collect();
                 if ids.is_empty() {
                     return Err(bad(C, format!("no imported profile group `{group}`")));
@@ -370,8 +379,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 for id in &ids {
                     remove_lut(s, id);
                 }
-                s.save_prefs()?;
                 crate::profile_refs::refresh(s);
+                s.save_prefs()?;
                 Ok(json!({"deleted": ids}))
             }
         ),

@@ -59,7 +59,7 @@ impl PickRequest {
 
 /// What File ▸ Import Profiles & Presets… opens.
 pub const PRESET_EXTENSIONS: &[&str] = &["lcpreset", "xmp", "lrtemplate", "zip", "dng", "lmp", "mplumpack", "cube", "dcp", "lceffect"];
-/// What Import Profiles… opens: LUTs and camera profiles, alone or in a zip or folder; no presets.
+/// What Import Profiles… opens: LUTs and camera profiles, alone or in a folder (a zip for its LUTs); no presets.
 pub const PROFILE_EXTENSIONS: &[&str] = &["cube", "dcp", "zip"];
 
 /// Does `path` name something Import Profiles… takes: a `.cube`, `.dcp` or `.zip` file, or a folder?

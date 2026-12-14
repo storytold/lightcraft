@@ -2620,7 +2620,7 @@ fn file_import_presets_command(app: &mut LightcraftApp, ctx: &egui::Context, id:
     })
 }
 
-/// The `file.importProfiles` command: `.cube` LUTs and `.dcp` camera profiles, alone or in zips and folders. A file of
+/// The `file.importProfiles` command: `.cube` LUTs and `.dcp` camera profiles, alone or in folders (a zip is read for its `.cube` LUTs). A file of
 /// another kind (a preset) is not imported: it is reported as skipped, with the way to import it.
 fn file_import_profiles_command(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Value) -> Result<Value, String> {
     let request = PickRequest::files(Some(crate::i18n::tr("Import Profiles").into()), crate::i18n::tr("Profiles"), crate::pick::PROFILE_EXTENSIONS);

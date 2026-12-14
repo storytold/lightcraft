@@ -2201,7 +2201,7 @@ fn delete_effects_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
 
 /// The body of the DeleteProfileGroup dialog.
 fn delete_profile_group_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
-    let Dialog::DeleteProfileGroup { group, count } = dlg else { return };
+    let Dialog::DeleteProfileGroup { group, count, .. } = dlg else { return };
     ui.label(if *count == 1 {
         crate::i18n::tr_format!("Delete the group “{group}” and its profile?", group = group)
     } else {

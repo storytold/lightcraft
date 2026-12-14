@@ -5762,6 +5762,8 @@ fn imported_lut_profiles_change_group_and_groups_rename_and_delete() {
     // nothing else can move: not blank, not the camera group, not built-in or camera profiles, not unknown ones
     assert!(s.execute("profile.moveImported", &json!({"id": "lut:c", "group": "  "})).is_err());
     assert!(s.execute("profile.moveImported", &json!({"id": "lut:c", "group": "Camera Profiles"})).is_err());
+    assert!(s.execute("profile.moveImported", &json!({"id": "lut:c", "group": "camera profiles"})).is_err());
+    assert!(s.execute("profile.renameGroup", &json!({"group": "Films", "name": "CAMERA PROFILES"})).is_err());
     assert!(s.execute("profile.moveImported", &json!({"id": "lc.color", "group": "Mine"})).is_err());
     assert!(s.execute("profile.moveImported", &json!({"id": "dcp:x", "group": "Mine"})).is_err());
     assert!(s.execute("profile.moveImported", &json!({"id": "lut:zzz", "group": "Mine"})).is_err());
@@ -5790,6 +5792,20 @@ fn imported_lut_profiles_change_group_and_groups_rename_and_delete() {
     assert!(s.execute("profile.renameImported", &json!({"id": "lut:g", "name": " A "})).is_err());
     s.execute("profile.renameImported", &json!({"id": "lut:h", "name": "a"})).unwrap();
     s.lut_profiles.retain(|p| p.id != "lut:g" && p.id != "lut:h");
+    // names the presets' resolver can't tell apart collide too (case, spaces between words)
+    s.lut_profiles.push(LutProfile { name: "Warm Film".into(), ..lut("w1", "Negatives") });
+    s.lut_profiles.push(lut("w2", "Negatives"));
+    assert!(s.execute("profile.renameImported", &json!({"id": "lut:w2", "name": "warm  film"})).is_err());
+    s.lut_profiles.retain(|p| !p.id.starts_with("lut:w"));
+
+    // a group is found by its name as it is stored, spaces at the edges and all
+    s.lut_profiles.push(lut("p1", " Padded "));
+    s.lut_profiles.push(lut("p2", "Padded"));
+    s.execute("profile.renameGroup", &json!({"group": " Padded ", "name": "Spaced"})).unwrap();
+    assert_eq!((group_of(&s, "lut:p1").as_deref(), group_of(&s, "lut:p2").as_deref()), (Some("Spaced"), Some("Padded")));
+    s.execute("profile.deleteGroup", &json!({"group": "Padded"})).unwrap();
+    assert!(group_of(&s, "lut:p2").is_none() && group_of(&s, "lut:p1").is_some());
+    s.lut_profiles.retain(|p| !p.id.starts_with("lut:p"));
 
     // deleting a group deletes its profiles and nothing else, and drops them from favourites and recents
     s.profile_favorites = vec!["lut:a".into(), "lut:d".into()];

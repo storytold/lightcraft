@@ -164,7 +164,8 @@ pub(crate) fn profile_group_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, hea
             crate::panels::dialogs::prompt(app, "Rename Profile Group", "Group name", title, "profile.renameGroup", json!({"group": title}), "name");
         }
         if MenuItem::new(crate::i18n::tr("Delete Group…")).show(ui).ran {
-            app.ui.dialog = Some(crate::state::Dialog::DeleteProfileGroup { group: title.to_string(), count });
+            app.ui.dialog =
+                Some(crate::state::Dialog::DeleteProfileGroup { group: title.to_string(), count, library: app.session.library_generation() });
         }
     });
 }

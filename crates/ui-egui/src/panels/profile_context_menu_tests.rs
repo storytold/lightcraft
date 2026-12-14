@@ -102,7 +102,7 @@ fn imported_group_header_offers_rename_and_delete_but_built_in_ones_do_not() {
     assert!(h.query_by_label("Rename Group…").is_some());
     h.get_by_label("Delete Group…").click();
     h.run_steps(3);
-    assert!(matches!(&h.state().ui.dialog, Some(crate::state::Dialog::DeleteProfileGroup { group, count: 1 }) if group == "Imported"));
+    assert!(matches!(&h.state().ui.dialog, Some(crate::state::Dialog::DeleteProfileGroup { group, count: 1, .. }) if group == "Imported"));
 }
 
 #[test]
