@@ -430,6 +430,8 @@ impl DeviceLoss {
     #[cfg(feature = "winit")]
     pub fn wake_on_loss(&self, ctx: &Arc<egui::Context>) {
         let _ = self.wake.set(Arc::downgrade(ctx));
+        // Pair with notify: either this thread sees the loss or the callback sees the context.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         if self.is_lost() {
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
@@ -441,8 +443,11 @@ impl DeviceLoss {
             return;
         }
         #[cfg(feature = "winit")]
-        if let Some(ctx) = self.wake.get().and_then(std::sync::Weak::upgrade) {
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            if let Some(ctx) = self.wake.get().and_then(std::sync::Weak::upgrade) {
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
         }
     }
 
