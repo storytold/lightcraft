@@ -382,7 +382,11 @@ impl RelaunchEnv {
 
     /// Environment variables this process must strip from child processes it spawns.
     pub fn vars_to_strip(self) -> &'static [&'static str] {
-        if self.relaunch_set_gpu_off { &[GPU_LOST_VAR, RELAUNCH_CPU_ONLY_VAR, GPU_VAR] } else { &[GPU_LOST_VAR, RELAUNCH_CPU_ONLY_VAR] }
+        if self.relaunch_set_gpu_off {
+            &[GPU_LOST_VAR, RELAUNCH_CPU_ONLY_VAR, RETRY_VAR, GPU_VAR]
+        } else {
+            &[GPU_LOST_VAR, RELAUNCH_CPU_ONLY_VAR, RETRY_VAR]
+        }
     }
 
     /// Strip one-shot relaunch variables from `cmd` before spawning a child process.
@@ -755,6 +759,7 @@ mod tests {
         gpu_lost_only.strip_from(&mut child);
         assert_eq!(cmd_env(&child, GPU_LOST_VAR), Some(None), "restart marker stripped");
         assert_eq!(cmd_env(&child, RELAUNCH_CPU_ONLY_VAR), Some(None), "cpu-only marker stripped");
+        assert_eq!(cmd_env(&child, RETRY_VAR), Some(None), "retry counter stripped");
         assert_eq!(cmd_env(&child, GPU_VAR), None, "user's LIGHTCRAFT_GPU left untouched");
 
         let gpu_lost_cpu_only = RelaunchEnv::from_env(Some("1"), Some("1"));
