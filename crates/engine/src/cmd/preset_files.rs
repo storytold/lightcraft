@@ -70,6 +70,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // the profiles first, so the presets of the same pack resolve to them whatever the order
     let added = crate::look_profiles::add(s, profiles, dry)?;
+    failed.extend(added.failed.iter().cloned());
     let luts = added.over(&s.lut_profiles);
     let mut pending: Vec<(lightcraft_develop::Preset, Value)> = Vec::new();
     for (mut it, f) in found {

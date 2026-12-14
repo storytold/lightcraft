@@ -102,6 +102,8 @@ pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Ve
         std::fs::create_dir_all(d).map_err(|e| bad(C, format!("{}: {e}", d.display())))?;
     }
     let (mut imported, mut failed) = (Vec::new(), Vec::new());
+    let mut taken: std::collections::HashSet<String> = s.dcp_profiles.iter().map(|x| x.id.clone()).collect();
+    let mut next = std::collections::HashMap::new();
     for f in dcp_files(paths) {
         let shown = f.display().to_string();
         let bytes = match lightcraft_raw::dcp::read_dcp(&f) {
@@ -130,22 +132,21 @@ pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Ve
             continue;
         }
         // (the file name keeps profiles with the same ProfileName apart, e.g. per-body copies)
-        let slug = crate::presets::slug(&format!("{}-{stem}", profile.camera_model));
-        let mut id = format!("{DCP_PREFIX}{slug}");
-        let mut n = 2;
-        while s.dcp_profiles.iter().any(|x| x.id == id) {
-            id = format!("{DCP_PREFIX}{slug}-{n}");
-            n += 1;
-        }
+        let minted = super::lut_profiles::mint_id(DCP_PREFIX, &format!("{}-{stem}", profile.camera_model), &mut taken, &mut next);
+        let Some((id, copy)) = minted.and_then(|id| super::lut_profiles::copy_stem(&id, DCP_PREFIX).map(|c| (id, c))) else {
+            failed.push(json!([shown, "no free profile id is left for it"]));
+            continue;
+        };
         let file = match &dir {
             Some(d) => {
-                let to = d.join(format!("{}.dcp", id.trim_start_matches(DCP_PREFIX)));
+                let to = d.join(format!("{copy}.dcp"));
                 // a copy that fails (disk full, no access) fails this file only: the profiles
                 // copied before it stay imported, and nothing half-written is left behind
                 if let Err(e) = std::fs::write(&to, &bytes) {
                     if to.is_file() {
                         let _ = std::fs::remove_file(&to);
                     }
+                    taken.remove(&id);
                     failed.push(json!([shown, format!("{}: {e}", to.display())]));
                     continue;
                 }

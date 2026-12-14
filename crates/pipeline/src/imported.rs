@@ -72,6 +72,14 @@ impl Registration {
         if self.sdr_only {
             h.str("sdr-only");
         }
+        // the camera it is made for decides which photos it renders for: a profile imported again with only another
+        // camera is other content, so whatever compares fingerprints (catalogues, a thumbnail's record) sees the
+        // change its photos' render keys ([`ImportedProfiles::fingerprint_for`]) see. (Spelled as `camera_matches`
+        // reads it; nothing is added without one, so an unrestricted profile keeps the fingerprint it always had.)
+        let camera = self.camera.as_deref().map(norm_camera).unwrap_or_default();
+        if !camera.is_empty() {
+            h.str("camera").str(&camera);
+        }
         // (never 0 for a registration that has something)
         h.finish().max(1)
     }
@@ -154,12 +162,16 @@ impl ImportedProfile {
     }
 }
 
+/// A camera name as [`camera_matches`] compares it: lower case, single spaces.
+fn norm_camera(s: &str) -> String {
+    s.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>().join(" ")
+}
+
 /// Whether camera `camera` (maker and model, as the catalog has it) is the camera `want` names (a
 /// profile's `crs:CameraModelRestriction`: a model, with or without its maker). Case, spacing and
 /// the maker on one side only don't count.
 pub fn camera_matches(want: &str, camera: &str) -> bool {
-    let norm = |s: &str| s.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>().join(" ");
-    let (want, camera) = (norm(want), norm(camera));
+    let (want, camera) = (norm_camera(want), norm_camera(camera));
     if want.is_empty() {
         return true;
     }
@@ -485,5 +497,27 @@ mod tests {
         assert_eq!(c.restricted, 0);
         assert!(Arc::ptr_eq(&c.for_camera("Nikon Z 8").map, &c.map));
         assert_eq!(c.len(), 49);
+    }
+
+    /// A profile set again with only its camera changed is other content: the catalogue no longer equals the old one
+    /// (what decides that a photo's thumbnail is stale), as the render keys of the photos it now fits or no longer
+    /// fits changed. Set again unchanged (the camera spelled the way matching reads it the same), it is equal.
+    #[test]
+    fn a_profile_set_again_with_only_another_camera_is_other_content() {
+        let id = "lut:test-imported-recamera";
+        let reg = |camera: Option<&str>| Registration { look: Some(look(20.0)), camera: camera.map(str::to_string), ..Default::default() };
+        let mut c = ImportedProfiles::default();
+        c.set(id, reg(Some("EOS R5")));
+        let before = c.clone();
+        c.set(id, reg(Some("eos  R5")));
+        assert_eq!(c, before, "the same camera, spelled otherwise: the same content");
+        c.set(id, reg(Some("EOS R6")));
+        assert_ne!(c, before, "another camera: other content");
+        assert_ne!(c.fingerprint_for(id, "Canon EOS R6"), before.fingerprint_for(id, "Canon EOS R6"));
+        c.set(id, reg(None));
+        assert_ne!(c, before, "no restriction: other content");
+        let mut d = ImportedProfiles::default();
+        d.set(id, reg(Some("  ")));
+        assert_eq!(d, c, "a blank restriction is none");
     }
 }

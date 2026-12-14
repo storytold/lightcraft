@@ -232,6 +232,8 @@ pub struct Added {
     /// The profiles a dry run would add or update (nothing is kept): what its presets resolve
     /// against, in place of the session's profiles with the same id.
     pub provisional: Vec<LutProfile>,
+    /// The files that couldn't be added (`[name, reason]`: their copy couldn't be written).
+    pub failed: Vec<Value>,
 }
 
 impl Added {
@@ -257,8 +259,8 @@ fn row(p: &LutProfile, existing: bool, unmapped: &[String]) -> Value {
 }
 
 /// Write `text` as the library's copy of profile `id` in `dir` (the file it had, when it had one
-/// there): the copy's path.
-fn write_copy(dir: &Path, id: &str, old: &str, text: &str) -> crate::Result<String> {
+/// there): the copy's path, or why it couldn't be written (the file's `failed` row).
+fn write_copy(dir: &Path, id: &str, old: &str, text: &str) -> Result<String, String> {
     // (the saved path comes from the library's prefs: only a file directly in `dir` is the library's copy, never a
     // path that merely starts with it, `Profiles/../elsewhere`, issue #2565)
     let own = Path::new(old).file_name().map(|n| dir.join(n)).filter(|here| !old.is_empty() && here.as_path() == Path::new(old));
@@ -267,12 +269,11 @@ fn write_copy(dir: &Path, id: &str, old: &str, text: &str) -> crate::Result<Stri
         // (the id names the copy only when it is one file name, whatever the prefs it came from say)
         None => dir.join(format!(
             "{}.xmp",
-            crate::cmd::lut_profiles::copy_stem(id)
-                .ok_or_else(|| crate::cmd::bad("profile.import", format!("profile id `{}` can't name a file", id.escape_debug())))?
+            crate::cmd::lut_profiles::copy_stem(id, crate::cmd::lut_profiles::LUT_PREFIX)
+                .ok_or_else(|| format!("profile id `{}` can't name a file", id.escape_debug()))?
         )),
     };
-    lightcraft_catalog::safe_file::write_atomic(&f, text.as_bytes())
-        .map_err(|e| crate::cmd::bad("profile.import", format!("{}: {e}", f.display())))?;
+    lightcraft_catalog::safe_file::write_atomic(&f, text.as_bytes()).map_err(|e| format!("{}: {e}", f.display()))?;
     Ok(f.to_string_lossy().to_string())
 }
 
@@ -303,63 +304,89 @@ fn last_of_each(looks: Vec<LookFile>) -> Vec<LookFile> {
 /// Add `looks` to the imported profiles (`dry`: report only). A profile imported before (the same
 /// UUID, or the same name and group when it has none) keeps its id and is replaced: its name,
 /// group, settings and the library's copy of its file are the new file's. It is reported as
-/// `existing`, so a pack read by both import commands is imported once.
+/// `existing`, so a pack read by both import commands is imported once. A file whose copy can't be
+/// written is a `failed` row ([`Added::failed`]): the others are still added, and saved.
 pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Added> {
-    const C: &str = "profile.import";
-    let mut out = Added { rows: Vec::new(), provisional: Vec::new() };
+    let mut out = Added { rows: Vec::new(), provisional: Vec::new(), failed: Vec::new() };
     if looks.is_empty() {
         return Ok(out);
     }
     let dir = crate::cmd::lut_profiles::profiles_dir(s);
-    if let Some(d) = dir.as_ref().filter(|_| !dry) {
-        std::fs::create_dir_all(d).map_err(|e| crate::cmd::bad(C, format!("{}: {e}", d.display())))?;
-    }
+    // (a folder that can't be made fails each file's copy, reported with them)
+    let dir_error = dir.as_ref().filter(|_| !dry).and_then(|d| std::fs::create_dir_all(d).err().map(|e| format!("{}: {e}", d.display())));
     let mut taken: std::collections::HashSet<String> = s.lut_profiles.iter().map(|x| x.id.clone()).collect();
-    for l in last_of_each(looks) {
-        let same = |p: &LutProfile| p.look.as_ref().is_some_and(|i| same_profile((&p.name, &p.group, &i.uuid), (&l.name, &l.group, &l.info.uuid)));
-        if let Some(i) = s.lut_profiles.iter().position(same) {
-            let Some(old) = s.lut_profiles.get(i) else { continue };
-            let mut p = old.clone();
-            p.name = l.name;
-            p.group = l.group;
-            p.look = Some(l.info);
-            if let Some(d) = dir.as_ref().filter(|_| !dry) {
-                p.file = write_copy(d, &p.id, &old.file, &l.text)?;
+    let mut next = std::collections::HashMap::new();
+    let same =
+        |p: &LutProfile, l: &LookFile| p.look.as_ref().is_some_and(|i| same_profile((&p.name, &p.group, &i.uuid), (&l.name, &l.group, &l.info.uuid)));
+    // each file with the profile it replaces; two files that replace the same one (it has no UUID, they have
+    // different ones) keep the last, as two versions of one profile in a batch do: one row, one replacement
+    let looks: Vec<(LookFile, Option<usize>)> = last_of_each(looks)
+        .into_iter()
+        .map(|l| {
+            let target = s.lut_profiles.iter().position(|p| same(p, &l));
+            (l, target)
+        })
+        .collect();
+    let targets: Vec<Option<usize>> = looks.iter().map(|(_, i)| *i).collect();
+    let looks = looks
+        .into_iter()
+        .enumerate()
+        .filter(|(k, (_, i))| i.is_none() || !targets.iter().skip(k.saturating_add(1)).any(|later| later == i))
+        .map(|(_, l)| l);
+    let mut changed = false;
+    for (l, target) in looks {
+        let (mut p, existing) = match target.and_then(|i| s.lut_profiles.get(i)) {
+            Some(old) => {
+                let mut p = old.clone();
+                p.name = l.name.clone();
+                p.group = l.group.clone();
+                p.look = Some(l.info.clone());
+                (p, true)
             }
-            out.rows.push(row(&p, true, &l.unmapped));
-            if dry {
-                out.provisional.retain(|q| q.id != p.id);
-                out.provisional.push(p);
-            } else {
-                p.publish(&mut s.media.imported_profiles, None, l.table);
-                if let Some(slot) = s.lut_profiles.get_mut(i) {
-                    *slot = p;
+            None => {
+                let Some(id) = crate::cmd::lut_profiles::mint_id(
+                    crate::cmd::lut_profiles::LUT_PREFIX,
+                    &format!("{}-{}", l.group, l.name),
+                    &mut taken,
+                    &mut next,
+                ) else {
+                    out.failed.push(json!([l.name, "no free profile id is left for it"]));
+                    continue;
+                };
+                (LutProfile { id, name: l.name.clone(), group: l.group.clone(), file: String::new(), look: Some(l.info.clone()) }, false)
+            }
+        };
+        if let Some(d) = dir.as_ref().filter(|_| !dry) {
+            let written = match &dir_error {
+                Some(e) => Err(e.clone()),
+                None => write_copy(d, &p.id, &p.file, &l.text),
+            };
+            match written {
+                Ok(f) => p.file = f,
+                // this file only: the profiles before and after it are still added
+                Err(e) => {
+                    if !existing {
+                        taken.remove(&p.id);
+                    }
+                    out.failed.push(json!([l.name, e]));
+                    continue;
                 }
             }
+        }
+        out.rows.push(row(&p, existing, &l.unmapped));
+        if dry {
+            out.provisional.retain(|q| q.id != p.id);
+            out.provisional.push(p);
             continue;
         }
-        let slug = crate::presets::slug(&format!("{}-{}", l.group, l.name));
-        let mut id = format!("lut:{slug}");
-        let mut n = 2u32;
-        while taken.contains(&id) {
-            id = format!("lut:{slug}-{n}");
-            n = n.saturating_add(1);
-        }
-        taken.insert(id.clone());
-        let file = match &dir {
-            Some(d) if !dry => write_copy(d, &id, "", &l.text)?,
-            _ => String::new(),
-        };
-        let p = LutProfile { id, name: l.name, group: l.group, file, look: Some(l.info) };
-        out.rows.push(row(&p, false, &l.unmapped));
-        if dry {
-            out.provisional.push(p);
-        } else {
-            p.publish(&mut s.media.imported_profiles, None, l.table);
-            s.lut_profiles.push(p);
+        p.publish(&mut s.media.imported_profiles, None, l.table);
+        changed = true;
+        match target.and_then(|i| s.lut_profiles.get_mut(i)) {
+            Some(slot) => *slot = p,
+            None => s.lut_profiles.push(p),
         }
     }
-    if !dry {
+    if changed {
         s.save_prefs()?;
         // presets that name these profiles use them now
         crate::profile_refs::refresh(s);

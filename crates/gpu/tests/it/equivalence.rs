@@ -1734,6 +1734,20 @@ fn hdr_float_render_matches() {
         edit(&mut s);
         check_hdr(name, &src, &with_lut, &s, &req, over);
     }
+    // a profile made for SDR only: the photo's darkening vignette darkens the range up to SDR white and keeps the
+    // headroom above it (`VIG_KEEP`), in each style
+    let mut sdr_only = raw.clone();
+    let plain = lightcraft_pipeline::profiles::Look::new(&DevelopSettings::default(), true);
+    let reg = lightcraft_pipeline::imported::Registration { look: Some(plain), sdr_only: true, ..Default::default() };
+    sdr_only.profiles.set("lut:gpu-test-sdr-only", reg);
+    for style in [VignetteStyle::HighlightPriority, VignetteStyle::PaintOverlay, VignetteStyle::ColorPriority] {
+        let mut s = hdr(Process::LATEST);
+        s.profile.id = "lut:gpu-test-sdr-only".into();
+        s.vignette.amount = -60.0;
+        s.vignette.style = style;
+        s.vignette.highlights = 50.0;
+        check_hdr(&format!("HDR SDR-only vignette {style:?}"), &src, &sdr_only, &s, &req, true);
+    }
     // Apple ProRAW: Lightroom's chain with the highlights lifted past white
     let proraw = SourceInfo { proraw: Some(proraw_tone()), ..raw.clone() };
     let mut s = hdr(Process::V17);

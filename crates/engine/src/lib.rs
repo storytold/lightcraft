@@ -301,6 +301,10 @@ pub struct Session {
     /// Auto Sync: edits to the active photo also change the other selected photos (the settings
     /// that changed, nothing else).
     pub auto_sync: bool,
+    /// How many photos the running command left on their own profile because the profile it carried to them is made
+    /// for another camera ([`Session::keep_fitting_profile`]): Sync, Paste, Auto Sync and presets on a mixed-camera
+    /// selection. [`Session::run_command`] reports it as the command's `keptOwnProfile`.
+    pub(crate) kept_own_profile: std::sync::atomic::AtomicUsize,
     pub catalog: Catalog,
     pub source: LibrarySource,
     pub filter: Filter,
@@ -590,6 +594,7 @@ impl Session {
         Session {
             library_generation: LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             auto_sync: false,
+            kept_own_profile: Default::default(),
             catalog: Catalog::new(),
             source: LibrarySource::All,
             filter: Filter::default(),
@@ -792,8 +797,23 @@ impl Session {
         let log_start = self.pending_log.len();
         let was_active = self.active();
         self.depth += 1;
+        // (a command run by another counts for both: the outer one's own count is put back after it)
+        let outer = self.kept_own_profile.swap(0, std::sync::atomic::Ordering::Relaxed);
         // last-resort guard: a panic in a command is that command's error, not a crash
-        let r = guard::catch(&format!("`{id}`"), || f(self)).unwrap_or_else(|e| Err(EngineError::Other(e)));
+        let mut r = guard::catch(&format!("`{id}`"), || f(self)).unwrap_or_else(|e| Err(EngineError::Other(e)));
+        let kept = self.kept_own_profile.swap(0, std::sync::atomic::Ordering::Relaxed);
+        self.kept_own_profile.store(outer.saturating_add(kept), std::sync::atomic::Ordering::Relaxed);
+        // photos an edit carried to that kept their own profile (made for another camera than theirs): a partial
+        // result, said so in the result rather than counted as changed like the rest
+        if kept > 0 {
+            match &mut r {
+                Ok(Value::Object(o)) => {
+                    o.insert("keptOwnProfile".into(), Value::from(kept));
+                }
+                Ok(v @ Value::Null) => *v = serde_json::json!({"keptOwnProfile": kept}),
+                _ => {}
+            }
+        }
         self.depth -= 1;
         if self.depth == 0 && was_active.is_some() && self.active() != was_active {
             self.previous_active = was_active;

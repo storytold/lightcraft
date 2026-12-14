@@ -2862,6 +2862,49 @@ fn a_profile_reimported_with_other_content_refreshes_its_photos_thumbnails() {
     assert!(!r.thumb_current(&ph, 384, 10), "the photo's profile was deleted");
 }
 
+/// A profile imported again with only its camera restriction changed renders otherwise for the photos it now fits or
+/// no longer fits: their thumbnail records are stale, as their render keys changed; imported again unchanged, they
+/// stay. (Before, the catalogues compared equal, so the grid kept the old thumbnails under the old keys.)
+#[test]
+fn a_profile_reimported_with_only_another_camera_refreshes_its_photos_thumbnails() {
+    use lightcraft_pipeline::imported::{ImportedProfiles, Registration};
+    let made_for = |camera: &str| Registration {
+        look: Some(lightcraft_pipeline::profiles::Look::new(&lightcraft_develop::DevelopSettings::default(), true)),
+        camera: Some(camera.to_string()),
+        ..Default::default()
+    };
+    let mut catalog = Catalog::default();
+    let mut p = (*photo()).clone();
+    p.meta.camera = "Synthetic S1".into();
+    let mut d = lightcraft_develop::DevelopSettings::default();
+    d.profile.id = "lut:thumb-recamera".into();
+    p.develop = Arc::new(d);
+    catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let ph = catalog.photo(PhotoId(1)).unwrap().clone();
+    let mut profiles = ImportedProfiles::default();
+    profiles.set("lut:thumb-recamera", made_for("Synthetic X2"));
+    let mut r = Renderer::default();
+    r.follow_profiles(&profiles);
+    let remember = |r: &mut Renderer| {
+        r.remember_thumb(&ph, 384, 77, false, 10);
+        r.pending.insert(Slot::Thumb(PhotoId(1)), (77, 10));
+    };
+    remember(&mut r);
+    let mut again = profiles.clone();
+    again.set("lut:thumb-recamera", made_for("Synthetic X2"));
+    r.follow_profiles(&again);
+    assert!(r.thumb_current(&ph, 384, 10), "an unchanged import keeps the thumbnail");
+    // now made for this photo's camera: it renders with it from here on
+    again.set("lut:thumb-recamera", made_for("Synthetic S1"));
+    r.follow_profiles(&again);
+    assert!(!r.thumb_current(&ph, 384, 10), "the profile now fits this photo: its thumbnail is stale");
+    remember(&mut r);
+    // and back to another camera: it renders without it again
+    again.set("lut:thumb-recamera", made_for("Synthetic X2"));
+    r.follow_profiles(&again);
+    assert!(!r.thumb_current(&ph, 384, 10), "the profile no longer fits this photo");
+}
+
 /// The grid (and filmstrip, which asks the same way) after a profile is imported again: unchanged, the thumbnail it
 /// shows stays and no job is built; with other content, it is asked for again under a new key.
 #[test]

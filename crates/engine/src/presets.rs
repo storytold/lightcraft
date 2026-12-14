@@ -190,6 +190,12 @@ impl Session {
     /// command and the UI's hover previews and thumbnails share this, so hovering shows exactly what
     /// a click commits, white balance preparation included ([`apply_preset_to_photo`]).
     pub fn preset_applied(&self, id: PhotoId, preset: &Preset, amount: f64) -> Option<DevelopSettings> {
+        self.preset_applied_kept(id, preset, amount).map(|(d, _)| d)
+    }
+
+    /// [`Self::preset_applied`], and whether the photo kept its own profile because the preset's is made for another
+    /// camera than the photo's ([`Self::profile_fits_photo`]).
+    pub fn preset_applied_kept(&self, id: PhotoId, preset: &Preset, amount: f64) -> Option<(DevelopSettings, bool)> {
         let current = self.develop_of(id)?;
         let photo = self.catalog.photo(id)?;
         // The original is read only below 100 %: the panel asks for every visible row at 100 % on
@@ -198,7 +204,8 @@ impl Session {
         // the photo's source is read only for a preset that needs it (one white balance number):
         // the panel asks for every visible row on every frame
         let info = if crate::cmd::wb_partial_names_one_field(&preset.settings) { self.source_info(id) } else { Default::default() };
-        Some(apply_preset_to_photo(preset, &current, original.as_ref(), amount, &info))
+        let fits = |profile: &str| profile_fits(&self.lut_profiles, profile, &photo.meta.camera);
+        Some(apply_preset_to_photo(preset, &current, original.as_ref(), amount, &info, &fits))
     }
 
     /// Add imported presets. Identical presets (same name, group and settings) already present are
@@ -613,12 +620,13 @@ impl Session {
     /// to other photos (Auto Sync, Sync and Paste Settings, [`Self::keep_fitting_profile`]) go by.
     pub fn profile_fits_photo(&self, id: &str, photo: lightcraft_catalog::PhotoId) -> bool {
         let camera = self.catalog.photo(photo).map(|p| p.meta.camera.as_str()).unwrap_or_default();
-        self.lut_profiles.iter().find(|p| p.id == id).is_none_or(|p| p.fits_camera(camera))
+        profile_fits(&self.lut_profiles, id, camera)
     }
 
     /// `after` (photo `photo`'s settings once another photo's edit is carried over them, `before` its settings until
     /// then) without a profile that can't go on it ([`Self::profile_fits_photo`]): the photo keeps its own profile
-    /// and Amount, and takes the rest of the edit.
+    /// and Amount, and takes the rest of the edit. Each photo kept this way is counted for the running command's
+    /// result (`keptOwnProfile`, [`Session::kept_own_profile`]).
     pub fn keep_fitting_profile(
         &self,
         photo: lightcraft_catalog::PhotoId,
@@ -627,6 +635,7 @@ impl Session {
     ) {
         if after.profile.id != before.profile.id && !self.profile_fits_photo(&after.profile.id, photo) {
             after.profile = before.profile.clone();
+            self.kept_own_profile.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -722,15 +731,20 @@ impl Session {
 /// was, before any preparation, so a preview at nothing never turns As Shot into Custom; with one,
 /// 0 % is the import state's value for each setting the preset names ([`Preset::apply_on`]). A NaN
 /// `amount` changes nothing.
+///
+/// `fits` says whether a profile can go on the photo ([`profile_fits`]): a preset whose profile is made for another
+/// camera than the photo's leaves the photo its own profile and Amount (it would render as no profile there) and
+/// applies the rest; the `bool` returned says so, for the command's report.
 pub fn apply_preset_to_photo(
     preset: &Preset,
     current: &DevelopSettings,
     original: Option<&DevelopSettings>,
     amount: f64,
     info: &lightcraft_pipeline::SourceInfo,
-) -> DevelopSettings {
+    fits: &dyn Fn(&str) -> bool,
+) -> (DevelopSettings, bool) {
     if amount.is_nan() || (amount <= 0.0 && original.is_none()) {
-        return current.clone();
+        return (current.clone(), false);
     }
     let prepared = crate::cmd::prepare_photo_for_wb_partial(current, &preset.settings, info);
     let on_kelvin_scale = prepared.is_some() && info.raw && !info.relative_wb;
@@ -740,7 +754,18 @@ pub fn apply_preset_to_photo(
     if on_kelvin_scale {
         lightcraft_pipeline::local::normalize_wb(&mut next, info);
     }
-    next
+    let kept = next.profile.id != current.profile.id && !fits(&next.profile.id);
+    if kept {
+        next.profile = current.profile.clone();
+    }
+    (next, kept)
+}
+
+/// Whether profile `id` can go on a photo from camera `camera`, among the imported profiles `luts`: every profile but
+/// an imported one made for another camera ([`crate::cmd::lut_profiles::LutProfile::fits_camera`]). The one rule
+/// [`Session::profile_fits_photo`] and [`apply_preset_to_photo`]'s callers go by.
+pub fn profile_fits(luts: &[crate::cmd::lut_profiles::LutProfile], id: &str, camera: &str) -> bool {
+    luts.iter().find(|p| p.id == id).is_none_or(|p| p.fits_camera(camera))
 }
 
 #[cfg(test)]

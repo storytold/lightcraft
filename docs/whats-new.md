@@ -10,7 +10,8 @@
   too, in the table's own colour space and within the Amount range the file allows; a table that is damaged or of a
   kind not known leaves the profile with its settings, and the import says why in one line (issue #1001).
 - A profile file that also carries local adjustment fields stays a profile; a zip's damaged entry is reported next to
-  what the zip gave; a profile made for one camera is offered for that camera's photos only; a photo using such a
+  what the zip gave; a profile made for one camera is offered for that camera's photos only, and Sync, Paste, Auto Sync and presets leave
+  other cameras' photos their own profile and say how many; a photo using such a
   profile names it in its XMP sidecar; and an export under way keeps its profiles when another library opens.
 - A profile whose file can't be read when the library opens (an offline drive) says so once, in its menu entry and
   in the profile browser, and gets its colour table back on a later open; colour tables take less memory and no
@@ -504,6 +505,11 @@
   curve already reaches white at the sensor's white renders as before. This is rendering
   process 5: new photos (and Reset) get it, photos you already edited keep their look until you choose Photo ▸ Update
   to Current Process. See [process versions](process-versions.md).
+
+### A synchronize canceled at the very end says it finished
+- Canceling Synchronize Folder when it had already handed over its last piece of work still showed "Stopped · Imported N",
+  although every photo had come in. "Stopped" now appears only when something was left undone; a Cancel that
+  arrives too late to stop anything shows the normal result.
 
 ### No point added on top of another on the point curve
 - Clicking the point curve's graph level with a point, but away from it, added a second point at the same spot in the

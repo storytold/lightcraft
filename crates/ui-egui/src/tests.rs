@@ -62,6 +62,7 @@ mod import_thumbnails;
 mod import_tooltip;
 mod info_dialogs;
 mod info_reveal;
+mod kept_profile;
 mod keymap;
 mod keyword_files;
 pub(crate) mod keyword_list;
