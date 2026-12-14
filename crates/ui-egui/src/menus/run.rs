@@ -2049,28 +2049,29 @@ fn export_previous(app: &mut LightcraftApp, ctx: &egui::Context, previous: Value
     }
 
     const TASK: &str = "Checking previous export folder";
-    if !app.tasks.is_running(TASK) {
-        crate::tasks::spawn(
-            app,
-            TASK,
-            None,
-            move || check_export_folder(&dir),
-            move |app, ctx, checked| {
-                if app.session.library_generation() != library || app.session.last_export.as_ref() != Some(&previous) {
-                    app.toast_error(
-                        ctx,
-                        crate::i18n::tr(
-                            "The export settings or library changed while the previous export folder was being checked. Nothing was exported.",
-                        ),
-                    );
-                    return;
-                }
-                if let Err(err) = checked.and_then(|missing| finish_export_previous(app, ctx, &previous, params, missing, Some((library, photos)))) {
-                    app.toast_error(ctx, err);
-                }
-            },
-        )?;
+    if app.tasks.is_running(TASK) {
+        return Err(crate::i18n::tr("The previous export folder is already being checked. Try again when the check finishes.").to_string());
     }
+    crate::tasks::spawn(
+        app,
+        TASK,
+        None,
+        move || check_export_folder(&dir),
+        move |app, ctx, checked| {
+            if app.session.library_generation() != library || app.session.last_export.as_ref() != Some(&previous) {
+                app.toast_error(
+                    ctx,
+                    crate::i18n::tr(
+                        "The export settings or library changed while the previous export folder was being checked. Nothing was exported.",
+                    ),
+                );
+                return;
+            }
+            if let Err(err) = checked.and_then(|missing| finish_export_previous(app, ctx, &previous, params, missing, Some((library, photos)))) {
+                app.toast_error(ctx, err);
+            }
+        },
+    )?;
     Ok(json!({"background": true}))
 }
 

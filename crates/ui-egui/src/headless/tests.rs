@@ -1993,6 +1993,8 @@ fn a_renamed_export_folder_prompts_for_a_replacement() {
     let started = app.run("app.exportPrevious", json!({})).unwrap();
     assert_eq!(started["background"], true);
     app.run("library.select", json!({"ids": [visible[1].0]})).unwrap();
+    let busy = app.run("app.exportPrevious", json!({})).unwrap_err();
+    assert!(busy.contains("already being checked"), "{busy}");
 
     let ctx = egui::Context::default();
     let deadline = Instant::now() + Duration::from_secs(5);
