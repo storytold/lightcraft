@@ -426,6 +426,12 @@ impl MediaCache {
         self.camera_profiles.get(id).map(|d| (format!("{id}#{:016x}", d.fingerprint), d.profile.clone()))
     }
 
+    /// What the imported camera profiles decode to, as one number: it changes when a profile is added, removed or
+    /// replaced by other data under the same id, whatever the catalog did.
+    pub fn camera_profiles_stamp(&self) -> u64 {
+        self.camera_profiles.iter().fold(0u64, |a, (id, d)| a.wrapping_add(Hasher128::new().str(id).u64(d.fingerprint).finish().0 as u64))
+    }
+
     /// What a render with profile `profile_id` adds to its cache keys: the imported camera profile's fingerprint, or
     /// the fingerprint of what an imported creative profile (`.cube` LUT, profile read from XMP) renders with in
     /// [`Self::imported_profiles`] (the same for the same content, so a profile imported again unchanged keeps its

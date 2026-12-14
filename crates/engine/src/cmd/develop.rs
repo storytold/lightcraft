@@ -16,10 +16,23 @@ fn active(s: &Session, c: &str) -> Result<PhotoId> {
 }
 
 /// Modify the active photo's settings with `f` and commit (or preview during an interaction).
-fn edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut DevelopSettings) -> Result<()>) -> Result<Value> {
+pub(super) fn edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut DevelopSettings) -> Result<()>) -> Result<Value> {
+    edit_naming_wb(s, c, label, false, f)
+}
+
+/// [`edit`] for a command that may name a white balance (`names_wb`): during a drag the preview then records it as
+/// the requested one even when it equals the white balance shown, which an edit that doesn't name it carries along.
+pub(super) fn edit_naming_wb(
+    s: &mut Session,
+    c: &str,
+    label: &str,
+    names_wb: bool,
+    f: impl FnOnce(&mut DevelopSettings) -> Result<()>,
+) -> Result<Value> {
     let id = active(s, c)?;
     let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
     f(&mut d)?;
+    s.names_wb = names_wb;
     s.set_develop(id, d, label)?;
     ok()
 }
@@ -62,6 +75,8 @@ fn full_json(s: &DevelopSettings) -> Value {
     let mut v = s.to_json_for_merge();
     if let Some(obj) = v.as_object_mut() {
         obj.entry("hdr").or_insert_with(|| serde_json::to_value(s.hdr).unwrap_or(Value::Null));
+        // (as HDR, Convert Negative is left out of stored JSON at its defaults)
+        obj.entry("negative").or_insert_with(|| serde_json::to_value(&s.negative).unwrap_or(Value::Null));
     }
     v
 }
@@ -107,15 +122,16 @@ fn refit_crop_angle(touched: bool, before: CropGeometry, d: &mut DevelopSettings
 
 const CROP_ANGLE: &str = "crop.angle";
 
-/// The mean colour of the 5×5 neighbourhood at normalized `(x, y)` of the oriented source: how the
-/// pickers (white balance, Channel Mixer Neutral) sample a point.
-fn sample_point(src: &lightcraft_raster::Rgb32f, d: &DevelopSettings, x: f64, y: f64) -> [f32; 3] {
+/// The mean colour of the 5×5 neighbourhood at normalized `(x, y)` of the oriented source, with
+/// `convert` applied to each pixel before the mean (a negative's positive): how the pickers (white
+/// balance, Channel Mixer Neutral) sample a point.
+fn sample_point_with(src: &lightcraft_raster::Rgb32f, d: &DevelopSettings, x: f64, y: f64, convert: impl Fn([f32; 3]) -> [f32; 3]) -> [f32; 3] {
     let o = src.oriented(d.orientation);
     let (cx, cy) = ((x.clamp(0.0, 1.0) * o.width as f64) as isize, (y.clamp(0.0, 1.0) * o.height as f64) as isize);
     let mut acc = [0.0f32; 3];
     for dy in -2..=2 {
         for dx in -2..=2 {
-            let c = o.get_clamped(cx + dx, cy + dy);
+            let c = convert(o.get_clamped(cx + dx, cy + dy));
             for i in 0..3 {
                 acc[i] += c[i] / 25.0;
             }
@@ -168,6 +184,12 @@ pub(crate) fn prepare_photo_for_wb_partial(d: &DevelopSettings, partial: &Value,
         }
     }
     Some(d)
+}
+
+/// Whether `partial`'s white balance holds a field of [`lightcraft_develop::WhiteBalance`]: an empty or null `wb`
+/// changes nothing, so it names no white balance.
+fn wb_partial_names_a_field(partial: &Value) -> bool {
+    partial.get("wb").and_then(Value::as_object).is_some_and(|wb| ["mode", "temp", "tint", "scale"].iter().any(|k| wb.contains_key(*k)))
 }
 
 /// Whether `partial`'s white balance names one of the two numbers, and not both or neither: the partials
@@ -376,7 +398,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 let id = active(s, "develop.set")?;
                 let info = s.source_info(id);
                 let dims = crop_dims(s, id);
-                edit(s, "develop.set", &label, |d| {
+                let names_wb = vals.iter().any(|(k, _)| k.starts_with("wb."));
+                edit_naming_wb(s, "develop.set", &label, names_wb, |d| {
                     apply(d, &info, dims);
                     Ok(())
                 })
@@ -388,7 +411,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let delta = f64_req(p, "delta", "develop.adjust")?;
             let id = active(s, "develop.adjust")?;
             let (info, dims) = (s.source_info(id), crop_dims(s, id));
-            edit(s, "develop.adjust", spec.label, |d| {
+            edit_naming_wb(s, "develop.adjust", spec.label, c.starts_with("wb."), |d| {
                 let before = d.crop.geometry;
                 if c == "wb.temp" || c == "wb.tint" {
                     lightcraft_pipeline::local::normalize_wb(d, &info);
@@ -414,7 +437,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 return Err(bad("develop.merge", why));
             }
             let info = s.source_info(id);
-            edit(s, "develop.merge", &label, |d| {
+            let names_wb = wb_partial_names_a_field(&partial);
+            edit_naming_wb(s, "develop.merge", &label, names_wb, |d| {
                 *d = merge_settings_for_photo(d, &partial, &info).map_err(|e| bad("develop.merge", e.to_string()))?;
                 Ok(())
             })
@@ -495,7 +519,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_active,
             |s, p| {
                 let sec = section_param(p, "develop.resetSection")?;
-                edit(s, "develop.resetSection", &format!("Reset {}", sec.label()), |d| {
+                edit_naming_wb(s, "develop.resetSection", &format!("Reset {}", sec.label()), sec == Section::Color, |d| {
                     d.reset_section(sec);
                     Ok(())
                 })
@@ -505,7 +529,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let c = str_param(p, "control").ok_or_else(|| bad("develop.resetControl", "missing control"))?.to_string();
             let spec = controls::find(&c).ok_or_else(|| bad("develop.resetControl", "unknown control"))?;
             let dims = crop_dims(s, active(s, "develop.resetControl")?);
-            edit(s, "develop.resetControl", spec.label, |d| {
+            edit_naming_wb(s, "develop.resetControl", spec.label, c.starts_with("wb."), |d| {
                 let before = d.crop.geometry;
                 controls::set(d, &c, spec.default);
                 refit_crop_angle(c == CROP_ANGLE, before, d, dims);
@@ -676,7 +700,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad("develop.autoBwMix", e))?;
                 let info = s.source_info(id);
                 let d = s.develop_of(id).unwrap_or_default();
-                let m = lightcraft_pipeline::auto::auto_bw_mix(&src, &info, &d);
+                let m = lightcraft_pipeline::auto::auto_bw_mix(&lightcraft_pipeline::negative::positive(&src, &d), &info, &d);
                 edit(s, "develop.autoBwMix", "Auto B&W Mix", |d| {
                     d.treatment = Treatment::Bw;
                     let b = &mut d.bw_mix;
@@ -712,7 +736,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     };
                     let info = s.source_info(id);
                     let d = s.develop_of(id).unwrap_or_default();
-                    let a = lightcraft_pipeline::auto::auto_tone(&src, &info, &d);
+                    let a = lightcraft_pipeline::auto::auto_tone(&lightcraft_pipeline::negative::positive(&src, &d), &info, &d);
                     if first.is_none() {
                         first = Some(serde_json::to_value(a).unwrap_or_default());
                     }
@@ -754,7 +778,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     WbMode::AsShot => (info.as_shot_temp, info.as_shot_tint),
                     WbMode::Auto => {
                         let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad("develop.wb", e))?;
-                        lightcraft_pipeline::auto::auto_wb(&src, &info)
+                        let d = s.develop_of(id).unwrap_or_default();
+                        lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src, &d), &info)
                     }
                     m => m
                         .preset()
@@ -768,7 +793,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 tint = f64_or(p, "tint", tint);
                 // The resolved temperature/tint is stored, so rendering never depends on the mode; the
                 // mode is kept for the UI's WB dropdown.
-                edit(s, "develop.wb", "White Balance", |d| {
+                edit_naming_wb(s, "develop.wb", "White Balance", true, |d| {
                     lightcraft_pipeline::local::normalize_wb(d, &info);
                     d.wb.mode = mode;
                     d.wb.temp = t.clamp(2000.0, 50000.0);
@@ -784,9 +809,10 @@ pub fn specs() -> Vec<CommandSpec> {
             let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad("develop.wbPick", e))?;
             let info = s.source_info(id);
             let d = s.develop_of(id).unwrap_or_default();
-            let patch = lightcraft_raster::Rgb32f::filled(4, 4, sample_point(&src, &d, x, y));
+            let positive = lightcraft_pipeline::negative::pixel_converter(&d);
+            let patch = lightcraft_raster::Rgb32f::filled(4, 4, sample_point_with(&src, &d, x, y, positive));
             let (t, tint) = lightcraft_pipeline::auto::auto_wb(&patch, &info);
-            edit(s, "develop.wbPick", "White Balance", |d| {
+            edit_naming_wb(s, "develop.wbPick", "White Balance", true, |d| {
                 lightcraft_pipeline::local::normalize_wb(d, &info);
                 d.wb.mode = WbMode::Custom;
                 d.wb.temp = t;
@@ -819,7 +845,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 // modelled here: the pick neutralizes for the photo as a whole, not per masked
                 // region. The channel mixer itself keeps its own eye (below): `effective()` never
                 // resets it.
-                let sample = sample_point(&src, &d, x, y);
+                // a converted negative is picked on its positive, as the render shows it
+                let sample = sample_point_with(&src, &d, x, y, lightcraft_pipeline::negative::pixel_converter(&d));
                 let c = lightcraft_pipeline::local::wb_matrix_for(&info, &d.effective()).map_or(sample, |m| {
                     [
                         m[0][0] * sample[0] + m[0][1] * sample[1] + m[0][2] * sample[2],
@@ -1552,9 +1579,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
                     .filter_map(|(id, _)| {
                         // the same composition, white balance preparation and final scale as previews and import
-                        // (`Session::preset_applied`, issues #2159 and #2910)
+                        // (`Session::preset_composed`, issues #2159 and #2910); the commit works an Auto white balance out
                         // (a profile made for another camera than this photo's stays off it, counted for the report)
-                        let (next, kept) = s.preset_applied_kept(id, &preset, amount)?;
+                        let (next, kept) = s.preset_composed_kept(id, &preset, amount)?;
                         if kept {
                             s.kept_own_profile.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -1688,7 +1715,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let id = active(s, "version.restore")?;
             let i = index_req(p, "index", "version.restore")?;
             let v = s.catalog.photo(id).and_then(|ph| ph.versions.get(i).cloned()).ok_or_else(|| bad("version.restore", "no such version"))?;
-            s.set_develop(id, (*v.settings).clone(), &format!("Restore {}", v.name))?;
+            s.set_develop_keeping_wb(id, (*v.settings).clone(), &format!("Restore {}", v.name))?;
             ok()
         }),
         cmd!("version.delete", "Delete Version", [], None, "{index}", has_active, |s, p| {
@@ -1777,7 +1804,7 @@ fn go_to_history_step(s: &mut Session, c: &str, id: PhotoId, i: usize) -> Result
     let cursor = (i.saturating_add(1) < ph.history.len()).then_some(i);
     let label = format!("History: {}", st.label);
     let edited = Some((s.clock)());
-    s.commit(
+    s.commit_keeping_wb(
         &label,
         Op::Batch { ops: vec![Op::SetDevelop { id, settings: st.settings, label: label.clone(), edited }, Op::SetHistoryCursor { id, cursor }] },
     )?;
