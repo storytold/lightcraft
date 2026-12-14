@@ -766,8 +766,10 @@ fn a_null_ids_pastes_coordinates_like_no_ids_under_lock_markers() {
 /// single pin: the card's buttons, which go with the pin's focus, are not in the way.
 #[test]
 fn tab_from_a_focused_group_reaches_the_maps_controls() {
-    let (mut h, _) = demo();
-    view(&mut h, 45.0, -36.0, 3.0);
+    let (mut h, ids) = demo();
+    // a group of three, the only pin in view
+    h.app.run("photo.setGps", json!({"ids": &ids[..3], "lat": 46.2, "lon": 6.15})).unwrap();
+    view(&mut h, 46.2, 6.15, 8.0);
     let s = state(&mut h);
     let group = pins(&s).into_iter().find(|p| p["count"].as_u64() > Some(1)).expect("a group of photos");
     h.view.ctx.memory_mut(|m| m.request_focus(crate::panels::map::pin_focus_id(group["ids"][0].as_u64().unwrap())));
