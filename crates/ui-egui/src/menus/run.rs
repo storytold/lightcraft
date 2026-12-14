@@ -1354,6 +1354,12 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         }
         "photo.convertNegative" => {
             let Some(id) = app.session.active() else { return Some(Err("no photo selected".into())) };
+            // (a targeted-adjustment drag in progress is finished first: its release would never be
+            // seen once its tool is put away, and the conversion's edits would join its undo step)
+            if matches!(app.gesture, Some(crate::panels::detail::Gesture::Targeted { .. })) {
+                app.gesture = None;
+            }
+            let _ = app.session.end_interaction();
             // switched on and shown (its section's eye is on), and measured when it has no
             // measurement yet (a pasted or old conversion)
             let ready =

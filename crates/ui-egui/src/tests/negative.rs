@@ -248,3 +248,24 @@ fn an_armed_selector_is_put_away_on_a_photo_without_its_row() {
     assert_eq!(id, second);
     assert!(!negative(&h).enabled, "a click there does not pick");
 }
+
+/// Photo ▸ Convert Negative pressed (a custom shortcut) in the middle of a targeted-adjustment drag
+/// finishes the drag: the conversion's edits are their own undo steps, not part of the drag's.
+#[test]
+fn the_menu_entry_mid_drag_finishes_the_targeted_adjustment() {
+    let mut h = demo();
+    h.settle(SETTLE);
+    h.app.run("develop.beginInteraction", json!({"label": "Targeted Adjustment"})).unwrap();
+    assert!(h.app.session.interaction.is_some());
+    h.app.ui.tool = "tat:hue".into();
+    h.app.gesture = Some(crate::panels::detail::Gesture::Targeted { at: lightcraft_geom::Point::new(0.5, 0.5), acc: 0.0 });
+    let r = h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(h.app.gesture.is_none() && h.app.session.interaction.is_none(), "the drag is finished");
+    h.app.run("develop.negative", json!({"preset": "portra400"})).unwrap();
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.settle(SETTLE);
+    let n = negative(&h);
+    assert!(n.enabled && n.preset == "Standard", "one undo takes back the preset only: {n:?}");
+}
