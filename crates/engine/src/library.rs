@@ -696,8 +696,11 @@ impl Session {
             self.legacy_locations = legacy;
         }
         // a damaged file was kept as a copy: what it held may have been private locations, so the
-        // file written in its place is marked incomplete
-        let damaged = read.is_none();
+        // file written in its place is marked incomplete. A file that couldn't be read (or set aside)
+        // is blocked: it is never overwritten, nothing was lost, and Mark Complete can't work on it
+        // (the open warning already says to reopen the library; exports leave the location out
+        // while the file is blocked)
+        let damaged = read.is_none() && !settings.blocked.contains(&FILE);
         let mut file = read.unwrap_or_default();
         file.incomplete |= damaged;
         let (locations, dropped) = SavedLocations::load(file, revision);

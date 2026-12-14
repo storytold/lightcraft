@@ -260,6 +260,8 @@ fn a_locations_file_that_cant_be_read_is_never_overwritten() {
     let mut s = Session::new().with_fs();
     s.open_library(&dir, false).unwrap();
     assert!(listed(&mut s).is_empty());
+    // nothing was lost, and Mark Complete could not work: the list isn't marked as having lost entries
+    assert!(!s.map.locations.is_incomplete(), "an unreadable file isn't a damaged one");
     // a change is refused before anything changes (it could never be saved), and says why
     let e = s.execute("map.location.add", &json!({"name": "Home", "lat": 1.0, "lon": 1.0})).unwrap_err();
     assert!(e.to_string().contains("reopen the library"), "{e}");

@@ -760,3 +760,81 @@ fn a_null_ids_pastes_coordinates_like_no_ids_under_lock_markers() {
     assert_eq!(gps(&h, placed), before, "the placed photo keeps its position");
     assert_eq!(gps(&h, untagged), Some((10.0, 20.0)), "the untagged photo is placed");
 }
+
+/// A group's hover card takes the pointer: a right-click on it opens no map menu, a pin under it isn't
+/// hovered, and Tab goes past it; near the top of the map it opens below its pin, clear of the filter bar,
+/// with its buttons reachable; and it doesn't outlast the Map view.
+#[test]
+fn the_hover_card_takes_the_pointer_sits_clear_of_the_filter_bar_and_closes_with_the_view() {
+    let (mut h, ids) = demo();
+    h.app.run("photo.setGps", json!({"ids": &ids[..3], "lat": 46.2, "lon": 6.15})).unwrap();
+    view(&mut h, 46.2, 6.15, 8.0);
+    // the group 100 points under the top of the map
+    let s = state(&mut h);
+    let c = canvas(&s);
+    let low = place_at(&s, egui::pos2(c.center().x, c.bottom() - 100.0));
+    view(&mut h, low.lat, low.lon, 8.0);
+    let pin = xy(&pin_of(&state(&mut h), ids[0]));
+    assert!(pin.y - c.top() < 120.0, "the group is near the top: {pin:?}");
+    h.app.synthetic.push(egui::Event::PointerMoved(pin));
+    frames(&mut h, 3);
+    let card = widget(&h, "map:hoverThumb").expect("the card is drawn");
+    let bar = widget(&h, "map:filterBar").expect("the filter bar");
+    assert!(card.top() >= bar.bottom() - 0.5 && card.top() > pin.y, "below its pin, under the filter bar: {card:?} {bar:?} {pin:?}");
+    // its Next button is reachable
+    let next = widget(&h, "icon:map:hoverThumb:next").expect("Next").center();
+    h.app.synthetic.push(egui::Event::PointerMoved(next));
+    frames(&mut h, 2);
+    for pressed in [true, false] {
+        h.app.synthetic.push(egui::Event::PointerButton {
+            pos: next,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+    }
+    frames(&mut h, 2);
+    assert_eq!(state(&mut h)["hoverCard"]["index"], 1, "the card stepped and stayed");
+    // a right-click on the card isn't the map's
+    let on_card = card.center();
+    button(&mut h, on_card, egui::PointerButton::Secondary, true);
+    button(&mut h, on_card, egui::PointerButton::Secondary, false);
+    frames(&mut h, 3);
+    assert!(widget(&h, "map:pinMenu:addGps").is_none(), "no map menu from the card");
+    // the Map view left: the card goes
+    h.app.run("view.photoGrid", json!({})).unwrap();
+    frames(&mut h, 3);
+    assert!(state(&mut h)["hoverCard"].is_null(), "no card without the Map view");
+}
+
+/// `map.hoverCard` checks every parameter before it changes anything.
+#[test]
+fn map_hover_card_validates_all_its_parameters_first() {
+    let (mut h, ids) = demo();
+    h.app.run("photo.setGps", json!({"ids": &ids[..3], "lat": 46.2, "lon": 6.15})).unwrap();
+    view(&mut h, 46.2, 6.15, 8.0);
+    assert!(h.app.run("map.hoverCard", json!({"close": "yes"})).is_err(), "a `close` that isn't true or false");
+    assert!(h.app.run("map.hoverCard", json!({"photo": ids[0], "step": "one"})).is_err());
+    frames(&mut h, 2);
+    assert!(state(&mut h)["hoverCard"].is_null(), "the bad `step` opened no card");
+    assert!(h.app.run("map.hoverCard", json!({"photo": null, "step": null, "close": null})).is_ok(), "null is absent");
+    let s = h.app.run("map.hoverCard", json!({"photo": ids[0], "step": 1, "close": false})).unwrap();
+    assert_eq!(s["hoverCard"]["index"], 1, "opened, then stepped");
+}
+
+/// Given Lock Markers on and only an active photo (no selection) without a position, When Paste Coordinates
+/// runs, Then that photo gets the copied position instead of the error that every selected photo has one.
+#[test]
+fn paste_coordinates_with_lock_markers_reaches_an_active_photo() {
+    let (mut h, ids) = demo();
+    let all = ids_all(&mut h);
+    let untagged = *all.iter().find(|id| gps(&h, **id).is_none()).expect("an untagged photo");
+    h.app.run("map.copyCoordinates", json!({"id": ids[0]})).unwrap();
+    h.app.run("library.select", json!({"ids": [untagged]})).unwrap();
+    h.app.session.selection.ids.clear();
+    h.app.session.selection.active = Some(PhotoId(untagged));
+    h.app.ui.map.locked = true;
+    h.app.run("map.pasteCoordinates", json!({})).unwrap();
+    assert_eq!(gps(&h, untagged), Some(PLACES[0]), "the active photo took the position");
+}

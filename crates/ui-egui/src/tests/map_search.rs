@@ -112,3 +112,15 @@ fn a_hit_clicked_in_the_list_is_gone_to_and_map_find_does_the_same() {
     assert!(h.app.run("map.find", json!({"query": "a\u{7}"})).is_err(), "a control character is refused");
     assert!(h.app.run("map.find", json!({"query": 42})).is_err(), "a query that isn't text is refused");
 }
+
+/// Given a search that lists a place, When Tab leaves the field, Then the list stays open: its results are
+/// the next stop for the keyboard.
+#[test]
+fn tab_out_of_the_field_keeps_the_list() {
+    let mut h = demo();
+    type_in(&mut h, "35.6586, 139.7454");
+    assert_eq!(state(&mut h)["search"]["hits"].as_array().map(Vec::len), Some(1));
+    key(&mut h, "Tab");
+    assert_eq!(state(&mut h)["search"]["hits"].as_array().map(Vec::len), Some(1), "Tab keeps the list");
+    assert!(widget(&h, "map:search:hit:0").is_some(), "the result is there to reach");
+}

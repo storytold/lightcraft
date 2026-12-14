@@ -20,8 +20,11 @@ valid GPS position as pins. A position that is out of range or not a number coun
   cluster holding it) pulse.
 - **Opening.** A double-click on a pin opens its photo in Detail; on a cluster it zooms in two levels.
   Hovering a pin shows its photo's thumbnail. A cluster's card says which of its photos it shows ("2 of 7") and
-  has previous / next buttons: the card stays open while the pointer moves onto it. By keyboard, a focused pin shows
-  its card and Shift+← / Shift+→ step it (see the keys below); `map.hoverCard` does the same without a pointer.
+  has previous / next buttons: the card stays open while the pointer moves onto it, and takes the pointer (a click
+  or the wheel on it isn't the map's, and a pin under it isn't hovered). It opens below its pin when there is no
+  room above it, clear of the filter bar. By keyboard, a focused pin shows its card and Shift+← / Shift+→ step it
+  (see the keys below; the card's buttons are for the pointer and are not Tab stops); `map.hoverCard` does the
+  same without a pointer. A screen reader hears the card's photo count when it opens and when it steps.
 - **Moving around.** Drag the map to pan, scroll to zoom around the pointer, double-click the empty map to
   zoom in. Alt-drag (Option-drag) draws a box: let go, and the map zooms to show it. The bottom toolbar has the Map Style list, Tracklog, Fit to Photos, − / the zoom slider / +, Hide Pins
   and Lock Markers. Its first button lists them with check boxes: untick one to hide it (saved in `ui.json`;
@@ -161,7 +164,8 @@ Earth's surface, so a circle across ±180° or around a pole holds what it shoul
   right-click menu has Go To, Select Photos, Rename…, Edit Radius…, Private, and Delete…, which asks first.
 - **Edit Radius…** opens a field under the row: type the radius in metres, kilometres, feet or miles (the unit
   is remembered in `ui.json`) and press Return or Apply. It is kept in metres (`map.location.update {radius}`);
-  past 1 m–1000 km it is refused and the field stays open.
+  past 1 m–1000 km it is refused and the field stays open, and so is a number such as "1,500" that could be a
+  decimal comma or a thousands separator. Apply with nothing typed keeps the radius as it is.
 - **Drop photos on a location.** Photos dragged from the filmstrip and let go on a location's row get its centre,
   overwriting a position they had: one undo step, "Set GPS Coordinates" (`photo.setGps` with the location's
   `lat` and `lon`). A folder's row takes nothing. Place names aren't filled in; Fill Location from GPS does that.
@@ -170,6 +174,7 @@ Earth's surface, so a circle across ±180° or around a pole holds what it shoul
   editing at once.
 - **Folders.** Locations can be kept in folders, and folders in folders (up to 16 levels). The folder button next
   to `+` makes one (in the folder picked, or at the top level); `+` also makes its location in the folder picked.
+  Click the folder again, or pick a location at the top level, to let it go.
   A folder's disclosure button opens and closes it (remembered with the library); its count and checkbox cover
   every location inside it, at any depth, each photo once. Its right-click menu has New Folder Inside, Rename…,
   Move To, and Delete…, which asks first: what the folder holds moves up to its parent, nothing else is
@@ -178,7 +183,8 @@ Earth's surface, so a circle across ±180° or around a pole holds what it shoul
 - **By keys.** With a row's name focused (Tab), Up and Down move to the row above and below, Right opens a
   closed folder (an open one: to its first row), Left closes an open folder (else to the folder holding the
   row), Return goes to a location or picks a folder, F2 renames the row, and the Menu key or Shift+F10 opens
-  the row's menu (Tab moves through its items, Return runs one).
+  the row's menu (the arrows or Tab move through its items, Return runs one; Esc closes it and the row has the
+  keys again). Return or Esc in a rename or Edit Radius… field also gives the row its keys back.
 - **On the map** every location in view is drawn as a circle with its name; private ones are red. The active
   one has a centre handle and a radius handle: drag them to move it or change its size (saved when let go over
   the map). Lock Markers keeps them in place; a drag then pans the map.

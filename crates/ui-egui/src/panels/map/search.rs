@@ -76,9 +76,11 @@ fn origin(canvas: Rect, top: f32) -> Option<Pos2> {
     (at.x >= canvas.left() + 16.0).then_some(at)
 }
 
-/// How many rows fit between the field and the bottom toolbar (at least one).
-fn fit(canvas: Rect, at: Pos2) -> usize {
-    ((canvas.bottom() - super::TOOLBAR_H - at.y - 34.0) / ROW_H).floor().max(1.0) as usize
+/// How many rows fit between the field and the bottom toolbar, or the legend when it is open and
+/// at the list's edge (at least one).
+fn fit(canvas: Rect, at: Pos2, m: &MapUi) -> usize {
+    let bottom = if m.legend_open { super::legend_box(canvas).top() } else { canvas.bottom() - super::TOOLBAR_H };
+    ((bottom - at.y - 34.0) / ROW_H).floor().max(1.0) as usize
 }
 
 /// The list under the field: the places found that fit, or the reason (with the download button, three rows).
@@ -86,7 +88,7 @@ fn list_rect(canvas: Rect, at: Pos2, m: &MapUi) -> Rect {
     let rows = match &m.search_error {
         Some(e) if needs_names(e) => 3,
         Some(_) => 1,
-        None => m.search_hits.len().min(fit(canvas, at)),
+        None => m.search_hits.len().min(fit(canvas, at, m)),
     };
     Rect::from_min_size(pos2(at.x, at.y + 30.0), vec2(WIDTH, ROW_H * rows as f32 + 4.0))
 }
@@ -114,7 +116,13 @@ pub fn field(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, m: &mut M
         .width(WIDTH)
         .select_on_focus(true)
         .show(&mut field_ui);
-    if m.search != before {
+    // the place names came since the search said they were needed: look it up again (the field has no
+    // focus by then, and no edit to do it)
+    let downloading = app.session.place_names.downloading();
+    let downloading_key = crate::text_field::id("map:search").with("downloading");
+    let downloaded = ui.data(|d| d.get_temp::<bool>(downloading_key)).unwrap_or(false) && !downloading;
+    ui.data_mut(|d| d.insert_temp(downloading_key, downloading));
+    if m.search != before || (downloaded && m.search_error.as_deref().is_some_and(needs_names)) {
         (m.search_hits, m.search_error) = match hits(app, &m.search) {
             Ok(h) => (h, None),
             Err(e) => (Vec::new(), Some(e)),
@@ -154,8 +162,8 @@ pub fn field(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, m: &mut M
             m.search_pin = None;
         }
         // a click elsewhere closes the list; Tab keeps it, so keyboard focus can reach its results (the
-        // same Away ending)
-        Some(Ending::Away) if !ui.input(|i| i.key_pressed(egui::Key::Tab) || i.pointer.interact_pos().is_some_and(|p| list.contains(p))) => {
+        // same Away ending: the field says whether it was Tab, as the key is no longer pressed by then)
+        Some(Ending::Away) if !(r.left_by_tab || ui.input(|i| i.pointer.interact_pos().is_some_and(|p| list.contains(p)))) => {
             m.search_hits.clear();
             m.search_error = None;
         }
@@ -170,7 +178,7 @@ pub fn field(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, m: &mut M
         if let Some(e) = &m.search_error {
             not_found(app, &mut list_ui, e);
         }
-        for (i, h) in m.search_hits.iter().take(fit(canvas, at)).enumerate() {
+        for (i, h) in m.search_hits.iter().take(fit(canvas, at, m)).enumerate() {
             let b = list_ui.add(egui::Button::new(&h.label).frame(false).truncate().min_size(vec2(0.0, ROW_H)));
             crate::widgets::register(&list_ui, format!("map:search:hit:{i}"), b.rect);
             if b.clicked() {
@@ -184,11 +192,14 @@ pub fn field(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, m: &mut M
 /// Why nothing was listed: the place names aren't downloaded (with the button that does it), or
 /// the engine's reason.
 fn not_found(app: &mut LightcraftApp, ui: &mut egui::Ui, error: &str) {
+    // (a live region: a search that finds nothing is read out without the focus leaving the field)
     if !needs_names(error) {
-        ui.label(egui::RichText::new(error).small());
+        let says = ui.label(egui::RichText::new(error).small());
+        crate::widgets::announce_live(&says);
         return;
     }
-    ui.label(egui::RichText::new(crate::i18n::tr("Search by name needs the place names (coordinates work without them).")).small());
+    let says = ui.label(egui::RichText::new(crate::i18n::tr("Search by name needs the place names (coordinates work without them).")).small());
+    crate::widgets::announce_live(&says);
     // the web build can't download them
     if cfg!(target_arch = "wasm32") {
         return;
@@ -207,6 +218,15 @@ fn not_found(app: &mut LightcraftApp, ui: &mut egui::Ui, error: &str) {
 /// The engine refused the search because the place names aren't downloaded (`map.search`'s error).
 fn needs_names(error: &str) -> bool {
     error.contains("download the place names")
+}
+
+/// The search pin for a screen reader: an image named for the place, in a polite live region, so a jump
+/// to a place is read out where the focus is.
+pub fn describe_pin(ui: &egui::Ui, at: Pos2, hit: &Hit) {
+    let r = ui.interact(Rect::from_center_size(pos2(at.x, at.y - 10.0), vec2(28.0, 28.0)), egui::Id::unique("map-search-pin"), egui::Sense::hover());
+    let name = crate::i18n::tr_format!("Search result: {label}", label = hit.label);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &name));
+    crate::widgets::announce_live(&r);
 }
 
 /// The search pin: the accent colour, so it can't be taken for a photo's.
