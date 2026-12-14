@@ -36,7 +36,7 @@ fn navigation_key() -> egui::Id {
 }
 
 /// Whether a key that walks the focus came in for this pass (or the one just before, which a reveal draws again).
-fn walked(ctx: &egui::Context) -> bool {
+pub(crate) fn walked(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<u64>(navigation_key())).is_some_and(|noted| noted.saturating_add(3) >= ctx.cumulative_pass_nr())
 }
 

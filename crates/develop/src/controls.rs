@@ -26,9 +26,11 @@ pub enum Section {
     Geometry,
     Profile,
     Calibration,
+    ChannelMixer,
     PointColor,
     RedEye,
     LensBlur,
+    Negative,
 }
 
 impl Section {
@@ -48,9 +50,11 @@ impl Section {
             Section::Geometry => "Geometry",
             Section::Profile => "Profile",
             Section::Calibration => "Calibration",
+            Section::ChannelMixer => "Channel Mixer",
             Section::PointColor => "Point Color",
             Section::RedEye => "Red Eye",
             Section::LensBlur => "Lens Blur",
+            Section::Negative => "Convert Negative",
         }
     }
 }
@@ -299,7 +303,34 @@ controls! {
     "calibration.greenSat" => calibration.green_sat, "Green Saturation", Calibration, -100, 100, 0, 1, 0, Gradient { from: "#7a7a7a", to: "#40b050" };
     "calibration.blueHue" => calibration.blue_hue, "Blue Hue", Calibration, -100, 100, 0, 1, 0, Gradient { from: "#30a0d0", to: "#8040d0" };
     "calibration.blueSat" => calibration.blue_sat, "Blue Saturation", Calibration, -100, 100, 0, 1, 0, Gradient { from: "#7a7a7a", to: "#3a60e0" };
+    // Channel Mixer: nine percentages, `channelMixer.<output>.<input>` ("Blue from Red" is how much of the red input
+    // goes into the blue output), each −200..200 with 1 % steps. The default is the identity (100 on the diagonal, 0
+    // elsewhere), which leaves the photo unchanged. For infrared: `develop.mixerSwapRB` swaps the red and blue
+    // outputs (the classic false-colour swap), and `develop.mixerNeutralPick` sets the input gains so a picked
+    // white or grey renders neutral.
+    "channelMixer.red.red" => channel_mixer.red.red, "Red from Red", ChannelMixer, -200, 200, 100, 1, 0, Centered;
+    "channelMixer.red.green" => channel_mixer.red.green, "Red from Green", ChannelMixer, -200, 200, 0, 1, 0, Centered;
+    "channelMixer.red.blue" => channel_mixer.red.blue, "Red from Blue", ChannelMixer, -200, 200, 0, 1, 0, Centered;
+    "channelMixer.green.red" => channel_mixer.green.red, "Green from Red", ChannelMixer, -200, 200, 0, 1, 0, Centered;
+    "channelMixer.green.green" => channel_mixer.green.green, "Green from Green", ChannelMixer, -200, 200, 100, 1, 0, Centered;
+    "channelMixer.green.blue" => channel_mixer.green.blue, "Green from Blue", ChannelMixer, -200, 200, 0, 1, 0, Centered;
+    "channelMixer.blue.red" => channel_mixer.blue.red, "Blue from Red", ChannelMixer, -200, 200, 0, 1, 0, Centered;
+    "channelMixer.blue.green" => channel_mixer.blue.green, "Blue from Green", ChannelMixer, -200, 200, 0, 1, 0, Centered;
+    "channelMixer.blue.blue" => channel_mixer.blue.blue, "Blue from Blue", ChannelMixer, -200, 200, 100, 1, 0, Centered;
     "crop.angle" => crop.geometry.angle, "Straighten", Geometry, -45, 45, 0, 0.01, 2, Centered;
+    "negative.exposure" => negative.exposure, "Exposure", Negative, -5, 5, 0, 0.01, 2, Centered;
+    "negative.brightness" => negative.brightness, "Brightness", Negative, -50, 50, 0, 1, 0, Centered;
+    "negative.contrast" => negative.contrast, "Contrast", Negative, -50, 50, 0, 1, 0, Centered;
+    "negative.temp" => negative.temp, "Temp", Negative, -50, 50, 0, 1, 0, Gradient { from: "#3a78d8", to: "#e0b030" };
+    "negative.tint" => negative.tint, "Tint", Negative, -50, 50, 0, 1, 0, Gradient { from: "#3aa040", to: "#c040b0" };
+    "negative.saturation" => negative.saturation, "Saturation", Negative, -50, 50, 0, 1, 0, Gradient { from: "#7a7a7a", to: "#e04a3a" };
+    "negative.highlights" => negative.highlights, "Highlights", Negative, -50, 50, 0, 1, 0, Centered;
+    "negative.shadows" => negative.shadows, "Shadows", Negative, -50, 50, 0, 1, 0, Centered;
+    "negative.whites" => negative.whites, "Whites", Negative, -50, 50, 0, 1, 0, Centered;
+    "negative.blacks" => negative.blacks, "Blacks", Negative, -50, 50, 0, 1, 0, Centered;
+    "negative.fade" => negative.fade, "Fade", Negative, -100, 100, 0, 1, 0, Centered;
+    "negative.glow" => negative.glow, "Glow", Negative, -100, 100, 0, 1, 0, Centered;
+    "negative.range" => negative.range, "Dynamic Range", Negative, 1, 10, 3, 0.1, 1, Plain;
 }
 
 /// Template specs of the indexed controls (`<family>.<field>`; addressed as `<family>.<i>.<field>`).

@@ -63,7 +63,13 @@ pub fn worker_main(store: String) {
     wasm_bindgen_futures::spawn_local(async move {
         let backend = match store.as_str() {
             "memory" => None,
-            _ => Backend::open(store == "idb").await.map_err(|e| log::warn!("render worker: no storage ({e})")).ok(),
+            _ => match Backend::open(store == "idb").await {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    log::warn!("render worker: no storage ({e})");
+                    None
+                }
+            },
         };
         let s = scope.clone();
         let onmessage = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
@@ -94,7 +100,14 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
         if job.thumb_cached
             && let (Some(b), Some(key)) = (&backend, job.thumb_key())
         {
-            match b.read(&key).await.ok().flatten().and_then(|bytes| lightcraft_preview::decode_jpeg(&bytes)) {
+            let cached = match b.read(&key).await {
+                Ok(bytes) => bytes.and_then(|bytes| lightcraft_preview::decode_jpeg(&bytes)),
+                Err(e) => {
+                    log::warn!("render worker: reading {key}: {e}");
+                    None
+                }
+            };
+            match cached {
                 Some(image) => {
                     let histogram = Histogram::of_srgb8(&image);
                     return Ok((Rendered { image, histogram, deep: None }, 0));

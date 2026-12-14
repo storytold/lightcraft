@@ -19,7 +19,7 @@ use craft::ui::display::Divider;
 use craft::ui::menu::{Menu, MenuItem};
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lightcraft_catalog::{Catalog, ColorLabel, DateRun, GroupBy, PhotoId, SortKey, StackId};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::LightcraftApp;
 use crate::icons::{Icon, paint};
@@ -328,6 +328,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if app.ui.filter_bar {
         super::filterbar::show(app, ui);
     }
+    let pages = ui.ctx().data_mut(|d| d.remove_temp::<Vec<f32>>(egui::Id::unique("grid-page-scroll"))).unwrap_or_default();
     app.canvas_rect = Some(ui.max_rect());
     if ids.is_empty() {
         // an album on a loop is empty because of the loop, whatever filters are on
@@ -353,7 +354,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 "A filter is hiding this view's photos: change it, or clear it (View → Clear Filters)",
             );
         } else if app.session.source == lightcraft_engine::LibrarySource::Folder {
-            super::empty_message(ui, ui.max_rect(), "No photos in this folder", "Turn on Include subfolders, or pick another folder under Local");
+            super::empty_message(ui, ui.max_rect(), "No photos in this folder", empty_folder_hint(app.session.browse.as_ref()));
         } else if super::empty_library::shown(&app.session) {
             super::empty_library::show(app, ui, ui.max_rect());
         } else {
@@ -414,8 +415,11 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     crate::widgets::register(ui, "grid:scroll", scroll_rect);
     let wheel = wheel_step(ui, egui::Id::unique("grid-wheel"), scroll_rect, scroll_rect.height(), false);
     egui::ScrollArea::vertical().id_salt("grid-scroll").auto_shrink([false, false]).scroll_source(WHEEL_OFF).show_viewport(ui, |ui, viewport| {
-        if wheel != egui::Vec2::ZERO {
-            ui.scroll_with_delta_animation(wheel, egui::style::ScrollAnimation::none());
+        let limit = (total_h - viewport.height()).max(0.0);
+        let target = pages.iter().fold(viewport.top(), |y, step| (y + step * viewport.height()).clamp(0.0, limit));
+        let delta = wheel + vec2(0.0, viewport.top() - target);
+        if delta != egui::Vec2::ZERO {
+            ui.scroll_with_delta_animation(delta, egui::style::ScrollAnimation::none());
         }
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), total_h), Sense::hover());
         let origin = area.min;
@@ -883,7 +887,7 @@ fn paint_cell_thumbnail(
         crate::thumb::paint_placeholder(p, ph, t);
         // not drawn yet (or unreadable): the selection is still visible
         selection_ring(p, t, ph, state);
-        (ph, app.renderer.failure(Slot::Thumb(id)).map(str::to_owned))
+        (ph, app.renderer.thumb_failure(id).map(str::to_owned))
     };
     (photo_rect, failure)
 }
@@ -1008,6 +1012,15 @@ fn library_header(app: &LightcraftApp, ui: &mut egui::Ui, cnt: &str) -> Rect {
     crate::widgets::register(ui, "grid:count", count.rect);
     craft::ui::contract::tooltip::attach(&count, &cnt.to_owned().into());
     hr
+}
+
+/// The line under "No photos in this folder". It names Include subfolders only while the
+/// folder header shows that option turned off.
+fn empty_folder_hint(browse: Option<&lightcraft_engine::Browse>) -> &'static str {
+    match browse {
+        Some(b) if !b.subfolders => "Turn on Include subfolders, or pick another folder under Local",
+        _ => "Pick another folder under Local",
+    }
 }
 
 /// The header of a Local folder view: the path as a breadcrumb (each part opens that folder),
@@ -1523,17 +1536,20 @@ fn context_menu_file_actions(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let _ = app.run("dialog.rename", json!({}));
     }
     let can_pick = app.services.pick_folder.is_some() || app.services.picker.is_some();
-    if can_pick && Row::new(crate::i18n::tr("Move to Folder…")).show(ui) {
+    if can_pick && Row::new(crate::i18n::tr("Move to Folder…")).named("button:contextMoveToFolder").show(ui) {
         // the folder dialog goes through the shared picker (off the UI thread where the host has
-        // one: then photo.moveToFolder runs when it closes)
+        // one: then photo.moveToFolder runs when it closes, on the photos selected now)
+        let ids: Vec<u64> = app.session.selected().iter().map(|id| id.0).collect();
         let req = crate::pick::PickRequest::folder(crate::i18n::tr("Move to Folder…"));
-        let picked =
-            crate::pick::ask(app, "photo.moveToFolder", &json!({}), "folder", req, |s| s.pick_folder.as_mut().and_then(|f| f()).map(|x| vec![x]));
+        let picked = crate::pick::ask(app, "photo.moveToFolder", &json!({"ids": ids}), "folder", req, |s| {
+            s.pick_folder.as_mut().and_then(|f| f()).map(|x| vec![x])
+        });
         if let crate::pick::Picked::Now(v) = picked
             && let Some(into) = v.into_iter().next()
         {
-            match app.run("photo.moveToFolder", json!({"folder": into})) {
-                Ok(r) => app.toast(ui.ctx(), crate::i18n::tr_format!("Moved {} photo(s)", r["moved"])),
+            // as a drop on a Folders row: the photos that leave the view leave the selection
+            match crate::panels::left::move_photos(app, Some(&ids), &into) {
+                Ok(n) => app.toast(ui.ctx(), crate::panels::left::moved_text(n, &crate::pick::folder_name(&into))),
                 Err(e) => app.toast(ui.ctx(), e),
             }
         }
@@ -1637,18 +1653,32 @@ fn context_menu_locate_and_export(app: &mut LightcraftApp, ui: &mut egui::Ui, id
                 row = row.tooltip(crate::i18n::tr(note));
             }
             if row.show(ui) {
-                match app.run("app.export", json!({"preset": p.name, "background": true})) {
-                    Ok(r) if r.get("background").is_some() => {}
-                    Ok(r) => {
-                        let n = r["files"].as_array().map_or(0, Vec::len);
-                        app.toast(ui.ctx(), crate::i18n::tr_format!("Exported {n} photo{}", if n == 1 { "" } else { "s" }, n = n));
-                    }
-                    Err(e) => app.toast(ui.ctx(), e),
-                }
+                let r = app.run("app.export", json!({"preset": p.name, "background": true}));
+                preset_export_done(app, ui.ctx(), r);
             }
         }
     });
     divider(ui);
+}
+
+/// What Export with Preset says once `app.export` returns. A background export says it when it finishes; one that
+/// ran here (no background writer) says it now, with its `warning`, which this toast would otherwise replace.
+pub(crate) fn preset_export_done(app: &mut LightcraftApp, ctx: &egui::Context, r: Result<Value, String>) {
+    match r {
+        Ok(r) if r.get("background").is_some() => {}
+        Ok(r) => {
+            let n = r["files"].as_array().map_or(0, Vec::len);
+            let mut m = crate::i18n::tr_format!("Exported {n} photo{}", if n == 1 { "" } else { "s" }, n = n);
+            if let Some(w) = r["warning"].as_str() {
+                m += " · ";
+                m += crate::i18n::tr(w);
+                app.toast_for(ctx, m, 15.0);
+            } else {
+                app.toast(ctx, m);
+            }
+        }
+        Err(e) => app.toast(ctx, e),
+    }
 }
 
 fn context_menu_delete(app: &mut LightcraftApp, ui: &mut egui::Ui) {
@@ -1675,6 +1705,15 @@ mod tests {
         let album = lightcraft_engine::LibrarySource::Album(lightcraft_catalog::AlbumId(9));
         assert!(!follow_changed(Some(id), all, 4, Some(id), all, 5));
         assert!(follow_changed(Some(id), all, 4, Some(id), album, 5));
+    }
+
+    #[test]
+    fn an_empty_folder_suggests_include_subfolders_only_while_it_is_off() {
+        let off = lightcraft_engine::Browse { path: "/photos".into(), subfolders: false };
+        let on = lightcraft_engine::Browse { path: "/photos".into(), subfolders: true };
+        assert_eq!(empty_folder_hint(Some(&off)), "Turn on Include subfolders, or pick another folder under Local");
+        assert_eq!(empty_folder_hint(Some(&on)), "Pick another folder under Local");
+        assert_eq!(empty_folder_hint(None), "Pick another folder under Local");
     }
 
     #[test]

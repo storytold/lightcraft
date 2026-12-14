@@ -51,10 +51,38 @@ fn a_purple_fringe_is_taken_toward_the_grey_around_it_and_nothing_else_moves() {
 
 #[test]
 fn bands_and_tiles_leave_no_seams() {
+    use std::sync::{Mutex, atomic::AtomicUsize};
+
+    struct CountingRunner<'a> {
+        model: &'a NetRunner,
+        calls: AtomicUsize,
+    }
+
+    impl TileRunner for CountingRunner<'_> {
+        fn run(&self, input: &[f32]) -> Result<Vec<f32>, Error> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.model.run(input)
+        }
+    }
+
     // taller than a band and wider than a tile: every row is the same, so every row's change must be too
     let (w, h) = (300, 2 * BAND + 50);
     let (rgb, clip) = fringed(w, h);
-    let changed = run(&model([-3.0, 3.0, 10.0]), &rgb, &clip, w, h);
+    let m = model([-3.0, 3.0, 10.0]);
+    let runner = CountingRunner { model: &m.runner, calls: AtomicUsize::new(0) };
+    let progress = Mutex::new(Vec::new());
+    let changed =
+        Model::correct_with_runner(&runner, &rgb, &clip, w, h, &|done, total| progress.lock().unwrap().push((done, total)), &AtomicBool::new(false))
+            .unwrap();
+    // Both tile columns see the fringe. A tile shared by two bands still has one invocation.
+    let tiles = grid(w).len() * grid(h).len();
+    assert_eq!(runner.calls.load(Ordering::Relaxed), tiles);
+    let progress = progress.into_inner().unwrap();
+    assert_eq!(progress.first(), Some(&(0, tiles)));
+    assert_eq!(progress.last(), Some(&(tiles, tiles)));
+    assert!(progress.iter().all(|&(done, total)| done <= total && total == tiles));
+    assert!(progress.windows(2).all(|p| p[0].0 <= p[1].0));
+
     let mut rows: Vec<Vec<(usize, [f32; 3])>> = vec![Vec::new(); h];
     for &(i, p) in &changed {
         rows[i as usize / w].push((i as usize % w, p));
@@ -98,6 +126,57 @@ fn oklab_round_trips() {
         let back = lab_to_rgb(oklab(p));
         for (a, b) in p.iter().zip(&back) {
             assert!((a - b).abs() < 1e-4, "{p:?} → {back:?}");
+        }
+    }
+}
+
+/// The square filters before they ran rows in parallel: the largest value, one pixel at a time.
+fn max_filter_per_pixel(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    let mut rows = vec![0f32; w * h];
+    for y in 0..h {
+        let line = &v[y * w..(y + 1) * w];
+        for x in 0..w {
+            rows[y * w + x] = line[x.saturating_sub(r)..(x + r + 1).min(w)].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        }
+    }
+    let mut out = vec![0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            out[y * w + x] = (y.saturating_sub(r)..(y + r + 1).min(h)).map(|yy| rows[yy * w + x]).fold(f32::NEG_INFINITY, f32::max);
+        }
+    }
+    out
+}
+
+#[test]
+fn square_filters_match_the_per_pixel_filter() {
+    let mut seed = 0x2545_f491u32;
+    for (w, h) in [(1, 1), (3, 5), (6, 2), (37, 29), (300, 41)] {
+        let v: Vec<f32> = (0..w * h)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                // a few exact repeats and both zeros, so ties are covered
+                match seed % 7 {
+                    0 => 0.0,
+                    1 => -0.0,
+                    2 => 0.5,
+                    _ => seed as f32 / u32::MAX as f32 * 2.0 - 1.0,
+                }
+            })
+            .collect();
+        for r in [2, 3] {
+            let max = max_filter_per_pixel(&v, w, h, r);
+            assert_eq!(
+                max_filter(&v, w, h, r).iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                max.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "max {w}×{h} r {r}"
+            );
+            // the old lightness minimum: the largest of the negated plane, negated back (zeros compare equal)
+            let negated: Vec<f32> = v.iter().map(|x| -x).collect();
+            let min: Vec<f32> = max_filter_per_pixel(&negated, w, h, r).iter().map(|x| -x).collect();
+            assert_eq!(min_filter(&v, w, h, r), min, "min {w}×{h} r {r}");
         }
     }
 }

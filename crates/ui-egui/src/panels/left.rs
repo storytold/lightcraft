@@ -28,7 +28,7 @@ pub(crate) use albums::forget_hover;
 pub use albums::{album_drag_feedback, auto_scroll_speed};
 pub(crate) use dates::browse_all_photos;
 use dates::date_rows;
-pub(crate) use folders::{created_text, folder_row_of, move_photos, moved_text};
+pub(crate) use folders::{created_text, folder_row_of, keep_selection_visible, move_photos, moved_text};
 use folders::{folder_rows, reveal_chosen};
 use keywords::keyword_rows;
 pub(crate) use local::{fs_cached, fs_cached_running, same_folder};
@@ -65,6 +65,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let counts = app.caches.counts(&app.session.catalog);
         let (total, picks, deleted) = (counts.total, counts.picks, counts.deleted);
         egui::ScrollArea::both().id_salt("left-scroll").auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+            #[cfg(test)]
+            ui.data_mut(|d| d.insert_temp(egui::Id::unique("left-scroll-test-clip"), ui.clip_rect()));
             drag_auto_scroll(app, ui);
             // where the visible part of the content starts (screen y), for the pinned header
             let view_top = ui.cursor().top() + viewport.min.y;
@@ -78,7 +80,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             ui.data_mut(|d| d.insert_temp(egui::Id::unique("left-visible-right"), ui.cursor().left() + viewport.max.x));
             let src = app.session.source;
             // photos whose files can't be found (checked every few seconds, not every frame)
-            let missing = missing_count(app, ui);
+            let (missing, kde_mount) = missing_count(app, ui);
             let mut sources = vec![
                 SideRow::new("all", "image", crate::i18n::tr("All Photos")).count(Some(total)),
                 SideRow::new("recentlyAdded", "clock", crate::i18n::tr("Recently Added")),
@@ -101,6 +103,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 if let SideEvent::Activate(kind) = event {
                     let _ = app.run("library.source", json!({"kind": kind}));
                 }
+            }
+            if src == LibrarySource::Missing && missing > 0 && kde_mount {
+                ui.scope(|ui| {
+                    ui.set_max_width(viewport.width());
+                    ui.add(egui::Label::new(crate::i18n::tr(
+                        "Some missing originals were on a temporary KDE mount. Open File → Find Missing Photos… and select the matching folder on a permanent mount of the same share.",
+                    )).wrap());
+                });
             }
             // the album just made: the folders down to it open, once (also when the section is shut)
             let reveal = app.ui.reveal_album.take();
@@ -129,7 +139,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
             // the folder Show in Folders went to: Folders is shown and opened, and so are the
             // folders above it, also when it was already the one shown and one was folded by hand…
-            if let Some(path) = app.ui.reveal_folder.take() {
+            if !rows::measuring(ui)
+                && ui.is_enabled()
+                && let Some(path) = app.ui.reveal_folder.take()
+            {
                 app.ui.sidebar.reveal(SidebarSection::Folders);
                 ui.data_mut(|d| d.remove::<Option<String>>(egui::Id::unique(LIBFOLDER_REVEALED)));
                 // …and the sidebar scrolls to it
