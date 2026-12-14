@@ -414,8 +414,9 @@ impl LightcraftApp {
         if kept > 0 {
             let message =
                 i18n::tr_format!("Auto white balance kept on {count} photo{}: the pixels could not be read.", i18n::plural_s(kept), count = kept);
-            let now = self.tick_now();
-            self.ui.toast = Some((message, now + TOAST_SECONDS, None));
+            let until = self.tick_now() + TOAST_SECONDS;
+            self.ui.kept_wb_toast = Some((message.clone(), until));
+            self.ui.toast = Some((message, until, None));
         }
         if r.is_ok() && matches!(id, "photo.label" | "photo.clearLabel") {
             // Clear Color Label takes no colour: whatever `label` it is given, the photo's label is cleared
@@ -648,7 +649,17 @@ impl LightcraftApp {
     /// A toast that stays `secs` seconds (messages that say where to look or what to do next).
     pub fn toast_for(&mut self, _ctx: &egui::Context, text: impl Into<String>, secs: f64) {
         let t = self.tick_now();
-        self.ui.toast = Some((text.into(), t + secs, None));
+        let mut text = text.into();
+        let mut until = t + secs;
+        // the warning that a command's photo could not be read stays: this toast comes before it (a new expiry, so the
+        // live region announces the pair)
+        if let Some((warning, shown_until)) = self.ui.kept_wb_toast.clone().filter(|(_, u)| *u >= t) {
+            let sep = if text.ends_with(['.', '!', '?']) { " " } else { ". " };
+            text = format!("{text}{sep}{warning}");
+            until = until.max(shown_until + 0.01);
+            self.ui.kept_wb_toast = Some((warning, until));
+        }
+        self.ui.toast = Some((text, until, None));
     }
 
     /// Reverse geocoding: say how a place-names download ended (a failure stays readable, with what to do).

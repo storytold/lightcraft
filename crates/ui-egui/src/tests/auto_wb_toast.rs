@@ -11,8 +11,8 @@ use serde_json::json;
 use crate::headless::Headless;
 use crate::{LightcraftApp, Services};
 
-#[test]
-fn a_kept_auto_white_balance_is_toasted() {
+/// A session with photo 1 on Auto whose file is missing, and a user preset that converts a negative.
+fn unreadable_with_preset() -> Session {
     let mut s = Session::new();
     let p = Photo::new(
         PhotoId(1),
@@ -28,6 +28,16 @@ fn a_kept_auto_white_balance_is_toasted() {
     d.wb.mode = WbMode::Auto;
     s.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(d), label: "x".into(), edited: None }).unwrap();
     s.execute("library.select", &json!({"ids": [1]})).unwrap();
+    let mut preset = s.presets[0].clone();
+    (preset.id, preset.name, preset.group, preset.builtin) = ("user.convert".into(), "Convert".into(), "B&W".into(), false);
+    preset.settings = json!({"negative": {"enabled": true}});
+    s.presets.push(preset);
+    s
+}
+
+#[test]
+fn a_kept_auto_white_balance_is_toasted() {
+    let s = unreadable_with_preset();
     let mut h = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1200.0, 800.0], 1.0);
     h.step();
     h.app.ui.toast = None;
@@ -38,4 +48,20 @@ fn a_kept_auto_white_balance_is_toasted() {
     assert_eq!(r["autoWbKept"], json!([1]), "{r}");
     let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
     assert!(toast.contains("Auto white balance kept on 1 photo:"), "{toast}");
+}
+
+/// The success toast of a preset row click doesn't replace the warning its command left.
+#[test]
+fn a_preset_click_keeps_the_kept_warning_in_the_toast() {
+    let mut h = Headless::new(LightcraftApp::new(unreadable_with_preset(), Services { png: None, ..Default::default() }), [1400.0, 900.0], 1.0);
+    let t = std::time::Duration::from_secs(10);
+    h.request("ui.set", json!({"view": "detail"}), t);
+    h.request("engine.execute", json!({"command": "panel.presets"}), t);
+    h.step();
+    h.app.ui.toast = None;
+    let r = h.request("ui.clickWidget", json!({"id": "preset:user.convert"}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.app.session.develop_of(PhotoId(1)).unwrap().negative.enabled, "the preset was applied");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("Preset: Convert") && toast.contains("Auto white balance kept on 1 photo"), "{toast}");
 }
