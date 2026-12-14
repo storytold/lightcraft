@@ -10,6 +10,11 @@
   photos per frame (LRC-PERF-PREP). The "Preparing photos in the background" row shows while they are planned, with no
   count until the photos are planned and the build starts, and its ✕ stops the planning.
 
+### Synchronize Folder can bring in files already in the library elsewhere
+- Synchronize Folder has a "Don't import files already in the library" box under Import new photos, ticked as before; unticked, files whose content a photo of another folder already has come in as photos of their own, and the library remembers the choice for next time.
+- A copy of a photo in Recently Deleted stays out either way.
+- For scripts and agents: `folder.scanChanges` now returns `duplicates` as a list of those files, each with the photo it matches (`existing`), where it used to return a count; `library.importPreview` still returns a number under `duplicates`, and `folder.synchronize` takes `importDuplicates`.
+
 ### Broader Whites and parametric curve, hue-preserving tone curves (process 18)
 - Whites now reaches into the upper midtones, and the Highlights, Lights, Darks and Shadows regions of the
   parametric curve are broader, overlap and add up when several are set. A contrast curve no longer turns orange
