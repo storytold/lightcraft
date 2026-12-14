@@ -2057,6 +2057,12 @@ fn export_previous(app: &mut LightcraftApp, ctx: &egui::Context, previous: Value
             move || check_export_folder(&dir),
             move |app, ctx, checked| {
                 if app.session.library_generation() != library || app.session.last_export.as_ref() != Some(&previous) {
+                    app.toast_error(
+                        ctx,
+                        crate::i18n::tr(
+                            "The export settings or library changed while the previous export folder was being checked. Nothing was exported.",
+                        ),
+                    );
                     return;
                 }
                 if let Err(err) = checked.and_then(|missing| finish_export_previous(app, ctx, &previous, params, missing, Some((library, photos)))) {
@@ -2077,9 +2083,13 @@ fn finish_export_previous(
     photos: Option<(u64, Vec<lightcraft_catalog::PhotoId>)>,
 ) -> Result<Value, String> {
     if missing {
-        if app.headless_host || app.ui.dialog.is_none() {
-            open_export_dialog(app, previous, String::new(), photos);
+        if !app.headless_host && app.ui.dialog.is_some() {
+            return Err(crate::i18n::tr(
+                "The previous export folder is no longer available. Close the open dialog and choose Export with Previous again.",
+            )
+            .to_string());
         }
+        open_export_dialog(app, previous, String::new(), photos);
         app.toast_error(ctx, crate::i18n::tr("The previous export folder is no longer available. Choose another folder."));
         return Ok(json!({"dialog": "export"}));
     }
