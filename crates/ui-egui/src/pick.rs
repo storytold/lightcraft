@@ -308,4 +308,28 @@ mod tests {
         assert!(bare.run("file.importPresets", json!({})).is_err(), "no dialog on this platform");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Review of #3656: the background dialog fails to start, the synchronous one opens and is
+    /// cancelled. That is a cancel, not the start error; the start error is only for a host with no
+    /// synchronous dialog to fall back to.
+    #[test]
+    fn a_cancel_after_the_background_dialog_failed_to_start_is_a_cancel() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Default::default());
+        let first = app.session.visible_cloned()[0];
+        app.session.selection = lightcraft_engine::Selection::single(first);
+        app.services.picker = Some(Box::new(|_| Err("the portal is not running".to_string())));
+        let picked = ask(&mut app, "file.addFolder", &json!({}), "folder", PickRequest::folder("Folder"), |_| Some(Vec::new()));
+        assert!(matches!(picked, Picked::Now(ref v) if v.is_empty()), "an opened and cancelled fallback is a cancel");
+        let picked = ask(&mut app, "file.addFolder", &json!({}), "folder", PickRequest::folder("Folder"), |_| None);
+        assert!(matches!(picked, Picked::Failed(ref e) if e == "the portal is not running"), "no fallback: the start error");
+        assert!(app.pending_picks.is_empty());
+        // through the commands, with the host's Lightroom, folder and tracklog dialogs cancelled
+        app.services.pick_lightroom_catalog = Some(Box::new(|| None));
+        app.services.pick_folder = Some(Box::new(|| None));
+        app.services.pick_tracklog = Some(Box::new(Vec::new));
+        for command in ["file.importLightroom", "file.addFolder", "photo.tagFromTracklog"] {
+            assert_eq!(app.run(command, json!({})), Ok(Value::Null), "{command}: a cancel, not an error");
+        }
+        assert!(app.pending_picks.is_empty());
+    }
 }
