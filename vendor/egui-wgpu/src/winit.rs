@@ -198,14 +198,25 @@ impl SurfaceState {
             headroom: color_space.and(self.hdr.headroom),
         }
     }
+}
 
-    fn publish_output(&mut self, render: &RenderState) {
-        let current = self.display_output();
-        let mut previous = render.display_output.write();
+impl RenderState {
+    fn publish_output(
+        &self,
+        config: &WgpuConfiguration,
+        current: crate::DisplayOutput,
+    ) -> Result<bool, crate::WgpuError> {
+        let mut previous = self.display_output.write();
+        // Loss can arrive after configuration while we wait for a display reader.
+        if config.device_is_lost() {
+            *previous = Default::default();
+            return Err(crate::WgpuError::DeviceLost);
+        }
         // eframe may already have built the photo callback with the previous rendition or peak.
-        self.fresh_ui_needed |= previous.color_space != current.color_space
+        let fresh_ui_needed = previous.color_space != current.color_space
             || previous.headroom.filter(|h| *h > 1.0) != current.headroom.filter(|h| *h > 1.0);
         *previous = current;
+        Ok(fresh_ui_needed)
     }
 }
 
@@ -436,7 +447,9 @@ impl Painter {
             // All viewports share the device, even when a secondary surface fails first.
             *render.display_output.write() = Default::default();
         } else if viewport == ViewportId::ROOT {
-            state.publish_output(render);
+            state.fresh_ui_needed |= render
+                .publish_output(config, state.display_output())
+                .inspect_err(|_| state.output = None)?;
         }
         state.recreate_after = match &result {
             Ok(_) | Err(crate::WgpuError::DeviceLost) => None,
@@ -1072,7 +1085,14 @@ impl Painter {
             // Keep the last frame visible until the next paint installs the matching metadata.
             surface_state.needs_reconfigure = true;
         } else if tracks_hdr {
-            surface_state.publish_output(render_state);
+            let Ok(refresh) =
+                render_state.publish_output(&self.config, surface_state.display_output())
+            else {
+                surface_state.output = None;
+                textures_delta.clear();
+                return 0.0;
+            };
+            surface_state.fresh_ui_needed |= refresh;
         }
         let mut skip_frame = || {
             if !self.config.device_is_lost() {
@@ -1470,13 +1490,14 @@ mod tests {
             painter.options,
         ))
         .unwrap();
-        let output = render.display_output.clone();
-        painter.render_state = Some(render);
-        *output.write() = crate::DisplayOutput {
+        let hdr = crate::DisplayOutput {
             format: Some(wgpu::TextureFormat::Rgba16Float),
             color_space: Some(wgpu::SurfaceColorSpace::ExtendedSrgbLinear),
             headroom: Some(2.0),
         };
+        assert!(render.publish_output(&painter.config, hdr).unwrap());
+        assert_eq!(*render.display_output.read(), hdr);
+        painter.render_state = Some(render.clone());
         loss.notify();
         let size = std::num::NonZeroU32::MIN;
         let result = painter.resize_and_generate_depth_texture_view_and_msaa_view(
@@ -1485,7 +1506,19 @@ mod tests {
             size,
         );
         assert!(matches!(result, Err(crate::WgpuError::DeviceLost)));
-        assert_eq!(*output.read(), crate::DisplayOutput::default());
+        assert_eq!(
+            *render.display_output.read(),
+            crate::DisplayOutput::default()
+        );
+        // A root resize that already chose its output must not restore it after loss.
+        assert!(matches!(
+            render.publish_output(&painter.config, hdr),
+            Err(crate::WgpuError::DeviceLost)
+        ));
+        assert_eq!(
+            *render.display_output.read(),
+            crate::DisplayOutput::default()
+        );
     }
 
     #[test]
