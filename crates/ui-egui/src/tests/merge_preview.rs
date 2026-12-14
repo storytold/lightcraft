@@ -150,7 +150,7 @@ fn set_forecast(h: &mut Headless, f: serde_json::Value) {
 
 /// Tick "Merge at the smaller size".
 fn agree(h: &mut Headless) {
-    let r = h.request("ui.clickWidget", json!({"id": "merge.fitMemory"}), T);
+    let r = h.request("ui.clickWidget", json!({"id": "check:merge.fitMemory"}), T);
     assert!(r.get("error").is_none(), "{r}");
     h.settle(T);
 }
@@ -184,7 +184,7 @@ fn a_panorama_made_smaller_for_memory_is_agreed_to_before_it_merges() {
     let forecast = h.app.merge.preview.as_ref().map(|p| p.3["forecast"].clone()).unwrap_or_default();
     assert!(forecast["limit"].is_null(), "the full size fits here: {forecast}");
     assert_eq!(crate::merge::holdup(&h.app, &opts), None);
-    assert!(!h.app.widgets.iter().any(|(w, _)| w == "merge.fitMemory"), "no notice");
+    assert!(!h.app.widgets.iter().any(|(w, _)| w == "check:merge.fitMemory"), "no notice");
     crate::merge::open(&mut h.app, "merge.panorama").unwrap();
     assert!(crate::merge::holdup(&h.app, &opts).is_some(), "Merge waits for the preview's size");
     reopen(&mut h);
@@ -248,7 +248,7 @@ fn a_panorama_that_cant_be_made_says_why_and_merge_stays_off() {
     let opts = crate::merge::MergeDialog::for_command("merge.panorama");
     let (mut h, dir) = panorama_dialog("refused");
     set_forecast(&mut h, json!({"refused": "not enough memory for this panorama: …"}));
-    assert!(!h.app.widgets.iter().any(|(w, _)| w == "merge.fitMemory"), "nothing to agree to");
+    assert!(!h.app.widgets.iter().any(|(w, _)| w == "check:merge.fitMemory"), "nothing to agree to");
     h.app.merge.smaller_agreed = true;
     let held = crate::merge::holdup(&h.app, &opts).unwrap_or_default();
     assert!(held.starts_with("This panorama can't be merged: not enough memory"), "{held}");

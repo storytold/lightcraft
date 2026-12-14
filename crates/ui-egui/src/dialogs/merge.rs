@@ -699,7 +699,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
             if let Some(notice) = smaller_notice(forecast(app, opts)) {
                 ui.label(egui::RichText::new(notice).color(t.text));
                 if forecast(app, opts)["refused"].is_null() {
-                    check(ui, "merge.fitMemory", "Merge at the smaller size", &mut app.merge.smaller_agreed, true);
+                    check(ui, "check:merge.fitMemory", "Merge at the smaller size", &mut app.merge.smaller_agreed, true);
                 }
             }
         });
