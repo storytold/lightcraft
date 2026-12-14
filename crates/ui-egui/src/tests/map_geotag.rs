@@ -245,7 +245,7 @@ fn menu_pick(h: &mut Headless, at: Pos2, item: &str) {
 /// The map's right-click menu: on the empty map, Add GPS Coordinates to Selected Photos puts the
 /// selection at the point clicked (one undo step); a pin's Copy Coordinates takes its photo's
 /// position (and copies it as text), which Paste Coordinates gives the selection; a pin's Create
-/// Collection… selects its photos and opens Create Album with them.
+/// Album… opens Create Album with its photos and leaves the selection alone.
 #[test]
 fn the_maps_menu_adds_copies_and_pastes_coordinates_and_makes_an_album() {
     let (mut h, ids) = demo();
@@ -273,11 +273,11 @@ fn the_maps_menu_adds_copies_and_pastes_coordinates_and_makes_an_album() {
     let unplaced = ids_all(&mut h).into_iter().find(|id| gps(&h, *id).is_none());
     assert!(h.app.run("map.copyCoordinates", json!({"id": unplaced})).is_err(), "a photo without GPS");
     assert!(h.app.run("map.copyCoordinates", json!({"id": "1"})).is_err(), "an id that isn't one, though the active photo has GPS");
-    // Create Collection…: Create Album opens with the pin's photos, and the selection stays as it was
+    // Create Album…: Create Album opens with the pin's photos, and the selection stays as it was
     let eiffel = xy(&pin_of(&state(&mut h), ids[0]));
     let pin_ids = ids_of(&pin_of(&state(&mut h), ids[0]));
     let before: Vec<u64> = h.app.session.selection.ids.iter().map(|p| p.0).collect();
-    menu_pick(&mut h, eiffel, "createCollection");
+    menu_pick(&mut h, eiffel, "createAlbum");
     let mut sel: Vec<u64> = h.app.session.selection.ids.iter().map(|p| p.0).collect();
     sel.sort_unstable();
     let mut before_sorted = before.clone();
@@ -724,4 +724,39 @@ fn lock_markers_leaves_placed_photos_alone_when_adding_gps() {
     menu_pick(&mut h, at, "addGps");
     assert_eq!(gps(&h, placed), before, "the placed photo keeps its position");
     assert!(gps(&h, untagged).is_some_and(|g| close(g, want)), "the untagged photo is placed");
+}
+
+/// Lock Markers holds for Photo ▸ Paste Coordinates too (`map.pasteCoordinates` without ids), not
+/// only for the map's menu.
+#[test]
+fn lock_markers_leaves_placed_photos_alone_when_pasting_coordinates() {
+    let (mut h, _) = demo();
+    let all = ids_all(&mut h);
+    let placed = *all.iter().find(|id| gps(&h, **id).is_some()).expect("a placed photo");
+    let untagged = *all.iter().find(|id| gps(&h, **id).is_none()).expect("an untagged photo");
+    let before = gps(&h, placed);
+    h.app.ui.map.copied_gps = Some((10.0, 20.0));
+    h.app.ui.map.locked = true;
+    h.app.run("library.select", json!({"ids": [placed, untagged]})).unwrap();
+    h.app.run("map.pasteCoordinates", json!({})).unwrap();
+    assert_eq!(gps(&h, placed), before, "the placed photo keeps its position");
+    assert_eq!(gps(&h, untagged), Some((10.0, 20.0)), "the untagged photo is placed");
+    h.app.run("library.select", json!({"ids": [placed]})).unwrap();
+    assert!(h.app.run("map.pasteCoordinates", json!({})).is_err(), "nothing to place is said");
+}
+
+/// `"ids": null` is no ids: the lock still applies.
+#[test]
+fn a_null_ids_pastes_coordinates_like_no_ids_under_lock_markers() {
+    let (mut h, _) = demo();
+    let all = ids_all(&mut h);
+    let placed = *all.iter().find(|id| gps(&h, **id).is_some()).expect("a placed photo");
+    let untagged = *all.iter().find(|id| gps(&h, **id).is_none()).expect("an untagged photo");
+    let before = gps(&h, placed);
+    h.app.ui.map.copied_gps = Some((10.0, 20.0));
+    h.app.ui.map.locked = true;
+    h.app.run("library.select", json!({"ids": [placed, untagged]})).unwrap();
+    h.app.run("map.pasteCoordinates", json!({"ids": null})).unwrap();
+    assert_eq!(gps(&h, placed), before, "the placed photo keeps its position");
+    assert_eq!(gps(&h, untagged), Some((10.0, 20.0)), "the untagged photo is placed");
 }

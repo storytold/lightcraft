@@ -67,11 +67,13 @@ As in Lightroom Classic's Map module:
 - **The map's right-click menu.** On the empty map: **Add GPS Coordinates to Selected Photos** gives the selected
   photos the point clicked, and **Paste Coordinates to Selected Photos** the position Copy Coordinates took (one undo
   step each, "Set GPS Coordinates"). On a pin: **Copy Coordinates** (a single photo's pin) keeps its position for
-  Paste Coordinates and copies it as text (`48.858400, 2.294500`), **Create Collection…** selects the pin's photos
-  and opens Create Album with them, and Remove GPS Coordinates. Photo ▸ Copy Coordinates / Paste Coordinates do the
+  Paste Coordinates and copies it as text (`48.858400, 2.294500`), **Create Album…** opens Create Album with the pin's
+  photos (the selection stays as it was), and Remove GPS Coordinates. Photo ▸ Copy Coordinates / Paste Coordinates do the
   same for the active photo and the selection (`map.copyCoordinates {id?}`, `map.pasteCoordinates {ids?}`).
 - **Lock Markers** (the bottom toolbar, ⌘K / Ctrl+K in the Map view, `map.lockMarkers {on?}`) stops pins
-  from being moved; dragging one then pans the map. It is saved with the window state (`ui.json`).
+  from being moved; dragging one then pans the map. Add GPS Coordinates to Selected Photos and Paste Coordinates
+  (the map's menu, Photo ▸ Paste Coordinates and `map.pasteCoordinates` without `ids`) then place only the
+  selected photos that have no position yet. It is saved with the window state (`ui.json`).
 - **Remove GPS Coordinates.** Photo ▸ Remove GPS Coordinates clears the position of the selected photos; a
   right-click on a pin offers the same for that pin's photos. One undo step, "Remove GPS Coordinates"
   (`photo.removeGps`; `photo.clearGps` is its older name).
@@ -92,7 +94,7 @@ canvas, whether the filmstrip is drawn, every pin or cluster drawn in the last f
 `clusterMs`, `withGps` / `withoutGps`, `lockMarkers`, `movingPin` (`{id, x, y}` while a pin is dragged),
 `hovered` (the hovered pin's photos), `hoverCard` (`{ids, index}`: the card shown) and `hoverPhoto` (the photo on it), `stripHover` (`{id, x, y}`: the photo hovered in the filmstrip and its pin) and `drop` (`{count, x, y, lat, lon}` while photos are carried over the
 map). Widgets: `map:canvas`, `map:pin:<first photo id>`, `map:fit`, `map:lockMarkers`, `map:withoutGps`,
-`map:hoverThumb`, `icon:map:hoverThumb:<prev|next>`, `map:pinMenu:<addGps|pasteCoordinates|copyCoordinates|createCollection|removeGps>`, `map:attribution`.
+`map:hoverThumb`, `icon:map:hoverThumb:<prev|next>`, `map:pinMenu:<addGps|pasteCoordinates|copyCoordinates|createAlbum|removeGps>`, `map:attribution`.
 
 ## Info panel map
 
@@ -196,6 +198,11 @@ Earth's surface, so a circle across ±180° or around a pole holds what it shoul
   valid (NaN, out of range, an empty name, a duplicate id, past 10,000) are left out one by one after the file is
   kept aside, and a location or folder whose folder is missing (or folders nested in a loop, or past 16 levels)
   goes back to the top level the same way. A file that can't be read is never overwritten in that session.
+- **Lost locations.** When a damaged file or left-out entries cost saved locations, which places are private is
+  no longer known: every export then leaves out location info, as if Remove location info were on, also after
+  reopening (the file keeps `"incomplete": true`). Each open says so, and the Saved Locations list shows a note
+  with **Mark Complete**: check the list (add back what is missing), then choose it to end that
+  (`map.locations.markComplete`).
 - **Older libraries.** Builds of this branch before kept saved locations in `prefs.json` (`savedLocations`). On
   first open they are written to `locations.json`, read back to confirm, and only then left out of `prefs.json`
   (from its next save). Until confirmed, and when `locations.json` is damaged, `prefs.json` keeps them. Their ids
@@ -206,7 +213,8 @@ The rule editor and smart albums also have **GPS Radius** (`gpsRadius`, Location
 
 | Command | Params | Result |
 |---|---|---|
-| `map.locations` | — | `{locations: [{id, name, lat, lon, radius, private, photos, inView}], count, countMs}` (`photos`: library photos inside; `inView`: of the photos in view) |
+| `map.locations` | — | `{locations: [{id, name, lat, lon, radius, private, photos, inView}], count, incomplete, countMs}` (`photos`: library photos inside; `inView`: of the photos in view; `incomplete`: see Lost locations) |
+| `map.locations.markComplete` | — | `{incomplete: false}`: exports leave out only private locations' GPS again |
 | `map.location.add` | `{name, lat, lon, radius?, private?}` or `{name, fromSelection: true, ids?, radius?, private?}` | The new location with its counts |
 | `map.location.update` | `{id, name?, lat?, lon?, radius?, private?}` | Checked as a whole: nothing changes when any part is refused |
 | `map.location.remove` | `{id}` | `{removed, name, deleted}`; the photos keep their positions |
@@ -217,6 +225,7 @@ The rule editor and smart albums also have **GPS Radius** (`gpsRadius`, Location
 `map.location.remove` (ids are numbers now). `map.state` reports `locations` (each drawn: `{id, x, y, radiusPx,
 active}`), `activeLocation` and `locationDrag`. Widgets: `map:location:new`, `map:location:<id>`,
 `map:location:check:<id>`, `map:location:menu:<goto|select|rename|private|delete>`, `map:location:confirmDelete`,
+`map:locations:markComplete`,
 `button:showPrivateMap`, and the Map view's `map:privateNote` and `button:showPrivateMapView`.
 
 The list stays in the navigator panel of this branch's Map view rather than over the map's top-left corner.
@@ -468,7 +477,7 @@ GeoNames). Choose Offline to fetch nothing.
 | `photo.setGps` | `{ids?, lat, lon}`: sets the position of the photos (default: the selection), one undo step; lat −90…90, lon wrapped into −180…180; unknown ids are refused |
 | `photo.removeGps` | `{ids?}`: removes the position of the photos (default: the selection), one undo step; unknown ids are refused; `photo.clearGps` is its older name |
 | `map.copyCoordinates` | `{id?}`: keeps the photo's position (default: the active photo) for Paste Coordinates and copies it as text; refused for a photo without one (app only) |
-| `map.pasteCoordinates` | `{ids?}`: gives the photos (default: the selection) the copied position, one undo step (app only) |
+| `map.pasteCoordinates` | `{ids?}`: gives the photos (default: the selection; with Lock Markers on, its photos without a position) the copied position, one undo step (app only) |
 
 The tile core (Web Mercator maths, source checks, cache, fetch queue) and the pin clustering are ported
 from PR #797, and the pin moves, Lock Markers, Remove GPS Coordinates and the sidecar GPS rule from PR #810,

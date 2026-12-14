@@ -1379,7 +1379,7 @@ fn zoomed_to_box(vp: Viewport, (a, b): (Point, Point), top: f64, max_zoom: f64) 
 
 /// With Lock Markers on, the selected photos that have no position yet (the GPS entries of the empty
 /// map's menu place only those); `None` when markers aren't locked, so every selected photo is set.
-fn gps_targets(app: &LightcraftApp, locked: bool) -> Option<Vec<u64>> {
+pub(crate) fn gps_targets(app: &LightcraftApp, locked: bool) -> Option<Vec<u64>> {
     locked.then(|| {
         app.session
             .selection
@@ -1391,7 +1391,7 @@ fn gps_targets(app: &LightcraftApp, locked: bool) -> Option<Vec<u64>> {
     })
 }
 
-/// The map's right-click menu. On a pin: Copy Coordinates (a single photo's), Create Collection… (an
+/// The map's right-click menu. On a pin: Copy Coordinates (a single photo's), Create Album… (an
 /// album of the pin's photos, from the Create Album dialog) and Remove GPS Coordinates. On the empty
 /// map: Add GPS Coordinates to Selected Photos and Paste Coordinates to Selected Photos, at the point
 /// clicked (one undo step each, `photo.setGps`).
@@ -1426,7 +1426,7 @@ fn pin_menu(
             entry(ui, "pasteCoordinates", "Paste Coordinates to Selected Photos", selected && copied.is_some());
         } else {
             entry(ui, "copyCoordinates", "Copy Coordinates", ids.len() == 1);
-            entry(ui, "createCollection", "Create Collection…", true);
+            entry(ui, "createAlbum", "Create Album…", true);
             ui.separator();
             let label = if ids.len() == 1 { "Remove GPS Coordinates" } else { "Remove GPS Coordinates of These Photos" };
             entry(ui, "removeGps", label, true);
@@ -1434,7 +1434,15 @@ fn pin_menu(
     });
     // Lock Markers: only the selected photos without a position are placed
     let targets = gps_targets(app, map_ui.locked);
-    let left_alone = targets.as_ref().map_or(0, |t| app.session.selection.ids.len() - t.len());
+    // (photos the catalog no longer has aren't counted as placed)
+    let left_alone = if map_ui.locked {
+        let placed = |id: &&lightcraft_catalog::PhotoId| {
+            app.session.catalog.photo(**id).is_some_and(|p| lightcraft_catalog::rules::valid_gps(p.meta.gps).is_some())
+        };
+        app.session.selection.ids.iter().filter(placed).count()
+    } else {
+        0
+    };
     let r = match chosen {
         Some("addGps") => match &targets {
             None => app.run("photo.setGps", json!({"lat": lat, "lon": lon})),
@@ -1454,14 +1462,19 @@ fn pin_menu(
             // (the frame writes `map_ui` back over `app.ui.map`: keep it there too)
             map_ui.copied_gps = v["lat"].as_f64().zip(v["lon"].as_f64());
         }),
-        Some("createCollection") => app.run("dialog.newAlbum", json!({"includeSelected": true, "ids": ids})),
+        Some("createAlbum") => app.run("dialog.newAlbum", json!({"includeSelected": true, "ids": ids})),
         Some("removeGps") => app.run("photo.removeGps", json!({"ids": ids})),
         _ => Ok(Value::Null),
     };
     if let Err(e) = r {
         app.toast(&resp.ctx, e);
     } else if left_alone > 0 && matches!(chosen, Some("addGps" | "pasteCoordinates")) {
-        app.toast(&resp.ctx, crate::i18n::tr_format!("{n} selected photos already have a position and were left alone", n = left_alone));
+        let told = if left_alone == 1 {
+            crate::i18n::tr("1 selected photo already has a position and was left alone").to_string()
+        } else {
+            crate::i18n::tr_format!("{n} selected photos already have a position and were left alone", n = left_alone)
+        };
+        app.toast(&resp.ctx, told);
     }
     if chosen.is_some() || open.is_none() {
         map_ui.menu_for.clear();

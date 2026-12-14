@@ -2057,3 +2057,33 @@ fn a_location_dropped_from_locations_json_keeps_exports_protected_after_reopen()
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn marking_the_saved_locations_complete_gives_exports_their_location_back() {
+    // the mark left by a dropped entry is said on every open and cleared by map.locations.markComplete
+    let dir = temp_dir("export-locations-mark-complete");
+    let file = br#"{"version": 1, "locations": [{"id": 1, "name": "", "lat": 48.85, "lon": 2.35, "radius": 500, "private": true}]}"#;
+    std::fs::write(dir.join("locations.json"), file).unwrap();
+    let raw = dir.join("Raw.dng");
+    std::fs::write(&raw, synthetic_dng_with(None, Default::default())).unwrap();
+    let opts = ExportOptions::from_json(&json!({"format": "dng", "removeLocation": false}));
+    let said = |s: &mut Session| {
+        s.open_library(&dir, true).unwrap();
+        s.take_library_warnings().iter().any(|w| w.contains("Mark Complete"))
+    };
+    // (assigned, not shadowed: the earlier session lets go of the library's lock first)
+    let mut s = Session::new().with_fs();
+    assert!(said(&mut s));
+    s = Session::new().with_fs();
+    assert!(said(&mut s), "the mark is said again after reopening");
+    assert_eq!(s.execute("map.locations", &json!({})).unwrap()["incomplete"], json!(true));
+    s.execute("map.locations.markComplete", &json!({})).unwrap();
+    s = Session::new().with_fs();
+    assert!(!said(&mut s));
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let rid = s.catalog.photos().find(|p| p.file_name == "Raw.dng").unwrap().id;
+    s.execute("photo.setMeta", &json!({"ids": [rid.0], "gps": [48.85, 2.35]})).unwrap();
+    let m = lightcraft_meta::extract(&export_photo(&mut s, rid, &opts, 1).unwrap().bytes);
+    assert!(m.gps.is_some(), "{m:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
