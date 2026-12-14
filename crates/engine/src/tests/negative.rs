@@ -71,6 +71,31 @@ fn the_picker_stores_the_base_and_the_gray_point() {
     assert!(n.base.is_none() && n.gray.is_none());
 }
 
+/// A pick on the far edge reads the same neighborhood as a pick inside the last pixel row or column.
+#[test]
+fn a_pick_on_the_far_edge_reads_the_last_pixel() {
+    use crate::media::SourceLevel;
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let (w, h) = (48usize, 32usize);
+    let mut img = lightcraft_raster::Rgb32f::new(w, h);
+    for (i, px) in img.data.iter_mut().enumerate() {
+        let (x, y) = ((i % w) as f32, (i / w) as f32);
+        *px = [0.1 + 0.8 * x / w as f32, 0.1 + 0.8 * y / h as f32, 0.5];
+    }
+    let img = std::sync::Arc::new(img);
+    let info = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+    s.media.insert_with_info(id, SourceLevel::Preview, img, info);
+    let base = |s: &mut Session, x: f64, y: f64| {
+        s.execute("develop.negativePick", &json!({"x": x, "y": y})).unwrap();
+        negative(s).base.unwrap()
+    };
+    let inside_x = 1.0 - 0.25 / w as f64;
+    let inside_y = 1.0 - 0.25 / h as f64;
+    assert_eq!(base(&mut s, 1.0, 0.5), base(&mut s, inside_x, 0.5), "right edge");
+    assert_eq!(base(&mut s, 0.5, 1.0), base(&mut s, 0.5, inside_y), "bottom edge");
+}
+
 #[test]
 fn copy_and_paste_carries_the_conversion_to_another_frame() {
     let mut s = Session::with_demo();

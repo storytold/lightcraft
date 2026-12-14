@@ -180,7 +180,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 if o.width == 0 || o.height == 0 {
                     return Err(bad(c, "the photo has no pixels"));
                 }
-                let (cx, cy) = ((x.clamp(0.0, 1.0) * o.width as f64) as isize, (y.clamp(0.0, 1.0) * o.height as f64) as isize);
+                // the far edge (1.0) is in the last pixel, not one past it
+                let at = |v: f64, n: usize| ((v.clamp(0.0, 1.0) * n as f64) as isize).min(n as isize - 1);
+                let (cx, cy) = (at(x, o.width), at(y, o.height));
                 let r = (o.width.max(o.height) / 200).clamp(2, 32) as isize;
                 let patch: Vec<[f32; 3]> =
                     (-r..=r).flat_map(|dy| (-r..=r).map(move |dx| (dx, dy))).map(|(dx, dy)| o.get_clamped(cx + dx, cy + dy)).collect();
