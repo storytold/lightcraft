@@ -322,11 +322,13 @@ pub fn check_pipeline(device: &wgpu::Device, build: impl FnOnce(&wgpu::Device)) 
 /// which then tries the next renderer. `false`: not relaunched (it came up, nothing written to
 /// disk, or the retries are used up). `before_spawn` runs once the decision to retry is made and
 /// before the new process exists, so a resource the new process must own (the Nightly session
-/// lease) is released first. `cpu_only` sets `LIGHTCRAFT_GPU=0` for the new process: this start
-/// turned GPU compute off for a crash or loss marker it removed, and the switched-off preference is
-/// saved only once the app is created, which a failed start never reached. If this start was itself
-/// a GPU-loss restart, the retry carries that marker forward so the window that comes up still
-/// shows the reset notice and keeps the repeat-loss guard.
+/// lease) is released first. `cpu_only` keeps GPU compute off in the new process: this start
+/// turned it off for a crash or loss marker it removed, or a relaunch had set `LIGHTCRAFT_GPU=0`
+/// for it (which this process's children no longer inherit, so the retry sets it again). The new
+/// process gets `LIGHTCRAFT_GPU=0` unless the user's own off value is already in the environment,
+/// which is left as it is. If this start was itself a GPU-loss restart, the retry carries that
+/// marker forward so the window that comes up still shows the reset notice and keeps the
+/// repeat-loss guard.
 pub fn relaunch_after_failure(files: &Files, cpu_only: bool, before_spawn: impl FnOnce()) -> bool {
     if !files.armed() {
         return false;
@@ -342,14 +344,16 @@ pub fn relaunch_after_failure(files: &Files, cpu_only: bool, before_spawn: impl 
 /// The window stopped on a lost GPU device (issue #1337): start the app again with `args`, which
 /// renders on the CPU. Counts against the same bound as [`relaunch_after_failure`], so a device
 /// that keeps dying ends in the dialog, not a loop. `false`: not relaunched.
-/// `cpu_only` sets `LIGHTCRAFT_GPU=0` for the new process (no GPU compute), for when the loss
-/// could not be recorded in the settings folder.
+/// `cpu_only` keeps GPU compute off in the new process (it gets `LIGHTCRAFT_GPU=0`, unless the
+/// user's own off value is already set and is left as it is), for when the loss could not be
+/// recorded in the settings folder.
 pub fn relaunch_after_gpu_lost(args: Vec<std::ffi::OsString>, cpu_only: bool, before_spawn: impl FnOnce()) -> bool {
     log::warn!("window: the GPU device was lost; starting again");
     respawn(&args, RespawnReason::GpuLost, cpu_only, before_spawn)
 }
 
-/// Set on the process [`relaunch_after_gpu_lost`] starts, so it can say why it restarted.
+/// Set on the process [`relaunch_after_gpu_lost`] starts (and on a renderer retry of it), so it can
+/// say why it restarted.
 const GPU_LOST_VAR: &str = "LIGHTCRAFT_GPU_LOST_RESTART";
 /// Set alongside `LIGHTCRAFT_GPU=0` when a relaunch turned GPU compute off itself, so child
 /// processes drop the relaunch's `LIGHTCRAFT_GPU` while a user's own `LIGHTCRAFT_GPU=0` stays.
@@ -360,7 +364,8 @@ const GPU_VAR: &str = "LIGHTCRAFT_GPU";
 /// One-shot environment markers carried across an automatic relaunch, read once at start-up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RelaunchEnv {
-    /// This start was made by [`relaunch_after_gpu_lost`].
+    /// This start is part of a GPU-loss restart chain: made by [`relaunch_after_gpu_lost`], or by a
+    /// renderer retry of such a start.
     pub after_gpu_lost: bool,
     /// The relaunch itself set `LIGHTCRAFT_GPU=0`, so children must not inherit it.
     pub relaunch_set_gpu_off: bool,
@@ -406,7 +411,7 @@ pub fn relaunch_env() -> RelaunchEnv {
     init_relaunch_env()
 }
 
-/// This start was made by [`relaunch_after_gpu_lost`].
+/// This start is part of a GPU-loss restart chain (see [`RelaunchEnv::after_gpu_lost`]).
 pub fn relaunched_after_gpu_lost() -> bool {
     relaunch_env().after_gpu_lost
 }

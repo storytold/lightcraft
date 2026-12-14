@@ -138,7 +138,10 @@ fn find_photocraft() -> Option<Launcher> {
         let usual = [Some(PathBuf::from("/Applications/PhotoCraft.app")), home].into_iter().flatten().find(|p| p.is_dir());
         let spotlight = || {
             let query = format!("kMDItemCFBundleIdentifier == '{PHOTOCRAFT_ID}' || kMDItemFSName == 'PhotoCraft.app'");
-            let out = Command::new("mdfind").arg(query).output().ok().filter(|o| o.status.success())?;
+            let mut c = Command::new("mdfind");
+            c.arg(query);
+            crate::window_gpu::strip_relaunch_env(&mut c);
+            let out = c.output().ok().filter(|o| o.status.success())?;
             mdfind_app(&String::from_utf8_lossy(&out.stdout))
         };
         return usual.or_else(spotlight).map(|p| Launcher::MacApp(p.to_string_lossy().to_string()));
@@ -179,7 +182,10 @@ fn find_photocraft() -> Option<Launcher> {
     if let Some(p) = on_path(Path::new("photocraft")).or_else(from_entry).or_else(appimage) {
         return Some(Launcher::Program(p));
     }
-    let flatpak = Command::new("flatpak").args(["info", PHOTOCRAFT_ID]).output().is_ok_and(|o| o.status.success());
+    let mut probe = Command::new("flatpak");
+    probe.args(["info", PHOTOCRAFT_ID]);
+    crate::window_gpu::strip_relaunch_env(&mut probe);
+    let flatpak = probe.output().is_ok_and(|o| o.status.success());
     flatpak.then_some(Launcher::Flatpak)
 }
 
@@ -211,6 +217,7 @@ fn reg_query(key: &str, name: Option<&str>) -> Option<String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         c.creation_flags(CREATE_NO_WINDOW);
     }
+    crate::window_gpu::strip_relaunch_env(&mut c);
     let out = c.output().ok().filter(|o| o.status.success())?;
     reg_value(&String::from_utf8_lossy(&out.stdout))
 }
