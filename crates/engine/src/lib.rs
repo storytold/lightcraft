@@ -1573,6 +1573,11 @@ impl Session {
     }
 
     fn set_develop_with(&mut self, id: PhotoId, mut settings: DevelopSettings, label: &str, auto_wb: AutoWb) -> Result<()> {
+        // settings that bring their own white balance are a step of their own: after the drag's, not a preview in it
+        // (the drag's end would work the Auto of its start out again over them)
+        if auto_wb == AutoWb::Keep && self.interaction.as_ref().is_some_and(|i| i.photo == id) {
+            self.end_interaction()?;
+        }
         self.pin_denoiser(id, &mut settings);
         let now = (self.clock)();
         // Auto Sync carries the edit as asked; each photo then fits its own crop (review of #1990)

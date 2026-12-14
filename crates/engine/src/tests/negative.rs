@@ -729,6 +729,31 @@ mod auto_wb_follows {
         assert_eq!(wb(&s), before);
     }
 
+    /// A version restored during a drag is its own step with its stored Auto white balance, not a preview the
+    /// drag's end works Auto out over.
+    #[test]
+    fn a_version_restored_during_a_drag_keeps_its_white_balance() {
+        let mut s = converted();
+        s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+        s.execute("develop.set", &json!({"control": "negative.temp", "value": 40})).unwrap();
+        s.execute("version.create", &json!({"name": "Cold"})).unwrap();
+        // the version stores an Auto the photo's pixels would not give
+        let id = s.active().unwrap();
+        let mut versions = s.catalog.photo(id).unwrap().versions.clone();
+        let mut stored = (*versions[0].settings).clone();
+        (stored.wb.temp, stored.wb.tint) = (4321.0, 7.0);
+        versions[0].settings = std::sync::Arc::new(stored);
+        s.commit("Edit Version", lightcraft_catalog::Op::SetVersions { id, versions }).unwrap();
+        s.execute("develop.set", &json!({"control": "negative.temp", "value": -30})).unwrap();
+        s.begin_interaction("Temp").unwrap();
+        s.execute("develop.set", &json!({"control": "negative.temp", "value": 10})).unwrap();
+        s.execute("version.restore", &json!({"index": 0})).unwrap();
+        s.end_interaction().unwrap();
+        let d = s.develop_of(id).unwrap();
+        assert_eq!(d.negative.temp, 40.0);
+        assert_eq!((d.wb.temp, d.wb.tint), (4321.0, 7.0));
+    }
+
     #[test]
     fn a_drag_back_to_the_start_restores_its_white_balance() {
         let mut s = converted();
