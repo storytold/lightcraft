@@ -65,7 +65,7 @@ fn measure_scan(src: &lightcraft_raster::Rgb32f, d: &DevelopSettings, border: f6
 }
 
 /// Whether `a` and `b` give the same positive of a scan.
-fn converts_alike(a: &DevelopSettings, b: &DevelopSettings) -> bool {
+pub(crate) fn converts_alike(a: &DevelopSettings, b: &DevelopSettings) -> bool {
     use lightcraft_pipeline::negative::enabled;
     enabled(a) == enabled(b) && (!enabled(a) || a.negative == b.negative)
 }

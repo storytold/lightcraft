@@ -392,6 +392,41 @@ fn auto_sync_auto_white_balance_follows_the_conversion() {
     assert!(close(wb(&s), synced), "{:?}, synced {synced:?}", wb(&s));
 }
 
+/// Turning the section eye on changes B's positive (A's measurement goes to B), so B's Auto white
+/// balance is worked out again, though A's white balance is the same; an As Shot one stays.
+#[test]
+fn auto_sync_auto_white_balance_follows_the_section_eye() {
+    use super::autosync_wb::{close, three_raws};
+    for auto in [true, false] {
+        let (mut s, [a, b, _]) = three_raws();
+        let wb = |s: &Session| {
+            let d = s.develop_of(b).unwrap();
+            (d.wb.temp, d.wb.tint)
+        };
+        // A converting with its section eye off, B converting with another measurement
+        for (id, border) in [(b, 20.0), (a, 5.0)] {
+            s.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
+            s.execute("develop.negative", &json!({"border": border})).unwrap();
+        }
+        s.execute("develop.sectionEnabled", &json!({"section": "negative", "enabled": false})).unwrap();
+        s.execute("library.select", &json!({"ids": [b.0], "active": b.0})).unwrap();
+        s.execute("develop.wb", &json!({"mode": if auto { "auto" } else { "asShot" }})).unwrap();
+        let before = wb(&s);
+        s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+        s.execute("develop.sectionEnabled", &json!({"section": "negative", "enabled": true})).unwrap();
+        assert_eq!(s.develop_of(b).unwrap().negative.measured, s.develop_of(a).unwrap().negative.measured);
+        let synced = wb(&s);
+        if auto {
+            s.execute("library.select", &json!({"ids": [b.0], "active": b.0})).unwrap();
+            s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+            assert!(close(synced, wb(&s)), "{synced:?} vs alone {:?}", wb(&s));
+            assert!(!close(synced, before), "the conversion changed the Auto result");
+        } else {
+            assert_eq!(synced, before);
+        }
+    }
+}
+
 #[test]
 fn a_stated_border_measures_again() {
     let mut s = Session::with_demo();

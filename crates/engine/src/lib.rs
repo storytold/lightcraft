@@ -1589,6 +1589,14 @@ impl Session {
                 let mut synced = lightcraft_develop::apply_partial(&d, &delta, 1.0);
                 if wb_changed {
                     sync_same::synced_wb(&ainfo, &old, new, &self.source_info(x), &d, own_auto.get(&x).copied(), &mut synced);
+                } else if synced.wb.mode == lightcraft_develop::WbMode::Auto
+                    && let Some((t, ti)) = own_auto.get(&x).copied()
+                {
+                    // its Auto belongs to the positive the sync converts it to: worked out again on it
+                    lightcraft_pipeline::local::normalize_wb(&mut synced, &self.source_info(x));
+                    synced.wb.mode = lightcraft_develop::WbMode::Auto;
+                    synced.wb.temp = t.clamp(2000.0, 50000.0);
+                    synced.wb.tint = ti.clamp(-150.0, 150.0);
                 }
                 let synced = self.fit_constrained_crop(x, synced);
                 (synced != *d).then(|| self.develop_op(x, synced, label)).flatten()

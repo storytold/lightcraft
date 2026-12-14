@@ -38,6 +38,7 @@ mod merge;
 pub mod metadata;
 pub mod missing;
 mod negative;
+pub(crate) use negative::converts_alike;
 mod organize;
 mod prefs;
 mod preset_files;
