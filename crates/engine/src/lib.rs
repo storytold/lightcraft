@@ -1611,10 +1611,30 @@ impl Session {
                 i.requested_wb = requested.wb;
             }
             let mut shown = (*settings).clone();
-            if auto_wb == AutoWb::Refresh
-                && let Err(e) = self.refresh_auto_wb(id, &shown_now, &mut shown)
-            {
-                log::warn!("Auto white balance on photo {}: {e}", id.0);
+            if auto_wb == AutoWb::Refresh {
+                // an edit that carries the shown white balance (a Custom fallback after a failed Auto) leaves the
+                // pending Auto request standing: this preview tries it again, and keeps the shown one if it fails
+                let pending = self
+                    .interaction
+                    .as_ref()
+                    .map(|i| i.requested_wb)
+                    .filter(|w| !names_wb && requested.wb == shown_now.wb && w.mode == lightcraft_develop::WbMode::Auto && *w != shown_now.wb);
+                let mut wanted = shown.clone();
+                if let Some(w) = pending {
+                    wanted.wb = w;
+                }
+                let read = pending.is_none() || !cmd::converts_alike(&shown_now, &wanted);
+                match self.refresh_auto_wb(id, &shown_now, &mut wanted) {
+                    Ok(()) if read => shown = wanted,
+                    Ok(()) => {}
+                    // without a pending request the white balance kept is the shown one, which `wanted` carries
+                    Err(e) => {
+                        log::warn!("Auto white balance on photo {}: {e}", id.0);
+                        if pending.is_none() {
+                            shown = wanted;
+                        }
+                    }
+                }
             }
             let settings = Arc::new(shown);
             if let Some(i) = &mut self.interaction {

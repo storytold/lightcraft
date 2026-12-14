@@ -963,6 +963,25 @@ mod auto_wb_follows {
         assert_ne!(d.wb, custom);
     }
 
+    /// A preview that fell back to the Custom white balance tries the pending Auto request again when it can read
+    /// the photo, though the edit carries the Custom one shown.
+    #[test]
+    fn a_preview_tries_the_pending_auto_again_once_the_photo_reads() {
+        let (mut s, id) = unreadable_auto();
+        s.execute("develop.wb", &json!({"mode": "custom", "temp": 4300.0, "tint": -7.0})).unwrap();
+        let custom = s.develop_of(id).unwrap().wb;
+        s.execute("develop.beginInteraction", &json!({"label": "Convert"})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}, "wb": {"mode": "auto"}}})).unwrap();
+        assert_eq!(s.develop_of(id).unwrap().wb, custom, "the preview could not work Auto out");
+        s.execute("develop.set", &json!({"control": "negative.temp", "value": 10})).unwrap();
+        assert_eq!(s.develop_of(id).unwrap().wb, custom, "still unreadable: the shown one stays");
+        super::super::autosync_wb::raw_as_shot(&mut s, id, 5200.0, 4.0, false, 1.3);
+        s.execute("develop.set", &json!({"control": "negative.temp", "value": 40})).unwrap();
+        let shown = s.develop_of(id).unwrap().wb;
+        assert_eq!(shown.mode, lightcraft_develop::WbMode::Auto);
+        assert_ne!(shown, custom, "worked out from the pixels now available");
+    }
+
     /// When the pixels still don't load at the end, the commit keeps the start's white balance and says so.
     #[test]
     fn a_drag_that_cannot_read_at_its_end_keeps_the_start_white_balance() {
