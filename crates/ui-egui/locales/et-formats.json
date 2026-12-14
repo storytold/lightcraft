@@ -397,5 +397,6 @@
   "“{to}” is already a person. Combining them makes one person; Undo separates them again.": "„{to}” on juba inimene. Ühendamisel luuakse üks inimene; tagasivõtmine lahutab need taas.",
   "•  {assumption}": "•  {assumption}",
   "… and {more} more": "… ja veel {more}",
-  "…and {more} more": "…ja veel {more}"
+  "…and {more} more": "…ja veel {more}",
+  "Darker by {ev:.1} EV to fit the mix in range: raise Exposure if needed": "Segu lubatud vahemikku mahutamiseks tumendatud {ev:.1} EV võrra. Vajadusel suurenda säritust."
 }
