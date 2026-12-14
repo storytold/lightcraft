@@ -572,7 +572,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             crate::tracklog::track_log
         ),
-        cmd!(query "map.locations", "Saved Locations", [], None, "{} → the library's saved locations and their folders: {locations: [{id, name, lat, lon, radius (metres), private, folder (null: the top level), photos (in the library inside it), inView (of the photos in view)}], count, folders: [{id, name, parent (null: the top level), open, photos, inView (of every location inside it, at any depth, each photo once)}], incomplete (entries of locations.json were left out: exports remove the location of every photo that has one until map.locations.confirm), countMs}", always, locations),
+        cmd!(query "map.locations", "Saved Locations", [], None, "{} → the library's saved locations and their folders: {locations: [{id, name, lat, lon, radius (metres), private, folder (null: the top level), photos (in the library inside it), inView (of the photos in view)}], count, folders: [{id, name, parent (null: the top level), open, photos, inView (of every location inside it, at any depth, each photo once)}], incomplete (location records of locations.json were left out, or the file was damaged: exports remove the location of every photo that has one until map.locations.confirm keeps the list; when locations.json couldn't be read or kept safe at open, confirm refuses: make the file readable and its folder writable, then reopen the library), countMs}", always, locations),
         cmd!(query "map.savedLocations.list", "List Saved Locations", [], None, "{} → the older name of map.locations (same answer)", always, locations),
         cmd!(
             "map.locations.confirm",

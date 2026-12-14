@@ -698,8 +698,9 @@ impl Session {
                 &format!("{dropped} saved location(s) or folder(s) in it aren't valid and were left out or moved to the top level"),
             );
         }
-        // the copy is safe: write the good ones back (marked incomplete, so exports stay protected
-        // after the next open, which no longer sees the dropped entries)
+        // the copy is safe: write the good ones back (marked incomplete when location records were
+        // lost or the file was damaged, so exports stay protected after the next open, which no
+        // longer sees the dropped entries; a folder left out or moved doesn't mark it)
         if (dropped > 0 || damaged)
             && !settings.blocked.contains(&FILE)
             && let Err(e) = files.write_atomic(FILE, &locations.to_file())

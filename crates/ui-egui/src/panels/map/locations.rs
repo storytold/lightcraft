@@ -1,9 +1,16 @@
 //! Saved locations on the Map view (LRC-MAP-LOCATIONS): every location in view is a circle with its
 //! name; the active one (picked in the list) has a centre and a radius handle that move it (unless
-//! Lock Markers is on), saved when let go (`map.location.update`). The list in the navigator panel
-//! shows each location with the photos in view inside it, a checkbox selecting them, a private
-//! mark, and a right-click menu (Go To, Select Photos, Rename…, Private, Delete… with a
-//! confirmation). `+` makes one at the map's centre, or around the selected photos with a position.
+//! Lock Markers is on), saved when let go (`map.location.update`).
+//!
+//! The list in the navigator panel is a tree: folders (nested up to 16 levels) and the locations in
+//! them. Each row shows the photos in view inside it and has a checkbox selecting them. A folder has a
+//! disclosure button (open or closed, saved) and its count and checkbox cover every location inside it;
+//! a location has a private mark. Right-click menus: a location's has Go To, Select Photos, Rename…,
+//! Private, Delete… (with a confirmation) and Move To; a folder's has New Folder Inside, Rename…,
+//! Delete… (with a confirmation; what it holds moves up) and Move To (the top level and every folder, by
+//! depth). A row can be dragged onto a folder, or onto the list's header for the top level. `+` makes a
+//! location at the map's centre, or around the selected photos with a position, and the folder button
+//! next to it a folder, both in the folder picked (which opens, so the new row is named in place).
 //! Distances are along the Earth's surface (`lightcraft_catalog::rules::GpsCircle`), so circles
 //! across the antimeridian and around a pole work. Ported in spirit from PR #906 (Jason Baldwin).
 
@@ -167,6 +174,34 @@ enum Ask {
 
 /// Points of indent per folder level.
 const INDENT: f32 = 14.0;
+/// Levels past which a row is indented no further, so that it and its count stay inside the panel.
+const MAX_INDENT_LEVELS: usize = 4;
+/// Width kept free at the end of a row for its count (points).
+const COUNT_ROOM: f32 = 44.0;
+/// The least width a row's name gets, however far in it is (points).
+const MIN_NAME_WIDTH: f32 = 24.0;
+/// The tallest the Move To submenu grows before it scrolls (points).
+const MOVE_MENU_HEIGHT: f32 = 320.0;
+
+/// Points of indent for a row `depth` levels down.
+fn indent(depth: usize) -> f32 {
+    INDENT * depth.min(MAX_INDENT_LEVELS) as f32
+}
+
+/// A row's name as a selectable label cut short with … where the row would run past the panel,
+/// leaving room for its count; the whole name shows on hover when it was cut.
+fn name_label(ui: &mut egui::Ui, selected: bool, text: &str) -> egui::Response {
+    let room = (ui.available_width() - COUNT_ROOM).max(MIN_NAME_WIDTH);
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let wide = ui.painter().layout_no_wrap(text.to_owned(), font, egui::Color32::PLACEHOLDER).size().x + 2.0 * ui.spacing().button_padding.x > room;
+    let r = ui
+        .scope(|ui| {
+            ui.set_max_width(room);
+            ui.add(egui::Button::selectable(selected, text).truncate())
+        })
+        .inner;
+    if wide { r.on_hover_text(text) } else { r }
+}
 
 /// The folders and locations directly in each folder (none: the top level).
 type Children<'a> = HashMap<Option<u64>, (Vec<&'a LocationFolder>, Vec<&'a SavedLocation>)>;
@@ -202,6 +237,48 @@ impl<'a> Tree<'a> {
     /// order they were made.
     fn children(&self, parent: Option<u64>) -> (&[&'a LocationFolder], &[&'a SavedLocation]) {
         self.by_parent.get(&parent).map_or((&[], &[]), |(f, l)| (f.as_slice(), l.as_slice()))
+    }
+
+    /// The folders and locations a row is drawn for now: those whose folders above are all open.
+    fn visible(&self) -> (HashSet<u64>, HashSet<u64>) {
+        fn walk(t: &Tree<'_>, parent: Option<u64>, depth: usize, out: &mut (HashSet<u64>, HashSet<u64>)) {
+            if depth > MAX_DEPTH {
+                return;
+            }
+            let (folders, locations) = t.children(parent);
+            out.1.extend(locations.iter().map(|l| l.id));
+            for f in folders {
+                out.0.insert(f.id);
+                if f.open {
+                    walk(t, Some(f.id), depth + 1, out);
+                }
+            }
+        }
+        let mut out = (HashSet::new(), HashSet::new());
+        walk(self, None, 0, &mut out);
+        out
+    }
+
+    /// The folder `row` is in now (`Some(None)`: the top level; `None`: it isn't listed).
+    fn parent_of(&self, row: Moving) -> Option<Option<u64>> {
+        self.by_parent.iter().find_map(|(parent, (folders, locations))| match row {
+            Moving::Folder(id) => folders.iter().any(|f| f.id == id).then_some(*parent),
+            Moving::Location(id) => locations.iter().any(|l| l.id == id).then_some(*parent),
+        })
+    }
+
+    /// Whether dropping `row` into `to` changes anything (not a row onto the folder it is in or onto
+    /// itself, which a slipped click makes).
+    fn moves(&self, row: Moving, to: Option<u64>) -> bool {
+        to.is_none_or(|t| row != Moving::Folder(t)) && self.parent_of(row).is_some_and(|now| now != to)
+    }
+
+    /// How many levels folder `id` takes: itself and the folders inside it, at most [`MAX_DEPTH`].
+    fn levels(&self, id: u64, from: usize) -> usize {
+        if from >= MAX_DEPTH {
+            return 1;
+        }
+        1 + self.children(Some(id)).0.iter().map(|f| self.levels(f.id, from + 1)).max().unwrap_or(0)
     }
 
     /// Draw the rows of `parent` (and, when open, of the folders in it) at `depth`.
@@ -244,8 +321,9 @@ impl<'a> Tree<'a> {
     fn folder_row(&self, ui: &mut egui::Ui, m: &mut MapUi, f: &LocationFolder, depth: usize, ask: &mut Option<Ask>) {
         let inside: &[u64] = self.held_folders.get(&f.id).map_or(&[], Vec::as_slice);
         let row = ui.horizontal(|ui| {
-            ui.add_space(6.0 + INDENT * depth as f32);
-            let toggle = crate::widgets::icon_button(
+            ui.add_space(6.0 + indent(depth));
+            // (named whole: a folder called "Trips (2019)" has no key hint in its brackets)
+            let toggle = crate::widgets::icon_button_named(
                 ui,
                 &format!("map:folder:toggle:{}", f.id),
                 if f.open { Icon::ChevronDown } else { Icon::ChevronRight },
@@ -260,17 +338,23 @@ impl<'a> Tree<'a> {
             if let Some(all) = self.checkbox(ui, format!("map:folder:check:{}", f.id), &f.name, inside) {
                 *ask = Some(Ask::Folder(f.id, if all { "select" } else { "deselect" }, Value::Null));
             }
-            let (icon, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
+            // (the icon only decorates: the row's name says it is a folder)
+            let (_, icon) = ui.allocate_space(vec2(16.0, 16.0));
             paint(ui.painter(), icon, Icon::Folder, self.t.icon);
             if let Some((id, text)) = m.renaming_folder.as_mut()
                 && *id == f.id
             {
-                if let Some(done) = rename_field(ui, "field:folderName", text) {
+                let label = crate::i18n::tr_format!("Rename folder “{name}”", name = f.name);
+                if let Some(done) = rename_field(ui, "field:folderName", &label, text) {
                     *ask = Some(Ask::Folder(f.id, "rename", done.map_or(Value::Null, |n| json!(n))));
                 }
                 return;
             }
-            let resp = ui.selectable_label(m.active_folder == Some(f.id), &f.name).interact(egui::Sense::click_and_drag());
+            let picked = m.active_folder == Some(f.id);
+            let resp = name_label(ui, picked, &f.name).interact(egui::Sense::click_and_drag());
+            // a folder and a location of one name are told apart
+            let spoken = crate::i18n::tr_format!("{name} (folder)", name = f.name);
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, resp.enabled(), picked, spoken.clone()));
             crate::widgets::register_response(format!("map:folder:{}", f.id), resp.rect, &resp);
             resp.dnd_set_drag_payload(Moving::Folder(f.id));
             if resp.clicked() {
@@ -278,7 +362,9 @@ impl<'a> Tree<'a> {
             }
             row_menu(ui, &resp, |ui| {
                 for (key, label) in [("newFolder", "New Folder Inside"), ("rename", "Rename…"), ("delete", "Delete…")] {
-                    let b = ui.button(crate::i18n::tr(label));
+                    // (a folder at the deepest level can't hold another)
+                    let fits = key != "newFolder" || depth + 1 < MAX_DEPTH;
+                    let b = ui.add_enabled(fits, egui::Button::new(crate::i18n::tr(label)));
                     crate::widgets::register(ui, format!("map:folder:menu:{key}"), b.rect);
                     if b.clicked() {
                         *ask = Some(if key == "newFolder" { Ask::NewFolder(Some(f.id)) } else { Ask::Folder(f.id, key, Value::Null) });
@@ -292,16 +378,20 @@ impl<'a> Tree<'a> {
             });
             self.count(ui, inside.len());
         });
-        // a row dropped on a folder goes into it (a folder into itself: the model refuses)
+        // a row dropped on a folder goes into it (not onto itself or the folder it is in: nothing to do;
+        // a folder onto one it holds: the model refuses)
         if let Some(p) = row.response.dnd_release_payload::<Moving>() {
-            *ask = Some(Ask::Move(*p, Some(f.id)));
+            if self.moves(*p, Some(f.id)) {
+                *ask = Some(Ask::Move(*p, Some(f.id)));
+            }
         } else if row.response.dnd_hover_payload::<Moving>().is_some() {
             ui.painter().rect_stroke(row.response.rect, 3.0, Stroke::new(1.5, self.t.pick), egui::StrokeKind::Inside);
         }
         // Delete… asks first
         if m.confirm_delete_folder == Some(f.id) {
-            ui.horizontal(|ui| {
-                ui.add_space(24.0 + INDENT * depth as f32);
+            // (wrapped: the question and its buttons stay inside the panel)
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(24.0 + indent(depth));
                 let q = crate::i18n::tr_format!("Delete “{name}”? What it holds moves up.", name = f.name);
                 ui.label(egui::RichText::new(q).small().color(self.t.text));
                 let d = ui.small_button(crate::i18n::tr("Delete"));
@@ -320,20 +410,21 @@ impl<'a> Tree<'a> {
         let inside: &[u64] = self.held.get(&l.id).map_or(&[], Vec::as_slice);
         ui.horizontal(|ui| {
             // (past a folder's disclosure button, so the checkboxes of a level line up)
-            ui.add_space(6.0 + INDENT * depth as f32 + 16.0 + ui.spacing().item_spacing.x);
+            ui.add_space(6.0 + indent(depth) + 16.0 + ui.spacing().item_spacing.x);
             if let Some(all) = self.checkbox(ui, format!("map:location:check:{}", l.id), &l.name, inside) {
                 *ask = Some(Ask::Location(l.id, if all { "select" } else { "deselect" }, Value::Null));
             }
             if let Some((id, text)) = m.renaming.as_mut()
                 && *id == l.id
             {
-                if let Some(done) = rename_field(ui, "field:locationName", text) {
+                let label = crate::i18n::tr_format!("Rename location “{name}”", name = l.name);
+                if let Some(done) = rename_field(ui, "field:locationName", &label, text) {
                     *ask = Some(Ask::Location(l.id, "rename", done.map_or(Value::Null, |n| json!(n))));
                 }
                 return;
             }
             let label = if l.private { format!("🔒 {}", l.name) } else { l.name.clone() };
-            let resp = ui.selectable_label(m.active_location == Some(l.id), label).interact(egui::Sense::click_and_drag());
+            let resp = name_label(ui, m.active_location == Some(l.id), &label).interact(egui::Sense::click_and_drag());
             crate::widgets::register_response(format!("map:location:{}", l.id), resp.rect, &resp);
             resp.dnd_set_drag_payload(Moving::Location(l.id));
             if resp.clicked() {
@@ -371,7 +462,7 @@ impl<'a> Tree<'a> {
         // Delete… asks first
         if m.confirm_delete == Some(l.id) {
             ui.horizontal(|ui| {
-                ui.add_space(24.0 + INDENT * depth as f32);
+                ui.add_space(24.0 + indent(depth));
                 ui.label(egui::RichText::new(crate::i18n::tr_format!("Delete “{name}”?", name = l.name)).small().color(self.t.text));
                 let d = ui.small_button(crate::i18n::tr("Delete"));
                 crate::widgets::register(ui, "map:location:confirmDelete", d.rect);
@@ -386,42 +477,71 @@ impl<'a> Tree<'a> {
     }
 
     /// A row's Move To submenu: the top level, then every folder by depth (a folder itself and
-    /// those inside it left out; where the row is now greyed). Returns where to (none: the top level).
+    /// those inside it left out; where the row is now, and folders too deep to hold it, greyed).
+    /// Returns where to (none: the top level).
     fn move_menu(&self, ui: &mut egui::Ui, row: Moving, now: Option<u64>) -> Option<Option<u64>> {
         let mut to = None;
+        let levels = match row {
+            Moving::Folder(id) => self.levels(id, 0),
+            Moving::Location(_) => 0,
+        };
         let menu = ui.menu_button(crate::i18n::tr("Move To"), |ui| {
-            let top = ui.add_enabled(now.is_some(), egui::Button::new(crate::i18n::tr("Top Level")));
-            crate::widgets::register(ui, "map:move:top", top.rect);
-            if top.clicked() {
-                to = Some(None);
-            }
-            self.move_targets(ui, row, now, None, 0, &mut to);
+            // (a library may hold 1,000 folders: the list scrolls)
+            egui::ScrollArea::vertical().max_height(MOVE_MENU_HEIGHT).id_salt("map-move-targets").show(ui, |ui| {
+                let top = ui.add_enabled(now.is_some(), egui::Button::new(crate::i18n::tr("Top Level")));
+                crate::widgets::register(ui, "map:move:top", top.rect);
+                if top.clicked() {
+                    to = Some(None);
+                }
+                let at = Targets { row, now, levels };
+                self.move_targets(ui, &at, (None, 0), "", &mut to);
+            });
         });
         crate::widgets::register(ui, "map:menu:moveTo", menu.response.rect);
         to
     }
 
-    fn move_targets(&self, ui: &mut egui::Ui, row: Moving, now: Option<u64>, parent: Option<u64>, depth: usize, to: &mut Option<Option<u64>>) {
+    /// The folders inside `place` (`(parent, depth)`, whose names run `path`) as Move To entries.
+    fn move_targets(&self, ui: &mut egui::Ui, at: &Targets, place: (Option<u64>, usize), path: &str, to: &mut Option<Option<u64>>) {
+        let (parent, depth) = place;
         if depth >= MAX_DEPTH {
             return;
         }
         for f in self.children(parent).0 {
-            if row == Moving::Folder(f.id) {
+            if at.row == Moving::Folder(f.id) {
                 continue;
             }
-            let b = ui.add_enabled(now != Some(f.id), egui::Button::new(format!("{}{}", "    ".repeat(depth), f.name)));
+            // the folder is level depth + 1: the row and the folders it holds go under it, and the model refuses a nesting past MAX_DEPTH
+            let fits = depth + 1 + at.levels <= MAX_DEPTH;
+            let b = ui.add_enabled(at.now != Some(f.id) && fits, egui::Button::new(format!("{}{}", "    ".repeat(depth), f.name)));
+            // (its place is in its name: the indent says it only to the eye)
+            let spoken = if path.is_empty() { f.name.clone() } else { crate::i18n::tr_format!("{name}, in {path}", name = f.name, path = path) };
+            b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, b.enabled(), spoken.clone()));
             crate::widgets::register(ui, format!("map:move:{}", f.id), b.rect);
             if b.clicked() {
                 *to = Some(Some(f.id));
             }
-            self.move_targets(ui, row, now, Some(f.id), depth + 1, to);
+            let inside = if path.is_empty() { f.name.clone() } else { format!("{path} / {}", f.name) };
+            self.move_targets(ui, at, (Some(f.id), depth + 1), &inside, to);
         }
     }
+}
+
+/// What a Move To submenu moves: the row, where it is now, and how many levels it takes (0 for a
+/// location, else the folder and the folders inside it).
+struct Targets {
+    row: Moving,
+    now: Option<u64>,
+    levels: usize,
 }
 
 /// A row's right-click menu, which the Menu key or Shift+F10 also opens while the row has the
 /// focus: then under the row (a context menu opens at the pointer, and a key press has none).
 fn row_menu(ui: &egui::Ui, resp: &egui::Response, add: impl FnOnce(&mut egui::Ui)) {
+    // no menu while photos are being carried
+    if resp.secondary_clicked() && crate::widgets::carrying(ui.ctx()) {
+        return;
+    }
     let by_key = egui::Popup::default_response_id(resp).with("by-key");
     let pressed = resp.has_focus()
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Menu) || i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10));
@@ -430,7 +550,8 @@ fn row_menu(ui: &egui::Ui, resp: &egui::Response, add: impl FnOnce(&mut egui::Ui
     } else if resp.secondary_clicked() {
         ui.data_mut(|d| d.remove::<bool>(by_key));
     }
-    let mut popup = egui::Popup::context_menu(resp);
+    // a right-click on a row whose menu is open moves it, instead of flashing it shut
+    let mut popup = egui::Popup::context_menu(resp).close_behavior(crate::widgets::context_menu_close(resp, egui::PopupCloseBehavior::CloseOnClick));
     if ui.data(|d| d.get_temp::<bool>(by_key)).unwrap_or(false) {
         popup = popup.at_position(resp.rect.left_bottom());
     }
@@ -440,11 +561,16 @@ fn row_menu(ui: &egui::Ui, resp: &egui::Response, add: impl FnOnce(&mut egui::Ui
     popup.show(add);
 }
 
-/// An inline rename field `id`: `Some(Some(name))` when committed, `Some(None)` when cancelled or left.
-fn rename_field(ui: &mut egui::Ui, id: &str, text: &mut String) -> Option<Option<String>> {
-    let r = crate::text_field::TextField::singleline(id, text).width(120.0).show(ui);
+/// An inline rename field `id`, named `label` for screen readers: `Some(Some(name))` when committed,
+/// `Some(None)` when cancelled or left.
+fn rename_field(ui: &mut egui::Ui, id: &str, label: &str, text: &mut String) -> Option<Option<String>> {
+    let r = crate::text_field::TextField::singleline(id, text).label(label).width(120.0).show(ui);
     if !r.editing {
         crate::text_field::focus(ui.ctx(), id);
+        // a row just made may be below the part of the list shown: bring it in view to type into
+        if r.ending.is_none() {
+            r.response.scroll_to_me(Some(egui::Align::Center));
+        }
     }
     if r.committed() {
         Some(Some(text.clone()))
@@ -463,6 +589,7 @@ fn rename_field(ui: &mut egui::Ui, id: &str, text: &mut String) -> Option<Option
 pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &mut LatLon, zoom: &mut f64) {
     let t = Tokens::get(ui.ctx());
     let mut ask: Option<Ask> = None;
+    let mut dropped_on_header: Option<Moving> = None;
     let header = ui.horizontal(|ui| {
         ui.add_space(8.0);
         ui.label(egui::RichText::new(crate::i18n::tr("Saved Locations")).strong().color(t.text));
@@ -481,7 +608,8 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
     crate::widgets::register(ui, "map:locations:header", header.response.rect);
     // a row dropped on the header goes to the top level
     if let Some(p) = header.response.dnd_release_payload::<Moving>() {
-        ask = Some(Ask::Move(*p, None));
+        // (tree is made below: the drop is checked there)
+        dropped_on_header = Some(*p);
     } else if header.response.dnd_hover_payload::<Moving>().is_some() {
         ui.painter().rect_stroke(header.response.rect, 3.0, Stroke::new(1.5, t.pick), egui::StrokeKind::Inside);
     }
@@ -490,10 +618,11 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
     if app.session.map.locations.is_incomplete() {
         ui.horizontal_wrapped(|ui| {
             ui.add_space(8.0);
-            // a file unreadable at open can't be kept as it is (map.locations.confirm refuses): it is read again on reopening
+            // a file blocked at open (unreadable, or its copy couldn't be kept) can't be kept as it is
+            // (map.locations.confirm refuses): it is read again on reopening
             if app.session.locations_writable().is_err() {
                 let note = crate::i18n::tr(
-                    "Saved locations couldn't be read, so exports leave out the location of every photo that has one. Make locations.json readable and reopen the library.",
+                    "Saved locations couldn't be read or kept safe, so exports leave out the location of every photo that has one. Make locations.json readable and its folder writable, then reopen the library.",
                 );
                 ui.label(egui::RichText::new(note).small().color(t.text));
                 return;
@@ -542,6 +671,33 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
         selected: &selected,
         t: &t,
     };
+    if let Some(p) = dropped_on_header
+        && tree.moves(p, None)
+    {
+        ask = Some(Ask::Move(p, None));
+    }
+    // a question or a rename field for a row that is hidden (its folder closed) or gone is dropped
+    let (shown_folders, shown_locations) = tree.visible();
+    if m.confirm_delete_folder.is_some_and(|f| !shown_folders.contains(&f)) {
+        m.confirm_delete_folder = None;
+    }
+    if m.renaming_folder.as_ref().is_some_and(|(f, _)| !shown_folders.contains(f)) {
+        m.renaming_folder = None;
+    }
+    if m.confirm_delete.is_some_and(|l| !shown_locations.contains(&l)) {
+        m.confirm_delete = None;
+    }
+    if m.renaming.as_ref().is_some_and(|(l, _)| !shown_locations.contains(l)) {
+        m.renaming = None;
+    }
+    if let Some(said) = &m.said {
+        // (what a move did, said to screen readers as it happens)
+        let r = ui.horizontal_wrapped(|ui| {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(said).small().color(t.text_dim))
+        });
+        crate::widgets::announce_live(&r.inner);
+    }
     egui::ScrollArea::vertical().id_salt("map-locations").show(ui, |ui| {
         if locations.is_empty() && folders.is_empty() {
             ui.horizontal(|ui| {
@@ -552,17 +708,32 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
         tree.level(ui, m, None, 0, &mut ask);
     });
     let ctx = ui.ctx().clone();
+    if ask.is_some() {
+        m.said = None;
+    }
     match ask {
         Some(Ask::Location(id, what, v)) => act(app, &ctx, m, (center, zoom), id, what, v),
         Some(Ask::Folder(id, what, v)) => act_folder(app, &ctx, m, id, what, v),
         Some(Ask::NewFolder(parent)) => new_folder(app, &ctx, m, parent),
         Some(Ask::Move(row, to)) => {
-            let r = match row {
-                Moving::Location(id) => app.run("map.location.update", json!({"id": id, "folder": to})),
-                Moving::Folder(id) => app.run("map.folder.update", json!({"id": id, "parent": to})),
+            let (r, name) = match row {
+                Moving::Location(id) => {
+                    (app.run("map.location.update", json!({"id": id, "folder": to})), app.session.map.locations.get(id).map(|l| l.name.clone()))
+                }
+                Moving::Folder(id) => {
+                    (app.run("map.folder.update", json!({"id": id, "parent": to})), app.session.map.locations.folder(id).map(|f| f.name.clone()))
+                }
             };
-            if let Err(e) = r {
-                app.toast(&ctx, e);
+            match r {
+                // moved perhaps into a closed folder, where it can't be seen: say so
+                Ok(_) => {
+                    let name = name.unwrap_or_default();
+                    m.said = Some(match to.and_then(|f| app.session.map.locations.folder(f)) {
+                        Some(f) => crate::i18n::tr_format!("Moved “{name}” into “{folder}”", name = name, folder = f.name),
+                        None => crate::i18n::tr_format!("Moved “{name}” to the top level", name = name),
+                    });
+                }
+                Err(e) => app.toast(&ctx, e),
             }
         }
         None => {}
@@ -590,7 +761,9 @@ fn new_location(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, cen
     }
     match app.run("map.location.add", p) {
         Ok(v) => {
-            reveal(app, ctx, v["folder"].as_u64());
+            if let Err(e) = reveal(app, v["folder"].as_u64()) {
+                app.toast(ctx, e);
+            }
             m.active_location = v["id"].as_u64();
             m.renaming = m.active_location.map(|id| (id, name));
             m.renaming_folder = None;
@@ -600,17 +773,16 @@ fn new_location(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, cen
 }
 
 /// Open `folder` and every folder above it, so a row just made in it is listed (and named in place).
-fn reveal(app: &mut LightcraftApp, ctx: &egui::Context, folder: Option<u64>) {
+pub(super) fn reveal(app: &mut LightcraftApp, folder: Option<u64>) -> Result<(), String> {
     let mut at = folder;
     for _ in 0..MAX_DEPTH {
-        let Some(f) = at.and_then(|id| app.session.map.locations.folder(id).cloned()) else { return };
-        if !f.open
-            && let Err(e) = app.run("map.folder.update", json!({"id": f.id, "open": true}))
-        {
-            app.toast(ctx, e);
+        let Some(f) = at.and_then(|id| app.session.map.locations.folder(id).cloned()) else { return Ok(()) };
+        if !f.open {
+            app.run("map.folder.update", json!({"id": f.id, "open": true}))?;
         }
         at = f.parent;
     }
+    Ok(())
 }
 
 /// The folder button and New Folder Inside: a folder in `parent` (which opens, with those above it),
@@ -621,7 +793,9 @@ fn new_folder(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, paren
     let parent = parent.filter(|f| app.session.map.locations.folder(*f).is_some());
     match app.run("map.folder.add", json!({"name": name, "parent": parent})) {
         Ok(v) => {
-            reveal(app, ctx, parent);
+            if let Err(e) = reveal(app, parent) {
+                app.toast(ctx, e);
+            }
             m.renaming_folder = v["id"].as_u64().map(|id| (id, name));
             m.renaming = None;
         }
@@ -655,11 +829,16 @@ fn act_folder(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, id: u
             app.run("map.folder.update", json!({"id": id, "name": v}))
         }
         "delete" => {
+            // one question at a time
             m.confirm_delete_folder = Some(id);
+            m.confirm_delete = None;
             Ok(Value::Null)
         }
         "remove" => {
             m.confirm_delete_folder = None;
+            if m.renaming_folder.as_ref().is_some_and(|(f, _)| *f == id) {
+                m.renaming_folder = None;
+            }
             if m.active_folder == Some(id) {
                 m.active_folder = None;
             }
@@ -725,11 +904,16 @@ fn act(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, view: (&mut 
         }
         "private" => app.run("map.location.update", json!({"id": id, "private": v})),
         "delete" => {
+            // one question at a time
             m.confirm_delete = Some(id);
+            m.confirm_delete_folder = None;
             Ok(Value::Null)
         }
         "remove" => {
             m.confirm_delete = None;
+            if m.renaming.as_ref().is_some_and(|(l, _)| *l == id) {
+                m.renaming = None;
+            }
             if m.active_location == Some(id) {
                 m.active_location = None;
             }

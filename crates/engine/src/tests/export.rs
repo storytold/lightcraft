@@ -2035,6 +2035,57 @@ fn a_damaged_locations_file_takes_the_location_out_of_exports() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A locations.json that was read whole but couldn't be set aside (the copy's name is taken by a
+/// folder) is never overwritten, yet it lost no location: exports keep the photos' locations.
+#[test]
+fn a_locations_file_read_whole_but_not_copied_leaves_exports_alone() {
+    let dir = temp_dir("export-uncopied-locations");
+    // only a folder link is broken: repaired, so the file is set aside, which fails below
+    let file = br#"{"version": 2, "folders": [{"id": 1, "name": "A", "parent": 9}], "locations": [{"id": 1, "name": "Home", "lat": 48.85, "lon": 2.35, "radius": 500}]}"#;
+    std::fs::write(dir.join("locations.json"), file).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    for secs in now.saturating_sub(5)..now + 60 {
+        std::fs::create_dir_all(dir.join(format!("locations.json.corrupt-{secs}"))).unwrap();
+    }
+    let raw = dir.join("Raw.dng");
+    std::fs::write(&raw, synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, true).unwrap();
+    assert!(s.locations_writable().is_err(), "the file is not written this session");
+    assert_eq!(s.execute("map.locations", &json!({})).unwrap()["incomplete"], false, "no location was lost");
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let rid = s.catalog.photos().find(|p| p.file_name == "Raw.dng").unwrap().id;
+    s.execute("photo.setMeta", &json!({"ids": [rid.0], "gps": [10.0, 20.0], "city": "Paris"})).unwrap();
+    let e = export_photo(&mut s, rid, &ExportOptions::from_json(&json!({"format": "dng", "removeLocation": false})), 1).unwrap();
+    let m = lightcraft_meta::extract(&e.bytes);
+    assert!(m.gps.is_some() && e.location_removed.is_none(), "{m:?}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A rendered export says why it lost its location when the saved locations may be missing entries.
+#[test]
+fn a_rendered_export_says_why_the_saved_locations_took_its_location_out() {
+    let dir = temp_dir("export-rendered-unknown-locations");
+    std::fs::write(dir.join("locations.json"), br#"{"version": 1, "locations": [{"id": 1, "name": "Ho"#).unwrap();
+    let raw = dir.join("Raw.dng");
+    std::fs::write(&raw, synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, true).unwrap();
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let rid = s.catalog.photos().find(|p| p.file_name == "Raw.dng").unwrap().id;
+    s.execute("photo.setMeta", &json!({"ids": [rid.0], "gps": [48.85, 2.35]})).unwrap();
+    let jpeg = ExportOptions::from_json(&json!({"format": "jpeg", "removeLocation": false}));
+    let e = export_photo(&mut s, rid, &jpeg, 1).unwrap();
+    assert!(e.location_removed.as_deref().is_some_and(|w| w.contains("saved locations")), "{:?}", e.location_removed);
+    // a photo without a position loses nothing, so says nothing
+    s.execute("photo.setMeta", &json!({"ids": [rid.0], "gps": null})).unwrap();
+    let e = export_photo(&mut s, rid, &jpeg, 1).unwrap();
+    assert!(e.location_removed.is_none());
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// While the saved locations are unknown, a photo without a position is inside none of them: its
 /// place names stay, and its original isn't sent down the stricter remove-location path.
 #[test]

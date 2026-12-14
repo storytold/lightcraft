@@ -458,6 +458,85 @@ fn a_location_and_a_folder_are_never_renamed_at_once() {
     assert!(h.app.ui.map.renaming.is_some() && h.app.ui.map.renaming_folder.is_none(), "and the other way round");
 }
 
+/// A slipped click (a short drag released on the folder it started on, or a row dropped where it
+/// already is) does nothing: no error, no write.
+#[test]
+fn a_row_dropped_where_it_already_is_does_nothing() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let trips = h.app.run("map.folder.add", json!({"name": "Trips"})).unwrap()["id"].as_u64().unwrap();
+    let home = h.app.run("map.location.add", json!({"name": "Home", "lat": 48.86, "lon": 2.33, "folder": trips})).unwrap()["id"].as_u64().unwrap();
+    frames(&mut h, 3);
+    h.app.ui.toast = None;
+    let revision = h.app.session.map.locations.revision();
+    let at = widget(&h, &format!("map:folder:{trips}")).unwrap().center();
+    drag(&mut h, at, at + egui::vec2(10.0, 0.0));
+    let from = widget(&h, &format!("map:location:{home}")).unwrap().center();
+    let onto = widget(&h, &format!("map:folder:{trips}")).unwrap().center();
+    drag(&mut h, from, onto);
+    assert!(h.app.ui.toast.is_none(), "no error: {:?}", h.app.ui.toast);
+    assert_eq!(h.app.session.map.locations.revision(), revision, "nothing was written");
+}
+
+/// A question to delete a folder goes with its row when the folder above it is closed (it is not
+/// there again when that is opened), and only one question is asked at a time.
+#[test]
+fn a_delete_question_does_not_outlive_its_row() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let outer = h.app.run("map.folder.add", json!({"name": "Outer"})).unwrap()["id"].as_u64().unwrap();
+    let inner = h.app.run("map.folder.add", json!({"name": "Inner", "parent": outer})).unwrap()["id"].as_u64().unwrap();
+    let home = h.app.run("map.location.add", json!({"name": "Home", "lat": 48.86, "lon": 2.33})).unwrap()["id"].as_u64().unwrap();
+    frames(&mut h, 3);
+    h.app.ui.map.confirm_delete_folder = Some(inner);
+    frames(&mut h, 2);
+    assert!(widget(&h, "map:folder:confirmDelete").is_some());
+    h.app.run("map.folder.update", json!({"id": outer, "open": false})).unwrap();
+    frames(&mut h, 2);
+    h.app.run("map.folder.update", json!({"id": outer, "open": true})).unwrap();
+    frames(&mut h, 2);
+    assert!(h.app.ui.map.confirm_delete_folder.is_none() && widget(&h, "map:folder:confirmDelete").is_none(), "gone with its row");
+    // asking about a location ends a folder's question
+    h.app.ui.map.confirm_delete_folder = Some(inner);
+    frames(&mut h, 2);
+    let at = widget(&h, &format!("map:location:{home}")).unwrap().center();
+    click(&mut h, at, egui::PointerButton::Secondary);
+    let delete = widget(&h, "map:location:menu:delete").unwrap().center();
+    click(&mut h, delete, egui::PointerButton::Primary);
+    assert!(h.app.ui.map.confirm_delete == Some(home) && h.app.ui.map.confirm_delete_folder.is_none());
+}
+
+/// A folder 16 levels down, and its delete question, stay inside the panel (not over the map).
+#[test]
+fn deeply_nested_rows_and_the_delete_question_stay_inside_the_panel() {
+    let (mut h, _) = demo([1300.0, 900.0]);
+    let mut parent = None;
+    let mut deepest = 0;
+    for level in 1..=16 {
+        deepest = h.app.run("map.folder.add", json!({"name": format!("Level {level} with a long name"), "parent": parent})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        parent = Some(deepest);
+    }
+    frames(&mut h, 3);
+    let right = widget(&h, "map:locations:header").unwrap().right();
+    let row = widget(&h, &format!("map:folder:{deepest}")).expect("the deepest row is listed");
+    assert!(row.right() <= right, "the row {row:?} ends inside the panel ({right})");
+    h.app.ui.map.confirm_delete_folder = Some(deepest);
+    frames(&mut h, 3);
+    let ask = widget(&h, "map:folder:confirmDelete").expect("the question");
+    assert!(ask.right() <= right, "Delete {ask:?} inside the panel ({right})");
+}
+
+/// New Location… (`map.location.new`) goes into the folder picked, as the list's `+` does.
+#[test]
+fn the_new_location_command_goes_into_the_picked_folder() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let trips = h.app.run("map.folder.add", json!({"name": "Trips"})).unwrap()["id"].as_u64().unwrap();
+    h.app.ui.map.active_folder = Some(trips);
+    h.app.run("library.select", json!({"ids": []})).unwrap();
+    let made = h.app.run("map.location.new", json!({})).unwrap();
+    assert_eq!(made["folder"], json!(trips));
+}
+
 /// A library at `dir` with a locations.json made by `make`, on the Map view.
 fn library_with_locations(tag: &str, make: impl FnOnce(&std::path::Path)) -> (Headless, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("lc-ui-map-locations-{tag}-{}", std::process::id()));

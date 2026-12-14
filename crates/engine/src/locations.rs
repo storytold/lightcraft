@@ -18,8 +18,13 @@
 //! entry whose folder is missing, or folders whose parents form a loop or nest too deep, go back to
 //! the top level (counted like the entries left out).
 //!
-//! Commands: `map.locations`, `map.location.add`, `.update`, `.remove`, `.photos`, `map.folder.add`,
-//! `.update`, `.remove`, `.photos` (`cmd/map.rs`).
+//! A location record left out (or a damaged file) may have held a private location, so the list is
+//! then marked *incomplete* (saved in the file): exports take the location out of every photo that
+//! has one, until the person keeps the list (`map.locations.confirm`). A folder left out or put back
+//! at the top level loses no location, so it only gives the warning.
+//!
+//! Commands: `map.locations`, `map.locations.confirm`, `map.location.add`, `.update`, `.remove`,
+//! `.photos`, `map.folder.add`, `.update`, `.remove`, `.photos` (`cmd/map.rs`).
 //! Counting photos inside each location uses a latitude-sorted index ([`PositionIndex`]): a
 //! binary search for the circle's latitude band, then the exact distance for those, so thousands
 //! of locations over tens of thousands of photos stay cheap.
@@ -161,7 +166,8 @@ pub struct SavedLocations {
     last_id: u64,
     /// The same for folders: a deleted folder's id is never reused.
     last_folder_id: u64,
-    /// Entries were left out of the saved file (see [`LocationsFile::incomplete`]); kept in it.
+    /// Location records were lost from the saved file, or it was damaged (see
+    /// [`LocationsFile::incomplete`]); kept in it. A folder left out or moved doesn't set it.
     incomplete: bool,
 }
 
@@ -180,8 +186,9 @@ pub(crate) struct LocationsFile {
     /// The highest folder id given out so far (0 in files of older builds).
     #[serde(rename = "lastFolderId")]
     pub last_folder_id: u64,
-    /// Set once entries were left out of this file: its locations may not be all of the library's,
-    /// so exports treat every location as unknown, also after reopening.
+    /// Set once location records were left out of this file, or it was damaged: its locations may
+    /// not be all of the library's, so exports treat every location as unknown, also after
+    /// reopening. A folder left out or moved to the top level doesn't set it (no location is lost).
     pub incomplete: bool,
 }
 
@@ -469,27 +476,18 @@ impl SavedLocations {
                 None => dropped += 1,
             }
         }
-        // parents: missing ones, loops and too deep go back to the top level, one folder at a time
-        // (each pass looks at the folders as repaired so far)
+        // never hand out the id of a folder that is in the file (also when its lastFolderId is lower)
+        let last_folder_id = folders.iter().map(|f| f.id).max().unwrap_or(0).max(file.last_folder_id);
         let mut s = SavedLocations {
             list: Vec::new(),
             folders,
             revision: revision.wrapping_add(1),
             membership: revision.wrapping_add(1),
             last_id: 0,
-            // (add_folder also looks past the folders' own ids)
-            last_folder_id: file.last_folder_id,
+            last_folder_id,
             incomplete: file.incomplete,
         };
-        for i in 0..s.folders.len() {
-            let Some(f) = s.folders.get(i) else { break };
-            if f.parent.is_some() && s.depth(f.id).is_none() {
-                if let Some(f) = s.folders.get_mut(i) {
-                    f.parent = None;
-                }
-                dropped += 1;
-            }
-        }
+        dropped += s.repair_parents();
         let mut seen = std::collections::HashSet::new();
         for mut v in file.locations {
             let bad_link = drop_bad_link(&mut v, "folder");
@@ -517,6 +515,69 @@ impl SavedLocations {
         // only lost location records make exports unknown; a folder repaired or rejected loses none
         s.incomplete |= lost > 0;
         (s, dropped)
+    }
+
+    /// Parents that don't hold: a missing folder, a loop or nesting past [`MAX_DEPTH`] puts the
+    /// folder back at the top level; returns how many were. Each folder is checked after the ones
+    /// above it, so only the folder where a chain breaks is cut, not the ones that hold it, however
+    /// the folders are ordered in the file.
+    fn repair_parents(&mut self) -> usize {
+        use std::collections::{HashMap, HashSet};
+        let index: HashMap<u64, usize> = self.folders.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
+        // the depth of each folder once checked (1 at the top level)
+        let mut depth: HashMap<u64, usize> = HashMap::new();
+        let mut cut = 0usize;
+        let mut cut_at = |folders: &mut [LocationFolder], i: usize| {
+            if let Some(f) = folders.get_mut(i) {
+                f.parent = None;
+                cut += 1;
+            }
+        };
+        for start in 0..self.folders.len() {
+            // the folders from `start` up to the first one already checked (or the top)
+            let mut chain: Vec<usize> = Vec::new();
+            let mut on_chain = HashSet::new();
+            let mut at = start;
+            let mut base = 0usize;
+            while let Some(f) = self.folders.get(at) {
+                let id = f.id;
+                if let Some(d) = depth.get(&id) {
+                    base = *d;
+                    break;
+                }
+                if !on_chain.insert(id) {
+                    // a loop: cut it here; the folders above this one are walked from their own turn
+                    if let Some(pos) = chain.iter().position(|&i| i == at) {
+                        chain.truncate(pos + 1);
+                    }
+                    cut_at(&mut self.folders, at);
+                    break;
+                }
+                chain.push(at);
+                match f.parent {
+                    None => break,
+                    Some(p) => match index.get(&p) {
+                        Some(&pi) => at = pi,
+                        None => {
+                            cut_at(&mut self.folders, at);
+                            break;
+                        }
+                    },
+                }
+            }
+            let mut d = base;
+            for &i in chain.iter().rev() {
+                d += 1;
+                if d > MAX_DEPTH {
+                    cut_at(&mut self.folders, i);
+                    d = 1;
+                }
+                if let Some(f) = self.folders.get(i) {
+                    depth.insert(f.id, d);
+                }
+            }
+        }
+        cut
     }
 
     /// The file's bytes for these locations and folders.
@@ -887,6 +948,47 @@ mod tests {
         assert_eq!(s.folders().len(), MAX_FOLDERS);
         assert!(s.folders().iter().all(|f| s.depth(f.id).is_some()), "every folder within the limit");
         assert_eq!(s.depth(MAX_DEPTH as u64), Some(MAX_DEPTH), "the levels within the limit keep their parents");
+    }
+
+    /// Only the folder where a chain breaks is put back at the top level, whatever order the file
+    /// lists the folders in: those that hold it keep their places (and the warning counts one).
+    #[test]
+    fn repairing_folders_cuts_only_where_the_chain_breaks_whatever_the_order() {
+        // A in B, B in C, C in a folder that is gone: listed from the bottom up
+        let file: LocationsFile = serde_json::from_value(json!({
+            "version": 2,
+            "folders": [
+                {"id": 1, "name": "A", "parent": 2},
+                {"id": 2, "name": "B", "parent": 3},
+                {"id": 3, "name": "C", "parent": 99},
+            ]
+        }))
+        .unwrap();
+        let (s, dropped) = SavedLocations::load(file, 0);
+        let parent = |id: u64| s.folder(id).map(|f| f.parent);
+        assert_eq!((parent(1), parent(2), parent(3)), (Some(Some(2)), Some(Some(3)), Some(None)));
+        assert_eq!(dropped, 1);
+        // a chain one level too deep, deepest first: one folder is cut
+        let n = MAX_DEPTH as u64 + 2;
+        let folders: Vec<Value> = (1..=n).rev().map(|i| json!({"id": i, "name": format!("F{i}"), "parent": (i > 1).then_some(i - 1)})).collect();
+        let (s, dropped) = SavedLocations::load(LocationsFile { version: 2, folders: json!(folders), ..LocationsFile::default() }, 0);
+        assert_eq!(dropped, 1, "one cut is enough");
+        assert!(s.folders().iter().all(|f| s.depth(f.id).is_some()));
+        assert_eq!(s.folders().iter().filter(|f| f.parent.is_none()).count(), 2, "the top and the folder cut");
+    }
+
+    /// A folder id in the file is never given out again, even when `lastFolderId` is lower.
+    #[test]
+    fn a_low_last_folder_id_does_not_give_out_a_folders_id_again() {
+        let file: LocationsFile = serde_json::from_value(json!({
+            "version": 2,
+            "folders": [{"id": 49, "name": "A"}, {"id": 50, "name": "B"}],
+            "lastFolderId": 0
+        }))
+        .unwrap();
+        let (mut s, _) = SavedLocations::load(file, 0);
+        s.remove_folder(50);
+        assert_eq!(s.add_folder("C", None).unwrap().id, 51);
     }
 
     #[test]
