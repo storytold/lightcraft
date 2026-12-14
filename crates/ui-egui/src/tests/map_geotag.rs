@@ -760,3 +760,69 @@ fn a_null_ids_pastes_coordinates_like_no_ids_under_lock_markers() {
     assert_eq!(gps(&h, placed), before, "the placed photo keeps its position");
     assert_eq!(gps(&h, untagged), Some((10.0, 20.0)), "the untagged photo is placed");
 }
+
+/// Given a group pin with the keyboard focus (its card open), When Tab is pressed again and again,
+/// Then the focus goes on to the map's other controls (the search field among them), as from a
+/// single pin: the card's buttons, which go with the pin's focus, are not in the way.
+#[test]
+fn tab_from_a_focused_group_reaches_the_maps_controls() {
+    let (mut h, _) = demo();
+    view(&mut h, 45.0, -36.0, 3.0);
+    let s = state(&mut h);
+    let group = pins(&s).into_iter().find(|p| p["count"].as_u64() > Some(1)).expect("a group of photos");
+    h.view.ctx.memory_mut(|m| m.request_focus(crate::panels::map::pin_focus_id(group["ids"][0].as_u64().unwrap())));
+    frames(&mut h, 3);
+    assert!(state(&mut h)["hoverCard"].is_object(), "the focused group's card");
+    for _ in 0..60 {
+        let r = h.request("ui.key", json!({"key": "Tab"}), std::time::Duration::from_secs(20));
+        assert_eq!(r["ok"], true, "{r}");
+        frames(&mut h, 2);
+        if crate::text_field::focused(&h.view.ctx, "map:search") {
+            return;
+        }
+    }
+    panic!("Tab from the group never reached the search field");
+}
+
+/// Given a group's hover card open under the pointer, When the card is double-clicked or
+/// right-clicked, Then the map under it neither zooms nor opens its menu: the card takes the pointer.
+#[test]
+fn the_hover_card_takes_the_pointer() {
+    let (mut h, ids) = demo();
+    h.app.run("photo.setGps", json!({"ids": &ids[..3], "lat": 46.2, "lon": 6.15})).unwrap();
+    view(&mut h, 46.2, 6.15, 8.0);
+    let pin = xy(&pin_of(&state(&mut h), ids[0]));
+    h.app.synthetic.push(egui::Event::PointerMoved(pin));
+    frames(&mut h, 3);
+    let card = widget(&h, "map:hoverThumb").expect("the card").center();
+    h.app.synthetic.push(egui::Event::PointerMoved(card));
+    frames(&mut h, 2);
+    let zoom = state(&mut h)["zoom"].as_f64().unwrap();
+    for _ in 0..2 {
+        press(&mut h, card, true);
+        press(&mut h, card, false);
+    }
+    frames(&mut h, 2);
+    assert!((state(&mut h)["zoom"].as_f64().unwrap() - zoom).abs() < 1e-9, "a double-click on the card doesn't zoom the map");
+    button(&mut h, card, egui::PointerButton::Secondary, true);
+    button(&mut h, card, egui::PointerButton::Secondary, false);
+    frames(&mut h, 2);
+    assert!(widget(&h, "map:pinMenu:addGps").is_none(), "no map menu from the card");
+}
+
+/// `map.hoverCard` checks every parameter before it changes anything (null is not given), and the
+/// card goes with the Map view.
+#[test]
+fn map_hover_card_checks_its_parameters_first_and_goes_with_the_view() {
+    let (mut h, ids) = demo();
+    h.app.run("photo.setGps", json!({"ids": &ids[..3], "lat": 46.2, "lon": 6.15})).unwrap();
+    view(&mut h, 46.2, 6.15, 8.0);
+    assert!(h.app.run("map.hoverCard", json!({"photo": ids[0], "step": "on"})).is_err());
+    assert!(state(&mut h)["hoverCard"].is_null(), "refused: no card opened");
+    assert!(h.app.run("map.hoverCard", json!({"photo": ids[0], "step": null})).is_ok(), "null is not given");
+    assert!(h.app.run("map.hoverCard", json!({"close": "yes"})).is_err());
+    assert!(state(&mut h)["hoverCard"].is_object(), "refused: the card stays");
+    h.app.run("view.detail", json!({})).unwrap();
+    frames(&mut h, 2);
+    assert!(state(&mut h)["hoverCard"].is_null(), "gone with the Map view");
+}

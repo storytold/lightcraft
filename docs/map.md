@@ -20,8 +20,10 @@ valid GPS position as pins. A position that is out of range or not a number coun
   cluster holding it) pulse.
 - **Opening.** A double-click on a pin opens its photo in Detail; on a cluster it zooms in two levels.
   Hovering a pin shows its photo's thumbnail. A cluster's card says which of its photos it shows ("2 of 7") and
-  has previous / next buttons: the card stays open while the pointer moves onto it. By keyboard, a focused pin shows
-  its card and Shift+← / Shift+→ step it (see the keys below); `map.hoverCard` does the same without a pointer.
+  has previous / next buttons: the card stays open while the pointer moves onto it, and takes the pointer (a click on
+  it doesn't reach the map or a pin under it). It opens below the pin when there is no room above it. By keyboard, a
+  focused pin shows its card without the buttons (Tab goes on to the next control) and Shift+← / Shift+→ step it (see
+  the keys below); `map.hoverCard` does the same without a pointer. The card closes when the Map view is left.
 - **Moving around.** Drag the map to pan, scroll to zoom around the pointer, double-click the empty map to
   zoom in. Alt-drag (Option-drag) draws a box: let go, and the map zooms to show it. The bottom toolbar has the Map Style list, Tracklog, Fit to Photos, − / the zoom slider / +, Hide Pins
   and Lock Markers. Its first button lists them with check boxes: untick one to hide it (saved in `ui.json`;

@@ -467,28 +467,53 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
         // {photo?, step?, close?}: open the hover card on the pin holding `photo` (it stays open
         // without the pointer), step through the open card's photos, or close it
         "map.hoverCard" => {
-            if p.get("close").and_then(Value::as_bool) == Some(true) {
+            // every parameter checked before anything changes (null: not given, as elsewhere)
+            let given = |k: &str| p.get(k).filter(|v| !v.is_null());
+            let close = match given("close") {
+                None => false,
+                Some(v) => match v.as_bool() {
+                    Some(b) => b,
+                    None => return Some(Err("map.hoverCard: `close` is true or false".into())),
+                },
+            };
+            let photo = match given("photo") {
+                None => None,
+                Some(v) => match v.as_u64() {
+                    Some(id) => Some(id),
+                    None => return Some(Err("map.hoverCard: `photo` is a photo id".into())),
+                },
+            };
+            let step = match given("step") {
+                None => None,
+                Some(v) => match v.as_i64() {
+                    Some(s) => Some(s),
+                    None => return Some(Err("map.hoverCard: `step` is a whole number".into())),
+                },
+            };
+            if close {
                 app.ui.map.hover_card = None;
                 return Some(Ok(state(app)));
             }
-            if let Some(photo) = p.get("photo") {
-                let Some(photo) = photo.as_u64() else { return Some(Err("map.hoverCard: `photo` is a photo id".into())) };
-                let Some(pin) = app.map_drawn.pins.iter().find(|pin| pin.ids.contains(&photo)) else {
-                    return Some(Err(format!("map.hoverCard: photo {photo} has no pin on the map")));
-                };
-                let index = pin.ids.iter().position(|id| *id == photo).unwrap_or(0);
-                app.ui.map.hover_card = Some(HoverCard { ids: pin.ids.clone(), index, at: pin.at, keep: Rect::NOTHING, held: true });
-            }
-            if let Some(step) = p.get("step") {
-                let Some(step) = step.as_i64() else { return Some(Err("map.hoverCard: `step` is a whole number".into())) };
-                let Some(card) = app.ui.map.hover_card.as_mut().filter(|c| !c.ids.is_empty()) else {
+            let mut card = match photo {
+                Some(photo) => {
+                    let Some(pin) = app.map_drawn.pins.iter().find(|pin| pin.ids.contains(&photo)) else {
+                        return Some(Err(format!("map.hoverCard: photo {photo} has no pin on the map")));
+                    };
+                    let index = pin.ids.iter().position(|id| *id == photo).unwrap_or(0);
+                    Some(HoverCard { ids: pin.ids.clone(), index, at: pin.at, keep: Rect::NOTHING, held: true })
+                }
+                None => app.ui.map.hover_card.clone(),
+            };
+            if let Some(step) = step {
+                let Some(c) = card.as_mut().filter(|c| !c.ids.is_empty()) else {
                     return Some(Err("map.hoverCard: no hover card is open (give `photo`)".into()));
                 };
                 // the step reduced first, so any whole number wraps without overflowing
-                let n = card.ids.len();
+                let n = c.ids.len();
                 let ahead = usize::try_from(step.rem_euclid(i64::try_from(n).unwrap_or(1))).unwrap_or(0);
-                card.index = (card.index % n + ahead) % n;
+                c.index = (c.index % n + ahead) % n;
             }
+            app.ui.map.hover_card = card;
             Ok(state(app))
         }
         "map.showAlbums" => {
@@ -715,7 +740,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             let pin_pos = screen(vp.to_screen(coord));
             // a focused group shows its card instead (Shift+arrows step it)
             let group_card = focused.as_ref().is_some_and(|(ids, _)| ids.len() > 1 && ids.contains(&active_id.0));
-            if canvas_rect.contains(pin_pos) && hovered.is_none() && map_ui.pin_drag.is_none() && !group_card {
+            // nor under a card kept open for its pin (the pointer moved onto the card)
+            let card_open = map_ui.hover_card.as_ref().is_some_and(|c| c.ids.contains(&active_id.0));
+            if canvas_rect.contains(pin_pos) && hovered.is_none() && map_ui.pin_drag.is_none() && !group_card && !card_open {
                 render_loupe_popover(app, ui, pin_pos, active_id, &mut map_ui);
                 loupe_shown = Some(active_id.0);
             }
@@ -740,7 +767,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // the pointer's pin, then a card held or kept under the pointer, then the keyboard focus's copy
     // (where it is: the world repeats at low zoom)
     let (pointer_card, focus_card) = match &hovered {
-        Some(ids) => (app.map_drawn.pins.iter().find(|p| &p.ids == ids).map(|p| (ids.clone(), p.at)), None),
+        Some(ids) => (nearest_copy(&app.map_drawn.pins, ids, pointer), None),
         None => (None, focused),
     };
     // kept only while its pin is still drawn (pins hidden, or the photos' GPS removed: it closes), where it is now
@@ -757,26 +784,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 .map(|p| (c.ids.clone(), p.at))
                 .reduce(|a, b| if (b.1 - c.at).length_sq() < (a.1 - c.at).length_sq() { b } else { a })
         });
-    map_ui.hover_card = match pointer_card.or(kept).or(focus_card).filter(|_| !carrying && map_ui.pin_drag.is_none()) {
-        Some((ids, at)) => {
-            let same = map_ui.hover_card.as_ref().filter(|c| c.ids == ids);
-            let (index, held) = same.map_or((0, false), |c| (c.index, c.held));
-            // Shift+arrows step the focused group's own card (wrapping), not another pin's
-            let own = focused_ids.as_ref() == Some(&ids);
-            let n = i64::try_from(ids.len()).unwrap_or(1).max(1);
-            let index = usize::try_from((i64::try_from(index).unwrap_or(0) + if own { card_step } else { 0 }).rem_euclid(n)).unwrap_or(0);
-            let drawn = index;
-            let (index, keep) = hover_thumbnail(app, ui, &t, at, &ids, index);
-            // a screen reader hears which of the focused group's photos the card shows (the one drawn:
-            // a card button's click shows the next one from the next frame)
-            if own && ids.len() > 1 {
-                let shown = crate::i18n::tr_format!("{n} of {count}", n = drawn + 1, count = ids.len());
-                ui.ctx().accesskit_node_builder(pin_focus_id(ids[0]), |node| node.set_value(shown));
-            }
-            Some(HoverCard { ids, index, at, keep, held })
-        }
-        None => None,
-    };
+    let shown = pointer_card.or(kept).or(focus_card);
+    let top = canvas_rect.top() + if map_ui.show_filter_bar { FILTER_BAR_H } else { 0.0 };
+    map_ui.hover_card = hover_card(app, ui, (shown, top), focused_ids.as_ref(), card_step, carrying, &map_ui);
     app.map_drawn.hovered = hovered;
     app.map_drawn.strip_hover = strip_pulse(app, &map_ui, canvas_rect);
     if let Some((_, at)) = app.map_drawn.strip_hover {
@@ -1184,6 +1194,48 @@ fn pin_at(clusters: &[Cluster], p: Point) -> Option<&Cluster> {
     lightcraft_engine::map::cluster::hit(clusters, p, |_| PIN_HIT).and_then(|i| clusters.get(i))
 }
 
+/// The hover card this frame for `shown` (the pin and where its copy is), drawn: the photo it showed
+/// before kept while it is the same pin, stepped by `card_step` when it is the focused group's own.
+/// While photos are carried or a pin is moved no card shows; a held one comes back after.
+fn hover_card(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    (shown, top): (Option<(Vec<u64>, Pos2)>, f32),
+    focused_ids: Option<&Vec<u64>>,
+    card_step: i64,
+    carrying: bool,
+    map_ui: &crate::state::MapUi,
+) -> Option<HoverCard> {
+    let t = Tokens::get(ui.ctx());
+    if carrying || map_ui.pin_drag.is_some() {
+        return map_ui.hover_card.clone().filter(|c| c.held);
+    }
+    let (ids, at) = shown?;
+    let same = map_ui.hover_card.as_ref().filter(|c| c.ids == ids);
+    let (index, held) = same.map_or((0, false), |c| (c.index, c.held));
+    // Shift+arrows step the focused group's own card (wrapping), not another pin's
+    let own = focused_ids == Some(&ids);
+    let n = i64::try_from(ids.len()).unwrap_or(1).max(1);
+    let index = usize::try_from((i64::try_from(index).unwrap_or(0) + if own { card_step } else { 0 }).rem_euclid(n)).unwrap_or(0);
+    let drawn = index;
+    // the focused group's card has no step buttons: Shift+arrows step it, and a button Tab
+    // reached would go when the pin loses the focus (taking the Tab order with it)
+    let (index, keep) = hover_thumbnail(app, ui, &t, (at, top), &ids, index, !own);
+    // a screen reader hears which of the focused group's photos the card shows (the one drawn:
+    // a card button's click shows the next one from the next frame)
+    if own && ids.len() > 1 {
+        let shown = crate::i18n::tr_format!("{n} of {count}", n = drawn + 1, count = ids.len());
+        ui.ctx().accesskit_node_builder(pin_focus_id(ids[0]), |node| node.set_value(shown));
+    }
+    Some(HoverCard { ids, index, at, keep, held })
+}
+
+/// The drawn copy of the pin holding `ids` nearest `pointer` (the world repeats at low zoom).
+fn nearest_copy(pins: &[DrawnPin], ids: &[u64], pointer: Option<Pos2>) -> Option<(Vec<u64>, Pos2)> {
+    let d = |at: Pos2| pointer.map_or(0.0, |p| (at - p).length_sq());
+    pins.iter().filter(|p| p.ids == ids).min_by(|a, b| d(a.at).total_cmp(&d(b.at))).map(|p| (ids.to_vec(), p.at))
+}
+
 /// What the pointer did to the pins this frame.
 struct PinInput {
     /// A pin's photos (a cluster: all of them) and the click's modifiers.
@@ -1281,13 +1333,13 @@ fn draw_pins(
                         egui::EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: true, escape: false },
                     );
                 });
-                // Shift+← / → step a group's hover card (first: a plain arrow also takes Shift+arrow)
-                let step = ui.input_mut(|inp| {
-                    i64::from(inp.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowRight))
-                        - i64::from(inp.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowLeft))
-                });
+                // Shift+← / → step a group's hover card (first: a plain arrow also takes Shift+arrow);
+                // on a single pin they move the focus, as the plain arrows do
                 if c.len() > 1 {
-                    input.card_step = step;
+                    input.card_step = ui.input_mut(|inp| {
+                        i64::from(inp.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowRight))
+                            - i64::from(inp.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowLeft))
+                    });
                 }
                 let arrow = ui.input_mut(|inp| {
                     [
@@ -1484,14 +1536,34 @@ fn pin_menu(
 
 /// The hovered pin's photo number `index` as a thumbnail card above it; a cluster's card says which
 /// of its photos it shows ("2 of 7") and has buttons to the previous and next one. Returns the
-/// index after a button click and the area that keeps the card open.
-fn hover_thumbnail(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, at: Pos2, ids: &[u64], index: usize) -> (usize, Rect) {
-    let card = Rect::from_center_size(pos2(at.x, at.y - 34.0 - 60.0), vec2(124.0, 96.0));
+/// index after a button click and the area that keeps the card open. Below the pin when there is no
+/// room above it under `top` (the filter bar's bottom); `buttons`: with its step buttons.
+fn hover_thumbnail(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    (at, top): (Pos2, f32),
+    ids: &[u64],
+    index: usize,
+    buttons: bool,
+) -> (usize, Rect) {
+    let above = Rect::from_center_size(pos2(at.x, at.y - 34.0 - 60.0), vec2(124.0, 96.0));
+    let card = if above.top() < top { Rect::from_center_size(pos2(at.x, at.y + 12.0 + 48.0), above.size()) } else { above };
     let keep = card.union(Rect::from_center_size(at, vec2(24.0, 24.0)));
     let mut index = index.min(ids.len().saturating_sub(1));
     let Some(&shown) = ids.get(index) else { return (index, keep) };
     crate::panels::grid::request_thumb(app, PhotoId(shown), 256, 6);
     app.map_drawn.hover_photo = Some(shown);
+    // the card takes the pointer (not a Tab stop): a click or right-click on it doesn't reach the
+    // map or a pin under it; screen readers hear which photo it shows, and a step as it happens
+    let name = if ids.len() > 1 {
+        crate::i18n::tr_format!("Photo {n} of {count}", n = index + 1, count = ids.len())
+    } else {
+        crate::i18n::tr("Photo").to_string()
+    };
+    let area = ui.interact(card, egui::Id::unique("map-hover-card"), Sense::CLICK);
+    area.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, name.clone()));
+    crate::widgets::announce_live(&area);
     let p = ui.painter();
     p.rect_filled(card, 6.0, t.chrome);
     p.rect_stroke(card, 6.0, Stroke::new(1.0, t.divider), StrokeKind::Inside);
@@ -1514,8 +1586,10 @@ fn hover_thumbnail(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, at: P
         p.rect_filled(b, 8.0, t.map_selected_bubble);
         p.text(b.center(), Align2::CENTER_CENTER, text, FontId::proportional(10.0), t.text);
         // over the card: the next frame shows the photo stepped to
-        for (icon, key, step, x) in
-            [(Icon::ChevronLeft, "prev", ids.len() - 1, card.left() + 4.0), (Icon::ChevronRight, "next", 1, card.right() - 24.0)]
+        for (icon, key, step, x) in buttons
+            .then_some([(Icon::ChevronLeft, "prev", ids.len() - 1, card.left() + 4.0), (Icon::ChevronRight, "next", 1, card.right() - 24.0)])
+            .into_iter()
+            .flatten()
         {
             let r = Rect::from_min_size(pos2(x, card.bottom() - 24.0), vec2(20.0, 20.0));
             let tip = if key == "prev" { "Previous photo" } else { "Next photo" };
