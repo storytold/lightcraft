@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use lightcraft_catalog::PhotoId;
-use lightcraft_develop::{DevelopSettings, Preset};
+use lightcraft_develop::{DevelopSettings, Preset, Profile};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -617,26 +617,36 @@ impl Session {
     /// Whether profile `id` can go on photo `photo`: every profile but an imported one made for another camera than the
     /// photo's (`crs:CameraModelRestriction`), which would render as no profile there. The one rule the profile lists
     /// ([`Self::offered_profiles`], [`Self::offered_shortcuts`]), `develop.profile` and the edits that carry a profile
-    /// to other photos (Auto Sync, Sync and Paste Settings, [`Self::carried_profile`]) go by.
+    /// to other photos (Auto Sync, Sync and Paste Settings, [`Self::carried_onto`]) go by.
     pub fn profile_fits_photo(&self, id: &str, photo: lightcraft_catalog::PhotoId) -> bool {
         let camera = self.catalog.photo(photo).map(|p| p.meta.camera.as_str()).unwrap_or_default();
         profile_fits(&self.lut_profiles, id, camera)
     }
 
-    /// `partial` (settings carried from another photo or a preset onto photo `photo`) without its profile group when
-    /// the profile it carries can't go on the photo ([`Self::profile_fits_photo`]): the photo keeps its own profile
-    /// and Amount (the whole group) and takes the rest. The carried profile is the partial's own `profile.id`, else
-    /// `source` (the profile of the photo the edit comes from: an Auto Sync delta that changes only the Amount names
-    /// no id). Each photo kept this way is counted for the running command's result (`keptOwnProfile`,
-    /// [`Session::kept_own_profile`]). The one place Sync, Paste, Paste from Previous, Auto Sync, presets and
-    /// importing with a preset decide this ([`profile_left_out`]).
-    pub fn carried_profile<'a>(&self, photo: lightcraft_catalog::PhotoId, source: Option<&str>, partial: &'a Value) -> std::borrow::Cow<'a, Value> {
+    /// `partial` (settings carried from another photo or a preset onto photo `photo`, whose settings are `current`)
+    /// applied to `current`, without its profile group when the profile it carries can't go on the photo
+    /// ([`Self::profile_fits_photo`]): the photo keeps its own profile and Amount (the whole group) and takes the rest.
+    /// The carried profile is the partial's own `profile.id`, else `source` (the profile of the photo the edit comes
+    /// from: an Auto Sync delta that changes only the Amount names no id). A photo kept so is counted for the running
+    /// command's result (`keptOwnProfile`, [`Session::kept_own_profile`], decided by [`kept_own_profile`]). The one
+    /// place Sync, Paste, Paste from Previous and Auto Sync decide this ([`profile_left_out`]).
+    pub fn carried_onto(
+        &self,
+        photo: lightcraft_catalog::PhotoId,
+        source: Option<&str>,
+        current: &DevelopSettings,
+        partial: &Value,
+    ) -> DevelopSettings {
         let camera = self.catalog.photo(photo).map(|p| p.meta.camera.as_str()).unwrap_or_default();
+        let asked = lightcraft_develop::apply_partial(current, partial, 1.0);
         if !profile_left_out(partial, source, &|id| profile_fits(&self.lut_profiles, id, camera)) {
-            return std::borrow::Cow::Borrowed(partial);
+            return asked;
         }
-        self.kept_own_profile.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        std::borrow::Cow::Owned(without_profile(partial))
+        let fitted = lightcraft_develop::apply_partial(current, &without_profile(partial), 1.0);
+        if kept_own_profile(&current.profile, &asked.profile, &fitted.profile) {
+            self.kept_own_profile.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        fitted
     }
 
     /// Why profile `id` can't go on photo `photo` ([`Self::profile_fits_photo`]), naming the camera it is made for and
@@ -756,26 +766,55 @@ pub fn apply_preset_to_photo(
     let on_kelvin_scale = prepared.is_some() && info.raw && !info.relative_wb;
     let base = prepared.as_ref().unwrap_or(current);
     let prepared_original = original.map(|o| crate::cmd::prepare_photo_for_wb_partial(o, &preset.settings, info).unwrap_or_else(|| o.clone()));
-    // the preset's profile is left out whole when it can't go on the photo (its Amount too)
-    let kept = profile_left_out(&preset.settings, None, fits);
-    let fitting;
-    let preset = if kept {
-        fitting = Preset { settings: without_profile(&preset.settings), ..preset.clone() };
-        &fitting
-    } else {
-        preset
+    let apply = |preset: &Preset| {
+        let mut next = preset.apply_on(base, prepared_original.as_ref().unwrap_or(base), amount);
+        if on_kelvin_scale {
+            lightcraft_pipeline::local::normalize_wb(&mut next, info);
+        }
+        next
     };
-    let mut next = preset.apply_on(base, prepared_original.as_ref().unwrap_or(base), amount);
-    if on_kelvin_scale {
-        lightcraft_pipeline::local::normalize_wb(&mut next, info);
+    // the preset's profile is left out whole when it can't go on the photo (its Amount too); the photo kept its own
+    // only when the preset would have changed it ([`kept_own_profile`]: at 0 % it would not)
+    if !profile_left_out(&preset.settings, None, fits) {
+        return (apply(preset), false);
     }
-    (next, kept)
+    let fitted = apply(&Preset { settings: without_profile(&preset.settings), ..preset.clone() });
+    let asked = apply(preset);
+    let kept = kept_own_profile(&current.profile, &asked.profile, &fitted.profile);
+    (fitted, kept)
+}
+
+/// Whether a photo kept its own profile because the one carried to it can't go on it, decided from the settings: `own`
+/// is its profile group before the edit, `asked` the group the edit would have given it without the camera rule, and
+/// `fitted` the group it has after. Counted only when the edit would have changed the profile and the photo ends with
+/// its own. The one rule every `keptOwnProfile` report goes by (commands, sidecar reads, file and catalogue imports).
+pub fn kept_own_profile(own: &Profile, asked: &Profile, fitted: &Profile) -> bool {
+    asked != own && fitted == own
+}
+
+/// The camera rule where settings are written for a photo from `camera` whose profile group is `own`: `next` keeps
+/// `own` when the profile it names is an imported one made for another camera ([`profile_fits`]) and isn't the photo's
+/// own. Returns whether it did ([`kept_own_profile`]). [`crate::sidecar::merge_into`] and [`Session::develop_op`] (the
+/// commit of every edit) apply it, so no edit can leave a photo naming a profile it renders without.
+pub fn fit_profile(luts: &[crate::cmd::lut_profiles::LutProfile], camera: &str, own: &Profile, next: &mut DevelopSettings) -> bool {
+    if next.profile.id == own.id || profile_fits(luts, &next.profile.id, camera) {
+        return false;
+    }
+    let asked = std::mem::replace(&mut next.profile, own.clone());
+    kept_own_profile(own, &asked, &next.profile)
+}
+
+/// Whether a photo whose edits come in steps (an import: the default preset, the sidecar, an import preset, the
+/// catalogue's settings) still kept its own profile after a step that took its profile group from `before` to
+/// `after`, the step itself keeping it (`step_kept`) or not: a later step that changes the profile ends it.
+pub fn still_kept(kept: bool, before: &Profile, after: &Profile, step_kept: bool) -> bool {
+    step_kept || (kept && before == after)
 }
 
 /// Whether the profile group of `partial` (settings carried onto a photo) is left out because the profile it carries
 /// can't go on that photo (`fits`, [`profile_fits`]): the carried profile is `partial`'s `profile.id`, else `source`
 /// (the profile of the photo the edit comes from). A partial without a profile group carries none. The one rule
-/// [`Session::carried_profile`] and [`apply_preset_to_photo`] go by: what decides is the profile carried, not whether
+/// [`Session::carried_onto`] and [`apply_preset_to_photo`] go by: what decides is the profile carried, not whether
 /// the target's own profile id would change, so an Amount carried alone never moves a profile the photo kept.
 pub fn profile_left_out(partial: &Value, source: Option<&str>, fits: &dyn Fn(&str) -> bool) -> bool {
     let Some(group) = partial.get("profile") else { return false };

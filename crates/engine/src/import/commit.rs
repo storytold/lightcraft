@@ -231,24 +231,23 @@ fn trashed_file_is_gone(cat: &lightcraft_catalog::Catalog, id: PhotoId) -> bool 
 /// capture time, the import defaults, then its XMP sidecar. Returns the sidecar when it said
 /// anything (labels read through the library's label names).
 ///
-/// `kept` is set when the photo kept its own profile because the default preset's or the sidecar's is made for
-/// another camera ([`apply_import_defaults`], [`crate::sidecar::SidecarData::resolve_look`]), for the import's
-/// `keptOwnProfile`.
+/// `kept` says whether the photo kept its own profile because the profile the default preset or the sidecar carried
+/// is made for another camera ([`crate::presets::kept_own_profile`], through the steps by
+/// [`crate::presets::still_kept`]), for the import's `keptOwnProfile`.
 pub(crate) fn start_from_file(s: &Session, p: &mut Photo, file: FileFacts, now: &str, kept: &mut bool) -> Option<crate::sidecar::SidecarData> {
     let FileFacts { meta, captured, orientation, stated_orientation, sidecar, .. } = file;
     p.meta = meta;
     p.captured = captured;
-    *kept |= apply_import_defaults(s, p);
-    let sc = sidecar
-        .map(|sc| sc.resolve_label(&s.catalog).resolve_look(&s.lut_profiles, &p.meta.camera))
-        .filter(|sc| *sc != crate::sidecar::SidecarData::default())?;
-    *kept |= sc.keep_own_profile;
+    *kept = apply_import_defaults(s, p);
+    let sc = sidecar.map(|sc| sc.resolve_label(&s.catalog)).filter(|sc| *sc != crate::sidecar::SidecarData::default())?;
     // the photo is upright as the file's own orientation turns it, when the file states one
     // (after the check above: an orientation alone isn't a sidecar that said something)
     // (regions read as drawn on the photo as stored turn only by an orientation the photo is shown by)
     let orientation = if sc.stored_regions { stated_orientation } else { orientation.or(sc.orientation) };
     let sc = crate::sidecar::SidecarData { orientation, ..sc };
-    crate::sidecar::merge_into(p, &sc, now);
+    let before = p.develop.profile.clone();
+    let merged = crate::sidecar::merge_into(p, &sc, &s.lut_profiles, now);
+    *kept = crate::presets::still_kept(*kept, &before, &p.develop.profile, merged.kept_own_profile);
     Some(sc)
 }
 
@@ -429,7 +428,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                     let fits = |id: &str| crate::presets::profile_fits(&s.lut_profiles, id, &p.meta.camera);
                     let (d, preset_kept) =
                         crate::presets::apply_preset_to_photo(preset, &p.develop, None, 1.0, &crate::media::source_info(&p), &fits);
-                    kept_own_profile |= preset_kept;
+                    kept_own_profile = crate::presets::still_kept(kept_own_profile, &p.develop.profile, &d.profile, preset_kept);
                     let d = std::sync::Arc::new(d);
                     let label = format!("Preset: {}", preset.name);
                     p.develop = d.clone();
@@ -444,6 +443,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                         // (`ImportJob::new` refused any id `set` would not write, and `set` clamps to the range)
                         lightcraft_develop::controls::set(&mut d, id, *v);
                     }
+                    kept_own_profile = crate::presets::still_kept(kept_own_profile, &p.develop.profile, &d.profile, false);
                     let d = std::sync::Arc::new(d);
                     p.develop = d.clone();
                     p.edited = Some(now.clone());

@@ -2735,3 +2735,30 @@ fn a_new_virtual_copy_does_not_inherit_its_masters_zeroed_capture_date() {
     assert_eq!(copy.captured, None, "the copy inherited the zeroed date: {r}");
     assert!(s.catalog.photos().all(|p| p.captured.as_deref() != Some(ZERO)), "{r}");
 }
+
+/// A catalogue photo whose XMP names a profile made for another camera than the photo's keeps its own profile, and the
+/// import says how many photos did (`keptOwnProfile`), as a file import does. Before, it never said so.
+#[test]
+fn a_catalog_photo_keeping_its_own_profile_is_reported() {
+    let mut s = crate::Session::new();
+    s.lut_profiles.push(crate::cmd::lut_profiles::LutProfile {
+        id: "lut:catalog-kept-s1".into(),
+        name: "Catalog Kept S1".into(),
+        group: "Catalog Kept".into(),
+        file: String::new(),
+        look: Some(crate::cmd::lut_profiles::LookInfo { camera_model: "Synthetic S1".into(), ..Default::default() }),
+    });
+    let mut data = sample();
+    data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    data.members.retain(|m| number(m, "image") != 2);
+    let mut named = Photo::new(PhotoId(0), lightcraft_catalog::Source::File { path: "/missing/test.ARW".into() }, "test.ARW", "ARW", 20, 10, "t");
+    let mut d = lightcraft_develop::DevelopSettings::default();
+    d.profile.id = "lut:catalog-kept-s1".into();
+    named.develop = Arc::new(d);
+    data.photos[0].settings = String::new();
+    data.photos[0].xmp = crate::sidecar::sidecar_packet(&named, &s.catalog);
+    let r = apply(&mut s, data, false).unwrap();
+    let photo = s.catalog.photo(PhotoId(r["mapping"]["1"].as_u64().unwrap())).unwrap();
+    assert_ne!(photo.develop.profile.id, "lut:catalog-kept-s1", "keeps its own profile: {r}");
+    assert_eq!(r["keptOwnProfile"], 1, "{r}");
+}

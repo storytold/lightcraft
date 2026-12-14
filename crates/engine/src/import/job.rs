@@ -598,7 +598,8 @@ impl ImportJob {
                     q.captured = info.captured.clone();
                     q.meta = info.meta.clone();
                     if let Some(sc) = &sidecar {
-                        crate::sidecar::merge_into(&mut q, sc, &self.now);
+                        // (the templates read no develop setting: `q`'s are dropped, so no profile list is needed)
+                        crate::sidecar::merge_into(&mut q, sc, &[], &self.now);
                     }
                     let name = if let Some(template) = opts.rename.as_deref().filter(|t| !t.trim().is_empty()) {
                         let Some(seq) = self.seq else {

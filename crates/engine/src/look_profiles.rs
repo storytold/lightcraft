@@ -293,22 +293,80 @@ fn same_profile(a: (&str, &str, &str), b: (&str, &str, &str)) -> bool {
 }
 
 /// `looks` with one file for each profile: the last one read, where the last one would stand after the import
-/// anyway. Two files stand for one profile when `same(earlier, later)`: they are the same profile ([`same_profile`],
-/// a folder and its zip, two versions in a pack), or both replace the same profile of the library. A batch then adds,
-/// reports and resolves the same version in a dry run as in the import itself: what is replaced, the row that
-/// describes it and what a preset naming it finds. Each file left out is a `skipped` row naming the file that stands
-/// in for it.
-fn last_of_each<T>(looks: Vec<(LookFile, T)>, same: impl Fn(&(LookFile, T), &(LookFile, T)) -> bool) -> (Vec<(LookFile, T)>, Vec<Value>) {
-    let later: Vec<Option<String>> = looks
-        .iter()
-        .enumerate()
-        .map(|(i, me)| looks.iter().skip(i.saturating_add(1)).filter(|l| same(me, l)).last().map(|l| l.0.file.clone()))
-        .collect();
+/// anyway. Files stand for one profile when they share a UUID (a folder and its zip, two versions in a pack), when
+/// `same_target` says they replace the same profile of the library, or when one without a UUID has the other's name
+/// and group ([`same_profile`]), as long as that doesn't make one profile of two that have different UUIDs. That is
+/// an equivalence (the groups are joined, never chained pairwise): no profile is left out for a namesake's, and each
+/// file left out is a `skipped` row naming the file its group keeps. A batch then adds, reports and resolves the same
+/// version in a dry run as in the import itself: what is replaced, the row that describes it and what a preset naming
+/// it finds.
+fn last_of_each<T>(looks: Vec<(LookFile, T)>, same_target: impl Fn(&T, &T) -> bool) -> (Vec<(LookFile, T)>, Vec<Value>) {
+    let n = looks.len();
+    // union-find over the files; each group's UUIDs (more than one only through a library profile they all replace)
+    let mut parent: Vec<usize> = (0..n).collect();
+    let mut uuids: Vec<Vec<&str>> = looks.iter().map(|l| if l.0.info.uuid.is_empty() { Vec::new() } else { vec![l.0.info.uuid.as_str()] }).collect();
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while let Some(&up) = parent.get(i).filter(|&&up| up != i) {
+            let grand = parent.get(up).copied().unwrap_or(up);
+            if let Some(slot) = parent.get_mut(i) {
+                *slot = grand;
+            }
+            i = up;
+        }
+        i
+    }
+    let join = |parent: &mut Vec<usize>, uuids: &mut Vec<Vec<&str>>, a: usize, b: usize, firm: bool| {
+        let (ra, rb) = (root(parent, a), root(parent, b));
+        if ra == rb {
+            return;
+        }
+        let (ua, ub) = (uuids.get(ra).cloned().unwrap_or_default(), uuids.get(rb).cloned().unwrap_or_default());
+        let mut both: Vec<&str> = ua.into_iter().chain(ub).collect();
+        both.sort_unstable();
+        both.dedup();
+        if !firm && both.len() > 1 {
+            return;
+        }
+        if let Some(slot) = parent.get_mut(ra) {
+            *slot = rb;
+        }
+        if let Some(slot) = uuids.get_mut(rb) {
+            *slot = both;
+        }
+    };
+    let pairs = || (0..n).flat_map(move |i| (i.saturating_add(1)..n).map(move |j| (i, j)));
+    // first the firm ties: one UUID, one profile of the library replaced
+    for (i, j) in pairs() {
+        if let (Some(a), Some(b)) = (looks.get(i), looks.get(j))
+            && ((!a.0.info.uuid.is_empty() && a.0.info.uuid == b.0.info.uuid) || same_target(&a.1, &b.1))
+        {
+            join(&mut parent, &mut uuids, i, j, true);
+        }
+    }
+    // then a file without a UUID joins its namesakes, never two UUIDs into one
+    for (i, j) in pairs() {
+        if let (Some(a), Some(b)) = (looks.get(i), looks.get(j))
+            && same_profile((&a.0.name, &a.0.group, &a.0.info.uuid), (&b.0.name, &b.0.group, &b.0.info.uuid))
+        {
+            join(&mut parent, &mut uuids, i, j, false);
+        }
+    }
+    // each file's keeper: its group's last file
+    let roots: Vec<usize> = (0..n).map(|i| root(&mut parent, i)).collect();
+    let mut last: Vec<usize> = (0..n).collect();
+    for (i, r) in roots.iter().enumerate() {
+        if let Some(slot) = last.get_mut(*r) {
+            *slot = i;
+        }
+    }
+    let keeper: Vec<usize> = roots.iter().enumerate().map(|(i, r)| last.get(*r).copied().unwrap_or(i)).collect();
+    let names: Vec<String> = keeper.iter().map(|k| looks.get(*k).map(|l| l.0.file.clone()).unwrap_or_default()).collect();
     let (mut kept, mut skipped) = (Vec::new(), Vec::new());
-    for (l, by) in looks.into_iter().zip(later) {
-        match by {
-            Some(by) => skipped.push(json!([l.0.file, format!("replaced by {by}")])),
-            None => kept.push(l),
+    for (i, (l, by)) in looks.into_iter().zip(names).enumerate() {
+        if keeper.get(i) == Some(&i) {
+            kept.push(l);
+        } else {
+            skipped.push(json!([l.0.file, format!("replaced by {by}")]));
         }
     }
     (kept, skipped)
@@ -341,9 +399,7 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
             (l, target)
         })
         .collect();
-    let (looks, skipped) = last_of_each(looks, |(a, ta), (b, tb)| {
-        same_profile((&a.name, &a.group, &a.info.uuid), (&b.name, &b.group, &b.info.uuid)) || (ta.is_some() && ta == tb)
-    });
+    let (looks, skipped) = last_of_each(looks, |ta, tb| ta.is_some() && ta == tb);
     out.skipped = skipped;
     let mut changed = false;
     for (l, target) in looks {

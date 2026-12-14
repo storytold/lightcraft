@@ -1359,7 +1359,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
                     .filter_map(|(id, d)| {
                         // (a profile made for another camera than this photo's stays off it)
-                        let next = lightcraft_develop::apply_partial(&d, &s.carried_profile(id, Some(&prev_profile), &partial), 1.0);
+                        let next = s.carried_onto(id, Some(&prev_profile), &d, &partial);
                         s.develop_op(id, next, "Paste from Previous")
                     })
                     .collect::<Vec<_>>();
@@ -1393,7 +1393,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
                     .filter_map(|(id, d)| {
                         // (a profile made for another camera than this photo's stays off it)
-                        let next = lightcraft_develop::apply_partial(&d, &s.carried_profile(id, None, &clip), 1.0);
+                        let next = s.carried_onto(id, None, &d, &clip);
                         s.develop_op(id, next, "Paste Settings")
                     })
                     .collect::<Vec<_>>();
@@ -1427,7 +1427,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter_map(|x| s.develop_of(x).map(|d| (x, d)))
                     .filter_map(|(x, dd)| {
                         // (a profile made for another camera than this photo's stays off it)
-                        let next = lightcraft_develop::apply_partial(&dd, &s.carried_profile(x, Some(&d.profile.id), &partial), 1.0);
+                        let next = s.carried_onto(x, Some(&d.profile.id), &dd, &partial);
                         s.develop_op(x, next, "Sync Settings")
                     })
                     .collect::<Vec<_>>();
