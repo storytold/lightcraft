@@ -238,6 +238,19 @@ mod tests {
         assert_eq!(file_hash("/dev/zero"), None, "a device never ends");
     }
 
+    /// A Lightroom catalog that passed through macOS spells `ö` decomposed (`o` and U+0308); the
+    /// file on a Linux disk is named with the composed `ö`. Locate must still find it by name.
+    #[test]
+    fn a_decomposed_name_finds_its_composed_file() {
+        let dir = Scratch(std::env::temp_dir().join(format!("lc-find-nfc-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(dir.0.join("found")).unwrap();
+        std::fs::write(dir.0.join("found").join("20180720-Sch\u{f6}nau-0009.DNG"), b"raw").unwrap();
+        let lost = FindCandidate { id: PhotoId(1), path: "D:/Pictures/Scho\u{308}nau/20180720-Scho\u{308}nau-0009.DNG".into(), size: 0, hash: None };
+        let plan = plan_find_missing(&FindSnapshot { library: 0, revision: 0, photos: vec![lost] }, dir.0.join("found").to_str().unwrap()).unwrap();
+        assert_eq!(plan.found.iter().map(|f| f.id).collect::<Vec<_>>(), vec![PhotoId(1)], "{plan:?}");
+    }
+
     /// Issue #5329: a camera's file counter wraps, so an old photo with no size or hash on record and a
     /// newer one with both can share a file name. The newer photo's file is found by its content; the
     /// old photo, earlier in the catalog, must not take that file by its name alone first.
@@ -427,9 +440,12 @@ impl FindPlan {
 /// Linux. Files on disk are named by the same rule, so a macOS or Linux file name that holds a
 /// `\` (`a\b.jpg`) still meets its photo, and a `b.jpg` beside it makes that match ambiguous
 /// rather than a guess. With no `a\b.jpg` there, such a photo may be found as `b.jpg`, if the
-/// size on record agrees.
+/// size on record agrees. Names are compared composed (NFC): a catalog that passed through macOS
+/// spells `ö` as `o` and a combining mark, while the same file copied to another disk is often
+/// named with the single `ö`, and both name one file.
 fn name_key(path: &str) -> String {
-    path.rsplit(['/', '\\']).next().unwrap_or_default().to_lowercase()
+    use unicode_normalization::UnicodeNormalization;
+    path.rsplit(['/', '\\']).next().unwrap_or_default().nfc().collect::<String>().to_lowercase()
 }
 
 /// The file-system half of Find Missing Photos: which `candidates` are gone, and which file in
