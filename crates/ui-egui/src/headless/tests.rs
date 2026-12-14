@@ -1492,6 +1492,48 @@ fn profile_browser_search_narrows_the_list() {
     h.settle(SETTLE);
 }
 
+/// Escape clears a committed query too, not only an edit that started empty: TextField restores
+/// the pre-edit string on Esc, which would leave the previous filter in place (CodeRabbit on #5608).
+#[test]
+fn profile_browser_escape_clears_a_committed_query() {
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    for i in 0..40 {
+        h.app.session.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
+            id: format!("lut:pack-{i:03}"),
+            name: format!("Look {i:03}"),
+            group: "Film Pack".into(),
+            file: String::new(),
+        });
+    }
+    h.request("ui.set", json!({"view": "detail"}), t);
+    h.request("engine.execute", json!({"command": "panel.profiles"}), t);
+    h.settle(SETTLE);
+    h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(w, _)| w == "profileSearch"));
+    let cells = |h: &Headless| h.app.widgets.iter().filter(|(w, _)| w.starts_with("profileCell:")).map(|(w, _)| w.clone()).collect::<Vec<_>>();
+    h.request("ui.clickWidget", json!({"id": "profileSearch"}), t);
+    h.settle(SETTLE);
+    h.request("ui.text", json!({"text": "Look 007"}), t);
+    h.settle(SETTLE);
+    h.step();
+    assert!(cells(&h).iter().any(|w| w.contains("pack-007")), "committed query filters to the match");
+    // refocus and type over it, then Escape: the field restores "Look 007" but Escape must clear
+    h.request("ui.clickWidget", json!({"id": "profileSearch"}), t);
+    h.settle(SETTLE);
+    h.request("ui.text", json!({"text": "Look 008"}), t);
+    h.settle(SETTLE);
+    h.request("ui.key", json!({"key": "esc"}), t);
+    h.settle(SETTLE);
+    h.step();
+    let after = cells(&h);
+    assert!(
+        after.iter().any(|w| w.contains("lc.color") || w.contains("lc.vivid")),
+        "Escape clears the committed query, so the built-ins are listed again: {after:?}"
+    );
+    // a stuck "Look 007" would show only pack-007; a cleared query shows the whole pack again
+    assert!(after.iter().any(|w| w.contains("pack-000")), "the full pack is back, not one match: {after:?}");
+}
+
 /// The search field sits in the panel chrome above the scroll: scrolling a pack does not move it
 /// out of the right panel.
 #[test]

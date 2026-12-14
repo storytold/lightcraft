@@ -66,13 +66,18 @@ pub fn chrome(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
 fn search_field(ui: &mut egui::Ui) {
     let mut search = ui.data(|m| m.get_temp::<ProfileSearch>(search_state_id())).unwrap_or_default();
     let search_width = (ui.available_width() - 48.0).max(80.0);
-    let _search_response = crate::text_field::TextField::singleline(SEARCH, &mut search.query)
+    let response = crate::text_field::TextField::singleline(SEARCH, &mut search.query)
         .hint(crate::i18n::tr("Search Profiles"))
         .width(search_width)
         .select_on_focus(true)
         .show(ui);
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
     if real {
+        // Escape clears the filter (issue #5607), not only the in-progress edit: TextField
+        // restores the pre-edit string, so a committed query would otherwise survive Esc.
+        if response.cancelled() {
+            search.query.clear();
+        }
         ui.data_mut(|m| m.insert_temp(search_state_id(), search.clone()));
     }
     ui.add_space(6.0);
@@ -96,8 +101,16 @@ fn show_with_thumbnail(
 ) {
     let d = (*app.session.develop_of(id).unwrap_or_default()).clone();
     let query = query_from(ui);
-    let matches = |name: &str, group: &str| -> bool {
-        if query.is_empty() { true } else { name.to_lowercase().contains(&query) || group.to_lowercase().contains(&query) }
+    // Match what the cells show: built-in names and groups are translated (`profile_label` /
+    // `builtin_label`); imported LUT names and folders stay as written on disk.
+    let matches = |p_id: &str, name: &str, group: &str| -> bool {
+        if query.is_empty() {
+            return true;
+        }
+        let builtin = lightcraft_engine::presets::profile(p_id).is_some();
+        let shown_name = crate::i18n::profile_label(p_id, name);
+        let shown_group = crate::i18n::builtin_label(group, builtin);
+        shown_name.to_lowercase().contains(&query) || shown_group.to_lowercase().contains(&query)
     };
     // (title, cell tag, imported LUT folder, profiles)
     let mut sections: Vec<(&str, &str, bool, Vec<(String, String, String)>)> = Vec::new();
@@ -106,7 +119,7 @@ fn show_with_thumbnail(
         .profile_favorites
         .iter()
         .filter_map(|f| app.session.profile_info(f).map(|(name, group)| (f.clone(), name.to_string(), group.to_string())))
-        .filter(|(_, name, group)| matches(name, group))
+        .filter(|(p_id, name, group)| matches(p_id, name, group))
         .collect();
     if !favs.is_empty() {
         sections.push(("Favorites", "fav", false, favs));
@@ -115,7 +128,7 @@ fn show_with_thumbnail(
         let list: Vec<(String, String, String)> = PROFILES
             .iter()
             .filter(|p| p.group == g)
-            .filter(|p| matches(p.name, p.group))
+            .filter(|p| matches(p.id.as_str(), p.name, p.group))
             .map(|p| (p.id.to_string(), p.name.to_string(), p.group.to_string()))
             .collect();
         if !list.is_empty() {
@@ -132,7 +145,7 @@ fn show_with_thumbnail(
     }
     for g in &lut_groups {
         let profiles: Vec<(String, String, String)> =
-            imported.iter().filter(|p| &p.2 == g).filter(|(_, name, group)| matches(name, group)).cloned().collect();
+            imported.iter().filter(|p| &p.2 == g).filter(|(p_id, name, group)| matches(p_id, name, group)).cloned().collect();
         if !profiles.is_empty() {
             sections.push((g.as_str(), "", true, profiles));
         }
