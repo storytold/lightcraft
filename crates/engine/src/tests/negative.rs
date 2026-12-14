@@ -442,3 +442,171 @@ fn a_stated_border_measures_again() {
     assert!(s.execute("develop.negative", &json!({"measure": false, "border": 10})).is_err());
     assert_eq!(negative(&s).measured, none);
 }
+
+/// An Auto white balance is worked out again by every edit that changes the conversion, whatever
+/// command makes it, and the refreshed value is in the edit's own undo step.
+mod auto_wb_follows {
+    use serde_json::json;
+
+    use super::super::autosync_wb::{close, raw_as_shot};
+    use crate::Session;
+
+    fn wb(s: &Session) -> (f64, f64) {
+        let d = s.develop_of(s.active().unwrap()).unwrap();
+        (d.wb.temp, d.wb.tint)
+    }
+
+    /// A photo with a colour cast on a decoded raw source, converted, white balance As Shot.
+    fn converted() -> Session {
+        let mut s = Session::with_demo();
+        let id = s.active().unwrap();
+        raw_as_shot(&mut s, id, 5200.0, 4.0, false, 1.3);
+        s.execute("develop.negative", &json!({})).unwrap();
+        s
+    }
+
+    /// The conversion switched off and the white balance `mode`.
+    fn scan(mut s: Session, mode: &str) -> Session {
+        s.execute("develop.negative", &json!({"on": false})).unwrap();
+        s.execute("develop.wb", &json!({"mode": mode})).unwrap();
+        s
+    }
+
+    /// A scan (white balance `mode`) with a conversion kept in a preset and on the clipboard.
+    fn scan_with_saved_look(mode: &str) -> Session {
+        let mut s = converted();
+        s.execute("develop.set", &json!({"control": "negative.temp", "value": -40})).unwrap();
+        s.execute("preset.create", &json!({"name": "Cold roll", "groups": ["negative"]})).unwrap();
+        s.execute("develop.copy", &json!({"groups": ["negative"]})).unwrap();
+        scan(s, mode)
+    }
+
+    /// Runs `change`: the stored white balance is then what Auto gives on the new positive, it
+    /// moved, and one undo gives the previous one back.
+    fn follows(mut s: Session, change: impl FnOnce(&mut Session)) {
+        let before = wb(&s);
+        let undo = s.undo.len();
+        change(&mut s);
+        let stored = wb(&s);
+        assert_eq!(s.undo.len(), undo + 1, "one undo step");
+        assert!(!close(stored, before), "{stored:?} moved from {before:?}");
+        s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+        assert!(close(stored, wb(&s)), "stored {stored:?}, Auto now {:?}", wb(&s));
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(wb(&s), before);
+    }
+
+    /// Runs `change` on a photo on As Shot: its white balance stays.
+    fn stays(mut s: Session, change: impl FnOnce(&mut Session)) {
+        let before = s.develop_of(s.active().unwrap()).unwrap().wb;
+        change(&mut s);
+        assert_eq!(s.develop_of(s.active().unwrap()).unwrap().wb, before);
+    }
+
+    fn section(s: &mut Session, on: bool) {
+        s.execute("develop.sectionEnabled", &json!({"section": "negative", "enabled": on})).unwrap();
+    }
+
+    #[test]
+    fn the_section_eye() {
+        let eye_off = |mode: &str| {
+            let mut s = converted();
+            section(&mut s, false);
+            s.execute("develop.wb", &json!({"mode": mode})).unwrap();
+            s
+        };
+        let eye_on = |mode: &str| {
+            let mut s = converted();
+            s.execute("develop.wb", &json!({"mode": mode})).unwrap();
+            s
+        };
+        follows(eye_off("auto"), |s| section(s, true));
+        follows(eye_on("auto"), |s| section(s, false));
+        stays(eye_off("asShot"), |s| section(s, true));
+        stays(eye_on("asShot"), |s| section(s, false));
+    }
+
+    #[test]
+    fn a_conversion_slider() {
+        let change = |s: &mut Session| {
+            s.execute("develop.set", &json!({"control": "negative.temp", "value": 40})).unwrap();
+        };
+        follows(
+            {
+                let mut s = converted();
+                s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+                s
+            },
+            change,
+        );
+        stays(converted(), change);
+    }
+
+    #[test]
+    fn a_merge_with_a_conversion() {
+        let change = |s: &mut Session| {
+            s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}}})).unwrap();
+        };
+        follows(scan(converted(), "auto"), change);
+        stays(scan(converted(), "asShot"), change);
+    }
+
+    #[test]
+    fn a_preset_with_a_conversion() {
+        let change = |s: &mut Session| {
+            let id = s.presets.iter().find(|p| p.name == "Cold roll").unwrap().id.clone();
+            s.execute("preset.apply", &json!({"id": id})).unwrap();
+        };
+        follows(scan_with_saved_look("auto"), change);
+        stays(scan_with_saved_look("asShot"), change);
+    }
+
+    #[test]
+    fn a_paste() {
+        let change = |s: &mut Session| {
+            s.execute("develop.paste", &json!({})).unwrap();
+        };
+        follows(scan_with_saved_look("auto"), change);
+        stays(scan_with_saved_look("asShot"), change);
+    }
+
+    #[test]
+    fn an_unrelated_edit_leaves_it() {
+        for convert in [false, true] {
+            let mut s = converted();
+            if !convert {
+                s = scan(s, "auto");
+            } else {
+                s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+            }
+            let before = wb(&s);
+            s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+            assert_eq!(wb(&s), before);
+        }
+    }
+
+    #[test]
+    fn a_slider_drag_ends_in_one_step_with_the_white_balance() {
+        let mut s = converted();
+        s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+        let before = wb(&s);
+        let undo = s.undo.len();
+        s.begin_interaction("Temp").unwrap();
+        for v in [10.0, 25.0, 40.0] {
+            s.execute("develop.set", &json!({"control": "negative.temp", "value": v})).unwrap();
+            // the preview already shows the Auto white balance of the positive it draws
+            let shown = wb(&s);
+            assert!(!close(shown, before), "{shown:?} vs {before:?}");
+        }
+        s.end_interaction().unwrap();
+        assert_eq!(s.undo.len(), undo + 1);
+        let stored = wb(&s);
+        assert!(!close(stored, before));
+        s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+        assert!(close(stored, wb(&s)));
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(wb(&s), before);
+    }
+}

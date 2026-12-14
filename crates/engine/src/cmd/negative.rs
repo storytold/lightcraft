@@ -2,7 +2,7 @@
 //! film preset and the advanced choices, and pick the film base or a gray point from the scan. The
 //! sliders are develop controls (`negative.*`, set with `develop.set`).
 
-use lightcraft_develop::{DevelopSettings, Negative, WbMode};
+use lightcraft_develop::{DevelopSettings, Negative};
 use lightcraft_pipeline::negative::film::{Look, Preset, Tone, WbPreset};
 use serde_json::{Value, json};
 
@@ -70,23 +70,6 @@ pub(crate) fn converts_alike(a: &DevelopSettings, b: &DevelopSettings) -> bool {
     enabled(a) == enabled(b) && (!enabled(a) || a.negative == b.negative)
 }
 
-/// An Auto white balance belongs to the pixels it was worked out on: when the change from `before`
-/// to `d` converts photo `id` differently, work it out again on the new positive.
-fn refresh_auto_wb(s: &mut Session, id: crate::PhotoId, before: &DevelopSettings, d: &mut DevelopSettings, c: &str) -> Result<()> {
-    if d.wb.mode != WbMode::Auto || converts_alike(before, d) {
-        return Ok(());
-    }
-    // (the facts after the decode: before it a raw has only its header's, and Auto would take the fallback calculation)
-    let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad(c, e))?;
-    let info = s.source_info(id);
-    let (t, tint) = lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src, d), &info);
-    lightcraft_pipeline::local::normalize_wb(d, &info);
-    d.wb.mode = WbMode::Auto;
-    d.wb.temp = t.clamp(2000.0, 50000.0);
-    d.wb.tint = tint.clamp(-150.0, 150.0);
-    Ok(())
-}
-
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -128,8 +111,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 // stated border asks for it).
                 let measuring = remeasure.unwrap_or(stated) || (on && current.measured.is_none());
                 let measured = if measuring { Some(measure(s, id, border, c)?) } else { None };
-                let before = (*s.develop_of(id).unwrap_or_default()).clone();
-                let mut d = before.clone();
+                let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
                 // (switching it on shows it: the eye of the Convert Negative section would
                 // otherwise keep the conversion off while the command reports it on)
                 if on {
@@ -165,7 +147,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 if measuring {
                     out["border"] = json!(border * 100.0);
                 }
-                refresh_auto_wb(s, id, &before, &mut d, c)?;
                 s.set_develop(id, d, "Convert Negative")?;
                 Ok(out)
             }
@@ -205,8 +186,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     (-r..=r).flat_map(|dy| (-r..=r).map(move |dx| (dx, dy))).map(|(dx, dy)| o.get_clamped(cx + dx, cy + dy)).collect();
                 let colour = lightcraft_pipeline::negative::scan_colour_mean(&patch);
                 let measured = if d.negative.measured.is_none() { Some(measure_scan(&src, &d, DEFAULT_BORDER, c)?) } else { None };
-                let before = (*s.develop_of(id).unwrap_or_default()).clone();
-                let mut d = before.clone();
+                let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
                 d.set_section_enabled("negative", true);
                 let n = &mut d.negative;
                 n.enabled = true;
@@ -220,7 +200,6 @@ pub fn specs() -> Vec<CommandSpec> {
                     n.base = Some(colour);
                 }
                 let out = state(n, c)?;
-                refresh_auto_wb(s, id, &before, &mut d, c)?;
                 s.set_develop(id, d, if gray { "Gray Point" } else { "Film Base" })?;
                 Ok(out)
             }

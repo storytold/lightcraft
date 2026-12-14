@@ -851,7 +851,11 @@ impl Session {
     }
 
     /// A completed source read must leave newer pending reads usable.
-    pub(crate) fn commit_with_read_invalidation(&mut self, label: &str, op: Op, invalidate_reads: bool) -> Result<()> {
+    pub(crate) fn commit_with_read_invalidation(&mut self, label: &str, mut op: Op, invalidate_reads: bool) -> Result<()> {
+        // an edit that converts a negative differently takes its Auto white balance along, in its own undo step
+        if !(label.starts_with("History:") || label.starts_with("Restore ") || label == "Read Metadata from File") {
+            self.refresh_auto_wb_in(&mut op);
+        }
         let album_order = self.album_removal_order(&op);
         if album_order.is_some() {
             self.end_interaction()?;
@@ -1453,10 +1457,19 @@ impl Session {
         let requested = settings;
         let settings = Arc::new(self.fit_constrained_crop(id, requested.clone()));
         let crop_edited = self.develop_of(id).is_some_and(|d| d.crop.geometry != requested.crop.geometry);
-        if let Some(i) = &mut self.interaction
-            && i.photo == id
-        {
-            i.crop_edited |= crop_edited;
+        if let Some(original) = self.interaction.as_ref().filter(|i| i.photo == id).map(|i| i.original.clone()) {
+            // a preview shows the Auto white balance of the positive it draws (about 2 ms on a thumbnail, so on every step)
+            let mut shown = (*settings).clone();
+            let settings = match self.refresh_auto_wb(id, &original, &mut shown) {
+                Ok(()) => Arc::new(shown),
+                Err(e) => {
+                    log::warn!("Auto white balance on photo {}: {e}", id.0);
+                    settings
+                }
+            };
+            if let Some(i) = &mut self.interaction {
+                i.crop_edited |= crop_edited;
+            }
             return self.apply_silent(Op::SetDevelop { id, settings, label: label.into(), edited: Some(now) });
         }
         let own_auto = self.own_auto_wb(id, &requested, label);
@@ -1464,6 +1477,46 @@ impl Session {
         ops.extend(self.auto_sync_ops(id, &requested, label, &own_auto));
         let op = if ops.len() == 1 { ops.remove(0) } else { Op::Batch { ops } };
         self.commit(label, op)
+    }
+
+    /// An Auto white balance belongs to the pixels it was worked out on: when the change from
+    /// `before` to `d` converts photo `id` differently (a film negative's positive), work it out
+    /// again on the new positive. Nothing is decoded for a photo not on Auto, or converted alike.
+    pub(crate) fn refresh_auto_wb(&mut self, id: PhotoId, before: &DevelopSettings, d: &mut DevelopSettings) -> Result<()> {
+        use lightcraft_develop::WbMode;
+        if d.wb.mode != WbMode::Auto || cmd::converts_alike(before, d) {
+            return Ok(());
+        }
+        // (the facts after the decode: before it a raw has only its header's, and Auto would take the fallback calculation)
+        let src = self.source_now(id, crate::media::SourceLevel::Thumb).map_err(EngineError::Other)?;
+        let info = self.source_info(id);
+        let (t, tint) = lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src, d), &info);
+        lightcraft_pipeline::local::normalize_wb(d, &info);
+        d.wb.mode = WbMode::Auto;
+        d.wb.temp = t.clamp(2000.0, 50000.0);
+        d.wb.tint = tint.clamp(-150.0, 150.0);
+        Ok(())
+    }
+
+    /// [`Session::refresh_auto_wb`] for every photo `op` sets (a batch's ops one by one, each
+    /// against the photo as it is now). A history or snapshot restore and a read of a sidecar bring
+    /// their own white balance and keep it. A photo whose pixels don't load keeps its white balance.
+    fn refresh_auto_wb_in(&mut self, op: &mut Op) {
+        match op {
+            Op::Batch { ops } => ops.iter_mut().for_each(|o| self.refresh_auto_wb_in(o)),
+            Op::SetDevelop { id, settings, .. } => {
+                let Some(before) = self.develop_of(*id) else { return };
+                if settings.wb.mode != lightcraft_develop::WbMode::Auto || cmd::converts_alike(&before, settings) {
+                    return;
+                }
+                let mut d = (**settings).clone();
+                match self.refresh_auto_wb(*id, &before, &mut d) {
+                    Ok(()) => *settings = Arc::new(d),
+                    Err(e) => log::warn!("Auto white balance on photo {}: {e}", id.0),
+                }
+            }
+            _ => {}
+        }
     }
 
     /// "Constrain Crop" keeps the stored crop inside the warped photo, as Lightroom does (issue
@@ -1589,14 +1642,6 @@ impl Session {
                 let mut synced = lightcraft_develop::apply_partial(&d, &delta, 1.0);
                 if wb_changed {
                     sync_same::synced_wb(&ainfo, &old, new, &self.source_info(x), &d, own_auto.get(&x).copied(), &mut synced);
-                } else if synced.wb.mode == lightcraft_develop::WbMode::Auto
-                    && let Some((t, ti)) = own_auto.get(&x).copied()
-                {
-                    // its Auto belongs to the positive the sync converts it to: worked out again on it
-                    lightcraft_pipeline::local::normalize_wb(&mut synced, &self.source_info(x));
-                    synced.wb.mode = lightcraft_develop::WbMode::Auto;
-                    synced.wb.temp = t.clamp(2000.0, 50000.0);
-                    synced.wb.tint = ti.clamp(-150.0, 150.0);
                 }
                 let synced = self.fit_constrained_crop(x, synced);
                 (synced != *d).then(|| self.develop_op(x, synced, label)).flatten()

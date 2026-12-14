@@ -105,10 +105,10 @@ pub(crate) fn synced_wb(
 
 impl Session {
     /// Each other selected photo's own Auto white balance, worked out on its own pixels, when
-    /// Auto Sync is about to carry the active photo's (`id`) switch to Auto (`new`) over, and for a
-    /// photo the sync converts differently (the conversion is part of its positive) that is on Auto
-    /// after it. Empty otherwise. A photo whose pixels don't load is left out (it keeps its white
-    /// balance).
+    /// Auto Sync is about to carry the active photo's (`id`) switch to Auto (`new`) over. Empty
+    /// otherwise. A photo whose pixels don't load is left out (it keeps its white balance). (A photo
+    /// the sync converts differently has its Auto worked out again when the sync is committed:
+    /// [`Session::refresh_auto_wb`].)
     pub(crate) fn own_auto_wb(&mut self, id: PhotoId, new: &DevelopSettings, label: &str) -> HashMap<PhotoId, (f64, f64)> {
         let mut own = HashMap::new();
         let Some(old) = self.develop_of(id) else { return own };
@@ -119,22 +119,8 @@ impl Session {
         // each photo is read as the sync leaves it (its conversion included), not as it is now
         let delta = Self::auto_sync_delta(&old, new);
         let after = |d: &DevelopSettings| delta.as_ref().map_or_else(|| d.clone(), |delta| lightcraft_develop::apply_partial(d, delta, 1.0));
-        // the photos whose Auto is worked out: all of them on a switch to Auto, else those on Auto
-        // whose conversion the sync changes
-        let others: Vec<PhotoId> = self
-            .selection
-            .ids
-            .iter()
-            .copied()
-            .filter(|x| *x != id)
-            .filter(|x| {
-                to_auto
-                    || self.develop_of(*x).is_some_and(|d| {
-                        let p = after(&d);
-                        p.wb.mode == WbMode::Auto && !crate::cmd::converts_alike(&d, &p)
-                    })
-            })
-            .collect();
+        // the photos whose Auto is worked out: all of them on a switch to Auto
+        let others: Vec<PhotoId> = self.selection.ids.iter().copied().filter(|x| *x != id).filter(|_| to_auto).collect();
         // decoded in parallel, a core's worth at a time: a big selection never holds more
         // decoded thumbnails at once than that, whatever the cache keeps
         let batch = rayon::current_num_threads().clamp(1, 16);
