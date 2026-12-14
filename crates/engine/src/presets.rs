@@ -180,16 +180,60 @@ pub fn expand_preset_paths(paths: &[String]) -> Vec<String> {
     out
 }
 
+/// How long a preview whose photo didn't load stands before the photo is read again.
+pub(crate) const AUTO_WB_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl Session {
-    /// The settings after applying `preset` to photo `id` at `amount`. The settings the preset
-    /// names are computed on the photo's import state ([`lightcraft_catalog::Photo::import_defaults`])
+    /// The settings after applying `preset` to photo `id` at `amount`: [`Session::preset_composed`], and
+    /// for a photo on Auto that the preset converts differently, the Auto white balance of that positive
+    /// (as the commit of an edit works it out: [`Session::refresh_auto_wb`]). The UI's hover previews and
+    /// thumbnails use this, so hovering shows what a click commits. A preset that converts alike costs
+    /// nothing more; the others are worked out once and remembered ([`Session::auto_wb_memo`]).
+    pub fn preset_applied(&mut self, id: PhotoId, preset: &Preset, amount: f64) -> Option<DevelopSettings> {
+        const MEMO: usize = 64;
+        let current = self.develop_of(id)?;
+        let mut d = self.preset_composed(id, preset, amount)?;
+        if d.wb.mode != lightcraft_develop::WbMode::Auto || crate::cmd::converts_alike(&current, &d) {
+            return Some(d);
+        }
+        let profiles = self.media.camera_profiles_stamp();
+        if self.auto_wb_memo_at != self.catalog.revision || self.auto_wb_memo_profiles != profiles {
+            self.auto_wb_memo.clear();
+        }
+        // (a failed one is dropped once it is old enough, to be tried again)
+        self.auto_wb_memo.retain(|(_, _, _, failed)| failed.is_none_or(|at| at.elapsed() < AUTO_WB_RETRY));
+        if let Some((_, _, done, _)) = self.auto_wb_memo.iter().find(|(photo, asked, _, _)| *photo == id && *asked == d) {
+            return Some(done.clone());
+        }
+        let asked = d.clone();
+        // (a photo whose pixels don't load is remembered too, with the white balance it had: it is tried once
+        // for a few seconds, not on every frame the panel draws)
+        let failed = match self.refresh_auto_wb(id, &current, &mut d) {
+            Ok(()) => None,
+            Err(e) => {
+                log::warn!("Auto white balance on photo {}: {e}", id.0);
+                Some(web_time::Instant::now())
+            }
+        };
+        if self.auto_wb_memo.len() >= MEMO {
+            self.auto_wb_memo.remove(0);
+        }
+        // (the decode may have recorded an as-shot white, which is a change: the revision is read after it)
+        self.auto_wb_memo_at = self.catalog.revision;
+        self.auto_wb_memo_profiles = profiles;
+        self.auto_wb_memo.push((id, asked, d.clone(), failed));
+        Some(d)
+    }
+
+    /// The settings after applying `preset` to photo `id` at `amount`, an Auto white balance as the photo has it.
+    /// The settings the preset names are computed on the photo's import state ([`lightcraft_catalog::Photo::import_defaults`])
     /// when a default preset recorded one (`import_look`); a photo without one (its settings came
     /// from an XMP sidecar or a catalog import, which record none) composes them on its current
     /// settings instead, since the camera defaults are not its import state. Either way, the
     /// settings the preset does not name keep the photo's values (issue #2159). The `preset.apply`
-    /// command and the UI's hover previews and thumbnails share this, so hovering shows exactly what
-    /// a click commits, white balance preparation included ([`apply_preset_to_photo`]).
-    pub fn preset_applied(&self, id: PhotoId, preset: &Preset, amount: f64) -> Option<DevelopSettings> {
+    /// command, the hover previews and the thumbnails share this, white balance preparation
+    /// included ([`apply_preset_to_photo`]).
+    pub fn preset_composed(&self, id: PhotoId, preset: &Preset, amount: f64) -> Option<DevelopSettings> {
         let current = self.develop_of(id)?;
         let photo = self.catalog.photo(id)?;
         // The original is read only below 100 %: the panel asks for every visible row at 100 % on
