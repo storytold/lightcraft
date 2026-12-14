@@ -293,3 +293,26 @@ fn a_panel_shown_and_closed_within_one_batch_forgets_the_arrangement_too() {
     app.run("view.filmstrip", json!({})).unwrap();
     assert!(app.ui.hidden_panels.is_none(), "showing the filmstrip dropped the snapshot");
 }
+
+#[test]
+fn escape_after_tab_gives_the_arrows_back_to_the_photos() {
+    for view in ["photoGrid", "detail"] {
+        let mut h = loupe();
+        let r = h.request("ui.set", json!({"view": view}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let first = h.app.session.visible_cloned()[0];
+        let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0]}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let shown = h.app.ui.view;
+        assert_eq!(h.app.session.selection.active, Some(first));
+        key(&mut h, "Tab", false);
+        assert!(craft::ui::runtime::focus::focused_rec(&h.view.ctx).is_some(), "{view}: Tab puts a control in charge of the keyboard");
+        key(&mut h, "Escape", false);
+        assert!(craft::ui::runtime::focus::focused_rec(&h.view.ctx).is_none(), "{view}: Escape lets go of it");
+        assert_eq!(h.app.ui.view, shown, "{view}: and does nothing else");
+        key(&mut h, "ArrowRight", false);
+        assert_ne!(h.app.session.selection.active, Some(first), "{view}: the arrows move between photos again");
+    }
+}

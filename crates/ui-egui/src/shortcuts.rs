@@ -613,6 +613,9 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     if app.recording_shortcut.is_none() && app.ui.name_edit.is_none() && crate::panels::person::handle_bulk_key(app, ctx) {
         return;
     }
+    if app.recording_shortcut.is_none() && app.ui.name_edit.is_none() && escape_drops_stop_focus(app, ctx) {
+        return;
+    }
     // don't steal keys from text fields or from the keymap editor recording a shortcut
     if keyboard_owned(app, ctx) || app.recording_shortcut.is_some() || app.ui.name_edit.is_some() {
         return;
@@ -643,6 +646,23 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     for f in fire {
         fire_command(app, ctx, &f, rotate_fires);
     }
+}
+
+/// Escape on a framework focus stop that doesn't type (a toolbar button, a dock tab) drops its focus, so the arrows go
+/// back to the photos, and that Escape does nothing else (no View ▸ Back); true when it did. A popup, a typing field or
+/// a drag keeps the Escape for itself.
+fn escape_drops_stop_focus(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    let Some(rec) = craft::ui::runtime::focus::focused_rec(ctx) else { return false };
+    if crate::text_field::typing(ctx) || popup_open(app, ctx) {
+        return false;
+    }
+    // The Escape the runtime left for the window; taken only now that nothing else wants it.
+    if !craft::ui::runtime::keys::with_window_intents(ctx, false, |w| w.take(craft::ui::runtime::keys::Intent::Cancel)) {
+        return false;
+    }
+    ctx.memory_mut(|m| m.surrender_focus(rec.stop.root));
+    ctx.request_repaint();
+    true
 }
 
 /// Left/Right presses the pointer over a Develop value readout took from the sliders, kept for after the panels drew
