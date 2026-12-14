@@ -10,10 +10,11 @@
 //! browse also forgets at once the untouched records of the folder's files that are gone from
 //! the disk (deleted or moved by another app), so the folder shows what is on disk.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use lightcraft_catalog::query::in_folder;
-use lightcraft_catalog::{Op, PhotoId, Source};
+use lightcraft_catalog::{Filter, Op, PhotoId, Sort, Source};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, str_param};
@@ -296,7 +297,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move to Folder",
             [],
             None,
-            "{folder, ids?} — move the photos' files (default: the selection) with their XMP sidecars into `folder` on disk and relink them; virtual copies follow their master; across volumes the file is copied, verified and only then removed; never overwrites (a name taken in `folder` refuses the whole move); missing/offline and Local photos are refused; one undo step (undo moves them back) → {moved, folder}",
+            "{folder, ids?, addToLibrary?: bool} — move the photos' files (default: the selection) with their XMP sidecars into `folder` on disk and relink them; virtual copies follow their master; across volumes the file is copied, verified and only then removed; never overwrites (a name taken in `folder` refuses the whole move); missing/offline photos are refused; Local photos move too, and join the library in the same step when `folder` is listed in library.folders or library photos move along (`addToLibrary` true or false decides it instead), else stay Local; one undo step (undo moves them back) → {moved, folder, added: Local photos added, local: photos that stay Local}",
             always,
             move_to_folder
         ),
@@ -471,9 +472,40 @@ impl Clashes {
     }
 }
 
+/// The Local photos among `ids`, each once.
+fn local_among(s: &Session, ids: &[PhotoId]) -> Vec<PhotoId> {
+    let mut seen = HashSet::new();
+    ids.iter().copied().filter(|id| s.catalog.photo(*id).is_some_and(|ph| ph.local) && seen.insert(*id)).collect()
+}
+
+impl Session {
+    /// The Local photos among `ids` that join the library when `photo.moveToFolder` moves them to `folder`
+    /// without being told: all of them when Folders lists `folder` after the move, else none. It does when the
+    /// folder, or one inside it, holds library photos, or when one moves along: also a library photo not among
+    /// `ids` that shares its file with one that is (a virtual copy).
+    pub fn local_joining(&self, ids: &[PhotoId], folder: &str) -> Vec<PhotoId> {
+        let local = local_among(self, ids);
+        if local.is_empty() {
+            return local;
+        }
+        fn path_of(ph: &lightcraft_catalog::Photo) -> Option<&str> {
+            match &ph.source {
+                Source::File { path } => Some(path),
+                Source::Demo { .. } => None,
+            }
+        }
+        let moving: HashSet<&str> = ids.iter().filter_map(|id| self.catalog.photo(*id).and_then(|ph| path_of(ph))).collect();
+        let along = self.catalog.photos().any(|ph| ph.in_library() && path_of(ph).is_some_and(|path| moving.contains(path)));
+        let listed = Filter { library_folder: Some(folder.to_string()), ..Default::default() };
+        if along || !self.catalog.query(&listed, &Sort::default()).is_empty() { local } else { Vec::new() }
+    }
+}
+
 /// `photo.moveToFolder`: move the photos' files (with their sidecars) into `folder` and relink
-/// them, as one undo step. Virtual copies follow their master's file. Never overwrites: a name
-/// already taken in `folder` refuses the whole move.
+/// them, as one undo step. Virtual copies follow their master's file. Local photos move like any
+/// other; they join the library in the same step when Folders lists `folder` once the move is done
+/// (it shows library photos only, so they would seem to vanish there), unless `addToLibrary` says
+/// otherwise. Never overwrites: a name already taken in `folder` refuses the whole move.
 fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.moveToFolder";
     let folder = folder_param(p, "folder").ok_or_else(|| bad(C, "missing folder"))?;
@@ -485,16 +517,21 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(bad(C, "no photos to move: select some or give ids"));
     }
+    let local = local_among(s, &ids);
+    let joining = match p.get("addToLibrary").and_then(Value::as_bool) {
+        Some(true) => local.clone(),
+        Some(false) => Vec::new(),
+        None => s.local_joining(&ids, folder),
+    };
+    let (added, stay) = (joining.len(), local.len() - joining.len());
+    let join: Vec<Op> = joining.into_iter().map(|id| Op::SetLocal { id, local: false }).collect();
     let mut plans: Vec<crate::rename::RenamePlan> = Vec::new();
-    let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut moving: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut taken: HashSet<String> = HashSet::new();
+    let mut moving: HashSet<&str> = HashSet::new();
     // Names already in `folder`, and names two or more of the photos would take there, each once.
     let mut clashes = Clashes::default();
     for id in ids {
         let ph = s.catalog.photo(id).ok_or_else(|| bad(C, format!("no photo {}", id.0)))?;
-        if ph.local {
-            return Err(bad(C, format!("{} is not in the library (Local): add it first", ph.file_name)));
-        }
         let lightcraft_catalog::Source::File { path } = &ph.source else {
             return Err(bad(C, format!("{} has no file on disk", ph.file_name)));
         };
@@ -529,13 +566,16 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let n = plans.len();
     if n == 0 {
-        return Ok(json!({"moved": 0, "folder": folder}));
+        if !join.is_empty() {
+            s.commit("Add to My Photos", Op::Batch { ops: join })?;
+        }
+        return Ok(json!({"moved": 0, "folder": folder, "added": added, "local": stay}));
     }
     let plural = |k: usize| if k == 1 { "" } else { "s" };
     let _task = s.activity.start("move", &format!("Moving {n} photo{}", plural(n)), crate::activity::Cancel::No);
     let name = dir.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| folder.to_string());
-    s.apply_file_plans(&crate::rename::RealFs, &plans, &|k| format!("Move {k} Photo{} to “{name}”", plural(k)))?;
-    Ok(json!({"moved": n, "folder": folder}))
+    s.apply_file_plans_and(&crate::rename::RealFs, &plans, join, &|k| format!("Move {k} Photo{} to “{name}”", plural(k)))?;
+    Ok(json!({"moved": n, "folder": folder, "added": added, "local": stay}))
 }
 
 /// Names below `from` in `path`. Letter case is ignored only when `fold_case` is set (a folder inside the open

@@ -210,16 +210,18 @@ fn a_drag_after_selecting_with_a_repeated_id_carries_each_photo_once() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-#[test]
-fn local_photos_are_refused_with_the_reason() {
-    let (root, trip, home) = folders("local");
-    // the garden photo imported; the beach one only looked at under Local, where the grid shows it
-    let mut h = app(&[(home.join("garden.png"), false)]);
-    let r = h.request(
-        "engine.execute",
-        json!({"command": "library.browse", "params": {"path": trip.to_string_lossy()}}),
-        std::time::Duration::from_secs(10),
-    );
+/// The beach photo, only browsed in Local, shown in the grid with `section` as the only sidebar section; `ask`:
+/// whether a drop asks first. Its id comes with it.
+fn browsing_beach(trip: &Path, home: &Path, section: &str, ask: bool) -> (Headless, u64) {
+    let place = home.to_string_lossy().to_string();
+    let mut h = app_prepared(&[(home.join("garden.png"), false)], |app| {
+        app.services.local_places = Some(vec![("Home".into(), place)]);
+        app.ui.settings.ask_before_move = ask;
+    });
+    let wait = std::time::Duration::from_secs(10);
+    let r = h.request("ui.set", json!({"sidebar": [section]}), wait);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("engine.execute", json!({"command": "library.browse", "params": {"path": trip.to_string_lossy()}}), wait);
     assert_eq!(r["ok"], true, "{r}");
     // (the folder is read in the background)
     let shown = |h: &Headless| {
@@ -227,16 +229,66 @@ fn local_photos_are_refused_with_the_reason() {
     };
     h.step_until(std::time::Duration::from_secs(20), |h| shown(h));
     let beach = id_of(&h, "beach.png");
-    assert!(h.app.session.catalog.photo(lightcraft_catalog::PhotoId(beach)).unwrap().local);
-    let target = folder_row(&h, &home).expect("the imported folder");
+    (h, beach)
+}
+
+/// Drop the beach photo, only browsed in Local, on the row `row` finds with `section` as the only sidebar section.
+fn drop_local_beach_on(tag: &str, section: &str, row: impl Fn(&Headless, &Path) -> Option<Rect>) {
+    let (root, trip, home) = folders(tag);
+    let (mut h, beach) = browsing_beach(&trip, &home, section, false);
+    let target = row(&h, &home).expect("the folder's row");
     let from = widget(&h, &format!("thumb:{beach}")).unwrap().center();
     press(&mut h, from);
     glide(&mut h, from, target.center());
-    // Then the row says it can't take them, and a release says why
-    assert_eq!(hint(&h).as_deref(), Some("Can't be moved here"));
+    assert!(hint(&h).is_some_and(|t| t.starts_with("Move 1 file to")), "{:?}", hint(&h));
     release(&mut h, target.center());
-    assert!(trip.join("beach.png").is_file() && !home.join("beach.png").exists(), "stays");
-    assert!(toast(&h).contains("Add to My Photos"), "{}", toast(&h));
+    assert!(home.join("beach.png").is_file() && !trip.join("beach.png").exists(), "moved: {}", toast(&h));
+    assert!(h.app.session.catalog.photo(lightcraft_catalog::PhotoId(beach)).unwrap().in_library(), "Folders lists the folder");
+    assert!(toast(&h).contains("Added 1 photo to My Photos"), "{}", toast(&h));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_local_photo_dropped_on_a_folders_row_joins_the_library() {
+    drop_local_beach_on("local-folders", "folders", folder_row);
+}
+
+#[test]
+fn a_local_photo_dropped_on_the_same_folder_in_local_joins_the_library() {
+    drop_local_beach_on("local-local", "local", |h, dir| widget(h, &format!("source:local:{}", dir.to_string_lossy())));
+}
+
+/// With the question on, a Local photo joins the library with the move too; one Undo takes both back.
+#[test]
+fn a_local_photo_joins_the_library_after_the_question() {
+    let (root, trip, home) = folders("local-add");
+    let (mut h, beach) = browsing_beach(&trip, &home, "folders", true);
+    let is_local = |h: &Headless| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(beach)).unwrap().local;
+    let target = folder_row(&h, &home).expect("the folder's row");
+    drop_beach(&mut h, beach, target);
+    h.step();
+    click(&mut h, "button:dialogOk");
+    assert!(home.join("beach.png").is_file() && !is_local(&h), "moved and added: {}", toast(&h));
+    assert!(toast(&h).contains("Added 1 photo to My Photos"), "{}", toast(&h));
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(trip.join("beach.png").is_file() && is_local(&h), "one Undo takes both back");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The question said the photo would join My Photos; that is no longer so when it is answered.
+#[test]
+fn a_question_whose_answer_would_add_other_photos_moves_nothing() {
+    let (root, trip, home) = folders("local-changed");
+    let (mut h, beach) = browsing_beach(&trip, &home, "folders", true);
+    let target = folder_row(&h, &home).expect("the folder's row");
+    drop_beach(&mut h, beach, target);
+    // the folder loses its only library photo meanwhile
+    let garden = id_of(&h, "garden.png");
+    h.app.run("photo.delete", json!({"ids": [garden]})).unwrap();
+    let r = h.request("ui.dialog.confirm", json!({}), std::time::Duration::from_secs(10));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().unwrap_or_default().contains("My Photos changed"), "{r}");
+    assert!(trip.join("beach.png").is_file() && !home.join("beach.png").exists(), "nothing moved");
     let _ = std::fs::remove_dir_all(&root);
 }
 

@@ -104,7 +104,8 @@ pub(super) fn folder_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[F
     if app.ui.dragging_photos.is_some() {
         for row in &out.shown {
             if let Some(m) = meta.get(&row.key) {
-                folder_drop_target(app, ui, row.rect, m.node, m.open_id, &mut m.open.clone());
+                let closed = (!m.open && !m.node.children.is_empty()).then_some(m.open_id);
+                folder_drop_target(app, ui, row.rect, &m.node.path, m.node.selectable, closed);
             }
         }
     }
@@ -178,33 +179,34 @@ fn files_moved(photos: &[&std::sync::Arc<lightcraft_catalog::Photo>], folder: &s
     paths.len()
 }
 
-/// A Folders row while photos are dragged from the grid: a release moves their files there on
+/// A Folders or Local row while photos are dragged from the grid: a release moves their files there on
 /// disk (`photo.moveToFolder`, one undo step). The row lights up and the dragged label says where
-/// they will go, as the same gesture onto an album only adds them to it. Held over a closed row,
-/// it opens. Photos that can't go there leave it dark (a row covering several disks; Local photos,
-/// not in the library) and a release says why; photos already there say so.
-fn folder_drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, n: &FolderNode, open_id: egui::Id, open: &mut bool) {
+/// they will go, as the same gesture onto an album only adds them to it. Held over a closed row
+/// (`closed`: the id its tree opens by), it opens. Photos that can't go there leave it dark (a row
+/// covering several disks, not `selectable`; demo photos) and a release says why; photos already
+/// there say so. Local photos move too, and join the library in a folder that Folders lists.
+pub(super) fn folder_drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, path: &str, selectable: bool, closed: Option<egui::Id>) {
     let Some(ids) = app.ui.dragging_photos.clone() else { return };
     // only where the row can be seen: not scrolled out of the sidebar or beneath the pinned header
     if !pointer_over_row(ui, rect) {
         return;
     }
-    spring_open(ui, n, open_id, open);
+    if let Some(open_id) = closed {
+        spring_open(ui, path, open_id);
+    }
     // (the label, the confirmation and the toast say which folder when another row has the name)
-    let name = crate::destination::folder(&app.caches.folder_tree(&app.session.catalog), &n.path);
+    let name = crate::destination::folder(&app.caches.folder_tree(&app.session.catalog), path);
     let photos: Vec<_> = ids.iter().filter_map(|id| app.session.catalog.photo(lightcraft_catalog::PhotoId(*id))).collect();
-    let refused = if !n.selectable {
+    let refused = if !selectable {
         Some(crate::i18n::tr("This row covers more than one disk: drop on a folder inside it"))
-    } else if photos.iter().any(|p| p.local) {
-        Some(crate::i18n::tr("Local photos aren't in the library yet: Add to My Photos first, then move them"))
     } else if photos.iter().any(|p| !matches!(p.source, lightcraft_catalog::Source::File { .. })) {
         // `photo.moveToFolder` refuses a photo with no file
         Some(crate::i18n::tr("Demo photos have no file on disk, so they can't be moved"))
     } else {
         None
     };
-    let count = files_moved(&photos, &n.path);
-    let all_here = !photos.is_empty() && photos.iter().all(|p| is_in_folder(p, &n.path));
+    let count = files_moved(&photos, path);
+    let all_here = !photos.is_empty() && photos.iter().all(|p| is_in_folder(p, path));
     let released = ui.input(|i| i.pointer.primary_released());
     if let Some(why) = refused {
         crate::panels::grid::refuse_drop(app, ui.ctx(), crate::i18n::tr("Can't be moved here").to_string(), why, released);
@@ -230,30 +232,28 @@ fn folder_drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, n:
         // said not to; the menu's Move Selected Photos Here is asked for by name and goes at once
         if app.ui.settings.ask_before_move {
             let library = app.session.library_generation();
-            app.ui.dialog = Some(crate::state::Dialog::MovePhotos { ids, folder: n.path.clone(), name, files: count, dont_ask: false, library });
+            let local = joining(app, &ids, path);
+            app.ui.dialog =
+                Some(crate::state::Dialog::MovePhotos { ids, folder: path.to_string(), name, files: count, local, dont_ask: false, library });
         } else {
-            move_photos_here(app, ui.ctx(), Some(&ids), &n.path, &name);
+            move_photos_here(app, ui.ctx(), Some(&ids), path, &name);
         }
     }
 }
 
-/// Photos dragged over the closed row `n` for [`SPRING_OPEN_SECONDS`] open it (a row with folders
+/// Photos dragged over the closed row of the folder `path` for [`SPRING_OPEN_SECONDS`] open it (a row with folders
 /// inside it). Restarts on each row the pointer comes to, and when it comes back to one after
 /// leaving it (or after another drag).
-fn spring_open(ui: &egui::Ui, n: &FolderNode, open_id: egui::Id, open: &mut bool) {
-    if *open || n.children.is_empty() {
-        return;
-    }
+fn spring_open(ui: &egui::Ui, path: &str, open_id: egui::Id) {
     let key = egui::Id::unique("folder-spring-open");
     let (now, frame) = (ui.input(|i| i.time), ui.ctx().cumulative_frame_nr());
     // held without a break: over this row last frame too
     let since = match ui.data(|d| d.get_temp::<(String, f64, u64)>(key)) {
-        Some((path, since, seen)) if path == n.path && seen.saturating_add(1) >= frame => since,
+        Some((over, since, seen)) if over == path && seen.saturating_add(1) >= frame => since,
         _ => now,
     };
-    ui.data_mut(|d| d.insert_temp(key, (n.path.clone(), since, frame)));
+    ui.data_mut(|d| d.insert_temp(key, (path.to_string(), since, frame)));
     if now - since >= SPRING_OPEN_SECONDS {
-        *open = true;
         set_tree_open(ui, open_id, true);
         ui.data_mut(|d| d.remove::<(String, f64, u64)>(key));
     } else {
@@ -264,15 +264,36 @@ fn spring_open(ui: &egui::Ui, n: &FolderNode, open_id: egui::Id, open: &mut bool
 
 /// Move photos (`ids`, else the selection) into the folder `path` on disk (`photo.moveToFolder`).
 /// Photos that leave the view leave the selection, so nothing done next (Delete, an edit) reaches
-/// photos no longer on screen. How many moved, or why none did.
-pub(crate) fn move_photos(app: &mut LightcraftApp, ids: Option<&[u64]>, path: &str) -> Result<u64, String> {
+/// photos no longer on screen. What moved, or why nothing did.
+pub(crate) fn move_photos(app: &mut LightcraftApp, ids: Option<&[u64]>, path: &str) -> Result<Moved, String> {
     let mut params = json!({"folder": path});
     if let Some(ids) = ids {
         params["ids"] = json!(ids);
     }
     let r = app.run("photo.moveToFolder", params)?;
     keep_selection_visible(app);
-    Ok(r["moved"].as_u64().unwrap_or(0))
+    Ok(Moved::of(&r))
+}
+
+/// How many of the photos `ids` join the library with a move to the folder `path`, as the question says it.
+pub(crate) fn joining(app: &LightcraftApp, ids: &[u64], path: &str) -> usize {
+    let ids: Vec<_> = ids.iter().map(|id| lightcraft_catalog::PhotoId(*id)).collect();
+    app.session.local_joining(&ids, path).len()
+}
+
+/// What a `photo.moveToFolder` did, as its message tells it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Moved {
+    pub files: u64,
+    /// Local photos that joined the library.
+    added: u64,
+}
+
+impl Moved {
+    pub(crate) fn of(r: &serde_json::Value) -> Self {
+        let n = |key: &str| r[key].as_u64().unwrap_or(0);
+        Self { files: n("moved"), added: n("added") }
+    }
 }
 
 /// After a move: the photos no longer in the view leave the selection, and the active photo
@@ -286,14 +307,25 @@ pub(crate) fn keep_selection_visible(app: &mut LightcraftApp) {
     }
 }
 
-/// What a move of `n` photos into the folder `name` says: how many moved and that Undo moves them
-/// back, or that they were there already.
-pub(crate) fn moved_text(n: u64, name: &str) -> String {
-    if n == 0 {
+/// What a move into the folder `name` says: how many files moved and that Undo moves them back, or that
+/// they were there already; then how many Local photos joined the library.
+pub(crate) fn moved_text(moved: Moved, name: &str) -> String {
+    let n = moved.files;
+    let mut text = if n == 0 {
         crate::i18n::tr_format!("Already in “{}”", name)
     } else {
         crate::i18n::tr_format!("Moved {n} file{} to “{}”. Edit → Undo moves them back.", if n == 1 { "" } else { "s" }, name, n = n)
+    };
+    if moved.added > 0 {
+        text.push('\n');
+        text.push_str(&added_text(moved.added));
     }
+    text
+}
+
+/// [`moved_text`]'s line about the Local photos that joined the library.
+fn added_text(n: u64) -> String {
+    crate::i18n::tr_format!("Added {n} photo{} to My Photos", if n == 1 { "" } else { "s" }, n = n)
 }
 
 /// What `folder.create` of the folder at `path` inside `parent` says when it succeeds: the folder
@@ -306,7 +338,7 @@ pub(crate) fn created_text(path: &str, parent: &str) -> String {
 /// [`move_photos`], saying how it went in a toast.
 fn move_photos_here(app: &mut LightcraftApp, ctx: &egui::Context, ids: Option<&[u64]>, path: &str, name: &str) {
     match move_photos(app, ids, path) {
-        Ok(n) => app.toast(ctx, moved_text(n, name)),
+        Ok(moved) => app.toast(ctx, moved_text(moved, name)),
         Err(e) => app.toast(ctx, e),
     }
 }

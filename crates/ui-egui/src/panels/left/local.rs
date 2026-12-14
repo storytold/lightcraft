@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use super::folders::{library_node_for, move_folder_item, reveal_item, synchronize_item};
+use super::folders::{folder_drop_target, library_node_for, move_folder_item, reveal_item, synchronize_item};
 use super::rows::{
     MAX_DEPTH, MenuAt, Said, SideEvent, SideOut, SideRow, SideSpec, entry, host_menu, rule, set_tree_open, set_tree_open_with, side_list,
     tree_inside, tree_open,
@@ -96,6 +96,7 @@ struct Meta {
     path: String,
     name: String,
     depth: usize,
+    open: bool,
     transient: bool,
     /// The place the row's tree hangs from (the same folder can be listed in more than one tree).
     place: String,
@@ -149,7 +150,7 @@ fn flatten(
     let key = format!("local:{place}\u{1f}{path}");
     let id = format!("local:{path}");
     rows.push(SideRow::new(id, "folder", name).key(key.clone()).depth(depth).group(open, format!("folderToggle:{path}")).tip(path));
-    meta.insert(key, Meta { path: path.to_string(), name: name.to_string(), depth, transient, place: place.to_string() });
+    meta.insert(key, Meta { path: path.to_string(), name: name.to_string(), depth, open, transient, place: place.to_string() });
     if open && depth < MAX_DEPTH.min(8) {
         for (n, p) in subfolders(ui, path).iter() {
             flatten(ui, place, n, p, depth + 1, current, reveal, false, rows, meta, inside);
@@ -186,6 +187,14 @@ pub(super) fn local_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, now: &Local
     let spec = SideSpec::new("local", crate::i18n::tr("Local"), app.ui.show_counts).selected(selected.as_deref());
     let out = side_list(ui, spec, rows);
     let request = apply_row_events(app, ui, &out, &meta, &now.hidden);
+    if app.ui.dragging_photos.is_some() {
+        for row in &out.shown {
+            if let Some(m) = meta.get(&row.key) {
+                let closed = (!m.open).then(|| open_key(&m.place, &m.path));
+                folder_drop_target(app, ui, row.rect, &m.path, true, closed);
+            }
+        }
+    }
     host_menu(ui, "local", crate::i18n::tr("Local"), out.response.as_ref(), request, |ui, key| {
         if key == RESTORE {
             hidden_menu(app, ui, &now.hidden);

@@ -2,6 +2,15 @@
 
 ## 0.23.0 (2026-12-13)
 
+### Local photos can be moved between folders
+- Photos you only browse in Local can now be moved to another folder without adding them to My Photos first: drag them
+  onto a folder in the sidebar, or use Move to Folder…. Their ratings and edits go along, and Undo moves them back.
+  Folders under **Local** now take dropped photos too, as those under Folders did.
+- Local photos moved into a folder listed under Folders are added to My Photos, so they show there. One Undo takes both
+  back. In any other folder they stay Local.
+- Moving a Local photo or its folder no longer counts as a change to the photo, so records of photos you only looked at
+  are still forgotten once their folder hasn't been browsed for a while (Settings ▸ Performance ▸ Local folders).
+
 ### The loupe stays smooth in a big library
 - Opening the loupe and stepping through photos no longer freezes the window for seconds in a library of many photos
   (about 2.4 s at 100,000 photos). The filmstrip and the photos prepared ahead used to copy and search the whole

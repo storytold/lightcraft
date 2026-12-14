@@ -184,6 +184,18 @@ impl Session {
     /// (all or nothing), then commit one undoable op, labelled `label(count)`, that points the
     /// photos (and their virtual copies) at the new paths. Undo moves the files back.
     pub(crate) fn apply_file_plans(&mut self, fs: &dyn MoveFs, plans: &[RenamePlan], label: &dyn Fn(usize) -> String) -> Result<usize> {
+        self.apply_file_plans_and(fs, plans, Vec::new(), label)
+    }
+
+    /// [`Session::apply_file_plans`], with the ops `also` in the same undo step. They are left out when the files
+    /// could not all be moved.
+    pub(crate) fn apply_file_plans_and(
+        &mut self,
+        fs: &dyn MoveFs,
+        plans: &[RenamePlan],
+        also: Vec<Op>,
+        label: &dyn Fn(usize) -> String,
+    ) -> Result<usize> {
         // A partly completed rename can already have the requested photo name. Repair
         // its sidecars before treating that empty move list as a successful retry.
         self.repair_sidecars_with(fs)?;
@@ -205,6 +217,7 @@ impl Session {
             }
         }
         let n = ops.len();
+        ops.extend(also);
         let op = Op::Batch { ops };
         let moves: Vec<(String, String)> = plans
             .iter()

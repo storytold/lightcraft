@@ -1116,10 +1116,7 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
         }
         // a move says how it went, or why nothing moved
         Ok(r) if matches!(dlg, Dialog::MovePhotos { .. }) => {
-            if let Dialog::MovePhotos { name, .. } = dlg {
-                let text = crate::panels::left::moved_text(r["moved"].as_u64().unwrap_or(0), name);
-                app.toast(ctx, text);
-            }
+            app.toast(ctx, r["text"].as_str().unwrap_or_default());
             closed = true;
         }
         // (nor is a refusal to empty Recently Deleted dropped in silence)
@@ -2200,11 +2197,17 @@ fn delete_effects_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
 
 /// The body of the MovePhotos dialog.
 fn move_photos_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
-    let Dialog::MovePhotos { name, files, dont_ask, .. } = dlg else { return };
+    let Dialog::MovePhotos { name, files, local, dont_ask, .. } = dlg else { return };
     let n = *files;
     ui.label(crate::i18n::tr_format!("Move {n} file{} to “{}”?", if n == 1 { "" } else { "s" }, name, n = n));
     ui.label(egui::RichText::new(crate::i18n::tr("Their files and XMP sidecars move on disk. Edit → Undo moves them back.")).color(t.text_dim));
     ui.add_space(4.0);
+    if *local > 0 {
+        let n = *local;
+        let joins = crate::i18n::tr_format!("{n} Local photo{} will be added to My Photos.", if n == 1 { "" } else { "s" }, n = n);
+        ui.label(egui::RichText::new(joins).color(t.text_dim));
+        ui.add_space(4.0);
+    }
     use craft::ui::choice::Checkbox;
     use craft::ui::contract::{Bind, Props as _, Show as _};
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());

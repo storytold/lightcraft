@@ -1549,7 +1549,7 @@ fn context_menu_file_actions(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         {
             // as a drop on a Folders row: the photos that leave the view leave the selection
             match crate::panels::left::move_photos(app, Some(&ids), &into) {
-                Ok(n) => app.toast(ui.ctx(), crate::panels::left::moved_text(n, &crate::pick::folder_name(&into))),
+                Ok(moved) => app.toast(ui.ctx(), crate::panels::left::moved_text(moved, &crate::pick::folder_name(&into))),
                 Err(e) => app.toast(ui.ctx(), e),
             }
         }
