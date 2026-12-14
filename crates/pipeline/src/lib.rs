@@ -799,8 +799,10 @@ pub fn glow_field(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<Arc<g
             tiles.push(spots::window_for_reads_checked(s, full, *fw, *fh, p.px_per_long, after_lin).map(|r| (t, grown(r, defringe_halo))));
         }
     }
-    // a spot whose source is too far for a tile: the whole frame, once, as one tile
-    let tiles: Vec<(PixelWindow, PixelWindow)> = tiles.into_iter().collect::<Option<_>>().unwrap_or_else(|| vec![(whole, whole)]);
+    // a spot whose source is too far for a tile, or Lens Blur (its grid follows the image's size
+    // and its masks blur one after another): the whole frame, once, as one tile
+    let tiled = !lens_blur::renders(s, masks::max_masks(full, *fw, *fh));
+    let tiles: Vec<(PixelWindow, PixelWindow)> = tiles.into_iter().collect::<Option<_>>().filter(|_| tiled).unwrap_or_else(|| vec![(whole, whole)]);
     for batch in tiles.chunks(GLOW_TILE_BATCH) {
         let grown: Vec<PixelWindow> = batch.iter().map(|(_, g)| *g).collect();
         let sampled = full.sample_windows(src, *fw, *fh, &grown);
