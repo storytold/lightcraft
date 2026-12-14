@@ -172,11 +172,14 @@ pub(crate) fn remeasure_for_choice(
     c: &str,
 ) -> Result<()> {
     if choice_needs_measuring(before, after, names_measurement) {
+        // the crop the edit will store: `set_develop` fits a constrained crop to the warp, and the
+        // measurement belongs to the pixels that crop keeps (`after` itself stays as asked)
+        let fitted = s.fit_constrained_crop(id, after.clone());
         // the scan as `after` would decode it (its camera profile), not as the catalog has it now
-        let asked = [(id, Some(std::sync::Arc::new(after.clone())))];
+        let asked = [(id, Some(std::sync::Arc::new(fitted.clone())))];
         let (_, src) = s.sources_with(&asked, SCAN).pop().ok_or_else(|| bad(c, "no such photo"))?;
         let (src, _) = src.map_err(|e| bad(c, e))?;
-        let m = measure_scan(&src, after, DEFAULT_BORDER, after.negative.measure_neutral, c)?;
+        let m = measure_scan(&src, &fitted, DEFAULT_BORDER, fitted.negative.measure_neutral, c)?;
         after.negative.measured = Some(m);
     }
     Ok(())

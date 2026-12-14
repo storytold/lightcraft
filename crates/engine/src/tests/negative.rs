@@ -1414,3 +1414,33 @@ fn the_picker_does_not_measure_a_turned_crop_clear_of_the_scan() {
     assert!(e.to_string().contains("too small"), "{e}");
     assert_eq!(negative(&s), before);
 }
+
+/// One merge that turns Constrain Crop on and changes the balance choice measures the crop the edit
+/// stores (fitted to the warp), as the same two edits one after the other do.
+#[test]
+fn a_merge_measures_the_crop_it_stores() {
+    let settings = |n: serde_json::Value, g: serde_json::Value| json!({"settings": {"negative": n, "geometry": g}});
+    let measured = |s: &Session| negative(s).measured.unwrap();
+    let mut together = cast_scan();
+    together.execute("develop.negative", &json!({})).unwrap();
+    let full = measured(&together);
+    together.execute("develop.merge", &settings(json!({"measure_neutral": false}), json!({"scale": 50, "constrain_crop": true}))).unwrap();
+    let mut apart = cast_scan();
+    apart.execute("develop.negative", &json!({})).unwrap();
+    apart.execute("develop.merge", &json!({"settings": {"geometry": {"scale": 50, "constrain_crop": true}}})).unwrap();
+    let fitted = |s: &Session| s.develop_of(s.active().unwrap()).unwrap().crop.geometry.rect;
+    assert!(fitted(&apart).width() < 1.0, "the fit shrank the crop: {:?}", fitted(&apart));
+    assert_eq!(fitted(&together), fitted(&apart));
+    assert_eq!(measured(&apart), full, "the fit alone keeps the measurement");
+    apart.execute("develop.merge", &json!({"settings": {"negative": {"measure_neutral": false}}})).unwrap();
+    assert_eq!(measured(&together), measured(&apart));
+    assert_ne!(measured(&together), full, "the scan reads differently under the fitted crop");
+    // a measurement the edit brings is kept
+    let mut given = cast_scan();
+    given.execute("develop.negative", &json!({})).unwrap();
+    let m = measured(&given);
+    given
+        .execute("develop.merge", &settings(json!({"measure_neutral": false, "measured": m}), json!({"scale": 50, "constrain_crop": true})))
+        .unwrap();
+    assert_eq!(measured(&given), m);
+}
