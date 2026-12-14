@@ -888,7 +888,13 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
 pub(crate) fn lut_hdr(l: &crate::lut::Lut3d, k: f32, e: [f32; 3], clips: bool) -> [f32; 3] {
     let c: [f32; 3] =
         if clips { std::array::from_fn(|i| e[i].clamp(l.domain_min[i], l.domain_max[i].max(l.domain_min[i]))) } else { e.map(|v| v.clamp(0.0, 1.0)) };
-    let m = l.apply(c);
+    // (a bake past SDR white has the SDR bake's grid up to it and a coarser one above: the colour is placed on it)
+    let at = if clips && crate::color_table::hdr_grid(&l.domain_max) {
+        std::array::from_fn(|i| crate::color_table::hdr_axis(c[i], l.size as u32, l.domain_max[i]))
+    } else {
+        c
+    };
+    let m = l.apply(at);
     let base = if clips { c } else { e };
     [base[0] + (m[0] - c[0]) * k, base[1] + (m[1] - c[1]) * k, base[2] + (m[2] - c[2]) * k]
 }

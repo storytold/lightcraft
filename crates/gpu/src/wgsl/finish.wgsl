@@ -631,6 +631,23 @@ fn lut_apply(c: vec3<f32>) -> vec3<f32> {
     return mix(mix(c00, c10, fr.y), mix(c01, c11, fr.y), fr.z);
 }
 
+// (`color_table::hdr_axis`) a colour table's bake past SDR white has the SDR bake's grid up to SDR white and a
+// coarser one above it, over `hi`: where `c` lies on the even axis `lut_apply` samples.
+fn lut_hdr_axis(c: vec3<f32>, hi: vec3<f32>) -> vec3<f32> {
+    let n = pu(F_LUT_N);
+    let last = f32(max(n, 2u) - 1u);
+    let knee = f32(((max(n, 1u) - 1u) * 2u) / 3u);
+    var out = c;
+    for (var k = 0u; k < 3u; k++) {
+        var at = clamp(c[k], 0.0, 1.0) * knee;
+        if (c[k] > 1.0 && hi[k] > 1.0) {
+            at = knee + (c[k] - 1.0) / (hi[k] - 1.0) * (last - knee);
+        }
+        out[k] = at / last * hi[k];
+    }
+    return out;
+}
+
 const BAYER_8X8 = array<f32, 64>(
      0.0, 32.0,  8.0, 40.0,  2.0, 34.0, 10.0, 42.0,
     48.0, 16.0, 56.0, 24.0, 50.0, 18.0, 58.0, 26.0,
@@ -1011,7 +1028,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let lo = select(vec3<f32>(0.0), vec3<f32>(pf(F_LUT_MIN), pf(F_LUT_MIN + 1u), pf(F_LUT_MIN + 2u)), clips);
         let hi = select(vec3<f32>(1.0), max(vec3<f32>(pf(F_LUT_MAX), pf(F_LUT_MAX + 1u), pf(F_LUT_MAX + 2u)), lo), clips);
         let lc = clamp(e, lo, hi);
-        let m = lut_apply(lc);
+        let two = clips && any(hi > vec3<f32>(1.0));
+        let m = lut_apply(select(lc, lut_hdr_axis(lc, hi), two));
         if (hdr) {
             // the LUT sees SDR values; the part above SDR white is carried over, except through a
             // colour table that clips to its space (its result is all there is)

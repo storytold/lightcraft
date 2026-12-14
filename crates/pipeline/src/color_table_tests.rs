@@ -404,3 +404,29 @@ fn the_table_cache_counts_the_text_its_keys_keep() {
         assert!(held <= color_table::CACHE_BUDGET, "{held} bytes held after {} tables", i + 1);
     }
 }
+
+/// A colour in SDR range renders the same in an HDR render as in an SDR one through a table that clips to a wider
+/// space than the output's: the HDR bake reaches past SDR white with the SDR bake's grid up to it (before, it spread
+/// the same number of points over its whole reach, so the same colour was interpolated on a coarser grid in HDR).
+#[test]
+fn an_in_range_colour_renders_the_same_in_sdr_and_hdr() {
+    let curved = |c: [f64; 3]| [c[0].powf(1.7), (0.8 * c[1] + 0.2 * c[2]).sqrt(), c[2] * (0.5 + 0.5 * c[0])];
+    let t = color_table::decode(&table(33, curved, (4, 1, 0, 0.0, 2.0))).unwrap();
+    let to_out = OutputSpace::Srgb.from_working();
+    let sdr = t.bake(&to_out, 1.0, 1.0).unwrap();
+    let hdr = t.bake(&to_out, 1.0, 8.0).unwrap();
+    assert!(hdr.domain_max.iter().any(|d| *d > 1.0), "a bake past SDR white: {:?}", hdr.domain_max);
+    let mut worst = 0f32;
+    // colours between the grid's points, where interpolation on another grid would differ
+    for i in 0..512u32 {
+        let e = [(i % 8) as f32 / 7.3 + 0.013, (i / 8 % 8) as f32 / 7.7 + 0.021, (i / 64) as f32 / 7.9 + 0.007].map(|v| v.min(1.0));
+        let in_sdr = sdr.apply(e);
+        let in_hdr = crate::finish::lut_hdr(&hdr, 1.0, e, true);
+        for c in 0..3 {
+            worst = worst.max((in_sdr[c] - in_hdr[c]).abs());
+        }
+    }
+    assert!(worst < 1e-4, "an in-range colour differs by {worst} between the SDR and HDR renders");
+    // and past SDR white the bake still reaches as far as before
+    assert_eq!(hdr.domain_max, t.domain(&to_out, 8.0));
+}
