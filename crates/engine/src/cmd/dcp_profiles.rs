@@ -96,11 +96,9 @@ pub fn dcp_files(paths: &[String]) -> Vec<PathBuf> {
 /// Import the `.dcp` files under `paths` → (imported `[{id, name, cameraModel}]`, failed `[[file, error]]`).
 /// A profile already imported (same name, camera and bytes) is not added twice.
 pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Vec<Value>)> {
-    const C: &str = "profile.import";
     let dir = profiles_dir(s);
-    if let Some(d) = &dir {
-        std::fs::create_dir_all(d).map_err(|e| bad(C, format!("{}: {e}", d.display())))?;
-    }
+    // (a folder that can't be made fails each file's copy, reported with them, as for `.cube` and XMP profiles)
+    let dir_error = super::lut_profiles::ready_profiles_dir(dir.as_deref());
     let (mut imported, mut failed) = (Vec::new(), Vec::new());
     let mut taken: std::collections::HashSet<String> = s.dcp_profiles.iter().map(|x| x.id.clone()).collect();
     let mut next = std::collections::HashMap::new();
@@ -140,14 +138,11 @@ pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Ve
         let file = match &dir {
             Some(d) => {
                 let to = d.join(format!("{copy}.dcp"));
-                // a copy that fails (disk full, no access) fails this file only: the profiles
+                // a copy that fails (disk full, no access, no folder) fails this file only: the profiles
                 // copied before it stay imported, and nothing half-written is left behind
-                if let Err(e) = std::fs::write(&to, &bytes) {
-                    if to.is_file() {
-                        let _ = std::fs::remove_file(&to);
-                    }
+                if let Err(e) = super::lut_profiles::write_profile_copy(&to, &bytes, dir_error.as_deref()) {
                     taken.remove(&id);
-                    failed.push(json!([shown, format!("{}: {e}", to.display())]));
+                    failed.push(json!([shown, e]));
                     continue;
                 }
                 to.to_string_lossy().to_string()

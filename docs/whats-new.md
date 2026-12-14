@@ -10,8 +10,9 @@
   too, in the table's own colour space and within the Amount range the file allows; a table that is damaged or of a
   kind not known leaves the profile with its settings, and the import says why in one line (issue #1001).
 - A profile file that also carries local adjustment fields stays a profile; a zip's damaged entry is reported next to
-  what the zip gave; a profile made for one camera is offered for that camera's photos only, and Sync, Paste, Auto Sync and presets leave
-  other cameras' photos their own profile and say how many; a photo using such a
+  what the zip gave; a profile made for one camera is offered for that camera's photos only, Sync, Paste, Auto Sync,
+  presets, importing with a preset and reading a sidecar leave other cameras' photos their own profile and Amount and
+  say how many, and Apply Settings JSON refuses it for another camera's photo as Set Profile does; a photo using such a
   profile names it in its XMP sidecar; and an export under way keeps its profiles when another library opens.
 - A profile whose file can't be read when the library opens (an offline drive) says so once, in its menu entry and
   in the profile browser, and gets its colour table back on a later open; colour tables take less memory and no
@@ -31,6 +32,13 @@
   towards red: the point curve keeps colours' hue, and the red, green and blue curves act on their channel after it.
   This is rendering process 18: new photos (and Reset) get it, photos you already edited keep their look until you
   choose Photo ▸ Update to Current Process. See [Whites and the tone curves](curve-stage.md).
+
+### Folders sits right under Albums
+- The sidebar now lists Albums, Folders, Local, By Date and Keywords: the folders your photos were imported from come
+  right after Albums, ahead of Local, which stays the way to browse any folder on this computer. A sidebar still in
+  the previous usual order is moved once, the first time this version opens it, keeping what you hid or folded; one
+  you arranged yourself is left as it is, and a Folders you drag back below Local stays there. Reset Sidebar Sections
+  gives the new order.
 
 ### Zoom to 1600 %
 - The detail view now zooms to 1600 % instead of stopping at 800 %: zoom in, pinch, the wheel, the bottom bar's zoom

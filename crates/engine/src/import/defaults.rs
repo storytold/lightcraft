@@ -73,8 +73,10 @@ impl ImportDefaults {
 }
 
 /// Give a freshly imported photo its default settings: the camera defaults, then the matching
-/// default preset ([`ImportDefaults::preset_for`]), remembered as the photo's import look.
-pub fn apply_import_defaults(s: &Session, p: &mut Photo) {
+/// default preset ([`ImportDefaults::preset_for`]), remembered as the photo's import look. Returns whether the photo
+/// kept its own profile because the preset's is made for another camera ([`crate::presets::apply_preset_to_photo`]),
+/// for the import's `keptOwnProfile`.
+pub fn apply_import_defaults(s: &Session, p: &mut Photo) -> bool {
     // metadata defaults fill gaps only: the file's own copyright / creator win
     let d = &s.import_defaults;
     if p.meta.copyright.trim().is_empty() && !d.copyright.trim().is_empty() {
@@ -93,13 +95,16 @@ pub fn apply_import_defaults(s: &Session, p: &mut Photo) {
     match preset {
         Some(pr) => {
             let fits = |id: &str| crate::presets::profile_fits(&s.lut_profiles, id, &p.meta.camera);
-            let look = std::sync::Arc::new(crate::presets::apply_preset_to_photo(pr, &base, None, 1.0, &crate::media::source_info(p), &fits).0);
+            let (look, kept) = crate::presets::apply_preset_to_photo(pr, &base, None, 1.0, &crate::media::source_info(p), &fits);
+            let look = std::sync::Arc::new(look);
             p.develop = look.clone();
             p.import_look = (*look != base).then_some(look);
+            kept
         }
         None => {
             p.develop = std::sync::Arc::new(base);
             p.import_look = None;
+            false
         }
     }
 }

@@ -302,7 +302,7 @@ pub struct Session {
     /// that changed, nothing else).
     pub auto_sync: bool,
     /// How many photos the running command left on their own profile because the profile it carried to them is made
-    /// for another camera ([`Session::keep_fitting_profile`]): Sync, Paste, Auto Sync and presets on a mixed-camera
+    /// for another camera ([`Session::carried_profile`]): Sync, Paste, Auto Sync and presets on a mixed-camera
     /// selection. [`Session::run_command`] reports it as the command's `keptOwnProfile`.
     pub(crate) kept_own_profile: std::sync::atomic::AtomicUsize,
     pub catalog: Catalog,
@@ -1592,9 +1592,9 @@ impl Session {
             .filter(|x| **x != id)
             .filter_map(|x| self.develop_of(*x).map(|d| (*x, d)))
             .filter_map(|(x, d)| {
-                let mut synced = lightcraft_develop::apply_partial(&d, &delta, 1.0);
-                // a profile made for another camera than this photo's stays off it: it keeps its own
-                self.keep_fitting_profile(x, &d, &mut synced);
+                // a profile made for another camera than this photo's stays off it: it keeps its own profile and
+                // Amount, also when the edit changed only the active photo's Amount
+                let mut synced = lightcraft_develop::apply_partial(&d, &self.carried_profile(x, Some(&new.profile.id), &delta), 1.0);
                 if wb_changed {
                     sync_same::synced_wb(&ainfo, &old, new, &self.source_info(x), &d, own_auto.get(&x).copied(), &mut synced);
                 }

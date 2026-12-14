@@ -196,6 +196,10 @@ pub struct SidecarData {
     /// The profile the packet names (`crs:Look`, as [`crate::profile_refs::look_ref`] reads it), for
     /// [`SidecarData::resolve_look`].
     pub look: Option<Value>,
+    /// The profile the develop settings name is made for another camera than the photo's
+    /// ([`SidecarData::resolve_look`]): [`merge_into`] keeps the photo's own profile and Amount, and the read counts it
+    /// (`keptOwnProfile`).
+    pub keep_own_profile: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -399,6 +403,11 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
         }
         None => return false,
     };
+    // a profile made for another camera than the photo's stays off it ([`SidecarData::resolve_look`])
+    let mut develop = develop;
+    if sc.keep_own_profile {
+        develop.profile = p.develop.profile.clone();
+    }
     if develop == *p.develop {
         return false;
     }
@@ -414,12 +423,14 @@ impl SidecarData {
     /// group, and is resolved like a preset's reference ([`crate::profile_refs::resolve`]); the profile it finds here
     /// replaces the id when it is another. A reference that finds no imported profile here, or settings that name one
     /// of our built-in profiles, leave the settings as they are.
-    pub fn resolve_look(mut self, luts: &[crate::cmd::lut_profiles::LutProfile]) -> Self {
-        let (Some(look), Some(DevelopPatch::Full(s))) = (&self.look, &mut self.develop) else { return self };
-        if !s.profile.id.starts_with("lut:") {
-            return self;
-        }
-        if let crate::profile_refs::Resolved::Imported(id) = crate::profile_refs::resolve(look, luts)
+    ///
+    /// A profile (found so, or named) that is made for another camera than the photo's (`camera`,
+    /// [`crate::presets::profile_fits`]) would render as no profile there: [`Self::keep_own_profile`] is set, and the
+    /// photo keeps its own profile, as when another photo's settings are carried onto it.
+    pub fn resolve_look(mut self, luts: &[crate::cmd::lut_profiles::LutProfile], camera: &str) -> Self {
+        if let (Some(look), Some(DevelopPatch::Full(s))) = (&self.look, &mut self.develop)
+            && s.profile.id.starts_with("lut:")
+            && let crate::profile_refs::Resolved::Imported(id) = crate::profile_refs::resolve(look, luts)
             && id != s.profile.id
         {
             // (a profile without an Amount applies fully, as a preset naming it does)
@@ -429,6 +440,12 @@ impl SidecarData {
                 s.profile.amount = 100.0;
             }
         }
+        let named = match &self.develop {
+            Some(DevelopPatch::Full(s)) => Some(s.profile.id.as_str()),
+            Some(DevelopPatch::Partial(v)) => v.get("profile").and_then(|g| g.get("id")).and_then(Value::as_str),
+            None => None,
+        };
+        self.keep_own_profile = named.is_some_and(|id| !crate::presets::profile_fits(luts, id, camera));
         self
     }
 
@@ -1603,7 +1620,10 @@ impl Session {
     /// thread) to photo `id`: the sidecar wins. No file is read.
     pub fn sidecar_op(&self, id: PhotoId, sc: SidecarData) -> Result<Op> {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
-        let sc = sc.resolve_label(&self.catalog).resolve_look(&self.lut_profiles);
+        let sc = sc.resolve_label(&self.catalog).resolve_look(&self.lut_profiles, &p.meta.camera);
+        if sc.keep_own_profile {
+            self.kept_own_profile.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut q = (**p).clone();
         let develop_changed = merge_into(&mut q, &sc, &(self.clock)());
         let mut ops = vec![

@@ -317,17 +317,55 @@ pub(crate) fn mint_id(
 /// earlier version minted them without a cap) the start of its slug and a hash of the whole id, so
 /// every well-formed id names one file there and two ids never name the same one. `None` when `id`
 /// isn't well formed ([`well_formed`]): it never names a file. The copy's path is checked against
-/// this wherever a copy is written, whatever the id came from.
+/// this wherever a copy is written, whatever the id came from, for every kind of imported profile
+/// (`.cube`, XMP and `.dcp`).
+///
+/// A stem Windows reserves for a device ([`windows_device_name`]: `con`, `nul`, `com1`…, also before
+/// an extension-like tail) gets a `_`: `nul.dcp` would write to the null device, and the profile
+/// would be missing or damaged the next time the library opens. No slug holds a `_`, so the name
+/// stays one id's.
 pub(crate) fn copy_stem(id: &str, prefix: &str) -> Option<String> {
     if !well_formed(id, prefix) {
         return None;
     }
     let stem = id.get(prefix.len()..)?;
-    if stem.len() <= MAX_COPY_STEM {
-        return Some(stem.to_string());
+    if stem.len() > MAX_COPY_STEM {
+        let hash = lightcraft_denoise_core::hash::sha256_hex(id.as_bytes());
+        return Some(format!("{}-{}", stem.get(..MAX_COPY_STEM - 17)?.trim_end_matches('-'), hash.get(..16)?));
     }
-    let hash = lightcraft_denoise_core::hash::sha256_hex(id.as_bytes());
-    Some(format!("{}-{}", stem.get(..MAX_COPY_STEM - 17)?.trim_end_matches('-'), hash.get(..16)?))
+    Some(if windows_device_name(stem) { format!("{stem}_") } else { stem.to_string() })
+}
+
+/// Make the library's Profiles folder `dir` ready for a batch's copies: why it can't be made, if it
+/// can't. That fails each file's copy, reported with the file ([`write_profile_copy`]), never the
+/// whole batch: the files a batch can't copy are `failed` rows whatever the reason, for every kind of
+/// profile.
+pub(crate) fn ready_profiles_dir(dir: Option<&Path>) -> Option<String> {
+    let d = dir?;
+    std::fs::create_dir_all(d).err().map(|e| format!("{}: {e}", d.display()))
+}
+
+/// Write `bytes` as a profile's copy `f` in the Profiles folder: a new file renamed into place, so an
+/// entry already under the name (a link planted in the folder) is replaced, never written through, and
+/// nothing half-written is left. `dir_error`: the folder couldn't be made ([`ready_profiles_dir`]).
+/// The error is the file's `failed` row; the batch goes on. The one writer of `.cube`, XMP and `.dcp`
+/// copies.
+pub(crate) fn write_profile_copy(f: &Path, bytes: &[u8], dir_error: Option<&str>) -> std::result::Result<(), String> {
+    if let Some(e) = dir_error {
+        return Err(e.to_string());
+    }
+    lightcraft_catalog::safe_file::write_atomic(f, bytes).map_err(|e| format!("{}: {e}", f.display()))
+}
+
+/// Whether Windows takes file name `stem` for a device, whatever follows its first `.`: `con`, `prn`,
+/// `aux`, `nul`, `com0`–`com9` and `lpt0`–`lpt9`, in any case.
+fn windows_device_name(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or(stem).trim_end_matches(' ').to_ascii_lowercase();
+    match base.as_bytes() {
+        b"con" | b"prn" | b"aux" | b"nul" => true,
+        [b'c', b'o', b'm', d] | [b'l', b'p', b't', d] => d.is_ascii_digit(),
+        _ => false,
+    }
 }
 
 /// The imported profiles of a library's prefs (`list`) a session can use, and a note for each it
@@ -487,9 +525,8 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "no paths"));
     }
     let dir = profiles_dir(s);
-    if let Some(d) = &dir {
-        std::fs::create_dir_all(d).map_err(|e| bad(C, format!("{}: {e}", d.display())))?;
-    }
+    // (a folder that can't be made fails each file's copy, reported with them)
+    let dir_error = ready_profiles_dir(dir.as_deref());
     let (files, mut failed) = cube_files(&paths);
     let mut imported: Vec<Value> = Vec::new();
     // the ids taken and the next suffix per slug: a bundle of same-titled LUTs doesn't probe the
@@ -542,12 +579,10 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                     continue;
                 };
                 let f = d.join(format!("{stem}.cube"));
-                // a new file renamed into place: an entry already under the name (a link planted
-                // in the Profiles folder) is replaced, never written through. A copy that can't be
-                // written (disk full, no access) fails this file only: the batch goes on
-                if let Err(e) = lightcraft_catalog::safe_file::write_atomic(&f, text.as_bytes()) {
+                // a copy that can't be written (disk full, no access, no folder) fails this file only
+                if let Err(e) = write_profile_copy(&f, text.as_bytes(), dir_error.as_deref()) {
                     taken.remove(&id);
-                    failed.push(json!([name, format!("{}: {e}", f.display())]));
+                    failed.push(json!([name, e]));
                     continue;
                 }
                 f.to_string_lossy().to_string()
@@ -572,6 +607,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let looks = crate::look_profiles::add(s, looks, false)?;
     imported.extend(looks.rows);
     failed.extend(looks.failed);
+    let skipped = looks.skipped;
     // camera profiles (.dcp) among them
     let (cameras, camera_failed) = super::dcp_profiles::import_files(s, &paths)?;
     imported.extend(cameras);
@@ -579,7 +615,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     s.save_prefs()?;
     // presets that name these profiles use them now
     crate::profile_refs::refresh(s);
-    Ok(json!({"imported": imported, "failed": failed}))
+    Ok(json!({"imported": imported, "failed": failed, "skipped": skipped}))
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -589,7 +625,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Profiles",
             [],
             None,
-            "{paths: [.cube / .xmp / .dcp file, folder or .zip]} — 3D LUTs become creative profiles (Amount 0–200 %; rendered on the CPU) in the profile browser's groups (folder / zip name, else Imported); profiles written as XMP (crs:PresetType=\"Look\") become creative profiles in their own group whose develop settings apply at the Amount and whose colour table, when they have one, applies too (a row has colorTable: supported | notSupported | missing, and a note when it can't be used); DNG camera profiles (.dcp, the user's own) become camera profiles (dcp: ids, group Camera Profiles) that replace a raw file's colour model when it is decoded → {imported: [{id, name, group | cameraModel, existing?, colorTable?, note?}], failed} (existing: true when that profile was already imported and nothing was added)",
+            "{paths: [.cube / .xmp / .dcp file, folder or .zip]} — 3D LUTs become creative profiles (Amount 0–200 %; rendered on the CPU) in the profile browser's groups (folder / zip name, else Imported); profiles written as XMP (crs:PresetType=\"Look\") become creative profiles in their own group whose develop settings apply at the Amount and whose colour table, when they have one, applies too (a row has colorTable: supported | notSupported | missing, and a note when it can't be used); DNG camera profiles (.dcp, the user's own) become camera profiles (dcp: ids, group Camera Profiles) that replace a raw file's colour model when it is decoded → {imported: [{id, name, group | cameraModel, existing?, colorTable?, note?}], failed} (existing: true when that profile was already imported and nothing was added); skipped: [[file, \"replaced by <file>\"]], profile XMP files a later file of the batch stands in for (the same profile, last one read wins)",
             always,
             import
         ),
@@ -611,4 +647,26 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"deleted": id}))
         }),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    /// Windows takes these stems for devices, also before an extension-like tail: a copy never gets one, and the name
+    /// it gets instead is no other id's.
+    #[test]
+    fn a_copy_stem_is_never_a_windows_device_name() {
+        for stem in ["con", "prn", "aux", "nul", "com1", "com9", "lpt1", "lpt9"] {
+            for prefix in [super::LUT_PREFIX, super::super::dcp_profiles::DCP_PREFIX] {
+                let id = format!("{prefix}{stem}");
+                let copy = super::copy_stem(&id, prefix).unwrap();
+                assert!(!super::windows_device_name(&copy), "{id} → {copy}");
+                assert!(!super::well_formed(&format!("{prefix}{copy}"), prefix), "no id has its name: {copy}");
+            }
+        }
+        assert!(super::windows_device_name("CON.something") && super::windows_device_name("nul.tar.gz"));
+        for fine in ["console", "com10", "lpt", "nul-2", "aux1"] {
+            assert!(!super::windows_device_name(fine), "{fine}");
+            assert_eq!(super::copy_stem(&format!("lut:{fine}"), super::LUT_PREFIX).as_deref(), Some(fine));
+        }
+    }
 }

@@ -437,29 +437,39 @@ crosses once), so a worker's render and the main thread's inline one are the sam
 The same profile imported again (same `UUID`, else same name and group) keeps its id and is replaced in place — name,
 group, settings, colour table and the library's copy of the file are the new file's — and reported as `existing`, so a
 pack given to both commands is imported once. A batch holding two versions of one profile keeps the last one read, in a
-dry run as in the import: one row, describing that version, and the pack's presets resolve against it; two files that
-would replace the same profile (it has no UUID, they have different ones) give one row too, the last one read. A dry
-run reports (and resolves the pack's presets against) the profile as it would be,
+dry run as in the import: one profile row, describing that version, and the pack's presets resolve against it; two files
+that would replace the same profile (it has no UUID, they have different ones) give one profile row too, the last one
+read. Every file read has one row: each file a later one stands in for is listed in `skipped` (`profile.import`) or
+`lookProfilesSkipped` (`preset.import`) as `[file, "replaced by <file>"]`. A dry run reports (and resolves the pack's
+presets against) the profile as it would be,
 changing nothing. The declared type wins: a file typed `Look` is a profile even when it also carries top-level
 `crs:Local…` fields (it never becomes a mask effect), and a file typed anything but `Local` is never a local
 adjustment preset. An XMP file in a folder or zip that can't be read is listed in `failed` (preset XMP files there are
 passed over), and each damaged entry of a zip is listed in `failed` (as `zip/entry`) next to the presets, profiles and
 mask effects the zip gave, even when the rest of it could be read (`profile.import` lists a zip with an entry that
 can't be unpacked once, under the zip's name). A file whose copy in `Profiles/` can't be written (disk full, no
-access) is listed in `failed`; the rest of the batch is imported and saved. Every imported profile's id (`.cube`, XMP
+access, or the folder itself can't be made) is listed in `failed` under its file name, for `.cube`, XMP and `.dcp`
+files alike; the rest of the batch is imported and saved. Every copy is a new file renamed into place. Every imported profile's id (`.cube`, XMP
 or `.dcp`) is minted by one rule: a slug of group and name of at most 96 bytes, then `-2`, `-3`… to keep it unique,
-so any title gives an id that names its copy. When the library opens, a saved id of another shape than the app ever
+so any title gives an id that names its copy. A copy whose name Windows keeps for a device (`con`, `prn`, `aux`,
+`nul`, `com1`–`com9`, `lpt1`–`lpt9`, also before a `.`; e.g. `NUL.dcp` from a camera model with no ASCII letters)
+gets a `_` after it (`nul_.dcp`), a name no other id's copy has. When the library opens, a saved id of another shape than the app ever
 minted (a prefs file edited by hand: `lut:../x`, `lut:My LUT`) is left out with a note; a long id saved by an earlier
 version (whose slugs had no cap) loads as it is, and a new copy for it is named by the start of its slug and a hash of
 the id. A copy is never written through an id.
 
 `crs:CameraModelRestriction` names the camera a profile is made for: the profile is then offered (`profiles.menu`, the
 app's profile dropdown and browser, their Favorites and Recent too — the favourite itself is kept) only while the photo
-is from that camera (the catalog's camera name, maker optional, case and spacing ignored), `develop.profile` refuses it
-for another camera's photo with a message naming the camera, Auto Sync, Sync Settings, Paste and `preset.apply` carry
-it only to photos from that camera (the others keep their own profile and take the rest of the edit, in the same undo
-step; the command's result counts them as `keptOwnProfile` and the app says so in a toast), and a photo from another
-camera that names it anyway (a sidecar) renders without it; the import row and `profiles.list` carry
+is from that camera (the catalog's camera name, maker optional, case and spacing ignored). A request that names it
+for one photo from another camera (`develop.profile`, Apply Settings JSON `develop.merge`) is refused with a message
+naming the camera: the caller asked for exactly that profile there, and success would be untrue. Everything that
+carries settings onto photos — Auto Sync, Sync Settings, Paste, Paste from Previous, `preset.apply`, importing with a
+preset or a default preset, and reading a sidecar — carries it only to photos from that camera: the others keep their
+own profile and Amount (the whole profile group, also when the edit carried only the Amount) and take the rest of the
+edit, in the same undo step, since refusing would hold back the rest of the edit from every photo. The decision is
+whether the carried profile fits the photo, made in one place for all of them; the command's result (and the import's
+report) counts those photos as `keptOwnProfile` and the app says so in a toast. A photo from another camera that names
+it anyway (settings written by an earlier version) renders without it; the import row and `profiles.list` carry
 `cameraModel` and the row's note says so. `crs:SupportsHighDynamicRange="False"` marks a profile made for standard
 dynamic range: in an HDR render it shapes the range up to SDR white and never clips the headroom above it away (its
 settings are slider offsets, which work in HDR as in SDR; a darkening post-crop vignette darkens the part up to SDR

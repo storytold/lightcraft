@@ -408,6 +408,11 @@ pub fn specs() -> Vec<CommandSpec> {
             let partial = p.get("settings").cloned().ok_or_else(|| bad("develop.merge", "missing settings"))?;
             let label = str_param(p, "label").unwrap_or("Edit").to_string();
             let id = active(s, "develop.merge")?;
+            // the camera rule `develop.profile` keeps: a profile made for another camera than this photo's is refused,
+            // naming both cameras (it would render as no profile here)
+            if let Some(why) = partial.get("profile").and_then(|g| g.get("id")).and_then(Value::as_str).and_then(|pid| s.profile_misfit(pid, id)) {
+                return Err(bad("develop.merge", why));
+            }
             let info = s.source_info(id);
             edit(s, "develop.merge", &label, |d| {
                 *d = merge_settings_for_photo(d, &partial, &info).map_err(|e| bad("develop.merge", e.to_string()))?;
@@ -909,15 +914,8 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             // a profile made for one camera (`crs:CameraModelRestriction`) is for that camera's photos only: on
             // another, it would render as no profile
-            if let Some(p) = s.lut_profiles.iter().find(|x| x.id == id)
-                && let Some(model) = p.camera_model()
-            {
-                let photo = active(s, "develop.profile")?;
-                if !s.profile_fits_photo(&id, photo) {
-                    let camera = s.catalog.photo(photo).map(|ph| ph.meta.camera.clone()).unwrap_or_default();
-                    let from = if camera.trim().is_empty() { "a camera that isn't recorded".to_string() } else { camera };
-                    return Err(bad("develop.profile", format!("profile “{}” is made for the {model} only; this photo is from {from}", p.name)));
-                }
+            if let Some(why) = s.profile_misfit(&id, active(s, "develop.profile")?) {
+                return Err(bad("develop.profile", why));
             }
             edit(s, "develop.profile", "Profile", |d| {
                 d.profile.id = id.clone();
@@ -1345,22 +1343,23 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Settings from Previous",
             ["Edit"],
             Some("Cmd+Alt+V"),
-            "{ids?, groups?: [settingsGroup] (default: the copy groups)} — from the photo that was active before this one",
+            "{ids?, groups?: [settingsGroup] (default: the copy groups)} — from the photo that was active before this one → {changed, from, keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera}",
             has_active,
             |s, p| {
                 let c = "develop.pastePrevious";
                 let prev =
                     s.previous_active.filter(|id| s.catalog.photo(*id).is_some_and(|ph| !ph.deleted)).ok_or_else(|| bad(c, "no previous photo"))?;
                 let groups = groups_param(p, c)?.unwrap_or_else(|| s.copy_groups.clone());
-                let partial = lightcraft_develop::extract_groups(&s.develop_of(prev).unwrap_or_default(), &groups);
+                let prev_settings = s.develop_of(prev).unwrap_or_default();
+                let partial = lightcraft_develop::extract_groups(&prev_settings, &groups);
+                let prev_profile = prev_settings.profile.id.clone();
                 let ids: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| *id != prev).collect();
                 let ops = ids
                     .iter()
                     .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
                     .filter_map(|(id, d)| {
                         // (a profile made for another camera than this photo's stays off it)
-                        let mut next = lightcraft_develop::apply_partial(&d, &partial, 1.0);
-                        s.keep_fitting_profile(id, &d, &mut next);
+                        let next = lightcraft_develop::apply_partial(&d, &s.carried_profile(id, Some(&prev_profile), &partial), 1.0);
                         s.develop_op(id, next, "Paste from Previous")
                     })
                     .collect::<Vec<_>>();
@@ -1377,7 +1376,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Edit Settings",
             ["Edit"],
             Some("Cmd+V"),
-            "{ids?, groups?: [settingsGroup] (paste only these of the copied groups)}",
+            "{ids?, groups?: [settingsGroup] (paste only these of the copied groups)} → {changed, keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera}",
             has_clipboard,
             |s, p| {
                 let c = "develop.paste";
@@ -1394,8 +1393,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
                     .filter_map(|(id, d)| {
                         // (a profile made for another camera than this photo's stays off it)
-                        let mut next = lightcraft_develop::apply_partial(&d, &clip, 1.0);
-                        s.keep_fitting_profile(id, &d, &mut next);
+                        let next = lightcraft_develop::apply_partial(&d, &s.carried_profile(id, None, &clip), 1.0);
                         s.develop_op(id, next, "Paste Settings")
                     })
                     .collect::<Vec<_>>();
@@ -1412,7 +1410,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sync Settings",
             [],
             None,
-            "{groups?} — copy the active photo's settings to all selected photos",
+            "{groups?} — copy the active photo's settings to all selected photos → {changed, keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera}",
             has_selection,
             |s, p| {
                 let c = "develop.sync";
@@ -1429,8 +1427,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter_map(|x| s.develop_of(x).map(|d| (x, d)))
                     .filter_map(|(x, dd)| {
                         // (a profile made for another camera than this photo's stays off it)
-                        let mut next = lightcraft_develop::apply_partial(&dd, &partial, 1.0);
-                        s.keep_fitting_profile(x, &dd, &mut next);
+                        let next = lightcraft_develop::apply_partial(&dd, &s.carried_profile(x, Some(&d.profile.id), &partial), 1.0);
                         s.develop_op(x, next, "Sync Settings")
                     })
                     .collect::<Vec<_>>();
@@ -1537,29 +1534,37 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         ),
         // ---- presets
-        cmd!("preset.apply", "Apply Preset", [], None, "{id: presetId, amount?: 0..200 (percent), ids?}", has_selection, |s, p| {
-            let pid = str_param(p, "id").ok_or_else(|| bad("preset.apply", "missing id"))?;
-            let preset = s.presets.iter().find(|x| x.id == pid).cloned().ok_or_else(|| bad("preset.apply", format!("unknown preset `{pid}`")))?;
-            let amount = f64_or(p, "amount", 100.0).clamp(0.0, 200.0) / 100.0;
-            // `id` names the preset here: the photos are `ids`, else the selection
-            let ids = s.targets(&json!({"ids": p.get("ids")}))?;
-            let ops = ids
-                .iter()
-                .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
-                .filter_map(|(id, _)| {
-                    // the same composition, white balance preparation and final scale as previews and import
-                    // (`Session::preset_applied`, issues #2159 and #2910)
-                    // (a profile made for another camera than this photo's stays off it, counted for the report)
-                    let (next, kept) = s.preset_applied_kept(id, &preset, amount)?;
-                    if kept {
-                        s.kept_own_profile.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    s.develop_op(id, next, &format!("Preset: {}", preset.name))
-                })
-                .collect::<Vec<_>>();
-            s.commit(&format!("Preset: {}", preset.name), Op::Batch { ops })?;
-            ok()
-        }),
+        cmd!(
+            "preset.apply",
+            "Apply Preset",
+            [],
+            None,
+            "{id: presetId, amount?: 0..200 (percent), ids?} → null, or {keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera}",
+            has_selection,
+            |s, p| {
+                let pid = str_param(p, "id").ok_or_else(|| bad("preset.apply", "missing id"))?;
+                let preset = s.presets.iter().find(|x| x.id == pid).cloned().ok_or_else(|| bad("preset.apply", format!("unknown preset `{pid}`")))?;
+                let amount = f64_or(p, "amount", 100.0).clamp(0.0, 200.0) / 100.0;
+                // `id` names the preset here: the photos are `ids`, else the selection
+                let ids = s.targets(&json!({"ids": p.get("ids")}))?;
+                let ops = ids
+                    .iter()
+                    .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
+                    .filter_map(|(id, _)| {
+                        // the same composition, white balance preparation and final scale as previews and import
+                        // (`Session::preset_applied`, issues #2159 and #2910)
+                        // (a profile made for another camera than this photo's stays off it, counted for the report)
+                        let (next, kept) = s.preset_applied_kept(id, &preset, amount)?;
+                        if kept {
+                            s.kept_own_profile.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        s.develop_op(id, next, &format!("Preset: {}", preset.name))
+                    })
+                    .collect::<Vec<_>>();
+                s.commit(&format!("Preset: {}", preset.name), Op::Batch { ops })?;
+                ok()
+            }
+        ),
         cmd!("preset.create", "Create Preset", ["Photo"], None, "{name, group?, groups?: [settingsGroup]}", has_active, |s, p| {
             let c = "preset.create";
             let id = active(s, c)?;
