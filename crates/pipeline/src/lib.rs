@@ -740,6 +740,8 @@ const GLOW_FIELDS_KEPT: usize = 2;
 /// Edge of the tiles a Glow light field is extracted from, and how many are in memory at once.
 const GLOW_TILE: usize = 1024;
 const GLOW_TILE_BATCH: usize = 4;
+/// Most pixels a light field runs through the stages before Glow at once: what a batch of tiles holds.
+const GLOW_WHOLE_PIXELS: usize = GLOW_TILE * GLOW_TILE * GLOW_TILE_BATCH;
 
 /// `work` (a window of the `full_w × full_h` output) grown by what noise reduction and lens blur read
 /// around it, so those stages see the same neighbours in a window as in a render of the whole frame.
@@ -773,6 +775,15 @@ pub fn glow_field(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<Arc<g
     if let Some(e) = lock().iter().find(|e| e.0 == source && e.1 == key) {
         return Some(e.2.clone());
     }
+    let keep = |field: glow::Field| {
+        let field = Arc::new(field);
+        let mut c = lock();
+        c.push((source, key, field.clone()));
+        if c.len() > GLOW_FIELDS_KEPT {
+            c.remove(0);
+        }
+        Some(field)
+    };
     let s = &*p.settings;
     let (full, fw, fh) = &p.full;
     // The seed is thresholded on full-resolution radiance, tile by tile, so an isolated 1-2 px lamp
@@ -782,9 +793,6 @@ pub fn glow_field(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<Arc<g
     // and only its own pixels are extracted, so every pixel counts once. Tiles are cut a few
     // batches at a time to bound memory; the scattering itself runs on the low-resolution grid.
     let mut extraction = glow::Extraction::new(s, (*fw, *fh))?;
-    let eyes = redeye::resolve(src, s, full, *fw, *fh, p.px_per_long);
-    let noise = colour_noise(src, info, p);
-    let black = black_noise(src, info, p);
     // luminance NR (a guided filter: two chained blurs) and defringe (min/max filters) read
     // neighbours too; reads_after_lin leaves them out for every window, the light field must not
     let halo = |sigma: f32| (6.0 * sigma).ceil() as usize + 4;
@@ -811,12 +819,22 @@ pub fn glow_field(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<Arc<g
         }
     }
     // a spot whose source is too far for a tile, or Lens Blur (its grid follows the image's size
-    // and its masks blur one after another): the whole frame, once, as one tile
+    // and its masks blur one after another): the whole frame, once, as one tile, or reduced to fit
+    // in what a batch of tiles holds
     let tiled = !lens_blur::renders(s, masks::max_masks(full, *fw, *fh));
-    let tiles: Vec<(PixelWindow, PixelWindow)> = tiles.into_iter().collect::<Option<_>>().filter(|_| tiled).unwrap_or_else(|| vec![(whole, whole)]);
+    let tiles: Vec<(PixelWindow, PixelWindow)> = match tiles.into_iter().collect::<Option<_>>().filter(|_| tiled) {
+        Some(tiles) => tiles,
+        None if fw.saturating_mul(*fh) <= GLOW_WHOLE_PIXELS => vec![(whole, whole)],
+        None => return keep(reduced_glow_field(src, info, p)?),
+    };
+    let eyes = redeye::resolve(src, s, full, *fw, *fh, p.px_per_long);
+    let noise = colour_noise(src, info, p);
+    let black = black_noise(src, info, p);
+    // (the source is turned and prefiltered once, for every batch)
+    let mut sampler = full.window_sampler(src);
     for batch in tiles.chunks(GLOW_TILE_BATCH) {
         let grown: Vec<PixelWindow> = batch.iter().map(|(_, g)| *g).collect();
-        let sampled = full.sample_windows(src, *fw, *fh, &grown);
+        let sampled = sampler.sample(*fw, *fh, &grown);
         for ((t, g), mut img) in batch.iter().zip(sampled) {
             let tile = Plan {
                 settings: Cow::Borrowed(s),
@@ -844,13 +862,45 @@ pub fn glow_field(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<Arc<g
             extraction.add_tile(&own, (t.x, t.y));
         }
     }
-    let field = Arc::new(extraction.finish(s, p.px_per_long)?);
-    let mut c = lock();
-    c.push((source, key, field.clone()));
-    if c.len() > GLOW_FIELDS_KEPT {
-        c.remove(0);
+    keep(extraction.finish(s, p.px_per_long)?)
+}
+
+/// [`glow_field`] of a frame too large to run through the stages before Glow whole at full resolution:
+/// extracted from a render of the whole frame reduced to [`GLOW_WHOLE_PIXELS`].
+// shortcut: a lamp smaller than the reduction is averaged with its surroundings before the extraction
+// knee, so it lights less than at full resolution; extract tile by tile once Lens Blur can run on tiles.
+fn reduced_glow_field(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<glow::Field> {
+    let s = &*p.settings;
+    let (full, fw, fh) = &p.full;
+    let k = (GLOW_WHOLE_PIXELS as f64 / fw.saturating_mul(*fh).max(1) as f64).sqrt().min(1.0);
+    let (w, h) = (((*fw as f64 * k) as usize).max(1), ((*fh as f64 * k) as usize).max(1));
+    let px_per_long = full.px_per_long(w);
+    let reduced = Plan {
+        settings: Cow::Borrowed(s),
+        frame: full.clone(),
+        w,
+        h,
+        px_per_long,
+        detail_scale: local::detail_scale(px_per_long, p.native_long),
+        eyes: redeye::resolve(src, s, full, w, h, px_per_long),
+        fixed_air: None,
+        keep: None,
+        mattes: p.mattes.clone(),
+        lens_subject: p.lens_subject.clone(),
+        full: (full.clone(), w, h),
+        origin: (0, 0),
+        glow_key: None,
+        frame_context: None,
+        ..*p
+    };
+    let mut img = full.sample(src, w, h);
+    lin_cpu(&mut img, info, &reduced, black_noise(src, info, &reduced));
+    local::denoise(&mut img, s, reduced.detail_scale, colour_noise(src, info, &reduced).as_ref());
+    if p.signed_nr {
+        local::clamp_after_nr(&mut img);
     }
-    Some(field)
+    lens_blur::apply_with(&mut img, s, full, px_per_long, reduced.mattes.as_deref(), reduced.lens_subject.as_deref());
+    glow::field(&img, s, (*fw, *fh), p.px_per_long)
 }
 
 /// Glow on the scene-linear image `img` of `p`'s render: scattered from its own pixels for a

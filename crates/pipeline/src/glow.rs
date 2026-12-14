@@ -756,6 +756,33 @@ mod integration_tests {
         assert_ne!(other.glow_key, keys[0], "a Glow edit must not reuse the old field");
     }
 
+    /// With Lens Blur on, a window of a frame too large to run whole takes its light from a reduced
+    /// render of the frame, and still matches the same crop of the full render closely.
+    #[test]
+    fn a_window_under_lens_blur_of_a_very_large_frame_matches_the_full_render() {
+        let (w, h) = (2600, 1700);
+        let lamp = |x: usize, y: usize, cx: usize, cy: usize| x.abs_diff(cx) < 14 && y.abs_diff(cy) < 14;
+        let src = Arc::new(Rgb32f::from_fn(w, h, |x, y| {
+            if lamp(x, y, 900, 650) || lamp(x, y, 1900, 1100) { [6.0, 5.0, 4.0] } else { [0.02 + 0.00002 * x as f32; 3] }
+        }));
+        let info = SourceInfo::default();
+        let mut s = DevelopSettings::default();
+        s.effects.glow.amount = 80.0;
+        s.effects.glow.spread = 100.0;
+        s.lens_blur.enabled = true;
+        s.lens_blur.amount = 10.0;
+        let req = RenderRequest::fit(w, h);
+        let full = render(&src, &info, &s, &req).image;
+        let win = PixelWindow { x: 760, y: 520, w: 300, h: 260 };
+        let mut wr = req;
+        wr.window = Some(win);
+        let part = render(&src, &info, &s, &wr).image;
+        let crop = full.crop(win.x, win.y, win.w, win.h);
+        let max_diff = part.data.iter().zip(&crop.data).flat_map(|(a, b)| (0..3).map(move |c| (a[c] as i32 - b[c] as i32).abs())).max();
+        eprintln!("largest 8-bit difference between a window and the full render: {max_diff:?}");
+        assert!(max_diff.is_some_and(|d| d <= 3), "window and full render differ by {max_diff:?} levels");
+    }
+
     /// Dehaze in a window of a large frame reads the whole frame's airlight after Glow, as a render of
     /// the whole frame does; a window of a small frame renders it whole and keeps its own airlight.
     #[test]
