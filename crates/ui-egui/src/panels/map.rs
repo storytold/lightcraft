@@ -2106,7 +2106,8 @@ fn albums(app: &mut LightcraftApp, ui: &mut egui::Ui, map_ui: &mut crate::state:
             true,
             &crate::panels::left::disclosure_name(open, name),
         );
-        let label = ui.add(egui::Label::new(egui::RichText::new(name).strong().color(Tokens::get(ui.ctx()).text)).sense(Sense::click()));
+        // a click on the name toggles too, but the header is one Tab stop: the disclosure button
+        let label = ui.add(egui::Label::new(egui::RichText::new(name).strong().color(Tokens::get(ui.ctx()).text)).sense(Sense::CLICK));
         if toggle.clicked() || label.clicked() {
             map_ui.albums_open = !open;
         }
