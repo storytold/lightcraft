@@ -486,7 +486,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     // the crop a Straighten drag began with: the drag's next step does not begin it again
                     u.crop_angle_from = app.ui.crop_angle_from;
                     let right_changed = u.right != app.ui.right;
-                    crate::docking::cancel_replaced_gesture(app, u.docking.as_deref());
+                    crate::docking::cancel_replaced_gesture(app, u.docking.as_ref());
                     app.ui = u;
                     if right_changed {
                         // noted now, as a command does: the next request may open a tool before a frame is drawn

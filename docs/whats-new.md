@@ -36,6 +36,11 @@
   menu (which now offers 800 % and 1600 %) and `view.navigate` all reach it, so you can check single pixels
   (issue #2652).
 
+### Close or group panels from their tool icons
+- Right-click Presets or a tool icon to close its panel or move it into the other panel's tab group.
+  Click the icon to reopen its panel at its saved place. In a locked workspace you can still open
+  panels and change tabs or tools. Closing and grouping require an unlocked workspace.
+
 ### Untouched raws keep their camera's preview
 - A raw you haven't edited that was imported before its camera's white balance moved to Kelvin shows the camera's
   preview again, as its thumbnail and as the loupe's first picture, instead of a render of the whole raw
