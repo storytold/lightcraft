@@ -652,7 +652,7 @@ fn source_strings_use_paintable_symbols() {
     // What's New as the dialog shows it
     for line in crate::panels::dialogs::WHATS_NEW.lines().map(str::trim) {
         let line = line.strip_prefix("### ").or_else(|| line.strip_prefix("## ")).or_else(|| line.strip_prefix("- ")).unwrap_or(line);
-        texts.push(("docs/whats-new.md".into(), crate::panels::dialogs::whats_new_line(line)));
+        texts.push(("docs/whats-new.md".into(), crate::panels::dialogs::whats_new_glyphs(crate::i18n::tr(line))));
     }
     let font = egui::FontId::new(13.0, egui::FontFamily::Proportional);
     let mut missing: Vec<String> = Vec::new();
@@ -998,6 +998,7 @@ fn german_ukrainian_italian_and_finnish_buttons_fit_the_bottom_bar_and_export_di
                 bounds.push((shape.galley.job.text.clone(), egui::Rect::from_min_size(shape.pos, shape.galley.size())))
             }
             egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, bounds)),
+            egui::epaint::Shape::PaintChunk(chunk) => chunk.iter().for_each(|clipped| collect(&clipped.shape, bounds)),
             _ => {}
         }
     }
@@ -1064,6 +1065,7 @@ fn painted_text(ctx: &egui::Context, app: &mut crate::LightcraftApp, language: L
                 text.push('\n');
             }
             egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, text)),
+            egui::epaint::Shape::PaintChunk(chunk) => chunk.iter().for_each(|clipped| collect(&clipped.shape, text)),
             _ => {}
         }
     }
@@ -1390,6 +1392,7 @@ fn plain_messages() -> std::collections::BTreeSet<String> {
     labels.extend([rules::bool_label(true), rules::bool_label(false)]);
     labels.extend(lightcraft_engine::rename::TOKENS.iter().map(|token| token.meaning));
     labels.extend(lightcraft_engine::rename::TEMPLATE_NOTES);
+    labels.extend(lightcraft_engine::export::SUBFOLDER_ALBUM_WARNINGS);
     labels.extend(crate::date_picker::WEEKDAY_SHORT);
     labels.extend(["Pick a date", "Year", "Month", "Day", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]);
     // the album pickers

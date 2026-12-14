@@ -322,6 +322,7 @@ pub fn removes_location(_photo: &lightcraft_catalog::Photo, _catalog: &lightcraf
 }
 
 /// The metadata to embed for `photo` under `o.metadata` / `o.remove_location`. `None` = embed nothing.
+/// `o.rights` replaces the rights fields (creator, notice, status, terms, URL) under every policy that embeds them.
 /// Keywords follow the catalog's keyword list (`Catalog::export_keywords`).
 pub fn export_metadata(photo: &lightcraft_catalog::Photo, catalog: &lightcraft_catalog::Catalog, o: &ExportOptions) -> Option<Metadata> {
     let m = &photo.meta;
@@ -336,6 +337,9 @@ pub fn export_metadata(photo: &lightcraft_catalog::Photo, catalog: &lightcraft_c
         software: Some("LightCraft".into()),
         ..Default::default()
     };
+    if let Some(r) = &o.rights {
+        r.apply(&mut out);
+    }
     match o.metadata {
         MetadataPolicy::None => return None,
         MetadataPolicy::Copyright => return Some(out),

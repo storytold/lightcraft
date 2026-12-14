@@ -26,6 +26,9 @@ fn panel(width: f32) -> (Vec<egui::epaint::TextShape>, Vec<(String, Rect)>) {
         group: "Film Stocks".into(),
         file: String::new(),
     });
+    // its LUT, loaded (`develop.profile` refuses an imported LUT it couldn't load): an identity table
+    let identity = lightcraft_pipeline::lut::Lut3d::parse_cube("LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n").unwrap();
+    lightcraft_pipeline::lut::register(LONG_ID, identity);
     app.run("develop.profile", json!({"id": LONG_ID})).unwrap();
     let photo = app.session.active().unwrap();
     let drawn = draw(&mut app, photo, width);

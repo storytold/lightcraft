@@ -14,7 +14,7 @@ It runs in one of these modes:
 | **Headless** | `lightcraft-cli mcp --headless`, or with `--demo`, `--library DIR` or FILES/FOLDERS | An in-process engine `Session`. Develop, render and export without a window. Plain `mcp` is this mode while no window accepts agents. |
 | **Connect** | `lightcraft-cli mcp --connect [127.0.0.1:7980]` | A running desktop app started with `lightcraft --control 7980`, through its loopback JSON-lines control channel ([control-protocol.md](control-protocol.md)). Use the same port in both. |
 
-The open-window and connect modes add the UI tools (screenshot, clicks, keys, pointer gestures).
+The connect mode, and the open-window mode while it can reach a window, add the UI tools (screenshot, clicks, keys, pointer gestures); a session without a window doesn't list them, with the exceptions below. In the open-window mode that means an established headless session (it stays headless until the MCP server restarts) and a session where agents aren't allowed. The exception: before a route is established, with agents allowed, the UI tools are listed even without an open window when the closed-app choice is `launch` (a UI call opens the app) or `error` (the call's message says to open it); with `headless` and no open window they are not listed.
 
 Options: `--library DIR` opens (or creates) a persistent LightCraft library — the same crash-safe
 format the desktop app uses (`~/Pictures/LightCraft Library` by default there) — so ratings, edits and albums
@@ -127,6 +127,32 @@ codex mcp add lightcraft-app -- "/absolute/path/lightcraft-cli" mcp
 "/absolute/path/LightCraft.app/Contents/MacOS/LightCraft" --library "/absolute/path/library" --control 7980
 codex mcp add lightcraft-app -- "/absolute/path/lightcraft-cli" mcp --connect 127.0.0.1:7980
 ```
+
+### Clients that start several connections
+
+Even a single desktop client can start a separate stdio server for each chat or a
+background discovery session. Each `mcp --library` process needs exclusive access.
+The first can hold the library even when you see no other chat. A second process
+returns an initialization error with the lock owner (program, process ID and
+computer when available) and exits. If the client shows only a failed handshake,
+check its server stderr log or the library's `catalog.lock.owner` for clues.
+Close the owning session normally. Do not delete the lock files.
+
+On a failed library open, the CLI writes the diagnostic to stderr and exits
+with status 1. For piped stdio it also makes a best-effort JSON-RPC error
+reply (code `-32000`) to the first complete `initialize` request with a
+string or integer ID, echoing that ID. Notifications, responses, null IDs and
+other methods do not get a startup reply. The CLI reads at most 1 MiB in
+total and waits up to two seconds for the newline-delimited request and
+the reply together. An incomplete request or a stalled pipe can leave the
+client with only the stderr diagnostic. These limits apply only to failed
+startup, not normal sessions.
+
+For concurrent connections, use the loopback example above. Open the intended
+library once in the desktop app with `--control 7980` and replace the headless
+registration with `mcp --connect 127.0.0.1:7980` for every connection. The desktop
+app owns the library and all clients share its state, including the selection.
+Check the active photo before editing.
 
 Choose one mode for a library: a headless server cannot open a library already locked by
 the desktop app. The open-window and connect modes edit the window's actual library and find
@@ -266,6 +292,7 @@ selected photo, and `export` uses the selection for batch export, as above.
 | `ui_inspect` | View, panel, window/image rects, selection, status |
 | `set_ui {state}` | Merge UI state, e.g. `{"view": "detail"}` |
 | `list_widgets {filter?}` / `click {widget \| x,y, count?, button?}` | Widgets by automation id; real egui clicks (`button: "right"` right-clicks) |
+| `reveal_widget {widget}` | Scrolls a Keyword List row (`keywordRow:<keyword>`, `keywordRowToggle:`, `keywordCheck:`, `keywordShow:`) into view, opening the levels above it; only rows near the view are built and listed |
 | `press_key {key, cmd?, shift?, alt?}` / `type_text {text}` | Keyboard input (shortcuts) |
 | `clipboard {action, text?}` | Cut, copy or paste in the focused text field (⌘X / ⌘C / ⌘V; refused when none has the focus; cut and copy write the system clipboard); `ui_inspect` → `copied` is what was copied |
 | `pointer_gesture {events}` | Gestures in normalized image coordinates (brush strokes, gradients, crop handles) |
@@ -430,7 +457,13 @@ until the export ends. EOF lets a pending export finish and preserves queued req
 photo, suppressing its response. Unknown/completed request ids are ignored. A photo already
 being processed finishes first: completed photos remain, each written with the existing atomic
 file writer, and there are no partial files to delete. Unrelated outputs and earlier exports
-are untouched. A failed export is an `isError` tool result. Transport mutexes recover poisoning.
+are untouched. In a headless batch export, a photo that fails while it is exported (a missing
+original, for one) is listed as `{photo, file, error}` in `files` and later photos continue
+exporting; when every photo fails, the request is an `isError` tool result that names the
+first failure. A photo that can't be prepared (a generated demo photo exported as Original, an
+export too large for the computer's memory) makes the whole request an `isError` tool result
+before anything is written, as in the desktop app. A failed single-photo export is an `isError`
+tool result. Transport mutexes recover poisoning.
 
 If a protocol write or flush fails, the CLI reports the output error and shuts down without
 waiting for stdin to close. Output failures are observable only when writing. An active direct

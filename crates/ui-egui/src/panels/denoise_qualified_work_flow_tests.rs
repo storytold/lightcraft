@@ -7,7 +7,6 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 const CLEAR: &str = "denoise:clear";
@@ -31,12 +30,16 @@ struct Owned {
 }
 impl Owned {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "lc-denoise-work-{}-{}",
-            std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
-        ));
-        std::fs::create_dir(&root).unwrap();
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = loop {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!("lc-denoise-work-{}-{n}", std::process::id()));
+            match std::fs::create_dir(&root) {
+                Ok(()) => break root,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("creating {}: {e}", root.display()),
+            }
+        };
         let mut owned = Self { root: root.canonicalize().unwrap(), protected: BTreeMap::new() };
         for name in ["originals", "models", "models/keep-model", "library", "library/denoise"] {
             std::fs::create_dir_all(owned.root.join(name)).unwrap();

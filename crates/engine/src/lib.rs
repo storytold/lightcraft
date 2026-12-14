@@ -106,7 +106,7 @@ pub use errors::{AiModel, ErrorKind};
 pub use fonts::{CRAFT_FONTS, CraftFont};
 use lightcraft_catalog::{Catalog, CatalogError, Filter, Op, PhotoId, Sort};
 use lightcraft_develop::DevelopSettings;
-pub use media::{RenderJob, SourceLevel};
+pub use media::{OriginalKeys, RenderJob, SourceLevel};
 use serde_json::Value;
 pub use view::{Browse, FilterChip, LibrarySource, Selection, SelectionState, filter_chips};
 pub use {lightcraft_catalog as catalog, lightcraft_develop as develop, lightcraft_gpu as gpu, lightcraft_pipeline as pipeline};
@@ -187,6 +187,11 @@ pub struct UndoEntry {
     pub(crate) retry_inverse: Vec<Op>,
     /// Sidecars still separated from their photo after a failed move or rollback.
     pub(crate) retry_sidecars: Vec<rename::SidecarMove>,
+    /// How the step's file moves treated each stem sidecar ([`rename::StemShares`]), reused by
+    /// its undo and redo (issue #4713).
+    pub(crate) stem_shares: rename::StemShares,
+    /// Session-only selection displaced by removing photos from the displayed album.
+    album_selection: Option<Box<(lightcraft_catalog::AlbumId, Selection)>>,
 }
 
 /// The one photo an undo step changes, when it changes exactly one through its edit, rating, flag,
@@ -231,6 +236,9 @@ impl FolderMove {
 /// An in-progress slider drag / brush stroke: one undo step when it ends.
 #[derive(Clone, Debug)]
 pub struct Interaction {
+    /// Which interaction this is: each begun one gets a new number, so a client that holds one
+    /// can tell that another began over it ([`Session::interaction_serial`]).
+    pub serial: u64,
     pub label: String,
     pub photo: PhotoId,
     pub original: Arc<DevelopSettings>,
@@ -333,6 +341,7 @@ pub struct Session {
     narrowed: Arc<[PhotoId]>,
     narrowed_gen: u64,
     narrow_key: Option<(u64, String)>,
+    visible_copies: u64,
     /// Photos in the current source with no filter on (cached like `visible`).
     total: Option<((u64, String), usize, Option<String>)>,
     pub undo: Vec<UndoEntry>,
@@ -343,6 +352,8 @@ pub struct Session {
     /// Exact filesystem repairs from discarded history; catalog inverses stay discarded.
     pub(crate) pending_sidecar_repairs: Vec<rename::SidecarMove>,
     pub interaction: Option<Interaction>,
+    /// The number the last begun interaction was given ([`Interaction::serial`]).
+    interaction_serial: u64,
     /// Set by a command whose change must not rewrite the photo's XMP sidecar even with auto-write on
     /// (a catalog-only edit of data the sidecar writer does not emit); consumed when the command ends.
     pub(crate) skip_auto_write: bool,
@@ -473,6 +484,14 @@ pub struct Session {
     /// Of [`Session::gps_edited`], the photos whose GPS change isn't on disk yet: left out of
     /// `prefs.json` until it is ([`Session::own_gps`]).
     pub(crate) gps_unconfirmed: std::collections::HashSet<PhotoId>,
+    /// Photos whose capture time was edited by a command in this library (Edit Capture Time): as
+    /// [`Session::gps_edited`] for the position, their sidecars take LightCraft's capture time as
+    /// it is ([`sidecar::CAPTURED_OWNED`]), so an edit undone back to no capture time is removed
+    /// from the sidecar too. Kept with the library's preferences (`prefs.json` `capturedOwned`).
+    pub captured_edited: std::collections::HashSet<PhotoId>,
+    /// Of [`Session::captured_edited`], the photos whose change isn't on disk yet
+    /// ([`Session::own_captured`]).
+    pub(crate) captured_unconfirmed: std::collections::HashSet<PhotoId>,
     /// Auto import: files seen in the watched folder and their size then (a file is imported once
     /// its size held between two scans).
     pub auto_import_seen: std::collections::HashMap<String, u64>,
@@ -489,6 +508,11 @@ pub struct Session {
     /// The last Synchronize Folder scan, which `folder.synchronize` acts on while it is current
     /// (see [`Session::take_folder_changes`]).
     pub folder_changes: Option<sync::FolderChanges>,
+    /// For each photo, how many times a change that went through the undo history (an edit, an undo or a redo) altered
+    /// its detector-made regions ([`cmd::face_detect::detector_made`]); photos never so changed are absent. Background
+    /// detection is not one of them. A saved folder scan ignores a photo's detector-made regions only while its count
+    /// stays as it was when the scan began.
+    pub(crate) detector_region_edits: std::collections::HashMap<PhotoId, u64>,
     /// Background tasks in flight (imports, exports, preview builds…), for the activity stack and
     /// `activity.list` / `activity.cancel`.
     pub activity: activity::Activity,
@@ -586,12 +610,14 @@ impl Session {
             narrowed: Vec::new().into(),
             narrowed_gen: 0,
             narrow_key: None,
+            visible_copies: 0,
             total: None,
             undo: Vec::new(),
             commits: 0,
             redo: Vec::new(),
             pending_sidecar_repairs: Vec::new(),
             interaction: None,
+            interaction_serial: 0,
             skip_auto_write: false,
             reload_tickets: Default::default(),
             unsaved_sidecars: Default::default(),
@@ -649,6 +675,8 @@ impl Session {
             target_album: None,
             gps_edited: Default::default(),
             gps_unconfirmed: Default::default(),
+            captured_edited: Default::default(),
+            captured_unconfirmed: Default::default(),
             auto_import_seen: Default::default(),
             keyword_sets: Vec::new(),
             keyword_set: None,
@@ -656,6 +684,7 @@ impl Session {
             before: Default::default(),
             import_probes: Default::default(),
             folder_changes: None,
+            detector_region_edits: Default::default(),
             activity: Default::default(),
             preview_build: None,
             prep: Default::default(),
@@ -819,8 +848,17 @@ impl Session {
     /// it is journaled all the same (replaying it leaves the same changes), and what is left of its rollback is the
     /// undo step: undoing it finishes the rollback. The error still reaches the caller.
     pub fn commit(&mut self, label: &str, op: Op) -> Result<()> {
+        self.commit_with_read_invalidation(label, op, true)
+    }
+
+    /// A completed source read must leave newer pending reads usable.
+    pub(crate) fn commit_with_read_invalidation(&mut self, label: &str, op: Op, invalidate_reads: bool) -> Result<()> {
+        let album_order = self.album_removal_order(&op);
+        if album_order.is_some() {
+            self.end_interaction()?;
+        }
         let fwd = op.clone();
-        let (inv, failure) = match self.apply_through(op, Catalog::apply_new) {
+        let (inv, failure) = match self.apply_through(op, Catalog::apply_new, invalidate_reads) {
             Ok(inv) => (inv, None),
             Err(EngineError::Catalog(CatalogError::PartlyApplied { cause, remaining })) => {
                 let remaining = *remaining;
@@ -839,8 +877,17 @@ impl Session {
                 i.superseded = Some((after, edited));
             }
         }
+        let album_selection = if failure.is_none() { self.follow_album_change(album_order, None) } else { None };
         self.pending_log.push(fwd);
-        self.undo.push(UndoEntry { label: label.to_string(), op: inv, folder: None, retry_inverse: Vec::new(), retry_sidecars: Vec::new() });
+        self.undo.push(UndoEntry {
+            label: label.to_string(),
+            op: inv,
+            folder: None,
+            retry_inverse: Vec::new(),
+            retry_sidecars: Vec::new(),
+            stem_shares: rename::StemShares::new(),
+            album_selection,
+        });
         self.commits = self.commits.wrapping_add(1);
         if self.undo.len() > UNDO_LIMIT {
             let mut dropped = self.undo.remove(0);
@@ -854,32 +901,51 @@ impl Session {
 
     /// [`Catalog::apply`] for what brings back what was (an undo or a redo).
     fn apply_catalog(&mut self, op: Op) -> Result<Op> {
-        self.apply_through(op, Catalog::apply)
+        self.apply_through(op, Catalog::apply, true)
     }
 
     /// Apply `op` with `apply` (the catalog's way in for a new edit or for bringing back what
     /// was), then forget what the session cached of the photos it replaced.
-    fn apply_through(&mut self, op: Op, apply: fn(&mut Catalog, Op) -> std::result::Result<Op, lightcraft_catalog::CatalogError>) -> Result<Op> {
-        // Retain only cache IDs while the catalog consumes the operation. Cloning an import
-        // batch here also cloned every photo, although commit already keeps the journal copy.
+    fn apply_through(&mut self, op: Op, apply: fn(&mut Catalog, Op) -> std::result::Result<Op, CatalogError>, invalidate_reads: bool) -> Result<Op> {
+        // Retain only the affected IDs while the catalog consumes the operation. Cloning an
+        // import batch here would clone every photo, although commit already keeps the journal copy.
         let mut invalidated = Vec::new();
         let mut denoise_changed = Vec::new();
         // photos whose file was replaced: the faces made from the old pixels go too (issue #1524)
         let mut replaced = Vec::new();
+        // whether a photo's detector-made regions are replaced by different ones (they are not compared again after the apply)
+        let mut detector_regions_changed = Vec::new();
         let mut pending = vec![&op];
         while let Some(op) = pending.pop() {
             match op {
-                Op::SetContent { id, .. } => {
-                    invalidated.push(*id);
-                    replaced.push(*id);
+                Op::SetContent { id, content_hash, .. } => {
+                    invalidated.push((*id, true));
+                    // the same bytes on record (Convert to DNG keeps the raw's hash and records the DNG's size): the faces
+                    // made from them stay, and the photo isn't searched again
+                    if content_hash.is_none() || self.catalog.photo(*id).is_none_or(|p| p.content_hash != *content_hash) {
+                        replaced.push(*id);
+                    }
                 }
                 Op::SetDevelop { id, settings, .. }
                     if self.catalog.photo(*id).is_some_and(|p| p.develop.enhance.denoise_model != settings.enhance.denoise_model) =>
                 {
                     denoise_changed.push(*id);
                 }
-                Op::SetFile { id, .. } | Op::Relink { id, .. } | Op::RemovePhoto { id } => invalidated.push(*id),
-                Op::AddPhoto { photo } => invalidated.push(photo.id),
+                Op::SetFile { id, .. } | Op::Relink { id, .. } => invalidated.push((*id, true)),
+                // Removing or restoring a photo does not change its file. Pending reads re-check
+                // membership at completion, so a restored same-file copy can use the result.
+                Op::RemovePhoto { id } | Op::SetEmbeddedLens { id, .. } => invalidated.push((*id, false)),
+                Op::AddPhoto { photo } => invalidated.push((photo.id, false)),
+                Op::SetMeta { id, meta } => {
+                    use cmd::face_detect::detector_made;
+                    if self
+                        .catalog
+                        .photo(*id)
+                        .is_some_and(|p| !p.meta.regions.iter().filter(|r| detector_made(r)).eq(meta.regions.iter().filter(|r| detector_made(r))))
+                    {
+                        detector_regions_changed.push(*id);
+                    }
+                }
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
             }
@@ -889,10 +955,16 @@ impl Session {
         if applied.is_err() && !matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
             return applied.map_err(Into::into);
         }
+        for id in detector_regions_changed {
+            *self.detector_region_edits.entry(id).or_default() += 1;
+        }
         for id in denoise_changed {
             self.denoise_photo_changed(id);
         }
-        for id in invalidated {
+        for (id, source_changed) in invalidated {
+            if source_changed && invalidate_reads {
+                self.reload_tickets.invalidate(id);
+            }
             self.media.forget(id);
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -966,14 +1038,16 @@ impl Session {
         }
     }
 
-    /// Fold the last `n` undo steps into one (commands that commit step by step because each op
-    /// depends on the state the previous one left).
     /// How many undo steps were committed in this session so far: what a command that commits
     /// several steps compares before and after to merge them ([`Session::merge_undo`]).
     pub fn commits(&self) -> u64 {
         self.commits
     }
 
+    /// Fold the last `n` undo steps into one, labelled `label` (commands that commit step by step because each op
+    /// depends on the state the previous one left). They stay apart when one of them moved a folder or was applied in
+    /// part, or when the files they moved can't each be moved back by one move as undoing them one by one would
+    /// ([`Session::merged_stem_shares`]).
     pub fn merge_undo(&mut self, n: usize, label: &str) {
         if n < 2 || n > self.undo.len() {
             return;
@@ -983,6 +1057,7 @@ impl Session {
         if entries.iter().any(|e| e.folder.is_some() || !e.retry_inverse.is_empty() || !e.retry_sidecars.is_empty()) {
             return;
         }
+        let Some(stem_shares) = self.merged_stem_shares(&rename::RealFs, entries) else { return };
         let tail = self.undo.split_off(self.undo.len() - n);
         let ops = tail.into_iter().rev().map(|e| e.op).collect();
         self.undo.push(UndoEntry {
@@ -991,7 +1066,57 @@ impl Session {
             folder: None,
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            stem_shares,
+            album_selection: None,
         });
+    }
+
+    /// The stem shares of the undo steps `steps` (oldest first) merged into one (issue #4713), or `None` when one step
+    /// can't stand for them. The merged step moves each photo once, between its path now and its path before the first
+    /// of the steps that moved it. That move must treat the photo's sidecars as the steps did one after the other, each
+    /// with the decision it took for that photo (read from that step alone: another photo's step can have moved between
+    /// the same two paths): which packet it owned where it started, and where each went ([`rename::chain_share`], which
+    /// also looks at the sidecars on `fs` now). A photo whose moves no single move can stand for, or whose moves were
+    /// decided by some of the steps and not by others, keeps the steps apart. A photo none of the steps decided for
+    /// is decided by the library when the merged step is undone, as before.
+    fn merged_stem_shares(&self, fs: &dyn rename::MoveFs, steps: &[UndoEntry]) -> Option<rename::StemShares> {
+        // per photo: its path before each step that sets it, in order
+        let mut paths: std::collections::HashMap<PhotoId, Vec<(usize, String)>> = std::collections::HashMap::new();
+        for (i, step) in steps.iter().enumerate() {
+            for (id, before) in rename::file_sources(&step.op) {
+                paths.entry(id).or_default().push((i, before));
+            }
+        }
+        let mut shares = rename::StemShares::new();
+        for (id, befores) in paths {
+            let Some(lightcraft_catalog::Source::File { path: now }) = self.catalog.photo(id).map(|p| p.source.clone()) else { continue };
+            let Some((_, start)) = befores.first() else { continue };
+            // The moves of the photo, in order, each with where it took the photo and its decision (a step that left the
+            // photo where it was, a merged a → b → a, moved nothing).
+            let afters = befores.iter().skip(1).map(|(_, path)| path).chain(std::iter::once(&now));
+            let mut chain: Vec<(String, rename::StemShare)> = Vec::new();
+            let mut undecided = false;
+            for ((i, before), after) in befores.iter().zip(afters) {
+                if before == after {
+                    continue;
+                }
+                match steps.get(*i).and_then(|step| rename::share_of(&step.stem_shares, before, after)) {
+                    Some(share) => chain.push((after.clone(), share)),
+                    None => undecided = true,
+                }
+            }
+            if undecided {
+                if chain.is_empty() {
+                    continue;
+                }
+                return None;
+            }
+            if let Some(share) = rename::chain_share(fs, start, &chain)? {
+                // (the merged step's move is the first rename's: from where the photo started to where it is now)
+                shares.insert((start.clone(), now), share);
+            }
+        }
+        Some(shares)
     }
 
     /// Where things stand before a command commits a step it may have to take back if it then fails
@@ -1096,6 +1221,7 @@ impl Session {
 
     pub(crate) fn undo_step_with(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
         let mut e = self.undo.pop().ok_or_else(|| EngineError::Other("nothing to undo".into()))?;
+        let album_order = self.album_removal_order(&e.op);
         let redo = match self.apply_with_files(&mut e, fs) {
             Ok(r) => r,
             Err(err) => {
@@ -1108,6 +1234,7 @@ impl Session {
                 return Err(err);
             }
         };
+        let album_selection = self.follow_album_change(album_order, e.album_selection);
         self.show_undone(&e.op);
         self.pending_log.push(e.op);
         self.redo.push(UndoEntry {
@@ -1116,6 +1243,8 @@ impl Session {
             folder: e.folder.as_ref().map(FolderMove::reversed),
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            stem_shares: std::mem::take(&mut e.stem_shares),
+            album_selection,
         });
         Ok(e.label)
     }
@@ -1135,7 +1264,15 @@ impl Session {
             }
             op => Op::Batch { ops: std::iter::once(op).chain(std::mem::take(&mut e.retry_inverse)).collect() },
         };
-        Some(UndoEntry { label: e.label.clone(), op, folder: None, retry_inverse: Vec::new(), retry_sidecars: Vec::new() })
+        Some(UndoEntry {
+            label: e.label.clone(),
+            op,
+            folder: None,
+            retry_inverse: Vec::new(),
+            retry_sidecars: Vec::new(),
+            stem_shares: e.stem_shares.clone(),
+            album_selection: None,
+        })
     }
 
     pub fn redo_step(&mut self) -> Result<String> {
@@ -1144,6 +1281,15 @@ impl Session {
 
     pub(crate) fn redo_step_with(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
         let mut e = self.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
+        let album_order = self.album_removal_order(&e.op);
+        // Finish the drag with its original Auto Sync selection. A new edit
+        // clears redo, so hold this entry out of the stack until it commits.
+        if (album_order.is_some() || e.album_selection.is_some())
+            && let Err(err) = self.end_interaction()
+        {
+            self.redo.push(e);
+            return Err(err);
+        }
         let undo = match self.apply_with_files(&mut e, fs) {
             Ok(r) => r,
             Err(err) => {
@@ -1154,6 +1300,7 @@ impl Session {
                 return Err(err);
             }
         };
+        let album_selection = self.follow_album_change(album_order, e.album_selection);
         self.show_undone(&e.op);
         self.pending_log.push(e.op);
         self.undo.push(UndoEntry {
@@ -1162,6 +1309,8 @@ impl Session {
             folder: e.folder.as_ref().map(FolderMove::reversed),
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            stem_shares: std::mem::take(&mut e.stem_shares),
+            album_selection,
         });
         Ok(e.label)
     }
@@ -1169,7 +1318,8 @@ impl Session {
     /// After an undo or redo that changed one photo (its edit, rating, flag, label, metadata or
     /// versions), that photo becomes the active one, as in Lightroom Classic, so the change is on
     /// screen (issue #293). It joins the selection if it isn't in it; nothing changes for steps
-    /// that touch several photos, albums or files, or for a photo not in the current view.
+    /// that touch several photos or files, or for a photo not in the current view. Album
+    /// membership changes handle their own selection in `follow_album_change`.
     fn show_undone(&mut self, op: &Op) {
         let Some(id) = single_photo(op, 0) else { return };
         if self.selection.active == Some(id) || !self.visible().contains(&id) {
@@ -1211,7 +1361,11 @@ impl Session {
             }
         };
         let moves = self.file_moves(op);
-        if let Err(mut e) = rename::move_all(fs, &moves) {
+        // The step's own decisions first; a move it has none for (an older step, or one merged
+        // from several renames of a photo) is decided by the library as it is now.
+        let mut shares = self.stem_shares(fs, &moves);
+        rename::overlay_shares(&mut shares, &entry.stem_shares);
+        if let Err(mut e) = rename::move_all_shared(fs, &moves, &shares) {
             entry.retry_sidecars.append(&mut e.pending_sidecars);
             if e.stuck.is_empty() {
                 undo_folder();
@@ -1247,7 +1401,7 @@ impl Session {
                     self.pending_log.push(entry.op.clone());
                 }
                 let back: Vec<(String, String)> = moves.iter().rev().map(|(a, b)| (b.clone(), a.clone())).collect();
-                let moved_back = rename::move_all(fs, &back);
+                let moved_back = rename::move_all_shared(fs, &back, &shares);
                 // (what is left of a rollback that failed part-way must follow the files as far as they went back,
                 // not move them again)
                 let e = match e {
@@ -1358,7 +1512,9 @@ impl Session {
             return Vec::new();
         }
         let Some(old) = self.develop_of(id) else { return Vec::new() };
-        // (Remove Hot Pixels, omitted when off, is stated: switching it off is a change)
+        // (Remove Hot Pixels, omitted when off, and an identity channel mixer, omitted from stored
+        // JSON, are stated on both sides as `hdr` below: switching either back is a change the synced
+        // photos receive, not a key the delta silently drops)
         let mut old_json = old.to_json_for_merge();
         let mut new_json = new.to_json_for_merge();
         // False is omitted from stored profile JSON. Keep it explicit for this comparison so
@@ -1368,6 +1524,9 @@ impl Session {
         // Compare actual HDR leaves even when persisted defaults omit the whole HDR object.
         old_json["hdr"] = serde_json::json!(old.hdr);
         new_json["hdr"] = serde_json::json!(new.hdr);
+        // Lens Blur is compared as stored, defaults left out, as on main: to_json_for_merge states them for copying only (issue #5190)
+        old_json["lens_blur"] = serde_json::json!(old.lens_blur);
+        new_json["lens_blur"] = serde_json::json!(new.lens_blur);
         let Some(mut delta) = json_delta(&old_json, &new_json) else { return Vec::new() };
         if let Some(o) = delta.as_object_mut() {
             for k in ["spots", "red_eye", "version", "process"] {
@@ -1387,6 +1546,19 @@ impl Session {
                 if optics.is_empty() {
                     o.remove("optics");
                 }
+            }
+            // The channel mixer is one matrix, so it goes over whole. The delta is leaf-wise: a pick or
+            // a swap on the active photo would send only the coefficients that changed there, and a
+            // photo whose mixer was different would keep its others, a matrix neither photo had.
+            if o.contains_key("channel_mixer") {
+                o.insert("channel_mixer".into(), new_json["channel_mixer"].clone());
+            }
+            // A measurement is one scan's, and `merged` takes a partial one as the whole: send the active
+            // photo's whole measurement (null when it was cleared), never the leaves that changed.
+            if let Some(n) = o.get_mut("negative").and_then(Value::as_object_mut)
+                && n.contains_key("measured")
+            {
+                n.insert("measured".into(), new_json["negative"]["measured"].clone());
             }
             if o.is_empty() {
                 return Vec::new();
@@ -1504,8 +1676,18 @@ impl Session {
             self.apply_silent(Op::SetDevelop { id, settings: Arc::new(on), label: label.into(), edited: original_edited.clone() })?;
         }
         let original = self.develop_of(id).unwrap_or_default();
-        self.interaction = Some(Interaction { label: label.into(), photo: id, original, original_edited, crop_edited: false, superseded: None });
+        self.interaction_serial = self.interaction_serial.wrapping_add(1);
+        let serial = self.interaction_serial;
+        self.interaction =
+            Some(Interaction { serial, label: label.into(), photo: id, original, original_edited, crop_edited: false, superseded: None });
         Ok(())
+    }
+
+    /// The number of the running interaction, if there is one. Another `begin_interaction` over it
+    /// gives the new one a different number, so a client that began one and finds this changed (or
+    /// gone) no longer holds it.
+    pub fn interaction_serial(&self) -> Option<u64> {
+        self.interaction.as_ref().map(|i| i.serial)
     }
 
     /// Commit the interaction as one undo step (no-op if nothing changed).
@@ -1627,12 +1809,9 @@ impl Session {
                     self.view_filter(self.source, &Filter::default())
                 }
             });
-            // Views whose order or photos are not the query's alone are worked out whole each time: an album in
-            // its own order, Recently Added (how far back it reaches moves with every import), Missing Photos.
-            let own_order = matches!(self.source, LibrarySource::Album(a) if self.sort.key == lightcraft_catalog::SortKey::CaptureDate
-                && self.filter == Filter::default()
-                && self.catalog.album(a).is_some_and(|al| !al.is_smart()));
-            let whole = own_order || matches!(self.source, LibrarySource::RecentlyAdded | LibrarySource::Missing);
+            // Views whose photos are not the query's alone are worked out whole each time: Recently Added (how far
+            // back it reaches moves with every import) and Missing Photos.
+            let whole = matches!(self.source, LibrarySource::RecentlyAdded | LibrarySource::Missing);
             // A view that asks about "the last N days" (itself, or through a smart album it looks into) changes
             // with the clock as well as with edits: a photo nobody touched can stop matching. It is asked whole.
             let clocked = filter_depends_on_clock(&f, &self.catalog);
@@ -1667,36 +1846,29 @@ impl Session {
                 self.library_folder = None;
                 return self.visible_unnarrowed();
             }
-            if matches!(self.source, LibrarySource::Album(_))
-                && self.sort.key == lightcraft_catalog::SortKey::CaptureDate
-                && let LibrarySource::Album(a) = self.source
-                && let Some(al) = self.catalog.album(a)
-                && !al.is_smart()
-                && self.filter == Filter::default()
-            {
-                // each photo's place looked up, not searched for (a big album sorted in O(n log n))
-                let mut place: std::collections::HashMap<PhotoId, usize> = std::collections::HashMap::with_capacity(al.photos.len());
-                for (i, id) in al.photos.iter().enumerate() {
-                    place.entry(*id).or_insert(i);
-                }
-                visible.sort_by_key(|id| place.get(id).copied().unwrap_or(usize::MAX));
-                if !self.sort.ascending {
-                    visible.reverse();
-                }
-            }
             if self.source == LibrarySource::RecentlyAdded {
                 // newest import first, whatever the sort direction (the grid groups by import day);
                 // a batch stays in file order (name, then id)
                 let cat = &self.catalog;
-                visible.sort_by(|a, b| {
-                    let key = |id: &PhotoId| cat.photo(*id).map(|p| p.imported.clone()).unwrap_or_default();
-                    let name = |id: &PhotoId| cat.photo(*id).map(|p| p.file_name.as_str());
-                    let by_name = match (name(a), name(b)) {
-                        (Some(x), Some(y)) => lightcraft_catalog::query::cmp_name(x, y),
-                        _ => std::cmp::Ordering::Equal,
-                    };
-                    key(b).cmp(&key(a)).then(by_name).then(a.cmp(b))
+                let mut entries: Vec<_> = visible
+                    .iter()
+                    .map(|&id| {
+                        let photo = cat.photo(id);
+                        (id, photo.map_or("", |p| p.imported.as_str()), photo.map(|p| p.file_name.as_str()))
+                    })
+                    .collect();
+                entries.sort_unstable_by(|(a, date_a, name_a), (b, date_b, name_b)| {
+                    date_b
+                        .cmp(date_a)
+                        .then_with(|| match (name_a, name_b) {
+                            (Some(x), Some(y)) => lightcraft_catalog::query::cmp_name(x, y),
+                            _ => std::cmp::Ordering::Equal,
+                        })
+                        .then(a.cmp(b))
                 });
+                for (id, (sorted, _, _)) in visible.iter_mut().zip(entries) {
+                    *id = sorted;
+                }
             }
             if self.source == LibrarySource::Missing {
                 // only the photos the query kept (library photos, not Local browse records) are checked
@@ -1809,8 +1981,17 @@ impl Session {
         self.total.as_ref().map(|t| t.1)
     }
 
+    /// A copy of the visible list. Costs what the view holds: a frame must take [`Self::visible_shared`]
+    /// (or the slice [`Self::visible`] lends) instead.
     pub fn visible_cloned(&mut self) -> Vec<PhotoId> {
+        self.visible_copies += 1;
         self.visible().to_vec()
+    }
+
+    /// How many times [`Self::visible_cloned`] copied the list in this session (a frame that
+    /// copies it each time shows here).
+    pub fn visible_copies(&self) -> u64 {
+        self.visible_copies
     }
 
     /// After the source changes, the active photo follows the rule every source shares: it stays

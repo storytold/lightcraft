@@ -131,6 +131,11 @@ impl Decoded {
         to_working(self)
     }
 
+    /// Convert owned pixels to the working space in their existing allocation.
+    pub fn into_working(self) -> Rgb32f {
+        working_pixels(self.image, &self.space, self.alpha.as_ref())
+    }
+
     /// Display-encoded 8-bit sRGB (gamut clipped), with alpha.
     pub fn to_srgb8(&self) -> Rgba8 {
         let m = self.space.to_space(&lightcraft_color::SRGB);
@@ -283,14 +288,16 @@ fn check_has_pixels(format: Format, image: &Rgb32f) -> Result<()> {
 /// The working space has no alpha: transparency is flattened onto white, in linear light like the rest
 /// of the pipeline (issue #1212).
 pub fn to_working(d: &Decoded) -> Rgb32f {
-    let mut img = if d.space.is_working() {
-        d.image.clone()
-    } else {
-        let m = d.space.to_working().to_f32();
-        d.image.map(|p| mat_apply(&m, p))
-    };
+    working_pixels(d.image.clone(), &d.space, d.alpha.as_ref())
+}
+
+fn working_pixels(mut img: Rgb32f, space: &SourceSpace, alpha: Option<&Plane>) -> Rgb32f {
+    if !space.is_working() {
+        let m = space.to_working().to_f32();
+        img.map_in_place(|p| mat_apply(&m, p));
+    }
     // white is (1, 1, 1) in the working space too: the conversion is white-preserving
-    if let Some(a) = d.alpha.as_ref().filter(|a| a.width == img.width && a.height == img.height) {
+    if let Some(a) = alpha.filter(|a| a.width == img.width && a.height == img.height) {
         for (p, &av) in img.data.iter_mut().zip(&a.data) {
             let av = av.clamp(0.0, 1.0);
             *p = p.map(|c| c * av + (1.0 - av));
