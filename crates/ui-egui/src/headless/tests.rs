@@ -1498,24 +1498,41 @@ fn profile_browser_with_a_large_lut_pack_builds_only_visible_cells() {
 fn a_focused_profile_cell_stays_built_when_scrolled_out_of_view() {
     let mut h = demo([1400.0, 700.0]);
     let t = Duration::from_secs(10);
+    for i in 0..60 {
+        h.app.session.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
+            id: format!("lut:pack-{i:03}"),
+            name: format!("Look {i:03}"),
+            group: "Film Pack".into(),
+            file: String::new(),
+        });
+    }
     h.request("ui.set", json!({"view": "detail"}), t);
     h.request("engine.execute", json!({"command": "panel.profiles"}), t);
     h.settle(SETTLE);
     h.step();
     let cells = |h: &Headless| h.app.widgets.iter().filter(|(w, _)| w.starts_with("profileCell:")).map(|(w, _)| w.clone()).collect::<Vec<_>>();
     let target = "profileCell:lc.color".to_string();
-    assert!(cells(&h).contains(&target), "built-in cell is in view: {:?}", cells(&h));
-    // record focus on it (as a real Tab stop would after click/keyboard)
+    let before = cells(&h);
+    assert!(before.contains(&target), "built-in cell is in view: {before:?}");
+    assert!(!before.iter().any(|w| w.starts_with("profileCell:lut:")), "the pack is still below the fold: {before:?}");
     crate::panels::profiles::Held::hold_for_test(&h.view.ctx, "", "lc.color");
     h.step();
     assert!(cells(&h).contains(&target), "still built while in view after hold: {:?}", cells(&h));
-    // scroll far so the band no longer includes the Basic group
+    // ui.scroll is a wheel at the pointer: hover the browser so the right panel takes it
+    let r = h.request("ui.hoverWidget", json!({"id": target.clone()}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    let mut after = Vec::new();
     for _ in 0..50 {
         h.request("ui.scroll", json!({"dy": -800}), t);
         h.step();
+        after = cells(&h);
+        // pack cells only appear once the wheel has actually moved the band
+        if after.iter().any(|w| w.starts_with("profileCell:lut:")) {
+            break;
+        }
     }
-    h.step();
-    assert!(cells(&h).contains(&target), "the focused cell is still built after scrolling out of view: {target}; cells: {:?}", cells(&h));
+    assert!(after.iter().any(|w| w.starts_with("profileCell:lut:")), "the scroll reached the pack (the wheel hit the browser): {after:?}");
+    assert!(after.contains(&target), "the focused cell is still built after scrolling out of view: {target}; cells: {after:?}");
 }
 
 /// The preset applied to a photo is still marked (and its Amount slider back) after visiting

@@ -18,11 +18,16 @@ use crate::{HoverPreview, LightcraftApp};
 /// Thumbnail columns.
 const COLUMNS: usize = 2;
 
-/// Texture long edge (px) for a `cw`-point cell at `ppp`, snapped to the engine thumb buckets
-/// (`media::source::THUMB_SIZES`) so a window resize does not re-key every variant. Capped at
-/// the engine's Thumb max (512): a 520 pt panel at 2× needs ~468 px to stay crisp.
-fn thumb_edge(cw: f32, ppp: f32) -> usize {
-    let need = (cw * ppp).ceil().max(16.0);
+/// Texture long edge (px) for a `cw` × `th`-point cell at `ppp`, for a photo `w` × `h`, snapped
+/// to the engine thumb buckets (`media::source::THUMB_SIZES`) so a window resize does not re-key
+/// every variant. Capped at the engine's Thumb max (512).
+///
+/// `variant_job` fits the photo into `edge`×`edge`, and `cover_uv` fills the (always landscape)
+/// cell, so both cover axes matter: a portrait's texture width is `edge * (w/h)` and must still
+/// cover `cw * ppp`, and a landscape's height must cover `th * ppp`.
+fn thumb_edge(cw: f32, th: f32, ppp: f32, w: u32, h: u32) -> usize {
+    let (w, h) = (w.max(1) as f32, h.max(1) as f32);
+    let need = (cw * ppp * (h / w).max(1.0)).max(th * ppp * (w / h).max(1.0)).ceil().max(16.0);
     lightcraft_engine::media::thumb_bucket(need as usize)
 }
 
@@ -135,7 +140,8 @@ fn show_with_thumbnail(
         let gap = 8.0;
         let cw = ((ui.available_width() - 44.0 - gap * (COLUMNS as f32 - 1.0)) / COLUMNS as f32).max(40.0);
         let th = (cw * 0.75).round();
-        let edge = thumb_edge(cw, ppp);
+        let (pw, ph) = app.session.catalog.photo(id).map(|p| (p.width, p.height)).unwrap_or((1, 1));
+        let edge = thumb_edge(cw, th, ppp, pw, ph);
         let row_h = th + 30.0;
         let nrows = list.len().div_ceil(COLUMNS);
         let top = ui.cursor().top();
@@ -573,17 +579,19 @@ mod thumb_edge_tests {
     /// Snapped to the engine buckets: a resize reuses the same cache key until the next bucket.
     #[test]
     fn thumb_edge_snaps_to_engine_buckets() {
-        // 109 pt cell at 1× needs ~109 px → 128
-        assert_eq!(thumb_edge(109.0, 1.0), 128);
-        // 109 pt at 2× needs ~218 px → 256
-        assert_eq!(thumb_edge(109.0, 2.0), 256);
-        // 234 pt (520 pt panel) at 1× needs ~234 px → 256
-        assert_eq!(thumb_edge(234.0, 1.0), 256);
-        // 234 pt at 2× needs ~468 px → 512 (engine Thumb max; 520 is only for_size's cut-off)
-        assert_eq!(thumb_edge(234.0, 2.0), 512);
+        // 109 × 82 pt cell; square photo at 1× → 128
+        assert_eq!(thumb_edge(109.0, 82.0, 1.0, 1000, 1000), 128);
+        // square at 2× needs ~218 px → 256
+        assert_eq!(thumb_edge(109.0, 82.0, 2.0, 1000, 1000), 256);
+        // 3:2 landscape at 2×: height cover needs ~1.125 × 218 → 256
+        assert_eq!(thumb_edge(109.0, 82.0, 2.0, 3000, 2000), 256);
+        // 2:3 portrait at 2×: width cover needs 1.5 × 218 = 327 → 384
+        assert_eq!(thumb_edge(109.0, 82.0, 2.0, 2000, 3000), 384);
+        // 234 pt cell at 2× landscape: 1.125 × 468 ≈ 527 → 512 (engine Thumb max)
+        assert_eq!(thumb_edge(234.0, 176.0, 2.0, 3000, 2000), 512);
         // never below the first bucket
-        assert_eq!(thumb_edge(40.0, 1.0), 128);
+        assert_eq!(thumb_edge(40.0, 30.0, 1.0, 1000, 1000), 128);
         // huge ppp still caps at 512
-        assert_eq!(thumb_edge(520.0, 4.0), 512);
+        assert_eq!(thumb_edge(520.0, 390.0, 4.0, 2000, 3000), 512);
     }
 }
