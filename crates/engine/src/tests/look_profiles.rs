@@ -1180,35 +1180,32 @@ fn a_long_saved_id_loads_and_gets_a_copy_name_that_fits() {
 }
 
 /// The library holds a profile without a UUID; a batch brings two files with its name and group and different UUIDs.
-/// Both are that profile: the last one read replaces it, as two versions of one profile in a batch do, and has the
-/// profile's row (`existing`); the earlier file has a `skipped` row naming the file that replaced it. Every file has
-/// one row, in a dry run as in the import. Before, both gave a row with the same id and the second overwrote the
-/// first; then the earlier file had no row at all.
+/// The old profile could be either, so neither replaces it: each file is a profile of its own, in either order, in a
+/// dry run as in the import, and every file has one row. Before, the last one read replaced it and the earlier file
+/// was left out: which UUID was lost depended on the order of the files.
 #[test]
 fn two_files_replacing_one_profile_give_one_row() {
     let src = temp_dir("onetarget");
-    let mut s = Session::with_demo();
     let plain = write(&src, "plain.xmp", &look_xmp("Target", Some("One Target"), "", SETTINGS, false));
-    s.execute("profile.import", &json!({"paths": [plain]})).unwrap();
-    let id = the_profile(&s).id;
-    assert!(the_profile(&s).look.unwrap().uuid.is_empty());
     let a = write(&src, "a.xmp", &look_xmp("Target", Some("One Target"), "AAA1", SETTINGS, false));
     let b = write(&src, "b.xmp", &look_xmp("Target", Some("One Target"), "BBB2", SETTINGS, false));
-    for dry in [true, false] {
-        let r = s.execute("preset.import", &json!({"paths": [a, b], "dryRun": dry})).unwrap();
-        let rows = r["lookProfiles"].as_array().unwrap();
-        assert_eq!(rows.len(), 1, "one profile row (dry: {dry}): {r}");
-        assert_eq!((rows[0]["id"].as_str(), rows[0]["existing"].as_bool()), (Some(id.as_str()), Some(true)), "{r}");
-        let skipped = r["lookProfilesSkipped"].as_array().unwrap();
-        assert_eq!(skipped.len(), 1, "the earlier file has a row of its own (dry: {dry}): {r}");
-        assert_eq!(skipped[0][0], "a", "{r}");
-        assert!(skipped[0][1].as_str().unwrap().contains('b'), "names the file that replaced it: {r}");
+    for paths in [[&a, &b], [&b, &a]] {
+        let mut s = Session::with_demo();
+        s.execute("profile.import", &json!({"paths": [plain]})).unwrap();
+        let id = the_profile(&s).id;
+        for dry in [true, false] {
+            let r = s.execute("preset.import", &json!({"paths": paths, "dryRun": dry})).unwrap();
+            let rows = r["lookProfiles"].as_array().unwrap();
+            assert_eq!(rows.len(), 2, "a row per file (dry: {dry}): {r}");
+            assert!(rows.iter().all(|x| x["id"] != id.as_str() && x.get("existing").is_none()), "neither replaces it: {r}");
+            assert_eq!(r["lookProfilesSkipped"].as_array().unwrap().len(), 0, "{r}");
+        }
+        assert_eq!(profile_uuids(&s), ["", "aaa1", "bbb2"], "{paths:?}");
+        // the same from Import Profiles: a row per file
+        let r = s.execute("profile.import", &json!({"paths": paths})).unwrap();
+        let rows = r["imported"].as_array().unwrap().len() + r["failed"].as_array().unwrap().len() + r["skipped"].as_array().unwrap().len();
+        assert_eq!(rows, 2, "one row per file: {r}");
     }
-    assert_eq!(the_profile(&s).look.unwrap().uuid, "bbb2", "the last one read");
-    // the same from Import Profiles
-    let r = s.execute("profile.import", &json!({"paths": [a, b]})).unwrap();
-    let rows = r["imported"].as_array().unwrap().len() + r["failed"].as_array().unwrap().len() + r["skipped"].as_array().unwrap().len();
-    assert_eq!(rows, 2, "one row per file: {r}");
     let _ = std::fs::remove_dir_all(&src);
 }
 
@@ -1584,27 +1581,57 @@ fn a_preset_at_nothing_counts_no_kept_profile() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
-/// Three files of one name in a batch: A (a UUID), B (none) and C (another UUID). B is A's namesake without a UUID
-/// (one profile with A), and C is another profile: two are imported, A's row names B, the file kept for it, and C is
-/// never left out, in a dry run as in the import. Before, the pairwise rule chained them (A replaced by B, B by C): A's
-/// profile was never imported, and its row named a file that wasn't kept either.
+/// The profiles (UUIDs, sorted; empty for one without) a session holds.
+fn profile_uuids(s: &Session) -> Vec<String> {
+    let mut v: Vec<String> = s.lut_profiles.iter().filter_map(|p| p.look.as_ref()).map(|l| l.uuid.clone()).collect();
+    v.sort();
+    v
+}
+
+/// Three files of one name and group: A (a UUID), B (none) and C (another UUID). B could be either profile, so it
+/// joins neither, and what an import keeps is a property of the files, never of their order: in every order, in a
+/// dry run as in the import, both profiles with a UUID are kept, each file has one row, and every file left out for
+/// another names a file that was kept. Imported one at a time, in any order, the files give the same profiles (B,
+/// imported after one of them, is that profile's new version and keeps its UUID; imported after both, it is left
+/// out). Before, the batch kept B for A or for C depending on the order, and one file at a time kept only the last
+/// UUID: a profile with a UUID was lost, and a preset naming it by its UUID found a namesake.
 #[test]
-fn a_namesake_without_a_uuid_never_joins_two_profiles() {
+fn which_namesakes_an_import_keeps_never_depends_on_the_order() {
     let src = temp_dir("chain");
-    let mut s = Session::with_demo();
-    let a = write(&src, "a.xmp", &look_xmp("Chain", Some("Chain Pack"), "C0FFEE01", SETTINGS, false));
-    let b = write(&src, "b.xmp", &look_xmp("Chain", Some("Chain Pack"), "", SETTINGS, false));
-    let c = write(&src, "c.xmp", &look_xmp("Chain", Some("Chain Pack"), "C0FFEE02", SETTINGS, false));
-    for dry in [true, false] {
-        let r = s.execute("preset.import", &json!({"paths": [a, b, c], "dryRun": dry})).unwrap();
-        assert_eq!(r["lookProfiles"].as_array().unwrap().len(), 2, "two profiles (dry: {dry}): {r}");
-        let skipped = r["lookProfilesSkipped"].as_array().unwrap();
-        assert_eq!(skipped.len(), 1, "(dry: {dry}): {r}");
-        assert_eq!(skipped[0][0], "a", "{r}");
-        assert!(skipped[0][1].as_str().unwrap().ends_with('b'), "names the file kept for it: {r}");
+    let file = |name: &str, uuid: &str| write(&src, &format!("{name}.xmp"), &look_xmp("Chain", Some("Chain Pack"), uuid, SETTINGS, false));
+    let files = [file("a", "C0FFEE01"), file("b", ""), file("c", "C0FFEE02")];
+    let orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+    let want = vec!["c0ffee01".to_string(), "c0ffee02".to_string()];
+    for order in orders {
+        let paths: Vec<&String> = order.iter().map(|&i| &files[i]).collect();
+        // the batch
+        let mut s = Session::with_demo();
+        for dry in [true, false] {
+            let r = s.execute("preset.import", &json!({"paths": paths, "dryRun": dry})).unwrap();
+            let rows = r["lookProfiles"].as_array().unwrap();
+            let skipped = r["lookProfilesSkipped"].as_array().unwrap();
+            assert_eq!(rows.len() + skipped.len(), 3, "one row per file ({order:?}, dry: {dry}): {r}");
+            assert_eq!(rows.len(), 2, "both profiles with a UUID ({order:?}, dry: {dry}): {r}");
+            let left_out: Vec<&str> = skipped.iter().map(|x| x[0].as_str().unwrap()).collect();
+            for x in skipped {
+                if let Some(by) = x[1].as_str().unwrap().strip_prefix("replaced by ") {
+                    assert!(!left_out.contains(&by), "names a file that was kept ({order:?}, dry: {dry}): {r}");
+                }
+            }
+        }
+        assert_eq!(profile_uuids(&s), want, "the batch, {order:?}");
+        for uuid in ["C0FFEE01", "C0FFEE02"] {
+            let found = crate::profile_refs::resolve(&json!({"name": "Chain", "group": "Chain Pack", "uuid": uuid}), &s.lut_profiles);
+            let crate::profile_refs::Resolved::Imported(id) = found else { panic!("{uuid} not found ({order:?})") };
+            let p = s.lut_profiles.iter().find(|p| p.id == id).unwrap();
+            assert!(p.look.as_ref().unwrap().uuid.eq_ignore_ascii_case(uuid), "a preset naming {uuid} finds a namesake ({order:?})");
+        }
+        // one file at a time
+        let mut s = Session::with_demo();
+        for p in &paths {
+            s.execute("preset.import", &json!({"paths": [p]})).unwrap();
+        }
+        assert_eq!(profile_uuids(&s), want, "one at a time, {order:?}");
     }
-    let uuids: Vec<String> = s.lut_profiles.iter().filter_map(|p| p.look.as_ref()).map(|l| l.uuid.clone()).collect();
-    assert_eq!(uuids.len(), 2, "{uuids:?}");
-    assert!(uuids.contains(&"c0ffee02".to_string()), "C is imported: {uuids:?}");
     let _ = std::fs::remove_dir_all(&src);
 }
