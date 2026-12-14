@@ -722,6 +722,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var tint_on = false;
     // the masks' colour overlays, added up: hue direction times strength and alpha (#4522)
     var tint_sum = vec2<f32>(0.0, 0.0);
+    var tint_longest = 1.0;
     let nm = pu(F_NMASK);
     for (var m = 0u; m < nm; m++) {
         let a = masks[m * n + i];
@@ -734,13 +735,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         if (aux[t + MASK_SUMS] > 0.0) {
             tint_on = true;
-            tint_sum += vec2<f32>(aux[t + MASK_SUMS + 1u], aux[t + MASK_SUMS + 2u]) * (a * aux[t + MASK_SUMS + 3u]);
+            let shift = vec2<f32>(aux[t + MASK_SUMS + 1u], aux[t + MASK_SUMS + 2u]) * (a * aux[t + MASK_SUMS + 3u]);
+            tint_longest = max(tint_longest, length(shift));
+            tint_sum += shift;
         }
     }
-    // overlays that agree stay within what one mask at full strength does
+    // overlays that agree stay within what the strongest of them does alone
     let tint_len = length(tint_sum);
-    if (tint_len > 1.0) {
-        tint_sum = tint_sum / tint_len;
+    if (tint_len > tint_longest) {
+        tint_sum = tint_sum * (tint_longest / tint_len);
     }
     let l_exp = lt[0];
     let l_temp = lt[1];

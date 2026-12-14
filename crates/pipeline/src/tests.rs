@@ -221,6 +221,22 @@ fn stacked_colour_overlays_stay_within_one_masks_strength() {
     assert!(four_times <= once + 1, "four agreeing overlays tint no more than one: {four_times} against {once}");
 }
 
+// Given one colour overlay at Amount 200, it tints the photo more than at Amount 100: the cap on
+// stacked overlays leaves a single mask's own shift alone (review of #5645)
+#[test]
+fn a_single_colour_overlay_keeps_its_amount_above_100() {
+    let src = Rgb32f::filled(100, 100, [0.1, 0.1, 0.1]);
+    let blue_at = |amount: f64| {
+        let mut mask = colour_overlay(5.0, 0.0, 210.0, 100.0);
+        mask.adjust.amount = amount;
+        let s = DevelopSettings { masks: vec![mask], ..Default::default() };
+        let px = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(100, 100)).image.get(50, 50);
+        px[2] as i32 - px[0] as i32
+    };
+    let (full, double) = (blue_at(100.0), blue_at(200.0));
+    assert!(double > full + 5, "Amount 200 tints more than Amount 100: {double} against {full}");
+}
+
 #[test]
 #[ignore]
 fn perf_report() {
