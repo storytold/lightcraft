@@ -1433,9 +1433,9 @@ fn zoomed_to_box(vp: Viewport, (a, b): (Point, Point), top: f64, max_zoom: f64) 
 /// map's menu place only those); `None` when markers aren't locked, so every selected photo is set.
 pub(crate) fn gps_targets(app: &LightcraftApp, locked: bool) -> Option<Vec<u64>> {
     locked.then(|| {
+        // (no selection: the active photo, as the command takes without the lock)
         app.session
-            .selection
-            .ids
+            .selected()
             .iter()
             .filter(|id| app.session.catalog.photo(**id).is_some_and(|p| lightcraft_catalog::rules::valid_gps(p.meta.gps).is_none()))
             .map(|id| id.0)

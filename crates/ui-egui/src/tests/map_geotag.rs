@@ -826,3 +826,18 @@ fn map_hover_card_checks_its_parameters_first_and_goes_with_the_view() {
     frames(&mut h, 2);
     assert!(state(&mut h)["hoverCard"].is_null(), "gone with the Map view");
 }
+
+/// Lock Markers and no selection, only an active photo without a position: Paste Coordinates
+/// places it (as without the lock), not "every selected photo already has a position".
+#[test]
+fn lock_markers_pastes_coordinates_to_the_active_photo_alone() {
+    let (mut h, _) = demo();
+    let all = ids_all(&mut h);
+    let untagged = *all.iter().find(|id| gps(&h, **id).is_none()).expect("an untagged photo");
+    h.app.ui.map.copied_gps = Some((10.0, 20.0));
+    h.app.ui.map.locked = true;
+    h.app.session.selection.ids.clear();
+    h.app.session.selection.active = Some(PhotoId(untagged));
+    h.app.run("map.pasteCoordinates", json!({})).unwrap();
+    assert_eq!(gps(&h, untagged), Some((10.0, 20.0)));
+}
