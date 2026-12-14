@@ -190,3 +190,24 @@ fn without_a_photo_the_menu_entry_is_an_error() {
     assert_eq!(r["ok"], false, "{r}");
     assert_ne!(h.app.ui.right, RightPanel::Negative);
 }
+
+/// Advanced has a Measure menu (Simple does not): choosing Scene Color stores the choice and
+/// measures again, and the menu is named by its label with the choice as its value.
+#[test]
+fn the_measure_menu_chooses_how_the_measurement_balances_colour() {
+    let mut h = demo();
+    h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
+    h.settle(SETTLE);
+    assert!(!h.app.widgets.iter().any(|(w, _)| w == "dropdown:negative-balance"), "Simple has no Measure menu");
+    click(&mut h, "button:negativeMode-advanced");
+    let before = negative(&h);
+    assert!(before.measure_neutral);
+    click(&mut h, "dropdown:negative-balance");
+    click(&mut h, "negative-balance:scene");
+    let n = negative(&h);
+    assert!(!n.measure_neutral, "{n:?}");
+    assert!(n.measured.is_some() && n.measured != before.measured, "the choice measured the scan again");
+    click(&mut h, "dropdown:negative-balance");
+    click(&mut h, "negative-balance:neutral");
+    assert_eq!(negative(&h), before);
+}

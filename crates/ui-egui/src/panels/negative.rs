@@ -2,8 +2,9 @@
 //!
 //! Simple shows the film preset and six sliders. Advanced adds the film base and a gray point
 //! picked from the scan with the selector (the `negBase` / `negGray` canvas tools, which run
-//! `develop.negativePick`), the tone profile, white balance, colour look and the tone sliders. The
-//! sliders are develop controls (`negative.*`); everything else goes through `develop.negative`.
+//! `develop.negativePick`), how the measurement balances colour, the tone profile, white balance,
+//! colour look and the tone sliders. The sliders are develop controls (`negative.*`); everything
+//! else goes through `develop.negative`.
 
 use egui::{Color32, Sense, vec2};
 use lightcraft_catalog::PhotoId;
@@ -43,6 +44,9 @@ const TONES: [(&str, &str); 13] = [
 ];
 const LOOKS: [(&str, &str); 5] = [("neutral", "Neutral"), ("lab_warm", "Lab Warm"), ("lab_cool", "Lab Cool"), ("print", "Print"), ("clean", "Clean")];
 const WBS: [(&str, &str); 4] = [("as_is", "As Shot"), ("warm", "Warm"), ("cool", "Cool"), ("tungsten_film", "Tungsten Film")];
+/// How the measurement balances colour: the channel medians brought together (a grey scene
+/// average), or the scene's own colour kept.
+const BALANCES: [(&str, &str); 2] = [("neutral", "Neutral"), ("scene", "Scene Color")];
 
 fn padded(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 6, bottom: 6 }).show(ui, add);
@@ -203,6 +207,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     if n.advanced {
         picker_row(app, ui, "negBase", "Film Base", n.base, if n.measured.is_some() { "Measured" } else { "From Preset" });
         picker_row(app, ui, "negGray", "Gray Point", n.gray, "None");
+        choice(app, ui, "balance", "Measure", if n.measure_neutral { "neutral" } else { "scene" }, &BALANCES, None);
     }
     for c in SIMPLE {
         control(app, ui, &d, c, true);

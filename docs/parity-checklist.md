@@ -577,7 +577,7 @@ visible menu bar yet: the menu model is only exposed through the control channel
 | MENU-PHOTO-ENHANCE | Enhance… | P2 | ⬜ | | |
 | MENU-PHOTO-AUTO | Auto settings | P0 | ✅ | `cmd:develop.auto` | |
 | MENU-PHOTO-BW | Convert to B&W | P0 | ✅ | `cmd:develop.treatment` | |
-| MENU-PHOTO-NEGATIVE | Convert Negative | P2 | ✅ | `cmd:photo.convertNegative`, `cmd:panel.negative`, `cmd:develop.negative`, `cmd:develop.negativePick`, `cmd:tool.negBase`, `cmd:tool.negGray`, `ctl:negative.*`, `crates/film/src/lib.rs`, `crates/pipeline/src/negative.rs`, `docs/convert-negative.md` | beyond Lightroom: a scanned film negative as a positive, non-destructively; the scan measured once inside the crop; Simple (film preset + six sliders) and Advanced (film base and gray point picked from the photo, tone, colour, white balance, tone sliders) panel; copy / sync carries it across a roll |
+| MENU-PHOTO-NEGATIVE | Convert Negative | P2 | ✅ | `cmd:photo.convertNegative`, `cmd:panel.negative`, `cmd:develop.negative`, `cmd:develop.negativePick`, `cmd:tool.negBase`, `cmd:tool.negGray`, `ctl:negative.*`, `crates/film/src/lib.rs`, `crates/pipeline/src/negative.rs`, `docs/convert-negative.md` | beyond Lightroom: a scanned film negative as a positive, non-destructively; the scan measured once inside the crop; Simple (film preset + six sliders) and Advanced (film base and gray point picked from the photo, how the measurement balances colour, tone, colour, white balance, tone sliders) panel; copy / sync carries it across a roll |
 | MENU-PHOTO-RESET | Reset edits / crop | P0 | ✅ | `cmd:develop.reset`, `cmd:crop.reset` | |
 | MENU-PHOTO-UPDATEAI | Update AI settings | P2 | ⬜ | | |
 | MENU-PHOTO-RENAME | Rename N photos… | P1 | ✅ | `cmd:dialog.rename` | live “Rename N Photos…” label |
