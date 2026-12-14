@@ -422,7 +422,7 @@ fn link_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
 pub(crate) fn copy_verified(src: &Path, dst: &Path, expect: Option<lightcraft_preview::Hash128>) -> io::Result<()> {
     let mut out = OpenOptions::new().write(true).create_new(true).open(dst)?;
     let r = (|| {
-        let mut inp = File::open(src)?;
+        let (mut inp, _) = open_input(src)?;
         if injected(Fault::FailWrite) {
             out.write_all(b"partial")?;
             return Err(io::Error::other("write failed (injected)"));
@@ -478,7 +478,7 @@ pub(crate) fn copy_in_chunks<W: Write>(from: &mut impl Read, to: &mut W) -> io::
 
 /// [`lightcraft_preview::hash_bytes`] of a file's content, read in chunks.
 fn hash_file(path: &Path) -> io::Result<lightcraft_preview::Hash128> {
-    let mut f = File::open(path)?;
+    let (mut f, _) = open_input(path)?;
     let mut h = lightcraft_preview::Hasher128::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
@@ -490,12 +490,24 @@ fn hash_file(path: &Path) -> io::Result<lightcraft_preview::Hash128> {
     }
 }
 
-/// Do two files hold the same bytes?
+/// A nonblocking open alone can give immediate EOF on a FIFO. Never accept
+/// that as a verified empty copy when deciding whether to remove a source.
+fn open_input(path: &Path) -> io::Result<(File, u64)> {
+    let file = crate::read_file::open_for_read(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    Ok((file, meta.len()))
+}
+
+/// Do two files hold the same bytes? Compare lengths on the opened handles, then 1 MiB chunks.
 pub(crate) fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
-    if fs::metadata(a)?.len() != fs::metadata(b)?.len() {
+    let (mut fa, len_a) = open_input(a)?;
+    let (mut fb, len_b) = open_input(b)?;
+    if len_a != len_b {
         return Ok(false);
     }
-    let (mut fa, mut fb) = (File::open(a)?, File::open(b)?);
     let (mut ba, mut bb) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
     loop {
         let (na, nb) = (fill(&mut fa, &mut ba)?, fill(&mut fb, &mut bb)?);

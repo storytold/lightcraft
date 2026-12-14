@@ -59,10 +59,27 @@ fn release(app: &mut LightcraftApp) {
 }
 
 pub(crate) fn control(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings, id: &str, enabled: bool) {
+    control_override(app, ui, d, id, enabled, None);
+}
+
+/// [`control`] with the slider's `label_override`: the Channel Mixer's rows say just "Red", "Green" or
+/// "Blue" under their output's sub-title, while the control's own label ("Red from Blue") stays for
+/// menus, history and scripting, and is what a screen reader hears.
+pub(crate) fn control_override(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    d: &DevelopSettings,
+    id: &str,
+    enabled: bool,
+    label_override: Option<&str>,
+) {
     let Some(spec) = controls::find(id) else { return };
     let v = controls::get(d, id).unwrap_or(spec.default);
     // a typed draft or a gesture belongs to the photo it began on
-    let out = slider_salted(ui, spec, v, enabled, None, egui::Id::unique(app.session.active()));
+    let out = match label_override {
+        Some(short) => crate::widgets::slider_short(ui, spec, v, enabled, short, egui::Id::unique(app.session.active())),
+        None => slider_salted(ui, spec, v, enabled, None, egui::Id::unique(app.session.active())),
+    };
     apply_slider_out(app, spec, out, |app, v| app.run("develop.set", json!({"control": id, "value": v})));
 }
 
@@ -502,11 +519,11 @@ pub(super) fn quick_develop(app: &mut LightcraftApp, ui: &mut egui::Ui, n: usize
 /// came of it once it's done (`crate::reload`).
 pub(crate) fn reload_preview_only(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) {
     match app.run("photo.reload", json!({"ids": [id.0]})) {
-        Err(e) => app.toast_error(ctx, e),
+        Err(e) => crate::reload::report_error(app, ctx, e),
         Ok(r) if r["background"] == true => {}
-        // nothing to read in the background (a photo without a file): answered in place
+        // No file was scheduled. The background callback reports individual file errors.
         Ok(_) if app.session.catalog.photo(id).is_some_and(|p| p.preview_only.is_none()) => {
-            app.toast(ctx, crate::i18n::tr("This raw is now developed from its raw data"))
+            app.toast(ctx, crate::i18n::tr("This raw is now developed from its raw data"));
         }
         Ok(_) => app.toast(ctx, crate::i18n::tr("This raw variant still can't be decoded")),
     }

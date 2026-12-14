@@ -951,6 +951,62 @@ fn cmp_name_ignores_case_without_allocating() {
     assert_eq!(cmp_name("a", "ab"), Less);
 }
 
+/// Sorted by file name, numbered files follow their numbers, not their characters: `example2` comes
+/// before `example10` (#4881), in both directions.
+#[test]
+fn file_name_sort_orders_numbers_by_value() {
+    let mut c = Catalog::new();
+    let names = ["example10.jpg", "example2.jpg", "Example1.jpg", "example100.jpg", "example9.jpg"];
+    for (n, name) in names.iter().enumerate() {
+        let p = Photo::new(PhotoId(n as u64 + 1), Source::Demo { scene: 1 }, name, "JPG", 10, 10, "2026-10-10T09:00:00");
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let sorted = |ascending| -> Vec<String> {
+        let ids = c.query(&Filter::default(), &Sort { key: SortKey::FileName, ascending, ..Default::default() });
+        ids.iter().map(|id| c.photo(*id).unwrap().file_name.clone()).collect()
+    };
+    let up = sorted(true);
+    assert_eq!(up, ["Example1.jpg", "example2.jpg", "example9.jpg", "example10.jpg", "example100.jpg"]);
+    assert_eq!(sorted(false), up.iter().rev().cloned().collect::<Vec<_>>());
+}
+
+/// The edges of comparing numbers inside names: leading zeros, runs too long for any integer,
+/// numbers in several places, and digits against letters.
+#[test]
+fn cmp_name_compares_digit_runs_as_numbers() {
+    use crate::query::cmp_name;
+    use std::cmp::Ordering::*;
+    // a padded camera counter keeps its order, also against an unpadded one
+    assert_eq!(cmp_name("DSC_0009", "DSC_0010"), Less);
+    assert_eq!(cmp_name("IMG_9", "IMG_0010"), Less);
+    // the same number padded differently: never Equal, the shorter padding first
+    assert_eq!(cmp_name("a1", "a01"), Less);
+    assert_eq!(cmp_name("a01", "a1"), Greater);
+    // a later difference outweighs padding seen earlier
+    assert_eq!(cmp_name("a01b", "a1c"), Less);
+    // longer than u64 or u128, compared digit by digit
+    assert_eq!(cmp_name("x99999999999999999999999999999999999999999", "x100000000000000000000000000000000000000000"), Less);
+    // each number in a name counts on its own
+    assert_eq!(cmp_name("day2-shot10", "day2-shot9"), Greater);
+    assert_eq!(cmp_name("day10-shot1", "day2-shot9"), Greater);
+    // a name that stops where another goes on comes first
+    assert_eq!(cmp_name("photo", "photo2"), Less);
+    assert_eq!(cmp_name("photo2", "photo2a"), Less);
+}
+
+proptest::proptest! {
+    /// `cmp_name` is a total order (the standard sort may panic on one that isn't): reversing the
+    /// arguments reverses the answer, and it is transitive, on names mixing case, padding and digits.
+    #[test]
+    fn cmp_name_is_a_total_order(a in "[aB0-9_.]{0,8}", b in "[aB0-9_.]{0,8}", c in "[aB0-9_.]{0,8}") {
+        use crate::query::cmp_name;
+        proptest::prop_assert_eq!(cmp_name(&a, &b), cmp_name(&b, &a).reverse());
+        if cmp_name(&a, &b).is_le() && cmp_name(&b, &c).is_le() {
+            proptest::prop_assert!(cmp_name(&a, &c).is_le(), "{a} <= {b} <= {c}");
+        }
+    }
+}
+
 /// Search Photos finds named people in free text, and a quoted value keeps a name of several words
 /// together: `person:"Jane Doe"` (issue #1449). Malformed quotes narrow the result or change nothing.
 #[test]
@@ -1134,6 +1190,43 @@ fn history_handles_loaded_revisions_failed_batches_and_retention() {
     }
     assert_eq!(c.touched_since(long_ago), None);
     assert_eq!(c.touched_since(c.revision - 10), Some(vec![a]));
+}
+
+/// Metadata set without touching the keywords (a face region found by the scan, a title) keeps the
+/// keyword index and says only META; a change to the keywords, or its undo, forgets the index and says KEYWORDS
+/// (#5465).
+#[test]
+fn metadata_that_leaves_the_keywords_keeps_the_keyword_index() {
+    let mut c = Catalog::default();
+    let a = photo(&mut c, "a.jpg", "2026-01-01T10:00:00");
+    let tagged = Meta { keywords: vec!["travel|Rome".into()], ..Default::default() };
+    c.apply(Op::SetMeta { id: a, meta: Box::new(tagged.clone()) }).unwrap();
+    c.keyword_index();
+
+    let mut faced = tagged.clone();
+    faced.regions.push(lightcraft_meta::Region {
+        rect: lightcraft_meta::Rect { x0: 0.1, y0: 0.1, x1: 0.2, y1: 0.2 },
+        kind: lightcraft_meta::RegionKind::Face,
+        name: None,
+        description: None,
+    });
+    faced.title = "Forum".into();
+    let before = c.revision;
+    c.apply(Op::SetMeta { id: a, meta: Box::new(faced.clone()) }).unwrap();
+    assert!(c.aspects_since(before).is_some_and(|x| x.any_of(Aspects::META) && !x.any_of(Aspects::KEYWORDS)));
+    assert!(c.index.keywords_built(), "the keyword index is kept");
+
+    let before = c.revision;
+    let renamed = Meta { keywords: vec!["travel|Roma".into()], ..faced };
+    let undo = c.apply(Op::SetMeta { id: a, meta: Box::new(renamed) }).unwrap();
+    assert!(c.aspects_since(before).is_some_and(|x| x.any_of(Aspects::META) && x.any_of(Aspects::KEYWORDS)));
+    assert!(!c.index.keywords_built(), "the keyword index is forgotten");
+    assert!(c.keyword_index().photos_of("travel|roma").contains(&a), "the index is built anew");
+    let before = c.revision;
+    c.apply(undo).unwrap();
+    assert!(c.aspects_since(before).is_some_and(|x| x.any_of(Aspects::KEYWORDS)), "the undo changes them back");
+    assert!(!c.index.keywords_built());
+    assert!(c.keyword_index().photos_of("travel|rome").contains(&a));
 }
 
 /// An op that fails leaves nothing behind in what the catalog remembers of its ops: no photo it never changed (one
