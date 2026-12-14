@@ -454,16 +454,16 @@ pub struct ProbeInfo {
     /// The file's embedded XMP packet, or one made from its Exif rating, for any format: its rating, label and
     /// keywords, and a raw's develop settings stored inside the file.
     pub xmp: Option<String>,
-    /// The file's Exif orientation, when it states one: how its stored pixels turn upright (`width` and `height` are
-    /// the upright size).
+    /// A raw variant that can't be decoded yet: why. The file is described (and will be shown and
+    /// edited) from its embedded preview; see [`lightcraft_catalog::Photo::preview_only`].
+    pub preview_only: Option<String>,
+    /// The file's own orientation (EXIF, or a raw's own record such as a CRW's ImageInfo): how its
+    /// stored pixels turn upright, already applied to `width` × `height`; `None` when it isn't known.
     pub orientation: Option<lightcraft_geom::Orientation>,
     /// The part of [`ProbeInfo::orientation`] the photo is shown by: the file's Exif orientation (a raw's decoder),
     /// without one only the file's XMP states. Face boxes read as drawn on the stored photo
     /// ([`lightcraft_meta::RegionFrame::Stored`]) turn by this alone.
     pub stated_orientation: Option<lightcraft_geom::Orientation>,
-    /// A raw variant that can't be decoded yet: why. The file is described (and will be shown and
-    /// edited) from its embedded preview; see [`lightcraft_catalog::Photo::preview_only`].
-    pub preview_only: Option<String>,
 }
 
 impl ProbeInfo {

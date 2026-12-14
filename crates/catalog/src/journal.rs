@@ -71,6 +71,7 @@
 //! | 15 | per-photo denoiser selection | `DevelopSettings.enhance.denoise_model` |
 //! | 16 | a lens lookup that found nothing isn't repeated at every start (#3767) | `Op::SetLensChecked`, `Photo.lens_checked` |
 //! | 17 | lens profiles chosen by hand (#1049) | `EmbeddedLens.source = chosen` |
+//! | 18 | a rotation made in Lightroom carries over on re-import | `Photo.file_orientation`, `Op::SetContent.file_orientation` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -122,9 +123,11 @@ use crate::{Catalog, CatalogError, Op, Result};
 pub const SNAPSHOT: &str = "catalog.snap";
 pub const LOG: &str = "catalog.log";
 const FORMAT: &str = "lightcraft-catalog";
+/// The first format in which each photo names its denoiser: only a library older than this used the global one.
+const PER_PHOTO_DENOISER: u32 = 15;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 17;
+pub const VERSION: u32 = 18;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
@@ -656,7 +659,7 @@ impl Journal {
     }
 
     /// Open a library with access to the previous globally selected denoiser. The resolver
-    /// runs only if an older catalog holds denoise settings that need that model's identity.
+    /// runs only if a catalog from before format v15 holds denoise settings that need that model's identity.
     /// The pins are written in the same snapshot as the format upgrade and add no history.
     pub fn open_with_legacy_denoise(
         mut store: Box<dyn Store>,
@@ -782,7 +785,7 @@ impl Journal {
         // is appended: a snapshot in this format makes older builds refuse the library instead
         // of misreading ops or dropping fields they don't know.
         let older = (!report.created && snapshot_version != Some(VERSION)).then(|| snapshot_version.unwrap_or(0));
-        if older.is_some() {
+        if older.is_some_and(|from| from < PER_PHOTO_DENOISER) {
             catalog.pin_legacy_denoise(resolve)?;
         }
         if let Some(at) = damaged_at {

@@ -134,6 +134,8 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             let same = info.content_hash.is_some() && !crate::cmd::convert::file_changed(ph, &info);
             (crate::cmd::convert::content_op(id, ph, info), same)
         }
+        // unread, the new file's orientation is unknown: the former file's isn't kept for it
+        (Some(Err(_)), Some(ph)) => (crate::cmd::convert::forget_orientation_op(id, ph), false),
         _ => (None, false),
     };
     // a lens lookup remembered against the old file ([`lightcraft_catalog::Photo::lens_checked`]) says

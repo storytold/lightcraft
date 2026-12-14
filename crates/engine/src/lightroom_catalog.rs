@@ -887,23 +887,49 @@ fn mapped_settings(
 /// land in the displayed photo, naming the displayed corners A, B, C, D clockwise from the top left
 /// (`AB` upright, `BC` a quarter turn clockwise, `DA` a quarter turn counter-clockwise, `BA` mirrored).
 fn lightroom_orientation(code: &str) -> Option<Orientation> {
-    const ALL: [Orientation; 8] = [
-        Orientation::Normal,
-        Orientation::FlipH,
-        Orientation::Rotate180,
-        Orientation::FlipV,
-        Orientation::Transpose,
-        Orientation::Rotate90,
-        Orientation::Transverse,
-        Orientation::Rotate270,
-    ];
     let corner = |o: Orientation, x: f64, y: f64| match o.map(x, y, 1.0, 1.0) {
         (u, v) if u < 0.5 && v < 0.5 => 'A',
         (_, v) if v < 0.5 => 'B',
         (u, _) if u >= 0.5 => 'C',
         _ => 'D',
     };
-    ALL.into_iter().find(|&o| code.chars().eq([corner(o, 0.0, 0.0), corner(o, 1.0, 0.0)]))
+    ALL_ORIENTATIONS.into_iter().find(|&o| code.chars().eq([corner(o, 0.0, 0.0), corner(o, 1.0, 0.0)]))
+}
+
+const ALL_ORIENTATIONS: [Orientation; 8] = [
+    Orientation::Normal,
+    Orientation::FlipH,
+    Orientation::Rotate180,
+    Orientation::FlipV,
+    Orientation::Transpose,
+    Orientation::Rotate90,
+    Orientation::Transverse,
+    Orientation::Rotate270,
+];
+
+/// A turn made in Lightroom (`code`, the catalog's orientation, against [`Photo::file_orientation`],
+/// the file's own) becomes the photo's own rotation, so it shows as it did there. A photo whose
+/// rotation may be the user's (`keep_own`: one the library already had, with edits of its own)
+/// keeps it. Returns the orientation to put the catalog's crop and masks through (they are on the
+/// stored image) and the rotation to put the masks through after it: with the file's orientation
+/// known, the frame the photo shows in here and none; without it, the catalog's orientation taken
+/// for the file's and the rotation the photo has.
+///
+/// [`Photo::file_orientation`]: lightcraft_catalog::Photo::file_orientation
+fn take_lightroom_turn(p: &mut Photo, keep_own: bool, code: &str) -> (Orientation, Orientation) {
+    let shown = lightroom_orientation(code);
+    let Some(file) = p.file_orientation else { return (shown.unwrap_or_default(), p.develop.orientation) };
+    if let (false, Some(shown)) = (keep_own, shown) {
+        Arc::make_mut(&mut p.develop).orientation = user_turn(file, shown);
+    }
+    (in_photo_frame(file, p.develop.orientation), Orientation::Normal)
+}
+
+/// The photo's own rotation in LightCraft (Rotate Left / Right, Flip) that shows a file whose own
+/// orientation is `file` as Lightroom shows it (`shown`, the catalog's orientation). Lightroom keeps
+/// a single orientation: the file's, turned by any Rotate Left / Right made there.
+fn user_turn(file: Orientation, shown: Orientation) -> Orientation {
+    ALL_ORIENTATIONS.into_iter().find(|&u| in_photo_frame(file, u) == shown).unwrap_or_default()
 }
 
 /// Lightroom's crop in LightCraft's frame. `crs` gives the crop's top-left (`CropLeft`, `CropTop`)
@@ -1318,6 +1344,8 @@ fn stage_collections(
 #[derive(Clone, Copy)]
 struct XmpShape {
     orientation: Orientation,
+    /// the rotation to put the masks through after `orientation` (see [`take_lightroom_turn`])
+    mask_user: Orientation,
     stored_aspect: f64,
     /// the record's size is the file's as stored, not the upright one: an offline record, or one kept from an earlier
     /// offline import
@@ -1325,7 +1353,7 @@ struct XmpShape {
 }
 
 fn merge_catalog_xmp(p: &mut Photo, xmp: &str, frame: lightcraft_meta::RegionFrame, shape: XmpShape, now: &str) -> Result<(), String> {
-    let XmpShape { orientation, stored_aspect, offline } = shape;
+    let XmpShape { orientation, mask_user, stored_aspect, offline } = shape;
     let mut sc = crate::sidecar::parse_sidecar_with(xmp, crate::crs::Target::for_photo(p), frame)?;
     // regions read as drawn on the stored photo turn by the orientation the catalog gives it, whatever the packet's
     // `tiff:Orientation` says: as on a file import, an orientation only the XMP states doesn't turn them (merge_into
@@ -1342,7 +1370,7 @@ fn merge_catalog_xmp(p: &mut Photo, xmp: &str, frame: lightcraft_meta::RegionFra
     }
     if let Some(crate::sidecar::DevelopPatch::Partial(partial)) = &mut sc.develop {
         strip_xmp_sentinels(partial);
-        catalog_xmp_masks(partial, in_photo_frame(orientation, p.develop.orientation), stored_aspect, p);
+        catalog_xmp_masks(partial, in_photo_frame(orientation, mask_user), stored_aspect, p);
     }
     crate::sidecar::merge_into(p, &sc, now);
     if upright {
@@ -1382,6 +1410,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let copy_masters: HashSet<_> = data.photos.iter().map(|p| number(&p.image, "masterImage")).filter(|id| *id != 0).collect();
     let refused: HashSet<_> = data.photos.iter().filter(|p| matches!(p.original, Original::Refused(_))).map(|p| p.source_id).collect();
     let mut planned: HashMap<PhotoId, Photo> = HashMap::new();
+    // the photos the file import before this one added (not ones the library already had)
+    let added: HashSet<u64> = files.imported.iter().copied().collect();
     let mut default_denoiser = None;
     for src in photos {
         let master = number(&src.image, "masterImage");
@@ -1450,6 +1480,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             p.proraw_local_tone = file.map_or(duplicate.proraw_local_tone, |f| f.proraw_local_tone);
             p.preview_only = duplicate.preview_only.clone();
             p.preview_checked = duplicate.preview_checked.clone();
+            // the same bytes: the same orientation of its own
+            p.file_orientation = file.and_then(|f| f.orientation).or(duplicate.file_orientation);
             let file = file.cloned().unwrap_or_else(|| {
                 // (the file wasn't read: only the exposure description, which no command edits;
                 // not GPS, which placing a photo on the map does, nor the capture time, which
@@ -1494,6 +1526,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if text(&src.image, "fileFormat").eq_ignore_ascii_case("VIDEO") {
             p.kind = lightcraft_catalog::MediaKind::Video;
         }
+        // (a new virtual copy has its master's file orientation; a photo the file import just
+        // added, even with edits from its sidecar, takes the turn too)
+        let keep_own = existing_id.is_some() && !added.contains(&p.id.0) && p.edited.is_some();
+        let (orientation, mask_user) = take_lightroom_turn(&mut p, keep_own, text(&src.image, "orientation"));
         ids.insert(src.source_id, p.id);
         index.photos.insert(identity(&data, src), p.id.0);
         let keep_develop = existing_id.is_some() && p.edited.is_some() && !update_existing;
@@ -1501,7 +1537,6 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if keep_develop {
             preserved += 1;
         }
-        let orientation = lightroom_orientation(text(&src.image, "orientation")).unwrap_or_default();
         let stored_aspect = number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64;
         if !src.xmp.is_empty() {
             let stored_frame = s.xmp.region_frame;
@@ -1511,7 +1546,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 || (orientation.swaps_axes()
                     && p.width != p.height
                     && (i64::from(p.width), i64::from(p.height)) == (number(&src.image, "fileWidth"), number(&src.image, "fileHeight")));
-            let shape = XmpShape { orientation, stored_aspect, offline: stored_sized };
+            let shape = XmpShape { orientation, mask_user, stored_aspect, offline: stored_sized };
             if let Err(e) = merge_catalog_xmp(&mut p, &src.xmp, stored_frame, shape, &now) {
                 warnings.push(format!("image {} XMP: {e}", src.source_id));
             }
@@ -1539,7 +1574,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 p.width.max(1) as f64 / p.height.max(1) as f64,
                 orientation,
                 stored_aspect,
-                p.develop.orientation,
+                mask_user,
             ) {
                 Ok((partial, unknown)) => {
                     p.develop = Arc::new(lightcraft_develop::apply_partial(&p.develop, &partial, 1.0));

@@ -1186,6 +1186,7 @@ fn find_missing_verified_hit_must_still_match_the_recorded_content() {
         content_hash: Some(lightcraft_preview::hash_bytes(b"different file").to_string()),
         preview_only: None,
         preview_checked: String::new(),
+        file_orientation: photo.file_orientation,
     };
     s.commit("Reload", op).unwrap();
     let result = s.execute("library.findMissing", &plan.to_json()).unwrap();
@@ -5414,6 +5415,39 @@ fn a_broken_link_before_dotdot_is_an_error() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Relinking to a file that can't be read forgets the orientation on record: it was the former
+/// file's, and the new file's is unknown. Undo puts it back.
+#[test]
+fn relinking_to_an_unreadable_file_forgets_the_former_files_orientation() {
+    use lightcraft_catalog::Op;
+    use lightcraft_geom::Orientation;
+    let dir = temp_dir("relink-unreadable");
+    std::fs::create_dir_all(&dir).unwrap();
+    write_png(&dir.join("a.png"), 1);
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [dir.join("a.png").to_string_lossy()]})).unwrap();
+    let id = PhotoId(r["imported"][0].as_u64().unwrap());
+    let p = s.catalog.photo(id).unwrap().clone();
+    s.apply_system(Op::SetContent {
+        id,
+        width: p.width,
+        height: p.height,
+        file_size: p.file_size,
+        content_hash: p.content_hash.clone(),
+        preview_only: p.preview_only.clone(),
+        preview_checked: p.preview_checked.clone(),
+        file_orientation: Some(Orientation::Rotate90),
+    })
+    .unwrap();
+    let broken = dir.join("b.png");
+    std::fs::write(&broken, b"not an image").unwrap();
+    s.execute("photo.relink", &json!({"id": id.0, "path": broken.to_string_lossy()})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().file_orientation, None, "the former file's orientation is not the new one's");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().file_orientation, Some(Orientation::Rotate90), "undo puts it back");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn reload_relinked_virtual_copy_reads_its_own_file() {
     reload_relinked_virtual_copy(true);
@@ -5669,6 +5703,8 @@ fn review_relinked_reload_keeps_an_implicit_same_file_copy() {
             content_hash: p.content_hash.clone(),
             preview_only: Some("old unsupported source".into()),
             preview_checked: "old".into(),
+
+            file_orientation: p.file_orientation,
         })
         .unwrap();
     let items = reload::plan(&mut s, &json!({"ids": [id.0]})).unwrap();
