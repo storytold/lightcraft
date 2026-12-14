@@ -1325,3 +1325,16 @@ fn auto_sync_sends_the_measurement_with_its_balance_choice() {
     assert_eq!(db.negative.measured, da.negative.measured, "B got A's measurement");
     assert!(neutral(&s, a) && neutral(&s, b), "and the choice it was made with");
 }
+
+/// A turned crop that lies outside the scan has no pixels to measure: it is not the whole scan.
+#[test]
+fn a_turned_crop_outside_the_scan_is_not_measured() {
+    let mut s = Session::with_demo();
+    s.execute("develop.negative", &json!({})).unwrap();
+    let before = negative(&s);
+    let crop = json!({"crop": {"geometry": {"rect": [2.0, 2.0, 3.0, 3.0], "angle": 12.0}}});
+    s.execute("develop.merge", &json!({"settings": crop})).unwrap();
+    let e = s.execute("develop.negative", &json!({"measure": true})).expect_err("outside the scan");
+    assert!(e.to_string().contains("too small"), "{e}");
+    assert_eq!(negative(&s), before);
+}

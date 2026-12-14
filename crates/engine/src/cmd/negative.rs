@@ -78,6 +78,20 @@ fn measure_scan(
         // A turned crop is not a box of the scan: sample the straightened crop, as the render does.
         // Only the orientation and the crop frame it: lens corrections, perspective and vignetting
         // change what the scan reads and are not part of the film's measurement.
+        // A crop with no overlap with the turned scan is too small to measure: the frame would
+        // stand the whole scan in for it.
+        let (ow, oh) = if d.orientation.swaps_axes() { (src.height as f64, src.width as f64) } else { (src.width as f64, src.height as f64) };
+        let (sin, cos) = angle.clamp(-45.0, 45.0).to_radians().sin_cos();
+        let bbox = lightcraft_geom::Rect::from_center(
+            lightcraft_geom::Point::new(ow / 2.0, oh / 2.0),
+            ow * cos.abs() + oh * sin.abs(),
+            ow * sin.abs() + oh * cos.abs(),
+        );
+        let px = d.crop.geometry.rect_px(ow, oh);
+        let finite = [px.x0, px.y0, px.x1, px.y1].iter().all(|v| v.is_finite());
+        if finite && !px.is_empty() && px.intersect(&bbox).is_empty() {
+            return Err(bad(c, "the crop is too small to measure: it has no pixels at the size of the scan"));
+        }
         let framing = DevelopSettings { orientation: d.orientation, crop: d.crop, ..Default::default() };
         let frame = lightcraft_pipeline::frame_for(src, &lightcraft_pipeline::SourceInfo::default(), &framing, true);
         let r = frame.crop.rect_px(frame.ow, frame.oh);
