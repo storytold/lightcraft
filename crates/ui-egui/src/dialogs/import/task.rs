@@ -393,7 +393,7 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
             task.kept += len("kept");
             task.backed_up += len("backups");
             task.no_backup += len("backupFailed");
-            task.kept_own_profile += v["keptOwnProfile"].as_u64().map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
+            task.kept_own_profile = task.kept_own_profile.saturating_add(crate::app::kept_own_profile_count(&v));
             for k in v["backupFailed"].as_array().into_iter().flatten() {
                 log::warn!("import: no backup copy of {}: {}", k["path"].as_str().unwrap_or(""), k["reason"].as_str().unwrap_or(""));
             }
@@ -569,16 +569,7 @@ fn import_summary(app: &LightcraftApp, task: &ImportTask) -> String {
 /// The photos that kept their own profile, as the summary says it (empty when none did): their preset's profile is
 /// made for another camera, so the import didn't give them all of it.
 fn kept_own_profile_text(task: &ImportTask) -> String {
-    let n = task.kept_own_profile;
-    if n == 0 {
-        return String::new();
-    }
-    crate::i18n::tr_format!(
-        " · {n} photo{} kept {} own profile: the profile is made for another camera",
-        crate::i18n::plural_s(n),
-        if n == 1 { "its" } else { "their" },
-        n = n
-    )
+    crate::app::kept_own_profile_text(task.kept_own_profile).map(|t| format!(" · {t}")).unwrap_or_default()
 }
 
 /// The photos among `ids` that are in Recently Deleted (each once).

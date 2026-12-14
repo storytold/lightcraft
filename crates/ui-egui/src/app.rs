@@ -411,16 +411,8 @@ impl LightcraftApp {
         }
         // an edit carried to photos (Sync, Paste, Auto Sync, a preset) that some of them couldn't take whole: their
         // profile is made for another camera, so they kept their own. Said, not passed over as a full success
-        if let Ok(n) = r.as_ref().map(|v| v.get("keptOwnProfile").and_then(Value::as_u64).unwrap_or(0))
-            && n > 0
-        {
+        if let Some(text) = r.as_ref().ok().and_then(|v| kept_own_profile_text(kept_own_profile_count(v))) {
             let now = self.tick_now();
-            let text = i18n::tr_format!(
-                "{n} photo{} kept {} own profile: the profile is made for another camera",
-                if n == 1 { "" } else { "s" },
-                if n == 1 { "its" } else { "their" },
-                n = n
-            );
             self.ui.toast = Some((text, now + TOAST_SECONDS, None));
         }
         if r.is_ok() && matches!(id, "photo.label" | "photo.clearLabel") {
@@ -936,6 +928,27 @@ impl Drop for LightcraftApp {
 const WARM_UP_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// "Found 3 faces in 2 photos" for a `faces.detect` result.
+/// The photos a command's result says kept their own profile (`keptOwnProfile`, at its top or in its `report`, as a
+/// catalog import gives it): 0 when none did.
+pub(crate) fn kept_own_profile_count(v: &Value) -> usize {
+    let n = v.get("keptOwnProfile").or_else(|| v.get("report")?.get("keptOwnProfile")).and_then(Value::as_u64).unwrap_or(0);
+    usize::try_from(n).unwrap_or(usize::MAX)
+}
+
+/// The photos that kept their own profile, as every result the app shows says it (`None` when none did): what they
+/// were given names a profile made for another camera, so they didn't take all of it. The one wording for command
+/// toasts, the file import's summary and the catalog import's result.
+pub(crate) fn kept_own_profile_text(n: usize) -> Option<String> {
+    (n > 0).then(|| {
+        i18n::tr_format!(
+            "{n} photo{} kept {} own profile: the profile is made for another camera",
+            i18n::plural_s(n),
+            if n == 1 { "its" } else { "their" },
+            n = n
+        )
+    })
+}
+
 pub(crate) fn detect_summary(v: &Value) -> String {
     let photos = v["photos"].as_array().map(Vec::as_slice).unwrap_or_default();
     let counts: Vec<usize> = photos.iter().map(|p| p["faces"].as_array().map_or(0, Vec::len)).collect();
