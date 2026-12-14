@@ -1492,6 +1492,32 @@ fn profile_browser_with_a_large_lut_pack_builds_only_visible_cells() {
     h.settle(SETTLE);
 }
 
+/// A focused profile cell stays built after it is scrolled far out of view, so keyboard focus
+/// and its accessibility node are not dropped (the Keyword List's pattern).
+#[test]
+fn a_focused_profile_cell_stays_built_when_scrolled_out_of_view() {
+    let mut h = demo([1400.0, 700.0]);
+    let t = Duration::from_secs(10);
+    h.request("ui.set", json!({"view": "detail"}), t);
+    h.request("engine.execute", json!({"command": "panel.profiles"}), t);
+    h.settle(SETTLE);
+    h.step();
+    let cells = |h: &Headless| h.app.widgets.iter().filter(|(w, _)| w.starts_with("profileCell:")).map(|(w, _)| w.clone()).collect::<Vec<_>>();
+    let target = "profileCell:lc.color".to_string();
+    assert!(cells(&h).contains(&target), "built-in cell is in view: {:?}", cells(&h));
+    // record focus on it (as a real Tab stop would after click/keyboard)
+    crate::panels::profiles::Held::hold_for_test(&h.view.ctx, "", "lc.color");
+    h.step();
+    assert!(cells(&h).contains(&target), "still built while in view after hold: {:?}", cells(&h));
+    // scroll far so the band no longer includes the Basic group
+    for _ in 0..50 {
+        h.request("ui.scroll", json!({"dy": -800}), t);
+        h.step();
+    }
+    h.step();
+    assert!(cells(&h).contains(&target), "the focused cell is still built after scrolling out of view: {target}; cells: {:?}", cells(&h));
+}
+
 /// The preset applied to a photo is still marked (and its Amount slider back) after visiting
 /// another photo, which shows none (issue #2392); an edit to the photo drops the mark.
 #[test]

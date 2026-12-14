@@ -436,7 +436,7 @@ fn browser_frame(f: &mut Frames, events: Vec<Event>) {
     let mut registry = Default::default();
     let mut out = f.ctx.run_ui(raw, |ui| {
         let _ = take_registries(ui.ctx());
-        super::show_with_thumbnail(app, ui, id, |_, _, _, _, _| {});
+        super::show_with_thumbnail(app, ui, id, |_, _, _, _, _, _| {});
         registry = take_registries(ui.ctx());
     });
     out.textures_delta.clear(); // headless frame has no texture consumer
