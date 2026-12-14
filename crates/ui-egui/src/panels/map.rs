@@ -795,7 +795,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if let Some(h) = &map_ui.search_pin {
         let at = screen(vp.to_screen(LatLon { lat: h.lat, lon: h.lon }));
         if canvas_rect.contains(at) {
-            search::draw_pin(&painter, &t, at);
+            search::draw_pin(ui, &painter, &t, at, &h.label);
             app.map_drawn.search_pin = Some(at);
         }
     }
@@ -1884,6 +1884,8 @@ fn strip_pulse(app: &mut LightcraftApp, map_ui: &crate::state::MapUi, canvas: Re
     if map_ui.legend_open {
         covered.push(legend_box(canvas));
     }
+    // the search field and its list are drawn over the ring
+    covered.extend(search::area(canvas, map_ui, if map_ui.show_filter_bar { FILTER_BAR_H } else { 0.0 }));
     let id = app.film_hover.take()?;
     app.map_drawn
         .pins

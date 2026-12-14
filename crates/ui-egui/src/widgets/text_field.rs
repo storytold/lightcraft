@@ -31,6 +31,8 @@ pub struct TextFieldResponse {
     pub ending: Option<Ending>,
     /// An edit is under way: the field has the focus.
     pub editing: bool,
+    /// Tab (or Shift+Tab) moved the focus out of the field this pass (an [`Ending::Away`]).
+    pub left_by_tab: bool,
 }
 
 impl TextFieldResponse {
@@ -294,7 +296,8 @@ impl<'a> TextField<'a> {
         if real {
             ui.data_mut(|d| d.insert_temp(id.with("memo"), Memo { editing, pass }));
         }
-        TextFieldResponse { response: shown.response, ending, editing }
+        let left_by_tab = real && shown.left_by_tab.is_some();
+        TextFieldResponse { response: shown.response, ending, editing, left_by_tab }
     }
 }
 
