@@ -1544,8 +1544,10 @@ impl Session {
             }
             // A measurement is one scan's, and `merged` takes a partial one as the whole: send the active
             // photo's whole measurement (null when it was cleared), never the leaves that changed.
+            // Switching the conversion on sends it too (a roll converts with the active frame's);
+            // an active photo without one sends none, so the targets keep their own.
             if let Some(n) = o.get_mut("negative").and_then(Value::as_object_mut)
-                && n.contains_key("measured")
+                && (n.contains_key("measured") || (n.get("enabled") == Some(&Value::Bool(true)) && new.negative.measured.is_some()))
             {
                 n.insert("measured".into(), new_json["negative"]["measured"].clone());
             }

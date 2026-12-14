@@ -287,3 +287,102 @@ fn auto_sync_white_balance_follows_a_conversion_switched_off() {
     assert!(!s.develop_of(b).unwrap().negative.enabled);
     assert_eq!(wb(&s), alone);
 }
+
+/// Switching the conversion on hands the other frames the active photo's measurement, though it
+/// didn't change; an active photo without one leaves them their own.
+#[test]
+fn auto_sync_switching_on_carries_the_active_measurement() {
+    use super::autosync_wb::three_raws;
+    let (mut s, [a, b, c]) = three_raws();
+    let of = |s: &Session, id: lightcraft_catalog::PhotoId| s.develop_of(id).unwrap().negative.clone();
+    s.execute("library.select", &json!({"ids": [b.0], "active": b.0})).unwrap();
+    s.execute("develop.negative", &json!({"on": false, "measure": true})).unwrap();
+    let own = of(&s, b).measured;
+    assert!(own.is_some());
+    s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}}})).unwrap();
+    assert!(of(&s, b).enabled);
+    assert_eq!(of(&s, b).measured, own, "the active photo has none to send");
+    s.execute("library.select", &json!({"ids": [a.0], "active": a.0})).unwrap();
+    s.execute("develop.negative", &json!({"measure": true})).unwrap();
+    s.execute("develop.negative", &json!({"on": false})).unwrap();
+    let active = of(&s, a).measured;
+    assert!(active.is_some());
+    s.execute("library.select", &json!({"ids": [a.0, b.0, c.0], "active": a.0})).unwrap();
+    s.execute("develop.negative", &json!({})).unwrap();
+    for id in [b, c] {
+        assert!(of(&s, id).enabled, "photo {}", id.0);
+        assert_eq!(of(&s, id).measured, active, "photo {}", id.0);
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!of(&s, c).enabled);
+}
+
+/// An Auto white balance is worked out again when the conversion commands change the positive, in
+/// the same undo step.
+#[test]
+fn auto_white_balance_follows_the_conversion() {
+    let mut s = Session::with_demo();
+    let wb = |s: &Session| {
+        let d = s.develop_of(s.active().unwrap()).unwrap();
+        (d.wb.temp, d.wb.tint)
+    };
+    // As Shot stays as it is
+    s.execute("develop.negative", &json!({"on": false, "measure": true})).unwrap();
+    let as_shot = wb(&s);
+    s.execute("develop.negative", &json!({})).unwrap();
+    assert_eq!(wb(&s), as_shot);
+    s.execute("develop.negative", &json!({"on": false})).unwrap();
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    let scan = wb(&s);
+    s.execute("develop.negative", &json!({})).unwrap();
+    let converted = wb(&s);
+    assert_ne!(converted, scan);
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    assert_eq!(wb(&s), converted);
+    // the repeated Auto, then the conversion with its white balance
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(wb(&s), scan);
+    assert!(!negative(&s).enabled);
+    s.execute("develop.negativePick", &json!({"x": 0.01, "y": 0.01})).unwrap();
+    let picked = wb(&s);
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    assert_eq!(wb(&s), picked);
+}
+
+/// The photos Auto Sync carries an Auto white balance to get it worked out again on their own
+/// positive when the conversion goes on.
+#[test]
+fn auto_sync_auto_white_balance_follows_the_conversion() {
+    use super::autosync_wb::{close, raw_as_shot, three_raws};
+    let (mut s, [a, b, _]) = three_raws();
+    // a cast on the active photo too, so its own Auto moves with the conversion
+    raw_as_shot(&mut s, a, 5200.0, 4.0, false, 1.2);
+    let wb = |s: &Session| {
+        let d = s.develop_of(b).unwrap();
+        (d.wb.temp, d.wb.tint)
+    };
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    s.execute("develop.negative", &json!({})).unwrap();
+    let synced = wb(&s);
+    s.execute("library.select", &json!({"ids": [b.0], "active": b.0})).unwrap();
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    assert!(close(wb(&s), synced), "{:?}, synced {synced:?}", wb(&s));
+}
+
+#[test]
+fn a_stated_border_measures_again() {
+    let mut s = Session::with_demo();
+    s.execute("develop.negative", &json!({"border": 0})).unwrap();
+    let none = negative(&s).measured;
+    assert!(none.is_some());
+    let r = s.execute("develop.negative", &json!({"border": 40})).unwrap();
+    assert_ne!(negative(&s).measured, none);
+    assert_eq!(r["border"], json!(40.0));
+    s.execute("develop.negative", &json!({"on": false, "border": 0})).unwrap();
+    assert!(!negative(&s).enabled);
+    assert_eq!(negative(&s).measured, none);
+    assert!(s.execute("develop.negative", &json!({"measure": false, "border": 10})).is_err());
+    assert_eq!(negative(&s).measured, none);
+}

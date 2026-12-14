@@ -34,7 +34,7 @@ fn wb(s: &Session, id: PhotoId) -> (f64, f64) {
     lightcraft_pipeline::local::effective_wb(&s.source_info(id), &s.develop_of(id).unwrap())
 }
 
-fn close(x: (f64, f64), y: (f64, f64)) -> bool {
+pub(super) fn close(x: (f64, f64), y: (f64, f64)) -> bool {
     (x.0 - y.0).abs() < 1.0 && (x.1 - y.1).abs() < 0.5
 }
 

@@ -2,7 +2,7 @@
 //! film preset and the advanced choices, and pick the film base or a gray point from the scan. The
 //! sliders are develop controls (`negative.*`, set with `develop.set`).
 
-use lightcraft_develop::{DevelopSettings, Negative};
+use lightcraft_develop::{DevelopSettings, Negative, WbMode};
 use lightcraft_pipeline::negative::film::{Look, Preset, Tone, WbPreset};
 use serde_json::{Value, json};
 
@@ -64,6 +64,28 @@ fn measure_scan(src: &lightcraft_raster::Rgb32f, d: &DevelopSettings, border: f6
     lightcraft_pipeline::negative::measure(&framed, border).map_err(|e| bad(c, e))
 }
 
+/// Whether `a` and `b` give the same positive of a scan.
+fn converts_alike(a: &DevelopSettings, b: &DevelopSettings) -> bool {
+    use lightcraft_pipeline::negative::enabled;
+    enabled(a) == enabled(b) && (!enabled(a) || a.negative == b.negative)
+}
+
+/// An Auto white balance belongs to the pixels it was worked out on: when the change from `before`
+/// to `d` converts photo `id` differently, work it out again on the new positive.
+fn refresh_auto_wb(s: &mut Session, id: crate::PhotoId, before: &DevelopSettings, d: &mut DevelopSettings, c: &str) -> Result<()> {
+    if d.wb.mode != WbMode::Auto || converts_alike(before, d) {
+        return Ok(());
+    }
+    let info = s.source_info(id);
+    let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad(c, e))?;
+    let (t, tint) = lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src, d), &info);
+    lightcraft_pipeline::local::normalize_wb(d, &info);
+    d.wb.mode = WbMode::Auto;
+    d.wb.temp = t.clamp(2000.0, 50000.0);
+    d.wb.tint = tint.clamp(-150.0, 150.0);
+    Ok(())
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -71,7 +93,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert Negative",
             [],
             None,
-            "{on?: bool (default true; false changes the other choices and leaves the conversion off), advanced?: bool, preset?: film preset name, tone?, look?: names (\"\" = the preset's), wb?: name (\"\" = As Shot: presets set none), measure?: bool (measure the scan again, also while off), border?: 0..45 (% of each edge the measurement leaves out, default 8; the result's `border` is the one used), clearBase?: bool, clearGray?: bool} — the photo is a film negative, converted to a positive; switching it on measures the scan → the conversion",
+            "{on?: bool (default true; false changes the other choices and leaves the conversion off), advanced?: bool, preset?: film preset name, tone?, look?: names (\"\" = the preset's), wb?: name (\"\" = As Shot: presets set none), measure?: bool (measure the scan again, also while off), border?: 0..45 (% of each edge the measurement leaves out, default 8; stating it measures the scan again, not with measure: false; the result's `border` is the one used), clearBase?: bool, clearGray?: bool} — the photo is a film negative, converted to a positive; switching it on measures the scan; an Auto white balance is worked out again on the positive → the conversion",
             has_active,
             |s, p| {
                 let c = "develop.negative";
@@ -84,6 +106,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let tone = choice(p, "tone", c, |n| Tone::parse(n).is_some())?;
                 let look = choice(p, "look", c, |n| Look::parse(n).is_some())?;
                 let wb = choice(p, "wb", c, |n| WbPreset::parse(n).is_some())?;
+                let stated = !matches!(p.get("border"), None | Some(Value::Null));
                 let border = match p.get("border") {
                     None | Some(Value::Null) => DEFAULT_BORDER,
                     Some(v) => match v.as_f64() {
@@ -94,51 +117,55 @@ pub fn specs() -> Vec<CommandSpec> {
                 let current = s.develop_of(id).unwrap_or_default().negative.clone();
                 let on = flag(p, "on", c)?.unwrap_or(true);
                 let advanced = flag(p, "advanced", c)?;
-                let remeasure = flag(p, "measure", c)?.unwrap_or(false);
+                let remeasure = flag(p, "measure", c)?;
                 let clear_base = flag(p, "clearBase", c)?.unwrap_or(false);
                 let clear_gray = flag(p, "clearGray", c)?.unwrap_or(false);
-                // Measured when the conversion goes on without a measurement, or on request.
-                let measuring = remeasure || (on && current.measured.is_none());
+                if remeasure == Some(false) && stated {
+                    return Err(bad(c, "`border` sets the area a measurement reads: it can't go with `measure: false`"));
+                }
+                // Measured when the conversion goes on without a measurement, or on request (a
+                // stated border asks for it).
+                let measuring = remeasure.unwrap_or(stated) || (on && current.measured.is_none());
                 let measured = if measuring { Some(measure(s, id, border, c)?) } else { None };
-                let mut out = Value::Null;
-                super::develop::edit(s, c, "Convert Negative", |d: &mut DevelopSettings| {
-                    // (switching it on shows it: the eye of the Convert Negative section would
-                    // otherwise keep the conversion off while the command reports it on)
-                    if on {
-                        d.set_section_enabled("negative", true);
-                    }
-                    let n = &mut d.negative;
-                    n.enabled = on;
-                    if let Some(a) = advanced {
-                        n.advanced = a;
-                    }
-                    if let Some(name) = preset {
-                        n.preset = name.to_string();
-                    }
-                    if let Some(t) = tone {
-                        n.tone = t;
-                    }
-                    if let Some(l) = look {
-                        n.look = l;
-                    }
-                    if let Some(w) = wb {
-                        n.wb = w;
-                    }
-                    if clear_base {
-                        n.base = None;
-                    }
-                    if clear_gray {
-                        n.gray = None;
-                    }
-                    if measured.is_some() {
-                        n.measured = measured;
-                    }
-                    out = state(n, c)?;
-                    if measuring {
-                        out["border"] = json!(border * 100.0);
-                    }
-                    Ok(())
-                })?;
+                let before = (*s.develop_of(id).unwrap_or_default()).clone();
+                let mut d = before.clone();
+                // (switching it on shows it: the eye of the Convert Negative section would
+                // otherwise keep the conversion off while the command reports it on)
+                if on {
+                    d.set_section_enabled("negative", true);
+                }
+                let n = &mut d.negative;
+                n.enabled = on;
+                if let Some(a) = advanced {
+                    n.advanced = a;
+                }
+                if let Some(name) = preset {
+                    n.preset = name.to_string();
+                }
+                if let Some(t) = tone {
+                    n.tone = t;
+                }
+                if let Some(l) = look {
+                    n.look = l;
+                }
+                if let Some(w) = wb {
+                    n.wb = w;
+                }
+                if clear_base {
+                    n.base = None;
+                }
+                if clear_gray {
+                    n.gray = None;
+                }
+                if measured.is_some() {
+                    n.measured = measured;
+                }
+                let mut out = state(n, c)?;
+                if measuring {
+                    out["border"] = json!(border * 100.0);
+                }
+                refresh_auto_wb(s, id, &before, &mut d, c)?;
+                s.set_develop(id, d, "Convert Negative")?;
                 Ok(out)
             }
         ),
@@ -147,7 +174,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Film Base Selector",
             [],
             None,
-            "{x, y: normalized image point (outside 0..1 is the nearest edge), target?: base|gray (default base)} — the colour of the scan there is the film base (the unexposed border) or a gray point; switches the conversion on and to Advanced",
+            "{x, y: normalized image point (outside 0..1 is the nearest edge), target?: base|gray (default base)} — the colour of the scan there is the film base (the unexposed border) or a gray point; switches the conversion on and to Advanced; an Auto white balance is worked out again on the positive",
             has_active,
             |s, p| {
                 let c = "develop.negativePick";
@@ -177,23 +204,23 @@ pub fn specs() -> Vec<CommandSpec> {
                     (-r..=r).flat_map(|dy| (-r..=r).map(move |dx| (dx, dy))).map(|(dx, dy)| o.get_clamped(cx + dx, cy + dy)).collect();
                 let colour = lightcraft_pipeline::negative::scan_colour_mean(&patch);
                 let measured = if d.negative.measured.is_none() { Some(measure_scan(&src, &d, DEFAULT_BORDER, c)?) } else { None };
-                let mut out = Value::Null;
-                super::develop::edit(s, c, if gray { "Gray Point" } else { "Film Base" }, |d: &mut DevelopSettings| {
-                    d.set_section_enabled("negative", true);
-                    let n = &mut d.negative;
-                    n.enabled = true;
-                    n.advanced = true;
-                    if measured.is_some() {
-                        n.measured = measured;
-                    }
-                    if gray {
-                        n.gray = Some(colour);
-                    } else {
-                        n.base = Some(colour);
-                    }
-                    out = state(n, c)?;
-                    Ok(())
-                })?;
+                let before = (*s.develop_of(id).unwrap_or_default()).clone();
+                let mut d = before.clone();
+                d.set_section_enabled("negative", true);
+                let n = &mut d.negative;
+                n.enabled = true;
+                n.advanced = true;
+                if measured.is_some() {
+                    n.measured = measured;
+                }
+                if gray {
+                    n.gray = Some(colour);
+                } else {
+                    n.base = Some(colour);
+                }
+                let out = state(n, c)?;
+                refresh_auto_wb(s, id, &before, &mut d, c)?;
+                s.set_develop(id, d, if gray { "Gray Point" } else { "Film Base" })?;
                 Ok(out)
             }
         ),
