@@ -1359,7 +1359,7 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             if matches!(app.gesture, Some(crate::panels::detail::Gesture::Targeted { .. })) {
                 app.gesture = None;
             }
-            let _ = app.session.end_interaction();
+            app.end_drag();
             // switched on and shown (its section's eye is on), and measured when it has no
             // measurement yet (a pasted or old conversion)
             let ready =
