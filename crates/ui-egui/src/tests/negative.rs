@@ -223,3 +223,28 @@ fn the_command_leaves_full_screen_for_the_panel() {
     assert!(!h.app.ui.fullscreen);
     assert_eq!(h.app.ui.right, RightPanel::Negative);
 }
+
+/// An armed selector does not follow the selection to a photo whose panel has no row for it: a
+/// click there would turn its conversion on.
+#[test]
+fn an_armed_selector_is_put_away_on_a_photo_without_its_row() {
+    let mut h = demo();
+    let ids = h.app.session.visible_cloned();
+    let (first, second) = (ids[0], ids[1]);
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0]}}), T);
+    h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
+    h.settle(SETTLE);
+    click(&mut h, "button:negativeMode-advanced");
+    click(&mut h, "icon:negBase");
+    assert_eq!(h.app.ui.tool, "negBase");
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [second.0]}}), T);
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.right, RightPanel::Negative);
+    assert_eq!(h.app.ui.tool, "", "the other photo has no conversion");
+    let at = h.app.image_rect.expect("the photo is on screen").center();
+    h.request("ui.click", json!({"x": at.x, "y": at.y}), T);
+    h.settle(SETTLE);
+    let id = h.app.session.active().unwrap();
+    assert_eq!(id, second);
+    assert!(!negative(&h).enabled, "a click there does not pick");
+}

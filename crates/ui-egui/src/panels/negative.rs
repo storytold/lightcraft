@@ -161,6 +161,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let d = app.session.develop_of(id).unwrap_or_default();
     let n = d.negative.clone();
     let t = Tokens::get(ui.ctx());
+    // an armed selector belongs to the photo it was armed on: another photo's panel may have no row for it
+    if !n.enabled || !n.advanced {
+        put_selector_away(app);
+    }
     header(ui, "Convert Negative");
     padded(ui, |ui| {
         let mut on = n.enabled;
