@@ -2,16 +2,105 @@
 //! Neutral pick, Point Color's sampler). A click on the photo and the keyboard cursor
 //! ([`cursor`]) both end in [`pick_at`], so the lens and perspective mapping and each picker's
 //! follow-up are the same for both.
+//!
+//! The cursor is a stand-in on the canvas (`canvas_keys`) while a picker is armed: Tab reaches it,
+//! the arrows move it from the photo's center (Shift: further), Return picks at it, and Escape
+//! puts the picker away as before. Focus is not moved when the picker is armed, as no other
+//! stand-in takes it when its tool opens; the user Tabs to the cursor. Once the picker ends, by a
+//! pick or by Escape, focus goes back to the button that armed it ([`restore_focus`]).
 
 use super::{CanvasMap, LightcraftApp, Point, Pos2, json, vec2};
 
-/// The point pickers: the tool's name (`LightcraftApp::ui.tool`) and the egui widget name of the
-/// button that arms it (`icon:<name>`). A new picker is added here and in [`pick_at`].
-const POINT_PICKERS: &[(&str, &str)] = &[("wbPicker", "wbPicker"), ("mixerPicker", "mixerPicker"), ("pointColor", "pointColorPicker")];
+/// A point picker: the tool's name (`LightcraftApp::ui.tool`), the automation name of the button
+/// that arms it (`icon:<button>`), and what a screen reader calls its cursor (English key).
+struct Picker {
+    tool: &'static str,
+    button: &'static str,
+    cursor: &'static str,
+}
+
+/// The point pickers. A new picker is a row here and an arm in [`pick_at`].
+const POINT_PICKERS: &[Picker] = &[
+    Picker { tool: "wbPicker", button: "wbPicker", cursor: "White Balance selector point" },
+    Picker { tool: "mixerPicker", button: "mixerPicker", cursor: "Channel Mixer neutral pick point" },
+    Picker { tool: "pointColor", button: "pointColorPicker", cursor: "Point Color sample point" },
+];
+
+fn picker(tool: &str) -> Option<&'static Picker> {
+    POINT_PICKERS.iter().find(|p| p.tool == tool)
+}
 
 /// Whether `tool` is a point picker that [`pick_at`] and [`cursor`] serve.
 pub(super) fn is_picker(tool: &str) -> bool {
-    POINT_PICKERS.iter().any(|(t, _)| *t == tool)
+    picker(tool).is_some()
+}
+
+/// The stand-in's key on the canvas (`canvas_keys::id`).
+const CURSOR_KEY: &str = "pick";
+
+/// The cursor's place (normalized on the displayed frame) with the tool it belongs to, so a
+/// picker armed after another starts at the center again.
+fn place_key() -> egui::Id {
+    egui::Id::unique("lc-point-pick-place")
+}
+
+/// The tool whose cursor held the keyboard focus in the last pass.
+fn focused_key() -> egui::Id {
+    egui::Id::unique("lc-point-pick-focused")
+}
+
+/// The keyboard cursor of the armed picker: one stand-in on the photo, announced as the picker's
+/// "... point" with its position. Return picks at it through [`pick_at`].
+pub(super) fn cursor(app: &mut LightcraftApp, ui: &mut egui::Ui, map: &CanvasMap) {
+    let Some(p) = picker(&app.ui.tool) else { return };
+    let (tool, key) = (p.tool, place_key());
+    let (x, y) = match ui.data(|d| d.get_temp::<(String, f64, f64)>(key)) {
+        Some((t, x, y)) if t == tool => (x, y),
+        _ => (0.5, 0.5),
+    };
+    let at = map.screen(Point::new(x, y));
+    let keys = crate::canvas_keys::handle(ui, CURSOR_KEY, crate::i18n::tr(p.cursor), crate::canvas_keys::position_text(x, y), at);
+    let (x, y) = match keys.delta {
+        Some((dx, dy)) => ((x + dx).clamp(0.0, 1.0), (y + dy).clamp(0.0, 1.0)),
+        None => (x, y),
+    };
+    ui.data_mut(|d| d.insert_temp(key, (tool.to_string(), x, y)));
+    if ui.memory(|m| m.has_focus(crate::canvas_keys::id(CURSOR_KEY))) {
+        // the arrows move the cursor: egui must not also take an unshifted arrow to move the
+        // focus to the nearest widget in that direction
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                crate::canvas_keys::id(CURSOR_KEY),
+                egui::EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: true, escape: false },
+            );
+        });
+        // a crosshair through the ring `canvas_keys::handle` paints, so the point shows exactly
+        let stroke = egui::Stroke::new(1.5, crate::theme::Tokens::get(ui.ctx()).accent);
+        for d in [vec2(16.0, 0.0), vec2(0.0, 16.0)] {
+            ui.painter().line_segment([at - d, at + d], stroke);
+        }
+        ui.data_mut(|d| d.insert_temp(focused_key(), tool.to_string()));
+    } else {
+        ui.data_mut(|d| d.remove_temp::<String>(focused_key()));
+    }
+    if keys.activated {
+        pick_at(app, ui, map, at);
+    }
+}
+
+/// After the picker whose cursor had the focus has ended (a pick, or Escape), focus goes back to
+/// the button that armed it, where a keyboard user can go on. Called each pass while no picker
+/// is armed.
+pub(super) fn restore_focus(app: &LightcraftApp, ui: &egui::Ui) {
+    let Some(tool) = ui.data_mut(|d| d.remove_temp::<String>(focused_key())) else { return };
+    let focused = ui.memory(|m| m.focused());
+    if focused.is_some_and(|f| f != crate::canvas_keys::id(CURSOR_KEY)) {
+        return;
+    }
+    let button = picker(&tool).and_then(|p| crate::control::widget_hit(app, &format!("icon:{}", p.button)));
+    if let Some(hit) = button {
+        crate::text_field::focus_id(ui.ctx(), hit.id);
+    }
 }
 
 /// Pick at the screen point `q` of the photo, as a click there does, and end the tool unless the

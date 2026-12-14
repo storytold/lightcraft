@@ -1,0 +1,196 @@
+//! The point pickers on the photo by keyboard: an armed picker has a cursor that Tab reaches, the
+//! arrows move, and Return picks at, as a click at the same point does.
+
+use std::time::Duration;
+
+use egui::accesskit::{NodeId, Role};
+use serde_json::json;
+
+use crate::headless::Headless;
+use crate::{LightcraftApp, Services, canvas_keys};
+
+const T: Duration = Duration::from_secs(20);
+
+/// Detail view with the Edit panel open on the sections that hold the pickers' buttons, and the
+/// AccessKit tree switched on.
+fn edit() -> Headless {
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1400.0, 1100.0], 1.0);
+    let r = h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.app.ui.right = crate::state::RightPanel::Edit;
+    h.app.ui.open_sections = vec!["color".into(), "channelMixer".into()];
+    h.view.ctx.enable_accesskit();
+    h.step();
+    h.step();
+    h
+}
+
+fn arm(h: &mut Headless, tool: &str) {
+    let r = h.request("engine.execute", json!({"command": format!("tool.{tool}")}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+}
+
+fn key(h: &mut Headless, name: &str, shift: bool) {
+    let r = h.request("ui.key", json!({"key": name, "shift": shift}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+}
+
+fn develop(h: &Headless) -> lightcraft_develop::DevelopSettings {
+    let id = h.app.session.active().expect("active photo");
+    (*h.app.session.develop_of(id).unwrap_or_default()).clone()
+}
+
+fn cursor_id() -> egui::Id {
+    canvas_keys::id("pick")
+}
+
+/// The cursor's node: its name, value and whether the tree's focus is on it.
+fn cursor_node(h: &Headless) -> Option<(String, String, bool)> {
+    let tree = h.view.accesskit.as_ref()?;
+    let id = NodeId(cursor_id().value());
+    let (_, node) = tree.nodes.iter().find(|(n, _)| *n == id)?;
+    assert_eq!(node.role(), Role::Button, "a stand-in is a button");
+    Some((node.label().unwrap_or_default().to_string(), node.value().unwrap_or_default().to_string(), tree.focus == id))
+}
+
+/// Tab until the cursor holds the focus.
+fn tab_to_cursor(h: &mut Headless) {
+    for _ in 0..300 {
+        key(h, "tab", false);
+        if h.view.ctx.memory(|m| m.focused()) == Some(cursor_id()) {
+            return;
+        }
+    }
+    panic!("Tab never reached the picker's cursor");
+}
+
+/// The name of the node the tree's focus is on, and its role.
+fn focused_node(h: &Headless) -> (Role, String) {
+    let tree = h.view.accesskit.as_ref().expect("a tree");
+    let (_, node) = tree.nodes.iter().find(|(n, _)| *n == tree.focus).expect("the focused node is in the tree");
+    (node.role(), node.label().unwrap_or_default().to_string())
+}
+
+/// The keyboard focus is on the button called `name`.
+fn assert_focus_on_button(h: &Headless, name: &str) {
+    let (role, label) = focused_node(h);
+    assert_eq!((role, label.as_str()), (Role::Button, name), "focus goes back to the button that armed the picker");
+}
+
+#[test]
+fn the_selector_cursor_is_reached_by_tab_moved_by_arrows_and_picks_on_return() {
+    let mut h = edit();
+    let before = develop(&h).wb;
+    assert!(cursor_node(&h).is_none(), "no cursor while no picker is armed");
+    arm(&mut h, "wbPicker");
+    tab_to_cursor(&mut h);
+    let (name, value, focused) = cursor_node(&h).expect("the cursor is in the tree");
+    assert_eq!(name, "White Balance selector point");
+    assert_eq!(value, "x 50%, y 50%", "it starts at the photo's center");
+    assert!(focused, "the tree's focus is on it");
+    key(&mut h, "right", true);
+    assert_eq!(cursor_node(&h).expect("still there").1, "x 55%, y 50%", "Shift moves it further");
+    key(&mut h, "down", false);
+    assert!(cursor_node(&h).expect("still there").1.starts_with("x 55%, y 5"), "an arrow moves it a step");
+    key(&mut h, "enter", false);
+    assert_eq!(h.app.ui.tool, "", "the pick ends the tool");
+    assert_ne!(develop(&h).wb, before, "develop.wbPick ran");
+    assert!(cursor_node(&h).is_none(), "the cursor is gone with the tool");
+    assert_focus_on_button(&h, "White Balance Selector");
+}
+
+/// The keyboard pick is the click's pick: the same white balance as a click at the same point.
+#[test]
+fn the_selector_by_keyboard_gives_what_a_click_at_the_same_point_gives() {
+    let mut h = edit();
+    arm(&mut h, "wbPicker");
+    tab_to_cursor(&mut h);
+    key(&mut h, "right", true);
+    key(&mut h, "down", true);
+    key(&mut h, "enter", false);
+    let by_keys = develop(&h).wb;
+
+    let mut c = edit();
+    arm(&mut c, "wbPicker");
+    let r = c.request("ui.clickWidget", json!({"id": "canvas:image", "fx": 0.55, "fy": 0.55}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    c.step();
+    assert_eq!(c.app.ui.tool, "");
+    assert_eq!(by_keys, develop(&c).wb, "the same pick as a click at 55%, 55%");
+    assert_ne!(by_keys, develop(&edit()).wb, "and not the unpicked photo's");
+}
+
+#[test]
+fn the_mixer_neutral_pick_by_keyboard_gives_what_a_click_gives() {
+    let mut h = edit();
+    arm(&mut h, "mixerPicker");
+    tab_to_cursor(&mut h);
+    let (name, ..) = cursor_node(&h).expect("the cursor");
+    assert_eq!(name, "Channel Mixer neutral pick point");
+    key(&mut h, "left", true);
+    key(&mut h, "up", true);
+    key(&mut h, "enter", false);
+    assert_eq!(h.app.ui.tool, "", "the pick ends the tool");
+    assert_focus_on_button(&h, "Click a spot that should be neutral");
+    let by_keys = develop(&h).channel_mixer;
+
+    let mut c = edit();
+    arm(&mut c, "mixerPicker");
+    let r = c.request("ui.clickWidget", json!({"id": "canvas:image", "fx": 0.45, "fy": 0.45}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    c.step();
+    assert_ne!(by_keys, develop(&edit()).channel_mixer, "the pick set the mixer");
+    assert_eq!(by_keys, develop(&c).channel_mixer, "the same pick as a click at 45%, 45%");
+}
+
+#[test]
+fn point_color_has_a_cursor_that_samples_a_color() {
+    let mut h = edit();
+    let r = h.request("engine.execute", json!({"command": "view.colorMixer", "params": {"tab": "point"}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    h.app.ui.tool = "pointColor".into();
+    h.step();
+    h.step();
+    tab_to_cursor(&mut h);
+    assert_eq!(cursor_node(&h).expect("the cursor").0, "Point Color sample point");
+    assert!(develop(&h).point_colors.is_empty());
+    key(&mut h, "enter", false);
+    assert_eq!(h.app.ui.tool, "");
+    assert_eq!(develop(&h).point_colors.len(), 1, "pointColor.pick added a point");
+}
+
+#[test]
+fn escape_on_the_cursor_puts_the_picker_away_without_picking() {
+    let mut h = edit();
+    let before = develop(&h).wb;
+    arm(&mut h, "wbPicker");
+    tab_to_cursor(&mut h);
+    key(&mut h, "right", true);
+    key(&mut h, "escape", false);
+    assert_eq!(h.app.ui.tool, "", "Escape disarms the picker");
+    assert_eq!(develop(&h).wb, before, "and picks nothing");
+    assert!(cursor_node(&h).is_none());
+    assert_focus_on_button(&h, "White Balance Selector");
+}
+
+#[test]
+fn the_arrows_move_the_cursor_and_not_the_photo() {
+    let mut h = edit();
+    let photo = h.app.session.active();
+    assert!(h.app.session.visible_cloned().len() > 1, "there is another photo to step to");
+    arm(&mut h, "wbPicker");
+    tab_to_cursor(&mut h);
+    for k in ["right", "down", "left", "up"] {
+        key(&mut h, k, false);
+    }
+    assert_eq!(h.app.session.active(), photo, "the arrows did not step to another photo");
+    assert_eq!(h.app.ui.tool, "wbPicker", "and Return was not needed to keep it armed");
+    assert_eq!(cursor_node(&h).expect("the cursor").1, "x 50%, y 50%", "the arrows came back to the center");
+}
