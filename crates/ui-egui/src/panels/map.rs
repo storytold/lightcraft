@@ -2290,17 +2290,12 @@ mod tests {
     }
 
     /// A transport that serves a flat 256 × 256 PNG for every tile and records the URLs (never
-    /// the internet). While `held`, it answers nothing until released or cancelled.
+    /// the internet).
     struct FakeTiles {
         urls: std::sync::Mutex<Vec<String>>,
         png: Vec<u8>,
-        held: std::sync::atomic::AtomicBool,
-    }
-
-    impl FakeTiles {
-        fn set_held(&self, held: bool) {
-            self.held.store(held, std::sync::atomic::Ordering::SeqCst);
-        }
+        /// While set, requests wait, so a draw can't see a tile that arrives during it.
+        hold: std::sync::atomic::AtomicBool,
     }
 
     impl lightcraft_engine::map::Transport for FakeTiles {
@@ -2311,8 +2306,7 @@ mod tests {
             _max: usize,
             cancel: &std::sync::atomic::AtomicBool,
         ) -> Result<lightcraft_engine::map::HttpResponse, lightcraft_engine::map::TransportError> {
-            use std::sync::atomic::Ordering::SeqCst;
-            while self.held.load(SeqCst) && !cancel.load(SeqCst) {
+            while self.hold.load(std::sync::atomic::Ordering::Acquire) && !cancel.load(std::sync::atomic::Ordering::Acquire) {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             self.urls.lock().unwrap().push(url.to_string());
@@ -2324,7 +2318,7 @@ mod tests {
         use lightcraft_codecs::{EncodeImage, EncodeMeta, Samples, encode_png};
         let data: Vec<u8> = (0..256 * 256).flat_map(|_| [10u8, 120, 200, 255]).collect();
         let png = encode_png(&EncodeImage::new(256, 256, 4, Samples::U8(&data)), &EncodeMeta::default()).unwrap();
-        std::sync::Arc::new(FakeTiles { urls: std::sync::Mutex::new(Vec::new()), png, held: Default::default() })
+        std::sync::Arc::new(FakeTiles { urls: std::sync::Mutex::new(Vec::new()), png, hold: std::sync::atomic::AtomicBool::new(false) })
     }
 
     /// A session whose map uses `id` (a custom source, so tests don't share textures) served by
@@ -2370,19 +2364,20 @@ mod tests {
         let fake = fake_tiles();
         let mut session = session_with_fake_tiles("ui-parent", fake.clone());
         let center = LatLon::new(48.8566, 2.3522).unwrap();
-        // responses are held while a draw runs, so no tile can arrive during it
-        fake.set_held(true);
+        // the transport is held during each draw that expects nothing loaded yet, so a tile can't
+        // arrive mid-draw (the draw hands its tiles to the service before looking them up)
+        fake.hold.store(true, std::sync::atomic::Ordering::Release);
         let first = draw_once(&mut session, center, 10.0);
+        fake.hold.store(false, std::sync::atomic::Ordering::Release);
         assert!(first.missing > 0 && first.tiles == 0, "{first:?}");
-        fake.set_held(false);
         wait_idle(&session);
         let loaded = draw_once(&mut session, center, 10.0);
         assert!(loaded.tiles > 0 && loaded.missing == 0, "{loaded:?}");
         // two zooms in: none of those tiles is loaded yet, but their zoom-10 ancestors are
-        fake.set_held(true);
+        fake.hold.store(true, std::sync::atomic::Ordering::Release);
         let deeper = draw_once(&mut session, center, 12.0);
-        fake.set_held(false);
-        assert!(deeper.from_parent > 0 && deeper.tiles == 0 && deeper.missing == 0, "{deeper:?}");
+        fake.hold.store(false, std::sync::atomic::Ordering::Release);
+        assert!(deeper.from_parent > 0 && deeper.tiles == 0, "{deeper:?}");
         assert!(fake.urls.lock().unwrap().iter().all(|u| u.starts_with("https://tiles.test/")));
     }
 

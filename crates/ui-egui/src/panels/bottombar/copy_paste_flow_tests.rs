@@ -71,6 +71,7 @@ fn default_groups() -> Vec<SettingsGroup> {
         Geometry,
         ChannelMixer,
         Calibration,
+        Negative,
     ]
 }
 fn names(groups: &[SettingsGroup]) -> Vec<String> {

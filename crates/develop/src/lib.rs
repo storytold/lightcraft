@@ -12,7 +12,7 @@ pub mod segmask;
 pub mod settings;
 
 pub use controls::{CONTROLS, ControlSpec, Section, Track};
-pub use presets::{Preset, SettingsGroup, apply_partial, extract_groups};
+pub use presets::{Preset, SettingsGroup, apply_partial, extract_groups, preset_settings};
 pub use segmask::{SegMask, with_grid_interner};
 pub use settings::*;
 
@@ -75,6 +75,17 @@ impl DevelopSettings {
         if let (Some(o), Ok(m)) = (v.as_object_mut(), serde_json::to_value(self.channel_mixer)) {
             o.entry("channel_mixer").or_insert(m);
         }
+        // (Convert Negative is omitted while it is off at its defaults, and its picks and
+        // measurement while unset: state them, so a copy from a photo that isn't a negative switches
+        // the conversion off, and one without picks clears the photo's own)
+        if let (Some(o), Ok(mut n)) = (v.as_object_mut(), serde_json::to_value(&self.negative)) {
+            if let Some(n) = n.as_object_mut() {
+                for k in ["base", "gray", "measured"] {
+                    n.entry(k).or_insert(Value::Null);
+                }
+            }
+            o.insert("negative".into(), n);
+        }
         v
     }
 
@@ -102,6 +113,12 @@ impl DevelopSettings {
         {
             enhance.insert("denoise_model".into(), model.clone());
         }
+        // A measurement is one scan's, never a mix of two: a partial one replaces the photo's whole.
+        if let Some(m) = partial.get("negative").and_then(|n| n.get("measured"))
+            && let Some(negative) = v.get_mut("negative").and_then(Value::as_object_mut)
+        {
+            negative.insert("measured".into(), m.clone());
+        }
         let mut out = DevelopSettings::from_json(&v)?;
         if let Some(wb) = partial.get("wb").and_then(Value::as_object)
             && (wb.contains_key("temp") || wb.contains_key("tint"))
@@ -124,6 +141,7 @@ impl DevelopSettings {
                 controls::set(self, c.id, v);
             }
         }
+        self.negative = self.negative.sanitized();
         let c = &mut self.curve;
         for p in [&mut c.master, &mut c.red, &mut c.green, &mut c.blue].into_iter().flatten() {
             *p = lightcraft_geom::Point::new(p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0));
@@ -249,6 +267,9 @@ impl DevelopSettings {
             Section::Profile => {
                 self.profile = Profile::default();
             }
+            // the preset, the mode, the picks and the measurement are not controls: the whole
+            // conversion goes back to off
+            Section::Negative => self.negative = Negative::default(),
             _ => {}
         }
     }
@@ -278,6 +299,8 @@ impl DevelopSettings {
     }
 }
 
+#[cfg(test)]
+mod tests_negative;
 #[cfg(test)]
 mod tests_process;
 
