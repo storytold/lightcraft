@@ -423,11 +423,14 @@ fn export_skips_invalid_copyright_url_and_refuses_bad_rights_param() {
     assert_eq!(m2.copyright_url, None);
 
     // Export params refuse invalid rights.copyrightUrl and accept http(s) or empty.
-    for bad in ["javascript:alert(1)", "file:///etc/passwd", "https://", "https://example.com/a b"] {
+    for bad in
+        ["javascript:alert(1)", "file:///etc/passwd", "ftp://example.com/license", "https://", "https://[garbage]/rights", "https://example.com/a b"]
+    {
         let err = ExportOptions::from_params(&json!({"rights": {"copyrightUrl": bad}})).unwrap_err().to_string();
         assert!(err.contains("copyrightUrl"), "expected copyrightUrl error for {bad:?}: {err}");
     }
     assert!(ExportOptions::from_params(&json!({"rights": {"copyrightUrl": "https://example.com/ok"}})).is_ok());
+    assert!(ExportOptions::from_params(&json!({"rights": {"copyrightUrl": "https://[::1]:8080/rights"}})).is_ok());
     assert!(ExportOptions::from_params(&json!({"rights": {"copyrightUrl": ""}})).is_ok());
 }
 

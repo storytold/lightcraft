@@ -156,11 +156,12 @@ fn watermark_from_json(v: &serde_json::Value) -> serde_json::Result<Watermark> {
 
 impl ExportOptions {
     /// Stored export settings (a saved preset, `prefs.json ▸ lastExport`) with the keys an older or
-    /// newer version may have written and this one doesn't know dropped, also inside `watermark`.
-    /// [`ExportOptions::validate`] is strict about what a caller types; settings saved on disk are
-    /// not the caller's typo, and refusing them would make a preset or Export with Previous fail
-    /// for good after an update. A `bitDepth` the stored format doesn't have (written at the
-    /// format's own depth before issue #1952) is dropped too.
+    /// newer version may have written and this one doesn't know dropped, also inside `watermark` and
+    /// `rights`. [`ExportOptions::validate`] is strict about what a caller types; settings saved on
+    /// disk are not the caller's typo, and refusing them would make a preset or Export with Previous
+    /// fail for good after an update. A `bitDepth` the stored format doesn't have (written at the
+    /// format's own depth before issue #1952) and an invalid `rights.copyrightUrl` (written before
+    /// issue #5198) are dropped too.
     pub fn known_keys_only(p: &serde_json::Value) -> serde_json::Value {
         let mut p = Self::known_keys(p);
         Self::drop_unfit_depth(&mut p, ExportFormat::default());
@@ -176,8 +177,32 @@ impl ExportOptions {
             if let Some(w) = o.get_mut("watermark").and_then(serde_json::Value::as_object_mut) {
                 w.retain(|k, _| WATERMARK_PARAMS.contains(&k.as_str()));
             }
+            let mut drop_empty_rights = false;
             if let Some(r) = o.get_mut("rights").and_then(serde_json::Value::as_object_mut) {
                 r.retain(|k, _| RIGHTS_PARAMS.contains(&k.as_str()));
+                // Stored presets and `lastExport` from before #5198 may hold a non-http(s) URL;
+                // drop that one field with a warning so stored settings still export and keep the
+                // other rights fields.
+                if let Some(url) = r.get("copyrightUrl")
+                    && !url.is_null()
+                {
+                    match url.as_str().map(crate::cmd::metadata::validate_url) {
+                        Some(Ok(_)) => {}
+                        Some(Err(why)) => {
+                            log::warn!("export settings: ignoring invalid rights.copyrightUrl ({why})");
+                            r.remove("copyrightUrl");
+                            drop_empty_rights = r.is_empty();
+                        }
+                        None => {
+                            log::warn!("export settings: ignoring non-string rights.copyrightUrl");
+                            r.remove("copyrightUrl");
+                            drop_empty_rights = r.is_empty();
+                        }
+                    }
+                }
+            }
+            if drop_empty_rights {
+                o.remove("rights");
             }
         }
         p

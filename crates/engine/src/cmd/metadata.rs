@@ -18,9 +18,9 @@ pub const MAX_URL_BYTES: usize = 2048;
 /// Validates a metadata URL value (`copyrightUrl`, issue #5198).
 ///
 /// Accepts an empty (or whitespace-only, without control characters) string to clear the field, or
-/// a URL whose scheme is in [`ALLOWED_URL_SCHEMES`] (case-insensitive) with a non-empty host, no
-/// control characters or internal whitespace, and at most [`MAX_URL_BYTES`] bytes after trimming.
-/// Returns the trimmed URL on success.
+/// a URL whose scheme is in [`ALLOWED_URL_SCHEMES`] (case-insensitive) with a non-empty host (a
+/// valid IPv6 address when bracketed), no control characters or internal whitespace, and at most
+/// [`MAX_URL_BYTES`] bytes after trimming. Returns the trimmed URL on success.
 pub fn validate_url(s: &str) -> std::result::Result<&str, &'static str> {
     // Trim first: an XMP packet may wrap the value in a line break and indentation.
     let url = s.trim();
@@ -50,6 +50,9 @@ pub fn validate_url(s: &str) -> std::result::Result<&str, &'static str> {
         let Some((host, after)) = bracketed.split_once(']') else {
             return Err("must have a non-empty host");
         };
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("must have a valid IPv6 host");
+        }
         let port = match after {
             "" => None,
             p => match p.strip_prefix(':') {
@@ -294,6 +297,8 @@ mod tests {
         assert_eq!(validate_url("HTTPS://EXAMPLE.COM/license"), Ok("HTTPS://EXAMPLE.COM/license"));
         assert_eq!(validate_url("  Http://example.com:8080/rights  "), Ok("Http://example.com:8080/rights"));
         assert_eq!(validate_url("http://[::1]:8080/rights"), Ok("http://[::1]:8080/rights"));
+        assert_eq!(validate_url("https://[::1]:8080/rights"), Ok("https://[::1]:8080/rights"));
+        assert_eq!(validate_url("https://[2001:db8::1]/rights"), Ok("https://[2001:db8::1]/rights"));
         let prefix = "https://example.com/";
         let exact = format!("{prefix}{}", "a".repeat(MAX_URL_BYTES - prefix.len()));
         assert_eq!(exact.len(), MAX_URL_BYTES);
@@ -325,6 +330,9 @@ mod tests {
             "https://:8080/path",
             "https://user@",
             "https://[]/",
+            "https://[garbage]/rights",
+            "https://[127.0.0.1]/rights",
+            "https://[::1%25eth0]/rights",
             "https://[::1",
             "https://[::1]extra",
             "https://example.com:abc",
