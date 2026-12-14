@@ -189,6 +189,38 @@ fn presets_conflicts_and_subfolders() {
     assert_eq!(written, ["out/Sub/LC01347.png"]);
 }
 
+#[test]
+fn export_subfolder_tokens_are_expanded_per_photo() {
+    use crate::export::{Destination, export_batch};
+    use lightcraft_catalog::Op;
+
+    let mut s = Session::with_demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
+    for (&id, captured) in ids.iter().zip(["2025-12-31T12:00:00", "2026-01-01T12:00:00"]) {
+        s.catalog.apply(Op::SetCaptured { id, captured: Some(captured.into()) }).unwrap();
+    }
+    let o = ExportOptions::from_params(&json!({
+        "format": "png", "width": 32, "naming": "photo", "startNumber": 7,
+        "subfolder": "{date:%Y}/{date:%Y-%m-%d}-{seq:02}"
+    }))
+    .unwrap();
+    let to = Destination { dir: "out".into(), exact: None };
+    let mut written = Vec::new();
+    export_batch(
+        &mut s,
+        &ids,
+        &o,
+        &to,
+        &mut |path, _| {
+            written.push(path.to_string());
+            Ok(())
+        },
+        crate::export::Disk::with_exists(&|_| false),
+    )
+    .unwrap();
+    assert_eq!(written, ["out/2025/2025-12-31-07/photo.png", "out/2026/2026-01-01-08/photo.png"]);
+}
+
 /// Each of the four named delivery-target built-ins: listed as built-in, expanded to the settings the
 /// issue asks for, valid as `app.export` params, round-tripped through a user preset, and rendered at
 /// its size. A long edge is all a preset sets, so none of them crops the photo.
@@ -1962,6 +1994,33 @@ fn album_warning_wording_differs_when_other_subfolder_parts_remain() {
     assert!(only.contains("export folder"));
     assert!(!mixed.contains("export folder"));
     assert_eq!(warn("{album}/2024").unwrap(), mixed);
+}
+
+#[test]
+fn album_warning_tracks_each_photos_subfolder() {
+    use crate::export::{SUBFOLDER_NO_ALBUM_PART, SUBFOLDER_NO_ALBUM_TO_FOLDER, subfolder_album_warning};
+    let mut s = Session::with_demo();
+    let ids = s.visible()[..2].to_vec();
+    for (&id, title) in ids.iter().zip(["", "Proofs"]) {
+        let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+        meta.title = title.into();
+        s.catalog.apply(lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    }
+    let warn =
+        |s: &Session, subfolder: &str| subfolder_album_warning(s, &ExportOptions { subfolder: subfolder.into(), ..Default::default() }, None, 0);
+    s.selection.ids = vec![ids[0]];
+    for template in ["{ALBUM}", "{ Album }", "{ album }/{title}"] {
+        assert_eq!(warn(&s, template).as_deref(), Some(SUBFOLDER_NO_ALBUM_TO_FOLDER), "{template}");
+    }
+    assert_eq!(warn(&s, "{album:unused}"), None);
+    s.selection.ids = vec![ids[1]];
+    assert_eq!(warn(&s, "{album}/{title}").as_deref(), Some(SUBFOLDER_NO_ALBUM_PART));
+    let o = ExportOptions { subfolder: "{album}/{title}".into(), ..Default::default() };
+    let to = crate::export::Destination { dir: "out".into(), exact: None };
+    let requested = crate::export::subfolder_album_warning_for(&s, &o, &to, &ids[..1]);
+    assert_eq!(requested.as_deref(), Some(SUBFOLDER_NO_ALBUM_TO_FOLDER));
+    s.selection.ids = ids;
+    assert_eq!(warn(&s, "{album}/{title}").as_deref(), Some(SUBFOLDER_NO_ALBUM_PART));
 }
 
 /// One photo to an exact file path ignores the subfolder, so the `{album}` warning would be noise; a folder export

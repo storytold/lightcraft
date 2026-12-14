@@ -77,6 +77,9 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
         // (native: browser runs on worker thread over `lightcraft-immich`; and server
         // must passed test in Settings ▸ Integrations first)
         "file.importImmich" => !cfg!(target_arch = "wasm32") && app.session.immich_servers.iter().any(|s| s.verified),
+        // a host with no catalog dialog has it off, as its empty library leaves the button out; the
+        // browser build can't read a catalog at all, whatever picker its host offers (#3655)
+        "file.importLightroom" => !cfg!(target_arch = "wasm32") && (app.services.pick_lightroom_catalog.is_some() || app.services.picker.is_some()),
         "file.backupLibrary" => app.services.backup_library.is_some(),
         "app.openLogFolder" => app.services.reveal.is_some() && app.services.log_file.is_some(),
         "file.restoreLibrary" => app.services.restore_library.is_some(),
