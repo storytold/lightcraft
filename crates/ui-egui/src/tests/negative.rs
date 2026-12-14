@@ -269,3 +269,29 @@ fn the_menu_entry_mid_drag_finishes_the_targeted_adjustment() {
     let n = negative(&h);
     assert!(n.enabled && n.preset == "Standard", "one undo takes back the preset only: {n:?}");
 }
+
+/// Arming a selector in the middle of a targeted-adjustment drag finishes the drag: the pick is its
+/// own undo step. Arming with no drag edits nothing.
+#[test]
+fn arming_a_selector_mid_drag_finishes_the_targeted_adjustment() {
+    for tool in ["negBase", "negGray"] {
+        let mut h = demo();
+        h.settle(SETTLE);
+        h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
+        h.settle(SETTLE);
+        click(&mut h, "button:negativeMode-advanced");
+        let id = h.app.session.active().unwrap();
+        let before = h.app.session.develop_of(id);
+        h.request("ui.menu.invoke", json!({"command": format!("tool.{tool}")}), T);
+        h.settle(SETTLE);
+        assert_eq!(h.app.ui.tool, tool);
+        assert_eq!(h.app.session.develop_of(id), before, "arming edits nothing");
+        h.app.run("develop.beginInteraction", json!({"label": "Targeted Adjustment"})).unwrap();
+        assert!(h.app.session.interaction.is_some());
+        h.app.gesture = Some(crate::panels::detail::Gesture::Targeted { at: lightcraft_geom::Point::new(0.5, 0.5), acc: 0.0 });
+        let r = h.request("ui.menu.invoke", json!({"command": format!("tool.{tool}")}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(h.app.gesture.is_none() && h.app.session.interaction.is_none(), "the drag is finished by arming {tool}");
+        assert_eq!(h.app.ui.tool, tool);
+    }
+}

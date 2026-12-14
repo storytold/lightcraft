@@ -1585,6 +1585,12 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     app.ui.tool = "mixerPicker".into();
                 }
                 "negBase" | "negGray" => {
+                    // (a targeted-adjustment drag in progress is finished first, as for Convert Negative:
+                    // the pick would preview inside it and Done would commit both as one step)
+                    if matches!(app.gesture, Some(crate::panels::detail::Gesture::Targeted { .. })) {
+                        app.gesture = None;
+                    }
+                    app.end_drag();
                     app.ui.right = RightPanel::Negative;
                     app.ui.view = ViewMode::Detail;
                     app.ui.tool = tool.into();
