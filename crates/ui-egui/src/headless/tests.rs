@@ -1966,6 +1966,35 @@ fn rename_dialog_renames_the_selection() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn export_previous_keeps_the_open_dialog_and_its_draft_in_the_headless_host() {
+    use crate::state::Dialog;
+
+    let base = tempfile::tempdir().unwrap();
+    let mut h = demo([1400.0, 900.0]);
+    h.app.session.last_export = Some(json!({"dir": base.path().join("missing"), "format": "png"}));
+    h.app.run("dialog.export", json!({})).unwrap();
+    let Some(Dialog::Export { dir, .. }) = &mut h.app.ui.dialog else { panic!("expected Export") };
+    *dir = "unsaved folder".into();
+    let err = h.app.run("app.exportPrevious", json!({})).unwrap_err();
+    assert!(err.contains("Close the open dialog"), "{err}");
+    assert!(matches!(&h.app.ui.dialog, Some(Dialog::Export { dir, .. }) if dir == "unsaved folder"));
+    h.app.ui.dialog = None;
+    assert_eq!(h.app.run("app.exportPrevious", json!({})).unwrap()["dialog"], "export");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn export_previous_without_a_photo_does_not_open_a_folder_prompt() {
+    let base = tempfile::tempdir().unwrap();
+    let app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    h.app.session.last_export = Some(json!({"dir": base.path().join("missing"), "format": "png"}));
+    assert_eq!(h.app.run("app.exportPrevious", json!({})).unwrap_err(), "no photo selected");
+    assert!(h.app.ui.dialog.is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn a_renamed_export_folder_prompts_for_a_replacement() {
     use crate::state::Dialog;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1995,6 +2024,10 @@ fn a_renamed_export_folder_prompts_for_a_replacement() {
     app.run("library.select", json!({"ids": [visible[1].0]})).unwrap();
     let busy = app.run("app.exportPrevious", json!({})).unwrap_err();
     assert!(busy.contains("already being checked"), "{busy}");
+    let rows = app.session.activity.list();
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].kind, rows[0].label.as_str(), rows[0].total), ("export", "Checking previous export folder", 0));
+    assert!(!rows[0].cancellable);
 
     let ctx = egui::Context::default();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -2003,6 +2036,7 @@ fn a_renamed_export_folder_prompts_for_a_replacement() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(!wrote.load(Ordering::Relaxed), "no files go to the old folder");
+    assert!(app.session.activity.list().is_empty());
     assert!(matches!(&app.ui.dialog, Some(Dialog::Export { opts, dir, photos: Some((library, ids)), .. })
             if dir.is_empty() && opts.format == lightcraft_engine::export::ExportFormat::Png
                 && *library == app.session.library_generation() && ids.as_slice() == [first]));
