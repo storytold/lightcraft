@@ -169,8 +169,9 @@ RGB space.
 - HDR memory: every frame is held as 32-bit float RGB (~0.86 GB per 67 MP frame at the peak, plus ~1.2 GB); full-size
   photos are decoded one at a time. Measured on 67 MP raws: 3 frames 3.8 GB, 4 frames 4.7 GB, 5 frames 5.5 GB (was
   4.8 / 6.3 GB for 3 / 4). Planned as 17 bytes a pixel of every frame and 12 of the largest, plus deghosting's 2048 px
-  maps (20 bytes a pixel), or the frames and two saturation maps of each (20 bytes a pixel, measured for every frame
-  at once) when that is more: 3.9 / 5.0 / 6.1 GB for those without deghosting, 3–10 % above the measurements. An HDR
+  maps (20 bytes a pixel) and its full-size overlay (4 bytes a pixel of the largest frame), or the frames and two
+  saturation maps of each (20 bytes a pixel, measured for every frame at once) when that is more: 3.9 / 5.0 / 6.1 GB
+  for those without deghosting, 3–10 % above the measurements. An HDR
   keeps its photos' resolution: one that doesn't fit is refused with the memory it needs and the merge's budget. Half-float frames
   would halve the per-frame share.
 - Panorama output keeps the photos' resolution, up to `maxMegapixels` (default and most 512: a larger one, or 0 or
