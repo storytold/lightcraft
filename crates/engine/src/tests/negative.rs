@@ -195,6 +195,23 @@ fn the_auto_commands_read_the_positive() {
     assert_ne!(raw.3, positive.3, "auto");
 }
 
+/// The Channel Mixer Neutral picker reads the positive: the same spot gives another mixer on a
+/// converted negative than on the scan left as it is.
+#[test]
+fn the_mixer_neutral_pick_reads_the_positive() {
+    let run = |on: bool| {
+        let mut s = Session::with_demo();
+        // a scan with a color cast, so its positive and the scan differ in more than brightness
+        let id = s.active().unwrap();
+        super::autosync_wb::raw_as_shot(&mut s, id, 5200.0, 0.0, false, 1.3);
+        if on {
+            s.execute("develop.negative", &json!({})).unwrap();
+        }
+        s.execute("develop.mixerNeutralPick", &json!({"x": 0.5, "y": 0.5})).unwrap()["mixer"].clone()
+    };
+    assert_ne!(run(false), run(true));
+}
+
 /// A recipe that resets a Convert Negative slider to its default is a recipe, as for any slider
 /// (the conversion is left out of stored settings at its defaults).
 #[test]

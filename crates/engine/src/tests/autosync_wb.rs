@@ -15,7 +15,7 @@ use crate::Session;
 /// Give photo `id` a decoded raw source (thumbnail and preview) with as-shot white `(temp, tint)`;
 /// `legacy`: a camera whose settings without a scale were written on the relative scale; `warm`
 /// tints its pixels, so Auto finds another white on each photo.
-fn raw_as_shot(s: &mut Session, id: PhotoId, temp: f64, tint: f64, legacy: bool, warm: f32) {
+pub(super) fn raw_as_shot(s: &mut Session, id: PhotoId, temp: f64, tint: f64, legacy: bool, warm: f32) {
     use crate::media::SourceLevel;
     let mut img = lightcraft_raster::Rgb32f::new(48, 32);
     for (i, px) in img.data.iter_mut().enumerate() {
@@ -40,7 +40,7 @@ fn close(x: (f64, f64), y: (f64, f64)) -> bool {
 
 /// Three demo photos (a active, b, c) selected, Auto Sync on, each a raw of another as-shot white;
 /// c still holds an old relative-scale white (7000 there meant "a little warmer than as shot").
-fn three_raws() -> (Session, [PhotoId; 3]) {
+pub(super) fn three_raws() -> (Session, [PhotoId; 3]) {
     let mut s = Session::with_demo();
     let ids: Vec<PhotoId> = s.visible_cloned().into_iter().take(3).collect();
     let (a, b, c) = (ids[0], ids[1], ids[2]);

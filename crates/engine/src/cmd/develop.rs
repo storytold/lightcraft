@@ -109,13 +109,9 @@ fn refit_crop_angle(touched: bool, before: CropGeometry, d: &mut DevelopSettings
 
 const CROP_ANGLE: &str = "crop.angle";
 
-/// The mean colour of the 5×5 neighbourhood at normalized `(x, y)` of the oriented source: how the
-/// pickers (white balance, Channel Mixer Neutral) sample a point.
-fn sample_point(src: &lightcraft_raster::Rgb32f, d: &DevelopSettings, x: f64, y: f64) -> [f32; 3] {
-    sample_point_with(src, d, x, y, |px| px)
-}
-
-/// [`sample_point`] with `convert` applied to each pixel before the mean (a negative's positive).
+/// The mean colour of the 5×5 neighbourhood at normalized `(x, y)` of the oriented source, with
+/// `convert` applied to each pixel before the mean (a negative's positive): how the pickers (white
+/// balance, Channel Mixer Neutral) sample a point.
 fn sample_point_with(src: &lightcraft_raster::Rgb32f, d: &DevelopSettings, x: f64, y: f64, convert: impl Fn([f32; 3]) -> [f32; 3]) -> [f32; 3] {
     let o = src.oriented(d.orientation);
     let (cx, cy) = ((x.clamp(0.0, 1.0) * o.width as f64) as isize, (y.clamp(0.0, 1.0) * o.height as f64) as isize);
@@ -823,7 +819,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 // modelled here: the pick neutralizes for the photo as a whole, not per masked
                 // region. The channel mixer itself keeps its own eye (below): `effective()` never
                 // resets it.
-                let sample = sample_point(&src, &d, x, y);
+                // a converted negative is picked on its positive, as the render shows it
+                let sample = sample_point_with(&src, &d, x, y, lightcraft_pipeline::negative::pixel_converter(&d));
                 let c = lightcraft_pipeline::local::wb_matrix_for(&info, &d.effective()).map_or(sample, |m| {
                     [
                         m[0][0] * sample[0] + m[0][1] * sample[1] + m[0][2] * sample[2],
