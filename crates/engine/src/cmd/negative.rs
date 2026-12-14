@@ -130,12 +130,9 @@ fn measure_scan(
         let (ow, oh) = if d.orientation.swaps_axes() { (src.height as f64, src.width as f64) } else { (src.width as f64, src.height as f64) };
         let px = d.crop.geometry.rect_px(ow, oh);
         let finite = [px.x0, px.y0, px.x1, px.y1].iter().all(|v| v.is_finite());
-        // (the measurement leaves `border` out of each edge of the crop, as `film::measure` does:
-        // only the rectangle inside it has to reach the scan)
-        let inset = if border.is_finite() { border.clamp(0.0, 0.45) } else { 0.0 };
-        let (bx, by) = ((px.x1 - px.x0) * inset, (px.y1 - px.y0) * inset);
-        let inner = lightcraft_geom::Rect::new(px.x0 + bx, px.y0 + by, px.x1 - bx, px.y1 - by);
-        if finite && !px.is_empty() && !crop_meets_scan(&inner, ow, oh, angle) {
+        // (the whole crop is checked here: the measurement's border is whole pixels of a sample grid, which
+        // `samples_reach_scan` walks, and every sample center lies inside the crop)
+        if finite && !px.is_empty() && !crop_meets_scan(&px, ow, oh, angle) {
             return Err(bad(c, "the crop is too small to measure: it has no pixels at the size of the scan"));
         }
         let framing = DevelopSettings { orientation: d.orientation, crop: d.crop, ..Default::default() };
@@ -472,6 +469,15 @@ mod tests {
         assert!(e.to_string().contains("too small"), "{e}");
         // a crop that reaches a few centers is measured
         assert!(measure_scan(&src, &settings([0.0, 0.0, 0.2, 0.2], 45.0), DEFAULT_BORDER, true, "t").is_ok());
+    }
+
+    /// The border is cut in whole pixels of the sample grid, so a crop whose continuous inset misses the scan can
+    /// still have a sample inside it: a 10x10 grid has no border pixel at 8%, and its last sample is in the scan.
+    #[test]
+    fn a_turned_crop_is_measured_when_a_sample_outside_the_border_inset_is_in_the_scan() {
+        let src = scan(100, 100);
+        let crop = settings([0.104, 0.0, 0.204, 0.1], 45.0);
+        assert!(measure_scan(&src, &crop, DEFAULT_BORDER, true, "t").is_ok());
     }
 
     /// With a gray point in Advanced the renderer ignores the measured balance, so a change of it
