@@ -155,25 +155,44 @@ fn turned_offset(turn: Orientation, v: Point) -> Point {
     Point::new(t.x - o.x, t.y - o.y)
 }
 
-/// Follow `turn` (the change of the user orientation) for a heal spot: its target points and
-/// source offset are on the oriented photo like masks, so they turn with it. Its size (a
-/// long-edge fraction) doesn't change.
-pub fn turn_spot(spot: &mut lightcraft_develop::Spot, turn: Orientation) {
-    if turn == Orientation::Normal {
-        return;
-    }
-    spot.points.iter_mut().for_each(|p| *p = turned(turn, *p));
-    spot.source_offset = spot.source_offset.map(|o| turned_offset(turn, o));
+/// Where a place `p` of the transformed image of `from` is in that of `to` after `turn`. It turns
+/// on the photo (before the warp), as masks do, because lens corrections and perspective make a
+/// plain turn of the transformed image land on other content. `f` and `t` are the
+/// [`Frame::for_mask`] views of the old and new frames; without a warp they change nothing.
+fn moved(turn: Orientation, f: &Frame, t: &Frame, p: Point) -> Point {
+    t.mask_to_norm(turned(turn, f.norm_to_mask(p)))
 }
 
-/// Follow `turn` for a red-eye correction: its centre turns with the photo, its radii (long-edge
-/// fractions along x and y) swap when the axes do, and the catchlight offset (in pupil radii,
-/// the same unit on both axes) turns as a vector.
-pub fn turn_red_eye(eye: &mut lightcraft_develop::RedEye, turn: Orientation) {
+/// Follow `turn` (the change of the user orientation) for a heal spot, from the frame `from`
+/// it was placed in to the frame `to`: its target points and its source place are on the
+/// transformed image, so they stay on their content through a warp. Its size (a long-edge
+/// fraction) doesn't change.
+pub fn turn_spot(spot: &mut lightcraft_develop::Spot, turn: Orientation, from: &Frame, to: &Frame) {
     if turn == Orientation::Normal {
         return;
     }
-    eye.center = turned(turn, eye.center);
+    let (f, t) = (from.for_mask(true), to.for_mask(true));
+    // the source place is the first point plus the offset; the new offset is between their new places
+    let source = match (spot.points.first(), spot.source_offset) {
+        (Some(p0), Some(o)) => Some(moved(turn, &f, &t, Point::new(p0.x + o.x, p0.y + o.y))),
+        _ => None,
+    };
+    spot.points.iter_mut().for_each(|p| *p = moved(turn, &f, &t, *p));
+    if let (Some(s), Some(p0)) = (source, spot.points.first()) {
+        spot.source_offset = Some(Point::new(s.x - p0.x, s.y - p0.y));
+    }
+}
+
+/// Follow `turn` for a red-eye correction, from the frame `from` to `to`: its centre stays on
+/// its content through a warp, its radii (long-edge fractions along x and y) swap when the axes
+/// do (ignoring the warp's local scale), and the catchlight offset (in pupil radii, the same
+/// unit on both axes) turns as a vector.
+pub fn turn_red_eye(eye: &mut lightcraft_develop::RedEye, turn: Orientation, from: &Frame, to: &Frame) {
+    if turn == Orientation::Normal {
+        return;
+    }
+    let (f, t) = (from.for_mask(true), to.for_mask(true));
+    eye.center = moved(turn, &f, &t, eye.center);
     if turn.swaps_axes() {
         std::mem::swap(&mut eye.rx, &mut eye.ry);
     }

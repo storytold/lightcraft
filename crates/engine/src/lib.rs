@@ -1628,12 +1628,23 @@ impl Session {
                 }
             }
         }
-        if let (Some(t), Some(b)) = (turn, before.as_ref()) {
-            for spot in settings.spots.iter_mut().filter(|s| b.spots.contains(s)) {
-                lightcraft_pipeline::mask_space::turn_spot(spot, t);
-            }
-            for eye in settings.red_eye.iter_mut().filter(|e| b.red_eye.contains(e)) {
-                lightcraft_pipeline::mask_space::turn_red_eye(eye, t);
+        // Spots and red eyes turn from the photo's current settings, not `before`: an open
+        // interaction's original is stale once an edit is committed mid-drag (Rotate Right then
+        // Left would then be Normal to Normal), and `rotate()` reads `develop_of` too.
+        if let Some(now) = self.develop_of(id)
+            && let Some(t) = orientation_change(now.orientation, settings.orientation)
+        {
+            let kept_spot = |s: &lightcraft_develop::Spot| now.spots.contains(s);
+            let kept_eye = |e: &lightcraft_develop::RedEye| now.red_eye.contains(e);
+            if (settings.spots.iter().any(kept_spot) || settings.red_eye.iter().any(kept_eye))
+                && let (Some(old), Some(new)) = (self.mask_frame(id, &now), self.mask_frame(id, &settings))
+            {
+                for spot in settings.spots.iter_mut().filter(|s| kept_spot(s)) {
+                    lightcraft_pipeline::mask_space::turn_spot(spot, t, &old, &new);
+                }
+                for eye in settings.red_eye.iter_mut().filter(|e| kept_eye(e)) {
+                    lightcraft_pipeline::mask_space::turn_red_eye(eye, t, &old, &new);
+                }
             }
         }
         let settings = Arc::new(settings);
