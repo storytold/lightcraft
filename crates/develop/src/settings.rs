@@ -331,8 +331,9 @@ pub struct Negative {
     /// How the measurement balances colour: on (the default), it brings each channel's median to
     /// the common one, which makes a grey scene average and over-corrects a scene dominated by one
     /// colour; off, the black and white points are neutral and the scene keeps its own colour. It
-    /// is the choice the stored measurement was made with, so changing it measures again. Left out
-    /// of the stored JSON while on.
+    /// is the choice the stored measurement was made with, so changing it measures again. The
+    /// measurement belongs to the scan and applies in Simple too, though only Advanced offers the
+    /// choice. Left out of the stored JSON while on.
     #[serde(skip_serializing_if = "is_true")]
     pub measure_neutral: bool,
 }

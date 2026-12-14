@@ -20,16 +20,21 @@ saved in a preset and undone, and previews and exports convert with the same num
      picked colour is the film base (black) over the measured one; the measured white point still
      applies. **Clear** goes back to the measurement.
    - **Gray Point**: the same selector for something in the scene that should come out grey.
-   - **Measure**: how the measurement balances colour. **Neutral** (the default) brings the three
-     channels' medians together, so the scene averages grey. A scene dominated by one colour (a field
-     of green, a sunset) then comes out too neutral: **Scene Color** keeps the scene's own colour and
-     makes only the black and white points neutral. Changing it measures the scan again.
+   - **Measure**: how the scan is measured, which sets how the measurement balances colour. **Neutral**
+     (the default) brings the three channels' medians together, so the scene averages grey. A scene
+     dominated by one colour (a field of green, a sunset) then comes out too neutral: **Scene Color**
+     keeps the scene's own colour and makes only the black and white points neutral. Changing it
+     measures the scan again. The choice is made in Advanced, but the measurement belongs to the scan
+     (like the crop and border it is measured inside), so it applies in Simple too. While a Gray Point
+     is active in Advanced, the measured balance does not affect the conversion (the gray point states
+     what is neutral), whichever Measure is chosen; clearing the Gray Point brings it back.
    - **Tone** (Lab, Linear and Cinematic profiles) and **Color** (Neutral, Lab Warm, Lab Cool, Print,
      Clean); "From Preset" uses the film preset's own. **White Balance** (As Shot, Warm, Cool, Tungsten
      Film) starts at As Shot: presets carry their warmth in Temp and Tint instead.
    - Highlights, Shadows, Whites, Blacks, Fade, Glow and **Dynamic Range** (stops of scene brightness
      between black and white; fewer render mid-tones brighter, as lab scans do).
-   Switching back to Simple ignores the advanced settings without forgetting them.
+   Switching back to Simple ignores the advanced settings without forgetting them. Measure is the
+   exception: the stored measurement, made with the chosen Measure, still applies in Simple.
 4. **Measure Again** after cropping to the frame (or when the first measurement took in the holder).
    **Done** (or Return) goes back to the Edit panel. Everything else in the Edit panel then edits the
    positive.
@@ -53,7 +58,7 @@ switches the conversion off; copied without picks, it clears the photo's own.
 | `negative.fade`, `.glow` | −100 … 100 | 0 | Advanced |
 | `negative.range` (Dynamic Range) | 1 … 10 stops | 3 | Advanced |
 
-The Advanced sliders and choices apply only while the panel is in Advanced. Values from a file, a preset
+The Advanced sliders and choices apply only while the panel is in Advanced (the measurement, and so Measure's result, applies in both). Values from a file, a preset
 or a client are kept in these ranges.
 
 ## How it works
