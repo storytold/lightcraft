@@ -70,7 +70,7 @@ pub enum WgpuError {
     ConfigureSurface(wgpu::Error),
 
     #[cfg(feature = "winit")]
-    #[error("The window's GPU device was lost during surface configuration.")]
+    #[error("The window's GPU device was lost.")]
     DeviceLost,
 
     #[cfg(all(feature = "winit", not(target_arch = "wasm32")))]
@@ -365,6 +365,12 @@ impl RenderState {
                 .map_err(WgpuError::CreateRenderer)?;
         #[cfg(not(feature = "winit"))]
         let renderer = Renderer::new(&device, target_format, options);
+
+        // Device loss reaches the callback, outside the renderer's error scopes.
+        #[cfg(feature = "winit")]
+        if config.device_is_lost() {
+            return Err(WgpuError::DeviceLost);
+        }
 
         // On wasm, depending on feature flags, wgpu objects may or may not implement sync.
         // It doesn't make sense to switch to Rc for that special usecase, so simply disable the lint.

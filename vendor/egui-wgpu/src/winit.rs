@@ -12,7 +12,7 @@ use std::sync::Arc;
 pub(crate) mod hdr;
 
 impl WgpuConfiguration {
-    fn device_is_lost(&self) -> bool {
+    pub(super) fn device_is_lost(&self) -> bool {
         self.device_lost
             .as_ref()
             .is_some_and(|signal| signal.is_lost())
@@ -53,8 +53,9 @@ impl WgpuConfiguration {
                 Ok(Err(err)) if !lost.is_lost() => {
                     return Err(crate::WgpuError::PollSurfaceDevice(err));
                 }
-                Ok(Err(_)) => {}
-                Err(_) => lost.notify(),
+                // Poll also runs host callbacks. Preserve their panic on a live device.
+                Err(payload) if !lost.is_lost() => std::panic::resume_unwind(payload),
+                Ok(Err(_)) | Err(_) => {}
             }
         }
         if lost.is_lost() {
@@ -1370,16 +1371,78 @@ impl Painter {
 mod tests {
     use super::surface_fit;
 
-    #[test]
     #[cfg(not(target_arch = "wasm32"))]
-    fn a_lost_device_cannot_publish_a_surface() {
+    fn test_gpu() -> Option<crate::WgpuSetupExisting> {
         let instance = wgpu::Instance::default();
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
             eprintln!("No GPU available for device loss test");
-            return;
+            return None;
         };
-        let (device, _queue) =
+        let (device, queue) =
             pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        Some(crate::WgpuSetupExisting {
+            instance,
+            adapter,
+            device,
+            queue,
+        })
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn startup_rejects_a_reported_device_loss() {
+        let Some(gpu) = test_gpu() else { return };
+        let instance = gpu.instance.clone();
+        let loss = std::sync::Arc::new(crate::DeviceLoss::default());
+        loss.notify();
+        let config = super::WgpuConfiguration {
+            wgpu_setup: gpu.into(),
+            device_lost: Some(loss),
+            ..Default::default()
+        };
+        let result = pollster::block_on(crate::RenderState::create(
+            &config,
+            &instance,
+            None,
+            Default::default(),
+        ));
+        assert!(matches!(result, Err(crate::WgpuError::DeviceLost)));
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_callback_panic_is_not_device_loss() {
+        let Some(gpu) = test_gpu() else { return };
+        let config = super::WgpuConfiguration {
+            device_lost: Some(Default::default()),
+            ..Default::default()
+        };
+        config.watch_device(&gpu.device);
+        // Finish device initialization so the callback is ready for the first poll.
+        let init = gpu.queue.submit([]);
+        gpu.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(init),
+                timeout: Some(std::time::Duration::from_secs(60)),
+            })
+            .unwrap();
+        gpu.queue.on_submitted_work_done(|| panic!("host callback"));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            config.configure_if_live(&gpu.device, || Ok(()))
+        }));
+        assert!(!config.device_is_lost());
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<&str>(),
+            Some(&"host callback")
+        );
+        config.configure_if_live(&gpu.device, || Ok(())).unwrap();
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_lost_device_cannot_publish_a_surface() {
+        let Some(gpu) = test_gpu() else { return };
+        let device = gpu.device;
         let config = super::WgpuConfiguration {
             device_lost: Some(Default::default()),
             ..Default::default()
