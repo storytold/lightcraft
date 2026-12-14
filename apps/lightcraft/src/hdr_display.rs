@@ -64,9 +64,16 @@ pub fn unix_display(x11: bool, wayland: bool, preference: Option<&str>, renderer
 
 #[cfg(any(test, all(unix, not(target_os = "macos"))))]
 impl UnixDisplay {
-    /// An X11 window cannot move to native Wayland during its lifetime.
-    pub fn allows_hdr(self, wayland_available: bool) -> bool {
-        self != Self::X11 && wayland_available
+    pub fn configure_wgpu(self, options: &mut eframe::egui_wgpu::WgpuConfiguration, wayland_available: bool) {
+        // An X11 window cannot move to native Wayland during its lifetime.
+        options.prefer_hdr &= self != Self::X11 && wayland_available;
+        // GL would open an SDR Wayland window without file drops. If Vulkan fails,
+        // the X11 retry starts a new process with the original backends, including GL.
+        if self == Self::WaylandWithX11Fallback
+            && let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup
+        {
+            setup.instance_descriptor.backends &= Backends::VULKAN;
+        }
     }
 
     pub fn retry_on_x11(self, error: &eframe::Error) -> bool {
@@ -145,11 +152,28 @@ mod tests {
         assert_eq!(unix_display(true, true, Some("1"), Glow, false), Wayland);
         assert_eq!(unix_display(true, true, Some("0"), vulkan, true), X11);
         assert_eq!(unix_display(false, true, Some("0"), vulkan, true), Default);
-        assert!(!unix_display(true, true, Some("0"), vulkan, true).allows_hdr(true));
-        assert!(!Default.allows_hdr(false));
-        assert!(Default.allows_hdr(true));
-        assert!(WaylandWithX11Fallback.allows_hdr(true));
-        assert!(Wayland.allows_hdr(true));
+    }
+
+    #[test]
+    fn only_the_automatic_wayland_attempt_requires_vulkan() {
+        use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
+        let both = Backends::VULKAN | Backends::GL;
+        let launch = |x11, wayland, preference, hdr| {
+            let display = unix_display(x11, wayland, preference, WindowRenderer::Wgpu(both), hdr);
+            let mut options = WgpuConfiguration { prefer_hdr: hdr, ..Default::default() };
+            if let WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
+                setup.instance_descriptor.backends = both;
+            }
+            display.configure_wgpu(&mut options, wayland);
+            let WgpuSetup::CreateNew(setup) = options.wgpu_setup else { return None };
+            Some((options.prefer_hdr, setup.instance_descriptor.backends))
+        };
+        assert_eq!(launch(true, true, None, true), Some((true, Backends::VULKAN)));
+        assert_eq!(launch(true, true, Some("0"), true), Some((false, both)), "X11 retry keeps GL");
+        assert_eq!(launch(true, true, Some("1"), true), Some((true, both)), "explicit Wayland");
+        assert_eq!(launch(false, true, None, true), Some((true, both)), "Wayland only");
+        assert_eq!(launch(false, false, None, true), Some((false, both)));
+        assert_eq!(launch(true, true, None, false), Some((false, both)));
     }
 
     #[test]

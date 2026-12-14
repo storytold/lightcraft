@@ -709,7 +709,7 @@ fn main() -> eframe::Result {
             window_renderer,
             cfg!(target_os = "linux") && hdr_display,
         );
-        options.wgpu_options.prefer_hdr &= display.allows_hdr(wayland);
+        display.configure_wgpu(&mut options.wgpu_options, wayland);
         match display {
             UnixDisplay::X11 => {
                 options.event_loop_builder = Some(Box::new(|b| {
