@@ -807,31 +807,44 @@ impl crate::Session {
         // (`stores`: whether the decode may take the photo's place in the cache. One made with another camera profile or
         // hot-pixel setting than the photo has would evict the decode that stands in for it, and the next read of the photo
         // as it is would decode again, from a file that may be gone)
-        let photos: Vec<(PhotoId, Option<Arc<Photo>>, bool, bool)> = asked
+        let photos: Vec<(PhotoId, Option<Arc<Photo>>, bool, bool, bool)> = asked
             .iter()
             .map(|(id, develop)| {
-                let (mut learns, mut stores) = (true, true);
+                let (mut learns, mut stores, mut profiled) = (true, true, false);
                 let photo = self.catalog.photo(*id).map(|p| match develop {
                     Some(d) if !Arc::ptr_eq(&p.develop, d) => {
                         let mut q = (**p).clone();
                         q.develop = d.clone();
                         learns = self.media.camera_profile_of(p).map(|c| c.0) == self.media.camera_profile_of(&q).map(|c| c.0);
+                        profiled = !learns && self.media.camera_profile_of(&q).is_some();
                         stores = learns && p.develop.removes_hot_pixels() == q.develop.removes_hot_pixels();
                         Arc::new(q)
                     }
                     _ => p.clone(),
                 });
-                (*id, photo, learns, stores)
+                (*id, photo, learns, stores, profiled)
             })
             .collect();
-        let refs: Vec<(PhotoId, Option<SourceRef>)> =
-            photos.iter().map(|(id, photo, _, _)| (*id, photo.as_ref().map(|p| self.media.source_ref(p, level)))).collect();
-        let loaded: Vec<(PhotoId, Result<super::source::DecodedSource, String>)> =
-            refs.into_par_iter().map(|(id, r)| (id, r.ok_or_else(|| "no such photo".to_string()).and_then(|r| r.load_source()))).collect();
+        // (a smart preview keeps the file's own colour, no camera profile: a read made with another profile than the
+        // photo's isn't served from it, whether it stands in for an offline original or an unreadable file)
+        let refs: Vec<(PhotoId, Option<SourceRef>, bool)> =
+            photos.iter().map(|(id, photo, _, _, profiled)| (*id, photo.as_ref().map(|p| self.media.source_ref(p, level)), *profiled)).collect();
+        let loaded: Vec<(PhotoId, Result<super::source::DecodedSource, String>)> = refs
+            .into_par_iter()
+            .map(|(id, r, other_profile)| {
+                let r = r.ok_or_else(|| "no such photo".to_string()).and_then(|mut r| {
+                    if other_profile {
+                        without_proxy(&mut r)?;
+                    }
+                    r.load_source()
+                });
+                (id, r)
+            })
+            .collect();
         loaded
             .into_iter()
             .zip(photos)
-            .map(|((id, r), (_, photo, learns, stores))| {
+            .map(|((id, r), (_, photo, learns, stores, _))| {
                 let r = r.map(|r| {
                     let image = r.image.clone();
                     if learns && let Some(info) = &r.info {
@@ -851,5 +864,21 @@ impl crate::Session {
                 (id, r)
             })
             .collect()
+    }
+}
+
+/// Take away what would serve a read from a smart preview: its file, a decoded source made from one. An error when
+/// nothing else is left to read, so the read fails with a reason.
+fn without_proxy(r: &mut SourceRef) -> Result<(), String> {
+    const WHY: &str = "only a smart preview is available, and it can't show the camera profile asked for";
+    match r {
+        SourceRef::Smart { .. } => Err(WHY.into()),
+        SourceRef::Loaded(d) if d.from_proxy => Err(WHY.into()),
+        SourceRef::Fit { from, .. } if from.from_proxy => Err(WHY.into()),
+        SourceRef::File { fallback, .. } => {
+            *fallback = None;
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }

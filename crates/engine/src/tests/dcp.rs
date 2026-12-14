@@ -340,6 +340,32 @@ fn smart_previews_are_built_without_the_imported_camera_profile() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A read made with settings that change the camera profile isn't served from a smart preview, which keeps the file's
+/// own colour: its pixels aren't what the profile gives. A read with the photo's profile or none still is.
+#[test]
+fn a_read_with_another_camera_profile_is_not_served_from_a_smart_preview() {
+    use crate::media::SourceLevel;
+    let dir = temp_dir("proxy-profile-read");
+    let (mut s, id, dcp_id) = library_with_profile(&dir);
+    let plain = lightcraft_develop::DevelopSettings::default().profile.id;
+    s.execute("develop.profile", &json!({"id": plain})).unwrap();
+    s.execute("library.smartPreviews", &json!({"ids": [id.0]})).unwrap();
+    let files = dir.join("files");
+    std::fs::rename(&files, dir.join("files-offline")).unwrap();
+    s.media.forget(id);
+    assert_eq!(s.execute("photo.smartPreview", &json!({})).unwrap()["originalOnline"], false);
+    let own = s.develop_of(id).unwrap();
+    let mut profiled = (*own).clone();
+    profiled.profile.id = dcp_id;
+    let mut read = |d: &std::sync::Arc<lightcraft_develop::DevelopSettings>| s.sources_with(&[(id, Some(d.clone()))], SourceLevel::Thumb).remove(0).1;
+    let err = read(&std::sync::Arc::new(profiled)).expect_err("the proxy can't give the profile");
+    assert!(err.contains("smart preview"), "{err}");
+    let mut other = (*own).clone();
+    other.light.exposure = 1.0;
+    assert!(read(&std::sync::Arc::new(other)).is_ok(), "an edit that keeps the profile reads from the proxy");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// While the original is offline, a cached smart preview stands in for a photo developed with an imported camera
 /// profile: it has no profile and decoding it again gives the same picture. Before, it was decoded again for every
 /// render. Once the original is back, the photo is decoded from it with its profile.
