@@ -135,6 +135,21 @@ fn turning_twice_inside_an_interaction_brings_spots_back() {
 }
 
 #[test]
+fn a_pet_eye_catchlight_turns_on_screen_through_a_flip() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let mut d = active_dev(&s);
+    d.crop.flip_h = true;
+    let c = Point::new(-0.35, -0.35);
+    d.red_eye = vec![RedEye { center: Point::new(0.2, 0.3), pet: true, catchlight: Some(c), ..Default::default() }];
+    s.set_develop(id, d, "Pet eye").unwrap();
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    // mirrored on screen, the photo turns the other way there: up-left becomes down-left
+    let got = active_dev(&s).red_eye[0].catchlight.unwrap();
+    assert!((got.x - c.x).abs() < 1e-9 && (got.y + c.y).abs() < 1e-9, "{got:?}");
+}
+
+#[test]
 fn an_old_mask_goes_onto_the_photo_at_its_next_edit_without_moving() {
     let mut s = Session::with_demo();
     let id = s.active().unwrap();

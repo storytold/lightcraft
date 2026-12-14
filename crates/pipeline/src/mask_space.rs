@@ -186,7 +186,7 @@ pub fn turn_spot(spot: &mut lightcraft_develop::Spot, turn: Orientation, from: &
 /// Follow `turn` for a red-eye correction, from the frame `from` to `to`: its centre stays on
 /// its content through a warp, its radii (long-edge fractions along x and y) swap when the axes
 /// do (ignoring the warp's local scale), and the catchlight offset (in pupil radii, the same
-/// unit on both axes) turns as a vector.
+/// unit on both axes) turns as a vector on the screen, through the flips.
 pub fn turn_red_eye(eye: &mut lightcraft_develop::RedEye, turn: Orientation, from: &Frame, to: &Frame) {
     if turn == Orientation::Normal {
         return;
@@ -196,7 +196,10 @@ pub fn turn_red_eye(eye: &mut lightcraft_develop::RedEye, turn: Orientation, fro
     if turn.swaps_axes() {
         std::mem::swap(&mut eye.rx, &mut eye.ry);
     }
-    eye.catchlight = eye.catchlight.map(|c| turned_offset(turn, c));
+    // the renderer adds the catchlight offset in output pixels, after the flips: mirror it out
+    // of the old frame's flips, turn it, and mirror it into the new frame's
+    let mirror = |v: Point, f: &Frame| Point::new(if f.flip_h { -v.x } else { v.x }, if f.flip_v { -v.y } else { v.y });
+    eye.catchlight = eye.catchlight.map(|c| mirror(turned_offset(turn, mirror(c, from)), to));
 }
 
 /// Move every place `m` stores: `fwd` maps an old point to the new frame, `back` a new point to
