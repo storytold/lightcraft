@@ -61,9 +61,11 @@ The test chart contains eight original neutral patches. LightCraft’s encoder w
 as 10-bit PQ AVIF with BT.2020 primaries. The input levels are 0.5, 0.75, 1, 1.25, 1.5, 2, 3
 and 4 times reference white, from left to right. Patch 3 is the reference in the file.
 
-1. Open the [numbered highlight chart](images/HDR-Patches.avif) with the launcher in the tester package.
-   For a source build, run `cargo run --locked -p lightcraft -- docs/images/HDR-Patches.avif` from the checkout.
-   In Develop, select Fit and After, then enable HDR in the Edit panel. Leave Visualize HDR off.
+The tester package includes the chart. Open it with the launcher.
+For a source build, download the [numbered highlight chart](https://raw.githubusercontent.com/AhmedKhan-GH/lightcraft/804a8772e2893213fdf5bb88c197f2e1a85ce009/docs/images/HDR-Patches.avif).
+In the checkout, run `cargo run --locked -p lightcraft -- "PATH"`. Replace `PATH` with the full path to the downloaded file.
+
+1. In Develop, select Fit and After, then enable HDR in the Edit panel. Leave Visualize HDR off.
 2. Compare the patches above reference white with the editor’s white. Record the last distinct patch.
 3. Move the window to an SDR display. Check that the SDR rendition appears with the photo still open.
 4. Return to the HDR display. Check that the bright patches return without another edit.
