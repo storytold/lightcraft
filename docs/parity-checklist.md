@@ -812,6 +812,7 @@ Latin stays upright. Advanced Japanese composition remains open. Regression cove
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-14 | patch | LRC-MAP-LOCATIONS: saved locations in folders, nested up to 16 levels, opened and closed in the list, moved by drag and drop or Move To; status unchanged (✅) |
 | 2026-12-11 | minor | LR-VIEW-SCOPES: the waveform's Channels setting (`view.waveform {channels}`): luma, RGB (the three channels added on one plot), or red, green or blue alone (#5359); status unchanged (✅), so no completion numbers change |
 | 2026-12-10 | minor | LR-VIEW-SCOPES: Window ▸ Waveform, a luma waveform under the histogram beside the vectorscope (`view.waveform`, `photo.waveform` for scripts; #5358); status unchanged (✅), so no completion numbers change |
 | 2026-12-09 | minor | LR-LIB-PEOPLE: a regionFrame setting reads face boxes without mwg-rs:Rotation as drawn on the stored photo (#4935); status unchanged |
@@ -821,7 +822,6 @@ Latin stays upright. Advanced Japanese composition remains open. Regression cove
 | 2026-11-09 | patch | LR-MASK-BRUSH: a Density slider (`ui.brushDensity`, 1–100) caps what a stroke covers, live and committed; effect presets carry it (`tests/masking` `brush_density_caps_the_stroke`); status unchanged (🟡: no A/B brushes) |
 | 2026-12-03 | patch | LR-FILT-TYPE: an Originals / Virtual copies choice in the filter bar (`library.filter` `virtualCopy`, #5029); status unchanged |
 | 2026-12-03 | patch | LR-FILT-LABEL: a No label choice in the filter bar shows the photos without a colour label (`library.filter` `unlabeled`, #5028); status unchanged |
-| 2026-12-01 | patch | LRC-MAP-LOCATIONS: saved locations in folders, nested up to 16 levels, opened and closed in the list, moved by drag and drop or Move To; status unchanged (✅) |
 | 2026-12-01 | patch | MENU-VIEW-MAP ✅ → 🟡: the Map view's commands moved from View ▸ Map to Window ▸ Map, beside the Map panel toggles, because View is at the 40-row menu limit; Map View (⌘⌥3) is there too |
 | 2026-12-09 | patch | LR-PRE-CREATE, LR-SYNC-COPY: Lens Blur is off by default in Copy, Sync Settings, Paste from Previous and Create Preset; ticked, it copies in full, its Boost, Transition, focus mask, brushes, shape and area at their defaults included (#5190); status unchanged |
 | 2026-11-27 | minor | LR-IMP-ADD-DIALOG / LR-IMP-MOVE: an optional backup folder (Backup to, `library.import` `backup`) gets a verified copy of each copied or moved file under the same folders and names as the destination; a move keeps the original of a photo whose backup failed; counts unchanged |
