@@ -116,11 +116,14 @@ impl Session {
             return own;
         }
         let to_auto = new.wb.mode == WbMode::Auto && old.wb != new.wb;
+        if !to_auto {
+            return own;
+        }
         // each photo is read as the sync leaves it (its conversion included), not as it is now
         let delta = Self::auto_sync_delta(&old, new);
         let after = |d: &DevelopSettings| delta.as_ref().map_or_else(|| d.clone(), |delta| lightcraft_develop::apply_partial(d, delta, 1.0));
-        // the photos whose Auto is worked out: all of them on a switch to Auto
-        let others: Vec<PhotoId> = self.selection.ids.iter().copied().filter(|x| *x != id).filter(|_| to_auto).collect();
+        // the photos whose Auto is worked out: all of them
+        let others: Vec<PhotoId> = self.selection.ids.iter().copied().filter(|x| *x != id).collect();
         // decoded in parallel, a core's worth at a time: a big selection never holds more
         // decoded thumbnails at once than that, whatever the cache keeps
         let batch = rayon::current_num_threads().clamp(1, 16);
