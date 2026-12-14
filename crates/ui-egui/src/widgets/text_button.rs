@@ -21,14 +21,13 @@ struct Palette {
     button: Color32,
     hover: Color32,
     pressed: Color32,
-    border: Color32,
     text: Color32,
     focus: Color32,
 }
 
 impl From<&Tokens> for Palette {
     fn from(t: &Tokens) -> Self {
-        Self { button: t.button, hover: t.hover, pressed: t.pressed, border: t.button_border, text: t.text, focus: t.accent }
+        Self { button: t.button, hover: t.hover, pressed: t.pressed, text: t.text, focus: t.focus }
     }
 }
 
@@ -84,7 +83,7 @@ impl Component for DenseTextButton {
             Stateful::new(color(p.button)).off(States::new(color(p.button), color(p.hover), color(p.hover), color(p.button)))
         };
         DenseStyle {
-            surface: SurfaceLook::new(fill).radius(CornerRadius::same(4)).border(Stateful::new(color(p.border)), 1.0),
+            surface: SurfaceLook::new(fill).radius(CornerRadius::same(4)),
             // Inside the control so narrow/mobile clipping never hides the keyboard focus ring.
             focus: FocusLook::new(Stroke::new(2.0, p.focus), -2.0),
             metrics: Metrics::new(),

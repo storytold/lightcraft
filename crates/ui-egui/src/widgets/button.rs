@@ -148,17 +148,17 @@ fn fill_for_white(fill: Color32) -> Color32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Palette {
     accent: Color32,
+    focus: Color32,
     reject: Color32,
     button: Color32,
     hover: Color32,
     pressed: Color32,
-    border: Color32,
     text: Color32,
 }
 
 impl From<&Tokens> for Palette {
     fn from(t: &Tokens) -> Self {
-        Self { accent: t.accent, reject: t.reject, button: t.button, hover: t.hover, pressed: t.pressed, border: t.button_border, text: t.text }
+        Self { accent: t.accent, focus: t.focus, reject: t.reject, button: t.button, hover: t.hover, pressed: t.pressed, text: t.text }
     }
 }
 
@@ -187,7 +187,7 @@ fn look_in(p: &Palette, kind: Kind, state: State) -> Look {
                 State::Hovered => p.hover,
                 State::Pressed => p.pressed,
             }),
-            border: Some(p.border),
+            border: None,
             content: p.text,
         },
         Kind::Ghost => Look {
@@ -276,7 +276,7 @@ impl Component for FaceButton {
         FaceStyle {
             surface: craft::ui::style::SurfaceLook::new(surface_fill).radius(CornerRadius::same(key.size.radius() as u8)).border(border, 1.0),
             // inside the control, so a narrow panel's clipping never hides the keyboard focus ring
-            focus: FocusLook::new(Stroke::new(2.0, key.palette.accent), -2.0),
+            focus: FocusLook::new(Stroke::new(2.0, key.palette.focus), -2.0),
             metrics: Metrics::new(),
             content,
         }

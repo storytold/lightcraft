@@ -85,6 +85,9 @@ pub struct Tokens {
     pub thumb: Color32,
     pub thumb_hover: Color32,
     pub accent: Color32,
+    /// The keyboard focus ring: 3:1 or more against the controls, their hover and pressed fills.
+    /// The accent in the light themes; a lighter blue in the dark ones, where the accent is too dark.
+    pub focus: Color32,
     pub star: Color32,
     pub pick: Color32,
     pub reject: Color32,
@@ -169,8 +172,8 @@ impl ThemeKind {
 impl Default for Tokens {
     fn default() -> Self {
         Tokens {
-            chrome: Color32::from_rgb(0x2d, 0x2d, 0x2d),
-            canvas: Color32::from_rgb(0x1c, 0x1c, 0x1c),
+            chrome: Color32::from_rgb(0x1d, 0x1d, 0x1d),
+            canvas: Color32::from_rgb(0x12, 0x12, 0x12),
             grid_bg: Color32::from_rgb(0x0f, 0x0f, 0x0f),
             cell: Color32::from_rgb(0x1c, 0x1c, 0x1c),
             cell_selected: Color32::from_rgb(0x2d, 0x2d, 0x2d),
@@ -178,29 +181,30 @@ impl Default for Tokens {
             ring_active: Color32::from_rgb(0xff, 0xff, 0xff),
             ring_inner: Color32::from_rgb(0x00, 0x00, 0x00),
             ring_selected: Color32::from_rgb(0xc0, 0xc0, 0xc0),
-            divider: Color32::from_rgb(0x1c, 0x1c, 0x1c),
-            inset: Color32::from_rgb(0x23, 0x23, 0x23),
+            divider: Color32::from_rgb(0x2c, 0x2c, 0x2c),
+            inset: Color32::from_rgb(0x19, 0x19, 0x19),
             scope_plot: Color32::from_rgb(0x10, 0x12, 0x17),
             scope_grid: Color32::from_rgb(0x7a, 0x7e, 0x88),
             scope_red: Color32::from_rgb(255, 70, 56),
             scope_green: Color32::from_rgb(52, 224, 84),
             scope_blue: Color32::from_rgb(60, 96, 255),
-            field: Color32::from_rgb(0x22, 0x22, 0x22),
+            field: Color32::from_rgb(0x16, 0x16, 0x16),
             field_border: Color32::from_rgb(0x3c, 0x3c, 0x3c),
-            button: Color32::from_rgb(0x24, 0x24, 0x24),
+            button: Color32::from_rgb(0x2f, 0x2f, 0x2f),
             button_border: Color32::from_rgb(0x4c, 0x4c, 0x4c),
             hover: Color32::from_rgb(0x3a, 0x3a, 0x3a),
-            pressed: Color32::from_rgb(0x3f, 0x3f, 0x3f),
-            tool_active: Color32::from_rgb(0x3f, 0x3f, 0x3f),
+            pressed: Color32::from_rgb(0x48, 0x48, 0x48),
+            tool_active: Color32::from_rgb(0x13, 0x36, 0x60),
             text: Color32::from_rgb(0xe2, 0xe2, 0xe2),
             text_label: Color32::from_rgb(0xbc, 0xbc, 0xbc),
-            text_dim: Color32::from_rgb(0x94, 0x94, 0x94),
+            text_dim: Color32::from_rgb(0xa6, 0xa6, 0xa6),
             text_disabled: Color32::from_rgb(0x5c, 0x5c, 0x5c),
             icon: Color32::from_rgb(0x9a, 0x9a, 0x9a),
             track: Color32::from_rgb(0x5a, 0x5a, 0x5a),
             thumb: Color32::from_rgb(0xa0, 0xa0, 0xa0),
             thumb_hover: Color32::from_rgb(0xe0, 0xe0, 0xe0),
             accent: Color32::from_rgb(0x01, 0x65, 0xdd),
+            focus: Color32::from_rgb(0x5a, 0x9b, 0xff),
             star: Color32::from_rgb(0xd8, 0xd8, 0xd8),
             pick: Color32::from_rgb(0xf0, 0xf0, 0xf0),
             reject: Color32::from_rgb(0xe0, 0x4a, 0x4a),
@@ -240,22 +244,22 @@ impl Tokens {
         match kind {
             ThemeKind::Charcoal => base,
             ThemeKind::Midnight => Tokens {
-                chrome: rgb(0x1e1e1e),
-                canvas: rgb(0x121212),
+                chrome: rgb(0x161616),
+                canvas: rgb(0x0a0a0a),
                 grid_bg: rgb(0x080808),
                 cell: rgb(0x121212),
                 cell_selected: rgb(0x262626),
                 skeleton: rgb(0x1d1d1d),
-                divider: rgb(0x0e0e0e),
-                inset: rgb(0x181818),
-                field: rgb(0x161616),
+                divider: rgb(0x262626),
+                inset: rgb(0x121212),
+                field: rgb(0x0e0e0e),
                 field_border: rgb(0x333333),
-                button: rgb(0x191919),
+                button: rgb(0x262626),
                 button_border: rgb(0x404040),
-                hover: rgb(0x2e2e2e),
-                pressed: rgb(0x343434),
-                tool_active: rgb(0x343434),
-                text_dim: rgb(0x8e8e8e),
+                hover: rgb(0x313131),
+                pressed: rgb(0x404040),
+                tool_active: rgb(0x0f325c),
+                text_dim: rgb(0x9e9e9e),
                 ..base
             },
             ThemeKind::Silver => Tokens {
@@ -266,26 +270,27 @@ impl Tokens {
                 canvas: rgb(0xcfcfcf),
                 grid_bg: rgb(0xd9d9d9),
                 cell: rgb(0xcbcbcb),
-                cell_selected: rgb(0xb4b4b4),
+                cell_selected: rgb(0xb8b8b8),
                 skeleton: rgb(0xa6a6a6),
                 divider: rgb(0xc4c4c4),
                 inset: rgb(0xdcdcdc),
                 field: rgb(0xf6f6f6),
                 field_border: rgb(0xb8b8b8),
-                button: rgb(0xf2f2f2),
+                button: rgb(0xf8f8f8),
                 button_border: rgb(0xb0b0b0),
-                hover: rgb(0xd2d2d2),
-                pressed: rgb(0xc4c4c4),
-                tool_active: rgb(0xcacaca),
+                hover: rgb(0xd6d6d6),
+                pressed: rgb(0xbebebe),
+                tool_active: rgb(0xb6c9e1),
                 text: rgb(0x1c1c1c),
                 text_label: rgb(0x383838),
-                text_dim: rgb(0x565656),
+                text_dim: rgb(0x484848),
                 text_disabled: rgb(0xa2a2a2),
                 icon: rgb(0x555555),
                 track: rgb(0xa8a8a8),
                 thumb: rgb(0x5e5e5e),
                 thumb_hover: rgb(0x262626),
                 accent: rgb(0x0a62d0),
+                focus: rgb(0x0a62d0),
                 star: rgb(0x3a3a3a),
                 pick: rgb(0x2a2a2a),
                 reject: rgb(0xc83434),
@@ -306,20 +311,21 @@ impl Tokens {
                 inset: rgb(0xf0f0f0),
                 field: rgb(0xffffff),
                 field_border: rgb(0xcccccc),
-                button: rgb(0xffffff),
+                button: rgb(0xebebeb),
                 button_border: rgb(0xc6c6c6),
-                hover: rgb(0xebebeb),
-                pressed: rgb(0xdedede),
-                tool_active: rgb(0xe2e2e2),
+                hover: rgb(0xdcdcdc),
+                pressed: rgb(0xc6c6c6),
+                tool_active: rgb(0xc5d9f1),
                 text: rgb(0x161616),
                 text_label: rgb(0x343434),
-                text_dim: rgb(0x686868),
+                text_dim: rgb(0x5a5a5a),
                 text_disabled: rgb(0xababab),
                 icon: rgb(0x585858),
                 track: rgb(0xbdbdbd),
                 thumb: rgb(0x606060),
                 thumb_hover: rgb(0x202020),
                 accent: rgb(0x0a62d0),
+                focus: rgb(0x0a62d0),
                 star: rgb(0x3a3a3a),
                 pick: rgb(0x2a2a2a),
                 reject: rgb(0xc83434),
@@ -712,18 +718,103 @@ mod tests {
         }
     }
 
-    /// #5668: text reaches 4.5:1 on every surface it is written on (panels, cells, insets, fields
-    /// and buttons), in every theme, so dim secondary text stays readable.
+    /// `a` is lighter than `b` (contrast against black rises with luminance).
+    fn lighter(a: Color32, b: Color32) -> bool {
+        contrast(a, Color32::BLACK) > contrast(b, Color32::BLACK)
+    }
+
+    /// #5668, #5667: text reaches 4.5:1 on every surface it is written on (panels, cells, insets,
+    /// fields, buttons in rest and hover, the selected cell and the active tool), in every theme,
+    /// so dim secondary text stays readable. Text and labels also read on a pressed button.
     #[test]
     fn text_is_legible_on_every_surface_in_every_theme() {
         for kind in ThemeKind::ALL {
             let t = Tokens::for_kind(kind);
-            let surfaces = [("chrome", t.chrome), ("cell", t.cell), ("inset", t.inset), ("field", t.field), ("button", t.button)];
+            let surfaces = [
+                ("chrome", t.chrome),
+                ("cell", t.cell),
+                ("inset", t.inset),
+                ("field", t.field),
+                ("button", t.button),
+                ("hover", t.hover),
+                ("selected cell", t.cell_selected),
+                ("active tool", t.tool_active),
+            ];
             for (name, ink) in [("text", t.text), ("text_label", t.text_label), ("text_dim", t.text_dim)] {
                 for (what, surface) in surfaces {
                     let ratio = contrast(ink, surface);
                     assert!(ratio >= 4.5, "{kind:?}: {name} on {what}: {ratio:.2}");
                 }
+            }
+            for (name, ink) in [("text", t.text), ("text_label", t.text_label)] {
+                let ratio = contrast(ink, t.pressed);
+                assert!(ratio >= 4.5, "{kind:?}: {name} on pressed: {ratio:.2}");
+            }
+        }
+    }
+
+    /// #5667: a control is a clear step off the panel it sits on, in every theme, and the
+    /// surfaces layer: dark themes rise from the canvas to the pressed fill; light themes keep
+    /// the panel under the canvas and the field above the panel, with its border.
+    #[test]
+    fn controls_are_a_clear_step_off_their_panel_in_every_theme() {
+        const STEP: f32 = 1.12;
+        for kind in ThemeKind::ALL {
+            let t = Tokens::for_kind(kind);
+            let (on_chrome, on_hover) = (contrast(t.button, t.chrome), contrast(t.button, t.hover));
+            assert!(on_chrome >= STEP, "{kind:?}: button off the panel: {on_chrome:.2}");
+            assert!(on_hover >= STEP, "{kind:?}: button off hover: {on_hover:.2}");
+            if kind.is_dark() {
+                let stack = [("canvas", t.canvas), ("chrome", t.chrome), ("button", t.button), ("hover", t.hover), ("pressed", t.pressed)];
+                for pair in stack.windows(2) {
+                    let ((below, under), (above, over)) = (pair[0], pair[1]);
+                    assert!(lighter(over, under), "{kind:?}: {above} is not lighter than {below}");
+                }
+            } else {
+                assert!(lighter(t.chrome, t.canvas), "{kind:?}: chrome is not lighter than canvas");
+                assert!(lighter(t.field, t.chrome), "{kind:?}: field is not lighter than chrome");
+                let ratio = contrast(t.field_border, t.field);
+                assert!(ratio > 1.0, "{kind:?}: the field has no border: {ratio:.2}");
+            }
+        }
+    }
+
+    /// #5667: hover and pressed are two different fills, in every theme.
+    #[test]
+    fn hover_and_pressed_differ_in_every_theme() {
+        for kind in ThemeKind::ALL {
+            let t = Tokens::for_kind(kind);
+            let ratio = contrast(t.hover, t.pressed);
+            assert!(ratio >= 1.2, "{kind:?}: hover against pressed: {ratio:.2}");
+        }
+    }
+
+    /// #5667: the active tool is tinted with a hue, where a pressed button is grey, and its
+    /// icon still reads on it, in every theme.
+    #[test]
+    fn the_active_tool_is_tinted_not_pressed_in_every_theme() {
+        let spread = |c: Color32| c.r().max(c.g()).max(c.b()) - c.r().min(c.g()).min(c.b());
+        for kind in ThemeKind::ALL {
+            let t = Tokens::for_kind(kind);
+            assert_ne!(t.tool_active, t.pressed, "{kind:?}: the active tool looks pressed");
+            assert!(spread(t.tool_active) >= 16, "{kind:?}: the active tool has no hue: {}", spread(t.tool_active));
+            assert_eq!(spread(t.pressed), 0, "{kind:?}: the pressed fill is not grey");
+            let ratio = contrast(t.icon, t.tool_active);
+            assert!(ratio >= 3.0, "{kind:?}: icon on the active tool: {ratio:.2}");
+        }
+    }
+
+    /// #5667: icons and the keyboard focus ring reach 3:1 on a control at rest, hovered and
+    /// pressed, in every theme.
+    #[test]
+    fn icons_and_focus_rings_read_on_every_control_state() {
+        for kind in ThemeKind::ALL {
+            let t = Tokens::for_kind(kind);
+            for (what, surface) in [("button", t.button), ("hover", t.hover), ("pressed", t.pressed)] {
+                let icon = contrast(t.icon, surface);
+                assert!(icon >= 3.0, "{kind:?}: icon on {what}: {icon:.2}");
+                let ring = contrast(t.focus, surface);
+                assert!(ring >= 3.0, "{kind:?}: focus ring on {what}: {ring:.2}");
             }
         }
     }
