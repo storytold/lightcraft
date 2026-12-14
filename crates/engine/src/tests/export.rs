@@ -215,7 +215,7 @@ fn export_subfolder_tokens_are_expanded_per_photo() {
             written.push(path.to_string());
             Ok(())
         },
-        &|_| false,
+        crate::export::Disk::with_exists(&|_| false),
     )
     .unwrap();
     assert_eq!(written, ["out/2025/2025-12-31-07/photo.png", "out/2026/2026-01-01-08/photo.png"]);

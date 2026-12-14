@@ -715,53 +715,59 @@ impl ExportOptions {
             return clean_subfolder(&self.subfolder);
         }
 
-        // Only slashes outside complete tokens open new folder levels.
-        let mut levels = Vec::new();
-        let (mut start, mut token_end) = (0, 0);
-        for (i, ch) in self.subfolder.char_indices() {
-            if i < token_end {
-                continue;
-            }
-            if ch == '{' {
-                if let Some((offset, '}')) = self.subfolder[i + 1..].char_indices().find(|(_, c)| matches!(c, '{' | '}')) {
-                    token_end = i + 2 + offset;
-                }
-            } else if ch == '/' {
-                levels.push(&self.subfolder[start..i]);
-                start = i + 1;
-            }
-        }
-        levels.push(&self.subfolder[start..]);
-
+        // Share the naming engine's byte budget across all tokens, literal text and separators.
+        let mut expanded = String::new();
+        let mut append = |s: &str| {
+            let room = craft_naming::MAX_EXPANDED_BYTES - expanded.len();
+            expanded.push_str(&s[..s.floor_char_boundary(room)]);
+            s.len() < room
+        };
         let seq = self.sequence_number(seq);
         let photo = self.with_creator_override(p);
         let extra = |name: &str, arg: Option<&str>, _: &str| match (name, arg) {
             ("album" | "date" | "hour", None) => Some(super::place::expand_subfolder(&format!("{{{name}}}"), album, now)),
             _ => None,
         };
-        let expanded = levels
-            .into_iter()
-            .map(|level| {
-                // Literal text stays as typed; only a recognized token's value is made safe.
-                let mut out = String::new();
-                let mut rest = level;
-                while let Some(i) = rest.find('{') {
-                    let Some(j) = rest[i..].find('}') else { break };
-                    out.push_str(&rest[..i]);
-                    let token = &rest[i..=i + j];
-                    let value = crate::rename::expand_tokens_with(token, &photo, seq, 1, &extra);
-                    if value == token {
-                        out.push_str(token);
-                    } else {
-                        out.push_str(&crate::rename::replace_reserved(&value));
-                    }
-                    rest = &rest[i + j + 1..];
+        let mut rest = self.subfolder.as_str();
+        loop {
+            let Some(i) = rest.find('{') else {
+                append(rest);
+                break;
+            };
+            if !append(&rest[..i]) {
+                break;
+            }
+            rest = &rest[i..];
+            // A slash inside a complete token (e.g. {date:%Y/%m}) belongs to its format.
+            let Some((offset, delimiter)) = rest[1..].char_indices().find(|(_, ch)| matches!(ch, '{' | '}')) else {
+                append(rest);
+                break;
+            };
+            let end = if delimiter == '}' {
+                offset + 2
+            } else if rest[1..offset + 1].split_once(':').is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("date")) {
+                // Inside a date format an opening brace is literal, as in {date:%Y{Q}}.
+                let Some(close) = rest.find('}') else {
+                    append(rest);
+                    break;
+                };
+                close + 1
+            } else {
+                // Keep an unclosed prefix and give the following token its own opening brace.
+                if !append(&rest[..offset + 1]) {
+                    break;
                 }
-                out.push_str(rest);
-                out
-            })
-            .collect::<Vec<_>>()
-            .join("/");
+                rest = &rest[offset + 1..];
+                continue;
+            };
+            let (token, tail) = rest.split_at(end);
+            let value = crate::rename::expand_tokens_with(token, &photo, seq, 1, &extra);
+            let value = if value == token { value } else { crate::rename::replace_reserved(&value) };
+            if !append(&value) {
+                break;
+            }
+            rest = tail;
+        }
         clean_subfolder(&expanded)
     }
 

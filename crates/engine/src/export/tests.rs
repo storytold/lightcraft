@@ -23,8 +23,14 @@ fn export_subfolders_keep_literal_components_and_sanitize_expanded_values() {
     let date = ExportOptions::from_json(&json!({"subfolder": "Exports/{date:%Y/%m}/{N:02}"}));
     assert_eq!(date.subfolder_for(&photo, 7, None, None), "Exports/2026-01/07");
 
+    let braces = ExportOptions::from_json(&json!({"subfolder": "{date:%Y{Q}}/{DATE:%m{M}}"}));
+    assert_eq!(braces.subfolder_for(&photo, 1, None, None), "2026{Q}/01{M}");
+
     let unclosed = ExportOptions::from_json(&json!({"subfolder": ".archive{draft/{date:%Y}"}));
     assert_eq!(unclosed.subfolder_for(&photo, 1, None, None), ".archive{draft/2026");
+
+    let adjacent = ExportOptions::from_json(&json!({"subfolder": ".archive{draft{date:%Y}"}));
+    assert_eq!(adjacent.subfolder_for(&photo, 1, None, None), ".archive{draft2026");
 }
 
 #[test]
@@ -33,6 +39,18 @@ fn export_subfolder_literal_text_keeps_its_folder_rules_beside_tokens() {
     photo.meta.title = "A:B".into();
     let o = ExportOptions::from_json(&json!({"subfolder": "Client: {album}*/{title}"}));
     assert_eq!(o.subfolder_for(&photo, 1, Some("Vacation"), None), "Client_ Vacation*/A-B");
+}
+
+#[test]
+fn export_subfolder_expansion_shares_one_byte_budget_across_levels() {
+    let mut photo = crate::rename::sample_photo();
+    photo.meta.title = "é".repeat(2048);
+    let options = ExportOptions::from_json(&json!({"subfolder": "start/".to_owned() + &"{title}{title}/".repeat(256) + "tail"}));
+    let folder = options.subfolder_for(&photo, 1, None, None);
+    assert!(folder.starts_with(&format!("start/{0}{0}/", photo.meta.title)));
+    // The last byte of the budget cannot hold another two-byte é.
+    assert_eq!(folder.len(), craft_naming::MAX_EXPANDED_BYTES - 1);
+    assert!(!folder.contains("tail"));
 }
 
 #[test]
