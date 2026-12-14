@@ -158,6 +158,8 @@ pub struct Colour {
     /// The mid-tone balance or the shadow tint is not neutral, so the luminance weights are needed.
     weighted: bool,
     pub is_identity: bool,
+    /// A neutral sample was given and could be made grey (one with a channel at black can't, and is ignored).
+    pub neutral_used: bool,
 }
 
 impl Colour {
@@ -166,7 +168,8 @@ impl Colour {
         let recipe = p.look.recipe();
         let (pt, pu) = p.wb.offsets();
         let mut gains = white_balance(finite(p.temp, 0.0) + pt + recipe.temp, finite(p.tint, 0.0) + pu + recipe.tint);
-        if let Some(n) = neutral.and_then(neutralise) {
+        let neutralised = neutral.and_then(neutralise);
+        if let Some(n) = neutralised {
             for (g, k) in gains.iter_mut().zip(n) {
                 *g *= k;
             }
@@ -179,7 +182,17 @@ impl Colour {
         let mixes = recipe.matrix != Look::Neutral.recipe().matrix;
         let weighted = mids != [1.0; 3] || recipe.shadow_tint != [1.0; 3];
         let is_identity = gains == [1.0; 3] && !mixes && (presat - 1.0).abs() < 1e-6 && !weighted;
-        Self { gains, matrix: recipe.matrix, presat, mids, shadow_tint: recipe.shadow_tint, mixes, weighted, is_identity }
+        Self {
+            gains,
+            matrix: recipe.matrix,
+            presat,
+            mids,
+            shadow_tint: recipe.shadow_tint,
+            mixes,
+            weighted,
+            is_identity,
+            neutral_used: neutralised.is_some(),
+        }
     }
 
     /// One linear positive sample (levelled, 0..1-ish) through the colour pipeline.

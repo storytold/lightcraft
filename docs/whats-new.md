@@ -1,5 +1,12 @@
 # What's new in LightCraft
 
+## Unreleased
+
+### Convert Negative
+- Photo ▸ Convert Negative renders a scan of a film negative as a positive, with a Simple and an Advanced panel, film
+  presets, film base and gray point selectors, and a choice of whether the measurement balances the scene to grey or keeps its colour. The conversion is part of the photo's edit, so it can be copied
+  to the other frames of a roll, synced, saved in a preset and undone. See [Convert Negative](convert-negative.md).
+
 ## 0.23.0 (2026-12-13)
 
 ### The loupe stays smooth in a big library
