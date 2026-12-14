@@ -1099,3 +1099,83 @@ fn the_measurement_follows_a_straightened_crop() {
     assert_ne!(flat, turned, "the turned crop covers other pixels");
     assert!(turned.base.iter().chain(&turned.black).chain(&turned.white).chain(&turned.balance).all(|v| v.is_finite()));
 }
+
+/// A scan with a colour cast, as `the_mixer_neutral_pick_reads_the_positive` makes one.
+fn cast_scan() -> Session {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    super::autosync_wb::raw_as_shot(&mut s, id, 5200.0, 0.0, false, 1.3);
+    s
+}
+
+/// "neutral" brings the channel medians together, so a scan with a cast gets a balance; "scene"
+/// keeps the cast and has none. Each is one undo step, and the choice is stated.
+#[test]
+fn the_balance_choice_measures_the_scan_again_in_one_edit() {
+    let mut s = cast_scan();
+    let r = s.execute("develop.negative", &json!({})).unwrap();
+    assert_eq!(r["balance"], "neutral", "{r}");
+    let neutral = negative(&s);
+    assert!(neutral.measure_neutral);
+    let m = neutral.measured.unwrap();
+    assert_ne!(m.balance, [1.0; 3], "a cast is balanced out");
+
+    let r = s.execute("develop.negative", &json!({"balance": "scene"})).unwrap();
+    assert_eq!(r["balance"], "scene", "{r}");
+    let scene = negative(&s);
+    assert!(!scene.measure_neutral);
+    let m2 = scene.measured.unwrap();
+    assert_eq!(m2.balance, [1.0; 3], "the scene keeps its colour");
+    assert_ne!(m, m2);
+    // the conversion renders differently, so a cached render of the other choice is not reused
+    let hash = |n: lightcraft_develop::Negative| lightcraft_develop::DevelopSettings { negative: n, ..Default::default() }.hash64();
+    assert_ne!(hash(neutral.clone()), hash(scene));
+
+    // one undo step: back to the neutral choice and its measurement
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(negative(&s), neutral);
+
+    // the same choice again changes nothing (no new measurement, no edit)
+    s.execute("develop.negative", &json!({"balance": "neutral"})).unwrap();
+    assert_eq!(negative(&s), neutral);
+}
+
+#[test]
+fn measuring_again_and_switching_on_keep_the_stored_balance() {
+    let mut s = cast_scan();
+    s.execute("develop.negative", &json!({"balance": "scene"})).unwrap();
+    s.execute("develop.negative", &json!({"measure": true})).unwrap();
+    let n = negative(&s);
+    assert!(!n.measure_neutral);
+    assert_eq!(n.measured.unwrap().balance, [1.0; 3]);
+    // off keeps the choice, and switching on again does not reset it
+    s.execute("develop.negative", &json!({"on": false})).unwrap();
+    assert!(!negative(&s).measure_neutral);
+    // a change while off measures too
+    s.execute("develop.negative", &json!({"on": false, "balance": "neutral"})).unwrap();
+    let n = negative(&s);
+    assert!(!n.enabled && n.measure_neutral);
+    assert_ne!(n.measured.unwrap().balance, [1.0; 3]);
+    // the picker's first measurement uses the stored choice too
+    let mut t = cast_scan();
+    t.execute("develop.negative", &json!({"on": false, "balance": "scene"})).unwrap();
+    t.execute("develop.negativePick", &json!({"x": 0.5, "y": 0.5})).unwrap();
+    assert_eq!(negative(&t).measured.unwrap().balance, [1.0; 3]);
+}
+
+#[test]
+fn a_bad_balance_is_an_error_and_changes_nothing() {
+    let mut s = cast_scan();
+    s.execute("develop.negative", &json!({})).unwrap();
+    let before = negative(&s);
+    for p in [
+        json!({"balance": "auto"}),
+        json!({"balance": true}),
+        json!({"balance": 1}),
+        json!({"balance": "Scene"}),
+        json!({"balance": "scene", "tone": "spicy"}),
+    ] {
+        assert!(s.execute("develop.negative", &p).is_err(), "{p}");
+        assert_eq!(negative(&s), before, "{p}");
+    }
+}

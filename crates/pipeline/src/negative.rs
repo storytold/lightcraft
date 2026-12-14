@@ -213,17 +213,18 @@ pub fn scan_colour_mean(pixels: &[[f32; 3]]) -> [f64; 3] {
 }
 
 /// Measures `src` (linear Rec.2020, the whole scan) as a negative, leaving `border` (a fraction of
-/// each edge) out.
+/// each edge) out. `neutral` brings each channel's median to the common one (a grey scene
+/// average); off, the scene keeps its own colour ([`Negative::measure_neutral`]).
 ///
 /// `border` is 0 to 0.45 (the film model's limit); anything else, including not a number, is an
 /// error.
-pub fn measure(src: &Rgb32f, border: f64) -> Result<NegativeMeasurement, String> {
+pub fn measure(src: &Rgb32f, border: f64, neutral: bool) -> Result<NegativeMeasurement, String> {
     use rayon::prelude::*;
     if !border.is_finite() || !(0.0..=0.45).contains(&border) {
         return Err(format!("the border must be between 0 and 0.45 of each edge, not {border}"));
     }
     let m = to_srgb().to_f32();
-    let o = lightcraft_film::MeasureOptions { border: border as f32, ..Default::default() };
+    let o = lightcraft_film::MeasureOptions { border: border as f32, neutral, ..Default::default() };
     // The film measurement reads at most `max_samples` pixels on a regular grid: convert only a
     // grid of that size (every `step`th pixel of every `step`th row), not the whole scan.
     let (w, h) = (src.width, src.height);
@@ -290,7 +291,7 @@ mod tests {
     fn a_measured_negative_turns_positive_and_grey_stays_grey() {
         let (w, h) = (120, 80);
         let mut img = scan(w, h);
-        let measured = measure(&img, 0.12).unwrap();
+        let measured = measure(&img, 0.12, true).unwrap();
         let mut s = DevelopSettings::default();
         s.negative.enabled = true;
         s.negative.measured = Some(measured);
@@ -357,7 +358,7 @@ mod tests {
         let (w, h) = (60, 40);
         let at = w * h / 2 + w / 3;
         let raw = scan(w, h);
-        let mut measured = measure(&raw, 0.12).unwrap();
+        let mut measured = measure(&raw, 0.12, true).unwrap();
         measured.balance = [0.8, 1.0, 1.25];
         let mut s = DevelopSettings {
             negative: Negative {
@@ -485,10 +486,10 @@ mod tests {
     fn measure_rejects_a_border_that_is_not_one_and_ignores_bad_pixels() {
         let mut img = scan(60, 40);
         for b in [f64::NAN, -0.1, 0.5, f64::INFINITY] {
-            assert!(measure(&img, b).is_err(), "{b}");
+            assert!(measure(&img, b, true).is_err(), "{b}");
         }
         img.data[100] = [f32::NAN, f32::INFINITY, -5.0];
-        let m = measure(&img, 0.12).unwrap();
+        let m = measure(&img, 0.12, true).unwrap();
         for c in [m.base, m.black, m.white, m.balance].into_iter().flatten() {
             assert!(c.is_finite());
         }
@@ -522,9 +523,10 @@ mod tests {
             base: Some([f64::NAN, -1.0, 1e30]),
             gray: Some([f64::NAN, 0.0, 9.0]),
             measured: Some(NegativeMeasurement { base: [0.0; 3], black: [f64::NAN; 3], white: [1.0; 3], balance: [f64::INFINITY; 3] }),
+            measure_neutral: true,
         };
         apply(&mut img, &DevelopSettings { negative, ..DevelopSettings::default() });
         assert!(img.data.iter().flatten().all(|v| v.is_finite()), "{:?}", &img.data[..6]);
-        assert!(measure(&Rgb32f::new(0, 0), 0.08).is_err());
+        assert!(measure(&Rgb32f::new(0, 0), 0.08, true).is_err());
     }
 }

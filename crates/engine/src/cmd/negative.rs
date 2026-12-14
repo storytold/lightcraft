@@ -18,6 +18,7 @@ fn state(n: &Negative, c: &str) -> Result<Value> {
     let mut v = serde_json::to_value(n).map_err(|e| bad(c, format!("the conversion could not be described: {e}")))?;
     if let Some(o) = v.as_object_mut() {
         o.insert("presetName".into(), json!(lightcraft_pipeline::negative::preset_of(n).name));
+        o.insert("balance".into(), json!(if n.measure_neutral { "neutral" } else { "scene" }));
     }
     Ok(v)
 }
@@ -41,20 +42,37 @@ fn flag(p: &Value, key: &str, c: &str) -> Result<Option<bool>> {
     }
 }
 
+/// The `balance` parameter: `None` when absent, `Some(true)` for `"neutral"` (the measurement
+/// brings the channel medians together), `Some(false)` for `"scene"` (the scene keeps its colour).
+fn balance(p: &Value, c: &str) -> Result<Option<bool>> {
+    match p.get("balance") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s == "neutral" => Ok(Some(true)),
+        Some(Value::String(s)) if s == "scene" => Ok(Some(false)),
+        Some(v) => Err(bad(c, format!("`balance` must be \"neutral\" or \"scene\", not {v}"))),
+    }
+}
+
 /// The scan the measurement and the pickers read: the preview-size source, so a picked colour and
 /// the measurement it sits next to come from the same pixels.
 const SCAN: SourceLevel = SourceLevel::Preview;
 
 /// Measures photo `id` inside its crop, straightened as the render shows it, `border` in from each
-/// edge.
-fn measure(s: &mut Session, id: crate::PhotoId, border: f64, c: &str) -> Result<lightcraft_develop::NegativeMeasurement> {
+/// edge. `neutral` is the stored choice of how the measurement balances colour.
+fn measure(s: &mut Session, id: crate::PhotoId, border: f64, neutral: bool, c: &str) -> Result<lightcraft_develop::NegativeMeasurement> {
     let src = s.source_now(id, SCAN).map_err(|e| bad(c, e))?;
     let d = s.develop_of(id).unwrap_or_default();
-    measure_scan(&src, &d, border, c)
+    measure_scan(&src, &d, border, neutral, c)
 }
 
 /// [`measure`] of a scan already read, with the photo's settings `d`.
-fn measure_scan(src: &lightcraft_raster::Rgb32f, d: &DevelopSettings, border: f64, c: &str) -> Result<lightcraft_develop::NegativeMeasurement> {
+fn measure_scan(
+    src: &lightcraft_raster::Rgb32f,
+    d: &DevelopSettings,
+    border: f64,
+    neutral: bool,
+    c: &str,
+) -> Result<lightcraft_develop::NegativeMeasurement> {
     let angle = d.crop.geometry.angle;
     if angle.is_finite() && angle != 0.0 {
         // A turned crop is not a box of the scan: sample the straightened crop, as the render does.
@@ -62,7 +80,7 @@ fn measure_scan(src: &lightcraft_raster::Rgb32f, d: &DevelopSettings, border: f6
         let r = frame.crop.rect_px(frame.ow, frame.oh);
         let side = |v: f64| (v.round() as usize).clamp(1, 16384);
         let straightened = frame.sample(src, side(r.x1 - r.x0), side(r.y1 - r.y0));
-        return lightcraft_pipeline::negative::measure(&straightened, border).map_err(|e| bad(c, e));
+        return lightcraft_pipeline::negative::measure(&straightened, border, neutral).map_err(|e| bad(c, e));
     }
     let o = src.oriented(d.orientation);
     let r = d.crop.geometry.rect;
@@ -70,7 +88,7 @@ fn measure_scan(src: &lightcraft_raster::Rgb32f, d: &DevelopSettings, border: f6
     let at = |v: f64, n: f64| if v.is_finite() { (v.clamp(0.0, 1.0) * n).round() as usize } else { 0 };
     let (x0, y0, x1, y1) = (at(r.x0, w), at(r.y0, h), at(r.x1, w), at(r.y1, h));
     let framed = if x1 > x0 && y1 > y0 { o.crop(x0, y0, x1 - x0, y1 - y0) } else { o };
-    lightcraft_pipeline::negative::measure(&framed, border).map_err(|e| bad(c, e))
+    lightcraft_pipeline::negative::measure(&framed, border, neutral).map_err(|e| bad(c, e))
 }
 
 /// Whether `a` and `b` give the same positive of a scan.
@@ -105,7 +123,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert Negative",
             [],
             None,
-            "{on?: bool (default true; false changes the other choices and leaves the conversion off), advanced?: bool, preset?: film preset name, tone?, look?: names (\"\" = the preset's), wb?: name (\"\" = As Shot: presets set none), measure?: bool (measure the scan again, also while off), border?: 0..45 (% of each edge the measurement leaves out, default 8; stating it measures the scan again, not with measure: false; the result's `border` is the one used), clearBase?: bool, clearGray?: bool} — the photo is a film negative, converted to a positive; switching it on measures the scan; an Auto white balance is worked out again on the positive → the conversion",
+            "{on?: bool (default true; false changes the other choices and leaves the conversion off), advanced?: bool, preset?: film preset name, tone?, look?: names (\"\" = the preset's), wb?: name (\"\" = As Shot: presets set none), balance?: \"neutral\" (default: the measurement brings the channel medians together) | \"scene\" (the scene keeps its own colour); a change measures the scan again, also while off, measure?: bool (measure the scan again, also while off), border?: 0..45 (% of each edge the measurement leaves out, default 8; stating it measures the scan again, not with measure: false; the result's `border` is the one used), clearBase?: bool, clearGray?: bool} — the photo is a film negative, converted to a positive; switching it on measures the scan; an Auto white balance is worked out again on the positive → the conversion",
             has_active,
             |s, p| {
                 let c = "develop.negative";
@@ -126,6 +144,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         _ => return Err(bad(c, "`border` must be a number from 0 to 45 (%)")),
                     },
                 };
+                let new_balance = balance(p, c)?;
                 let current = s.develop_of(id).unwrap_or_default().negative.clone();
                 let on = flag(p, "on", c)?.unwrap_or(true);
                 let advanced = flag(p, "advanced", c)?;
@@ -137,8 +156,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 // Measured when the conversion goes on without a measurement, or on request (a
                 // stated border asks for it).
-                let measuring = remeasure.unwrap_or(stated) || (on && current.measured.is_none());
-                let measured = if measuring { Some(measure(s, id, border, c)?) } else { None };
+                // The stored measurement depends on the balance, so a changed one measures again.
+                let neutral = new_balance.unwrap_or(current.measure_neutral);
+                let measuring = remeasure.unwrap_or(stated) || (on && current.measured.is_none()) || neutral != current.measure_neutral;
+                let measured = if measuring { Some(measure(s, id, border, neutral, c)?) } else { None };
                 let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
                 // (switching it on shows it: the eye of the Convert Negative section would
                 // otherwise keep the conversion off while the command reports it on)
@@ -147,6 +168,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let n = &mut d.negative;
                 n.enabled = on;
+                n.measure_neutral = neutral;
                 if let Some(a) = advanced {
                     n.advanced = a;
                 }
@@ -215,7 +237,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 let patch: Vec<[f32; 3]> =
                     (-r..=r).flat_map(|dy| (-r..=r).map(move |dx| (dx, dy))).map(|(dx, dy)| o.get_clamped(cx + dx, cy + dy)).collect();
                 let colour = lightcraft_pipeline::negative::scan_colour_mean(&patch);
-                let measured = if d.negative.measured.is_none() { Some(measure_scan(&src, &d, DEFAULT_BORDER, c)?) } else { None };
+                let measured =
+                    if d.negative.measured.is_none() { Some(measure_scan(&src, &d, DEFAULT_BORDER, d.negative.measure_neutral, c)?) } else { None };
                 let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
                 d.set_section_enabled("negative", true);
                 let n = &mut d.negative;

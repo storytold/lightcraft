@@ -328,6 +328,17 @@ pub struct Negative {
     /// Advanced, else the preset's typical mask colour).
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "complete_measurement")]
     pub measured: Option<NegativeMeasurement>,
+    /// How the measurement balances colour: on (the default), it brings each channel's median to
+    /// the common one, which makes a grey scene average and over-corrects a scene dominated by one
+    /// colour; off, the black and white points are neutral and the scene keeps its own colour. It
+    /// is the choice the stored measurement was made with, so changing it measures again. Left out
+    /// of the stored JSON while on.
+    #[serde(skip_serializing_if = "is_true")]
+    pub measure_neutral: bool,
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
 }
 
 /// A measurement that states all of `base`, `black` and `white` (the balance defaults to none);
@@ -370,6 +381,7 @@ impl Default for Negative {
             base: None,
             gray: None,
             measured: None,
+            measure_neutral: true,
         }
     }
 }
