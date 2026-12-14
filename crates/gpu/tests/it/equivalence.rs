@@ -1602,6 +1602,45 @@ fn lut_profiles_match() {
     }
 }
 
+/// Profiles with a colour table render on the GPU as on the CPU, the table baked for the render's output: in SDR and
+/// HDR, into the output space and into a display's (`lut_profiles_match` covers `.cube` LUTs only). Tables that clip
+/// to their space (sRGB, and Rec. 2020: wider than the output, baked past SDR white in HDR) and one that extends it,
+/// at Amounts within and past full strength.
+#[test]
+fn colour_table_profiles_match() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(1, 900, 600);
+    let mut info = SourceInfo { raw: true, ..Default::default() };
+    let curved = |c: [f64; 3]| [c[0].powf(1.3), (0.7 * c[1] + 0.3 * c[2]).sqrt(), c[2] * (0.6 + 0.4 * c[0])];
+    let tables = [("lut:gpu-test-table-clip", 0, 0), ("lut:gpu-test-table-extend", 0, 1), ("lut:gpu-test-table-clip-2020", 4, 0)];
+    for (id, primaries, gamut) in tables {
+        let text = lightcraft_pipeline::color_table::decode::encode::table(17, curved, (primaries, 1, gamut, 0.0, 2.0));
+        let table = lightcraft_pipeline::color_table::decode(&text).unwrap();
+        info.profiles.set(id, lightcraft_pipeline::imported::Registration { table: Some(table), ..Default::default() });
+    }
+    let req = RenderRequest::fit(640, 640);
+    let display = RenderRequest { display: lightcraft_pipeline::DisplaySpace::of(lightcraft_pipeline::OutputSpace::DisplayP3, 7), ..req };
+    assert!(display.display.is_some());
+    for (id, ..) in tables {
+        for amount in [60.0, 100.0, 150.0] {
+            let mut s = DevelopSettings::default();
+            saturated(&mut s);
+            s.profile.id = id.into();
+            s.profile.amount = amount;
+            check(&format!("{id} {amount} SDR"), &src, &info, &s, &req);
+            check(&format!("{id} {amount} SDR on a display"), &src, &info, &s, &display);
+            s.hdr.enabled = true;
+            s.hdr.max_ev = 3.0;
+            s.light.exposure = 1.5;
+            let over = !id.ends_with("-clip");
+            check_hdr(&format!("{id} {amount} HDR"), &src, &info, &s, &req, over);
+            check_hdr(&format!("{id} {amount} HDR on a display"), &src, &info, &s, &display, over);
+        }
+    }
+}
+
 /// [`check`] for the float HDR render, compared on the sRGB curve (unbounded above SDR white) in
 /// 8-bit steps. `over`: the samples must leave SDR.
 fn check_hdr(name: &str, src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest, over: bool) {

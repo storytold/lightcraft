@@ -6,7 +6,7 @@
 //! polynomials around tabulated points, no calls and no divisions, accurate to a few parts in 10¹⁵ — far below the
 //! `f32` the bake keeps (a part in 10⁷), so the baked values are those of the platform's `powf` one point at a time
 //! (`ColorTable::bake_per_point`, kept for checks) within their last bit. Values the fast form doesn't cover (zero,
-//! tiny, huge, not finite) take `powf`.
+//! tiny, huge, not finite) take `powf`, each on its own: the rest of their batch still takes the fast form.
 
 use super::TableTransfer;
 use lightcraft_color::Mat3;
@@ -69,20 +69,30 @@ fn fast_pow(t: &Tables, x: f64, p: f64) -> f64 {
     t.exp2.get((kbits & 127) as usize).copied().unwrap_or(1.0) * u * two_q
 }
 
-/// `xs[i]^p` for every value: [`fast_pow`] where it applies, `powf` where it doesn't (none in a usual batch).
+/// `xs[i]^p` for every value: [`fast_pow`] where it applies, `powf` for each value where it doesn't (zero, tiny, huge,
+/// not finite). Those are set aside first, and the rest of the batch still takes the straight-line form: a grid's
+/// black point (a zero in most batches of the sRGB curve) costs one `powf`, not the whole batch's.
 pub(super) fn pow_batch(xs: &mut [f64], p: f64) {
     let t = &*TABLES;
     let mut outside = false;
     for x in xs.iter() {
         outside |= !(LOW..=HIGH).contains(x);
     }
-    if outside {
-        for x in xs.iter_mut() {
-            *x = if (LOW..=HIGH).contains(x) { fast_pow(t, *x, p) } else { x.powf(p) };
-        }
-    } else {
+    if !outside {
         for x in xs.iter_mut() {
             *x = fast_pow(t, *x, p);
+        }
+        return;
+    }
+    // the values the fast form doesn't take, with where they are (few: a batch's zeros)
+    let aside: Vec<(usize, f64)> = xs.iter().copied().enumerate().filter(|(_, x)| !(LOW..=HIGH).contains(x)).collect();
+    for x in xs.iter_mut() {
+        // (a value set aside gets a stand-in here, replaced below)
+        *x = fast_pow(t, if (LOW..=HIGH).contains(x) { *x } else { 1.0 }, p);
+    }
+    for (i, x) in aside {
+        if let Some(slot) = xs.get_mut(i) {
+            *slot = x.powf(p);
         }
     }
 }
@@ -180,6 +190,29 @@ mod tests {
                         assert!(g.to_bits() == want.to_bits() || (g.is_nan() && want.is_nan()), "{x}^{p}: {g}, powf {want}");
                     }
                 }
+            }
+        }
+    }
+
+    /// A zero (or any value the fast form doesn't take) in a batch gets `powf` on its own: the batch's other values
+    /// get the fast form's values, bit for bit what they get in a batch without it, wherever the zero is.
+    #[test]
+    fn a_zero_in_a_batch_leaves_the_rest_on_the_fast_form() {
+        let p = 1.0 / 2.4;
+        let clean: Vec<f64> = (0..BATCH).map(|i| 1e-4 + i as f64 * 3.7e-3).collect();
+        let mut fast = clean.clone();
+        pow_batch(&mut fast, p);
+        let t = &*TABLES;
+        for (x, g) in clean.iter().zip(&fast) {
+            assert_eq!(g.to_bits(), fast_pow(t, *x, p).to_bits(), "{x}");
+        }
+        for at in [0, 17, BATCH - 1] {
+            let mut xs = clean.clone();
+            xs[at] = 0.0;
+            pow_batch(&mut xs, p);
+            assert_eq!(xs[at], 0.0);
+            for (i, (g, f)) in xs.iter().zip(&fast).enumerate().filter(|(i, _)| *i != at) {
+                assert_eq!(g.to_bits(), f.to_bits(), "value {i} with a zero at {at}: the fast form's");
             }
         }
     }

@@ -631,12 +631,13 @@ fn lut_apply(c: vec3<f32>) -> vec3<f32> {
     return mix(mix(c00, c10, fr.y), mix(c01, c11, fr.y), fr.z);
 }
 
-// (`color_table::hdr_axis`) a colour table's bake past SDR white has the SDR bake's grid up to SDR white and a
-// coarser one above it, over `hi`: where `c` lies on the even axis `lut_apply` samples.
+// (`color_table::hdr_axis`) a colour table's bake past SDR white has the SDR bake's grid up to SDR white (at
+// `LUT_KNEE`, `color_table::hdr_knee`) and one sized to its reach above it, over `hi`: where `c` lies on the even
+// axis `lut_apply` samples.
 fn lut_hdr_axis(c: vec3<f32>, hi: vec3<f32>) -> vec3<f32> {
     let n = pu(F_LUT_N);
     let last = f32(max(n, 2u) - 1u);
-    let knee = f32(((max(n, 1u) - 1u) * 2u) / 3u);
+    let knee = f32(pu(F_LUT_KNEE));
     var out = c;
     for (var k = 0u; k < 3u; k++) {
         var at = clamp(c[k], 0.0, 1.0) * knee;

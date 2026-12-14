@@ -371,12 +371,12 @@ fn an_hdr_colour_inside_a_clipping_tables_space_keeps_its_headroom() {
             enc(back.apply(r))
         };
         for e in [[1.2, 0.4, 0.3], [1.2, 0.0, 0.0], [1.1, 0.9, 0.2], [1.6, 1.6, 1.6], [0.5, 0.4, 0.3]] {
-            let got = crate::finish::lut_hdr(&lut, 1.0, e.map(|v| v as f32), true).map(f64::from);
+            let got = crate::finish::lut_hdr(&lut, 1.0, e.map(|v| v as f32), true, knee(&lut)).map(f64::from);
             let want = direct(e);
             assert!(close(got, want, 0.01), "{space:?} table {primaries}/{transfer}, {e:?}: {got:?}, directly {want:?}");
         }
         // an sRGB red of 1.2 is inside these tables' spaces: it keeps headroom
-        let red = crate::finish::lut_hdr(&lut, 1.0, [1.2, 0.4, 0.3], true);
+        let red = crate::finish::lut_hdr(&lut, 1.0, [1.2, 0.4, 0.3], true, knee(&lut));
         assert!(red[0] > 1.05, "{space:?} table {primaries}/{transfer}: {red:?}");
     }
     // an SDR render (top 1) and a table in the output's own space bake over 0–1 as before
@@ -421,7 +421,7 @@ fn an_in_range_colour_renders_the_same_in_sdr_and_hdr() {
     for i in 0..512u32 {
         let e = [(i % 8) as f32 / 7.3 + 0.013, (i / 8 % 8) as f32 / 7.7 + 0.021, (i / 64) as f32 / 7.9 + 0.007].map(|v| v.min(1.0));
         let in_sdr = sdr.apply(e);
-        let in_hdr = crate::finish::lut_hdr(&hdr, 1.0, e, true);
+        let in_hdr = crate::finish::lut_hdr(&hdr, 1.0, e, true, knee(&hdr));
         for c in 0..3 {
             worst = worst.max((in_sdr[c] - in_hdr[c]).abs());
         }
@@ -522,6 +522,56 @@ fn bake_timing() {
                 drags[drags.len() / 2],
                 drags[drags.len() / 2] / 10.0
             );
+        }
+    }
+}
+
+/// Where a bake's grid reaches SDR white, as the render works it out ([`color_table::hdr_knee`]).
+fn knee(l: &crate::lut::Lut3d) -> u32 {
+    color_table::hdr_knee(l.size, &l.domain_max) as u32
+}
+
+/// An HDR bake's grid above SDR white is sized to how far the table's space reaches past it, at the SDR grid's
+/// spacing ([`color_table::hdr_cells_above`]): a colour above SDR white renders as close to the table evaluated directly
+/// as a colour in SDR range does on the SDR grid (within `ABOVE_TOLERANCE`, encoded), and the grid has fewer points
+/// than one with half as many cells again above SDR white as below it (as bakes were before: a Rec. 2020 table in sRGB
+/// reaches a quarter of SDR white past it, and those 32 cells spaced it twice as finely as the SDR grid).
+#[test]
+fn colours_above_white_render_as_closely_as_colours_below() {
+    const ABOVE_TOLERANCE: f64 = 0.01;
+    let curved = |c: [f64; 3]| [c[0].powf(1.3), (0.7 * c[1] + 0.3 * c[2]).sqrt(), c[2] * (0.6 + 0.4 * c[0])];
+    for (size, (primaries, transfer), space) in
+        [(64, (4, 1), OutputSpace::Srgb), (33, (4, 4), OutputSpace::Srgb), (33, (2, 2), OutputSpace::DisplayP3), (64, (4, 1), OutputSpace::DisplayP3)]
+    {
+        let t = color_table::decode(&table(size, curved, (primaries, transfer, 0, 0.0, 2.0))).unwrap();
+        let to_out = space.from_working();
+        let out = Mat3(to_out.map(|r| r.map(f64::from)));
+        let into_table = REC2020.to_space(&t.primaries.space()).mul(&out.inverse().unwrap());
+        let back = out.mul(&t.primaries.space().to_space(&REC2020));
+        for k in [0.6, 1.0] {
+            let direct = |e: [f64; 3]| {
+                let te = into_table.apply(dec(e)).map(|v| t.transfer.encode(v));
+                let r = t.apply_encoded(te, k).map(|v| t.transfer.decode(v));
+                enc(back.apply(r))
+            };
+            let sdr = t.bake(&to_out, k, 1.0).unwrap();
+            let hdr = t.bake(&to_out, k, 8.0).unwrap();
+            let lower = size.clamp(33, 65) - 1;
+            assert!(hdr.size < lower + lower.div_ceil(2) + 1, "{size} {space:?}: {} points", hdr.size);
+            let dom = hdr.domain_max;
+            let (mut below, mut above) = (0f64, 0f64);
+            for i in 0..6000u32 {
+                let h = |s: u32| f64::from((i.wrapping_mul(2_654_435_761).wrapping_add(s.wrapping_mul(40_503))) % 10_007) / 10_006.0;
+                let e = [h(1), h(2), h(3)];
+                let worst = |got: [f32; 3], want: [f64; 3]| (0..3).map(|c| (f64::from(got[c]) - want[c]).abs()).fold(0.0, f64::max);
+                below = below.max(worst(sdr.apply(e.map(|v| v as f32)), direct(e)));
+                let e: [f64; 3] = std::array::from_fn(|c| e[c] * f64::from(dom[c]));
+                if e.iter().any(|v| *v > 1.0) {
+                    above = above.max(worst(crate::finish::lut_hdr(&hdr, 1.0, e.map(|v| v as f32), true, knee(&hdr)), direct(e)));
+                }
+            }
+            eprintln!("{size} {primaries}/{transfer} {space:?} Amount {k}: {} points, below SDR white {below:.2e}, above {above:.2e}", hdr.size);
+            assert!(above < ABOVE_TOLERANCE.max(below * 2.0), "{size} {space:?} Amount {k}: above SDR white {above}, below {below}");
         }
     }
 }

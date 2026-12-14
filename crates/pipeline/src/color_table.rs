@@ -384,16 +384,18 @@ impl ColorTable {
         let into = REC2020.to_space(&space).mul(&out_to_2020);
         let back = to_out.mul(&space.to_space(&REC2020));
         // at least the table's own resolution, and never coarser than a usual .cube LUT
-        let lower = self.size.clamp(33, 65) - 1;
-        // past SDR white ([`hdr_grid`]): the same points up to SDR white as an SDR bake, and half as many cells again
-        // above it, so a colour in SDR range renders the same in an HDR render as in an SDR one
+        let lower = self.size.clamp(LOWER_MIN + 1, LOWER_MAX + 1) - 1;
+        // past SDR white ([`hdr_grid`]): the same points up to SDR white as an SDR bake, so a colour in SDR range
+        // renders the same in an HDR render as in an SDR one, and above it as many cells as the bake's reach past SDR
+        // white needs ([`hdr_cells_above`])
         let two = hdr_grid(&dom);
-        let n = if two { lower + lower.div_ceil(2) + 1 } else { lower + 1 };
+        let n = if two { lower + hdr_cells_above(lower, &dom) + 1 } else { lower + 1 };
+        let knee = if two { lower } else { n - 1 };
         let pairs = (0..n * n * n)
             .into_par_iter()
             .map(|i| {
                 let e = [i % n, i / n % n, i / (n * n)];
-                let e: [f64; 3] = std::array::from_fn(|c| grid_value(e[c], n, dom[c], two));
+                let e: [f64; 3] = std::array::from_fn(|c| grid_value(e[c], n, knee, dom[c], two));
                 let t = into.apply(e.map(srgb_dec)).map(|x| self.transfer.encode(x));
                 self.ends(lut, t)
             })
@@ -408,30 +410,56 @@ pub(crate) fn hdr_grid(dom: &[f32; 3]) -> bool {
     dom.iter().any(|d| *d > 1.0)
 }
 
-/// How many of a two-segment grid's `n - 1` cells per axis lie below SDR white: two thirds of them, the SDR bake's
-/// count ([`ColorTable::grid_ends`] makes `n - 1 = lower + ceil(lower / 2)`, and this gives `lower` back).
-pub(crate) fn hdr_knee(n: usize) -> usize {
-    n.saturating_sub(1).saturating_mul(2) / 3
+/// The fewest and most cells of a bake's grid per axis up to SDR white ([`ColorTable::grid_ends`]: the table's own
+/// resolution, never coarser than a usual `.cube` LUT, never finer than 64 cells).
+const LOWER_MIN: usize = 32;
+const LOWER_MAX: usize = 64;
+/// The fewest cells of a two-segment grid above SDR white.
+const ABOVE_MIN: usize = 2;
+
+/// How many cells per axis a two-segment grid ([`hdr_grid`]) whose SDR segment has `lower` cells has above SDR white,
+/// for a bake over `dom` ([`ColorTable::domain`]): as many as the farthest reach past SDR white takes at the SDR
+/// segment's spacing, at least [`ABOVE_MIN`], at most half of `lower` (a reach past 1.5 is spaced more coarsely).
+/// A bake's cost grows with the cube of its points, and a table's space usually reaches little past the output's SDR
+/// white (a Rec. 2020 table in sRGB about a quarter of SDR white in red, less in green and blue).
+pub(crate) fn hdr_cells_above(lower: usize, dom: &[f32; 3]) -> usize {
+    let reach = dom.iter().fold(0f32, |m, d| m.max(d - 1.0));
+    let cells = (f64::from(reach.max(0.0)) * lower as f64).ceil();
+    let most = lower.div_ceil(2).max(ABOVE_MIN);
+    if cells.is_finite() { (cells as usize).clamp(ABOVE_MIN, most) } else { most }
+}
+
+/// How many of a bake's `n - 1` cells per axis lie below SDR white, for a bake over `dom`: the SDR segment of a
+/// two-segment grid ([`ColorTable::grid_ends`] makes `n - 1 = lower + hdr_cells_above(lower, dom)`, which grows with
+/// `lower`, and this gives `lower` back), else all of them. The CPU render ([`crate::finish::lut_hdr`]) and the GPU
+/// one (`LUT_KNEE`) place a colour on the grid with it.
+pub fn hdr_knee(n: usize, dom: &[f32; 3]) -> usize {
+    let cells = n.saturating_sub(1);
+    if !hdr_grid(dom) {
+        return cells;
+    }
+    (LOWER_MIN..=LOWER_MAX).find(|lower| lower.saturating_add(hdr_cells_above(*lower, dom)) == cells).unwrap_or(cells)
 }
 
 /// The encoded value grid point `j` of `n` (per axis) stands for in a bake over `dom`: evenly spaced over 0–`dom`
-/// when the bake stays within SDR white, else (`two`, [`hdr_grid`]) evenly up to SDR white at [`hdr_knee`] and evenly
-/// from there to `dom` (an axis whose `dom` is SDR white repeats it above the knee).
-fn grid_value(j: usize, n: usize, dom: f32, two: bool) -> f64 {
+/// when the bake stays within SDR white, else (`two`, [`hdr_grid`]) evenly up to SDR white at `knee` ([`hdr_knee`])
+/// and evenly from there to `dom` (an axis whose `dom` is SDR white repeats it above the knee).
+fn grid_value(j: usize, n: usize, knee: usize, dom: f32, two: bool) -> f64 {
     let (j, last, dom) = (j as f64, n.saturating_sub(1).max(1) as f64, f64::from(dom));
     if !two {
         return j / last * dom;
     }
-    let knee = hdr_knee(n) as f64;
+    let knee = knee as f64;
     if j <= knee { j / knee.max(1.0) } else { 1.0 + (j - knee) / (last - knee).max(1.0) * (dom - 1.0) }
 }
 
 /// Where encoded value `c` (0–`dom`) lies on the even axis a LUT of `n` points over 0–`dom` is sampled on, for a bake
-/// with two segments ([`hdr_grid`]): the point of [`grid_value`]'s grid it falls on, as the even grid places it. The
-/// render takes a colour there before the LUT looks it up (on the CPU here, on the GPU in `finish.wgsl`).
-pub(crate) fn hdr_axis(c: f32, n: u32, dom: f32) -> f32 {
+/// with two segments ([`hdr_grid`]) meeting at `knee` ([`hdr_knee`]): the point of [`grid_value`]'s grid it falls on,
+/// as the even grid places it. The render takes a colour there before the LUT looks it up (on the CPU here, on the
+/// GPU in `finish.wgsl`).
+pub(crate) fn hdr_axis(c: f32, n: u32, knee: u32, dom: f32) -> f32 {
     let last = n.saturating_sub(1).max(1) as f32;
-    let knee = hdr_knee(n as usize) as f32;
+    let knee = knee as f32;
     let at = if c <= 1.0 || dom <= 1.0 { c.clamp(0.0, 1.0) * knee } else { knee + (c - 1.0) / (dom - 1.0) * (last - knee) };
     at / last * dom
 }
@@ -444,7 +472,7 @@ struct GridEnds {
 
 /// Most bytes the shared cache of decoded tables and their bakes holds (a decoded 64-point table
 /// is about 3 MB, a 65-point grid's ends about 13 MB and a baked LUT about 3 MB; an HDR bake's
-/// 97-point grid, [`hdr_grid`], about 44 MB and 11 MB).
+/// grid, [`hdr_grid`], at most 97 points: about 44 MB and 11 MB).
 pub const CACHE_BUDGET: usize = 96 << 20;
 
 /// What the cache holds an entry for: keyed by the table's whole text (shared, compared by content on lookup, at

@@ -275,9 +275,10 @@ pub fn mask_terms(j: &LocalAdjustments) -> [f32; MASK_TERMS] {
 /// Everything the per-pixel stage computes once per render: the CPU loop below and the GPU kernel
 /// (`lightcraft-gpu`) both read their parameters from here, so the two cannot drift apart.
 pub struct FinishParams {
-    /// A `.cube` LUT profile and its amount (0..2), applied to the display-encoded colour. A
-    /// profile's colour table is baked into one only when the render reads it ([`Self::lut`]).
-    pub lut: Option<(std::sync::Arc<crate::lut::Lut3d>, f32)>,
+    /// A `.cube` LUT profile and its amount (0..2), applied to the display-encoded colour. Private:
+    /// the LUT a render applies is [`Self::lut`] (this one, else the profile's colour table baked
+    /// on first use), so no reader can take this field for the whole answer.
+    cube: Option<(std::sync::Arc<crate::lut::Lut3d>, f32)>,
     /// The colour table of the profile and the Amount it is baked at: [`Self::lut`] resamples it
     /// for `to_out` with its Amount baked in (amount 1), once `to_out` is final.
     pub table: Option<TableAt>,
@@ -401,7 +402,7 @@ impl FinishParams {
             shadow_tint: if calibration { (s.calibration.shadows_tint / 100.0) as f32 } else { 0.0 },
             tone: base_tone(s, info, peak),
             light: crate::light_v3::LightOps::new(s, info),
-            lut: cube,
+            cube,
             table,
             baked: std::sync::OnceLock::new(),
             ops: ColorOps::new(s),
@@ -466,7 +467,7 @@ impl FinishParams {
     /// The LUT the render applies, with its amount: the `.cube` profile's, else the colour table's baked
     /// for `to_out` ([`crate::color_table::ColorTable::bake`]), made on first use.
     pub fn lut(&self) -> Option<&(std::sync::Arc<crate::lut::Lut3d>, f32)> {
-        self.lut.as_ref().or_else(|| {
+        self.cube.as_ref().or_else(|| {
             self.baked.get_or_init(|| self.table.as_ref().and_then(|t| t.table.bake(&self.to_out, t.k, t.top(self.peak))).map(|l| (l, 1.0))).as_ref()
         })
     }
@@ -706,6 +707,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
     let (w, h) = (p.img.width, p.img.height);
     let p_lut = fp.lut().cloned();
     let lut_clips = fp.lut_clips();
+    let lut_knee = p_lut.as_ref().map_or(0, |(l, _)| crate::color_table::hdr_knee(l.size, &l.domain_max) as u32);
     let FinishParams { light, curves, vig, to_out, out_luma, .. } = fp;
     let terms: Vec<[f32; MASK_TERMS]> = p.masks.iter().map(|m| mask_terms(&m.adjust)).collect();
     let [vx, vy, vw, vh] = fp.view;
@@ -879,7 +881,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
             }
             e = add_grain(fp, &crystal_row, x, y, e, hdr);
             let e = match &p_lut {
-                Some((l, k)) if hdr => lut_hdr(l, *k, e, lut_clips),
+                Some((l, k)) if hdr => lut_hdr(l, *k, e, lut_clips, lut_knee),
                 Some((l, k)) => {
                     let m = l.apply(e.map(|v| v.clamp(0.0, 1.0)));
                     [e[0] + (m[0] - e[0]) * k, e[1] + (m[1] - e[1]) * k, e[2] + (m[2] - e[2]) * k]
@@ -897,12 +899,15 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
 /// over. A colour table that clips to its space (`clips`) gives all there is: its bake covers its
 /// own space past SDR white ([`crate::color_table::ColorTable::domain`]), so the colour is held to
 /// that (never to SDR white first) and the table clips only what its space can't hold.
-pub(crate) fn lut_hdr(l: &crate::lut::Lut3d, k: f32, e: [f32; 3], clips: bool) -> [f32; 3] {
+///
+/// `knee` is where the bake's grid reaches SDR white ([`crate::color_table::hdr_knee`] of `l`, worked out once per
+/// render).
+pub(crate) fn lut_hdr(l: &crate::lut::Lut3d, k: f32, e: [f32; 3], clips: bool, knee: u32) -> [f32; 3] {
     let c: [f32; 3] =
         if clips { std::array::from_fn(|i| e[i].clamp(l.domain_min[i], l.domain_max[i].max(l.domain_min[i]))) } else { e.map(|v| v.clamp(0.0, 1.0)) };
     // (a bake past SDR white has the SDR bake's grid up to it and a coarser one above: the colour is placed on it)
     let at = if clips && crate::color_table::hdr_grid(&l.domain_max) {
-        std::array::from_fn(|i| crate::color_table::hdr_axis(c[i], l.size as u32, l.domain_max[i]))
+        std::array::from_fn(|i| crate::color_table::hdr_axis(c[i], l.size as u32, knee, l.domain_max[i]))
     } else {
         c
     };
