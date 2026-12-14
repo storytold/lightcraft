@@ -1836,14 +1836,18 @@ impl Session {
             // photo's whole measurement (null when it was cleared), never the leaves that changed.
             // Switching the conversion on sends it too, also through the section eye, where the
             // `negative` leaves do not change (a roll converts with the active frame's); an active
-            // photo without one sends none, so the targets keep their own.
+            // photo without one sends none, so the targets keep their own. `measure_neutral` says
+            // how the measurement was made, so the two go together.
             let switched_on =
                 !lightcraft_pipeline::negative::enabled(old) && lightcraft_pipeline::negative::enabled(new) && new.negative.measured.is_some();
-            let carries = switched_on || o.get("negative").and_then(Value::as_object).is_some_and(|n| n.contains_key("measured"));
+            let carries = switched_on
+                || o.get("negative").and_then(Value::as_object).is_some_and(|n| n.contains_key("measured") || n.contains_key("measure_neutral"));
             if carries {
                 let n = o.entry("negative").or_insert_with(|| Value::Object(Default::default()));
                 if let Some(n) = n.as_object_mut() {
-                    n.insert("measured".into(), new_json["negative"]["measured"].clone());
+                    for k in ["measured", "measure_neutral"] {
+                        n.insert(k.into(), new_json["negative"][k].clone());
+                    }
                 }
             }
             if o.is_empty() {

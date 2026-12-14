@@ -1221,3 +1221,27 @@ fn switching_on_with_a_crop_without_pixels_is_an_error() {
     assert!(s.execute("develop.negative", &json!({})).is_err());
     assert!(!negative(&s).enabled && negative(&s).measured.is_none());
 }
+
+/// Auto Sync sends a measurement with the choice it was made with: a photo measured the other way
+/// does not keep its own choice beside the active photo's measurement.
+#[test]
+fn auto_sync_sends_the_measurement_with_its_balance_choice() {
+    use super::autosync_wb::three_raws;
+    let (mut s, [a, b, _]) = three_raws();
+    s.execute("develop.autoSync", &json!({"on": false})).unwrap();
+    let neutral = |s: &Session, id| s.develop_of(id).unwrap().negative.measure_neutral;
+    s.execute("library.select", &json!({"ids": [a.0], "active": a.0})).unwrap();
+    s.execute("develop.negative", &json!({})).unwrap();
+    s.execute("library.select", &json!({"ids": [b.0], "active": b.0})).unwrap();
+    s.execute("develop.negative", &json!({"balance": "scene"})).unwrap();
+    assert!(!neutral(&s, b));
+    // A's crop changes with Auto Sync off, then A is measured again beside B with it on
+    s.execute("library.select", &json!({"ids": [a.0], "active": a.0})).unwrap();
+    s.execute("crop.set", &json!({"rect": [0.3, 0.3, 0.9, 0.9]})).unwrap();
+    s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    s.execute("develop.negative", &json!({"measure": true})).unwrap();
+    let (da, db) = (s.develop_of(a).unwrap(), s.develop_of(b).unwrap());
+    assert_eq!(db.negative.measured, da.negative.measured, "B got A's measurement");
+    assert!(neutral(&s, a) && neutral(&s, b), "and the choice it was made with");
+}
