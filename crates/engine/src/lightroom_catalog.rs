@@ -1,7 +1,7 @@
 //! Direct, read-only Lightroom Classic catalog import. SQLite pages are read in Rust;
 //! Lightroom, Python and a C SQLite runtime are not needed. Original paths stay in place.
 //! Raw settings are archived before mutation; mapped edits are approximations, not Adobe renders.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -343,6 +343,38 @@ pub(crate) struct ImportIndex {
     /// the same path. Keys without an owner (earlier releases, catalogs without an id) match any.
     #[serde(default)]
     pub(crate) collection_owners: BTreeMap<String, String>,
+    /// The catalogs imported into the library (paths as [`key`] spells them; a backup's is the catalog it was made
+    /// from): where their Lightroom previews are found later ([`crate::lightroom_previews::catalogs_of`]).
+    #[serde(default)]
+    pub(crate) catalogs: BTreeSet<String>,
+}
+
+impl ImportIndex {
+    /// The catalogs this library imported: the ones recorded, and for an index written before they were, the ones its
+    /// collection keys (`<catalog path>:<id>`) name.
+    pub(crate) fn catalogs(&self) -> BTreeSet<String> {
+        let named = self.collections.keys().filter_map(|k| k.rsplit_once(':').map(|(path, _)| path.to_string()));
+        self.catalogs.iter().cloned().chain(named).collect()
+    }
+
+    /// The library photo catalog photo `src` became in an earlier import, while it still has the same original.
+    pub(crate) fn photo(&self, s: &crate::Session, data: &CatalogImport, src: &CatalogPhoto) -> Option<PhotoId> {
+        self.photos
+            .get(&identity(data, src))
+            .copied()
+            .map(PhotoId)
+            .filter(|id| s.catalog.photo(*id).is_some_and(|p| source_path(p).is_some_and(|path| key(path) == key(&src.path))))
+    }
+
+    /// [`Self::photo`], also when the library spells the original's path another way than the catalog does, through a
+    /// link (`~/Dropbox` for `~/Library/CloudStorage/Dropbox`): both name the same file. Only the paths are resolved;
+    /// no file is opened.
+    pub(crate) fn photo_of_file(&self, s: &crate::Session, data: &CatalogImport, src: &CatalogPhoto) -> Option<PhotoId> {
+        let id = self.photos.get(&identity(data, src)).copied().map(PhotoId)?;
+        let path = source_path(s.catalog.photo(id)?)?;
+        let same = |a: &str, b: &str| matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b);
+        (key(path) == key(&src.path) || same(path, &src.path)).then_some(id)
+    }
 }
 
 pub(crate) fn load_index(path: Option<&Path>) -> crate::Result<ImportIndex> {
@@ -371,6 +403,29 @@ pub(crate) fn load_index(path: Option<&Path>) -> crate::Result<ImportIndex> {
 pub(crate) struct AppliedImport {
     pub(crate) report: Value,
     pub(crate) index: ImportIndex,
+    /// Each catalog image (`Adobe_images.id_local`) and the library photo it became or matched.
+    pub(crate) ids: HashMap<i64, PhotoId>,
+    /// The catalog images whose library photo kept settings other than the ones this catalog gives it (`update_existing`
+    /// off; see [`shows_catalog_look`]): Lightroom's rendering of them is not what the photo looks like.
+    pub(crate) edited_here: HashSet<i64>,
+}
+
+/// Whether `p`'s settings are what catalog photo `src` gives it, so that Lightroom's rendering of `src` shows the
+/// photo: applying the catalog's settings again would change none of them. A photo the catalog gives no settings to
+/// shows it while it was never edited. (Compared by the settings, not by when they were set: a re-import with Update
+/// existing on moves `edited` on without an edit, and an edit can land in the same second as the import. Settings the
+/// catalog does not name are not compared: an edit made only to one of those isn't seen.)
+pub(crate) fn shows_catalog_look(p: &Photo, src: &CatalogPhoto) -> bool {
+    if src.settings.is_empty() {
+        return p.edited.is_none();
+    }
+    let orientation = lightroom_orientation(text(&src.image, "orientation")).unwrap_or_default();
+    let stored_aspect = number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64;
+    let aspect = p.width.max(1) as f64 / p.height.max(1) as f64;
+    match mapped_settings(&src.settings, crate::crs::Target::for_photo(p), aspect, orientation, stored_aspect, p.develop.orientation) {
+        Ok((partial, _)) => p.develop_matches(lightcraft_develop::apply_partial(&p.develop, &partial, 1.0)),
+        Err(_) => false,
+    }
 }
 
 fn identity(data: &CatalogImport, photo: &CatalogPhoto) -> String {
@@ -418,7 +473,7 @@ pub(crate) fn validate_for_job(data: &CatalogImport) -> Result<(), String> {
     validate(data)
 }
 
-fn bytes(path: &Path) -> Result<Vec<u8>, String> {
+pub(crate) fn bytes(path: &Path) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let len = f.metadata().map_err(|e| e.to_string())?.len();
@@ -483,7 +538,7 @@ fn decode_compressed(bytes: &[u8], what: &str) -> Result<String, String> {
 // only its last committed prefix (shared in craft-sqlite). The forensic timeline materializes
 // EVERY historical database snapshot; it must never be used to validate a large, actively used
 // catalog.
-fn committed_wal_len(main: &[u8], wal: &[u8]) -> Result<usize, String> {
+pub(crate) fn committed_wal_len(main: &[u8], wal: &[u8]) -> Result<usize, String> {
     craft_sqlite::wal::committed_prefix_len(main, wal).map_err(String::from)
 }
 
@@ -886,7 +941,7 @@ fn mapped_settings(
 /// Lightroom's `Adobe_images.orientation`: where the stored image's top-left and top-right corners
 /// land in the displayed photo, naming the displayed corners A, B, C, D clockwise from the top left
 /// (`AB` upright, `BC` a quarter turn clockwise, `DA` a quarter turn counter-clockwise, `BA` mirrored).
-fn lightroom_orientation(code: &str) -> Option<Orientation> {
+pub(crate) fn lightroom_orientation(code: &str) -> Option<Orientation> {
     const ALL: [Orientation; 8] = [
         Orientation::Normal,
         Orientation::FlipH,
@@ -1071,7 +1126,19 @@ pub fn import(s: &mut crate::Session, path: &Path, update_existing: bool) -> cra
         s.persist()?;
     }
     completion.finalization.finish()?;
-    Ok(completion.report)
+    let mut report = completion.report;
+    // Lightroom's previews of the photos whose originals were not read, here and now: a command's
+    // caller (CLI, MCP, control channel) sees the photos ready when it returns
+    if let Some(seed) = completion.previews {
+        let task = s.activity.start("lightroom", "Using Lightroom previews", crate::activity::Cancel::Yes);
+        let cancel = task.cancel_flag().unwrap_or_default();
+        let done = seed.run(&cancel, Some(&task));
+        if let Some(o) = report.as_object_mut() {
+            o.insert("lightroomPreviewsUsed".into(), json!(done.seeded));
+            o.insert("lightroomPreviewsFailed".into(), json!(done.failed));
+        }
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -1372,7 +1439,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let mut imported = files.imported.len();
     let mut promoted = HashSet::new();
     let mut unmapped = BTreeMap::new();
-    let mut preserved = 0;
+    let mut preserved = HashSet::new();
+    let mut edited_here = HashSet::new();
     // Library photos in Recently Deleted that a catalog photo matched: they stay there (only an
     // import of the files themselves brings a photo back, see `OnDeleted`), and the report says so.
     let mut in_trash = HashSet::new();
@@ -1383,6 +1451,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let refused: HashSet<_> = data.photos.iter().filter(|p| matches!(p.original, Original::Refused(_))).map(|p| p.source_id).collect();
     let mut planned: HashMap<PhotoId, Photo> = HashMap::new();
     let mut default_denoiser = None;
+    index.catalogs.insert(key(data.catalog_path.as_deref().unwrap_or(&data.source)));
     for src in photos {
         let master = number(&src.image, "masterImage");
         if master == 0 && missing_sources.contains(&key(&src.path)) {
@@ -1394,12 +1463,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if refused.contains(&src.source_id) || (master != 0 && refused.contains(&master)) {
             continue;
         }
-        let indexed = index
-            .photos
-            .get(&identity(&data, src))
-            .copied()
-            .map(PhotoId)
-            .filter(|id| s.catalog.photo(*id).is_some_and(|p| source_path(p).is_some_and(|path| key(path) == key(&src.path))));
+        let indexed = index.photo(s, &data, src);
         let existing_id = indexed.or_else(|| if master == 0 { by_path.get(&key(&src.path)).copied() } else { None });
         // (set when the record is made from the catalog's own row alone: its size is the file's, as stored)
         let mut offline = false;
@@ -1499,7 +1563,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         let keep_develop = existing_id.is_some() && p.edited.is_some() && !update_existing;
         let previous_develop = (p.develop.clone(), p.edited.clone());
         if keep_develop {
-            preserved += 1;
+            preserved.insert(src.source_id);
         }
         let orientation = lightroom_orientation(text(&src.image, "orientation")).unwrap_or_default();
         let stored_aspect = number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64;
@@ -1553,6 +1617,11 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         }
         if keep_develop {
             (p.develop, p.edited) = previous_develop;
+            // Lightroom's rendering shows the photo only while its settings are what the catalog gives it now: an edit
+            // in LightCraft, or an earlier import's Lightroom edit the catalog has since changed, makes them differ
+            if !shows_catalog_look(&p, src) {
+                edited_here.insert(src.source_id);
+            }
         }
         s.pin_import_denoisers(&mut p, &mut default_denoiser);
         // Missing files bypass normal-file preparation, including its Local promotion.
@@ -1606,8 +1675,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     }
     s.merge_undo(s.undo.len().saturating_sub(undo0), "Import Lightroom Catalog");
     Ok(AppliedImport {
-        report: json!({"source":data.source,"photos":ids.len(),"imported":imported,"library":s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy()),"collections":album_count,"preservedExistingEdits":preserved,"inRecentlyDeleted":in_trash.len(),"missing":missing,"failed":files.failed,"warnings":warnings,"skipped":data.skipped,"unmapped":unmapped,"archive":archive_path,"mapping":ids}),
+        report: json!({"source":data.source,"photos":ids.len(),"imported":imported,"library":s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy()),"collections":album_count,"preservedExistingEdits":preserved.len(),"inRecentlyDeleted":in_trash.len(),"missing":missing,"failed":files.failed,"warnings":warnings,"skipped":data.skipped,"unmapped":unmapped,"archive":archive_path,"mapping":ids}),
         index: index.clone(),
+        ids,
+        edited_here,
     })
 }
 

@@ -378,6 +378,9 @@ pub struct LightcraftApp {
     pub sync_run: Option<sync::SyncRun>,
     /// A Lightroom catalog inspect/import in progress.
     pub lightroom: Option<lightroom_import::LightroomTask>,
+    /// Lightroom's previews going into the thumbnail cache after an import, one worker per import: when one ends,
+    /// the cells that showed the cloud are asked again ([`lightroom_import::tick`]).
+    pub lightroom_seeds: Vec<std::thread::JoinHandle<lightcraft_engine::lightroom_previews::SeedReport>>,
     /// Last terminal Lightroom result, exposed by the command's status/wait response.
     pub lightroom_last: Option<Value>,
     /// File ▸ Import Lightroom Catalog… with several catalogs chosen and the first one's destination confirmed:

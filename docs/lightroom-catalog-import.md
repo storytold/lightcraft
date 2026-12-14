@@ -174,7 +174,7 @@ photo and its virtual copies out of the library. To import originals on a share,
 from that share. A path that is not a path on this computer (a Windows drive path read on macOS or
 Linux) is not looked at either and stays catalogued as missing.
 
-## Online-only originals
+## Online-only originals and Lightroom's previews
 
 Originals in a cloud-synced folder (Dropbox, iCloud Drive, OneDrive, Google Drive) are often
 online-only: a placeholder that the sync client downloads when it is read. The import asks only the
@@ -189,6 +189,40 @@ without one the cell shows a cloud ("Online only · no preview kept"). Preparing
 open in the loupe (`prefetch_neighbours`) is not covered: it can still download an online-only neighbour.
 A photo's original is downloaded when it is opened, or when a preview build is asked for; the cells
 that showed the cloud are asked again when a build of previews ends, and a photo's own cell when it opens.
+
+For the photos whose originals were not read (online-only or missing), Lightroom's own standard
+previews become their grid thumbnails (`crates/engine/src/lightroom_previews.rs`, issues #2613 and
+#4549). The previews are read from `<catalog name> Previews.lrdata` beside the `.lrcat`, whose layout
+was observed on our own Lightroom Classic 13 catalogs: `previews.db` maps each `Adobe_images.id_local`
+(`ImageCacheEntry.imageId`) to a pyramid of plain JPEGs at
+`<uuid[0]>/<uuid[0..4]>/<uuid>-<digest>_<long edge>`, cropped as the photo is but in the stored
+image's orientation (`ImageCacheEntry.orientation`) and in the colour space `Pyramid.colorProfile`
+names (`AdobeRGB` or `sRGB`). The largest size on disk is decoded to sRGB, turned upright and kept
+under every grid thumbnail size's cache key, after the import, on a worker of its own ("Using
+Lightroom previews" in the activity stack; the report's `lightroomPreviews`). A size whose thumbnail
+LightCraft has already rendered is skipped, and an edit renders the photo afresh. A render that finishes
+while the preview is being decoded (a few milliseconds per photo) can still be replaced by it; the
+thumbnail then shows Lightroom's rendering of the same settings until the photo is edited or the entry
+leaves the cache. On a re-import with Update existing off, a photo keeps its settings, and gets
+Lightroom's preview only while they are the ones the catalog gives it: applying the catalog's settings
+again would change none of them. An edit in LightCraft, or an earlier import of a Lightroom edit the
+catalog has since changed, makes them differ, and the photo gets no preview. The settings are compared,
+not the times they were set, so a re-import with Update existing on (which stamps the photo edited) is
+not taken for an edit, and an edit made in the same second as the import is. An edit made only to a
+setting the catalog does not name (one Lightroom has no counterpart for) is not seen. The report's
+`lightroomPreviewsUsed` counts only photos whose thumbnails the disk cache stored. The loupe is not seeded: the
+standard previews (mostly 1024 px) are smaller than it draws. A store that is missing, unreadable or
+laid out otherwise gives no thumbnails and changes nothing else.
+
+A library that imported its catalog before (or whose thumbnails have left the cache since) gets the
+previews without importing again: File ▸ Use Lightroom Previews (`library.useLightroomPreviews`, with
+`path` for one catalog) reads every catalog the library imported, and puts the previews of the
+online-only or missing photos whose settings are still the catalog's in the thumbnail cache, as an
+import does. Nothing is imported, downloaded or changed. The library's Lightroom index records the
+catalogs it imported; an index written before it did names them in its collection keys. A photo whose
+folder the library names through a link (`~/Dropbox` for `~/Library/CloudStorage/Dropbox`) is matched
+by resolving both paths, without opening the file. In the app, the cells that showed the cloud are
+asked again when the previews are in.
 
 ## Catalog backups
 

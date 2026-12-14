@@ -1514,6 +1514,16 @@ pub fn specs() -> Vec<CommandSpec> {
                 crate::lightroom_catalog::import(s, std::path::Path::new(path), bool_or(p, "updateExisting", false))
             }
         ),
+        #[cfg(not(target_arch = "wasm32"))]
+        cmd!(
+            query "library.useLightroomPreviews",
+            "Use Lightroom Previews",
+            ["File"],
+            None,
+            "{path?: .lrcat} — for a library that imported a Lightroom catalog: Lightroom's own previews (`<catalog> Previews.lrdata`) become the grid thumbnails of the photos whose originals are online only or missing and whose settings are still the catalog's; a thumbnail already kept stays. Without path, every catalog the library imported. Nothing is downloaded, imported or changed → {catalogs: [{catalog, previews (photos with one), edited (left out: edited since), seeding, used, failed}]}",
+            has_library,
+            |s, p| crate::lightroom_previews::use_for_library(s, str_param(p, "path").map(std::path::Path::new))
+        ),
         cmd!(
             query "library.importPreview",
             "Review Import",

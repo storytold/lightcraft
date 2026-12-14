@@ -488,8 +488,80 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value, ctx: &egui::Context
 }
 
 /// Poll owner-thread work, commit a prepared import, and finish its archive index.
+/// `library.useLightroomPreviews` in the app, for a library that imported its catalogs before: they are read on a
+/// worker under a row in the activity stack, then the previews go into the thumbnail cache on a worker of their own,
+/// and the cells that showed the cloud are asked again when it ends ([`seeds_ended`]). A toast says how many photos
+/// get one → `{background: true, catalogs}`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn use_previews(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
+    use lightcraft_engine::lightroom_previews::{self as previews, Found};
+    const C: &str = "library.useLightroomPreviews";
+    let catalogs = match p.get("path").and_then(Value::as_str) {
+        Some(path) => vec![PathBuf::from(path)],
+        None => previews::catalogs_of(&app.session).map_err(|e| format!("{C}: {e}"))?,
+    };
+    if catalogs.is_empty() {
+        return Err(format!("{C}: the library imported no Lightroom catalog with previews beside it"));
+    }
+    let names: Vec<_> = catalogs.iter().map(|c| c.to_string_lossy().into_owned()).collect();
+    let library = app.session.library_generation();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (flag, stopped) = (cancel.clone(), cancel.clone());
+    let work = move |_: lightcraft_engine::activity::TaskHandle| -> Vec<Result<Found, String>> {
+        catalogs.iter().map(|c| previews::find(c, lightcraft_engine::cloud_files::path_is_placeholder, &flag)).collect()
+    };
+    let done = move |app: &mut LightcraftApp, ctx: &egui::Context, found: Vec<Result<Found, String>>| {
+        // (another library's photos have nothing to gain; whoever stopped it knows)
+        if app.session.library_generation() != library || stopped.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut photos = 0;
+        let mut errors = Vec::new();
+        for found in found {
+            match found.and_then(|f| f.plan(&mut app.session).map_err(|e| e.to_string())) {
+                Ok((seed, report)) => {
+                    photos += report["seeding"].as_u64().unwrap_or(0);
+                    if let Some(seed) = seed {
+                        match seed.spawn(&app.session.activity) {
+                            Some(worker) => app.lightroom_seeds.push(worker),
+                            None => errors.push("could not start using the Lightroom previews".to_string()),
+                        }
+                    }
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        if !errors.is_empty() {
+            app.toast_error(ctx, crate::i18n::tr_format!("Lightroom previews: {errors}", errors = errors.join("; ")));
+        } else if photos == 0 {
+            app.toast(ctx, crate::i18n::tr("No photo needs a Lightroom preview"));
+        } else {
+            app.toast(ctx, crate::i18n::tr_format!("Using Lightroom previews for {photos} photos", photos = photos));
+        }
+    };
+    crate::tasks::spawn_tracked(app, "Reading Lightroom catalog", "lightroom", cancel, work, done)?;
+    Ok(json!({"background": true, "catalogs": names}))
+}
+
+/// When a worker putting Lightroom's previews in the thumbnail cache ends, ask again for the cells that showed the
+/// cloud: the grid asked for them while the worker ran, and the catalog, which would make it ask again, is unchanged.
+fn seeds_ended(app: &mut LightcraftApp, ctx: &egui::Context) {
+    if app.lightroom_seeds.is_empty() {
+        return;
+    }
+    let before = app.lightroom_seeds.len();
+    app.lightroom_seeds.retain(|worker| !worker.is_finished());
+    if app.lightroom_seeds.len() < before {
+        app.renderer.retry_online_only(None);
+    }
+    if !app.lightroom_seeds.is_empty() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
+}
+
 pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     show_result(app);
+    seeds_ended(app, ctx);
     let Some(mut task) = app.lightroom.take() else { return };
     let message = match task.rx.try_recv() {
         Ok(m) => m,
@@ -541,12 +613,25 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
             task.enter(Phase::Committing);
             let mut finalization = None;
             let mut report = None;
+            let mut previews = None;
             let committed = app.session.execute_fn("library.importLightroom", |s| {
                 let completion = lightcraft_engine::lightroom_job::commit_prepared(s, *prepared)?;
                 report = Some(completion.report.clone());
                 finalization = Some(completion.finalization);
+                previews = completion.previews;
                 Ok(completion.report)
             });
+            // Lightroom's previews of the photos whose originals were not read go into the
+            // thumbnail cache on a worker of their own (its own row in the activity stack)
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(seed) = previews.take() {
+                match seed.spawn(&app.session.activity) {
+                    Some(worker) => app.lightroom_seeds.push(worker),
+                    None => log::warn!("could not start using the Lightroom previews"),
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            drop(previews);
             let report = report.unwrap_or(Value::Null);
             task.enter(Phase::Finalizing);
             let (tx, rx) = mpsc::channel();
@@ -629,6 +714,29 @@ mod tests {
         // no render left running at exit (see tests_activity::demo)
         h.settle(std::time::Duration::from_secs(20));
         h
+    }
+
+    /// A cell that showed the cloud while Lightroom's previews went into the thumbnail cache is asked again when that
+    /// worker ends (nothing else would: the catalog is unchanged); while it runs, the cell keeps its answer.
+    #[test]
+    fn a_cloud_cell_is_asked_again_when_the_lightroom_previews_are_in() {
+        let mut h = demo();
+        let id = lightcraft_catalog::PhotoId(1);
+        h.app.renderer.online_only_for_test(id);
+        let (done, wait) = mpsc::channel::<()>();
+        h.app.lightroom_seeds.push(std::thread::spawn(move || {
+            let _ = wait.recv();
+            lightcraft_engine::lightroom_previews::SeedReport::default()
+        }));
+        seeds_ended(&mut h.app, &h.view.ctx);
+        assert!(h.app.renderer.thumb_failure(id).is_some(), "asked again while the previews are still going in");
+        drop(done);
+        while h.app.lightroom_seeds.iter().any(|w| !w.is_finished()) {
+            std::thread::yield_now();
+        }
+        seeds_ended(&mut h.app, &h.view.ctx);
+        assert!(h.app.renderer.thumb_failure(id).is_none(), "the cell kept its cloud");
+        assert!(h.app.lightroom_seeds.is_empty());
     }
 
     /// Several catalogs chosen (`file.importLightroom {paths}`): when one import ends, the next catalog starts,

@@ -379,6 +379,11 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         let ctx = app.tasks.repaint.clone().unwrap_or_default();
         return Some(crate::lightroom_import::command(app, id, p, &ctx));
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if id == "library.useLightroomPreviews" {
+        // the catalog is read in the background (a large one takes a while)
+        return Some(crate::lightroom_import::use_previews(app, p));
+    }
     if id == "develop.auto" {
         return Some(crate::auto_settings::command(app, p));
     }

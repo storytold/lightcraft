@@ -189,6 +189,7 @@ impl LightcraftApp {
             sync_owns_changes: false,
             sync_run: None,
             lightroom: None,
+            lightroom_seeds: Vec::new(),
             lightroom_last: None,
             lightroom_queue: None,
             lightroom_results: Vec::new(),
