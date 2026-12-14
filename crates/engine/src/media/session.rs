@@ -792,15 +792,10 @@ impl crate::Session {
     /// [`Session::source_now`] for several photos at once, each with the facts its decoder gave
     /// ([`Session::source_info`], read before another photo can push it out of the cache): the
     /// ones not in memory are decoded in parallel, so a selection costs about one decode per core,
-    /// not one after another. In the order of `ids`. Callers pass a few at a time (all of them are
-    /// held decoded until this returns).
-    pub(crate) fn sources_now(&mut self, ids: &[PhotoId], level: SourceLevel) -> Vec<(PhotoId, Result<(Arc<Rgb32f>, SourceInfo), String>)> {
-        let asked: Vec<_> = ids.iter().map(|&id| (id, None)).collect();
-        self.sources_with(&asked, level)
-    }
-
-    /// [`Session::sources_now`] with each photo read as its develop settings (when given) would have
-    /// it: the camera profile and the hot-pixel setting a source is decoded with come from them.
+    /// not one after another. In the order of `asked`. Callers pass a few at a time (all of them are
+    /// held decoded until this returns). Each photo is read as its develop settings (when given)
+    /// would have it: the camera profile and the hot-pixel setting a source is decoded with come
+    /// from them.
     pub(crate) fn sources_with(
         &mut self,
         asked: &[(PhotoId, Option<Arc<DevelopSettings>>)],

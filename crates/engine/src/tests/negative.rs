@@ -604,6 +604,28 @@ mod auto_wb_follows {
         stays(scan_with_saved_look("asShot"), change);
     }
 
+    /// The preset panel's thumbnail and hover preview show the settings applying the preset commits, Auto white
+    /// balance included; a preset that converts alike is not worked out and nothing is remembered for it.
+    #[test]
+    fn the_preset_preview_is_the_applied_preset() {
+        let mut s = scan_with_saved_look("auto");
+        let id = s.active().unwrap();
+        let preset = s.presets.iter().find(|p| p.name == "Cold roll").unwrap().clone();
+        let before = s.develop_of(id).unwrap();
+        let shown = s.preset_applied(id, &preset, 1.0).unwrap();
+        assert!(!close((shown.wb.temp, shown.wb.tint), (before.wb.temp, before.wb.tint)), "the preview has the Auto of its positive");
+        assert_eq!(s.preset_applied(id, &preset, 1.0).unwrap(), shown);
+        assert_eq!(s.auto_wb_memo.len(), 1, "worked out once");
+        s.execute("preset.apply", &json!({"id": preset.id})).unwrap();
+        assert_eq!(*s.develop_of(id).unwrap(), shown);
+        // a preset that names nothing of the conversion
+        s.auto_wb_memo.clear();
+        let mut light = preset.clone();
+        light.settings = json!({"light": {"exposure": 1.0}});
+        s.preset_applied(id, &light, 1.0).unwrap();
+        assert!(s.auto_wb_memo.is_empty());
+    }
+
     #[test]
     fn a_paste() {
         let change = |s: &mut Session| {

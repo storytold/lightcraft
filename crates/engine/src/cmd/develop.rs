@@ -1527,8 +1527,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
                 .filter_map(|(id, _)| {
                     // the same composition, white balance preparation and final scale as previews and import
-                    // (`Session::preset_applied`, issues #2159 and #2910)
-                    let next = s.preset_applied(id, &preset, amount)?;
+                    // (`Session::preset_composed`, issues #2159 and #2910); the commit works an Auto white balance out
+                    let next = s.preset_composed(id, &preset, amount)?;
                     s.develop_op(id, next, &format!("Preset: {}", preset.name))
                 })
                 .collect::<Vec<_>>();

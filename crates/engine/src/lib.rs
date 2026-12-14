@@ -428,6 +428,9 @@ pub struct Session {
     /// The photos whose Auto white balance a command left as it was because their pixels didn't load
     /// ([`Session::refresh_auto_wb_in`]); the command's result names them (`autoWbKept`).
     pub(crate) auto_wb_kept: Vec<PhotoId>,
+    /// Auto white balances [`Session::preset_applied`] worked out lately, as (photo, settings asked,
+    /// settings with the white balance), newest last: a preset panel asks for the same ones every frame.
+    pub(crate) auto_wb_memo: Vec<(PhotoId, DevelopSettings, DevelopSettings)>,
     /// The order of Reload from Disk runs, so an older one finishing late is dropped ([`cmd::reload`]).
     pub(crate) reload_tickets: cmd::reload::Tickets,
     /// Photos whose automatic XMP sidecar write failed (their folder offline, read-only or full), written again by
@@ -691,6 +694,7 @@ impl Session {
             interaction_serial: 0,
             skip_auto_write: false,
             auto_wb_kept: Vec::new(),
+            auto_wb_memo: Vec::new(),
             reload_tickets: Default::default(),
             unsaved_sidecars: Default::default(),
             denoise: Default::default(),
@@ -953,6 +957,8 @@ impl Session {
 
     fn commit_op(&mut self, label: &str, mut op: Op, invalidate_reads: bool, auto_wb: AutoWb) -> Result<()> {
         // an edit that converts a negative differently takes its Auto white balance along, in its own undo step
+        // (pixels may have changed with this commit, so what was worked out for the preset panel goes)
+        self.auto_wb_memo.clear();
         if auto_wb == AutoWb::Refresh {
             self.refresh_auto_wb_in(&mut op);
         }

@@ -152,7 +152,8 @@ fn auto_sync_temp_moves_a_jpeg_by_as_much_as_the_raw() {
 fn sources_for_auto_come_back_in_order_and_per_photo() {
     let (mut s, [a, b, c]) = three_raws();
     let want: Vec<_> = [b, c, a].iter().map(|&x| s.source_now(x, crate::media::SourceLevel::Thumb).unwrap()).collect();
-    let got = s.sources_now(&[b, PhotoId(u64::MAX), c, a], crate::media::SourceLevel::Thumb);
+    let asked: Vec<_> = [b, PhotoId(u64::MAX), c, a].into_iter().map(|x| (x, None)).collect();
+    let got = s.sources_with(&asked, crate::media::SourceLevel::Thumb);
     assert_eq!(got.iter().map(|(x, _)| *x).collect::<Vec<_>>(), vec![b, PhotoId(u64::MAX), c, a]);
     assert!(got[1].1.is_err());
     for (i, k) in [0, 2, 3].into_iter().enumerate() {
