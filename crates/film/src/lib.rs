@@ -261,7 +261,7 @@ impl Converter {
             t_black,
             exponent,
             scale,
-            colour: look::Colour::new(p, neutral.map(levelled)),
+            colour: look::Colour::new(p, neutral.map(levelled).map(unit_peak)),
             monochrome: p.monochrome,
             white_gain: libm::exp2f(finite(p.whites, 0.0).clamp(-50.0, 50.0) / 100.0),
             black_point: finite(p.blacks, 0.0).clamp(-50.0, 50.0) / 100.0 * 0.2,
@@ -434,6 +434,14 @@ const LEVELS_CAP: f32 = 16.0;
 /// Largest exposure-free level the neutral pick keeps uncapped: [`LEVELS_CAP`] at the lowest
 /// Exposure (-10 stops), the least gain at which the conversion still reaches that level.
 const PICK_REACH: f32 = LEVELS_CAP * 1024.0;
+
+/// `sample` divided by its largest channel, so the ratio checks in `look::neutralise` do not
+/// depend on the sample's scale. A sample with a non-finite channel or no positive channel is
+/// returned unchanged and stays invalid there.
+fn unit_peak(sample: [f32; 3]) -> [f32; 3] {
+    let peak = sample.iter().fold(0.0_f32, |m, v| m.max(*v));
+    if sample.iter().all(|v| v.is_finite()) && peak > 0.0 { sample.map(|v| v / peak) } else { sample }
+}
 
 /// The levelled linear positive of one scan value, capped at [`LEVELS_CAP`]. The neutral pick in
 /// [`Converter::new`] builds the same levels without the exposure gain, and caps them only past
@@ -819,6 +827,18 @@ mod tests {
         let a = Analysis::manual([0.6; 3]);
         let p = Params { exposure: -10.0, tone: Tone::Linear, ..Params::default() };
         let pick = [0.0001, 0.0002, 0.0003];
+        let out = Converter::new(&a, &p, Encoding::Linear, Some(pick)).convert(pick);
+        let (lo, hi) = out.iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
+        assert!(hi > 0.0 && hi - lo < 0.01 * hi, "{out:?}");
+    }
+
+    #[test]
+    fn a_dim_picked_sample_converts_to_grey_at_high_exposure() {
+        // The exposure-free levels are about 2e-7..6e-7, under the ratio threshold of the pick,
+        // yet +10 stops lifts the sample into unequal channels the pick must equalize.
+        let a = Analysis::manual([0.6; 3]);
+        let p = Params { exposure: 10.0, tone: Tone::Linear, ..Params::default() };
+        let pick = [0.599999, 0.599998, 0.599997];
         let out = Converter::new(&a, &p, Encoding::Linear, Some(pick)).convert(pick);
         let (lo, hi) = out.iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
         assert!(hi > 0.0 && hi - lo < 0.01 * hi, "{out:?}");
