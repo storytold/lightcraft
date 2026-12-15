@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use lightcraft_catalog::{Flag, MemStore, SnapshotPolicy, Store};
 use serde_json::json;
 
-use crate::library::LibraryStores;
+use crate::library::{LibraryStores, LibraryWarningKind};
 use crate::{EngineError, Session};
 
 /// A store whose writes fail while `fail` is set (a full or unplugged disk).
@@ -411,8 +411,13 @@ fn an_upgraded_library_says_where_what_it_was_is_kept() {
     std::fs::write(dir.join("catalog.log"), include_str!("../../../catalog/src/fixtures/v6-catalog.log.jsonl")).unwrap();
     let mut s = Session::new();
     s.open_library(&dir, false).unwrap();
-    let told = s.take_library_warnings();
-    assert!(told.iter().any(|w| w.contains("catalog.snap.v6-8") && w.contains("catalog.log.v6-8") && w.contains("delete")), "{told:?}");
+    let told = s.take_library_notices();
+    assert!(
+        told.iter().any(|w| w.text.contains("catalog.snap.v6-8") && w.text.contains("catalog.log.v6-8") && w.text.contains("delete")),
+        "{told:?}"
+    );
+    // (a front end heads it by what it is about: an upgrade is not a settings-file problem, #5658)
+    assert!(told.iter().filter(|w| w.text.contains("catalog.snap.v6-8")).all(|w| w.kind == LibraryWarningKind::Upgraded), "{told:?}");
     assert!(dir.join("catalog.snap.v6-8").exists() && dir.join("catalog.log.v6-8").exists());
     let info = s.execute("library.info", &serde_json::json!({})).unwrap();
     assert!(info["settingsWarnings"].to_string().contains("catalog.snap.v6-8"), "{info}");

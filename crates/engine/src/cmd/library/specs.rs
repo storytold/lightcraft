@@ -1654,7 +1654,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "logBytes": j.log_bytes(),
                 "lastError": lib.last_error,
                 // settings files that were unreadable or damaged at open (kept, defaults used)
-                "settingsWarnings": lib.settings_warnings,
+                "settingsWarnings": lib.settings_warnings.iter().map(|w| &w.text).collect::<Vec<_>>(),
                 // the drive holding the preview cache ran low this session (warned once)
                 "lowDiskSpace": s.disk_space_alert_raised(),
                 // changes applied in memory whose write failed (retried by every save)
