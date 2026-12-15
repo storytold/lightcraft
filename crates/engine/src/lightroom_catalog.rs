@@ -257,7 +257,8 @@ pub struct CatalogPhoto {
     pub settings: String,
     /// Lightroom marks the settings as the photo's untouched defaults
     /// (`Adobe_imageDevelopSettings.hasDevelopAdjustmentsEx` = -1): it imports with the settings
-    /// a file import gives it, and `settings` is only archived.
+    /// a file import gives it, and of `settings` only the crop applies (Lightroom doesn't count a crop as an
+    /// adjustment); the rest is archived.
     #[serde(default)]
     pub untouched: bool,
     pub xmp: String,
@@ -889,19 +890,35 @@ fn mapped_settings(
     Ok((partial, unknown))
 }
 
-/// The look a file import gives `p`: its import look when a default preset gave it one, else its built-in
-/// defaults, in the photo's own process. What an untouched catalog photo gets instead of settings it already
-/// has (its master's edits, or those of an earlier import that `updateExisting` replaces).
+/// The look a file import of `p` gives its settings, without what the file's XMP sidecar adds: its import look
+/// when a default preset gave it one, else its built-in defaults, in the photo's own process. What an untouched
+/// catalog photo gets instead of settings it already has (its master's edits, or those of an earlier import that
+/// `updateExisting` replaces). The photo keeps its own Rotate Left / Right and Flip: they are not Lightroom
+/// settings and no file import gives them.
 fn file_import_look(p: &Photo) -> Arc<lightcraft_develop::DevelopSettings> {
-    Arc::new(p.import_defaults())
+    let mut look = p.import_defaults();
+    look.orientation = p.develop.orientation;
+    look.crop.flip_h = p.develop.crop.flip_h;
+    look.crop.flip_v = p.develop.crop.flip_v;
+    Arc::new(look)
+}
+
+/// An untouched record made from the catalog's row alone (`wanted`) has no file to read: it still gets what a file
+/// import gives its kind (a raw's sharpening and colour noise reduction, the user's default preset).
+fn offline_import_defaults(s: &crate::Session, p: &mut Photo, wanted: bool) {
+    if wanted {
+        crate::import::apply_import_defaults(s, p);
+    }
 }
 
 /// Lightroom doesn't count a crop as a develop adjustment, so an untouched photo still takes the crop of
 /// its mapped catalog settings (`partial`), and only that: it is edited when the crop changes its frame.
+/// The catalog's crop is in the frame Lightroom shows, so it turns with the photo's own Rotate Left / Right.
 fn untouched_crop(p: &mut Photo, partial: &Value, now: &str) {
     let Some(crop) = partial.get("crop") else { return };
-    let cropped = lightcraft_develop::apply_partial(&p.develop, &json!({ "crop": crop }), 1.0);
+    let mut cropped = lightcraft_develop::apply_partial(&p.develop, &json!({ "crop": crop }), 1.0);
     if cropped.crop != p.develop.crop {
+        cropped.crop.geometry.rect = p.develop.orientation.map_norm_rect(cropped.crop.geometry.rect);
         p.develop = Arc::new(cropped);
         p.edited = Some(now.to_string());
     }
@@ -1530,6 +1547,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if text(&src.image, "fileFormat").eq_ignore_ascii_case("VIDEO") {
             p.kind = lightcraft_catalog::MediaKind::Video;
         }
+        offline_import_defaults(s, &mut p, offline && src.untouched);
         ids.insert(src.source_id, p.id);
         index.photos.insert(identity(&data, src), p.id.0);
         let keep_develop = existing_id.is_some() && p.edited.is_some() && !update_existing;

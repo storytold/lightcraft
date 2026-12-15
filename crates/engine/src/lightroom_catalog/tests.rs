@@ -421,6 +421,124 @@ fn update_existing_gives_an_untouched_photo_its_import_look_or_camera_defaults_i
         assert_eq!(*copy.develop, expected, "{case}: the copy has its master's import look");
     }
 }
+/// An untouched raw whose original is missing has no file to read, but it still gets what a file import gives a raw
+/// (sharpening and colour noise reduction), as its untouched virtual copy does, and is not edited.
+#[test]
+fn an_untouched_raw_with_a_missing_original_gets_a_raws_import_defaults() {
+    let mut s = crate::Session::new();
+    let mut data = sample();
+    data.photos.iter_mut().for_each(|p| p.untouched = true);
+    let r = apply(&mut s, data, false).unwrap();
+    assert_eq!(r["missing"].as_array().map(Vec::len), Some(1), "the original is missing: {r}");
+    let master = s.catalog.photo(PhotoId(r["mapping"]["1"].as_u64().unwrap())).unwrap();
+    let copy = s.catalog.photo(PhotoId(r["mapping"]["2"].as_u64().unwrap())).unwrap();
+    let plain = lightcraft_develop::DevelopSettings::default();
+    for (name, p) in [("master", master), ("copy", copy)] {
+        assert!(p.edited.is_none(), "{name}");
+        assert!(p.develop.detail.sharpen_amount > plain.detail.sharpen_amount, "{name} has a raw's sharpening");
+        assert!(p.develop.detail.nr_color > plain.detail.nr_color, "{name} has a raw's colour noise reduction");
+        assert!(!p.is_edited(), "{name} still looks as imported");
+    }
+    assert_eq!(master.develop, copy.develop, "the copy has its master's settings");
+}
+/// A library photo the user turned (Rotate Right) or flipped keeps that when `updateExisting` puts an untouched
+/// photo back to its file import look, and so does its new virtual copy; the catalog's crop is drawn in the turned
+/// frame.
+#[test]
+fn update_existing_keeps_an_untouched_photos_rotation_and_flip() {
+    let mut s = crate::Session::new();
+    let id = library_photo(&mut s, "/missing/test.ARW", |p| {
+        let mut d = (*p.develop).clone();
+        d.orientation = Orientation::Rotate90;
+        d.crop.flip_h = true;
+        p.develop = Arc::new(d);
+        p.edited = Some("before".into());
+    });
+    let mut data = sample();
+    data.photos.iter_mut().for_each(|p| p.untouched = true);
+    let r = apply(&mut s, data.clone(), true).unwrap();
+    assert_eq!(r["mapping"]["1"], id.0, "the catalog photo is the library's");
+    let master = s.catalog.photo(id).unwrap();
+    let copy = s.catalog.photo(PhotoId(r["mapping"]["2"].as_u64().unwrap())).unwrap();
+    for (name, p) in [("photo", master), ("copy", copy)] {
+        assert!(p.edited.is_none(), "{name} is still unedited");
+        assert_eq!(p.develop.orientation, Orientation::Rotate90, "{name} keeps its rotation");
+        assert!(p.develop.crop.flip_h, "{name} keeps its flip");
+        assert_eq!(p.develop.light, lightcraft_develop::DevelopSettings::default().light, "{name} is back to the import look");
+    }
+    // a cropped, rotated photo: the crop turns with it (the stored 0.1 / 0.2 – 0.9 / 0.8 frame, turned clockwise)
+    data.photos.iter_mut().find(|p| p.source_id == 1).unwrap().settings =
+        "s = { ProcessVersion = \"5.7\", Brightness = 0, CropLeft = 0.1, CropTop = 0.2, CropRight = 0.9, CropBottom = 0.8 }".into();
+    apply(&mut s, data, true).unwrap();
+    let master = s.catalog.photo(id).unwrap();
+    assert!(master.edited.is_some(), "a crop is an edit");
+    assert_eq!(master.develop.orientation, Orientation::Rotate90);
+    let rect = master.develop.crop.geometry.rect;
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    assert!(near(rect.x0, 0.2) && near(rect.y0, 0.1) && near(rect.x1, 0.8) && near(rect.y1, 0.9), "{rect:?}");
+}
+/// The `hasDevelopAdjustmentsEx` column of `Adobe_imageDevelopSettings` is what makes a photo untouched when a catalog
+/// is read: -1 does, any other value or no such column doesn't.
+#[test]
+fn the_reader_takes_the_untouched_flag_from_the_develop_settings_table() {
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    let develop = |columns: &'static str, row: Vec<SqlValue>| {
+        let mut tables = one_row(photo_tables(("/catalog/", "")));
+        tables.push(("Adobe_imageDevelopSettings", columns, vec![row]));
+        tables
+    };
+    let with = "id_local INTEGER PRIMARY KEY, image, text, hasDevelopAdjustmentsEx";
+    let text = || T("s = { Exposure2012 = 0 }".into());
+    let untouched = |tables: Vec<(&'static str, &'static str, Vec<Vec<SqlValue>>)>, name: &str| {
+        let catalog = read_tables(&tables, name);
+        assert_eq!(catalog.photos.len(), 1, "{name}");
+        assert_eq!(catalog.photos[0].settings, "s = { Exposure2012 = 0 }", "{name}: the settings are read either way");
+        catalog.photos[0].untouched
+    };
+    assert!(untouched(develop(with, vec![N, I(1), text(), I(-1)]), "flag-minus-one"));
+    assert!(!untouched(develop(with, vec![N, I(1), text(), I(1)]), "flag-one"));
+    assert!(!untouched(develop(with, vec![N, I(1), text(), I(0)]), "flag-zero"));
+    assert!(!untouched(develop("id_local INTEGER PRIMARY KEY, image, text", vec![N, I(1), text()]), "no-flag-column"));
+    // a photo with no row in the table at all is not untouched either
+    let none = read_tables(&one_row(photo_tables(("/catalog/", ""))), "no-settings-table");
+    assert!(!none.photos[0].untouched);
+}
+/// A new original whose XMP sidecar sets Exposure keeps it when the same catalog import, with `updateExisting`,
+/// marks the photo untouched: the reset is for photos already in the library, not for ones this import just added.
+#[test]
+fn update_existing_keeps_what_the_sidecar_gave_an_original_this_import_added() {
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-untouched-sidecar-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Photos")).unwrap();
+    std::fs::write(dir.join("Photos/test.ARW"), b"original").unwrap();
+    std::fs::write(
+        dir.join("Photos/test.xmp"),
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="+1.00"/>
+</rdf:RDF></x:xmpmeta>"#,
+    )
+    .unwrap();
+    let mut tables = one_row(photo_tables((dir.to_str().unwrap(), "")));
+    tables.push((
+        "Adobe_imageDevelopSettings",
+        "id_local INTEGER PRIMARY KEY, image, text, hasDevelopAdjustmentsEx",
+        vec![vec![N, I(1), T("s = { Exposure2012 = 0 }".into()), I(-1)]],
+    ));
+    let source = dir.join("source.lrcat");
+    std::fs::write(&source, native_catalog_rows(&tables, None)).unwrap();
+    for update_existing in [false, true] {
+        let mut s = crate::Session::new();
+        s.media.file_probe = Some(Arc::new(|_| Ok(crate::media::ProbeInfo { format: "ARW".into(), width: 20, height: 10, ..Default::default() })));
+        let mut job = crate::lightroom_job::LightroomJob::new(&mut s, source.clone(), update_existing).unwrap();
+        let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
+        let r = crate::lightroom_job::commit_prepared(&mut s, prepared).unwrap().report;
+        assert_eq!(r["imported"], 1, "updateExisting {update_existing}: {r}");
+        let p = s.catalog.photos().next().unwrap();
+        assert_eq!(p.develop.light.exposure, 1.0, "updateExisting {update_existing}: the sidecar's Exposure stays: {r}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
 /// A library photo at `path`, already committed.
 fn library_photo(s: &mut crate::Session, path: &str, edit: impl FnOnce(&mut Photo)) -> PhotoId {
     let id = s.catalog.alloc_photo_id();
