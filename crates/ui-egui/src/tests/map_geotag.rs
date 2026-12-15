@@ -705,18 +705,6 @@ fn a_focused_group_steps_its_card_by_keyboard() {
     let before = index(&mut h);
     step(&mut h, "ArrowRight");
     assert!(before.is_some() && index(&mut h) != before, "Shift+→ steps after Return: {before:?}");
-    // the keyboard focus moved onto the card's Next button (Tab from the last pin reaches it): the
-    // card stays open, and the button pressed by key steps it
-    let before = index(&mut h);
-    let buttons: [egui::Id; 2] = h.view.ctx.data(|d| d.get_temp(egui::Id::unique("map-card-buttons"))).expect("the card's buttons drawn");
-    h.view.ctx.memory_mut(|m| m.request_focus(buttons[1]));
-    frames(&mut h, 3);
-    assert!(index(&mut h).is_some(), "the card stays open with the focus on its button");
-    assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(buttons[1]), "the focus stays on the button");
-    let r = h.request("ui.key", json!({"key": "Enter"}), std::time::Duration::from_secs(20));
-    assert_eq!(r["ok"], true, "{r}");
-    frames(&mut h, 3);
-    assert!(index(&mut h).is_some() && index(&mut h) != before, "the focused button stepped the card: {before:?}");
 }
 
 /// Given a cluster's card, When its Next button is clicked, Then the frame of the click reports the

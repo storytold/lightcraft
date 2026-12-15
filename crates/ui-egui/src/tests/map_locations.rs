@@ -384,8 +384,9 @@ fn rows_move_into_folders_by_drag_and_drop_or_move_to() {
     let at = row(&h, &format!("map:move:{trips}"));
     click(&mut h, at, egui::PointerButton::Primary);
     assert_eq!(folder_of(&h, home), Some(trips), "moved from the menu");
-    // a folder dropped on itself: the drag starts, the engine refuses the move, nothing changes
+    // a folder dropped on itself: the drag starts, and letting go does nothing (no write, no toast)
     let before = (h.app.session.map.locations.folders().to_vec(), h.app.session.map.locations.list().to_vec());
+    let revision = h.app.session.map.locations.revision();
     h.app.ui.toast = None;
     let at = row(&h, &format!("map:folder:{trips}"));
     let onto = at + egui::vec2(30.0, 0.0);
@@ -393,7 +394,8 @@ fn rows_move_into_folders_by_drag_and_drop_or_move_to() {
     let carried = egui::DragAndDrop::payload::<(u64, crate::panels::map::locations::Moving)>(&h.view.ctx);
     assert_eq!(carried.map(|p| p.1), Some(crate::panels::map::locations::Moving::Folder(trips)), "the folder is being dragged");
     release(&mut h, onto);
-    assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("itself")), "the engine refused: {:?}", h.app.ui.toast);
+    assert!(h.app.ui.toast.is_none(), "no error: {:?}", h.app.ui.toast);
+    assert_eq!(h.app.session.map.locations.revision(), revision, "nothing was written");
     let after = (h.app.session.map.locations.folders().to_vec(), h.app.session.map.locations.list().to_vec());
     assert_eq!(after, before, "the tree is unchanged");
 }
