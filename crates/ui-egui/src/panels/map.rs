@@ -1193,12 +1193,13 @@ fn follow_view_area(app: &LightcraftApp, ui: &egui::Ui, map_ui: &mut crate::stat
 /// The private saved location the Map view is centred inside, when it wasn't asked to show it (Show Map): its
 /// approval key (its id and centre, so another place under a reused id asks again) and its name. While there is
 /// one the view fetches no tiles, so a place the person marked private isn't sent to a tile server unasked, as
-/// for the Info panel's map. Panning the view out of the location, or approving it, ends it. Else, while the
-/// saved locations are incomplete ([`incomplete_note`]), the same with no key: the approval is
-/// `incomplete_shown`. Returns the key and what to say.
-fn private_view_gate(app: &LightcraftApp, center: LatLon, m: &crate::state::MapUi) -> Option<(Option<(u64, u64, u64)>, String)> {
+/// for the Info panel's map. Panning the view out of the location, or approving it, ends it. While the saved
+/// locations are incomplete ([`incomplete_note`]) the same holds anywhere, inside a private location too: one
+/// Show Map answers both ([`tile_gate`]; that approval is `incomplete_shown`).
+fn private_view_gate(app: &LightcraftApp, center: LatLon, m: &crate::state::MapUi) -> Option<TileGate<(u64, u64, u64)>> {
     let at = Some((center.lat, center.lon));
-    app.session
+    let private = app
+        .session
         .map
         .locations
         .list()
@@ -1206,8 +1207,21 @@ fn private_view_gate(app: &LightcraftApp, center: LatLon, m: &crate::state::MapU
         .filter(|l| l.private && l.contains(at))
         .map(|l| ((l.id, l.lat.to_bits(), l.lon.to_bits()), l.name.clone()))
         .find(|(key, _)| !m.private_view_shown.contains(key))
-        .map(|(key, name)| (Some(key), crate::i18n::tr_format!("In private location “{name}”", name = name)))
-        .or_else(|| incomplete_note(app, m).map(|note| (None, note)))
+        .map(|(key, name)| (key, crate::i18n::tr_format!("In private location “{name}”", name = name)));
+    tile_gate(app, m, private)
+}
+
+/// What holds a map's tiles back: the private location's approval key (if one does), whether the
+/// incomplete list does too, and what to say. One Show Map approves both.
+pub(crate) type TileGate<K> = (Option<K>, bool, String);
+
+/// The private location a map is in (its key and note) and, while the saved locations are incomplete,
+/// that note too, so one Show Map answers both; `None`: nothing to ask.
+pub(crate) fn tile_gate<K>(app: &LightcraftApp, m: &crate::state::MapUi, private: Option<(K, String)>) -> Option<TileGate<K>> {
+    let incomplete = incomplete_note(app, m);
+    let (key, note) = private.unzip();
+    let text: Vec<String> = note.into_iter().chain(incomplete.clone()).collect();
+    (!text.is_empty()).then(|| (key, incomplete.is_some(), text.join("\n")))
 }
 
 /// Tiles (the service is asked for the view plus one ring), unless the view is centred inside a private
@@ -1249,7 +1263,7 @@ pub(crate) fn incomplete_note(app: &LightcraftApp, m: &crate::state::MapUi) -> O
 
 /// What the Map view says in place of its tiles while [`private_view_gate`] holds them back, with Show Map.
 /// Show Map records the approval in `m`.
-fn private_view_note(ui: &mut egui::Ui, canvas_rect: Rect, (key, text): (Option<(u64, u64, u64)>, String), m: &mut crate::state::MapUi) {
+fn private_view_note(ui: &mut egui::Ui, canvas_rect: Rect, (key, incomplete, text): TileGate<(u64, u64, u64)>, m: &mut crate::state::MapUi) {
     let t = Tokens::get(ui.ctx());
     let galley = ui.painter().layout(text, FontId::proportional(12.0), t.text, (canvas_rect.width() - 80.0).max(120.0));
     let button_h = 24.0;
@@ -1264,10 +1278,10 @@ fn private_view_note(ui: &mut egui::Ui, canvas_rect: Rect, (key, text): (Option<
     let below = Rect::from_min_max(pos2(card.left(), label_bottom + 6.0), card.max);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(below));
     if child.vertical_centered(|ui| crate::widgets::text_button(ui, "showPrivateMapView", crate::i18n::tr("Show Map"), false).clicked()).inner {
-        match key {
-            Some(key) => m.private_view_shown.push(key),
-            None => m.incomplete_shown = true,
+        if let Some(key) = key {
+            m.private_view_shown.push(key);
         }
+        m.incomplete_shown |= incomplete;
     }
 }
 
@@ -1547,7 +1561,8 @@ fn pin_menu(
     }
     let Some((lat, lon)) = map_ui.menu_at else { return };
     let ids = map_ui.menu_for.clone();
-    let selected = !app.session.selection.ids.is_empty();
+    // the selection, or the active photo when nothing is selected (what the commands fall back to)
+    let selected = !app.session.selected().is_empty();
     let copied = map_ui.copied_gps;
     let mut chosen: Option<&'static str> = None;
     let open = resp.context_menu(|ui| {
