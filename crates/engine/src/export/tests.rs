@@ -502,6 +502,50 @@ fn rights_params_are_checked_and_round_trip() {
 }
 
 #[test]
+fn export_watermark_expands_photo_text_once_and_respects_rights() {
+    let mut p = crate::rename::sample_photo();
+    p.meta.caption = "Dawn / {title}\nPier".into();
+    p.meta.copyright = "Old notice".into();
+    let rights = RightsOverride { copyright: Some("New © / Notice".into()), creator: Some(String::new()), ..Default::default() };
+    let mut wm =
+        Watermark { text: "{caption} | {title} | {date} | {copyright} | {creator} | {filename} | {file} | {unknown}".into(), ..Default::default() };
+    wm.expand_text(&p, Some(&rights));
+    assert_eq!(wm.text, "Dawn / {title}\nPier | Harbour | 2026-01-14 | New © / Notice |  | IMG_0042 | IMG_0042.CR3 | {unknown}");
+    let mut graphic = Watermark { image: "logo.png".into(), text: "{caption}".into(), ..Default::default() };
+    graphic.expand_text(&p, None);
+    assert_eq!(graphic.text, "{caption}", "the hidden text of a graphic watermark is left alone");
+}
+
+#[test]
+fn batch_watermarks_render_each_caption_even_when_file_metadata_is_omitted() {
+    let mut s = crate::Session::with_demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
+    let captions = ["Sunrise", "Pier"];
+    for (id, caption) in ids.iter().zip(captions) {
+        s.execute("photo.setMeta", &json!({"ids":[id.0], "caption":caption})).unwrap();
+    }
+    let options = |text| {
+        ExportOptions::from_json(&json!({
+            "format":"png", "width":192, "metadata":"none", "watermark":{"text":text, "size":0.14, "opacity":1.0}
+        }))
+    };
+    let template = options("{caption}");
+    let jobs = prepare_batch(&mut s, &ids, &template).unwrap();
+    let pixels = |photo: Exported| lightcraft_codecs::decode_thumbnail(&photo.bytes, 512).unwrap().image.data;
+    for (i, job) in jobs.into_iter().enumerate() {
+        let id = job.photo;
+        let rendered = pixels(job.run().unwrap());
+        // Compare with both captions on the same photo. GPU and CPU renders may differ by an LSB.
+        let mut difference = |caption| {
+            let reference = pixels(export_photo(&mut s, id, &options(caption), i + 1).unwrap());
+            rendered.iter().flatten().zip(reference.iter().flatten()).map(|(a, b)| u64::from(a.abs_diff(*b))).sum::<u64>()
+        };
+        assert!(difference(captions[i]) < difference(captions[1 - i]));
+    }
+    assert_eq!(template.watermark.unwrap().text, "{caption}", "exporting must keep the preset reusable");
+}
+
+#[test]
 fn watermark_draws_in_the_anchored_corner_only() {
     let mut img = Rgba8::new(400, 300);
     for p in img.data.iter_mut() {

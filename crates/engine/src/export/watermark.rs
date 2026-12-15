@@ -72,6 +72,25 @@ impl Default for Watermark {
 }
 
 impl Watermark {
+    /// Resolve a per-photo copy of the export watermark. Like a slide's text overlay,
+    /// this is visible lettering, independent of which metadata is embedded in the file.
+    /// Rights overrides apply here too, without file-name sanitization.
+    pub fn expand_text(&mut self, photo: &lightcraft_catalog::Photo, rights: Option<&super::RightsOverride>) {
+        if !self.image.trim().is_empty() || !self.text.contains('{') {
+            return;
+        }
+        let mut photo = std::borrow::Cow::Borrowed(photo);
+        if let Some(rights) = rights {
+            if let Some(creator) = &rights.creator {
+                photo.to_mut().meta.creator = creator.trim().to_owned();
+            }
+            if let Some(notice) = &rights.copyright {
+                photo.to_mut().meta.copyright = notice.trim().to_owned();
+            }
+        }
+        self.text = crate::slide_overlay::expand(&self.text, &photo);
+    }
+
     /// `rotation` in clockwise quarter turns.
     fn quarter_turns(&self) -> u8 {
         match self.rotation {

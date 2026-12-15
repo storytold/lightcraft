@@ -187,7 +187,7 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
     export_quality_rows(ui, opts, limit_kb);
     if opts.format.is_rendered() {
         export_size(ui, full_size, resize, &mut opts.ppi);
-        export_output_rows(app, ui, opts, *full_size, *resize);
+        export_output_rows(app, ui, opts, (!*full_size).then_some(*resize), photos.as_ref().map(|(_, ids)| ids.as_slice()));
     } else {
         // an original, or a DNG of it, still leaves its location out when this is on (and is refused
         // when its file holds one): the setting stays in view, so it can be seen and turned off
@@ -379,7 +379,13 @@ fn export_quality_rows(ui: &mut egui::Ui, opts: &mut ExportOptions, limit_kb: &m
 }
 
 /// Export dialog: sharpening, metadata and the watermark of a rendered photo.
-fn export_output_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut ExportOptions, full_size: bool, resize: Resize) {
+fn export_output_rows(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    opts: &mut ExportOptions,
+    resize: Option<Resize>,
+    photos: Option<&[lightcraft_catalog::PhotoId]>,
+) {
     use lightcraft_engine::export::{MetadataPolicy as M, SharpenAmount as A, SharpenFor as S};
     choice_combo(
         ui,
@@ -402,18 +408,26 @@ fn export_output_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut Exp
     if !matches!(opts.metadata, M::None | M::Copyright) {
         check(ui, "check:exportRemoveLocation", "Remove location info", &mut opts.remove_location);
     }
-    export_watermark(app, ui, opts, full_size, resize);
+    export_watermark(app, ui, opts, resize, photos);
 }
 
 /// Export dialog: the watermark switch, its preview and its settings.
-fn export_watermark(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut ExportOptions, full_size: bool, resize: Resize) {
+fn export_watermark(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    opts: &mut ExportOptions,
+    resize: Option<Resize>,
+    photos: Option<&[lightcraft_catalog::PhotoId]>,
+) {
     let mut wm_on = opts.watermark.is_some();
     if check(ui, "check:exportWatermark", "Watermark", &mut wm_on).changed() {
         opts.watermark = wm_on.then(|| lightcraft_engine::export::Watermark { text: "© ".into(), ..Default::default() });
     }
     let wm_shown = opts.watermark.clone();
-    if let Some(wm) = &wm_shown {
-        watermark_preview(app, ui, wm, (!full_size).then_some(resize));
+    if wm_shown.is_some()
+        && let Some(id) = photos.map_or_else(|| app.session.selected().first().copied(), |ids| ids.first().copied())
+    {
+        watermark_preview(app, ui, opts, resize, id);
     }
     if let Some(wm) = &mut opts.watermark {
         // text, or a graphic (a logo with transparency)
@@ -450,16 +464,7 @@ fn export_watermark(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut Expor
                 &[(false, app.ui.language.tr("Horizontal text")), (true, app.ui.language.tr("Vertical text"))],
                 &mut wm.vertical,
             );
-            field(ui, "Text", |ui| {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(1.0), 48.0), egui::Sense::hover());
-                let shown = TextField::new(crate::i18n::tr("Text"), Bind::bound(&mut wm.text))
-                    .id_salt("export-watermark-text")
-                    .lines(2)
-                    .limit(None)
-                    .placeholder(crate::i18n::tr("© Your Name"))
-                    .show_at(ui, rect);
-                register("field:exportWmText", &shown.response);
-            });
+            watermark_text(ui, &mut wm.text);
         }
         choices(ui, "Position", "exportWmAnchor", &WM_POSITIONS, &mut wm.anchor);
         choices(ui, "Rotate", "exportWmRotation", &[(0u16, "0°"), (90, "90°"), (180, "180°"), (270, "270°")], &mut wm.rotation);
@@ -492,6 +497,45 @@ fn export_watermark(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut Expor
         // the preview above was drawn with the old settings
         ui.ctx().request_repaint();
     }
+}
+
+/// Insert a tag at the caret in the template. The preview and each export resolve their own copy.
+fn watermark_text(ui: &mut egui::Ui, text: &mut String) {
+    let entries = [
+        ("{caption}", "Caption"),
+        ("{title}", "Title"),
+        ("{date}", "Capture date"),
+        ("{creator}", "Creator"),
+        ("{copyright}", "Copyright"),
+        ("{filename}", "File name without extension"),
+        ("{file}", "File name with extension"),
+    ]
+    .map(|(tag, label)| Entry::new(tag, crate::i18n::tr(label)).stepped(false).description(tag));
+    field(ui, "Text", |ui| {
+        let height = 48.0;
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), height), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut chosen = "";
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(90.0, 24.0), egui::Sense::hover());
+            let shown = Select::new(crate::i18n::tr("Insert photo information"), Bind::bound(&mut chosen), &entries)
+                .id_salt("exportWmTags")
+                .placeholder(crate::i18n::tr("Insert…"))
+                .show_at(ui, rect);
+            register("combo:exportWmTags", &shown.response);
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(1.0), height), egui::Sense::hover());
+            let mut field = TextField::new(crate::i18n::tr("Text"), Bind::bound(text))
+                .id_salt("export-watermark-text")
+                .lines(2)
+                .limit(None)
+                .placeholder(crate::i18n::tr("© Your Name"));
+            if !craft::ui::runtime::measure::active(ui.ctx()) && ui.is_enabled() && !chosen.is_empty() {
+                field = field.replace_selection(chosen);
+            }
+            register("field:exportWmText", &field.show_at(ui, rect).response);
+        });
+    });
+    Text::new(crate::i18n::tr("Tags use each photo’s information even when file metadata is removed. Missing values are blank."))
+        .shade(Shade::Muted)
+        .show(ui);
 }
 
 /// Export dialog: compression and the file name.
@@ -793,6 +837,55 @@ mod sdk_export_tests {
     fn opts(h: &Headless) -> &lightcraft_engine::export::ExportOptions {
         let Some(Dialog::Export { opts, .. }) = &h.app.ui.dialog else { panic!("export draft closed") };
         opts
+    }
+
+    #[test]
+    fn watermark_preview_uses_the_exported_album_photo_and_keeps_the_template() {
+        let (mut h, writes) = fixture();
+        let selected = h.app.session.selected();
+        let other = h.app.session.visible().iter().copied().find(|id| !selected.contains(id)).unwrap();
+        h.app.session.execute("photo.setMeta", &json!({"ids":[other.0], "caption":"Evening rehearsal"})).unwrap();
+        let Some(Dialog::Export { opts, photos, .. }) = &mut h.app.ui.dialog else { panic!("export draft closed") };
+        *photos = Some((1, vec![other]));
+        opts.watermark = Some(lightcraft_engine::export::Watermark { text: "{caption}".into(), ..Default::default() });
+        h.view.ctx.enable_accesskit();
+        let preview = |h: &Headless, text: &str| {
+            h.view.accesskit.as_ref().is_some_and(|tree| {
+                tree.nodes.iter().any(|(_, n)| {
+                    n.role() == egui::accesskit::Role::Image
+                        && n.label().is_some_and(|label| label.starts_with("Watermark preview") && label.contains(text))
+                })
+            })
+        };
+        assert!(h.step_until(T, |h| preview(h, "Evening rehearsal")));
+        h.app.session.execute("photo.setMeta", &json!({"ids":[other.0], "caption":"First performance"})).unwrap();
+        assert!(h.step_until(T, |h| preview(h, "First performance")));
+        let Some(Dialog::Export { opts, .. }) = &h.app.ui.dialog else { panic!("export draft closed") };
+        assert_eq!(opts.watermark.as_ref().unwrap().text, "{caption}");
+        assert!(writes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn watermark_picker_inserts_a_photo_tag_without_exporting_or_losing_the_prefix() {
+        let (mut h, writes) = fixture();
+        click(&mut h, "check:exportWatermark");
+        // Loading the preview pushes the template into the scrollable part of the dialog.
+        assert!(h.step_until(T, |h| h.app.widgets.iter().any(|(id, _)| id == "image:exportWatermarkPreview")));
+        h.settle(T);
+        let dialog = h.app.widgets.iter().find(|(id, _)| id == "dialog:window").unwrap().1;
+        ask(&mut h, "ui.move", json!({"x":dialog.center().x, "y":dialog.center().y}));
+        ask(&mut h, "ui.scroll", json!({"dy": -dialog.height()}));
+        h.settle(T);
+        // The single-line edit helper commits with Enter, which here would insert a line break.
+        click(&mut h, "field:exportWmText");
+        ask(&mut h, "ui.key", json!({"key":"A", "cmd":true, "ctrl":true}));
+        ask(&mut h, "ui.text", json!({"text":"Proof – "}));
+        assert_eq!(opts(&h).watermark.as_ref().unwrap().text, "Proof – ");
+        click(&mut h, "combo:exportWmTags");
+        ask(&mut h, "ui.key", json!({"key":"Home"}));
+        ask(&mut h, "ui.key", json!({"key":"Enter"}));
+        assert_eq!(opts(&h).watermark.as_ref().unwrap().text, "Proof – {caption}");
+        assert!(writes.lock().unwrap().is_empty());
     }
 
     #[test]
