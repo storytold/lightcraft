@@ -499,6 +499,43 @@ fn calibration_shifts_colours_but_keeps_greys() {
     assert!(off[1].abs_diff(off[0]) <= 1, "{off:?}");
 }
 
+/// A ramp holding every 8-bit sRGB level (as linear light), rendered through `s`: the level out for
+/// each level in. Without a curve each comes back as itself.
+fn level_ramp(s: &DevelopSettings) -> Vec<u8> {
+    let src = Rgb32f::from_fn(256, 1, |x, _| [lightcraft_color::transfer::srgb_to_linear(x as f32 / 255.0); 3]);
+    render(&src, &SourceInfo::default(), s, &RenderRequest::fit(256, 1)).image.data.iter().map(|p| p[1]).collect()
+}
+
+/// V22 draws the point curve as a natural cubic spline; the processes before it, which released photos are on, keep
+/// the monotone one. Both where the curves run on the output (up to V17) and in the curve stage (from V18).
+#[test]
+fn the_point_curve_is_a_natural_cubic_spline_from_v22_and_monotone_before() {
+    use lightcraft_color::spline::{MonotoneCurve, PointCurve};
+    use lightcraft_geom::Point;
+    let plain = level_ramp(&DevelopSettings::default());
+    assert!(plain.iter().enumerate().all(|(k, &v)| (v as i32 - k as i32).abs() <= 1), "{plain:?}");
+    // the five points of a Lightroom Classic capture, in levels: the curve it draws rises to 1 and
+    // stays there, then falls to 0 and stays there, between and after points that are all inside
+    let pts = [(0.0, 0.0), (63.0, 63.0), (133.0, 144.0), (137.0, 90.0), (255.0, 255.0)].map(|(x, y)| (x / 255.0, y / 255.0));
+    let mut s = DevelopSettings::default();
+    s.curve.master = pts.iter().map(|&(x, y)| Point::new(x, y)).collect();
+    let (monotone, natural) = (MonotoneCurve::new(&pts), PointCurve::new(&pts));
+    for process in [Process::V1, Process::V17, Process::V18, Process::V19, Process::V22] {
+        s.process = process.version();
+        let out = level_ramp(&s);
+        for (k, &v) in out.iter().enumerate() {
+            let x = k as f64 / 255.0;
+            let y = if process >= Process::V22 { natural.eval(x) } else { monotone.eval(x) };
+            let want = (y * 255.0).round() as i32;
+            assert!((v as i32 - want).abs() <= 1, "{process:?}, level {k}: {v} instead of {want}");
+        }
+        if process == Process::V22 {
+            assert!(out[100..=118].iter().all(|&v| v == 255), "cut off at white: {:?}", &out[95..125]);
+            assert!(out[8..=40].iter().all(|&v| v == 0) && out[150..=220].iter().all(|&v| v == 0), "cut off at black");
+        }
+    }
+}
+
 #[test]
 fn refine_saturation_tames_a_contrast_curve() {
     let info = SourceInfo { raw: true, ..Default::default() };

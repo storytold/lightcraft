@@ -7,6 +7,15 @@
   presets, film base and gray point selectors, and a choice of whether the measurement balances the scene to grey or keeps its colour. The conversion is part of the photo's edit, so it can be copied
   to the other frames of a roll, synced, saved in a preset and undone. See [Convert Negative](convert-negative.md).
 
+### The point curve bends like Lightroom Classic's (process 22)
+- The curve through the Point Curve's points is now a smooth cubic spline, as in Lightroom Classic, and is cut off
+  flat at black and white. With a few points it swings past them (a bump between two points, a dip after a steep
+  rise), where before it stayed between its neighbours. A point curve read from a Lightroom sidecar or preset
+  (`ToneCurvePV2012`) now renders as it does there. A curve of two points, or of points on a straight line, looks
+  the same.
+  This is rendering process 22: new photos (and Reset) get it, photos you already edited keep their look until you
+  choose Photo ▸ Update to Current Process.
+
 ## 0.23.0 (2026-12-13)
 
 ### The loupe stays smooth in a big library

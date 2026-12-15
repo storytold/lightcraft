@@ -5,7 +5,6 @@
 //! The mixer and Point Color sample working-space pixels at their own stage.
 //! Tone curve probes use the encoding of the selected process.
 
-use lightcraft_color::spline::MonotoneCurve;
 use lightcraft_develop::{DevelopSettings, MAX_POINT_COLORS, MIXER_BANDS, PointColor, ToneCurve, Treatment, controls};
 use lightcraft_geom::Point;
 use lightcraft_pipeline::colorops::ColorInput;
@@ -134,7 +133,9 @@ fn targeted(s: &mut Session, p: &Value) -> Result<Value> {
                 };
                 nudge(&mut changed, &mut d, region, delta);
             } else {
-                // point curve: move the point at the sampled input up/down (or add one there)
+                // point curve: move the point at the sampled input up/down (or add one there, on the curve as the
+                // photo's process draws it)
+                let process = d.process.process();
                 let (pts, v) = match channel {
                     "red" => (&mut d.curve.red, e[0]),
                     "green" => (&mut d.curve.green, e[1]),
@@ -145,7 +146,7 @@ fn targeted(s: &mut Session, p: &Value) -> Result<Value> {
                 if pts.is_empty() {
                     *pts = vec![Point::new(0.0, 0.0), Point::new(1.0, 1.0)];
                 }
-                let curve = MonotoneCurve::new(&pts.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>());
+                let curve = process.point_curve(&pts.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>());
                 let dy = delta / 255.0;
                 match pts.iter().position(|q| (q.x - v).abs() < 0.03) {
                     Some(i) => pts[i].y = (pts[i].y + dy).clamp(0.0, 1.0),
