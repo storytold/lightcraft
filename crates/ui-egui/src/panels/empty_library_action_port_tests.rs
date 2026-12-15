@@ -240,7 +240,7 @@ fn empty_action_actual_owner_availability_labels_and_cancel_picker_once() {
         h.run_steps(10);
         let asked = h.state().asked.lock().unwrap();
         assert_eq!(asked.len(), 2);
-        assert_eq!(asked[1].kind, crate::pick::PickKind::File);
+        assert_eq!(asked[1].kind, crate::pick::PickKind::Files);
         assert_eq!(asked[1].filter.as_ref().unwrap().1, ["lrcat", "zip"]);
         assert!(h.state().app.pending_picks.is_empty());
         assert!(h.state().app.ui.dialog.is_none());

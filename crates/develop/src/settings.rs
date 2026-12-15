@@ -127,12 +127,19 @@ pub enum Process {
     /// V16, with Apple ProRAW's tone sliders running in Lightroom's fitted tone chain
     /// (`lightcraft_pipeline::proraw`).
     V17,
+    /// V17, with Whites and the parametric curve from a fitted model, and the tone curves applied
+    /// hue-preserving: Whites, the parametric and point curve in linear ProPhoto RGB, then the red, green and
+    /// blue curves per channel, before the colour stage (`lightcraft_pipeline::curve_stage`,
+    /// `docs/curve-stage.md`).
+    V18,
+    /// V18 with signed shadow samples retained through RAW joint colour noise reduction.
+    V19,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10).
-    pub const ALL: [Process; 14] = [
+    pub const ALL: [Process; 16] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -147,8 +154,10 @@ impl Process {
         Process::V15,
         Process::V16,
         Process::V17,
+        Process::V18,
+        Process::V19,
     ];
-    pub const LATEST: Process = Process::V17;
+    pub const LATEST: Process = Process::V19;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -166,6 +175,8 @@ impl Process {
             Process::V15 => ProcessVersion(15),
             Process::V16 => ProcessVersion(16),
             Process::V17 => ProcessVersion(17),
+            Process::V18 => ProcessVersion(18),
+            Process::V19 => ProcessVersion(19),
         }
     }
 }
@@ -180,6 +191,12 @@ pub struct DevelopSettings {
     /// value that isn't a process number.
     #[serde(default = "ProcessVersion::legacy", skip_serializing_if = "ProcessVersion::is_legacy")]
     pub process: ProcessVersion,
+    /// Convert Negative: a scanned film negative rendered as a positive, first in the scene-linear
+    /// stage (after the geometry stage).
+    /// Not written while it is the default, so settings of ordinary photos keep their JSON and
+    /// `hash64` (and every cached preview stays valid).
+    #[serde(skip_serializing_if = "Negative::is_default")]
+    pub negative: Negative,
     pub profile: Profile,
     pub treatment: Treatment,
     pub wb: WhiteBalance,
@@ -211,6 +228,10 @@ pub struct DevelopSettings {
     pub enhance: Enhance,
     /// Camera calibration: shadows tint and primary hue/saturation (applied before tone mapping).
     pub calibration: Calibration,
+    /// RGB channel mixer; see [`ChannelMixer`] for where it runs and how it is stored (left out of the JSON while it
+    /// is the identity).
+    #[serde(skip_serializing_if = "ChannelMixer::is_identity")]
+    pub channel_mixer: ChannelMixer,
     /// Section on/off toggles (the "eye" buttons on panel headers): section id → enabled.
     pub disabled_sections: Vec<String>,
 }
@@ -220,6 +241,7 @@ impl Default for DevelopSettings {
         Self {
             version: SCHEMA_VERSION,
             process: ProcessVersion::LATEST,
+            negative: Negative::default(),
             profile: Profile::default(),
             treatment: Treatment::Color,
             wb: WhiteBalance::default(),
@@ -245,9 +267,186 @@ impl Default for DevelopSettings {
             lens_blur: LensBlur::default(),
             enhance: Enhance::default(),
             calibration: Calibration::default(),
+            channel_mixer: ChannelMixer::default(),
             disabled_sections: Vec::new(),
         }
     }
+}
+
+/// Convert Negative: the photo is a scan of a film negative (a camera or scanner capture of colour
+/// or black-and-white film), rendered as a positive by the film model of `lightcraft-film`. The
+/// conversion opens the scene-linear stage, after the geometry stage, and the stages after it edit
+/// the positive as usual.
+///
+/// What belongs to the scan (the film base, each channel's black and white point, the neutral
+/// balance) is a whole-scan measurement kept in [`Negative::measured`], so every render of the
+/// photo converts with the same numbers. This crate only stores and applies it; the engine's
+/// `develop.negative` and `develop.negativePick` measure the scan and switch the conversion on.
+/// What belongs to the film is the
+/// [`Negative::preset`]; the sliders are the panel's. Without [`Negative::advanced`] the preset
+/// and the basic sliders apply; with it the rest apply too.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Negative {
+    pub enabled: bool,
+    /// The Advanced panel: the film base and gray point picked from the scan, tone, white balance
+    /// and colour controls apply. Off, the conversion is the Simple one and those are ignored.
+    pub advanced: bool,
+    /// The film preset's name (`lightcraft_film::PRESETS`; any spelling, unknown names are
+    /// Standard).
+    pub preset: String,
+    /// Stops.
+    pub exposure: f64,
+    /// −50..50 (the film model's units, as are the rest).
+    pub brightness: f64,
+    pub contrast: f64,
+    pub temp: f64,
+    pub tint: f64,
+    pub saturation: f64,
+    /// Advanced: the tone profile (`lightcraft_film::Tone` names); empty is the preset's.
+    pub tone: String,
+    /// Advanced: the colour model (`lightcraft_film::Look` names); empty is the preset's.
+    pub look: String,
+    /// Advanced: a white-balance preset (`lightcraft_film::WbPreset` names); empty is As Shot.
+    pub wb: String,
+    pub highlights: f64,
+    pub shadows: f64,
+    pub whites: f64,
+    pub blacks: f64,
+    /// −100..100.
+    pub fade: f64,
+    pub glow: f64,
+    /// Stops of scene brightness between black and white (1..10).
+    pub range: f64,
+    /// Advanced: the film base picked from the unexposed border (linear sRGB, 0..1). Over the
+    /// measured base; the measured white point still applies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<[f64; 3]>,
+    /// Advanced: a scan colour that should come out grey (linear sRGB, 0..1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gray: Option<[f64; 3]>,
+    /// The whole-scan measurement; `None` converts from the film base alone (the picked one in
+    /// Advanced, else the preset's typical mask colour).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "complete_measurement")]
+    pub measured: Option<NegativeMeasurement>,
+    /// How the measurement balances colour: on (the default), it brings each channel's median to
+    /// the common one, which makes a grey scene average and over-corrects a scene dominated by one
+    /// colour; off, the black and white points are neutral and the scene keeps its own colour. It
+    /// is the choice the stored measurement was made with, so changing it measures again. The
+    /// measurement belongs to the scan and applies in Simple too, though only Advanced offers the
+    /// choice. Left out of the stored JSON while on.
+    #[serde(skip_serializing_if = "is_true")]
+    pub measure_neutral: bool,
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
+/// A measurement that states all of `base`, `black` and `white` (the balance defaults to none);
+/// one that leaves a level out is no measurement, as a missing level would read as an extreme
+/// point nobody measured.
+fn complete_measurement<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<NegativeMeasurement>, D::Error> {
+    #[derive(Deserialize)]
+    struct Stated {
+        base: Option<[f64; 3]>,
+        black: Option<[f64; 3]>,
+        white: Option<[f64; 3]>,
+        balance: Option<[f64; 3]>,
+    }
+    let stated = Option::<Stated>::deserialize(d)?;
+    Ok(stated.and_then(|m| Some(NegativeMeasurement { base: m.base?, black: m.black?, white: m.white?, balance: m.balance.unwrap_or([1.0; 3]) })))
+}
+
+impl Default for Negative {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            advanced: false,
+            preset: "Standard".into(),
+            exposure: 0.0,
+            brightness: 0.0,
+            contrast: 0.0,
+            temp: 0.0,
+            tint: 0.0,
+            saturation: 0.0,
+            tone: String::new(),
+            look: String::new(),
+            wb: String::new(),
+            highlights: 0.0,
+            shadows: 0.0,
+            whites: 0.0,
+            blacks: 0.0,
+            fade: 0.0,
+            glow: 0.0,
+            range: 3.0,
+            base: None,
+            gray: None,
+            measured: None,
+            measure_neutral: true,
+        }
+    }
+}
+
+impl Default for NegativeMeasurement {
+    /// No measurement: the levels at 0 and the balance neutral (1 = none).
+    fn default() -> Self {
+        Self { base: [0.0; 3], black: [0.0; 3], white: [0.0; 3], balance: [1.0; 3] }
+    }
+}
+
+impl Negative {
+    pub fn is_default(&self) -> bool {
+        *self == Negative::default()
+    }
+
+    /// `self` with every number finite and inside its control's range, and every scan colour in
+    /// 0..1 (a value that is not a number becomes the default, as [`controls::ControlSpec::clamp`]
+    /// does). Settings read from a file or a client are untrusted until they pass here.
+    pub fn sanitized(&self) -> Negative {
+        let fit = |v: f64, lo: f64, hi: f64, d: f64| if v.is_finite() { v.clamp(lo, hi) } else { d };
+        let unit = |c: [f64; 3]| c.map(|v| fit(v, 0.0, 1.0, 0.0));
+        let mut n = self.clone();
+        n.exposure = fit(n.exposure, -5.0, 5.0, 0.0);
+        for v in [
+            &mut n.brightness,
+            &mut n.contrast,
+            &mut n.temp,
+            &mut n.tint,
+            &mut n.saturation,
+            &mut n.highlights,
+            &mut n.shadows,
+            &mut n.whites,
+            &mut n.blacks,
+        ] {
+            *v = fit(*v, -50.0, 50.0, 0.0);
+        }
+        n.fade = fit(n.fade, -100.0, 100.0, 0.0);
+        n.glow = fit(n.glow, -100.0, 100.0, 0.0);
+        n.range = fit(n.range, 1.0, 10.0, 3.0);
+        n.base = n.base.map(unit);
+        n.gray = n.gray.map(unit);
+        n.measured = n.measured.map(|m| NegativeMeasurement {
+            base: unit(m.base),
+            black: unit(m.black),
+            white: unit(m.white),
+            balance: m.balance.map(|v| fit(v, 0.4, 2.5, 1.0)),
+        });
+        n
+    }
+}
+
+/// A scan's measurement for [`Negative`]: scan values in linear sRGB, 0..1, per channel.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NegativeMeasurement {
+    /// The film base (unexposed film): scene black.
+    pub base: [f64; 3],
+    /// The brightest value that still counts as exposed, and the densest: black and white.
+    pub black: [f64; 3],
+    pub white: [f64; 3],
+    /// Per-channel mid-tone gammas that make the scene average grey (1 = none).
+    pub balance: [f64; 3],
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -632,6 +831,69 @@ impl Calibration {
     }
 }
 
+/// One output channel of the [`ChannelMixer`]: how much of the red, green and blue input it takes, in percent.
+/// Each field ranges over −200..200 (the `channelMixer.*` controls); 100 is all of that input, 0 none of it, and a
+/// negative value subtracts it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MixRow {
+    /// Share of the red input, in percent (−200..200).
+    pub red: f64,
+    /// Share of the green input, in percent (−200..200).
+    pub green: f64,
+    /// Share of the blue input, in percent (−200..200).
+    pub blue: f64,
+}
+
+impl Default for MixRow {
+    fn default() -> Self {
+        MixRow { red: 0.0, green: 0.0, blue: 0.0 }
+    }
+}
+
+/// RGB channel mixer (issue #2158): each output channel as a weighted sum of the input channels, in percent
+/// (−200..200). Mainly for infrared, where it swaps red and blue or pulls down a channel white balance can't reach.
+///
+/// This is the one place its behaviour is described:
+/// - **Working space:** scene-linear Rec.2020, after white balance and Exposure.
+/// - **Order:** the mixer matrix is applied before the calibration matrix, and both before the tone map.
+/// - **Identity and storage:** the default is the identity (each output 100 % of its own input, 0 % of the others),
+///   which leaves the photo as it is. [`DevelopSettings::channel_mixer`] is not serialized while it is the identity,
+///   so settings that never used the mixer keep their JSON and `hash64`, and every cached preview stays valid.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChannelMixer {
+    /// The red output channel.
+    pub red: MixRow,
+    /// The green output channel.
+    pub green: MixRow,
+    /// The blue output channel.
+    pub blue: MixRow,
+}
+
+impl Default for ChannelMixer {
+    fn default() -> Self {
+        ChannelMixer {
+            red: MixRow { red: 100.0, ..MixRow::default() },
+            green: MixRow { green: 100.0, ..MixRow::default() },
+            blue: MixRow { blue: 100.0, ..MixRow::default() },
+        }
+    }
+}
+
+impl ChannelMixer {
+    /// Whether this is the default mixer (each output 100 % of its own input), which renders as no mixer at all and
+    /// is left out of the stored settings.
+    pub fn is_identity(&self) -> bool {
+        *self == ChannelMixer::default()
+    }
+    /// The mixer as a 3×3 matrix of percentages: rows are the red, green and blue outputs; within a row, columns
+    /// are the red, green and blue inputs (−200..200; divide by 100 for the linear matrix the pipeline applies).
+    pub fn rows(&self) -> [[f64; 3]; 3] {
+        [self.red, self.green, self.blue].map(|r| [r.red, r.green, r.blue])
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Effects {
@@ -810,11 +1072,19 @@ pub enum LensSource {
     File,
     /// A profile from a lensfun-format lens database, matched by the lens named in the file.
     Database,
+    /// A lens database profile the user chose for the photo (issue #1049): kept when the file is read again or the
+    /// database is looked up again, and preferred to the file's own correction.
+    Chosen,
 }
 
 impl LensSource {
     pub fn is_file(&self) -> bool {
         *self == LensSource::File
+    }
+
+    /// A profile the catalog holds for the photo (looked up in or chosen from a lens database), not the file's own.
+    pub fn from_database(&self) -> bool {
+        matches!(self, LensSource::Database | LensSource::Chosen)
     }
 }
 

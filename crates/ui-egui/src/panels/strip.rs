@@ -75,60 +75,130 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     egui::Panel::right("tool_strip").exact_size(t.strip_w).resizable(false).frame(panel_frame(&t)).show(ui, |ui| {
         crate::widgets::announce_region(ui, egui::accesskit::Role::Toolbar, crate::i18n::tr("Tool strip"));
         let has_photo = app.session.active().is_some();
-        ui.vertical_centered(|ui| {
-            ui.spacing_mut().item_spacing.y = GAP;
-            let sz = vec2(t.strip_w, BUTTON_H);
-            if icon_button(ui, "presets", Icon::Presets, sz, app.ui.presets, has_photo, "Presets (Shift+P)").clicked() {
-                let _ = app.run("panel.presets", json!({}));
+        // Keywords and Info sit at the bottom, ending at the bottom margin as Presets starts at the top one.
+        // When the strip is too short for both groups (a short window, a large interface zoom: issue #4711),
+        // they follow More instead, and the strip scrolls, so no button covers another or is out of reach.
+        // A strip that comes back to scrolling (the window was made short again) starts at the top.
+        let scrolled_id = ui.scope_id().with("tool-strip-scrolls");
+        let was_scrolling = ui.data(|d| d.get_temp::<bool>(scrolled_id)).unwrap_or(false);
+        let scrolls = TOP_H + GAP + BOTTOM_H > ui.available_height();
+        ui.data_mut(|d| d.insert_temp(scrolled_id, scrolls));
+        if !scrolls {
+            top_group(app, ui, &t, has_photo);
+            let bottom = ui.max_rect().bottom();
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(egui::Rect::from_min_max(egui::pos2(ui.max_rect().left(), bottom - BOTTOM_H), ui.max_rect().right_bottom())),
+            );
+            bottom_group(app, &mut child, &t, has_photo);
+        } else {
+            let mut area = egui::ScrollArea::vertical()
+                .id_salt("tool-strip")
+                .auto_shrink([false, false])
+                // (a bar would cover the buttons' right edge; the wheel and the keyboard focus scroll the strip)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+            if !was_scrolling {
+                area = area.vertical_scroll_offset(0.0);
             }
-            for (id, icon, panel, tip) in [
-                ("edit", Icon::Sliders, RightPanel::Edit, "Edit (E)"),
-                ("crop", Icon::Crop, RightPanel::Crop, "Crop & Rotate (C)"),
-                ("remove", Icon::Eraser, RightPanel::Remove, "Remove (H)"),
-                ("masking", Icon::Mask, RightPanel::Masking, "Masking (M)"),
-                ("redeye", Icon::Eye, RightPanel::RedEye, "Red Eye"),
-            ] {
-                let on = app.ui.right == panel || (panel == RightPanel::Edit && app.ui.right == RightPanel::Profiles);
-                if icon_button(ui, id, icon, sz, on, has_photo, tip).clicked() {
-                    let _ = app.run(&format!("panel.{id}"), json!({}));
-                }
-                if id == "edit" {
-                    separator(ui, &t);
-                }
+            area.show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = GAP;
+                top_group(app, ui, &t, has_photo);
+                bottom_group(app, ui, &t, has_photo);
+                reveal_focused_button(ui);
+            });
+        }
+    });
+}
+
+/// Scrolls the strip to a button the keyboard focus has just moved to, when it is out of view: whether the focus
+/// came from another strip button or from outside the strip (Shift+Tab into Info from the region after it, Tab into
+/// Presets after the strip was scrolled down). Call it last in the strip's scroll body.
+fn reveal_focused_button(ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    if ui.is_sizing_pass() || craft::ui::runtime::measure::active(&ctx) {
+        return;
+    }
+    let key = egui::Id::unique("tool-strip-focus");
+    let now = craft::ui::runtime::focus::focused_rec(&ctx).map(|rec| rec.stop.id);
+    let before = ui.data(|d| d.get_temp::<Option<egui::Id>>(key)).flatten();
+    ui.data_mut(|d| d.insert_temp(key, now));
+    // only a focus that has just moved, without a press (a click focuses what is under the pointer, on screen
+    // already); a button that keeps the focus while the wheel scrolls it away stays scrolled away
+    let Some(id) = now else { return };
+    if before == Some(id) || ui.input(|i| i.pointer.any_down()) {
+        return;
+    }
+    let Some(response) = ctx.read_response(id) else { return };
+    let rect = response.rect;
+    // only a button of this strip: drawn on its layer, inside what its body laid out
+    if response.layer_id != ui.layer_id() || !rect.is_finite() || !ui.min_rect().expand(1.0).contains_rect(rect) || ui.clip_rect().contains_rect(rect)
+    {
+        return;
+    }
+    ui.scroll_to_rect(rect, None);
+    ctx.request_discard("the keyboard focus moved to a tool-strip button out of view");
+}
+
+/// Height of the top group (Presets to More): nine buttons, two separators and the gaps between those eleven.
+const TOP_H: f32 = 9.0 * BUTTON_H + 2.0 * SEPARATOR_H + 10.0 * GAP;
+/// Height of a separator line.
+const SEPARATOR_H: f32 = 1.0;
+
+/// Height of the bottom group (Keywords and Info): two buttons and one gap.
+const BOTTOM_H: f32 = 2.0 * BUTTON_H + GAP;
+
+/// Presets to More, from the top ([`TOP_H`] high).
+fn top_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, has_photo: bool) {
+    ui.vertical_centered(|ui| {
+        ui.spacing_mut().item_spacing.y = GAP;
+        let sz = vec2(t.strip_w, BUTTON_H);
+        if icon_button(ui, "presets", Icon::Presets, sz, app.ui.presets, has_photo, "Presets (Shift+P)").clicked() {
+            let _ = app.run("panel.presets", json!({}));
+        }
+        for (id, icon, panel, tip) in [
+            ("edit", Icon::Sliders, RightPanel::Edit, "Edit (E)"),
+            ("crop", Icon::Crop, RightPanel::Crop, "Crop & Rotate (C)"),
+            ("remove", Icon::Eraser, RightPanel::Remove, "Remove (H)"),
+            ("masking", Icon::Mask, RightPanel::Masking, "Masking (M)"),
+            ("redeye", Icon::Eye, RightPanel::RedEye, "Red Eye"),
+        ] {
+            let on = app.ui.right == panel || (panel == RightPanel::Edit && app.ui.right == RightPanel::Profiles);
+            if icon_button(ui, id, icon, sz, on, has_photo, tip).clicked() {
+                let _ = app.run(&format!("panel.{id}"), json!({}));
             }
-            separator(ui, &t);
-            if icon_button(ui, "versions", Icon::Versions, sz, app.ui.right == RightPanel::Versions, has_photo, "Versions (Shift+V)").clicked() {
-                let _ = app.run("panel.versions", json!({}));
+            if id == "edit" {
+                separator(ui, t);
             }
-            if icon_button(ui, "activity", Icon::Activity, sz, app.ui.right == RightPanel::Activity, true, "History & Activity (Y)").clicked() {
-                let _ = app.run("panel.activity", json!({}));
-            }
-            if icon_button(ui, "more", Icon::More, sz, false, true, "More").clicked() {
-                app.ui.dialog = Some(crate::state::Dialog::About);
-            }
-        });
-        // bottom icons: two buttons and one gap tall, so Info ends at the bottom margin as
-        // Presets starts at the top one
-        let bottom = ui.max_rect().bottom();
-        let mut child = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(egui::Rect::from_min_max(egui::pos2(ui.max_rect().left(), bottom - (2.0 * BUTTON_H + GAP)), ui.max_rect().right_bottom())),
-        );
-        child.vertical_centered(|ui| {
-            ui.spacing_mut().item_spacing.y = GAP;
-            let sz = vec2(t.strip_w, BUTTON_H);
-            if icon_button(ui, "keywords", Icon::Tag, sz, app.ui.right == RightPanel::Keywords, has_photo, "Keywords (K)").clicked() {
-                let _ = app.run("panel.keywords", json!({}));
-            }
-            if icon_button(ui, "info", Icon::Info, sz, app.ui.right == RightPanel::Info, has_photo, "Info (I)").clicked() {
-                let _ = app.run("panel.info", json!({}));
-            }
-        });
+        }
+        separator(ui, t);
+        if icon_button(ui, "versions", Icon::Versions, sz, app.ui.right == RightPanel::Versions, has_photo, "Versions (Shift+V)").clicked() {
+            let _ = app.run("panel.versions", json!({}));
+        }
+        if icon_button(ui, "activity", Icon::Activity, sz, app.ui.right == RightPanel::Activity, true, "History & Activity (Y)").clicked() {
+            let _ = app.run("panel.activity", json!({}));
+        }
+        if icon_button(ui, "more", Icon::More, sz, false, true, "More").clicked() {
+            app.ui.dialog = Some(crate::state::Dialog::About);
+        }
+    });
+}
+
+/// Keywords and Info.
+fn bottom_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, has_photo: bool) {
+    ui.vertical_centered(|ui| {
+        ui.spacing_mut().item_spacing.y = GAP;
+        let sz = vec2(t.strip_w, BUTTON_H);
+        if icon_button(ui, "keywords", Icon::Tag, sz, app.ui.right == RightPanel::Keywords, has_photo, "Keywords (K)").clicked() {
+            let _ = app.run("panel.keywords", json!({}));
+        }
+        if icon_button(ui, "info", Icon::Info, sz, app.ui.right == RightPanel::Info, has_photo, "Info (I)").clicked() {
+            let _ = app.run("panel.info", json!({}));
+        }
     });
 }
 
 fn separator(ui: &mut egui::Ui, t: &Tokens) {
-    let (r, _) = ui.allocate_exact_size(vec2(t.strip_w - 16.0, 1.0), egui::Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(t.strip_w - 16.0, SEPARATOR_H), egui::Sense::hover());
     ui.painter().rect_filled(r, 0.0, t.button_border.gamma_multiply(0.7));
 }
 
@@ -153,6 +223,207 @@ mod tests {
         let (top, bottom) = (presets.top(), 700.0 - info.bottom());
         assert!((top - bottom).abs() < 0.5, "Presets starts {top} below the top, Info ends {bottom} above the bottom");
         assert_eq!(info.top() - keywords.bottom(), GAP, "the bottom buttons are spaced like the top ones");
+    }
+
+    const BUTTONS: [&str; 11] = [
+        "icon:presets",
+        "icon:edit",
+        "icon:crop",
+        "icon:remove",
+        "icon:masking",
+        "icon:redeye",
+        "icon:versions",
+        "icon:activity",
+        "icon:more",
+        "icon:keywords",
+        "icon:info",
+    ];
+
+    /// Each strip button's rect and whether all of it shows (and takes clicks) in the window.
+    fn buttons(h: &crate::headless::Headless) -> Vec<(&'static str, egui::Rect, bool)> {
+        BUTTONS
+            .iter()
+            .map(|id| {
+                let rect = crate::control::widget_rect(&h.app, id).unwrap_or_else(|| panic!("{id} not registered"));
+                let hit = crate::control::widget_hit(&h.app, id).unwrap_or_else(|| panic!("{id} has no widget"));
+                let shown = hit.interact_rect.intersect(h.view.ctx.content_rect());
+                (*id, rect, shown.is_positive() && shown.height() >= rect.height() - 0.5)
+            })
+            .collect()
+    }
+
+    fn assert_no_overlap(buttons: &[(&str, egui::Rect, bool)], case: &str) {
+        for pair in buttons.windows(2) {
+            let ((a, ra, _), (b, rb, _)) = (pair[0], pair[1]);
+            assert!(rb.top() >= ra.bottom(), "{case}: {b} {rb:?} overlaps {a} {ra:?}");
+        }
+    }
+
+    /// Steps the app until the strip's buttons stop moving (its scroll is animated).
+    fn settle(h: &mut crate::headless::Headless) {
+        let (mut last, mut still) = (Vec::new(), 0);
+        for _ in 0..60 {
+            h.step();
+            let now: Vec<_> = BUTTONS.iter().map(|id| crate::control::widget_rect(&h.app, id)).collect();
+            still = if now == last { still + 1 } else { 0 };
+            if still == 3 {
+                return;
+            }
+            last = now;
+        }
+    }
+
+    /// Turns the wheel over the strip, all the way up (`dy` > 0) or down.
+    fn wheel(h: &mut crate::headless::Headless, dy: f32) {
+        let over = egui::pos2(buttons(h)[0].1.center().x, h.view.ctx.content_rect().center().y);
+        h.app.synthetic.push(egui::Event::PointerMoved(over));
+        h.app.synthetic.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, dy),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        });
+        settle(h);
+        // (the pointer stays over the strip; a key press comes after the wheel's gesture has wound down)
+        for _ in 0..120 {
+            h.step();
+        }
+        settle(h);
+    }
+
+    /// The strip button with the keyboard focus, and whether all of it shows.
+    fn focused_button(h: &crate::headless::Headless) -> Option<(&'static str, bool)> {
+        let focused = craft::ui::runtime::focus::focused_rec(&h.view.ctx)?.stop.id;
+        buttons(h)
+            .into_iter()
+            .find(|(id, ..)| crate::control::widget_hit(&h.app, id).is_some_and(|hit| hit.id == focused))
+            .map(|(id, _, shown)| (id, shown))
+    }
+
+    /// Presses Tab (or Shift+Tab) until the focus is on `until` (`None`: until it leaves the strip), checking
+    /// that each strip button the focus lands on shows in full.
+    fn walk(h: &mut crate::headless::Headless, shift: bool, until: Option<&str>, case: &str) {
+        let modifiers = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+        // (more presses than the app has focus stops before the strip)
+        for _ in 0..40 {
+            for pressed in [true, false] {
+                h.app.synthetic.push(egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed, repeat: false, modifiers });
+                h.step();
+            }
+            settle(h);
+            let focused = focused_button(h);
+            if let Some((id, shown)) = focused {
+                assert!(shown, "{case}: {id} has the keyboard focus but is out of view");
+            }
+            if focused.map(|f| f.0) == until {
+                return;
+            }
+        }
+        panic!("{case}: the focus never reached {until:?}");
+    }
+
+    /// Issue #4711: in a window too short for both groups (the app's minimum size, or a large interface
+    /// zoom), the buttons overlapped and More was drawn under Keywords. Now no button covers another, from the
+    /// first frame, and each one shows, at the top or once the strip is scrolled down.
+    #[test]
+    fn in_a_short_strip_no_button_covers_another_and_each_can_be_reached() {
+        for (size, zoom) in [([900.0, 560.0], 1.0), ([1280.0, 800.0], 1.5), ([1600.0, 1000.0], 2.0), ([1600.0, 1000.0], 1.0)] {
+            let case = format!("{}x{} at zoom {zoom}", size[0], size[1]);
+            let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Services::default());
+            app.ui.settings.gpu = false;
+            let mut h = crate::headless::Headless::new(app, size, 1.0);
+            h.view.ctx.set_zoom_factor(zoom);
+            for frame in 0..4 {
+                h.step();
+                if crate::control::widget_rect(&h.app, "icon:info").is_some() {
+                    assert_no_overlap(&buttons(&h), &format!("{case}, frame {frame}"));
+                }
+            }
+            let before = buttons(&h);
+            assert!(before[0].2, "{case}: Presets shows");
+            let (presets, more) = (before[0].1, before[8].1);
+            assert!((more.bottom() - presets.top() - TOP_H).abs() < 0.5, "{case}: Presets to More is {TOP_H} high");
+            wheel(&mut h, -2000.0);
+            let after = buttons(&h);
+            for ((id, _, shown_before), (_, _, shown_after)) in before.iter().zip(&after) {
+                assert!(*shown_before || *shown_after, "{case}: {id} never shows");
+            }
+            if size == [1600.0, 1000.0] && zoom == 1.0 {
+                // with room for both groups the layout is as before: nothing scrolls, and Info ends as far above
+                // the strip's bottom as Presets starts below its top
+                assert!(before.iter().all(|b| b.2), "{case}: every button shows");
+                assert_eq!(before.iter().map(|b| b.1).collect::<Vec<_>>(), after.iter().map(|b| b.1).collect::<Vec<_>>(), "{case}: nothing scrolls");
+                let strip = h.view.ctx.content_rect(); // (the strip runs from under the top bar to the window's bottom)
+                let (top, bottom) = (presets.top() - Tokens::get(&h.view.ctx).top_bar_h, strip.bottom() - before[10].1.bottom());
+                assert!((top - bottom).abs() < 0.5, "{case}: Presets starts {top} below the strip's top, Info ends {bottom} above its bottom");
+            }
+        }
+    }
+
+    /// In a strip that scrolls, a press near a button's right edge goes to the button: no scroll bar is drawn over it.
+    #[test]
+    fn in_a_short_strip_the_right_edge_of_a_button_takes_its_click() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+        app.ui.settings.gpu = false;
+        let mut h = crate::headless::Headless::new(app, [900.0, 560.0], 1.0);
+        settle(&mut h);
+        let crop = buttons(&h)[2].1;
+        let at = egui::pos2(crop.right() - 4.0, crop.center().y);
+        h.app.synthetic.push(egui::Event::PointerMoved(at));
+        settle(&mut h);
+        for pressed in [true, false] {
+            h.app.synthetic.push(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.step();
+        }
+        settle(&mut h);
+        assert_eq!(h.app.ui.right, RightPanel::Crop, "the press at {at:?} opens Crop");
+    }
+
+    /// A strip scrolled down, then made tall enough for both groups, then short again, starts again at the top,
+    /// with Presets in view.
+    #[test]
+    fn a_strip_that_scrolls_again_starts_at_the_top() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Services::default());
+        app.ui.settings.gpu = false;
+        let mut h = crate::headless::Headless::new(app, [900.0, 560.0], 1.0);
+        settle(&mut h);
+        wheel(&mut h, -2000.0);
+        assert!(!buttons(&h)[0].2, "scrolled down, Presets is out of view");
+        h.size = vec2(900.0, 1000.0);
+        settle(&mut h);
+        assert!(buttons(&h).iter().all(|b| b.2), "tall enough, every button shows");
+        h.size = vec2(900.0, 560.0);
+        settle(&mut h);
+        assert!(buttons(&h)[0].2, "short again, the strip starts at the top");
+    }
+
+    /// In a strip too short for both groups, the keyboard focus is never on a button out of sight: not on a walk
+    /// down the strip, not on Shift+Tab into Info from the region after the strip while it shows its top, and not on
+    /// Tab into Presets while the strip is scrolled down.
+    #[test]
+    fn in_a_short_strip_the_focused_button_is_brought_into_view() {
+        // (with a photo open, so every button takes the focus)
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+        assert!(app.session.active().is_some(), "the demo opens a photo");
+        app.ui.settings.gpu = false;
+        let mut h = crate::headless::Headless::new(app, [900.0, 560.0], 1.0);
+        settle(&mut h);
+        assert!(!buttons(&h)[10].2, "Info starts out of view");
+        walk(&mut h, false, Some("icon:info"), "Tab down the strip");
+        walk(&mut h, false, None, "Tab out of the strip");
+        wheel(&mut h, 2000.0);
+        assert!(!buttons(&h)[10].2, "Info is out of view again");
+        walk(&mut h, true, Some("icon:info"), "Shift+Tab into Info from after the strip");
+        walk(&mut h, true, None, "Shift+Tab up and out of the strip");
+        wheel(&mut h, -2000.0);
+        assert!(!buttons(&h)[0].2, "Presets is out of view");
+        walk(&mut h, false, Some("icon:presets"), "Tab into Presets from before the strip");
     }
 }
 

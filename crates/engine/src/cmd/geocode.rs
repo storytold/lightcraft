@@ -318,7 +318,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             reverse
         ),
-        cmd!(query "metadata.placeNamesStatus", "Place Names Status", [], None, "{dataset?: folder} → {downloaded, bytes, path, attribution, source}", always, status),
+        cmd!(read "metadata.placeNamesStatus", "Place Names Status", [], None, "{dataset?: folder} → {downloaded, bytes, path, attribution, source}", always, status),
     ];
     #[cfg(not(target_arch = "wasm32"))]
     v.push(cmd!(

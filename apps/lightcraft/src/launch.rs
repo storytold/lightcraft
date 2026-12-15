@@ -14,6 +14,8 @@ OPTIONS:
   --memory         throwaway in-memory session (alias --demo); nothing is saved
   --control PORT   serve the JSON-lines control channel on 127.0.0.1:PORT (env LIGHTCRAFT_CONTROL_PORT;
                    see docs/control-protocol.md)
+  --no-update-check
+                   skip the Stable release check at startup for this run; manual checks still work
   --version, --help
 
 ENVIRONMENT:
@@ -58,11 +60,12 @@ pub(crate) fn launch_library_choice(
 pub(crate) struct LaunchArgs {
     pub(crate) files: Vec<String>,
     pub(crate) library: Option<std::path::PathBuf>,
-    pub(crate) notices: Vec<String>,
+    pub(crate) notices: Vec<lightcraft_ui_egui::panels::notices::Notice>,
 }
 
 pub(crate) fn launch_imports_in(args: &[String], cwd: Option<&std::path::Path>, home: Option<&std::path::Path>) -> LaunchArgs {
     use lightcraft_engine::import::{LaunchPath, launch_deadline, launch_path_until};
+    use lightcraft_ui_egui::panels::notices::{self as heading, Notice};
     let (mut files, mut notices, mut library) = (Vec::new(), Vec::new(), None);
     // one deadline for every argument's library check: they all run before the window opens
     let deadline = launch_deadline();
@@ -71,13 +74,18 @@ pub(crate) fn launch_imports_in(args: &[String], cwd: Option<&std::path::Path>, 
             Some(LaunchPath::Library(dir)) if library.is_none() => library = Some(std::path::PathBuf::from(dir)),
             Some(LaunchPath::Library(dir)) => {
                 log::warn!("one library at a time: not opening {dir} given at launch");
-                notices.push(format!("{dir} was not opened: LightCraft opens one library at a time. Open it with File ▸ Open Library…"));
+                notices.push(Notice::new(
+                    heading::LIBRARY_NOT_OPENED,
+                    format!("{dir} was not opened: LightCraft opens one library at a time. Open it with File ▸ Open Library…"),
+                ));
             }
             Some(LaunchPath::Import(p)) => files.push(p),
             Some(LaunchPath::Refused { path, why }) => {
                 log::warn!("not importing {path} given at launch: {why}");
-                notices
-                    .push(format!("{path} was not imported: it is {why}. To import from it, choose a folder inside it with File → Import Photos…"));
+                notices.push(Notice::new(
+                    heading::NOT_IMPORTED,
+                    format!("{path} was not imported: it is {why}. To import from it, choose a folder inside it with File → Import Photos…"),
+                ));
             }
             None => {}
         }

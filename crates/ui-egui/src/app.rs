@@ -8,6 +8,7 @@ use super::{
     TOAST_SECONDS, UiState, Value, docking, drop_overlay, export_task, focus_scan, frame_rate, headless, i18n, import, lightroom_import, menus,
     merge, panels, pick, recheck, render, shortcuts, slideshow_export, state, sync, tasks, theme, updates_ui, widgets,
 };
+use craft::host::target::{Caps, ShellInfo};
 
 mod completion;
 mod control;
@@ -22,9 +23,18 @@ pub(crate) use frame::import_tick_allowed;
 #[cfg(test)]
 pub(crate) use screenshot::shot_ready;
 
-/// Installs the framework runtime on `ctx` (once; a second call is a no-op), with egui's wheel modifiers.
+/// Installs the framework runtime for a context without a native menu service, such as a headless view.
 pub(crate) fn install_runtime(ctx: &egui::Context) -> Result<(), String> {
-    let mut spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::default(), std::sync::Arc::new(craft::window::system::NoWindows));
+    install_runtime_for_host(ctx, ShellInfo::default(), false)
+}
+
+/// Installs the runtime once per context, with egui's wheel modifiers and the menu service the host provides.
+fn install_runtime_for_host(ctx: &egui::Context, mut shell: ShellInfo, native_menu: bool) -> Result<(), String> {
+    if !native_menu {
+        // macOS can provide a native menu, but this host needs the SDK to draw its in-window titles.
+        shell.caps.remove(Caps::NATIVE_MENU_BAR);
+    }
+    let mut spec = craft::ui::InstallSpec::new(shell, std::sync::Arc::new(craft::window::system::NoWindows));
     ctx.options(|options| {
         spec.wheel.zoom = options.input_options.zoom_modifier;
         spec.wheel.sideways = options.input_options.horizontal_scroll_modifier;
@@ -48,8 +58,18 @@ impl LightcraftApp {
     }
 
     /// A host must not report successful startup with an unsensed SDK shell or About dialog.
+    /// Set `native_menu` to the host's choice before the first installation on this context.
     pub fn try_install_framework(&self, ctx: &egui::Context) -> Result<(), String> {
-        install_runtime(ctx)?;
+        let shell = ShellInfo::default();
+        // Match the desktop launcher's XWayland preference. On native Wayland the runtime
+        // must know to avoid misaligned bitmap cursors under display scaling.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let shell = if std::env::var_os("DISPLAY").is_some() && std::env::var_os("LIGHTCRAFT_WAYLAND").is_none() {
+            shell
+        } else {
+            shell.backend(craft::host::target::Backend::from_env())
+        };
+        install_runtime_for_host(ctx, shell, self.native_menu)?;
         // (before LightCraft's own fonts reach the context in its first pass)
         theme::tell_framework_fonts(ctx);
         completion::install(ctx);
@@ -83,6 +103,8 @@ impl LightcraftApp {
             smart_rules_refocus: Default::default(),
             quit_confirmed: false,
             control_rx: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            agents: Default::default(),
             pending_screenshots: vec![],
             pending_gestures: vec![],
             layout_epoch: 0,
@@ -122,10 +144,13 @@ impl LightcraftApp {
             styled: false,
             font_language: i18n::Locale::En,
             chinese_font: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            os_font_candidates: std::sync::Arc::new(craft::ui::fonts::SystemCandidates),
             fonts_ready: false,
             last_time: 0.0,
             canvas_rect: None,
             image_rect: None,
+            after_pane: None,
             grid_scroll: None,
             film_scroll: None,
             map_drawn: Default::default(),
@@ -137,6 +162,7 @@ impl LightcraftApp {
             next_widgets: vec![],
             next_widget_hits: vec![],
             gesture: None,
+            crop_owner: None,
             space_hand: None,
             brush_live: None,
             loupe_shown: None,
@@ -164,7 +190,8 @@ impl LightcraftApp {
             sync_run: None,
             lightroom: None,
             lightroom_last: None,
-            lightroom_result: None,
+            lightroom_queue: None,
+            lightroom_results: Vec::new(),
             review_pending: None,
             review_pending_listed: None,
             shown_library: None,
@@ -208,6 +235,19 @@ impl LightcraftApp {
         self.control_rx = Some(rx);
         // keep CPU copies of photo textures so `ui.screenshot {"headless": true}` can draw them
         self.renderer.keep_pixels = true;
+        self
+    }
+
+    /// Attach the agent link ([`crate::agents`]). With the suite's `AI-MCP` flag, keep CPU copies of
+    /// photo textures from the first render on, as `--control` does: an agent's
+    /// `ui.screenshot {"headless": true}` draws them, and a texture made without one isn't remade
+    /// when the launcher's switch turns on later.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_agents(mut self, agents: crate::agents::Agents) -> Self {
+        if agents.mcp_flag() {
+            self.renderer.keep_pixels = true;
+        }
+        self.agents = agents;
         self
     }
 
@@ -256,6 +296,17 @@ impl LightcraftApp {
         }
     }
 
+    /// Finish the drag in progress (a panel or tool that is left ends it first). It goes through the command, so an
+    /// Auto white balance the commit kept for a photo that did not load is toasted as it is after a slider release.
+    /// (`run_command`, not `run`: the command this is part of notes the panels and the selection once, at its end)
+    pub(crate) fn end_drag(&mut self) {
+        // (with none open the command would do nothing but add an entry to the command journal)
+        if self.session.interaction.is_none() {
+            return;
+        }
+        let _ = self.run_command("develop.endInteraction", serde_json::json!({}));
+    }
+
     /// Run a UI or engine command by id. The single entry point for every frontend path.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
         self.run_typed(id, params).map_err(|e| e.message)
@@ -274,7 +325,13 @@ impl LightcraftApp {
         // (seen before and after each command, so a selection changed and changed back between two
         // UI passes still counts as changed)
         self.selection_changes();
+        let mask = self.session.active_mask;
         let r = self.run_command(id, params);
+        // a gradient picked to draw a component goes into the mask selected when it was picked: selecting another
+        // mask (or another photo) puts it down, so the drag can't add it to a mask nobody chose it for
+        if self.session.active_mask != mask && crate::panels::detail::gradient_tool(&self.ui.tool).is_some_and(|(_, op)| op.is_some()) {
+            self.ui.tool.clear();
+        }
         // the panel a command left on show is noted now, not at the next frame, success or not: the next command
         // of the same frame (a script, queued shortcuts) sees it (Close Panel, B, Done = the column stays hidden)
         self.ui.note_right();
@@ -332,9 +389,15 @@ impl LightcraftApp {
             // menu), it must not keep a search that no longer applies (issue #1648)
             self.ui.search.clear();
         }
-        if r.is_ok() && id == "mask.addComponent" && params.get("kind").and_then(Value::as_str) != Some("colorRange") && self.ui.tool == "colorRange"
-        {
-            self.ui.tool.clear();
+        if r.is_ok() && id == "mask.addComponent" && matches!(self.ui.tool.as_str(), "colorRange" | "brush" | "object") {
+            // The eyedropper, the brush and the object tool take every press on the photo, so the
+            // handles of a gradient (or any other shape) added meanwhile would be dead: disarm them.
+            // A component of the tool's own kind keeps it (Pick → another colour range, Brush →
+            // Brush, Object → another object). An omitted kind is a brush, as in the engine.
+            let kind = params.get("kind").and_then(Value::as_str).unwrap_or("brush");
+            if kind != self.ui.tool {
+                self.ui.tool.clear();
+            }
         }
         // (a mask's sliders don't switch the overlay off, and creating or picking a mask doesn't
         // switch it on: one rule decides when it shows, see `panels::detail::overlay_mask`)
@@ -353,9 +416,18 @@ impl LightcraftApp {
                 _ => None,
             };
             if let Some(message) = completed {
-                let now = self.tick_now();
-                self.ui.toast = Some((message, now + TOAST_SECONDS, None));
+                let until = self.tick_now() + TOAST_SECONDS;
+                self.set_toast_before_warning(message, until, true);
             }
+        }
+        // photos whose Auto white balance stayed as it was, their pixels not loading: said, not only logged
+        let kept = r.as_ref().ok().and_then(|v| v.get("autoWbKept")).and_then(Value::as_array).map_or(0, Vec::len);
+        if kept > 0 {
+            let message =
+                i18n::tr_format!("Auto white balance kept on {count} photo{}: the pixels could not be read.", i18n::plural_s(kept), count = kept);
+            let until = self.tick_now() + TOAST_SECONDS;
+            self.ui.kept_wb_toast = Some((message.clone(), until));
+            self.ui.toast = Some((message, until, None));
         }
         if r.is_ok() && matches!(id, "photo.label" | "photo.clearLabel") {
             // Clear Color Label takes no colour: whatever `label` it is given, the photo's label is cleared
@@ -517,6 +589,8 @@ impl LightcraftApp {
         }
         let msgs: Vec<String> = ended.iter().filter(|b| !b.reported.swap(true, Ordering::Relaxed)).map(|b| Self::build_message(b)).collect();
         if !msgs.is_empty() {
+            // (what the build kept may be the thumbnail of a cell that showed the cloud)
+            self.renderer.retry_online_only(None);
             self.toast(ctx, msgs.join("; "));
         }
     }
@@ -585,8 +659,24 @@ impl LightcraftApp {
 
     /// A toast that stays `secs` seconds (messages that say where to look or what to do next).
     pub fn toast_for(&mut self, _ctx: &egui::Context, text: impl Into<String>, secs: f64) {
+        let until = self.tick_now() + secs;
+        self.set_toast_before_warning(text.into(), until, true);
+    }
+
+    /// Shows `text` until `until`, before the warning that a command's photo could not be read while it shows (a toast
+    /// set meanwhile doesn't replace it). The warning keeps the expiry it was given, so later toasts can't keep an old
+    /// read failure announced: with `end_with_warning` the combined toast ends when the warning does, if that is
+    /// sooner; an error the user has to read keeps its own time.
+    fn set_toast_before_warning(&mut self, mut text: String, mut until: f64, end_with_warning: bool) {
         let t = self.tick_now();
-        self.ui.toast = Some((text.into(), t + secs, None));
+        if let Some((warning, w_until)) = self.ui.kept_wb_toast.as_ref().filter(|(_, u)| *u >= t) {
+            let sep = if text.ends_with(['.', '!', '?']) { " " } else { ". " };
+            text = format!("{text}{sep}{warning}");
+            if end_with_warning {
+                until = until.min(*w_until);
+            }
+        }
+        self.ui.toast = Some((text, until, None));
     }
 
     /// Reverse geocoding: say how a place-names download ended (a failure stays readable, with what to do).
@@ -617,7 +707,7 @@ impl LightcraftApp {
     /// Preparing photos in the background ([`lightcraft_engine::prep`]): the whole view's previews
     /// once the user is culling in the loupe, built from the photo on screen in the direction of travel.
     /// Advanced on every logic pass, the hidden ones too (a minimised window keeps preparing).
-    fn background_prep(&mut self, ctx: &egui::Context) {
+    pub(crate) fn background_prep(&mut self, ctx: &egui::Context) {
         #[cfg(test)]
         {
             self.prep_ticks += 1;
@@ -630,9 +720,22 @@ impl LightcraftApp {
         if self.session.preview_build.as_ref().is_some_and(|b| b.running()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
+        // the build's photos are planned a slice a frame: the next frame goes on with them
+        if self.session.prep_planning() {
+            ctx.request_repaint();
+        }
         // a build that couldn't start tries again at its time, also when nothing else draws a frame
         if let Some(wait) = self.session.prep_retry_in() {
             ctx.request_repaint_after(wait);
+        }
+    }
+
+    /// The background preparation waiting for the library's denoise index (it was just opened):
+    /// run after this pass's denoise pump, it asks for the pass at the next pump, also when nothing
+    /// else draws a frame. Once the index is made, that pass looks at the view and the wait ends.
+    pub(crate) fn prep_index_wake(&self, ctx: &egui::Context, now: f64) {
+        if self.session.prep_waits_for_denoise_index() {
+            ctx.request_repaint_after(panels::denoise::next_pump_in(self, now));
         }
     }
 
@@ -707,8 +810,8 @@ impl LightcraftApp {
 
     /// A toast for an error the user has to read and act on (stays 6 s).
     pub fn toast_error(&mut self, _ctx: &egui::Context, text: impl Into<String>) {
-        let t = self.tick_now();
-        self.ui.toast = Some((text.into(), t + 6.0, None));
+        let until = self.tick_now() + 6.0;
+        self.set_toast_before_warning(text.into(), until, false);
     }
 
     /// The process is about to end (settings and library are saved by then): make sure nothing is
@@ -829,6 +932,7 @@ impl LightcraftApp {
         crate::shortcuts::hold_alt_digits(self, &ctx);
         self.ui_pass(&ctx);
         self.draw_window(ui);
+        crate::shortcuts::finish_deferred(self, &ctx);
         self.capture_ui_completion(&ctx);
     }
 }
@@ -896,4 +1000,29 @@ pub(crate) fn brush_stroke_ends_before(id: &str) -> bool {
             | "edit.undo"
             | "edit.redo"
     )
+}
+
+#[cfg(test)]
+mod runtime_menu_tests {
+    use super::{Caps, ShellInfo, install_runtime_for_host};
+    use craft::host::target::{MenuPlacement, Os, Runtime};
+    use craft::ui::runtime::windows::WindowHost;
+
+    #[test]
+    fn installed_mac_shell_menu_follows_the_host_service() {
+        let mut mac = ShellInfo::default();
+        mac.os = Os::Mac;
+        mac.runtime = Runtime::Native;
+        mac.caps = Caps::native(Os::Mac);
+
+        for (native_menu, placement) in [(false, MenuPlacement::InWindow), (true, MenuPlacement::ScreenTop)] {
+            let ctx = egui::Context::default();
+            install_runtime_for_host(&ctx, mac.clone(), native_menu).unwrap();
+            let installed = WindowHost::of(&ctx).shell();
+            assert_eq!(installed.menu(), placement);
+            assert_eq!(installed.os, Os::Mac);
+            assert_eq!(installed.window.chrome, mac.window.chrome);
+            assert_eq!(installed.caps, if native_menu { mac.caps } else { mac.caps.difference(Caps::NATIVE_MENU_BAR) });
+        }
+    }
 }

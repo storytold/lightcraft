@@ -76,7 +76,7 @@ Read on 2026-11-24; re-read anything that may have moved before `nightly-signer`
 | `manual_actors` / `automatic_signer_actors` | the five release managers / `[]` | release-managers team (id 19837241); equals the producer caller's `manual-actors` |
 | `max_age_seconds`, `max_artifact_bytes` | `86400`, `2147483648` | Go-live checklist |
 | `platforms` | three rows | Stable Learning Machines signing identities (Windows Authenticode subject, Linux OpenPGP fingerprint, macOS Developer ID team `DJ6XS33FX8`) |
-| `candidate_policy.required_workflows` | CI (`ci.yml`, workflow `380135819`), `gate / gate (ubuntu-24.04)` | Workflow list API and recent `main` push runs |
+| `candidate_policy.required_workflows` | CI (`ci.yml`, workflow `380135819`), `gate / gate (ubuntu-24.04)` (the test shards) and `gate / lint (ubuntu-24.04)` (the lint leg) | Workflow list API and recent `main` push runs |
 | `candidate_policy.sonar` | `storytold` / `storytold_lightcraft`, app `12526` | `sonar-project.properties`; the SonarCloud check on `main` commits |
 | Sonar conditions | `new_security_rating` accepted (max 5); the other five required | Standard StoryTold SonarCloud quality gate |
 | Sonar `issue_types` / `debt` | `VULNERABILITY`; `[]` | `api/issues/search` on `main` |

@@ -230,28 +230,108 @@ pub(super) fn rename_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
         .color(t.text_dim),
     );
     let (preview, total) = rename_preview(app, ui.ctx(), template, *start as usize);
-    match &preview {
-        Some(rows) => {
-            egui::Grid::new("rename-preview").num_columns(3).spacing([8.0, 2.0]).show(ui, |ui| {
-                for pl in rows {
-                    ui.label(egui::RichText::new(&pl.from).color(t.text_dim));
-                    let (arrow, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-                    crate::icons::paint(ui.painter(), arrow, crate::icons::Icon::ChevronRight, t.text_dim);
-                    ui.label(egui::RichText::new(&pl.to).color(t.text));
-                    ui.end_row();
-                }
-            });
-        }
-        None => {
-            ui.horizontal(|ui| {
-                crate::progress::spinner(ui, 12.0);
-                ui.label(egui::RichText::new(crate::i18n::tr("Checking names…")).color(t.text_dim));
-            });
-        }
-    }
+    preview_slot(ui, t, preview.as_deref(), total);
     let more = total.saturating_sub(RENAME_PREVIEW_ROWS);
     if more > 0 {
         ui.label(egui::RichText::new(crate::i18n::tr_format!("… and {more} more", more = more)).color(t.text_dim));
+    }
+}
+
+/// Keep the centered dialog the same size when the worker publishes. Give each sampled file one
+/// line in both states. Elision and full-name tooltips never change the dialog's size.
+fn preview_slot(ui: &mut egui::Ui, t: &Tokens, rows: Option<&[lightcraft_engine::rename::RenamePlan]>, total: usize) {
+    let count = total.min(RENAME_PREVIEW_ROWS);
+    if count == 0 {
+        return;
+    }
+    let icon = 16.0;
+    let gap = 2.0;
+    let row_height = ui.text_style_height(&egui::TextStyle::Body).max(icon).ceil();
+    let width = ui.available_width();
+    let height = row_height * count as f32 + gap * (count - 1) as f32;
+    let (slot, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let row = |index: usize| egui::Rect::from_min_size(slot.min + egui::vec2(0.0, index as f32 * (row_height + gap)), egui::vec2(width, row_height));
+    let child =
+        |ui: &mut egui::Ui, rect| ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    if let Some(rows) = rows {
+        let arrow_width = icon.min(width);
+        let column_gap = 8.0_f32.min((width - arrow_width) * 0.25);
+        let name_width = (width - arrow_width - 2.0 * column_gap).max(0.0);
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        // Cap the source column at half, but give its unused space to the destinations.
+        let from_width = ui
+            .fonts_mut(|fonts| {
+                rows.iter().take(count).fold(0.0_f32, |max, plan| {
+                    max.max(fonts.layout_job(egui::text::LayoutJob::simple_singleline(plan.from.clone(), font.clone(), t.text_dim)).size().x)
+                })
+            })
+            .ceil()
+            .min(name_width * 0.5);
+        for (index, plan) in rows.iter().take(count).enumerate() {
+            let row = row(index);
+            let from = egui::Rect::from_min_size(row.min, egui::vec2(from_width, row_height));
+            let arrow_at = from.right() + column_gap;
+            let arrow = egui::Rect::from_center_size(egui::pos2(arrow_at + arrow_width * 0.5, row.center().y), egui::vec2(arrow_width, arrow_width));
+            let to = egui::Rect::from_min_size(egui::pos2(arrow.right() + column_gap, row.top()), egui::vec2(name_width - from_width, row_height));
+            preview_name(ui, from, (index, false), &plan.from, &font, t.text_dim);
+            crate::icons::paint(ui.painter(), arrow, crate::icons::Icon::ChevronRight, t.text_dim);
+            preview_name(ui, to, (index, true), &plan.to, &font, t.text);
+        }
+    } else {
+        let row = row(0);
+        let mut pending = child(ui, row);
+        if width >= 24.0 {
+            crate::progress::spinner(&mut pending, 12.0);
+        }
+        pending.add(egui::Label::new(egui::RichText::new(crate::i18n::tr("Checking names…")).color(t.text_dim)).truncate());
+    }
+}
+
+fn preview_name(ui: &egui::Ui, rect: egui::Rect, key: (usize, bool), name: &str, font: &egui::FontId, color: egui::Color32) {
+    let (galley, shortened) = ui.fonts_mut(|fonts| {
+        let mut layout = |text| fonts.layout_job(egui::text::LayoutJob::simple_singleline(text, font.clone(), color));
+        let full = layout(name.into());
+        if full.size().x <= rect.width() {
+            return (full, false);
+        }
+        // Keep roughly twice as much of the end as the start: sequence, collision suffix,
+        // and extension are usually there. Test fitted text with the actual proportional font.
+        let mut offsets: Vec<_> = name.char_indices().map(|(byte, _)| byte).collect();
+        offsets.push(name.len());
+        let mut low = 0;
+        let mut high = offsets.len().saturating_sub(2);
+        let mut fitted = layout("…".into());
+        while low < high {
+            let keep = low + (high - low).div_ceil(2);
+            let prefix = keep / 3;
+            let suffix = keep - prefix;
+            let candidate = layout(format!("{}…{}", &name[..offsets[prefix]], &name[offsets[offsets.len() - 1 - suffix]..]));
+            if candidate.size().x <= rect.width() {
+                fitted = candidate;
+                low = keep;
+            } else {
+                high = keep - 1;
+            }
+        }
+        (fitted, true)
+    });
+    let sense = if shortened { egui::Sense::focusable_noninteractive() } else { egui::Sense::hover() };
+    let response = ui.interact(rect, ui.make_persistent_id(("rename-preview-name", key)), sense);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, response.enabled(), name));
+    let painter = ui.painter().with_clip_rect(rect);
+    if galley.size().x <= rect.width() {
+        painter.galley(egui::pos2(rect.left(), rect.center().y - galley.size().y * 0.5), galley, color);
+    }
+    if shortened {
+        if response.has_focus() {
+            if response.gained_focus() {
+                response.scroll_to_me(None);
+            }
+            painter.rect_stroke(rect, 2.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
+            egui::Tooltip::for_widget(&response).show(|ui| ui.add(egui::Label::new(name).wrap()));
+        } else {
+            response.on_hover_text(name);
+        }
     }
 }
 

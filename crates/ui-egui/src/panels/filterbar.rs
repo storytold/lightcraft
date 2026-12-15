@@ -416,6 +416,23 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             .map(|(l, v, e)| (l.to_string(), json!({"edited": v}), f.edited == e))
             .collect(),
     );
+    // originals and their virtual copies, apart from the file type so the two combine (#5029)
+    let copy_label = match f.virtual_copy {
+        None => "Originals and copies",
+        Some(false) => "Originals",
+        Some(true) => "Virtual copies",
+    };
+    picker(
+        app,
+        ui,
+        "virtualCopy",
+        copy_label,
+        f.virtual_copy.is_some(),
+        [("Originals and copies", Value::Null, None), ("Originals", json!(false), Some(false)), ("Virtual copies", json!(true), Some(true))]
+            .into_iter()
+            .map(|(l, v, c)| (l.to_string(), json!({"virtualCopy": v}), f.virtual_copy == c))
+            .collect(),
+    );
 
     // metadata pickers
     let ui: &mut egui::Ui = if two_rows { &mut row2 } else { &mut row1 };
