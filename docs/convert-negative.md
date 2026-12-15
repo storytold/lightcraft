@@ -69,7 +69,7 @@ part of the film's characteristic curve, so each channel is read relative to the
 removes the orange mask), levelled between its black and white points in density space, and then
 coloured and toned. A preset carries what belongs to the film (the contrast of each layer, its typical
 mask colour, a tone profile, a colour model, warmth and toning); the measurement carries what belongs
-to the scan. Without a measurement the preset's typical mask colour stands in for the film base.
+to the scan. Without a measurement the preset's typical mask colour stands in for the film base. A scan with no tonal range to measure (a blank frame of film base) is converted this way, so its film base can still be picked.
 
 In the pipeline it is the first step of the scene-linear stage ([`crates/pipeline/src/negative.rs`](../crates/pipeline/src/negative.rs)),
 before the camera's local tone mapping and white balance, so the measurement, the selectors and the
@@ -88,9 +88,9 @@ are their makers' trademarks and only say which stock a recipe takes after.
 
 | Command | What it does |
 |---|---|
-| `photo.convertNegative` | Photo ▸ Convert Negative: switches the conversion on (measuring it if it has no measurement) and opens the panel. No photo selected: an error. |
-| `develop.negative` | Switches the conversion on or off and sets its choices; see the parameters below. Returns the conversion, with `presetName`, `balance` and, when it measured, the `border` used (%). |
-| `develop.negativePick` | `{x, y, target?}`: the film base (`target: "base"`, the default) or the gray point (`"gray"`) from the scan at a normalized point (outside 0 … 1: the nearest edge). Switches the conversion on and to Advanced, and measures it first if it has no measurement. |
+| `photo.convertNegative` | Photo ▸ Convert Negative: switches the conversion on (measuring it if it has no measurement) and opens the panel. No photo selected: an error. A scan that can't be measured is converted without a measurement, with the reason in `notMeasured` (the app shows it as a toast). |
+| `develop.negative` | Switches the conversion on or off and sets its choices; see the parameters below. Returns the conversion, with `presetName`, `balance` and, when it measured, the `border` used (%). Switching on a photo with no measurement that can't be measured (a flat frame) still converts, with no measurement, and `notMeasured` holds the reason; a stated `measure: true`, `border` or `balance` change is an error instead. |
+| `develop.negativePick` | `{x, y, target?}`: the film base (`target: "base"`, the default) or the gray point (`"gray"`) from the scan at a normalized point (outside 0 … 1: the nearest edge). Switches the conversion on and to Advanced, and measures it first if it has no measurement. If that measurement fails the pick is kept with no measurement and `notMeasured` holds the reason. |
 | `develop.set` | The sliders above, by id. |
 
 `develop.negative` parameters (each optional; an unknown name or a wrong type is an error, and then

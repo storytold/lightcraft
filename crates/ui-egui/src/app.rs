@@ -429,6 +429,14 @@ impl LightcraftApp {
             self.ui.kept_wb_toast = Some((message.clone(), until));
             self.ui.toast = Some((message, until, None));
         }
+        // a conversion that went on without a measurement: the scan could not be measured (rule: no partial result as success)
+        if matches!(id, "develop.negative" | "develop.negativePick")
+            && let Some(why) = r.as_ref().ok().and_then(|v| v.get("notMeasured")).and_then(Value::as_str)
+        {
+            let message = i18n::tr_format!("The scan could not be measured, so the film preset's levels are used: {why}", why = why);
+            let until = self.tick_now() + 6.0;
+            self.set_toast_before_warning(message, until, false);
+        }
         if r.is_ok() && matches!(id, "photo.label" | "photo.clearLabel") {
             // Clear Color Label takes no colour: whatever `label` it is given, the photo's label is cleared
             let label = params.get("label").and_then(Value::as_str).and_then(lightcraft_catalog::ColorLabel::parse).filter(|_| id == "photo.label");

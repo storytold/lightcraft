@@ -1383,8 +1383,13 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             // measurement yet (a pasted or old conversion)
             let ready =
                 app.session.develop_of(id).is_some_and(|d| d.negative.enabled && d.section_enabled("negative") && d.negative.measured.is_some());
-            if !ready && let Err(e) = app.run("develop.negative", json!({})) {
-                return Some(Err(e));
+            // (a scan that can't be measured is converted without a measurement: the reason goes on to the result)
+            let mut not_measured = None;
+            if !ready {
+                match app.run("develop.negative", json!({})) {
+                    Ok(v) => not_measured = v.get("notMeasured").cloned(),
+                    Err(e) => return Some(Err(e)),
+                }
             }
             app.ui.right = RightPanel::Negative;
             app.ui.view = ViewMode::Detail;
@@ -1396,7 +1401,11 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             if !app.ui.tool.starts_with("neg") {
                 app.ui.tool.clear();
             }
-            Ok(json!({"converted": true}))
+            let mut out = json!({"converted": true});
+            if let Some(why) = not_measured {
+                out["notMeasured"] = why;
+            }
+            Ok(out)
         }
         "panel.info" => {
             panel(app, ctx, RightPanel::Info, "Info");

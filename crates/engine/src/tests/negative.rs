@@ -118,7 +118,7 @@ fn booleans_must_be_booleans_and_atomic_on_error() {
     // a valid preset next to an invalid tone changes nothing
     assert!(s.execute("develop.negative", &json!({"preset": "Gold 200", "tone": "spicy"})).is_err());
     assert_eq!(negative(&s), lightcraft_develop::Negative::default());
-    for p in [json!({"target": 123}), json!({"x": 0.5, "y": 0.5, "target": 7})] {
+    for p in [json!({"x": 0.5, "y": 0.5, "target": 123}), json!({"x": 0.5, "y": 0.5, "target": 7})] {
         assert!(s.execute("develop.negativePick", &p).is_err(), "{p}");
     }
     assert_eq!(negative(&s), lightcraft_develop::Negative::default());
@@ -1562,4 +1562,40 @@ fn a_merge_measures_the_crop_it_stores() {
         .execute("develop.merge", &settings(json!({"measure_neutral": false, "measured": m}), json!({"scale": 50, "constrain_crop": true})))
         .unwrap();
     assert_eq!(measured(&given), m);
+}
+
+/// A blank frame of film base: one colour all over, so the scan has no tonal range to measure.
+fn flat_frame() -> Session {
+    use crate::media::SourceLevel;
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let img = std::sync::Arc::new(lightcraft_raster::Rgb32f::from_fn(48, 32, |_, _| [0.8, 0.5, 0.3]));
+    s.media.insert(id, SourceLevel::Thumb, img.clone());
+    s.media.insert(id, SourceLevel::Preview, img);
+    s
+}
+
+#[test]
+fn a_flat_frame_converts_without_a_measurement_and_says_why() {
+    let mut s = flat_frame();
+    let r = s.execute("develop.negative", &json!({})).unwrap();
+    assert_eq!(r["enabled"], true, "{r}");
+    assert!(r["notMeasured"].as_str().is_some_and(|w| !w.is_empty()), "{r}");
+    assert!(negative(&s).enabled && negative(&s).measured.is_none());
+    // a stated measurement, border or balance is still asked for, so it fails
+    for p in [json!({"measure": true}), json!({"border": 10}), json!({"balance": "scene"})] {
+        assert!(s.execute("develop.negative", &p).is_err(), "{p}");
+    }
+    // a photo with a measurement reports none missing
+    let mut s = Session::with_demo();
+    assert!(s.execute("develop.negative", &json!({})).unwrap().get("notMeasured").is_none());
+}
+
+#[test]
+fn a_flat_frame_can_be_picked_from_without_a_measurement() {
+    let mut s = flat_frame();
+    let r = s.execute("develop.negativePick", &json!({"x": 0.5, "y": 0.5})).unwrap();
+    assert!(r["notMeasured"].as_str().is_some_and(|w| !w.is_empty()), "{r}");
+    let n = negative(&s);
+    assert!(n.enabled && n.advanced && n.base.is_some() && n.measured.is_none(), "{n:?}");
 }
