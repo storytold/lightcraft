@@ -67,7 +67,7 @@ every PR would edit and conflict on. A row marked ✅ that is wrong or incomplet
 
 Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **84.1%** of 552 in-scope rows — P0 97.3% of 203 · P1 94.2% of 163 · P2 60.8% of 185.
 
-Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md), computed from the `cmd:` references): **201 yes**, 0 no (window 0, os 0, engine-gap 0), 0 partial, 381 unknown of 582 rows.
+Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md), computed from the `cmd:` references): **202 yes**, 0 no (window 0, os 0, engine-gap 0), 0 partial, 385 unknown of 587 rows.
 <!-- /parity:summary -->
 
 ## Top gaps and shortcut notes
