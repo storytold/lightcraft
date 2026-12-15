@@ -634,6 +634,12 @@ fn diagnostic_overlays_in_a_window_match_the_full_render() {
     let mut pc = DevelopSettings::default();
     pc.point_colors.push(lightcraft_develop::PointColor { lum: 0.6, chroma: 0.08, hue: 60.0, hue_shift: 40.0, ..Default::default() });
     check_overlay("point colour range", &pc, Overlay::PointColorRange(0), MID, 1, 0.1);
+    let mut mixer = DevelopSettings::default();
+    mixer.mixer.orange.hue = 40.0;
+    mixer.mixer.green.sat = 40.0;
+    for sat in [false, true] {
+        check_overlay("colour mixer band range", &mixer, Overlay::MixerBand { band: 1, sat }, MID, 1, 0.1);
+    }
     let mut hdr = DevelopSettings::default();
     hdr.hdr.enabled = true;
     hdr.hdr.max_ev = 3.0;

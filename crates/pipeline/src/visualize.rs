@@ -3,6 +3,9 @@
 //!
 //! - **Point Color range:** the photo is rendered without that sample's own adjustment; pixels
 //!   inside the sample's range keep their colour, the rest turn grey (weighted by the range).
+//! - **Colour Mixer band range** (Alt/Option-drag on a band's Hue, Saturation or Luminance): the photo is
+//!   rendered without that band's own adjustment; the colours the band covers keep their colour, the
+//!   rest turn grey, weighted as the mixer weights them ([`band_weights`]).
 //! - **Visualize Spots** (Remove tool): a high-pass of the luminance thresholded to black/white,
 //!   so dust spots and specks stand out as white dots. The scale is relative to the image (the
 //!   same spots show at any preview size); the threshold slider (0..100) raises sensitivity.
@@ -23,7 +26,7 @@ use lightcraft_color::{REC2020, SRGB};
 use lightcraft_develop::DevelopSettings;
 use lightcraft_raster::{Plane, Rgba8};
 
-use crate::colorops::PointK;
+use crate::colorops::{PointK, band_weights};
 use crate::{Plan, for_rows};
 
 /// A diagnostic view of a render.
@@ -33,6 +36,11 @@ pub enum Overlay {
     None,
     /// Point Color sample `i`: its range in colour, everything else grey.
     PointColorRange(u8),
+    /// Colour Mixer band `band` (0 Red … 7 Magenta, [`lightcraft_develop::MIXER_BANDS`]): the colours it
+    /// covers in colour, everything else grey (Alt-drag on that band's Hue, Saturation or Luminance).
+    /// `sat`: for the Saturation slider, which the mixer applies to every chroma, where Hue and
+    /// Luminance move pale colours less.
+    MixerBand { band: u8, sat: bool },
     /// Visualize Spots with a threshold 0..100 (higher = more sensitive).
     Spots(u8),
     /// The evaluated alpha of mask `id` (a [`lightcraft_develop::Mask`] id), drawn as `view` in
@@ -157,6 +165,7 @@ impl Overlay {
             Overlay::SharpenDetail => (9, 0.0),
             Overlay::SharpenMask => (10, 0.0),
             Overlay::ClipWarnings => (11, 0.0),
+            Overlay::MixerBand { band, sat } => (12, (band as u32 + if sat { 8 } else { 0 }) as f64),
         }
     }
 
@@ -181,6 +190,7 @@ impl Overlay {
             9 => Overlay::SharpenDetail,
             10 => Overlay::SharpenMask,
             11 => Overlay::ClipWarnings,
+            12 if (0.0..16.0).contains(&v) => Overlay::MixerBand { band: v as u8 % 8, sat: v >= 8.0 },
             _ => Overlay::None,
         }
     }
@@ -200,6 +210,7 @@ impl Overlay {
             Overlay::SharpenDetail => 0x5003,
             Overlay::SharpenMask => 0x5004,
             Overlay::ClipWarnings => 0x5005,
+            Overlay::MixerBand { band, sat } => 0x1100 + band as u64 + if sat { 8 } else { 0 },
         }
     }
 
@@ -212,6 +223,20 @@ impl Overlay {
             "detail.sharpenAmount" | "detail.nrLuminance" | "detail.nrDetail" | "detail.nrContrast" => Some(Overlay::Grayscale),
             "detail.sharpenRadius" | "detail.sharpenDetail" => Some(Overlay::SharpenDetail),
             "detail.sharpenMasking" => Some(Overlay::SharpenMask),
+            _ => Overlay::mixer_band(id),
+        }
+    }
+
+    /// The Colour Mixer band whose Hue, Saturation or Luminance slider is `id` (`mixer.orange.hue`).
+    /// The B&W mix sliders (`bw.orange`) share the band index but not this preview.
+    fn mixer_band(id: &str) -> Option<Overlay> {
+        use lightcraft_develop::controls::{self, Track};
+        if !id.starts_with("mixer.") {
+            return None;
+        }
+        match controls::find(id)?.track {
+            Track::Hue { band } | Track::Lum { band } => Some(Overlay::MixerBand { band, sat: false }),
+            Track::Sat { band } => Some(Overlay::MixerBand { band, sat: true }),
             _ => None,
         }
     }
@@ -220,6 +245,14 @@ impl Overlay {
     /// display profile draws them in sRGB, then converts).
     pub fn is_clipping(self) -> bool {
         matches!(self, Overlay::ClipShadows | Overlay::ClipHighlights | Overlay::ClipWarnings)
+    }
+
+    /// Whether the overlay reads the render's colours as sRGB values, so a render for a display profile
+    /// is made in sRGB (histogram-like), the overlay drawn, and the result then converted for the
+    /// display: the clipping views test sRGB values, and the Colour Mixer range classifies hues through
+    /// the sRGB matrix.
+    pub fn works_in_srgb(self) -> bool {
+        self.is_clipping() || matches!(self, Overlay::MixerBand { .. })
     }
 
     /// Whether the overlay draws from the render's detail planes ([`sharpen_plane`]).
@@ -232,7 +265,13 @@ impl Overlay {
     pub fn per_pixel(self) -> bool {
         matches!(
             self,
-            Overlay::None | Overlay::Mask { .. } | Overlay::ClipShadows | Overlay::ClipHighlights | Overlay::ClipWarnings | Overlay::Grayscale
+            Overlay::None
+                | Overlay::Mask { .. }
+                | Overlay::MixerBand { .. }
+                | Overlay::ClipShadows
+                | Overlay::ClipHighlights
+                | Overlay::ClipWarnings
+                | Overlay::Grayscale
         )
     }
 
@@ -248,6 +287,25 @@ impl Overlay {
 /// Settings changes an overlay needs before rendering (e.g. the visualized sample's adjustment
 /// is left out, so the range is shown on the colours it selects).
 pub fn adjust_settings(o: Overlay, s: &mut Cow<'_, DevelopSettings>) {
+    // the dragged band's own adjustment is left out too: its range is shown on the colours it selects,
+    // not on the colours it has moved
+    if let Overlay::MixerBand { band: i, .. } = o
+        && let Some(band) = s.mixer.bands().get(i as usize)
+        && *band != lightcraft_develop::Hsl::default()
+    {
+        let m = &mut s.to_mut().mixer;
+        let band = match i {
+            0 => &mut m.red,
+            1 => &mut m.orange,
+            2 => &mut m.yellow,
+            3 => &mut m.green,
+            4 => &mut m.aqua,
+            5 => &mut m.blue,
+            6 => &mut m.purple,
+            _ => &mut m.magenta,
+        };
+        *band = lightcraft_develop::Hsl::default();
+    }
     if let Overlay::PointColorRange(i) = o
         && let Some(p) = s.point_colors.get(i as usize)
         && !p.is_neutral()
@@ -322,6 +380,7 @@ pub fn apply_borrowed(img: &mut Rgba8, o: Overlay, plan: &Plan<'_>, plane: Optio
                 point_color_range(img, &PointK::new(&crate::bridge::to_craft_point_color(p)));
             }
         }
+        Overlay::MixerBand { band, sat } => mixer_band_range(img, band, sat),
         Overlay::Spots(t) => spots(img, t, plan.px_per_long),
         Overlay::Mask { view, color, opacity, .. } => {
             if let Some(a) = plane.filter(|a| (a.width, a.height) == (img.width, img.height)) {
@@ -480,6 +539,35 @@ fn point_color_range(img: &mut Rgba8, k: &PointK) {
     });
 }
 
+/// [`Overlay::MixerBand`]: each pixel keeps its colour in proportion to the weight the Colour Mixer gives
+/// its hue to band `band` ([`band_weights`]) and turns grey as that weight falls to 0. For Hue and
+/// Luminance the weight also carries the mixer's chroma ramp (a pale colour moves less); `sat` leaves
+/// it out, as the mixer's Saturation does. Like the Point Color range it reads the finished 8-bit
+/// render (in sRGB, also for a display profile: [`Overlay::works_in_srgb`]), not the mixer's own stage,
+/// so it is exact on an unedited look and approximate on a strongly graded one.
+fn mixer_band_range(img: &mut Rgba8, band: u8, sat: bool) {
+    let band = band as usize;
+    if band >= 8 {
+        return;
+    }
+    let m = SRGB.to_space(&REC2020).to_f32();
+    let lut: Vec<f32> = (0..256).map(|v| srgb_to_linear(v as f32 / 255.0)).collect();
+    let w = img.width;
+    for_rows(&mut img.data, w, |_, row| {
+        for px in row.iter_mut() {
+            let lin = [lut[px[0] as usize], lut[px[1] as usize], lut[px[2] as usize]];
+            let c = std::array::from_fn(|r| m[r][0] * lin[0] + m[r][1] * lin[1] + m[r][2] * lin[2]);
+            let [_, chroma, hue] = lab_to_lch(oklab_from_2020(c));
+            // (craft-libs colorops `chroma_w`: the mixer scales its hue and luminance moves by it, not saturation)
+            let a = band_weights(hue)[band] * if sat { 1.0 } else { (chroma / 0.12).min(1.0) };
+            let grey = 0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32;
+            for c in 0..3 {
+                px[c] = (grey + (px[c] as f32 - grey) * a).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    });
+}
+
 /// Draw [`Overlay::HdrRange`] on `img` (the SDR render) from `hdr` (the HDR render of the same
 /// request, float linear with luminance weights `luma`): grey below SDR white, band colours above.
 pub fn hdr_range(img: &mut Rgba8, hdr: &crate::DeepImage, luma: [f32; 3]) {
@@ -563,6 +651,69 @@ mod tests {
         // without the overlay the edit shows
         let e = render(&src, &info, &s, &RenderRequest::fit(32, 16)).image.data[8 * 32 + 4];
         assert!(e[1].abs_diff(px[1]) > 10, "{e:?} vs {px:?}");
+    }
+
+    #[test]
+    fn mixer_band_range_keeps_the_band_colours_only() {
+        use crate::colorops::band_weights;
+        // left half the centre of the Orange band, right half the centre of the Blue band (pure sRGB
+        // hues 30° and 225°, which is where the mixer puts them), a grey strip below
+        let to_source = |srgb: [f32; 3]| SRGB.to_space(&REC2020).apply_f32(srgb.map(srgb_to_linear));
+        let (orange, blue) = (to_source([1.0, 0.5, 0.0]), to_source([0.0, 0.25, 1.0]));
+        // a pale orange (sRGB 210, 170, 140) and a grey fill the strip below
+        let pale = to_source([210.0 / 255.0, 170.0 / 255.0, 140.0 / 255.0]);
+        let src = Rgb32f::from_fn(32, 16, |x, y| match (y >= 12, x < 16) {
+            (false, true) => orange,
+            (false, false) => blue,
+            (true, true) => pale,
+            (true, false) => [0.2, 0.2, 0.2],
+        });
+        let info = SourceInfo::default();
+        let shot = |s: &DevelopSettings, overlay| render(&src, &info, s, &RenderRequest { overlay, ..RenderRequest::fit(32, 16) }).image;
+        let plain = shot(&DevelopSettings::default(), Overlay::None);
+        let (o, b, p, n) = (8 * 32 + 4, 8 * 32 + 28, 14 * 32 + 4, 14 * 32 + 20);
+        let hue_of = |px: [u8; 4]| {
+            let lin = [px[0], px[1], px[2]].map(|v| srgb_to_linear(v as f32 / 255.0));
+            lab_to_lch(oklab_from_2020(SRGB.to_space(&REC2020).apply_f32(lin)))[2]
+        };
+        assert!(band_weights(hue_of(plain.data[o]))[1] > 0.9, "the left half is the Orange band's colour");
+        assert!(band_weights(hue_of(plain.data[b]))[5] > 0.9, "the right half is the Blue band's colour");
+        assert!(plain.data[n][0] == plain.data[n][1] && plain.data[n][1] == plain.data[n][2]);
+        let near = |a: [u8; 4], b: [u8; 4], d: u8| (0..3).all(|c| a[c].abs_diff(b[c]) <= d);
+        // dragging any of the Orange band's three sliders: its range shows on the colours it selects,
+        // unmoved by the very edit being made
+        let edits: [(fn(&mut lightcraft_develop::Mixer), bool); 3] =
+            [(|m| m.orange.hue = 80.0, false), (|m| m.orange.sat = 80.0, true), (|m| m.orange.lum = 80.0, false)];
+        for (edit, sat) in edits {
+            let mut s = DevelopSettings::default();
+            edit(&mut s.mixer);
+            assert!(!near(shot(&s, Overlay::None).data[o], plain.data[o], 10), "the edit itself moves the orange");
+            let v = shot(&s, Overlay::MixerBand { band: 1, sat });
+            assert!(near(v.data[o], plain.data[o], 3), "orange stays orange: {:?} vs {:?}", v.data[o], plain.data[o]);
+            let g = v.data[b];
+            assert!(g[0].abs_diff(g[2]) <= 1 && g[0].abs_diff(g[1]) <= 1, "blue turns grey: {g:?}");
+            assert!(v.data[n][0] == v.data[n][1] && v.data[n][1] == v.data[n][2], "grey stays grey");
+        }
+        // the Blue band shows the opposite split
+        let mut s = DevelopSettings::default();
+        s.mixer.blue.hue = -80.0;
+        let v = shot(&s, Overlay::MixerBand { band: 5, sat: false });
+        assert!(near(v.data[b], plain.data[b], 3), "blue stays blue: {:?} vs {:?}", v.data[b], plain.data[b]);
+        assert!(v.data[o][0].abs_diff(v.data[o][2]) <= 1, "orange turns grey: {:?}", v.data[o]);
+        // a pale colour of the band: Hue and Luminance move it little (the mixer scales them by chroma), so
+        // their preview greys most of it; Saturation scales every chroma, so its preview keeps it
+        assert!(band_weights(hue_of(plain.data[p]))[1] > 0.85, "the pale colour is in the Orange band");
+        let spread = |px: [u8; 4]| px[..3].iter().max().unwrap() - px[..3].iter().min().unwrap();
+        let (kept, hue_view, sat_view) = (
+            spread(plain.data[p]) as f32,
+            spread(shot(&DevelopSettings::default(), Overlay::MixerBand { band: 1, sat: false }).data[p]) as f32,
+            spread(shot(&DevelopSettings::default(), Overlay::MixerBand { band: 1, sat: true }).data[p]) as f32,
+        );
+        assert!(kept >= 10.0, "the pale colour has some colour to lose: {kept}");
+        assert!(hue_view < 0.7 * kept, "Hue / Luminance preview greys a pale colour: {hue_view} of {kept}");
+        assert!(sat_view > 0.7 * kept && sat_view > 1.4 * hue_view, "Saturation preview keeps it: {sat_view} of {kept} (Hue {hue_view})");
+        // a band that does not exist draws nothing
+        assert_eq!(shot(&DevelopSettings::default(), Overlay::MixerBand { band: 8, sat: false }).data, plain.data);
     }
 
     #[test]
@@ -720,6 +871,40 @@ mod tests {
     }
 
     #[test]
+    fn colour_mixer_sliders_map_to_their_band_preview() {
+        // the Colour Mixer: each band's Hue, Saturation and Luminance show that band's range; the B&W mix
+        // sliders (same band numbers) and an unknown id do not
+        for (i, band) in lightcraft_develop::MIXER_BANDS.iter().enumerate() {
+            for part in ["hue", "sat", "lum"] {
+                let id = format!("mixer.{band}.{part}");
+                assert!(lightcraft_develop::controls::find(&id).is_some(), "{id}");
+                assert_eq!(Overlay::for_control(&id), Some(Overlay::MixerBand { band: i as u8, sat: part == "sat" }), "{id}");
+            }
+            assert_eq!(Overlay::for_control(&format!("bw.{band}")), None, "bw.{band}");
+        }
+        assert_eq!(Overlay::for_control("mixer.orange.tint"), None);
+        let all = [
+            Overlay::MixerBand { band: 0, sat: false },
+            Overlay::MixerBand { band: 0, sat: true },
+            Overlay::MixerBand { band: 7, sat: false },
+            Overlay::MixerBand { band: 7, sat: true },
+            Overlay::PointColorRange(0),
+            Overlay::PointColorRange(7),
+            Overlay::ClipWarnings,
+        ];
+        for o in all {
+            let (k, v) = o.to_parts();
+            assert_eq!(Overlay::from_parts(k, v), o);
+            assert_eq!(all.iter().filter(|p| p.key() == o.key()).count(), 1, "{o:?}");
+        }
+        assert!(Overlay::MixerBand { band: 3, sat: true }.per_pixel(), "a window render shows the same pixels as the whole frame");
+        // like the clipping views, it is drawn in sRGB for a display profile; the other overlays are not
+        assert!(Overlay::MixerBand { band: 3, sat: false }.works_in_srgb() && Overlay::ClipShadows.works_in_srgb());
+        assert!(!Overlay::Grayscale.works_in_srgb());
+        assert_eq!(Overlay::from_parts(12, 16.0), Overlay::None, "no such band");
+    }
+
+    #[test]
     fn alt_previews_map_to_controls_and_round_trip() {
         assert_eq!(Overlay::for_control("light.blacks"), Some(Overlay::ClipShadows));
         assert_eq!(Overlay::for_control("light.shadows"), Some(Overlay::ClipShadows));
@@ -753,8 +938,16 @@ mod tests {
             assert!(Overlay::for_control(c).is_some(), "{c}");
         }
         assert!(Overlay::ClipShadows.is_clipping() && Overlay::ClipHighlights.is_clipping() && !Overlay::Grayscale.is_clipping());
-        let all =
-            [Overlay::ClipShadows, Overlay::ClipHighlights, Overlay::Grayscale, Overlay::SharpenDetail, Overlay::SharpenMask, Overlay::ClipWarnings];
+        let all = [
+            Overlay::ClipShadows,
+            Overlay::ClipHighlights,
+            Overlay::Grayscale,
+            Overlay::SharpenDetail,
+            Overlay::SharpenMask,
+            Overlay::ClipWarnings,
+            Overlay::PointColorRange(0),
+            Overlay::PointColorRange(7),
+        ];
         for o in all {
             let (k, v) = o.to_parts();
             assert_eq!(Overlay::from_parts(k, v), o);
