@@ -13,10 +13,11 @@ use crate::{LightcraftApp, Services};
 
 const T: Duration = Duration::from_secs(20);
 
+#[track_caller]
 fn demo(size: [f32; 2]) -> Headless {
     let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default()), size, 1.0);
     // let the first renders finish (a render still running at exit can crash in GPU teardown)
-    h.settle(T);
+    h.settled(T, "the new session");
     h
 }
 
@@ -26,10 +27,11 @@ fn steps(h: &mut Headless) {
     }
 }
 
+#[track_caller]
 fn show(h: &mut Headless, tab: &str) {
     let r = h.request("engine.execute", json!({"command": "app.settings", "params": {"tab": tab}}), T);
     assert_eq!(r["ok"], true, "app.settings {tab}: {r}");
-    h.settle(T);
+    h.settled(T, &format!("after app.settings {tab}"));
     steps(h);
 }
 
@@ -147,7 +149,7 @@ fn typing_in_the_filter_starts_no_slide_preview_render() {
     assert_eq!(h.app.renderer.wanted(crate::render::Slot::SlidePreview), None, "none before");
     filter(&mut h, "sidecar names");
     assert_eq!(found(&h), ["import:XMP sidecars"]);
-    h.settle(T);
+    h.settled(T, "after filter");
     assert_eq!(h.app.renderer.wanted(crate::render::Slot::SlidePreview), None, "the filter asked for no render of the slide preview");
 }
 
@@ -164,7 +166,7 @@ fn choosing_a_result_opens_its_tab_at_that_section() {
     assert_eq!(found(&h), ["interface:Detail View"]);
     // When the result is clicked
     click(&mut h, "settingsFound:interface:Detail View");
-    h.settle(T);
+    h.settled(T, "after clicking settingsFound:interface:Detail View");
     steps(&mut h);
     // Then its tab is open, the filter is empty again, and the section is in view
     assert_eq!(h.app.ui.dialog, Some(Dialog::Settings { tab: "interface".into() }));
@@ -189,7 +191,7 @@ fn choosing_what_starts_a_tab_shows_the_top_of_its_page() {
     filter(&mut h, "language");
     assert!(found(&h).contains(&"general:".to_string()), "{:?}", found(&h));
     click(&mut h, "settingsFound:general:");
-    h.settle(T);
+    h.settled(T, "after clicking settingsFound:general:");
     for _ in 0..60 {
         h.step();
     }
@@ -203,7 +205,7 @@ fn return_opens_the_first_result() {
     show(&mut h, "general");
     filter(&mut h, "sidecar names");
     key(&mut h, "Enter");
-    h.settle(T);
+    h.settled(T, "after key Enter");
     steps(&mut h);
     assert_eq!(h.app.ui.dialog, Some(Dialog::Settings { tab: "import".into() }));
     assert!(headings(&h).contains(&"XMP sidecars".to_string()));
@@ -307,7 +309,7 @@ fn the_arrow_goes_from_the_filter_to_what_was_found_and_return_opens_it() {
     key(&mut h, "ArrowDown");
     assert!(on_a_result(&h), "↓ leaves the filter for what was found");
     key(&mut h, "Enter");
-    h.settle(T);
+    h.settled(T, "after key Enter");
     steps(&mut h);
     // Then the section found is open
     assert_eq!(h.app.ui.dialog, Some(Dialog::Settings { tab: "performance".into() }));

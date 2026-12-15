@@ -10,11 +10,12 @@ use serde_json::{Value, json};
 
 const T: Duration = Duration::from_secs(30);
 
+#[track_caller]
 fn start(session: Session) -> Headless {
     let mut h = Headless::new(LightcraftApp::new(session, Services { png: None, ..Default::default() }), [1400.0, 1400.0], 1.0);
     let r = h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(Duration::from_secs(120));
+    assert!(h.settle(Duration::from_secs(120)), "the grid and sidebar settle; busy at the limit: {}", h.busy_description());
     h
 }
 
@@ -154,7 +155,8 @@ fn option_click_in_local_folds_everything_and_opens_one_row() {
     click(&mut h, &root_toggle, true);
     assert!(h.step_until(T, |h| has(h, &a)), "Option opens the folder");
     // (the folders inside it are listed on a worker: wait for them before saying one is missing)
-    h.settle(T);
+    // (at least 120 s, as `Headless::settled` waits in the lib's tests: a timeout fails the test here)
+    assert!(h.settle(T.max(Duration::from_secs(120))), "the folders inside it are listed; busy at the limit: {}", h.busy_description());
     frames(&mut h);
     assert!(!has(&h, &b), "and no more than that");
     click(&mut h, &toggle("folder", &a_path), false);

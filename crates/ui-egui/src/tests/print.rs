@@ -16,7 +16,7 @@ const T: Duration = Duration::from_secs(30);
 fn demo(services: Services) -> Headless {
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
     let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
-    h.settle(T);
+    h.settled(T, "the new session");
     h
 }
 
@@ -28,21 +28,24 @@ fn has(h: &Headless, id: &str) -> bool {
     h.app.widgets.iter().any(|(w, _)| w == id)
 }
 
+#[track_caller]
 fn click(h: &mut Headless, id: &str) {
     let r = h.request("ui.clickWidget", json!({"id": id}), T);
     assert_eq!(r["ok"], true, "{id}: {r}");
-    h.settle(T);
+    h.settled(T, &format!("after clicking {id}"));
 }
 
+#[track_caller]
 fn drag(h: &mut Headless, id: &str, dx: f32, dy: f32) {
     let r = h.request("ui.dragWidget", json!({"id": id, "dx": dx, "dy": dy, "steps": 8}), T);
     assert_eq!(r["ok"], true, "{id}: {r}");
-    h.settle(T);
+    h.settled(T, &format!("after dragging {id}"));
 }
 
 /// Scrolls the settings pane until `id` shows (its middle is inside its clipped hit area), as a person scrolls to a
 /// control below the pane's edge: the framework's settings rows are taller, and Page Setup starts below the fold of a
 /// 900 pt window.
+#[track_caller]
 fn reveal(h: &mut Headless, id: &str) {
     for _ in 0..16 {
         let target = rect(h, id);
@@ -58,15 +61,16 @@ fn reveal(h: &mut Headless, id: &str) {
         assert_eq!(r["ok"], true, "{r}");
         let r = h.request("ui.scroll", json!({"dy": dy}), T);
         assert_eq!(r["ok"], true, "{r}");
-        h.settle(T);
+        h.settled(T, "after ui.scroll");
     }
     panic!("{id} never scrolled into view");
 }
 
+#[track_caller]
 fn cmd(h: &mut Headless, id: &str, params: Value) -> Value {
     let r = h.request("engine.execute", json!({"command": id, "params": params}), T);
     assert_eq!(r["ok"], true, "{id}: {r}");
-    h.settle(T);
+    h.settled(T, &format!("after {id}"));
     r["result"].clone()
 }
 
@@ -382,15 +386,15 @@ fn a_templates_menu_moves_it_and_a_folders_menu_renames_and_deletes() {
     cmd(&mut h, "print.template.save", json!({"name": "Plain"}));
     let r = h.request("ui.clickWidget", json!({"id": "printTemplate-0", "button": "right"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(T);
+    h.settled(T, "after clicking printTemplate-0");
     assert_eq!(h.request("ui.hoverWidget", json!({"id": "item:printTemplateMoveMenu-0"}), T)["ok"], true);
-    h.settle(T);
+    h.settled(T, "the UI");
     click(&mut h, "item:printTemplateMove-0-1");
     assert_eq!(template_folders(&h), [("Plain".into(), Some("Weddings".into()))]);
 
     let r = h.request("ui.clickWidget", json!({"id": "printTemplateFolder-1", "button": "right"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(T);
+    h.settled(T, "after clicking printTemplateFolder-1");
     click(&mut h, "item:printFolderRename-1");
     assert_eq!(h.app.ui.print.folder_edit.as_ref().and_then(|e| e.from.as_deref()), Some("Weddings"));
     h.app.ui.print.folder_edit.as_mut().unwrap().name = "Family".into();
@@ -401,13 +405,13 @@ fn a_templates_menu_moves_it_and_a_folders_menu_renames_and_deletes() {
     // Delete Folder asks first; its templates then go to User Templates
     let r = h.request("ui.clickWidget", json!({"id": "printTemplateFolder-1", "button": "right"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(T);
+    h.settled(T, "after clicking printTemplateFolder-1");
     click(&mut h, "item:printFolderDelete-1");
     assert_eq!(h.app.session.print_template_folders, ["Family"], "nothing is deleted before the confirmation");
     click(&mut h, "button:printFolderDeleteCancel");
     assert_eq!(h.app.session.print_template_folders, ["Family"]);
     h.app.ui.print.delete_folder = Some("Family".into());
-    h.settle(T);
+    h.settled(T, "after setting ui.print.delete_folder");
     click(&mut h, "button:printFolderDeleteConfirm");
     assert!(h.app.session.print_template_folders.is_empty());
     assert_eq!(template_folders(&h), [("Plain".into(), None)]);
@@ -416,7 +420,7 @@ fn a_templates_menu_moves_it_and_a_folders_menu_renames_and_deletes() {
     // User Templates has New Folder… but no Rename or Delete
     let r = h.request("ui.clickWidget", json!({"id": "printTemplateFolder-0", "button": "right"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(T);
+    h.settled(T, "after clicking printTemplateFolder-0");
     assert!(has(&h, "item:printFolderNew-0"));
     assert!(!has(&h, "item:printFolderRename-0") && !has(&h, "item:printFolderDelete-0"));
 }
@@ -501,7 +505,7 @@ fn the_print_dialog_fits_the_window_with_its_buttons_on_screen() {
         for style in ["singleImage", "customPackage"] {
             let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
             let mut h = Headless::new(app, size, 1.0);
-            h.settle(T);
+            h.settled(T, "the new session");
             cmd(&mut h, "print.set", json!({"layout": {"style": style}}));
             if style == "customPackage" {
                 cmd(&mut h, "print.cell.add", json!({"width": 4, "height": 6}));
@@ -533,7 +537,7 @@ fn print_job_colour_controls_reach_the_job_and_the_pdf() {
     assert_eq!(r["ok"], true, "{r}");
     for _ in 0..4 {
         h.request("ui.scroll", json!({"dy": -600.0}), T);
-        h.settle(T);
+        h.settled(T, "after ui.scroll");
     }
     let job = |h: &Headless| h.app.session.print.job.color.clone();
     assert_eq!(job(&h).intent, PrintIntent::Perceptual);
@@ -580,7 +584,7 @@ fn the_print_preview_does_not_rebuild_thumbnails_every_frame() {
     // Keep the demo's twelve-photo contact sheet with real files that decode cheaply.
     let library = SyntheticLibrary::with_photos("print-thumbnail-reuse", 12);
     let mut h = Headless::new(library.app(), [1400.0, 900.0], 1.0);
-    assert!(h.settle(T), "the print thumbnail fixture settles");
+    h.settled(T, "the print thumbnail fixture settles");
     assert_eq!(h.app.session.catalog.len(), 12, "the contact sheet retains twelve photos");
     let before = h.app.renderer.thumb_jobs_built;
     assert!(before > 0, "the fixture exercises actual thumbnail jobs");
@@ -592,7 +596,7 @@ fn the_print_preview_does_not_rebuild_thumbnails_every_frame() {
             cmd(&mut h, "print.cell.add", json!({"width": 2.0, "height": 2.5}));
             cmd(&mut h, "print.cell.add", json!({"width": 5.0, "height": 7.0}));
         }
-        assert!(h.settle(Duration::from_secs(5)), "{style}: the dialog settles");
+        h.settled(Duration::from_secs(5), &format!("{style}: the dialog settles"));
         let built = h.app.renderer.thumb_jobs_built;
         for _ in 0..60 {
             h.step();
@@ -612,7 +616,7 @@ fn page_options_checkboxes_set_the_page_and_hide_for_packages() {
         assert_eq!(r["ok"], true, "{r}");
         for _ in 0..4 {
             h.request("ui.scroll", json!({"dy": dy}), T);
-            h.settle(T);
+            h.settled(T, "after ui.scroll");
         }
     };
     // the Page panel is below Page Setup: scroll down to it
@@ -641,7 +645,7 @@ fn picture_package_and_custom_package_pages_can_print_cut_guide() {
         // so scrolling keeps working even after combo:printPaper is out of view.
         for _ in 0..4 {
             h.request("ui.scroll", json!({"dy": dy}), T);
-            h.settle(T);
+            h.settled(T, "after ui.scroll");
         }
     };
     // picture package (style 2) and custom package (style 3) both offer Cut Guides, not the
@@ -700,18 +704,18 @@ fn the_print_page_shows_an_edit_made_after_the_thumbnail() {
     cmd(&mut h, "library.select", json!({"ids": [id.0]}));
     let before = h.app.renderer.textures.get(&crate::render::Slot::Thumb(id)).map(|t| t.key).expect("the grid drew the photo's thumbnail");
     open_print(&mut h);
-    h.settle(T);
+    h.settled(T, "after open_print");
     let unedited = page_photo_brightness(&h, id);
     h.app.ui.dialog = None;
-    h.settle(T);
+    h.settled(T, "after setting ui.dialog");
     assert_eq!(h.request("ui.set", json!({"view": "detail"}), T)["ok"], true);
     h.app.ui.filmstrip = false;
-    h.settle(T);
+    h.settled(T, "after setting ui.filmstrip");
     cmd(&mut h, "develop.set", json!({"control": "light.exposure", "value": 2.0}));
     let stale = h.app.renderer.textures.get(&crate::render::Slot::Thumb(id)).map(|t| t.key);
     assert_eq!(stale, Some(before), "nothing on screen asked for the edited thumbnail yet");
     open_print(&mut h);
-    h.settle(T);
+    h.settled(T, "after open_print");
     let edited = page_photo_brightness(&h, id);
     assert!(edited > unedited * 1.2, "the print page shows the photo 2 EV brighter, not as it was before the edit ({edited} vs {unedited})");
 }

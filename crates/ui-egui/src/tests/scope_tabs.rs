@@ -15,6 +15,7 @@ const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
 /// The demo library in Detail with the Edit panel on a selected photo, AccessKit on.
+#[track_caller]
 fn edit_panel() -> Headless {
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1400.0, 1000.0], 1.0);
@@ -24,7 +25,7 @@ fn edit_panel() -> Headless {
     let r = h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.view.ctx.enable_accesskit();
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the UI");
     h
 }
 
@@ -98,8 +99,9 @@ fn focus_strip(h: &mut Headless) {
     panic!("Tab never reached the scope tabs; the focus is on {:?}", focus(h));
 }
 
+#[track_caller]
 fn settled(h: &mut Headless) {
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the UI");
     h.step();
     h.step();
 }

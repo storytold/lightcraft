@@ -84,7 +84,7 @@ fn destination_controls_edit_choose_and_cancel_are_draft_only() {
     assert_eq!(h.app.session.catalog.revision, revision);
     assert_eq!(h.app.session.undo.len(), undo);
     assert_eq!(h.app.ui.settings.lightroom_import, LightroomImport::Ask);
-    h.settle(T);
+    h.settled(T, "the UI");
 }
 
 #[test]
@@ -113,7 +113,7 @@ fn destination_controls_disabled_options_preserve_drafts_and_preference() {
     click(&mut h, "button:dialogCancel");
     assert_eq!(h.app.ui.settings.lightroom_import, LightroomImport::Ask);
     assert!(h.app.lightroom.is_none() && h.app.lightroom_last.is_none());
-    h.settle(T);
+    h.settled(T, "after clicking button:dialogCancel");
 }
 
 /// SDK radios deliberately use one roving Tab stop, arrows for focus, Space for selection.
@@ -140,5 +140,5 @@ fn sdk_destination_keyboard_roves_and_selects_without_importing() {
     assert!(h.app.session.library.is_none());
     assert_eq!(h.app.ui.settings.lightroom_import, LightroomImport::Ask);
     click(&mut h, "button:dialogCancel");
-    h.settle(T);
+    h.settled(T, "after clicking button:dialogCancel");
 }

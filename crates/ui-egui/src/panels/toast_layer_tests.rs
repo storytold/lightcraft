@@ -11,11 +11,11 @@ fn a_toast_is_drawn_below_an_open_dialog_and_above_its_backdrop() {
     let services = crate::Services { png: None, ..Default::default() };
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
     let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
-    h.settle(Duration::from_secs(120));
+    h.settled(Duration::from_secs(120), "the new session");
     h.app.run("dialog.export", json!({})).unwrap();
     h.step();
     h.step();
-    h.settle(T);
+    h.settled(T, "after dialog.export");
     let ctx = h.view.ctx.clone();
     h.app.toast_for(&ctx, "Saved", 600.0);
     h.step();

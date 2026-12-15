@@ -9,10 +9,11 @@ use crate::{LightcraftApp, Services};
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
+#[track_caller]
 fn ask(h: &mut Headless, method: &str, params: Value) {
     let answer = h.request(method, params.clone(), T);
     assert_eq!(answer["ok"], true, "{method} {params}: {answer}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, &format!("after {method}"));
 }
 
 fn rect(h: &Headless, widget: &str) -> egui::Rect {
@@ -110,7 +111,7 @@ fn scrolled_actual_keyword_hit_map_excludes_hidden_rows_and_controls() {
     let selected = h.app.ui.keyword_list_selected.clone();
     let before = h.app.session.undo.len();
     let refused = h.request("ui.clickWidget", json!({"id": "keywordRow:Seam clip 00"}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after clicking keywordRow:Seam clip 00");
     assert_eq!(refused["ok"], false, "an entirely clipped row is not an automation target: {refused}");
     assert_eq!(h.app.ui.keyword_list_selected, selected, "refusal cannot click through the top bar");
     assert_eq!(h.app.session.undo.len(), before);

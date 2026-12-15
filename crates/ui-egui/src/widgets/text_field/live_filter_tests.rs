@@ -15,10 +15,11 @@ const SETTLE: Duration = Duration::from_secs(120);
 const KEYWORDS: &str = "field:keywordFilter";
 const EFFECTS: &str = "field:effectSearch";
 
+#[track_caller]
 fn ask(h: &mut Headless, method: &str, params: Value) {
     let answer = h.request(method, params.clone(), T);
     assert_eq!(answer["ok"], true, "{method} {params}: {answer}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, &format!("after {method}"));
 }
 
 fn click(h: &mut Headless, widget: &str) {
@@ -85,6 +86,7 @@ fn keyword_filter(h: &Headless) -> String {
     h.view.ctx.data(|data| data.get_temp(egui::Id::unique("keyword-list-filter"))).unwrap_or_default()
 }
 
+#[track_caller]
 fn effects() -> Headless {
     let mut h = keywords();
     h.app.session.mask_effects = vec![
@@ -98,7 +100,7 @@ fn effects() -> Headless {
         confirm_delete: false,
         new_group: String::new(),
     });
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after setting ui.dialog");
     assert!(has(&h, EFFECTS));
     h
 }

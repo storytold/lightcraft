@@ -26,7 +26,7 @@ fn photo_menu_opens_the_panel_and_the_selector_picks_the_film_base() {
     assert!(tree.to_string().contains("Convert Negative"), "listed in the menus");
     let r = h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after photo.convertNegative");
     assert_eq!((h.app.ui.right, h.app.ui.view), (RightPanel::Negative, ViewMode::Detail));
     let n = negative(&h);
     assert!(n.enabled && !n.advanced && n.measured.is_some(), "{n:?}");
@@ -34,31 +34,31 @@ fn photo_menu_opens_the_panel_and_the_selector_picks_the_film_base() {
 
     let r = h.request("ui.clickWidget", json!({"id": "button:negativeMode-advanced"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.clickWidget");
     assert!(negative(&h).advanced);
     assert!(negative(&h).base.is_none());
 
     let r = h.request("ui.clickWidget", json!({"id": "icon:negBase"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.clickWidget");
     assert_eq!(h.app.ui.tool, "negBase");
     let img = h.app.image_rect.expect("the photo is on screen");
     let at = img.left_top() + egui::vec2(4.0, img.height() / 2.0);
     h.request("ui.click", json!({"x": at.x, "y": at.y}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.click");
     assert!(negative(&h).base.is_some(), "the click picked the film base");
     assert_eq!(h.app.ui.tool, "", "one pick, then the selector is put away");
 
     // the panel's Clear button takes the picked base back
     let r = h.request("ui.clickWidget", json!({"id": "button:negative-clearBase"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.clickWidget");
     assert!(negative(&h).base.is_none());
 
     // the checkbox switches the conversion off, keeping its settings
     let r = h.request("ui.clickWidget", json!({"id": "check:negativeOn"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.clickWidget");
     let n = negative(&h);
     assert!(!n.enabled && n.advanced && n.measured.is_some(), "{n:?}");
 }
@@ -68,10 +68,11 @@ fn demo() -> Headless {
     Headless::new(app, [1400.0, 900.0], 1.0)
 }
 
+#[track_caller]
 fn click(h: &mut Headless, id: &str) {
     let r = h.request("ui.clickWidget", json!({"id": id}), T);
     assert_eq!(r["ok"], true, "{id}: {r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, &format!("after clicking {id}"));
 }
 
 /// The Gray Point selector, as the Film Base one; leaving Advanced or switching the conversion off
@@ -80,14 +81,14 @@ fn click(h: &mut Headless, id: &str) {
 fn the_gray_point_selector_and_the_modes() {
     let mut h = demo();
     h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after photo.convertNegative");
     click(&mut h, "button:negativeMode-advanced");
     click(&mut h, "icon:negGray");
     assert_eq!(h.app.ui.tool, "negGray");
     let img = h.app.image_rect.expect("the photo is on screen");
     let at = img.center();
     h.request("ui.click", json!({"x": at.x, "y": at.y}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.click");
     let n = negative(&h);
     let gray = n.gray.expect("the click picked a gray point");
     assert!(gray.iter().all(|v| (0.0..=1.0).contains(v)), "{gray:?}");
@@ -115,7 +116,7 @@ fn the_gray_point_selector_and_the_modes() {
 fn done_return_and_the_menu_entry_again() {
     let mut h = demo();
     h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after photo.convertNegative");
     h.request("engine.execute", json!({"command": "develop.negative", "params": {"preset": "Gold 200"}}), T);
     let before = negative(&h);
     let r = h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
@@ -123,7 +124,7 @@ fn done_return_and_the_menu_entry_again() {
     assert_eq!(negative(&h), before, "invoking it again changes nothing");
 
     h.request("ui.menu.invoke", json!({"command": "tool.done"}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after tool.done");
     assert_eq!(h.app.ui.right, RightPanel::Edit, "Return leaves the panel");
 
     // a conversion that is on but was never measured (pasted, or saved by an older build)
@@ -132,7 +133,7 @@ fn done_return_and_the_menu_entry_again() {
     d.negative.measured = None;
     h.app.session.set_develop(id, d, "test").unwrap();
     h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after photo.convertNegative");
     assert!(negative(&h).measured.is_some(), "measured on the way in");
     assert_eq!(h.app.ui.right, RightPanel::Negative);
 
@@ -148,14 +149,14 @@ fn done_return_and_the_menu_entry_again() {
 fn the_menu_entry_shows_a_hidden_conversion() {
     let mut h = demo();
     h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after photo.convertNegative");
     h.request("engine.execute", json!({"command": "develop.sectionEnabled", "params": {"section": "negative", "enabled": false}}), T);
     let id = h.app.session.active().unwrap();
     assert!(!h.app.session.develop_of(id).unwrap().section_enabled("negative"));
     assert!(negative(&h).enabled && negative(&h).measured.is_some());
     let r = h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after photo.convertNegative");
     assert!(h.app.session.develop_of(id).unwrap().section_enabled("negative"), "the section is shown again");
 }
 
@@ -165,16 +166,16 @@ fn the_menu_entry_shows_a_hidden_conversion() {
 fn the_selector_picks_through_a_lens_warp() {
     let mut h = demo();
     h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after photo.convertNegative");
     h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "optics.distortion", "value": 80}}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after develop.set");
     click(&mut h, "button:negativeMode-advanced");
     click(&mut h, "icon:negBase");
     let img = h.app.image_rect.expect("the photo is on screen");
     let (fx, fy) = (0.04, 0.5);
     let at = img.left_top() + egui::vec2(img.width() * fx, img.height() * fy);
     h.request("ui.click", json!({"x": at.x, "y": at.y}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.click");
     let picked = negative(&h).base.expect("the click picked the film base");
     // the same normalized point of the unwarped scan, which the unfixed mapping sent
     h.request("engine.execute", json!({"command": "develop.negativePick", "params": {"x": fx, "y": fy}}), T);
@@ -197,7 +198,7 @@ fn without_a_photo_the_menu_entry_is_an_error() {
 fn the_measure_menu_chooses_how_the_measurement_balances_colour() {
     let mut h = demo();
     h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after photo.convertNegative");
     assert!(!h.app.widgets.iter().any(|(w, _)| w == "dropdown:negative-balance"), "Simple has no Measure menu");
     click(&mut h, "button:negativeMode-advanced");
     let before = negative(&h);
@@ -233,17 +234,17 @@ fn an_armed_selector_is_put_away_on_a_photo_without_its_row() {
     let (first, second) = (ids[0], ids[1]);
     h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0]}}), T);
     h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after photo.convertNegative");
     click(&mut h, "button:negativeMode-advanced");
     click(&mut h, "icon:negBase");
     assert_eq!(h.app.ui.tool, "negBase");
     h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [second.0]}}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.select");
     assert_eq!(h.app.ui.right, RightPanel::Negative);
     assert_eq!(h.app.ui.tool, "", "the other photo has no conversion");
     let at = h.app.image_rect.expect("the photo is on screen").center();
     h.request("ui.click", json!({"x": at.x, "y": at.y}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.click");
     let id = h.app.session.active().unwrap();
     assert_eq!(id, second);
     assert!(!negative(&h).enabled, "a click there does not pick");
@@ -254,18 +255,18 @@ fn an_armed_selector_is_put_away_on_a_photo_without_its_row() {
 #[test]
 fn the_menu_entry_mid_drag_finishes_the_targeted_adjustment() {
     let mut h = demo();
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the new session");
     h.app.run("develop.beginInteraction", json!({"label": "Targeted Adjustment"})).unwrap();
     assert!(h.app.session.interaction.is_some());
     h.app.ui.tool = "tat:hue".into();
     h.app.gesture = Some(crate::panels::detail::Gesture::Targeted { at: lightcraft_geom::Point::new(0.5, 0.5), acc: 0.0 });
     let r = h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after photo.convertNegative");
     assert!(h.app.gesture.is_none() && h.app.session.interaction.is_none(), "the drag is finished");
     h.app.run("develop.negative", json!({"preset": "portra400"})).unwrap();
     h.app.run("edit.undo", json!({})).unwrap();
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after edit.undo");
     let n = negative(&h);
     assert!(n.enabled && n.preset == "Standard", "one undo takes back the preset only: {n:?}");
 }
@@ -276,14 +277,14 @@ fn the_menu_entry_mid_drag_finishes_the_targeted_adjustment() {
 fn arming_a_selector_mid_drag_finishes_the_targeted_adjustment() {
     for tool in ["negBase", "negGray"] {
         let mut h = demo();
-        h.settle(SETTLE);
+        h.settled(SETTLE, "the new session");
         h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after photo.convertNegative");
         click(&mut h, "button:negativeMode-advanced");
         let id = h.app.session.active().unwrap();
         let before = h.app.session.develop_of(id);
         h.request("ui.menu.invoke", json!({"command": format!("tool.{tool}")}), T);
-        h.settle(SETTLE);
+        h.settled(SETTLE, &format!("after tool.{tool}"));
         assert_eq!(h.app.ui.tool, tool);
         assert_eq!(h.app.session.develop_of(id), before, "arming edits nothing");
         h.app.run("develop.beginInteraction", json!({"label": "Targeted Adjustment"})).unwrap();

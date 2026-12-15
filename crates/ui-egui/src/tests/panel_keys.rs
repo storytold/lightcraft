@@ -13,6 +13,7 @@ use crate::{LightcraftApp, Services};
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
+#[track_caller]
 fn loupe() -> Headless {
     let services = Services { png: None, ..Default::default() };
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
@@ -20,7 +21,7 @@ fn loupe() -> Headless {
     let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
     let r = h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     h
 }
 
@@ -301,11 +302,11 @@ fn f6_after_a_click_leaves_escape_to_go_back() {
     let mut h = loupe();
     let r = h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true, "sidebar": ["albums"]}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     let row = h.app.widgets.iter().find(|(w, _)| w.starts_with("source:album:")).map(|(w, _)| w.clone()).expect("the sidebar shows an album row");
     let r = h.request("ui.clickWidget", json!({"id": row}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.clickWidget");
     key(&mut h, "D", false);
     assert_eq!(h.app.ui.view, crate::state::ViewMode::Detail, "D opens Detail");
     let filmstrip = h.app.ui.filmstrip;
@@ -321,11 +322,11 @@ fn escape_after_tab_gives_the_arrows_back_to_the_photos() {
         let mut h = loupe();
         let r = h.request("ui.set", json!({"view": view}), T);
         assert_eq!(r["ok"], true, "{r}");
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after ui.set");
         let first = h.app.session.visible_cloned()[0];
         let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0]}}), T);
         assert_eq!(r["ok"], true, "{r}");
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after library.select");
         let shown = h.app.ui.view;
         assert_eq!(h.app.session.selection.active, Some(first));
         key(&mut h, "Tab", false);

@@ -15,7 +15,7 @@ fn demo(size: [f32; 2]) -> Headless {
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
     let mut h = Headless::new(app, size, 1.0);
     // let the first renders finish (a render still running at exit can crash in GPU teardown)
-    h.settle(T);
+    h.settled(T, "the new session");
     h
 }
 
@@ -27,7 +27,7 @@ fn open(h: &mut Headless, command: &str) {
     let r = h.request("engine.execute", json!({"command": command, "params": {}}), T);
     assert_eq!(r["ok"], true, "{command}: {r}");
     assert!(h.app.ui.dialog.is_some(), "{command} opens a dialog");
-    h.settle(T);
+    h.settled(T, "after engine.execute");
 }
 
 /// The dialog lies inside the window, and so do its buttons (`button:dialogCancel` when it has one).
@@ -54,7 +54,7 @@ fn export_dialog(size: [f32; 2]) -> Headless {
         *resize = lightcraft_engine::export::Resize::long_edge(64);
         *dir = "/lc-test-out".into();
     }
-    h.settle(T);
+    h.settled(T, "the UI");
     h
 }
 
@@ -84,14 +84,14 @@ fn export_dialog_with_a_watermark_scrolls_to_its_last_row() {
     }
     let shown = h.step_until(T, |h| h.app.widgets.iter().any(|(w, _)| w == "image:exportWatermarkPreview"));
     assert!(shown, "the watermark preview is shown");
-    h.settle(T);
+    h.settled(T, "the watermark preview");
     let dialog = rect(&h, "dialog:window");
     h.request("ui.move", json!({"x": dialog.center().x, "y": dialog.center().y}), T);
     for _ in 0..20 {
         h.request("ui.scroll", json!({"dy": -2000.0}), T);
         h.step();
     }
-    h.settle(T);
+    h.settled(T, "after ui.scroll");
     let save = rect(&h, "button:exportSavePreset");
     let footer = rect(&h, "button:dialogOk");
     assert!(save.bottom() <= footer.top() && save.top() >= dialog.top(), "Save preset {save:?} is out of reach above the footer {footer:?}");
@@ -148,7 +148,7 @@ fn long_dialogs_fit_a_short_window() {
         open(&mut h, command);
         assert_fits(&h, command);
         h.app.ui.dialog = None;
-        h.settle(T);
+        h.settled(T, "after setting ui.dialog");
     }
 }
 
@@ -207,7 +207,7 @@ fn performance_tab_shows_where_ai_masks_run() {
     let r = h.request("ui.hoverWidget", json!({"id": "settings:pageRoom"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.request("ui.scroll", json!({"dy": -5000.0}), T);
-    h.settle(T);
+    h.settled(T, "after ui.scroll");
     let room = rect(&h, "settings:pageRoom");
     let (device, time) = (rect(&h, "settings:aiMasksDevice"), rect(&h, "settings:aiMasksTime"));
     for (what, r) in [("the choice", rect(&h, "button:settingsAiMasksRunOn-1")), ("the device line", device), ("the time line", time)] {
