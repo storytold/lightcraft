@@ -74,3 +74,11 @@ fn a_serial_never_issued_is_unknown_not_replaced_or_ended() {
     let err = s.execute("develop.set", &json!({"control": "light.contrast", "value": 10.0, "interaction": serial + 100})).unwrap_err();
     assert!(matches!(err, EngineError::BadParams { ref msg, .. } if msg.contains("unknown interaction")), "{err}");
 }
+
+#[test]
+fn engine_commands_list_the_interaction_param_for_every_command_but_the_one_that_begins_it() {
+    let s = Session::with_demo();
+    for c in s.commands() {
+        assert_eq!(c.params.contains("interaction?"), c.id != "develop.beginInteraction", "{}: {}", c.id, c.params);
+    }
+}
