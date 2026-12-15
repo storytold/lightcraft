@@ -186,7 +186,8 @@ pub(crate) const AUTO_WB_RETRY: std::time::Duration = std::time::Duration::from_
 impl Session {
     /// The settings after applying `preset` to photo `id` at `amount`: [`Session::preset_composed`], and
     /// for a photo on Auto that the preset converts differently, the Auto white balance of that positive
-    /// (as the commit of an edit works it out: [`Session::refresh_auto_wb`]). The UI's hover previews and
+    /// (as the commit of an edit works it out: [`Session::refresh_auto_wb`]), also when the preset's Auto comes from
+    /// another photo. The UI's hover previews and
     /// thumbnails use this, so hovering shows what a click commits. A preset that converts alike costs
     /// nothing more; the others are worked out once and remembered ([`Session::auto_wb_memo`]).
     pub fn preset_applied(&mut self, id: PhotoId, preset: &Preset, amount: f64) -> Option<DevelopSettings> {
@@ -196,7 +197,7 @@ impl Session {
         // a preset that names only the balance choice measures the scan again, as `preset.apply` does
         let names = preset.settings.get("negative").and_then(serde_json::Value::as_object).is_some_and(|n| n.contains_key("measured"));
         let remeasure = crate::cmd::choice_needs_measuring(&current, &d, names);
-        if !remeasure && (d.wb.mode != lightcraft_develop::WbMode::Auto || crate::cmd::converts_alike(&current, &d)) {
+        if !remeasure && !crate::needs_own_auto(&current, &d) {
             return Some(d);
         }
         let profiles = self.media.camera_profiles_stamp();
@@ -221,10 +222,7 @@ impl Session {
             log::warn!("Measuring photo {} for a preview: {e}", id.0);
             d = (*current).clone();
             Some(web_time::Instant::now())
-        } else if d.wb.mode == lightcraft_develop::WbMode::Auto
-            && !crate::cmd::converts_alike(&current, &d)
-            && let Err(e) = self.refresh_auto_wb(id, &current, &mut d)
-        {
+        } else if let Err(e) = self.refresh_auto_wb(id, &current, &mut d) {
             log::warn!("Auto white balance on photo {}: {e}", id.0);
             Some(web_time::Instant::now())
         } else {
@@ -241,7 +239,11 @@ impl Session {
         Some(d)
     }
 
-    /// The settings after applying `preset` to photo `id` at `amount`, an Auto white balance as the photo has it.
+    /// The settings after applying `preset` to photo `id` at `amount`, an Auto white balance as the preset carries it.
+    /// The numbers of a preset on Auto are those of the photo it was saved from: they are the result's white balance
+    /// here, and the callers that store the result work out the photo's own (the commit of `preset.apply` on a photo
+    /// in the catalog, and the import commit on its new records, whose pixels it reads first).
+    ///
     /// The settings the preset names are computed on the photo's import state ([`lightcraft_catalog::Photo::import_defaults`])
     /// when a default preset recorded one (`import_look`); a photo without one (its settings came
     /// from an XMP sidecar or a catalog import, which record none) composes them on its current
@@ -704,7 +706,10 @@ impl Session {
 /// `original` (the photo's import state; `None`: `current` itself, see [`Preset::apply_on`]): the
 /// one path every caller that puts a preset on a photo takes (the `preset.apply` command,
 /// thumbnails and hover previews through [`Session::preset_applied`], importing with a preset,
-/// import defaults), so all of them show and store the same result.
+/// import defaults), so all of them show and store the same result. A preset on Auto gives the photo
+/// the numbers of the photo it was saved from, not this photo's Auto: the callers that store the result
+/// work that out on the photo's pixels afterwards (the commit of `preset.apply`, and the import commit
+/// for its new records), and [`Session::preset_applied`] does for the previews.
 ///
 /// `info` is the photo's source: a hand-written preset may name one white balance number only, and
 /// then it means what a one-field partial means (`prepare_photo_for_wb_partial`, shared with

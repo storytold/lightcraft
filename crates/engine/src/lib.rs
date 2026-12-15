@@ -305,12 +305,20 @@ static VISIBLE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 static LIBRARY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Work out the Auto white balance of the positive `d` draws from `src` (decoded with `info`) and store it in `d`.
-fn work_out_auto_wb(src: &lightcraft_raster::Rgb32f, info: &lightcraft_pipeline::SourceInfo, d: &mut DevelopSettings) {
+pub(crate) fn work_out_auto_wb(src: &lightcraft_raster::Rgb32f, info: &lightcraft_pipeline::SourceInfo, d: &mut DevelopSettings) {
     let (t, tint) = lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(src, d), info);
     lightcraft_pipeline::local::normalize_wb(d, info);
     d.wb.mode = lightcraft_develop::WbMode::Auto;
     d.wb.temp = t.clamp(2000.0, 50000.0);
     d.wb.tint = tint.clamp(-150.0, 150.0);
+}
+
+/// Whether the Auto white balance in `d`, the settings an edit gives a photo that has `before`, has to be worked out on
+/// the photo's pixels: its numbers were not worked out on them. `d` is on Auto and either converts the photo's
+/// negative differently from `before`, or brings a white balance of its own (a preset, a paste or a sync carries the
+/// numbers of the photo it came from; Auto there means this photo's Auto).
+fn needs_own_auto(before: &DevelopSettings, d: &DevelopSettings) -> bool {
+    d.wb.mode == lightcraft_develop::WbMode::Auto && (d.wb != before.wb || !cmd::converts_alike(before, d))
 }
 
 /// `d` keeps the white balance the photo had before the edit, whatever its mode: what the edit brought for Auto
@@ -1719,12 +1727,13 @@ impl Session {
     }
 
     /// An Auto white balance belongs to the pixels it was worked out on: when the change from
-    /// `before` to `d` converts photo `id` differently (a film negative's positive), work it out
-    /// again on the new positive. Nothing is decoded for a photo not on Auto, or converted alike.
+    /// `before` to `d` converts photo `id` differently (a film negative's positive), or brings a white balance of
+    /// its own (a preset's, a paste's), work it out again on the photo's positive. Nothing is decoded for a photo not
+    /// on Auto, or one whose conversion and white balance the edit leaves alone ([`needs_own_auto`]).
     /// The photo is read as `d` would have it (its camera profile too). When its pixels don't load, `d` gets the
     /// white balance `before` had, in any mode, along with the error.
     pub(crate) fn refresh_auto_wb(&mut self, id: PhotoId, before: &DevelopSettings, d: &mut DevelopSettings) -> Result<()> {
-        if d.wb.mode != lightcraft_develop::WbMode::Auto || cmd::converts_alike(before, d) {
+        if !needs_own_auto(before, d) {
             return Ok(());
         }
         // the pixels with the facts the decoder gave, read before the cache can evict the entry
@@ -1761,7 +1770,7 @@ impl Session {
             if let Op::SetDevelop { id, settings, .. } = o {
                 if settings.wb.mode == WbMode::Auto
                     && let Some(before) = self.develop_of(*id)
-                    && !cmd::converts_alike(&before, settings)
+                    && needs_own_auto(&before, settings)
                 {
                     needy.push((at, *id, settings.clone(), before));
                 }

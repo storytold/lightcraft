@@ -5929,7 +5929,6 @@ fn import_with_an_auto_white_balance_preset_works_out_the_photos_own_auto() {
     s.execute("library.select", &json!({"ids": [one.0], "active": one.0})).unwrap();
     s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
     let own = stored(&s, "one.png").1;
-    println!("foreign {foreign:?}, imported ({}, {}), develop.wb auto ({}, {})", imported.temp, imported.tint, own.temp, own.tint);
     assert!((own.temp, own.tint) != foreign, "the test photo's own Auto must differ from the preset's numbers");
     assert_eq!((imported.temp, imported.tint), (own.temp, own.tint), "import with the preset keeps the preset's numbers instead of the photo's Auto");
 
@@ -5943,7 +5942,6 @@ fn import_with_an_auto_white_balance_preset_works_out_the_photos_own_auto() {
     s.execute("library.select", &json!({"ids": [two.0], "active": two.0})).unwrap();
     s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
     let own = stored(&s, "two.png").1;
-    println!("defaults ({}, {}), develop.wb auto ({}, {})", by_default.temp, by_default.tint, own.temp, own.tint);
     assert_eq!((by_default.temp, by_default.tint), (own.temp, own.tint), "import defaults keep the preset's numbers instead of the photo's Auto");
     let _ = std::fs::remove_dir_all(src);
 }
@@ -5971,9 +5969,116 @@ fn preset_apply_of_an_auto_white_balance_preset_on_an_imported_photo() {
     s.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
     s.execute("preset.apply", &json!({"id": "user.0.auto-foreign"})).unwrap();
     let wb = s.develop_of(id).unwrap().wb;
-    println!("preset.apply: ({}, {}) mode {:?}", wb.temp, wb.tint, wb.mode);
     s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
     let own = s.develop_of(id).unwrap().wb;
     assert_eq!((wb.temp, wb.tint), (own.temp, own.tint), "preset.apply: {:?}, develop.wb auto: {:?}", (wb.temp, wb.tint), (own.temp, own.tint));
+    let _ = std::fs::remove_dir_all(src);
+}
+
+/// Two imported photos whose own Auto white balances differ from each other and from (3000 K, +40), with an Auto preset
+/// carrying those numbers; the first is on Auto, the second is not.
+fn two_photos_for_auto_wb(tag: &str) -> (Session, std::path::PathBuf, [lightcraft_catalog::PhotoId; 2], lightcraft_develop::Preset) {
+    let dir = temp_dir(tag);
+    write_png(&dir.join("one.png"), 40);
+    write_png(&dir.join("two.png"), 200);
+    let preset = lightcraft_develop::Preset {
+        id: "user.0.auto-foreign".into(),
+        name: "Auto foreign".into(),
+        group: "User Presets".into(),
+        settings: json!({"wb": {"mode": "auto", "temp": 3000.0, "tint": 40.0, "scale": "kelvin"}}),
+        favorite: false,
+        builtin: false,
+    };
+    let mut s = Session::new().with_fs();
+    s.presets.push(preset.clone());
+    let paths: Vec<String> = ["one.png", "two.png"].iter().map(|n| dir.join(n).to_string_lossy().into_owned()).collect();
+    s.execute("library.import", &json!({"paths": paths})).unwrap();
+    let id_of = |s: &Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().id;
+    let ids = [id_of(&s, "one.png"), id_of(&s, "two.png")];
+    (s, dir, ids, preset)
+}
+
+/// The photo's own Auto, as `develop.wb` stores it (the photo is left on Auto).
+fn own_auto_of(s: &mut Session, id: lightcraft_catalog::PhotoId) -> lightcraft_develop::WhiteBalance {
+    s.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    s.develop_of(id).unwrap().wb
+}
+
+/// The hover preview of a preset on Auto shows what `preset.apply` stores: the photo's own Auto, not the preset's numbers.
+#[test]
+fn preset_preview_of_an_auto_white_balance_preset_shows_the_photos_own_auto() {
+    let (mut s, dir, [one, _], preset) = two_photos_for_auto_wb("auto-wb-preview");
+    let previewed = s.preset_applied(one, &preset, 1.0).unwrap().wb;
+    let own = own_auto_of(&mut s, one);
+    assert_ne!((own.temp, own.tint), (3000.0, 40.0), "the photo's own Auto must differ from the preset's numbers");
+    assert_eq!((previewed.temp, previewed.tint), (own.temp, own.tint));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Pasting or syncing White Balance from a photo on Auto gives each target its own Auto, not the numbers of the photo
+/// copied from.
+#[test]
+fn paste_and_sync_of_an_auto_white_balance_give_the_target_its_own_auto() {
+    let (mut s, dir, [one, two], _) = two_photos_for_auto_wb("auto-wb-paste");
+    let from = own_auto_of(&mut s, two);
+    let own = {
+        // the target's own Auto (and back to the state it started in)
+        let own = own_auto_of(&mut s, one);
+        s.execute("develop.wb", &json!({"mode": "asShot"})).unwrap();
+        own
+    };
+    assert_ne!((own.temp, own.tint), (from.temp, from.tint), "the two photos must differ in their own Auto");
+    s.execute("library.select", &json!({"ids": [two.0], "active": two.0})).unwrap();
+    s.execute("develop.copy", &json!({"groups": ["whiteBalance"]})).unwrap();
+    s.execute("develop.paste", &json!({"ids": [one.0]})).unwrap();
+    let pasted = s.develop_of(one).unwrap().wb;
+    assert_eq!((pasted.mode, pasted.temp, pasted.tint), (lightcraft_develop::WbMode::Auto, own.temp, own.tint), "paste");
+    s.execute("library.select", &json!({"ids": [one.0], "active": one.0})).unwrap();
+    s.execute("develop.wb", &json!({"mode": "asShot"})).unwrap();
+    s.execute("library.select", &json!({"ids": [one.0, two.0], "active": two.0})).unwrap();
+    s.execute("develop.sync", &json!({"groups": ["whiteBalance"]})).unwrap();
+    let synced = s.develop_of(one).unwrap().wb;
+    assert_eq!((synced.mode, synced.temp, synced.tint), (lightcraft_develop::WbMode::Auto, own.temp, own.tint), "sync");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `develop.merge` of an Auto white balance, with or without numbers, gives the photo its own Auto.
+#[test]
+fn merge_of_an_auto_white_balance_gives_the_photo_its_own_auto() {
+    let (mut s, dir, [one, _], _) = two_photos_for_auto_wb("auto-wb-merge");
+    let own = own_auto_of(&mut s, one);
+    for wb in [json!({"mode": "auto"}), json!({"mode": "auto", "temp": 3000.0, "tint": 40.0})] {
+        s.execute("develop.wb", &json!({"mode": "asShot"})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"wb": wb}})).unwrap();
+        let got = s.develop_of(one).unwrap().wb;
+        assert_eq!((got.mode, got.temp, got.tint), (lightcraft_develop::WbMode::Auto, own.temp, own.tint), "{wb}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Importing with a preset on Auto stores the preset's numbers only until the photo is read: here they are replaced at
+/// the commit, and a photo whose pixels do not load keeps them.
+#[test]
+fn import_with_an_auto_white_balance_preset_keeps_the_numbers_of_a_photo_that_does_not_load() {
+    use crate::import::{ImportJob, ImportOptions, commit_prepared};
+    let src = temp_dir("auto-wb-unreadable");
+    write_png(&src.join("one.png"), 40);
+    let preset = lightcraft_develop::Preset {
+        id: "user.0.auto-foreign".into(),
+        name: "Auto foreign".into(),
+        group: "User Presets".into(),
+        settings: json!({"wb": {"mode": "auto", "temp": 3000.0, "tint": 40.0, "scale": "kelvin"}}),
+        favorite: false,
+        builtin: false,
+    };
+    let mut s = Session::new().with_fs();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut job = ImportJob::new(&mut s, ImportOptions { preset: Some(preset), ..Default::default() }).unwrap();
+    let prepared = job.prepare(&[src.join("one.png").to_string_lossy().into_owned()], &cancel);
+    std::fs::remove_file(src.join("one.png")).unwrap();
+    commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    let wb = s.catalog.photos().next().unwrap().develop.wb;
+    assert_eq!((wb.mode, wb.temp, wb.tint), (lightcraft_develop::WbMode::Auto, 3000.0, 40.0));
     let _ = std::fs::remove_dir_all(src);
 }

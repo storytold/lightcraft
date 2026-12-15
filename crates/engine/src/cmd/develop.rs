@@ -1550,7 +1550,7 @@ pub fn specs() -> Vec<CommandSpec> {
             for id in ids {
                 let Some(before) = s.develop_of(id) else { continue };
                 // the same composition, white balance preparation and final scale as previews and import
-                // (`Session::preset_composed`, issues #2159 and #2910); the commit works an Auto white balance out
+                // (`Session::preset_composed`, issues #2159 and #2910); the commit works an Auto white balance the preset brings out on the photo's own pixels ([`Session::refresh_auto_wb_in`])
                 let Some(mut next) = s.preset_composed(id, &preset, amount) else { continue };
                 // (a preset that names only the balance choice measures the scan again)
                 // (a photo whose scan can't be measured keeps its own settings, as its preview shows, and doesn't stop the others)

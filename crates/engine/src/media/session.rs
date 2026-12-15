@@ -831,6 +831,16 @@ impl crate::Session {
         Ok(image)
     }
 
+    /// The thumbnail sources of photos that are not in the catalog yet (an import's new records), each with the
+    /// facts its decoder gave, decoded in parallel. In the order of `photos`; nothing is kept in the cache or learnt
+    /// (the catalog does not have them), so a caller passes a few at a time.
+    pub(crate) fn sources_of_new(&mut self, photos: &[&Photo]) -> Vec<Result<(Arc<Rgb32f>, SourceInfo), String>> {
+        use rayon::prelude::*;
+        let refs: Vec<SourceRef> = photos.iter().map(|p| self.media.source_ref(p, SourceLevel::Thumb)).collect();
+        let loaded: Vec<Result<super::source::DecodedSource, String>> = refs.into_par_iter().map(|r| r.load_source()).collect();
+        loaded.into_iter().zip(photos).map(|(r, p)| r.map(|r| (r.image.clone(), r.info_or(source_info(p))))).collect()
+    }
+
     /// [`Session::source_now`] for several photos at once, each with the facts its decoder gave
     /// ([`Session::source_info`], read before another photo can push it out of the cache): the
     /// ones not in memory are decoded in parallel, so a selection costs about one decode per core,

@@ -286,6 +286,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
             }
         }
     }
+    let mut foreign_autos: std::collections::HashSet<PhotoId> = Default::default();
     let mut purge: Vec<PhotoId> = Vec::new();
     let mut purged: std::collections::HashSet<PhotoId> = Default::default();
     let mut restored = std::collections::HashSet::new();
@@ -415,8 +416,13 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                         p.meta.keywords.push(k);
                     }
                 }
+                // an Auto white balance a default preset brought carries the numbers of the photo the preset was saved
+                // from (a sidecar that came after it names its own): this photo's Auto is worked out below
+                let mut foreign_auto =
+                    p.develop.wb.mode == lightcraft_develop::WbMode::Auto && p.import_look.as_ref().is_some_and(|l| l.wb == p.develop.wb);
                 if let Some(preset) = &opts.preset {
                     let d = std::sync::Arc::new(crate::presets::apply_preset_to_photo(preset, &p.develop, None, 1.0, &crate::media::source_info(&p)));
+                    foreign_auto = d.wb.mode == lightcraft_develop::WbMode::Auto;
                     let label = format!("Preset: {}", preset.name);
                     p.develop = d.clone();
                     p.edited = Some(now.clone());
@@ -436,6 +442,9 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                     p.history.push(lightcraft_catalog::HistoryStep { label: "Import adjustments".into(), settings: d });
                 }
                 report.imported.push(id.0);
+                if foreign_auto && p.develop.wb.mode == lightcraft_develop::WbMode::Auto {
+                    foreign_autos.insert(id);
+                }
                 s.pin_import_denoisers(&mut p, &mut default_denoiser);
                 p.local = opts.local;
                 if opts.local {
@@ -446,6 +455,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
             }
         }
     }
+    work_out_imported_autos(s, &mut ops, &foreign_autos);
     // (built against the catalog as it is: one op list for all of them, ahead of the additions)
     if !purge.is_empty() {
         ops.insert(0, s.catalog.delete_photos_permanently_ops(&purge));
@@ -467,6 +477,41 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
         finish_moves(s, placed, log0, &mut report);
     }
     Ok(report)
+}
+
+/// Give each new photo in `ids` the Auto white balance of its own pixels, in place of the numbers a preset on Auto
+/// carried from another photo (what `develop.wb` gives it): read from its thumbnail source, a core's worth at a
+/// time, as [`Session::refresh_auto_wb`] does for photos already in the catalog. A photo whose pixels don't load keeps
+/// the preset's numbers.
+fn work_out_imported_autos(s: &mut Session, ops: &mut [Op], ids: &std::collections::HashSet<PhotoId>) {
+    use lightcraft_develop::WbMode;
+    let mut at: Vec<usize> =
+        ops.iter().enumerate().filter(|(_, o)| matches!(o, Op::AddPhoto { photo } if ids.contains(&photo.id))).map(|(i, _)| i).collect();
+    let batch = rayon::current_num_threads().clamp(1, 16);
+    while !at.is_empty() {
+        let chunk: Vec<usize> = at.drain(..batch.min(at.len())).collect();
+        let reads = {
+            let photos: Vec<&Photo> =
+                chunk.iter().filter_map(|i| if let Op::AddPhoto { photo } = &ops[*i] { Some(&**photo) } else { None }).collect();
+            s.sources_of_new(&photos)
+        };
+        for (i, read) in chunk.into_iter().zip(reads) {
+            let Op::AddPhoto { photo } = &mut ops[i] else { continue };
+            match read {
+                Ok((src, info)) => {
+                    let foreign = photo.develop.wb;
+                    let mut own = (*photo.develop).clone();
+                    crate::work_out_auto_wb(&src, &info, &mut own);
+                    // every look the import gave the photo (its settings, history steps, import look) that is on the
+                    // preset's Auto takes the photo's own
+                    for holder in photo.settings_holders_mut().filter(|h| h.wb.mode == WbMode::Auto && h.wb == foreign) {
+                        std::sync::Arc::make_mut(holder).wb = own.wb;
+                    }
+                }
+                Err(e) => log::warn!("Auto white balance on imported photo {}: {e}", photo.id.0),
+            }
+        }
+    }
 }
 
 /// A file's backup outcome into the report; the outcome again, for a Move to check before it removes
