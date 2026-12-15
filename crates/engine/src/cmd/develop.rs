@@ -438,7 +438,15 @@ pub fn specs() -> Vec<CommandSpec> {
             super::negative::measure_for_choice(s, id, &before, &mut d, &partial, "develop.merge")?;
             // (a white balance the merge names is asked for, also during a drag: see `edit_naming_wb`)
             s.names_wb = wb_partial_names_a_field(&partial);
-            s.set_develop(id, d, &label)?;
+            // a partial that names white balance numbers but no mode on a photo already on Auto sets those numbers
+            // (Auto keeps its mode and reads them back); a partial that names Auto, or brings it, is the photo's own
+            // Auto, worked out by the commit
+            let numbers_only = partial.get("wb").and_then(Value::as_object).is_some_and(|w| !w.contains_key("mode"));
+            if numbers_only && before.wb.mode == WbMode::Auto && super::converts_alike(&before, &d) {
+                s.set_develop_keeping_wb(id, d, &label)?;
+            } else {
+                s.set_develop(id, d, &label)?;
+            }
             ok()
         }),
         cmd!("develop.reset", "Reset Edits", ["Photo"], Some("Cmd+Shift+R"), "{ids?}", has_selection, |s, p| {
