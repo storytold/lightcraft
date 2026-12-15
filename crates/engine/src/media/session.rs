@@ -587,7 +587,7 @@ impl crate::Session {
     /// seconds. Not kept in any cache (a full-size picture is 180 MB). `None` for other photos.
     ///
     /// `match_view = Some(apply_crop)` matches the picture's low-frequency tone and colour to the
-    /// photo's own view render ([`Self::view_key`] in the rendered cache, where the loupe keeps
+    /// photo's own view render ([`Self::view_keys`] in the rendered cache, where the loupe keeps
     /// it), so swapping to the camera JPEG and back does not flicker between two exposures (issue
     /// #5629). Without that view render kept (or with one of another shape) the job fails rather
     /// than show the camera's own look: ask [`Self::view_render_kept`] first. The match is part of
@@ -595,13 +595,23 @@ impl crate::Session {
     pub fn embedded_full_job(&mut self, id: PhotoId, max_edge: usize, match_view: Option<bool>) -> Option<QuickJob> {
         let p = self.catalog.photo(id)?.clone();
         let (path, l) = self.embedded_of(&p)?;
-        let tone_reference = match_view.map(|crop| (self.media.rendered.clone(), self.view_key(&p, crop)));
+        let tone_reference = match_view.map(|crop| {
+            let (key, original) = self.view_keys(&p, crop);
+            (self.media.rendered.clone(), key, original)
+        });
         let mut h = Hasher128::new();
         h.str(&content_key(&p)).str("embedded-full").u64(id.0).u64(max_edge as u64);
         match &tone_reference {
-            Some((_, k)) => h.str("matched").u64((k.0 >> 64) as u64).u64(k.0 as u64),
-            None => h.str("unmatched"),
-        };
+            Some((_, key, original)) => {
+                h.str("matched");
+                for k in original.iter().chain([key]) {
+                    h.u64((k.0 >> 64) as u64).u64(k.0 as u64);
+                }
+            }
+            None => {
+                h.str("unmatched");
+            }
+        }
         let key = h.finish().0 as u64;
         Some(QuickJob {
             request_id: 0,
@@ -622,7 +632,10 @@ impl crate::Session {
     /// file on disk; nothing is loaded or reordered): a memory look-up, at worst a file header
     /// read, so the loupe can ask each frame instead of sending a job that fails.
     pub fn view_render_kept(&self, id: PhotoId, apply_crop: bool) -> bool {
-        self.catalog.photo(id).is_some_and(|p| self.media.rendered.dims(self.view_key(p, apply_crop)).is_some())
+        self.catalog.photo(id).is_some_and(|p| {
+            let (key, original) = self.view_keys(p, apply_crop);
+            original.into_iter().chain([key]).any(|k| self.media.rendered.dims(k).is_some())
+        })
     }
 
     /// A first grid thumbnail for an unedited raw: the cached render for `job` (the real
