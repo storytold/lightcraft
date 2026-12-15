@@ -146,12 +146,15 @@ impl Session {
     }
 
     /// Stop the running job when the picture it makes is not its photo's any more (the photo's key changed under
-    /// it). Returns that photo.
-    fn denoise_cancel_outdated(&self) -> Option<PhotoId> {
+    /// it). Returns that photo. A job stopped this way before is still returned when the photo's key is the job's
+    /// again: it makes no picture, so the photo has to be made again all the same.
+    fn denoise_cancel_outdated(&mut self) -> Option<PhotoId> {
         let r = self.denoise.running.as_ref()?;
-        if self.catalog.photo(r.photo).and_then(|p| self.denoise_spec(p)).is_some_and(|(_, key)| key == r.key) {
+        if !r.superseded && self.catalog.photo(r.photo).and_then(|p| self.denoise_spec(p)).is_some_and(|(_, key)| key == r.key) {
             return None;
         }
+        let r = self.denoise.running.as_mut()?;
+        r.superseded = true;
         r.progress.cancel_now();
         Some(r.photo)
     }
@@ -323,7 +326,8 @@ impl Session {
                 continue;
             }
             let Some((_, key)) = self.denoise_spec(&p) else { continue };
-            if self.denoise.running.as_ref().is_some_and(|r| r.photo == *id && r.key == key)
+            // (a job stopped because its picture stopped being the photo's is not making it, whatever its key)
+            if self.denoise.running.as_ref().is_some_and(|r| r.photo == *id && r.key == key && !r.superseded)
                 || self.media.denoise.spec(*id).is_some_and(|spec| spec.key == key)
             {
                 continue;
@@ -430,7 +434,8 @@ impl Session {
             });
             match started {
                 Ok(_) => {
-                    self.denoise.running = Some(Running { photo: id, key, product, progress, outcome, started: web_time::Instant::now() });
+                    self.denoise.running =
+                        Some(Running { photo: id, key, product, progress, outcome, started: web_time::Instant::now(), superseded: false });
                 }
                 Err(e) => {
                     self.denoise.failed.insert(id, Failure { key, why: format!("could not start the denoiser: {e}"), unsupported: false });

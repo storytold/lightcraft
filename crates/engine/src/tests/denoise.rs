@@ -637,6 +637,45 @@ fn a_photo_asked_for_is_still_made_after_remove_hot_pixels_changes() {
 }
 
 #[test]
+fn a_photo_asked_for_is_made_after_remove_hot_pixels_is_switched_and_switched_back_under_its_job() {
+    use std::sync::{Mutex, mpsc};
+    let timeout = denoise_ready_timeout();
+    let mut x = setup("hot-pixels-back", true);
+    let id = photo(&x.s);
+    set_amount(&mut x.s, 80.0);
+    x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    let remove_hot_pixels = |s: &mut Session, on: bool| s.execute("develop.merge", &json!({"settings": {"detail": {"nr_outliers": on}}})).unwrap();
+    // the picture with the box on is made; the one with it off is being made (the job waits in the loader)
+    x.s.execute("denoise.queue", &json!({"ids": [id.0]})).unwrap();
+    pump_until_ready(&mut x.s, 1);
+    let with_box = x.s.media.denoise.spec(id).unwrap().key.clone();
+    remove_hot_pixels(&mut x.s, false);
+    *x.s.denoise.active.as_ref().unwrap().model.lock().unwrap() = None;
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let runs = x.runs.clone();
+    x.s.denoise.loader = Arc::new(move |_, _| {
+        entered_tx.send(()).map_err(|e| e.to_string())?;
+        release_rx.lock().unwrap().recv_timeout(timeout).map_err(|e| e.to_string())?;
+        Ok(Arc::new(Dim { runs: runs.clone() }) as Arc<dyn Model>)
+    });
+    x.s.execute("denoise.queue", &json!({"ids": [id.0]})).unwrap();
+    x.s.execute("denoise.pump", &json!({"pace": "full"})).unwrap();
+    entered_rx.recv_timeout(timeout).unwrap();
+    // on (that picture is there: nothing to make) and off again before the stopped job is taken
+    remove_hot_pixels(&mut x.s, true);
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Ready);
+    remove_hot_pixels(&mut x.s, false);
+    release_tx.send(()).unwrap();
+    release_tx.send(()).unwrap();
+    pump_until_ready(&mut x.s, 1);
+    assert_ne!(x.s.media.denoise.spec(id).unwrap().key, with_box, "the picture is the one made with Remove Hot Pixels off");
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
 fn a_hovered_preset_that_switches_remove_hot_pixels_does_not_run_the_model() {
     let mut x = setup("hot-pixels-hover", true);
     let id = photo(&x.s);

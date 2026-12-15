@@ -930,7 +930,11 @@ impl Session {
                     if let Some(p) = self.catalog.photo(*id) {
                         let model_changed = p.develop.enhance.denoise_model != settings.enhance.denoise_model;
                         if model_changed || p.develop.removes_hot_pixels() != settings.removes_hot_pixels() {
-                            denoise_changed.push((*id, model_changed));
+                            // (once for a photo a batch changes twice: a model change among them counts for all)
+                            match denoise_changed.iter_mut().find(|(changed, _)| changed == id) {
+                                Some((_, model)) => *model |= model_changed,
+                                None => denoise_changed.push((*id, model_changed)),
+                            }
                         }
                     }
                 }
