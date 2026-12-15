@@ -432,11 +432,14 @@ pub fn specs() -> Vec<CommandSpec> {
             let label = str_param(p, "label").unwrap_or("Edit").to_string();
             let id = active(s, "develop.merge")?;
             let info = s.source_info(id);
-            let names_wb = wb_partial_names_a_field(&partial);
-            edit_naming_wb(s, "develop.merge", &label, names_wb, |d| {
-                *d = merge_settings_for_photo(d, &partial, &info).map_err(|e| bad("develop.merge", e.to_string()))?;
-                Ok(())
-            })
+            let before = s.develop_of(id).unwrap_or_default();
+            let mut d = merge_settings_for_photo(&before, &partial, &info).map_err(|e| bad("develop.merge", e.to_string()))?;
+            // (a changed balance choice without a measurement of its own measures the scan again)
+            super::negative::measure_for_choice(s, id, &before, &mut d, &partial, "develop.merge")?;
+            // (a white balance the merge names is asked for, also during a drag: see `edit_naming_wb`)
+            s.names_wb = wb_partial_names_a_field(&partial);
+            s.set_develop(id, d, &label)?;
+            ok()
         }),
         cmd!("develop.reset", "Reset Edits", ["Photo"], Some("Cmd+Shift+R"), "{ids?}", has_selection, |s, p| {
             let ids = s.targets(p)?;
@@ -1543,16 +1546,20 @@ pub fn specs() -> Vec<CommandSpec> {
             let amount = f64_or(p, "amount", 100.0).clamp(0.0, 200.0) / 100.0;
             // `id` names the preset here: the photos are `ids`, else the selection
             let ids = s.targets(&json!({"ids": p.get("ids")}))?;
-            let ops = ids
-                .iter()
-                .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
-                .filter_map(|(id, _)| {
-                    // the same composition, white balance preparation and final scale as previews and import
-                    // (`Session::preset_composed`, issues #2159 and #2910); the commit works an Auto white balance out
-                    let next = s.preset_composed(id, &preset, amount)?;
-                    s.develop_op(id, next, &format!("Preset: {}", preset.name))
-                })
-                .collect::<Vec<_>>();
+            let mut ops = Vec::new();
+            for id in ids {
+                let Some(before) = s.develop_of(id) else { continue };
+                // the same composition, white balance preparation and final scale as previews and import
+                // (`Session::preset_composed`, issues #2159 and #2910); the commit works an Auto white balance out
+                let Some(mut next) = s.preset_composed(id, &preset, amount) else { continue };
+                // (a preset that names only the balance choice measures the scan again)
+                // (a photo whose scan can't be measured keeps its own settings, as its preview shows, and doesn't stop the others)
+                if let Err(e) = super::negative::measure_for_preset_choice(s, id, &before, &mut next, &preset.settings, "preset.apply") {
+                    log::warn!("Measuring photo {} for preset {}: {e}", id.0, preset.id);
+                    continue;
+                }
+                ops.extend(s.develop_op(id, next, &format!("Preset: {}", preset.name)));
+            }
             s.commit(&format!("Preset: {}", preset.name), Op::Batch { ops })?;
             ok()
         }),

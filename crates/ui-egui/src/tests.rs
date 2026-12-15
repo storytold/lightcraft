@@ -96,6 +96,7 @@ mod missing_sweep;
 mod mixer_picker;
 mod mode_dropdowns;
 mod move_folder;
+mod negative;
 mod offline;
 mod offline_mark;
 mod open_lightroom;
