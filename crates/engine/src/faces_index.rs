@@ -156,7 +156,7 @@ impl Index {
 
     /// Whether there are embeddings not yet written to the cache file.
     pub fn has_unsaved(&self) -> bool {
-        !self.unsaved.is_empty() || self.rewrite
+        !self.unsaved.is_empty() || self.rewrite || !self.forgotten.is_empty()
     }
 
     /// Start over for `tag` (`dim` numbers per face), loading what the cache file at `path` holds for it. What the
@@ -330,7 +330,7 @@ impl Index {
             self.rewrite = false;
             return Ok(());
         };
-        if self.unsaved.is_empty() && !self.rewrite {
+        if !self.has_unsaved() {
             return Ok(());
         }
         // a cache that could not be loaded is not written over; it is loaded again from time to time
@@ -883,6 +883,31 @@ mod tests {
         assert_eq!(b.get(1, &rect(0.1)).map(|e| e.to_vec()), Some(vec![9.0, 9.0]));
         assert_eq!(b.get(50, &rect(0.5)).map(|e| e.to_vec()), Some(vec![5.0, 5.0]));
         assert!(!b.contains(2, &rect(0.1)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_photo_forgotten_after_a_failed_load_is_pending_work() {
+        let dir = scratch("forgotten-pending");
+        let (path, _) = small_cache(&dir, 3);
+        let aside = dir.join("aside.bin");
+        std::fs::rename(&path, &aside).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        let mut a = Index::default();
+        a.reset("m@abc", 2, Some(path.clone()));
+        assert!(a.load_failed);
+        a.forget_photo(2);
+        assert!(a.has_unsaved(), "the deletion has to reach the cache once it loads");
+        assert!(a.save().is_err(), "the cache is not written over while it cannot be loaded");
+        std::fs::remove_dir_all(&path).unwrap();
+        std::fs::rename(&aside, &path).unwrap();
+        a.retry_load_at = Some(web_time::Instant::now());
+        a.save().unwrap();
+        assert!(!a.has_unsaved());
+        let mut b = Index::default();
+        b.reset("m@abc", 2, Some(path));
+        assert!(!b.contains(2, &rect(0.1)));
+        assert!(b.contains(1, &rect(0.1)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
