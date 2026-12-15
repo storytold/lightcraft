@@ -308,10 +308,11 @@ fn the_menu_entry_converts_a_flat_frame_and_toasts_that_it_was_not_measured() {
     h.app.session.media.insert(id, SourceLevel::Preview, img);
     let r = h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
     assert_eq!(r["ok"], true, "{r}");
+    // (read before settling: the toast expires on the app clock that settling moves on)
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("could not be measured"), "{toast}");
     h.settle(SETTLE);
     assert_eq!((h.app.ui.right, h.app.ui.view), (RightPanel::Negative, ViewMode::Detail));
     let n = negative(&h);
     assert!(n.enabled && n.measured.is_none(), "{n:?}");
-    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
-    assert!(toast.contains("could not be measured"), "{toast}");
 }
