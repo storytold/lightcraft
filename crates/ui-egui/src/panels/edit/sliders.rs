@@ -453,7 +453,7 @@ pub(super) fn quick_develop(app: &mut LightcraftApp, ui: &mut egui::Ui, n: usize
             }
             let response = QuickArrow {
                 common: Common::new(),
-                focus: crate::theme::Tokens::get(ui.ctx()).accent,
+                focus: crate::theme::Tokens::get(ui.ctx()).focus,
                 ink,
                 widgets,
                 padding,
