@@ -1548,6 +1548,48 @@ fn carrying_only_another_cameras_profile_changes_nothing() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// Only the camera rule makes a carry a no-op. A carry no profile restriction touches whose settings are the photo's own
+/// already (a repeat Paste, Paste from Previous, Sync, a preset applied again) is recorded as asked: a History entry on
+/// the photo, an undo step, `changed` counting it, as before the rule. Before, every carry that ended on the photo's
+/// own settings was dropped, so a repeat paste made no History entry and no undo step.
+#[test]
+fn a_repeat_carry_of_the_photos_own_settings_is_still_an_undo_step() {
+    let mut s = Session::with_demo();
+    let ids: Vec<_> = s.catalog.photos().map(|p| p.id).take(2).collect();
+    let (a, b) = (ids[0], ids[1]);
+    let preset = add_preset(&mut s, "user.repeat", json!({"light": {"exposure": 0.3}}));
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.3})).unwrap();
+    s.execute("develop.copy", &json!({})).unwrap();
+    s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    s.execute("develop.sync", &json!({})).unwrap();
+    // (Paste from Previous: `a` was the active one before `b`)
+    s.execute("library.select", &json!({"ids": [b.0], "active": b.0})).unwrap();
+    let runs = [
+        ("develop.paste", json!({"ids": [a.0]}), a),
+        ("develop.paste", json!({"ids": [b.0]}), b),
+        ("develop.pastePrevious", json!({"ids": [b.0]}), b),
+        ("preset.apply", json!({"id": preset, "ids": [b.0]}), b),
+    ];
+    for (cmd, p, photo) in runs {
+        let (undo, history, settings) = (s.undo.len(), s.catalog.photo(photo).unwrap().history.len(), s.develop_of(photo).unwrap());
+        let r = s.execute(cmd, &p).unwrap();
+        assert!(r.get("keptOwnProfile").is_none(), "{cmd}: {r}");
+        if r.get("changed").is_some() {
+            assert_eq!(r["changed"], 1, "{cmd}: {r}");
+        }
+        assert_eq!(s.undo.len(), undo + 1, "{cmd}: an undo step");
+        assert_eq!(s.catalog.photo(photo).unwrap().history.len(), history + 1, "{cmd}: a History entry");
+        assert_eq!(s.develop_of(photo).unwrap(), settings, "{cmd}: the photo's own settings");
+    }
+    s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    let (undo, history) = (s.undo.len(), s.catalog.photo(b).unwrap().history.len());
+    let r = s.execute("develop.sync", &json!({})).unwrap();
+    assert_eq!(r["changed"], 1, "sync: {r}");
+    assert_eq!(s.undo.len(), undo + 1, "sync: an undo step");
+    assert_eq!(s.catalog.photo(b).unwrap().history.len(), history + 1, "sync: a History entry");
+}
+
 /// `keptOwnProfile` counts photos, not the times a step kept a profile: a preset applied to ids that name the other
 /// camera's photo twice reports one photo. Before, each mention counted, and the result said 2 of a 1-photo change.
 #[test]

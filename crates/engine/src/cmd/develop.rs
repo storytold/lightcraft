@@ -1390,7 +1390,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter_map(|(id, d)| {
                         // (a profile made for another camera than this photo's stays off it)
                         let next = s.carried_onto(id, Some(&prev_profile), &d, &partial);
-                        s.develop_op_if_changed(id, next, "Paste from Previous")
+                        s.develop_op_carried(id, next, "Paste from Previous")
                     })
                     .collect::<Vec<_>>();
                 let n = ops.len();
@@ -1424,7 +1424,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter_map(|(id, d)| {
                         // (a profile made for another camera than this photo's stays off it)
                         let next = s.carried_onto(id, None, &d, &clip);
-                        s.develop_op_if_changed(id, next, "Paste Settings")
+                        s.develop_op_carried(id, next, "Paste Settings")
                     })
                     .collect::<Vec<_>>();
                 let n = ops.len();
@@ -1458,7 +1458,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter_map(|(x, dd)| {
                         // (a profile made for another camera than this photo's stays off it)
                         let next = s.carried_onto(x, Some(&d.profile.id), &dd, &partial);
-                        s.develop_op_if_changed(x, next, "Sync Settings")
+                        s.develop_op_carried(x, next, "Sync Settings")
                     })
                     .collect::<Vec<_>>();
                 let n = ops.len();
@@ -1577,7 +1577,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let amount = f64_or(p, "amount", 100.0).clamp(0.0, 200.0) / 100.0;
                 // `id` names the preset here: the photos are `ids`, else the selection
                 let ids = s.targets(&json!({"ids": p.get("ids")}))?;
-                let mut ops = Vec::new();
+                let (mut ops, mut kept_noop) = (Vec::new(), false);
                 for id in ids {
                     let Some(before) = s.develop_of(id) else { continue };
                     // the same composition, white balance preparation and final scale as previews and import
@@ -1593,11 +1593,15 @@ pub fn specs() -> Vec<CommandSpec> {
                     if kept {
                         s.note_kept_own_profile(id);
                     }
-                    // (a photo the preset changes nothing on gets no History entry)
-                    ops.extend(s.develop_op_if_changed(id, next, &format!("Preset: {}", preset.name)));
+                    // (a photo the camera rule leaves as it was, its own profile kept, gets no History entry)
+                    match s.develop_op_carried(id, next, &format!("Preset: {}", preset.name)) {
+                        Some(op) => ops.push(op),
+                        None => kept_noop = true,
+                    }
                 }
-                // nothing to change: no empty undo step, which would clear the redo history
-                if !ops.is_empty() {
+                // the camera rule left every photo as it was: no empty undo step, which would clear the redo history
+                // (otherwise committed as ever, an empty batch included)
+                if !(ops.is_empty() && kept_noop) {
                     s.commit(&format!("Preset: {}", preset.name), Op::Batch { ops })?;
                 }
                 ok()
