@@ -40,6 +40,8 @@ mod hdr_display;
 mod logging;
 #[cfg(target_os = "macos")]
 mod native_menu;
+#[cfg(target_os = "macos")]
+mod panel_menu;
 #[cfg(any(target_os = "linux", windows))]
 mod profile_file;
 #[cfg(target_os = "macos")]
@@ -48,11 +50,16 @@ mod reduce_motion;
 mod screen_profile;
 #[cfg(windows)]
 mod win_screen_profile;
+// plain arithmetic: only macOS calls it, and its tests build and run on every platform
+#[cfg(any(target_os = "macos", test))]
+mod traffic_layout;
+#[cfg(target_os = "macos")]
+mod traffic_lights;
 mod window_gpu;
 
-use dialog_filter::FileDialogExt as _;
 use lightcraft_engine::Session;
 use lightcraft_ui_egui::panels::library_problem::{Launch, LibraryProblem};
+use lightcraft_ui_egui::panels::notices::{self as notices, Notice};
 use lightcraft_ui_egui::{LightcraftApp, Services, UiState};
 
 mod gpu_crash;
@@ -254,6 +261,16 @@ impl eframe::App for App {
             std::process::exit(0);
         }
         self.0.logic(ctx);
+        // AppKit lays the traffic lights out for its own 28 pt title bar and resets that on resize,
+        // full screen and appearance changes: keep them centred on our taller top bar, at the
+        // height it was drawn at last frame (egui points; AppKit's are `zoom_factor` times as many).
+        // No bar drawn (the full-screen photo preview): AppKit's own layout, so the strip where a
+        // drag moves the window stays 28 pt tall.
+        #[cfg(target_os = "macos")]
+        if self.0.integrated_titlebar {
+            let bar = self.0.widgets.iter().find(|(id, _)| id == lightcraft_ui_egui::panels::topbar::TITLEBAR_REGION);
+            traffic_lights::centre_on_bar(bar.map(|(_, bar)| bar.height() * ctx.zoom_factor()));
+        }
         self.1.tick(&mut self.0, ctx);
     }
     /// Forwards the host's raw-input pass to the app's hook before egui processes it, keeping
@@ -591,12 +608,16 @@ fn main() -> eframe::Result {
     // (issue #136) — before anything can create it
     let gpu_crash = gpu_crash_check(in_memory);
     let gpu_lost = if gpu_crash.is_none() { gpu_lost_check_at(gpu_lost_marker_path().as_deref(), in_memory) } else { None };
-    // started again after the window's GPU device was lost
+    // started again after the window's GPU device was lost (read once into process state before
+    // anything can spawn; spawned children strip these one-shot markers via `window_gpu::strip_relaunch_env`)
+    let relaunch_env = window_gpu::init_relaunch_env();
     let restart_notice = gpu_lost_restart_check();
     let gpu_crash = gpu_crash.or(gpu_lost);
     let gpu_on = prefs.as_ref().is_none_or(|u| u.settings.gpu) && gpu_crash.is_none();
-    // a failed start never saves the switched-off preference: its renderer retry keeps the GPU off itself
-    let gpu_off_unsaved = gpu_crash.is_some();
+    // `cpu_only` for a renderer retry: the GPU is off for a crash or loss marker removed above, or
+    // because the relaunch that started this process set `LIGHTCRAFT_GPU=0` (children no longer
+    // inherit it, so the retry has to set it again)
+    let gpu_off_unsaved = gpu_crash.is_some() || relaunch_env.relaunch_set_gpu_off;
     lightcraft_engine::gpu::set_enabled(gpu_on);
     // the window's renderer: probed (Windows) and with a fallback chain, so a driver that can't
     // build egui's pipeline never kills the start-up
@@ -675,6 +696,11 @@ fn main() -> eframe::Result {
                 // HDR display: SDR unless the surface, platform and display all allow HDR
                 hdr_display::report(cc.wgpu_render_state.as_ref().map(|r| r.target_format));
                 let mut app = LightcraftApp::new(session, services(cc, app_log_file.as_deref()));
+                #[cfg(target_os = "macos")]
+                {
+                    // The SDK needs the same menu choice at install time as the desktop host uses below.
+                    app.native_menu = std::env::var_os("LIGHTCRAFT_NO_NATIVE_MENU").is_none();
+                }
                 app.try_install_framework(&cc.egui_ctx)?;
                 if let Some(ui) = prefs {
                     app.ui = ui;
@@ -688,22 +714,23 @@ fn main() -> eframe::Result {
                 app.alt_asks_for_library = matches!(launch, Launch::Open { alt_asks: true, .. });
                 lightcraft_ui_egui::i18n::set_language(app.ui.language);
                 app.integrated_titlebar = cfg!(target_os = "macos");
-                app.notices.extend(prefs_warning);
+                app.notices.extend(prefs_warning.map(|text| Notice::new(notices::SETTINGS_FILE_PROBLEM, text)));
                 app.notices.extend(launch_notices);
-                app.notices.extend(window_notice);
-                app.notices.extend(restart_notice);
+                app.notices.extend(window_notice.map(|text| Notice::new(notices::GRAPHICS_PROBLEM, text)));
+                app.notices.extend(restart_notice.map(|text| Notice::new(notices::GRAPHICS_PROBLEM, text)));
                 app.gpu_notice = true;
                 app.disk_space_notice = true;
                 if session_broken {
-                    app.notices.push(
-                        "LightCraft Nightly could not record this session's exit, so an unexpected close will not be reported next time.".to_string(),
-                    );
+                    app.notices.push(Notice::new(
+                        notices::CRASH_REPORTING_UNAVAILABLE,
+                        "LightCraft Nightly could not record this session's exit, so an unexpected close will not be reported next time.",
+                    ));
                 }
                 if previous_nightly_unclean {
-                    app.notices.push(
-                        "LightCraft Nightly closed unexpectedly last time. The library kept its recovery records, so reopen it to see what was saved."
-                            .to_string(),
-                    );
+                    app.notices.push(Notice::new(
+                        notices::CLOSED_UNEXPECTEDLY,
+                        "LightCraft Nightly closed unexpectedly last time. The library kept its recovery records, so reopen it to see what was saved.",
+                    ));
                     notice_shown_in_callback.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 // an empty library opens where Import is offered (a grid, with the sidebar); before
@@ -740,7 +767,7 @@ fn main() -> eframe::Result {
                 // after the snapshot above, so the writer saves the switched-off preference
                 if let Some(notice) = gpu_crash {
                     app.ui.settings.gpu = false;
-                    app.notices.push(notice);
+                    app.notices.push(Notice::new(notices::GRAPHICS_PROBLEM, notice));
                 }
                 if let Some(port) = control_port {
                     let rx = control_server::start(port, cc.egui_ctx.clone());
@@ -764,8 +791,7 @@ fn main() -> eframe::Result {
                 // native menu bar generated from the command registry (macOS; elsewhere the menus are
                 // drawn in the window's top bar). LIGHTCRAFT_NO_NATIVE_MENU=1 keeps the in-window menus.
                 #[cfg(target_os = "macos")]
-                let menu =
-                    (std::env::var_os("LIGHTCRAFT_NO_NATIVE_MENU").is_none()).then(|| native_menu::NativeMenu::install(&mut app, &cc.egui_ctx));
+                let menu = app.native_menu.then(|| native_menu::NativeMenu::install(&mut app, &cc.egui_ctx));
                 // the GPU renderer on the window's device, when GPU rendering is on
                 // (LIGHTCRAFT_GPU_WINDOW=0: a device of its own, renders read back - for comparison or a driver
                 // that misbehaves with compute and drawing on one device)
@@ -788,12 +814,14 @@ fn main() -> eframe::Result {
         // window's renderer after the graphics driver reset the GPU (issue #1337: egui-wgpu panics
         // on the lost device). Not a failed start: no other renderer is tried, and the message
         // says what happened. The panic names a lost device when the window's own device was
-        // lost, which the compute pipeline may never have seen.
+        // lost, which the compute pipeline may never have seen. When the compute pipeline runs on
+        // the window's device and saw it lost, any panic counts (issue #5566: egui-wgpu's
+        // "Failed to create staging buffer" names no loss).
         let mut window_lost = None;
         let stopped = match started {
             Ok(r) => r,
             Err(payload) => {
-                window_lost = lost_device_panic(payload.as_ref());
+                window_lost = lost_device_panic(payload.as_ref(), lightcraft_engine::gpu::window_device_lost());
                 Err(eframe::Error::AppCreation("its window stopped drawing (the renderer panicked)".into()))
             }
         };
@@ -814,7 +842,7 @@ fn main() -> eframe::Result {
             // choosing a library afterwards would import nothing. Without a marker on disk
             // (`LIGHTCRAFT_NO_PREFS`, a failed write) the restart is told to use the CPU itself.
             let files_held = LAUNCH_FILES_HELD.load(std::sync::atomic::Ordering::Relaxed);
-            let too_soon = lost_again_too_soon(window_gpu::relaunched_after_gpu_lost(), started_at.elapsed());
+            let too_soon = lost_again_too_soon(relaunch_env.after_gpu_lost, started_at.elapsed());
             if window_lost.is_some() && too_soon {
                 log::warn!("window: the GPU was lost again right after a restart; not restarting");
             }

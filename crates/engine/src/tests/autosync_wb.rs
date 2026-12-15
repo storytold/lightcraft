@@ -15,7 +15,7 @@ use crate::Session;
 /// Give photo `id` a decoded raw source (thumbnail and preview) with as-shot white `(temp, tint)`;
 /// `legacy`: a camera whose settings without a scale were written on the relative scale; `warm`
 /// tints its pixels, so Auto finds another white on each photo.
-fn raw_as_shot(s: &mut Session, id: PhotoId, temp: f64, tint: f64, legacy: bool, warm: f32) {
+pub(super) fn raw_as_shot(s: &mut Session, id: PhotoId, temp: f64, tint: f64, legacy: bool, warm: f32) {
     use crate::media::SourceLevel;
     let mut img = lightcraft_raster::Rgb32f::new(48, 32);
     for (i, px) in img.data.iter_mut().enumerate() {
@@ -34,13 +34,13 @@ fn wb(s: &Session, id: PhotoId) -> (f64, f64) {
     lightcraft_pipeline::local::effective_wb(&s.source_info(id), &s.develop_of(id).unwrap())
 }
 
-fn close(x: (f64, f64), y: (f64, f64)) -> bool {
+pub(super) fn close(x: (f64, f64), y: (f64, f64)) -> bool {
     (x.0 - y.0).abs() < 1.0 && (x.1 - y.1).abs() < 0.5
 }
 
 /// Three demo photos (a active, b, c) selected, Auto Sync on, each a raw of another as-shot white;
 /// c still holds an old relative-scale white (7000 there meant "a little warmer than as shot").
-fn three_raws() -> (Session, [PhotoId; 3]) {
+pub(super) fn three_raws() -> (Session, [PhotoId; 3]) {
     let mut s = Session::with_demo();
     let ids: Vec<PhotoId> = s.visible_cloned().into_iter().take(3).collect();
     let (a, b, c) = (ids[0], ids[1], ids[2]);
@@ -152,7 +152,8 @@ fn auto_sync_temp_moves_a_jpeg_by_as_much_as_the_raw() {
 fn sources_for_auto_come_back_in_order_and_per_photo() {
     let (mut s, [a, b, c]) = three_raws();
     let want: Vec<_> = [b, c, a].iter().map(|&x| s.source_now(x, crate::media::SourceLevel::Thumb).unwrap()).collect();
-    let got = s.sources_now(&[b, PhotoId(u64::MAX), c, a], crate::media::SourceLevel::Thumb);
+    let asked: Vec<_> = [b, PhotoId(u64::MAX), c, a].into_iter().map(|x| (x, None)).collect();
+    let got = s.sources_with(&asked, crate::media::SourceLevel::Thumb);
     assert_eq!(got.iter().map(|(x, _)| *x).collect::<Vec<_>>(), vec![b, PhotoId(u64::MAX), c, a]);
     assert!(got[1].1.is_err());
     for (i, k) in [0, 2, 3].into_iter().enumerate() {
@@ -186,4 +187,18 @@ fn a_preset_with_its_own_tint_on_a_jpeg_carries_that_tint() {
     // a plain preset still gives the preset's numbers
     s.execute("develop.wb", &json!({"mode": "shade"})).unwrap();
     assert!(close(wb(&s, b), (6500.0 * 7500.0 / 5500.0, 10.0)), "b: {:?}", wb(&s, b));
+}
+
+/// Auto Sync to Auto names a selected photo whose pixels don't load (it keeps its white balance mode).
+#[test]
+fn auto_sync_to_auto_names_the_photos_it_could_not_read() {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let (mut s, [a, b, _]) = three_raws();
+    let gone = PhotoId(9999);
+    let p = Photo::new(gone, Source::File { path: "/lightcraft-no-such-dir/IMG_9.jpg".into() }, "IMG_9.jpg", "JPEG", 600, 400, "2026-01-01T00:00:00");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    s.execute("library.select", &json!({"ids": [a.0, b.0, gone.0], "active": a.0})).unwrap();
+    let r = s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    assert_eq!(r["autoWbKept"], json!([gone.0]), "{r}");
+    assert_eq!(s.develop_of(b).unwrap().wb.mode, WbMode::Auto, "the readable photo follows");
 }

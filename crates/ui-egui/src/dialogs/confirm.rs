@@ -228,8 +228,14 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
         Dialog::Print => app.run("app.print", json!({})),
         Dialog::CopySettings { groups } => app.run("develop.copy", json!({"groups": groups})),
         Dialog::PasteSettings { groups } => app.run("develop.paste", json!({"groups": groups})),
-        Dialog::Export { opts, full_size, resize, limit_kb, dir, .. } => {
+        Dialog::Export { opts, full_size, resize, limit_kb, dir, photos, .. } => {
             let mut p = export_dialog_params(opts, *full_size, resize, *limit_kb);
+            if let Some((library, photos)) = photos {
+                if *library != app.session.library_generation() {
+                    return Err(crate::i18n::tr("Another library was opened before the photos could be exported").to_string());
+                }
+                p["ids"] = json!(photos.iter().map(|id| id.0).collect::<Vec<_>>());
+            }
             p["dir"] = json!(dir);
             p["background"] = json!(true);
             app.run("app.export", p)
@@ -237,6 +243,28 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
         Dialog::Merge { opts } => crate::merge::start_final(app, opts),
         Dialog::Import { opts } => crate::import::start(app, opts),
         Dialog::ConfirmDelete { .. } => app.run("photo.delete", json!({})),
+        Dialog::EmptyRecentlyDeleted { .. } if dlg.waits_for_path_copy() => Err(crate::i18n::tr("Waiting for clipboard access…").to_owned()),
+        Dialog::EmptyRecentlyDeleted { ids, library, paths, .. } => {
+            // another library opened, or photos trashed or restored meanwhile (an agent, a command):
+            // the question no longer says what would be removed
+            if *library != app.session.library_generation() {
+                return Err(crate::i18n::tr("Another library was opened since you were asked: nothing was removed").to_string());
+            }
+            // Other photos can start or stop using a path while the trash ids stay the same: compare the
+            // listed paths, not only their number.
+            let (now, unused) = lightcraft_engine::cmd::library::recently_deleted_files(&app.session.catalog);
+            let mut now: Vec<u64> = now.into_iter().map(|p| p.0).collect();
+            let mut asked = ids.clone();
+            now.sort_unstable();
+            asked.sort_unstable();
+            if now != asked || unused.as_slice() != &paths[..] {
+                return Err(crate::i18n::tr(
+                    "Recently Deleted changed since you were asked: nothing was removed. Choose Empty Recently Deleted again to see what it holds now.",
+                )
+                .to_string());
+            }
+            app.run("library.emptyRecentlyDeleted", json!({}))
+        }
         Dialog::MovePhotos { ids, folder, dont_ask, library, .. } => {
             // another library opened meanwhile (from the menu bar, an agent): these numbers are
             // other photos there
