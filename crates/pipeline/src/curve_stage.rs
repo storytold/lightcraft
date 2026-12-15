@@ -263,10 +263,23 @@ impl CurveStage {
     /// clipped by an active curve (`hdr_values_keep_slope_one_above_white`), and a colour outside ProPhoto keeps its
     /// negative component (`negative_components_pass_through`).
     pub fn apply(&self, d: [f32; 3]) -> [f32; 3] {
+        self.apply_with(d, &linear_to_srgb, &srgb_to_linear)
+    }
+
+    /// [`Self::apply`] for a preview: the sRGB transfer both ways through interpolated tables
+    /// ([`crate::finish::encode_srgb`], [`crate::finish::decode_srgb`]), as the preview's light ops encode, instead of
+    /// `powf` (#5472).
+    pub fn apply_preview(&self, d: [f32; 3]) -> [f32; 3] {
+        let (enc, dec) = (crate::finish::srgb_lut(), crate::finish::srgb_decode_lut());
+        self.apply_with(d, &|v| crate::finish::encode_srgb(enc, v), &|v| crate::finish::decode_srgb(dec, v))
+    }
+
+    /// [`Self::apply`] with the sRGB transfer `encode` (linear to encoded) and `decode` (encoded to linear), both on [0, 1].
+    fn apply_with(&self, d: [f32; 3], encode: &dyn Fn(f32) -> f32, decode: &dyn Fn(f32) -> f32) -> [f32; 3] {
         let (to, from) = matrices();
         let p = mul3(to, d);
         let pc = p.map(|v| v.clamp(0.0, 1.0));
-        let e = pc.map(linear_to_srgb);
+        let e = pc.map(encode);
         let (mut hi, mut lo) = (0usize, 0usize);
         for k in 1..3 {
             if e[k] > e[hi] {
@@ -276,14 +289,14 @@ impl CurveStage {
                 lo = k;
             }
         }
-        let base = hue_preserving(&self.base, e, pc, hi, lo);
-        let curved: [f32; 3] = std::array::from_fn(|k| self.chan[k].eval(linear_to_srgb(base[k])));
-        let lin = |v: [f32; 3]| v.map(|x| srgb_to_linear(x.clamp(0.0, 1.0)));
+        let base = hue_preserving(&self.base, e, pc, hi, lo, decode);
+        let curved: [f32; 3] = std::array::from_fn(|k| self.chan[k].eval(encode(base[k])));
+        let lin = |v: [f32; 3]| v.map(|x| decode(x.clamp(0.0, 1.0)));
         let mut q = lin(curved);
         if self.refine < 1.0 {
             // the saturation back towards the input's after Whites, at the curves' luminance
             let reference = match &self.whites {
-                Some(w) => hue_preserving(w, e, pc, hi, lo).map(linear_to_srgb),
+                Some(w) => hue_preserving(w, e, pc, hi, lo, decode).map(encode),
                 None => e,
             };
             let r = lin(crate::finish::refine_saturation(reference, curved, self.refine));
@@ -302,8 +315,9 @@ impl CurveStage {
 
 /// `table` on the largest and smallest channel of the encoded colour `e` (`pc` in linear light, `hi` and `lo` its
 /// largest and smallest channel); the middle one keeps its place between them in linear light. Linear, in [0, 1].
-fn hue_preserving(table: &Lut1, e: [f32; 3], pc: [f32; 3], hi: usize, lo: usize) -> [f32; 3] {
-    let (la, lb) = (srgb_to_linear(table.eval(e[hi])), srgb_to_linear(table.eval(e[lo])));
+/// `decode`: the sRGB transfer from encoded to linear.
+fn hue_preserving(table: &Lut1, e: [f32; 3], pc: [f32; 3], hi: usize, lo: usize, decode: &dyn Fn(f32) -> f32) -> [f32; 3] {
+    let (la, lb) = (decode(table.eval(e[hi])), decode(table.eval(e[lo])));
     let (pa, pb) = (pc[hi], pc[lo]);
     std::array::from_fn(|k| {
         let t = if pa > pb { (pc[k] - pb) / (pa - pb) } else { 1.0 };
@@ -599,5 +613,32 @@ mod tests {
         s.curve.refine_saturation = 0.0;
         let none = sat(&CurveStage::new(&s).expect("a curve"));
         assert!(none < full, "{none} {full}");
+    }
+
+    /// The preview's tables give what the exact transfer gives, within a 10-bit step of the encoded output, with Whites,
+    /// a parametric curve, a point curve, a channel curve and Refine Saturation all set (#5472).
+    #[test]
+    fn the_preview_matches_the_exact_stage_within_a_10_bit_step() {
+        let mut s = with_whites(-40.0);
+        s.curve.highlights = -30.0;
+        s.curve.shadows = 20.0;
+        s.curve.master = vec![Point { x: 0.0, y: 0.0 }, Point { x: 0.25, y: 0.2 }, Point { x: 0.75, y: 0.8 }, Point { x: 1.0, y: 1.0 }];
+        s.curve.red = vec![Point { x: 0.0, y: 0.0 }, Point { x: 0.5, y: 0.6 }, Point { x: 1.0, y: 1.0 }];
+        s.curve.refine_saturation = 50.0;
+        let stage = CurveStage::new(&s).expect("curves set");
+        let steps = [0.0, 0.002, 0.01, 0.05, 0.18, 0.4, 0.7, 1.0, 1.3];
+        let mut worst = 0f32;
+        for r in steps {
+            for g in steps {
+                for b in steps {
+                    let (exact, preview) = (stage.apply([r, g, b]), stage.apply_preview([r, g, b]));
+                    for k in 0..3 {
+                        let d = (linear_to_srgb(exact[k].max(0.0)) - linear_to_srgb(preview[k].max(0.0))).abs();
+                        worst = worst.max(d);
+                    }
+                }
+            }
+        }
+        assert!(worst < 1.0 / 1023.0, "the preview is {worst} from the exact stage");
     }
 }
