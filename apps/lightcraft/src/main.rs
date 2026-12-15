@@ -674,7 +674,7 @@ fn main() -> eframe::Result {
     // manager showed a "no" cursor. Run through XWayland when it's there; LIGHTCRAFT_WAYLAND=1
     // keeps the native Wayland backend.
     #[cfg(all(unix, not(target_os = "macos")))]
-    if std::env::var_os("DISPLAY").is_some() && std::env::var_os("LIGHTCRAFT_WAYLAND").is_none() {
+    if std::env::var_os("DISPLAY").is_some() && std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("LIGHTCRAFT_WAYLAND").is_none() {
         options.event_loop_builder = Some(Box::new(|b| {
             use winit::platform::x11::EventLoopBuilderExtX11;
             b.with_x11();
@@ -949,4 +949,22 @@ mod refusal_dialog_tests {
         assert!(!refusal_dialog(BuildFlavor::NightlyV1, false, false), "a headless session has no box");
         assert!(!refusal_dialog(BuildFlavor::Stable, true, false), "only a nightly refusal explains itself in a box");
     }
+}
+
+/// On a Wayland session `DISPLAY` is set too (XWayland provides it), so forcing winit's X11
+/// backend whenever `DISPLAY` is present runs through XWayland at a synthetic 96 DPI scale of
+/// 1.0 instead of the compositor's fractional scale. The guard on `with_x11()` in `main` must
+/// also leave a Wayland session (`WAYLAND_DISPLAY` set) on the native Wayland backend.
+#[test]
+fn wayland_session_does_not_force_x11() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("main.rs");
+    let src = std::fs::read_to_string(&path).unwrap_or_default();
+    let forced = src.find("with_x11()");
+    assert!(forced.is_some(), "main no longer forces winit's X11 backend");
+    let forced = forced.unwrap_or(0);
+    let guard = src[..forced].rfind("if ").map_or("", |start| &src[start..forced]);
+    assert!(
+        guard.contains("WAYLAND_DISPLAY"),
+        "the X11 forcing in `main` must require WAYLAND_DISPLAY to be unset, so a Wayland session keeps the native backend"
+    );
 }
