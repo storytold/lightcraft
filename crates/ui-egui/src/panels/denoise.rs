@@ -1,5 +1,5 @@
-//! AI denoise in the interface: the line under the Detail panel's Denoise slider (what the picture is doing), the
-//! Settings ▸ Denoise tab (the model and the cache) and the per-frame pump that keeps the engine's background work going.
+//! AI denoise in the interface: the method and progress under Detail, the defaults and models in Settings,
+//! and the per-frame pump that keeps the engine's background work going.
 //!
 //! The Amount slider is an ordinary develop control (`enhance.denoise`); everything here is about the cleaned picture the
 //! slider mixes in. It is cached data made in the background for the photos being looked at, and never a file in the
@@ -35,6 +35,8 @@ pub struct Ui {
     /// Models the user pressed Download for that have not been installed yet.
     dl_watch: Vec<String>,
     list: Option<(u64, f64, Value)>,
+    /// The active photo's methods, invalidated by edits and model changes.
+    photo_info: Option<(PhotoId, u64, u64, f64, Value)>,
     /// Why the last file picked with Install from file… was refused, shown under the button.
     rejected: Option<String>,
 }
@@ -96,6 +98,13 @@ pub fn pump_background(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
     }
 }
 
+/// How long until the next pump is due, kept within the pump's own paces (one that is due now is
+/// looked at again at the busy pace, not at once).
+pub(crate) fn next_pump_in(app: &LightcraftApp, now: f64) -> std::time::Duration {
+    let idle = std::time::Duration::from_secs(1);
+    std::time::Duration::try_from_secs_f64((app.caches.denoise.next_pump - now).clamp(0.1, 1.0)).unwrap_or(idle)
+}
+
 /// The engine's model list, re-read at most every [`REFRESH_SECS`], or at once after an action changed it.
 fn models(app: &mut LightcraftApp, _ctx: &egui::Context) -> Value {
     let now = app.tick_now();
@@ -112,7 +121,7 @@ fn models(app: &mut LightcraftApp, _ctx: &egui::Context) -> Value {
 }
 
 /// Follows the downloads the user started: keeps redrawing while one runs (the progress bar), and says so when a
-/// model has been installed and is in use (the engine does all of that by itself).
+/// model has been installed and set as the default (the engine does all of that by itself).
 fn watch_downloads(app: &mut LightcraftApp, ctx: &egui::Context) {
     if app.caches.denoise.dl_watch.is_empty() {
         return;
@@ -134,7 +143,7 @@ fn watch_downloads(app: &mut LightcraftApp, ctx: &egui::Context) {
     for id in installed {
         let _ = app.session.execute("denoise.models.downloadCancel", &json!({"id": id}));
         app.caches.denoise.epoch += 1;
-        let text = tr("The denoise model is installed and in use: the AI Denoise Amount slider under Detail now works");
+        let text = tr("The denoise model is installed. Choose a method for an individual photo under Detail.");
         app.ui.status = text.into();
         app.toast(ctx, text);
     }
@@ -143,14 +152,155 @@ fn watch_downloads(app: &mut LightcraftApp, ctx: &egui::Context) {
 
 /// Per-photo AI Denoise switch.
 pub fn detail_toggle(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, on: bool, applicable: bool) {
-    let mut enabled = on;
+    use craft::behavior::Proposal;
+    use craft::ui::choice::Checkbox;
+    use craft::ui::contract::{Bind, Props as _, Show as _, Sizing};
     egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 6, bottom: 2 }).show(ui, |ui| {
-        let r = ui.add_enabled(applicable, egui::Checkbox::new(&mut enabled, crate::i18n::tr("AI Denoise")));
-        register(ui, "denoise:enabled", r.rect);
-        if r.changed() {
-            let _ = app.run("denoise.toggle", json!({"id": id.0, "enabled": enabled}));
+        let checkbox =
+            || Checkbox::new(Bind::given(on)).id_salt(("denoise:enabled", id)).label(crate::i18n::tr("AI Denoise")).sizing(Sizing::FillWidth);
+        if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
+            // Speculation receives real measured geometry without a live owner or proposal.
+            let child = ui.new_child(egui::UiBuilder::new().max_rect(ui.available_rect_before_wrap()).sizing_pass().invisible());
+            let size = checkbox().measure_in(&child, Proposal::Ideal);
+            ui.allocate_space(size);
+            return;
+        }
+        let shown = ui.add_enabled_ui(applicable, |ui| checkbox().show(ui)).inner;
+        crate::widgets::register_response("denoise:enabled", shown.response.interact_rect, &shown.response);
+        if let Some(enabled) = shown.events.committed().copied().filter(|enabled| applicable && ui.is_enabled() && *enabled != on) {
+            let _ = app.run("denoise.toggle", json!({"id":id.0,"enabled":enabled}));
         }
     });
+}
+
+fn photo_info(app: &mut LightcraftApp, id: PhotoId) -> Value {
+    let now = app.tick_now();
+    let (revision, epoch) = (app.session.catalog.revision, app.caches.denoise.epoch);
+    if let Some((photo, rev, e, at, info)) = &app.caches.denoise.photo_info
+        && *photo == id
+        && *rev == revision
+        && *e == epoch
+        && now - at < REFRESH_SECS
+    {
+        return info.clone();
+    }
+    let info = app.session.execute("denoise.photo.info", &json!({"id": id.0})).unwrap_or(Value::Null);
+    app.caches.denoise.photo_info = Some((id, revision, epoch, now, info.clone()));
+    info
+}
+
+fn method_name(model: &Value, id: &str) -> String {
+    if id == "builtin" {
+        return tr("Built-in").into();
+    }
+    let name = model["name"].as_str().filter(|name| !name.trim().is_empty()).unwrap_or(id);
+    match model["version"].as_str().filter(|version| !version.is_empty()) {
+        Some(version) => tr_format!("{name} ({version})", name = name, version = version),
+        None => name.to_string(),
+    }
+}
+
+/// The chosen method is an edit for this photo, including while AI Denoise is off.
+/// Returns whether to show the rendering status below the Amount slider.
+pub fn detail_model(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) -> bool {
+    let info = photo_info(app, id);
+    let model = &info["model"];
+    let Some(current) = model["id"].as_str() else { return true };
+    let available = model["available"] == true;
+    let label = tr("Denoise Method");
+    let t = Tokens::get(ui.ctx());
+    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 2, bottom: 4 }).show(ui, |ui| {
+        ui.add(egui::Label::new(RichText::new(label).color(t.text_label)).wrap());
+        use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
+        use craft::ui::pickers::Select;
+
+        let methods: Vec<_> = info["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["id"].as_str().map(|method| Entry::new(Some(method.to_owned()), method_name(row, method))))
+            .collect();
+        // If a saved version is unavailable, the installed replacement may have the same model ID.
+        // It must be an unselected, commit-capable choice, not the current entry.
+        let selected = available.then(|| current.to_owned());
+        let owner = ui.make_persistent_id(("denoise-photo-model", id.0));
+        let mut select = Select::new(label, Bind::given(selected.clone()), &methods).id(owner);
+        if !available {
+            select = select.unlisted_label(tr_format!("{name} (unavailable)", name = method_name(model, current)));
+        }
+        let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width().max(1.0), 24.0));
+        let (shown, record) = craft::ui::runtime::inspect::record(ui, owner.with("method-options"), |ui| select.show_at(ui, rect));
+        let live = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+        if live {
+            crate::widgets::register_response("denoise:method", shown.response.rect, &shown.response);
+            if let Some(record) = record {
+                register_method_options(ui.ctx(), owner, &methods, &record);
+            }
+        }
+        if let Some(method) = shown.events.committed().filter(|next| live && ui.is_enabled() && **next != selected).and_then(|next| next.as_ref()) {
+            if let Err(e) = app.run("denoise.photo.model", json!({"id": id.0, "model": method})) {
+                app.toast_error(ui.ctx(), sentence(&e));
+            }
+            app.caches.denoise.photo_info = None;
+            ui.ctx().request_repaint();
+        }
+        if !available {
+            let warning = ui.add(
+                egui::Label::new(
+                    RichText::new(tr("The saved method is unavailable. Choose an installed method or reinstall the saved model."))
+                        .color(t.text_label),
+                )
+                .wrap(),
+            );
+            ui.ctx().accesskit_node_builder(warning.id, |node| node.set_live(egui::accesskit::Live::Polite));
+        }
+    });
+    available
+}
+
+/// Select does not expose its list rows in `EditResponse`. Read the mounted rows from this pass,
+/// keyed by the pinned Select's entry index, so duplicate labels and clipped rows cannot alias.
+fn register_method_options(
+    ctx: &egui::Context,
+    owner: egui::Id,
+    methods: &[craft::ui::contract::Entry<Option<String>>],
+    record: &craft::ui::runtime::inspect::Recorded,
+) {
+    use craft::ui::runtime::{memory::sub, overlay};
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let popup = sub(owner, ("popup", "list"));
+    let list = owner.with("options");
+    let Some(list_response) = ctx
+        .read_response(list)
+        .filter(|response| overlay::entry(ctx, popup).is_some_and(|entry| !entry.exiting) && crate::widgets::on_live_layer(response))
+    else {
+        return;
+    };
+    let mounted: egui::IdMap<_> = record
+        .elements
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.component == "ListRow" && row.part.is_none())
+        .map(|(index, row)| (row.id, index))
+        .collect();
+    for (index, method) in methods.iter().enumerate() {
+        let mut hash = DefaultHasher::new();
+        index.hash(&mut hash);
+        let row = sub(list, ("key", hash.finish()));
+        if let (Some(Some(method)), Some(&mounted)) = (method.value(), mounted.get(&row))
+            && let Some(rect) = record.rect_in(ctx, mounted, list_response.layer_id)
+        {
+            // Select handles rows in the list's arena; they have no standalone egui response.
+            // Alias the recorded row in that arena and clip it to the actual live list.
+            let mut response = list_response.clone();
+            response.id = row;
+            response.rect = rect;
+            response.interact_rect = rect.intersect(list_response.interact_rect);
+            if response.interact_rect.is_positive() {
+                crate::widgets::register_response(format!("denoise:method:{method}"), rect, &response);
+            }
+        }
+    }
 }
 
 /// The bar under the Denoise slider while a photo's picture is made: at most 240 px wide, and
@@ -250,8 +400,9 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
          Your files are never changed and no extra files are made in your library: the cleaned picture is cached data that is made again when needed.",
     );
     let runtime = list["runtime"].as_bool() == Some(true);
+    hint(ui, t, "The default applies when a photo is first denoised. Photos with a saved method keep it.");
     if list["model"].is_null() {
-        hint(ui, t, "In use: the built-in denoiser. It needs nothing installed, so turning AI Denoise on just works.");
+        hint(ui, t, "Default for new denoising: the built-in denoiser.");
     }
     if !runtime {
         hint(ui, t, "This build cannot run your own denoise models.");
@@ -264,12 +415,8 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         .unwrap_or_default();
     heading(ui, t, "Your own model (optional)");
     let installing = downloads.iter().any(|d| d["id"] == "local-install" && d["state"].as_str() == Some("installing"));
-    let r = crate::button::Button::new("Install from file…")
-        .enabled(runtime && app.services.pick_denoise_model.is_some())
-        .busy(installing)
-        .widget("denoise:installFile")
-        .show(ui);
-    if r.clicked()
+    let can_install = runtime && app.services.pick_denoise_model.is_some();
+    if install_button(ui, can_install, installing)
         && let Some(path) = app.services.pick_denoise_model.as_mut().and_then(|f| f().into_iter().next())
     {
         match app.session.execute("denoise.models.inspect", &json!({"path": path})) {
@@ -300,9 +447,6 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     for m in &all {
         let dl = downloads.iter().find(|d| d["id"] == m["id"]);
         model_row(app, ui, t, m, dl, runtime);
-    }
-    if all.iter().all(|m| m["selected"] != true) && all.iter().any(|m| m["installed"] == true) {
-        hint(ui, t, "The built-in denoiser is in use: press Use on a model to use that instead.");
     }
     hint(ui, t, "Works on raw files from cameras with a standard (Bayer) sensor. Other files keep their normal noise reduction.");
     work_section(app, ui, t, &list);
@@ -336,9 +480,26 @@ fn speed_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, list: &
     );
     hint(ui, t, &device_line(&status["device"], run_on));
     if run_on != "cpu" && status["device"]["retry"] == true {
-        let r = ui.small_button(crate::i18n::tr("Try the graphics card again"));
-        register(ui, "denoise:retryGpu", r.rect);
-        if r.clicked() {
+        use craft::behavior::Proposal;
+        use craft::ui::contract::{Props as _, Show as _};
+        let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+        let interactive = real && ui.is_enabled();
+        let clicked = {
+            let owner = egui::Id::unique(("denoise-work-retry", list["dir"].as_str(), app.session.library.as_ref().map(|library| &library.dir)));
+            let control =
+                || craft::ui::buttons::Button::new(crate::i18n::tr("Try the graphics card again").to_owned()).id(owner).enabled(interactive);
+            if !real {
+                let measure = ui.new_child(egui::UiBuilder::new().max_rect(ui.available_rect_before_wrap()).sizing_pass().invisible());
+                let size = control().measure_in(&measure, Proposal::Width(ui.available_width()));
+                ui.allocate_space(size);
+                false
+            } else {
+                let shown = control().show(ui);
+                crate::widgets::register_response("denoise:retryGpu", shown.response.interact_rect, &shown.response);
+                interactive && shown.clicked()
+            }
+        };
+        if clicked {
             // choosing where it runs, even the same again, forgets the failed set-up
             let _ = app.run("denoise.settings", json!({"runOn": run_on}));
             app.caches.denoise.epoch += 1;
@@ -357,17 +518,34 @@ fn photos_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, list: 
     hint(ui, t, "Only photos whose AI Denoise amount is above 0 are made. Exports always make theirs if it is missing.");
     let (running, queued) = (app.caches.denoise.running, app.caches.denoise.queued);
     progress_line(app, ui, t, status, running, queued);
+    photos_queue_actions(ui, running, queued, |command, params| {
+        let _ = app.run(command, params);
+    });
+}
+
+/// Photos actions share their production rendering with command-recording tests; the callback
+/// is synchronous command dispatch, never a background pump or inference entry point here.
+fn photos_queue_actions(ui: &mut egui::Ui, running: Option<(u64, u64)>, queued: u64, mut run: impl FnMut(&str, Value)) {
+    use craft::ui::buttons::Button;
+    use craft::ui::contract::{Props as _, Show as _};
+
     ui.horizontal(|ui| {
-        let r = ui.button(tr("Denoise all photos with an Amount"));
-        register(ui, "denoise:queueAll", r.rect);
-        if r.clicked() {
-            let _ = app.run("denoise.queue", json!({"scope": "withAmount"}));
+        // Measurement must neither publish automation targets nor dispatch commands.
+        let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+        let queue = Button::new(tr("Denoise all photos with an Amount")).id_salt("denoise:queueAll").show(ui);
+        if real {
+            crate::widgets::register_response("denoise:queueAll", queue.response.rect, &queue.response);
+        }
+        if real && queue.clicked() {
+            run("denoise.queue", json!({"scope": "withAmount"}));
         }
         if running.is_some() || queued > 0 {
-            let r = ui.button(tr("Stop"));
-            register(ui, "denoise:stop", r.rect);
-            if r.clicked() {
-                let _ = app.run("denoise.cancel", json!({}));
+            let stop = Button::new(tr("Stop")).id_salt("denoise:stop").show(ui);
+            if real {
+                crate::widgets::register_response("denoise:stop", stop.response.rect, &stop.response);
+            }
+            if real && stop.clicked() {
+                run("denoise.cancel", json!({}));
             }
         }
     });
@@ -416,20 +594,50 @@ fn cache_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, list: &
     ui.horizontal(|ui| {
         ui.label(RichText::new(crate::i18n::tr("Limit")).color(t.text_label));
         let current = list["cacheGb"].as_u64().unwrap_or(20) as u32;
-        let mut choice = current;
-        let combo = crate::widgets::combo_box("denoise-cache-limit").selected_text(tr_format!("{size} GB", size = current)).show_ui(ui, |ui| {
-            for gb in CACHE_LIMITS {
-                ui.selectable_value(&mut choice, gb, tr_format!("{size} GB", size = gb));
+        use craft::behavior::Proposal;
+        use craft::ui::contract::{Bind, Props as _, Show as _};
+        let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+        let interactive = real && ui.is_enabled();
+        // Settings are model-folder global, but a pending action also belongs to this library:
+        // changing the budget immediately evicts there, and Clear must never retarget a new one.
+        let owner = egui::Id::unique(("denoise-work-cache", list["dir"].as_str(), app.session.library.as_ref().map(|library| &library.dir)));
+        let choice = {
+            let entries =
+                CACHE_LIMITS.into_iter().map(|gb| craft::ui::contract::Entry::new(gb, tr_format!("{size} GB", size = gb))).collect::<Vec<_>>();
+            let control = || {
+                craft::ui::pickers::Select::new(tr("Cache limit").to_owned(), Bind::given(current), &entries)
+                    .id(owner.with("limit"))
+                    .enabled(interactive)
+            };
+            if !real {
+                let measure = ui.new_child(egui::UiBuilder::new().max_rect(ui.available_rect_before_wrap()).sizing_pass().invisible());
+                let size = control().measure_in(&measure, Proposal::Width(ui.available_width()));
+                ui.allocate_space(size);
+                None
+            } else {
+                let shown = control().show(ui);
+                crate::widgets::register_response("denoise:cacheLimit", shown.response.interact_rect, &shown.response);
+                shown.events.committed().copied().filter(|choice| interactive && *choice != current)
             }
-        });
-        crate::widgets::name_combo(&combo.response, tr("Cache limit"));
-        if choice != current {
+        };
+        if let Some(choice) = choice {
             let _ = app.run("denoise.settings", json!({"cacheGb": choice}));
             app.caches.denoise.epoch += 1;
         }
-        let r = ui.button(tr("Clear cache"));
-        register(ui, "denoise:clear", r.rect);
-        if r.clicked() {
+        let clicked = {
+            let control = || craft::ui::buttons::Button::new(tr("Clear cache").to_owned()).id(owner.with("clear")).enabled(interactive);
+            if !real {
+                let measure = ui.new_child(egui::UiBuilder::new().max_rect(ui.available_rect_before_wrap()).sizing_pass().invisible());
+                let size = control().measure_in(&measure, Proposal::Width(ui.available_width()));
+                ui.allocate_space(size);
+                false
+            } else {
+                let shown = control().show(ui);
+                crate::widgets::register_response("denoise:clear", shown.response.interact_rect, &shown.response);
+                interactive && shown.clicked()
+            }
+        };
+        if clicked {
             let _ = app.run("denoise.clear", json!({}));
         }
     });
@@ -448,6 +656,47 @@ fn device_line(d: &Value, run_on: &str) -> String {
     }
 }
 
+/// A model row's button: a framework button that keeps its activation through the tooltip chain.
+struct ModelButton {
+    response: egui::Response,
+    activated: bool,
+}
+
+impl ModelButton {
+    fn clicked(&self) -> bool {
+        self.activated
+    }
+
+    fn on_hover_text(mut self, text: impl Into<egui::WidgetText>) -> Self {
+        self.response = self.response.on_hover_text(text);
+        self
+    }
+}
+
+/// A button of a model row (`widget` names it for the control channel), never acting while the framework only measures.
+fn model_button(ui: &mut egui::Ui, widget: &str, label: &str) -> ModelButton {
+    use craft::ui::buttons::Button;
+    use craft::ui::contract::{Props as _, Show as _};
+    let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+    let shown = Button::new(tr(label).to_owned()).id_salt(("denoise-model", widget)).show(ui);
+    if real {
+        crate::widgets::register_response(widget.to_owned(), shown.response.rect, &shown.response);
+    }
+    ModelButton { activated: real && ui.is_enabled() && shown.clicked(), response: shown.response }
+}
+
+/// Install from file… (`denoise:installFile`): busy while an installation runs, disabled without a model chooser.
+fn install_button(ui: &mut egui::Ui, enabled: bool, installing: bool) -> bool {
+    use craft::ui::buttons::Button;
+    use craft::ui::contract::{Props as _, Show as _};
+    let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+    let shown = Button::new(tr("Install from file…").to_owned()).id_salt("denoise:installFile").enabled(enabled).loading(installing).show(ui);
+    if real {
+        crate::widgets::register_response("denoise:installFile", shown.response.rect, &shown.response);
+    }
+    real && enabled && ui.is_enabled() && shown.clicked()
+}
+
 fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, dl: Option<&Value>, can_run: bool) {
     let id = m["id"].as_str().unwrap_or("").to_string();
     let (installed, selected) = (m["installed"].as_bool() == Some(true), m["selected"].as_bool() == Some(true));
@@ -463,7 +712,7 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                         ui.label(RichText::new(size).color(t.text_dim));
                     }
                     if selected {
-                        ui.label(RichText::new(tr("in use")).color(t.accent));
+                        ui.label(RichText::new(tr("default")).color(t.accent));
                     } else if installed {
                         ui.label(RichText::new(tr("installed")).color(t.text_dim));
                     }
@@ -511,22 +760,19 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if installed {
-                    let r = ui.button(tr("Remove"));
-                    register(ui, format!("denoise:remove:{id}"), r.rect);
+                    let r = model_button(ui, &format!("denoise:remove:{id}"), "Remove");
                     if r.clicked() {
                         let _ = app.run("denoise.models.remove", json!({"id": id}));
                         app.caches.denoise.epoch += 1;
                     }
                     if selected {
-                        let r = ui.button(tr("Stop using"));
-                        register(ui, format!("denoise:off:{id}"), r.rect);
+                        let r = model_button(ui, &format!("denoise:off:{id}"), "Use Built-in");
                         if r.clicked() {
                             let _ = app.run("denoise.models.select", json!({"id": null}));
                             app.caches.denoise.epoch += 1;
                         }
                     } else {
-                        let r = ui.button(tr("Use"));
-                        register(ui, format!("denoise:use:{id}"), r.rect);
+                        let r = model_button(ui, &format!("denoise:use:{id}"), "Set as Default");
                         if r.clicked() {
                             let _ = app.run("denoise.models.select", json!({"id": id}));
                             app.caches.denoise.epoch += 1;
@@ -535,8 +781,7 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                 } else {
                     match dl_state {
                         Some("running") => {
-                            let r = ui.button(tr("Cancel"));
-                            register(ui, format!("denoise:cancelDownload:{id}"), r.rect);
+                            let r = model_button(ui, &format!("denoise:cancelDownload:{id}"), "Cancel");
                             if r.clicked() {
                                 let _ = app.run("denoise.models.downloadCancel", json!({"id": id}));
                                 app.caches.denoise.dl_watch.retain(|w| w != &id);
@@ -546,10 +791,8 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                         Some("done" | "installing") => {}
                         _ => {
                             if let Some(url) = m["source"].as_str() {
-                                let r = ui
-                                    .button(tr("Open page"))
+                                let r = model_button(ui, &format!("denoise:get:{id}"), "Open page")
                                     .on_hover_text(tr("Opens the model's own page in your browser, to read about it or get the file yourself."));
-                                register(ui, format!("denoise:get:{id}"), r.rect);
                                 if r.clicked() {
                                     open_page(app, url);
                                 }
@@ -557,12 +800,11 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                             if !host.is_empty() {
                                 let label = if dl_state == Some("failed") { "Try again" } else { "Download" };
                                 let tip = tr_format!(
-                                    "Shows the model's terms, then downloads {} from {host}, installs it and starts using it. Nothing else is sent.",
+                                    "Shows the model's terms, then downloads {} from {host}, installs it and sets it as the default. Nothing else is sent.",
                                     mb(m["sizeBytes"].as_u64()),
                                     host = host
                                 );
-                                let r = ui.button(tr(label)).on_hover_text(tip);
-                                register(ui, format!("denoise:download:{id}"), r.rect);
+                                let r = model_button(ui, &format!("denoise:download:{id}"), label).on_hover_text(tip);
                                 if r.clicked() {
                                     open_download_dialog(app, m);
                                 }
@@ -719,7 +961,7 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
     let download = info["download"].is_string();
     if download {
         let host = info["host"].as_str().unwrap_or("its own repository");
-        let after = if info["domain"] == "denoise" { "starts using it for AI Denoise" } else { "makes AI Denoise available" };
+        let after = if info["domain"] == "denoise" { "sets it as the default for AI Denoise" } else { "makes AI Denoise available" };
         ui.add(
             egui::Label::new(
                 RichText::new(tr_format!(
@@ -731,6 +973,8 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
             )
             .wrap(),
         );
+    } else if info["domain"] == "denoise" && info["alreadyInstalled"] != true {
+        hint(ui, t, "Installs this model and sets it as the default for AI Denoise.");
     }
     let commercial = m["licence"]["commercial"].as_str().unwrap_or("unknown");
     ui.label(RichText::new(licence_line(m)).font(t.semibold(12.5)).color(if commercial == "yes" { t.text } else { t.caution }));
@@ -781,3 +1025,19 @@ mod tests {
         assert_eq!(sentence("下载失败。"), "下载失败。", "a Chinese or Japanese full stop ends the sentence");
     }
 }
+
+#[cfg(test)]
+#[path = "denoise_queue_actions_tests.rs"]
+mod queue_actions_tests;
+
+#[cfg(test)]
+#[path = "denoise_qualified_work_flow_tests.rs"]
+mod qualified_work_flow_tests;
+
+#[cfg(test)]
+#[path = "denoise_per_photo_qualified_flow_tests.rs"]
+mod per_photo_qualified_flow_tests;
+
+#[cfg(test)]
+#[path = "denoise_work_flow_tests.rs"]
+mod work_flow_tests;

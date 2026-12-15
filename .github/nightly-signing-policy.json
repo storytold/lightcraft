@@ -31,6 +31,11 @@
             "name": "gate / gate (ubuntu-24.04)",
             "app_id": 15368,
             "applicability": "required"
+          },
+          {
+            "name": "gate / lint (ubuntu-24.04)",
+            "app_id": 15368,
+            "applicability": "required"
           }
         ]
       }
@@ -83,7 +88,9 @@
     }
   },
   "max_artifact_bytes": 2147483648,
-  "automatic_signer_actors": [],
+  "automatic_signer_actors": [
+    "github-actions[bot]"
+  ],
   "platforms": {
     "windows-x86_64": {
       "unsigned_artifact_name": "nightly-unsigned-windows-x86_64",
@@ -93,6 +100,14 @@
     },
     "linux-x86_64": {
       "unsigned_artifact_name": "nightly-unsigned-linux-x86_64",
+      "package_formats": [
+        "appimage",
+        "arch",
+        "deb",
+        "flatpak",
+        "oci",
+        "rpm"
+      ],
       "trust": {
         "fingerprint": "2B76741B414AAD6CD33E631213A005C0B9D7C3ED"
       }

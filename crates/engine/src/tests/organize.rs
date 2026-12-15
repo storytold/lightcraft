@@ -149,6 +149,33 @@ fn virtual_copies_are_independent_and_persist() {
 }
 
 #[test]
+fn virtual_copy_batch_writes_shared_memberships_once_and_undoes_together() {
+    use lightcraft_catalog::{AlbumId, Op, PhotoId};
+
+    let mut s = Session::with_demo();
+    let ids = s.visible_cloned();
+    let (a, b) = (ids[0], ids[1]);
+    let album = s.execute("album.create", &json!({"name": "Batch", "addSelected": false})).unwrap();
+    let album = AlbumId(album["id"].as_u64().unwrap());
+    s.execute("album.addPhotos", &json!({"id": album.0, "ids": [a.0, b.0]})).unwrap();
+    s.execute("stack.group", &json!({"ids": [a.0, b.0], "top": a.0})).unwrap();
+    let before = s.pending_log.len();
+    let result = s.execute("photo.virtualCopy", &json!({"ids": [a.0, b.0, a.0]})).unwrap();
+    let made: Vec<_> = result["ids"].as_array().unwrap().iter().map(|v| PhotoId(v.as_u64().unwrap())).collect();
+    let expected = vec![a, made[2], made[0], b, made[1]];
+    assert_eq!(s.catalog.album(album).unwrap().photos, expected);
+    assert_eq!(s.catalog.stack_of(a).unwrap().photos, expected);
+    let [Op::Batch { ops }] = &s.pending_log[before..] else { panic!("expected one journal batch") };
+    assert_eq!(ops.iter().filter(|op| matches!(op, Op::SetAlbumPhotos { id, .. } if *id == album)).count(), 1);
+    assert_eq!(ops.iter().filter(|op| matches!(op, Op::SetStack { .. })).count(), 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.album(album).unwrap().photos, vec![a, b]);
+    assert!(made.iter().all(|id| s.catalog.photo(*id).is_none()));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.catalog.stack_of(a).unwrap().photos, expected);
+}
+
+#[test]
 fn virtual_copy_explicit_name_bypasses_exhausted_counter() {
     let mut s = Session::with_demo();
     let visible = s.visible_cloned();

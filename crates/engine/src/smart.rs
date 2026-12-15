@@ -81,10 +81,11 @@ const ENC_FIELD: &str = "enc";
 /// settings or stored facts change, so proxies an older build wrote are rebuilt: a missing field
 /// reads as 0, which makes every proxy from before this version stale. Version 2 is the first to
 /// record the field at all (a version 1 proxy is stored at JPEG quality 92, which this build
-/// raises to [`JPEG_QUALITY`]); version 3 is the first to store the decoder facts in the tail. A
-/// stale proxy whose original is offline is kept as it is (see [`is_stale`]).
+/// raises to [`JPEG_QUALITY`]); version 3 is the first to store the decoder facts in the tail;
+/// version 4 adds Apple ProRAW's profile curve for Lightroom's tone chain (process V17). A stale
+/// proxy whose original is offline is kept as it is (see [`is_stale`]).
 /// Crate-visible so the look-marker test pins the marker format to it instead of to a literal.
-pub(crate) const ENCODE_VERSION: u64 = 3;
+pub(crate) const ENCODE_VERSION: u64 = 4;
 
 /// The version of how a raw's preview-size source is decoded from its sensor data, apart from the camera-look fit
 /// (`camera_preview::LOOK_VERSION`). A smart preview keeps that source, so a raw's proxy written by an older one is
@@ -116,9 +117,23 @@ struct SmartFacts {
     lens: Option<lightcraft_develop::EmbeddedLens>,
     camera_color: Option<lightcraft_pipeline::CameraColor>,
     local_tone: Option<lightcraft_pipeline::local_tone::LocalTone>,
+    /// Apple ProRAW's profile curve for Lightroom's tone chain (absent before version 4: such a
+    /// proxy renders ProRAW on the camera-curve path, retaining V16 behavior).
+    #[serde(default, deserialize_with = "lenient_proraw")]
+    proraw: Option<lightcraft_pipeline::proraw::ProRawTone>,
     /// The semantic mattes whose bytes follow the facts, in this order.
     #[serde(default)]
     mattes: Vec<StoredMatte>,
+}
+
+/// Deserialize an optional ProRAW curve leniently so a damaged or incompatible curve is ignored
+/// instead of discarding the rest of `SmartFacts` and its stored mattes.
+fn lenient_proraw<'de, D>(deserializer: D) -> Result<Option<lightcraft_pipeline::proraw::ProRawTone>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: Option<serde_json::Value> = serde::Deserialize::deserialize(deserializer)?;
+    Ok(value.and_then(|v| serde_json::from_value::<lightcraft_pipeline::proraw::ProRawTone>(v).ok()))
 }
 
 /// One stored matte's shape; its `len` bytes of 0..255 alpha follow the facts.
@@ -129,6 +144,12 @@ struct StoredMatte {
     h: usize,
     len: usize,
 }
+
+/// Most mattes a proxy's tail may hold; a tail with more is not trusted (the render keeps its header facts).
+const MAX_STORED_MATTES: usize = 64;
+
+/// Most pixels of a proxy's picture (8192 x 8192; a preview is about 2560 px on its long edge).
+const MAX_PROXY_PIXELS: u64 = 1 << 26;
 
 /// The facts and mattes a proxy's tail holds: the length-prefixed JSON, then one byte plane per
 /// stored matte. `None` for an old proxy or a malformed tail; like a missing curve, the offline
@@ -141,6 +162,10 @@ fn stored_facts(head: &serde_json::Value, bytes: &[u8]) -> Option<(SmartFacts, M
     let t = bytes.get(bytes.len() - tail..)?;
     let n = u32::from_le_bytes(t.get(..4)?.try_into().ok()?) as usize;
     let facts: SmartFacts = serde_json::from_slice(t.get(4..4 + n)?).ok()?;
+    // a real preview holds a handful (sky, people, skin…); thousands would multiply the render's per-pixel work
+    if facts.mattes.len() > MAX_STORED_MATTES {
+        return None;
+    }
     let mut mattes = Mattes::default();
     let mut at = 4 + n;
     for m in &facts.mattes {
@@ -166,6 +191,10 @@ pub fn encode(img: &Rgb32f, info: Option<&SourceInfo>) -> Result<Vec<u8>, String
 /// Encode pixels with the database identity captured by their producer, rather than a later
 /// database that may have replaced it while the image was decoded or encoded.
 pub(crate) fn encode_with_lens_key(img: &Rgb32f, info: Option<&SourceInfo>, lens_key: u64) -> Result<Vec<u8>, String> {
+    // Refuse an unrepresentable tail rather than writing a proxy that loses all of its source facts.
+    if info.and_then(|i| i.mattes.as_deref()).is_some_and(|mattes| mattes.iter().take(MAX_STORED_MATTES + 1).count() > MAX_STORED_MATTES) {
+        return Err(format!("smart preview can store at most {MAX_STORED_MATTES} semantic mattes"));
+    }
     // scale so all but the brightest 0.05 % fit into 0..1
     let mut lum: Vec<f32> = img.data.iter().map(|c| c[0].max(c[1]).max(c[2])).filter(|v| v.is_finite()).collect();
     let scale = if lum.is_empty() {
@@ -224,6 +253,7 @@ pub(crate) fn encode_with_lens_key(img: &Rgb32f, info: Option<&SourceInfo>, lens
             lens: i.lens,
             camera_color: i.camera_color.as_deref().cloned(),
             local_tone: i.local_tone.as_deref().cloned(),
+            proraw: i.proraw.as_deref().cloned(),
             mattes: matte_list,
         };
         let facts = serde_json::to_vec(&facts).map_err(|e| e.to_string())?;
@@ -258,7 +288,8 @@ pub fn decode(bytes: &[u8]) -> Result<(Rgb32f, Option<CameraTone>, Option<Source
     if end <= start {
         return Err("bad smart preview".into());
     }
-    let d = lightcraft_codecs::decode(bytes.get(start..end).ok_or("bad smart preview")?, Default::default()).map_err(|e| e.to_string())?;
+    let opts = lightcraft_codecs::DecodeOptions { max_pixels: MAX_PROXY_PIXELS, ..Default::default() };
+    let d = lightcraft_codecs::decode(bytes.get(start..end).ok_or("bad smart preview")?, opts).map_err(|e| e.to_string())?;
     // the decoder undoes the sRGB encoding; the values are the source's own primaries
     let mut img = d.image;
     img.data.iter_mut().for_each(|c| *c = c.map(|v| v * scale));
@@ -273,6 +304,7 @@ pub fn decode(bytes: &[u8]) -> Result<(Rgb32f, Option<CameraTone>, Option<Source
         camera_tone: tone,
         mattes: (!mattes.is_empty()).then(|| Arc::new(mattes)),
         local_tone: f.local_tone.map(Arc::new),
+        proraw: f.proraw.map(Arc::new),
         native_long: None,
     });
     Ok((img, tone, info))
@@ -646,6 +678,7 @@ pub fn load(path: &Path) -> Result<crate::media::DecodedSource, String> {
         denoised: None,
         camera_profile: None,
         outliers: false,
+        lens: None,
         from_proxy: true,
         reduced: false,
     })

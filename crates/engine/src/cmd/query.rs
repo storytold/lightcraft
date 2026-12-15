@@ -10,8 +10,13 @@ use super::{CommandSpec, always, bad, cmd, has_active};
 use crate::{LibrarySource, Session};
 
 pub fn photo_summary(p: &Photo) -> Value {
+    let path = match &p.source {
+        lightcraft_catalog::Source::File { path } => Some(path),
+        lightcraft_catalog::Source::Demo { .. } => None,
+    };
     json!({
         "id": p.id.0,
+        "path": path,
         "fileName": p.file_name,
         "format": p.format,
         "kind": p.kind,
@@ -71,6 +76,148 @@ fn photo_arg(s: &Session, p: &Value, c: &str) -> crate::Result<PhotoId> {
     }
 }
 
+/// What the scope queries (`photo.vectorscope`, `photo.waveform`) are asked for.
+struct ScopeQuery {
+    /// The sRGB render they measure, its long edge `size` (64..=2048, 512 unless given).
+    image: lightcraft_raster::Rgba8,
+    /// A point to read, as fractions of the cropped photo's width and height.
+    at: Option<[f32; 2]>,
+    /// Whether the cell counts are wanted too.
+    cells: bool,
+    /// The colour space the render is in and the scope measures.
+    space: lightcraft_pipeline::OutputSpace,
+}
+
+/// A scope query's `space`: sRGB unless given as srgb, displayP3, adobeRgb or rec2020.
+fn scope_space_arg(p: &Value, cmd: &str) -> crate::Result<lightcraft_pipeline::OutputSpace> {
+    use lightcraft_pipeline::OutputSpace;
+    let wrong = || bad(cmd, "`space` must be srgb, displayP3, adobeRgb or rec2020");
+    match p.get("space").filter(|v| !v.is_null()) {
+        None => Ok(OutputSpace::Srgb),
+        Some(v) => v.as_str().and_then(OutputSpace::parse).filter(|s| *s != OutputSpace::ProPhoto).ok_or_else(wrong),
+    }
+}
+
+/// Read a scope query's `id`, `size`, `at`, `cells` and `space` and render the photo for it.
+fn scope_query(s: &mut Session, p: &Value, cmd: &str) -> crate::Result<ScopeQuery> {
+    if !p.is_object() {
+        return Err(bad(cmd, "parameters must be an object"));
+    }
+    let id = photo_arg(s, p, cmd)?;
+    let size = match p.get("size").filter(|v| !v.is_null()) {
+        None => 512,
+        Some(_) => super::index_req(p, "size", cmd)
+            .ok()
+            .filter(|n| (64..=2048).contains(n))
+            .ok_or_else(|| bad(cmd, "`size` must be a whole number from 64 to 2048"))?,
+    };
+    let at = match p.get("at").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => match v.as_array().map(Vec::as_slice) {
+            Some([x, y]) => match (x.as_f64(), y.as_f64()) {
+                (Some(x), Some(y)) if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) => Some([x as f32, y as f32]),
+                _ => return Err(bad(cmd, "`at` must be [x, y], each from 0 to 1")),
+            },
+            _ => return Err(bad(cmd, "`at` must be [x, y], each from 0 to 1")),
+        },
+    };
+    let cells = match p.get("cells").filter(|v| !v.is_null()) {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`cells` must be true or false"))?,
+    };
+    let space = scope_space_arg(p, cmd)?;
+    // (not through `render_now`, which also records what the decode learned in the catalog: a
+    // read changes nothing, and keeps the decoded file only when that leaves nothing unlearned)
+    let job = s.render_job(id, size, size, false, true).ok_or_else(|| bad(cmd, "no such photo"))?.with_space(space);
+    let result = job.run();
+    s.cache_source_read_only(&result);
+    let rendered = result.rendered.map_err(|e| bad(cmd, e))?;
+    Ok(ScopeQuery { image: rendered.image, at, cells, space })
+}
+
+/// `photo.vectorscope`: render the photo small and measure it ([`lightcraft_raster::scope`]).
+fn vectorscope(s: &mut Session, p: &Value) -> crate::Result<Value> {
+    use lightcraft_raster::scope::{SkinTones, Vectorscope, chroma_in, color_at, hue_degrees};
+    const CMD: &str = "photo.vectorscope";
+    let ScopeQuery { image, at, cells, space } = scope_query(s, p, CMD)?;
+    let scope_space = space.scope_space();
+    let scope = Vectorscope::of(&image, &scope_space);
+    let mut out = json!({
+        "space": space.id(),
+        "total": scope.total,
+        "peak": scope.peak(),
+        "skinShare": scope.skin_share(),
+        "reach": Vectorscope::REACH,
+        "skinTones": {
+            "centerDegrees": SkinTones::center_in(&scope_space),
+            "halfWidthDegrees": SkinTones::HALF_WIDTH,
+            "minChroma": SkinTones::MIN_CHROMA,
+            "maxChroma": SkinTones::MAX_CHROMA,
+        },
+    });
+    if let Some(at) = at {
+        out["at"] = color_at(&image, at).map_or(Value::Null, |rgb| {
+            let c = chroma_in(rgb, &scope_space);
+            // (hsl, hsb and Lab are of the colour as sRGB shows it)
+            let unit = scope_space.to_srgb8(rgb).map(|v| f32::from(v) / 255.0);
+            json!({
+                "rgb": rgb,
+                "hsl": lightcraft_color::perceptual::rgb_to_hsl(unit),
+                "hsb": lightcraft_color::perceptual::rgb_to_hsv(unit),
+                "lab": lightcraft_color::perceptual::srgb_to_cielab(unit),
+                "cb": c[0],
+                "cr": c[1],
+                "hueDegrees": hue_degrees(c),
+                "inSkinRange": SkinTones::contains_in(c, &scope_space),
+            })
+        });
+    }
+    if cells {
+        out["gridSize"] = json!(scope.size);
+        out["counts"] = json!(scope.counts);
+    }
+    Ok(out)
+}
+
+/// `photo.waveform`: render the photo small and measure its luma waveform ([`lightcraft_raster::scope::Waveform`]).
+fn waveform(s: &mut Session, p: &Value) -> crate::Result<Value> {
+    use lightcraft_raster::scope::{Waveform, color_at, luma_in};
+    const CMD: &str = "photo.waveform";
+    let ScopeQuery { image, at, cells, space } = scope_query(s, p, CMD)?;
+    let scope_space = space.scope_space();
+    let scope = Waveform::of(&image, &scope_space);
+    let mut out = json!({
+        "space": space.id(),
+        "total": scope.luma.total,
+        "peak": scope.luma.peak(),
+        "clippedWhite": scope.luma.clipped_high,
+        "clippedBlack": scope.luma.clipped_low,
+        "columns": scope.luma.columns,
+        "levels": scope.luma.levels,
+        "low": scope.luma.low,
+        "high": scope.luma.high,
+    });
+    if let Some(at) = at {
+        out["at"] = color_at(&image, at).map_or(Value::Null, |rgb| json!({"rgb": rgb, "luma": luma_in(rgb, &scope_space)}));
+    }
+    for (name, grid) in [("red", &scope.red), ("green", &scope.green), ("blue", &scope.blue)] {
+        out[name] = json!({
+            "peak": grid.peak(),
+            "clippedHigh": grid.clipped_high,
+            "clippedLow": grid.clipped_low,
+            "low": grid.low,
+            "high": grid.high,
+        });
+        if cells {
+            out[name]["counts"] = json!(grid.counts);
+        }
+    }
+    if cells {
+        out["counts"] = json!(scope.luma.counts);
+    }
+    Ok(out)
+}
+
 // Catalog queries also run in the 32-bit web build. A narrowing cast wraps
 // an out-of-range offset to zero, returning the first page instead of no photos.
 fn pagination_usize(value: u64) -> usize {
@@ -79,7 +226,7 @@ fn pagination_usize(value: u64) -> usize {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "catalog.query", "Query Photos", [], None, "{filter?: Filter, sort?: Sort, offset?, limit?} — omit filter to list the current view", always, |s, p| {
+        cmd!(read "catalog.query", "Query Photos", [], None, "{filter?: Filter, sort?: Sort, offset?, limit?} — omit filter to list the current view", always, |s, p| {
             let ids = if p.get("filter").is_some() || p.get("sort").is_some() {
                 let f = p.get("filter").map(|f| serde_json::from_value(f.clone())).transpose().map_err(|e| bad("catalog.query", e.to_string()))?.unwrap_or_default();
                 let so = p.get("sort").map(|f| serde_json::from_value(f.clone())).transpose().map_err(|e| bad("catalog.query", e.to_string()))?.unwrap_or_default();
@@ -92,7 +239,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let items: Vec<Value> = ids.iter().skip(off).take(lim).filter_map(|id| s.catalog.photo(*id)).map(|p| photo_summary(p)).collect();
             Ok(json!({"total": ids.len(), "photos": items}))
         }),
-        cmd!(query "catalog.stats", "Catalog Statistics", [], None, "{}", always, |s, _| {
+        cmd!(read "catalog.stats", "Catalog Statistics", [], None, "{}", always, |s, _| {
             let all: Vec<_> = s.catalog.photos().filter(|p| p.in_library()).collect();
             Ok(json!({
                 "photos": all.len(),
@@ -105,7 +252,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "keywords": s.catalog.keywords(),
             }))
         }),
-        cmd!(query "library.state", "Library State", [], None, "{}", always, |s, _| {
+        cmd!(read "library.state", "Library State", [], None, "{}", always, |s, _| {
             let label = match (s.source, s.library_folder.as_deref()) {
                 (LibrarySource::LibraryFolder, Some(path)) => lightcraft_catalog::folders::folder_label(path),
                 _ => s.source.label(&s.catalog),
@@ -126,7 +273,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "clipboard": s.clipboard.is_some(),
             }))
         }),
-        cmd!(query "photo.allMetadata", "All Metadata", [], None, "{id?} → {exif: [{group, tag, name, value}], xmp: [{name, value}]} — every EXIF / TIFF / GPS tag of the file and its XMP properties", always, |s, p| {
+        cmd!(read "photo.allMetadata", "All Metadata", [], None, "{id?} → {exif: [{group, tag, name, value}], xmp: [{name, value}]} — every EXIF / TIFF / GPS tag of the file and its XMP properties", always, |s, p| {
             let id = photo_arg(s, p, "photo.allMetadata")?;
             let ph = s.catalog.photo(id).ok_or_else(|| super::bad("photo.allMetadata", "no such photo"))?.clone();
             let lightcraft_catalog::Source::File { path } = &ph.source else {
@@ -152,13 +299,31 @@ pub fn specs() -> Vec<CommandSpec> {
                 .unwrap_or_default();
             Ok(json!({"exif": exif, "xmp": xmp}))
         }),
-        cmd!(query "albums.list", "List Albums", [], None, "{}", always, |s, _| {
+        cmd!(
+            read "photo.vectorscope",
+            "Vectorscope",
+            [],
+            None,
+            "{id?, size?: 512, at?: [x, y], cells?: false, space?: \"srgb\"} → {space, total, peak, skinShare, reach, skinTones: {centerDegrees, halfWidthDegrees, minChroma, maxChroma}, at?: {rgb, hsl, hsb, lab, cb, cr, hueDegrees, inSkinRange}, gridSize?, counts?} — the photo's colors on the BT.709 Cb/Cr plane, as the Vectorscope under the Histogram plots them (unmagnified), measured on a render whose long edge is `size` (64..=2048) in the color space `space` (srgb, displayP3, adobeRgb or rec2020; sRGB unless given; echoed back), with that space's own luma weights for Cb/Cr and its skin tone band (`skinTones.centerDegrees` is where the band sits in that space). The render has the photo's stored edits: unlike the panel, it does not follow soft proofing or grading wheels hidden for a moment, and `at` reads this render (`rgb` is encoded in `space`). `skinShare` is the fraction of its colorful pixels in the skin tone range. `at` (0..1 across and down the cropped photo) reads the color there, as hovering the photo shows it in the pixel readout and on the scope: `rgb` 0..255, `hsl` and `hsb` as [degrees, 0..1, 0..1], `lab` CIE L*a*b* (D65). `cells: true` adds the `gridSize` × `gridSize` grid of counts, row 0 at the top (+Cr)",
+            always,
+            vectorscope
+        ),
+        cmd!(
+            read "photo.waveform",
+            "Waveform",
+            [],
+            None,
+            "{id?, size?: 512, at?: [x, y], cells?: false, space?: \"srgb\"} → {space, total, peak, clippedWhite, clippedBlack, columns, levels, low, high, red, green, blue: {peak, clippedHigh, clippedLow, low, high, counts?}, at?: {rgb, luma}, counts?} — the photo's brightness against position across it, as the Waveform under the Histogram plots it: luma of the values encoded in `space` (srgb, displayP3, adobeRgb or rec2020; sRGB unless given; echoed back; BT.709 weights for sRGB, the space's own for the others; 0..1, 0 dark), counted in `columns` strips across the cropped photo (256, or one per pixel column of a narrower render) and `levels` (256) brightness levels, measured on a render in that space whose long edge is `size` (64..=2048). The render has the photo's stored edits: unlike the panel, it does not follow soft proofing or grading wheels hidden for a moment, and `at` reads this render. `total` is the pixels counted, `peak` the highest count of any cell, `clippedWhite` and `clippedBlack` the pixels that are pure white (all channels 255) and pure black (all 0). `low` and `high` are each column's darkest and brightest luma (null for a column with no pixels). `red`, `green` and `blue` count each channel's value in `space` (0..1) the same way, in the same strips and levels: `clippedHigh` is the pixels with that channel at 255 and `clippedLow` those at 0, whatever the other channels hold; `peak`, `low` and `high` are as above. `at` (0..1 across and down the cropped photo) reads the color there, as hovering the photo shows it: `rgb` 0..255 and its `luma` 0..1. `cells: true` adds `counts`, `levels` × `columns` of them, row 0 at the top (luma 1) and row `levels - 1` at the bottom, row-major (and each channel's own `counts` the same way)",
+            always,
+            waveform
+        ),
+        cmd!(read "albums.list", "List Albums", [], None, "{}", always, |s, _| {
             let all: Vec<Album> = s.catalog.albums().cloned().collect();
             // every album counted in one pass, so a smart album tested by others is worked out once
             let counts = lightcraft_catalog::tally::AlbumTally::of(&s.catalog);
             Ok(Value::Array(all.iter().filter(|a| a.parent.is_none()).map(|a| album_json(a, &all, counts.counts(), &s.catalog, 0)).collect()))
         }),
-        cmd!(query "photo.inspect", "Inspect Photo", [], None, "{id?}", always, |s, p| {
+        cmd!(read "photo.inspect", "Inspect Photo", [], None, "{id?}", always, |s, p| {
             let id = photo_arg(s, p, "photo.inspect")?;
             let ph = s.catalog.photo(id).ok_or_else(|| bad("photo.inspect", "no such photo"))?;
             let mut v = serde_json::to_value(ph.as_ref()).unwrap_or_default();
@@ -174,7 +339,7 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(v)
         }),
-        cmd!(query "develop.get", "Get Develop Settings", [], None, "{id?} → the photo's develop settings; `process` is the rendering process they are interpreted by (see develop.updateProcess)", always, |s, p| {
+        cmd!(read "develop.get", "Get Develop Settings", [], None, "{id?} → the photo's develop settings; `process` is the rendering process they are interpreted by (see develop.updateProcess)", always, |s, p| {
             let id = photo_arg(s, p, "develop.get")?;
             Ok(s.develop_of(id)
                 .map(|d| {
@@ -187,7 +352,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 })
                 .unwrap_or(Value::Null))
         }),
-        cmd!(query "develop.controls", "List Develop Controls", [], None, "{section?} — every slider with range, default and current value", always, |s, p| {
+        cmd!(read "develop.controls", "List Develop Controls", [], None, "{section?} — every slider with range, default and current value", always, |s, p| {
             let d = s.active().and_then(|id| s.develop_of(id)).unwrap_or_default();
             let sec = p.get("section").and_then(|v| serde_json::from_value::<lightcraft_develop::Section>(v.clone()).ok());
             Ok(Value::Array(
@@ -209,10 +374,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     .collect(),
             ))
         }),
-        cmd!(query "presets.list", "List Presets", [], None, "{}", always, |s, _| {
+        cmd!(read "presets.list", "List Presets", [], None, "{}", always, |s, _| {
             Ok(Value::Array(s.presets.iter().map(|p| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": p.favorite, "builtin": p.builtin})).collect()))
         }),
-        cmd!(query "profiles.list", "List Profiles", [], None, "{} — every profile (built-in, then imported LUTs marked `imported`) with its group and favourite flag", always, |s, _| {
+        cmd!(read "profiles.list", "List Profiles", [], None, "{} — every profile (built-in, then imported LUTs marked `imported`) with its group and favourite flag", always, |s, _| {
             let favorite = |id: &str| s.profile_favorites.iter().any(|f| f == id);
             let builtin = crate::presets::PROFILES.iter().map(|p| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": favorite(p.id)}));
             // imported LUT profiles too (#618), marked as in `profiles.menu`
@@ -220,8 +385,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 s.lut_profiles.iter().map(|p| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": favorite(&p.id), "imported": true}));
             Ok(Value::Array(builtin.chain(imported).collect()))
         }),
-        cmd!(query "profiles.menu", "Profile Menu", [], None, "{} — favourites, recent (newest first) and groups", always, |s, _| Ok(s.profile_menu())),
-        cmd!(query "history.list", "List History", [], None, "{id?} — returns {history: labels oldest first, cursor: index of the step the settings are at (later steps can be returned to), versions}", has_active, |s, p| {
+        cmd!(read "profiles.menu", "Profile Menu", [], None, "{} — favourites, recent (newest first) and groups", always, |s, _| Ok(s.profile_menu())),
+        cmd!(read "history.list", "List History", [], None, "{id?} — returns {history: labels oldest first, cursor: index of the step the settings are at (later steps can be returned to), versions}", has_active, |s, p| {
             let id = photo_arg(s, p, "history.list")?;
             let ph = s.catalog.photo(id).ok_or_else(|| bad("history.list", "no such photo"))?;
             Ok(json!({
@@ -261,7 +426,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "lastFallback": lightcraft_gpu::last_fallback(),
             }))
         }),
-        cmd!(query "library.memory", "Memory Usage", [], None, "{} — bytes held by each cache (decoded sources, rendered previews, GPU buffers; heap when instrumented)", always, |s, _| {
+        cmd!(read "library.memory", "Memory Usage", [], None, "{} — bytes held by each cache (decoded sources, rendered previews, GPU buffers; heap when instrumented)", always, |s, _| {
             Ok(serde_json::to_value(s.memory_report()).unwrap_or_default())
         }),
         cmd!(query "app.memoryBudget", "Memory Budget", [], None, "{mb?: number} — set the memory budget shared by the caches (default: a quarter of RAM, at most 1536 MB); returns the report", always, |s, p| {
@@ -288,7 +453,7 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({"percent": crate::files::hot_pixel_limit() * 100.0, "default": lightcraft_raw::HOT_PIXEL_MAX_SHARE * 100.0}))
         }),
-        cmd!(query "journal.list", "Command Journal", [], None, "{limit?}", always, |s, p| {
+        cmd!(read "journal.list", "Command Journal", [], None, "{limit?}", always, |s, p| {
             let lim = p.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
             let start = s.journal.len().saturating_sub(lim);
             Ok(Value::Array(s.journal[start..].iter().map(|(c, p)| json!({"command": c, "params": p})).collect()))

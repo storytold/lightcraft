@@ -121,6 +121,18 @@ pub fn embedded_lens(raw: &lightcraft_raw::RawInfo) -> Option<lightcraft_develop
     Some(lightcraft_pipeline::optics::reorient_lens(&lens, raw.orientation, cw, ch))
 }
 
+/// Apple ProRAW carrying its local tone map: a DNG whose EXIF `Make` is Apple, with a
+/// `ProfileToneCurve` (made to follow the map) and a `ProfileGainTableMap`. Import turns Camera
+/// local tone mapping on for it; other DNGs with a map keep it off, since rendering the map runs
+/// the scene-linear stage on the CPU and only ProRAW was measured to need it.
+fn proraw_local_tone(raw: &lightcraft_raw::RawInfo) -> bool {
+    let p = &raw.color.profile;
+    raw.format == lightcraft_raw::RawFormat::Dng
+        && p.gain_table_map.is_some()
+        && p.tone_curve.is_some()
+        && raw.metadata.make.as_deref().is_some_and(|m| m.trim().eq_ignore_ascii_case("apple"))
+}
+
 fn xmp_has_rating(x: &str) -> bool {
     lightcraft_meta::parse_xmp(x).ok().and_then(|d| d.metadata.rating).is_some()
 }
@@ -151,7 +163,14 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
     let m = lightcraft_meta::extract(bytes);
     let (meta, captured) = meta_of(&m);
     let xmp = embedded_or_exif_xmp(bytes, &m);
-    if lightcraft_raw::probe(bytes).is_some() {
+    if let Some(detected) = lightcraft_raw::probe(bytes) {
+        // ORF decoder and legacy-preview identities must follow the container even after a rename.
+        let extension = ext_upper(name);
+        let format = if detected == lightcraft_raw::RawFormat::Orf || extension == "ORF" || extension.is_empty() {
+            format!("{detected:?}").to_ascii_uppercase()
+        } else {
+            extension
+        };
         let raw = match lightcraft_raw::probe_info(bytes).map_err(|e| preview_reason(bytes, e)) {
             Ok(r) => r,
             Err(Ok(why)) => {
@@ -160,15 +179,17 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
                 return Ok(ProbeInfo {
                     width: w,
                     height: h,
-                    format: ext_upper(name),
+                    format,
                     kind: MediaKind::Raw,
                     file_size: bytes.len() as u64,
                     captured,
                     meta,
+                    focal_length_35mm: m.focal_length_35mm,
                     as_shot_wb: None,
                     content_hash,
                     xmp,
                     orientation: m.orientation,
+                    stated_orientation: lightcraft_meta::exif_orientation(bytes),
                     preview_only: Some(why),
                     ..Default::default()
                 });
@@ -192,18 +213,21 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         let embedded_lens = crate::lens_profiles::for_raw(&raw, || m.clone());
         return Ok(ProbeInfo {
             embedded_lens,
+            proraw_local_tone: proraw_local_tone(&raw),
             width: w,
             height: h,
-            format: ext_upper(name),
+            format,
             kind: MediaKind::Raw,
             file_size: bytes.len() as u64,
             captured,
             file_modified: None,
             meta,
+            focal_length_35mm: m.focal_length_35mm,
             as_shot_wb,
             content_hash,
             xmp,
             orientation: Some(raw.orientation),
+            stated_orientation: Some(raw.orientation),
             preview_only: None,
         });
     }
@@ -229,11 +253,17 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         && !xmp.metadata.regions.is_empty()
     {
         meta.regions = xmp.metadata.regions;
-        lightcraft_meta::upright_regions(&mut meta.regions, drawn_on, o, (header.width, header.height));
+        lightcraft_meta::upright_regions(
+            &mut meta.regions,
+            lightcraft_meta::RegionFrame::Detect,
+            Some(drawn_on),
+            o,
+            Some((header.width, header.height)),
+        );
     }
     let format = match ext_upper(name).as_str() {
         "JPG" | "JPEG" => "JPEG".to_string(),
-        "" => format!("{fmt:?}").to_uppercase(),
+        "" | "ORF" | "CR3" => format!("{fmt:?}").to_uppercase(),
         e => e.to_string(),
     };
     Ok(ProbeInfo {
@@ -245,11 +275,14 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         captured,
         file_modified: None,
         meta,
+        focal_length_35mm: m.focal_length_35mm,
         as_shot_wb: None,
         content_hash,
         embedded_lens: None,
+        proraw_local_tone: false,
         xmp,
         orientation: m.orientation,
+        stated_orientation: lightcraft_meta::exif_orientation(bytes),
         preview_only: None,
     })
 }

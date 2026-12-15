@@ -167,6 +167,25 @@ fn facts_and_mattes_travel_with_the_proxy() {
 }
 
 #[test]
+fn proxy_keeps_source_facts_at_its_matte_limit_and_refuses_more() {
+    let img = lightcraft_scenes::demo_library()[0].render(32, 20);
+    let info = |count| {
+        let mut mattes = Mattes::default();
+        for _ in 0..count {
+            mattes.push(MatteKind::Person, Image { width: 1, height: 1, data: vec![255] });
+        }
+        SourceInfo { raw: true, as_shot_temp: 4200.0, mattes: Some(std::sync::Arc::new(mattes)), ..Default::default() }
+    };
+    let bytes = encode(&img, Some(&info(MAX_STORED_MATTES))).unwrap();
+    let (_, _, stored) = decode(&bytes).unwrap();
+    let stored = stored.expect("a proxy at the limit retains its source facts");
+    assert_eq!(stored.as_shot_temp, 4200.0);
+    assert_eq!(stored.mattes.unwrap().iter().count(), MAX_STORED_MATTES);
+    let error = encode(&img, Some(&info(MAX_STORED_MATTES + 1))).unwrap_err();
+    assert!(error.contains("semantic mattes"), "{error}");
+}
+
+#[test]
 fn roundtrip_keeps_the_picture() {
     let img = lightcraft_scenes::demo_library()[0].render(160, 100);
     let (back, tone, _) = decode(&encode(&img, None).unwrap()).unwrap();
@@ -344,9 +363,9 @@ fn a_proxy_from_the_previous_look_version_is_stale() {
     let path = dir.join("p.lcsp");
     std::fs::write(&path, &bytes).unwrap();
     assert!(!is_stale(&path), "this build's own proxy is up to date");
-    // Both the pre-Nikon look and the previous integration's look remain readable offline
-    // and are rebuilt when the original is available. Keep the lens provenance current.
-    for version in [13, 14] {
+    // Look 27 already recorded the lens identity, but did not align CR3 fits with lens geometry.
+    // Like the earlier proxies, it remains readable offline and is rebuilt from the online original.
+    for version in [13, 14, 27] {
         let mut older = head.clone();
         older[LOOK_FIELD] = serde_json::json!(version);
         let mut old = MAGIC.to_vec();
@@ -387,6 +406,72 @@ fn a_proxy_from_an_older_encode_is_stale() {
     std::fs::write(dir.join(LOOK_MARKER), "99\n").unwrap();
     assert!(!look_checked(&dir), "a look-only marker is not enough to skip the rebuild");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn proraw_tone_travels_with_the_proxy() {
+    use lightcraft_develop::{DevelopSettings, Process};
+    use lightcraft_pipeline::proraw::{PRORAW_TONE_KNOTS, ProRawTone};
+    use lightcraft_pipeline::tone::CameraTone;
+    use lightcraft_pipeline::{RenderRequest, render};
+
+    let knots = (0..PRORAW_TONE_KNOTS).map(|i| {
+        let x = 2f32.powf(-12.0 + 12.0 * i as f32 / (PRORAW_TONE_KNOTS - 1) as f32);
+        [x, (x / (x + 0.1)).min(0.999)]
+    });
+    let tone = ProRawTone::new(knots.collect(), -0.3, Some(-4.0)).unwrap();
+    let img = lightcraft_scenes::demo_library()[0].render(32, 20);
+    let camera_tone = CameraTone::new(std::array::from_fn(|i| {
+        let x = 2f32.powf(-12.0 + 12.0 * i as f32 / 31.0);
+        [x, 0.98 * x.sqrt()]
+    }))
+    .unwrap();
+    let info = SourceInfo { raw: true, camera_tone: Some(camera_tone), proraw: Some(std::sync::Arc::new(tone.clone())), ..Default::default() };
+    let bytes = encode(&img, Some(&info)).unwrap();
+    let back = decode(&bytes).unwrap().2.expect("the facts are read back");
+    assert_eq!(back.proraw.as_deref(), Some(&tone));
+    let v17 = DevelopSettings { process: Process::V17.version(), ..Default::default() };
+    assert!(lightcraft_pipeline::proraw::active(&v17, &back).is_some());
+
+    // A v3 proxy predates the curve field. V17 keeps the V16 rendering when the field is missing.
+    let nl = MAGIC.len() + bytes[MAGIC.len()..].iter().position(|b| *b == b'\n').unwrap();
+    let head: serde_json::Value = serde_json::from_slice(&bytes[MAGIC.len()..nl]).unwrap();
+    let tail = head["tail"].as_u64().unwrap() as usize;
+    let t = &bytes[bytes.len() - tail..];
+    let n = u32::from_le_bytes(t[..4].try_into().unwrap()) as usize;
+    let mut facts: serde_json::Value = serde_json::from_slice(&t[4..4 + n]).unwrap();
+    assert!(facts.as_object_mut().unwrap().remove("proraw").is_some());
+    let rewrite = |head: &serde_json::Value, facts: &serde_json::Value| {
+        let facts = facts.to_string().into_bytes();
+        let mut new_tail = (facts.len() as u32).to_le_bytes().to_vec();
+        new_tail.extend_from_slice(&facts);
+        new_tail.extend_from_slice(&t[4 + n..]);
+        let mut head = head.clone();
+        head["tail"] = serde_json::json!(new_tail.len());
+        let mut out = MAGIC.to_vec();
+        out.extend_from_slice(head.to_string().as_bytes());
+        out.extend_from_slice(&bytes[nl..bytes.len() - tail]);
+        out.extend_from_slice(&new_tail);
+        out
+    };
+    let mut v3_head = head.clone();
+    v3_head[ENC_FIELD] = serde_json::json!(3);
+    let old = rewrite(&v3_head, &facts);
+    let (pixels, _, back) = decode(&old).unwrap();
+    let back = back.expect("the older facts are still read");
+    assert!(back.raw && back.proraw.is_none());
+    assert_eq!(back.camera_tone, Some(camera_tone));
+    assert!(lightcraft_pipeline::proraw::active(&v17, &back).is_none());
+    let v16 = DevelopSettings { process: Process::V16.version(), ..v17.clone() };
+    let req = RenderRequest::fit(pixels.width, pixels.height);
+    assert_eq!(render(&pixels, &back, &v17, &req).image.data, render(&pixels, &back, &v16, &req).image.data);
+
+    // An invalid curve field is ignored instead of dropping the rest of the stored facts.
+    facts["proraw"] = serde_json::json!({"knots": [], "baseline_ev": 0.0, "key": null});
+    let damaged = rewrite(&head, &facts);
+    let back = decode(&damaged).unwrap().2.expect("valid facts survive an invalid proraw field");
+    assert!(back.raw && back.proraw.is_none());
+    assert_eq!(back.camera_tone, Some(camera_tone));
 }
 
 /// A lens database changes the geometry used to align the fitted camera look, although the fit
@@ -464,6 +549,19 @@ fn explicit_lens_identity_is_kept_by_encoder_and_scan_marker() {
 }
 
 #[test]
+fn folder_marker_replaces_lens_fingerprints_in_either_direction_and_preserves_newer_provenance() {
+    let dir = temp("lens-marker-upgrade");
+    let fit = u64::from(crate::camera_preview::LOOK_VERSION);
+    let enc = ENCODE_VERSION;
+    for (look, encoding, old_key, expected_key) in [(fit, enc, 2, 5), (fit, enc, 99, 5), (fit, enc + 1, 99, 99)] {
+        std::fs::write(dir.join(LOOK_MARKER), format!("{look} {encoding} {old_key} 71")).unwrap();
+        mark_look_checked_with_lens_key(&dir, 5).unwrap();
+        assert_eq!(marker(&dir, LOOK_MARKER), [look, encoding, expected_key, 71]);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_scan_cannot_clear_pending_behind_a_newer_marker_for_another_database() {
     let dir = temp("lens-marker-pending");
     let fit = u64::from(crate::camera_preview::LOOK_VERSION);
@@ -480,4 +578,38 @@ fn a_scan_cannot_clear_pending_behind_a_newer_marker_for_another_database() {
     mark_look_checked_with_lens_key(&dir, key).unwrap();
     assert!(look_checked(&dir), "a stable scan with the recorded key clears pending");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A tail holding more mattes than any real preview is not trusted; a normal count is.
+#[test]
+fn a_tail_with_too_many_mattes_is_not_trusted() {
+    let img = lightcraft_scenes::demo_library()[0].render(32, 20);
+    let mut mattes = Mattes::default();
+    for _ in 0..MAX_STORED_MATTES {
+        mattes.push(MatteKind::Sky, Image { width: 1, height: 1, data: vec![255] });
+    }
+    let info = SourceInfo { mattes: Some(std::sync::Arc::new(mattes)), ..Default::default() };
+    let bytes = encode(&img, Some(&info)).unwrap();
+    assert!(decode(&bytes).unwrap().2.is_some_and(|i| i.mattes.is_some()));
+
+    // the encoder refuses a 65th matte, so add one to the stored tail by hand
+    let nl = MAGIC.len() + bytes[MAGIC.len()..].iter().position(|b| *b == b'\n').unwrap();
+    let mut head: serde_json::Value = serde_json::from_slice(&bytes[MAGIC.len()..nl]).unwrap();
+    let tail_len = usize::try_from(head["tail"].as_u64().unwrap()).unwrap();
+    let tail = &bytes[bytes.len() - tail_len..];
+    let n = u32::from_le_bytes(tail[..4].try_into().unwrap()) as usize;
+    let mut facts: serde_json::Value = serde_json::from_slice(&tail[4..4 + n]).unwrap();
+    let kind = facts["mattes"][0]["kind"].clone();
+    facts["mattes"].as_array_mut().unwrap().push(serde_json::json!({ "kind": kind, "w": 1, "h": 1, "len": 1 }));
+    let facts = facts.to_string().into_bytes();
+    let mut new_tail = u32::try_from(facts.len()).unwrap().to_le_bytes().to_vec();
+    new_tail.extend_from_slice(&facts);
+    new_tail.extend_from_slice(&tail[4 + n..]);
+    new_tail.push(255);
+    head["tail"] = serde_json::json!(new_tail.len());
+    let mut over = MAGIC.to_vec();
+    over.extend_from_slice(head.to_string().as_bytes());
+    over.extend_from_slice(&bytes[nl..bytes.len() - tail_len]);
+    over.extend_from_slice(&new_tail);
+    assert!(decode(&over).unwrap().2.is_none(), "a tail with more than the limit of mattes is not trusted");
 }
