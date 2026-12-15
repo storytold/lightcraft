@@ -870,6 +870,22 @@ mod auto_wb_follows {
         assert!(s.undo.len() <= undo + 1);
     }
 
+    /// A redo while a drag is open is where the drag comes back to: its end does not put back the white
+    /// balance from before the redo.
+    #[test]
+    fn a_redo_in_a_drag_keeps_the_redone_white_balance() {
+        let mut s = converted();
+        s.execute("develop.wb", &json!({"mode": "custom", "temp": 4300.0, "tint": -7.0})).unwrap();
+        s.execute("develop.wb", &json!({"mode": "custom", "temp": 5100.0, "tint": 3.0})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(wb(&s), (4300.0, -7.0));
+        s.begin_interaction("Exposure").unwrap();
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+        s.execute("edit.redo", &json!({})).unwrap();
+        s.end_interaction().unwrap();
+        assert_eq!(wb(&s), (5100.0, 3.0));
+    }
+
     /// Dragging a conversion slider on an Auto photo leaves the other selected photos' white balance
     /// modes alone (as a typed value does), and the dragged photo ends where a typed value puts it.
     #[test]
