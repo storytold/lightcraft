@@ -74,10 +74,34 @@ pub fn measure(pixels: &[[f32; 3]], w: usize, h: usize, o: &MeasureOptions) -> R
 /// [`measure`]. `o.border` is not read: each frame has its own. A frame with no samples (its border leaves no
 /// pixels) is an error, as in [`measure`].
 pub fn measure_pooled(frames: &[Frame], o: &MeasureOptions) -> Result<Measurement, String> {
+    let mut pool = Pool::new();
+    for f in frames {
+        pool.add(f, o)?;
+    }
+    pool.finish(o)
+}
+
+/// The samples of the frames of a roll added so far, for a host that reads one frame at a time
+/// ([`measure_pooled`] is the same for frames already in memory).
+pub struct Pool {
     // The histogram is binned on the sRGB-encoded values, which spread the dense end (the
     // highlights, near 0 in linear light) over many more bins than a linear scale would.
-    let mut hist = ValueHistogram::new();
-    for f in frames {
+    hist: ValueHistogram,
+}
+
+impl Default for Pool {
+    fn default() -> Self {
+        Self { hist: ValueHistogram::new() }
+    }
+}
+
+impl Pool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds the samples of `f`: inside its own border, at most `o.max_samples` of them on a regular grid.
+    pub fn add(&mut self, f: &Frame, o: &MeasureOptions) -> Result<(), String> {
         let (w, h) = (f.w, f.h);
         if f.pixels.len() < w.saturating_mul(h) {
             return Err("the image is smaller than its size says".into());
@@ -93,30 +117,36 @@ pub fn measure_pooled(frames: &[Frame], o: &MeasureOptions) -> Result<Measuremen
         for y in (y0..y1).step_by(step) {
             for x in (x0..x1).step_by(step) {
                 if let Some(p) = f.pixels.get(y * w + x) {
-                    hist.push(Encoding::Srgb.encode3(*p));
+                    self.hist.push(Encoding::Srgb.encode3(*p));
                 }
             }
         }
+        Ok(())
     }
-    if hist.count() == 0 {
-        return Err("no pixels to measure".into());
-    }
-    let q = |ch: usize, frac: f32| hist.quantile(ch, frac).map(color::srgb_decode).ok_or_else(|| "empty histogram".to_string());
-    let mut m = Measurement { base: [0.0; 3], black: [0.0; 3], white: [0.0; 3], balance: [1.0; 3] };
-    let mut median = [0.0; 3];
-    for (ch, med) in median.iter_mut().enumerate() {
-        m.base[ch] = q(ch, 1.0 - o.base_clip.clamp(0.0, 0.5))?;
-        m.black[ch] = q(ch, 1.0 - o.black_clip.clamp(0.0, 0.5))?;
-        m.white[ch] = q(ch, o.white_clip.clamp(0.0, 0.5))?;
-        *med = q(ch, 0.5)?;
-        if m.white[ch] >= m.black[ch] {
-            return Err("the scan has no tonal range between black and white (a flat image, or the border leaves too little)".into());
+
+    /// The measurement of all the samples added.
+    pub fn finish(&self, o: &MeasureOptions) -> Result<Measurement, String> {
+        let hist = &self.hist;
+        if hist.count() == 0 {
+            return Err("no pixels to measure".into());
         }
+        let q = |ch: usize, frac: f32| hist.quantile(ch, frac).map(color::srgb_decode).ok_or_else(|| "empty histogram".to_string());
+        let mut m = Measurement { base: [0.0; 3], black: [0.0; 3], white: [0.0; 3], balance: [1.0; 3] };
+        let mut median = [0.0; 3];
+        for (ch, med) in median.iter_mut().enumerate() {
+            m.base[ch] = q(ch, 1.0 - o.base_clip.clamp(0.0, 0.5))?;
+            m.black[ch] = q(ch, 1.0 - o.black_clip.clamp(0.0, 0.5))?;
+            m.white[ch] = q(ch, o.white_clip.clamp(0.0, 0.5))?;
+            *med = q(ch, 0.5)?;
+            if m.white[ch] >= m.black[ch] {
+                return Err("the scan has no tonal range between black and white (a flat image, or the border leaves too little)".into());
+            }
+        }
+        if o.neutral {
+            m.balance = neutral_balance(&m, median);
+        }
+        Ok(m)
     }
-    if o.neutral {
-        m.balance = neutral_balance(&m, median);
-    }
-    Ok(m)
 }
 
 /// Per-channel gammas that bring each channel's median positive to the geometric mean of the
