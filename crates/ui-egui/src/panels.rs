@@ -144,6 +144,27 @@ fn toast_layer() -> egui::LayerId {
     egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("toast"))
 }
 
+fn toast_surface_id() -> egui::Id {
+    egui::Id::unique("toast-surface")
+}
+
+/// Whether `resp`, a canvas the toast may cover, takes wheel, pan and pinch input at the pointer:
+/// it is hovered, or the toast (which takes presses, so the canvas is not hovered under it) is
+/// what covers it there.
+pub(crate) fn wheel_hovered(ctx: &egui::Context, resp: &egui::Response) -> bool {
+    resp.hovered() || toast_passes_wheel(ctx, resp)
+}
+
+/// The pointer over `resp`, even where the toast covers it.
+pub(crate) fn wheel_hover_pos(ctx: &egui::Context, resp: &egui::Response) -> Option<egui::Pos2> {
+    resp.hover_pos().or_else(|| toast_passes_wheel(ctx, resp).then(|| ctx.input(|i| i.pointer.hover_pos())).flatten())
+}
+
+fn toast_passes_wheel(ctx: &egui::Context, resp: &egui::Response) -> bool {
+    ctx.read_response(toast_surface_id()).is_some_and(|toast| toast.contains_pointer())
+        && ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pos| resp.rect.contains(pos))
+}
+
 /// The toast's ✕: its widget id and focus stop.
 pub(crate) fn toast_close_id() -> egui::Id {
     egui::Id::unique("toast-close")
@@ -172,7 +193,7 @@ fn toast_dismissed(ctx: &egui::Context, rect: Rect) -> bool {
         return false;
     }
     let mut ui = egui::Ui::new(ctx.clone(), egui::Id::unique("toast-ui"), egui::UiBuilder::new().layer_id(toast_layer()).max_rect(rect));
-    let surface = ui.interact(rect, egui::Id::unique("toast-surface"), egui::Sense::CLICK);
+    let surface = ui.interact(rect, toast_surface_id(), egui::Sense::CLICK);
     crate::widgets::register_response("toast", rect, &surface);
     let close = Rect::from_center_size(
         pos2(rect.right() - TOAST_PAD_X / 2.0 - TOAST_CLOSE / 2.0, rect.top() + TOAST_MIN_HEIGHT / 2.0),

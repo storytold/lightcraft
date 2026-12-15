@@ -265,6 +265,38 @@ fn a_press_on_the_toast_does_not_reach_the_photo_under_it() {
     assert!(h.app.ui.zoom != zoom, "the point is over the loupe");
 }
 
+/// The toast takes presses, but the wheel over it still zooms the photo under it (#3050).
+#[test]
+fn the_wheel_over_the_toast_zooms_the_photo_under_it() {
+    let wheel = |h: &mut Headless, at: egui::Pos2| {
+        h.events.push(egui::Event::PointerMoved(at));
+        h.step();
+        for _ in 0..3 {
+            h.events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, 1.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.step();
+        }
+        h.settle(SETTLE);
+    };
+    let mut h = detail();
+    post(&mut h);
+    let widgets = h.request("ui.widgets", json!({}), T);
+    let all = widgets["result"].as_array().expect("widgets");
+    let w = all.iter().find(|w| w["id"] == "toast").expect("the toast is registered");
+    let rect: Vec<f64> = [0usize, 1, 2, 3].map(|i| w["rect"][i].as_f64().expect("rect")).to_vec();
+    // left of the ✕, so it is the toast itself under the pointer
+    let at = egui::pos2((rect[0] + rect[2] * 0.25) as f32, (rect[1] + rect[3] / 2.0) as f32);
+    let zoom = h.app.ui.zoom;
+    wheel(&mut h, at);
+    assert!(!toast(&h).is_empty(), "the wheel did not dismiss the toast");
+    assert!(h.app.ui.zoom != zoom, "the wheel over the toast zoomed the photo under it");
+}
+
 /// The ✕ is a named button the keyboard reaches and works (#3050).
 #[test]
 fn the_toast_closes_from_the_keyboard_and_is_named() {
