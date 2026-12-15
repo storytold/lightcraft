@@ -1,6 +1,7 @@
 //! The file-name tokens for catalog photos: [`craft_naming`]'s template engine, fed from a
 //! [`Photo`]. `{date}` is the capture time, else the import time ([`Photo::date`]); `{folder}` is the
-//! name of the folder a file source is in (nothing for a demo photo).
+//! name of the folder a file source is in (nothing for a demo photo); `{copy}` is a space and a
+//! virtual copy's name ([`Photo::copy_name`]), nothing for an original.
 
 use craft_naming::NameInput;
 pub(crate) use craft_naming::replace_reserved;
@@ -23,6 +24,8 @@ pub fn name_input(p: &Photo) -> NameInput {
     input.rating = p.rating;
     input.title = p.meta.title.clone();
     input.creator = p.meta.creator.clone();
+    // a virtual copy's name for `{copy}`; an original has none, so the token gives nothing
+    input.copy = p.copy_name.clone().filter(|_| p.copy_of.is_some()).unwrap_or_default();
     input
 }
 

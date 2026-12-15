@@ -834,6 +834,22 @@ fn named(file_name: &str) -> lightcraft_catalog::Photo {
     Photo::new(PhotoId(1), Source::Demo { scene: 0 }, file_name, "", 1, 1, "2026-01-01T00:00:00")
 }
 
+/// `{copy}` names a virtual copy apart from its original, which keeps its own name (#5825).
+#[test]
+fn copy_token_names_virtual_copies_apart() {
+    let original = named("DSC_0001.ARW");
+    let mut copy = named("DSC_0001.ARW");
+    copy.id = lightcraft_catalog::PhotoId(2);
+    copy.copy_of = Some(original.id);
+    copy.copy_name = Some("Copy 1".into());
+    let o = ExportOptions { naming: "{name}{copy}".into(), ..Default::default() };
+    let plain = ExportOptions { naming: "{name}".into(), ..Default::default() };
+    assert_eq!(o.file_name_for(&original, 1), plain.file_name_for(&original, 1), "an original gets no copy name");
+    let named_copy = o.file_name_for(&copy, 1);
+    assert_ne!(named_copy, o.file_name_for(&original, 1));
+    assert!(named_copy.contains("Copy 1"), "{named_copy}");
+}
+
 /// Export naming takes the same tokens as Rename Photos and import renaming.
 #[test]
 fn naming_uses_the_rename_tokens() {
