@@ -1630,7 +1630,7 @@ mod tests {
         let fifo = dir.join("photo.jpg");
         // (no unsafe code in this crate: the coreutils tool makes the FIFO)
         if !std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()) {
-            eprintln!("skipped: no mkfifo");
+            lightcraft_testkit::skip!(System, "no mkfifo");
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();

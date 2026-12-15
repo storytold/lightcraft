@@ -1486,7 +1486,8 @@ fn write_jpeg_xmp(path: &Path, packet: &str) -> Vec<u8> {
 }
 
 /// Read Metadata from File on a JPEG that can't be read reports why, not "no XMP sidecar or embedded XMP" (#5535). A
-/// folder in the JPEG's place opens on unix and fails at its first read: the header walk's read error, not the open's.
+/// folder in the JPEG's place is refused at the open (`open_regular` accepts only a regular file), and that error
+/// names the file.
 #[test]
 fn reading_metadata_from_an_unreadable_jpeg_reports_the_read_error() {
     let src = temp_dir("jpeg-xmp-unreadable");
