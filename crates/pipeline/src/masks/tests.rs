@@ -792,6 +792,32 @@ fn evaluate_caps_visible_masks_at_max_masks() {
     assert_eq!(ids, vec![1, 2, 3]);
 }
 
+/// The render's mask evaluation through the alpha cache keeps to the same budget as [`evaluate`]:
+/// it evaluates, and the cache then holds, only the first [`max_masks`] masks.
+#[test]
+fn evaluate_cached_caps_visible_masks_at_max_masks() {
+    let win = Frame::new(13_000, 13_000, &Default::default(), true).window(13_000, 13_000, crate::PixelWindow { x: 0, y: 0, w: 4, h: 4 });
+    let shape = MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(1.0, 0.0) };
+    let masks: Vec<Mask> = (1..=20u32)
+        .map(|id| Mask {
+            id,
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
+            ..Default::default()
+        })
+        .collect();
+    let (img, log_l) = (Rgb32f::new(4, 4), Plane::new(4, 4));
+    let want: Vec<u32> = evaluate(&masks, &win, 4, 4, &img, &log_l, 0.0, None).iter().map(|e| e.id).collect();
+    assert!(want.len() < masks.len(), "the budget must cut this list");
+    let mut cache = AlphaCache::default();
+    let keys = AlphaKeys { geo: 1, image: 2 };
+    // a cold cache, then a warm one
+    for _ in 0..2 {
+        let out = evaluate_cached(&masks, &win, 4, 4, &img, &log_l, 0.0, None, keys, &mut cache);
+        assert_eq!(out.iter().map(|e| e.id).collect::<Vec<_>>(), want);
+        assert_eq!(cache.len(), want.len());
+    }
+}
+
 #[test]
 fn intersect_first_component_selects_its_shape() {
     let f = frame(100, 100);
