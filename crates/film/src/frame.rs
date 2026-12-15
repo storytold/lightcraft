@@ -357,14 +357,18 @@ pub fn find_frame(pixels: &[[f32; 3]], w: usize, h: usize, base: Option<[f32; 3]
     let (gw, gh) = (cells.w, cells.h);
     let tex = texture(&cells);
     let base = base.filter(|b| b.iter().all(|v| v.is_finite() && *v > 0.0)).unwrap_or_else(|| estimate_base(&cells, &tex));
-    let base_luma = ((base[0] + base[1] + base[2]) / 3.0).max(1e-6);
+    // every threshold below is relative to the base, so the scan's scale does not matter
+    let base_luma = (base[0] + base[1] + base[2]) / 3.0;
+    if !(base_luma.is_finite() && base_luma > 0.0) {
+        return Err(NoFrame::NoImage);
+    }
     let flat_below = 0.03 * base_luma;
     let picture: Vec<bool> = (0..cells.luma.len())
         .map(|i| {
             let (Some(c), Some(&l), Some(&t)) = (cells.rgb.get(i), cells.luma.get(i), tex.get(i)) else { return false };
             let flat = t < flat_below;
             let holder = l < 0.1 * base_luma && flat;
-            let ratio = (0..3).map(|ch| c[ch] / base[ch].max(1e-6)).fold(f32::INFINITY, f32::min);
+            let ratio = (0..3).map(|ch| if base[ch] > 0.0 { c[ch] / base[ch] } else { f32::INFINITY }).fold(f32::INFINITY, f32::min);
             !holder && (ratio < 0.8 || !flat)
         })
         .collect();
@@ -559,6 +563,25 @@ mod tests {
         let scan = render(&scene, -3.0, 900, 600, 7);
         let found = find_frame(&scan, 900, 600, Some(BASE), 0.01).unwrap();
         check(&found, &scene, -3.0, (900, 600), 0.9, "given base");
+    }
+
+    /// The doc promises any positive scale: the same scan at 1e-7 finds the same frame.
+    #[test]
+    fn the_frame_is_found_at_any_scale() {
+        let (w, h) = (100, 100);
+        let base = [0.8, 0.45, 0.2];
+        let picture = [0.4, 0.2, 0.1];
+        for scale in [1.0f32, 1e-7] {
+            let scan: Vec<[f32; 3]> = (0..w * h)
+                .map(|i| {
+                    let (x, y) = (i % w, i / w);
+                    let c = if (10..90).contains(&x) && (10..90).contains(&y) { picture } else { base };
+                    c.map(|v| v * scale)
+                })
+                .collect();
+            let found = find_frame(&scan, w, h, Some(base.map(|v| v * scale)), 0.0).unwrap_or_else(|e| panic!("scale {scale}: {e}"));
+            assert!(found.rect[0] >= 0.05 && found.rect[2] <= 0.95 && found.rect[2] - found.rect[0] > 0.6, "scale {scale}: {found:?}");
+        }
     }
 
     #[test]
