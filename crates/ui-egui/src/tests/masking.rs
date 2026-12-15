@@ -49,6 +49,47 @@ fn click(h: &mut Headless, id: &str) {
     assert_eq!(r["ok"], true, "{id}: {r}");
 }
 
+#[test]
+fn mask_effects_eye_previews_only_global_edits_and_restores_each_masks_visibility() {
+    let mut h = detail("panel.masking");
+    h.app.renderer.keep_pixels = true;
+    h.view.ctx.enable_accesskit();
+    let cmd = "view.maskEffects";
+    assert!(h.app.run(cmd, json!({})).is_err(), "empty list has no effect to hide");
+    exec(&mut h, "develop.set", json!({"values": {"light.exposure": 1.0}}));
+    exec(&mut h, "mask.add", json!({"kind": "radial"}));
+    let first = h.app.session.active_mask.unwrap();
+    exec(&mut h, "mask.visible", json!({"id": first}));
+    exec(&mut h, "mask.add", json!({"kind": "linear"}));
+    exec(&mut h, "mask.adjust", json!({"values": {"exposure": -2}}));
+    exec(&mut h, "view.maskOverlay", json!({"show": false}));
+    let light = |h: &mut Headless| {
+        h.settle(SETTLE);
+        let t = &h.app.renderer.textures[&crate::render::Slot::Main];
+        t.pixels.as_ref().unwrap().pixels.iter().map(|p| u64::from(p.g())).sum::<u64>()
+    };
+    let edited = light(&mut h);
+    let before = develop(&h);
+    let undo = h.app.session.undo.len();
+    assert!(h.view.accesskit.as_ref().unwrap().nodes.iter().any(|(_, n)| n.label() == Some("Show mask adjustments")));
+    click(&mut h, "icon:maskEffects");
+    assert!(light(&mut h) > edited);
+    assert_eq!(develop(&h), before);
+    assert_eq!(h.app.session.undo.len(), undo);
+    assert!(h.app.run(cmd, json!({"show": "off"})).is_err());
+    assert!(h.app.mask_effects_hidden());
+    assert_eq!(exec(&mut h, cmd, json!({"show": true}))["show"], true);
+    assert_eq!(light(&mut h), edited);
+    assert_eq!(develop(&h), before);
+
+    exec(&mut h, "view.maskOverlayAll", json!({}));
+    exec(&mut h, cmd, json!({}));
+    assert!(matches!(crate::panels::detail::view_overlay(&h.app, &before), lightcraft_pipeline::Overlay::None));
+    exec(&mut h, "mask.adjust", json!({"values": {"exposure": -1}}));
+    assert!(!h.app.mask_effects_hidden(), "a new edit must be visible");
+    assert!(h.app.ui.mask_overlay_all, "the preview keeps overlay preferences");
+}
+
 fn brush_at(h: &mut Headless, x: f64, y: f64) {
     pointer(h, json!([{"kind": "down", "x": x, "y": y}, {"kind": "up", "x": x, "y": y}]));
 }

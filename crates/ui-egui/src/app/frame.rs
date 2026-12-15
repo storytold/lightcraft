@@ -496,6 +496,9 @@ impl LightcraftApp {
         self.hover_preview = None;
         // (and the mask pin or component row under the pointer: the overlay shows that mask)
         self.ui.mask_hover_prev = self.ui.mask_hover.take();
+        if self.ui.masks_hidden.is_some() && !self.mask_effects_hidden() {
+            self.ui.masks_hidden = None;
+        }
         if self.ui.fullscreen {
             // full-screen preview: the photo alone on black
             egui::CentralPanel::default()

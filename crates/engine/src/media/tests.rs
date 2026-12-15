@@ -139,6 +139,29 @@ fn retained_camera_color_evicts_the_oldest_thumbnail_source() {
 }
 
 #[test]
+fn preview_without_masks_renders_the_global_edits_and_cannot_replace_the_saved_preview() {
+    use serde_json::json;
+    let mut s = crate::Session::with_demo();
+    let id = s.active().unwrap();
+    s.execute("develop.set", &json!({"values": {"light.exposure": 1.0}})).unwrap();
+    let global = s.loupe_job(id, 128, 128, true).unwrap();
+    for kind in ["radial", "linear"] {
+        s.execute("mask.add", &json!({"kind": kind})).unwrap();
+        s.execute("mask.adjust", &json!({"values": {"exposure": -2}})).unwrap();
+    }
+    let edited = s.loupe_job(id, 128, 128, true).unwrap();
+    let preview = edited.clone().without_masks();
+    assert_eq!(preview.settings, global.settings);
+    assert_ne!(preview.key, edited.key);
+    assert!(preview.view_cache.is_none() && preview.cache.is_none());
+    let light = |job: RenderJob| job.run().rendered.unwrap().image.data.iter().map(|p| u64::from(p[1])).sum::<u64>();
+    assert!(light(preview) > light(edited.clone()), "the darkening masks no longer affect the photo");
+    let restored = s.loupe_job(id, 128, 128, true).unwrap();
+    assert_eq!(restored.key, edited.key);
+    assert_eq!(restored.settings, edited.settings);
+}
+
+#[test]
 fn hidden_grading_wheels_render_neutral_without_touching_the_photo() {
     let mut s = crate::Session::with_demo();
     let id = s.active().unwrap();

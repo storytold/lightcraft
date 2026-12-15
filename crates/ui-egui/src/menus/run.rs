@@ -1198,6 +1198,16 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         "view.vectorscope" => vectorscope_command(app, p),
         "view.waveform" => waveform_command(app, p),
         "view.scopeFront" => scope_front_command(app, p),
+        "view.maskEffects" => bool_param(id, p, "show").and_then(|show| {
+            let photo = app.mask_preview_photo().ok_or("view.maskEffects needs a photo with masks in the Masking panel")?;
+            let hidden = app.mask_effects_hidden();
+            let show = show.unwrap_or(hidden);
+            if show == hidden {
+                app.ui.masks_hidden = (!show).then(|| (photo.id, photo.develop.clone()));
+                app.toast(ctx, crate::i18n::tr(if show { "Mask adjustments shown" } else { "Mask adjustments hidden for preview" }));
+            }
+            Ok(json!({"show": show}))
+        }),
         "view.maskOverlay" => {
             // O shows or hides what is on screen now: an overlay that showed by itself (a mask
             // without settings yet) is hidden for that mask
