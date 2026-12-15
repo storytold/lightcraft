@@ -118,10 +118,20 @@ pub const SCOPE_SPACES: [lightcraft_engine::pipeline::OutputSpace; 4] = {
     [OutputSpace::Srgb, OutputSpace::DisplayP3, OutputSpace::AdobeRgb, OutputSpace::Rec2020]
 };
 
+/// The orientation of the vectorscope's chroma axes. The underlying measurement stays the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VectorscopeOrientation {
+    #[default]
+    Standard,
+    RedRight,
+}
+
 /// How the vectorscope draws (its settings menu, `view.vectorscope`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct VectorscopeSettings {
+    pub orientation: VectorscopeOrientation,
     /// The skin tone line and its band.
     pub skin_tones: bool,
     /// The dashed rings at fixed saturations (off unless asked for).
@@ -151,6 +161,7 @@ impl VectorscopeSettings {
 impl Default for VectorscopeSettings {
     fn default() -> Self {
         VectorscopeSettings {
+            orientation: VectorscopeOrientation::Standard,
             skin_tones: true,
             rings: false,
             targets: true,
