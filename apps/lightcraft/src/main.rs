@@ -1023,10 +1023,5 @@ fn native_exit_drains_the_final_owned_output_before_shutdown_review_regression_1
         .env("LIGHTCRAFT_NO_PREFS", "1")
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{} {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "{} {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
 }
