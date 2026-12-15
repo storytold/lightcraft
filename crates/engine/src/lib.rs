@@ -1980,9 +1980,22 @@ impl Session {
     /// command's `keptOwnProfile`). A request naming such a profile for one photo is refused before it gets here
     /// ([`Session::profile_misfit`]); edits that carry settings leave it out first ([`Session::carried_onto`]).
     pub fn develop_op(&self, id: PhotoId, settings: DevelopSettings, label: &str) -> Option<Op> {
+        self.develop_op_with(id, settings, label, false)
+    }
+
+    /// [`Self::develop_op`], or `None` when the settings it would set (the camera rule and the masks' frames applied)
+    /// are the photo's own already: an edit that carries settings to photos (Paste, Paste from Previous, Sync, a
+    /// preset) changes nothing on such a photo, so it gets no History entry, and an edit that changes no photo makes no
+    /// undo step (which would clear the redo history). A photo that kept its own profile is still counted
+    /// (`keptOwnProfile`).
+    pub fn develop_op_if_changed(&self, id: PhotoId, settings: DevelopSettings, label: &str) -> Option<Op> {
+        self.develop_op_with(id, settings, label, true)
+    }
+
+    fn develop_op_with(&self, id: PhotoId, settings: DevelopSettings, label: &str, only_a_change: bool) -> Option<Op> {
         let photo = self.catalog.photo(id)?;
         let mut settings = settings;
-        if presets::fit_profile(&self.lut_profiles, &photo.meta.camera, &photo.develop.profile, &mut settings) {
+        if presets::fit_profile(&self.lut_profiles, presets::photo_camera(&photo.meta), &photo.develop.profile, &mut settings) {
             self.note_kept_own_profile(id);
         }
         self.pin_denoiser(id, &mut settings);
@@ -2028,6 +2041,9 @@ impl Session {
                     lightcraft_pipeline::mask_space::turn_red_eye(eye, t, &old, &new);
                 }
             }
+        }
+        if only_a_change && self.catalog.photo(id).is_some_and(|p| *p.develop == settings) {
+            return None;
         }
         let settings = Arc::new(settings);
         let step = lightcraft_catalog::HistoryStep { label: label.into(), settings: settings.clone() };

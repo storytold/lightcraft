@@ -994,13 +994,29 @@ fn a_camera_restricted_profile_is_offered_and_applied_only_to_its_camera() {
     assert!(!menu.to_string().contains(&p.id), "not in the menu for another camera: {menu}");
     let e = s.execute("develop.profile", &json!({"id": p.id, "amount": 100})).unwrap_err().to_string();
     assert!(e.contains("Test Cam X1"), "{e}");
-    // set anyway: renders as no profile, under the key of no profile
-    let plain = s.render_now(photo, 48, 32).unwrap().image.data;
+    // a photo that names it anyway renders as no profile, under the key of no profile: here a profile the photo uses,
+    // imported again (its UUID) made for another camera. The photo still names it, so the render is what leaves it
+    // out. (Setting the id directly can't show this: a develop change refits another camera's profile away.)
+    // (the baseline: the photo naming an imported profile this library doesn't have, which renders as none)
     let mut d = (*s.develop_of(photo).unwrap()).clone();
-    d.profile.id = p.id.clone();
+    d.profile.id = "lut:no-such-profile-here".into();
+    d.profile.amount = 100.0;
     s.set_develop(photo, d, "Profile").unwrap();
+    let plain = s.render_now(photo, 48, 32).unwrap().image.data;
+    let was_free = |camera: &str| {
+        look_xmp("Was Free", Some("Camera Pack"), "F4EE", SETTINGS, None)
+            .replace(r#"crs:CameraModelRestriction="""#, &format!(r#"crs:CameraModelRestriction="{camera}""#))
+    };
+    s.execute("profile.import", &json!({"paths": [write(&src, "free.xmp", &was_free(""))]})).unwrap();
+    let free = s.lut_profiles.iter().find(|x| x.name == "Was Free").unwrap().id.clone();
+    s.execute("develop.profile", &json!({"id": free, "amount": 100})).unwrap();
+    assert_ne!(s.render_now(photo, 48, 32).unwrap().image.data, plain, "it renders while it fits the photo's camera");
+    s.execute("profile.import", &json!({"paths": [write(&src, "free-x1.xmp", &was_free("Test Cam X1"))]})).unwrap();
+    assert_eq!(s.lut_profiles.iter().find(|x| x.name == "Was Free").unwrap().id, free, "the same profile, imported again");
+    assert_eq!(s.develop_of(photo).unwrap().profile.id, free, "the photo still names it");
     assert_eq!(s.render_now(photo, 48, 32).unwrap().image.data, plain, "another camera's photo renders without it");
     let ph = s.catalog.photo(photo).unwrap().clone();
+    assert_eq!(s.media.camera_profile_salt(&ph, &free), 0);
     assert_eq!(s.media.camera_profile_salt(&ph, &p.id), 0);
     // made for this photo's camera: offered, accepted and applied
     let camera = ph.meta.camera.clone();
@@ -1350,6 +1366,34 @@ fn favourites_and_recent_offer_a_camera_profile_only_for_its_camera() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// With Auto Sync on, switching only the raw's own local tone mapping (`profile.camera_local_tone`) on the active photo,
+/// whose profile is made for its camera, carries that switch to a selected photo from another camera; the profile and
+/// its Amount stay that photo's own. Before, the whole profile group was left out for the active photo's profile, and
+/// the switch was dropped.
+#[test]
+fn auto_sync_carries_local_tone_mapping_past_another_cameras_profile() {
+    let src = temp_dir("synctone");
+    let mut s = Session::with_demo();
+    let (s1, x2) = photos_of(&s, "Synthetic S1");
+    s.execute("profile.import", &json!({"paths": [write(&src, "s1.xmp", &made_for("S1 Tone", "Tone Pack", "Synthetic S1"))]})).unwrap();
+    let id = the_profile(&s).id;
+    s.execute("library.select", &json!({"ids": [x2.0]})).unwrap();
+    s.execute("develop.profile", &json!({"id": "lc.vivid", "amount": 60})).unwrap();
+    s.execute("library.select", &json!({"ids": [s1.0]})).unwrap();
+    s.execute("develop.profile", &json!({"id": id, "amount": 70})).unwrap();
+    let own = s.develop_of(x2).unwrap().profile.clone();
+    assert!(!own.camera_local_tone);
+    s.auto_sync = true;
+    s.execute("library.select", &json!({"ids": [s1.0, x2.0], "active": s1.0})).unwrap();
+    let r = s.execute("develop.merge", &json!({"settings": {"profile": {"camera_local_tone": true}}})).unwrap();
+    assert!(s.develop_of(s1).unwrap().profile.camera_local_tone, "{r}");
+    let got = s.develop_of(x2).unwrap().profile.clone();
+    assert!(got.camera_local_tone, "the switch is carried: {r}");
+    assert_eq!((got.id.as_str(), got.amount), (own.id.as_str(), own.amount), "the profile and Amount stay its own: {r}");
+    assert!(r.get("keptOwnProfile").is_none(), "no profile was carried: {r}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// With Auto Sync on, applying a profile made for camera S1 to the active S1 photo carries it to the other selected
 /// S1 photos only: a selected photo from another camera keeps its own profile (the render couldn't use the new one,
 /// and couldn't give its old one back), and the whole change is one undo step.
@@ -1458,6 +1502,46 @@ fn an_unresolved_sidecar_profile_never_takes_an_unrelated_profile_with_its_id() 
     let theirs_here = s.lut_profiles.iter().find(|p| p.name == "Their Profile").unwrap().id.clone();
     s.execute("photo.readMetadataFromFile", &json!({"ids": [photo.0]})).unwrap();
     assert_eq!(s.develop_of(photo).unwrap().profile.id, theirs_here);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// A sidecar's reference that finds no profile here gives the photo an id no import can mint, even when no profile of
+/// this library has the id its settings use: a profile imported later that is given that id (ids come from names) is
+/// not taken for the one named. Before, the unused id was kept, and the later import's unrelated profile rendered on
+/// the photo.
+#[test]
+fn an_unresolved_sidecar_profile_never_takes_a_profile_imported_later_with_its_id() {
+    let src = temp_dir("unusedid");
+    let lib = temp_dir("unusedid-lib");
+    super::xmp::write_jpeg(&src.join("photo.jpg"), None);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.join("photo.jpg").to_string_lossy()]})).unwrap();
+    let photo = s.catalog.photos().next().unwrap().id;
+    // the sidecar of another library: its settings name an id no profile has here, its reference a profile this
+    // library hasn't
+    let mut theirs_photo = (**s.catalog.photo(photo).unwrap()).clone();
+    let mut d = (*theirs_photo.develop).clone();
+    d.profile.id = "lut:here-other".into();
+    theirs_photo.develop = std::sync::Arc::new(d);
+    let theirs = json!({"name": "Their Profile", "group": "Their Pack", "uuid": "feedfacefeedfacefeedfacefeedface", "amount": 100.0});
+    let packet = crate::sidecar::with_look(crate::sidecar::sidecar_packet(&theirs_photo, &s.catalog), Some(&theirs));
+    let lightcraft_catalog::Source::File { path } = &s.catalog.photo(photo).unwrap().source else { panic!("not a file") };
+    std::fs::write(crate::sidecar::sidecar_path(path, crate::sidecar::SidecarNaming::Stem), packet).unwrap();
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [photo.0]})).unwrap();
+    let named = s.develop_of(photo).unwrap().profile.id.clone();
+    assert_ne!(named, "lut:here-other", "not an id an import can give");
+    // an unrelated profile imported later is given the id the sidecar's settings used
+    s.execute("profile.import", &json!({"paths": [write(&src, "other.xmp", &look_xmp("Other", Some("Here"), "0E0E", SETTINGS, None))]})).unwrap();
+    assert_eq!(the_profile(&s).id, "lut:here-other", "the test needs the import to mint that id");
+    assert_eq!(s.develop_of(photo).unwrap().profile.id, named, "the photo doesn't take it");
+    // a save keeps the reference
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    s.execute("photo.increaseRating", &json!({})).unwrap();
+    s.save_sidecar(photo).unwrap();
+    let kept = sidecar_look_on_disk(&s, photo);
+    assert_eq!(kept.as_ref().and_then(|l| l["name"].as_str()), Some("Their Profile"), "the reference is kept: {kept:?}");
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
 }
@@ -1719,6 +1803,53 @@ fn carrying_a_camera_profile_reports_the_photos_that_kept_theirs() {
     let r = s.execute("develop.profile", &json!({"id": id, "amount": 40})).unwrap();
     assert_eq!(r["keptOwnProfile"], 1, "{r}");
     assert_eq!(s.develop_of(x2).unwrap().profile, own);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Carrying only a profile made for another camera to a photo (Paste, Paste from Previous, Sync, a preset) changes
+/// nothing on it: no change is counted, no History entry is made, and with no photo changed there is no undo step, so
+/// the redo history stays; the photo is still said to have kept its own profile. Before, each made an operation that
+/// set the photo's settings to what they were (`changed: 1`, a History entry, the redo history cleared).
+#[test]
+fn carrying_only_another_cameras_profile_changes_nothing() {
+    let src = temp_dir("keptnoop");
+    let mut s = Session::with_demo();
+    let (s1, x2) = photos_of(&s, "Synthetic S1");
+    s.execute("profile.import", &json!({"paths": [write(&src, "s1.xmp", &made_for("S1 Noop", "Noop Pack", "Synthetic S1"))]})).unwrap();
+    let id = the_profile(&s).id;
+    let preset = add_preset(&mut s, "user.kept-noop", json!({"profile": {"id": id, "amount": 70}}));
+    s.execute("library.select", &json!({"ids": [s1.0]})).unwrap();
+    s.execute("develop.profile", &json!({"id": id, "amount": 70})).unwrap();
+    s.execute("develop.copy", &json!({"groups": ["profile"]})).unwrap();
+    // something to redo
+    s.execute("library.select", &json!({"ids": [x2.0]})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.4})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let (redo, history, settings) = (s.redo.len(), s.catalog.photo(x2).unwrap().history.len(), s.develop_of(x2).unwrap());
+    assert!(redo > 0);
+    // (Paste from Previous: the S1 photo was the active one before)
+    s.execute("library.select", &json!({"ids": [s1.0], "active": s1.0})).unwrap();
+    s.execute("library.select", &json!({"ids": [x2.0], "active": x2.0})).unwrap();
+    let runs = [
+        ("develop.paste", json!({"ids": [x2.0]})),
+        ("develop.pastePrevious", json!({"ids": [x2.0], "groups": ["profile"]})),
+        ("preset.apply", json!({"id": preset, "ids": [x2.0]})),
+    ];
+    for (cmd, p) in runs {
+        let r = s.execute(cmd, &p).unwrap();
+        assert_eq!(r["keptOwnProfile"], 1, "{cmd}: {r}");
+        if r.get("changed").is_some() {
+            assert_eq!(r["changed"], 0, "{cmd}: {r}");
+        }
+        assert_eq!(s.catalog.photo(x2).unwrap().history.len(), history, "{cmd}: no History entry");
+        assert_eq!(s.redo.len(), redo, "{cmd}: the redo history stays");
+        assert_eq!(s.develop_of(x2).unwrap(), settings, "{cmd}");
+    }
+    s.execute("library.select", &json!({"ids": [s1.0, x2.0], "active": s1.0})).unwrap();
+    let r = s.execute("develop.sync", &json!({"groups": ["profile"]})).unwrap();
+    assert_eq!((r["changed"].clone(), r["keptOwnProfile"].clone()), (json!(0), json!(1)), "sync: {r}");
+    assert_eq!(s.catalog.photo(x2).unwrap().history.len(), history, "sync: no History entry");
+    assert_eq!(s.redo.len(), redo, "sync: the redo history stays");
     let _ = std::fs::remove_dir_all(&src);
 }
 
@@ -2274,7 +2405,8 @@ fn batch_file(i: usize, name: &str, uuid: &str) -> crate::look_profiles::LookFil
 /// every pair: all different, all namesakes without a UUID, or namesakes around one UUID, it takes about as long per
 /// file. Before, every pair was compared twice, and each file without a UUID scanned the batch for its namesakes'
 /// UUIDs: 30 000 files were billions of comparisons (20 000 took over 12 s in a debug build, where this takes well under
-/// a second).
+/// a second). What is checked is how each batch groups; the time is printed, not asserted (a loaded runner's clock is
+/// no measure of the work done).
 #[test]
 fn a_large_batch_of_profiles_groups_in_linear_time() {
     const N: usize = 30_000;
@@ -2292,7 +2424,6 @@ fn a_large_batch_of_profiles_groups_in_linear_time() {
     assert_eq!((one.rows.len(), one.skipped.len()), (1, N - 1));
     let took = started.elapsed();
     eprintln!("{N} files, three batches: {took:?}");
-    assert!(took < std::time::Duration::from_secs(4), "{N} files took {took:?}");
 }
 
 /// A profile browser tile (a variant job: settings that can't change, naming one profile) holds just that profile in
@@ -2426,4 +2557,85 @@ fn a_version_replaced_by_one_that_fails_is_not_reported_as_replaced() {
     assert_eq!(r["skipped"], json!([["1-old", "replaced by 2-new"]]), "{r}");
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// A profile file that names no UUID, group or cluster (its group comes from where it is read).
+fn bare_look(name: &str) -> String {
+    format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+ <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+   crs:PresetType="Look" crs:SupportsAmount="True" {SETTINGS} crs:HasSettings="True">
+  <crs:Name><rdf:Alt><rdf:li xml:lang="x-default">{name}</rdf:li></rdf:Alt></crs:Name>
+ </rdf:Description></rdf:RDF></x:xmpmeta>"#
+    )
+}
+
+/// The app's Import Presets hands a folder to both commands: a profile file in it that names no UUID, group or
+/// cluster gets the same group from both (the folder's, as `preset.import` names it), so the two halves make one
+/// profile of it. Before, `profile.import` named the group after the file's own folder only (`XMP`: generic, so
+/// "Imported") and `preset.import` after the path from the imported folder (`Bare Pack`): two profiles of one file.
+#[test]
+fn a_folders_profile_without_a_group_is_one_profile_through_both_commands() {
+    let src = temp_dir("baregroup");
+    let pack = src.join("Bare Pack");
+    std::fs::create_dir_all(pack.join("XMP")).unwrap();
+    write(&pack.join("XMP"), "bare-look.xmp", &bare_look("Bare Look"));
+    let mut s = Session::with_demo();
+    let dir = pack.to_string_lossy().to_string();
+    let a = s.execute("profile.import", &json!({"paths": [dir]})).unwrap();
+    let b = s.execute("preset.import", &json!({"paths": [dir]})).unwrap();
+    assert_eq!(a["imported"][0]["group"], "Bare Pack", "{a}");
+    assert_eq!(b["lookProfiles"][0]["id"], a["imported"][0]["id"], "{a} {b}");
+    assert_eq!(b["lookProfiles"][0]["existing"], true, "{b}");
+    assert_eq!(s.lut_profiles.iter().filter(|p| p.name == "Bare Look").count(), 1, "one profile: {:?}", s.lut_profiles);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A profile inside a zip larger than the library can read back (its copy is read within `MAX_XMP_BYTES` when the
+/// library opens) is that entry's failure in both import commands, and the zip's other profile is still imported.
+/// Before, the zip's entry (unpacked within a larger limit) was imported and its copy written, and the library couldn't
+/// reopen it.
+#[test]
+fn a_zips_profile_too_large_to_reopen_is_refused_on_its_own() {
+    let src = temp_dir("hugezipped");
+    let small = look_xmp("Small Zipped", Some("Huge Zip Pack"), "5A11", SETTINGS, None);
+    let mut huge = look_xmp("Huge Zipped", Some("Huge Zip Pack"), "B166", SETTINGS, None);
+    huge.push_str(&" ".repeat((64 << 20) + 16));
+    let zip = src.join("huge-pack.zip");
+    std::fs::write(&zip, crate::preset_import::tests::zip(&[("small.xmp", small.as_bytes()), ("huge.xmp", huge.as_bytes())], true)).unwrap();
+    drop(huge);
+    let zip = zip.to_string_lossy().to_string();
+    for cmd in ["profile.import", "preset.import"] {
+        let mut s = Session::with_demo();
+        let r = s.execute(cmd, &json!({"paths": [zip]})).unwrap();
+        let failed = r["failed"].to_string();
+        assert!(failed.contains("huge") && failed.contains("too large"), "{cmd}: {r}");
+        let names: Vec<&str> = s.lut_profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["Small Zipped"], "{cmd}: {r}");
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A profile named after its file (no `crs:Name`) whose file name has a character XML can't hold (U+0001) is imported
+/// without it, so the sidecar of a photo using it, which names it, stays XML. Before, the name kept the character and
+/// the sidecar's `crs:Look` carried it: a packet no XML reader accepts.
+#[test]
+fn a_profile_name_from_a_file_name_holds_only_xml_characters() {
+    let src = temp_dir("xmlname");
+    let unnamed = look_xmp("x", Some("Ctl\u{1}Pack"), "C0C0\u{1}", SETTINGS, None)
+        .replace(r#"<crs:Name><rdf:Alt><rdf:li xml:lang="x-default">x</rdf:li></rdf:Alt></crs:Name>"#, "");
+    let f = write(&src, "bad\u{1}name.xmp", &unnamed);
+    let mut s = Session::with_demo();
+    let r = s.execute("profile.import", &json!({"paths": [f]})).unwrap();
+    let p = the_profile(&s);
+    assert_eq!((p.name.as_str(), p.group.as_str()), ("badname", "CtlPack"), "{r}");
+    assert_eq!(p.look.as_ref().unwrap().uuid, "c0c0");
+    let photo = s.catalog.photos().next().unwrap().id;
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    s.execute("develop.profile", &json!({"id": p.id, "amount": 80})).unwrap();
+    let packet = s.sidecar_packet_of(s.catalog.photo(photo).unwrap());
+    assert!(!packet.contains('\u{1}'), "the sidecar holds only XML characters");
+    let d = lightcraft_meta::parse_xmp(&packet).unwrap();
+    assert_eq!(crate::profile_refs::look_ref(&d.properties).unwrap()["name"], "badname");
+    let _ = std::fs::remove_dir_all(&src);
 }

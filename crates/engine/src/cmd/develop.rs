@@ -1390,7 +1390,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter_map(|(id, d)| {
                         // (a profile made for another camera than this photo's stays off it)
                         let next = s.carried_onto(id, Some(&prev_profile), &d, &partial);
-                        s.develop_op(id, next, "Paste from Previous")
+                        s.develop_op_if_changed(id, next, "Paste from Previous")
                     })
                     .collect::<Vec<_>>();
                 let n = ops.len();
@@ -1424,7 +1424,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter_map(|(id, d)| {
                         // (a profile made for another camera than this photo's stays off it)
                         let next = s.carried_onto(id, None, &d, &clip);
-                        s.develop_op(id, next, "Paste Settings")
+                        s.develop_op_if_changed(id, next, "Paste Settings")
                     })
                     .collect::<Vec<_>>();
                 let n = ops.len();
@@ -1458,7 +1458,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter_map(|(x, dd)| {
                         // (a profile made for another camera than this photo's stays off it)
                         let next = s.carried_onto(x, Some(&d.profile.id), &dd, &partial);
-                        s.develop_op(x, next, "Sync Settings")
+                        s.develop_op_if_changed(x, next, "Sync Settings")
                     })
                     .collect::<Vec<_>>();
                 let n = ops.len();
@@ -1593,9 +1593,13 @@ pub fn specs() -> Vec<CommandSpec> {
                     if kept {
                         s.note_kept_own_profile(id);
                     }
-                    ops.extend(s.develop_op(id, next, &format!("Preset: {}", preset.name)));
+                    // (a photo the preset changes nothing on gets no History entry)
+                    ops.extend(s.develop_op_if_changed(id, next, &format!("Preset: {}", preset.name)));
                 }
-                s.commit(&format!("Preset: {}", preset.name), Op::Batch { ops })?;
+                // nothing to change: no empty undo step, which would clear the redo history
+                if !ops.is_empty() {
+                    s.commit(&format!("Preset: {}", preset.name), Op::Batch { ops })?;
+                }
                 ok()
             }
         ),

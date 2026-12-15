@@ -1380,7 +1380,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let mut promoted = HashSet::new();
     let mut unmapped = BTreeMap::new();
     let mut preserved = 0;
-    let mut kept_own_profile = 0usize;
+    // (per photo: two catalogue rows that resolve to one photo of the library count it once, as it stands after both)
+    let mut kept_own_profile: std::collections::HashMap<PhotoId, bool> = std::collections::HashMap::new();
     // Library photos in Recently Deleted that a catalog photo matched: they stay there (only an
     // import of the files themselves brings a photo back, see `OnDeleted`), and the report says so.
     let mut in_trash = HashSet::new();
@@ -1558,7 +1559,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             ) {
                 Ok((partial, unknown)) => {
                     let mut next = lightcraft_develop::apply_partial(&p.develop, &partial, 1.0);
-                    let fitted = crate::presets::fit_profile(&s.lut_profiles, &p.meta.camera, &p.develop.profile, &mut next);
+                    let fitted = crate::presets::fit_profile(&s.lut_profiles, crate::presets::photo_camera(&p.meta), &p.develop.profile, &mut next);
                     kept = crate::presets::still_kept(kept, &p.develop.profile, &next.profile, fitted);
                     p.develop = Arc::new(next);
                     p.edited = Some(now.clone());
@@ -1575,7 +1576,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             // photo that step made)
             kept = from_file_step;
         }
-        kept_own_profile += usize::from(kept);
+        kept_own_profile.insert(p.id, kept);
         s.pin_import_denoisers(&mut p, &mut default_denoiser);
         // Missing files bypass normal-file preparation, including its Local promotion.
         // Import still joins the library, and a virtual copy must inherit that membership.
@@ -1630,6 +1631,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let mut report = json!({"source":data.source,"photos":ids.len(),"imported":imported,"library":s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy()),"collections":album_count,"preservedExistingEdits":preserved,"inRecentlyDeleted":in_trash.len(),"missing":missing,"failed":files.failed,"warnings":warnings,"skipped":data.skipped,"unmapped":unmapped,"archive":archive_path,"mapping":ids});
     // (photos that kept their own profile, the one the default preset, the sidecar or the catalogue carried being made
     // for another camera, as a file import says)
+    let kept_own_profile = kept_own_profile.values().filter(|k| **k).count();
     if kept_own_profile > 0 {
         report["keptOwnProfile"] = Value::from(kept_own_profile);
     }

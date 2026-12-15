@@ -1553,7 +1553,7 @@ impl Renderer {
             return;
         }
         let changed = |photo: &lightcraft_catalog::Photo| {
-            let (id, camera) = (photo.develop.profile.id.as_str(), photo.meta.camera.as_str());
+            let (id, camera) = (photo.develop.profile.id.as_str(), lightcraft_engine::presets::photo_camera(&photo.meta));
             seen.fingerprint_for(id, camera) != profiles.fingerprint_for(id, camera)
         };
         self.thumb_inputs.retain(|_, (photo, ..)| photo.upgrade().is_none_or(|p| !changed(&p)));

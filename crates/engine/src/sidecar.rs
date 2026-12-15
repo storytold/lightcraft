@@ -413,7 +413,7 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profi
         None => return Merged::default(),
     };
     // a profile made for another camera than the photo's stays off it
-    let kept_own_profile = crate::presets::fit_profile(luts, &p.meta.camera, &p.develop.profile, &mut develop);
+    let kept_own_profile = crate::presets::fit_profile(luts, crate::presets::photo_camera(&p.meta), &p.develop.profile, &mut develop);
     if develop == *p.develop {
         return Merged { develop: false, kept_own_profile };
     }
@@ -426,12 +426,12 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profi
 /// it had in the library that wrote the sidecar, which in this one may be another profile's or no profile's. The
 /// packet's `crs:Look` (written beside them, [`with_look`]) names the profile by UUID, name and group, and is resolved
 /// like a preset's reference ([`crate::profile_refs::resolve`]); the profile it finds among `luts` replaces the id when
-/// it is another. A reference that finds no imported profile here leaves the id as it is when no profile of this
-/// library has it (the photo names a profile this library doesn't have, and a save keeps the reference); when one
-/// does, that profile is not the one named (the reference would have found it), so the photo is given an id no
-/// profile has ([`unresolved_id`]) rather than another profile that happens to share the id: it renders without a
-/// profile until the named one is imported, and a later save keeps the reference
-/// ([`Session::profile_reference_known`]). Settings that name one of our built-in profiles are left as they are.
+/// it is another. A reference that finds no imported profile here gives the photo an id no profile has or can be
+/// given ([`unresolved_id`]), never the id as it is: a profile of this library with that id is not the one named (the
+/// reference would have found it), and one imported later may be given it (ids are minted from names here). The photo
+/// renders without a profile until the named one is imported and the sidecar read again, and a later save keeps the
+/// reference ([`Session::profile_reference_known`]). Settings that name one of our built-in profiles are left as they
+/// are.
 fn resolved_develop<'a>(sc: &'a SidecarData, luts: &[crate::cmd::lut_profiles::LutProfile]) -> std::borrow::Cow<'a, Option<DevelopPatch>> {
     if let (Some(look), Some(DevelopPatch::Full(s))) = (&sc.look, &sc.develop)
         && s.profile.id.starts_with("lut:")
@@ -439,8 +439,8 @@ fn resolved_develop<'a>(sc: &'a SidecarData, luts: &[crate::cmd::lut_profiles::L
         let id = match crate::profile_refs::resolve(look, luts) {
             crate::profile_refs::Resolved::Imported(id) if id != s.profile.id => id,
             crate::profile_refs::Resolved::Imported(_) => return std::borrow::Cow::Borrowed(&sc.develop),
-            _ if luts.iter().any(|p| p.id == s.profile.id) => unresolved_id(look),
-            _ => return std::borrow::Cow::Borrowed(&sc.develop),
+            // (whether or not a profile here has the id now: one imported later could be given it)
+            _ => unresolved_id(look),
         };
         // (a profile without an Amount applies fully, as a preset naming it does)
         let fixed = luts.iter().find(|p| p.id == id).and_then(|p| p.look.as_ref()).is_some_and(|l| !l.supports_amount);

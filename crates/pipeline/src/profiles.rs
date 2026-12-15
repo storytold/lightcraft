@@ -111,6 +111,11 @@ impl Look {
         !self.is_empty() && (!self.supports_amount || (amount / 100.0).clamp(0.0, 2.0) > 0.0)
     }
 
+    /// Whether the Amount scales the look (a profile that doesn't support it always applies fully).
+    pub fn supports_amount(&self) -> bool {
+        self.supports_amount
+    }
+
     /// Whether the look changes anything.
     pub fn is_empty(&self) -> bool {
         self.deltas.is_empty() && !self.bw && self.curves.iter().all(Option::is_none) && self.vignette_style.is_none()

@@ -32,7 +32,8 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         let from_dir = std::path::Path::new(top).is_dir();
         for f in expand_preset_paths(std::slice::from_ref(top)) {
             // presets in a folder go to a group named after it (unless the file names its own)
-            // the path from the imported folder (inclusive) to the file's folder
+            // the path from the imported folder (inclusive) to the file's folder (as `preset_import::folder_group`
+            // works it out for `profile.import`, so a profile file without a group lands in the same one either way)
             let base = std::path::Path::new(top).parent().unwrap_or(std::path::Path::new(""));
             let rel = std::path::Path::new(&f).parent().and_then(|d| d.strip_prefix(base).ok()).map(|d| d.to_string_lossy().to_string());
             let rel = rel.filter(|_| from_dir);

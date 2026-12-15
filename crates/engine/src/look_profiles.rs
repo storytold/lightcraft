@@ -55,8 +55,16 @@ pub fn is_look(props: &Props) -> bool {
 /// The profile in `props` (a Look XMP's properties): `stem` names it when the file doesn't, `group`
 /// (its folder) groups it when the file names no group or cluster.
 pub fn from_props(props: &Props, values: &crate::crs_masks::Values, stem: &str, group: Option<String>, text: &str) -> LookFile {
-    let name = first(props, "crs:Name").unwrap_or(stem).to_string();
-    let group = first(props, "crs:Group").or_else(|| first(props, "crs:Cluster")).map(str::to_string).or(group).unwrap_or_else(|| "Imported".into());
+    // (the name, group and UUID are written into the photos' sidecars as XML: characters XML can't hold, which a file
+    // name may have, are dropped here, so no sidecar of a photo using the profile is unreadable)
+    let name = xml_text(first(props, "crs:Name").unwrap_or(stem)).filter(|n| !n.is_empty()).unwrap_or_else(|| "Profile".into());
+    let group = first(props, "crs:Group")
+        .or_else(|| first(props, "crs:Cluster"))
+        .map(str::to_string)
+        .or(group)
+        .and_then(|g| xml_text(&g))
+        .filter(|g| !g.is_empty())
+        .unwrap_or_else(|| "Imported".into());
     let (mut settings, mut unmapped) = crate::crs::to_partial_report(props, Some(values), crate::crs::Target::Any, crate::crs_masks::DEFAULT_ASPECT);
     if let Some(o) = settings.as_object_mut() {
         // a profile's look is tone and colour: not a profile of its own, framing or white balance (nor a process
@@ -90,13 +98,20 @@ pub fn from_props(props: &Props, values: &crate::crs_masks::Values, stem: &str, 
         },
     };
     let supports_amount = first(props, "crs:SupportsAmount").is_none_or(|v| !v.eq_ignore_ascii_case("false"));
-    let uuid = first(props, "crs:UUID").map(str::to_ascii_lowercase).unwrap_or_default();
+    let uuid = first(props, "crs:UUID").and_then(xml_text).map(|u| u.to_ascii_lowercase()).unwrap_or_default();
     // the profile's own flags: the camera it is made for, and whether it is made for SDR only
     let camera_model = first(props, "crs:CameraModelRestriction").unwrap_or_default().to_string();
     let sdr_only = first(props, "crs:SupportsHighDynamicRange").is_some_and(|v| v.eq_ignore_ascii_case("false"));
     let curve_assumed = table.as_ref().is_some_and(lightcraft_pipeline::color_table::ColorTable::curve_assumed);
     let info = LookInfo { uuid, supports_amount, settings, color_table, table_error, curve_assumed, camera_model, sdr_only };
     LookFile { file: stem.to_string(), name, group, info, text: text.to_string(), table, unmapped }
+}
+
+/// `s` without the characters XML 1.0 can't hold (control characters other than tab, line feed and carriage return;
+/// U+FFFE and U+FFFF), trimmed: `None` is never returned for text, the `Option` lets it chain.
+fn xml_text(s: &str) -> Option<String> {
+    let ok = |c: &char| matches!(*c, '\t' | '\n' | '\r') || (*c >= ' ' && *c != '\u{fffe}' && *c != '\u{ffff}');
+    Some(s.chars().filter(ok).collect::<String>().trim().to_string())
 }
 
 /// The fields of a profile file that describe the profile rather than its look (never reported as
@@ -156,8 +171,18 @@ fn label(key: &str) -> String {
     out
 }
 
+/// Whether a profile file of `len` bytes is one the library can keep: its copy is read back, when the library opens,
+/// within [`MAX_XMP_BYTES`], so a larger one (a zip's entry is unpacked within a larger limit) is refused as its file's
+/// failure rather than imported and then lost.
+pub(crate) fn check_size(len: usize) -> Result<(), String> {
+    if len as u64 > MAX_XMP_BYTES {
+        return Err(format!("too large for a profile file (more than {} MB)", MAX_XMP_BYTES >> 20));
+    }
+    Ok(())
+}
+
 /// The profile in XMP file `name` (`bytes`); `Ok(None)` when it is an XMP file of another kind (a
-/// preset).
+/// preset). A profile larger than the library can read back is an error ([`check_size`]).
 pub fn read_xmp(name: &str, bytes: &[u8], group: Option<String>) -> Result<Option<LookFile>, String> {
     let text = String::from_utf8_lossy(bytes);
     let text = text.trim_start_matches('\u{feff}');
@@ -165,6 +190,7 @@ pub fn read_xmp(name: &str, bytes: &[u8], group: Option<String>) -> Result<Optio
     if !is_look(&d.properties) {
         return Ok(None);
     }
+    check_size(bytes.len())?;
     let stem = Path::new(name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Profile".into());
     Ok(Some(from_props(&d.properties, &d.values, &stem, group, text)))
 }
@@ -180,7 +206,9 @@ pub fn files(paths: &[String]) -> (Vec<LookFile>, Vec<Value>) {
     let mut out = Vec::new();
     let mut failed = Vec::new();
     let stem = |f: &Path| f.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let dir_group = |f: &Path| f.parent().and_then(|d| d.file_name()).and_then(|n| crate::preset_import::group_from_dir(&n.to_string_lossy()));
+    // (a folder's file without a group of its own goes to the group `preset.import` gives it: the app's Import Presets
+    // hands a folder to both commands, which then make one profile of it)
+    let dir_group = |top: &Path, f: &Path| crate::preset_import::folder_group(top, f);
     for p in paths {
         let path = Path::new(p);
         if path.is_dir() {
@@ -188,7 +216,7 @@ pub fn files(paths: &[String]) -> (Vec<LookFile>, Vec<Value>) {
                 // an XMP file in a folder may be a preset, or a sidecar (passed over); one that
                 // can't be read or isn't XMP is reported
                 let read = lightcraft_catalog::safe_file::read_regular(&f, MAX_XMP_BYTES).map_err(|e| e.to_string());
-                match read.and_then(|b| read_xmp(&f.to_string_lossy(), &b, dir_group(&f))) {
+                match read.and_then(|b| read_xmp(&f.to_string_lossy(), &b, dir_group(path, &f))) {
                     Ok(Some(l)) => out.push(l),
                     Ok(None) => {}
                     Err(e) => failed.push(json!([stem(&f), e])),
@@ -399,8 +427,6 @@ fn last_of_each(looks: Vec<(LookFile, Option<usize>)>, lib: &[LutProfile]) -> (V
     let keeper: Vec<usize> = roots.iter().enumerate().map(|(i, r)| last.get(*r).copied().unwrap_or(i)).collect();
     let names: Vec<String> = keeper.iter().map(|k| looks.get(*k).map(|l| l.0.file.clone()).unwrap_or_default()).collect();
     let (mut kept, mut skipped) = (Vec::new(), Vec::new());
-    // the files kept, by their place in `looks` (in order): where each keeper lands in `kept`
-    let kept_at: Vec<usize> = (0..n).filter(|i| keeper.get(*i) == Some(i)).collect();
     let group_uuid: Vec<Option<String>> =
         roots.iter().map(|r| uuids.get(*r).filter(|u| u.len() == 1).and_then(|u| u.first()).map(|u| (*u).to_string())).collect();
     // each group's target: the one profile of the library its files replace, else the one of them with its UUID
@@ -427,6 +453,9 @@ fn last_of_each(looks: Vec<(LookFile, Option<usize>)>, lib: &[LutProfile]) -> (V
         }
     };
     let group_target: Vec<Result<Option<usize>, Vec<usize>>> = (0..n).map(group_target).collect();
+    // the files kept, by their place in `looks` (in order): where each keeper lands in `kept` (the keepers of groups
+    // that aren't imported land nowhere: counting them would point a later group's rows at the wrong kept file)
+    let kept_at: Vec<usize> = (0..n).filter(|i| keeper.get(*i) == Some(i) && group_target.get(*i).is_some_and(Result::is_ok)).collect();
     for (i, (((mut l, by), uuid), target)) in looks.into_iter().zip(names).zip(group_uuid).zip(group_target).enumerate() {
         let target = match target {
             Ok(t) => t,
@@ -640,6 +669,48 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
 
 #[cfg(test)]
 mod tests {
+    fn file(f: &str, name: &str, uuid: &str) -> super::LookFile {
+        let info = crate::cmd::lut_profiles::LookInfo { uuid: uuid.into(), supports_amount: true, ..Default::default() };
+        super::LookFile { file: f.into(), name: name.into(), group: "G".into(), info, text: String::new(), table: None, unmapped: Vec::new() }
+    }
+
+    /// A group of files that isn't imported (its versions replace two profiles of the library, and none has its UUID)
+    /// keeps no file, so its keeper has no place in the kept list: a later group's `replaced by` row points at its own
+    /// keeper. Before, the rejected group's keeper was counted, and the row pointed at the next group's file (said
+    /// `not imported` when that file then failed, though its own keeper was imported).
+    #[test]
+    fn a_rejected_groups_keeper_takes_no_place_in_the_kept_list() {
+        let lib: Vec<crate::cmd::lut_profiles::LutProfile> = ["A", "B"]
+            .iter()
+            .map(|n| crate::cmd::lut_profiles::LutProfile {
+                id: format!("lut:{n}"),
+                name: (*n).into(),
+                group: "G".into(),
+                file: String::new(),
+                look: Some(crate::cmd::lut_profiles::LookInfo::default()),
+            })
+            .collect();
+        let looks = vec![
+            (file("r1", "A", "uz"), Some(0)),
+            (file("r2", "B", "uz"), Some(1)),
+            (file("g1", "C", "c1"), None),
+            (file("g2", "C", "c1"), None),
+            (file("h", "D", "d1"), None),
+        ];
+        let (kept, skipped) = super::last_of_each(looks, &lib);
+        let kept: Vec<&str> = kept.iter().map(|k| k.0.file.as_str()).collect();
+        assert_eq!(kept, ["g2", "h"]);
+        let g1 = skipped.iter().find(|(r, _)| r[0] == "g1").unwrap();
+        assert_eq!(g1.0[1], "replaced by g2");
+        assert_eq!(g1.1.and_then(|at| kept.get(at)).copied(), Some("g2"), "the row points at its own keeper");
+        assert!(
+            skipped
+                .iter()
+                .filter(|(r, _)| r[0] == "r1" || r[0] == "r2")
+                .all(|(r, at)| at.is_none() && r[1].as_str().unwrap().starts_with("not imported"))
+        );
+    }
+
     /// Issue #2565: a profile's saved copy path comes from the library's prefs, which anyone can edit. A path that
     /// only starts with the Profiles folder lexically (`Profiles/../elsewhere.xmp`) is not the library's copy: a
     /// reimport writes the new copy inside the folder, never through that path.

@@ -94,7 +94,7 @@ pub fn apply_import_defaults(s: &Session, p: &mut Photo) -> bool {
     let preset = s.import_defaults.preset_for(raw, &p.meta.camera).and_then(|id| s.presets.iter().find(|x| x.id == id));
     match preset {
         Some(pr) => {
-            let fits = |id: &str| crate::presets::profile_fits(&s.lut_profiles, id, &p.meta.camera);
+            let fits = |id: &str| crate::presets::profile_fits(&s.lut_profiles, id, crate::presets::photo_camera(&p.meta));
             let (look, kept) = crate::presets::apply_preset_to_photo(pr, &base, None, 1.0, &crate::media::source_info(p), &fits);
             let look = std::sync::Arc::new(look);
             p.develop = look.clone();
