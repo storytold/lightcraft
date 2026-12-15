@@ -227,6 +227,13 @@ pub fn scan_colour_mean(pixels: &[[f32; 3]]) -> [f64; 3] {
     acc.map(|v| v / pixels.len().max(1) as f64)
 }
 
+/// The scan's pixels as the measurement and the picker read them: linear sRGB, 0..1 (the space a
+/// stored film base is in), for [`lightcraft_film::find_frame`].
+pub fn scan_values(src: &Rgb32f) -> Vec<[f32; 3]> {
+    let m = to_srgb().to_f32();
+    src.data.iter().map(|v| m.map(|r| unit(r[0] * v[0] + r[1] * v[1] + r[2] * v[2]))).collect()
+}
+
 /// Measures `src` (linear Rec.2020, the whole scan) as a negative, leaving `border` (a fraction of
 /// each edge) out. `neutral` brings each channel's median to the common one (a grey scene
 /// average); off, the scene keeps its own colour ([`Negative::measure_neutral`]).

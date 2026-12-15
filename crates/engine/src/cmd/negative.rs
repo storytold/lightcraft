@@ -3,6 +3,7 @@
 //! sliders are develop controls (`negative.*`, set with `develop.set`).
 
 use lightcraft_develop::{DevelopSettings, Negative};
+use lightcraft_geom::CropGeometry;
 use lightcraft_pipeline::negative::film::{Look, Preset, Tone, WbPreset};
 use serde_json::{Value, json};
 
@@ -352,6 +353,52 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 s.set_develop(id, d, "Convert Negative")?;
                 Ok(out)
+            }
+        ),
+        cmd!(
+            "crop.toFilmFrame",
+            "Crop to Frame",
+            [],
+            None,
+            "{margin?: 0..10 (% of the shorter side the crop is inset from the frame's edges, default 1)} — finds the exposed frame of the film scan (inside the holder, the film border and the sprocket holes, turned by up to 10°) and crops to it, setting the crop and the straighten angle; with Convert Negative on, the scan is measured again inside the new crop in the same step. No clear frame: an error, nothing changes → {rect, angle, measured}",
+            has_active,
+            |s, p| {
+                let c = "crop.toFilmFrame";
+                let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
+                let margin = match p.get("margin") {
+                    None | Some(Value::Null) => 1.0,
+                    Some(v) => match v.as_f64() {
+                        Some(m) if m.is_finite() && (0.0..=10.0).contains(&m) => m,
+                        _ => return Err(bad(c, "`margin` must be a number from 0 to 10 (%)")),
+                    },
+                };
+                // the oriented scan, whatever the crop is now
+                let src = s.source_now(id, SCAN).map_err(|e| bad(c, e))?;
+                let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
+                let o = src.oriented(d.orientation);
+                let pixels = lightcraft_pipeline::negative::scan_values(&o);
+                // The film base the user picked, else the one the scan shows. The measured base is not
+                // used: before the crop it is read from a scan with the holder and the sprocket
+                // holes in it, and can be the brightness of a hole.
+                let known = d.negative.base.map(|b| b.map(|v| v as f32));
+                let margin = (margin / 100.0) as f32;
+                let frame = known
+                    .and_then(|b| lightcraft_pipeline::negative::film::find_frame(&pixels, o.width, o.height, Some(b), margin).ok())
+                    .map_or_else(|| lightcraft_pipeline::negative::film::find_frame(&pixels, o.width, o.height, None, margin), Ok)
+                    .map_err(|e| bad(c, e.to_string()))?;
+                let (w, h) = (o.width as f64, o.height as f64);
+                let [x0, y0, x1, y1] = frame.rect.map(f64::from);
+                let angle = (f64::from(frame.angle) * 100.0).round() / 100.0;
+                d.crop.geometry = CropGeometry { rect: lightcraft_geom::Rect::new(x0, y0, x1, y1), angle }.constrained(w, h);
+                let mut measured = false;
+                if lightcraft_pipeline::negative::enabled(&d) {
+                    // (the crop is stored with this measurement, so one undo step takes back both)
+                    d.negative.measured = Some(measure_scan(&src, &d, DEFAULT_BORDER, d.negative.measure_neutral, c)?);
+                    measured = true;
+                }
+                let r = d.crop.geometry.rect;
+                s.set_develop(id, d, "Crop to Frame")?;
+                Ok(json!({"rect": [r.x0, r.y0, r.x1, r.y1], "angle": angle, "measured": measured}))
             }
         ),
         cmd!(

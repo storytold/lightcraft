@@ -1563,3 +1563,103 @@ fn a_merge_measures_the_crop_it_stores() {
         .unwrap();
     assert_eq!(measured(&given), m);
 }
+
+/// A film scan with a holder, a film base border, sprocket holes and an exposed frame `[x0, y0, x1,
+/// y1]` (normalized in the straightened frame), turned by `angle` degrees as a crop turns it.
+fn insert_film_scan(s: &mut Session, frame: Option<[f32; 4]>, angle: f32) {
+    use crate::media::SourceLevel;
+    let (w, h) = (360usize, 240usize);
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let mut img = lightcraft_raster::Rgb32f::new(w, h);
+    for (i, px) in img.data.iter_mut().enumerate() {
+        let (x, y) = ((i % w) as f32 + 0.5 - w as f32 / 2.0, (i / w) as f32 + 0.5 - h as f32 / 2.0);
+        let (u, v) = ((x * cos - y * sin) / w as f32 + 0.5, (x * sin + y * cos) / h as f32 + 0.5);
+        let ripple = 0.02 * (((i * 7919) % 1000) as f32 / 500.0 - 1.0);
+        *px = match frame {
+            None => [0.5 + ripple; 3],
+            Some(_) if !(0.04..0.96).contains(&u) || !(0.08..0.92).contains(&v) => [0.004; 3],
+            Some(f) if u >= f[0] && u < f[2] && v >= f[1] && v < f[3] => {
+                let k = 0.3 + 0.2 * ((u * 40.0).sin() + (v * 50.0).cos()) + ripple;
+                [0.8 * k, 0.45 * k, 0.2 * k]
+            }
+            Some(_) if (u * 22.0).fract() > 0.3 && (u * 22.0).fract() < 0.7 && ((0.1..0.15).contains(&v) || (0.85..0.9).contains(&v)) => [0.95; 3],
+            Some(_) => [0.8 + ripple, 0.45 + ripple, 0.2 + ripple],
+        };
+    }
+    let id = s.active().unwrap();
+    let info = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+    s.media.insert_with_info(id, SourceLevel::Preview, std::sync::Arc::new(img), info);
+}
+
+fn crop_of(s: &Session) -> lightcraft_geom::CropGeometry {
+    s.develop_of(s.active().unwrap()).unwrap().crop.geometry
+}
+
+const FRAME: [f32; 4] = [0.15, 0.2, 0.85, 0.8];
+
+fn inside_frame(g: &lightcraft_geom::CropGeometry, angle: f32) -> bool {
+    // the crop's corners, turned back to the scan and into the true straightened frame, lie in the frame
+    let (w, h) = (360.0, 240.0);
+    let (sin, cos) = (angle as f64).to_radians().sin_cos();
+    let (sg, cg) = g.angle.to_radians().sin_cos();
+    g.rect.corners().iter().all(|p| {
+        let (dx, dy) = (p.x * w - w / 2.0, p.y * h - h / 2.0);
+        let (sx, sy) = (dx * cg + dy * sg, -dx * sg + dy * cg);
+        let (u, v) = ((sx * cos - sy * sin) / w + 0.5, (sx * sin + sy * cos) / h + 0.5);
+        u >= FRAME[0] as f64 - 0.01 && u <= FRAME[2] as f64 + 0.01 && v >= FRAME[1] as f64 - 0.01 && v <= FRAME[3] as f64 + 0.01
+    })
+}
+
+#[test]
+fn crop_to_frame_crops_inside_the_frame_and_measures_again() {
+    for angle in [0.0f32, -4.0, 6.0] {
+        let mut s = Session::with_demo();
+        insert_film_scan(&mut s, Some(FRAME), angle);
+        s.execute("develop.negative", &json!({})).unwrap();
+        let before = negative(&s).measured.expect("measured when switched on");
+        let r = s.execute("crop.toFilmFrame", &json!({})).unwrap();
+        assert_eq!(r["measured"], true, "{r}");
+        let g = crop_of(&s);
+        assert!(inside_frame(&g, angle), "angle {angle}: crop {g:?}");
+        assert!(g.rect.width() * g.rect.height() > 0.9 * 0.6 * 0.7, "angle {angle}: crop {g:?} covers most of the frame");
+        assert!((g.angle - angle as f64).abs() < 0.5, "angle {angle}: {}", g.angle);
+        assert!((r["angle"].as_f64().unwrap() - g.angle).abs() < 1e-9, "{r}");
+        let after = negative(&s).measured.expect("still measured");
+        assert_ne!(after, before, "the measurement reads the frame, not the holder");
+        // one step takes back the crop and the measurement
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(crop_of(&s), lightcraft_geom::CropGeometry::default());
+        assert_eq!(negative(&s).measured, Some(before));
+    }
+}
+
+#[test]
+fn crop_to_frame_only_crops_when_the_conversion_is_off() {
+    let mut s = Session::with_demo();
+    insert_film_scan(&mut s, Some(FRAME), 2.0);
+    let r = s.execute("crop.toFilmFrame", &json!({"margin": 3})).unwrap();
+    assert_eq!(r["measured"], false, "{r}");
+    let n = negative(&s);
+    assert!(!n.enabled && n.measured.is_none());
+    let wide = crop_of(&s);
+    assert!(inside_frame(&wide, 2.0), "{wide:?}");
+    s.execute("crop.toFilmFrame", &json!({"margin": 0})).unwrap();
+    let tight = crop_of(&s);
+    assert!(tight.rect.width() > wide.rect.width(), "a smaller margin crops closer: {tight:?} vs {wide:?}");
+}
+
+#[test]
+fn crop_to_frame_without_a_frame_changes_nothing() {
+    let mut s = Session::with_demo();
+    insert_film_scan(&mut s, None, 0.0);
+    s.execute("develop.negative", &json!({})).unwrap();
+    let id = s.active().unwrap();
+    let before = s.develop_of(id).unwrap();
+    let e = s.execute("crop.toFilmFrame", &json!({})).unwrap_err();
+    assert!(e.to_string().contains("no frame"), "{e}");
+    assert_eq!(s.develop_of(id).unwrap(), before);
+    for p in [json!({"margin": -1}), json!({"margin": 11}), json!({"margin": "x"})] {
+        assert!(s.execute("crop.toFilmFrame", &p).is_err(), "{p}");
+    }
+    assert_eq!(s.develop_of(id).unwrap(), before);
+}

@@ -160,6 +160,15 @@ pub fn put_selector_away(app: &mut LightcraftApp) {
     }
 }
 
+/// The Crop to Frame button: `crop.toFilmFrame`, telling the user when no frame is found.
+fn crop_to_frame_button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    if text_button(ui, "negative-crop-frame", "Crop to Frame", false).clicked()
+        && let Err(e) = app.run("crop.toFilmFrame", json!({}))
+    {
+        app.toast(ui.ctx(), e);
+    }
+}
+
 /// The Done button: as Return (`tool.done`), back to the Edit panel.
 fn done_button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if text_button(ui, "negative-done", "Done", false).clicked() {
@@ -211,7 +220,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         padded(ui, |ui| {
             ui.label(egui::RichText::new(crate::i18n::tr("Switch on to render this scan of a film negative as a positive.")).color(t.text_dim));
             ui.add_space(6.0);
-            done_button(app, ui);
+            ui.horizontal_wrapped(|ui| {
+                crop_to_frame_button(app, ui);
+                done_button(app, ui);
+            });
         });
         return;
     }
@@ -245,7 +257,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     }
     divider(ui);
     padded(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            crop_to_frame_button(app, ui);
             if text_button(ui, "negative-measure", "Measure Again", false).clicked() {
                 set(app, ui, json!({"measure": true}));
             }
@@ -254,7 +267,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         ui.add_space(6.0);
         ui.label(
             egui::RichText::new(crate::i18n::tr(
-                "The film base and levels are measured inside the crop, 8 % in from each edge. Crop to the frame and measure again if the holder or the border shows.",
+                "The film base and levels are measured inside the crop, 8 % in from each edge. Crop to Frame finds the picture and measures it again. Measure Again alone re-reads the current crop.",
             ))
             .font(t.font(12.0))
             .color(t.text_dim),
