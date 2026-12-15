@@ -1672,9 +1672,9 @@ fn hover_thumbnail(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, (at, 
     crate::panels::grid::request_thumb(app, PhotoId(shown), 256, 6);
     app.map_drawn.hover_photo = Some(shown);
     // over the map, under its buttons: registered before them, so a button is the one hit where they overlap
-    // (clicks only, not focus: Tab goes past the card, and Shift+arrows step it from the keyboard)
-    // (drags too: a drag that starts on the card doesn't pan the map)
-    let on_card = ui.interact(card, egui::Id::unique("map-hover-card"), Sense::click_and_drag());
+    // (clicks and drags, not focus: a drag that starts on the card doesn't pan the map, and Tab goes
+    // past the card, since `Sense::click_and_drag()` would make it focusable; Shift+arrows step it)
+    let on_card = ui.interact(card, egui::Id::unique("map-hover-card"), Sense::CLICK | Sense::DRAG);
     // a screen reader gets the card as a group named by what it shows, and a step (or another pin's
     // card) is read out through a live region
     let name = if ids.len() > 1 {

@@ -813,6 +813,7 @@ Latin stays upright. Advanced Japanese composition remains open. Regression cove
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-14 | patch | LR-IMP-FORMATS, LRC-LIB-MISSING: Reload and Relink (`photo.relink`) update the catalog's file kind, format, lens data and As Shot white balance from a verified probe, with an exact Undo (catalog format 18); statuses unchanged |
 | 2026-12-01 | patch | LRC-MAP-LOCATIONS: the saved locations tree works by keys (Up / Down between rows, Right / Left to open, close and move in and out of folders, Return, F2 to rename); status unchanged (✅) |
 | 2026-12-01 | patch | LRC-MAP-VIEW: the Map view's bottom toolbar hides and shows each of its items from its first button (`map.toolbar`, saved); status unchanged (✅) |
 | 2026-12-01 | patch | LRC-MAP-VIEW: the Map view's navigator panel has an Albums section under the saved locations, so another album's photos become the pins (`map.showAlbums`); status unchanged (✅) |
@@ -820,7 +821,6 @@ Latin stays upright. Advanced Japanese composition remains open. Regression cove
 | 2026-12-01 | patch | LRC-MAP-LOCATIONS: Edit Radius… types a saved location's radius in m, km, ft or mi (the unit remembered); status unchanged (✅) |
 | 2026-12-01 | patch | LRC-MAP-LOCATIONS: filmstrip photos dropped on a saved location's row get its centre in one undo step; status unchanged (✅) |
 | 2026-12-01 | patch | LR-MAP-MODULE: the Map view's search field goes to typed coordinates or a place from the offline place names and shows a search pin (`map.search`, `map.find`); status unchanged (🟡) |
-| 2026-12-14 | patch | LR-IMP-FORMATS, LRC-LIB-MISSING: Reload and Relink (`photo.relink`) update the catalog's file kind, format, lens data and As Shot white balance from a verified probe, with an exact Undo (catalog format 18); statuses unchanged |
 | 2026-12-14 | patch | LRC-MAP-LOCATIONS: saved locations in folders, nested up to 16 levels, opened and closed in the list, moved by drag and drop or Move To; status unchanged (✅) |
 | 2026-12-14 | patch | LR-BEHAV-GPU: a GPU lost while LightCraft runs (driver reset) restarts LightCraft with GPU rendering off, including when the window's renderer panics on the lost shared device (#5566); it stops with the dialog only for a `--memory` session, held launch files, a second loss within 2 minutes, or an unrecognised loss; status unchanged |
 | 2026-11-16 | minor | LR-VIEW-ZOOM: dragging a mask's handle, body or pin keeps the photo at full size instead of a 0.6 draft (#1679); status unchanged |
