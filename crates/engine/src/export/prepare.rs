@@ -294,7 +294,10 @@ fn prepare_guarded(
             gain_map,
             o.effective_depth(),
             denoise,
-            lightcraft_gpu::ready(),
+            // GPU buffers only when a GPU render will be attempted (enabled, not merely
+            // initialized): ready() is true when LIGHTCRAFT_GPU=0, which would count an upload
+            // that never happens and could refuse an enlarged export the CPU can make.
+            lightcraft_gpu::enabled(),
         ));
         if let Some(why) = too_big_for_memory((w, h), native_px, weight, crate::memory::total_ram()) {
             return Err(format!("{label}: {why}"));
