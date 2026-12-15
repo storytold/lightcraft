@@ -393,6 +393,7 @@ const SUBMENUS: &[(&str, &str, &[&str])] = &[
             "metadata.downloadPlaceNames",
             "---",
             "faces.detect",
+            "photo.addFaceBox",
         ],
     ),
 ];

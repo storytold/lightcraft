@@ -7,7 +7,7 @@ mod map;
 mod settings;
 mod view;
 
-pub use dialog::{Dialog, NameEdit, SyncCounts, default_preset_groups};
+pub use dialog::{Dialog, NameEdit, PlacingFace, SyncCounts, default_preset_groups};
 pub use map::MapUi;
 pub use settings::{
     AppSettings, AppearanceMode, DarkTheme, EditFile, EditFormat, EditSpace, GridBadges, HOT_PIXEL_LIMIT_DEFAULT, HOT_PIXEL_LIMITS, KeywordChips,
@@ -454,6 +454,9 @@ pub struct UiState {
     /// A face's name being typed in the loupe.
     #[serde(skip)]
     pub name_edit: Option<NameEdit>,
+    /// A face box just added by hand, waiting to be moved onto a face before its name box opens.
+    #[serde(skip)]
+    pub placing_face: Option<PlacingFace>,
     /// The person whose page the People view shows (their faces and the faces that look like them); `None`: everyone.
     #[serde(skip)]
     pub person_page: Option<String>,
@@ -929,6 +932,7 @@ impl Default for UiState {
             collapsed_sidebar: Vec::new(),
             sidebar_order_version: crate::sidebar::ORDER_VERSION,
             name_edit: None,
+            placing_face: None,
             person_page: None,
             person_from: None,
             last_person: None,

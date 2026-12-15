@@ -728,6 +728,249 @@ fn naming_a_face_in_the_loupe() {
     assert!(h.app.ui.name_edit.is_none());
 }
 
+/// A demo loupe with the active photo's face boxes cleared and shown, and the photo.
+fn loupe_without_face_boxes() -> (Headless, lightcraft_catalog::PhotoId) {
+    use lightcraft_catalog::Op;
+    let mut h = demo([1400.0, 900.0]);
+    let id = h.app.session.active().unwrap();
+    let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+    meta.regions.clear();
+    h.app.session.commit("setup", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    h.app.ui.face_boxes = false;
+    (h, id)
+}
+
+/// Add Face Box again before the last box is moved: each new box goes where no face box is, since `faces.add`
+/// refuses a face whose box another face has, and the newest one is the one waiting to be placed.
+#[test]
+fn adding_face_boxes_in_a_row_puts_each_in_a_spot_of_its_own() {
+    let (mut h, id) = loupe_without_face_boxes();
+    let t = Duration::from_secs(10);
+    for n in 1..=3 {
+        let r = h.request("engine.execute", json!({"command": "photo.addFaceBox", "params": {}}), t);
+        assert_eq!(r["ok"], true, "box {n}: {r}");
+        assert_eq!(h.app.ui.placing_face.map(|p| p.index), Some(n - 1));
+    }
+    let boxes: Vec<_> = h.app.session.catalog.photo(id).unwrap().meta.regions.iter().map(|r| r.rect).collect();
+    assert_eq!(boxes.len(), 3);
+    for (i, a) in boxes.iter().enumerate() {
+        assert!(0.0 <= a.x0 && a.x0 < a.x1 && a.x1 <= 1.0 && 0.0 <= a.y0 && a.y0 < a.y1 && a.y1 <= 1.0, "{a:?}");
+        for b in &boxes[i + 1..] {
+            assert!((a.x0 - b.x0).abs() > 1e-6 || (a.y0 - b.y0).abs() > 1e-6, "{a:?} and {b:?} are the same box");
+        }
+    }
+}
+
+/// A face the detector missed: Add Face Box puts a box inside the photo, shown with the face boxes on, and no name
+/// box opens until the box has been put on a face.
+#[test]
+fn adding_a_face_box_by_hand_puts_a_box_in_the_photo_without_a_name_box() {
+    let (mut h, id) = loupe_without_face_boxes();
+    let t = Duration::from_secs(10);
+    let undo = h.app.session.undo.len();
+    let r = h.request("engine.execute", json!({"command": "photo.addFaceBox", "params": {}}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    let regions = h.app.session.catalog.photo(id).unwrap().meta.regions.clone();
+    assert_eq!(regions.len(), 1);
+    let b = regions[0].rect;
+    assert!(0.0 < b.x0 && b.x0 < b.x1 && b.x1 < 1.0 && 0.0 < b.y0 && b.y0 < b.y1 && b.y1 < 1.0, "{b:?}");
+    assert_eq!(regions[0].kind, lightcraft_meta::RegionKind::Face);
+    assert!(h.app.ui.face_boxes, "the new box is shown");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "adding is one undo step");
+    h.settle(SETTLE);
+    h.step();
+    assert!(h.app.ui.name_edit.is_none(), "no name box before the box is placed: {:?}", h.app.ui.name_edit);
+}
+
+/// Moving an added box onto a face opens its name box, and the name typed there names that face.
+#[test]
+fn moving_an_added_face_box_opens_its_name_box_and_names_it() {
+    use crate::state::NameEdit;
+    let (mut h, id) = loupe_without_face_boxes();
+    let t = Duration::from_secs(10);
+    h.request("engine.execute", json!({"command": "photo.addFaceBox", "params": {}}), t);
+    h.settle(SETTLE);
+    h.step();
+    let undo = h.app.session.undo.len();
+    let b = h.app.session.catalog.photo(id).unwrap().meta.regions[0].rect;
+    let r = h.request("ui.dragWidget", json!({"id": "regionBody:0", "dx": 40.0, "dy": 20.0}), t);
+    assert!(r.get("error").is_none(), "{r}");
+    h.step();
+    h.step();
+    assert_ne!(h.app.session.catalog.photo(id).unwrap().meta.regions[0].rect, b, "the box moved");
+    assert!(matches!(&h.app.ui.name_edit, Some(NameEdit { index: 0, .. })), "{:?}", h.app.ui.name_edit);
+    h.step();
+    h.request("ui.text", json!({"text": "Ann"}), t);
+    h.step();
+    h.request("ui.key", json!({"key": "enter"}), t);
+    h.step();
+    h.step();
+    assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions[0].name.as_deref(), Some("Ann"));
+    assert_eq!(h.app.session.undo.len(), undo + 2, "moving and naming are an undo step each");
+}
+
+/// With `id`, the box goes on that photo, not the active one (the loupe's menu names the photo it was opened on),
+/// which the loupe then shows, its name box opening once the new box is moved.
+#[test]
+fn adding_a_face_box_to_another_photo_shows_that_photo() {
+    let (mut h, id) = loupe_without_face_boxes();
+    let t = Duration::from_secs(10);
+    let other = h.app.session.catalog.photos().filter(|p| p.in_library()).map(|p| p.id).find(|&o| o != id).unwrap();
+    let before = h.app.session.catalog.photo(other).unwrap().meta.regions.len();
+    let r = h.request("engine.execute", json!({"command": "photo.addFaceBox", "params": {"id": other.0}}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.session.catalog.photo(other).unwrap().meta.regions.len(), before + 1);
+    assert!(h.app.session.catalog.photo(id).unwrap().meta.regions.is_empty(), "the active photo is left alone");
+    assert_eq!(h.app.session.active(), Some(other), "the loupe shows the photo the box went on");
+    h.settle(SETTLE);
+    h.step();
+    assert!(h.app.ui.name_edit.is_none(), "{:?}", h.app.ui.name_edit);
+    let r = h.request("ui.dragWidget", json!({"id": format!("regionBody:{before}"), "dx": 30.0, "dy": 0.0}), t);
+    assert!(r.get("error").is_none(), "{r}");
+    h.step();
+    h.step();
+    assert!(h.app.ui.name_edit.as_ref().is_some_and(|e| e.photo == other.0 && e.index == before), "{:?}", h.app.ui.name_edit);
+}
+
+/// A photo that is not there changes nothing: not the selection, not the boxes.
+#[test]
+fn adding_a_face_box_to_a_missing_photo_changes_nothing() {
+    let (mut h, id) = loupe_without_face_boxes();
+    let t = Duration::from_secs(10);
+    let undo = h.app.session.undo.len();
+    let r = h.request("engine.execute", json!({"command": "photo.addFaceBox", "params": {"id": 987_654_321u64}}), t);
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(h.app.session.active(), Some(id));
+    assert_eq!(h.app.session.undo.len(), undo);
+    assert!(h.app.ui.placing_face.is_none());
+}
+
+/// An unnamed box far from where a hand-added one goes, for the removal tests.
+fn add_unnamed_box_in_the_corner(h: &mut Headless, id: lightcraft_catalog::PhotoId) {
+    use lightcraft_catalog::Op;
+    let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+    meta.regions = vec![lightcraft_meta::Region {
+        rect: lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.3, y1: 0.3 },
+        kind: lightcraft_meta::RegionKind::Face,
+        name: None,
+        description: None,
+    }];
+    h.app.session.commit("setup", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+}
+
+/// Removing a box ahead of the one being placed must not stop the placed one asking for its name: it moves up one
+/// place, and the placing finds it there.
+#[test]
+fn removing_an_earlier_box_keeps_the_added_box_waiting_for_its_move() {
+    use crate::state::NameEdit;
+    let (mut h, id) = loupe_without_face_boxes();
+    let t = Duration::from_secs(10);
+    add_unnamed_box_in_the_corner(&mut h, id);
+    h.request("engine.execute", json!({"command": "photo.addFaceBox", "params": {}}), t);
+    assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions.len(), 2);
+    assert_eq!(h.app.ui.placing_face.map(|p| (p.photo, p.index)), Some((id.0, 1)));
+    h.settle(SETTLE);
+    h.step();
+    // point at the first box and remove it
+    h.request("ui.pointer", json!({"events": [{"kind": "move", "x": 0.2, "y": 0.2}]}), t);
+    h.step();
+    h.step();
+    let r = h.request("ui.clickWidget", json!({"id": "regionRemove:0"}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions.len(), 1);
+    assert_eq!(h.app.ui.placing_face.map(|p| (p.photo, p.index)), Some((id.0, 0)), "the added box is now the first");
+    let r = h.request("ui.dragWidget", json!({"id": "regionBody:0", "dx": 40.0, "dy": 20.0}), t);
+    assert!(r.get("error").is_none(), "{r}");
+    h.step();
+    h.step();
+    assert!(matches!(&h.app.ui.name_edit, Some(NameEdit { index: 0, .. })), "{:?}", h.app.ui.name_edit);
+}
+
+/// A box removed by a command, not from the loupe, ahead of the one being placed, with another unnamed box added
+/// after: the placing follows the added box by its box, not the place in the list it had.
+#[test]
+fn a_box_removed_by_a_command_keeps_the_placing_on_the_added_box() {
+    use crate::state::NameEdit;
+    let (mut h, id) = loupe_without_face_boxes();
+    let t = Duration::from_secs(10);
+    add_unnamed_box_in_the_corner(&mut h, id);
+    h.request("engine.execute", json!({"command": "photo.addFaceBox", "params": {}}), t);
+    let added = h.app.session.catalog.photo(id).unwrap().meta.regions[1].rect;
+    // the first box removed and another unnamed box added, between two frames: the new box takes the added box's
+    // old place in the list
+    h.app.run("photo.removeRegion", json!({"id": id.0, "index": 0})).unwrap();
+    h.app.run("faces.add", json!({"id": id.0, "rect": [0.7, 0.7, 0.2, 0.2]})).unwrap();
+    h.settle(SETTLE);
+    h.step();
+    h.step();
+    let regions = h.app.session.catalog.photo(id).unwrap().meta.regions.clone();
+    assert_eq!(regions[0].rect, added, "the added box moved up one place");
+    assert_eq!(h.app.ui.placing_face.map(|p| p.index), Some(0), "{:?}", h.app.ui.placing_face);
+    // moving the other box asks for no name; moving the added one does
+    let r = h.request("ui.dragWidget", json!({"id": "regionBody:1", "dx": -30.0, "dy": -30.0}), t);
+    assert!(r.get("error").is_none(), "{r}");
+    h.step();
+    h.step();
+    assert!(h.app.ui.name_edit.is_none(), "{:?}", h.app.ui.name_edit);
+    let r = h.request("ui.dragWidget", json!({"id": "regionBody:0", "dx": 40.0, "dy": 20.0}), t);
+    assert!(r.get("error").is_none(), "{r}");
+    h.step();
+    h.step();
+    assert!(matches!(&h.app.ui.name_edit, Some(NameEdit { index: 0, .. })), "{:?}", h.app.ui.name_edit);
+}
+
+/// Removing the box being placed ends the placing, so a later box at its index is not taken for it.
+#[test]
+fn removing_the_added_box_ends_its_placing() {
+    let (mut h, id) = loupe_without_face_boxes();
+    let t = Duration::from_secs(10);
+    h.request("engine.execute", json!({"command": "photo.addFaceBox", "params": {}}), t);
+    assert_eq!(h.app.ui.placing_face.map(|p| (p.photo, p.index)), Some((id.0, 0)));
+    h.settle(SETTLE);
+    h.step();
+    h.request("ui.pointer", json!({"events": [{"kind": "move", "x": 0.5, "y": 0.5}]}), t);
+    h.step();
+    h.step();
+    let r = h.request("ui.clickWidget", json!({"id": "regionRemove:0"}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    assert!(h.app.session.catalog.photo(id).unwrap().meta.regions.is_empty());
+    assert!(h.app.ui.placing_face.is_none(), "{:?}", h.app.ui.placing_face);
+}
+
+/// Opening the name box by its label, or showing another photo, ends the placing.
+#[test]
+fn a_label_click_or_another_photo_ends_the_placing_of_an_added_box() {
+    let (mut h, id) = loupe_without_face_boxes();
+    let t = Duration::from_secs(10);
+    h.request("engine.execute", json!({"command": "photo.addFaceBox", "params": {}}), t);
+    h.settle(SETTLE);
+    h.step();
+    h.request("ui.pointer", json!({"events": [{"kind": "move", "x": 0.5, "y": 0.5}]}), t);
+    h.step();
+    h.step();
+    let r = h.request("ui.clickWidget", json!({"id": "regionLabel:0"}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    assert!(h.app.ui.name_edit.is_some(), "the label opens the name box");
+    assert!(h.app.ui.placing_face.is_none(), "{:?}", h.app.ui.placing_face);
+    // a box still being placed is let go when another photo is shown
+    h.app.ui.name_edit = None;
+    h.request("engine.execute", json!({"command": "photo.addFaceBox", "params": {}}), t);
+    assert_eq!(h.app.ui.placing_face.map(|p| (p.photo, p.index)), Some((id.0, 1)));
+    let other = h.app.session.catalog.photos().filter(|p| p.in_library()).map(|p| p.id).find(|&o| o != id).unwrap();
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [other.0], "active": other.0}}), t);
+    h.settle(SETTLE);
+    h.step();
+    h.step();
+    assert_eq!(h.app.session.active(), Some(other));
+    assert!(h.app.ui.placing_face.is_none(), "{:?}", h.app.ui.placing_face);
+}
+
 /// Adding a face model: the dialog shows the file's terms, the model is installed only once they are
 /// accepted, and a file LightCraft cannot use only says why.
 #[test]
