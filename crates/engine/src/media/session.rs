@@ -21,7 +21,12 @@ impl crate::Session {
             return 0;
         }
         let (temp, tint) = p.as_shot_wb.unwrap_or((5500.0, 0.0));
-        Hasher128::new().str("smart-preview-wb").u64(temp.to_bits()).u64(tint.to_bits()).finish().0 as u64 | 1
+        let mut key = Hasher128::new();
+        key.str("smart-preview-wb").u64(temp.to_bits()).u64(tint.to_bits());
+        if p.fitted_look() {
+            key.str("legacy-relative-white-balance");
+        }
+        key.finish().0 as u64 | 1
     }
 
     fn with_smart_wb(ck: Hash128, smart_wb: u64) -> Hash128 {
