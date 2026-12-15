@@ -3125,3 +3125,32 @@ fn a_failed_auto_write_waits_and_is_written_on_retry() {
     std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755)).unwrap();
     let _ = std::fs::remove_dir_all(&src);
 }
+
+/// Edit Capture Time, Save and Read Metadata and Reload from Disk act on the photos a call names when nothing is
+/// selected, as the other photo commands do since #4732 (#4712).
+#[test]
+fn file_commands_act_on_named_photos_without_a_selection() {
+    let src = temp_dir("named-without-selection");
+    let file = src.join("photo.png");
+    write_png(&file, 3);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    s.selection = Default::default();
+    assert!(s.selected().is_empty(), "nothing is selected");
+    let ids = json!([id.0]);
+
+    let before = s.catalog.photo(id).unwrap().captured.clone();
+    let r = s.execute("photo.setCaptureTime", &json!({"ids": ids, "time": "2026-05-04T03:02:01"})).unwrap();
+    let after = s.catalog.photo(id).unwrap().captured.clone();
+    assert!(after != before && after.as_deref().is_some_and(|t| t.starts_with("2026-05-04T03:02:01")), "{r}");
+    let r = s.execute("photo.saveMetadataToFile", &json!({"ids": ids})).unwrap();
+    assert_eq!(r["written"], json!([src.join("photo.xmp").to_string_lossy()]), "{r}");
+    let r = s.execute("photo.readMetadataFromFile", &json!({"ids": ids})).unwrap();
+    assert_eq!(r["read"][0]["id"], json!(id.0), "{r}");
+    // (Reload from Disk re-reads a file that changed)
+    write_png(&file, 4);
+    let r = s.execute("photo.reload", &json!({"ids": ids})).unwrap();
+    assert_eq!(r["reloaded"], json!([id.0]), "{r}");
+    let _ = std::fs::remove_dir_all(&src);
+}
