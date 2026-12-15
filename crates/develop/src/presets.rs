@@ -295,7 +295,10 @@ fn compose_named(current: &DevelopSettings, original: &DevelopSettings, settings
 /// `settings` with the border its negative's measurement was made with: a measurement made at the default
 /// border leaves the border out of the JSON, and the photo's own border must not stay with another measurement.
 fn with_measurement_border(settings: &Value) -> std::borrow::Cow<'_, Value> {
-    let needs = settings.get("negative").and_then(Value::as_object).is_some_and(|n| n.contains_key("measured") && !n.contains_key("measure_border"));
+    let needs = settings
+        .get("negative")
+        .and_then(Value::as_object)
+        .is_some_and(|n| n.get("measured").is_some_and(Value::is_object) && !n.contains_key("measure_border"));
     if !needs {
         return std::borrow::Cow::Borrowed(settings);
     }
@@ -330,19 +333,15 @@ fn interpolate_object(base: Option<&Map<String, Value>>, patch: &Map<String, Val
         if other_scale && matches!(k.as_str(), "temp" | "tint" | "scale") {
             continue;
         }
+        // the border goes with the measurement, from the side that measurement comes from (below)
+        if k == "measure_border" && patch.contains_key("measured") {
+            continue;
+        }
         let bv = get(k);
         let v = match pv {
             Value::Number(_) if choice_changed && k == "amount" => {
                 if t >= 0.5 {
                     interpolate_leaf(Some(&Value::from(0.0)), pv, t)
-                } else {
-                    bv.cloned()
-                }
-            }
-            // The border a measurement was made with goes with it, from the same side.
-            Value::Number(_) if k == "measure_border" && patch.contains_key("measured") => {
-                if t >= 0.5 {
-                    Some(pv.clone())
                 } else {
                     bv.cloned()
                 }
@@ -357,10 +356,20 @@ fn interpolate_object(base: Option<&Map<String, Value>>, patch: &Map<String, Val
             out.insert(k.clone(), v);
         }
     }
-    // A preset's measurement made at the default border leaves the border out of its JSON: from half
-    // amount up the photo takes that measurement, so it takes the default border with it.
-    if t >= 0.5 && patch.contains_key("measured") && !patch.contains_key("measure_border") && get("measure_border").is_some() {
-        out.insert("measure_border".to_string(), Value::from(crate::DEFAULT_MEASURE_BORDER));
+    // The border a measurement was made with goes with it, from the side whose measurement is chosen
+    // (the preset's from half amount up, the base's below). A measurement made at the default border
+    // leaves the border out of its JSON. A preset that clears the measurement names a border only if
+    // it states one, and a base without a measurement names none, so the photo keeps its own.
+    if patch.contains_key("measured") {
+        let side = if t >= 0.5 { Some(patch) } else { base };
+        let measured = side.and_then(|o| o.get("measured")).is_some_and(Value::is_object);
+        let stated = side.and_then(|o| o.get("measure_border")).filter(|v| v.is_number()).cloned();
+        // a base states its border also without a measurement: that border is nobody's, the photo's stays
+        let border = if t >= 0.5 { stated } else { stated.filter(|_| measured) };
+        let border = border.or_else(|| measured.then(|| Value::from(crate::DEFAULT_MEASURE_BORDER)));
+        if let Some(border) = border {
+            out.insert("measure_border".to_string(), border);
+        }
     }
     if other_scale {
         // the numbers and their scale come together from one side, never a mix of the two
@@ -1106,6 +1115,25 @@ mod tests {
             assert_eq!(out.negative.measure_border, border, "default border at {t}");
             assert_eq!(out.negative.measured, measured, "measurement at {t}");
         }
+        // a cleared measurement keeps the photo's border, below half amount, above it and at 100 %
+        current.negative.measure_border = 0.30;
+        let clear = Preset { settings: json!({"negative": {"measured": null}}), ..p.clone() };
+        for t in [0.25, 0.75, 1.0] {
+            let out = clear.apply_on(&current, &DevelopSettings::default(), t);
+            assert_eq!(out.negative.measure_border, 0.30, "cleared measurement keeps the border at {t}");
+        }
+        // below half amount the original's measurement comes back with the border it was made with
+        let mut original = DevelopSettings::default();
+        original.negative.measured = Some(m);
+        original.negative.measure_border = 0.20;
+        let out = p.apply_on(&current, &original, 0.25);
+        assert_eq!((out.negative.measured, out.negative.measure_border), (Some(m), 0.20));
+        original.negative.measure_border = crate::DEFAULT_MEASURE_BORDER;
+        let out = p.apply_on(&current, &original, 0.25);
+        assert_eq!((out.negative.measured, out.negative.measure_border), (Some(m), crate::DEFAULT_MEASURE_BORDER));
+        let stated = Preset { settings: json!({"negative": {"measured": m, "measure_border": 0.30}}), ..p.clone() };
+        let out = stated.apply_on(&current, &original, 0.25);
+        assert_eq!(out.negative.measure_border, crate::DEFAULT_MEASURE_BORDER, "base measured at the default border");
     }
 
     /// Pixel repairs are the photo's own: a preset's are patched in, and one without them never
