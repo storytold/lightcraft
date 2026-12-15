@@ -55,7 +55,7 @@ As in Lightroom Classic's Map module:
 - **Lock Markers** (the bottom toolbar, ⌘K / Ctrl+K in the Map view, `map.lockMarkers {on?}`) stops pins
   from being moved; dragging one then pans the map. Add GPS Coordinates to Selected Photos and Paste Coordinates
   (the map's menu, Photo ▸ Paste Coordinates and `map.pasteCoordinates` without `ids`) then place only the
-  selected photos that have no position yet. It is saved with the window state (`ui.json`).
+  selected photos (the active one when none is selected) that have no position yet. It is saved with the window state (`ui.json`).
 - **Remove GPS Coordinates.** Photo ▸ Remove GPS Coordinates clears the position of the selected photos; a
   right-click on a pin offers the same for that pin's photos. One undo step, "Remove GPS Coordinates"
   (`photo.removeGps`; `photo.clearGps` is its older name).

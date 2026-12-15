@@ -640,3 +640,18 @@ fn a_null_ids_pastes_coordinates_like_no_ids_under_lock_markers() {
     assert_eq!(gps(&h, placed), before, "the placed photo keeps its position");
     assert_eq!(gps(&h, untagged), Some((10.0, 20.0)), "the untagged photo is placed");
 }
+
+/// Lock Markers and no selection, only an active photo without a position: Paste Coordinates
+/// places it (as without the lock), not "every selected photo already has a position".
+#[test]
+fn lock_markers_pastes_coordinates_to_the_active_photo_alone() {
+    let (mut h, _) = demo();
+    let all = ids_all(&mut h);
+    let untagged = *all.iter().find(|id| gps(&h, **id).is_none()).expect("an untagged photo");
+    h.app.ui.map.copied_gps = Some((10.0, 20.0));
+    h.app.ui.map.locked = true;
+    h.app.session.selection.ids.clear();
+    h.app.session.selection.active = Some(PhotoId(untagged));
+    h.app.run("map.pasteCoordinates", json!({})).unwrap();
+    assert_eq!(gps(&h, untagged), Some((10.0, 20.0)));
+}
