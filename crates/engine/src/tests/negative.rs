@@ -1594,6 +1594,7 @@ fn later_measurements_keep_the_stated_border() {
     // the choice through the generic edit path (panel, merge, presets) keeps it too
     s.execute("develop.merge", &json!({"settings": {"negative": {"measure_neutral": false}}})).unwrap();
     assert_eq!(negative(&s).measure_border, 0.2);
+    assert_eq!(negative(&s).measured, Some(scene), "the merge measured with the stated border");
     s.execute("develop.negative", &json!({"border": 20, "balance": "scene"})).unwrap();
     assert_eq!(negative(&s).measured, Some(scene));
 }
