@@ -49,7 +49,7 @@ pub use prepare::{
     subfolder_album_warning_for,
 };
 #[cfg(test)]
-use prepare::{export_weight_extras, render_weight, too_big_for_memory};
+use prepare::{charge_denoise, charge_gpu_upload, export_weight_extras, render_weight, too_big_for_memory};
 #[cfg(test)]
 use watermark::watermark_coverage;
 pub(crate) use watermark::watermark_logo;

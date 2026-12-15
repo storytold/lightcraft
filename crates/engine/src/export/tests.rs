@@ -1782,6 +1782,57 @@ fn export_weight_extras_are_relations_not_exact_bytes() {
     assert!(export_weight_extras(usize::MAX, usize::MAX, true, OutputDepth::F32Hdr, true, true) > 0, "no overflow");
 }
 
+/// The denoise charge must match `denoise::eligible` (the actor), not the amount alone:
+/// a JPEG that received Detail via develop.sync never holds a denoise twin.
+#[test]
+fn export_charge_denoise_matches_the_actor_gate() {
+    use lightcraft_catalog::{MediaKind, Photo, PhotoId, Source};
+    use lightcraft_develop::controls;
+    let mut jpeg = Photo::new(PhotoId(1), Source::File { path: "shot.jpg".into() }, "shot.jpg", "JPEG", 6000, 4000, "2026-12-15T00:00:00");
+    assert_eq!(jpeg.kind, MediaKind::Image, "Photo::new defaults to Image (JPEGs are not a separate MediaKind)");
+    controls::set(std::sync::Arc::make_mut(&mut jpeg.develop), "enhance.denoise", 60.0);
+    assert!(jpeg.develop.denoise_amount() > 0.0, "synced Detail leaves a positive amount on the JPEG");
+    assert!(!charge_denoise(&jpeg), "export never denoises a JPEG, so the mix must not be charged");
+    assert_eq!(charge_denoise(&jpeg), crate::denoise::eligible(&jpeg), "same predicate as denoise_for_settings");
+
+    let mut raw = Photo::new(PhotoId(2), Source::File { path: "shot.orf".into() }, "shot.orf", "ORF", 6000, 4000, "2026-12-15T00:00:00");
+    raw.kind = MediaKind::Raw;
+    raw.preview_only = None;
+    controls::set(std::sync::Arc::make_mut(&mut raw.develop), "enhance.denoise", 60.0);
+    assert!(raw.develop.denoise_amount() > 0.0);
+    assert!(charge_denoise(&raw), "a raw on disk with a positive amount keeps the mix");
+    assert_eq!(charge_denoise(&raw), crate::denoise::eligible(&raw));
+
+    let mut preview = raw.clone();
+    preview.set_preview_only(Some("unsupported".into()));
+    assert!(preview.develop.denoise_amount() > 0.0);
+    assert!(!charge_denoise(&preview), "a preview-only raw cannot be denoised either");
+    assert_eq!(charge_denoise(&preview), crate::denoise::eligible(&preview));
+}
+
+/// A Fill spot makes `lightcraft_gpu::run` return NotTried before upload — the GPU term
+/// must not be charged even when the device is otherwise eligible.
+#[test]
+fn export_charge_gpu_upload_excludes_fill_spots() {
+    use lightcraft_develop::{Spot, SpotMode};
+    let fill = Spot { mode: SpotMode::Fill, ..Spot::default() };
+    let remove = Spot { mode: SpotMode::Remove, ..Spot::default() };
+    // Fill never charges, whatever the device state (the term is the conjunction of all three).
+    assert!(!charge_gpu_upload(OutputDepth::U8, std::slice::from_ref(&fill)), "Fill is CPU-only: no upload bytes");
+    assert!(!charge_gpu_upload(OutputDepth::F32Hdr, &[remove.clone(), fill.clone()]), "any Fill blocks the charge");
+    // Without Fill the charge is exactly enabled() && handles(depth) — the same two predicates
+    // `gpu::run` checks first, so a device that cannot render this depth still pays nothing.
+    let expected_no_fill = lightcraft_gpu::enabled() && lightcraft_gpu::handles(OutputDepth::U8, false, lightcraft_pipeline::Overlay::None);
+    assert_eq!(
+        charge_gpu_upload(OutputDepth::U8, std::slice::from_ref(&remove)),
+        expected_no_fill,
+        "empty/Remove spots keep the enabled && handles term"
+    );
+    let expected_u16 = lightcraft_gpu::enabled() && lightcraft_gpu::handles(OutputDepth::U16, false, lightcraft_pipeline::Overlay::None);
+    assert!(!expected_u16, "the GPU never handles U16 — an unsupported depth must not charge");
+    assert_eq!(charge_gpu_upload(OutputDepth::U16, &[remove]), expected_u16);
+}
+
 #[test]
 fn export_parallelism_is_one_on_a_small_machine() {
     // Side-by-side lanes freeze an 8 GB desktop (issue #1726); the relation holds whenever

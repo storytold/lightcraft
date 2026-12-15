@@ -279,7 +279,7 @@ fn prepare_guarded(
         let (nw, nh) = lightcraft_pipeline::native_output_size(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop);
         let native_px = (nw.round().max(1.0) * nh.round().max(1.0)) as usize;
         let label = p.file_name.clone();
-        let denoise = p.develop.denoise_amount() > 0.0;
+        let denoise = charge_denoise(p);
         let meta = export_metadata(p, &session.catalog, o);
         let gain_map = o.hdr_output() && o.format == ExportFormat::Jpeg;
         let mut job = session.export_job(id, w, h, o.effective_space(), o.effective_depth())?;
@@ -294,10 +294,7 @@ fn prepare_guarded(
             gain_map,
             o.effective_depth(),
             denoise,
-            // GPU upload only when a GPU render of this output would run: enabled (not merely
-            // initialized — ready() is true when LIGHTCRAFT_GPU=0), and a depth the kernels write
-            // (U8 / F32Hdr). U16 and linear-float exports never upload the source.
-            lightcraft_gpu::enabled() && lightcraft_gpu::handles(o.effective_depth(), false, lightcraft_pipeline::Overlay::None),
+            charge_gpu_upload(o.effective_depth(), &job.settings.spots),
         ));
         if let Some(why) = too_big_for_memory((w, h), native_px, weight, crate::memory::total_ram()) {
             return Err(format!("{label}: {why}"));
@@ -385,11 +382,31 @@ pub(super) fn render_weight(full_px: usize, long: usize, level: crate::media::So
     source_px(full_px, long, level).saturating_mul(12).saturating_add(out_px.saturating_mul(36))
 }
 
+/// Whether this export's weight must reserve the source-sized AI-Denoise mix.
+/// Same gate as [`crate::denoise`]'s `denoise_for_settings`: a positive amount on a photo
+/// that can be denoised at all (a raw developed from sensor data on disk). A JPEG that
+/// received Detail via develop.sync never gets a denoise twin, so it must not hold mix bytes.
+pub(super) fn charge_denoise(p: &lightcraft_catalog::Photo) -> bool {
+    p.develop.denoise_amount() > 0.0 && crate::denoise::eligible(p)
+}
+
+/// Whether this export's weight must reserve the GPU source-upload bytes.
+/// Same predicate as `lightcraft_gpu::run`: the device is enabled (not merely initialized —
+/// `ready()` is true when `LIGHTCRAFT_GPU=0`), the depth is one the kernels write
+/// (U8 / F32Hdr, export always uses `proof: None` and `Overlay::None`), and no content-aware
+/// Fill spot is present — those return `NotTried` before the upload.
+pub(super) fn charge_gpu_upload(depth: lightcraft_pipeline::OutputDepth, spots: &[lightcraft_develop::Spot]) -> bool {
+    lightcraft_gpu::enabled()
+        && lightcraft_gpu::handles(depth, false, lightcraft_pipeline::Overlay::None)
+        && !spots.iter().any(|sp| sp.mode == lightcraft_develop::SpotMode::Fill)
+}
+
 /// Working memory [`render_weight`] does not count for this export: a gain-map JPEG holds two
 /// full renders (SDR + HDR) at once, a high-bit-depth file keeps float/16-bit samples beside the
 /// 8-bit image, AI Denoise holds the denoised picture with the plain one at source size, and a
 /// GPU render uploads the source (shared with system RAM on an iGPU). Gain-map and depth terms
-/// are sized by `out_px`; denoise and GPU by `src_px`.
+/// are sized by `out_px`; denoise and GPU by `src_px` — only when [`charge_denoise`] /
+/// [`charge_gpu_upload`] say that path runs.
 pub(super) fn export_weight_extras(
     src_px: usize,
     out_px: usize,
