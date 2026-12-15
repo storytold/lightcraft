@@ -1049,7 +1049,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // bake's domain, never to the output's 0-1 first
         let lo = select(vec3<f32>(0.0), vec3<f32>(pf(F_LUT_MIN), pf(F_LUT_MIN + 1u), pf(F_LUT_MIN + 2u)), clips);
         let hi = select(vec3<f32>(1.0), max(vec3<f32>(pf(F_LUT_MAX), pf(F_LUT_MAX + 1u), pf(F_LUT_MAX + 2u)), lo), clips);
-        let lc = clamp(select(e, lut_hold(e), clips), lo, hi);
+        // (a branch, not `select`: `select` evaluates both sides, so every pixel would pay for `lut_hold` whenever a
+        // table is on, SDR and tables that don't clip included)
+        var held = e;
+        if (clips) {
+            held = lut_hold(e);
+        }
+        let lc = clamp(held, lo, hi);
         let two = clips && (any(hi > vec3<f32>(1.0)) || any(lo < vec3<f32>(0.0)));
         let m = lut_apply(select(lc, lut_hdr_axis(lc, lo, hi), two));
         if (hdr) {
