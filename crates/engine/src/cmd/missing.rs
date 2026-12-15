@@ -264,6 +264,66 @@ mod tests {
         assert_eq!(plan.found.iter().map(|f| f.id).collect::<Vec<_>>(), vec![PhotoId(1)], "{plan:?}");
     }
 
+    /// A file that a photo uses under the other spelling of its name (macOS lists a decomposed name
+    /// composed) is that photo's, and a lost photo whose name composes alike does not take it.
+    #[test]
+    fn a_file_in_use_under_another_spelling_is_not_taken() {
+        let dir = Scratch(std::env::temp_dir().join(format!("lc-find-nfc-in-use-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(dir.0.join("found")).unwrap();
+        // the decomposed file stands for the present photo's own file; the composed one is what a
+        // disk that composes names would list for it
+        std::fs::write(dir.0.join("found").join("Scho\u{308}nau.DNG"), b"raw").unwrap();
+        std::fs::write(dir.0.join("found").join("Sch\u{f6}nau.DNG"), b"raw").unwrap();
+        let present = FindCandidate {
+            id: PhotoId(1),
+            path: dir.0.join("found").join("Scho\u{308}nau.DNG").to_string_lossy().into_owned(),
+            size: 0,
+            hash: None,
+        };
+        let lost = FindCandidate { id: PhotoId(2), path: "D:/Pictures/Sch\u{f6}nau.DNG".into(), size: 0, hash: None };
+        let plan =
+            plan_find_missing(&FindSnapshot { library: 0, revision: 0, photos: vec![present, lost] }, dir.0.join("found").to_str().unwrap()).unwrap();
+        assert!(plan.found.is_empty(), "{plan:?}");
+    }
+
+    /// When the name matches only once composed, a file spelled as the photo's name wins: among
+    /// several files for one photo, and among several photos for one file.
+    #[test]
+    fn a_name_spelled_alike_comes_before_one_that_composes_alike() {
+        let dir = Scratch(std::env::temp_dir().join(format!("lc-find-nfc-alike-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(dir.0.join("both")).unwrap();
+        std::fs::create_dir_all(dir.0.join("one")).unwrap();
+        std::fs::write(dir.0.join("both").join("Scho\u{308}nau.DNG"), b"raw").unwrap();
+        std::fs::write(dir.0.join("both").join("Sch\u{f6}nau.DNG"), b"raw").unwrap();
+        std::fs::write(dir.0.join("one").join("Sch\u{f6}nau.DNG"), b"raw").unwrap();
+        let decomposed = FindCandidate { id: PhotoId(1), path: "D:/a/Scho\u{308}nau.DNG".into(), size: 0, hash: None };
+        let composed = FindCandidate { id: PhotoId(2), path: "D:/b/Sch\u{f6}nau.DNG".into(), size: 0, hash: None };
+        let both =
+            plan_find_missing(&FindSnapshot { library: 0, revision: 0, photos: vec![decomposed] }, dir.0.join("both").to_str().unwrap()).unwrap();
+        let to: Vec<&str> = both.found.iter().map(|f| file_name(&f.to)).collect();
+        assert_eq!(to, vec!["Scho\u{308}nau.DNG"], "{both:?}");
+        let decomposed = FindCandidate { id: PhotoId(1), path: "D:/a/Scho\u{308}nau.DNG".into(), size: 0, hash: None };
+        let one =
+            plan_find_missing(&FindSnapshot { library: 0, revision: 0, photos: vec![decomposed, composed] }, dir.0.join("one").to_str().unwrap())
+                .unwrap();
+        assert_eq!(one.found.iter().map(|f| f.id).collect::<Vec<_>>(), vec![PhotoId(2)], "{one:?}");
+    }
+
+    /// A CJK compatibility ideograph is a different name from its unified form, though NFC makes
+    /// them one.
+    #[test]
+    fn a_compatibility_ideograph_does_not_meet_its_unified_form() {
+        let dir = Scratch(std::env::temp_dir().join(format!("lc-find-nfc-cjk-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(dir.0.join("found")).unwrap();
+        std::fs::write(dir.0.join("found").join("\u{585a}.jpg"), b"raw").unwrap();
+        let lost = FindCandidate { id: PhotoId(1), path: "D:/Pictures/\u{fa10}.jpg".into(), size: 0, hash: None };
+        let plan = plan_find_missing(&FindSnapshot { library: 0, revision: 0, photos: vec![lost] }, dir.0.join("found").to_str().unwrap()).unwrap();
+        assert!(plan.found.is_empty(), "{plan:?}");
+    }
+
     /// Issue #5329: a camera's file counter wraps, so an old photo with no size or hash on record and a
     /// newer one with both can share a file name. The newer photo's file is found by its content; the
     /// old photo, earlier in the catalog, must not take that file by its name alone first.
@@ -456,10 +516,33 @@ impl FindPlan {
 /// size on record agrees. Names are compared composed (NFC): a catalog that passed through macOS
 /// spells `ö` as `o` and a combining mark, while the same file copied to another disk is often
 /// named with the single `ö`, and both name one file. The name is composed again once lower-cased:
-/// lower-casing can make a name compose further (there is no capital J with caron, but `ǰ`).
+/// lower-casing can make a name compose further (there is no capital J with caron, but `ǰ`). CJK
+/// compatibility ideographs are kept as they are ([`crate::text::compose`]): NFC would make them
+/// their unified forms, and so make visibly different names one.
 fn name_key(path: &str) -> String {
-    use unicode_normalization::UnicodeNormalization;
-    path.rsplit(['/', '\\']).next().unwrap_or_default().nfc().collect::<String>().to_lowercase().nfc().collect()
+    crate::text::compose(&crate::text::compose(file_name(path)).to_lowercase())
+}
+
+/// The part of `path` after the last `/` or `\`.
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or_default()
+}
+
+/// A path as Find Missing compares it with the paths photos already use: composed, so a file a
+/// photo uses under one spelling of its name is not taken for another photo under the other.
+fn use_key(path: &str) -> String {
+    crate::text::compose(path)
+}
+
+/// Of the files that match a photo by [`name_key`], the one whose name is spelled as the photo's
+/// (in any letter case), if there is exactly one.
+fn spelled_alike<'a>(recorded: &str, named: &[&'a String]) -> Option<&'a String> {
+    let want = file_name(recorded).to_lowercase();
+    let mut alike = named.iter().copied().filter(|f| file_name(f).to_lowercase() == want);
+    match (alike.next(), alike.next()) {
+        (Some(f), None) => Some(f),
+        _ => None,
+    }
 }
 
 /// The file-system half of Find Missing Photos: which `candidates` are gone, and which file in
@@ -493,10 +576,10 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
     if lost.is_empty() {
         return Ok(plan);
     }
-    let in_use: HashSet<&str> = candidates.iter().map(|c| c.path.as_str()).collect();
+    let in_use: HashSet<String> = candidates.iter().map(|c| use_key(&c.path)).collect();
     // file name (lower case) → candidate paths; size → paths (filled lazily)
     let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
-    let files: Vec<String> = crate::import::expand(&[folder.to_string()], None).into_iter().filter(|f| !in_use.contains(f.as_str())).collect();
+    let files: Vec<String> = crate::import::expand(&[folder.to_string()], None).into_iter().filter(|f| !in_use.contains(&use_key(f))).collect();
     for f in &files {
         let name = name_key(f);
         if !name.is_empty() {
@@ -545,29 +628,43 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
         }
         *slot = hit;
     }
-    for (c, confirmed) in lost.iter().zip(confirmed) {
-        // (1 and 2 read the file's content and found the library's)
-        let verified = confirmed.is_some();
-        let mut hit = confirmed;
-        // 3. same name and size only (no hash, or the file was edited in place): one candidate
-        //    is taken, several are ambiguous and skipped rather than guessed
+    // (1 and 2 read the file's content and found the library's)
+    let verified: Vec<bool> = confirmed.iter().map(Option::is_some).collect();
+    let mut hits = confirmed;
+    // 3. same name and size only (no hash, or the file was edited in place): one candidate
+    //    is taken, several are ambiguous and skipped rather than guessed. A file whose name is
+    //    spelled as the photo's (in any case) is that photo's before a file that matches only
+    //    once both names are composed: first among several files, and first among photos
+    let named = |c: &FindCandidate, used: &HashSet<String>| -> Vec<String> {
+        by_name
+            .get(&name_key(&c.path))
+            .map(|v| v.iter().filter(|f| !used.contains(*f) && (c.size == 0 || size_of(f) == Some(c.size))).cloned().collect())
+            .unwrap_or_default()
+    };
+    for (c, hit) in lost.iter().zip(hits.iter_mut()) {
         if hit.is_none() {
-            let size = c.size;
-            let named: Vec<&String> = by_name
-                .get(&name_key(&c.path))
-                .map(|v| v.iter().filter(|f| !used.contains(*f) && (size == 0 || size_of(f) == Some(size))).collect())
-                .unwrap_or_default();
-            match named.as_slice() {
-                [one] => hit = Some(((*one).clone(), MatchBy::Name)),
-                [] => {}
-                _ => {
-                    plan.ambiguous.push(AmbiguousFile { id: c.id, from: c.path.clone(), candidates: named.iter().map(|f| (*f).clone()).collect() });
-                    continue;
-                }
+            let named = named(c, &used);
+            if let Some(f) = spelled_alike(&c.path, &named.iter().collect::<Vec<_>>()) {
+                used.insert(f.clone());
+                *hit = Some((f.clone(), MatchBy::Name));
             }
         }
+    }
+    for (c, hit) in lost.iter().zip(hits.iter_mut()) {
+        if hit.is_none() {
+            let named = named(c, &used);
+            match named.as_slice() {
+                [one] => {
+                    used.insert(one.clone());
+                    *hit = Some((one.clone(), MatchBy::Name));
+                }
+                [] => {}
+                _ => plan.ambiguous.push(AmbiguousFile { id: c.id, from: c.path.clone(), candidates: named }),
+            }
+        }
+    }
+    for ((c, hit), verified) in lost.iter().zip(hits).zip(verified) {
         let Some((path, by)) = hit else { continue };
-        used.insert(path.clone());
         plan.found.push(FoundFile {
             id: c.id,
             from: c.path.clone(),
@@ -602,7 +699,7 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
             // folder invalidate catalog-wide tallies but leave these claims intact.
             && s.catalog.photos_changed_since(revision, Aspects::FILE.with(Aspects::PRESENCE)).is_none_or(|ids| !ids.is_empty())
     });
-    let mut in_use: HashSet<String> = candidates(&s.catalog).into_iter().collect();
+    let mut in_use: HashSet<String> = candidates(&s.catalog).iter().map(|p| use_key(p)).collect();
     let mut found = Vec::new();
     let mut missing = plan.missing;
     for f in plan.found {
@@ -613,11 +710,11 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
         // same path. The worker verified that previous value only.
         let still_verified =
             || f.verified && f.verified_hash.as_deref().is_some_and(|hash| s.catalog.photo(f.id).and_then(|photo| stored_hash(photo)) == Some(hash));
-        if (stale && !still_verified()) || in_use.contains(&f.to) {
+        if (stale && !still_verified()) || in_use.contains(&use_key(&f.to)) {
             missing = missing.saturating_add(1);
             continue;
         }
-        in_use.insert(f.to.clone());
+        in_use.insert(use_key(&f.to));
         found.push(f);
     }
     let planned = plan.ambiguous.len();

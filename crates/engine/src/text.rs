@@ -58,7 +58,7 @@ pub fn cell_glyphs(font: &FontRef<'_>, data: &harfrust::ShaperData, text: &str, 
 }
 
 /// NFC, except CJK compatibility ideographs, which NFC would swap for their unified forms.
-fn compose(text: &str) -> String {
+pub(crate) fn compose(text: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     let compatibility = |c: char| matches!(c, '\u{F900}'..='\u{FAFF}' | '\u{2F800}'..='\u{2FA1F}');
     let mut out = String::with_capacity(text.len());
