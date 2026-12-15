@@ -253,12 +253,7 @@ fn turn(p: (f32, f32), (sin, cos): (f32, f32), (cx, cy): (f32, f32)) -> (f32, f3
 
 /// Row and column profiles of `pts` turned by `angle` degrees, over a canvas padded by half the
 /// grid on each side. `keep` selects the points.
-fn profiles(
-    pts: &[(f32, f32)],
-    angle: f32,
-    (gw, gh): (usize, usize),
-    keep: impl Fn(f32, f32) -> bool,
-) -> (Vec<f32>, Vec<f32>) {
+fn profiles(pts: &[(f32, f32)], angle: f32, (gw, gh): (usize, usize), keep: impl Fn(f32, f32) -> bool) -> (Vec<f32>, Vec<f32>) {
     let (sin, cos) = angle.to_radians().sin_cos();
     let c = (gw as f32 / 2.0, gh as f32 / 2.0);
     let (pw, ph) = (gw / 2, gh / 2);
@@ -443,7 +438,9 @@ mod tests {
 
     /// A deterministic value in -1..1 for an integer pair.
     fn noise(x: i64, y: i64, seed: u64) -> f32 {
-        let mut h = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ seed.wrapping_mul(0x1656_67B1_9E37_79F9);
+        let mut h = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+            ^ seed.wrapping_mul(0x1656_67B1_9E37_79F9);
         h ^= h >> 29;
         h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
         h ^= h >> 32;
@@ -520,7 +517,10 @@ mod tests {
         let mut outside = 0;
         for i in 0..=n {
             for j in 0..=n {
-                let (u, v) = (found.rect[0] + (found.rect[2] - found.rect[0]) * i as f32 / n as f32, found.rect[1] + (found.rect[3] - found.rect[1]) * j as f32 / n as f32);
+                let (u, v) = (
+                    found.rect[0] + (found.rect[2] - found.rect[0]) * i as f32 / n as f32,
+                    found.rect[1] + (found.rect[3] - found.rect[1]) * j as f32 / n as f32,
+                );
                 let (x, y) = to_truth(u, v);
                 if x < t[0] * wf - slack || x > t[2] * wf + slack || y < t[1] * hf - slack || y > t[3] * hf + slack {
                     outside += 1;

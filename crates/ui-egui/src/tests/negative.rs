@@ -295,3 +295,41 @@ fn arming_a_selector_mid_drag_finishes_the_targeted_adjustment() {
         assert_eq!(h.app.ui.tool, tool);
     }
 }
+
+/// A scan of 360 x 240 pixels: holder, film base with sprocket holes, and a textured frame at
+/// `[0.15, 0.2, 0.85, 0.8]`.
+fn film_scan() -> lightcraft_raster::Rgb32f {
+    let (w, h) = (360usize, 240usize);
+    let mut img = lightcraft_raster::Rgb32f::new(w, h);
+    for (i, px) in img.data.iter_mut().enumerate() {
+        let (u, v) = ((i % w) as f32 / w as f32, (i / w) as f32 / h as f32);
+        *px = if !(0.04..0.96).contains(&u) || !(0.08..0.92).contains(&v) {
+            [0.004; 3]
+        } else if (0.15..0.85).contains(&u) && (0.2..0.8).contains(&v) {
+            let k = 0.3 + 0.2 * ((u * 40.0).sin() + (v * 50.0).cos());
+            [0.8 * k, 0.45 * k, 0.2 * k]
+        } else if (u * 22.0).fract() > 0.3 && (u * 22.0).fract() < 0.7 && ((0.1..0.15).contains(&v) || (0.85..0.9).contains(&v)) {
+            [0.95; 3]
+        } else {
+            [0.8, 0.45, 0.2]
+        };
+    }
+    img
+}
+
+/// The Crop to Frame button crops the active photo to the frame of its scan.
+#[test]
+fn the_crop_to_frame_button_crops_the_active_photo() {
+    let mut h = demo();
+    let id = h.app.session.active().unwrap();
+    h.app.session.media.insert(id, lightcraft_engine::media::SourceLevel::Preview, std::sync::Arc::new(film_scan()));
+    h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
+    h.settle(SETTLE);
+    let crop = |h: &Headless| h.app.session.develop_of(id).unwrap().crop.geometry.rect;
+    let before = crop(&h);
+    click(&mut h, "button:negative-crop-frame");
+    let r = crop(&h);
+    assert_ne!(r, before, "the crop changed");
+    assert!(r.x0 >= 0.14 && r.x1 <= 0.86 && r.y0 >= 0.19 && r.y1 <= 0.81, "{r:?} lies in the frame");
+    assert!(r.width() * r.height() > 0.9 * 0.7 * 0.6, "{r:?} covers most of it");
+}
