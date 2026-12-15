@@ -371,6 +371,12 @@ fn complete_measurement<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option
     Ok(stated.and_then(|m| Some(NegativeMeasurement { base: m.base?, black: m.black?, white: m.white?, balance: m.balance.unwrap_or([1.0; 3]) })))
 }
 
+/// Whether `v` reads as a stored measurement, as [`complete_measurement`] reads it: an object with all its levels. One
+/// without them (`{}`, say) is no measurement.
+pub(crate) fn is_complete_measurement(v: &serde_json::Value) -> bool {
+    complete_measurement(v).ok().flatten().is_some()
+}
+
 impl Default for Negative {
     fn default() -> Self {
         Self {
