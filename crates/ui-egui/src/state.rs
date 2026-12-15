@@ -8,7 +8,7 @@ mod settings;
 mod view;
 
 pub use dialog::{Dialog, NameEdit, SyncCounts, default_preset_groups};
-pub use map::MapUi;
+pub use map::{MapUi, RECENT_TRACKS};
 pub use settings::{
     AppSettings, AppearanceMode, DarkTheme, EditFile, EditFormat, EditSpace, GridBadges, HOT_PIXEL_LIMIT_DEFAULT, HOT_PIXEL_LIMITS, KeywordChips,
     LOUPE_EDGE_CEILING, LOUPE_EDGE_STEP, LaunchLibrary, LightTheme, LightroomImport, MIN_TEXTURE_SIDE, PHOTOCRAFT, PREVIEW_LIMITS, RECENT_LIBRARIES,
@@ -458,7 +458,7 @@ pub struct UiState {
     #[serde(skip)]
     pub person_page: Option<String>,
     /// The person page a photo in the loupe was opened from (`None`: the People view's unnamed faces), and that photo:
-    /// Escape goes back there (not to the grid).
+    /// Escape goes back there (not to the grid), also after stepping to other photos, until the loupe is left.
     #[serde(skip)]
     pub person_from: Option<(Option<String>, u64)>,
     /// The last person page left: the People view offers a way back to it next to its title.
