@@ -157,7 +157,7 @@ impl GrainModel {
             | Process::V16
             | Process::V17
             | Process::V18
-            | Process::V19
+            | Process::V20
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
@@ -171,7 +171,7 @@ impl GrainModel {
             | Process::V16
             | Process::V17
             | Process::V18
-            | Process::V19 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
+            | Process::V20 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -274,7 +274,7 @@ pub struct FinishParams {
     /// A LUT profile and its amount (0..2), applied to the display-encoded colour.
     pub lut: Option<(std::sync::Arc<crate::lut::Lut3d>, f32)>,
     pub tone: ToneMap,
-    /// Camera-look Contrast and Blacks (from V19 also generic raw Blacks), applied after
+    /// Camera-look Contrast and Blacks (from V20 also generic raw Blacks), applied after
     /// the tone map (`None`: another process or path, or both at 0; see [`crate::light_v3`]).
     pub light: Option<crate::light_v3::LightOps>,
     /// Apple ProRAW's tone in Lightroom's chain for process V17 ([`crate::proraw`]). When present,
@@ -309,7 +309,7 @@ pub struct FinishParams {
     /// Where Highlights (global and local) take hold: the smoothstep in the base plane's log2
     /// luminance over grey (Exposure included) from no effect to full.
     pub hl_ramp: [f32; 2],
-    /// Highlights weighs the base plane after Shadows has lifted it (process V19, [`hl_after_shadows`]),
+    /// Highlights weighs the base plane after Shadows has lifted it (process V20, [`hl_after_shadows`]),
     /// not the base plane itself.
     pub hl_after_sh: bool,
     pub clar: f32,
@@ -385,6 +385,7 @@ impl FinishParams {
         let lr = crate::proraw::active(s, info);
         let lr_hs = lr.and_then(|_| crate::proraw::LrHs::new(l.highlights, l.shadows));
         let proraw = lr.map(|t| crate::proraw::ProRawMap::new(t, l.exposure, l.contrast, l.whites, l.blacks, lr_hs.is_some(), peak));
+        let hl_ramp = highlight_ramp(s, bright_key, ev);
         FinishParams {
             peak,
             // the channel mixer and the calibration primaries, composed (each only when its section is on)
@@ -405,8 +406,8 @@ impl FinishParams {
             proof: None,
             hl: if proraw.is_some() { 0.0 } else { (s.light.highlights / 100.0) as f32 },
             sh: if proraw.is_some() { 0.0 } else { tone_slider(s.light.shadows, SHADOWS_EASE, s.process.process()) },
-            hl_ramp: highlight_ramp(s, bright_key, ev),
-            hl_after_sh: hl_after_shadows(s),
+            hl_ramp,
+            hl_after_sh: hl_after_shadows(s, proraw.is_some(), hl_ramp),
             proraw,
             lr_hs,
             clar,
@@ -454,26 +455,28 @@ pub(crate) const BRIGHT_KEY_MAX_SHIFT: f32 = 6.0;
 /// ProRAW has its own chain. Whites alone needs no measurement, even on camera curves:
 /// V18's fitted curve stage already applies it.
 pub(crate) fn needs_bright_key(s: &DevelopSettings, info: &SourceInfo) -> bool {
-    s.process.process() >= Process::V19
+    s.process.process() >= Process::V20
         && crate::proraw::active(s, info).is_none()
         && (s.light.highlights != 0.0 || s.masks.iter().any(|m| m.adjust.highlights != 0.0))
 }
 
 pub(crate) fn highlight_ramp(s: &DevelopSettings, bright_key: Option<f32>, ev: f32) -> [f32; 2] {
-    if s.process.process() < Process::V19 {
+    if s.process.process() < Process::V20 {
         return HL_RAMP;
     }
     let shift = bright_key.map_or(0.0, |k| bright_shift(k + ev));
     HL_RAMP.map(|e| e - shift)
 }
 
-/// Process V19 weighs Highlights at the level Shadows has lifted the base plane to: Shadows, then
+/// Process V20 weighs Highlights at the level Shadows has lifted the base plane to: Shadows, then
 /// Highlights, each a monotone map of the base plane's log luminance, so their composition is one
 /// too. V18 adds the two at the same level: the frame-keyed ramp ([`highlight_ramp`]) can move
-/// Highlights down onto Shadows' ramp, and there the two slopes added up to an inversion (−1.45 in
-/// log luminance at Highlights −100 with global and masked Shadows +100, a 3 EV shift).
-pub(crate) fn hl_after_shadows(s: &DevelopSettings) -> bool {
-    s.process.process() >= Process::V19
+/// Highlights down onto Shadows' ramp, and there the two slopes add up to an inversion (the output's
+/// log luminance against the input's reaches a slope of −0.50 at Highlights −100 with global and
+/// masked Shadows +100). Only a moved `ramp` needs this: a frame that keeps [`HL_RAMP`], and Apple
+/// ProRAW (mask Highlights and Shadows), add the two as V18 does.
+pub(crate) fn hl_after_shadows(s: &DevelopSettings, proraw: bool, ramp: [f32; 2]) -> bool {
+    s.process.process() >= Process::V20 && !proraw && ramp != HL_RAMP
 }
 
 pub(crate) fn bright_shift(key: f32) -> f32 {
@@ -561,10 +564,10 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
             None => ToneMap::display_hdr(l.contrast, l.whites, l.blacks, peak),
         },
         // V17, with Whites moved out of the tone map: the curve stage applies Whites (`crate::curve_stage`)
-        Process::V18 | Process::V19 => match info.camera_tone.as_ref().filter(|_| info.raw) {
+        Process::V18 | Process::V20 => match info.camera_tone.as_ref().filter(|_| info.raw) {
             Some(curve) => ToneMap::camera_rolloff_hdr(curve, 0.0, 0.0, 0.0, peak),
-            // V19 applies global raw Blacks in LightOps, before fitted Whites.
-            None if info.raw && s.process.process() >= Process::V19 => ToneMap::rolloff_hdr(l.contrast, 0.0, 0.0, peak),
+            // V20 applies global raw Blacks in LightOps, before fitted Whites.
+            None if info.raw && s.process.process() >= Process::V20 => ToneMap::rolloff_hdr(l.contrast, 0.0, 0.0, peak),
             None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
             None => ToneMap::display_hdr(l.contrast, 0.0, l.blacks, peak),
         },
@@ -987,12 +990,12 @@ fn proraw_tone(map: &crate::proraw::ProRawMap, lr_hs: Option<&crate::proraw::LrH
 
 /// For the tests: the lowest slope of `base + hs_delta` over the base plane's log luminance at
 /// Highlights −100 with global Shadows +100 and a mask's Shadows +100 (a local term of 1), the
-/// highlight ramp shifted 0 to 6 EV: as rendered (V19), and with Highlights read at the base itself.
+/// highlight ramp shifted 0 to 6 EV: as rendered (V20), and with Highlights read at the base itself.
 #[cfg(test)]
 pub(crate) fn hs_sweep_min_slope() -> (f32, f32) {
-    let mut s = DevelopSettings { process: Process::V19.version(), ..Default::default() };
+    let mut s = DevelopSettings { process: Process::V20.version(), ..Default::default() };
     s.light.highlights = -100.0;
-    let sh = tone_slider(100.0, SHADOWS_EASE, Process::V19) + 1.0;
+    let sh = tone_slider(100.0, SHADOWS_EASE, Process::V20) + 1.0;
     let mut worst = (f32::MAX, f32::MAX);
     for tenth in 0..=60 {
         let shift = tenth as f32 / 10.0;
@@ -1009,14 +1012,14 @@ pub(crate) fn hs_sweep_min_slope() -> (f32, f32) {
             space: OutputSpace::Srgb,
             draft: false,
         });
-        assert!(fp.hl_after_sh);
-        for after in [true, false] {
+        let rendered = fp.hl_after_sh;
+        assert_eq!(rendered, shift > 0.0);
+        for (after, w) in [(rendered, &mut worst.0), (false, &mut worst.1)] {
             fp.hl_after_sh = after;
             let fp = &fp;
             let f = |b: f32| b + hs_delta(fp, fp.hl, sh, b);
             let step = 0.005;
             let slope = (0..4000).map(|i| -14.0 + i as f32 * step).map(|b| (f(b + step) - f(b)) / step).fold(f32::MAX, f32::min);
-            let w = if after { &mut worst.0 } else { &mut worst.1 };
             *w = w.min(slope);
         }
     }

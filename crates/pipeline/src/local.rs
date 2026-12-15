@@ -391,7 +391,7 @@ pub(crate) fn frame_context(src: ProxySource<'_>, info: &SourceInfo, s: &Develop
 /// Fraction of the frame's pixels at or above its bright key ([`frame_bright_key`]).
 pub const BRIGHT_KEY_TAIL: f32 = 0.02;
 
-/// The whole output frame's bright key from process V19: the log2 luminance over middle grey (before
+/// The whole output frame's bright key from process V20: the log2 luminance over middle grey (before
 /// Exposure) that the brightest [`BRIGHT_KEY_TAIL`] of the frame reaches, measured on a small render
 /// of the whole frame (`proxy_w` × `proxy_h`, white-balanced, with the camera's local tone mapping,
 /// blurred over about 1 % of its long edge so single specular pixels don't set it). The same small

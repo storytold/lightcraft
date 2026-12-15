@@ -132,8 +132,10 @@ pub enum Process {
     /// blue curves per channel, before the colour stage (`lightcraft_pipeline::curve_stage`,
     /// `docs/curve-stage.md`).
     V18,
-    /// V18 with Highlights keyed to the bright tones of the whole frame and more even global Blacks steps on raws (#1371).
-    V19,
+    /// Highlights keyed to the bright tones of the whole frame and more even global Blacks steps on raws (#1371).
+    /// 19 is taken by signed shadow noise through colour noise reduction (#2598); until that process is in
+    /// [`Self::ALL`], a saved 19 renders as V18.
+    V20,
 }
 
 impl Process {
@@ -155,9 +157,9 @@ impl Process {
         Process::V16,
         Process::V17,
         Process::V18,
-        Process::V19,
+        Process::V20,
     ];
-    pub const LATEST: Process = Process::V19;
+    pub const LATEST: Process = Process::V20;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -176,7 +178,7 @@ impl Process {
             Process::V16 => ProcessVersion(16),
             Process::V17 => ProcessVersion(17),
             Process::V18 => ProcessVersion(18),
-            Process::V19 => ProcessVersion(19),
+            Process::V20 => ProcessVersion(20),
         }
     }
 }

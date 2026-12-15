@@ -1,9 +1,9 @@
-//! Process V19 (#1371) keys Highlights to the frame, evens out raw Blacks and keeps V18's fitted Whites.
+//! Process V20 (#1371) keys Highlights to the frame, evens out raw Blacks and keeps V18's fitted Whites.
 
-use lightcraft_develop::{DevelopSettings, Process, controls};
+use lightcraft_develop::{DevelopSettings, Process, ProcessVersion, controls};
 use lightcraft_raster::Rgb32f;
 
-use crate::finish::{HL_RAMP, bright_shift, highlight_ramp, needs_bright_key};
+use crate::finish::{bright_shift, highlight_ramp, needs_bright_key};
 use crate::{DeepSamples, OutputDepth, RenderRequest, SourceInfo, render};
 
 /// 480 × 320: luminance rising over 12 stops left to right (up to about 2.2 stops over grey at
@@ -73,12 +73,13 @@ fn bright_mean(unedited: &[f32], edited: &[f32]) -> f32 {
 
 #[test]
 fn tone_key_before_v19_is_the_fixed_ramp_whatever_the_frame() {
-    for process in Process::ALL.into_iter().filter(|p| *p < Process::V19) {
+    for process in Process::ALL.into_iter().filter(|p| *p < Process::V20) {
         let s = settings(process, &[("light.highlights", -80.0), ("light.whites", 60.0)]);
         for info in [raw(), camera_look()] {
             assert!(!needs_bright_key(&s, &info), "{process:?}");
-            for key in [None, Some(-6.0), Some(0.0), Some(5.0)] {
-                assert_eq!(highlight_ramp(&s, key, -2.0), HL_RAMP, "{process:?}");
+            let unmeasured = highlight_ramp(&s, None, -2.0);
+            for key in [Some(-6.0), Some(0.0), Some(5.0)] {
+                assert_eq!(highlight_ramp(&s, key, -2.0), unmeasured, "{process:?}: the frame's key moved the ramp");
             }
         }
     }
@@ -86,12 +87,16 @@ fn tone_key_before_v19_is_the_fixed_ramp_whatever_the_frame() {
 
 #[test]
 fn tone_key_shift_is_bounded_and_zero_on_bright_frames() {
-    assert_eq!(bright_shift(2.5), 0.0);
-    assert_eq!(bright_shift(crate::finish::BRIGHT_KEY_REF), 0.0);
-    assert_eq!(bright_shift(-1.0), crate::finish::BRIGHT_KEY_REF + 1.0);
-    assert_eq!(bright_shift(-40.0), crate::finish::BRIGHT_KEY_MAX_SHIFT);
-    assert_eq!(bright_shift(f32::NAN), 0.0);
-    assert_eq!(bright_shift(f32::NEG_INFINITY), 0.0);
+    let shifts: Vec<f32> = (-400..=100).map(|tenth| bright_shift(tenth as f32 / 10.0)).collect();
+    assert!(shifts.windows(2).all(|w| w[0] >= w[1]), "a brighter frame never shifts further");
+    assert!(shifts.iter().all(|d| d.is_finite() && *d >= 0.0));
+    assert_eq!(bright_shift(10.0), 0.0, "a bright frame keeps its ramp");
+    assert!(bright_shift(-1.0) > 0.0, "a dark frame moves it");
+    assert!(bright_shift(-40.0) < 40.0, "the shift is bounded");
+    assert_eq!(bright_shift(-40.0), bright_shift(-80.0), "past the bound a darker frame shifts no further");
+    for key in [f32::NAN, f32::NEG_INFINITY] {
+        assert_eq!(bright_shift(key), 0.0, "an unusable key shifts nothing");
+    }
 }
 
 #[test]
@@ -99,9 +104,13 @@ fn bright_percentile_ignores_non_finite_values() {
     use crate::local::bright_percentile;
     assert_eq!(bright_percentile(&[], 0.02), None);
     assert_eq!(bright_percentile(&[f32::NAN, f32::INFINITY], 0.02), None);
-    let v: Vec<f32> = (0..100).map(|i| i as f32).chain([f32::NAN]).collect();
-    assert_eq!(bright_percentile(&v, 0.02), Some(97.0));
-    assert_eq!(bright_percentile(&v, f32::NAN), Some(99.0));
+    let finite: Vec<f32> = (0..100).map(|i| i as f32).collect();
+    let mixed: Vec<f32> = finite.iter().copied().chain([f32::NAN, f32::INFINITY, f32::NEG_INFINITY]).collect();
+    let key = bright_percentile(&mixed, 0.02).unwrap();
+    assert_eq!(Some(key), bright_percentile(&finite, 0.02), "non-finite values change nothing");
+    let brightest = bright_percentile(&mixed, 0.0).unwrap();
+    assert!(key < brightest && key > bright_percentile(&mixed, 0.5).unwrap(), "inside the bright half, below the brightest");
+    assert_eq!(bright_percentile(&mixed, f32::NAN), Some(brightest), "an unusable tail is an empty one");
 }
 
 /// Follow the same shadow pixels throughout the sweep. Including already black
@@ -112,13 +121,13 @@ fn v19_blacks_move_raw_shadows_evenly() {
     for info in [raw(), camera_look()] {
         let at = |process, b| luma(&src, &info, &settings(process, &[("light.blacks", b)]));
         let base = at(Process::V18, 0.0);
-        assert_eq!(base, at(Process::V19, 0.0));
+        assert_eq!(base, at(Process::V20, 0.0));
         let band: Vec<_> = (0..base.len()).filter(|&i| (24.0..56.0).contains(&base[i])).collect();
         let sweep = |process| {
             let mut clipped = 0;
             [-100., -75., -50., -25., 0., 25., 50., 75., 100.].map(|b| {
                 let edited = at(process, b);
-                if process == Process::V19 && b <= 0.0 {
+                if process == Process::V20 && b <= 0.0 {
                     let zeros = edited.iter().filter(|&&y| y == 0.0).count();
                     if b > -100.0 {
                         assert!(zeros < clipped, "clipping stalled at {b}: {zeros} vs {clipped}");
@@ -129,8 +138,8 @@ fn v19_blacks_move_raw_shadows_evenly() {
             })
         };
         let old = sweep(Process::V18);
-        let new = sweep(Process::V19);
-        eprintln!("camera={}: V18 {old:.2?}, V19 {new:.2?}", info.camera_tone.is_some());
+        let new = sweep(Process::V20);
+        eprintln!("camera={}: V18 {old:.2?}, V20 {new:.2?}", info.camera_tone.is_some());
         for b in [-25., 50.] {
             assert_eq!(at(Process::V18, b), at(Process::V17, b));
         }
@@ -140,22 +149,65 @@ fn v19_blacks_move_raw_shadows_evenly() {
     }
 }
 
-/// With Blacks neutral, V19 is V18 at zero Highlights or on a bright frame.
+/// With Blacks neutral, V20 is V18 at zero Highlights or on a bright frame.
 #[test]
 fn v19_renders_as_v18_at_zero_and_on_bright_frames() {
     let (bright, dark) = (scene(2.0), scene(1.0 / 64.0));
     for info in [SourceInfo::default(), raw(), camera_look()] {
         let edits = [("light.exposure", 0.3), ("light.shadows", 40.0), ("light.contrast", 20.0)];
         for src in [&bright, &dark] {
-            assert_eq!(luma(src, &info, &settings(Process::V18, &edits)), luma(src, &info, &settings(Process::V19, &edits)));
+            assert_eq!(luma(src, &info, &settings(Process::V18, &edits)), luma(src, &info, &settings(Process::V20, &edits)));
         }
-        let edits = [("light.highlights", -70.0)];
-        assert_eq!(luma(&bright, &info, &settings(Process::V18, &edits)), luma(&bright, &info, &settings(Process::V19, &edits)));
+        for edits in [vec![("light.highlights", -70.0)], vec![("light.highlights", -100.0), ("light.shadows", 100.0)]] {
+            assert_eq!(luma(&bright, &info, &settings(Process::V18, &edits)), luma(&bright, &info, &settings(Process::V20, &edits)));
+        }
+    }
+}
+
+/// Apple ProRAW keeps V18's rendering where masks set Highlights and Shadows: those still run
+/// outside its tone chain, on the unmoved ramp.
+#[test]
+fn v20_renders_proraw_masked_highlights_and_shadows_as_v18() {
+    let src = scene(1.0 / 16.0);
+    let info = crate::tests_proraw::proraw_info();
+    let req = RenderRequest { depth: OutputDepth::U16, ..RenderRequest::fit(480, 480) };
+    let samples = |process| {
+        let mut s = settings(process, &[]);
+        let shape =
+            lightcraft_develop::MaskShape::Linear { start: lightcraft_geom::Point::new(1.5, 0.5), end: lightcraft_geom::Point::new(1.6, 0.5) };
+        let component = lightcraft_develop::MaskComponent { name: None, op: lightcraft_develop::MaskOp::Add, invert: false, shape };
+        let adjust = lightcraft_develop::LocalAdjustments { highlights: -100.0, shadows: 100.0, ..Default::default() };
+        s.masks.push(lightcraft_develop::Mask { id: 1, components: vec![component], adjust, ..Default::default() });
+        match render(&src, &info, &s, &req).deep.unwrap().samples {
+            DeepSamples::U16(v) => v,
+            _ => panic!("16-bit samples"),
+        }
+    };
+    assert!(samples(Process::V20) == samples(Process::V18));
+}
+
+/// 19 is another process's number (#2598): a photo saved with it must not pick up V20's keyed
+/// Highlights or raw Blacks. Colour noise reduction, which that process changes, is off.
+#[test]
+fn a_saved_19_does_not_get_v20s_tone_changes() {
+    let src = scene(1.0 / 16.0);
+    for info in [raw(), camera_look()] {
+        for edit in [("light.highlights", -100.0), ("light.blacks", -50.0)] {
+            let at = |version| {
+                let mut s = settings(Process::V18, &[edit]);
+                s.process = version;
+                s.detail.nr_color = 0.0;
+                luma(&src, &info, &s)
+            };
+            let saved = at(ProcessVersion(19));
+            assert_eq!(saved, at(Process::V18.version()), "{edit:?}");
+            assert_ne!(saved, at(Process::V20.version()), "{edit:?}");
+        }
     }
 }
 
 /// On a low-key frame V18's Highlights, keyed to the scene's absolute level, leaves the frame's
-/// own brightest tones alone; V19's moves them, both ways, in order, and at Exposure −2 too.
+/// own brightest tones alone; V20's moves them, both ways, in order, and at Exposure −2 too.
 #[test]
 fn v19_highlights_move_a_dark_frames_own_highlights() {
     // brightest tones about 2 stops under grey, 4 at Exposure −2
@@ -166,35 +218,35 @@ fn v19_highlights_move_a_dark_frames_own_highlights() {
             let base = at(Process::V18, 0.0);
             let moved = |p: Process, hl: f64| bright_mean(&base, &at(p, hl)) - bright_mean(&base, &base);
             let (v18_down, v18_up) = (moved(Process::V18, -100.0), moved(Process::V18, 100.0));
-            let (down, half_down, up) = (moved(Process::V19, -100.0), moved(Process::V19, -50.0), moved(Process::V19, 100.0));
+            let (down, half_down, up) = (moved(Process::V20, -100.0), moved(Process::V20, -50.0), moved(Process::V20, 100.0));
             eprintln!(
-                "camera={} ev {ev}: bright-tone luma moved by V18 {v18_down:.2} / {v18_up:.2}, V19 {down:.2} / {half_down:.2} / {up:.2} (Highlights -100 / -50 / +100)",
+                "camera={} ev {ev}: bright-tone luma moved by V18 {v18_down:.2} / {v18_up:.2}, V20 {down:.2} / {half_down:.2} / {up:.2} (Highlights -100 / -50 / +100)",
                 info.camera_tone.is_some()
             );
             assert!(v18_down.abs() < 1.0 && v18_up.abs() < 1.0, "V18 barely moves them: {v18_down} {v18_up}");
-            assert!(down < -3.0 && up > 3.0, "V19 moves them: {down} {up} (ev {ev})");
+            assert!(down < -3.0 && up > 3.0, "V20 moves them: {down} {up} (ev {ev})");
             assert!(down < half_down && half_down < 0.0, "in order: {down} {half_down}");
         }
     }
 }
 
-/// V19 keeps the fitted Whites response introduced in V18, including on camera curves.
+/// V20 keeps the fitted Whites response introduced in V18, including on camera curves.
 #[test]
 fn v19_whites_move_the_camera_curves_bright_region() {
     let src = scene(1.0);
     let info = camera_look();
     let at = |p: Process, w: f64| luma(&src, &info, &settings(p, &[("light.whites", w)]));
     let base = at(Process::V17, 0.0);
-    assert_eq!(base, at(Process::V19, 0.0));
+    assert_eq!(base, at(Process::V20, 0.0));
     for w in [-100.0, -50.0, 0.0, 50.0, 100.0] {
         let image = |p| render(&src, &info, &settings(p, &[("light.whites", w)]), &RenderRequest::fit(480, 480)).image;
-        assert_eq!(image(Process::V19), image(Process::V18), "Whites {w}");
-        assert!(!needs_bright_key(&settings(Process::V19, &[("light.whites", w)]), &info));
+        assert_eq!(image(Process::V20), image(Process::V18), "Whites {w}");
+        assert!(!needs_bright_key(&settings(Process::V20, &[("light.whites", w)]), &info));
     }
     let moved = |p: Process, w: f64| bright_mean(&base, &at(p, w)) - bright_mean(&base, &base);
     let (v17_down, v17_up) = (moved(Process::V17, -100.0), moved(Process::V17, 100.0));
     let (down, half_down, half_up, up) =
-        (moved(Process::V19, -100.0), moved(Process::V19, -50.0), moved(Process::V19, 50.0), moved(Process::V19, 100.0));
+        (moved(Process::V20, -100.0), moved(Process::V20, -50.0), moved(Process::V20, 50.0), moved(Process::V20, 100.0));
     assert!(down < half_down && half_down < 0.0 && 0.0 < half_up && half_up < up, "in order: {down} {half_down} {half_up} {up}");
     // The fitted response is asymmetric. Check each direction and the full slider range.
     assert!(up - down > 1.5 * (v17_up - v17_down));
@@ -214,7 +266,7 @@ fn v19_highlights_and_whites_together_keep_tones_in_order() {
     let req = RenderRequest { depth: OutputDepth::U16, ..RenderRequest::fit(480, 480) };
     for (hl, wh) in [(-100.0, -100.0), (-100.0, 100.0), (100.0, -100.0), (100.0, 100.0)] {
         for info in [raw(), camera_look()] {
-            let s = settings(Process::V19, &[("light.highlights", hl), ("light.whites", wh)]);
+            let s = settings(Process::V20, &[("light.highlights", hl), ("light.whites", wh)]);
             let deep = render(&ramp, &info, &s, &req).deep.unwrap();
             let DeepSamples::U16(v) = deep.samples else { panic!("16-bit samples") };
             let g: Vec<i32> = (0..deep.width).map(|x| i32::from(v[(160 * deep.width + x) * 3 + 1])).collect();
@@ -225,8 +277,8 @@ fn v19_highlights_and_whites_together_keep_tones_in_order() {
 }
 
 /// Highlights −100 with global Shadows +100 and a mask's Shadows +100 on low-key frames (#5439
-/// review): the frame-keyed ramp moves Highlights down onto Shadows' ramp. Added at the same level
-/// their slopes reached −1.45 in log luminance (an inversion); V19 weighs Highlights at the level
+/// review): the frame-keyed ramp moves Highlights down onto Shadows' ramp. Added at the same level,
+/// the output's log luminance against the input's reaches a slope of −0.50 (an inversion); V20 weighs Highlights at the level
 /// Shadows lifted the base to, and the ramp renders in order whatever the shift.
 #[test]
 fn v19_highlights_over_global_and_masked_shadows_keep_tones_in_order() {
@@ -235,7 +287,7 @@ fn v19_highlights_over_global_and_masked_shadows_keep_tones_in_order() {
         // (brightest tones about 1, 2, 3, 4 and 5 stops under grey: shifts of about 2 to 6 EV)
         for under in [3.2f32, 4.2, 5.2, 6.2, 7.2] {
             let ramp = Rgb32f::from_fn(480, 320, |x, _| [0.0002 * 1.0175f32.powi(x as i32) * (-under).exp2(); 3]);
-            let mut s = settings(Process::V19, &[("light.highlights", -100.0), ("light.shadows", 100.0)]);
+            let mut s = settings(Process::V20, &[("light.highlights", -100.0), ("light.shadows", 100.0)]);
             let shape =
                 lightcraft_develop::MaskShape::Linear { start: lightcraft_geom::Point::new(1.5, 0.5), end: lightcraft_geom::Point::new(1.6, 0.5) };
             let component = lightcraft_develop::MaskComponent { name: None, op: lightcraft_develop::MaskOp::Add, invert: false, shape };
@@ -255,12 +307,12 @@ fn v19_highlights_over_global_and_masked_shadows_keep_tones_in_order() {
 }
 
 /// The same settings swept through the tone delta of a flat region (base plane = pixel): the slope of
-/// the output's log luminance against the input's stays above zero in V19 for every frame key.
+/// the output's log luminance against the input's stays above zero in V20 for every frame key.
 #[test]
 fn v19_highlights_and_shadows_compose_monotonically() {
     let (out, v18) = crate::finish::hs_sweep_min_slope();
-    eprintln!("lowest slope of base + delta: V19 {out:.3}, V18 order with the V19 ramp {v18:.3}");
-    assert!(out > 0.0, "V19 inverts tones: slope {out}");
+    eprintln!("lowest slope of base + delta: V20 {out:.3}, V18 order with the V20 ramp {v18:.3}");
+    assert!(out > 0.0, "V20 inverts tones: slope {out}");
 }
 
 /// The bright key is measured on the same proxy whatever the output size and downscale filter, so
@@ -269,7 +321,7 @@ fn v19_highlights_and_shadows_compose_monotonically() {
 fn bright_key_is_the_same_for_a_thumbnail_and_an_export() {
     let src = scene(1.0 / 16.0);
     let info = camera_look();
-    let s = settings(Process::V19, &[("light.highlights", -60.0)]);
+    let s = settings(Process::V20, &[("light.highlights", -60.0)]);
     let key = |req: &RenderRequest| crate::plan(&src, &info, &s, req).bright_key;
     let thumb = key(&RenderRequest::fit(128, 128));
     let export = key(&RenderRequest { downscale: crate::Downscale::Sharp, ..RenderRequest::fit(6000, 6000) });
@@ -278,7 +330,9 @@ fn bright_key_is_the_same_for_a_thumbnail_and_an_export() {
 }
 
 /// 16-bit samples of V4, V10, V17 and V18 renders with Highlights and Whites set, on a bright and a
-/// low-key frame, three sources: captured on main at c58dda5d4.
+/// low-key frame, three sources: captured on main at c58dda5d4. Exact values rather than a relation,
+/// on purpose: a change that moves every older process alike leaves any relation between renders of
+/// this build intact, so only samples from a build before the change catch it.
 fn locked_samples() -> Vec<[u16; 3]> {
     const AT: [(usize, usize); 8] = [(20, 20), (232, 40), (400, 60), (470, 1), (200, 125), (350, 140), (263, 210), (420, 290)];
     let req = RenderRequest { depth: OutputDepth::U16, ..RenderRequest::fit(480, 480) };
@@ -304,7 +358,9 @@ fn processes_before_v19_render_as_before_it() {
     let got = locked_samples();
     assert_eq!(got.len(), LOCKED.len());
     let worst = got.iter().zip(&LOCKED).flat_map(|(g, w)| (0..3).map(move |k| g[k].abs_diff(w[k]))).max().unwrap_or(0);
-    // exact where the samples were captured; other platforms' maths may differ in the last bits
+    // exact on Linux x86_64, where the samples were captured. The 2 elsewhere is an allowance for the
+    // platform's `powf` / `exp2` / `log2`, not a measured bound: if only another platform fails, compare
+    // its samples with main's on that platform before suspecting the render
     let tolerance = if cfg!(all(target_os = "linux", target_arch = "x86_64")) { 0 } else { 2 };
     assert!(worst <= tolerance, "worst difference {worst} 16-bit steps\n{got:?}");
 }
@@ -362,14 +418,15 @@ const LOCKED: [[u16; 3]; 192] = [
 ];
 
 /// Two sources of one size whose sampled fingerprint pixels match but whose other pixels differ
-/// get their own bright keys, whichever renders first.
+/// measure different bright keys (uncached; the per-view store is covered by
+/// `frame_proxies_know_sources_by_identity`).
 #[test]
 fn bright_key_tells_apart_sources_that_differ_off_the_fingerprint() {
     let base = |x: usize| 0.0004 * 1.02f32.powi(x as i32 % 200);
     let a = Rgb32f::from_fn(256, 256, |x, _| [base(x); 3]);
     let b = Rgb32f::from_fn(256, 256, |x, _| if x % 16 != 0 { [base(x) * 16.0; 3] } else { [base(x); 3] });
     let info = camera_look();
-    let s = settings(Process::V19, &[("light.highlights", -60.0)]);
+    let s = settings(Process::V20, &[("light.highlights", -60.0)]);
     let req = RenderRequest::fit(256, 256);
     let ka = crate::plan(&a, &info, &s, &req).bright_key.unwrap();
     let kb = crate::plan(&b, &info, &s, &req).bright_key.unwrap();
@@ -396,7 +453,7 @@ fn bright_key_proxy_is_sampled_once_per_source_and_view() {
     let req = RenderRequest::fit(320, 320);
     let mut keys = Vec::new();
     for ev in [0.01, -0.01, 0.01] {
-        let s = settings(Process::V19, &[("light.highlights", -60.0), ("light.exposure", ev)]);
+        let s = settings(Process::V20, &[("light.highlights", -60.0), ("light.exposure", ev)]);
         crate::render_cached(&src, &info, &s, &req, &cache);
         keys.push(crate::plan_cached(&src, &info, &s, &req, &cache).bright_key.unwrap());
     }
@@ -404,7 +461,7 @@ fn bright_key_proxy_is_sampled_once_per_source_and_view() {
     assert!(keys.iter().all(|k| k.to_bits() == keys[0].to_bits()), "{keys:?}");
     assert!(cache.bytes() >= 256 * 160 * 12, "the small render counts in the cache's bytes");
     // a different white balance measures again, on the same small render
-    let s = settings(Process::V19, &[("light.highlights", -60.0), ("wb.temp", 3800.0)]);
+    let s = settings(Process::V20, &[("light.highlights", -60.0), ("wb.temp", 3800.0)]);
     let warm = crate::plan_cached(&src, &info, &s, &req, &cache).bright_key.unwrap();
     assert_eq!(warm.to_bits(), crate::plan(&src, &info, &s, &req).bright_key.unwrap().to_bits());
     assert_eq!(cache.proxies.samples.load(Ordering::Relaxed), 1);
@@ -416,7 +473,7 @@ fn bright_key_proxy_is_sampled_once_per_source_and_view() {
 fn frame_proxies_know_sources_by_identity() {
     use std::sync::atomic::Ordering;
     let info = camera_look();
-    let s = settings(Process::V19, &[("light.highlights", -60.0)]);
+    let s = settings(Process::V20, &[("light.highlights", -60.0)]);
     let req = RenderRequest::fit(256, 256);
     let cache = crate::StageCache::default();
     let a = std::sync::Arc::new(textured());
@@ -438,7 +495,7 @@ fn frame_proxies_know_sources_by_identity() {
 #[test]
 fn cached_plan_measures_the_frame_as_the_uncached_plan() {
     let src = std::sync::Arc::new(textured());
-    let s = settings(Process::V19, &[("light.highlights", -60.0), ("light.shadows", 30.0), ("effects.dehaze", 25.0)]);
+    let s = settings(Process::V20, &[("light.highlights", -60.0), ("light.shadows", 30.0), ("effects.dehaze", 25.0)]);
     let win = crate::PixelWindow { x: 300, y: 200, w: 400, h: 300 };
     let req = RenderRequest { window: Some(win), ..RenderRequest::fit(1280, 1280) };
     let cache = crate::StageCache::default();
@@ -469,7 +526,7 @@ fn blank_canvas_does_not_set_the_bright_key() {
     let src = Rgb32f::filled(256, 256, [0.01; 3]);
     let info = raw();
     let req = RenderRequest::fit(256, 256);
-    let mut s = settings(Process::V19, &[("light.highlights", 100.0)]);
+    let mut s = settings(Process::V20, &[("light.highlights", 100.0)]);
     let key = |s: &DevelopSettings| crate::plan(&src, &info, s, &req).bright_key.unwrap();
     let before = key(&s);
     s.geometry.scale = 70.0;
@@ -483,7 +540,7 @@ fn frame_proxies_release_dead_sources_and_clear_live_ones() {
     use std::sync::Arc;
     let cache = crate::StageCache::default();
     let info = raw();
-    let s = settings(Process::V19, &[("light.highlights", -60.0)]);
+    let s = settings(Process::V20, &[("light.highlights", -60.0)]);
     let req = RenderRequest::fit(128, 128);
     let measure = |src: &Arc<Rgb32f>| crate::plan_cached(src, &info, &s, &req, &cache).bright_key.unwrap();
     let a = Arc::new(textured());

@@ -261,7 +261,8 @@ pub fn check_brush_budget(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, 
     if !s.masks.iter().any(brush) {
         return Ok(());
     }
-    let p = plan(src, info, s, req);
+    // only the frame and the output size are read: no need to measure the bright key
+    let p = plan_with(local::ProxySource::Direct(src), info, s, req, false);
     for m in s.masks.iter().filter(|m| brush(m)) {
         for c in &m.components {
             if let lightcraft_develop::MaskShape::Brush { strokes } = &c.shape
@@ -556,7 +557,7 @@ pub struct Plan<'a> {
     /// reduced size, for a windowed render (whose pixels hold a small part of it; see
     /// [`local::frame_context`]).
     pub frame_context: Option<Plane>,
-    /// The whole frame's bright key from process V19 (log2 luminance over grey before Exposure that
+    /// The whole frame's bright key from process V20 (log2 luminance over grey before Exposure that
     /// its brightest tones reach, [`local::frame_bright_key`]): Highlights acts on the frame's own
     /// bright tones. `None` when unused.
     pub bright_key: Option<f32>,
@@ -576,17 +577,24 @@ const CONTEXT_PROXY_EDGE: usize = 512;
 /// key, a window's airlight and ProRAW neighbourhood) sample their small renders from `src` on
 /// every call; [`plan_cached`] keeps them with a view's [`StageCache`].
 pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest) -> Plan<'a> {
-    plan_with(local::ProxySource::Direct(src), info, s, req)
+    plan_with(local::ProxySource::Direct(src), info, s, req, true)
 }
 
 /// [`plan`] with the small renders of the whole frame (and the bright key measured on them) kept
 /// in `cache`, known by the source's identity: a slider drag on one view resamples nothing. The
 /// same plan, bit for bit, as [`plan`].
 pub fn plan_cached<'a>(src: &Arc<Rgb32f>, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest, cache: &StageCache) -> Plan<'a> {
-    plan_with(local::ProxySource::Stored(src, &cache.proxies), info, s, req)
+    plan_with(local::ProxySource::Stored(src, &cache.proxies), info, s, req, true)
 }
 
-fn plan_with<'a>(proxies: local::ProxySource<'_>, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest) -> Plan<'a> {
+/// `measure_bright_key` off leaves [`Plan::bright_key`] unset, for callers that only read the plan's geometry.
+fn plan_with<'a>(
+    proxies: local::ProxySource<'_>,
+    info: &SourceInfo,
+    s: &'a DevelopSettings,
+    req: &RenderRequest,
+    measure_bright_key: bool,
+) -> Plan<'a> {
     let src = proxies.image();
     let mut settings: Cow<'a, DevelopSettings> = match profiles::effective(s) {
         Cow::Borrowed(b) => upright::resolve(src, info, b),
@@ -619,7 +627,7 @@ fn plan_with<'a>(proxies: local::ProxySource<'_>, info: &SourceInfo, s: &'a Deve
     let full = (frame.clone(), full_w, full_h);
     // (the same proxy size and filter for every output size and quality, from the frame's own
     // aspect, so a thumbnail keys as the export does)
-    let bright_key = finish::needs_bright_key(s, info)
+    let bright_key = (measure_bright_key && finish::needs_bright_key(s, info))
         .then(|| {
             let (pw, ph) = frame.fit(BRIGHT_KEY_PROXY_EDGE, BRIGHT_KEY_PROXY_EDGE);
             let key_frame = geometry::Frame { downscale: Downscale::Smooth.filter(), ..frame.clone() };

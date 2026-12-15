@@ -96,7 +96,7 @@ fn warm_green_wb_zero_crossing_gpu_matches_cpu_on_v10() {
     }
 }
 
-/// Process V19 weighs Highlights at the level Shadows lifted the base plane to (#5439 review): global
+/// Process V20 weighs Highlights at the level Shadows lifted the base plane to (#5439 review): global
 /// Highlights −100 with global and masked Shadows +100 on low-key ramps, the highlight ramp shifted
 /// onto Shadows' by about 2 to 6 EV, renders on the device as on the CPU.
 #[test]
@@ -105,14 +105,14 @@ fn v19_highlights_after_shadows_matches_cpu() {
         return;
     }
     let info = SourceInfo { raw: true, ..Default::default() };
-    let mut s = DevelopSettings { process: Process::V19.version(), ..DevelopSettings::default() };
+    let mut s = DevelopSettings { process: Process::V20.version(), ..DevelopSettings::default() };
     (s.light.highlights, s.light.shadows) = (-100.0, 100.0);
     let shape = MaskShape::Linear { start: Point::new(1.5, 0.5), end: Point::new(1.6, 0.5) };
     let adjust = lightcraft_develop::LocalAdjustments { shadows: 100.0, ..Default::default() };
     s.masks.push(Mask { id: 1, components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }], adjust, ..Default::default() });
     for under in [3.2f32, 5.2, 7.2] {
         let ramp = Arc::new(Rgb32f::from_fn(480, 160, |x, _| [0.0002 * 1.0175f32.powi(x as i32) * (-under).exp2(); 3]));
-        check(&format!("V19 highlights after shadows, {under} stops down"), &ramp, &info, &s, &RenderRequest::fit(480, 160));
+        check(&format!("V20 highlights after shadows, {under} stops down"), &ramp, &info, &s, &RenderRequest::fit(480, 160));
     }
 }
 
@@ -167,23 +167,23 @@ fn camera_tone_and_relative_wb() {
         lifted.light.exposure = 2.0;
         check(&format!("camera tone {p:?} exposure +2"), &src, &info, &lifted, &RenderRequest::fit(320, 240));
     }
-    // process V19 (issue #1371): Highlights keyed to the frame's bright tones (a dark frame moves its
+    // process V20 (issue #1371): Highlights keyed to the frame's bright tones (a dark frame moves its
     // ramp), fitted Whites on the camera curve, both signs
     let dark = Arc::new(Rgb32f::from_fn(src.width, src.height, |x, y| src.data[y * src.width + x].map(|v| v / 16.0)));
     for (hl, wh) in [(-80.0, 0.0), (70.0, 0.0), (0.0, -90.0), (0.0, 80.0), (-50.0, 60.0)] {
-        let mut v19 = DevelopSettings { process: Process::V19.version(), ..DevelopSettings::default() };
-        (v19.light.highlights, v19.light.whites, v19.light.exposure) = (hl, wh, -1.0);
+        let mut v20 = DevelopSettings { process: Process::V20.version(), ..DevelopSettings::default() };
+        (v20.light.highlights, v20.light.whites, v20.light.exposure) = (hl, wh, -1.0);
         for (name, img) in [("bright", &src), ("dark", &dark)] {
-            check(&format!("camera tone V19 {name} highlights {hl} whites {wh}"), img, &info, &v19, &RenderRequest::fit(320, 240));
+            check(&format!("camera tone V20 {name} highlights {hl} whites {wh}"), img, &info, &v20, &RenderRequest::fit(320, 240));
         }
     }
     for blacks in [-25.0, 50.0] {
-        let mut v19 = DevelopSettings { process: Process::V19.version(), ..DevelopSettings::default() };
-        v19.light.blacks = blacks;
-        v19.light.contrast = 30.0;
-        v19.light.whites = 45.0;
+        let mut v20 = DevelopSettings { process: Process::V20.version(), ..DevelopSettings::default() };
+        v20.light.blacks = blacks;
+        v20.light.contrast = 30.0;
+        v20.light.whites = 45.0;
         for raw in [&info, &SourceInfo { camera_tone: None, ..info.clone() }] {
-            check(&format!("V19 Blacks {blacks} camera={}", raw.camera_tone.is_some()), &dark, raw, &v19, &RenderRequest::fit(320, 240));
+            check(&format!("V20 Blacks {blacks} camera={}", raw.camera_tone.is_some()), &dark, raw, &v20, &RenderRequest::fit(320, 240));
         }
     }
     // Apple ProRAW's profile tone curve in Lightroom's chain: per channel, hue-preserving

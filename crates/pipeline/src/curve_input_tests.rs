@@ -317,7 +317,7 @@ fn v19_curve_input_sees_keyed_highlights_and_keeps_fitted_whites() {
     s.curve.lights = 30.0;
     let master = |s: &DevelopSettings| sample(s, CurveInput::Master).histogram;
     let fitted = master(&s);
-    s.process = Process::V19.version();
+    s.process = Process::V20.version();
     assert_eq!(master(&s), fitted);
     s.light.highlights = -100.0;
     let keyed = master(&s);

@@ -113,7 +113,8 @@ const FIELDS: &[(&str, usize)] = &[
     ("PROOF_DISP_WARN", 1),
     // first row of a band dispatch (the kernel runs over rows Y0.., see `render`)
     ("Y0", 1),
-    // process V4's calibrated Contrast, Blacks (`FinishParams::light`): the number of active
+    // the Contrast and Blacks operators after the tone map (`FinishParams::light`: process V4's on a
+    // camera look, from V20 global Blacks on every raw but Apple ProRAW's chain): the number of active
     // operators (0 = none), each one's mode (`light_v3::Mode::code`) and mix weight, and the offset
     // of their tables in `aux` (LIGHT_N entries each, in order)
     ("LIGHT_OPS", 1),

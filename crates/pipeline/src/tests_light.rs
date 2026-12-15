@@ -507,7 +507,7 @@ fn v19_keeps_local_proraw_and_display_blacks() {
             }
             let edited = hash(Process::V18, &s);
             assert_ne!(edited, base);
-            assert_eq!(hash(Process::V19, &s), edited);
+            assert_eq!(hash(Process::V20, &s), edited);
         }
     }
 }

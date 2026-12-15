@@ -805,7 +805,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let hh = pf(F_HL) + lt[4];
     let ss = pf(F_SH) + lt[5];
     if (hh != 0.0 || ss != 0.0) {
-        // `finish::hs_delta`: from V19 Highlights weighs the level Shadows lifted the base to
+        // `finish::hs_delta`: with a frame-keyed ramp (V20) Highlights weighs the level Shadows lifted the base to
         let ws = 1.0 - sstep(-4.8, 0.3, base);
         let lift = ss * 1.7 * ws * sqrt(ws);
         let wh = sstep(pf(F_HL_LO), pf(F_HL_HI), select(base, base + lift, pu(F_HL_AFTER_SH) != 0u));
