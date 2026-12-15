@@ -802,7 +802,7 @@ fn lock_markers_leaves_placed_photos_alone_when_adding_gps() {
     assert!(gps(&h, untagged).is_some_and(|g| close(g, want)), "the untagged photo is placed");
 }
 
-/// Lock Markers holds for Photo ▸ Paste Coordinates too (`map.pasteCoordinates` without ids), not
+/// Lock Markers holds for Photo ▸ Metadata ▸ Paste Coordinates too (`map.pasteCoordinates` without ids), not
 /// only for the map's menu.
 #[test]
 fn lock_markers_leaves_placed_photos_alone_when_pasting_coordinates() {
@@ -1014,4 +1014,42 @@ fn lock_markers_pastes_coordinates_to_the_active_photo_alone() {
     h.app.session.selection.active = Some(PhotoId(untagged));
     h.app.run("map.pasteCoordinates", json!({})).unwrap();
     assert_eq!(gps(&h, untagged), Some((10.0, 20.0)));
+}
+
+/// Given copied coordinates and no selection, only an active photo without a position, Then Photo ▸
+/// Metadata ▸ Paste Coordinates and the empty map's Paste Coordinates are offered and place it (the
+/// commands fall back to the active photo); with no photo at all they are not offered.
+#[test]
+fn paste_coordinates_is_offered_for_the_active_photo_alone() {
+    let (mut h, _) = demo();
+    view(&mut h, 48.8584, 2.2945, 16.0);
+    let untagged = *ids_all(&mut h).iter().find(|id| gps(&h, **id).is_none()).expect("an untagged photo");
+    h.app.ui.map.copied_gps = Some((10.0, 20.0));
+    h.app.session.selection.ids.clear();
+    h.app.session.selection.active = Some(PhotoId(untagged));
+    frames(&mut h, 3);
+    assert!(crate::menus::ui_enabled(&h.app, "map.pasteCoordinates"), "Photo ▸ Metadata ▸ Paste Coordinates");
+    let at = canvas(&state(&mut h)).center() + egui::vec2(-150.0, -120.0);
+    menu_pick(&mut h, at, "pasteCoordinates");
+    assert_eq!(gps(&h, untagged), Some((10.0, 20.0)), "the map's menu pasted on the active photo");
+    h.app.session.selection.active = None;
+    assert!(!crate::menus::ui_enabled(&h.app, "map.pasteCoordinates"), "nothing to paste on");
+}
+
+/// Given copied coordinates and a Show Map approval, When `ui.set` changes something else, Then
+/// both stay (they aren't saved, so rebuilding the state from its saved form must not drop them).
+#[test]
+fn ui_set_keeps_copied_coordinates_and_map_approvals() {
+    let (mut h, ids) = demo();
+    let untagged = *ids_all(&mut h).iter().find(|id| gps(&h, **id).is_none()).expect("an untagged photo");
+    h.app.run("map.copyCoordinates", json!({"id": ids[0]})).unwrap();
+    h.app.ui.map.incomplete_shown = true;
+    let r = h.request("ui.set", json!({}), std::time::Duration::from_secs(20));
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("ui.set", json!({"map": {"locked": true}}), std::time::Duration::from_secs(20));
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.app.ui.map.locked, "the saved field changed");
+    assert!(h.app.ui.map.incomplete_shown, "the approval stays");
+    h.app.run("map.pasteCoordinates", json!({"ids": [untagged]})).unwrap();
+    assert_eq!(gps(&h, untagged), Some(PLACES[0]), "the copied position stays");
 }

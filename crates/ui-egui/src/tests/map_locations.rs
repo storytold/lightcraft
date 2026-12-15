@@ -1213,13 +1213,14 @@ fn keep_this_list_is_offered_only_when_it_can_work() {
 
 /// A library whose locations.json lost an entry (the list is marked incomplete), with one photo in
 /// Paris, tiles from `tiles` (a source of its own), in a window tall enough for the Info panel's map.
-fn incomplete_with_tiles(tag: &str, tiles: std::sync::Arc<super::map_info::FakeTiles>) -> (Headless, std::path::PathBuf, u64) {
+/// `more`: other entries of the list (JSON objects, each with a leading comma).
+fn incomplete_with_tiles(tag: &str, tiles: std::sync::Arc<super::map_info::FakeTiles>, more: &str) -> (Headless, std::path::PathBuf, u64) {
     use lightcraft_engine::map::{TileService, TileSource};
     let dir = std::env::temp_dir().join(format!("lc-ui-map-incomplete-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("photos")).unwrap();
-    std::fs::write(dir.join("locations.json"), br#"{"version": 1, "locations": [{"id": 1, "name": "", "lat": 48.85, "lon": 2.35, "radius": 500}]}"#)
-        .unwrap();
+    let list = format!(r#"{{"version": 1, "locations": [{{"id": 1, "name": "", "lat": 48.85, "lon": 2.35, "radius": 500}}{more}]}}"#);
+    std::fs::write(dir.join("locations.json"), list).unwrap();
     let img = lightcraft_raster::Rgba8 { width: 64, height: 48, data: vec![[90, 120, 160, 255]; 64 * 48] };
     let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
     let photo = dir.join("photos").join("flat.png");
@@ -1254,7 +1255,7 @@ fn wait_for_tiles(h: &mut Headless, tiles: &super::map_info::FakeTiles) {
 #[test]
 fn an_incomplete_list_keeps_the_map_view_from_fetching_tiles_until_asked() {
     let tiles = super::map_info::fake();
-    let (mut h, dir, _) = incomplete_with_tiles("view", tiles.clone());
+    let (mut h, dir, _) = incomplete_with_tiles("view", tiles.clone(), "");
     h.app.run("view.map", json!({})).unwrap();
     h.app.run("map.setView", json!({"lat": 51.5, "lon": -0.12, "zoom": 12})).unwrap();
     frames(&mut h, 4);
@@ -1273,7 +1274,7 @@ fn an_incomplete_list_keeps_the_map_view_from_fetching_tiles_until_asked() {
 #[test]
 fn an_incomplete_list_keeps_the_info_panel_map_from_fetching_tiles_until_asked() {
     let tiles = super::map_info::fake();
-    let (mut h, dir, id) = incomplete_with_tiles("info", tiles.clone());
+    let (mut h, dir, id) = incomplete_with_tiles("info", tiles.clone(), "");
     h.app.run("library.select", json!({"ids": [id]})).unwrap();
     h.app.run("panel.info", json!({})).unwrap();
     frames(&mut h, 6);
@@ -1291,7 +1292,7 @@ fn an_incomplete_list_keeps_the_info_panel_map_from_fetching_tiles_until_asked()
 #[test]
 fn keep_this_list_lets_the_maps_fetch_tiles_again() {
     let tiles = super::map_info::fake();
-    let (mut h, dir, id) = incomplete_with_tiles("kept", tiles.clone());
+    let (mut h, dir, id) = incomplete_with_tiles("kept", tiles.clone(), "");
     h.app.run("library.select", json!({"ids": [id]})).unwrap();
     h.app.run("view.map", json!({})).unwrap();
     h.app.run("map.setView", json!({"lat": 51.5, "lon": -0.12, "zoom": 12})).unwrap();
@@ -1306,6 +1307,46 @@ fn keep_this_list_lets_the_maps_fetch_tiles_again() {
     h.app.run("panel.info", json!({})).unwrap();
     frames(&mut h, 6);
     assert!(widget(&h, "info:miniMap").is_some() && widget(&h, "button:showPrivateMap").is_none(), "the Info panel doesn't ask either");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The private location the photo (and the view) is in, while the list is also incomplete.
+const TOWER: &str = r#", {"id": 2, "name": "Tower", "lat": 48.8584, "lon": 2.2945, "radius": 500, "private": true}"#;
+
+/// Given a photo inside a private location while the list is incomplete, When Show Map is clicked
+/// once in the Info panel, Then its map shows: the one click answers both notes.
+#[test]
+fn one_show_map_in_the_info_panel_answers_a_private_location_and_an_incomplete_list() {
+    let tiles = super::map_info::fake();
+    let (mut h, dir, id) = incomplete_with_tiles("info-both", tiles.clone(), TOWER);
+    assert!(h.app.session.map.locations.list().iter().any(|l| l.private), "the private location loaded");
+    h.app.run("library.select", json!({"ids": [id]})).unwrap();
+    h.app.run("panel.info", json!({})).unwrap();
+    frames(&mut h, 6);
+    let show = widget(&h, "button:showPrivateMap").expect("Show Map").center();
+    click(&mut h, show, egui::PointerButton::Primary);
+    frames(&mut h, 4);
+    assert!(widget(&h, "button:showPrivateMap").is_none(), "nothing more to ask");
+    wait_for_tiles(&mut h, &tiles);
+    assert!(widget(&h, "info:miniMap").is_some(), "shown after one click");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same for the Map view centred inside the private location.
+#[test]
+fn one_show_map_in_the_map_view_answers_a_private_location_and_an_incomplete_list() {
+    let tiles = super::map_info::fake();
+    let (mut h, dir, _) = incomplete_with_tiles("view-both", tiles.clone(), TOWER);
+    h.app.run("view.map", json!({})).unwrap();
+    h.app.run("map.setView", json!({"lat": 48.8584, "lon": 2.2945, "zoom": 15})).unwrap();
+    frames(&mut h, 4);
+    let show = widget(&h, "button:showPrivateMapView").expect("Show Map").center();
+    click(&mut h, show, egui::PointerButton::Primary);
+    frames(&mut h, 4);
+    assert!(widget(&h, "map:privateNote").is_none(), "nothing more to ask");
+    wait_for_tiles(&mut h, &tiles);
     drop(h);
     let _ = std::fs::remove_dir_all(&dir);
 }
