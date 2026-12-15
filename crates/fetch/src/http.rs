@@ -821,7 +821,7 @@ mod tests_connect {
             let mut buf = [0u8; 1024];
             let _ = s.read(&mut buf);
             let mut head = String::new();
-            for _ in 0..9 {
+            for _ in 0..(MAX_INTERIM + 1) {
                 head.push_str("HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n");
             }
             head.push_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
@@ -888,6 +888,9 @@ mod tests_connect {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (received_tx, received_rx) = mpsc::channel();
+        // the server says it has read the body, so the client keeps its socket open until then:
+        // closing it with bytes still in flight resets the connection instead (Linux)
+        let (kept_tx, kept_rx) = mpsc::channel();
         let server = std::thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
             sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -927,6 +930,7 @@ mod tests_connect {
                 }
             }
             received_tx.send(received).unwrap();
+            let _ = kept_tx.send(());
         });
 
         let (result_tx, result_rx) = mpsc::channel();
@@ -945,6 +949,7 @@ mod tests_connect {
             stream.handshake(&limits).unwrap();
             let result = stream.write_all(&client_body, &limits);
             result_tx.send(result).unwrap();
+            let _ = kept_rx.recv_timeout(Duration::from_secs(10));
         });
 
         let result = result_rx.recv_timeout(Duration::from_secs(10));
