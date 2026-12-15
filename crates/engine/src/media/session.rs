@@ -542,7 +542,9 @@ impl crate::Session {
     /// `match_view = Some(apply_crop)` matches the picture's low-frequency tone and colour to the
     /// photo's own view render ([`Self::view_key`] in the rendered cache, where the loupe keeps
     /// it), so swapping to the camera JPEG and back does not flicker between two exposures (issue
-    /// #5629); a missing view render leaves the JPEG as it is. The match is part of the job's key.
+    /// #5629). Without that view render kept (or with one of another shape) the job fails rather
+    /// than show the camera's own look: ask [`Self::view_render_kept`] first. The match is part of
+    /// the job's key.
     pub fn embedded_full_job(&mut self, id: PhotoId, max_edge: usize, match_view: Option<bool>) -> Option<QuickJob> {
         let p = self.catalog.photo(id)?.clone();
         let (path, l) = self.embedded_of(&p)?;
@@ -567,6 +569,13 @@ impl crate::Session {
             cache_only: None,
             tone_reference,
         })
+    }
+
+    /// Whether the view render a matched [`Self::embedded_full_job`] needs is kept (memory, or a
+    /// file on disk; nothing is loaded or reordered): a memory look-up, at worst a file header
+    /// read, so the loupe can ask each frame instead of sending a job that fails.
+    pub fn view_render_kept(&self, id: PhotoId, apply_crop: bool) -> bool {
+        self.catalog.photo(id).is_some_and(|p| self.media.rendered.dims(self.view_key(p, apply_crop)).is_some())
     }
 
     /// A first grid thumbnail for an unedited raw: the cached render for `job` (the real
