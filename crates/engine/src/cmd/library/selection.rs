@@ -1,19 +1,94 @@
+use std::{collections::HashSet, sync::Arc};
+
 use super::{AlbumId, Flag, Op, PhotoId, Result, Selection, Session, Value, bad, bool_or, json, ok};
+
+impl Session {
+    /// Only membership edits of the album on screen can displace its
+    /// selection. Toggle Target and Clear Quick also update the cover in the
+    /// same step. Undo reverses the order of those two operations.
+    pub(crate) fn album_removal_order(&mut self, op: &Op) -> Option<Arc<[PhotoId]>> {
+        let crate::LibrarySource::Album(shown) = self.source else { return None };
+        let change = match op {
+            Op::Batch { ops } => match ops.as_slice() {
+                [change, Op::SetAlbumCover { .. }] | [Op::SetAlbumCover { .. }, change] => change,
+                _ => return None,
+            },
+            change => change,
+        };
+        let Op::SetAlbumPhotos { id, photos } = change else { return None };
+        if *id != shown {
+            return None;
+        }
+        let current = &self.catalog.album(shown)?.photos;
+        if photos.len() >= current.len() {
+            return None;
+        }
+        // Check actual members, not the caller's list, which can include
+        // photos outside the album. Keep this linear even for Select All.
+        let mut leaving: HashSet<_> = self.selection.ids.iter().copied().chain(self.selection.active).collect();
+        for id in photos {
+            leaving.remove(id);
+        }
+        if leaving.is_empty() || !current.iter().any(|id| leaving.contains(id)) {
+            return None;
+        }
+        Some(self.visible_shared().1)
+    }
+
+    /// Run only after a successful change. Keep the displaced selection on
+    /// the inverse step, never the entire displayed order. Each replay uses
+    /// the filter and sort in effect now.
+    pub(crate) fn follow_album_change(
+        &mut self,
+        before: Option<Arc<[PhotoId]>>,
+        restore: Option<Box<(AlbumId, Selection)>>,
+    ) -> Option<Box<(AlbumId, Selection)>> {
+        let crate::LibrarySource::Album(shown) = self.source else { return None };
+        let active = self.selection.active;
+        let displaced = if let Some(order) = before {
+            let previous = self.selection.clone();
+            select_after_deletion(self, &order);
+            Some(Box::new((shown, previous)))
+        } else {
+            let (album, mut selection) = *restore?;
+            if album != shown {
+                return None;
+            }
+            let visible: HashSet<_> = self.visible().iter().copied().collect();
+            retain_visible(&mut selection, &visible);
+            if selection.active.is_some() {
+                self.selection = selection;
+            }
+            None
+        };
+        if active != self.selection.active {
+            self.active_mask = None;
+            self.active_spot = None;
+        }
+        displaced
+    }
+}
+
+fn retain_visible(selection: &mut Selection, visible: &HashSet<PhotoId>) {
+    selection.ids.retain(|id| visible.contains(id));
+    selection.active = selection.active.filter(|id| visible.contains(id)).or_else(|| selection.ids.first().copied());
+}
 
 /// The selection after photos left the view (deleted, or rated, flagged or labelled out of it).
 /// Its callers end an open edit (a slider drag) before their own change, as moving to the next
 /// photo does, so it is its own undo step and comes first.
 pub(crate) fn select_after_deletion(s: &mut Session, before: &[PhotoId]) {
     let at = before.iter().position(|id| Some(*id) == s.selection.active);
-    let remaining: std::collections::HashSet<_> = s.visible_cloned().into_iter().collect();
-    s.selection.ids.retain(|id| remaining.contains(id));
-    s.selection.active = s.selection.active.filter(|id| remaining.contains(id)).or_else(|| s.selection.ids.first().copied());
+    let visible = s.visible_shared().1;
+    let remaining: HashSet<_> = visible.iter().copied().collect();
+    retain_visible(&mut s.selection, &remaining);
     if s.selection.active.is_none()
         && let Some(at) = at
     {
         // Keep culling near the deleted photo: next visible survivor, or the previous one at the end.
         let neighbour = before.iter().skip(at.saturating_add(1)).chain(before.iter().take(at).rev()).find(|id| remaining.contains(id));
-        s.selection = neighbour.map(|id| Selection::single(*id)).unwrap_or_default();
+        // A collapsed stack may reveal a member absent from the old order.
+        s.selection = neighbour.or_else(|| visible.first()).copied().map(Selection::single).unwrap_or_default();
     }
 }
 
@@ -156,7 +231,8 @@ fn advance_if(s: &mut Session, p: &Value) {
 }
 
 pub(super) fn step(s: &mut Session, d: isize) -> Result<Value> {
-    let vis = s.visible_cloned();
+    // (the shared list: every Next / Previous keypress comes through here, and a copy costs what the view holds)
+    let vis = s.visible_shared().1;
     if vis.is_empty() {
         return ok();
     }
@@ -248,7 +324,7 @@ pub(super) fn select_by(s: &mut Session, p: &Value) -> Result<Value> {
             && label.is_none_or(|l| ph.label == l)
     };
     let mut ids: Vec<PhotoId> = if bool_or(p, "add", false) { s.selection.ids.clone() } else { Vec::new() };
-    let mut selected: std::collections::HashSet<_> = ids.iter().copied().collect();
+    let mut selected: HashSet<_> = ids.iter().copied().collect();
     for &id in s.visible_shared().1.iter() {
         if s.catalog.photo(id).is_some_and(|ph| matches(ph)) && selected.insert(id) {
             ids.push(id);

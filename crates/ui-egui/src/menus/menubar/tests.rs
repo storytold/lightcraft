@@ -330,7 +330,10 @@ fn export_with_preset_submenu() {
         })
         .collect();
     assert_eq!(presets.first().map(String::as_str), Some("JPEG (Small)"));
-    assert!(find(children, "dialog.export").is_some(), "Custom… opens the dialog");
+    let Some(MenuNode::Item { label, .. }) = find(children, "dialog.export") else {
+        panic!("Custom… opens the dialog");
+    };
+    assert!(label.contains("Export"), "custom export label: {label:?}");
     // a user preset appears after the built-ins; choosing it exports with its settings
     app.session.execute("export.savePreset", &json!({"name": "Tiny PNG", "params": {"format": "png", "width": 40}})).unwrap();
     let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Vec<u8>)>::new()));
@@ -926,7 +929,10 @@ fn native_menu_commands_respect_the_blocking_window_policy() {
 
     // A quit/settings notice owns input in the same way.
     h.app.library_problem = None;
-    h.app.notices.push("The settings file could not be read and was reset.".into());
+    h.app.notices.push(crate::panels::notices::Notice::new(
+        crate::panels::notices::SETTINGS_FILE_PROBLEM,
+        "The settings file could not be read and was reset.",
+    ));
     assert_eq!(native_command_policy(&h.app, "app.settings"), NativeCommand::Blocked);
     assert_eq!(run_native_command(&mut h.app, "app.settings", Value::Null), NativeCommand::Blocked);
     assert!(h.app.ui.dialog.is_none(), "Settings must not open behind a notice");
@@ -1008,11 +1014,11 @@ fn every_menu_command_has_a_place_in_the_layout() {
 
 /// Given the grid, the loupe or Compare with library photos selected, When a menu is opened,
 /// Then no command shows up twice in it (with the same parameters), under the same label or
-/// another one. The one repeat on purpose: Custom… ends File ▸ Export with Preset with the
+/// another one. The one repeat on purpose: Export Custom… ends File ▸ Export with Preset with the
 /// Export dialog.
 #[test]
 fn no_menu_offers_the_same_command_twice() {
-    const ON_PURPOSE: &[(&str, &str)] = &[("dialog.export", "Custom…")];
+    const ON_PURPOSE: &[(&str, &str)] = &[("dialog.export", "Export Custom…")];
     for a in apps_in_every_view() {
         for (title, items) in menu_bar(&a) {
             let mut seen: Vec<(&str, &Value, &str)> = Vec::new();

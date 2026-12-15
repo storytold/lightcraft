@@ -21,7 +21,7 @@ pub use view::{
 };
 
 /// A scope the Edit panel can show under its histogram ([`crate::panels::scopes`]). Several can be on at
-/// once ([`ScopeStack`]); an RGB parade is meant to join the vectorscope and the waveform here.
+/// once ([`ScopeStack`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Scope {
@@ -111,6 +111,13 @@ impl ScopeStack {
     }
 }
 
+/// The colour spaces the scopes can measure in, in the order the settings menus list them
+/// ([`UiState::scope_space`]): the one table the menus and the commands read.
+pub const SCOPE_SPACES: [lightcraft_engine::pipeline::OutputSpace; 4] = {
+    use lightcraft_engine::pipeline::OutputSpace;
+    [OutputSpace::Srgb, OutputSpace::DisplayP3, OutputSpace::AdobeRgb, OutputSpace::Rec2020]
+};
+
 /// How the vectorscope draws (its settings menu, `view.vectorscope`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -155,10 +162,26 @@ impl Default for VectorscopeSettings {
     }
 }
 
+/// Which values the waveform plots ([`WaveformSettings::channels`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WaveformChannels {
+    /// The photo's brightness.
+    #[default]
+    Luma,
+    /// The red, green and blue values, drawn together on one plot.
+    Rgb,
+    Red,
+    Green,
+    Blue,
+}
+
 /// How the waveform draws (its settings menu, `view.waveform`).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct WaveformSettings {
+    /// Which values are plotted: the brightness, the three channels together, or one channel alone.
+    pub channels: WaveformChannels,
     /// The points in the colours of their pixels; off, in the theme's text colour.
     pub color: bool,
     /// Lines at 0, 25, 50, 75 and 100 %, labelled 0, 50 and 100.
@@ -181,7 +204,7 @@ impl WaveformSettings {
 
 impl Default for WaveformSettings {
     fn default() -> Self {
-        WaveformSettings { color: true, graticule: true, clipping: true, gain: 1.0 }
+        WaveformSettings { channels: WaveformChannels::Luma, color: true, graticule: true, clipping: true, gain: 1.0 }
     }
 }
 
@@ -355,6 +378,9 @@ pub struct UiState {
     pub legacy_scope: Option<Scope>,
     pub vectorscope: VectorscopeSettings,
     pub waveform: WaveformSettings,
+    /// The colour space both scopes and the pixel readout measure in ([`SCOPE_SPACES`]); sRGB unless
+    /// chosen (either scope's settings menu, `view.vectorscope` / `view.waveform` `space`).
+    pub scope_space: lightcraft_engine::pipeline::OutputSpace,
     /// The strip under the histogram with the values of the pixel under the pointer (Window ▸
     /// Pixel Values), and how it writes them.
     pub pixel_values: bool,
@@ -419,6 +445,12 @@ pub struct UiState {
     /// so they stay folded ([`UiState::sanitized`] moves them over), never written.
     #[serde(skip_serializing)]
     pub collapsed_sidebar: Vec<String>,
+    /// The order generation `sidebar` was saved in ([`crate::sidebar::ORDER_VERSION`]). Settings
+    /// without it hold generation 0; [`UiState::sanitized`] moves Folders above Local once in a
+    /// layout still in generation 0's usual order, then records the current one, so a person who
+    /// later drags Folders back keeps that order.
+    #[serde(default, deserialize_with = "lenient_generation")]
+    pub sidebar_order_version: u32,
     /// A face's name being typed in the loupe.
     #[serde(skip)]
     pub name_edit: Option<NameEdit>,
@@ -426,7 +458,7 @@ pub struct UiState {
     #[serde(skip)]
     pub person_page: Option<String>,
     /// The person page a photo in the loupe was opened from (`None`: the People view's unnamed faces), and that photo:
-    /// Escape goes back there (not to the grid).
+    /// Escape goes back there (not to the grid), also after stepping to other photos, until the loupe is left.
     #[serde(skip)]
     pub person_from: Option<(Option<String>, u64)>,
     /// The last person page left: the People view offers a way back to it next to its title.
@@ -455,9 +487,13 @@ pub struct UiState {
     /// Local sidebar locations hidden with “Remove from Local” (folders on disk are untouched).
     pub hidden_locations: Vec<String>,
     /// Copies opened in an external editor this session (reloaded when the window is focused
-    /// again), and whether the window had focus last frame.
+    /// again).
     #[serde(skip)]
     pub external_edits: Vec<u64>,
+    /// Those whose read failure has been reported, so each focus doesn't report it again.
+    #[serde(skip)]
+    pub external_failed: Vec<u64>,
+    /// Whether the window had focus last frame.
     #[serde(skip)]
     pub was_focused: bool,
     /// When the watched folder was last scanned (monotonic app time, so a hidden window keeps
@@ -489,6 +525,11 @@ pub struct UiState {
     /// preview ([`lightcraft_pipeline::Overlay::for_control`]).
     #[serde(skip)]
     pub alt_held: bool,
+    /// The crop as it stood when a Straighten slider or Angle field drag began, so every step of
+    /// that drag is measured against the drawn crop rather than the previous step's shrunken one
+    /// (issue #1794).
+    #[serde(skip)]
+    pub crop_angle_from: Option<lightcraft_geom::CropGeometry>,
     pub search: String,
     /// Focus the search field on the next frame (Edit → Find…).
     #[serde(skip)]
@@ -553,8 +594,10 @@ pub struct UiState {
     /// the photo that applies to: not an edit, and forgotten on moving to another photo or quitting.
     #[serde(skip)]
     pub grading_hidden: Option<(lightcraft_catalog::PhotoId, [bool; 3])>,
-    /// Active on-canvas tool: "", "brush", "linear", "radial", "wbPicker", "mixerPicker", "straighten", "remove",
+    /// Active on-canvas tool: "", "brush", "linear", "radial", "wbPicker", "mixerPicker", "negBase", "negGray", "straighten", "remove",
     /// "lensBlurFocus" / "lensBlurBlur" (Lens Blur Brush Refinement, in the Edit panel).
+    /// "draw:linear" / "draw:radial": picked, the next drag on the photo draws one ("draw:linear:subtract",
+    /// …: as a component of the selected mask).
     pub tool: String,
     /// Guided Upright: the selected guide (photo id + index) while the tool is open. A Delete /
     /// Backspace on it removes that guide alone; a click away or leaving the tool clears it.
@@ -660,6 +703,10 @@ pub struct UiState {
     /// Transient toast text, expiry (seconds of app time), and optional colour-label styling.
     #[serde(skip)]
     pub toast: Option<(String, f64, Option<lightcraft_catalog::ColorLabel>)>,
+    /// The "Auto white balance kept" warning a command left in the toast, with its expiry: a toast set while it shows
+    /// is put before it, not over it.
+    #[serde(skip)]
+    pub kept_wb_toast: Option<(String, f64)>,
     /// The result of the last Find Missing Photos (it searches in the background).
     #[serde(skip)]
     pub last_find_missing: Option<serde_json::Value>,
@@ -853,6 +900,7 @@ impl Default for UiState {
             legacy_scope: None,
             vectorscope: VectorscopeSettings::default(),
             waveform: WaveformSettings::default(),
+            scope_space: lightcraft_engine::pipeline::OutputSpace::Srgb,
             pixel_values: true,
             pixel_format: PixelFormat::default(),
             soft_proof: false,
@@ -879,6 +927,7 @@ impl Default for UiState {
             face_boxes: true,
             sidebar: Default::default(),
             collapsed_sidebar: Vec::new(),
+            sidebar_order_version: crate::sidebar::ORDER_VERSION,
             name_edit: None,
             person_page: None,
             person_from: None,
@@ -894,7 +943,9 @@ impl Default for UiState {
             dragging_control: None,
             dragging_interaction: None,
             alt_held: false,
+            crop_angle_from: None,
             external_edits: Vec::new(),
+            external_failed: Vec::new(),
             was_focused: true,
             auto_import_at: 0.0,
             auto_import_error: None,
@@ -969,6 +1020,7 @@ impl Default for UiState {
             compare: None,
             reference: None,
             toast: None,
+            kept_wb_toast: None,
             last_find_missing: None,
             last_find_missing_result: None,
             #[cfg(test)]
@@ -1117,9 +1169,15 @@ impl UiState {
         // (a settings file from before Density has none: the default fills it in)
         self.brush_density = if self.brush_density.is_finite() { self.brush_density.clamp(1.0, 100.0) } else { 100.0 };
         self.sidebar.adopt_collapsed(&std::mem::take(&mut self.collapsed_sidebar));
+        self.sidebar.adopt_order_version(self.sidebar_order_version);
+        self.sidebar_order_version = self.sidebar_order_version.max(crate::sidebar::ORDER_VERSION);
         self.dialog = None;
         self.fullscreen = false;
         self.show_clipping = false;
+        // (a hand-edited settings file may name a space the scopes don't offer)
+        if !SCOPE_SPACES.contains(&self.scope_space) {
+            self.scope_space = lightcraft_engine::pipeline::OutputSpace::Srgb;
+        }
         // (a settings file from before several scopes could be on: its one scope is on, and in front)
         if let Some(legacy) = self.legacy_scope.take()
             && self.scopes.is_empty()
@@ -1146,6 +1204,13 @@ impl UiState {
     pub fn record_startup_dialog_seen(&mut self) {
         self.seen_version = Some(env!("CARGO_PKG_VERSION").to_string());
     }
+}
+
+/// A generation number read leniently: what isn't a whole number that fits reads as 0, the
+/// generation of settings from before the number was written.
+fn lenient_generation<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(value.as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0))
 }
 
 /// A list of ids read leniently: what isn't a list is none, and what isn't text in it is left out.

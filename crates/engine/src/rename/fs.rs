@@ -57,7 +57,7 @@ pub(crate) trait MoveFs {
     /// override this; disk implementations stream a bounded buffer without retaining the XML.
     fn packet_version(&self, path: &Path) -> std::io::Result<PacketVersion> {
         use std::io::Read;
-        let mut file = std::fs::File::open(path)?;
+        let mut file = crate::read_file::open_for_read(path)?;
         if !file.metadata()?.is_file() {
             return Err(std::io::Error::other(format!("{} is not a regular file", path.display())));
         }
@@ -165,8 +165,10 @@ impl MoveFs for RealFs {
         }
         let copied = (|| {
             let mut from = open_regular(a, &checked)?;
-            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&partial)?;
+            let mut f = partial_options().open(&partial)?;
             crate::import_move::copy_in_chunks(&mut from, &mut f)?;
+            // after the bytes, so a read-only original can't stop the writes
+            keep_permissions(&f, &checked)?;
             f.sync_all()
         })();
         let placed = copied.and_then(|()| self.rename_no_replace(&partial, b));
@@ -185,16 +187,44 @@ impl MoveFs for RealFs {
     }
 }
 
+/// How a copy's temporary file is made: new, and on Unix private until it is whole, so a private
+/// original is never readable by others while it is copied.
+fn partial_options() -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+}
+
+/// Gives the copy `f` the permissions of the original (`of`), so a private file stays private. A
+/// disk whose modes are fixed when it is mounted (FAT, some shares) refuses and keeps its own.
+#[cfg(unix)]
+fn keep_permissions(f: &std::fs::File, of: &std::fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    match f.set_permissions(std::fs::Permissions::from_mode(of.permissions().mode() & 0o777)) {
+        Err(e) if !matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+fn keep_permissions(_f: &std::fs::File, _of: &std::fs::Metadata) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Opens `a` for reading and checks the open handle is the regular file `checked` (the
 /// `symlink_metadata` of `a` taken before): the path check alone can be outrun by a swap for a
 /// link, whose target the open would follow.
 fn open_regular(a: &Path, checked: &std::fs::Metadata) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    // FILE_FLAG_OPEN_REPARSE_POINT: a symbolic link is opened itself, and then refused below
+    #[cfg(not(windows))]
+    let file = crate::read_file::open_for_read(a)?;
     #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0020_0000);
-    let file = options.open(a)?;
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: inspect the link itself.
+        std::fs::File::options().read(true).custom_flags(0x0020_0000).open(a)?
+    };
     let opened = file.metadata()?;
     #[cfg(unix)]
     let same = {
@@ -348,47 +378,37 @@ fn move_across_volumes(fs: &RealFs, a: &Path, b: &Path) -> std::io::Result<()> {
         let _ = std::fs::remove_file(b);
         return Err(std::io::Error::other(format!("the copy at {} did not match the original; the original was kept", b.display())));
     }
+    if let Err(e) = sync_parent(b) {
+        let _ = std::fs::remove_file(b);
+        return Err(e);
+    }
     std::fs::remove_file(a).inspect_err(|_| {
         // the original stays: drop the copy so the file isn't in two places
         let _ = std::fs::remove_file(b);
     })
 }
 
-/// Whether files `a` and `b` hold the same bytes: lengths first, then 1 MiB chunks at a time, so
-/// a large raw or video is never read into memory whole.
-pub(super) fn same_contents(a: &Path, b: &Path) -> std::io::Result<bool> {
-    const CHUNK: usize = 1 << 20;
-    let (mut fa, mut fb) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
-    if fa.metadata()?.len() != fb.metadata()?.len() {
-        return Ok(false);
-    }
-    let (mut ba, mut bb) = (vec![0u8; CHUNK], vec![0u8; CHUNK]);
-    loop {
-        let n = read_full(&mut fa, &mut ba)?;
-        let m = read_full(&mut fb, &mut bb)?;
-        if n != m || ba.get(..n) != bb.get(..m) {
-            return Ok(false);
-        }
-        if n == 0 {
-            return Ok(true);
-        }
+/// Makes the new name `b` durable before the original goes, so a power cut never leaves the file
+/// under neither name. A folder that can't be synced (a file system without it, or one we may
+/// write to but not read) leaves nothing more to do.
+#[cfg(unix)]
+fn sync_parent(b: &Path) -> std::io::Result<()> {
+    use rustix::io::Errno;
+    let dir = b.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let cannot = [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOTTY, Errno::NOSYS, Errno::ACCESS];
+    match std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+        Err(e) if !cannot.iter().any(|n| e.raw_os_error() == Some(n.raw_os_error())) => Err(e),
+        _ => Ok(()),
     }
 }
 
-/// Fill `buf` from `r` as far as the file goes; the number of bytes read (less than the buffer
-/// only at the end of the file).
-fn read_full(r: &mut impl std::io::Read, buf: &mut [u8]) -> std::io::Result<usize> {
-    let mut filled = 0;
-    while let Some(rest) = buf.get_mut(filled..).filter(|r| !r.is_empty()) {
-        match r.read(rest) {
-            Ok(0) => break,
-            Ok(k) => filled = filled.saturating_add(k),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(filled)
+/// Windows can't open a folder to sync it (NTFS journals the new name), and the web has none.
+#[cfg(not(unix))]
+fn sync_parent(_b: &Path) -> std::io::Result<()> {
+    Ok(())
 }
+
+pub(super) use crate::import_move::same_bytes as same_contents;
 
 /// `from` → `to` differs only in letter case and `to` is that very file (a case-insensitive
 /// volume): the rename must go through a temporary name.
@@ -420,7 +440,77 @@ pub(super) fn move_one(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<(
 
 #[cfg(all(test, unix))]
 mod open_regular_tests {
-    use super::open_regular;
+    use super::{MoveFs, RealFs, open_regular, same_contents};
+
+    #[test]
+    fn packet_refuses_fifo_without_a_writer() -> std::io::Result<()> {
+        check_fifo("packet", |path, _| RealFs.packet_version(path).is_err())
+    }
+
+    #[test]
+    fn copy_refuses_fifo_swapped_in_after_check() -> std::io::Result<()> {
+        check_fifo("copy", |path, regular| open_regular(path, &regular.metadata().unwrap()).is_err())
+    }
+
+    #[test]
+    fn verification_never_equates_a_fifo_with_an_empty_file() -> std::io::Result<()> {
+        check_fifo("compare", |path, regular| same_contents(regular, path).is_err())
+    }
+
+    #[test]
+    fn import_refuses_fifo_and_cleans_up_the_partial_copy() -> std::io::Result<()> {
+        check_fifo("import", |path, regular| {
+            let dst = regular.with_extension("copy");
+            crate::import_move::copy_verified(path, &dst, None).is_err() && !dst.exists()
+        })
+    }
+
+    fn check_fifo(tag: &str, refused: fn(&std::path::Path, &std::path::Path) -> bool) -> std::io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("lc-{tag}-fifo-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let fifo = dir.join("pipe");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status()?.success());
+        let path = dir.join("link");
+        std::os::unix::fs::symlink(&fifo, &path)?;
+        let regular = dir.join("empty");
+        std::fs::write(&regular, [])?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(refused(&path, &regular));
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+        if result.is_err() {
+            let _ = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo);
+        }
+        std::fs::remove_dir_all(dir)?;
+        assert!(matches!(result, Ok(true)), "FIFO should be refused without waiting: {result:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_copy_keeps_the_original_s_permissions() -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        /// The scratch folder goes away with the test, also when it fails.
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("lc-copy-mode-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let guard = Scratch(dir);
+        let (a, b) = (guard.0.join("a.raw"), guard.0.join("b.raw"));
+        std::fs::write(&a, b"photo")?;
+        // (a mode no usual umask gives a new file)
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o604))?;
+        RealFs.copy_no_replace(&a, &b)?;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.permissions().mode() & 0o777);
+        let (from, to) = (mode(&a)?, mode(&b)?);
+        assert_eq!(to, from, "the copy is no more open than the original");
+        Ok(())
+    }
 
     #[test]
     fn a_link_swapped_in_after_the_check_is_not_followed() {

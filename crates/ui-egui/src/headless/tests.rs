@@ -1933,13 +1933,13 @@ fn a_file_system_check_that_panics_is_not_pending_for_ever() {
     };
     check(&mut h);
     let t0 = Instant::now();
-    while crate::panels::left::fs_cached_running(&h.view.ctx) > 0 && t0.elapsed() < SETTLE {
+    while crate::panels::left::fs_cached_running(&h.view.ctx) > 0 && t0.elapsed() < crate::headless::test_wait(SETTLE) {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(crate::panels::left::fs_cached_running(&h.view.ctx), 0, "the dead check no longer counts as running");
     check(&mut h);
     let t0 = Instant::now();
-    while ASKED.load(Ordering::SeqCst) < 2 && t0.elapsed() < SETTLE {
+    while ASKED.load(Ordering::SeqCst) < 2 && t0.elapsed() < crate::headless::test_wait(SETTLE) {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(ASKED.load(Ordering::SeqCst), 2, "and it is asked again, not stuck as running");
@@ -1962,6 +1962,96 @@ fn rename_dialog_renames_the_selection() {
     assert!(name(vis[0]).starts_with("Trip-05."), "{}", name(vis[0]));
     assert!(name(vis[1]).starts_with("Trip-06."), "{}", name(vis[1]));
     h.settle(SETTLE);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn export_previous_keeps_the_open_dialog_and_its_draft_in_the_headless_host() {
+    use crate::state::Dialog;
+
+    let base = tempfile::tempdir().unwrap();
+    let mut h = demo([1400.0, 900.0]);
+    h.app.session.last_export = Some(json!({"dir": base.path().join("missing"), "format": "png"}));
+    h.app.run("dialog.export", json!({})).unwrap();
+    let Some(Dialog::Export { dir, .. }) = &mut h.app.ui.dialog else { panic!("expected Export") };
+    *dir = "unsaved folder".into();
+    let err = h.app.run("app.exportPrevious", json!({})).unwrap_err();
+    assert!(err.contains("Close the open dialog"), "{err}");
+    assert!(matches!(&h.app.ui.dialog, Some(Dialog::Export { dir, .. }) if dir == "unsaved folder"));
+    h.app.ui.dialog = None;
+    assert_eq!(h.app.run("app.exportPrevious", json!({})).unwrap()["dialog"], "export");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn export_previous_without_a_photo_does_not_open_a_folder_prompt() {
+    let base = tempfile::tempdir().unwrap();
+    let app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    h.app.session.last_export = Some(json!({"dir": base.path().join("missing"), "format": "png"}));
+    assert_eq!(h.app.run("app.exportPrevious", json!({})).unwrap_err(), "no photo selected");
+    assert!(h.app.ui.dialog.is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_renamed_export_folder_prompts_for_a_replacement() {
+    use crate::state::Dialog;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let base = tempfile::tempdir().unwrap();
+    let previous = base.path().join("exports");
+    std::fs::create_dir(&previous).unwrap();
+    std::fs::rename(&previous, base.path().join("renamed")).unwrap();
+
+    let wrote = Arc::new(AtomicBool::new(false));
+    let writer = wrote.clone();
+    let services = crate::Services {
+        write: Some(Box::new(move |_, _| {
+            writer.store(true, Ordering::Relaxed);
+            Ok(())
+        })),
+        ..Default::default()
+    };
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    app.session.last_export = Some(json!({"dir": previous.to_str().unwrap(), "format": "png", "width": 32}));
+    let visible = app.session.visible_cloned();
+    let first = visible[0];
+    app.run("library.select", json!({"ids": [first.0]})).unwrap();
+
+    let started = app.run("app.exportPrevious", json!({})).unwrap();
+    assert_eq!(started["background"], true);
+    app.run("library.select", json!({"ids": [visible[1].0]})).unwrap();
+    let busy = app.run("app.exportPrevious", json!({})).unwrap_err();
+    assert!(busy.contains("already being checked"), "{busy}");
+    let rows = app.session.activity.list();
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].kind, rows[0].label.as_str(), rows[0].total), ("export", "Checking previous export folder", 0));
+    assert!(!rows[0].cancellable);
+
+    let ctx = egui::Context::default();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.ui.dialog.is_none() && Instant::now() < deadline {
+        crate::tasks::poll(&mut app, &ctx);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!wrote.load(Ordering::Relaxed), "no files go to the old folder");
+    assert!(app.session.activity.list().is_empty());
+    assert!(matches!(&app.ui.dialog, Some(Dialog::Export { opts, dir, photos: Some((library, ids)), .. })
+            if dir.is_empty() && opts.format == lightcraft_engine::export::ExportFormat::Png
+                && *library == app.session.library_generation() && ids.as_slice() == [first]));
+    let mut draft = app.ui.dialog.take().unwrap();
+    let replacement = base.path().join("renamed");
+    let Dialog::Export { dir, .. } = &mut draft else { panic!("expected the replacement Export dialog") };
+    *dir = replacement.to_string_lossy().into_owned();
+    let original = std::path::Path::new(&app.session.catalog.photo(first).unwrap().file_name).file_stem().unwrap().to_string_lossy().into_owned();
+    let result = crate::dialogs::confirm_dialog(&mut app, &draft).unwrap();
+    let files = result["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(files[0]["path"].as_str().is_some_and(|path| path.ends_with(&format!("{original}.png"))), "{files:?}");
+    assert!(wrote.load(Ordering::Relaxed));
+    app.run("dialog.export", json!({})).unwrap();
+    assert!(matches!(&app.ui.dialog, Some(Dialog::Export { dir, photos: None, .. }) if std::path::Path::new(dir) == replacement));
 }
 
 /// The Export dialog hands its batch to a worker thread: the UI keeps drawing frames, shows
@@ -2017,7 +2107,7 @@ fn export_dialog_previews_the_watermark() {
         opts.watermark = Some(lightcraft_engine::export::Watermark { text: "© LightCraft".into(), ..Default::default() });
     }
     let t0 = Instant::now();
-    while preview(&mut h).is_none() && t0.elapsed() < Duration::from_secs(30) {
+    while preview(&mut h).is_none() && t0.elapsed() < crate::headless::test_wait(Duration::from_secs(30)) {
         h.step();
     }
     let rect = preview(&mut h).expect("the watermark preview is shown");
@@ -2058,7 +2148,9 @@ fn an_automation_rights_override_does_not_prefill_the_export_dialog() {
         sink.lock().map_err(|e| e.to_string())?.push(b.to_vec());
         Ok(())
     }));
-    let p = json!({"dir": "/lc-rights-out", "longEdge": 48, "quality": 77, "rights": {"creator": "Studio X"}});
+    // Export with Previous only repeats an export whose folder still exists; the writer is a fake, so nothing goes in it.
+    let out = tempfile::tempdir().unwrap();
+    let p = json!({"dir": out.path().to_str().unwrap(), "longEdge": 48, "quality": 77, "rights": {"creator": "Studio X"}});
     let r = h.request("engine.execute", json!({"command": "app.export", "params": p}), t);
     assert_eq!(r["ok"], true, "{r}");
     let creator = |bytes: &[u8]| lightcraft_meta::extract(bytes).artist;
@@ -2117,7 +2209,7 @@ fn export_dialog_rights_under_metadata_none() {
         let r = h.request("ui.dialog.confirm", json!({}), t);
         assert_eq!(r["ok"], true, "{format:?}: {r}");
         let t0 = Instant::now();
-        while h.app.export.is_some() && t0.elapsed() < Duration::from_secs(60) {
+        while h.app.export.is_some() && t0.elapsed() < crate::headless::test_wait(Duration::from_secs(60)) {
             h.step();
         }
         let last = h.app.last_export_result.clone().unwrap_or_default();
@@ -2189,7 +2281,7 @@ fn export_dialog_runs_in_the_background() {
     // …and as a row in the activity stack (issue #345)
     assert_eq!(running["result"]["activity"][0]["kind"], "export", "{}", running["result"]["activity"]);
     let t0 = Instant::now();
-    while h.app.export.is_some() && t0.elapsed() < Duration::from_secs(60) {
+    while h.app.export.is_some() && t0.elapsed() < crate::headless::test_wait(Duration::from_secs(60)) {
         h.step();
     }
     assert!(h.app.export.is_none(), "finished");
@@ -2240,7 +2332,7 @@ fn export_dialog_adds_to_apple_photos_on_macos() {
     let r = h.request("ui.dialog.confirm", json!({}), t);
     assert_eq!(r["ok"], true, "{r}");
     let t0 = Instant::now();
-    while h.app.export.is_some() && t0.elapsed() < Duration::from_secs(60) {
+    while h.app.export.is_some() && t0.elapsed() < crate::headless::test_wait(Duration::from_secs(60)) {
         h.step();
     }
     let last = h.request("ui.inspect", json!({}), t)["result"]["export"]["last"].clone();
@@ -2299,7 +2391,7 @@ fn the_photos_progress_line_is_in_the_users_language() {
     assert_eq!((row.detail.as_str(), row.cancellable), ("Wird zu Apple Fotos hinzugefügt…", false), "{row:?}");
     release.send(()).unwrap();
     let t0 = Instant::now();
-    while h.app.export.is_some() && t0.elapsed() < Duration::from_secs(90) {
+    while h.app.export.is_some() && t0.elapsed() < crate::headless::test_wait(Duration::from_secs(90)) {
         h.step();
     }
     let last = h.app.last_export_result.clone().expect("the export reports");
@@ -2336,7 +2428,7 @@ fn a_slow_photos_import_never_blocks_the_window() {
     assert_eq!(r["result"]["running"], true, "{r}");
     go.send(()).unwrap();
     while !h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("Apple Photos")) {
-        assert!(t0.elapsed() < Duration::from_secs(20), "the outcome is announced");
+        assert!(t0.elapsed() < crate::headless::test_wait(Duration::from_secs(20)), "the outcome is announced");
         h.step();
     }
     assert_eq!(h.app.ui.toast.as_ref().unwrap().0, "1 added to Apple Photos album “Slow”");
@@ -2349,7 +2441,7 @@ fn a_slow_photos_import_never_blocks_the_window() {
         assert_eq!(r["result"]["applePhotos"]["job"], 2, "{r}");
         go.send(()).unwrap();
         while !h.app.ui.toast.as_ref().is_some_and(|t| t.0.starts_with("1 added to Apple Photos") && !t.0.contains("Slow")) {
-            assert!(t1.elapsed() < Duration::from_secs(20), "the outcome is announced");
+            assert!(t1.elapsed() < crate::headless::test_wait(Duration::from_secs(20)), "the outcome is announced");
             h.step();
         }
     }
@@ -2460,7 +2552,7 @@ fn a_background_export_holds_photos_while_it_writes() {
     go.send(()).unwrap();
     let t0 = Instant::now();
     while h.app.export.is_some() {
-        assert!(t0.elapsed() < Duration::from_secs(20), "the export finishes");
+        assert!(t0.elapsed() < crate::headless::test_wait(Duration::from_secs(20)), "the export finishes");
         h.step();
     }
     let last = h.app.last_export_result.clone().unwrap();
@@ -4236,7 +4328,7 @@ fn import_review_offers_recently_deleted_files() {
         assert_eq!(r["ok"], true, "{r}");
         // frames until the import has finished, so its (timed) toast is read before it expires
         let t0 = std::time::Instant::now();
-        while h.app.import.is_some() && t0.elapsed() < Duration::from_secs(30) {
+        while h.app.import.is_some() && t0.elapsed() < crate::headless::test_wait(Duration::from_secs(30)) {
             h.step();
         }
         assert!(h.app.import.is_none(), "finished");
@@ -4309,7 +4401,7 @@ fn import_review_checks_a_recently_deleted_file_by_hand() {
     let r = h.request("ui.dialog.confirm", json!({}), t);
     assert_eq!(r["ok"], true, "{r}");
     let t0 = std::time::Instant::now();
-    while h.app.import.is_some() && t0.elapsed() < Duration::from_secs(30) {
+    while h.app.import.is_some() && t0.elapsed() < crate::headless::test_wait(Duration::from_secs(30)) {
         h.step();
     }
     assert!(h.app.import.is_none(), "finished");
@@ -4393,7 +4485,7 @@ fn readding_a_deleted_photo_shows_it_in_recently_deleted() {
     // frames until the import has finished, so its (timed) toast is read before it expires
     let finish_import = |h: &mut Headless| {
         let t0 = std::time::Instant::now();
-        while h.app.import.is_some() && t0.elapsed() < Duration::from_secs(30) {
+        while h.app.import.is_some() && t0.elapsed() < crate::headless::test_wait(Duration::from_secs(30)) {
             h.step();
         }
         assert!(h.app.import.is_none(), "import finished");
@@ -5331,6 +5423,8 @@ fn trackpad_navigation_keeps_the_image_cursor_between_events() {
         ("mixerPicker", egui::CursorIcon::Crosshair),
         ("colorRange", egui::CursorIcon::Crosshair),
         ("pointColor", egui::CursorIcon::Crosshair),
+        ("negBase", egui::CursorIcon::Crosshair),
+        ("negGray", egui::CursorIcon::Crosshair),
         ("tat:curve", egui::CursorIcon::ResizeVertical),
     ] {
         h.app.ui.tool = tool.into();
@@ -5867,6 +5961,53 @@ fn export_sizes_keep_the_pixels_typed() {
     type_value(&mut h, "sliderValue:export.sizeW", "1080");
     type_value(&mut h, "sliderValue:export.sizeH", "1350");
     assert_eq!((resize(&h).value, resize(&h).height), (1080.0, 1350));
+}
+
+/// A frame of the loupe costs what the screen shows, not what the view holds: with thousands of photos in
+/// view the filmstrip and the look-ahead work on the shared list (no copy of it per frame) and the strip
+/// draws only the cells near its viewport, following the active photo all the same.
+#[test]
+fn a_loupe_frame_does_not_copy_the_view_or_walk_all_of_it() {
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+    const N: u64 = 3000;
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let first = h.app.session.catalog.photos().map(|p| p.id.0).max().unwrap_or(0) + 1;
+    let ops: Vec<Op> = (0..N)
+        .map(|i| {
+            let name = format!("IMG_{i:05}.jpg");
+            let p = Photo::new(PhotoId(first + i), Source::File { path: name.clone() }, &name, "JPG", 600, 400, "2026-10-01T00:00:00");
+            Op::AddPhoto { photo: Box::new(p) }
+        })
+        .collect();
+    h.app.session.commit("setup", Op::Batch { ops }).unwrap();
+    let vis = h.app.session.visible_shared().1;
+    assert!(vis.len() >= N as usize, "a big view: {}", vis.len());
+    let active = vis[vis.len() / 2];
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [active.0], "active": active.0}}), t);
+    h.request("ui.set", json!({"view": "detail", "filmstrip": true}), t);
+    h.settle(SETTLE);
+    for _ in 0..4 {
+        h.step();
+    }
+    let copies = h.app.session.visible_copies();
+    for _ in 0..6 {
+        h.step();
+    }
+    assert_eq!(h.app.session.visible_copies(), copies, "a frame with the loupe open copies the visible list");
+    let cells: Vec<String> = h.app.widgets.iter().filter(|(w, _)| w.starts_with("film:")).map(|(w, _)| w.clone()).collect();
+    assert!(!cells.is_empty() && cells.len() < 100, "only the cells near the viewport are drawn: {}", cells.len());
+    assert!(cells.contains(&format!("film:{}", active.0)), "the strip followed the active photo");
+}
+
+/// One rule for every settle and wait in this crate's tests: native runs keep the timeout they
+/// ask for; coverage runs (much slower) wait five times as long, once.
+#[test]
+fn coverage_runs_stretch_settle_timeouts_and_native_runs_keep_them() {
+    let two_minutes = Duration::from_secs(120);
+    assert_eq!(coverage_timeout(two_minutes, false), two_minutes);
+    assert_eq!(coverage_timeout(two_minutes, true), Duration::from_secs(600));
+    assert_eq!(coverage_timeout(Duration::MAX, true), Duration::MAX, "saturates, never overflows");
 }
 
 /// Bengali: no craft-fonts face covers it, so drawing it makes an installed OS fallback ask for a face.
