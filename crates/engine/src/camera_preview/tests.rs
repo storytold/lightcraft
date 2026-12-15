@@ -334,6 +334,39 @@ fn accepts_a_much_better_fit_despite_local_camera_processing() {
     assert!(fit_pairs(&sensor, &reference).is_some());
 }
 
+/// A mostly neutral scene still measures a second colour direction in a small patch. Pulling
+/// the matrix toward identity using the energy of the entire scene leaves that patch nearly grey.
+#[test]
+fn a_small_colour_patch_keeps_its_camera_chromaticity() {
+    let camera = Mat3([[3.0, -2.0, 0.0], [-0.658, 1.772, -0.114], [-0.45, -0.85, 2.30]]);
+    let mut sensor = Rgb32f::new(96, 64);
+    let mut reference = sensor.clone();
+    let patch = |i: usize| (24..32).contains(&(i / 96)) && (48..52).contains(&(i % 96));
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        let level = 0.13 + ((i * 37) % 77) as f32 / 230.0;
+        let red = if patch(i) { -0.12 } else { (i as i32 % 7 - 3) as f32 * 0.0004 };
+        let blue = if i % 5 == 1 { 0.23 } else { (i as i32 % 13 - 6) as f32 * 0.008 };
+        *src = [level * (1.0 + red), level, level * (1.0 + blue)];
+        let rgb = camera.apply_f32(*src);
+        let y = luminance_2020(rgb);
+        *dst = rgb.map(|v| v * (1.0 - (-2.0 * y).exp()) / y);
+    }
+    let look = fit_pairs(&sensor, &reference).expect("a full look");
+    let table = look.hue_sat.as_ref().and_then(HueSat::new);
+    let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
+    let (mut error, mut target_chroma) = (0.0, 0.0);
+    for i in (0..sensor.data.len()).step_by(3).filter(|&i| patch(i)) {
+        let rgb = look.matrix.apply_f32(sensor.data[i]);
+        let p = displayed(table.as_ref().map_or(rgb, |t| t.apply(rgb)).map(f64::from), &tone);
+        let target = reference.data[i].map(f64::from);
+        for c in 0..3 {
+            error += (p[c] / luma(p) - target[c] / luma(target)).powi(2);
+            target_chroma += (target[c] / luma(target) - 1.0).powi(2);
+        }
+    }
+    assert!(error < 0.1 * target_chroma, "held-out patch error {error}, chroma {target_chroma}");
+}
+
 /// A camera that rotates saturated yellow-greens toward green (like Sony's "Standard" on a lime
 /// shirt) can't be followed by a matrix alone: the fitted hue/saturation table must close most
 /// of the gap, keep neutrals neutral and keep luminance.
