@@ -449,6 +449,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 if crate::files::set_hot_pixel_limit(share) {
                     // decoded with the old limit, and their render keys change
                     s.media.clear_sources();
+                    // (and the preset previews' Auto white balance worked out on those pixels)
+                    s.auto_wb_memo.clear();
                 }
             }
             Ok(json!({"percent": crate::files::hot_pixel_limit() * 100.0, "default": lightcraft_raw::HOT_PIXEL_MAX_SHARE * 100.0}))
