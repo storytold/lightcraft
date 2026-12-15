@@ -735,9 +735,22 @@ impl Session {
         }
         let empty = Value::Object(Default::default());
         let params = if params.is_null() { &empty } else { params };
-        if id != "develop.beginInteraction" {
+        // the serial is the check's, not the command's: a command that refuses unknown keys never sees it, and a
+        // journaled call doesn't carry a serial that a replay would find ended
+        let stripped;
+        let params = if id != "develop.beginInteraction" && params.get("interaction").is_some() {
             self.check_interaction_param(id, params)?;
-        }
+            stripped = {
+                let mut p = params.clone();
+                if let Some(o) = p.as_object_mut() {
+                    o.remove("interaction");
+                }
+                p
+            };
+            &stripped
+        } else {
+            params
+        };
         self.run_command(id, (journal && spec.journal).then_some(params), |s| (spec.run)(s, params)).map_err(|e| match e {
             // a shared parameter check ([`Session::targets`]) names the command it ran for
             EngineError::BadParams { cmd, msg } if cmd.is_empty() => EngineError::BadParams { cmd: id.to_string(), msg },

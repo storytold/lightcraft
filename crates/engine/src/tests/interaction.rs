@@ -82,3 +82,11 @@ fn engine_commands_list_the_interaction_param_for_every_command_but_the_one_that
         assert_eq!(c.params.contains("interaction?"), c.id != "develop.beginInteraction", "{}: {}", c.id, c.params);
     }
 }
+
+#[test]
+fn a_command_that_refuses_unknown_params_takes_the_interaction_serial_and_the_journal_omits_it() {
+    let mut s = Session::with_demo();
+    let serial = s.execute("develop.beginInteraction", &json!({"label": "Crop"})).unwrap()["interaction"].as_u64().expect("serial");
+    s.execute("print.set", &json!({"interaction": serial})).unwrap();
+    assert!(s.journal.iter().all(|(_, p)| p.get("interaction").is_none()));
+}
