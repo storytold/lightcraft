@@ -83,14 +83,23 @@ pub fn weights(src: usize, dst: usize, filter: Filter) -> Vec<(usize, Vec<f32>)>
 
 /// Pixel types that can be resampled (linear combination).
 pub trait Pixel: Copy + Default + Send + Sync {
+    /// Number of scalar `f32` channels exposed via [`Self::channel`] and [`Self::set_channel`].
+    const CHANNELS: usize = 0;
     fn zero() -> Self;
     fn madd(self, o: Self, w: f32) -> Self;
     fn is_finite(self) -> bool {
         true
     }
+    #[inline]
+    fn channel(self, _c: usize) -> f32 {
+        0.0
+    }
+    #[inline]
+    fn set_channel(&mut self, _c: usize, _v: f32) {}
 }
 
 impl Pixel for f32 {
+    const CHANNELS: usize = 1;
     fn zero() -> Self {
         0.0
     }
@@ -102,9 +111,20 @@ impl Pixel for f32 {
     fn is_finite(self) -> bool {
         f32::is_finite(self)
     }
+    #[inline]
+    fn channel(self, c: usize) -> f32 {
+        if c == 0 { self } else { 0.0 }
+    }
+    #[inline]
+    fn set_channel(&mut self, c: usize, v: f32) {
+        if c == 0 {
+            *self = v;
+        }
+    }
 }
 
 impl Pixel for [f32; 3] {
+    const CHANNELS: usize = 3;
     fn zero() -> Self {
         [0.0; 3]
     }
@@ -116,9 +136,20 @@ impl Pixel for [f32; 3] {
     fn is_finite(self) -> bool {
         self[0].is_finite() && self[1].is_finite() && self[2].is_finite()
     }
+    #[inline]
+    fn channel(self, c: usize) -> f32 {
+        self.get(c).copied().unwrap_or(0.0)
+    }
+    #[inline]
+    fn set_channel(&mut self, c: usize, v: f32) {
+        if let Some(slot) = self.get_mut(c) {
+            *slot = v;
+        }
+    }
 }
 
 impl Pixel for [f32; 4] {
+    const CHANNELS: usize = 4;
     fn zero() -> Self {
         [0.0; 4]
     }
@@ -129,6 +160,16 @@ impl Pixel for [f32; 4] {
     #[inline]
     fn is_finite(self) -> bool {
         self[0].is_finite() && self[1].is_finite() && self[2].is_finite() && self[3].is_finite()
+    }
+    #[inline]
+    fn channel(self, c: usize) -> f32 {
+        self.get(c).copied().unwrap_or(0.0)
+    }
+    #[inline]
+    fn set_channel(&mut self, c: usize, v: f32) {
+        if let Some(slot) = self.get_mut(c) {
+            *slot = v;
+        }
     }
 }
 
