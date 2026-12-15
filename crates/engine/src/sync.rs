@@ -142,6 +142,11 @@ pub struct FolderChanges {
     seen: Vec<Arc<Photo>>,
     #[serde(skip)]
     detector_edits: HashMap<PhotoId, u64>,
+    /// The imported profiles the scan read the sidecars in ([`SyncInput`]'s): whether a sidecar has news depends on
+    /// them (a profile it names, made for another camera or not there yet), so the scan is current only while the
+    /// library's profiles are still these.
+    #[serde(skip)]
+    luts: Arc<[crate::cmd::lut_profiles::LutProfile]>,
 }
 
 /// A photo of the folder and its file.
@@ -230,7 +235,7 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
     let seen: Vec<Arc<Photo>> = ids.iter().filter_map(|id| labels.photo(*id)).map(Arc::clone).collect();
     if !cfg!(target_arch = "wasm32") && !Path::new(&folder).is_dir() {
         progress.listed.store(true, std::sync::atomic::Ordering::Release);
-        return FolderChanges { path: folder, seen, detector_edits, offline: true, ..Default::default() };
+        return FolderChanges { path: folder, seen, detector_edits, luts, offline: true, ..Default::default() };
     }
     // (how each photo's sidecar is named: a pass over the library, made here and not while the
     // session waits, and not at all for a folder that is not there)
@@ -261,7 +266,7 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
     // ✕ during the listing: its result is not used, so nothing more is asked of the disk (the files' cached probes
     // would each be checked against the file, a round trip per file on a network share)
     if progress.files.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-        return FolderChanges { path: folder, seen, detector_edits, ..Default::default() };
+        return FolderChanges { path: folder, seen, detector_edits, luts, ..Default::default() };
     }
     let listing = &listing;
     // (no threads on the web: one after the other there)
@@ -281,7 +286,7 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
         listing.folders.len(),
         listing.asked.load(std::sync::atomic::Ordering::Relaxed)
     );
-    let mut changes = FolderChanges { path: folder, seen, detector_edits, ..Default::default() };
+    let mut changes = FolderChanges { path: folder, seen, detector_edits, luts: luts.clone(), ..Default::default() };
     for ((p, _), (check, replaced)) in photos.iter().zip(checks) {
         let Some(file) = p.library_file() else { continue };
         let found = FolderPhoto { id: p.id.0, path: file.to_string() };
@@ -635,7 +640,8 @@ fn not_there(path: &str) -> EngineError {
 
 impl Session {
     /// The last scan ([`Session::folder_changes`]) if it is of folder `path` and still current:
-    /// the folder holds the same photos, none of them changed. What the person was shown is what
+    /// the folder holds the same photos, none of them changed, and the library's imported profiles
+    /// (which the scan read the sidecars in) are the ones it had. What the person was shown is what
     /// gets done. Used once. (Changes elsewhere in the library don't matter.) Regions the background
     /// detector made don't count, but any change to them through an undo step (a user's resize or
     /// removal, a manual Detect Faces, an undo or a redo) does, also when it came while the scan ran.
@@ -649,7 +655,9 @@ impl Session {
         let mut then: Vec<PhotoId> = c.seen.iter().map(|p| p.id).collect();
         now.sort();
         then.sort();
-        let unchanged = now == then
+        // (the scan read the sidecars in the profiles the library had: an import or deletion since changes what is news)
+        let unchanged = *c.luts == *self.lut_profiles
+            && now == then
             && c.seen
                 .iter()
                 .all(|p| c.detector_edits.get(&p.id).copied().unwrap_or(0) == self.detector_region_edits.get(&p.id).copied().unwrap_or(0))

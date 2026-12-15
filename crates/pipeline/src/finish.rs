@@ -397,8 +397,9 @@ impl FinishParams {
             refine_sat: (s.curve.refine_saturation / 100.0).clamp(0.0, 1.0) as f32,
             vig: if effects {
                 // (a profile made for SDR only shapes the range up to SDR white: its photo's vignette leaves the HDR
-                // headroom above it, from the job's snapshot of the imported profiles)
-                let sdr_only = peak > 1.0 && info.profiles.get(&s.profile.id).is_some_and(|p| p.sdr_only);
+                // headroom above it, from the job's snapshot of the imported profiles; only while the profile is in
+                // the render: at an Amount that applies none of it, the photo's own vignette is as without it)
+                let sdr_only = peak > 1.0 && info.profiles.get(&s.profile.id).is_some_and(|p| p.sdr_only && p.applies_at(s.profile.amount));
                 vignette(s).map(|v| Vig { keep_headroom: sdr_only, ..v })
             } else {
                 None

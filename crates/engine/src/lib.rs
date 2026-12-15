@@ -383,10 +383,12 @@ pub struct Session {
     /// Auto Sync: edits to the active photo also change the other selected photos (the settings
     /// that changed, nothing else).
     pub auto_sync: bool,
-    /// How many photos the running command left on their own profile because the profile it carried to them is made
-    /// for another camera ([`Session::carried_onto`], [`Session::develop_op`]): Sync, Paste, Auto Sync and presets on a mixed-camera
-    /// selection. [`Session::run_command`] reports it as the command's `keptOwnProfile`.
-    pub(crate) kept_own_profile: std::sync::atomic::AtomicUsize,
+    /// The photos the running command left on their own profile because the profile it carried to them is made for
+    /// another camera ([`Session::carried_onto`], [`Session::develop_op`]): Sync, Paste, Auto Sync and presets on a
+    /// mixed-camera selection. [`Session::run_command`] reports how many as the command's `keptOwnProfile`: photos,
+    /// not events, so a photo named twice (or reached by two steps of one command) counts once
+    /// ([`Session::note_kept_own_profile`]).
+    pub(crate) kept_own_profile: std::sync::Mutex<std::collections::BTreeSet<PhotoId>>,
     /// Set by `cmd::develop::edit_naming_wb` right before `set_develop`: the edit names its white balance, so
     /// an interaction preview records it as requested even when it equals the one shown.
     names_wb: bool,
@@ -904,12 +906,20 @@ impl Session {
             self.auto_wb_kept.clear();
         }
         self.depth += 1;
-        // (a command run by another counts for both: the outer one's own count is put back after it)
-        let outer = self.kept_own_profile.swap(0, std::sync::atomic::Ordering::Relaxed);
+        // (a command run by another counts for both: the outer one's photos are put back after it, with the inner one's
+        // when it succeeded; a command that failed changed none of its photos, so they kept nothing)
+        let outer = self.take_kept_own_profile();
         // last-resort guard: a panic in a command is that command's error, not a crash
         let mut r = guard::catch(&format!("`{id}`"), || f(self)).unwrap_or_else(|e| Err(EngineError::Other(e)));
-        let kept = self.kept_own_profile.swap(0, std::sync::atomic::Ordering::Relaxed);
-        self.kept_own_profile.store(outer.saturating_add(kept), std::sync::atomic::Ordering::Relaxed);
+        let inner = self.take_kept_own_profile();
+        let kept = inner.len();
+        {
+            let mut held = self.kept_own_profile.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *held = outer;
+            if r.is_ok() {
+                held.extend(inner);
+            }
+        }
         // photos an edit carried to that kept their own profile (made for another camera than theirs): a partial
         // result, said so in the result rather than counted as changed like the rest
         if kept > 0 {
@@ -1927,6 +1937,16 @@ impl Session {
         }
     }
 
+    /// Photo `id` kept its own profile in the running command (see [`Session::kept_own_profile`]).
+    pub(crate) fn note_kept_own_profile(&self, id: PhotoId) {
+        self.kept_own_profile.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id);
+    }
+
+    /// The photos that kept their own profile so far in the running command, taken (none are left).
+    pub(crate) fn take_kept_own_profile(&self) -> std::collections::BTreeSet<PhotoId> {
+        std::mem::take(&mut *self.kept_own_profile.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
     /// The op that sets a photo's develop settings and appends a History entry (for batches).
     ///
     /// Every edit commits through here, so the camera rule holds whatever the edit: a profile made for another camera
@@ -1937,7 +1957,7 @@ impl Session {
         let photo = self.catalog.photo(id)?;
         let mut settings = settings;
         if presets::fit_profile(&self.lut_profiles, &photo.meta.camera, &photo.develop.profile, &mut settings) {
-            self.kept_own_profile.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.note_kept_own_profile(id);
         }
         self.pin_denoiser(id, &mut settings);
         // old masks (on the corrected frame) go onto the photo, from the frame they were drawn on:

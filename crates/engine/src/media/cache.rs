@@ -416,6 +416,13 @@ impl MediaCache {
         SourceInfo { profiles: self.imported_profiles.for_camera(&p.meta.camera), ..info }
     }
 
+    /// [`Self::with_profiles_for`] for a job whose settings are fixed and name profile `id` (a variant tile of the
+    /// profile and preset browsers): only that profile is in its snapshot, looked up, so a browser of many tiles
+    /// never builds the photo's whole catalogue per tile.
+    pub fn with_profile_for(&self, p: &Photo, id: &str, info: SourceInfo) -> SourceInfo {
+        SourceInfo { profiles: self.imported_profiles.for_profile(id, &p.meta.camera), ..info }
+    }
+
     /// The imported camera profile photo `p` develops with, when its profile setting names one this library has: what a
     /// source decoded with it is tagged with (its id and the file's fingerprint), and the profile.
     pub fn camera_profile_of(&self, p: &Photo) -> Option<(String, Arc<DcpProfile>)> {

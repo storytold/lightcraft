@@ -208,3 +208,41 @@ fn an_sdr_only_looks_vignette_keeps_the_hdr_headroom() {
     assert!((plain_centre - centre).abs() < 1e-4, "{plain_centre} vs {centre}");
     assert!(plain_corner < 0.05, "an ordinary look darkens the whole value: {plain_corner}");
 }
+
+/// A profile made for SDR only at an Amount that applies none of it (0 % of a look with an Amount) is not in the
+/// render: the photo's own darkening vignette darkens the whole HDR value, as with no profile. Before, the profile's
+/// being made for SDR only still kept the headroom from the photo's own vignette.
+#[test]
+fn an_sdr_only_profile_at_no_amount_leaves_the_photos_vignette_alone() {
+    let (w, h) = (96, 64);
+    let mut src = Rgb32f::new(w, h);
+    src.data.fill([6.0, 6.0, 6.0]);
+    let mut look = DevelopSettings::default();
+    look.light.contrast = 30.0;
+    let corner = |profile: Option<(f64, bool)>| {
+        let mut info = raw();
+        let mut s = hdr_on(3.0);
+        s.vignette.amount = -100.0;
+        s.vignette.style = lightcraft_develop::VignetteStyle::PaintOverlay;
+        if let Some((amount, supports_amount)) = profile {
+            let reg = crate::imported::Registration {
+                look: Some(crate::profiles::Look::new(&look, supports_amount)),
+                sdr_only: true,
+                ..Default::default()
+            };
+            info.profiles.set("test:sdr-only-at-zero", reg);
+            s.profile.id = "test:sdr-only-at-zero".into();
+            s.profile.amount = amount;
+        }
+        let req = RenderRequest { depth: OutputDepth::F32Hdr, ..RenderRequest::fit(w, h) };
+        let out = render(&src, &info, &s, &req);
+        let Some(DeepSamples::F32(v)) = out.deep.map(|d| d.samples) else { panic!("float samples") };
+        v[0]
+    };
+    let plain = corner(None);
+    assert!(plain < 0.05, "the photo's own vignette darkens the whole value: {plain}");
+    let at_zero = corner(Some((0.0, true)));
+    assert!((at_zero - plain).abs() < 1e-4, "at 0 % the profile changes nothing: {at_zero} vs {plain}");
+    // a profile without an Amount applies at any: the headroom stays
+    assert!(corner(Some((0.0, false))) > 0.4, "a profile without an Amount is in the render: the headroom stays");
+}

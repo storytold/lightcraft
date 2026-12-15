@@ -426,14 +426,22 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profi
 /// it had in the library that wrote the sidecar, which in this one may be another profile's or no profile's. The
 /// packet's `crs:Look` (written beside them, [`with_look`]) names the profile by UUID, name and group, and is resolved
 /// like a preset's reference ([`crate::profile_refs::resolve`]); the profile it finds among `luts` replaces the id when
-/// it is another. A reference that finds no imported profile here, or settings that name one of our built-in
-/// profiles, leave the settings as they are.
+/// it is another. A reference that finds no imported profile here leaves the id as it is when no profile of this
+/// library has it (the photo names a profile this library doesn't have, and a save keeps the reference); when one
+/// does, that profile is not the one named (the reference would have found it), so the photo is given an id no
+/// profile has ([`unresolved_id`]) rather than another profile that happens to share the id: it renders without a
+/// profile until the named one is imported, and a later save keeps the reference
+/// ([`Session::profile_reference_known`]). Settings that name one of our built-in profiles are left as they are.
 fn resolved_develop<'a>(sc: &'a SidecarData, luts: &[crate::cmd::lut_profiles::LutProfile]) -> std::borrow::Cow<'a, Option<DevelopPatch>> {
     if let (Some(look), Some(DevelopPatch::Full(s))) = (&sc.look, &sc.develop)
         && s.profile.id.starts_with("lut:")
-        && let crate::profile_refs::Resolved::Imported(id) = crate::profile_refs::resolve(look, luts)
-        && id != s.profile.id
     {
+        let id = match crate::profile_refs::resolve(look, luts) {
+            crate::profile_refs::Resolved::Imported(id) if id != s.profile.id => id,
+            crate::profile_refs::Resolved::Imported(_) => return std::borrow::Cow::Borrowed(&sc.develop),
+            _ if luts.iter().any(|p| p.id == s.profile.id) => unresolved_id(look),
+            _ => return std::borrow::Cow::Borrowed(&sc.develop),
+        };
         // (a profile without an Amount applies fully, as a preset naming it does)
         let fixed = luts.iter().find(|p| p.id == id).and_then(|p| p.look.as_ref()).is_some_and(|l| !l.supports_amount);
         let mut s = s.clone();
@@ -444,6 +452,16 @@ fn resolved_develop<'a>(sc: &'a SidecarData, luts: &[crate::cmd::lut_profiles::L
         return std::borrow::Cow::Owned(Some(DevelopPatch::Full(s)));
     }
     std::borrow::Cow::Borrowed(&sc.develop)
+}
+
+/// The id a photo's settings name a profile by when its sidecar's reference (`look`, `crs:Look`) finds no profile in
+/// this library and the id the sidecar's settings use is another profile's here: an imported profile's id that no
+/// import ever gives (ids are `lut:` and a slug of letters, digits and dashes), so it is never a profile of this
+/// library, and a save keeps the reference ([`Session::profile_reference_known`]).
+fn unresolved_id(look: &serde_json::Value) -> String {
+    let uuid = look.get("uuid").and_then(serde_json::Value::as_str).map(str::trim).filter(|u| !u.is_empty());
+    let name = look.get("name").and_then(serde_json::Value::as_str).unwrap_or_default();
+    format!("lut:~{}", uuid.map_or_else(|| name.trim().to_lowercase(), str::to_ascii_lowercase))
 }
 
 impl SidecarData {
@@ -1622,7 +1640,7 @@ impl Session {
         let mut q = (**p).clone();
         let merged = merge_into(&mut q, &sc, &self.lut_profiles, &(self.clock)());
         if merged.kept_own_profile {
-            self.kept_own_profile.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.note_kept_own_profile(id);
         }
         let mut ops = vec![
             Op::SetRating { id, rating: q.rating },

@@ -214,6 +214,94 @@ fn presets_resolve_again_when_a_look_profile_comes_and_goes() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// A store whose `prefs.json` can be made to fail (a full disk), the rest in memory.
+struct PrefsFail {
+    files: lightcraft_catalog::MemStore,
+    fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl lightcraft_catalog::Store for PrefsFail {
+    fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+        self.files.read(name)
+    }
+    fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        if name == "prefs.json" && self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("disk full"));
+        }
+        self.files.write_atomic(name, data)
+    }
+    fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        self.files.append(name, data)
+    }
+    fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
+        self.files.truncate(name, len)
+    }
+    fn describe(&self) -> String {
+        "prefs-fail".into()
+    }
+}
+
+/// A profile imported while the library's preferences can't be written is still this session's (the command says
+/// the save failed): a preset that names it uses it at once, as after an import that saved. Before, the failed save
+/// returned before the presets were resolved again, and the preset stayed without its profile while the profile
+/// was there. Deleting it while the save fails likewise leaves no preset naming it.
+#[test]
+fn a_failed_prefs_save_still_resolves_the_presets_naming_a_profile() {
+    let src = temp_dir("prefsfail");
+    let preset = write(&src, "preset.xmp", &preset_naming_mb1(UUID));
+    let profile = write(&src, "mb1.xmp", &mb1("prefsfail"));
+    let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let files = PrefsFail { files: lightcraft_catalog::MemStore::new(), fail: fail.clone() };
+    let stores = crate::library::LibraryStores {
+        dir: "prefs-fail".into(),
+        catalog: Box::new(lightcraft_catalog::MemStore::new()),
+        files: Box::new(files),
+        on_disk: false,
+    };
+    let mut s = Session::new();
+    s.open_library_in(stores, false).unwrap();
+    s.execute("preset.import", &json!({"paths": [preset]})).unwrap();
+    let named = |s: &Session| s.presets.iter().find(|x| x.name == "mb1 preset").unwrap().settings["profile"].get("id").cloned();
+    assert_eq!(named(&s), None, "not imported yet");
+    fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    for cmd in ["profile.import", "preset.import"] {
+        let r = s.execute(cmd, &json!({"paths": [&profile]}));
+        assert!(r.is_err(), "{cmd}: the save failed and the command says so: {r:?}");
+        let p = the_profile(&s);
+        assert_eq!(named(&s), Some(json!(p.id)), "{cmd}: the preset uses the profile the session has");
+        let r = s.execute("profile.deleteImported", &json!({"id": p.id}));
+        assert!(r.is_err(), "{r:?}");
+        assert_eq!(named(&s), None, "{cmd}: the preset no longer names the deleted profile");
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A profile imported again by its UUID from a file that changes it (a new version) is reported as `updated`, not
+/// only as `existing` (which the toast says as \"already imported\"); the same file again is `existing` alone. Before,
+/// both were `existing`, and a new version was announced as already imported. A dry run says the same.
+#[test]
+fn a_new_version_of_a_profile_is_reported_as_updated() {
+    let src = temp_dir("updatedrow");
+    let mut s = Session::with_demo();
+    let v1 = write(&src, "v1.xmp", &look_xmp("Versioned", Some("Version Pack"), "0DD5", SETTINGS, false));
+    let v2 = write(&src, "v2.xmp", &look_xmp("Versioned", Some("Version Pack"), "0DD5", r#"crs:Contrast2012="+60""#, false));
+    let renamed = write(&src, "v3.xmp", &look_xmp("Versioned Too", Some("Version Pack"), "0DD5", r#"crs:Contrast2012="+60""#, false));
+    let row = |r: &Value| r["imported"][0].clone();
+    let r = s.execute("profile.import", &json!({"paths": [v1]})).unwrap();
+    assert!(row(&r).get("existing").is_none(), "{r}");
+    let r = s.execute("profile.import", &json!({"paths": [v1]})).unwrap();
+    assert_eq!((row(&r)["existing"].clone(), row(&r).get("updated").cloned()), (json!(true), None), "the same file again: {r}");
+    let r = s.execute("preset.import", &json!({"paths": [v2], "dryRun": true})).unwrap();
+    assert_eq!(r["lookProfiles"][0]["updated"], true, "a dry run of the new version: {r}");
+    let r = s.execute("profile.import", &json!({"paths": [v2]})).unwrap();
+    assert_eq!((row(&r)["existing"].clone(), row(&r)["updated"].clone()), (json!(true), json!(true)), "new settings: {r}");
+    let r = s.execute("profile.import", &json!({"paths": [renamed]})).unwrap();
+    assert_eq!(row(&r)["updated"], true, "a new name: {r}");
+    let r = s.execute("profile.import", &json!({"paths": [renamed]})).unwrap();
+    assert!(row(&r).get("updated").is_none(), "{r}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// The profile's own settings are part of its look: they apply on top of the photo's sliders, in
 /// proportion to the Amount (0 % = none of them), and the sliders themselves don't move.
 #[test]
@@ -434,6 +522,17 @@ fn a_look_reports_what_it_leaves_out_and_keeps_its_vignette_style() {
     let e = lightcraft_pipeline::profiles::effective(&d, &info(&s)).into_owned();
     assert_eq!(e.vignette.amount, -30.0);
     assert_eq!(e.vignette.style, lightcraft_develop::VignetteStyle::PaintOverlay, "the look's vignette style");
+    // its white balance (or framing) isn't part of the look: left out, and said so (before, it was dropped without a
+    // word); an As Shot white balance changes nothing and says nothing
+    let wb = r#"crs:WhiteBalance="Custom" crs:Temperature="3200" crs:Tint="+12" crs:Contrast2012="+20""#;
+    let r =
+        s.execute("profile.import", &json!({"paths": [write(&src, "wb.xmp", &look_xmp("Warm", Some("Leftout Pack"), "D2D2", wb, false))]})).unwrap();
+    assert_eq!(r["imported"][0]["unmapped"], json!(["White balance"]), "{r}");
+    let as_shot = r#"crs:WhiteBalance="As Shot" crs:Contrast2012="+20""#;
+    let r = s
+        .execute("profile.import", &json!({"paths": [write(&src, "shot.xmp", &look_xmp("Shot", Some("Leftout Pack"), "D3D3", as_shot, false))]}))
+        .unwrap();
+    assert!(r["imported"][0].get("unmapped").is_none(), "{r}");
     // a look without anything left out reports nothing
     let g = write(&src, "plain.xmp", &look_xmp("Plain", Some("Leftout Pack"), "D1D1", SETTINGS, false));
     let r = s.execute("profile.import", &json!({"paths": [g]})).unwrap();
@@ -1009,6 +1108,55 @@ fn a_sidecar_keeps_an_unresolved_look_reference_until_the_profile_changes() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// A sidecar written in another library names its profile by that library's id, which this library gives to a profile
+/// of its own, and by a reference (`crs:Look`) that finds no profile here. The photo is not given the profile that
+/// happens to have the id (the reference would have found it): it names a profile this library doesn't have, and an
+/// unrelated save (a rating) keeps the reference's name and UUID. Before, the occupied id was taken as the profile
+/// resolved: the photo rendered with the unrelated profile, and the next save wrote that profile's name and UUID over
+/// the reference.
+#[test]
+fn an_unresolved_sidecar_profile_never_takes_an_unrelated_profile_with_its_id() {
+    let src = temp_dir("occupiedid");
+    let lib = temp_dir("occupiedid-lib");
+    super::xmp::write_jpeg(&src.join("photo.jpg"), None);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.join("photo.jpg").to_string_lossy()]})).unwrap();
+    s.execute("profile.import", &json!({"paths": [write(&src, "occupant.xmp", &look_xmp("Occupant", Some("Here"), "0CC0", SETTINGS, false))]}))
+        .unwrap();
+    let occupant = the_profile(&s).id;
+    let photo = s.catalog.photos().next().unwrap().id;
+    // the sidecar of another library: its settings name `occupant`'s id, its reference a profile this library hasn't
+    let mut theirs_photo = (**s.catalog.photo(photo).unwrap()).clone();
+    let mut d = (*theirs_photo.develop).clone();
+    d.profile.id = occupant.clone();
+    d.profile.amount = 80.0;
+    theirs_photo.develop = std::sync::Arc::new(d);
+    let theirs = json!({"name": "Their Profile", "group": "Their Pack", "uuid": "feedfacefeedfacefeedfacefeedface", "amount": 80.0});
+    let packet = crate::sidecar::with_look(crate::sidecar::sidecar_packet(&theirs_photo, &s.catalog), Some(&theirs));
+    let lightcraft_catalog::Source::File { path } = &s.catalog.photo(photo).unwrap().source else { panic!("not a file") };
+    let file = crate::sidecar::sidecar_path(path, crate::sidecar::SidecarNaming::Stem);
+    std::fs::write(&file, packet).unwrap();
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [photo.0]})).unwrap();
+    let named = s.develop_of(photo).unwrap().profile.id.clone();
+    assert_ne!(named, occupant, "not the unrelated profile that has the id");
+    assert!(!s.lut_profiles.iter().any(|p| p.id == named), "a profile this library doesn't have: {named}");
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    s.execute("photo.increaseRating", &json!({})).unwrap();
+    s.save_sidecar(photo).unwrap();
+    let kept = sidecar_look_on_disk(&s, photo);
+    assert_eq!(kept.as_ref().and_then(|l| l["name"].as_str()), Some("Their Profile"), "the reference is kept: {kept:?}");
+    assert_eq!(kept.as_ref().and_then(|l| l["uuid"].as_str()).map(str::to_ascii_lowercase).as_deref(), Some("feedfacefeedfacefeedfacefeedface"));
+    // once the profile is imported, reading the sidecar again finds it
+    s.execute("profile.import", &json!({"paths": [write(&src, "theirs.xmp", &look_xmp("Their Profile", Some("Their Pack"), "FEEDFACEFEEDFACEFEEDFACEFEEDFACE", SETTINGS, false))]}))
+        .unwrap();
+    let theirs_here = s.lut_profiles.iter().find(|p| p.name == "Their Profile").unwrap().id.clone();
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [photo.0]})).unwrap();
+    assert_eq!(s.develop_of(photo).unwrap().profile.id, theirs_here);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// A profile whose file states its vignette style keeps it, the default one too: a look with Highlight Priority
 /// (`PostCropVignetteStyle="1"`) on a photo with Paint Overlay renders its vignette in Highlight Priority.
 #[test]
@@ -1201,10 +1349,17 @@ fn two_files_replacing_one_profile_give_one_row() {
             assert_eq!(r["lookProfilesSkipped"].as_array().unwrap().len(), 0, "{r}");
         }
         assert_eq!(profile_uuids(&s), ["", "aaa1", "bbb2"], "{paths:?}");
-        // the same from Import Profiles: a row per file
-        let r = s.execute("profile.import", &json!({"paths": paths})).unwrap();
-        let rows = r["imported"].as_array().unwrap().len() + r["failed"].as_array().unwrap().len() + r["skipped"].as_array().unwrap().len();
-        assert_eq!(rows, 2, "one row per file: {r}");
+        // the same from Import Profiles, in a library that holds only the ambiguous profile (in the session above, the
+        // presets' import has already added both UUIDs, so each file would just find its own): a row per file, and
+        // neither replaces it
+        let mut fresh = Session::with_demo();
+        fresh.execute("profile.import", &json!({"paths": [plain]})).unwrap();
+        let id = the_profile(&fresh).id;
+        let r = fresh.execute("profile.import", &json!({"paths": paths})).unwrap();
+        let rows = r["imported"].as_array().unwrap();
+        assert_eq!((rows.len(), r["failed"].as_array().unwrap().len(), r["skipped"].as_array().unwrap().len()), (2, 0, 0), "{r}");
+        assert!(rows.iter().all(|x| x["id"] != id.as_str() && x.get("existing").is_none()), "neither replaces it: {r}");
+        assert_eq!(profile_uuids(&fresh), ["", "aaa1", "bbb2"], "{paths:?}");
     }
     let _ = std::fs::remove_dir_all(&src);
 }
@@ -1259,6 +1414,61 @@ fn carrying_a_camera_profile_reports_the_photos_that_kept_theirs() {
     let r = s.execute("develop.profile", &json!({"id": id, "amount": 40})).unwrap();
     assert_eq!(r["keptOwnProfile"], 1, "{r}");
     assert_eq!(s.develop_of(x2).unwrap().profile, own);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// `keptOwnProfile` counts photos, not the times a step kept a profile: a preset applied to ids that name the other
+/// camera's photo twice reports one photo. Before, each mention counted, and the result said 2 of a 1-photo change.
+#[test]
+fn a_photo_named_twice_counts_once_as_kept() {
+    let src = temp_dir("kepttwice");
+    let mut s = Session::with_demo();
+    let (s1, x2) = photos_of(&s, "Synthetic S1");
+    s.execute("profile.import", &json!({"paths": [write(&src, "s1.xmp", &made_for("S1 Twice", "Twice Pack", "Synthetic S1"))]})).unwrap();
+    let id = the_profile(&s).id;
+    let preset = add_preset(&mut s, "user.kept-twice", json!({"profile": {"id": id, "amount": 70}, "light": {"exposure": 0.2}}));
+    let r = s.execute("preset.apply", &json!({"id": preset, "ids": [x2.0, x2.0, s1.0]})).unwrap();
+    assert_eq!(r["keptOwnProfile"], 1, "one photo kept its profile: {r}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A command run inside another that fails changed none of its photos: the photos its steps found keeping their own
+/// profile are not the outer command's to report. Before, they were added to the outer command's `keptOwnProfile`.
+#[test]
+fn a_failed_inner_command_adds_no_kept_profile_to_the_outer_one() {
+    let src = temp_dir("keptinner");
+    let mut s = Session::with_demo();
+    let (_, x2) = photos_of(&s, "Synthetic S1");
+    s.execute("profile.import", &json!({"paths": [write(&src, "s1.xmp", &made_for("S1 Inner", "Inner Pack", "Synthetic S1"))]})).unwrap();
+    let id = the_profile(&s).id;
+    let r = s
+        .execute_fn("test.outer", |s| {
+            let inner = s.execute_fn("test.inner", |s| {
+                let mut d = (*s.develop_of(x2).unwrap()).clone();
+                d.profile.id = id.clone();
+                // the step keeps the photo's own profile (and is counted), then the command fails: nothing is committed
+                assert!(s.develop_op(x2, d, "Inner").is_some());
+                Err(crate::EngineError::Other("the inner command failed".into()))
+            });
+            assert!(inner.is_err());
+            Ok(json!({}))
+        })
+        .unwrap();
+    assert!(r.get("keptOwnProfile").is_none(), "the failed inner command's photo isn't reported: {r}");
+    // an inner command that succeeds is the outer one's too
+    let r = s
+        .execute_fn("test.outer", |s| {
+            s.execute_fn("test.inner", |s| {
+                let mut d = (*s.develop_of(x2).unwrap()).clone();
+                d.profile.id = id.clone();
+                let op = s.develop_op(x2, d, "Inner").unwrap();
+                s.commit("Inner", op)?;
+                Ok(json!({}))
+            })?;
+            Ok(json!({}))
+        })
+        .unwrap();
+    assert_eq!(r["keptOwnProfile"], 1, "{r}");
     let _ = std::fs::remove_dir_all(&src);
 }
 
@@ -1340,7 +1550,7 @@ fn a_sidecar_naming_another_cameras_profile_leaves_the_photo_its_own() {
     assert_eq!(read.develop.light.exposure, named.light.exposure, "takes the rest");
     // counted for the command that reads it
     s.sidecar_op(x2, sc).unwrap();
-    assert_eq!(s.kept_own_profile.swap(0, std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(s.take_kept_own_profile().len(), 1);
     let _ = std::fs::remove_dir_all(&src);
 }
 
@@ -1363,13 +1573,8 @@ fn importing_with_another_cameras_preset_profile_reports_the_photos_that_kept_th
         builtin: false,
     };
     let pid = s.add_presets(vec![preset]).into_iter().next().unwrap();
-    let (w, h) = (24usize, 16usize);
-    let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 9) as u8, (i / w * 13) as u8, 80, 255]).collect();
-    let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
-    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
-    let file = src.join("photo.png");
-    std::fs::write(&file, png).unwrap();
-    let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()], "preset": pid})).unwrap();
+    let file = png_at(&src.join("photo.png"));
+    let r = s.execute("library.import", &json!({"paths": [file], "preset": pid})).unwrap();
     assert_eq!(r["keptOwnProfile"], 1, "{r}");
     let photo = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
     let d = s.develop_of(photo).unwrap();
@@ -1379,14 +1584,21 @@ fn importing_with_another_cameras_preset_profile_reports_the_photos_that_kept_th
     let _ = std::fs::remove_dir_all(&lib);
 }
 
-/// A small procedural PNG at `path`, its pixels its name's (its camera isn't recorded: no profile made for one camera
-/// fits it).
+/// A small procedural PNG at `path`, its pixels its name's, from another camera than the profiles made for the
+/// Synthetic S1 (its EXIF names the Testmaker Synthetic X2). A camera that isn't recorded is not another camera, so
+/// these photos record one.
 fn png_at(path: &Path) -> String {
     let (w, h) = (24usize, 16usize);
     let seed = path.file_name().unwrap().as_encoded_bytes().iter().fold(0u8, |a, b| a.wrapping_mul(31).wrapping_add(*b));
     let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 9) as u8, (i / w * 13) as u8, seed, 255]).collect();
     let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
-    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    let exif = lightcraft_meta::write_exif(&lightcraft_meta::Metadata {
+        make: Some("Testmaker".into()),
+        model: Some("Synthetic X2".into()),
+        ..Default::default()
+    });
+    let meta = lightcraft_codecs::EncodeMeta { exif: Some(&exif), ..Default::default() };
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &meta).unwrap();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, png).unwrap();
     path.to_string_lossy().to_string()
@@ -1465,17 +1677,26 @@ fn no_edit_leaves_a_photo_naming_another_cameras_profile() {
     s.execute("develop.profile", &json!({"id": id, "amount": 70})).unwrap();
     s.execute("develop.copy", &json!({})).unwrap();
     let preset = add_preset(&mut s, "user.invariant", json!({"profile": {"id": id, "amount": 60}, "light": {"exposure": 0.4}}));
-    let steps: Vec<(&str, Value, Value)> = vec![
-        ("develop.sync", json!({"ids": [s1.0, x2.0], "active": s1.0}), json!({})),
-        ("develop.paste", json!({"ids": [x2.0]}), json!({})),
-        ("preset.apply", json!({"ids": [s1.0, x2.0], "active": s1.0}), json!({"id": preset})),
-        ("preset.apply", json!({"ids": [s1.0, x2.0], "active": s1.0}), json!({"id": preset, "amount": 50})),
-        ("develop.merge", json!({"ids": [x2.0]}), json!({"settings": {"profile": {"id": id}}})),
-        ("develop.profile", json!({"ids": [x2.0]}), json!({"id": id})),
+    // each step with what it must do: carry the rest of the edit and say the other camera's photo kept its own
+    // profile (`Some(1)`), or refuse a request naming the profile for that one photo (`None`)
+    let steps: Vec<(&str, Value, Value, Option<u64>)> = vec![
+        ("develop.sync", json!({"ids": [s1.0, x2.0], "active": s1.0}), json!({}), Some(1)),
+        ("develop.paste", json!({"ids": [x2.0]}), json!({}), Some(1)),
+        ("preset.apply", json!({"ids": [s1.0, x2.0], "active": s1.0}), json!({"id": preset}), Some(1)),
+        ("preset.apply", json!({"ids": [s1.0, x2.0], "active": s1.0}), json!({"id": preset, "amount": 50}), Some(1)),
+        ("develop.merge", json!({"ids": [x2.0]}), json!({"settings": {"profile": {"id": id}}}), None),
+        ("develop.profile", json!({"ids": [x2.0]}), json!({"id": id}), None),
     ];
-    for (cmd, selection, params) in steps {
+    for (cmd, selection, params, kept) in steps {
         s.execute("library.select", &selection).unwrap();
-        let _ = s.execute(cmd, &params);
+        let r = s.execute(cmd, &params);
+        match kept {
+            Some(n) => assert_eq!(r.as_ref().map(|v| v["keptOwnProfile"].clone()).ok(), Some(json!(n)), "{cmd} carries the rest: {r:?}"),
+            None => {
+                let e = r.as_ref().expect_err(cmd).to_string();
+                assert!(e.contains("Synthetic S1"), "{cmd} is refused, naming the camera: {e}");
+            }
+        }
         assert!(misfits(&s).is_empty(), "{cmd}: {:?}", misfits(&s));
     }
     // Paste from Previous: the S1 photo, then the other
@@ -1728,4 +1949,87 @@ fn what_a_batch_leaves_in_the_library_never_depends_on_the_order() {
         }
     }
     let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A profile file of a large batch, built directly (reading thousands of files would time the reading).
+fn batch_file(i: usize, name: &str, uuid: &str) -> crate::look_profiles::LookFile {
+    let info = crate::cmd::lut_profiles::LookInfo { uuid: uuid.into(), supports_amount: true, settings: json!({}), ..Default::default() };
+    crate::look_profiles::LookFile {
+        file: format!("file {i}"),
+        name: name.into(),
+        group: "Big Pack".into(),
+        info,
+        text: String::new(),
+        unmapped: Vec::new(),
+    }
+}
+
+/// A batch of thousands of profiles (a zip may hold far more) is grouped by indexing its files, never by comparing
+/// every pair: all different, all namesakes without a UUID, or namesakes around one UUID, it takes about as long per
+/// file. Before, every pair was compared twice, and each file without a UUID scanned the batch for its namesakes'
+/// UUIDs: 20 000 files were billions of comparisons.
+#[test]
+fn a_large_batch_of_profiles_groups_in_linear_time() {
+    const N: usize = 20_000;
+    let distinct: Vec<_> = (0..N).map(|i| batch_file(i, &format!("Profile {i}"), &format!("{i:032x}"))).collect();
+    let namesakes: Vec<_> = (0..N).map(|i| batch_file(i, "Same Name", "")).collect();
+    let around_one: Vec<_> = (0..N).map(|i| batch_file(i, "One Name", if i % 2 == 0 { "ab12" } else { "" })).collect();
+    let mut s = Session::with_demo();
+    let started = std::time::Instant::now();
+    let all = crate::look_profiles::add(&mut s, distinct, true).unwrap();
+    assert_eq!((all.rows.len(), all.skipped.len()), (N, 0));
+    let one = crate::look_profiles::add(&mut s, namesakes, true).unwrap();
+    assert_eq!((one.rows.len(), one.skipped.len()), (1, N - 1), "one profile, the last file kept");
+    assert_eq!(one.rows[0]["name"], "Same Name");
+    let one = crate::look_profiles::add(&mut s, around_one, true).unwrap();
+    assert_eq!((one.rows.len(), one.skipped.len()), (1, N - 1));
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(8), "{N} files took {took:?}");
+}
+
+/// A profile browser tile (a variant job: settings that can't change, naming one profile) holds just that profile in
+/// its snapshot, looked up, even with a profile made for another camera in the library. Before, each tile built the
+/// photo's whole catalogue without the other camera's profiles: a pass over every profile per tile.
+#[test]
+fn a_variant_tile_snapshots_only_its_profile() {
+    let src = temp_dir("varianttile");
+    let mut s = Session::with_demo();
+    let (_, x2) = photos_of(&s, "Synthetic S1");
+    let files = [
+        write(&src, "s1.xmp", &made_for("S1 Tile", "Tile Pack", "Synthetic S1")),
+        write(&src, "a.xmp", &look_xmp("Tile A", Some("Tile Pack"), "7A7A", SETTINGS, false)),
+        write(&src, "b.xmp", &look_xmp("Tile B", Some("Tile Pack"), "7B7B", SETTINGS, false)),
+    ];
+    s.execute("profile.import", &json!({"paths": files})).unwrap();
+    let id_of = |s: &Session, name: &str| s.lut_profiles.iter().find(|p| p.name == name).unwrap().id.clone();
+    let (s1_only, a) = (id_of(&s, "S1 Tile"), id_of(&s, "Tile A"));
+    let mut settings = (*s.develop_of(x2).unwrap()).clone();
+    settings.profile.id = a.clone();
+    let job = s.variant_job(x2, &settings, 64).unwrap();
+    assert_eq!(job.info.profiles.len(), 1, "just the tile's profile");
+    assert!(job.info.profiles.get(&a).is_some());
+    // the other camera's profile is not the photo's to render with
+    settings.profile.id = s1_only;
+    assert_eq!(s.variant_job(x2, &settings, 64).unwrap().info.profiles.len(), 0);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A folder scan reads its photos' sidecars in the library's imported profiles, so it is current only while they are
+/// the same: after a profile is imported (or deleted), the scan kept for Synchronize Folder is not used, and the folder
+/// is looked at again. Before, a scan made before the import was taken as current.
+#[test]
+fn a_folder_scan_is_stale_once_the_profiles_change() {
+    let (mut s, _, src, lib) = library_with_s1_profile("scanfresh");
+    let folder = src.join("trip");
+    png_at(&folder.join("a.png"));
+    let path = folder.to_string_lossy().to_string();
+    s.execute("library.import", &json!({"paths": [&path]})).unwrap();
+    s.execute("folder.scanChanges", &json!({"path": &path})).unwrap();
+    assert!(s.take_folder_changes(&path).is_some(), "nothing changed: the scan is current");
+    s.execute("folder.scanChanges", &json!({"path": &path})).unwrap();
+    s.execute("profile.import", &json!({"paths": [write(&src, "later.xmp", &look_xmp("Later", Some("Later Pack"), "1A7E", SETTINGS, false))]}))
+        .unwrap();
+    assert!(s.take_folder_changes(&path).is_none(), "a profile came since the scan");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
 }
