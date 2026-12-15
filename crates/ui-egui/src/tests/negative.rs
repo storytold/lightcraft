@@ -212,6 +212,62 @@ fn the_measure_menu_chooses_how_the_measurement_balances_colour() {
     assert_eq!(negative(&h), before);
 }
 
+/// Advanced shows the toning sliders, each named (to a screen reader too) by its visible label; the
+/// Border slider measures the scan again once, when the drag ends, as one undo step. Simple has none
+/// of them.
+#[test]
+fn the_advanced_panel_has_the_toning_sliders_and_the_border_measures_again() {
+    const SLIDERS: [(&str, &str); 12] = [
+        ("negative.border", "Border"),
+        ("negative.separation", "Color Separation"),
+        ("negative.highlightHue", "Highlight Hue"),
+        ("negative.highlightAmount", "Highlight Amount"),
+        ("negative.highlightReach", "Highlight Reach"),
+        ("negative.shadowHue", "Shadow Hue"),
+        ("negative.shadowAmount", "Shadow Amount"),
+        ("negative.shadowReach", "Shadow Reach"),
+        ("negative.midHue", "Mid-tone Hue"),
+        ("negative.midAmount", "Mid-tone Amount"),
+        ("negative.highlightRolloff", "Highlight Roll-off"),
+        ("negative.shadowRolloff", "Shadow Roll-off"),
+    ];
+    let mut h = demo();
+    h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
+    h.settle(SETTLE);
+    let has = |h: &Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
+    assert!(SLIDERS.iter().all(|(id, _)| !has(&h, &format!("slider:{id}"))), "Simple has none of them");
+    click(&mut h, "button:negativeMode-advanced");
+    for (id, _) in SLIDERS {
+        assert!(has(&h, &format!("slider:{id}")), "{id}");
+    }
+    // the accessibility tree names each slider by its visible label
+    let ctx = h.view.ctx.clone();
+    ctx.enable_accesskit();
+    let raw = crate::headless::HeadlessView::raw_input(h.size, h.pixels_per_point, h.time, Vec::new());
+    let app = &mut h.app;
+    let mut out = ctx.run_ui(raw, |ui| {
+        app.logic(ui.ctx());
+        app.ui(ui);
+    });
+    let tree = out.platform_output.accesskit_update.take().expect("an accessibility tree");
+    let painted = h.painted_text().join("\n");
+    for (_, label) in SLIDERS {
+        assert!(painted.contains(label), "{label} is painted");
+        assert!(tree.nodes.iter().any(|(_, n)| n.label().is_some_and(|l| l.starts_with(label))), "{label} is named");
+    }
+    // a drag changes the border and measures once, on release
+    let before = negative(&h);
+    let r = h.request("ui.dragWidget", json!({"id": "slider:negative.border", "fx": 0.5, "fy": 0.5, "dx": 60.0, "dy": 0.0, "steps": 8}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let after = negative(&h);
+    assert_ne!(after.measure_border, before.measure_border, "{after:?}");
+    assert_ne!(after.measured, before.measured, "measured again with the new border");
+    h.request("engine.execute", json!({"command": "edit.undo", "params": {}}), T);
+    h.settle(SETTLE);
+    assert_eq!(negative(&h), before, "one undo step");
+}
+
 /// Full-screen preview draws no panels: the command leaves it, so the panel it opens is shown.
 #[test]
 fn the_command_leaves_full_screen_for_the_panel() {

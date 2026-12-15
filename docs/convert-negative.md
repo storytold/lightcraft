@@ -28,11 +28,25 @@ saved in a preset and undone, and previews and exports convert with the same num
      (like the crop and border it is measured inside), so it applies in Simple too. While a Gray Point
      is active in Advanced, the measured balance does not affect the conversion (the gray point states
      what is neutral), whichever Measure is chosen; clearing the Gray Point brings it back.
+   - **Border** (0 … 45 %, next to Measure): how much of each edge the measurement leaves out. Releasing
+     the slider measures the scan again with it, as one undo step, and the photo keeps it for its later
+     measurements (the same as `border` of `develop.negative`).
    - **Tone** (Lab, Linear and Cinematic profiles) and **Color** (Neutral, Lab Warm, Lab Cool, Print,
      Clean); "From Preset" uses the film preset's own. **White Balance** (As Shot, Warm, Cool, Tungsten
      Film) starts at As Shot: presets carry their warmth in Temp and Tint instead.
    - Highlights, Shadows, Whites, Blacks, Fade, Glow and **Dynamic Range** (stops of scene brightness
      between black and white; fewer render mid-tones brighter, as lab scans do).
+   - **Color Separation**: the colour separation before the tone curve (the film model's pre-saturation, 1 … 5,
+     3 for Standard). The slider is added to the film preset's own, as the Simple sliders are, so 0 keeps
+     the preset: one step is 0.04 of the model's scale, and the full range moves it by 2.
+   - **Highlight Tint**, **Shadow Tint** and **Mid-tone Tint**: a Hue (0 … 360°, 0 red, 120 green, 240
+     blue) and an Amount (0 … 100) that is added to the film preset's own toning (Amount 0 adds none). The
+     hue is turned into the film model's red, green and blue offsets: the hue's pure colour minus its
+     channel mean, scaled so that full Amount moves the strongest channel by 50. Highlight and Shadow
+     Tint also have a Reach (0 … 100, default 30): how far down from white, and up from black, the toning
+     reaches.
+   - **Highlight Roll-off** and **Shadow Roll-off** (0 … 100): how softly the curve ends in white and in black. Raised, the
+     curve flattens near each end (brighter highlights close to white, darker shadows close to black).
    Switching back to Simple ignores the advanced settings without forgetting them. Measure is the
    exception: the stored measurement, made with the chosen Measure, still applies in Simple.
 4. **Measure Again** after cropping to the frame (or when the first measurement took in the holder).
@@ -58,8 +72,13 @@ switches the conversion off; copied without picks, it clears the photo's own.
 | `negative.highlights`, `.shadows`, `.whites`, `.blacks` | −50 … 50 | 0 | Advanced |
 | `negative.fade`, `.glow` | −100 … 100 | 0 | Advanced |
 | `negative.range` (Dynamic Range) | 1 … 10 stops | 3 | Advanced |
+| `negative.separation` (Color Separation) | −50 … 50 | 0 | Advanced |
+| `negative.highlightHue`, `.shadowHue`, `.midHue` | 0 … 360° | 0 | Advanced |
+| `negative.highlightAmount`, `.shadowAmount`, `.midAmount` | 0 … 100 | 0 | Advanced |
+| `negative.highlightReach`, `.shadowReach` | 0 … 100 | 30 | Advanced |
+| `negative.highlightRolloff`, `.shadowRolloff` | 0 … 100 | 0 | Advanced |
 
-The Advanced sliders and choices apply only while the panel is in Advanced (the measurement, and so Measure's result, applies in both). Values from a file, a preset
+The Border has no `negative.*` control: it is the `border` of `develop.negative`. The Advanced sliders and choices apply only while the panel is in Advanced (the measurement, and so Measure's result, applies in both). Values from a file, a preset
 or a client are kept in these ranges.
 
 ## How it works
