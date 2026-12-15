@@ -1233,7 +1233,7 @@ fn draw_tiles(
     canvas_rect: Rect,
     (center, zoom): (LatLon, f64),
     m: &crate::state::MapUi,
-) -> Option<(Option<(u64, u64, u64)>, String)> {
+) -> Option<TileGate<(u64, u64, u64)>> {
     let gate = private_view_gate(app, center, m);
     if gate.is_some() {
         painter.rect_filled(canvas_rect, 0.0, tiles::MAP_GREY);
