@@ -294,10 +294,10 @@ fn prepare_guarded(
             gain_map,
             o.effective_depth(),
             denoise,
-            // GPU buffers only when a GPU render will be attempted (enabled, not merely
-            // initialized): ready() is true when LIGHTCRAFT_GPU=0, which would count an upload
-            // that never happens and could refuse an enlarged export the CPU can make.
-            lightcraft_gpu::enabled(),
+            // GPU upload only when a GPU render of this output would run: enabled (not merely
+            // initialized — ready() is true when LIGHTCRAFT_GPU=0), and a depth the kernels write
+            // (U8 / F32Hdr). U16 and linear-float exports never upload the source.
+            lightcraft_gpu::enabled() && lightcraft_gpu::handles(o.effective_depth(), false, lightcraft_pipeline::Overlay::None),
         ));
         if let Some(why) = too_big_for_memory((w, h), native_px, weight, crate::memory::total_ram()) {
             return Err(format!("{label}: {why}"));
