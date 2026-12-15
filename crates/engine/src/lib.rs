@@ -1945,7 +1945,8 @@ impl Session {
                     sync_same::synced_wb(&ainfo, &old, new, &self.source_info(x), &d, own_auto.get(&x).copied(), &mut synced);
                 }
                 let synced = self.fit_constrained_crop(x, synced);
-                (synced != *d).then(|| self.develop_op(x, synced, label)).flatten()
+                let turn_lens_blur = delta.get("lens_blur").is_none();
+                (synced != *d).then(|| self.develop_op_with_lens_blur(x, synced, label, turn_lens_blur)).flatten()
             })
             .collect()
     }
@@ -1970,6 +1971,10 @@ impl Session {
 
     /// The op that sets a photo's develop settings and appends a History entry (for batches).
     pub fn develop_op(&self, id: PhotoId, settings: DevelopSettings, label: &str) -> Option<Op> {
+        self.develop_op_with_lens_blur(id, settings, label, true)
+    }
+
+    pub(crate) fn develop_op_with_lens_blur(&self, id: PhotoId, settings: DevelopSettings, label: &str, turn_lens_blur: bool) -> Option<Op> {
         self.catalog.photo(id)?;
         let mut settings = settings;
         self.pin_denoiser(id, &mut settings);
@@ -2003,26 +2008,32 @@ impl Session {
         if let Some(now) = self.develop_of(id)
             && let Some(t) = orientation_change(now.orientation, settings.orientation)
         {
-            if settings.lens_blur.area == now.lens_blur.area
-                && let Some(area) = &mut settings.lens_blur.area
-            {
-                lightcraft_pipeline::mask_space::turn_focus_area(area, t);
-            }
-            for stroke in &mut settings.lens_blur.focus_strokes {
-                if now.lens_blur.focus_strokes.contains(stroke) {
-                    lightcraft_pipeline::mask_space::turn_lens_blur_stroke(stroke, t);
-                }
-            }
-            for stroke in &mut settings.lens_blur.blur_strokes {
-                if now.lens_blur.blur_strokes.contains(stroke) {
-                    lightcraft_pipeline::mask_space::turn_lens_blur_stroke(stroke, t);
-                }
-            }
             let kept_spot = |s: &lightcraft_develop::Spot| now.spots.contains(s);
             let kept_eye = |e: &lightcraft_develop::RedEye| now.red_eye.contains(e);
-            if (settings.spots.iter().any(kept_spot) || settings.red_eye.iter().any(kept_eye))
+            let has_lens_blur = turn_lens_blur
+                && (settings.lens_blur.area == now.lens_blur.area && settings.lens_blur.area.is_some()
+                    || settings.lens_blur.focus_strokes.iter().any(|s| now.lens_blur.focus_strokes.contains(s))
+                    || settings.lens_blur.blur_strokes.iter().any(|s| now.lens_blur.blur_strokes.contains(s)));
+            if (has_lens_blur || settings.spots.iter().any(kept_spot) || settings.red_eye.iter().any(kept_eye))
                 && let (Some(old), Some(new)) = (self.mask_frame(id, &now), self.mask_frame(id, &settings))
             {
+                if turn_lens_blur {
+                    if settings.lens_blur.area == now.lens_blur.area
+                        && let Some(area) = &mut settings.lens_blur.area
+                    {
+                        lightcraft_pipeline::mask_space::turn_focus_area(area, t, &old, &new);
+                    }
+                    for stroke in &mut settings.lens_blur.focus_strokes {
+                        if now.lens_blur.focus_strokes.contains(stroke) {
+                            lightcraft_pipeline::mask_space::turn_lens_blur_stroke(stroke, t, &old, &new);
+                        }
+                    }
+                    for stroke in &mut settings.lens_blur.blur_strokes {
+                        if now.lens_blur.blur_strokes.contains(stroke) {
+                            lightcraft_pipeline::mask_space::turn_lens_blur_stroke(stroke, t, &old, &new);
+                        }
+                    }
+                }
                 for spot in settings.spots.iter_mut().filter(|s| kept_spot(s)) {
                     lightcraft_pipeline::mask_space::turn_spot(spot, t, &old, &new);
                 }

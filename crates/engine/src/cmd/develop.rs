@@ -1372,10 +1372,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 let groups = groups_param(p, c)?.unwrap_or_else(|| s.copy_groups.clone());
                 let partial = lightcraft_develop::extract_groups(&s.develop_of(prev).unwrap_or_default(), &groups);
                 let ids: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| *id != prev).collect();
+                let turn_lens_blur = partial.get("lens_blur").is_none();
                 let ops = ids
                     .iter()
                     .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
-                    .filter_map(|(id, d)| s.develop_op(id, lightcraft_develop::apply_partial(&d, &partial, 1.0), "Paste from Previous"))
+                    .filter_map(|(id, d)| {
+                        s.develop_op_with_lens_blur(id, lightcraft_develop::apply_partial(&d, &partial, 1.0), "Paste from Previous", turn_lens_blur)
+                    })
                     .collect::<Vec<_>>();
                 let n = ops.len();
                 // nothing to change: no empty undo step, which would clear the redo history
@@ -1402,10 +1405,13 @@ pub fn specs() -> Vec<CommandSpec> {
                     clip = lightcraft_develop::extract_groups(&full, &only);
                 }
                 let ids = s.targets(p)?;
+                let turn_lens_blur = clip.get("lens_blur").is_none();
                 let ops = ids
                     .iter()
                     .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
-                    .filter_map(|(id, d)| s.develop_op(id, lightcraft_develop::apply_partial(&d, &clip, 1.0), "Paste Settings"))
+                    .filter_map(|(id, d)| {
+                        s.develop_op_with_lens_blur(id, lightcraft_develop::apply_partial(&d, &clip, 1.0), "Paste Settings", turn_lens_blur)
+                    })
                     .collect::<Vec<_>>();
                 let n = ops.len();
                 // nothing to change: no empty undo step, which would clear the redo history
@@ -1428,6 +1434,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let groups = groups_param(p, c)?.unwrap_or_else(SettingsGroup::default_copy);
                 let d = s.develop_of(id).unwrap_or_default();
                 let partial = lightcraft_develop::extract_groups(&d, &groups);
+                let turn_lens_blur = partial.get("lens_blur").is_none();
                 let ops = s
                     .selection
                     .ids
@@ -1435,7 +1442,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     .into_iter()
                     .filter(|x| *x != id)
                     .filter_map(|x| s.develop_of(x).map(|d| (x, d)))
-                    .filter_map(|(x, dd)| s.develop_op(x, lightcraft_develop::apply_partial(&dd, &partial, 1.0), "Sync Settings"))
+                    .filter_map(|(x, dd)| {
+                        s.develop_op_with_lens_blur(x, lightcraft_develop::apply_partial(&dd, &partial, 1.0), "Sync Settings", turn_lens_blur)
+                    })
                     .collect::<Vec<_>>();
                 let n = ops.len();
                 // nothing to change: no empty undo step, which would clear the redo history
@@ -1558,7 +1567,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     log::warn!("Measuring photo {} for preset {}: {e}", id.0, preset.id);
                     continue;
                 }
-                ops.extend(s.develop_op(id, next, &format!("Preset: {}", preset.name)));
+                let turn_lens_blur = preset.settings.get("lens_blur").is_none();
+                ops.extend(s.develop_op_with_lens_blur(id, next, &format!("Preset: {}", preset.name), turn_lens_blur));
             }
             s.commit(&format!("Preset: {}", preset.name), Op::Batch { ops })?;
             ok()
