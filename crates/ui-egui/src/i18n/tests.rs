@@ -6,13 +6,14 @@ use super::*;
 #[test]
 fn languages_switch_persist_and_keep_user_values() {
     use crate::control::{ControlRequest, Outcome};
-    let languages: [(Locale, &str, &[&str], &str); 8] = [
+    let languages: [(Locale, &str, &[&str], &str); 9] = [
         (Locale::Cs, "czech", &["cs", "cs-CZ", "cs_CZ.UTF-8", "cs-Latn-CZ"], "áčďéěíňóřšťúůýžÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ„“"),
         (Locale::Id, "indonesian", &["id", "id-ID", "id_ID.UTF-8", "id-Latn-ID"], ""),
         (Locale::Sv, "swedish", &["sv", "sv-SE", "sv_SE.UTF-8", "sv-FI"], "åäöÅÄÖé”’"),
         (Locale::Uk, "ukrainian", &["uk", "uk-UA", "uk_UA.UTF-8", "uk-Cyrl-UA"], ""),
         (Locale::Ka, "georgian", &["ka", "ka-GE", "ka_GE.UTF-8"], ""),
         (Locale::It, "italian", &["it", "it-IT", "it_IT.UTF-8", "it-Latn-IT", "it-CH"], ""),
+        (Locale::Lt, "lithuanian", &["lt", "lt-LT", "lt_LT.UTF-8", "lt-Latn-LT"], "ąčęėįšųūžĄČĘĖĮŠŲŪŽ„“"),
         (Locale::Fi, "finnish", &["fi", "fi-FI", "fi_FI.UTF-8", "fi-Latn-FI"], ""),
         (Locale::Vi, "vietnamese", &["vi", "vi-VN", "vi_VN", "vi_VN.UTF-8"], ""),
     ];
@@ -117,12 +118,24 @@ fn repeated_keys(path: &std::path::Path) -> Result<Vec<String>, String> {
 /// A translation carries the placeholders of the message it translates.
 #[test]
 fn catalogs_agree_on_placeholders() {
+    // Implicit positional fields ({}) and their explicit equivalents ({0}) name
+    // the same argument. Translations may reorder Lithuanian word order by using
+    // explicit indices, so compare argument identities rather than their spelling.
     let fields = |text: &str| {
         let mut out: Vec<String> = Vec::new();
+        let mut next_positional = 0usize;
         let mut rest = text;
         while let Some(start) = rest.find('{') {
             let Some(end) = rest[start..].find('}') else { break };
-            out.push(rest[start + 1..start + end].split(':').next().unwrap_or("").to_string());
+            let field = rest[start + 1..start + end].split(':').next().unwrap_or("");
+            let identity = if field.is_empty() {
+                let index = next_positional;
+                next_positional += 1;
+                index.to_string()
+            } else {
+                field.to_string()
+            };
+            out.push(identity);
             rest = &rest[start + end + 1..];
         }
         out.sort();
@@ -133,6 +146,114 @@ fn catalogs_agree_on_placeholders() {
             assert_eq!(fields(key), fields(value), "{language:?}: {key:?} -> {value:?}");
         }
     }
+}
+
+/// Update dialogs, including their dynamic status lines, must be localized in Lithuanian.
+#[test]
+fn lithuanian_update_dialog_is_translated() {
+    let catalog = Locale::Lt.catalog();
+    let messages = [
+        "LightCraft Nightly is updated by the ArtCraft Launcher",
+        "Update check is not supported in the web browser.",
+        "Update error",
+        "Update ready. Close {app} to install it.",
+        "The update is installed. Close {app} to finish; it restarts by itself.",
+        "v{from} to {to}",
+        "Saving your work...",
+        "Downloading and installing update…",
+        "What's new",
+        "Dismiss",
+        "Download",
+        "Later",
+        "by {developer}",
+        "Close",
+        "{app} {version} is available with the latest features and bug fixes.",
+        "Update and Restart",
+        "Restart to Update",
+        "Save and Update",
+        "The update could not be installed: {reason}",
+        "Checking for updates…",
+        "Installing update…",
+        "{app} updated to {version}.",
+        "{app} {version} is the newest version available.",
+        "{app} {version} follows the version chosen in the launcher, so it does not update itself.",
+        "Could not check for updates.",
+        "All releases are listed at {url}",
+        "Save or close your open work first; the update restarts the app.",
+        "Close {app}",
+    ];
+    let missing: Vec<&str> = messages.iter().copied().filter(|key| !catalog.contains_key(*key)).collect();
+    assert!(missing.is_empty(), "Lithuanian update-dialog strings missing: {missing:?}");
+    let untranslated: Vec<&str> = messages
+        .iter()
+        .copied()
+        .filter(|key| catalog.get(*key).is_some_and(|value| value.as_str() == *key))
+        .collect();
+    assert!(untranslated.is_empty(), "Lithuanian update-dialog strings still in English: {untranslated:?}");
+    let formats = formats_catalog("lt");
+    let dynamic = [
+        "by {developer}",
+        "All releases are listed at {url}",
+        "{app} {version} follows the version chosen in the launcher, so it does not update itself.",
+        "{app} updated to {version}.",
+        "{app} {version} is the newest version available.",
+    ];
+    let missing_formats: Vec<&str> = dynamic.iter().copied().filter(|key| !formats.contains_key(*key)).collect();
+    assert!(missing_formats.is_empty(), "Lithuanian update formats missing: {missing_formats:?}");
+}
+
+/// The assisted-culling dialog and Bursts window must not silently fall back to English in Lithuanian.
+#[test]
+fn lithuanian_assisted_culling_and_bursts_are_translated() {
+    let catalog = Locale::Lt.catalog();
+    let messages = [
+        "Assisted Culling…",
+        "Check for updates at start",
+        "Photo → Assisted Culling… groups look-alike shots into bursts. They show here to put right by hand.",
+        "Drag a photo to its place: the first of a burst is its pick. Drag one into another burst, or a burst by its title onto another to merge them.",
+        "New burst",
+        "Not in a burst",
+        "Run Assisted Culling on it first",
+        "Run Assisted Culling on these photos first",
+        "Merge into this burst",
+        "Make it the pick",
+        "Put first: the first is the pick",
+        "Move here",
+        "Move to this burst",
+        "Take out of its burst",
+        "Put bursts right by dragging in Window → Bursts: the first photo of a burst is its pick, and culling again keeps what you arranged.",
+        "Choose Burst Pick",
+        "Rearrange Burst",
+        "Move to Burst",
+        "New Burst",
+        "Remove from Burst",
+        "Only photos Assisted Culling scored can be in a burst: run Photo → Assisted Culling… on them first",
+        "Scores {scope} for focus and exposure and finds similar shots taken within seconds of each other (bursts).",
+        "Reject below focus",
+        "Blurry photos below the score are flagged as rejects.",
+        "0: nothing is rejected.",
+        "Pick the sharpest photo of each burst",
+        "Stack each burst, best photo on top",
+        "Burst: shots at most this far apart",
+        "Burst: how alike (loose … strict)",
+        "Lower it when a panning or moving burst splits into several groups.",
+        "Regroup bursts I arranged by hand",
+        "Put bursts right by dragging in Window → Bursts: the first photo of a burst is its pick, and culling again keeps what you arranged.",
+        "Scores stay on the photos: filter or make smart albums with Focus and Best of Similar Shots.",
+        "1 day",
+        "Focus (assisted culling)",
+        "Best of Similar Shots",
+    ];
+    let missing: Vec<&str> = messages.iter().copied().filter(|key| !catalog.contains_key(*key)).collect();
+    assert!(missing.is_empty(), "Lithuanian assisted-culling/burst strings missing: {missing:?}");
+    let untranslated: Vec<&str> = messages
+        .iter()
+        .copied()
+        .filter(|key| catalog.get(*key).is_some_and(|value| value.as_str() == *key))
+        .collect();
+    assert!(untranslated.is_empty(), "Lithuanian assisted-culling/burst strings still in English: {untranslated:?}");
+    assert_eq!(catalog.get("Assisted Culling…").map(String::as_str), Some("Pagalbinė nuotraukų atranka…"));
+    assert_eq!(catalog.get("Burst").map(String::as_str), Some("Serija"));
 }
 
 /// The tour's text (its pages, and its window and button labels) is in every catalog: a language
@@ -188,6 +309,9 @@ fn locale_tags_normalize() {
     assert_eq!(Locale::parse_tag("zh-Hant-TW"), Some(Locale::ZhHant));
     assert_eq!(Locale::parse_tag("zh-CN"), Some(Locale::ZhHans));
     assert_eq!(Locale::parse_tag("ja_JP.UTF-8"), Some(Locale::Ja));
+    assert_eq!(Locale::parse_tag("lt"), Some(Locale::Lt));
+    assert_eq!(Locale::parse_tag("lt-LT"), Some(Locale::Lt));
+    assert_eq!(Locale::parse_tag("lt_LT.UTF-8"), Some(Locale::Lt));
     assert_eq!(Locale::parse_tag("pt-br"), Some(Locale::PtBr));
     assert_eq!(Locale::parse_tag("pt-BR"), Some(Locale::PtBr));
     assert_eq!(Locale::parse_tag("pt_BR.UTF-8"), Some(Locale::PtBr));
@@ -686,6 +810,7 @@ fn language_commands_cover_every_language() {
         ("app.language.polish", Locale::Pl),
         ("app.language.czech", Locale::Cs),
         ("app.language.italian", Locale::It),
+        ("app.language.lithuanian", Locale::Lt),
         ("app.language.georgian", Locale::Ka),
         ("app.language.swedish", Locale::Sv),
         ("app.language.finnish", Locale::Fi),
@@ -1234,7 +1359,25 @@ fn date_headings_in_every_language() {
     assert_eq!(date_group_label("2026-09-20", false), "Sunday, 20 September 2026");
     assert_eq!(date_group_label("2026-09-20", true), "Sunday, 20");
     assert_eq!(date_group_label("2026-09", true), "September");
-    assert_eq!(display_time("2026-09-20T16:04:05"), lightcraft_catalog::dates::display_time("2026-09-20T16:04:05"));
+    set_language(Locale::Lt);
+    assert_eq!(date_group_label("2026-09-20", false), "Sekmadienis, 2026-09-20");
+    assert_eq!(date_group_label("2026-09-20", true), "Sekmadienis, 20");
+    assert_eq!(date_group_label("2026-09", false), "2026-09");
+    assert_eq!(date_group_label("2026-09", true), "rugsėjis");
+    // Lithuanian date formats always keep a four-digit year, including early dates.
+    assert_eq!(date_group_label("0007", false), "0007");
+    assert_eq!(date_group_label("0007-02", false), "0007-02");
+    assert!(date_group_label("0007-02-03", false).ends_with("0007-02-03"));
+    assert_eq!(display_time("2026-09-20T16:04:05"), "Sekmadienis, 2026-09-20 16:04:05");
+    for (date, expected) in [
+        ("2026-01", "sausis"), ("2026-02", "vasaris"), ("2026-03", "kovas"),
+        ("2026-04", "balandis"), ("2026-05", "gegužė"), ("2026-06", "birželis"),
+        ("2026-07", "liepa"), ("2026-08", "rugpjūtis"), ("2026-09", "rugsėjis"),
+        ("2026-10", "spalis"), ("2026-11", "lapkritis"), ("2026-12", "gruodis"),
+    ] {
+        assert_eq!(date_group_label(date, true), expected, "{date}");
+    }
+    assert_eq!(display_time("2026-09-20T16:04:05"), "Sekmadienis, 2026-09-20 16:04:05");
     for language in Locale::ALL {
         set_language(*language);
         if *language != Locale::En {

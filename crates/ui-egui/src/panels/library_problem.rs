@@ -30,10 +30,32 @@ use crate::widgets::register;
 /// The framework dialog ids of the two blocking windows, which name their layers for the
 /// control-channel barrier.
 const ERROR_WINDOW_ID: &str = "library-problem";
-/// What the error window says about the library's safety and the way on (drawn as it is, not translated).
+/// Source text for the explanation shown in the library error dialog; translated through the locale catalog.
 const EXPLANATION: &str = "Your photos and edits in it are untouched. You can try again (e.g. after closing another program that has it open \
                             or reconnecting its drive), open a different library or create a new one, or continue without a library — \
                             then nothing you do is saved.";
+
+const NEWER_LIBRARY_ERROR_PREFIX: &str = "this library was written by a newer version of LightCraft (";
+const NEWER_LIBRARY_ERROR_SUFFIX: &str =
+    "); update LightCraft to open it. The library was left unchanged.";
+
+fn localized_library_error(error: &str) -> String {
+    // Switching libraries prefixes the engine error with the library path. Match the known
+    // version error after that prefix too, while preserving the path in the displayed message.
+    let (path, message) = error
+        .rsplit_once(": ")
+        .filter(|(_, message)| message.starts_with(NEWER_LIBRARY_ERROR_PREFIX))
+        .map_or((None, error), |(path, message)| (Some(path), message));
+
+    if let Some(version) = message.strip_prefix(NEWER_LIBRARY_ERROR_PREFIX).and_then(|tail| tail.strip_suffix(NEWER_LIBRARY_ERROR_SUFFIX)) {
+        let translated = crate::i18n::tr(
+            "this library was written by a newer version of LightCraft ({version}); update LightCraft to open it. The library was left unchanged.",
+        )
+        .replace("{version}", version);
+        return path.map_or(translated.clone(), |path| format!("{path}: {translated}"));
+    }
+    crate::i18n::tr(error).to_owned()
+}
 const CHOOSER_WINDOW_ID: &str = "library-chooser";
 
 /// The framework dialog id of a blocking library window.
@@ -1158,10 +1180,12 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
     note_first_draw(app, WindowMode::Error);
     let mut choice = None;
     // what the window says, in one piece, for a screen reader: the labels below are separate nodes
+    let explanation = crate::i18n::tr(EXPLANATION);
+    let display_error = localized_library_error(&problem.error);
     let description = if problem.path.is_empty() {
-        format!("{} {} {EXPLANATION}", crate::i18n::tr("LightCraft couldn't find where to keep your library."), problem.error)
+        format!("{} {} {explanation}", crate::i18n::tr("LightCraft couldn't find where to keep your library."), display_error)
     } else {
-        format!("{} {}. {} {EXPLANATION}", crate::i18n::tr("LightCraft couldn't open the library at"), problem.path, problem.error)
+        format!("{} {}. {} {explanation}", crate::i18n::tr("LightCraft couldn't open the library at"), problem.path, display_error)
     };
     let can_pick = app.services.pick_folder.is_some();
     let shown = blocking_window(
@@ -1176,8 +1200,8 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
                 ui.label(RichText::new(crate::i18n::tr("LightCraft couldn't open the library at")).color(t.text_label));
                 ui.add(egui::Label::new(RichText::new(&problem.path).font(t.semibold(12.5)).color(t.text)).selectable(true));
             }
-            ui.add(egui::Label::new(RichText::new(&problem.error).color(t.caution)).wrap().selectable(true));
-            ui.label(RichText::new(EXPLANATION).color(t.text_dim));
+            ui.add(egui::Label::new(RichText::new(&display_error).color(t.caution)).wrap().selectable(true));
+            ui.label(RichText::new(explanation).color(t.text_dim));
         },
         |ui| {
             for (id, label, enabled, c) in [
@@ -1288,7 +1312,8 @@ fn show_chooser(app: &mut LightcraftApp, ctx: &egui::Context, problem: &LibraryP
                 }
             });
             if !problem.error.is_empty() {
-                ui.add(egui::Label::new(RichText::new(&problem.error).color(t.caution)).wrap().selectable(true));
+                let display_error = localized_library_error(&problem.error);
+                ui.add(egui::Label::new(RichText::new(&display_error).color(t.caution)).wrap().selectable(true));
             }
             ui.horizontal(|ui| {
                 remove |= action_button(ui, CHOOSER_WINDOW_ID, "libraryForget", "Remove from List", selected.is_some());
@@ -1433,6 +1458,21 @@ pub fn banner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 
 #[cfg(test)]
 mod completion_tests {
+    #[test]
+    fn newer_library_error_is_recognized_with_or_without_a_path_prefix() {
+        let message = format!(
+            "{}0.24.0{}",
+            super::NEWER_LIBRARY_ERROR_PREFIX,
+            super::NEWER_LIBRARY_ERROR_SUFFIX
+        );
+        let expected = "this library was written by a newer version of LightCraft (0.24.0); update LightCraft to open it. The library was left unchanged.";
+        assert_eq!(super::localized_library_error(&message), expected);
+        assert_eq!(
+            super::localized_library_error(&format!("C:\\Photos: {message}")),
+            format!("C:\\Photos: {expected}")
+        );
+    }
+
     #[test]
     fn own_draw_and_shield_survive_delayed_completion_but_hidden_window_does_not_settle() {
         let ctx = egui::Context::default();
