@@ -79,6 +79,30 @@ fn is_excluded_from_served(family: &str, style: &str) -> bool {
     matches!((family, style), ("BIZ UDPGothic" | "Noto Sans Thai" | "Noto Sans Georgian" | "Noto Sans Hebrew" | "Noto Sans CJK SC", "Regular"))
 }
 
+/// Return the `fonts/`-relative path of a manifest entry, rejecting roots, prefixes, `.` and `..`.
+fn served_rel(entry: &str) -> Result<PathBuf, String> {
+    let rel = entry.strip_prefix("fonts/").ok_or_else(|| format!("{entry}: expected path under fonts/"))?;
+    let path = Path::new(rel);
+    if rel.is_empty() || path.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+        return Err(format!("{entry}: path must be relative and stay under fonts/"));
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Resolve a manifest-listed file inside `canonical_root`. When `required` is false, a missing
+/// file returns `Ok(None)` so optional checkouts can skip it with a warning.
+fn resolve_served_file(dir: &Path, canonical_root: &Path, entry: &str, required: bool) -> Result<Option<PathBuf>, String> {
+    let src = match std::fs::canonicalize(dir.join(entry)) {
+        Ok(src) => src,
+        Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{entry}: {e}")),
+    };
+    if !src.starts_with(canonical_root) || !src.is_file() {
+        return Err(format!("{entry}: not a file inside {}", canonical_root.display()));
+    }
+    Ok(Some(src))
+}
+
 /// Copy non-embedded craft-fonts faces into `<out>/fonts/ui/<rel>` (matching `Embed::serve` in
 /// `crates/engine/build.rs`), publishing each licence file as `.txt`.
 fn copy_served_fonts(out: &Path) -> Result<usize, String> {
@@ -91,12 +115,13 @@ fn copy_served_fonts(out: &Path) -> Result<usize, String> {
     let Some(dir) = std::env::var_os("CRAFT_FONTS_DIR").filter(|d| !d.is_empty()) else {
         return Ok(0);
     };
+    let required = std::env::var_os("CRAFT_FONTS_REQUIRED").is_some();
     let dir = PathBuf::from(dir);
     let dir = if dir.is_absolute() { dir } else { root().join(dir) };
-    copy_served_fonts_from(&dir, &served_dir)
+    copy_served_fonts_from(&dir, &served_dir, required)
 }
 
-fn copy_served_fonts_from(dir: &Path, served_dir: &Path) -> Result<usize, String> {
+fn copy_served_fonts_from(dir: &Path, served_dir: &Path, required: bool) -> Result<usize, String> {
     let manifest_path = dir.join("fonts/manifest.txt");
     let manifest = std::fs::read_to_string(&manifest_path).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
     let canonical_root = std::fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -109,21 +134,21 @@ fn copy_served_fonts_from(dir: &Path, served_dir: &Path) -> Result<usize, String
         if is_excluded_from_served(family, style) {
             continue;
         }
-        let rel = file.strip_prefix("fonts/").ok_or_else(|| format!("{file}: expected path under fonts/"))?;
-        let src = std::fs::canonicalize(dir.join(file)).map_err(|e| format!("{file}: {e}"))?;
-        if !src.starts_with(&canonical_root) || !src.is_file() {
-            return Err(format!("{file}: not a file inside {}", canonical_root.display()));
-        }
-        let dest = served_dir.join(rel);
+        let rel = served_rel(file)?;
+        let lic_rel = served_rel(licence)?;
+        let Some(src) = resolve_served_file(dir, &canonical_root, file, required)? else {
+            eprintln!("warning: web build skips {family} {style}: missing {file} in {}", dir.display());
+            continue;
+        };
+        let Some(lic_src) = resolve_served_file(dir, &canonical_root, licence, required)? else {
+            eprintln!("warning: web build skips {family} {style}: missing {licence} in {}", dir.display());
+            continue;
+        };
+        let dest = served_dir.join(&rel);
         let parent = dest.parent().ok_or_else(|| format!("{}: no parent directory", dest.display()))?;
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         std::fs::copy(&src, &dest).map_err(|e| format!("{} → {}: {e}", src.display(), dest.display()))?;
-        let lic_rel = licence.strip_prefix("fonts/").ok_or_else(|| format!("{licence}: expected path under fonts/"))?;
-        let lic_src = std::fs::canonicalize(dir.join(licence)).map_err(|e| format!("{licence}: {e}"))?;
-        if !lic_src.starts_with(&canonical_root) || !lic_src.is_file() {
-            return Err(format!("{licence}: not a file inside {}", canonical_root.display()));
-        }
-        let lic_dest = served_dir.join(lic_rel).with_extension("txt");
+        let lic_dest = served_dir.join(&lic_rel).with_extension("txt");
         if let Some(lic_parent) = lic_dest.parent() {
             std::fs::create_dir_all(lic_parent).map_err(|e| format!("{}: {e}", lic_parent.display()))?;
         }
@@ -436,13 +461,41 @@ mod tests {
         )
         .unwrap();
         let out = base.join("site/fonts/ui");
-        let copied = copy_served_fonts_from(&dir, &out).unwrap();
+        let copied = copy_served_fonts_from(&dir, &out, true).unwrap();
         assert_eq!(copied, 1);
         assert!(out.join("noto-sans-devanagari/NotoSansDevanagari-Regular.ttf").is_file());
         assert!(out.join("noto-sans-devanagari/OFL.txt").is_file());
         assert!(!out.join("noto-sans-devanagari/OFL.html").exists());
         assert!(!out.join("noto-sans-thai/NotoSansThai.ttf").exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn copy_served_fonts_skips_missing_files_when_optional_and_errors_when_required() {
+        let base = std::env::temp_dir().join(format!("lightcraft-served-missing-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("craft-fonts");
+        std::fs::create_dir_all(dir.join("fonts")).unwrap();
+        std::fs::write(
+            dir.join("fonts/manifest.txt"),
+            "Noto Sans Devanagari | Regular | fonts/noto-sans-devanagari/NotoSansDevanagari-Regular.ttf | Deva | OFL-1.1 | fonts/noto-sans-devanagari/OFL.txt | 0 | x\n",
+        )
+        .unwrap();
+        let out = base.join("site/fonts/ui");
+        assert_eq!(copy_served_fonts_from(&dir, &out, false).unwrap(), 0);
+        assert!(copy_served_fonts_from(&dir, &out, true).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn served_rel_rejects_traversal_and_absolute_paths() {
+        assert_eq!(
+            served_rel("fonts/noto-sans-devanagari/NotoSansDevanagari-Regular.ttf").unwrap(),
+            Path::new("noto-sans-devanagari/NotoSansDevanagari-Regular.ttf")
+        );
+        for bad in ["fonts/", "fonts//tmp/a.ttf", "fonts/../escape.ttf", "fonts/./a.ttf", "other/a.ttf"] {
+            assert!(served_rel(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -62,9 +62,8 @@ fn main() {
             })
             .serve(out_dir.join("served"), "fonts/ui/")
             .write("craft_fonts_served.rs");
-        match served {
-            Ok(_) | Err(craft_fonts_build::Error::NoFaces { .. }) => {}
-            Err(e) => println!("cargo::error=served craft-fonts: {e}"),
+        if let Err(e) = served {
+            println!("cargo::error=served craft-fonts: {e}");
         }
     }
 }
