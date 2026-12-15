@@ -7,6 +7,10 @@
   presets, film base and gray point selectors, and a choice of whether the measurement balances the scene to grey or keeps its colour. The conversion is part of the photo's edit, so it can be copied
   to the other frames of a roll, synced, saved in a preset and undone. See [Convert Negative](convert-negative.md).
 
+### Close or group panels from their tool icons
+- Right-click Presets or a tool icon to close its panel or move it into the other panel's tab group.
+  Click the icon to reopen its panel at its saved place.
+
 ## 0.23.0 (2026-12-13)
 
 ### The loupe stays smooth in a big library
