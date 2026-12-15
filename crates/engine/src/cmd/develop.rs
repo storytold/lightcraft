@@ -443,7 +443,7 @@ pub fn specs() -> Vec<CommandSpec> {
             // Auto, worked out by the commit
             let numbers_only = partial.get("wb").and_then(Value::as_object).is_some_and(|w| !w.contains_key("mode"));
             if numbers_only && before.wb.mode == WbMode::Auto && super::converts_alike(&before, &d) {
-                s.set_develop_keeping_wb(id, d, &label)?;
+                s.set_develop_with_wb_numbers(id, d, &label)?;
             } else {
                 s.set_develop(id, d, &label)?;
             }

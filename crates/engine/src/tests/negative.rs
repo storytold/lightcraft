@@ -1070,6 +1070,20 @@ mod auto_wb_follows {
         assert_ne!(shown, custom, "worked out from the pixels now available");
     }
 
+    /// White balance numbers a merge sets on an Auto photo are a preview inside a drag: cancelling it brings the
+    /// original settings back.
+    #[test]
+    fn numbers_merged_on_an_auto_photo_stay_a_preview_in_a_drag() {
+        let (mut s, id) = unreadable_auto();
+        let original = s.develop_of(id).unwrap();
+        s.execute("develop.beginInteraction", &json!({"label": "Numbers"})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"wb": {"temp": 6100.0, "tint": 9.0}}})).unwrap();
+        let shown = s.develop_of(id).unwrap().wb;
+        assert_eq!((shown.mode, shown.temp, shown.tint), (lightcraft_develop::WbMode::Auto, 6100.0, 9.0));
+        s.execute("develop.cancelInteraction", &json!({})).unwrap();
+        assert_eq!(*s.develop_of(id).unwrap(), *original);
+    }
+
     /// When the pixels still don't load at the end, the commit keeps the start's white balance and says so.
     #[test]
     fn a_drag_that_cannot_read_at_its_end_keeps_the_start_white_balance() {

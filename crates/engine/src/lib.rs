@@ -384,6 +384,9 @@ pub(crate) enum AutoWb {
     Refresh,
     /// Keep the one the edit carries (a restore brings its own).
     Keep,
+    /// Store the white balance numbers the edit names on a photo already on Auto, as they are: in a drag they stay a
+    /// preview inside it.
+    Numbers,
 }
 
 pub struct Session {
@@ -1652,6 +1655,12 @@ impl Session {
         self.set_develop_with(id, settings, label, AutoWb::Keep)
     }
 
+    /// [`Session::set_develop`] for white balance numbers set on a photo already on Auto (a merge naming numbers and
+    /// no mode): they are stored as they are, and read back as Auto's. During a drag this is one more preview.
+    pub(crate) fn set_develop_with_wb_numbers(&mut self, id: PhotoId, settings: DevelopSettings, label: &str) -> Result<()> {
+        self.set_develop_with(id, settings, label, AutoWb::Numbers)
+    }
+
     fn set_develop_with(&mut self, id: PhotoId, mut settings: DevelopSettings, label: &str, auto_wb: AutoWb) -> Result<()> {
         // taken first, so no path leaves the marker for a later edit
         let names_wb = std::mem::take(&mut self.names_wb);
@@ -1690,6 +1699,7 @@ impl Session {
                 if let Some(w) = pending {
                     wanted.wb = w;
                 }
+                // (the refresh reads the photo when `needs_own_auto` says so: the same condition tells whether it did)
                 let read = pending.is_none() || !cmd::converts_alike(&shown_now, &wanted);
                 match self.refresh_auto_wb(id, &shown_now, &mut wanted) {
                     Ok(()) if read => {
@@ -1722,7 +1732,7 @@ impl Session {
         let op = if ops.len() == 1 { ops.remove(0) } else { Op::Batch { ops } };
         match auto_wb {
             AutoWb::Refresh => self.commit(label, op),
-            AutoWb::Keep => self.commit_keeping_wb(label, op),
+            AutoWb::Keep | AutoWb::Numbers => self.commit_keeping_wb(label, op),
         }
     }
 
