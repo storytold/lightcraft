@@ -379,6 +379,30 @@ fn spot_snapshot_bytes(p: &lightcraft_catalog::Photo, s: &lightcraft_develop::De
 }
 
 impl PreparedExport {
+    /// The finished pixels for a desktop clipboard. No encoded file, sidecar or metadata
+    /// leaves the renderer. Run on a worker under the same memory limit as a file export.
+    pub fn clipboard_image(self) -> Result<super::Rgba8, String> {
+        let Work::Render(work) = self.work else { return Err("only a rendered photo can be copied".into()) };
+        let RenderWork { job, opts, .. } = *work;
+        if opts.effective_depth() != OutputDepth::U8 || opts.effective_space() != super::OutputSpace::Srgb || opts.hdr_output() {
+            return Err("the clipboard needs an 8-bit sRGB photo".into());
+        }
+        let _held = crate::memory::export_gate().acquire(self.weight);
+        crate::guard::catch("preparing a photo for the clipboard", || {
+            if let Some(wm) = &opts.watermark
+                && !wm.image.trim().is_empty()
+                && super::watermark_logo(wm.image.trim()).is_none()
+            {
+                return Err("the graphic watermark could not be opened".to_owned());
+            }
+            let image = job.run().rendered?.image;
+            Ok(match super::encoding::finish_8bit(&image, &opts) {
+                std::borrow::Cow::Borrowed(_) => image,
+                std::borrow::Cow::Owned(finished) => finished,
+            })
+        })?
+    }
+
     pub fn run(self) -> Result<Exported, String> {
         let file_name = self.file_name;
         match self.work {

@@ -181,6 +181,14 @@ out as `Custom` values first, because a number merged into such a mode would oth
 reads it (the panel would show 5800 while the photo stayed at as shot); a partial that names a `mode` itself stays
 authoritative. Partials naming both fields mean the same as before.
 
+The desktop UI command `app.copyPhoto` sends the active edited photo to the clipboard
+as 8-bit sRGB pixels without file metadata. It accepts the size options of `app.export`
+(default long edge 2048, no enlargement), `sharpen`, `sharpenAmount` and `watermark`.
+The image must fit within 8 megapixels and 8192 pixels per side. The reply contains
+`status: "pending"`, `id`, `width` and `height`. Read `ui.inspect` → `clipboardPhoto` for
+`sent` (handed to the desktop host), `cancelled` or `failed` with `error`. The headless
+host uses its own in-memory clipboard. Browser builds refuse this command.
+
 Image navigation is also available directly as the UI command `view.navigate`, with
 `{zoom?: "fit" | "fill" | {"percent": number}, pan?: [x, y]}`. Percentage zoom accepts fractional
 values greater than 0 and at most 1600; pan is the normalized image centre, with coordinates from 0 to 1.

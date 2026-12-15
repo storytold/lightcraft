@@ -136,6 +136,7 @@ impl LightcraftApp {
             drop_hover: vec![],
             drop_pending: vec![],
             copied: None,
+            clipboard_photo: None,
             pending_picks: vec![],
             missing: Default::default(),
             synthetic_mods: egui::Modifiers::NONE,

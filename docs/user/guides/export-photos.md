@@ -25,6 +25,17 @@ Select the photos, then choose **File** > **Export…**. Pick a format, a size a
 
 If you did not choose a folder, the window stays open and shows an error, so your choices are not lost.
 
+## Copy a photo to the clipboard
+
+On the desktop, choose **File** > **Copy Photo to Clipboard** to share the active
+photo with your edits. The long edge is at most 2048 pixels. Smaller photos keep their size.
+
+For a different size, sharpening or a watermark, open **Export**, choose a rendered
+format and select **Copy Active Photo**. The clipboard takes one 8-bit sRGB image
+without file metadata. Choose up to 8 megapixels and 8192 pixels per side. You can
+cancel the copy in the activity list. Copying leaves the export folder and **Export
+with Previous** settings alone.
+
 ## Reuse your settings
 
 - To keep a set of choices, type a name next to **Save preset** and click **Save**. Pick it again later with **Preset** at the top of the window.

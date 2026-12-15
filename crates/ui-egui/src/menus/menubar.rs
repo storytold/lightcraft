@@ -154,6 +154,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "file.exportKeywords",
             "---",
             "dialog.export",
+            "app.copyPhoto",
             "app.exportPrevious",
             "@Export with Preset",
             "---",
