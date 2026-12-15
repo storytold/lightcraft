@@ -1769,13 +1769,17 @@ fn prompt_queue_and_kind_transitions_shield_the_first_frame() {
     assert_eq!(h.app.ui.settings.confirm_delete, before, "the transition frame did not click Settings");
     // Dismiss Unsaved, then switch from one settings notice to the next in a pointer frame.
     assert_eq!(h.request("ui.key", serde_json::json!({"key": "Escape"}), Duration::from_secs(20))["ok"], true);
-    h.app.notices = vec!["first notice".into()];
+    h.app.notices = vec![crate::panels::notices::Notice::new(crate::panels::notices::SETTINGS_FILE_PROBLEM, "first notice")];
     h.step();
     h.step();
     h.events.extend([egui::Event::PointerMoved(at), pointer_event(at, true), pointer_event(at, false)]);
-    h.app.notices = vec!["second notice".into()];
+    h.app.notices = vec![crate::panels::notices::Notice::new(crate::panels::notices::SETTINGS_FILE_PROBLEM, "second notice")];
     h.step();
-    assert_eq!(h.app.notices, vec!["second notice".to_string()], "the queued notice is still shown");
+    assert_eq!(
+        h.app.notices,
+        vec![crate::panels::notices::Notice::new(crate::panels::notices::SETTINGS_FILE_PROBLEM, "second notice")],
+        "the queued notice is still shown"
+    );
     assert_eq!(h.app.ui.settings.confirm_delete, before, "the notice transition did not click Settings");
     assert!(matches!(&h.app.ui.dialog, Some(crate::state::Dialog::Settings { .. })), "Settings survived both transitions");
 }
@@ -1835,7 +1839,10 @@ fn a_settings_notice_blocks_background_input_and_its_ok_button_works() {
     assert!(matches!(&h.app.ui.dialog, Some(crate::state::Dialog::Settings { .. })), "Settings is open");
     h.app.ui.settings.close_dialogs_outside = true;
     let confirm_delete = h.app.ui.settings.confirm_delete;
-    h.app.notices.push("The settings file could not be read and was reset.".into());
+    h.app.notices.push(crate::panels::notices::Notice::new(
+        crate::panels::notices::SETTINGS_FILE_PROBLEM,
+        "The settings file could not be read and was reset.",
+    ));
     h.step();
     assert!(h.app.widgets.iter().any(|(id, _)| id == "button:noticeOk"), "the notice is laid out");
     assert!(h.app.widgets.iter().any(|(id, _)| id == "check:settings.confirmDelete"), "the covered checkbox is laid out");
