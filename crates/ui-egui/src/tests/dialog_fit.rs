@@ -84,14 +84,14 @@ fn export_dialog_with_a_watermark_scrolls_to_its_last_row() {
     }
     let shown = h.step_until(T, |h| h.app.widgets.iter().any(|(w, _)| w == "image:exportWatermarkPreview"));
     assert!(shown, "the watermark preview is shown");
-    h.settle(T);
+    h.settled(T, "the watermark preview");
     let dialog = rect(&h, "dialog:window");
     h.request("ui.move", json!({"x": dialog.center().x, "y": dialog.center().y}), T);
     for _ in 0..20 {
         h.request("ui.scroll", json!({"dy": -2000.0}), T);
         h.step();
     }
-    h.settle(T);
+    h.settled(T, "after ui.scroll");
     let save = rect(&h, "button:exportSavePreset");
     let footer = rect(&h, "button:dialogOk");
     assert!(save.bottom() <= footer.top() && save.top() >= dialog.top(), "Save preset {save:?} is out of reach above the footer {footer:?}");
