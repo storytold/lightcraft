@@ -49,6 +49,18 @@ const BUILTINS: &[Builtin] = &[
             (8000.0, 2.183_593_8, 1.062_5),
         ],
     },
+    // Nikon Z fc: the same five preset temperatures read at 5000 K for the daylight-range preset.
+    Builtin {
+        make: "NIKON",
+        model: "Z fc",
+        points: [
+            (3000.0, 1.138_671_9, 2.083_984_4),
+            (5000.0, 1.726_562_5, 1.335_937_5),
+            (5500.0, 1.771_484_4, 1.281_25),
+            (5990.0, 1.839_843_8, 1.212_890_6),
+            (8000.0, 2.097_656_3, 1.089_843_8),
+        ],
+    },
 ];
 
 fn find_builtin(make: Option<&str>, model: &str) -> Option<&'static Builtin> {
@@ -122,6 +134,17 @@ mod tests {
         // Auto in a tungsten-lit room reads at or below Incandescent
         let (t, _) = p.temp_tint([1.089_843_75, 1.0, 2.148_437_5]).unwrap();
         assert!(t <= 3000.0, "{t}");
+    }
+
+    #[test]
+    fn z_fc_builtin_covers_and_reads_5000k_shot() {
+        assert!(covers(Some("NIKON CORPORATION"), "NIKON Z fc") && covers(None, "Z fc"));
+        let p = find(Some("NIKON CORPORATION"), "NIKON Z fc").unwrap();
+        // the preset shot at the 5000 K the camera wrote for it
+        let &(k, r, blue) =
+            find_builtin(Some("NIKON CORPORATION"), "NIKON Z fc").unwrap().points.iter().find(|&&(k, _, _)| k == 5000.0).expect("a 5000 K point");
+        let (t, tint) = p.temp_tint([r, 1.0, blue]).unwrap();
+        assert!((1e6 / t - 1e6 / k as f64).abs() < 10.0 && tint.abs() < 5.0, "{t} {tint}");
     }
 
     #[test]
