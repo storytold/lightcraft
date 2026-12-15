@@ -1471,7 +1471,11 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 let m = &duplicate.meta;
                 let meta = lightcraft_catalog::Meta {
                     camera: m.camera.clone(),
+                    // (its maker too: the camera rule of a profile made for one camera reads which words are the
+                    // maker's from it, and it names the lens's maker)
+                    make: m.make.clone(),
                     lens: m.lens.clone(),
+                    lens_make: m.lens_make.clone(),
                     focal_mm: m.focal_mm,
                     aperture: m.aperture,
                     shutter: m.shutter.clone(),

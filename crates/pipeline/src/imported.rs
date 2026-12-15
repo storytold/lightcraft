@@ -112,8 +112,10 @@ impl ImportedProfile {
 }
 
 /// A photo's camera as the catalog has it: `camera` (maker and model together) and `make` (the maker alone, Exif
-/// `Make`; empty when not recorded: then the first word of `camera` is taken for it, as the catalog does for photos
-/// added before it was kept). A plain `&str` is a camera without its maker recorded.
+/// `Make`; empty when not recorded, as for photos added before the catalog kept it). The maker is never guessed from
+/// `camera` (makers of several words, "NIKON CORPORATION", are common), so a photo without it recorded goes by the
+/// rule for a camera whose maker isn't known ([`camera_matches`]). A plain `&str` (the `From` conversions) is a camera
+/// without its maker recorded.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PhotoCamera<'a> {
     pub make: &'a str,
@@ -147,7 +149,9 @@ fn norm_camera(s: &str) -> String {
 /// camera `want` names (a profile's `crs:CameraModelRestriction`: a model, with or without its maker): it is that
 /// camera (case, spacing and the maker on one side only don't count), or the photo's camera isn't recorded. A
 /// restriction without the maker is the photo's model exactly, never the end of it ("S1" is not the "Testmaker Mini
-/// S1": its model is "Mini S1"); the maker is the photo's recorded one ([`PhotoCamera::make`]). The rule is that a
+/// S1": its model is "Mini S1"), when the photo's maker is recorded ([`PhotoCamera::make`]); without it, which words
+/// are the maker's isn't known, so a restriction matches the end of the camera name at a word ("Z 8" and "Nikon Z 8"
+/// are the "NIKON CORPORATION NIKON Z 8", and so "S1" is the "Testmaker Mini S1"). The rule is that a
 /// profile made for another camera never applies, and a camera that isn't known is not another camera: a photo
 /// without one (an offline catalogue record, a file whose metadata has no camera) keeps and renders the profile it
 /// names, and is offered it, rather than losing it.
@@ -157,14 +161,18 @@ pub fn camera_matches<'a>(want: &str, camera: impl Into<PhotoCamera<'a>>) -> boo
     if want.is_empty() || camera.is_empty() {
         return true;
     }
-    // the photo's model: its camera without the maker (the recorded one, else the first word)
-    let model = match camera.strip_prefix(&make).and_then(|m| m.strip_prefix(' ')).filter(|_| !make.is_empty()) {
-        Some(m) => m,
-        None => camera.split_once(' ').map_or(camera.as_str(), |(_, m)| m),
-    };
     // (a catalog name without the maker matches a restriction with it only when it names more than a bare
     // model number: "Synthetic S1" is "Testmaker Synthetic S1", "S1" isn't)
-    camera == want || model == want || (camera.contains(' ') && want.ends_with(&format!(" {camera}")))
+    if camera == want || (camera.contains(' ') && want.ends_with(&format!(" {camera}"))) {
+        return true;
+    }
+    if make.is_empty() {
+        // the maker not recorded: never guessed (it may be several words), so the restriction is the end of the name
+        return camera.ends_with(&format!(" {want}"));
+    }
+    // the photo's model: its camera without the recorded maker (all of it when the name doesn't start with it)
+    let model = camera.strip_prefix(&make).and_then(|m| m.strip_prefix(' ')).unwrap_or(&camera);
+    model == want
 }
 
 /// A session's imported profiles by id: what a render can resolve a profile id to. Cloning it is a
@@ -446,14 +454,14 @@ mod tests {
     }
 
     /// A restriction without the maker is the photo's model exactly, never the end of it: "S1" is not the "Testmaker
-    /// Mini S1" (its model is "Mini S1"). The maker is the photo's recorded one (a maker of two words too), else the
-    /// first word of its camera; a restriction with the maker, a catalog name without it and a camera not recorded
-    /// match as before. Before, "S1" matched any camera whose name ended in it.
+    /// Mini S1" (its model is "Mini S1"), when the photo's maker is recorded (a maker of two words too). Without it the
+    /// maker is never guessed: the restriction matches the end of the name, as before (see the test after this one);
+    /// a restriction with the maker, a catalog name without it and a camera not recorded match as before.
     #[test]
     fn a_model_restriction_is_the_photos_model_exactly() {
         let mini = PhotoCamera::new("Testmaker", "Testmaker Mini S1");
         assert!(!camera_matches("S1", mini), "another camera's model ends in it");
-        assert!(!camera_matches("S1", "Testmaker Mini S1"), "the maker not recorded: the first word is");
+        assert!(camera_matches("S1", "Testmaker Mini S1"), "the maker not recorded: the end of the name");
         assert!(camera_matches("Mini S1", mini));
         assert!(camera_matches("mini  s1", mini), "case and spacing don't count");
         assert!(camera_matches("Testmaker Mini S1", mini));
@@ -470,5 +478,33 @@ mod tests {
         assert!(c.for_camera(mini).get(id).is_none());
         assert_eq!(c.fingerprint_for(id, mini), 0);
         assert!(c.for_camera(PhotoCamera::new("Testmaker", "Testmaker S1")).get(id).is_some());
+    }
+
+    /// A photo whose maker isn't recorded (added before the catalog kept it: `make` is "") never has its maker guessed
+    /// from the camera name: makers of several words ("NIKON CORPORATION", "RICOH IMAGING COMPANY, LTD.", "LEICA CAMERA
+    /// AG") would leave a word of the maker in the model, and a profile made for that camera would be refused. Taking
+    /// the first word for the maker refused "Nikon Z 8" for "NIKON CORPORATION NIKON Z 8".
+    #[test]
+    fn cameras_whose_maker_isnt_recorded_match_by_the_end_of_the_name() {
+        let cases = [
+            ("NIKON CORPORATION NIKON Z 8", "NIKON CORPORATION", "Nikon Z 8", "Nikon Z 9"),
+            ("RICOH IMAGING COMPANY, LTD. PENTAX K-1", "RICOH IMAGING COMPANY, LTD.", "Pentax K-1", "Pentax K-3"),
+            ("LEICA CAMERA AG LEICA Q2", "LEICA CAMERA AG", "Leica Q2", "Leica Q3"),
+        ];
+        for (camera, make, want, other) in cases {
+            let unrecorded = PhotoCamera::new("", camera);
+            assert!(camera_matches(want, unrecorded), "{camera}: {want}, maker not recorded");
+            assert!(camera_matches(want, camera), "{camera}: {want}, a plain name");
+            assert!(camera_matches(want, PhotoCamera::new(make, camera)), "{camera}: {want}, maker recorded");
+            assert!(!camera_matches(other, unrecorded), "{camera}: {other} is another camera");
+            assert!(!camera_matches(other, PhotoCamera::new(make, camera)), "{camera}: {other} is another camera");
+            let id = "lut:test-unrecorded-maker";
+            let mut c = ImportedProfiles::default();
+            c.set(id, Registration { look: Some(look(10.0)), camera: Some(want.into()), ..Default::default() });
+            assert!(c.for_camera(unrecorded).get(id).is_some(), "{camera}");
+            assert!(c.for_profile(id, unrecorded).get(id).is_some(), "{camera}");
+            assert_ne!(c.fingerprint_for(id, unrecorded), 0, "{camera}");
+            assert!(c.get(id).is_some_and(|p| p.fits_camera(unrecorded)), "{camera}");
+        }
     }
 }
