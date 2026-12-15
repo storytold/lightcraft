@@ -208,7 +208,8 @@ pub fn positive<'a>(src: &'a Rgb32f, s: &DevelopSettings) -> std::borrow::Cow<'a
     std::borrow::Cow::Owned(img)
 }
 
-/// The linear sRGB colour of a source pixel (linear Rec.2020), as the panel's picker stores it.
+/// The linear sRGB colour of one source pixel (linear Rec.2020), clamped to 0..1 as [`apply`] reads it. The
+/// picker stores [`scan_colour_mean`] of a neighbourhood, built from this.
 pub fn scan_colour(rec2020: [f32; 3]) -> [f64; 3] {
     to_srgb().apply(rec2020.map(f64::from)).map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 })
 }
@@ -227,7 +228,8 @@ pub fn scan_colour_mean(pixels: &[[f32; 3]]) -> [f64; 3] {
     acc.map(|v| v / pixels.len().max(1) as f64)
 }
 
-/// Measures `src` (linear Rec.2020, the whole scan) as a negative, leaving `border` (a fraction of
+/// Measures `src` (linear Rec.2020: the area to measure, which the caller has cut from the scan, as the oriented
+/// scan cropped to the photo's crop) as a negative, leaving `border` (a fraction of
 /// each edge) out. `neutral` brings each channel's median to the common one (a grey scene
 /// average); off, the scene keeps its own colour ([`Negative::measure_neutral`]).
 ///
