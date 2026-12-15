@@ -1270,7 +1270,8 @@ fn pin_menu(
     }
     let Some((lat, lon)) = map_ui.menu_at else { return };
     let ids = map_ui.menu_for.clone();
-    let selected = !app.session.selection.ids.is_empty();
+    // the selection, or the active photo when nothing is selected (what the commands fall back to)
+    let selected = !app.session.selected().is_empty();
     let copied = map_ui.copied_gps;
     let mut chosen: Option<&'static str> = None;
     let open = resp.context_menu(|ui| {

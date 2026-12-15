@@ -655,3 +655,23 @@ fn lock_markers_pastes_coordinates_to_the_active_photo_alone() {
     h.app.run("map.pasteCoordinates", json!({})).unwrap();
     assert_eq!(gps(&h, untagged), Some((10.0, 20.0)));
 }
+
+/// Given copied coordinates and no selection, only an active photo without a position, Then Photo ▸
+/// Metadata ▸ Paste Coordinates and the empty map's Paste Coordinates are offered and place it (the
+/// commands fall back to the active photo); with no photo at all they are not offered.
+#[test]
+fn paste_coordinates_is_offered_for_the_active_photo_alone() {
+    let (mut h, _) = demo();
+    view(&mut h, 48.8584, 2.2945, 16.0);
+    let untagged = *ids_all(&mut h).iter().find(|id| gps(&h, **id).is_none()).expect("an untagged photo");
+    h.app.ui.map.copied_gps = Some((10.0, 20.0));
+    h.app.session.selection.ids.clear();
+    h.app.session.selection.active = Some(PhotoId(untagged));
+    frames(&mut h, 3);
+    assert!(crate::menus::ui_enabled(&h.app, "map.pasteCoordinates"), "Photo ▸ Metadata ▸ Paste Coordinates");
+    let at = canvas(&state(&mut h)).center() + egui::vec2(-150.0, -120.0);
+    menu_pick(&mut h, at, "pasteCoordinates");
+    assert_eq!(gps(&h, untagged), Some((10.0, 20.0)), "the map's menu pasted on the active photo");
+    h.app.session.selection.active = None;
+    assert!(!crate::menus::ui_enabled(&h.app, "map.pasteCoordinates"), "nothing to paste on");
+}
