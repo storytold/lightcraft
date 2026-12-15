@@ -50,11 +50,11 @@ As in Lightroom Classic's Map module:
   photos the point clicked, and **Paste Coordinates to Selected Photos** the position Copy Coordinates took (one undo
   step each, "Set GPS Coordinates"). On a pin: **Copy Coordinates** (a single photo's pin) keeps its position for
   Paste Coordinates and copies it as text (`48.858400, 2.294500`), **Create Album…** opens Create Album with the pin's
-  photos (the selection stays as it was), and Remove GPS Coordinates. Photo ▸ Copy Coordinates / Paste Coordinates do the
+  photos (the selection stays as it was), and Remove GPS Coordinates. Photo ▸ Metadata ▸ Copy Coordinates / Paste Coordinates do the
   same for the active photo and the selection (`map.copyCoordinates {id?}`, `map.pasteCoordinates {ids?}`).
 - **Lock Markers** (the bottom toolbar, ⌘K / Ctrl+K in the Map view, `map.lockMarkers {on?}`) stops pins
   from being moved; dragging one then pans the map. Add GPS Coordinates to Selected Photos and Paste Coordinates
-  (the map's menu, Photo ▸ Paste Coordinates and `map.pasteCoordinates` without `ids`) then place only the
+  (the map's menu, Photo ▸ Metadata ▸ Paste Coordinates and `map.pasteCoordinates` without `ids`) then place only the
   selected photos (the active one when none is selected) that have no position yet. It is saved with the window state (`ui.json`).
 - **Remove GPS Coordinates.** Photo ▸ Remove GPS Coordinates clears the position of the selected photos; a
   right-click on a pin offers the same for that pin's photos. One undo step, "Remove GPS Coordinates"

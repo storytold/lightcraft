@@ -606,7 +606,7 @@ fn lock_markers_leaves_placed_photos_alone_when_adding_gps() {
     assert!(gps(&h, untagged).is_some_and(|g| close(g, want)), "the untagged photo is placed");
 }
 
-/// Lock Markers holds for Photo ▸ Paste Coordinates too (`map.pasteCoordinates` without ids), not
+/// Lock Markers holds for Photo ▸ Metadata ▸ Paste Coordinates too (`map.pasteCoordinates` without ids), not
 /// only for the map's menu.
 #[test]
 fn lock_markers_leaves_placed_photos_alone_when_pasting_coordinates() {
