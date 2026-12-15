@@ -1394,6 +1394,12 @@ impl Renderer {
         self.pending.contains_key(&slot)
     }
 
+    /// Whether a stand-in was asked for in `slot` and not forgotten since: made, on its way, or
+    /// failed ([`Self::request_quick`] asks once per key; [`Self::forget`] lets it ask again).
+    pub fn quick_asked(&self, slot: Slot) -> bool {
+        self.quick_tried.contains_key(&slot)
+    }
+
     /// The app is closing: drop the jobs that have not started and wait up to `timeout` for the
     /// ones running on the worker threads. Returns whether all of them have ended. Nothing is
     /// rendered afterwards.

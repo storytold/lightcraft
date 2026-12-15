@@ -79,9 +79,13 @@ pub struct Points {
     /// Photos of the list without a valid position.
     pub without: usize,
     /// Each saved location's photos among [`Points::points`] (by location id), and the saved
-    /// locations' revision they were found for: found again only when the points (a new
-    /// [`Points`]) or the locations change, not every frame.
+    /// locations' membership revision (`membership_revision()`: what the locations and folders
+    /// hold, which opening, closing or renaming a folder leaves alone) they were found for: found
+    /// again only when the points (a new [`Points`]) or what the locations hold change, not every frame.
     inside: Option<(u64, std::collections::HashMap<u64, Vec<u64>>)>,
+    /// Each location folder's photos among [`Points::points`] (every location inside it, at any
+    /// depth, each photo once), found with [`Points::inside`] for the same revision.
+    folder_inside: std::collections::HashMap<u64, Vec<u64>>,
 }
 
 /// The current list's points (recomputed only when the list changed).
@@ -99,9 +103,11 @@ fn refresh_points(app: &mut LightcraftApp) {
         }
     }
     // the same photos at the same places (a rating or a label changed the list): what each saved
-    // location holds is still right, so it isn't counted again
-    let inside = if points == app.map_points.points { app.map_points.inside.take() } else { None };
-    app.map_points = Points { generation: Some(generation), points, without, inside };
+    // location and folder holds is still right, so it isn't counted again
+    let same = points == app.map_points.points;
+    let inside = if same { app.map_points.inside.take() } else { None };
+    let folder_inside = if same { std::mem::take(&mut app.map_points.folder_inside) } else { Default::default() };
+    app.map_points = Points { generation: Some(generation), points, without, inside, folder_inside };
 }
 
 /// The area the map shows now (`None` before it was first drawn): the whole world's width when the
@@ -356,12 +362,25 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
                 .iter()
                 .any(|id| app.session.catalog.photo(*id).is_some_and(|ph| lightcraft_engine::map::from_gps(ph.meta.gps).is_some()));
             let m = &app.ui.map;
-            let q = if placed {
+            let mut q = if placed {
                 json!({"name": name, "fromSelection": true})
             } else {
                 json!({"name": name, "lat": m.center_lat, "lon": m.center_lon, "radius": 1000.0})
             };
-            app.run("map.location.add", q).inspect(|v| app.ui.map.active_location = v["id"].as_u64())
+            // into the folder picked in the list, as the list's + does
+            let folder = m.active_folder.filter(|f| app.session.map.locations.folder(*f).is_some());
+            if let Some(f) = folder {
+                q["folder"] = json!(f);
+            }
+            let made = app.run("map.location.add", q);
+            if let Ok(v) = &made {
+                app.ui.map.active_location = v["id"].as_u64();
+                let folder = v["folder"].as_u64();
+                if let Err(e) = locations::reveal(app, folder) {
+                    return Some(Err(e));
+                }
+            }
+            made
         }
         // {on?}: without it, toggles (H in the Map view, the toolbar's Hide Pins)
         "map.showPins" => {
