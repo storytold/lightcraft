@@ -3,15 +3,13 @@
 //! pin and Photo ▸ Remove GPS Coordinates run). The tile-source commands are ported from PR #797,
 //! the geotag commands from PR #810 (Jason Baldwin).
 
-use std::collections::{HashMap, HashSet};
-
 use lightcraft_catalog::Op;
 use lightcraft_catalog::rules::{GpsArea, GpsCircle};
 use lightcraft_geom::LatLon;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, f64_req, has_selection};
-use crate::locations::{FolderChange, LocationChange, LocationFolder, PositionIndex, SavedLocation, SavedLocations};
+use crate::locations::{FolderChange, LocationChange, LocationFolder, PositionIndex, SavedLocation};
 use crate::map::{LocationFilter, TileSource, cache};
 use crate::{EngineError, Result, Session};
 
@@ -298,6 +296,11 @@ fn library_index(s: &Session) -> PositionIndex {
 /// view's location filter).
 fn view_index(s: &mut Session) -> PositionIndex {
     let (_, ids) = s.visible_base_shared();
+    index_of(s, &ids)
+}
+
+/// The positions of the photos `ids`.
+fn index_of(s: &Session, ids: &[lightcraft_catalog::PhotoId]) -> PositionIndex {
     PositionIndex::new(ids.iter().map(|id| (id.0, s.catalog.photo(*id).and_then(|p| p.meta.gps))))
 }
 
@@ -311,71 +314,27 @@ fn with_counts(l: &SavedLocation, library: &PositionIndex, view: &PositionIndex)
 /// A folder with the photos in all its locations, at any depth, each photo counted once.
 fn folder_with_counts(s: &Session, f: &LocationFolder, library: &PositionIndex, view: &PositionIndex) -> Value {
     let circles: Vec<GpsCircle> = s.map.locations.locations_in(f.id).iter().map(|l| l.circle()).collect();
-    let union = |idx: &PositionIndex| circles.iter().flat_map(|c| idx.inside(c)).collect::<std::collections::HashSet<u64>>().len();
     let mut v = f.to_json();
-    v["photos"] = json!(union(library));
-    v["inView"] = json!(union(view));
+    v["photos"] = json!(library.inside_any(&circles).len());
+    v["inView"] = json!(view.inside_any(&circles).len());
     v
-}
-
-/// Every folder's photos in all its locations at any depth, each photo counted once. Each circle is
-/// tested once: a folder's photos are its own locations' plus its subfolders', merged deepest first.
-fn folder_counts(s: &Session, idx: &PositionIndex) -> HashMap<u64, usize> {
-    let saved = &s.map.locations;
-    let mut kids: HashMap<u64, Vec<u64>> = HashMap::new();
-    for f in saved.folders() {
-        if let Some(p) = f.parent {
-            kids.entry(p).or_default().push(f.id);
-        }
-    }
-    let mut counts = HashMap::new();
-    for root in saved.folders().iter().filter(|f| f.parent.is_none()) {
-        folder_set(root.id, saved, idx, &kids, &mut counts);
-    }
-    counts
-}
-
-/// The photos of folder `id` in its own locations and its subfolders', each once. A subfolder's set
-/// is merged into its parent's and released, so only the folders on the way down are held at once.
-fn folder_set(id: u64, saved: &SavedLocations, idx: &PositionIndex, kids: &HashMap<u64, Vec<u64>>, counts: &mut HashMap<u64, usize>) -> HashSet<u64> {
-    let mut set: HashSet<u64> = HashSet::new();
-    for l in saved.list().iter().filter(|l| l.folder == Some(id)) {
-        set.extend(idx.inside(&l.circle()));
-    }
-    for &kid in kids.get(&id).into_iter().flatten() {
-        set.extend(folder_set(kid, saved, idx, kids, counts));
-    }
-    counts.insert(id, set.len());
-    set
 }
 
 fn locations(s: &mut Session, _: &Value) -> Result<Value> {
     let t0 = web_time::Instant::now();
     let (library, view) = (library_index(s), view_index(s));
     let list: Vec<Value> = s.map.locations.list().iter().map(|l| with_counts(l, &library, &view)).collect();
-    let (photos, in_view) = (folder_counts(s, &library), folder_counts(s, &view));
-    let folders: Vec<Value> = s
-        .map
-        .locations
-        .folders()
-        .iter()
-        .map(|f| {
-            let mut v = f.to_json();
-            v["photos"] = json!(photos.get(&f.id).copied().unwrap_or(0));
-            v["inView"] = json!(in_view.get(&f.id).copied().unwrap_or(0));
-            v
-        })
-        .collect();
-    Ok(
-        json!({"locations": list, "count": list.len(), "folders": folders, "incomplete": s.map.locations.is_incomplete(), "countMs": t0.elapsed().as_secs_f64() * 1000.0}),
-    )
+    let folders: Vec<Value> = s.map.locations.folders().iter().map(|f| folder_with_counts(s, f, &library, &view)).collect();
+    let incomplete = s.map.locations.is_incomplete();
+    Ok(json!({"locations": list, "count": list.len(), "folders": folders, "incomplete": incomplete, "countMs": t0.elapsed().as_secs_f64() * 1000.0}))
 }
 
-fn locations_mark_complete(s: &mut Session, _: &Value) -> Result<Value> {
-    const C: &str = "map.locations.markComplete";
+/// `map.locations.confirm`: the person keeps the list as it is after entries were left out of
+/// `locations.json`, so exports go by its private locations again (saved at once).
+fn locations_confirm(s: &mut Session, _: &Value) -> Result<Value> {
+    const C: &str = "map.locations.confirm";
     s.locations_writable().map_err(|e| bad(C, e.to_string()))?;
-    s.map.locations.mark_complete();
-    s.locations_incomplete = false;
+    s.map.locations.confirm();
     let mut v = json!({"incomplete": false});
     if let Err(e) = s.save_locations() {
         v["notSaved"] = json!(e.to_string());
@@ -559,19 +518,13 @@ fn folder_photos(s: &mut Session, p: &Value) -> Result<Value> {
     let in_view = opt_bool(C, p, "inView")?.unwrap_or(false);
     let circles: Vec<GpsCircle> = s.map.locations.locations_in(id).iter().map(|l| l.circle()).collect();
     let ids: Vec<u64> = if in_view {
-        // in the order of the view
+        // each circle looks only at the view's photos in its latitude band; then in the order of the
+        // view (one read of it, so the index and the order are of the same view)
         let (_, view) = s.visible_base_shared();
-        view.iter()
-            .filter(|i| {
-                s.catalog.photo(**i).is_some_and(|ph| {
-                    lightcraft_catalog::rules::valid_gps(ph.meta.gps).is_some_and(|(a, b)| circles.iter().any(|c| c.contains(a, b)))
-                })
-            })
-            .map(|i| i.0)
-            .collect()
+        let inside = index_of(s, &view).inside_any(&circles);
+        view.iter().map(|i| i.0).filter(|i| inside.contains(i)).collect()
     } else {
-        let index = library_index(s);
-        let mut v: Vec<u64> = circles.iter().flat_map(|c| index.inside(c)).collect::<std::collections::HashSet<u64>>().into_iter().collect();
+        let mut v: Vec<u64> = library_index(s).inside_any(&circles).into_iter().collect();
         v.sort_unstable();
         v
     };
@@ -619,17 +572,17 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             crate::tracklog::track_log
         ),
-        cmd!(query "map.locations", "Saved Locations", [], None, "{} → the library's saved locations and their folders: {locations: [{id, name, lat, lon, radius (metres), private, folder (null: the top level), photos (in the library inside it), inView (of the photos in view)}], count, folders: [{id, name, parent (null: the top level), open, photos, inView (of every location inside it, at any depth, each photo once)}], incomplete (entries were lost from locations.json: exports leave out every photo's location until map.locations.markComplete), countMs}", always, locations),
+        cmd!(query "map.locations", "Saved Locations", [], None, "{} → the library's saved locations and their folders: {locations: [{id, name, lat, lon, radius (metres), private, folder (null: the top level), photos (in the library inside it), inView (of the photos in view)}], count, folders: [{id, name, parent (null: the top level), open, photos, inView (of every location inside it, at any depth, each photo once)}], incomplete (location records of locations.json were left out, or the file was damaged: exports remove the location of every photo that has one until map.locations.confirm keeps the list; when locations.json couldn't be read or kept safe at open, confirm refuses: make the file readable and its folder writable, then reopen the library), countMs}", always, locations),
+        cmd!(query "map.savedLocations.list", "List Saved Locations", [], None, "{} → the older name of map.locations (same answer)", always, locations),
         cmd!(
-            "map.locations.markComplete",
-            "Mark Saved Locations Complete",
+            "map.locations.confirm",
+            "Keep Saved Locations List",
             [],
             None,
-            "{} — clear the mark set when entries were lost from locations.json (incomplete in map.locations), once the list was checked: exports then leave out only private locations' GPS again (not an undo step) → {incomplete: false}",
+            "{} — after entries of locations.json were left out (map.locations → incomplete), keep the list as it is: exports go by its private locations again instead of removing the location of every photo that has one (saved at once in locations.json; not an undo step) → {incomplete: false, notSaved?}",
             always,
-            locations_mark_complete
+            locations_confirm
         ),
-        cmd!(query "map.savedLocations.list", "List Saved Locations", [], None, "{} → the older name of map.locations (same answer)", always, locations),
         cmd!(
             "map.location.add",
             "New Saved Location",

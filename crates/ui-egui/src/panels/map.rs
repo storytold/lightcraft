@@ -89,9 +89,11 @@ pub struct Points {
     /// Photos of the list without a valid position.
     pub without: usize,
     /// Each saved location's photos among [`Points::points`] (by location id; while the location
-    /// filter narrows, only those it leaves), and the saved locations' revision and the narrowed
-    /// list's generation (0: none) they were found for: found again only when the points (a new
-    /// [`Points`]), the locations or the narrowing change, not every frame.
+    /// filter narrows, only those it leaves), and the saved locations' membership revision
+    /// (`membership_revision()`: what the locations and folders hold, which opening, closing or renaming
+    /// a folder leaves alone) and the narrowed list's generation (0: none) they were found for: found
+    /// again only when the points (a new [`Points`]), what the locations hold or the narrowing change,
+    /// not every frame.
     inside: Option<((u64, u64), std::collections::HashMap<u64, Vec<u64>>)>,
     /// The photos each location folder holds (every location inside it, at any depth, each photo
     /// once), found with [`Points::inside`] for the same key: its count and checkbox.
@@ -155,7 +157,11 @@ fn location_rules(m: &crate::state::MapUi) -> Option<lightcraft_catalog::RuleSet
 /// Narrow the photos in view by the location filter while the Map view is shown, and drop it once
 /// it isn't: the library's own filter is never touched, so leaving the view brings back exactly
 /// what the grid showed. Called every frame and after the map's commands.
+/// A hover card left open (held, or kept) doesn't outlast the view either.
 pub fn sync_location_filter(app: &mut LightcraftApp) {
+    if app.ui.view != ViewMode::Map {
+        app.ui.map.hover_card = None;
+    }
     let want = if app.ui.view == ViewMode::Map { location_rules(&app.ui.map) } else { None };
     if app.session.narrow != want {
         app.session.narrow = want;
@@ -220,7 +226,8 @@ pub struct HoverCard {
     pub next: Option<usize>,
     pub at: Pos2,
     pub keep: Rect,
-    /// Opened by `map.hoverCard`: stays open without the pointer, until closed or another pin is hovered.
+    /// Opened by `map.hoverCard`: stays open without the pointer, until closed or another pin is hovered
+    /// (hidden, not closed, while photos are carried or a pin is moved).
     pub held: bool,
 }
 
@@ -481,12 +488,25 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
                 .iter()
                 .any(|id| app.session.catalog.photo(*id).is_some_and(|ph| lightcraft_engine::map::from_gps(ph.meta.gps).is_some()));
             let m = &app.ui.map;
-            let q = if placed {
+            let mut q = if placed {
                 json!({"name": name, "fromSelection": true})
             } else {
                 json!({"name": name, "lat": m.center_lat, "lon": m.center_lon, "radius": 1000.0})
             };
-            app.run("map.location.add", q).inspect(|v| app.ui.map.active_location = v["id"].as_u64())
+            // into the folder picked in the list, as the list's + does
+            let folder = m.active_folder.filter(|f| app.session.map.locations.folder(*f).is_some());
+            if let Some(f) = folder {
+                q["folder"] = json!(f);
+            }
+            let made = app.run("map.location.add", q);
+            if let Ok(v) = &made {
+                app.ui.map.active_location = v["id"].as_u64();
+                let folder = v["folder"].as_u64();
+                if let Err(e) = locations::reveal(app, folder) {
+                    return Some(Err(e));
+                }
+            }
+            made
         }
         // {on?}: without it, toggles (H in the Map view, the toolbar's Hide Pins)
         "map.showPins" => {
@@ -525,27 +545,51 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
         // {photo?, step?, close?}: open the hover card on the pin holding `photo` (it stays open
         // without the pointer), step through the open card's photos, or close it
         "map.hoverCard" => {
-            if p.get("close").and_then(Value::as_bool) == Some(true) {
+            // every parameter is checked before anything changes (null is the same as absent)
+            let close = match p.get("close") {
+                None | Some(Value::Null) => false,
+                Some(v) => match v.as_bool() {
+                    Some(b) => b,
+                    None => return Some(Err("map.hoverCard: `close` is true or false".into())),
+                },
+            };
+            let photo = match p.get("photo") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_u64() {
+                    Some(photo) => Some(photo),
+                    None => return Some(Err("map.hoverCard: `photo` is a photo id".into())),
+                },
+            };
+            let step = match p.get("step") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_i64() {
+                    Some(step) => Some(step),
+                    None => return Some(Err("map.hoverCard: `step` is a whole number".into())),
+                },
+            };
+            if close {
                 app.ui.map.hover_card = None;
                 return Some(Ok(state(app)));
             }
-            // every parameter is checked before the card changes: a refused request leaves it
-            let step = match p.get("step").map(Value::as_i64) {
+            let pin = match photo {
+                Some(photo) => {
+                    // at low zoom the world repeats: the copy of the pin on the canvas, not one beside it
+                    let canvas = app.map_drawn.canvas.unwrap_or(Rect::EVERYTHING);
+                    let pins = &app.map_drawn.pins;
+                    let holding = |pin: &&DrawnPin| pin.ids.contains(&photo);
+                    match pins.iter().filter(holding).find(|pin| canvas.contains(pin.at)).or_else(|| pins.iter().find(holding)) {
+                        Some(pin) => Some((photo, pin.ids.clone(), pin.at)),
+                        None => return Some(Err(format!("map.hoverCard: photo {photo} has no pin on the map"))),
+                    }
+                }
                 None => None,
-                Some(Some(s)) => Some(s),
-                Some(None) => return Some(Err("map.hoverCard: `step` is a whole number".into())),
             };
-            if let Some(photo) = p.get("photo") {
-                let Some(photo) = photo.as_u64() else { return Some(Err("map.hoverCard: `photo` is a photo id".into())) };
-                // at low zoom the world repeats: the copy of the pin on the canvas, not one beside it
-                let canvas = app.map_drawn.canvas.unwrap_or(Rect::EVERYTHING);
-                let pins = &app.map_drawn.pins;
-                let holding = |pin: &&DrawnPin| pin.ids.contains(&photo);
-                let Some(pin) = pins.iter().filter(holding).find(|pin| canvas.contains(pin.at)).or_else(|| pins.iter().find(holding)) else {
-                    return Some(Err(format!("map.hoverCard: photo {photo} has no pin on the map")));
-                };
-                let index = pin.ids.iter().position(|id| *id == photo).unwrap_or(0);
-                app.ui.map.hover_card = Some(HoverCard { ids: pin.ids.clone(), index, next: None, at: pin.at, keep: Rect::NOTHING, held: true });
+            if step.is_some() && pin.is_none() && !app.ui.map.hover_card.as_ref().is_some_and(|c| !c.ids.is_empty()) {
+                return Some(Err("map.hoverCard: no hover card is open (give `photo`)".into()));
+            }
+            if let Some((photo, ids, at)) = pin {
+                let index = ids.iter().position(|id| *id == photo).unwrap_or(0);
+                app.ui.map.hover_card = Some(HoverCard { ids, index, next: None, at, keep: Rect::NOTHING, held: true });
             }
             if let Some(step) = step {
                 let Some(card) = app.ui.map.hover_card.as_mut().filter(|c| !c.ids.is_empty()) else {
@@ -757,7 +801,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     app.map_drawn.without_gps = app.map_points.without;
 
     // 3. Render Clusters and Markers
-    let PinInput { clicked, double_clicked_photo, zoom_target, hovered, focused, card_step, .. } =
+    let PinInput { clicked, double_clicked_photo, zoom_target, hovered, hovered_at, focused, card_step, .. } =
         draw_pins(app, ui, &painter, &clusters, (canvas_rect, &canvas_response), &map_ui);
     if let Some((target, next_z)) = zoom_target {
         center = target;
@@ -784,7 +828,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             let pin_pos = screen(vp.to_screen(coord));
             // a focused group shows its card instead (Shift+arrows step it)
             let group_card = focused.as_ref().is_some_and(|(ids, _)| ids.len() > 1 && ids.contains(&active_id.0));
-            if canvas_rect.contains(pin_pos) && hovered.is_none() && map_ui.pin_drag.is_none() && !group_card {
+            // …and so does a card kept open for the pin (the pointer moved from the pin onto it): the loupe
+            // would be under it, with a live button
+            // (a card shown only for the pin's keyboard focus is not: the loupe takes its place)
+            let pointer = ui.input(|i| i.pointer.hover_pos());
+            let kept_card =
+                map_ui.hover_card.as_ref().is_some_and(|c| c.ids.contains(&active_id.0) && (c.held || pointer.is_some_and(|p| c.keep.contains(p))));
+            if canvas_rect.contains(pin_pos) && hovered.is_none() && map_ui.pin_drag.is_none() && !group_card && !kept_card {
                 render_loupe_popover(app, ui, pin_pos, active_id, &mut map_ui);
                 loupe_shown = Some(active_id.0);
             }
@@ -800,52 +850,15 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         painter.rect_stroke(r, 0.0, Stroke::new(1.5, t.map_edge_hover), egui::StrokeKind::Inside);
     }
 
-    // the hovered pin's thumbnail, else the focused one's (not while something is carried); it
-    // stays while the pointer is on it, so a cluster's photos can be stepped through
-    // (the focused one's not when its loupe is drawn: the card already shows it)
-    let pointer = ui.input(|i| i.pointer.hover_pos());
-    let focused_ids = focused.as_ref().map(|(ids, _)| ids.clone());
-    let focused = focused.filter(|(ids, _)| loupe_shown.is_none_or(|a| !ids.contains(&a)));
-    // the pointer's pin, then a card held or kept under the pointer, then the keyboard focus's copy
-    // (where it is: the world repeats at low zoom)
-    let (pointer_card, focus_card) = (hovered.clone(), focused);
-    // the keyboard focus on the card's own Previous / Next buttons (Tab from a focused group) keeps it too
-    let on_buttons = ui
-        .ctx()
-        .memory(|m| m.focused())
-        .is_some_and(|f| ui.data(|d| d.get_temp::<[egui::Id; 2]>(egui::Id::unique(CARD_BUTTONS))).is_some_and(|b| b.contains(&f)));
-    // kept only while its pin is still drawn (pins hidden, or the photos' GPS removed: it closes), where it is now
-    let kept = map_ui
-        .hover_card
-        .as_ref()
-        .filter(|c| c.held || on_buttons || pointer.is_some_and(|p| c.keep.contains(p)))
-        .and_then(|c| card_pin(&app.map_drawn.pins, c, canvas_rect));
-    // Shift+arrows on a focused group show and step its card, over the pointer's or a held one
-    let stepped = focus_card.clone().filter(|_| card_step != 0);
-    map_ui.hover_card = match stepped.or(pointer_card).or(kept).or(focus_card).filter(|_| !carrying && map_ui.pin_drag.is_none()) {
-        Some((ids, at)) => {
-            // Shift+arrows step the focused group's own card (wrapping), not another pin's
-            let own = focused_ids.as_ref() == Some(&ids);
-            let (index, held) = card_start(&map_ui, &ids, own);
-            let n = i64::try_from(ids.len()).unwrap_or(1).max(1);
-            let index = usize::try_from((i64::try_from(index).unwrap_or(0) + if own { card_step } else { 0 }).rem_euclid(n)).unwrap_or(0);
-            let drawn = index;
-            let (next, keep) = hover_thumbnail(app, ui, &t, at, &ids, index);
-            if own {
-                map_ui.focus_card = Some((ids.clone(), next));
-            }
-            // a screen reader hears which of the focused group's photos the card shows (the one drawn:
-            // a card button's click shows the next one from the next frame)
-            if own && ids.len() > 1 {
-                let shown = crate::i18n::tr_format!("{n} of {count}", n = drawn + 1, count = ids.len());
-                ui.ctx().accesskit_node_builder(pin_focus_id(ids[0]), |node| node.set_value(shown));
-            }
-            // reported with the photo drawn; a click's photo waits for the next frame
-            Some(HoverCard { ids, index: drawn, next: (next != drawn).then_some(next), at, keep, held })
-        }
-        None => None,
-    };
-    app.map_drawn.hovered = hovered.map(|(ids, _)| ids);
+    let hidden = carrying || map_ui.pin_drag.is_some();
+    show_hover_card(
+        app,
+        ui,
+        (&t, canvas_rect),
+        &mut map_ui,
+        HoverInput { hovered: hovered.clone(), hovered_at, focused, loupe_shown, card_step, hidden },
+    );
+    app.map_drawn.hovered = hovered;
     app.map_drawn.strip_hover = strip_pulse(app, &map_ui, canvas_rect);
     if let Some((_, at)) = app.map_drawn.strip_hover {
         strip_hover_ring(ui, &painter, at, t.map_edge_hover);
@@ -854,6 +867,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let at = screen(vp.to_screen(LatLon { lat: h.lat, lon: h.lon }));
         if canvas_rect.contains(at) {
             search::draw_pin(&painter, &t, at);
+            search::describe_pin(ui, at, h);
             app.map_drawn.search_pin = Some(at);
         }
     }
@@ -864,7 +878,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     app.map_drawn.drop = drop;
 
     map_notes(app, ui, canvas_rect, &map_ui);
-    private_view_note(ui, canvas_rect, private_gate, &mut map_ui.private_view_shown);
+    if let Some(gate) = private_gate {
+        private_view_note(ui, canvas_rect, gate, &mut map_ui);
+    }
 
     // 5. Top Location Filter Bar & Breadcrumb
     if map_ui.show_filter_bar {
@@ -899,6 +915,81 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     map_ui.zoom = zoom;
     app.ui.map = map_ui;
     end_frame(app, fit_now);
+}
+
+/// What the pins and the keyboard told the hover card this frame.
+struct HoverInput {
+    /// The pin under the pointer (its photos), and where that copy of it is drawn.
+    hovered: Option<Vec<u64>>,
+    hovered_at: Option<Pos2>,
+    /// The pin with the keyboard focus, and where that copy is drawn.
+    focused: Option<(Vec<u64>, Pos2)>,
+    /// The photo whose loupe is drawn (a focused pin's card isn't then: the loupe shows it).
+    loupe_shown: Option<u64>,
+    /// Shift+← / Shift+→ on the focused group: -1, 0 or 1.
+    card_step: i64,
+    /// Photos are carried over the map, or a pin is moved.
+    hidden: bool,
+}
+
+/// The hover card of the frame: the hovered pin's thumbnail, else the focused one's (not while something is
+/// carried); it stays while the pointer is on it, so a cluster's photos can be stepped through. Drawn over the
+/// pins, and stored in `map_ui`.
+fn show_hover_card(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    (t, canvas_rect): (&Tokens, Rect),
+    map_ui: &mut crate::state::MapUi,
+    input: HoverInput,
+) {
+    let HoverInput { hovered, hovered_at, focused, loupe_shown, card_step, hidden } = input;
+    let pointer = ui.input(|i| i.pointer.hover_pos());
+    let focused_ids = focused.as_ref().map(|(ids, _)| ids.clone());
+    // (the focused one's not when its loupe is drawn: the card already shows it)
+    let focused = focused.filter(|(ids, _)| loupe_shown.is_none_or(|a| !ids.contains(&a)));
+    // the pointer's pin (the copy under the pointer, not the first drawn), then a card held or kept
+    // under the pointer, then the keyboard focus's copy (where it is: the world repeats at low zoom)
+    let (pointer_card, focus_card) = (hovered.clone().zip(hovered_at), focused);
+    // kept only while its pin is still drawn (pins hidden, or the photos' GPS removed: it closes), where it is now
+    let kept = map_ui
+        .hover_card
+        .as_ref()
+        .filter(|c| c.held || pointer.is_some_and(|p| c.keep.contains(p)))
+        .and_then(|c| card_pin(&app.map_drawn.pins, c, canvas_rect));
+    // Shift+arrows on a focused group show and step its card, over the pointer's or a held one
+    let stepped = focus_card.clone().filter(|_| card_step != 0);
+    // carried photos or a moved pin hide the card (`hidden`; a held one comes back when they are let go)
+    let had_card = map_ui.hover_card.is_some();
+    let held_card = map_ui.hover_card.clone().filter(|c| c.held && hidden);
+    // the part of the map the filter bar and the toolbar leave free: the card goes above its pin there, or below
+    let free = card_free(canvas_rect, map_ui.show_filter_bar);
+    map_ui.hover_card = match stepped.or(pointer_card).or(kept).or(focus_card).filter(|_| !hidden) {
+        Some((ids, at)) => {
+            // Shift+arrows step the focused group's own card (wrapping), not another pin's
+            let own = focused_ids.as_ref() == Some(&ids);
+            let (index, held) = card_start(map_ui, &ids, own);
+            let n = i64::try_from(ids.len()).unwrap_or(1).max(1);
+            let index = usize::try_from((i64::try_from(index).unwrap_or(0) + if own { card_step } else { 0 }).rem_euclid(n)).unwrap_or(0);
+            let drawn = index;
+            let (next, keep) = hover_thumbnail(app, ui, t, (at, free), &ids, index);
+            if own {
+                map_ui.focus_card = Some((ids.clone(), next));
+            }
+            // a screen reader hears which of the focused group's photos the card shows (the one drawn:
+            // a card button's click shows the next one from the next frame)
+            if own && ids.len() > 1 {
+                let shown = crate::i18n::tr_format!("{n} of {count}", n = drawn + 1, count = ids.len());
+                ui.ctx().accesskit_node_builder(pin_focus_id(ids[0]), |node| node.set_value(shown));
+            }
+            // reported with the photo drawn; a click's photo waits for the next frame
+            Some(HoverCard { ids, index: drawn, next: (next != drawn).then_some(next), at, keep, held })
+        }
+        None => held_card,
+    };
+    // the card closed: the loupe it was hiding comes back at once (no event may follow to draw it)
+    if had_card && map_ui.hover_card.is_none() {
+        ui.ctx().request_repaint();
+    }
 }
 
 /// After the frame's map state is stored: the toolbar's Fit, a track fit asked for while the map
@@ -948,7 +1039,7 @@ fn navigate(
         } else if !map_ui.locked
             && !busy
             && !carrying
-            && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+            && let Some(origin) = ui.input(|i| i.pointer.press_origin()).filter(|o| !on_open_card(map_ui, carrying, *o))
             && let Some(c) = pin_at(&before, local(origin))
             && let [id] = c.ids[..]
         {
@@ -991,7 +1082,9 @@ fn navigate(
 
     // Scroll wheel zoom anchored to cursor; a double-click on the empty map zooms in
     let hovered_before = pointer.filter(|p| canvas_rect.contains(*p)).and_then(|p| pin_at(&before, local(p)));
-    if canvas_response.hovered() {
+    // (the open hover card takes the wheel and the double-click)
+    let on_card = pointer.is_some_and(|p| on_open_card(map_ui, carrying, p));
+    if canvas_response.hovered() && !on_card {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         let delta_zoom = if canvas_response.double_clicked() && hovered_before.is_none() {
             1.0
@@ -1160,8 +1253,10 @@ fn follow_view_area(app: &LightcraftApp, ui: &egui::Ui, map_ui: &mut crate::stat
 /// The private saved location the Map view is centred inside, when it wasn't asked to show it (Show Map): its
 /// approval key (its id and centre, so another place under a reused id asks again) and its name. While there is
 /// one the view fetches no tiles, so a place the person marked private isn't sent to a tile server unasked, as
-/// for the Info panel's map. Panning the view out of the location, or approving it, ends it.
-fn private_view_gate(app: &LightcraftApp, center: LatLon, m: &crate::state::MapUi) -> Option<((u64, u64, u64), String)> {
+/// for the Info panel's map. Panning the view out of the location, or approving it, ends it. Else, while the
+/// saved locations are incomplete ([`incomplete_note`]), the same with no key: the approval is
+/// `incomplete_shown`. Returns the key and what to say.
+fn private_view_gate(app: &LightcraftApp, center: LatLon, m: &crate::state::MapUi) -> Option<(Option<(u64, u64, u64)>, String)> {
     let at = Some((center.lat, center.lon));
     app.session
         .map
@@ -1171,18 +1266,20 @@ fn private_view_gate(app: &LightcraftApp, center: LatLon, m: &crate::state::MapU
         .filter(|l| l.private && l.contains(at))
         .map(|l| ((l.id, l.lat.to_bits(), l.lon.to_bits()), l.name.clone()))
         .find(|(key, _)| !m.private_view_shown.contains(key))
+        .map(|(key, name)| (Some(key), crate::i18n::tr_format!("In private location “{name}”", name = name)))
+        .or_else(|| incomplete_note(app, m).map(|note| (None, note)))
 }
 
 /// Tiles (the service is asked for the view plus one ring), unless the view is centred inside a private
-/// saved location nobody asked to see ([`private_view_gate`], returned): then none are fetched, as for the
-/// Info panel's map.
+/// saved location nobody asked to see, or the saved locations are incomplete ([`private_view_gate`],
+/// returned): then none are fetched, as for the Info panel's map.
 fn draw_tiles(
     app: &mut LightcraftApp,
     painter: &egui::Painter,
     canvas_rect: Rect,
     (center, zoom): (LatLon, f64),
     m: &crate::state::MapUi,
-) -> Option<((u64, u64, u64), String)> {
+) -> Option<(Option<(u64, u64, u64)>, String)> {
     let gate = private_view_gate(app, center, m);
     if gate.is_some() {
         painter.rect_filled(canvas_rect, 0.0, tiles::MAP_GREY);
@@ -1192,13 +1289,29 @@ fn draw_tiles(
     gate
 }
 
-/// What the Map view says in place of its tiles while it is centred inside a private location (`gate`), with
-/// Show Map, which adds the location to `shown`.
-fn private_view_note(ui: &mut egui::Ui, canvas_rect: Rect, gate: Option<((u64, u64, u64), String)>, shown: &mut Vec<(u64, u64, u64)>) {
-    let Some((key, name)) = gate else { return };
+/// While the saved locations are incomplete (entries of locations.json were left out, or it couldn't be
+/// read), one left out may have been private, so no map fetches tiles until Show Map, as exports then leave
+/// out every photo's location. What the maps say instead; `None` once complete or asked (`incomplete_shown`).
+pub(crate) fn incomplete_note(app: &LightcraftApp, m: &crate::state::MapUi) -> Option<String> {
+    if !app.session.map.locations.is_incomplete() || m.incomplete_shown {
+        return None;
+    }
+    // a file that couldn't be read can't be kept as it is (map.locations.confirm refuses): reopening reads it
+    let note = if app.session.locations_writable().is_err() {
+        crate::i18n::tr("Saved locations couldn't be read, so a private location may be here. Make locations.json readable, then reopen the library.")
+    } else {
+        crate::i18n::tr(
+            "Some saved locations couldn't be read, so a private location may be here. Check the saved locations, then choose Keep This List.",
+        )
+    };
+    Some(note.to_string())
+}
+
+/// What the Map view says in place of its tiles while [`private_view_gate`] holds them back, with Show Map.
+/// Show Map records the approval in `m`.
+fn private_view_note(ui: &mut egui::Ui, canvas_rect: Rect, (key, text): (Option<(u64, u64, u64)>, String), m: &mut crate::state::MapUi) {
     let t = Tokens::get(ui.ctx());
-    let text = crate::i18n::tr_format!("In private location “{name}”", name = name);
-    let galley = ui.painter().layout(text.to_string(), FontId::proportional(12.0), t.text, (canvas_rect.width() - 80.0).max(120.0));
+    let galley = ui.painter().layout(text, FontId::proportional(12.0), t.text, (canvas_rect.width() - 80.0).max(120.0));
     let button_h = 24.0;
     let size = vec2(galley.size().x.max(120.0) + 24.0, galley.size().y + button_h + 30.0);
     let card = Rect::from_center_size(canvas_rect.center(), size);
@@ -1211,7 +1324,10 @@ fn private_view_note(ui: &mut egui::Ui, canvas_rect: Rect, gate: Option<((u64, u
     let below = Rect::from_min_max(pos2(card.left(), label_bottom + 6.0), card.max);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(below));
     if child.vertical_centered(|ui| crate::widgets::text_button(ui, "showPrivateMapView", crate::i18n::tr("Show Map"), false).clicked()).inner {
-        shown.push(key);
+        match key {
+            Some(key) => m.private_view_shown.push(key),
+            None => m.incomplete_shown = true,
+        }
     }
 }
 
@@ -1259,8 +1375,9 @@ struct PinInput {
     double_clicked_photo: Option<PhotoId>,
     /// A double-clicked cluster: zoom in on it.
     zoom_target: Option<(LatLon, f64)>,
-    /// The photos of the pin under the pointer, and where that copy of it is drawn.
-    hovered: Option<(Vec<u64>, Pos2)>,
+    /// The photos of the pin under the pointer, and where that copy of it is drawn (the world repeats at low zoom).
+    hovered: Option<Vec<u64>>,
+    hovered_at: Option<Pos2>,
     /// The photos of the pin with the keyboard focus, and where that copy of it is drawn.
     focused: Option<(Vec<u64>, Pos2)>,
     /// An arrow key pressed on the focused pin: where it is and the direction.
@@ -1296,9 +1413,19 @@ fn draw_pins(
     (canvas, canvas_response): (Rect, &egui::Response),
     map_ui: &crate::state::MapUi,
 ) -> PinInput {
-    let pointer = canvas_response.hover_pos();
-    let mut input =
-        PinInput { clicked: None, double_clicked_photo: None, zoom_target: None, hovered: None, focused: None, move_from: None, card_step: 0 };
+    // (a pin under the open hover card isn't hovered: the pointer is the card's)
+    let carrying = app.ui.dragging_photos.is_some();
+    let pointer = canvas_response.hover_pos().filter(|p| !on_open_card(map_ui, carrying, *p));
+    let mut input = PinInput {
+        clicked: None,
+        double_clicked_photo: None,
+        zoom_target: None,
+        hovered: None,
+        hovered_at: None,
+        focused: None,
+        move_from: None,
+        card_step: 0,
+    };
     let t = Tokens::get(ui.ctx());
     let accent = t.accent;
     // while photos are carried over the map, or a pin is moved, pins are not hovered or clicked
@@ -1349,13 +1476,13 @@ fn draw_pins(
                         egui::EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: true, escape: false },
                     );
                 });
-                // Shift+← / → step a group's hover card (first: a plain arrow also takes Shift+arrow)
-                let step = ui.input_mut(|inp| {
-                    i64::from(inp.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowRight))
-                        - i64::from(inp.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowLeft))
-                });
+                // Shift+← / → step a group's hover card (first: a plain arrow also takes Shift+arrow); a single
+                // pin has no card to step, so its Shift+arrow is left to move on as a plain arrow does
                 if c.len() > 1 {
-                    input.card_step = step;
+                    input.card_step = ui.input_mut(|inp| {
+                        i64::from(inp.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowRight))
+                            - i64::from(inp.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowLeft))
+                    });
                 }
                 let arrow = ui.input_mut(|inp| {
                     [
@@ -1395,7 +1522,8 @@ fn draw_pins(
         if !is_hovered {
             continue;
         }
-        input.hovered = Some((c.ids.clone(), at));
+        input.hovered = Some(c.ids.clone());
+        input.hovered_at = Some(at);
         let movable = c.len() == 1 && !map_ui.locked;
         ui.ctx().set_cursor_icon(if movable { egui::CursorIcon::Grab } else { egui::CursorIcon::PointingHand });
         if canvas_response.double_clicked() {
@@ -1449,9 +1577,9 @@ fn zoomed_to_box(vp: Viewport, (a, b): (Point, Point), top: f64, max_zoom: f64) 
 /// map's menu place only those); `None` when markers aren't locked, so every selected photo is set.
 pub(crate) fn gps_targets(app: &LightcraftApp, locked: bool) -> Option<Vec<u64>> {
     locked.then(|| {
+        // (no selection: the active photo, as the command takes without the lock)
         app.session
-            .selection
-            .ids
+            .selected()
             .iter()
             .filter(|id| app.session.catalog.photo(**id).is_some_and(|p| lightcraft_catalog::rules::valid_gps(p.meta.gps).is_none()))
             .map(|id| id.0)
@@ -1470,7 +1598,9 @@ fn pin_menu(
     (local, to_lat_lon): (impl Fn(Pos2) -> Point, impl Fn(Pos2) -> LatLon),
     map_ui: &mut crate::state::MapUi,
 ) {
-    if resp.secondary_clicked() {
+    // (a right-click on the open hover card isn't the map's)
+    let carrying = app.ui.dragging_photos.is_some();
+    if resp.secondary_clicked() && !resp.interact_pointer_pos().is_some_and(|p| on_open_card(map_ui, carrying, p)) {
         let at = resp.interact_pointer_pos();
         map_ui.menu_for = at.map(&local).and_then(|p| pin_at(clusters, p)).map(|c| c.ids.clone()).unwrap_or_default();
         map_ui.menu_at = at.map(&to_lat_lon).map(|c| (c.lat, c.lon));
@@ -1507,7 +1637,7 @@ fn pin_menu(
         let placed = |id: &&lightcraft_catalog::PhotoId| {
             app.session.catalog.photo(**id).is_some_and(|p| lightcraft_catalog::rules::valid_gps(p.meta.gps).is_some())
         };
-        app.session.selection.ids.iter().filter(placed).count()
+        app.session.selected().iter().filter(placed).count()
     } else {
         0
     };
@@ -1550,19 +1680,57 @@ fn pin_menu(
     }
 }
 
-/// Where the hover card's Previous / Next buttons leave their ids for the next frame.
-const CARD_BUTTONS: &str = "map-card-buttons";
+/// The part of the map the filter bar and the toolbar leave free (where a hover card is placed).
+fn card_free(canvas_rect: Rect, filter_bar: bool) -> Rect {
+    Rect::from_min_max(
+        pos2(canvas_rect.left(), canvas_rect.top() + if filter_bar { FILTER_BAR_H } else { 0.0 }),
+        pos2(canvas_rect.right(), canvas_rect.bottom() - TOOLBAR_H),
+    )
+}
 
-/// The hovered pin's photo number `index` as a thumbnail card above it; a cluster's card says which
-/// of its photos it shows ("2 of 7") and has buttons to the previous and next one. Returns the
-/// index after a button click and the area that keeps the card open.
-fn hover_thumbnail(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, at: Pos2, ids: &[u64], index: usize) -> (usize, Rect) {
-    let card = Rect::from_center_size(pos2(at.x, at.y - 34.0 - 60.0), vec2(124.0, 96.0));
+/// Whether `p` is on the open hover card (as last frame drew it, unless `hidden`): the pointer is the card's
+/// then, not the map's or a pin's under it.
+fn on_open_card(map_ui: &crate::state::MapUi, hidden: bool, p: Pos2) -> bool {
+    let Some(canvas) = map_ui.last_canvas.filter(|_| !hidden && map_ui.pin_drag.is_none()) else { return false };
+    map_ui.hover_card.as_ref().is_some_and(|c| !c.ids.is_empty() && card_rect(c.at, card_free(canvas, map_ui.show_filter_bar)).contains(p))
+}
+
+/// Where the hover card of a pin drawn at `at` goes: above it, or below it when the room above is short
+/// (the filter bar is over the top of the map), as long as the room below is there (`free`: the part of the
+/// map the bars leave).
+fn card_rect(at: Pos2, free: Rect) -> Rect {
+    let size = vec2(124.0, 96.0);
+    let above = Rect::from_center_size(pos2(at.x, at.y - 34.0 - 60.0), size);
+    let below = Rect::from_min_size(pos2(at.x - size.x / 2.0, at.y + 22.0), size);
+    if above.top() >= free.top() || below.bottom() > free.bottom() { above } else { below }
+}
+
+/// The hovered pin's photo number `index` as a thumbnail card next to it; a cluster's card says which
+/// of its photos it shows ("2 of 7") and has buttons to the previous and next one. The card takes the
+/// pointer over the map (a click, a double-click or the wheel on it isn't the map's, and a pin under it
+/// isn't hovered). Returns the index after a button click and the area that keeps the card open.
+fn hover_thumbnail(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, (at, free): (Pos2, Rect), ids: &[u64], index: usize) -> (usize, Rect) {
+    let card = card_rect(at, free);
     let keep = card.union(Rect::from_center_size(at, vec2(24.0, 24.0)));
     let mut index = index.min(ids.len().saturating_sub(1));
     let Some(&shown) = ids.get(index) else { return (index, keep) };
     crate::panels::grid::request_thumb(app, PhotoId(shown), 256, 6);
     app.map_drawn.hover_photo = Some(shown);
+    // over the map, under its buttons: registered before them, so a button is the one hit where they overlap
+    // (clicks only, not focus: Tab goes past the card, and Shift+arrows step it from the keyboard)
+    // (drags too: a drag that starts on the card doesn't pan the map)
+    let on_card = ui.interact(card, egui::Id::unique("map-hover-card"), Sense::click_and_drag());
+    // a screen reader gets the card as a group named by what it shows, and a step (or another pin's
+    // card) is read out through a live region
+    let name = if ids.len() > 1 {
+        crate::i18n::tr_format!("{n} of {count} photos at this pin", n = index + 1, count = ids.len())
+    } else {
+        crate::i18n::tr("Photo at this pin").to_string()
+    };
+    on_card.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, &name));
+    let says = ui.interact(card, egui::Id::unique("map-hover-card-says"), Sense::hover());
+    says.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &name));
+    crate::widgets::announce_live(&says);
     let p = ui.painter();
     p.rect_filled(card, 6.0, t.chrome);
     p.rect_stroke(card, 6.0, Stroke::new(1.0, t.divider), StrokeKind::Inside);
@@ -1585,22 +1753,24 @@ fn hover_thumbnail(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, at: P
         p.rect_filled(b, 8.0, t.map_selected_bubble);
         p.text(b.center(), Align2::CENTER_CENTER, text, FontId::proportional(10.0), t.text);
         // over the card: the next frame shows the photo stepped to
-        let buttons = [(Icon::ChevronLeft, "prev", ids.len() - 1, card.left() + 4.0), (Icon::ChevronRight, "next", 1, card.right() - 24.0)].map(
-            |(icon, key, step, x)| {
-                let r = Rect::from_min_size(pos2(x, card.bottom() - 24.0), vec2(20.0, 20.0));
-                let tip = if key == "prev" { "Previous photo" } else { "Next photo" };
-                let b = ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
-                    crate::widgets::icon_button(ui, &format!("map:hoverThumb:{key}"), icon, vec2(20.0, 20.0), false, true, tip)
-                });
-                if b.inner.clicked() {
-                    index = (index + step) % ids.len();
-                    ui.ctx().request_repaint();
-                }
-                b.inner.id
-            },
-        );
-        // (read next frame: the keyboard focus on one of them keeps the card open)
-        ui.data_mut(|d| d.insert_temp(egui::Id::unique(CARD_BUTTONS), buttons));
+        for (icon, key, step, x) in
+            [(Icon::ChevronLeft, "prev", ids.len() - 1, card.left() + 4.0), (Icon::ChevronRight, "next", 1, card.right() - 24.0)]
+        {
+            let r = Rect::from_min_size(pos2(x, card.bottom() - 24.0), vec2(20.0, 20.0));
+            let button_name = crate::i18n::tr(if key == "prev" { "Previous photo" } else { "Next photo" });
+            let b = ui.interact(r, egui::Id::unique(("map-hover-step", key)), Sense::CLICK);
+            b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, button_name));
+            crate::widgets::register_response(format!("icon:map:hoverThumb:{key}"), r, &b);
+            if b.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                ui.painter().rect_filled(r, 4.0, t.hover.gamma_multiply(0.7));
+            }
+            crate::icons::paint(ui.painter(), r.shrink(3.0), icon, if b.hovered() { t.text } else { t.icon });
+            if b.clicked() {
+                index = (index + step) % ids.len();
+                ui.ctx().request_repaint();
+            }
+        }
     }
     (index, keep)
 }
@@ -1889,6 +2059,10 @@ fn strip_pulse(app: &mut LightcraftApp, map_ui: &crate::state::MapUi, canvas: Re
     if map_ui.legend_open {
         covered.push(legend_box(canvas));
     }
+    // the search field and its list are drawn over the pins too
+    if let Some(r) = search::area(canvas, map_ui, if map_ui.show_filter_bar { FILTER_BAR_H } else { 0.0 }) {
+        covered.push(r);
+    }
     let id = app.film_hover.take()?;
     app.map_drawn
         .pins
@@ -2118,12 +2292,24 @@ fn set_toolbar_item(m: &mut crate::state::MapUi, key: &str, on: bool) {
 const ALBUMS_HEADER_H: f32 = 28.0;
 
 /// The Map view's Albums section (opened and closed with its header, saved): the sidebar's album
-/// tree, so another album's photos become the pins.
+/// tree, so another album's photos become the pins. With the sidebar closed it also does what the
+/// sidebar does for its list: it follows an album drag, scrolls while one is held near its edge, offers the
+/// top level as a drop target and opens the folders down to an album just made.
 fn albums(app: &mut LightcraftApp, ui: &mut egui::Ui, map_ui: &mut crate::state::MapUi) {
+    use crate::panels::left;
     let t = Tokens::get(ui.ctx());
+    // (with the sidebar drawn, it adopts the drag and takes the reveal: its list is the one that shows them)
+    let sidebar = app.ui.left_panel;
+    if !sidebar {
+        left::adopt_drags(app, ui);
+    }
+    let reveal = if sidebar { None } else { app.ui.reveal_album.take() };
+    if reveal.is_some() {
+        map_ui.albums_open = true;
+    }
     ui.painter().line_segment([ui.max_rect().left_top(), ui.max_rect().right_top()], Stroke::new(1.0, t.button_border));
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
+    let header = ui.horizontal(|ui| {
         ui.add_space(6.0);
         let open = map_ui.albums_open;
         let name = crate::i18n::tr("Albums");
@@ -2134,24 +2320,23 @@ fn albums(app: &mut LightcraftApp, ui: &mut egui::Ui, map_ui: &mut crate::state:
             vec2(16.0, 16.0),
             false,
             true,
-            &crate::panels::left::disclosure_name(open, name),
+            &left::disclosure_name(open, name),
         );
-        let label = ui.add(egui::Label::new(egui::RichText::new(name).strong().color(Tokens::get(ui.ctx()).text)).sense(Sense::click()));
+        // (the label toggles too, with the pointer; the button is the header's one stop for the keyboard)
+        let label = ui.add(egui::Label::new(egui::RichText::new(name).strong().color(Tokens::get(ui.ctx()).text)).sense(Sense::CLICK));
         if toggle.clicked() || label.clicked() {
             map_ui.albums_open = !open;
         }
     });
     if map_ui.albums_open {
-        // the album drags are the framework's (see `adopt_drags`): adopted here too, as the Library
-        // sidebar, which also adopts them, may be hidden
-        crate::panels::left::adopt_drags(app, ui);
         egui::ScrollArea::vertical().id_salt("map-albums").show(ui, |ui| {
+            left::drag_auto_scroll(app, ui);
             // the rows' counts sit at this list's edge, not the Library sidebar's
             let right = ui.clip_rect().right();
-            crate::panels::left::with_visible_right(ui, right, |ui| crate::panels::left::albums_rows(app, ui, None));
-            crate::panels::left::adopt_drags(app, ui);
+            left::with_visible_right(ui, right, |ui| left::albums_rows(app, ui, reveal, "map-albums"));
         });
     }
+    left::top_level_drop_target(app, ui, header.response.rect);
 }
 
 #[cfg(test)]

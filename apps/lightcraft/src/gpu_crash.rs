@@ -103,8 +103,14 @@ pub(crate) fn gpu_lost_check_at(marker: Option<&std::path::Path>, in_memory: boo
 
 /// Why the window's renderer panicked, when it was on a lost GPU device (issue #1337): wgpu-core
 /// unwraps `Err(Lost)` in `PendingWrites::activate` after a driver reset, before any device-lost
-/// callback runs, so the panic message is the only sign. `None` for any other panic.
-pub(crate) fn lost_device_panic(payload: &(dyn std::any::Any + Send)) -> Option<String> {
+/// callback runs, so the panic message is the only sign. Issue #5566: on Linux/Vulkan egui-wgpu
+/// panics with "Failed to create staging buffer" after the device it shares with the GPU renderer
+/// was lost, so with `shared_device_lost` any panic that ends the window's run counts, whatever its
+/// payload, because the window cannot draw on the lost device. `None` for any other panic.
+pub(crate) fn lost_device_panic(payload: &(dyn std::any::Any + Send), shared_device_lost: bool) -> Option<String> {
+    if shared_device_lost {
+        return Some("the window's GPU device was lost".to_string());
+    }
     let msg = payload.downcast_ref::<String>().map(String::as_str).or_else(|| payload.downcast_ref::<&str>().copied())?;
     let lower = msg.to_ascii_lowercase();
     let lost = msg.trim_end().ends_with("`Err` value: Lost") || lower.contains("device is lost") || lower.contains("device lost");

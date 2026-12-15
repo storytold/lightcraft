@@ -20,8 +20,11 @@ valid GPS position as pins. A position that is out of range or not a number coun
   cluster holding it) pulse.
 - **Opening.** A double-click on a pin opens its photo in Detail; on a cluster it zooms in two levels.
   Hovering a pin shows its photo's thumbnail. A cluster's card says which of its photos it shows ("2 of 7") and
-  has previous / next buttons: the card stays open while the pointer moves onto it. By keyboard, a focused pin shows
-  its card and Shift+← / Shift+→ step it (see the keys below); `map.hoverCard` does the same without a pointer.
+  has previous / next buttons: the card stays open while the pointer moves onto it, and takes the pointer (a click
+  or the wheel on it isn't the map's, and a pin under it isn't hovered). It opens below its pin when there is no
+  room above it, clear of the filter bar. By keyboard, a focused pin shows its card and Shift+← / Shift+→ step it
+  (see the keys below; the card's buttons are for the pointer and are not Tab stops); `map.hoverCard` does the
+  same without a pointer. A screen reader hears the card's photo count when it opens and when it steps.
 - **Moving around.** Drag the map to pan, scroll to zoom around the pointer, double-click the empty map to
   zoom in. Alt-drag (Option-drag) draws a box: let go, and the map zooms to show it. The bottom toolbar has the Map Style list, Tracklog, Fit to Photos, − / the zoom slider / +, Hide Pins
   and Lock Markers. The chevron next to its first button (which folds the navigator panel) lists them with check boxes: untick one to hide it (saved in `ui.json`;
@@ -66,16 +69,14 @@ As in Lightroom Classic's Map module:
   pin let go outside the map (over the filmstrip, say) stays where it was.
 - **The map's right-click menu.** On the empty map: **Add GPS Coordinates to Selected Photos** gives the selected
   photos the point clicked, and **Paste Coordinates to Selected Photos** the position Copy Coordinates took (one undo
-  step each, "Set GPS Coordinates"). With Lock Markers on, both place only the selected photos that have no position
-  yet and leave the others alone (when every selected photo has one, nothing changes and a message says why). On a pin:
-  **Copy Coordinates** (a single photo's pin) keeps its position for Paste Coordinates and copies it as text
-  (`48.858400, 2.294500`), **Create Album…** opens Create Album with the pin's photos (the selection stays as it was),
-  and Remove GPS Coordinates. Photo ▸ Copy Coordinates / Paste Coordinates do the
+  step each, "Set GPS Coordinates"). On a pin: **Copy Coordinates** (a single photo's pin) keeps its position for
+  Paste Coordinates and copies it as text (`48.858400, 2.294500`), **Create Album…** opens Create Album with the pin's
+  photos (the selection stays as it was), and Remove GPS Coordinates. Photo ▸ Copy Coordinates / Paste Coordinates do the
   same for the active photo and the selection (`map.copyCoordinates {id?}`, `map.pasteCoordinates {ids?}`).
 - **Lock Markers** (the bottom toolbar, ⌘K / Ctrl+K in the Map view, `map.lockMarkers {on?}`) stops pins
   from being moved; dragging one then pans the map. Add GPS Coordinates to Selected Photos and Paste Coordinates
   (the map's menu, Photo ▸ Paste Coordinates and `map.pasteCoordinates` without `ids`) then place only the
-  selected photos that have no position yet. It is saved with the window state (`ui.json`).
+  selected photos (the active one when none is selected) that have no position yet. It is saved with the window state (`ui.json`).
 - **Remove GPS Coordinates.** Photo ▸ Remove GPS Coordinates clears the position of the selected photos; a
   right-click on a pin offers the same for that pin's photos. One undo step, "Remove GPS Coordinates"
   (`photo.removeGps`; `photo.clearGps` is its older name).
@@ -160,10 +161,11 @@ Earth's surface, so a circle across ±180° or around a pole holds what it shoul
   section: open it (its header) to pick another album without leaving the map, and the pins follow. Each location
   shows how many photos in view are inside it. A click goes to it (the map centres and zooms to show it) and
   makes it the active one. Its checkbox selects its photos in view, or takes them out of the selection. Its
-  right-click menu has Go To, Select Photos, Rename…, Edit Radius…, Private, and Delete…, which asks first.
+  right-click menu has Go To, Select Photos, Rename…, Edit Radius…, Private, Move To, and Delete…, which asks first.
 - **Edit Radius…** opens a field under the row: type the radius in metres, kilometres, feet or miles (the unit
   is remembered in `ui.json`) and press Return or Apply. It is kept in metres (`map.location.update {radius}`);
-  past 1 m–1000 km it is refused and the field stays open.
+  past 1 m–1000 km it is refused and the field stays open, and so is a number such as "1,500" that could be a
+  decimal comma or a thousands separator. Apply with nothing typed keeps the radius as it is.
 - **Drop photos on a location.** Photos dragged from the filmstrip and let go on a location's row get its centre,
   overwriting a position they had: one undo step, "Set GPS Coordinates" (`photo.setGps` with the location's
   `lat` and `lon`). A folder's row takes nothing. Place names aren't filled in; Fill Location from GPS does that.
@@ -172,6 +174,8 @@ Earth's surface, so a circle across ±180° or around a pole holds what it shoul
   editing at once.
 - **Folders.** Locations can be kept in folders, and folders in folders (up to 16 levels). The folder button next
   to `+` makes one (in the folder picked, or at the top level); `+` also makes its location in the folder picked.
+  A click on a folder's name picks it; a click on the picked folder again, or on a location at the top level,
+  unpicks it, back to the top level.
   A folder's disclosure button opens and closes it (remembered with the library); its count and checkbox cover
   every location inside it, at any depth, each photo once. Its right-click menu has New Folder Inside, Rename…,
   Move To, and Delete…, which asks first: what the folder holds moves up to its parent, nothing else is
@@ -180,7 +184,8 @@ Earth's surface, so a circle across ±180° or around a pole holds what it shoul
 - **By keys.** With a row's name focused (Tab), Up and Down move to the row above and below, Right opens a
   closed folder (an open one: to its first row), Left closes an open folder (else to the folder holding the
   row), Return goes to a location or picks a folder, F2 renames the row, and the Menu key or Shift+F10 opens
-  the row's menu (Tab moves through its items, Return runs one).
+  the row's menu (the arrows or Tab move through its items, Return runs one; Esc closes it and the row has the
+  keys again). Return or Esc in a rename or Edit Radius… field also gives the row its keys back.
 - **On the map** every location in view is drawn as a circle with its name; private ones are red. The active
   one has a centre handle and a radius handle: drag them to move it or change its size (saved when let go over
   the map). Lock Markers keeps them in place; a drag then pans the map.
@@ -194,17 +199,20 @@ Earth's surface, so a circle across ±180° or around a pole holds what it shoul
   location, or Show Map, ends that (asked once per location until another library is opened). Pins and
   circles are your own data and are still drawn. A wide view whose centre is outside the location can still
   include it; use the offline map style (Settings › Map) to keep the Map view off the network.
+  While the saved locations are incomplete (see below: entries were left out, or `locations.json` couldn't be
+  read), a location left out may have been private, so neither map fetches tiles anywhere until you click Show
+  Map: the Map view and the Info panel say why in place of the map (Keep This List, or reopening the library once
+  the file is readable, ends that). One Show Map covers both maps until another library is opened.
 - **Where they are kept.** In `locations.json` in the library folder, written atomically on every change, outside
   the catalog's journal: they are not undo steps. The file is hostile input: one that doesn't parse is kept aside
   as `locations.json.corrupt-<time>` with a warning and the library opens without locations; entries that aren't
-  valid (NaN, out of range, an empty name, a duplicate id, past 10,000) are left out one by one after the file is
-  kept aside, and a location or folder whose folder is missing (or folders nested in a loop, or past 16 levels)
-  goes back to the top level the same way. A file that can't be read is never overwritten in that session.
-- **Lost locations.** When a damaged file or left-out entries cost saved locations, which places are private is
-  no longer known: every export then leaves out location info, as if Remove location info were on, also after
-  reopening (the file keeps `"incomplete": true`). Each open says so, and the Saved Locations list shows a note
-  with **Mark Complete**: check the list (add back what is missing), then choose it to end that
-  (`map.locations.markComplete`).
+  valid (NaN, out of range, an empty name, a duplicate id, past 10,000 locations or 1,000 folders) are left out one by
+  one after the file is kept aside, and a location or folder whose folder is missing (or folders nested in a loop, or past 16 levels)
+  goes back to the top level the same way. A file that can't be read is never overwritten in that session: the
+  list then says to make it readable and reopen the library. Keep This List is offered after location entries were
+  left out and after a damaged file was set aside (the file stays writable then), not when the file couldn't be read.
+  Until the list is kept, each open also says so in a warning (not when the file couldn't be read: its read error
+  says what happened).
 - **Older libraries.** Builds of this branch before kept saved locations in `prefs.json` (`savedLocations`). On
   first open they are written to `locations.json`, read back to confirm, and only then left out of `prefs.json`
   (from its next save). Until confirmed, and when `locations.json` is damaged, `prefs.json` keeps them. Their ids
@@ -215,20 +223,26 @@ The rule editor and smart albums also have **GPS Radius** (`gpsRadius`, Location
 
 | Command | Params | Result |
 |---|---|---|
-| `map.locations` | — | `{locations: [{id, name, lat, lon, radius, private, photos, inView}], count, incomplete, countMs}` (`photos`: library photos inside; `inView`: of the photos in view; `incomplete`: see Lost locations) |
-| `map.locations.markComplete` | — | `{incomplete: false}`: exports leave out only private locations' GPS again |
-| `map.location.add` | `{name, lat, lon, radius?, private?}` or `{name, fromSelection: true, ids?, radius?, private?}` | The new location with its counts |
-| `map.location.update` | `{id, name?, lat?, lon?, radius?, private?}` | Checked as a whole: nothing changes when any part is refused |
+| `map.locations` | — | `{locations: [{id, name, lat, lon, radius, private, folder, photos, inView}], count, folders: [{id, name, parent, open, photos, inView}], incomplete, countMs}` (`folder` / `parent`: the folder id, null at the top level; `photos`: library photos inside; `inView`: of the photos in view; a folder's counts cover every location inside it, at any depth, each photo once; `incomplete`: see `map.locations.confirm`) |
+| `map.location.add` | `{name, lat, lon, radius?, private?, folder?}` or `{name, fromSelection: true, ids?, radius?, private?, folder?}` | The new location with its counts (`folder`: a folder id; none: the top level) |
+| `map.location.update` | `{id, name?, lat?, lon?, radius?, private?, folder?}` | Checked as a whole: nothing changes when any part is refused (`folder`: a folder id, or null for the top level) |
 | `map.location.remove` | `{id}` | `{removed, name, deleted}`; the photos keep their positions |
 | `map.location.photos` | `{id, inView?}` | `{id, ids, count}` |
-| `map.location.show` / `map.location.select` / `map.location.new` | `{id}` / `{id}` / `{name?}` | Go to a location / select its photos in view / a new one at the map's centre or around the selection (app only) |
+| `map.locations.confirm` | — | `{incomplete: false, notSaved?}`: after location entries of `locations.json` were left out or the file was damaged (`map.locations` → `incomplete`), exports remove the location of every photo that has one; this keeps the list as it is so they go by its private locations again (the list's Keep This List button). Refused when `locations.json` couldn't be read or kept safe at open: make it readable and reopen the library |
+| `map.folder.add` | `{name, parent?}` | The new folder (open) with its counts; `parent`: a folder id (none: the top level). Refused past 16 levels or 1,000 folders |
+| `map.folder.update` | `{id, name?, parent?, open?}` | Checked as a whole; `parent` null moves it to the top level. A folder never goes inside itself or a folder it holds, nor past 16 levels |
+| `map.folder.remove` | `{id}` | `{removed, name, movedTo}`; what it held (locations and folders) moves up to its parent, nothing else is deleted |
+| `map.folder.photos` | `{id, inView?}` | `{id, ids, count}`: the photos inside every location in the folder, at any depth, each once |
+| `map.location.show` / `map.location.select` / `map.location.new` | `{id}` / `{id}` / `{name?}` | Go to a location / select its photos in view / a new one at the map's centre or around the selection, in the folder picked in the list (app only) |
 
 `map.savedLocations.list`, `.create` and `.delete` are the older names of `map.locations`, `map.location.add` and
 `map.location.remove` (ids are numbers now). `map.state` reports `locations` (each drawn: `{id, x, y, radiusPx,
 active}`), `activeLocation` and `locationDrag`. Widgets: `map:location:new`, `map:location:<id>`,
 `map:location:check:<id>`, `map:location:menu:<goto|select|rename|private|delete>`, `map:location:confirmDelete`,
-`map:locations:markComplete`,
-`button:showPrivateMap`, and the Map view's `map:privateNote` and `button:showPrivateMapView`.
+`map:locations:header` (drop a row on it for the top level), `map:locations:confirm` (Keep This List), folders: `map:folder:<id>`,
+`map:folder:check:<id>`, `icon:map:folder:toggle:<id>`, `icon:map:folder:new`, `map:folder:menu:<newFolder|rename|delete>`,
+`map:folder:confirmDelete`, `field:folderName` and `field:locationName` (the rename fields), and in Move To
+`map:menu:moveTo`, `map:move:top` and `map:move:<folder id>`; `button:showPrivateMap`, and the Map view's `map:privateNote` and `button:showPrivateMapView`.
 
 The list stays in the navigator panel of this branch's Map view rather than over the map's top-left corner.
 

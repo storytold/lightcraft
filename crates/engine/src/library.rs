@@ -603,10 +603,11 @@ impl Session {
     /// `prefs.json` (by its next save). Until confirmed they stay in `prefs.json`.
     fn load_locations(&mut self, files: &mut dyn Store, settings: &mut SettingsLoad, legacy: Vec<serde_json::Value>) {
         self.read_locations(files, settings, legacy);
-        // said on every open: the mark stays until the person clears it
-        if self.map.locations.is_incomplete() {
+        // said on every open: the mark stays until the person keeps the list (not for a file that
+        // couldn't be read: its read error says so, and Keep This List can't save until it is read)
+        if self.map.locations.is_incomplete() && !settings.blocked.contains(&crate::locations::FILE) {
             settings.warnings.push(format!(
-                "saved locations were lost from {} earlier, so exports leave out every photo's location; check the saved locations on the Map view, then choose Mark Complete there",
+                "some saved locations couldn't be read from {} earlier, so exports leave out the location of every photo that has one; check the saved locations on the Map view, then choose Keep This List there",
                 crate::locations::FILE
             ));
         }
@@ -618,10 +619,11 @@ impl Session {
         let exists = matches!(files.read(FILE), Ok(Some(_)) | Err(_));
         self.legacy_locations = Vec::new();
         self.legacy_in_locations = false;
-        self.locations_incomplete = false;
+        // (the list loaded keeps it: SavedLocations::is_incomplete)
+        let mut damaged = false;
         if exists {
             let read = settings.read::<LocationsFile>(files, FILE);
-            self.locations_incomplete = read.is_none();
+            damaged = read.is_none();
             // damaged (it was set aside, so not blocked) while prefs.json still holds an older copy:
             // that copy is all there is, taken over below as when there is no file. A file written
             // later with only new locations must not be taken for one that holds them.
@@ -651,7 +653,7 @@ impl Session {
             })
             .collect();
         // a damaged locations.json (kept as a copy) may have held what these are missing
-        let file = LocationsFile { version: 1, locations: entries, incomplete: self.locations_incomplete, ..LocationsFile::default() };
+        let file = LocationsFile { version: 1, locations: entries, incomplete: damaged, ..LocationsFile::default() };
         let (locations, dropped) = SavedLocations::load(file, revision);
         if dropped > 0 {
             settings.warnings.push(format!("{dropped} saved location(s) in prefs.json aren't valid and were left out of {FILE}"));
@@ -671,7 +673,7 @@ impl Session {
     /// Whether the saved locations can be saved: not when `locations.json` couldn't be read at open
     /// (it is never overwritten then). Location commands check it before changing anything, so no
     /// edit lives only in memory.
-    pub(crate) fn locations_writable(&self) -> Result<()> {
+    pub fn locations_writable(&self) -> Result<()> {
         if self.library.as_ref().is_some_and(|l| l.blocked.contains(&crate::locations::FILE)) {
             return Err(EngineError::Other(format!(
                 "{0} couldn't be read when the library opened, so it isn't overwritten; reopen the library to change saved locations",
@@ -708,8 +710,9 @@ impl Session {
                 &format!("{dropped} saved location(s) or folder(s) in it aren't valid and were left out or moved to the top level"),
             );
         }
-        // the copy is safe: write the good ones back (marked incomplete, so exports stay protected
-        // after the next open, which no longer sees the dropped entries)
+        // the copy is safe: write the good ones back (marked incomplete when location records were
+        // lost or the file was damaged, so exports stay protected after the next open, which no
+        // longer sees the dropped entries; a folder left out or moved doesn't mark it)
         if (dropped > 0 || damaged)
             && !settings.blocked.contains(&FILE)
             && let Err(e) = files.write_atomic(FILE, &locations.to_file())

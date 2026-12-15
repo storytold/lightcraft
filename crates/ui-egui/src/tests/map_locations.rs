@@ -876,7 +876,8 @@ fn a_deeply_nested_folders_name_field_stays_in_the_narrowest_navigator() {
     h.app.ui.map.renaming_folder = Some((deep, "A long new name".into()));
     frames(&mut h, 4);
     let canvas = widget(&h, "map:canvas").expect("the map");
-    let field = widget(&h, &format!("field:folderName:{deep}")).expect("the name field");
+    // (one rename field is open at a time: its id is the kind's, not the row's)
+    let field = widget(&h, "field:folderName").expect("the name field");
     assert!(field.right() <= canvas.left(), "the field ends in the panel: {field:?} {canvas:?}");
 }
 
@@ -940,4 +941,369 @@ fn a_folders_checkbox_selects_only_what_the_location_filter_leaves() {
     frames(&mut h, 3);
     click(&mut h, cb, egui::PointerButton::Primary);
     assert!(ids[..3].iter().all(|id| selected(&h).contains(id)), "in view, they are: {:?}", selected(&h));
+}
+
+/// Given location A being renamed (text typed), When Rename… is chosen on location B, Then B's
+/// rename opens and A's is left as a field left is (its name unchanged); choosing a folder's Rename…
+/// then closes B's the same way: one rename field at a time, each kind with its own field.
+#[test]
+fn rename_on_another_row_keeps_the_open_one_and_opens_the_new_one() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let add = |h: &mut Headless, name: &str| {
+        h.app.run("map.location.add", json!({"name": name, "lat": 48.86, "lon": 2.33, "radius": 1500})).unwrap()["id"].as_u64().unwrap()
+    };
+    let (a, b) = (add(&mut h, "Aaa"), add(&mut h, "Bbb"));
+    let trips = h.app.run("map.folder.add", json!({"name": "Trips"})).unwrap()["id"].as_u64().unwrap();
+    h.app.ui.map.renaming = Some((a, "Typed".into()));
+    frames(&mut h, 3);
+    let at = |h: &Headless, id: &str| widget(h, id).unwrap_or_else(|| panic!("{id} drawn")).center();
+    let row = at(&h, &format!("map:location:{b}"));
+    click(&mut h, row, egui::PointerButton::Secondary);
+    let item = at(&h, "map:location:menu:rename");
+    click(&mut h, item, egui::PointerButton::Primary);
+    assert_eq!(h.app.ui.map.renaming.as_ref().map(|(id, _)| *id), Some(b), "B's rename opened");
+    assert_eq!(location(&mut h, a)["name"], "Aaa", "A's rename was left: its name is unchanged");
+    let row = at(&h, &format!("map:folder:{trips}"));
+    click(&mut h, row, egui::PointerButton::Secondary);
+    let item = at(&h, "map:folder:menu:rename");
+    click(&mut h, item, egui::PointerButton::Primary);
+    assert_eq!(h.app.ui.map.renaming_folder.as_ref().map(|(id, _)| *id), Some(trips), "the folder's rename opened");
+    assert!(h.app.ui.map.renaming.is_none(), "B's closed: one field at a time");
+}
+
+/// Given F2 on a location's row, When Esc is pressed with the name untouched, Then the rename closes
+/// and the row has the keyboard again.
+#[test]
+fn esc_on_an_untouched_rename_closes_it_and_the_row_takes_the_focus_back() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let spot = h.app.run("map.location.add", json!({"name": "Spot", "lat": 48.86, "lon": 2.33, "radius": 1500})).unwrap()["id"].as_u64().unwrap();
+    h.app.ui.map.renaming = None;
+    frames(&mut h, 3);
+    let key = |h: &mut Headless, k: &str| {
+        let r = h.request("ui.key", json!({"key": k}), std::time::Duration::from_secs(20));
+        assert_eq!(r["ok"], true, "{k}: {r}");
+        frames(h, 3);
+    };
+    let row_id = |h: &Headless| {
+        let rows: Vec<(String, egui::Id)> = h.view.ctx.data(|d| d.get_temp(crate::panels::map::locations::rows_focus_id())).expect("the rows");
+        rows.iter().find(|(n, _)| *n == format!("map:location:{spot}")).map(|r| r.1)
+    };
+    let id = row_id(&h).expect("the row listed");
+    h.view.ctx.memory_mut(|m| m.request_focus(id));
+    frames(&mut h, 2);
+    key(&mut h, "F2");
+    assert!(h.app.ui.map.renaming.is_some(), "F2 opened the rename");
+    key(&mut h, "Escape");
+    assert!(h.app.ui.map.renaming.is_none(), "Esc closed the untouched rename");
+    assert_eq!(h.view.ctx.memory(|m| m.focused()), row_id(&h), "the row has the keyboard again");
+}
+
+/// Given Edit Radius… open on a 1.5 km location, When the radius changes by command and Apply is
+/// pressed untouched, Then the new radius stays; "1,500" typed in metres is refused, not read as 1.5.
+#[test]
+fn edit_radius_keeps_a_radius_changed_while_open_and_refuses_a_thousands_comma() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let spot = h.app.run("map.location.add", json!({"name": "Spot", "lat": 48.86, "lon": 2.33, "radius": 1500})).unwrap()["id"].as_u64().unwrap();
+    frames(&mut h, 3);
+    let at = |h: &Headless, id: &str| widget(h, id).unwrap_or_else(|| panic!("{id} drawn")).center();
+    let open = |h: &mut Headless| {
+        let row = at(h, &format!("map:location:{spot}"));
+        click(h, row, egui::PointerButton::Secondary);
+        let item = at(h, "map:location:menu:radius");
+        click(h, item, egui::PointerButton::Primary);
+    };
+    open(&mut h);
+    h.app.run("map.location.update", json!({"id": spot, "radius": 3000})).unwrap();
+    frames(&mut h, 2);
+    let apply = at(&h, "map:location:radiusApply");
+    click(&mut h, apply, egui::PointerButton::Primary);
+    assert_eq!(location(&mut h, spot)["radius"].as_f64(), Some(3000.0), "the radius set meanwhile stays");
+    h.app.ui.map.radius_unit = "m".into();
+    open(&mut h);
+    h.app.synthetic.push(egui::Event::Text("1,500".into()));
+    frames(&mut h, 2);
+    let apply = at(&h, "map:location:radiusApply");
+    click(&mut h, apply, egui::PointerButton::Primary);
+    assert_eq!(location(&mut h, spot)["radius"].as_f64(), Some(3000.0), "1,500 isn't read as 1.5");
+    assert!(h.app.ui.map.editing_radius.is_some(), "the editor stays open to correct it");
+}
+
+/// Given a location row's menu opened by Shift+F10, When Down is pressed, Then the focus does not
+/// move to the next row under the open menu: the arrows are no longer the tree's.
+#[test]
+fn arrows_leave_the_tree_alone_while_a_rows_menu_is_open() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let add = |h: &mut Headless, name: &str| {
+        h.app.run("map.location.add", json!({"name": name, "lat": 48.86, "lon": 2.33, "radius": 1500})).unwrap()["id"].as_u64().unwrap()
+    };
+    let (a, b) = (add(&mut h, "Aaa"), add(&mut h, "Bbb"));
+    h.app.ui.map.renaming = None;
+    frames(&mut h, 3);
+    let key = |h: &mut Headless, k: &str, shift: bool| {
+        let r = h.request("ui.key", json!({"key": k, "shift": shift}), std::time::Duration::from_secs(20));
+        assert_eq!(r["ok"], true, "{k}: {r}");
+        frames(h, 3);
+    };
+    let row_id = |h: &Headless, id: u64| {
+        let rows: Vec<(String, egui::Id)> = h.view.ctx.data(|d| d.get_temp(crate::panels::map::locations::rows_focus_id())).expect("the rows");
+        rows.iter().find(|(n, _)| *n == format!("map:location:{id}")).map(|r| r.1)
+    };
+    let first = row_id(&h, a).expect("A listed");
+    h.view.ctx.memory_mut(|m| m.request_focus(first));
+    frames(&mut h, 2);
+    key(&mut h, "F10", true);
+    assert!(widget(&h, "map:location:menu:rename").is_some(), "the menu is open");
+    key(&mut h, "ArrowDown", false);
+    assert_ne!(h.view.ctx.memory(|m| m.focused()), row_id(&h, b), "Down didn't move along the tree under the menu");
+}
+
+/// Given no folder picked, When the folder button is clicked twice, Then both folders are made at
+/// the top level (a new folder isn't picked); a folder picked by a click is unpicked by another.
+#[test]
+fn new_folders_stay_where_they_were_asked_and_a_picked_folder_unpicks() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let button = widget(&h, "icon:map:folder:new").expect("the folder button").center();
+    for _ in 0..2 {
+        click(&mut h, button, egui::PointerButton::Primary);
+        h.app.ui.map.renaming_folder = None;
+        frames(&mut h, 2);
+    }
+    let folders = h.app.session.map.locations.folders().to_vec();
+    assert_eq!(folders.len(), 2);
+    assert!(folders.iter().all(|f| f.parent.is_none()), "both at the top level: {folders:?}");
+    let row = widget(&h, &format!("map:folder:{}", folders[0].id)).expect("the folder's row").center();
+    click(&mut h, row, egui::PointerButton::Primary);
+    assert_eq!(h.app.ui.map.active_folder, Some(folders[0].id), "picked");
+    click(&mut h, row, egui::PointerButton::Primary);
+    assert!(h.app.ui.map.active_folder.is_none(), "picked again: unpicked");
+}
+
+/// One rename at a time, each kind in its own field: a new folder named in place ends a
+/// location's rename, and a new location ends a folder's.
+#[test]
+fn a_location_and_a_folder_are_never_renamed_at_once() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    h.app.run("library.select", json!({"ids": []})).unwrap();
+    frames(&mut h, 2);
+    let plus = widget(&h, "map:location:new").unwrap().center();
+    click(&mut h, plus, egui::PointerButton::Primary);
+    assert!(h.app.ui.map.renaming.is_some() && widget(&h, "field:locationName").is_some(), "the location is named in place");
+    let button = widget(&h, "icon:map:folder:new").unwrap().center();
+    click(&mut h, button, egui::PointerButton::Primary);
+    assert!(h.app.ui.map.renaming_folder.is_some() && h.app.ui.map.renaming.is_none(), "the folder's rename ended the location's");
+    assert!(widget(&h, "field:folderName").is_some() && widget(&h, "field:locationName").is_none(), "in the folder's own field");
+    click(&mut h, plus, egui::PointerButton::Primary);
+    assert!(h.app.ui.map.renaming.is_some() && h.app.ui.map.renaming_folder.is_none(), "and the other way round");
+}
+
+/// A slipped click (a short drag released on the folder it started on, or a row dropped where it
+/// already is) does nothing: no error, no write.
+#[test]
+fn a_row_dropped_where_it_already_is_does_nothing() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let trips = h.app.run("map.folder.add", json!({"name": "Trips"})).unwrap()["id"].as_u64().unwrap();
+    let home = h.app.run("map.location.add", json!({"name": "Home", "lat": 48.86, "lon": 2.33, "folder": trips})).unwrap()["id"].as_u64().unwrap();
+    frames(&mut h, 3);
+    h.app.ui.toast = None;
+    let revision = h.app.session.map.locations.revision();
+    let at = widget(&h, &format!("map:folder:{trips}")).unwrap().center();
+    drag(&mut h, at, at + egui::vec2(10.0, 0.0));
+    let from = widget(&h, &format!("map:location:{home}")).unwrap().center();
+    let onto = widget(&h, &format!("map:folder:{trips}")).unwrap().center();
+    drag(&mut h, from, onto);
+    assert!(h.app.ui.toast.is_none(), "no error: {:?}", h.app.ui.toast);
+    assert_eq!(h.app.session.map.locations.revision(), revision, "nothing was written");
+}
+
+/// A question to delete a folder goes with its row when the folder above it is closed (it is not
+/// there again when that is opened), and only one question is asked at a time.
+#[test]
+fn a_delete_question_does_not_outlive_its_row() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let outer = h.app.run("map.folder.add", json!({"name": "Outer"})).unwrap()["id"].as_u64().unwrap();
+    let inner = h.app.run("map.folder.add", json!({"name": "Inner", "parent": outer})).unwrap()["id"].as_u64().unwrap();
+    let home = h.app.run("map.location.add", json!({"name": "Home", "lat": 48.86, "lon": 2.33})).unwrap()["id"].as_u64().unwrap();
+    frames(&mut h, 3);
+    h.app.ui.map.confirm_delete_folder = Some(inner);
+    frames(&mut h, 2);
+    assert!(widget(&h, "map:folder:confirmDelete").is_some());
+    h.app.run("map.folder.update", json!({"id": outer, "open": false})).unwrap();
+    frames(&mut h, 2);
+    h.app.run("map.folder.update", json!({"id": outer, "open": true})).unwrap();
+    frames(&mut h, 2);
+    assert!(h.app.ui.map.confirm_delete_folder.is_none() && widget(&h, "map:folder:confirmDelete").is_none(), "gone with its row");
+    // asking about a location ends a folder's question
+    h.app.ui.map.confirm_delete_folder = Some(inner);
+    frames(&mut h, 2);
+    let at = widget(&h, &format!("map:location:{home}")).unwrap().center();
+    click(&mut h, at, egui::PointerButton::Secondary);
+    let delete = widget(&h, "map:location:menu:delete").unwrap().center();
+    click(&mut h, delete, egui::PointerButton::Primary);
+    assert!(h.app.ui.map.confirm_delete == Some(home) && h.app.ui.map.confirm_delete_folder.is_none());
+}
+
+/// A folder 16 levels down, and its delete question, stay inside the panel (not over the map).
+#[test]
+fn deeply_nested_rows_and_the_delete_question_stay_inside_the_panel() {
+    let (mut h, _) = demo([1300.0, 900.0]);
+    let mut parent = None;
+    let mut deepest = 0;
+    for level in 1..=16 {
+        deepest = h.app.run("map.folder.add", json!({"name": format!("Level {level} with a long name"), "parent": parent})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        parent = Some(deepest);
+    }
+    frames(&mut h, 3);
+    let right = widget(&h, "map:locations:header").unwrap().right();
+    let row = widget(&h, &format!("map:folder:{deepest}")).expect("the deepest row is listed");
+    assert!(row.right() <= right, "the row {row:?} ends inside the panel ({right})");
+    h.app.ui.map.confirm_delete_folder = Some(deepest);
+    frames(&mut h, 3);
+    let ask = widget(&h, "map:folder:confirmDelete").expect("the question");
+    assert!(ask.right() <= right, "Delete {ask:?} inside the panel ({right})");
+}
+
+/// New Location… (`map.location.new`) goes into the folder picked, as the list's `+` does.
+#[test]
+fn the_new_location_command_goes_into_the_picked_folder() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let trips = h.app.run("map.folder.add", json!({"name": "Trips"})).unwrap()["id"].as_u64().unwrap();
+    h.app.ui.map.active_folder = Some(trips);
+    h.app.run("library.select", json!({"ids": []})).unwrap();
+    let made = h.app.run("map.location.new", json!({})).unwrap();
+    assert_eq!(made["folder"], json!(trips));
+}
+
+/// A library at `dir` with a locations.json made by `make`, on the Map view.
+fn library_with_locations(tag: &str, make: impl FnOnce(&std::path::Path)) -> (Headless, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("lc-ui-map-locations-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    make(&dir.join("locations.json"));
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    session.open_library(&dir, true).unwrap();
+    let mut h = Headless::new(LightcraftApp::new(session, Services { png: None, ..Default::default() }), [1200.0, 1000.0], 1.0);
+    h.app.run("view.map", json!({})).unwrap();
+    frames(&mut h, 4);
+    (h, dir)
+}
+
+/// Keep This List is offered when entries of locations.json were left out, not when the file
+/// couldn't be read at all (map.locations.confirm refuses that; reopening reads it again).
+#[test]
+fn keep_this_list_is_offered_only_when_it_can_work() {
+    let (h, dir) = library_with_locations("dropped", |f| {
+        std::fs::write(f, br#"{"version": 1, "locations": [{"id": 1, "name": "", "lat": 48.85, "lon": 2.35, "radius": 500}]}"#).unwrap();
+    });
+    assert!(h.app.session.map.locations.is_incomplete());
+    assert!(widget(&h, "map:locations:confirm").is_some(), "entries left out: the list can be kept");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+    // a folder where the file should be: reading fails
+    let (mut h, dir) = library_with_locations("unreadable", |f| std::fs::create_dir_all(f).unwrap());
+    assert!(h.app.session.map.locations.is_incomplete());
+    assert!(h.app.run("map.locations.confirm", json!({})).is_err(), "the list can't be kept");
+    assert!(widget(&h, "map:locations:confirm").is_none(), "so no button offers it");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A library whose locations.json lost an entry (the list is marked incomplete), with one photo in
+/// Paris, tiles from `tiles` (a source of its own), in a window tall enough for the Info panel's map.
+fn incomplete_with_tiles(tag: &str, tiles: std::sync::Arc<super::map_info::FakeTiles>) -> (Headless, std::path::PathBuf, u64) {
+    use lightcraft_engine::map::{TileService, TileSource};
+    let dir = std::env::temp_dir().join(format!("lc-ui-map-incomplete-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("photos")).unwrap();
+    std::fs::write(dir.join("locations.json"), br#"{"version": 1, "locations": [{"id": 1, "name": "", "lat": 48.85, "lon": 2.35, "radius": 500}]}"#)
+        .unwrap();
+    let img = lightcraft_raster::Rgba8 { width: 64, height: 48, data: vec![[90, 120, 160, 255]; 64 * 48] };
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    let photo = dir.join("photos").join("flat.png");
+    std::fs::write(&photo, png).unwrap();
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    session.open_library(&dir, true).unwrap();
+    assert!(session.map.locations.is_incomplete());
+    // the open's warning would cover the window (what is clicked here is the maps)
+    assert!(!session.take_library_warnings().is_empty());
+    let id = session.execute("library.import", &json!({"paths": [photo.to_string_lossy()]})).unwrap()["imported"][0].as_u64().unwrap();
+    session.execute("photo.setGps", &json!({"ids": [id], "lat": 48.8584, "lon": 2.2945})).unwrap();
+    let template = format!("https://{tag}.tiles.test/{{z}}/{{x}}/{{y}}.png");
+    session.execute("map.tileSource", &json!({"id": tag, "urlTemplate": template, "attribution": "© Test tiles", "maxZoom": 19})).unwrap();
+    let source = TileSource::custom(Some(tag), &template, Some("© Test tiles"), Some(19)).unwrap();
+    session.map.set_service(TileService::with_transport(source, None, Some(tiles)).with_activity(Some(session.activity.clone())));
+    let h = Headless::new(LightcraftApp::new(session, Services { png: None, ..Default::default() }), [1400.0, 1800.0], 1.0);
+    (h, dir, id)
+}
+
+/// Draw frames until the fake server was asked for a tile.
+fn wait_for_tiles(h: &mut Headless, tiles: &super::map_info::FakeTiles) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while tiles.urls.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < end, "no tile was ever asked for");
+        frames(h, 2);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// A location left out of locations.json may have been private: while the list is incomplete the Map
+/// view fetches no tiles, wherever it is centred, until Show Map.
+#[test]
+fn an_incomplete_list_keeps_the_map_view_from_fetching_tiles_until_asked() {
+    let tiles = super::map_info::fake();
+    let (mut h, dir, _) = incomplete_with_tiles("view", tiles.clone());
+    h.app.run("view.map", json!({})).unwrap();
+    h.app.run("map.setView", json!({"lat": 51.5, "lon": -0.12, "zoom": 12})).unwrap();
+    frames(&mut h, 4);
+    assert!(widget(&h, "map:privateNote").is_some(), "the view says why it shows no map");
+    frames(&mut h, 4);
+    assert!(tiles.urls.lock().unwrap().is_empty(), "no tile is asked for before Show Map");
+    let show = widget(&h, "button:showPrivateMapView").expect("Show Map").center();
+    click(&mut h, show, egui::PointerButton::Primary);
+    wait_for_tiles(&mut h, &tiles);
+    assert!(widget(&h, "map:privateNote").is_none(), "shown when asked");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Info panel's map asks the same while the list is incomplete.
+#[test]
+fn an_incomplete_list_keeps_the_info_panel_map_from_fetching_tiles_until_asked() {
+    let tiles = super::map_info::fake();
+    let (mut h, dir, id) = incomplete_with_tiles("info", tiles.clone());
+    h.app.run("library.select", json!({"ids": [id]})).unwrap();
+    h.app.run("panel.info", json!({})).unwrap();
+    frames(&mut h, 6);
+    assert!(widget(&h, "info:miniMap").is_none(), "no map while the list is incomplete");
+    assert!(tiles.urls.lock().unwrap().is_empty(), "no tile is asked for before Show Map");
+    let show = widget(&h, "button:showPrivateMap").expect("Show Map").center();
+    click(&mut h, show, egui::PointerButton::Primary);
+    wait_for_tiles(&mut h, &tiles);
+    assert!(widget(&h, "info:miniMap").is_some(), "shown when asked");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Keep This List ends the question: the list is complete again, so the maps fetch tiles unasked.
+#[test]
+fn keep_this_list_lets_the_maps_fetch_tiles_again() {
+    let tiles = super::map_info::fake();
+    let (mut h, dir, id) = incomplete_with_tiles("kept", tiles.clone());
+    h.app.run("library.select", json!({"ids": [id]})).unwrap();
+    h.app.run("view.map", json!({})).unwrap();
+    h.app.run("map.setView", json!({"lat": 51.5, "lon": -0.12, "zoom": 12})).unwrap();
+    frames(&mut h, 4);
+    assert!(widget(&h, "map:privateNote").is_some(), "asks while the list is incomplete");
+    let keep = widget(&h, "map:locations:confirm").expect("Keep This List").center();
+    click(&mut h, keep, egui::PointerButton::Primary);
+    assert!(!h.app.session.map.locations.is_incomplete());
+    wait_for_tiles(&mut h, &tiles);
+    assert!(widget(&h, "map:privateNote").is_none(), "the list is complete: nothing to ask");
+    h.app.run("view.photoGrid", json!({})).unwrap();
+    h.app.run("panel.info", json!({})).unwrap();
+    frames(&mut h, 6);
+    assert!(widget(&h, "info:miniMap").is_some() && widget(&h, "button:showPrivateMap").is_none(), "the Info panel doesn't ask either");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
 }

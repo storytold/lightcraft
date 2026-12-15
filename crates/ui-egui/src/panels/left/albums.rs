@@ -10,9 +10,15 @@ use super::{Album, AlbumId, Align2, LibrarySource, LightcraftApp, Rect, Tokens, 
 /// would go.
 const LEVEL: f32 = 16.0;
 
+/// The sidebar's Albums list's salt; the Map view's own list has another (`salt` of [`albums_rows`]), so
+/// the lists drawn together don't share ids (menu slot, row ids, the rest timer of a folder held over).
+pub(crate) const SIDEBAR_ALBUMS: &str = "albums";
+/// Every list [`albums_rows`] is drawn for.
+const ALBUM_LISTS: [&str; 2] = [SIDEBAR_ALBUMS, "map-albums"];
+
 /// Albums: the tree of albums and the folders they are sorted into. `reveal`: an album just made,
-/// whose folders open down to it.
-pub(crate) fn albums_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, reveal: Option<u64>) {
+/// whose folders open down to it. `salt`: which list this is (one of [`ALBUM_LISTS`]).
+pub(crate) fn albums_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, reveal: Option<u64>, salt: &str) {
     let kids: AlbumKids = app.session.catalog.album_children_by_parent().into_iter().map(|(k, v)| (k, v.into_iter().cloned().collect())).collect();
     let cat = &app.session.catalog;
     let mut open_to = Vec::new();
@@ -28,7 +34,7 @@ pub(crate) fn albums_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, reveal: Op
     let target = app.session.target_album.filter(|t| cat.album(*t).is_some()).or_else(|| cat.quick_collection());
     flatten(app, ui, &kids, &counts, target, None, 0, &open_to, &mut rows, &mut meta, None);
     let selected = meta.iter().find(|(_, m)| !m.album.folder && app.session.source == LibrarySource::Album(m.album.id)).map(|(key, _)| key.clone());
-    let spec = SideSpec::new("albums", crate::i18n::tr("Albums"), app.ui.show_counts).selected(selected.as_deref()).album_drag();
+    let spec = SideSpec::new(salt, crate::i18n::tr("Albums"), app.ui.show_counts).selected(selected.as_deref()).album_drag();
     let out = side_list(ui, spec, rows);
     let mut request = None;
     for event in &out.events {
@@ -67,7 +73,7 @@ pub(crate) fn albums_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, reveal: Op
     for row in &out.shown {
         let Some(m) = meta.get(&row.key) else { continue };
         let mut open = m.open;
-        if album_drag_over(app, ui, row.rect, &m.album, m.open_id.map(|_| &mut open), m.depth)
+        if album_drag_over(app, ui, row.rect, &m.album, m.open_id.map(|_| &mut open), (m.depth, salt))
             && let Some(open_id) = m.open_id
         {
             set_tree_open(ui, open_id, true);
@@ -92,7 +98,7 @@ pub(crate) fn albums_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, reveal: Op
             drop_target(app, ui, row.rect, &m.album);
         }
     }
-    host_menu(ui, "albums", crate::i18n::tr("Album"), out.response.as_ref(), request, |ui, key| {
+    host_menu(ui, salt, crate::i18n::tr("Album"), out.response.as_ref(), request, |ui, key| {
         if let Some(m) = meta.get(key) {
             folder_menu(app, ui, &m.album);
         }
@@ -454,7 +460,9 @@ pub(crate) fn forget_hover(app: &LightcraftApp, ctx: &egui::Context) {
     let ids: Vec<u64> = app.session.catalog.albums().filter(|a| a.folder).map(|a| a.id.0).collect();
     ctx.data_mut(|d| {
         for id in ids {
-            d.remove_temp::<(f64, u64)>(egui::Id::unique(("album-hover", id)));
+            for salt in ALBUM_LISTS {
+                d.remove_temp::<f64>(egui::Id::unique(("album-hover", salt, id)));
+            }
         }
     });
 }
@@ -521,35 +529,39 @@ fn album_drop_at(app: &LightcraftApp, dragged: AlbumId, target: &Album, frac: f3
 /// inside it, a line above or below the row when it would go beside it, and the move or placement
 /// done on release. A closed folder with something inside (`open`) opens once the pointer rests on
 /// it; returns whether it did.
-fn album_drag_over(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, row: &Album, open: Option<&mut bool>, depth: usize) -> bool {
-    let hover_id = egui::Id::unique(("album-hover", row.id.0));
+fn album_drag_over(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    rect: Rect,
+    row: &Album,
+    open: Option<&mut bool>,
+    (depth, salt): (usize, &str),
+) -> bool {
+    // (this list's own: the same album drawn in another list isn't the one the pointer is over)
+    let hover_id = egui::Id::unique(("album-hover", salt, row.id.0));
     let Some(dragged) = app.ui.dragging_album.map(AlbumId) else { return false };
     let pos = ui.input(|i| i.pointer.latest_pos()).filter(|_| pointer_over_row(ui, rect));
-    // (the timer is left alone here: the same folder in the other tree, the sidebar's or the Map
-    // view's, may be the copy under the pointer; a rest that skipped a pass starts again below)
-    let Some(pos) = pos else { return false };
+    let Some(pos) = pos else {
+        if ui.data(|d| d.get_temp::<f64>(hover_id)).is_some() {
+            ui.data_mut(|d| d.remove_temp::<f64>(hover_id));
+        }
+        return false;
+    };
     let expanded = open.as_deref().copied().unwrap_or(false);
     let frac = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
     let drop = album_drop_at(app, dragged, row, frac, expanded);
     let mut opened = false;
     // only a drop that goes inside opens the folder: on its edges the rows would shift under the pointer
     let inside = matches!(drop, Some(AlbumDrop::Into(_)));
-    if !inside && ui.data(|d| d.get_temp::<(f64, u64)>(hover_id)).is_some() {
-        ui.data_mut(|d| d.remove_temp::<(f64, u64)>(hover_id));
+    if !inside && ui.data(|d| d.get_temp::<f64>(hover_id)).is_some() {
+        ui.data_mut(|d| d.remove_temp::<f64>(hover_id));
     }
     if inside
         && let Some(open) = open
         && !*open
     {
-        let (now, pass) = (ui.input(|i| i.time), ui.ctx().cumulative_pass_nr());
-        let since = ui.data_mut(|d| {
-            let rest = d.get_temp_mut_or_insert_with(hover_id, || (now, pass));
-            if rest.1.saturating_add(1) < pass {
-                rest.0 = now;
-            }
-            rest.1 = pass;
-            rest.0
-        });
+        let now = ui.input(|i| i.time);
+        let since = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(hover_id, || now));
         if now - since >= HOVER_OPEN_SECS {
             *open = true;
             opened = true;
@@ -583,7 +595,7 @@ fn album_drag_over(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, row: 
 /// While an album that sits in a folder is dragged: the "Albums" header takes it back to the top
 /// level (outlined, with a hint). The header stays in view however long the tree is, and nothing
 /// moves when it appears.
-pub(super) fn top_level_drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, header: Rect) {
+pub(crate) fn top_level_drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, header: Rect) {
     let Some(dragged) = app.ui.dragging_album.map(AlbumId) else { return };
     if !can_drop_album(app, dragged, None) {
         return;
