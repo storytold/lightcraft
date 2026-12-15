@@ -43,7 +43,16 @@ pub struct QuickJob {
     /// The original's path and the check of whether it is online only: then only kept pictures answer (the cached
     /// renders and a kept embedded preview) and the file is never read ([`RenderJob::cache_only`]).
     pub cache_only: Option<(super::render::CacheOnly, String)>,
+    /// LightCraft's own view render to match an embedded preview's tone and colour to (the loupe's
+    /// full-size camera JPEG, issue #5629): (cache, key, the original's key when that one is salted
+    /// for an offline Smart Preview). Applied to the picture shown, never to a copy kept in
+    /// [`Self::embedded_cache`].
+    pub tone_reference: Option<(Arc<PreviewCache>, Hash128, Option<Hash128>)>,
 }
+
+/// A [`QuickJob::tone_reference`] job's failure: the render to match the camera JPEG to is not
+/// kept (or is of another shape), so nothing is shown rather than the camera's own look.
+const NO_TONE_REFERENCE: &str = "no render to match the camera preview to";
 
 impl QuickJob {
     /// The stand-in, from the first source that has one. A panic inside is this job's failure
@@ -123,6 +132,17 @@ impl QuickJob {
             };
             if let Some(image) = image {
                 if self.minimum_embedded_edge.is_none_or(|minimum| image.width.max(image.height) >= minimum) {
+                    let mut image = image;
+                    // asked to match LightCraft's render: without one to match (or of another
+                    // shape) the camera's own look must not show over it (issue #5629)
+                    if let Some((cache, key, original)) = &self.tone_reference {
+                        // (the original's render first, as the loupe's cached view takes it)
+                        let reference = original.and_then(|k| cache.get(k)).or_else(|| cache.get(*key));
+                        let matched = reference.is_some_and(|reference| super::tone_match::match_tone(&mut image, &reference));
+                        if !matched {
+                            return done(Err(NO_TONE_REFERENCE.into()), None);
+                        }
+                    }
                     return done(rendered(image), Some(QuickSource::Embedded));
                 }
                 embedded_fallback = Some(image);
@@ -193,7 +213,7 @@ pub fn content_key(p: &Photo) -> String {
 /// key covers, so it adds nothing and existing thumbnails stay valid.)
 pub fn lens_key(p: &Photo) -> u64 {
     match &p.embedded_lens {
-        Some(l) if l.source == lightcraft_develop::LensSource::Database => {
+        Some(l) if l.source.from_database() => {
             let k = Hasher128::new().str("lens").str(&format!("{l:?}")).finish();
             (k.0 as u64) ^ ((k.0 >> 64) as u64) | 1
         }

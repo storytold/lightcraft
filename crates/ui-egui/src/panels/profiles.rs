@@ -182,7 +182,7 @@ mod group_header {
             Self {
                 common: Common::new(),
                 open,
-                focus: t.accent,
+                focus: t.focus,
                 label: ui.painter().layout_no_wrap(label.to_string(), t.semibold(13.0), t.text_label),
                 count: ui.painter().layout_no_wrap(count.to_string(), t.font(12.0), t.text_dim),
                 ink: t.text_label,
@@ -429,11 +429,11 @@ mod cell_action {
         #[common]
         common: Common,
         #[style_key]
-        accent: Color32,
+        focus: Color32,
     }
     impl ProfileCellAction {
         pub(super) fn new(ui: &egui::Ui) -> Self {
-            Self { common: Common::new(), accent: crate::theme::Tokens::get(ui.ctx()).accent }
+            Self { common: Common::new(), focus: crate::theme::Tokens::get(ui.ctx()).focus }
         }
     }
     pub(super) struct ActionOutput {
@@ -453,7 +453,7 @@ mod cell_action {
         type Style = ActionStyle;
         type Output = ActionOutput;
         fn style(_: &StyleCx<'_>, key: ProfileCellActionStyleKey) -> ActionStyle {
-            ActionStyle { metrics: Metrics::new(), focus: FocusLook::new(Stroke::new(2.0, key.accent), -2.0) }
+            ActionStyle { metrics: Metrics::new(), focus: FocusLook::new(Stroke::new(2.0, key.focus), -2.0) }
         }
         fn sense(&self) -> Sense {
             Sense::CLICK | Sense::FOCUS

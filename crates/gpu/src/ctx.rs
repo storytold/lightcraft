@@ -47,12 +47,14 @@ const MODULES: &[Module] = &[
         bindings: &[("a", false, "f32"), ("b", false, "f32"), ("c", false, "f32"), ("dst", true, "f32")],
         entries: &[
             "log_lum_k",
+            "log_lum_pos_k",
             "dark_k",
             "guided_pre",
             "guided_ab",
             "guided_apply",
             "clamp_between_k",
             "wb_k",
+            "clamp_rgb_k",
             "nr_lum",
             "chroma_k",
             "nr_col",
@@ -84,7 +86,15 @@ const MODULES: &[Module] = &[
     },
     Module {
         src: include_str!("wgsl/spot.wgsl"),
-        bindings: &[("img", true, "f32"), ("pts", false, "f32"), ("al", true, "f32"), ("sp", true, "f32"), ("df", true, "f32"), ("wt", true, "f32")],
+        bindings: &[
+            ("img", true, "f32"),
+            ("pts", false, "f32"),
+            ("al", true, "f32"),
+            ("sp", true, "f32"),
+            ("df", true, "f32"),
+            ("wt", true, "f32"),
+            ("orig", false, "f32"),
+        ],
         entries: &["spot_prep", "spot_apply", "spot_score"],
     },
     Module { src: include_str!("wgsl/hist.wgsl"), bindings: &[("px", false, "u32"), ("bins", true, "atomic<u32>")], entries: &["histogram"] },
@@ -368,6 +378,10 @@ static RETIRED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// The render device is lost: wgpu's `poll` panics from then on, so [`Gpu::poll`] stops calling it.
 /// Other failures that retire the GPU leave the device usable for releasing its buffers.
 static DEVICE_LOST: AtomicBool = AtomicBool::new(false);
+/// Whether wgpu reported the render device lost.
+pub(crate) fn device_lost() -> bool {
+    DEVICE_LOST.load(Ordering::Relaxed)
+}
 /// Bytes in the free pool.
 static POOLED: AtomicU64 = AtomicU64::new(0);
 /// Most bytes kept in the free pool (see [`crate::set_pool_limit`]).

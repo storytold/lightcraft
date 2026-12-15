@@ -30,6 +30,8 @@ pub struct RenderJob {
     pub stages: Option<Arc<StageCache>>,
     /// Keep a full-quality result here as the photo's view preview ([`crate::Session::loupe_job`]).
     pub view_cache: Option<(Arc<PreviewCache>, Hash128)>,
+    /// The original's keys in [`Self::cache`] and [`Self::view_cache`] ([`OriginalKeys`]).
+    pub original_keys: OriginalKeys,
     /// Render for this monitor profile ([`Self::with_display`]).
     pub display: Option<Arc<crate::display::Display>>,
     /// Shown on screen at once and not kept: the result may stay on the GPU as a texture
@@ -55,6 +57,13 @@ pub struct RenderJob {
     /// makes the cloud client download it ([`crate::Session::thumb_job`]). It is asked on the worker, and only
     /// when no picture is kept, so the grid's thread never looks at a file.
     pub cache_only: Option<CacheOnly>,
+}
+
+/// The original's keys while this job's keys are salted for an offline Smart Preview; read first, never written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OriginalKeys {
+    pub cache: Option<Hash128>,
+    pub view: Option<Hash128>,
 }
 
 /// Whether the file at a path is online only ([`crate::cloud_files::path_is_placeholder`]).
@@ -131,6 +140,16 @@ pub struct RenderResult {
 }
 
 impl RenderJob {
+    /// Where the job's thumbnail may already be: under the original's key (see [`OriginalKeys`]), then its own.
+    pub(crate) fn cache_reads(&self) -> impl Iterator<Item = (&Arc<PreviewCache>, Hash128)> + '_ {
+        self.cache.iter().flat_map(move |(cache, own)| self.original_keys.cache.into_iter().chain([*own]).map(move |k| (cache, k)))
+    }
+
+    /// [`Self::cache_reads`] for the view preview.
+    pub(crate) fn view_reads(&self) -> impl Iterator<Item = (&Arc<PreviewCache>, Hash128)> + '_ {
+        self.view_cache.iter().flat_map(move |(cache, own)| self.original_keys.view.into_iter().chain([*own]).map(move |k| (cache, k)))
+    }
+
     /// Sample the selected curve's input using this job's source. Frontends start with a
     /// thumbnail job to reuse the thumbnail-level source. No rendered thumbnail or view cache is read
     /// or written; changing this curve or a later one retains the same diagnostic key.
@@ -192,6 +211,22 @@ impl RenderJob {
             self.request.proof = proof;
         }
         if proof.is_some() {
+            self.view_cache = None;
+        }
+        self
+    }
+
+    /// Render into `space` (8-bit). Gets its own result key (none changes for sRGB, and switching
+    /// back restores it) and, in another space, is never kept as the photo's preview or thumbnail.
+    pub fn with_space(mut self, space: lightcraft_pipeline::OutputSpace) -> Self {
+        use lightcraft_pipeline::OutputSpace;
+        if self.request.space != space {
+            let k = |s: OutputSpace| if s == OutputSpace::Srgb { 0 } else { (s as u64 + 1).wrapping_mul(0xa076_1d64_78bd_642f) };
+            self.key ^= k(self.request.space) ^ k(space);
+            self.request.space = space;
+        }
+        if space != OutputSpace::Srgb {
+            self.cache = None;
             self.view_cache = None;
         }
         self
@@ -306,7 +341,6 @@ impl RenderJob {
     /// view is: a full-quality, 8-bit, whole-frame SDR render (the cache holds sRGB; a display
     /// profile is applied to it like to any cached picture, [`crate::display::present`]).
     pub fn cached_view(&self) -> Option<Rgba8> {
-        let (cache, key) = self.view_cache.as_ref()?;
         if self.request.quality != Quality::Full
             || self.request.depth != lightcraft_pipeline::OutputDepth::U8
             || self.request.window.is_some()
@@ -315,14 +349,16 @@ impl RenderJob {
         {
             return None;
         }
-        let img = cache.get_at(self.cache_generation, *key)?;
-        fit_cached(&img, self.request.max_w, self.request.max_h).or_else(|| {
-            // the loupe at rest asks for at least the preview level and shows the render shrunk to
-            // the drawn size (the display fit): a cached view that covers the drawn size is enough
-            let (fw, fh) = self.display_fit?;
-            let (w, h) = (img.width, img.height);
-            let s = (fw as f64 / w.max(1) as f64).min(fh as f64 / h.max(1) as f64);
-            (w > 0 && h > 0 && fw > 0 && fh > 0 && s <= 1.0 + VIEW_REUSE_SLACK).then(|| Arc::unwrap_or_clone(img))
+        self.view_reads().find_map(|(cache, key)| {
+            let img = cache.get_at(self.cache_generation, key)?;
+            fit_cached(&img, self.request.max_w, self.request.max_h).or_else(|| {
+                // the loupe at rest asks for at least the preview level and shows the render shrunk to
+                // the drawn size (the display fit): a cached view that covers the drawn size is enough
+                let (fw, fh) = self.display_fit?;
+                let (w, h) = (img.width, img.height);
+                let s = (fw as f64 / w.max(1) as f64).min(fh as f64 / h.max(1) as f64);
+                (w > 0 && h > 0 && fw > 0 && fh > 0 && s <= 1.0 + VIEW_REUSE_SLACK).then(|| Arc::unwrap_or_clone(img))
+            })
         })
     }
 
@@ -353,9 +389,8 @@ impl RenderJob {
                 slide_photo: None,
             };
         }
-        if let Some((cache, key)) = &self.cache
-            && let Some(img) = cache.get_at(self.cache_generation, *key)
-        {
+        let kept = self.cache_reads().find_map(|(cache, key)| cache.get_at(self.cache_generation, key));
+        if let Some(img) = kept {
             let image = Arc::unwrap_or_clone(img);
             let histogram = Histogram::of_srgb8(&image);
             return RenderResult {
@@ -536,13 +571,17 @@ impl RenderJob {
                 let missing_denoise = self.settings.denoise_amount() > 0.0
                     && source.denoised.is_none()
                     && matches!(&self.source, SourceRef::File { denoise: Some(_), .. });
+                // A Smart Preview used after a failed original read can use different
+                // color facts. The job's keys were reserved for the original.
+                let proxy_fallback = source.from_proxy && matches!(self.source, SourceRef::File { .. });
+                let can_keep = !missing_denoise && !proxy_fallback;
                 if let Some((cache, key)) = &self.cache
-                    && !missing_denoise
+                    && can_keep
                 {
                     cache.put_at(self.cache_generation, *key, Arc::new(rendered.image.clone()));
                 }
                 if let Some((cache, key)) = &self.view_cache
-                    && !missing_denoise
+                    && can_keep
                     && self.request.quality == Quality::Full
                     && (display.is_none() || srgb.is_some())
                 {

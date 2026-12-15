@@ -675,6 +675,20 @@ pub fn on_window_device() -> bool {
     }
 }
 
+/// The window's device was lost under the renderer: renders ran on it ([`adopt_window_device`])
+/// and wgpu reported it lost (a driver reset). The window's own renderer fails on it too, with
+/// whatever message its failing call gives (issue #5566).
+pub fn window_device_lost() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        on_window_device() && ctx::device_lost()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+}
+
 /// Render on the window's device (eframe's) instead of a device of its own, so finished views can
 /// be drawn without reading them back ([`render_display`]). Builds the kernels on it (~0.4–2 s:
 /// call it off the UI thread), in place of [`warm_up`]. When that fails, or the window's device

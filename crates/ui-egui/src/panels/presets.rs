@@ -520,7 +520,7 @@ mod tests {
         let before = h.state().session.develop_of(photo).unwrap();
         let row = first_row(&h);
         let preset = h.state().session.presets.iter().find(|p| row == format!("preset:{}", p.id)).unwrap().clone();
-        let expected = h.state().session.preset_applied(photo, &preset, 1.0).unwrap();
+        let expected = h.state_mut().session.preset_applied(photo, &preset, 1.0).unwrap();
         let commits = h.state().session.commits();
         pointer(&mut h, &row, egui::PointerButton::Primary);
         assert_eq!(h.state().session.commits(), commits + 1);

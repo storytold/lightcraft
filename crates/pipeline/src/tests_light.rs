@@ -498,14 +498,14 @@ fn v19_keeps_local_proraw_and_display_blacks() {
     for info in [camera_look(), SourceInfo { camera_tone: None, ..camera_look() }, crate::tests_proraw::proraw_info(), SourceInfo::default()] {
         let hash = |p, s: &DevelopSettings| render_hash(&src, &info, &on(p, s), &req);
         let mut s = DevelopSettings::for_raw(5200.0, 4.0);
-        let base = hash(Process::V18, &s);
+        let base = hash(Process::V19, &s);
         for amount in [-50., 50.] {
             if info.raw && info.proraw.is_none() {
                 s.masks = vec![gradient(lightcraft_develop::LocalAdjustments { blacks: amount, ..Default::default() })];
             } else {
                 s.light.blacks = amount;
             }
-            let edited = hash(Process::V18, &s);
+            let edited = hash(Process::V19, &s);
             assert_ne!(edited, base);
             assert_eq!(hash(Process::V20, &s), edited);
         }

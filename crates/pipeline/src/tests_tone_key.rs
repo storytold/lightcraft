@@ -120,7 +120,7 @@ fn v19_blacks_move_raw_shadows_evenly() {
     let src = scene(1.0);
     for info in [raw(), camera_look()] {
         let at = |process, b| luma(&src, &info, &settings(process, &[("light.blacks", b)]));
-        let base = at(Process::V18, 0.0);
+        let base = at(Process::V19, 0.0);
         assert_eq!(base, at(Process::V20, 0.0));
         let band: Vec<_> = (0..base.len()).filter(|&i| (24.0..56.0).contains(&base[i])).collect();
         let sweep = |process| {
@@ -137,9 +137,9 @@ fn v19_blacks_move_raw_shadows_evenly() {
                 band.iter().map(|&i| edited[i]).sum::<f32>() / band.len() as f32
             })
         };
-        let old = sweep(Process::V18);
+        let old = sweep(Process::V19);
         let new = sweep(Process::V20);
-        eprintln!("camera={}: V18 {old:.2?}, V20 {new:.2?}", info.camera_tone.is_some());
+        eprintln!("camera={}: V19 {old:.2?}, V20 {new:.2?}", info.camera_tone.is_some());
         for b in [-25., 50.] {
             assert_eq!(at(Process::V18, b), at(Process::V17, b));
         }
@@ -149,22 +149,22 @@ fn v19_blacks_move_raw_shadows_evenly() {
     }
 }
 
-/// With Blacks neutral, V20 is V18 at zero Highlights or on a bright frame.
+/// With Blacks neutral, V20 is V19 at zero Highlights or on a bright frame.
 #[test]
 fn v19_renders_as_v18_at_zero_and_on_bright_frames() {
     let (bright, dark) = (scene(2.0), scene(1.0 / 64.0));
     for info in [SourceInfo::default(), raw(), camera_look()] {
         let edits = [("light.exposure", 0.3), ("light.shadows", 40.0), ("light.contrast", 20.0)];
         for src in [&bright, &dark] {
-            assert_eq!(luma(src, &info, &settings(Process::V18, &edits)), luma(src, &info, &settings(Process::V20, &edits)));
+            assert_eq!(luma(src, &info, &settings(Process::V19, &edits)), luma(src, &info, &settings(Process::V20, &edits)));
         }
         for edits in [vec![("light.highlights", -70.0)], vec![("light.highlights", -100.0), ("light.shadows", 100.0)]] {
-            assert_eq!(luma(&bright, &info, &settings(Process::V18, &edits)), luma(&bright, &info, &settings(Process::V20, &edits)));
+            assert_eq!(luma(&bright, &info, &settings(Process::V19, &edits)), luma(&bright, &info, &settings(Process::V20, &edits)));
         }
     }
 }
 
-/// Apple ProRAW keeps V18's rendering where masks set Highlights and Shadows: those still run
+/// Apple ProRAW keeps V19's rendering where masks set Highlights and Shadows: those still run
 /// outside its tone chain, on the unmoved ramp.
 #[test]
 fn v20_renders_proraw_masked_highlights_and_shadows_as_v18() {
@@ -183,11 +183,11 @@ fn v20_renders_proraw_masked_highlights_and_shadows_as_v18() {
             _ => panic!("16-bit samples"),
         }
     };
-    assert!(samples(Process::V20) == samples(Process::V18));
+    assert!(samples(Process::V20) == samples(Process::V19));
 }
 
-/// 19 is another process's number (#2598): a photo saved with it must not pick up V20's keyed
-/// Highlights or raw Blacks. Colour noise reduction, which that process changes, is off.
+/// V19 (#2598) is a process of its own: a photo saved with it must not pick up V20's keyed
+/// Highlights or raw Blacks. Colour noise reduction, which V19 changes, is off.
 #[test]
 fn a_saved_19_does_not_get_v20s_tone_changes() {
     let src = scene(1.0 / 16.0);
@@ -236,11 +236,11 @@ fn v19_whites_move_the_camera_curves_bright_region() {
     let src = scene(1.0);
     let info = camera_look();
     let at = |p: Process, w: f64| luma(&src, &info, &settings(p, &[("light.whites", w)]));
-    let base = at(Process::V17, 0.0);
+    let base = at(Process::V19, 0.0);
     assert_eq!(base, at(Process::V20, 0.0));
     for w in [-100.0, -50.0, 0.0, 50.0, 100.0] {
         let image = |p| render(&src, &info, &settings(p, &[("light.whites", w)]), &RenderRequest::fit(480, 480)).image;
-        assert_eq!(image(Process::V20), image(Process::V18), "Whites {w}");
+        assert_eq!(image(Process::V20), image(Process::V19), "Whites {w}");
         assert!(!needs_bright_key(&settings(Process::V20, &[("light.whites", w)]), &info));
     }
     let moved = |p: Process, w: f64| bright_mean(&base, &at(p, w)) - bright_mean(&base, &base);

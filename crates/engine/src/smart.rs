@@ -145,6 +145,12 @@ struct StoredMatte {
     len: usize,
 }
 
+/// Most mattes a proxy's tail may hold; a tail with more is not trusted (the render keeps its header facts).
+const MAX_STORED_MATTES: usize = 64;
+
+/// Most pixels of a proxy's picture (8192 x 8192; a preview is about 2560 px on its long edge).
+const MAX_PROXY_PIXELS: u64 = 1 << 26;
+
 /// The facts and mattes a proxy's tail holds: the length-prefixed JSON, then one byte plane per
 /// stored matte. `None` for an old proxy or a malformed tail; like a missing curve, the offline
 /// render then keeps its header facts.
@@ -156,6 +162,10 @@ fn stored_facts(head: &serde_json::Value, bytes: &[u8]) -> Option<(SmartFacts, M
     let t = bytes.get(bytes.len() - tail..)?;
     let n = u32::from_le_bytes(t.get(..4)?.try_into().ok()?) as usize;
     let facts: SmartFacts = serde_json::from_slice(t.get(4..4 + n)?).ok()?;
+    // a real preview holds a handful (sky, people, skin…); thousands would multiply the render's per-pixel work
+    if facts.mattes.len() > MAX_STORED_MATTES {
+        return None;
+    }
     let mut mattes = Mattes::default();
     let mut at = 4 + n;
     for m in &facts.mattes {
@@ -181,6 +191,10 @@ pub fn encode(img: &Rgb32f, info: Option<&SourceInfo>) -> Result<Vec<u8>, String
 /// Encode pixels with the database identity captured by their producer, rather than a later
 /// database that may have replaced it while the image was decoded or encoded.
 pub(crate) fn encode_with_lens_key(img: &Rgb32f, info: Option<&SourceInfo>, lens_key: u64) -> Result<Vec<u8>, String> {
+    // Refuse an unrepresentable tail rather than writing a proxy that loses all of its source facts.
+    if info.and_then(|i| i.mattes.as_deref()).is_some_and(|mattes| mattes.iter().take(MAX_STORED_MATTES + 1).count() > MAX_STORED_MATTES) {
+        return Err(format!("smart preview can store at most {MAX_STORED_MATTES} semantic mattes"));
+    }
     // scale so all but the brightest 0.05 % fit into 0..1
     let mut lum: Vec<f32> = img.data.iter().map(|c| c[0].max(c[1]).max(c[2])).filter(|v| v.is_finite()).collect();
     let scale = if lum.is_empty() {
@@ -274,7 +288,8 @@ pub fn decode(bytes: &[u8]) -> Result<(Rgb32f, Option<CameraTone>, Option<Source
     if end <= start {
         return Err("bad smart preview".into());
     }
-    let d = lightcraft_codecs::decode(bytes.get(start..end).ok_or("bad smart preview")?, Default::default()).map_err(|e| e.to_string())?;
+    let opts = lightcraft_codecs::DecodeOptions { max_pixels: MAX_PROXY_PIXELS, ..Default::default() };
+    let d = lightcraft_codecs::decode(bytes.get(start..end).ok_or("bad smart preview")?, opts).map_err(|e| e.to_string())?;
     // the decoder undoes the sRGB encoding; the values are the source's own primaries
     let mut img = d.image;
     img.data.iter_mut().for_each(|c| *c = c.map(|v| v * scale));
@@ -663,6 +678,7 @@ pub fn load(path: &Path) -> Result<crate::media::DecodedSource, String> {
         denoised: None,
         camera_profile: None,
         outliers: false,
+        lens: None,
         from_proxy: true,
         reduced: false,
     })
