@@ -8,7 +8,7 @@ use egui::{Align2, Color32, Pos2, Rect, RichText, Sense, Stroke, pos2, vec2};
 use lightcraft_catalog::PhotoId;
 use lightcraft_develop::{ControlSpec, DevelopSettings, Section, Track, WbMode, controls};
 use lightcraft_geom::Point;
-use lightcraft_pipeline::{PARAM_AMOUNTS, ParametricCurve};
+use lightcraft_pipeline::{PARAM_AMOUNTS, ParametricGraph};
 use lightcraft_raster::Histogram;
 use serde_json::{Value, json};
 
@@ -20,16 +20,31 @@ use crate::theme::Tokens;
 use crate::widgets::{BAND_COLORS, SliderOut, divider, flyout_row, hex, register, section_header, slider, text_button};
 
 mod color_controls;
-pub(crate) use color_controls::{frame_begin as color_frame_begin, prepare_keys as prepare_color_keys};
+pub(crate) use color_controls::frame_begin as color_frame_begin;
 mod curve;
 mod grading;
 mod hdr_flow;
 mod histogram;
 mod lens_blur;
+mod lens_profile_picker;
 mod light_controls;
-pub(crate) use light_controls::prepare_keys as prepare_light_keys;
 mod mixer;
 mod sliders;
+mod value_keys;
+pub(crate) use value_keys::take_horizontal;
+
+/// The Edit panel's key hooks over host input, in the order that keeps one arrow press from nudging twice: the
+/// hovered value readout takes its keys first, then the Light and Color rows' hovered-or-focused ones.
+pub(crate) fn prepare_keys(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
+    value_keys::prepare_keys(app, ctx, raw);
+    light_controls::prepare_keys(app, ctx, raw);
+    color_controls::prepare_keys(app, ctx, raw);
+}
+
+/// Drops a hovered-value nudge that has nothing to land on.
+pub(crate) fn guard_value_nudge(app: &LightcraftApp, ctx: &egui::Context) {
+    value_keys::guard(app, ctx);
+}
 
 use curve::curve_editor;
 use grading::grading;
@@ -42,7 +57,7 @@ use lens_blur::lens_blur;
 use mixer::mixer;
 pub(crate) use mixer::{MIXER_ADJUST, MIXER_GROUPS, MIXER_TABS, drop_hidden_mixer_tool};
 pub use sliders::{apply_slider_out, sub_title};
-pub(crate) use sliders::{control, reload_preview_only};
+pub(crate) use sliders::{control, control_override, reload_preview_only};
 use sliders::{hdr_row, header_buttons, profile_menu, quick_develop, reset_tip, section};
 
 /// The source-info gate and existing merge command stay at the original photo's row.
@@ -199,6 +214,7 @@ fn camera_line(app: &LightcraftApp, ui: &mut egui::Ui, id: PhotoId, t: &Tokens) 
 }
 
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    value_keys::guard(app, ui.ctx());
     light_controls::apply_pending(app, ui);
     color_controls::apply_pending(app, ui.ctx());
     let t = Tokens::get(ui.ctx());
@@ -460,6 +476,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                     let r = ui.label(egui::RichText::new(text).size(11.0).color(Tokens::get(ui.ctx()).text_dim));
                     crate::widgets::register(ui, "optics:lensProfile", r.rect);
                 }
+                lens_profile_choice(app, ui, id, &p);
             }
         });
         if d.optics.lens_profile {
@@ -498,6 +515,47 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         lens_blur(app, ui, d);
         ui.add_space(8.0);
     });
+    // A mixer Lightroom hasn't got, mainly for infrared: swap red and blue, or pull down a channel
+    // white balance can't reach (issue #2158).
+    section(app, ui, &d, "channelMixer", "Channel Mixer", |app, ui, d| {
+        // the infrared workflow in two clicks: pick foliage to neutralize, then swap red and blue;
+        // the row wraps, so a longer translation (Finnish) or a narrow panel drops the button to
+        // its own line instead of past the panel's edge
+        egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 2, bottom: 6 }).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let active = app.ui.tool == "mixerPicker";
+                if crate::widgets::icon_button(
+                    ui,
+                    "mixerPicker",
+                    Icon::Picker,
+                    vec2(28.0, 28.0),
+                    active,
+                    true,
+                    "Click a spot that should be neutral (for infrared: foliage)",
+                )
+                .clicked()
+                {
+                    if active {
+                        app.ui.tool.clear();
+                    } else if let Err(e) = app.run("tool.mixerPicker", json!({})) {
+                        app.toast(ui.ctx(), e);
+                    }
+                }
+                if crate::widgets::text_button(ui, "mixerSwapRB", "Swap Red and Blue", false).clicked()
+                    && let Err(e) = app.run("develop.mixerSwapRB", json!({}))
+                {
+                    app.toast(ui.ctx(), e);
+                }
+            });
+        });
+        for (title, k) in [("Red Output", "red"), ("Green Output", "green"), ("Blue Output", "blue")] {
+            sub_title(ui, title);
+            for (name, src) in [("Red", "red"), ("Green", "green"), ("Blue", "blue")] {
+                control_override(app, ui, d, &format!("channelMixer.{k}.{src}"), true, Some(name));
+            }
+        }
+        ui.add_space(8.0);
+    });
     // Lightroom Classic's Calibration panel (the cloud app hides it): last, like there.
     section(app, ui, &d, "calibration", "Calibration", |app, ui, d| {
         sub_title(ui, crate::i18n::tr("Shadows"));
@@ -513,6 +571,44 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     // A pending numeric edit commits on blur before the explicit Reset takes precedence.
     if reset_clicked {
         let _ = app.run("develop.reset", json!({}));
+    }
+}
+
+/// Optics ▸ Lens Profile: pick the photo's profile from the lens database by hand, for a lens its file doesn't name or
+/// the database doesn't recognise (issue #1049). The list is the camera's mount's lenses, narrowed by what is typed.
+fn lens_profile_choice(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, p: &lightcraft_catalog::Photo) {
+    if !p.develops_raw() || lightcraft_engine::lens_profiles::database().is_none() {
+        return;
+    }
+    let chosen = p.embedded_lens.as_ref().is_some_and(|l| l.source == lightcraft_develop::LensSource::Chosen).then(|| p.meta.lens.trim());
+    // the list changes with the photo, its camera and the lens database in use, and is asked for only then
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        (id.0, &p.meta.make, &p.meta.camera, lightcraft_engine::lens_profiles::generation()).hash(&mut h);
+        h.finish()
+    };
+    let picked = ui
+        .vertical(|ui| {
+            lens_profile_picker::show(ui, key, chosen, || {
+                app.run("lens.profiles", json!({"id": id.0}))
+                    .ok()
+                    .and_then(|v| v["profiles"].as_array().map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect()))
+                    .unwrap_or_default()
+            })
+        })
+        .inner;
+    let Some(name) = picked else { return };
+    // the photo the panel shows, as the other Optics controls: never the rest of the selection
+    match app.run("photo.chooseLensProfile", json!({"ids": [id.0], "lens": name})) {
+        // the photo couldn't be given it: say why (its file isn't there, a zoom needs a focal length…; the engine's
+        // reason is in English)
+        Ok(r) => {
+            if let Some(why) = r["skipped"].as_array().and_then(|a| a.first()).and_then(|s| s["why"].as_str()) {
+                app.ui.status = crate::i18n::tr_format!("{name} wasn't applied: {why}", name = name, why = why);
+            }
+        }
+        Err(e) => app.ui.status = e,
     }
 }
 

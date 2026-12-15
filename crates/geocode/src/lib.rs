@@ -108,7 +108,12 @@ const MAX_FILE_BYTES: u64 = 256 << 20;
 /// A regular file's text, at most [`MAX_FILE_BYTES`] of it (the opened file is checked, never its pathname).
 fn read_text(path: &Path) -> std::io::Result<String> {
     use std::io::Read;
-    let file = std::fs::File::open(path)?;
+    // The path can become a FIFO before open. Check the handle without waiting for a writer.
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = options.open(path)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
     }
@@ -279,6 +284,28 @@ mod tests {
         for lon in [179.9, -179.9, 180.0, -180.0] {
             assert_eq!(g.reverse(LatLon::new(0.0, lon)).map(|p| p.city).as_deref(), Some("Taveuni"), "from {lon}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn geo_refuses_fifo_without_a_writer() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("lc-geo-fifo-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let fifo = dir.join("pipe");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let path = dir.join("link");
+        std::os::unix::fs::symlink(&fifo, &path).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_text(&path).is_err());
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+        if result.is_err() {
+            let _ = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(result.expect("waited for a FIFO writer"));
     }
 
     #[test]

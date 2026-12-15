@@ -270,7 +270,10 @@ fn a_drop_while_a_dialog_is_open_leaves_the_dialog_and_imports_nothing() {
 fn a_drop_and_its_hover_card_wait_behind_a_notice_prompt() {
     let dir = Scratch::new("prompt");
     let mut h = app(&dir);
-    h.app.notices.push("The settings file could not be read and was reset.".into());
+    h.app.notices.push(crate::panels::notices::Notice::new(
+        crate::panels::notices::SETTINGS_FILE_PROBLEM,
+        "The settings file could not be read and was reset.",
+    ));
     h.step();
     h.step();
     assert!(h.app.widgets.iter().any(|(w, _)| w == "button:noticeOk"), "the notice is laid out");

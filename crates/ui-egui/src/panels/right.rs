@@ -80,6 +80,16 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             ui.spacing_mut().item_spacing.y = 0.0;
             super::edit::histogram(app, ui, id);
         }
+        // under it, also above the scrolling sliders: the values of the pixel under the pointer
+        // (Window ▸ Pixel Values) and the scope chosen in Window ▸ Vectorscope
+        if app.ui.right == RightPanel::Edit {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            super::scopes::request_frame(app, ui, id);
+            if app.ui.pixel_values {
+                super::pixel_values::show(app, ui, id);
+            }
+            super::scopes::show(app, ui, id);
+        }
         // each panel keeps its own scroll position: Edit is where it was after Masking or Crop
         let mut area = egui::ScrollArea::vertical().id_salt(scroll_salt(app.ui.right)).auto_shrink([false, false]);
         if let Some(offset) = held {
@@ -109,6 +119,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 RightPanel::Remove => remove(app, ui, id),
                 RightPanel::Masking => super::masking::show(app, ui, id),
                 RightPanel::RedEye => red_eye(app, ui, id),
+                RightPanel::Negative => super::negative::show(app, ui, id),
                 RightPanel::Info => info(app, ui, id),
                 RightPanel::Keywords => keywords(app, ui, id),
                 RightPanel::Versions => versions(app, ui, id),
