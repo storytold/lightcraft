@@ -1700,7 +1700,7 @@ impl Session {
                     wanted.wb = w;
                 }
                 // (the refresh reads the photo when `needs_own_auto` says so: the same condition tells whether it did)
-                let read = pending.is_none() || !cmd::converts_alike(&shown_now, &wanted);
+                let read = pending.is_none() || needs_own_auto(&shown_now, &wanted);
                 match self.refresh_auto_wb(id, &shown_now, &mut wanted) {
                     Ok(()) if read => {
                         shown = wanted;

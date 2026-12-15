@@ -1070,6 +1070,23 @@ mod auto_wb_follows {
         assert_ne!(shown, custom, "worked out from the pixels now available");
     }
 
+    /// The pending Auto is read once the photo loads, also by an edit that leaves the conversion alone: the preview
+    /// shows the worked-out Auto, not the Custom white balance it fell back to.
+    #[test]
+    fn a_preview_that_leaves_the_conversion_alone_still_reads_the_pending_auto() {
+        let (mut s, id) = unreadable_auto();
+        s.execute("develop.wb", &json!({"mode": "custom", "temp": 4300.0, "tint": -7.0})).unwrap();
+        let custom = s.develop_of(id).unwrap().wb;
+        s.execute("develop.beginInteraction", &json!({"label": "Convert"})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}, "wb": {"mode": "auto"}}})).unwrap();
+        assert_eq!(s.develop_of(id).unwrap().wb, custom, "the preview could not work Auto out");
+        super::super::autosync_wb::raw_as_shot(&mut s, id, 5200.0, 4.0, false, 1.3);
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+        let shown = s.develop_of(id).unwrap().wb;
+        assert_eq!(shown.mode, lightcraft_develop::WbMode::Auto);
+        assert_ne!(shown, custom, "worked out from the pixels now available");
+    }
+
     /// White balance numbers a merge sets on an Auto photo are a preview inside a drag: cancelling it brings the
     /// original settings back.
     #[test]
