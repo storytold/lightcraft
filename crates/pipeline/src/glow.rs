@@ -5,7 +5,7 @@
 //! including HDR and deep exports. Highlights are extracted before Exposure, so an Exposure edit
 //! scales the scattered light with the image and reuses the light field.
 use lightcraft_develop::{DevelopSettings, GlowStyle};
-use lightcraft_raster::Rgb32f;
+use lightcraft_raster::{Rgb32f, par_rows};
 
 const GRID_EDGE: usize = 768;
 
@@ -207,13 +207,13 @@ fn extract_seed(img: &Rgb32f, w: usize, h: usize, threshold: f32, diffusion: boo
 fn add_light(img: &mut Rgb32f, origin: (usize, usize), full: (usize, usize), f: &Field) {
     let (w, h) = (f.seed.width, f.seed.height);
     let (fw, fh) = (full.0.max(1), full.1.max(1));
-    for y in 0..img.height {
-        for x in 0..img.width {
+    let width = img.width;
+    par_rows(&mut img.data, width, |y, row| {
+        for (x, p) in row.iter_mut().enumerate() {
             let gx = ((x + origin.0) as f32 + 0.5) * w as f32 / fw as f32 - 0.5;
             let gy = ((y + origin.1) as f32 + 0.5) * h as f32 / fh as f32 - 0.5;
             let glow = sample(&f.light, gx, gy);
             let source = sample(&f.seed, gx, gy);
-            let mut p = img.get(x, y);
             for c in 0..3 {
                 let halo = if f.halation { (glow[c] - source[c]).max(0.0) } else { glow[c] };
                 // Keep scene headroom: output conversion/tone mapping happens downstream.
@@ -222,9 +222,8 @@ fn add_light(img: &mut Rgb32f, origin: (usize, usize), full: (usize, usize), f: 
                     p[c] = v;
                 }
             }
-            img.set(x, y, p);
         }
-    }
+    });
 }
 
 fn box_blur(src: &Rgb32f, radius: usize) -> Rgb32f {
@@ -702,6 +701,30 @@ mod integration_tests {
         let mut old = s.clone();
         old.process = lightcraft_develop::Process::V2.version();
         assert_ne!(key(&s), key(&old), "the process changes white balance and healing");
+        let mut outliers = s.clone();
+        outliers.detail.nr_outliers = !s.detail.nr_outliers;
+        assert_ne!(key(&s), key(&outliers), "the source is developed again without its hot photosites");
+    }
+
+    /// Two sources with the same pixels but other facts about them (here the mattes a Lens Blur may focus by) do
+    /// not share a light field; the same facts do.
+    #[test]
+    fn a_light_field_belongs_to_the_facts_of_its_source() {
+        let (w, h) = (2000, 1400);
+        let src = Rgb32f::from_fn(w, h, |x, _| [0.02 + 0.00002 * x as f32; 3]);
+        let mut s = DevelopSettings::default();
+        s.effects.glow.amount = 80.0;
+        let mut req = RenderRequest::fit(w, h);
+        req.window = Some(PixelWindow { x: 560, y: 380, w: 300, h: 260 });
+        let cache = crate::GlowFields::default();
+        let field = |info: &SourceInfo| crate::glow_field_in(&cache, &src, info, &crate::plan(&src, info, &s, &req)).expect("a light field");
+        let plain = SourceInfo::default();
+        let mut mattes = crate::masks::Mattes::default();
+        mattes.push(crate::masks::MatteKind::Person, lightcraft_raster::Image { width: 2, height: 2, data: vec![255, 0, 0, 0] });
+        let matted = SourceInfo { mattes: Some(Arc::new(mattes)), ..plain.clone() };
+        let first = field(&plain);
+        assert!(!Arc::ptr_eq(&first, &field(&matted)), "other mattes, another field");
+        assert!(Arc::ptr_eq(&first, &field(&plain)), "the same facts reuse the field");
     }
 
     /// A window of a frame too large to render whole takes its light from a whole-frame field that

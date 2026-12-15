@@ -685,8 +685,9 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
             format!("{:?}", (&s.spots, &s.red_eye, &s.optics)),
             // the process picks the white balance and how spots heal; a section turned off
             // (Optics) keeps its sliders
-            // (and Convert Negative, which runs before Glow)
-            format!("{:?}", (&s.process, &s.disabled_sections, signed_nr, negative::enabled(s).then_some(&s.negative))),
+            // (and Convert Negative, which runs before Glow; and the outlier photosites the source was developed
+            // without: too few pixels for its sampled fingerprint to tell)
+            format!("{:?}", (&s.process, &s.disabled_sections, signed_nr, negative::enabled(s).then_some(&s.negative), d.nr_outliers)),
             local_tone::enabled(info, s),
             src_long,
             // the field's noise reduction runs at the detail scale of the photo's native size
@@ -771,20 +772,21 @@ pub fn glow_field(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<Arc<g
     glow_field_in(&CACHE, src, info, p)
 }
 
-/// Light fields by source and [`Plan::glow_key`], oldest first.
-type GlowFields = Mutex<Vec<(u64, u64, Arc<glow::Field>)>>;
+/// Light fields by source pixels, [`Plan::glow_key`] and source facts (colour model, mattes, tone map..., which the
+/// stages before Glow read and the key leaves out), oldest first.
+type GlowFields = Mutex<Vec<(u64, u64, SourceInfo, Arc<glow::Field>)>>;
 
 fn glow_field_in(cache: &GlowFields, src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<Arc<glow::Field>> {
     let key = p.glow_key?;
     let source = optics::fingerprint(src);
     let lock = || cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(e) = lock().iter().find(|e| e.0 == source && e.1 == key) {
-        return Some(e.2.clone());
+    if let Some(e) = lock().iter().find(|e| e.0 == source && e.1 == key && e.2 == *info) {
+        return Some(e.3.clone());
     }
     let keep = |field: glow::Field| {
         let field = Arc::new(field);
         let mut c = lock();
-        c.push((source, key, field.clone()));
+        c.push((source, key, info.clone(), field.clone()));
         if c.len() > GLOW_FIELDS_KEPT {
             c.remove(0);
         }

@@ -9,7 +9,7 @@ style selector and advanced controls. Double-click a slider to reset it, or rese
 - **Motion** trails highlight light in one direction.
 - **Streak** trails it in opposite directions along the same axis.
 
-Amount (0–100) controls strength. Range (0–100) broadens the contributing tones from bright
+The Glow slider (0–100) controls strength. Range (0–100) broadens the contributing tones from bright
 highlights towards midtones. Spread controls the radius relative to the image's long edge.
 Warmth (−100–100) changes the scattered light's red/blue balance. Motion and Streak additionally
 expose Direction (−180–180°, 0° horizontal, 90° downwards) and Softness (0–100).
@@ -42,12 +42,16 @@ whole frame instead: the field is computed once for the view and reused by every
 (`pipeline::glow_field`). Its seed is thresholded on the frame's full-resolution radiance, read in 1024 px
 tiles through every stage before Glow (white balance, tone, defringe, spot removal, the whole frame's red-eye
 corrections, noise reduction with the whole frame's colour-noise model, lens blur). Each tile is processed on a
-copy grown by what noise reduction and lens blur read, then only its own pixels are averaged into Glow's grid of
-at most 768 px per edge, so every pixel counts once and an isolated 1-2 px lamp keeps its halo as in a
+copy grown by what noise reduction and lens blur read, then only its own pixels are averaged into the equal-area
+cells of Glow's grid of at most 768 px per edge, so every pixel counts once and an isolated 1-2 px lamp keeps its halo as in a
 whole-frame render. The first window of a large frame therefore reads all of its pixels
 once; later windows reuse the cached field. All windows share one field, so tiles never seam; measured against
 the same crop of the full render the 8-bit difference is at most 3 levels (bright lamps and a 2 px lamp on a
 2.8 MP frame). Whole-frame renders are unchanged.
+
+A Lens Blur strong enough to blur (or a spot that reads too far away) cannot run on tiles. The light field then comes
+from the whole frame at once, reduced to 4.2 MP when it is larger: in a zoomed view of such a photo, a light smaller
+than that reduction glows less than it does in the export.
 
 Limitations: global effect only; no local-mask Glow, no Adobe `crs:Glow*` interoperability, and no
 measured equivalence with other products or interactive-performance guarantee. The first window
