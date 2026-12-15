@@ -11,7 +11,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use lightcraft_catalog::PhotoId;
-use lightcraft_engine::cmd::missing::{FindCandidate, RelinkCheck, RelinkStatus, check_relinks, find_candidates, real_relink_io, replace_prefix};
+use lightcraft_engine::cmd::missing::{
+    FindCandidate, RelinkCheck, RelinkRequest, RelinkStatus, check_relinks, find_candidates, is_separator, real_relink_io, relink_checks_json,
+    replace_prefix, windows_path,
+};
 use serde_json::{Value, json};
 
 use crate::LightcraftApp;
@@ -68,20 +71,24 @@ fn listed(app: &mut LightcraftApp, ctx: &egui::Context, library: u64, missing: &
     }
 }
 
-/// The deepest folder all `paths` are in (`D:\Photos` for `D:\Photos\2020\a.jpg` and `D:\Photos\b.jpg`), or ""
-/// when they share none; written with the first path's separator.
+/// The deepest folder all `paths` are in (`D:\Photos` for `D:\Photos\2020\a.jpg` and `d:\photos\b.jpg`), or ""
+/// when they share none; written as the first path writes it. Folders are split and compared as
+/// [`replace_prefix`] matches them: a Windows path's in any letter case and at either separator, any other path's
+/// exactly and only at `/` (a `\` in a macOS or Linux file name is part of the name).
 pub fn common_folder<'a>(paths: impl IntoIterator<Item = &'a str>) -> String {
     let mut paths = paths.into_iter();
     let Some(first) = paths.next() else { return String::new() };
     let folders = |p: &'a str| -> Vec<&'a str> {
-        let mut parts: Vec<&str> = p.split(['/', '\\']).collect();
+        let win = windows_path(p);
+        let mut parts: Vec<&str> = p.split(|c| is_separator(c, win)).collect();
         parts.pop();
         parts
     };
     let mut common = folders(first);
     for p in paths {
         let other = folders(p);
-        let same = common.iter().zip(&other).take_while(|(a, b)| a == b || (a.ends_with(':') && a.eq_ignore_ascii_case(b))).count();
+        let windows = windows_path(first) && windows_path(p);
+        let same = common.iter().zip(&other).take_while(|(a, b)| a == b || (windows && a.to_lowercase() == b.to_lowercase())).count();
         common.truncate(same);
     }
     let sep = if first.contains('\\') && !first.contains('/') { "\\" } else { "/" };
@@ -155,6 +162,36 @@ pub fn check(app: &mut LightcraftApp) -> Result<(), String> {
         }
     }
     spawned
+}
+
+/// The row in the app's tasks while a `library.checkRelinks` from the control channel looks at the files.
+const CONTROL_CHECK: &str = "Check Paths for Missing Photos";
+
+/// `library.checkRelinks` from the control channel, answered when its worker thread has looked at the files (the
+/// `{from, to}` form looks at every photo's file first): on a network share that takes a while, and the engine's
+/// command would hold the window meanwhile.
+pub(crate) fn check_for_control(app: &mut LightcraftApp, p: &Value, reply: std::sync::mpsc::Sender<Value>) -> crate::control::Outcome {
+    use crate::control::{Outcome, failure, success};
+    let request = match RelinkRequest::parse(p) {
+        Ok(r) => r,
+        Err(e) => return Outcome::Done(failure(e)),
+    };
+    let candidates = find_candidates(&app.session).into_photos();
+    let library = app.session.library_generation();
+    let work = move || relink_checks_json(&request.check(&candidates, &real_relink_io()));
+    let done = move |app: &mut LightcraftApp, _ctx: &egui::Context, rows: Value| {
+        let answer = if app.session.library_generation() == library {
+            success(rows)
+        } else {
+            failure("library.checkRelinks: another library was opened before the check ended")
+        };
+        // (a caller that gave up waiting has no one to send to)
+        let _ = reply.send(answer);
+    };
+    match crate::tasks::spawn(app, CONTROL_CHECK, None, work, done) {
+        Ok(()) => Outcome::Later,
+        Err(e) => Outcome::Done(failure(e)),
+    }
 }
 
 /// A check's answers, onto the rows whose new path is still the one checked (an edit meanwhile waits for the
@@ -240,13 +277,16 @@ fn status_text(s: Option<MissingStatus>) -> &'static str {
     }
 }
 
+/// A path's file name and the folder it is in, split as [`replace_prefix`] splits it.
 fn file_name(path: &str) -> &str {
-    path.rsplit(['/', '\\']).next().unwrap_or(path)
+    let win = windows_path(path);
+    path.rsplit(|c| is_separator(c, win)).next().unwrap_or(path)
 }
 
 fn folder(path: &str) -> &str {
+    let win = windows_path(path);
     let name = file_name(path);
-    path[..path.len() - name.len()].trim_end_matches(['/', '\\'])
+    path[..path.len() - name.len()].trim_end_matches(|c| is_separator(c, win))
 }
 
 const ROW_H: f32 = 24.0;
@@ -382,5 +422,18 @@ mod tests {
         assert_eq!(common_folder([r"C:\a.jpg", r"D:\b.jpg"]), "");
         assert_eq!(common_folder(["/a.jpg", "/b.jpg"]), "");
         assert_eq!(common_folder(std::iter::empty()), "");
+        // a Windows folder in any case, beyond ASCII too; written as the first path writes it
+        assert_eq!(common_folder([r"D:\Photos\2020\a.jpg", r"d:\photos\2021\b.jpg"]), r"D:\Photos");
+        assert_eq!(common_folder([r"D:\Été\a.jpg", r"d:\été\b.jpg"]), r"D:\Été");
+        // elsewhere case matters, and a `\` is part of a file name
+        assert_eq!(common_folder(["/media/Photos/a.jpg", "/media/photos/b.jpg"]), "/media");
+        assert_eq!(common_folder([r"/old/a\b.jpg"]), "/old");
+    }
+
+    #[test]
+    fn a_row_shows_the_file_name_and_folder_as_the_path_writes_them() {
+        assert_eq!((file_name(r"/old/a\b.jpg"), folder(r"/old/a\b.jpg")), (r"a\b.jpg", "/old"));
+        assert_eq!((file_name(r"D:\Photos\a.jpg"), folder(r"D:\Photos\a.jpg")), ("a.jpg", r"D:\Photos"));
+        assert_eq!((file_name("D:/Photos/a.jpg"), folder("D:/Photos/a.jpg")), ("a.jpg", "D:/Photos"));
     }
 }

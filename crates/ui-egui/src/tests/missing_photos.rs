@@ -215,3 +215,29 @@ fn relink_is_refused_once_another_library_is_open() {
     h.app.session.open_library(root.join("Other"), false).unwrap();
     assert!(crate::missing_photos::confirm(&mut h.app, &dlg).is_err());
 }
+
+/// `library.checkRelinks` over the control channel isn't answered on the spot: in both of its forms a worker thread
+/// looks at the files (the window keeps drawing), and the answer comes when it is done.
+#[test]
+fn a_check_over_the_control_channel_runs_on_a_worker() {
+    let (root, mut h) = moved_disk("control");
+    let (old, new) = (root.join("Disk D").join("Photos"), root.join("Disk E").join("Photos"));
+    let a = h.app.session.catalog.photos().find(|p| p.library_file().is_some_and(|f| f.ends_with("a.png"))).map(|p| p.id.0).unwrap();
+    let ctx = egui::Context::default();
+    for params in [json!({"from": old, "to": new}), json!({"relinks": [{"id": a, "to": new.join("2020").join("a.png")}]})] {
+        let (req, rx) = crate::control::ControlRequest::new("engine.execute", json!({"command": "library.checkRelinks", "params": params}));
+        let started = crate::control::handle(&mut h.app, &ctx, &req);
+        assert!(matches!(started, crate::control::Outcome::Later), "answered on the spot: {params}");
+        let t0 = std::time::Instant::now();
+        let reply = loop {
+            h.step();
+            if let Ok(v) = rx.try_recv() {
+                break v;
+            }
+            assert!(t0.elapsed() < T, "never answered: {params}");
+        };
+        assert_eq!(reply["ok"], true, "{reply}");
+        let found = reply["result"].as_array().and_then(|rows| rows.iter().find(|r| r["id"] == a)).map(|r| r["status"].clone());
+        assert_eq!(found, Some(json!("found")), "{reply}");
+    }
+}
