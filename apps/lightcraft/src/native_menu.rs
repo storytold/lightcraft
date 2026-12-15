@@ -390,7 +390,7 @@ fn install_nodes(nodes: &[MenuNode]) -> Vec<MenuNode> {
 }
 
 /// Native (muda) ids, one per menu row. muda ids must be unique, but the model may hold the same
-/// command and params twice (`dialog.export` is File ▸ Export… and Export with Preset ▸ Custom…;
+/// command and params twice (`dialog.export` is File ▸ Export… and Export with Preset ▸ Export Custom…;
 /// `dialog.newAlbum` is in File and in Photo ▸ Add to Album), so a repeated key gets an occurrence
 /// suffix. The first row keeps the plain [`MenuNode::key`]. Rows are numbered in model order, so
 /// the install and the per-frame sync, which both walk the model in that order, agree.
@@ -740,7 +740,7 @@ mod tests {
         for (nid, n) in &installed {
             assert_eq!(synced.get(nid.as_str()), Some(n), "{nid}");
         }
-        for (cmd, labels) in [("dialog.export", ["Export…", "Custom…"]), ("dialog.newAlbum", ["New Album…", "New Album…"])] {
+        for (cmd, labels) in [("dialog.export", ["Export…", "Export Custom…"]), ("dialog.newAlbum", ["New Album…", "New Album…"])] {
             let own: Vec<(&str, &str)> = installed
                 .iter()
                 .filter_map(|(nid, n)| match n {
