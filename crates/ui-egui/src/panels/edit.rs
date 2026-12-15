@@ -57,7 +57,7 @@ use lens_blur::lens_blur;
 use mixer::mixer;
 pub(crate) use mixer::{MIXER_ADJUST, MIXER_GROUPS, MIXER_TABS, drop_hidden_mixer_tool};
 pub use sliders::{apply_slider_out, sub_title};
-pub(crate) use sliders::{control, control_override, reload_preview_only};
+pub(crate) use sliders::{control, control_override, reload_preview_only, retire_hidden};
 use sliders::{hdr_row, header_buttons, profile_menu, quick_develop, reset_tip, section};
 
 /// The source-info gate and existing merge command stay at the original photo's row.
@@ -242,7 +242,7 @@ fn glow(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings, owner: 
         if matches!(style, G::Motion | G::Streak) {
             control(app, ui, d, c, on);
         } else {
-            sliders::retire_hidden(app, c);
+            retire_hidden(app, c);
         }
     }
 }

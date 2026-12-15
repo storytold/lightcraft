@@ -62,7 +62,8 @@ fn release(app: &mut LightcraftApp) {
 /// settings as they are (the command that hid the row may have changed them).
 pub(crate) fn retire_hidden(app: &mut LightcraftApp, id: &str) {
     if app.ui.dragging_control.as_deref() == Some(id) {
-        if owns_live(app) {
+        // (a drag whose begin failed has none to end: a live one is another client's)
+        if app.ui.dragging_interaction.as_ref().is_some_and(|owner| owner.is_live(&app.session)) {
             let _ = app.run("develop.endInteraction", json!({}));
         }
         release(app);

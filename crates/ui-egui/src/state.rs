@@ -1203,22 +1203,20 @@ fn lenient_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D:
 /// the control's id alone would then restore the client's settings instead of the drag's, and close its edit.
 #[derive(Clone, Debug)]
 pub struct InteractionOwner {
-    photo: lightcraft_catalog::PhotoId,
-    label: String,
-    /// The settings the interaction began from. The interaction never replaces them, and holding a clone keeps
-    /// their address from being reused, so two interactions are told apart by where they hold them.
-    original: std::sync::Arc<lightcraft_develop::DevelopSettings>,
+    /// [`lightcraft_engine::Interaction::serial`]: a replacement with the same label and photo, begun before
+    /// any edit, holds the very same settings, so only its number tells it apart.
+    serial: u64,
 }
 
 impl InteractionOwner {
     /// The owner of `interaction`, for the gesture that began it.
     pub fn of(interaction: &lightcraft_engine::Interaction) -> Self {
-        Self { photo: interaction.photo, label: interaction.label.clone(), original: interaction.original.clone() }
+        Self { serial: interaction.serial }
     }
 
     /// Whether `interaction` is the one this owner began.
     pub fn owns(&self, interaction: &lightcraft_engine::Interaction) -> bool {
-        interaction.photo == self.photo && interaction.label == self.label && std::sync::Arc::ptr_eq(&interaction.original, &self.original)
+        interaction.serial == self.serial
     }
 
     /// Whether the session's live interaction is this one. `false` once another client replaced it, so the

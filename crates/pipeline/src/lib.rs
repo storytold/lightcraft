@@ -767,11 +767,17 @@ fn reads_after_lin(s: &DevelopSettings, full_w: usize, full_h: usize, px_per_lon
 /// the next window of the same view: panning or zooming reuses it. `None` when `p` renders the whole
 /// frame (Glow then scatters its own pixels, [`glow::apply`]).
 pub fn glow_field(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<Arc<glow::Field>> {
-    type Entry = (u64, u64, Arc<glow::Field>);
-    static CACHE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+    static CACHE: GlowFields = Mutex::new(Vec::new());
+    glow_field_in(&CACHE, src, info, p)
+}
+
+/// Light fields by source and [`Plan::glow_key`], oldest first.
+type GlowFields = Mutex<Vec<(u64, u64, Arc<glow::Field>)>>;
+
+fn glow_field_in(cache: &GlowFields, src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<Arc<glow::Field>> {
     let key = p.glow_key?;
     let source = optics::fingerprint(src);
-    let lock = || CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lock = || cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(e) = lock().iter().find(|e| e.0 == source && e.1 == key) {
         return Some(e.2.clone());
     }
@@ -821,7 +827,7 @@ pub fn glow_field(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<Arc<g
     // a spot whose source is too far for a tile, or Lens Blur (its grid follows the image's size
     // and its masks blur one after another): the whole frame, once, as one tile, or reduced to fit
     // in what a batch of tiles holds
-    let tiled = !lens_blur::renders(s, masks::max_masks(full, *fw, *fh));
+    let tiled = !lens_blur::blurs(s, masks::max_masks(full, *fw, *fh), p.px_per_long);
     let tiles: Vec<(PixelWindow, PixelWindow)> = match tiles.into_iter().collect::<Option<_>>().filter(|_| tiled) {
         Some(tiles) => tiles,
         None if fw.saturating_mul(*fh) <= GLOW_WHOLE_PIXELS => vec![(whole, whole)],
@@ -899,7 +905,9 @@ fn reduced_glow_field(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<g
     if p.signed_nr {
         local::clamp_after_nr(&mut img);
     }
-    lens_blur::apply_with(&mut img, s, full, px_per_long, reduced.mattes.as_deref(), reduced.lens_subject.as_deref());
+    // (the masks the frame itself is blurred with: the reduced one would allow more)
+    let limit = masks::max_masks(full, *fw, *fh);
+    lens_blur::apply_up_to(&mut img, s, full, px_per_long, reduced.mattes.as_deref(), reduced.lens_subject.as_deref(), limit);
     glow::field(&img, s, (*fw, *fh), p.px_per_long)
 }
 

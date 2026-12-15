@@ -76,8 +76,7 @@ fn extraction_settings(s: &DevelopSettings) -> (f32, bool) {
 /// (an isolated 1-2 px lamp survives; a reduced copy of the frame would smear it below the knee).
 pub struct Extraction {
     full: (usize, usize),
-    sum: Rgb32f,
-    count: Vec<f32>,
+    seed: Rgb32f,
     threshold: f32,
     diffusion: bool,
 }
@@ -90,34 +89,12 @@ impl Extraction {
         }
         let (gw, gh) = grid_size(full.0, full.1);
         let (threshold, diffusion) = extraction_settings(s);
-        Some(Self { full, sum: Rgb32f::new(gw, gh), count: vec![0.0; gw * gh], threshold, diffusion })
+        Some(Self { full, seed: Rgb32f::new(gw, gh), threshold, diffusion })
     }
 
     /// Add `tile`, the pixels of the frame from `origin` on (output resolution).
     pub fn add_tile(&mut self, tile: &Rgb32f, origin: (usize, usize)) {
-        let (gw, gh) = (self.sum.width, self.sum.height);
-        let (fw, fh) = self.full;
-        for ty in 0..tile.height {
-            let y = origin.1 + ty;
-            if y >= fh {
-                break;
-            }
-            // the grid row whose pixel range (as [`extract_seed`] cuts it) holds this row
-            let cy = (((y + 1) * gh).saturating_sub(1) / fh).min(gh - 1);
-            for tx in 0..tile.width {
-                let x = origin.0 + tx;
-                if x >= fw {
-                    break;
-                }
-                let cx = (((x + 1) * gw).saturating_sub(1) / fw).min(gw - 1);
-                let i = cy * gw + cx;
-                let v = weighted(tile.get(tx, ty), self.threshold, self.diffusion);
-                for c in 0..3 {
-                    self.sum.data[i][c] += v[c];
-                }
-                self.count[i] += 1.0;
-            }
-        }
+        add_seed(&mut self.seed, tile, origin, self.full, self.threshold, self.diffusion);
     }
 
     /// The light field once every tile of the frame was added. `None` when `px_per_long` is unusable.
@@ -125,12 +102,7 @@ impl Extraction {
         if !usable(s, self.full, px_per_long) {
             return None;
         }
-        let mut seed = self.sum;
-        for (p, n) in seed.data.iter_mut().zip(&self.count) {
-            let n = n.max(1.0);
-            *p = p.map(|v| v / n);
-        }
-        Some(field_from_seed(seed, s, self.full, px_per_long))
+        Some(field_from_seed(self.seed, s, self.full, px_per_long))
     }
 }
 
@@ -198,27 +170,37 @@ fn weighted(p: [f32; 3], threshold: f32, diffusion: bool) -> [f32; 3] {
     p.map(|v| v * weight)
 }
 
-fn extract_seed(img: &Rgb32f, w: usize, h: usize, threshold: f32, diffusion: bool) -> Rgb32f {
-    let mut seed = Rgb32f::new(w, h);
-    // Area-average the extracted radiance, rather than thresholding an already reduced image:
-    // tiny bright lamps must contribute even when a grid cell mostly contains dark pixels.
-    for y in 0..h {
-        for x in 0..w {
-            let (x0, x1) = (x * img.width / w, (x + 1) * img.width / w);
-            let (y0, y1) = (y * img.height / h, (y + 1) * img.height / h);
-            let mut sum = [0.0; 3];
-            for yy in y0..y1 {
-                for xx in x0..x1 {
-                    let v = weighted(img.get(xx, yy), threshold, diffusion);
-                    for c in 0..3 {
-                        sum[c] += v[c];
-                    }
+/// The grid cells (of `cells`) that pixel `i` of `n` overlaps along an axis, each with the share of the
+/// cell it covers. Cells have equal sizes, so every pixel weighs the same wherever it lies.
+fn shares(i: usize, n: usize, cells: usize) -> impl Iterator<Item = (usize, f32)> {
+    // in units where a cell is `n` long and a pixel `cells`
+    let (a, b) = (i * cells, (i + 1) * cells);
+    (a / n..=(b - 1) / n).map(move |c| (c, (b.min((c + 1) * n) - a.max(c * n)) as f32 / n as f32))
+}
+
+/// Add to `seed` the light of `img`, the pixels from `origin` on of an image of `full` pixels.
+/// Area-averages the extracted radiance, rather than thresholding an already reduced image:
+/// tiny bright lamps must contribute even when a grid cell mostly contains dark pixels.
+fn add_seed(seed: &mut Rgb32f, img: &Rgb32f, origin: (usize, usize), full: (usize, usize), threshold: f32, diffusion: bool) {
+    let (w, h) = (seed.width, seed.height);
+    let (iw, ih) = (img.width.min(full.0.saturating_sub(origin.0)), img.height.min(full.1.saturating_sub(origin.1)));
+    let columns: Vec<(usize, usize, f32)> = (0..iw).flat_map(|x| shares(origin.0 + x, full.0, w).map(move |(cx, share)| (x, cx, share))).collect();
+    for y in 0..ih {
+        for (cy, sy) in shares(origin.1 + y, full.1, h) {
+            for &(x, cx, sx) in &columns {
+                let v = weighted(img.get(x, y), threshold, diffusion);
+                let cell = &mut seed.data[cy * w + cx];
+                for c in 0..3 {
+                    cell[c] += v[c] * sx * sy;
                 }
             }
-            let n = ((x1 - x0) * (y1 - y0)).max(1) as f32;
-            seed.set(x, y, sum.map(|v| v / n));
         }
     }
+}
+
+fn extract_seed(img: &Rgb32f, w: usize, h: usize, threshold: f32, diffusion: bool) -> Rgb32f {
+    let mut seed = Rgb32f::new(w, h);
+    add_seed(&mut seed, img, (0, 0), (img.width, img.height), threshold, diffusion);
     seed
 }
 
@@ -437,6 +419,20 @@ mod tests {
         let mut b = src.clone();
         apply(&mut b, &s, 129.0);
         assert_ne!(a, b, "the first Softness steps must affect the trail even on a preview");
+    }
+
+    /// Grid cells hold a whole number of pixels only by chance: a lone lamp must seed as much light
+    /// wherever it lies among them.
+    #[test]
+    fn a_lamp_seeds_the_same_light_wherever_it_lies() {
+        let total = |x: usize, y: usize| {
+            let mut img = Rgb32f::new(1000, 1000);
+            img.set(x, y, [6.0; 3]);
+            let (w, h) = grid_size(1000, 1000);
+            extract_seed(&img, w, h, 0.5, false).data.iter().map(|p| p[1]).sum::<f32>()
+        };
+        let (a, b) = (total(499, 499), total(500, 500));
+        assert!(a > 0.0 && (a - b).abs() < 0.001 * a, "{a} and {b}");
     }
 
     #[test]
@@ -727,13 +723,15 @@ mod integration_tests {
         let mut max_diff = 0i32;
         let mut keys = Vec::new();
         let mut fields = Vec::new();
+        // (its own cache: parallel tests fill the shared one)
+        let cache = crate::GlowFields::default();
         for win in [PixelWindow { x: 560, y: 380, w: 300, h: 260 }, PixelWindow { x: 1300, y: 760, w: 300, h: 260 }] {
             let mut wr = req;
             wr.window = Some(win);
             let plan = crate::plan(&src, &info, &s, &wr);
             assert_eq!((plan.w, plan.h), (win.w, win.h), "a window of a large frame must not render the whole frame");
             keys.push(plan.glow_key);
-            fields.push(crate::glow_field(&src, &info, &plan).expect("a window of a large frame has a proxy field"));
+            fields.push(crate::glow_field_in(&cache, &src, &info, &plan).expect("a window of a large frame has a proxy field"));
             let part = render(&src, &info, &s, &wr).image;
             let crop = full.crop(win.x, win.y, win.w, win.h);
             for (a, b) in part.data.iter().zip(&crop.data) {
@@ -781,6 +779,33 @@ mod integration_tests {
         let max_diff = part.data.iter().zip(&crop.data).flat_map(|(a, b)| (0..3).map(move |c| (a[c] as i32 - b[c] as i32).abs())).max();
         eprintln!("largest 8-bit difference between a window and the full render: {max_diff:?}");
         assert!(max_diff.is_some_and(|d| d <= 3), "window and full render differ by {max_diff:?} levels");
+    }
+
+    /// Fine highlights light a window of a very large frame as they do the full render when Lens Blur is on
+    /// but too weak to blur: the reduced render would average them below the extraction knee.
+    #[test]
+    fn a_lens_blur_too_weak_to_blur_keeps_fine_highlights() {
+        let (w, h) = (3000, 2000);
+        let src = Rgb32f::from_fn(w, h, |x, _| [if x % 2 == 0 { 0.0 } else { 0.9 }; 3]);
+        let info = SourceInfo::default();
+        let mut s = DevelopSettings::default();
+        s.effects.glow.amount = 100.0;
+        s.effects.glow.range = 0.0;
+        let mut req = RenderRequest::fit(w, h);
+        req.window = Some(PixelWindow { x: 760, y: 520, w: 64, h: 64 });
+        let light = |s: &DevelopSettings| {
+            let plan = crate::plan(&src, &info, s, &req);
+            let field = crate::glow_field_in(&crate::GlowFields::default(), &src, &info, &plan).expect("a window's light field");
+            let mut black = Rgb32f::new(64, 64);
+            field.add_to(&mut black, plan.origin, (w, h));
+            black.get(32, 32)[1]
+        };
+        let sharp = light(&s);
+        assert!(sharp > 0.1, "the stripes glow: {sharp}");
+        s.lens_blur.enabled = true;
+        s.lens_blur.amount = 0.01;
+        let weak = light(&s);
+        assert!((weak - sharp).abs() < 0.01 * sharp, "{weak} against {sharp} without Lens Blur");
     }
 
     /// Dehaze in a window of a large frame reads the whole frame's airlight after Glow, as a render of

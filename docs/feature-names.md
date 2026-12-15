@@ -20,7 +20,7 @@ The import dialog's option to copy each imported file to a second folder is labe
 
 ## Glow
 
-Effects > Glow is labelled **Glow**, with the styles **Bloom**, **Diffusion**, **Halation**, **Motion** and **Streak** and the sliders **Amount**, **Range**, **Spread**, **Warmth**, **Direction** and **Softness**. Each is an ordinary descriptive or optics word for what it does: bloom, diffusion and halation are the light-scattering effects of lenses, diffusion filters and film; motion and streak describe the shape of the trail. None is on the naming standard's names list. Checked 2026-12-10 against that list only; no trademark register search was run, since the labels are plain descriptive wording. The setting keys (`effects.glow.*`) and stored style values stay stable if a label changes.
+Effects > Glow is labelled **Glow**, with the styles **Bloom**, **Diffusion**, **Halation**, **Motion** and **Streak** and the sliders **Glow** (its amount), **Range**, **Spread**, **Warmth**, **Direction** and **Softness**. Each is an ordinary descriptive or optics word for what it does: bloom, diffusion and halation are the light-scattering effects of lenses, diffusion filters and film; motion and streak describe the shape of the trail. None is on the naming standard's names list. Checked 2026-12-10 against that list only; no trademark register search was run, since the labels are plain descriptive wording. The setting keys (`effects.glow.*`) and stored style values stay stable if a label changes.
 
 ## Scope colour spaces
 
