@@ -1,5 +1,5 @@
 use super::sidecar::PacketVersion;
-use super::{Path, PathBuf, SidecarNaming};
+use super::{HashMap, HashSet, Path, PathBuf, SidecarNaming};
 
 /// Every sidecar that may belong to `path` (both naming conventions, `.xmp` and `.XMP`).
 pub(super) fn sidecars(path: &str) -> Vec<(PathBuf, SidecarNaming, bool)> {
@@ -41,11 +41,23 @@ pub(crate) trait MoveFs {
             Err(_) => true,
         }
     }
+    /// The names in folder `dir`, or `None` when it can't be listed or holds more than `budget`
+    /// entries (it stops reading at that many, so a huge folder is never collected).
+    fn list_dir(&self, dir: &Path, budget: usize) -> Option<Vec<std::ffi::OsString>> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(dir).ok()? {
+            if names.len() == budget {
+                return None;
+            }
+            names.push(entry.ok()?.file_name());
+        }
+        Some(names)
+    }
     /// Content observed in a packet, independent of its pathname or inode. Model volumes
     /// override this; disk implementations stream a bounded buffer without retaining the XML.
     fn packet_version(&self, path: &Path) -> std::io::Result<PacketVersion> {
         use std::io::Read;
-        let mut file = std::fs::File::open(path)?;
+        let mut file = crate::read_file::open_for_read(path)?;
         if !file.metadata()?.is_file() {
             return Err(std::io::Error::other(format!("{} is not a regular file", path.display())));
         }
@@ -133,7 +145,8 @@ impl MoveFs for RealFs {
         if self.exists(b) {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} already exists", b.display())));
         }
-        // Streamed (a large raw or video is never read into memory whole), into a hidden name
+        // Streamed in 1 MiB writes (a large raw or video is never read into memory whole, and a
+        // network share isn't asked once per 8 KiB, issue #3561), into a hidden name
         // beside `b` that only takes `b`'s name once complete: a share that drops mid-copy, so
         // the partial file can't be removed either, leaves no truncated file under the photo's
         // name for a retry to take for the photo.
@@ -152,8 +165,10 @@ impl MoveFs for RealFs {
         }
         let copied = (|| {
             let mut from = open_regular(a, &checked)?;
-            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&partial)?;
-            std::io::copy(&mut from, &mut f)?;
+            let mut f = partial_options().open(&partial)?;
+            crate::import_move::copy_in_chunks(&mut from, &mut f)?;
+            // after the bytes, so a read-only original can't stop the writes
+            keep_permissions(&f, &checked)?;
             f.sync_all()
         })();
         let placed = copied.and_then(|()| self.rename_no_replace(&partial, b));
@@ -172,16 +187,44 @@ impl MoveFs for RealFs {
     }
 }
 
+/// How a copy's temporary file is made: new, and on Unix private until it is whole, so a private
+/// original is never readable by others while it is copied.
+fn partial_options() -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+}
+
+/// Gives the copy `f` the permissions of the original (`of`), so a private file stays private. A
+/// disk whose modes are fixed when it is mounted (FAT, some shares) refuses and keeps its own.
+#[cfg(unix)]
+fn keep_permissions(f: &std::fs::File, of: &std::fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    match f.set_permissions(std::fs::Permissions::from_mode(of.permissions().mode() & 0o777)) {
+        Err(e) if !matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+fn keep_permissions(_f: &std::fs::File, _of: &std::fs::Metadata) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Opens `a` for reading and checks the open handle is the regular file `checked` (the
 /// `symlink_metadata` of `a` taken before): the path check alone can be outrun by a swap for a
 /// link, whose target the open would follow.
 fn open_regular(a: &Path, checked: &std::fs::Metadata) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    // FILE_FLAG_OPEN_REPARSE_POINT: a symbolic link is opened itself, and then refused below
+    #[cfg(not(windows))]
+    let file = crate::read_file::open_for_read(a)?;
     #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0020_0000);
-    let file = options.open(a)?;
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: inspect the link itself.
+        std::fs::File::options().read(true).custom_flags(0x0020_0000).open(a)?
+    };
     let opened = file.metadata()?;
     #[cfg(unix)]
     let same = {
@@ -199,6 +242,134 @@ fn open_regular(a: &Path, checked: &std::fs::Metadata) -> std::io::Result<std::f
     Ok(file)
 }
 
+/// A folder with this many photos leaving it is listed once, and its photos' sidecars are looked
+/// for in that listing: asking the disk for four names per photo costs a round trip each on a
+/// network share, found or not. Fewer photos are probed one by one.
+pub(super) const LIST_FOLDER_AT: usize = 8;
+
+/// Directory entries the folder listings of one move may collect in all: the walk's own bound
+/// ([`crate::walk::MAX_ENTRIES`]). A folder past what is left of it isn't listed, and its photos
+/// are probed one by one as before.
+const LIST_ENTRIES_AT_MOST: usize = crate::walk::MAX_ENTRIES;
+
+/// `inner`, with the question "is this sidecar a file?" answered from one listing of each folder
+/// that many photos leave ([`LIST_FOLDER_AT`]) where the listing can vouch for a "no": the folder was
+/// listed whole, and its names are all ASCII (a file system may treat other names alike in other
+/// cases), and the name is a plain one ([`crate::sync::plain_name`], no device names). A name the
+/// listing holds (in any case), a folder not listed or not listed whole, and every other question
+/// go to `inner` as before. A sidecar a move or copy brings into a listed folder is added to its names.
+pub(super) struct ListedSources<'a> {
+    inner: &'a dyn MoveFs,
+    /// folder → the `.xmp` names in it, lower-cased.
+    pub(super) folders: std::cell::RefCell<HashMap<PathBuf, HashSet<String>>>,
+}
+
+impl<'a> ListedSources<'a> {
+    pub(super) fn new(inner: &'a dyn MoveFs, moves: &[(String, String)]) -> Self {
+        Self::with_budget(inner, moves, LIST_ENTRIES_AT_MOST)
+    }
+
+    /// As [`Self::new`], with at most `budget` directory entries listed over all folders.
+    pub(super) fn with_budget(inner: &'a dyn MoveFs, moves: &[(String, String)], mut budget: usize) -> Self {
+        let mut leaving: HashMap<&Path, usize> = HashMap::new();
+        for (from, _) in moves {
+            if let Some(dir) = Path::new(from).parent().filter(|d| !d.as_os_str().is_empty()) {
+                *leaving.entry(dir).or_default() += 1;
+            }
+        }
+        let mut folders = HashMap::new();
+        for (dir, n) in leaving {
+            if n < LIST_FOLDER_AT {
+                continue;
+            }
+            let Some(names) = inner.list_dir(dir, budget) else { continue };
+            // (an override that lists more than the budget it was given breaks the contract: not trusted)
+            let Some(left) = budget.checked_sub(names.len()) else { continue };
+            budget = left;
+            // (any name that is no ASCII text: the listing can't say what another name's other case is)
+            let xmp: Option<HashSet<String>> = names
+                .iter()
+                .map(|n| n.to_str().filter(|n| n.is_ascii()).map(str::to_ascii_lowercase))
+                .collect::<Option<Vec<_>>>()
+                .map(|v| v.into_iter().filter(|n| n.ends_with(".xmp")).collect());
+            if let Some(xmp) = xmp {
+                folders.insert(dir.to_path_buf(), xmp);
+            }
+        }
+        ListedSources { inner, folders: std::cell::RefCell::new(folders) }
+    }
+
+    /// Whether the listing shows `p`, a sidecar name, is not there.
+    fn surely_absent(&self, p: &Path) -> bool {
+        let folders = self.folders.borrow();
+        let (Some(xmp), Some(name)) = (p.parent().and_then(|d| folders.get(d)), p.file_name().and_then(|n| n.to_str())) else { return false };
+        p.to_str().is_some_and(|s| s.ends_with(name))
+            && name.len() > ".xmp".len()
+            && name.to_ascii_lowercase().ends_with(".xmp")
+            && crate::sync::plain_name(name)
+            && !crate::sync::asks_the_disk(name)
+            && !xmp.contains(&name.to_ascii_lowercase())
+    }
+
+    /// A file arrived at `p`: a `.xmp` joins its folder's names (one that leaves changes nothing:
+    /// a name listed that is gone is asked about, and found missing, as before).
+    fn arrived(&self, p: &Path) {
+        let Some(dir) = p.parent() else { return };
+        let mut folders = self.folders.borrow_mut();
+        let Some(xmp) = folders.get_mut(dir) else { return };
+        match p.file_name().and_then(|n| n.to_str()).filter(|n| n.is_ascii()) {
+            Some(name) if name.to_ascii_lowercase().ends_with(".xmp") => {
+                xmp.insert(name.to_ascii_lowercase());
+            }
+            Some(_) => {}
+            None => {
+                folders.remove(dir);
+            }
+        }
+    }
+}
+
+impl MoveFs for ListedSources<'_> {
+    fn exists(&self, p: &Path) -> bool {
+        self.inner.exists(p)
+    }
+    fn is_file(&self, p: &Path) -> bool {
+        !self.surely_absent(p) && self.inner.is_file(p)
+    }
+    fn same_file(&self, a: &Path, b: &Path) -> bool {
+        self.inner.same_file(a, b)
+    }
+    fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        let moved = self.inner.rename_no_replace(a, b);
+        if moved.is_ok() {
+            self.arrived(b);
+        }
+        moved
+    }
+    fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        let copied = self.inner.copy_no_replace(a, b);
+        if copied.is_ok() {
+            self.arrived(b);
+        }
+        copied
+    }
+    fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+        self.inner.remove_file(p)
+    }
+    fn stem_sibling(&self, sidecar: &Path) -> Option<String> {
+        self.inner.stem_sibling(sidecar)
+    }
+    fn listed(&self, p: &Path) -> bool {
+        self.inner.listed(p)
+    }
+    fn list_dir(&self, dir: &Path, budget: usize) -> Option<Vec<std::ffi::OsString>> {
+        self.inner.list_dir(dir, budget)
+    }
+    fn packet_version(&self, path: &Path) -> std::io::Result<PacketVersion> {
+        self.inner.packet_version(path)
+    }
+}
+
 /// Move `a` to `b` on another volume: copy (never replacing), compare the copy with the original
 /// byte for byte, and only then remove the original. A copy that doesn't match is removed.
 fn move_across_volumes(fs: &RealFs, a: &Path, b: &Path) -> std::io::Result<()> {
@@ -207,47 +378,37 @@ fn move_across_volumes(fs: &RealFs, a: &Path, b: &Path) -> std::io::Result<()> {
         let _ = std::fs::remove_file(b);
         return Err(std::io::Error::other(format!("the copy at {} did not match the original; the original was kept", b.display())));
     }
+    if let Err(e) = sync_parent(b) {
+        let _ = std::fs::remove_file(b);
+        return Err(e);
+    }
     std::fs::remove_file(a).inspect_err(|_| {
         // the original stays: drop the copy so the file isn't in two places
         let _ = std::fs::remove_file(b);
     })
 }
 
-/// Whether files `a` and `b` hold the same bytes: lengths first, then 1 MiB chunks at a time, so
-/// a large raw or video is never read into memory whole.
-pub(super) fn same_contents(a: &Path, b: &Path) -> std::io::Result<bool> {
-    const CHUNK: usize = 1 << 20;
-    let (mut fa, mut fb) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
-    if fa.metadata()?.len() != fb.metadata()?.len() {
-        return Ok(false);
-    }
-    let (mut ba, mut bb) = (vec![0u8; CHUNK], vec![0u8; CHUNK]);
-    loop {
-        let n = read_full(&mut fa, &mut ba)?;
-        let m = read_full(&mut fb, &mut bb)?;
-        if n != m || ba.get(..n) != bb.get(..m) {
-            return Ok(false);
-        }
-        if n == 0 {
-            return Ok(true);
-        }
+/// Makes the new name `b` durable before the original goes, so a power cut never leaves the file
+/// under neither name. A folder that can't be synced (a file system without it, or one we may
+/// write to but not read) leaves nothing more to do.
+#[cfg(unix)]
+fn sync_parent(b: &Path) -> std::io::Result<()> {
+    use rustix::io::Errno;
+    let dir = b.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let cannot = [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOTTY, Errno::NOSYS, Errno::ACCESS];
+    match std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+        Err(e) if !cannot.iter().any(|n| e.raw_os_error() == Some(n.raw_os_error())) => Err(e),
+        _ => Ok(()),
     }
 }
 
-/// Fill `buf` from `r` as far as the file goes; the number of bytes read (less than the buffer
-/// only at the end of the file).
-fn read_full(r: &mut impl std::io::Read, buf: &mut [u8]) -> std::io::Result<usize> {
-    let mut filled = 0;
-    while let Some(rest) = buf.get_mut(filled..).filter(|r| !r.is_empty()) {
-        match r.read(rest) {
-            Ok(0) => break,
-            Ok(k) => filled = filled.saturating_add(k),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(filled)
+/// Windows can't open a folder to sync it (NTFS journals the new name), and the web has none.
+#[cfg(not(unix))]
+fn sync_parent(_b: &Path) -> std::io::Result<()> {
+    Ok(())
 }
+
+pub(super) use crate::import_move::same_bytes as same_contents;
 
 /// `from` → `to` differs only in letter case and `to` is that very file (a case-insensitive
 /// volume): the rename must go through a temporary name.
@@ -279,7 +440,77 @@ pub(super) fn move_one(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<(
 
 #[cfg(all(test, unix))]
 mod open_regular_tests {
-    use super::open_regular;
+    use super::{MoveFs, RealFs, open_regular, same_contents};
+
+    #[test]
+    fn packet_refuses_fifo_without_a_writer() -> std::io::Result<()> {
+        check_fifo("packet", |path, _| RealFs.packet_version(path).is_err())
+    }
+
+    #[test]
+    fn copy_refuses_fifo_swapped_in_after_check() -> std::io::Result<()> {
+        check_fifo("copy", |path, regular| open_regular(path, &regular.metadata().unwrap()).is_err())
+    }
+
+    #[test]
+    fn verification_never_equates_a_fifo_with_an_empty_file() -> std::io::Result<()> {
+        check_fifo("compare", |path, regular| same_contents(regular, path).is_err())
+    }
+
+    #[test]
+    fn import_refuses_fifo_and_cleans_up_the_partial_copy() -> std::io::Result<()> {
+        check_fifo("import", |path, regular| {
+            let dst = regular.with_extension("copy");
+            crate::import_move::copy_verified(path, &dst, None).is_err() && !dst.exists()
+        })
+    }
+
+    fn check_fifo(tag: &str, refused: fn(&std::path::Path, &std::path::Path) -> bool) -> std::io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("lc-{tag}-fifo-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let fifo = dir.join("pipe");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status()?.success());
+        let path = dir.join("link");
+        std::os::unix::fs::symlink(&fifo, &path)?;
+        let regular = dir.join("empty");
+        std::fs::write(&regular, [])?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(refused(&path, &regular));
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+        if result.is_err() {
+            let _ = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo);
+        }
+        std::fs::remove_dir_all(dir)?;
+        assert!(matches!(result, Ok(true)), "FIFO should be refused without waiting: {result:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_copy_keeps_the_original_s_permissions() -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        /// The scratch folder goes away with the test, also when it fails.
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("lc-copy-mode-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let guard = Scratch(dir);
+        let (a, b) = (guard.0.join("a.raw"), guard.0.join("b.raw"));
+        std::fs::write(&a, b"photo")?;
+        // (a mode no usual umask gives a new file)
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o604))?;
+        RealFs.copy_no_replace(&a, &b)?;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.permissions().mode() & 0o777);
+        let (from, to) = (mode(&a)?, mode(&b)?);
+        assert_eq!(to, from, "the copy is no more open than the original");
+        Ok(())
+    }
 
     #[test]
     fn a_link_swapped_in_after_the_check_is_not_followed() {
