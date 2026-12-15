@@ -1431,32 +1431,58 @@ mod tests {
     #[test]
     fn labels_on_overlapping_face_boxes_stay_apart() {
         use super::masks::place_label;
+        let place = |face, size, clip, taken: &[Rect], caret| -> (Rect, bool) {
+            let spot = place_label(face, size, clip, taken, caret);
+            (spot.rect, spot.side.is_some())
+        };
         use egui::{Rect, pos2, vec2};
         let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 800.0));
         let size = vec2(90.0, 28.0);
         let a = Rect::from_min_max(pos2(400.0, 300.0), pos2(500.0, 420.0));
         let b = a.translate(vec2(30.0, 10.0));
-        let (first, caret) = place_label(a, size, clip, &[], 5.0);
-        assert!(first.bottom() <= a.top() && caret.is_some(), "alone, a label sits above its box");
-        let (second, _) = place_label(b, size, clip, &[first], 5.0);
+        let (first, caret) = place(a, size, clip, &[], 5.0);
+        assert!(first.bottom() <= a.top() && caret, "alone, a label sits above its box");
+        let (second, _) = place(b, size, clip, &[first], 5.0);
         assert!(!second.intersects(first), "{second:?} covers {first:?}");
         // a third, with both places by its box taken, still finds room
-        let (third, _) = place_label(b, size, clip, &[first, second], 5.0);
+        let (third, _) = place(b, size, clip, &[first, second], 5.0);
         assert!(!third.intersects(first) && !third.intersects(second));
         // at the bottom of the view, the third goes over the others rather than out of view
         let low = Rect::from_min_max(pos2(400.0, 755.0), pos2(500.0, 767.0));
-        let (one, _) = place_label(low, size, clip, &[], 5.0);
-        let (two, _) = place_label(low, size, clip, &[one], 5.0);
-        let (three, _) = place_label(low, size, clip, &[one, two], 5.0);
+        let (one, _) = place(low, size, clip, &[], 5.0);
+        let (two, _) = place(low, size, clip, &[one], 5.0);
+        let (three, _) = place(low, size, clip, &[one, two], 5.0);
         assert!(clip.contains_rect(three) && !three.intersects(one) && !three.intersects(two), "{three:?}");
         // a box as tall as the view has no room above or below it: its label still goes in view
         let tall = Rect::from_min_max(pos2(400.0, 0.0), pos2(500.0, 800.0));
-        let (label, _) = place_label(tall, size, clip, &[], 5.0);
+        let (label, _) = place(tall, size, clip, &[], 5.0);
         assert!(clip.contains_rect(label), "{label:?}");
         // ... and clear of a name already at the bottom of the view, when there is room above it
-        let (bottom, _) = place_label(Rect::from_min_max(pos2(400.0, 0.0), pos2(500.0, 767.0)), size, clip, &[], 5.0);
-        let (next, _) = place_label(tall, size, clip, &[bottom], 5.0);
+        let (bottom, _) = place(Rect::from_min_max(pos2(400.0, 0.0), pos2(500.0, 767.0)), size, clip, &[], 5.0);
+        let (next, _) = place(tall, size, clip, &[bottom], 5.0);
         assert!(clip.contains_rect(next) && !next.intersects(bottom), "{next:?} covers {bottom:?}");
+    }
+
+    /// A name kept from its place above a face by a little of something in its way (another box's ×) slides sideways,
+    /// still above the face with its caret on it, rather than going below or away from it.
+    #[test]
+    fn a_label_slides_past_a_little_in_its_way() {
+        use super::masks::place_label;
+        let place = |face, size, clip, taken: &[Rect], caret| -> (Rect, bool) {
+            let spot = place_label(face, size, clip, taken, caret);
+            (spot.rect, spot.side.is_some())
+        };
+        use egui::{Rect, pos2, vec2};
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 800.0));
+        let face = Rect::from_min_max(pos2(400.0, 300.0), pos2(430.0, 340.0));
+        let (alone, _) = place(face, vec2(130.0, 28.0), clip, &[], 5.0);
+        // a × over the right end of where the label goes, and a name below the face
+        let cross = Rect::from_min_size(pos2(alone.right() - 12.0, alone.top() + 4.0), vec2(20.0, 20.0));
+        let name = Rect::from_min_size(pos2(350.0, 350.0), vec2(130.0, 28.0));
+        let (label, caret) = place(face, vec2(130.0, 28.0), clip, &[cross, name], 5.0);
+        assert!(!label.intersects(cross) && !label.intersects(name), "{label:?}");
+        assert!(label.bottom() <= face.top() && caret, "{label:?} is above the face, pointing at it");
+        assert!(label.left() < face.left() && label.right() > face.right(), "{label:?} spans the face");
     }
 
     /// The camera JPEG goes only where the window render will: a window of the left half of the

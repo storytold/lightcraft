@@ -5,6 +5,10 @@ use super::{
 };
 use crate::panels::masking::controls::Hit;
 
+mod face_labels;
+pub(super) use face_labels::place_label;
+use face_labels::{Side, Spot};
+
 /// What the user did to a face box this frame.
 pub(super) enum RegionEdit {
     /// The × was clicked.
@@ -145,55 +149,6 @@ fn handle_rects(rect: Rect) -> impl Iterator<Item = Rect> {
         .map(move |(fx, fy, _)| Rect::from_center_size(pos2(rect.left() + fx * rect.width(), rect.top() + fy * rect.height()), vec2(14.0, 14.0)))
 }
 
-/// Where a box's label of `size` goes: centred above the box, below it when there is no room above or another
-/// label is there, and else under the labels in the way (or over them, when under would leave the view), so no name
-/// covers another. When there is no free place in view, it goes in view over the others. With the label against the
-/// box, its caret's (tip, base) y.
-pub(super) fn place_label(rect: Rect, size: egui::Vec2, clip: Rect, placed: &[Rect], caret: f32) -> (Rect, Option<(f32, f32)>) {
-    let left = (rect.center().x - size.x / 2.0).clamp(clip.left(), (clip.right() - size.x).max(clip.left()));
-    let above = Rect::from_min_size(pos2(left, rect.top() - caret - size.y), size);
-    let below = Rect::from_min_size(pos2(left, rect.bottom() + caret), size);
-    let free = |l: &Rect| !placed.iter().any(|o| o.intersects(*l));
-    let fits_above = above.top() >= clip.top();
-    if fits_above && free(&above) {
-        return (above, Some((rect.top() - 1.0, rect.top() - caret - 1.0)));
-    }
-    if free(&below) && below.bottom() <= clip.bottom() {
-        return (below, Some((rect.bottom() + 1.0, rect.bottom() + caret + 1.0)));
-    }
-    // (moved into view first, so the labels in its way are the ones where it will be)
-    let into_view = |l: Rect| l.translate(vec2(0.0, l.top().clamp(clip.top(), (clip.bottom() - size.y).max(clip.top())) - l.top()));
-    let start = into_view(if fits_above { above } else { below });
-    // step past the labels in the way, down (or up) until it is clear of them
-    let shift = |down: bool| {
-        let mut label = start;
-        for _ in 0..placed.len() {
-            let hit = placed.iter().filter(|o| o.intersects(label));
-            let by = if down {
-                hit.map(|o| o.bottom()).reduce(f32::max).map(|b| b + 2.0 - label.top())
-            } else {
-                hit.map(|o| o.top()).reduce(f32::min).map(|t| t - 2.0 - label.bottom())
-            };
-            match by {
-                Some(by) => label = label.translate(vec2(0.0, by)),
-                None => break,
-            }
-        }
-        label
-    };
-    let inside = |l: &Rect| l.top() >= clip.top() && l.bottom() <= clip.bottom();
-    let down = shift(true);
-    if inside(&down) && free(&down) {
-        return (down, None);
-    }
-    let up = shift(false);
-    if inside(&up) && free(&up) {
-        return (up, None);
-    }
-    // no free place in view: in view anyway, over the others
-    (into_view(down), None)
-}
-
 /// A box's label, laid out: what it says, where, and whether it is the invitation to name the face.
 #[derive(Clone)]
 struct Label {
@@ -202,9 +157,11 @@ struct Label {
     fill_alpha: u8,
     invitation: bool,
     rect: Rect,
-    caret: Option<(f32, f32)>,
+    side: Option<Side>,
     /// A guess ("Ann?"): the name a ✓ at the label's end gives the face in one click.
     confirm: Option<String>,
+    /// Whether it shows with the pointer where it is (an invitation shows only on hover).
+    shown: bool,
 }
 
 /// The width a guess's ✓ adds to its label.
@@ -243,14 +200,44 @@ fn hot_box(ui: &egui::Ui, boxes: &[(lightcraft_geom::Rect, Rect)], dragged: Opti
     hot
 }
 
-/// Whether the "Add name" invitation `label` of the box `rect` shows with the pointer there: while it is on the box *or
-/// on the label* (and the gap between), so the label can be reached.
-fn invitation_shown(rect: Rect, label: Rect, pointer: Option<Pos2>) -> bool {
-    pointer.is_some_and(|h| rect.union(label).expand(3.0).contains(h))
+/// An "Add name" invitation that showed in the last pass: the photo, the region's index, its box and its label.
+#[derive(Clone, Copy)]
+struct Invitation {
+    photo: u64,
+    index: usize,
+    face: Rect,
+    label: Rect,
+    side: Option<Side>,
 }
 
-/// Each box's label: its name, a guess or (on hover) the invitation to name it, placed in the regions' order (so
-/// they don't move with the pointer), each clear of those before it.
+impl Invitation {
+    fn key() -> egui::Id {
+        egui::Id::unique("region-invitations")
+    }
+
+    /// Those that showed in the last pass and whose boxes are still where they were.
+    fn showing(ctx: &egui::Context, photo: u64, boxes: &[(lightcraft_geom::Rect, Rect)]) -> Vec<Self> {
+        let mut showing: Vec<Self> = ctx.data(|d| d.get_temp(Self::key())).unwrap_or_default();
+        showing.retain(|i| i.photo == photo && boxes.get(i.index).is_some_and(|(_, b)| *b == i.face));
+        showing
+    }
+
+    /// The gap between the box and a label against it, which the pointer crosses on its way to the label.
+    fn gap(&self) -> Option<Rect> {
+        Spot { rect: self.label, side: self.side }.gap(self.face)
+    }
+
+    /// The box whose showing invitation the pointer is on, or on its way to. The label can lie over another box, which
+    /// must not take the pointer from it.
+    fn pointed(showing: &[Self], pointer: Option<Pos2>) -> Option<usize> {
+        let h = pointer?;
+        let on_label = showing.iter().find(|i| i.label.contains(h));
+        on_label.or_else(|| showing.iter().find(|i| i.gap().is_some_and(|g| g.contains(h)))).map(|i| i.index)
+    }
+}
+
+/// Each box's label: its name, a guess or (on hover) the invitation to name it. The names are arranged together
+/// ([`face_labels`]), so they don't move with the pointer; an invitation goes where it is clear of them.
 fn layout_labels(
     p: &egui::Painter,
     regions: &RegionContext,
@@ -260,8 +247,7 @@ fn layout_labels(
     (pad, caret): (egui::Vec2, f32),
 ) -> Vec<Option<Label>> {
     let t = Tokens::get(p.ctx());
-    // the labels, placed in the regions' order (so they don't move with the pointer), each clear of those before it
-    // and of every box's × (so a click on a label or its ✓ never reaches another box's ×)
+    // the labels are clear of every box's × (so a click on a label or its ✓ never reaches another box's ×)
     let mut placed: Vec<Rect> = boxes.iter().map(|(_, b)| remove_button(*b, clip).expand(2.0)).collect();
     let mut labels: Vec<Option<Label>> = regions
         .photo
@@ -291,27 +277,80 @@ fn layout_labels(
             } else {
                 p.layout_no_wrap(text, t.font(13.0), color)
             };
-            // an invitation comes and goes with the pointer: it is placed after the names, clear of them all, and
-            // never moves one
-            if invitation {
-                return Some(Label { galley, color, fill_alpha, invitation, rect: Rect::NOTHING, caret: None, confirm });
-            }
-            let (rect, caret) = place_label(boxes[index].1, galley.size() + pad * 2.0 + extra, clip, &placed, caret);
-            placed.push(rect);
-            Some(Label { galley, color, fill_alpha, invitation, rect, caret, confirm })
+            // (placed below: the names together, then an invitation, which comes and goes with the pointer, clear of
+            // them all, never moving one)
+            Some(Label { galley, color, fill_alpha, invitation, rect: Rect::NOTHING, side: None, confirm, shown: !invitation })
         })
         .collect();
+    arrange_names(p.ctx(), boxes, &mut labels, &mut placed, clip, (pad, caret));
     // An invitation shows only on hover, so a hidden one takes no room: each is clear of the names, and of the
-    // invitations before it that show with it (the pointer on the box or on the label: [`invitation_shown`]).
+    // invitations that show with it. One that shows stays where it is while the pointer is on its box or on the label,
+    // so the label can be reached. A hidden one comes up only for a pointer on its box (a label that isn't there can't
+    // be pointed at), and not for one on another box's invitation.
+    let photo = regions.photo.id.0;
+    let before = Invitation::showing(p.ctx(), photo, boxes);
+    let pointed = Invitation::pointed(&before, pointer);
+    let mut showing: Vec<Invitation> = Vec::new();
+    for i in before {
+        if let Some(l) = labels[i.index].as_mut().filter(|l| l.invitation)
+            && pointer.is_some_and(|h| i.face.union(i.label).expand(3.0).contains(h))
+            && !placed.iter().any(|o| o.intersects(i.label))
+        {
+            (l.rect, l.side, l.shown) = (i.label, i.side, true);
+            placed.push(i.label);
+            showing.push(i);
+        }
+    }
     for (index, label) in labels.iter_mut().enumerate() {
-        if let Some(l) = label.as_mut().filter(|l| l.invitation) {
-            (l.rect, l.caret) = place_label(boxes[index].1, l.galley.size() + pad * 2.0, clip, &placed, caret);
-            if invitation_shown(boxes[index].1, l.rect, pointer) {
+        if let Some(l) = label.as_mut().filter(|l| l.invitation && !l.shown) {
+            let face = boxes[index].1;
+            Spot { rect: l.rect, side: l.side } = place_label(face, l.galley.size() + pad * 2.0, clip, &placed, caret);
+            if pointed.is_none_or(|i| i == index) && pointer.is_some_and(|h| face.expand(3.0).contains(h)) {
+                l.shown = true;
                 placed.push(l.rect);
+                showing.push(Invitation { photo, index, face, label: l.rect, side: l.side });
             }
         }
     }
+    p.ctx().data_mut(|d| d.insert_temp(Invitation::key(), showing));
     labels
+}
+
+/// Puts the names (the labels that aren't invitations) where [`face_labels`] arranges them, clear of `placed`, and adds
+/// them to it.
+fn arrange_names(
+    ctx: &egui::Context,
+    boxes: &[(lightcraft_geom::Rect, Rect)],
+    labels: &mut [Option<Label>],
+    placed: &mut Vec<Rect>,
+    clip: Rect,
+    (pad, caret): (egui::Vec2, f32),
+) {
+    let faces: Vec<Rect> = boxes.iter().map(|(_, b)| *b).collect();
+    let size = |l: &Label| l.galley.size() + pad * 2.0 + vec2(if l.confirm.is_some() { CONFIRM_WIDTH } else { 0.0 }, 0.0);
+    let names: Vec<(usize, egui::Vec2)> =
+        labels.iter().enumerate().filter_map(|(index, l)| l.as_ref().filter(|l| !l.invitation).map(|l| (index, size(l)))).collect();
+    let spots = face_labels::arranged(ctx, &faces, &names, clip, placed, caret);
+    for ((index, _), spot) in names.iter().zip(spots) {
+        if let Some(l) = labels[*index].as_mut() {
+            (l.rect, l.side) = (spot.rect, spot.side);
+            placed.push(spot.rect);
+        }
+    }
+}
+
+/// A label's plate at `spot`, with its caret to the face, or, away from the face, a line to it: light with a dark keyline,
+/// so it shows on any photo.
+fn paint_plate(p: &egui::Painter, spot: Spot, face: Rect, fill: Color32, caret: f32) {
+    if let Some(line) = spot.leader(face) {
+        p.line_segment(line, Stroke::new(3.0, Color32::from_black_alpha(170)));
+        p.line_segment(line, Stroke::new(1.2, Color32::from_gray(215)));
+    }
+    p.rect_filled(spot.rect, 3.0, fill);
+    p.rect_stroke(spot.rect, 3.0, Stroke::new(1.0, Color32::from_black_alpha(160)), StrokeKind::Inside);
+    if let Some(tri) = spot.caret(face, caret) {
+        p.add(egui::Shape::convex_polygon(tri.to_vec(), fill, Stroke::NONE));
+    }
 }
 
 pub(super) fn region_overlay(
@@ -343,8 +382,11 @@ pub(super) fn region_overlay(
         })
         .collect();
     // the box the pointer is on, or the one being dragged: it is drawn and laid out last, so its handles, × and
-    // label are on top of a box it overlaps
-    let hot = hot_box(ui, &boxes, live.map(|(i, _)| i), pointer, clip);
+    // label are on top of a box it overlaps (a pointer on a box's invitation is that box's, also where the label lies over another box; a press that began on
+    // another box's controls stays with that box)
+    let pointed = Invitation::pointed(&Invitation::showing(ui.ctx(), photo.id.0, &boxes), pointer)
+        .filter(|i| !ui.input(|s| s.pointer.any_down()) || ui.data(|d| d.get_temp(egui::Id::unique("region-hot"))) == Some(*i));
+    let hot = hot_box(ui, &boxes, live.map(|(i, _)| i).or(pointed), pointer, clip);
     let (pad, caret) = (vec2(14.0, 7.0), 5.0);
     let labels = layout_labels(p, regions, &boxes, (live.is_some(), pointer), clip, (pad, caret));
     let mut edit = None;
@@ -422,20 +464,15 @@ pub(super) fn region_overlay(
                 edit = Some(RegionEdit::Remove(index));
             }
         }
-        let Some(Label { galley, color, fill_alpha, invitation, rect: label, caret: tip, confirm }) = labels[index].clone() else { continue };
+        let Some(Label { galley, color, fill_alpha, rect: label, side, confirm, shown, .. }) = labels[index].clone() else { continue };
         let is_face = r.kind == lightcraft_meta::RegionKind::Face;
         let hint = hints.and_then(|h| h.by_index.get(&index));
         let editing_this = editing.as_ref().is_some_and(|e| e.photo == photo.id.0 && e.index == index);
-        if invitation && !(editing_this || invitation_shown(rect, label, pointer)) {
+        if !(editing_this || shown) {
             continue;
         }
         let fill = Color32::from_rgba_unmultiplied(56, 56, 56, fill_alpha);
-        p.rect_filled(label, 3.0, fill);
-        p.rect_stroke(label, 3.0, Stroke::new(1.0, Color32::from_black_alpha(160)), StrokeKind::Inside);
-        if let Some((tip, base)) = tip {
-            let cx = rect.center().x.clamp(label.left() + caret + 4.0, label.right() - caret - 4.0);
-            p.add(egui::Shape::convex_polygon(vec![pos2(cx - caret, base), pos2(cx + caret, base), pos2(cx, tip)], fill, Stroke::NONE));
-        }
+        paint_plate(p, Spot { rect: label, side }, rect, fill, caret);
         p.galley(label.min + pad, galley, color);
         let check = confirm.as_ref().map(|_| confirm_button(label, pad));
         let mut label_stop = None;
@@ -1480,6 +1517,15 @@ mod region_drag_tests {
     /// A 400 × 400 px loupe showing a 100 × 100 photo with these face boxes (so 0.01 is 4 px): its context, and a
     /// frame runner.
     fn loupe(regions: Vec<lightcraft_geom::Rect>) -> (egui::Context, impl FnMut(&[egui::Event]) -> Option<RegionEdit>) {
+        let (ctx, mut frame) = loupe_of(regions, Some("Jane"));
+        (ctx, move |events: &[egui::Event]| frame(events).0)
+    }
+
+    /// [`loupe`] with every face named `name`; a frame also gives the index of the face whose name box is open.
+    fn loupe_of(
+        regions: Vec<lightcraft_geom::Rect>,
+        name: Option<&str>,
+    ) -> (egui::Context, impl FnMut(&[egui::Event]) -> (Option<RegionEdit>, Option<usize>)) {
         let ctx = egui::Context::default();
         crate::theme::install_fonts(&ctx);
         crate::theme::apply(&ctx);
@@ -1498,9 +1544,9 @@ mod region_drag_tests {
         );
         photo.meta.regions = regions
             .into_iter()
-            .map(|rect| lightcraft_meta::Region { rect, kind: lightcraft_meta::RegionKind::Face, name: Some("Jane".into()), description: None })
+            .map(|rect| lightcraft_meta::Region { rect, kind: lightcraft_meta::RegionKind::Face, name: name.map(Into::into), description: None })
             .collect();
-        let mut editing = None;
+        let mut editing: Option<crate::state::NameEdit> = None;
         let runner = ctx.clone();
         let frame = move |events: &[egui::Event]| {
             let mut edit = None;
@@ -1519,7 +1565,7 @@ mod region_drag_tests {
                 });
             });
             output.textures_delta.clear();
-            edit
+            (edit, editing.as_ref().map(|e| e.index))
         };
         (runner, frame)
     }
@@ -1628,10 +1674,40 @@ mod region_drag_tests {
                 movable: true,
             };
             let labels = layout_labels(&ui.painter_at(canvas), &regions, &boxes, (false, Some(boxes[8].1.center())), canvas, (vec2(14.0, 7.0), 5.0));
-            against = labels[8].as_ref().map(|l| l.invitation && l.caret.is_some());
+            against = labels[8].as_ref().map(|l| l.invitation && l.side.is_some());
         });
         output.textures_delta.clear();
         assert_eq!(against, Some(true), "the hovered face's invitation has its caret on the face");
+    }
+
+    /// Two nameless faces, one under the other, with no room above the upper one: the invitations of both go between the
+    /// boxes, or over the other's box. Moving from a face to its invitation and clicking names that face, either way.
+    #[test]
+    fn a_nameless_face_keeps_its_invitation_beside_a_neighbour() {
+        let mut wrong = Vec::new();
+        // the upper box is at y 0..80 px. With 30 px between the boxes both invitations want that strip; with 8 px each
+        // lies over the other box, and on narrow boxes the upper one's invitation slides sideways past the lower one's ×
+        for (half_width, gap, index, from, to) in [
+            (0.25, 30.0, 0, 30.0_f32, 100.0_f32),
+            (0.25, 30.0, 1, 160.0, 90.0),
+            (0.25, 8.0, 0, 30.0, 100.0),
+            (0.25, 8.0, 1, 140.0, 68.0),
+            (0.1, 8.0, 0, 30.0, 100.0),
+            (0.1, 8.0, 1, 140.0, 68.0),
+        ] {
+            let face = |top: f64| lightcraft_geom::Rect { x0: 0.5 - half_width, y0: top / 400.0, x1: 0.5 + half_width, y1: (top + 80.0) / 400.0 };
+            let (_, mut frame) = loupe_of(vec![face(0.0), face(80.0 + gap)], None);
+            for step in 0..=20u8 {
+                frame(&[egui::Event::PointerMoved(pos2(200.0, egui::lerp(from..=to, f32::from(step) / 20.0)))]);
+            }
+            frame(&[]);
+            let [down, up] = click(pos2(200.0, to));
+            let opened = [frame(&[down]).1, frame(&[up]).1, frame(&[]).1];
+            if opened[2] != Some(index) {
+                wrong.push((half_width, gap, index, opened[2]));
+            }
+        }
+        assert!(wrong.is_empty(), "(half width, gap, face, face named): {wrong:?}");
     }
 
     /// Invitations that show together don't overlap, also when the pointer is on one's label inside another's box.
@@ -1686,6 +1762,8 @@ mod region_drag_tests {
         // B (and not near A), and whose own invitation, above it, would lie over A's label
         let b = Rect::from_min_max(pos2(a.center().x - 50.0, label_a.bottom() - 6.0), pos2(a.center().x + 50.0, label_a.bottom() + 64.0));
         let pointer = pos2(label_a.center().x, label_a.bottom() - 2.0);
+        // A's invitation comes up with the pointer on A, then the pointer moves onto it
+        labels_of(&[a, b], Some(a.center()));
         assert!(b.contains(pointer) && !a.expand(3.0).contains(pointer), "the pointer is on A's label, in B and not near A");
         let shown = labels_of(&[a, b], Some(pointer));
         assert_eq!(shown[0], label_a, "A's invitation is where it was");
