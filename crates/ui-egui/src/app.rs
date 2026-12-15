@@ -417,7 +417,7 @@ impl LightcraftApp {
             };
             if let Some(message) = completed {
                 let until = self.tick_now() + TOAST_SECONDS;
-                self.set_toast_before_warning(message, until, true);
+                self.ui.toast = Some((message, until, None));
             }
         }
         // photos whose Auto white balance stayed as it was, their pixels not loading: said, not only logged
@@ -426,8 +426,7 @@ impl LightcraftApp {
             let message =
                 i18n::tr_format!("Auto white balance kept on {count} photo{}: the pixels could not be read.", i18n::plural_s(kept), count = kept);
             let until = self.tick_now() + TOAST_SECONDS;
-            self.ui.kept_wb_toast = Some((message.clone(), until));
-            self.ui.toast = Some((message, until, None));
+            self.ui.kept_wb_toast = Some((message, until));
         }
         // a conversion that went on without a measurement: the scan could not be measured (rule: no partial result as success)
         if matches!(id, "develop.negative" | "develop.negativePick")
@@ -435,7 +434,7 @@ impl LightcraftApp {
         {
             let message = i18n::tr_format!("The scan could not be measured, so the film preset's levels are used: {why}", why = why);
             let until = self.tick_now() + 6.0;
-            self.set_toast_before_warning(message, until, false);
+            self.ui.toast = Some((message, until, None));
         }
         if r.is_ok() && matches!(id, "photo.label" | "photo.clearLabel") {
             // Clear Color Label takes no colour: whatever `label` it is given, the photo's label is cleared
@@ -668,23 +667,7 @@ impl LightcraftApp {
     /// A toast that stays `secs` seconds (messages that say where to look or what to do next).
     pub fn toast_for(&mut self, _ctx: &egui::Context, text: impl Into<String>, secs: f64) {
         let until = self.tick_now() + secs;
-        self.set_toast_before_warning(text.into(), until, true);
-    }
-
-    /// Shows `text` until `until`, before the warning that a command's photo could not be read while it shows (a toast
-    /// set meanwhile doesn't replace it). The warning keeps the expiry it was given, so later toasts can't keep an old
-    /// read failure announced: with `end_with_warning` the combined toast ends when the warning does, if that is
-    /// sooner; an error the user has to read keeps its own time.
-    fn set_toast_before_warning(&mut self, mut text: String, mut until: f64, end_with_warning: bool) {
-        let t = self.tick_now();
-        if let Some((warning, w_until)) = self.ui.kept_wb_toast.as_ref().filter(|(_, u)| *u >= t) {
-            let sep = if text.ends_with(['.', '!', '?']) { " " } else { ". " };
-            text = format!("{text}{sep}{warning}");
-            if end_with_warning {
-                until = until.min(*w_until);
-            }
-        }
-        self.ui.toast = Some((text, until, None));
+        self.ui.toast = Some((text.into(), until, None));
     }
 
     /// Reverse geocoding: say how a place-names download ended (a failure stays readable, with what to do).
@@ -819,7 +802,7 @@ impl LightcraftApp {
     /// A toast for an error the user has to read and act on (stays 6 s).
     pub fn toast_error(&mut self, _ctx: &egui::Context, text: impl Into<String>) {
         let until = self.tick_now() + 6.0;
-        self.set_toast_before_warning(text.into(), until, false);
+        self.ui.toast = Some((text.into(), until, None));
     }
 
     /// The process is about to end (settings and library are saved by then): make sure nothing is

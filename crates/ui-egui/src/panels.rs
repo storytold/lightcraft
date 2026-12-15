@@ -100,6 +100,18 @@ fn toast_id() -> egui::Id {
     egui::Id::unique("toast")
 }
 
+/// What the HUD toast shows at `now` (seconds of app time) and when it ends: the toast, then the warning that a
+/// command's photo could not be read, on separate lines, each only while it has not expired. The two are set apart
+/// so a toast set while the warning shows neither replaces it nor cuts it short.
+pub(crate) fn shown_toast(ui: &crate::state::UiState, now: f64) -> Option<(String, f64)> {
+    let lines =
+        [ui.toast.as_ref().map(|(text, until, _)| (text.as_str(), *until)), ui.kept_wb_toast.as_ref().map(|(text, until)| (text.as_str(), *until))];
+    let lines: Vec<(&str, f64)> = lines.into_iter().flatten().filter(|(_, until)| now <= *until).collect();
+    // (the fade belongs to what stays longest)
+    let until = lines.iter().map(|(_, until)| *until).reduce(f64::max)?;
+    Some((lines.iter().map(|(text, _)| *text).collect::<Vec<_>>().join("\n"), until))
+}
+
 /// The HUD toast at the bottom centre of the canvas.
 ///
 /// With nothing open it is painted on the foreground, above the canvas and Lights Out. A dialog, prompt, blocking
@@ -110,11 +122,15 @@ fn toast_id() -> egui::Id {
 /// the backdrop veils it.)
 pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     let now = app.tick_now();
-    let Some((text, until, label)) = app.ui.toast.clone() else { return };
-    if now > until {
+    if app.ui.toast.as_ref().is_some_and(|(_, until, _)| now > *until) {
         app.ui.toast = None;
-        return;
     }
+    if app.ui.kept_wb_toast.as_ref().is_some_and(|(_, until)| now > *until) {
+        app.ui.kept_wb_toast = None;
+    }
+    let Some((text, until)) = shown_toast(&app.ui, now) else { return };
+    let ends = [app.ui.toast.as_ref().map(|t| t.1), app.ui.kept_wb_toast.as_ref().map(|t| t.1)].map(|e| e.map_or(0, f64::to_bits));
+    let label = app.ui.toast.as_ref().and_then(|(_, _, label)| *label);
     let Some(canvas) = app.canvas_rect else { return };
     let t = Tokens::get(ctx);
     let fade = ((until - now) / 0.25).clamp(0.0, 1.0) as f32;
@@ -144,9 +160,9 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     } else {
         paint(&painter);
     }
-    // A new toast has a new expiry, but its live node stays the same during the fade.
+    // A new toast or warning has a new expiry, but its live node stays the same during the fade.
     // Unlike a focusable widget, the paint's accessible label does not intercept any input.
-    ctx.accesskit_node_builder(egui::Id::unique(("lc-toast", until.to_bits())), |node| {
+    ctx.accesskit_node_builder(egui::Id::unique(("lc-toast", ends)), |node| {
         node.set_role(egui::accesskit::Role::Label);
         node.set_value(text);
         node.set_live(egui::accesskit::Live::Polite);
