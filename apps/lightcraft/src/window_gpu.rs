@@ -6,16 +6,22 @@
 //!   eframe's glow) is *probed* before the window opens: a device is created with an error handler
 //!   that logs instead of panicking, and egui's pipeline is built inside error scopes. The first
 //!   that builds cleanly is handed to eframe as an existing device (so its error handler stays).
-//! - **Everywhere:** a marker file names the renderer being started and is removed once the
+//! - **Everywhere:** a marker file names the renderer being started and is emptied once the
 //!   window's renderer is up. Left behind — the start died or panicked — the next launch tries that
-//!   renderer last; [`relaunch_after_failure`] starts that next launch right away.
+//!   renderer last; [`relaunch_after_failure`] starts that next launch right away. The copy that
+//!   starts holds an OS lock on the marker, so a second copy starting at the same time sees a live
+//!   start, not a dead one, and leaves the marker alone; a crash or kill releases the lock. A copy
+//!   whose start hangs without dying still holds it: end it to clear the way.
 //! - The renderer that worked is remembered (`<config>/window-renderer`, Windows only) and tried
 //!   first next time. `LIGHTCRAFT_GPU_BACKEND=dx12|vulkan|gl|glow` (or `WGPU_BACKEND`) forces one.
 
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupExisting};
 use eframe::wgpu;
 use lightcraft_engine::gpu::backend::{self, Backends, WindowRenderer};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{Seek, Write};
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Environment variable counting automatic relaunches after a failed start (bounds the chain).
 const RETRY_VAR: &str = "LIGHTCRAFT_WINDOW_RETRY";
@@ -34,11 +40,16 @@ pub struct Chosen {
 /// Files under the settings folder (`None` dir: write nothing — `--memory`, `LIGHTCRAFT_NO_PREFS`).
 pub struct Files {
     dir: Option<PathBuf>,
+    /// The marker this copy armed, with its lock held: the lock says "a start is in flight here".
+    held: Mutex<Option<File>>,
 }
 
 impl Files {
     pub fn new(dir: Option<PathBuf>) -> Self {
-        Self { dir }
+        Self { dir, held: Mutex::new(None) }
+    }
+    fn held(&self) -> MutexGuard<'_, Option<File>> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
     fn marker(&self) -> Option<PathBuf> {
         self.dir.as_ref().map(|d| d.join("window-init.marker"))
@@ -63,29 +74,85 @@ impl Files {
             log::warn!("window: could not write {}: {e}", p.display());
         }
     }
-    /// The renderer the last start died in (marker left behind), removing the marker.
+    /// The renderer the last start died in (marker left behind), clearing the marker. A marker
+    /// whose lock another running copy holds is that copy's start in flight: not a failure, not
+    /// touched. A marker without a lock holder (a crash, an older version's) is a failed start.
     pub fn take_failed(&self) -> Option<WindowRenderer> {
         let m = self.marker()?;
-        let r = Self::read(Some(m.clone()));
-        let _ = std::fs::remove_file(m);
-        r
+        // a marker that can't be written is still read (and `clear` deletes it if it can't be emptied)
+        let mut f = OpenOptions::new().read(true).write(true).open(&m).or_else(|_| File::open(&m)).ok()?;
+        match f.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return None,
+            // a file system without locks: read it as before
+            Err(TryLockError::Error(e)) => log::warn!("window: can't lock {}: {e}", m.display()),
+        }
+        // through the locked handle: on Windows a lock refuses reads through any other
+        let mut text = String::new();
+        let _ = std::io::Read::read_to_string(&mut f, &mut text);
+        if !text.is_empty() {
+            Self::clear(&f, Some(m));
+        }
+        let _ = f.unlock();
+        WindowRenderer::parse(&text)
     }
-    /// Before the window opens: record what is being started.
+    /// Empty the marker through its locked handle; only if that fails, delete it.
+    fn clear(f: &File, path: Option<PathBuf>) {
+        if f.set_len(0).is_err()
+            && let Some(p) = path
+        {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    /// Before the window opens: record what is being started, holding the marker's lock until
+    /// the start finishes. Another copy's start in flight keeps its marker (this one writes none).
     pub fn arm(&self, r: WindowRenderer) {
-        Self::write(self.marker(), r);
+        let Some(p) = self.marker() else { return };
+        let mut held = self.held();
+        if held.is_none() {
+            if let Some(d) = p.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let f = match OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&p) {
+                Ok(f) => f,
+                Err(e) => return log::warn!("window: could not write {}: {e}", p.display()),
+            };
+            match f.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => return log::info!("window: another copy is starting its window; no marker written"),
+                Err(TryLockError::Error(e)) => log::warn!("window: can't lock {}: {e}", p.display()),
+            }
+            *held = Some(f);
+        }
+        let Some(f) = held.as_mut() else { return };
+        // on disk before the driver is touched: a driver fault can take the machine down with it
+        let written =
+            f.set_len(0).and_then(|()| f.rewind()).and_then(|()| f.write_all(format!("{}\n", r.name()).as_bytes())).and_then(|()| f.sync_all());
+        if let Err(e) = written {
+            log::warn!("window: could not write {}: {e}", p.display());
+        }
     }
-    /// The window's renderer is up: clear the marker and (Windows) remember it.
+    /// The window's renderer is up: empty the marker (it is never deleted, so every copy locks the
+    /// same file; an empty one names no failed start) and (Windows) remember the renderer.
     pub fn started(&self, r: WindowRenderer) {
-        if let Some(m) = self.marker() {
-            let _ = std::fs::remove_file(m);
+        if let Some(f) = self.held().take() {
+            Self::clear(&f, self.marker());
+            let _ = f.unlock();
         }
         if cfg!(windows) {
             Self::write(self.remembered(), r);
         }
     }
-    /// The marker is still there: the window never came up.
+    /// Whether this copy armed the marker and the start has not come up.
     pub fn armed(&self) -> bool {
-        self.marker().is_some_and(|m| m.exists())
+        self.held().is_some()
+    }
+    /// Hand the marker on: keep the file, drop the lock, so the copy started next reads it as the
+    /// failed start (this copy is still alive, and would otherwise look like a start in flight).
+    fn release_for_relaunch(&self) {
+        if let Some(f) = self.held().take() {
+            let _ = f.unlock();
+        }
     }
 }
 
@@ -253,23 +320,174 @@ pub fn check_pipeline(device: &wgpu::Device, build: impl FnOnce(&wgpu::Device)) 
 
 /// The start failed (error or panic) before the window's renderer came up: start the app again,
 /// which then tries the next renderer. `false`: not relaunched (it came up, nothing written to
-/// disk, or the retries are used up).
-pub fn relaunch_after_failure(files: &Files) -> bool {
+/// disk, or the retries are used up). `before_spawn` runs once the decision to retry is made and
+/// before the new process exists, so a resource the new process must own (the Nightly session
+/// lease) is released first. `cpu_only` keeps GPU compute off in the new process: this start
+/// turned it off for a crash or loss marker it removed, or a relaunch had set `LIGHTCRAFT_GPU=0`
+/// for it (which this process's children no longer inherit, so the retry sets it again). The new
+/// process gets `LIGHTCRAFT_GPU=0` unless the user's own off value is already in the environment,
+/// which is left as it is. If this start was itself a GPU-loss restart, the retry carries that
+/// marker forward so the window that comes up still shows the reset notice and keeps the
+/// repeat-loss guard.
+pub fn relaunch_after_failure(files: &Files, cpu_only: bool, before_spawn: impl FnOnce()) -> bool {
     if !files.armed() {
         return false;
     }
-    let tries = std::env::var(RETRY_VAR).ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    // this start failed: the marker now belongs to the next one (relaunched, or started later while
+    // this copy shows its error), and a lock still held here would hide it from that one
+    files.release_for_relaunch();
+    log::warn!("window: the renderer failed to start; starting again with the next one");
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    respawn(&args, RespawnReason::RendererFailure, cpu_only, before_spawn)
+}
+
+/// The window stopped on a lost GPU device (issue #1337): start the app again with `args`, which
+/// renders on the CPU. Counts against the same bound as [`relaunch_after_failure`], so a device
+/// that keeps dying ends in the dialog, not a loop. `false`: not relaunched.
+/// `cpu_only` keeps GPU compute off in the new process (it gets `LIGHTCRAFT_GPU=0`, unless the
+/// user's own off value is already set and is left as it is), for when the loss could not be
+/// recorded in the settings folder.
+pub fn relaunch_after_gpu_lost(args: Vec<std::ffi::OsString>, cpu_only: bool, before_spawn: impl FnOnce()) -> bool {
+    log::warn!("window: the GPU device was lost; starting again");
+    respawn(&args, RespawnReason::GpuLost, cpu_only, before_spawn)
+}
+
+/// Set on the process [`relaunch_after_gpu_lost`] starts (and on a renderer retry of it), so it can
+/// say why it restarted.
+const GPU_LOST_VAR: &str = "LIGHTCRAFT_GPU_LOST_RESTART";
+/// Set alongside `LIGHTCRAFT_GPU=0` when a relaunch turned GPU compute off itself, so child
+/// processes drop the relaunch's `LIGHTCRAFT_GPU` while a user's own `LIGHTCRAFT_GPU=0` stays.
+const RELAUNCH_CPU_ONLY_VAR: &str = "LIGHTCRAFT_GPU_RELAUNCH_CPU_ONLY";
+/// Environment variable that disables GPU compute for the process (`lightcraft-gpu`).
+const GPU_VAR: &str = "LIGHTCRAFT_GPU";
+
+/// One-shot environment markers carried across an automatic relaunch, read once at start-up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RelaunchEnv {
+    /// This start is part of a GPU-loss restart chain: made by [`relaunch_after_gpu_lost`], or by a
+    /// renderer retry of such a start.
+    pub after_gpu_lost: bool,
+    /// The relaunch itself set `LIGHTCRAFT_GPU=0`, so children must not inherit it.
+    pub relaunch_set_gpu_off: bool,
+}
+
+impl RelaunchEnv {
+    /// Decide this start's relaunch state from the raw environment values.
+    ///
+    /// `LIGHTCRAFT_GPU` is marked for stripping only when [`RELAUNCH_CPU_ONLY_VAR`] says the
+    /// relaunch set it, never when a user set `LIGHTCRAFT_GPU=0` themselves.
+    pub fn from_env(gpu_lost: Option<&str>, relaunch_cpu_only: Option<&str>) -> Self {
+        Self { after_gpu_lost: gpu_lost == Some("1"), relaunch_set_gpu_off: relaunch_cpu_only == Some("1") }
+    }
+
+    /// Environment variables this process must strip from child processes it spawns.
+    pub fn vars_to_strip(self) -> &'static [&'static str] {
+        if self.relaunch_set_gpu_off {
+            &[GPU_LOST_VAR, RELAUNCH_CPU_ONLY_VAR, RETRY_VAR, GPU_VAR]
+        } else {
+            &[GPU_LOST_VAR, RELAUNCH_CPU_ONLY_VAR, RETRY_VAR]
+        }
+    }
+
+    /// Strip one-shot relaunch variables from `cmd` before spawning a child process.
+    pub fn strip_from(self, cmd: &mut std::process::Command) {
+        for var in self.vars_to_strip() {
+            cmd.env_remove(var);
+        }
+    }
+}
+
+static RELAUNCH_ENV: std::sync::OnceLock<RelaunchEnv> = std::sync::OnceLock::new();
+
+/// Read the one-shot relaunch environment markers once at start-up and store them for the rest of
+/// the process. Later queries and child-process sanitizers use this cached decision.
+pub fn init_relaunch_env() -> RelaunchEnv {
+    *RELAUNCH_ENV.get_or_init(|| {
+        let gpu_lost = std::env::var(GPU_LOST_VAR).ok();
+        let cpu_only = std::env::var(RELAUNCH_CPU_ONLY_VAR).ok();
+        RelaunchEnv::from_env(gpu_lost.as_deref(), cpu_only.as_deref())
+    })
+}
+
+/// The cached relaunch markers from start-up (initialising them on first use if
+/// [`init_relaunch_env`] has not run yet, e.g. in tests).
+pub fn relaunch_env() -> RelaunchEnv {
+    init_relaunch_env()
+}
+
+/// This start is part of a GPU-loss restart chain (see [`RelaunchEnv::after_gpu_lost`]).
+pub fn relaunched_after_gpu_lost() -> bool {
+    relaunch_env().after_gpu_lost
+}
+
+/// Strip one-shot relaunch variables from `cmd` so spawned children do not inherit them.
+pub fn strip_relaunch_env(cmd: &mut std::process::Command) {
+    relaunch_env().strip_from(cmd);
+}
+
+/// Matches `lightcraft_gpu::env_disabled`'s accepted off values for `LIGHTCRAFT_GPU`.
+fn is_gpu_disabled_value(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"))
+}
+
+/// Why LightCraft is relaunching itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RespawnReason {
+    /// Pre-app renderer startup failed: try the next renderer, carrying [`GPU_LOST_VAR`] forward
+    /// when this start was itself a GPU-loss restart.
+    RendererFailure,
+    /// The running window lost its GPU device: mark the restart with [`GPU_LOST_VAR`].
+    GpuLost,
+}
+
+/// Build the relaunch command: strip inherited one-shot markers first, then set the retry counter
+/// and any markers needed for the new launch. A pre-app renderer retry after a GPU-loss restart
+/// keeps [`GPU_LOST_VAR`] so the window that opens still shows the reset notice and keeps the
+/// repeat-loss guard; an ordinary renderer retry does not. When the user already disabled GPU
+/// compute via `LIGHTCRAFT_GPU`, leave that variable alone without setting
+/// [`RELAUNCH_CPU_ONLY_VAR`] so later children keep the user's setting.
+fn build_respawn_command(
+    exe: &std::path::Path,
+    args: &[std::ffi::OsString],
+    tries: u32,
+    current: RelaunchEnv,
+    current_gpu_var: Option<&str>,
+    reason: RespawnReason,
+    cpu_only: bool,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(exe);
+    current.strip_from(&mut command);
+    command.args(args).env(RETRY_VAR, (tries + 1).to_string());
+    if reason == RespawnReason::GpuLost || current.after_gpu_lost {
+        command.env(GPU_LOST_VAR, "1");
+    }
+    if cpu_only {
+        let user_disabled_gpu = !current.relaunch_set_gpu_off && is_gpu_disabled_value(current_gpu_var);
+        if !user_disabled_gpu {
+            command.env(GPU_VAR, "0").env(RELAUNCH_CPU_ONLY_VAR, "1");
+        }
+    }
+    command
+}
+
+fn retries() -> u32 {
+    std::env::var(RETRY_VAR).ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0)
+}
+
+/// Start this program again with `args`, counting the relaunch. `before_spawn` runs once the
+/// decision is made and before the new process exists, so a resource the new process must own (the
+/// Nightly session lease) is released first.
+fn respawn(args: &[std::ffi::OsString], reason: RespawnReason, cpu_only: bool, before_spawn: impl FnOnce()) -> bool {
+    let tries = retries();
     if tries >= MAX_RETRIES {
+        log::error!("window: relaunched {tries} times already; not again");
         return false;
     }
     let Ok(exe) = std::env::current_exe() else { return false };
-    log::warn!("window: the renderer failed to start; starting again with the next one");
-    std::process::Command::new(exe)
-        .args(std::env::args_os().skip(1))
-        .env(RETRY_VAR, (tries + 1).to_string())
-        .spawn()
-        .map_err(|e| log::error!("window: could not start again: {e}"))
-        .is_ok()
+    before_spawn();
+    let current_gpu_var = std::env::var(GPU_VAR).ok();
+    let mut command = build_respawn_command(&exe, args, tries, relaunch_env(), current_gpu_var.as_deref(), reason, cpu_only);
+    command.spawn().map_err(|e| log::error!("window: could not start again: {e}")).is_ok()
 }
 
 /// Only DX12 windows use the compositor; fallback renderers retain their normal presentation.
@@ -299,26 +517,99 @@ mod tests {
         d
     }
 
-    /// The marker names the renderer being started; left behind, the next start reads it as the
-    /// failed one (and removes it); a good start removes it and remembers the renderer (Windows).
+    /// Bytes in the marker, `None` when the file is gone (metadata, not a read: on Windows a held
+    /// lock refuses reads).
+    fn marker_len(f: &Files) -> Option<u64> {
+        std::fs::metadata(f.marker().unwrap()).ok().map(|m| m.len())
+    }
+
+    /// The marker names the renderer being started; left behind by a copy that is gone, the next
+    /// start reads it as the failed one (and clears it); a good start clears it and remembers
+    /// the renderer (Windows).
     #[test]
     fn marker_records_the_failed_renderer() {
         let d = dir("marker");
         let f = Files::new(Some(d.clone()));
         let dx = WindowRenderer::Wgpu(Backends::DX12);
         f.arm(dx);
-        assert!(f.armed());
-        assert_eq!(f.take_failed(), Some(dx));
-        assert!(!f.armed());
-        assert_eq!(f.take_failed(), None);
-        f.arm(WindowRenderer::Glow);
-        f.started(WindowRenderer::Glow);
-        assert!(!f.armed());
-        assert_eq!(Files::read(f.remembered()), cfg!(windows).then_some(WindowRenderer::Glow));
+        assert!(f.armed() && marker_len(&f) > Some(0));
+        // the start died: the OS releases its lock, the marker stays (unlocked by hand: a sibling
+        // test spawning a process can hold a copy of our descriptor, and a flock lasts while one is open)
+        f.release_for_relaunch();
+        drop(f);
+        let next = Files::new(Some(d.clone()));
+        assert_eq!(next.take_failed(), Some(dx));
+        assert_eq!(marker_len(&next), Some(0), "taken: the marker is emptied, not deleted");
+        assert_eq!(next.take_failed(), None);
+        next.arm(WindowRenderer::Glow);
+        next.started(WindowRenderer::Glow);
+        assert!(!next.armed() && marker_len(&next) == Some(0));
+        assert_eq!(Files::read(next.remembered()), cfg!(windows).then_some(WindowRenderer::Glow));
         // nothing written without a settings folder
         let none = Files::new(None);
         none.arm(dx);
-        assert!(!none.armed() && !relaunch_after_failure(&none));
+        assert!(!none.armed() && !relaunch_after_failure(&none, false, || {}));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A second copy started on the same settings folder while the first is still starting finds
+    /// the first's marker: that is a start in flight, not a failure. It leaves the marker (and
+    /// the first's later clean start) alone, and writes none of its own.
+    #[test]
+    fn a_marker_of_a_live_copy_is_not_a_failure() {
+        let d = dir("live-marker");
+        let first = Files::new(Some(d.clone()));
+        let dx = WindowRenderer::Wgpu(Backends::DX12);
+        first.arm(dx);
+        let second = Files::new(Some(d.clone()));
+        assert_eq!(second.take_failed(), None, "the first copy is still starting");
+        assert!(marker_len(&second) > Some(0), "its marker is not cleared");
+        second.arm(WindowRenderer::Glow);
+        assert!(!second.armed(), "the second copy does not take over the first's marker");
+        second.started(WindowRenderer::Glow);
+        assert!(marker_len(&second) > Some(0), "nor does its start clear it");
+        first.started(dx);
+        assert_eq!(marker_len(&first), Some(0));
+        assert_eq!(Files::new(Some(d.clone())).take_failed(), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The relaunch after a failed start hands the marker on while the failed copy is still alive:
+    /// the copy it starts reads the failed renderer from it.
+    #[test]
+    fn the_relaunched_copy_reads_the_marker_of_its_failed_parent() {
+        let d = dir("relaunch-marker");
+        let parent = Files::new(Some(d.clone()));
+        let dx = WindowRenderer::Wgpu(Backends::DX12);
+        parent.arm(dx);
+        parent.release_for_relaunch();
+        assert!(!parent.armed());
+        assert_eq!(Files::new(Some(d.clone())).take_failed(), Some(dx));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A marker that can be read but not written (its permissions changed, a settings folder
+    /// copied from another account) still names the failed start: the next start does not retry
+    /// the renderer that died.
+    #[test]
+    fn a_read_only_marker_still_names_the_failed_start() {
+        let d = dir("read-only-marker");
+        let first = Files::new(Some(d.clone()));
+        let metal = WindowRenderer::Wgpu(Backends::METAL);
+        first.arm(metal);
+        first.release_for_relaunch();
+        drop(first);
+        let path = d.join("window-init.marker");
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).unwrap();
+        assert_eq!(Files::new(Some(d.clone())).take_failed(), Some(metal));
+        if let Ok(m) = std::fs::metadata(&path) {
+            let mut perms = m.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(&path, perms);
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -448,5 +739,103 @@ mod tests {
         choose(&f, false);
         assert!(f.armed(), "the window-init marker must be written while the renderer is probed");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn cmd_env<'a>(cmd: &'a std::process::Command, key: &str) -> Option<Option<&'a std::ffi::OsStr>> {
+        cmd.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new(key)).map(|(_, v)| v)
+    }
+
+    /// Issue #5513: one-shot relaunch markers are stripped from spawned children, while a user's
+    /// own `LIGHTCRAFT_GPU=0` is never dropped.
+    #[test]
+    fn relaunch_env_strips_relaunch_markers_and_keeps_user_gpu_setting() {
+        let plain = RelaunchEnv::from_env(None, None);
+        assert!(!plain.after_gpu_lost && !plain.relaunch_set_gpu_off);
+        assert!(!plain.vars_to_strip().contains(&GPU_VAR));
+
+        let gpu_lost_only = RelaunchEnv::from_env(Some("1"), None);
+        assert!(gpu_lost_only.after_gpu_lost && !gpu_lost_only.relaunch_set_gpu_off);
+        let mut child = std::process::Command::new("child");
+        gpu_lost_only.strip_from(&mut child);
+        assert_eq!(cmd_env(&child, GPU_LOST_VAR), Some(None), "restart marker stripped");
+        assert_eq!(cmd_env(&child, RELAUNCH_CPU_ONLY_VAR), Some(None), "cpu-only marker stripped");
+        assert_eq!(cmd_env(&child, RETRY_VAR), Some(None), "retry counter stripped");
+        assert_eq!(cmd_env(&child, GPU_VAR), None, "user's LIGHTCRAFT_GPU left untouched");
+
+        let gpu_lost_cpu_only = RelaunchEnv::from_env(Some("1"), Some("1"));
+        assert!(gpu_lost_cpu_only.after_gpu_lost && gpu_lost_cpu_only.relaunch_set_gpu_off);
+        let mut child = std::process::Command::new("child");
+        gpu_lost_cpu_only.strip_from(&mut child);
+        assert_eq!(cmd_env(&child, GPU_LOST_VAR), Some(None));
+        assert_eq!(cmd_env(&child, RELAUNCH_CPU_ONLY_VAR), Some(None));
+        assert_eq!(cmd_env(&child, GPU_VAR), Some(None), "relaunch-set LIGHTCRAFT_GPU=0 stripped");
+
+        let ignored = RelaunchEnv::from_env(Some("0"), Some(""));
+        assert!(!ignored.after_gpu_lost && !ignored.relaunch_set_gpu_off);
+    }
+
+    /// Issue #5513: respawning strips stale markers first, sets the cpu-only marker only when the
+    /// relaunch itself turned the GPU off, and never overwrites or marks a user's `LIGHTCRAFT_GPU=0`.
+    #[test]
+    fn respawn_command_strips_stale_markers_and_preserves_user_gpu_setting() {
+        let exe = std::path::Path::new("lightcraft");
+        let args = [std::ffi::OsString::from("--no-demo")];
+
+        // GPU-loss relaunch when the loss could not be recorded and the user did not set LIGHTCRAFT_GPU.
+        let cmd = build_respawn_command(exe, &args, 0, RelaunchEnv::from_env(None, None), None, RespawnReason::GpuLost, true);
+        assert_eq!(cmd_env(&cmd, GPU_LOST_VAR), Some(Some(std::ffi::OsStr::new("1"))));
+        assert_eq!(cmd_env(&cmd, GPU_VAR), Some(Some(std::ffi::OsStr::new("0"))));
+        assert_eq!(cmd_env(&cmd, RELAUNCH_CPU_ONLY_VAR), Some(Some(std::ffi::OsStr::new("1"))));
+        assert_eq!(cmd_env(&cmd, RETRY_VAR), Some(Some(std::ffi::OsStr::new("1"))));
+
+        // GPU-loss relaunch when the user already set LIGHTCRAFT_GPU=0: preserve the user's setting.
+        let cmd = build_respawn_command(exe, &args, 0, RelaunchEnv::from_env(None, None), Some("0"), RespawnReason::GpuLost, true);
+        assert_eq!(cmd_env(&cmd, GPU_LOST_VAR), Some(Some(std::ffi::OsStr::new("1"))));
+        assert_eq!(cmd_env(&cmd, RELAUNCH_CPU_ONLY_VAR), Some(None), "do not claim ownership of user's LIGHTCRAFT_GPU");
+        assert_eq!(cmd_env(&cmd, GPU_VAR), None, "user's LIGHTCRAFT_GPU is inherited untouched");
+
+        // Renderer-failure relaunch after a cpu_only GPU-loss restart with cpu_only=false strips
+        // the cpu-only markers while preserving the GPU-loss restart marker.
+        let inherited = RelaunchEnv::from_env(Some("1"), Some("1"));
+        let cmd = build_respawn_command(exe, &args, 1, inherited, Some("0"), RespawnReason::RendererFailure, false);
+        assert_eq!(cmd_env(&cmd, GPU_LOST_VAR), Some(Some(std::ffi::OsStr::new("1"))));
+        assert_eq!(cmd_env(&cmd, RELAUNCH_CPU_ONLY_VAR), Some(None));
+        assert_eq!(cmd_env(&cmd, GPU_VAR), Some(None));
+
+        // Renderer-failure relaunch with cpu_only=true keeps GPU off, keeps the cpu-only marker,
+        // and preserves the GPU-loss restart marker.
+        let cmd = build_respawn_command(exe, &args, 1, inherited, Some("0"), RespawnReason::RendererFailure, true);
+        assert_eq!(cmd_env(&cmd, GPU_LOST_VAR), Some(Some(std::ffi::OsStr::new("1"))));
+        assert_eq!(cmd_env(&cmd, GPU_VAR), Some(Some(std::ffi::OsStr::new("0"))));
+        assert_eq!(cmd_env(&cmd, RELAUNCH_CPU_ONLY_VAR), Some(Some(std::ffi::OsStr::new("1"))));
+    }
+
+    /// A pre-app renderer retry after a GPU-loss restart preserves `LIGHTCRAFT_GPU_LOST_RESTART`
+    /// so the window that comes up still shows the reset notice and keeps the repeat-loss guard;
+    /// an ordinary renderer retry or a spawned child process strips it.
+    #[test]
+    fn renderer_retry_keeps_gpu_loss_marker_only_after_loss_restart() {
+        let exe = std::path::Path::new("lightcraft");
+        let args = [std::ffi::OsString::from("--no-demo")];
+
+        // Retry after a GPU-loss restart keeps the loss marker (both with and without cpu-only).
+        let after_loss = RelaunchEnv::from_env(Some("1"), None);
+        let cmd = build_respawn_command(exe, &args, 1, after_loss, None, RespawnReason::RendererFailure, true);
+        assert_eq!(cmd_env(&cmd, GPU_LOST_VAR), Some(Some(std::ffi::OsStr::new("1"))));
+
+        let after_loss_cpu_only = RelaunchEnv::from_env(Some("1"), Some("1"));
+        let cmd = build_respawn_command(exe, &args, 1, after_loss_cpu_only, Some("0"), RespawnReason::RendererFailure, true);
+        assert_eq!(cmd_env(&cmd, GPU_LOST_VAR), Some(Some(std::ffi::OsStr::new("1"))));
+
+        // An ordinary renderer retry does not set the loss marker (and strips any stale value).
+        for ordinary in [RelaunchEnv::from_env(None, None), RelaunchEnv::from_env(Some("0"), None)] {
+            let cmd = build_respawn_command(exe, &args, 0, ordinary, None, RespawnReason::RendererFailure, false);
+            assert_eq!(cmd_env(&cmd, GPU_LOST_VAR), Some(None));
+        }
+
+        // Ordinary children spawned by a GPU-loss restart still strip the loss marker.
+        let mut child = std::process::Command::new("editor");
+        after_loss.strip_from(&mut child);
+        assert_eq!(cmd_env(&child, GPU_LOST_VAR), Some(None));
     }
 }

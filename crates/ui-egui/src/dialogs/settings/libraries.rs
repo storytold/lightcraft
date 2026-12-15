@@ -47,7 +47,7 @@ pub fn open_library(app: &mut LightcraftApp, p: &Value) -> Result<Value, String>
                     None => return Ok(Value::Null),
                 },
                 crate::pick::Picked::Later => return Ok(Value::Null),
-                crate::pick::Picked::Unavailable => return Err("no folder dialog on this platform".into()),
+                crate::pick::Picked::Unavailable | crate::pick::Picked::Failed(_) => return Err("no folder dialog on this platform".into()),
             }
         }
     };
@@ -84,11 +84,14 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     app.session.close_library().map_err(|e| e.to_string())?;
     let opened = app.session.open_library(&dir, false).map(|_| ()).map_err(|e| format!("{path}: {e}"));
     app.lightroom_last = None;
-    app.lightroom_result = None;
+    app.lightroom_results.clear();
     if matches!(app.ui.dialog.as_ref(), Some(crate::state::Dialog::LightroomResult { .. })) {
         app.ui.dialog = None;
     }
     app.renderer.forget_all();
+    // photo ids are local to a catalog: a survey tile of the next library must not glide from a
+    // cell of this one, nor keep its render slot
+    app.survey_motion = Default::default();
     if let Err(err) = opened {
         let Some(prev) = previous_dir else { return Err(err) };
         return match app.session.open_library(&prev, false) {
@@ -101,8 +104,22 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     app.ui.reference = None;
     app.ui.compare = None;
     app.ui.brief_info = crate::state::BriefInfo::default();
+    // (masks hidden with O, and the hovered mask, are keyed by photo ID too)
+    app.ui.mask_overlay_hidden.clear();
+    app.ui.mask_hover = None;
+    app.ui.mask_hover_prev = None;
+    // copies opened in an external editor, and the read failures reported for them, are the library's too
+    app.ui.external_edits.clear();
+    app.ui.external_failed.clear();
     // a keyword picked in the Keyword List belongs to the library being left
     app.ui.keyword_list_selected = None;
+    // a pin's Create Album… draft holds photo IDs of the library being left
+    if matches!(app.ui.dialog.as_ref(), Some(crate::state::Dialog::NewAlbum { ids: Some(_), .. })) {
+        app.ui.dialog = None;
+    }
+    // the Map view's saved-location and pin state, and Show Map approvals, are for the library being
+    // left (ids are per library)
+    app.ui.map.library_changed();
     if app.ui.view == crate::state::ViewMode::Reference {
         app.ui.view = crate::state::ViewMode::PhotoGrid;
     }
@@ -165,7 +182,7 @@ pub fn new_library(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> 
                     None => return Ok(Value::Null),
                 },
                 crate::pick::Picked::Later => return Ok(Value::Null),
-                crate::pick::Picked::Unavailable => return Err("no folder dialog on this platform".into()),
+                crate::pick::Picked::Unavailable | crate::pick::Picked::Failed(_) => return Err("no folder dialog on this platform".into()),
             }
         }
     };
@@ -176,7 +193,7 @@ pub fn new_library(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> 
         None => location,
     };
     if lightcraft_engine::library::is_library(&dir) {
-        return Err(format!("{}: there is a library here already; open it with File ▸ Open Library…", dir.display()));
+        return Err(format!("{}: there is a library here already; open it with File → Open Library…", dir.display()));
     }
     if dir.is_file() {
         return Err(format!("{}: is a file; a library is a folder", dir.display()));
