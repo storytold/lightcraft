@@ -412,9 +412,7 @@ fn export_watermark(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut Expor
         opts.watermark = wm_on.then(|| lightcraft_engine::export::Watermark { text: "© ".into(), ..Default::default() });
     }
     let wm_shown = opts.watermark.clone();
-    if !craft::ui::runtime::measure::active(ui.ctx())
-        && let Some(wm) = &wm_shown
-    {
+    if let Some(wm) = &wm_shown {
         watermark_preview(app, ui, wm, (!full_size).then_some(resize));
     }
     if let Some(wm) = &mut opts.watermark {
