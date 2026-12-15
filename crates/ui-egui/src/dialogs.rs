@@ -1128,6 +1128,18 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
             app.toast(ctx, e);
             closed = !dlg.waits_for_path_copy();
         }
+        // a group that can't be deleted (changed meanwhile, another library, a prefs file that won't save) says why,
+        // and so does a copy that stayed behind
+        Err(e) if matches!(dlg, Dialog::DeleteProfileGroup { .. }) => {
+            app.toast_error(ctx, e);
+            closed = true;
+        }
+        Ok(r) if matches!(dlg, Dialog::DeleteProfileGroup { .. }) && crate::panels::profiles::copies_left(&r).is_some() => {
+            if let Some(said) = crate::panels::profiles::copies_left(&r) {
+                app.toast_error(ctx, said);
+            }
+            closed = true;
+        }
         // photos whose capture time doesn't read are left as they were: say so
         Ok(r) if matches!(dlg, Dialog::CaptureTime { .. }) && r["unreadable"].as_u64().is_some_and(|n| n > 0) => {
             app.toast(ctx, crate::i18n::tr("Photos whose capture time can't be read were left as they were"));
@@ -1157,9 +1169,15 @@ const BACKDROP_SHOWN: &str = "dialog-backdrop-shown";
 /// listed (one opened by automation) has no verb to name and keeps "OK".
 fn prompt_verb(command: &str) -> &'static str {
     match command {
-        "album.rename" | "folder.rename" | "version.rename" | "preset.rename" | "mask.renameEffect" => "Rename",
+        "album.rename"
+        | "folder.rename"
+        | "version.rename"
+        | "preset.rename"
+        | "mask.renameEffect"
+        | "profile.renameImported"
+        | "profile.renameGroup" => "Rename",
         "folder.create" | "mask.setEffectGroup" | "app.newLibrary" => "Create",
-        "preset.move" => "Move",
+        "preset.move" | "profile.moveImported" => "Move",
         "keyword.saveSet" | "filter.savePreset" | "curve.savePreset" | "metadata.savePreset" => "Save",
         "photo.tagFromTracklog" => "Add Locations",
         _ => "OK",

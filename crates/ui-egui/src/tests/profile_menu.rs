@@ -51,8 +51,6 @@ fn a_folder_of_many_imported_profiles_scrolls_inside_the_window() {
     assert!(rows.iter().any(|r| !sub.contains_rect(*r)), "every row fits a 900 pt window");
 }
 
-/// Right-click on an imported profile's row in the dropdown: the browser tile's menu (rename,
-/// delete); a built-in profile only gets the favourite.
 /// The app in the Detail view with the Edit panel, and one imported LUT profile ("Imported 0", in `FOLDER`) when `lut`.
 fn edit_view(lut: bool) -> Headless {
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });

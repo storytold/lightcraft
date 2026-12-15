@@ -40,7 +40,9 @@ fn show_with_thumbnail(
     }
     // import: only profiles (File ▸ Import Profiles & Presets… takes presets too)
     let mut import = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(hr.right() - 40.0, hr.top() + 9.0), vec2(28.0, 28.0))));
-    if icon_button(&mut import, "profilesImport", Icon::Plus, vec2(28.0, 28.0), false, true, "Import Profiles…").clicked() {
+    // (off where the host has no file dialog, as the Masking panel's Import Presets… is)
+    let can_import = crate::pick::can_pick_profiles(app);
+    if icon_button(&mut import, "profilesImport", Icon::Plus, vec2(28.0, 28.0), false, can_import, "Import Profiles…").clicked() {
         let _ = app.run("file.importProfiles", json!({}));
     }
     ui.painter().text(pos2(hr.left() + 46.0, hr.center().y + 2.0), Align2::LEFT_CENTER, crate::i18n::tr("Profiles"), t.semibold(15.0), t.text);
@@ -421,12 +423,33 @@ pub(crate) fn profile_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, t
             });
         }
         craft::ui::display::Divider::horizontal().show(ui);
-        if MenuItem::new(crate::i18n::tr("Delete Profile")).show(ui).ran
-            && let Err(e) = app.run("profile.deleteImported", json!({"id": p_id}))
-        {
-            app.toast_error(ui.ctx(), e);
+        if MenuItem::new(crate::i18n::tr("Delete Profile")).show(ui).ran {
+            match app.run("profile.deleteImported", json!({"id": p_id})) {
+                Ok(r) => {
+                    if let Some(said) = copies_left(&r) {
+                        app.toast_error(ui.ctx(), said);
+                    }
+                }
+                Err(e) => app.toast_error(ui.ctx(), e),
+            }
         }
     });
+}
+
+/// What to tell the user when a deleted profile's copy in the library could not be removed (`failed` of the answer of
+/// `profile.deleteImported` / `profile.deleteGroup`): the profile is gone, the file stays. `None` when all went.
+pub(crate) fn copies_left(r: &serde_json::Value) -> Option<String> {
+    let left: Vec<String> = r["failed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| format!("{}: {}", f.get(0).and_then(|v| v.as_str()).unwrap_or_default(), f.get(1).and_then(|v| v.as_str()).unwrap_or_default()))
+        .collect();
+    if left.is_empty() {
+        return None;
+    }
+    let more = if left.len() > 2 { "…" } else { "" };
+    Some(crate::i18n::tr_format!("Deleted, but a copy could not be removed from the library: {}{}", left[..left.len().min(2)].join("; "), more))
 }
 
 /// The two independent owners for one cell. The later star wins the overlapping pointer

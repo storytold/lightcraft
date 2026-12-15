@@ -207,7 +207,9 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
         let _ = app.run("panel.profiles", json!({}));
     }
     // only profiles: .cube and .dcp files, folders and zips (File ▸ Import Profiles & Presets… takes presets too)
-    if crate::widgets::menu_row(ui, "profile-import", Some("profileMenu:import"), crate::i18n::tr("Import Profiles…"), None, false, true) {
+    // (off where the host has no file dialog)
+    let can_import = crate::pick::can_pick_profiles(app);
+    if crate::widgets::menu_row(ui, "profile-import", Some("profileMenu:import"), crate::i18n::tr("Import Profiles…"), None, false, can_import) {
         let _ = app.run("file.importProfiles", json!({}));
     }
     if !real {

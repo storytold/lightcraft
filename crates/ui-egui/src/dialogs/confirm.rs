@@ -67,7 +67,10 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
                         .file_name()
                         .is_some_and(|f| f.to_string_lossy() == value.as_str() || f.to_string_lossy() == value.trim())
                 });
-            if kept {
+            // Rename Group… opens with the group's stored name, which may have spaces at its ends (a folder's name):
+            // confirming it as it is must not trim it into another group
+            let group_kept = command == "profile.renameGroup" && params["group"].as_str() == Some(value.as_str());
+            if kept || group_kept {
                 return Ok(serde_json::Value::Null);
             }
             let mut p = params.clone();

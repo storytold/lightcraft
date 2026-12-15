@@ -92,8 +92,19 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
                     continue;
                 }
             };
-            for (inner, data) in crate::preset_import::read_zip(&b).unwrap_or_default() {
-                if inner.to_ascii_lowercase().ends_with(".cube") {
+            let entries = match crate::preset_import::read_zip(&b) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    failed.push(json!([stem(path), format!("can't read the zip: {e}")]));
+                    continue;
+                }
+            };
+            for (inner, data) in entries {
+                if inner.to_ascii_lowercase().ends_with(".dcp") {
+                    // camera profiles are read from files and folders only (`dcp_profiles::dcp_files`)
+                    failed
+                        .push(json!([stem(Path::new(&inner)), ".dcp camera profiles inside a zip are not imported; unzip it and import the files"]));
+                } else if inner.to_ascii_lowercase().ends_with(".cube") {
                     let ip = Path::new(&inner);
                     if data.len() as u64 > MAX_CUBE_BYTES {
                         failed.push(json!([stem(ip), "file too large for one .cube file"]));
@@ -269,18 +280,57 @@ fn canonical_group(s: &Session, name: String, ignore: impl Fn(&LutProfile) -> bo
     s.lut_profiles.iter().filter(|x| !ignore(x)).find(|x| x.group.eq_ignore_ascii_case(&name)).map_or(name, |x| x.group.clone())
 }
 
-/// Forget imported LUT profile `id` and delete the library's copy of its file (never a file outside the library).
-/// `false` when there is none by that id. The caller saves the prefs.
-fn remove_lut(s: &mut Session, id: &str) -> bool {
-    let Some(i) = s.lut_profiles.iter().position(|x| x.id == id) else { return false };
-    let gone = s.lut_profiles.remove(i);
-    if profiles_dir(s).is_some_and(|d| Path::new(&gone.file).starts_with(d)) {
-        let _ = std::fs::remove_file(&gone.file);
+/// The profile lists a change to them is taken back to when the prefs can't be saved.
+type Lists = (Vec<LutProfile>, Vec<super::dcp_profiles::DcpEntry>);
+
+fn lists(s: &Session) -> Lists {
+    (s.lut_profiles.clone(), s.dcp_profiles.clone())
+}
+
+/// Save the prefs after a change to the profile lists. When that fails the lists go back to `before` and the presets
+/// resolve against them again, so an error means nothing changed (and a retry does the same thing).
+fn save_lists_or_undo(s: &mut Session, before: Lists) -> Result<()> {
+    s.save_prefs_or_undo(|s| {
+        (s.lut_profiles, s.dcp_profiles) = before;
+        crate::profile_refs::refresh(s);
+    })
+}
+
+/// The library's copy of `p`'s file: the saved path inside the library's `Profiles/` folder. A path with `..` in it is
+/// never the library's copy (it could lead out of the folder), and neither is a file outside it (the user's own).
+fn library_file(s: &Session, p: &LutProfile) -> Option<PathBuf> {
+    let dir = profiles_dir(s)?;
+    let file = Path::new(&p.file);
+    (file.starts_with(dir) && !file.components().any(|c| c == std::path::Component::ParentDir)).then(|| file.to_path_buf())
+}
+
+/// Forget the imported LUT profiles `ids` (and their place in the favourites and the recent list), then delete the
+/// library's copies of their files (never a file outside the library). The profiles go first and the prefs are saved
+/// before any file is touched, so a failed save changes nothing; a copy that can't be removed stays behind and is
+/// returned as `[file, reason]`. The caller refreshes the presets.
+fn remove_luts(s: &mut Session, ids: &[String]) -> Result<Vec<Value>> {
+    let before = lists(s);
+    let (favorites, recent) = (s.profile_favorites.clone(), s.profile_recent.clone());
+    let files: Vec<PathBuf> = s.lut_profiles.iter().filter(|x| ids.contains(&x.id)).filter_map(|x| library_file(s, x)).collect();
+    s.lut_profiles.retain(|x| !ids.contains(&x.id));
+    s.profile_favorites.retain(|f| !ids.contains(f));
+    s.profile_recent.retain(|f| !ids.contains(f));
+    s.save_prefs_or_undo(|s| {
+        (s.lut_profiles, s.dcp_profiles) = before;
+        (s.profile_favorites, s.profile_recent) = (favorites, recent);
+    })?;
+    for id in ids {
+        lightcraft_pipeline::lut::unregister(id);
     }
-    lightcraft_pipeline::lut::unregister(id);
-    s.profile_favorites.retain(|f| f != id);
-    s.profile_recent.retain(|f| f != id);
-    true
+    let mut stayed = Vec::new();
+    for f in files {
+        match std::fs::remove_file(&f) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => stayed.push(json!([f.display().to_string(), e.to_string()])),
+        }
+    }
+    Ok(stayed)
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -309,6 +359,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 // (as the presets' resolver tells names apart: not by case or the spaces between words)
                 let key = crate::profile_refs::norm(&name);
                 let taken = |same: bool, other: &str| same && crate::profile_refs::norm(other) == key;
+                let before = lists(s);
                 if let Some(group) = s.lut_profiles.iter().find(|x| x.id == id).map(|x| x.group.clone()) {
                     if s.lut_profiles.iter().any(|x| x.id != id && taken(x.group == group, &x.name)) {
                         return Err(bad(C, format!("the group `{group}` already has a profile named `{name}`")));
@@ -329,22 +380,30 @@ pub fn specs() -> Vec<CommandSpec> {
                 // presets name profiles by name: they resolve against the new one (before saving, so a failed save
                 // cannot leave them behind the profiles in memory)
                 crate::profile_refs::refresh(s);
-                s.save_prefs()?;
+                save_lists_or_undo(s, before)?;
                 Ok(json!({"renamed": id}))
             }
         ),
-        cmd!("profile.deleteImported", "Delete Imported Profile", [], None, "{id: lut:… | dcp:…}", always, |s, p| {
-            let id = str_param(p, "id").ok_or_else(|| bad("profile.deleteImported", "missing id"))?.to_string();
-            if super::dcp_profiles::is_dcp_id(&id) {
-                return s.execute("profile.deleteCamera", p);
+        cmd!(
+            "profile.deleteImported",
+            "Delete Imported Profile",
+            [],
+            None,
+            "{id: lut:… | dcp:…} → {deleted, failed: [[file, reason]]} (failed: a copy that could not be removed)",
+            always,
+            |s, p| {
+                let id = str_param(p, "id").ok_or_else(|| bad("profile.deleteImported", "missing id"))?.to_string();
+                if super::dcp_profiles::is_dcp_id(&id) {
+                    return s.execute("profile.deleteCamera", p);
+                }
+                if !s.lut_profiles.iter().any(|x| x.id == id) {
+                    return Err(bad("profile.deleteImported", format!("no imported profile `{id}`")));
+                }
+                let stayed = remove_luts(s, std::slice::from_ref(&id))?;
+                crate::profile_refs::refresh(s);
+                Ok(json!({"deleted": id, "failed": stayed}))
             }
-            if !remove_lut(s, &id) {
-                return Err(bad("profile.deleteImported", format!("no imported profile `{id}`")));
-            }
-            s.save_prefs()?;
-            crate::profile_refs::refresh(s);
-            Ok(json!({"deleted": id}))
-        }),
+        ),
         cmd!(
             "profile.moveImported",
             "Move Imported Profile to Group",
@@ -362,12 +421,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 if let Some(other) = name_clash(s, &[moving], &group) {
                     return Err(bad(C, format!("the group `{group}` already has a profile named `{other}`")));
                 }
+                let before = lists(s);
                 if let Some(x) = s.lut_profiles.iter_mut().find(|x| x.id == id) {
                     x.group = group;
                 }
                 // presets prefer the profile of their own group
                 crate::profile_refs::refresh(s);
-                s.save_prefs()?;
+                save_lists_or_undo(s, before)?;
                 Ok(json!({"moved": id}))
             }
         ),
@@ -387,12 +447,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 if let Some(other) = name_clash(s, &moving, &name) {
                     return Err(bad(C, format!("the group `{name}` already has a profile named `{other}`")));
                 }
+                let before = lists(s);
                 let renamed = s.lut_profiles.iter_mut().filter(|x| x.group == group).map(|x| x.group = name.clone()).count();
                 if renamed == 0 {
                     return Err(bad(C, format!("no imported profile group `{group}`")));
                 }
                 crate::profile_refs::refresh(s);
-                s.save_prefs()?;
+                save_lists_or_undo(s, before)?;
                 Ok(json!({"renamed": renamed, "group": name}))
             }
         ),
@@ -401,7 +462,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Imported Profile Group",
             [],
             None,
-            "{group} — deletes every imported LUT profile in `group` (the library's copies; the original files stay)",
+            "{group} — deletes every imported LUT profile in `group` (the library's copies; the original files stay) → {deleted: [id], failed: [[file, reason]]} (failed: copies that could not be removed)",
             always,
             |s, p| {
                 const C: &str = "profile.deleteGroup";
@@ -410,12 +471,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 if ids.is_empty() {
                     return Err(bad(C, format!("no imported profile group `{group}`")));
                 }
-                for id in &ids {
-                    remove_lut(s, id);
-                }
+                let stayed = remove_luts(s, &ids)?;
                 crate::profile_refs::refresh(s);
-                s.save_prefs()?;
-                Ok(json!({"deleted": ids}))
+                Ok(json!({"deleted": ids, "failed": stayed}))
             }
         ),
     ]

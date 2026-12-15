@@ -67,6 +67,18 @@ pub fn is_profile_path(path: &str) -> bool {
     let l = path.to_ascii_lowercase();
     PROFILE_EXTENSIONS.iter().any(|e| l.ends_with(&format!(".{e}"))) || std::path::Path::new(path).is_dir()
 }
+
+/// Does `path` name a file Import Presets… takes (by its extension)?
+pub fn is_preset_path(path: &str) -> bool {
+    let l = path.to_ascii_lowercase();
+    PRESET_EXTENSIONS.iter().any(|e| l.ends_with(&format!(".{e}")))
+}
+
+/// Can this host ask for the files Import Profiles… takes? (The web build has no file dialog.)
+pub fn can_pick_profiles(app: &LightcraftApp) -> bool {
+    app.services.picker.is_some() || app.services.pick_preset_files.is_some()
+}
+
 /// What Import Point Curve Presets… opens.
 pub const CURVE_PRESET_EXTENSIONS: &[&str] = &["lccurve", "json"];
 

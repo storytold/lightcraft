@@ -2632,7 +2632,13 @@ fn file_import_profiles_command(app: &mut LightcraftApp, ctx: &egui::Context, id
     let mut news = ImportNews::default();
     for other in &others {
         let name = std::path::Path::new(other.as_str()).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| other.to_string());
-        news.problems.push(format!("{name}: {}", crate::i18n::tr("not a profile, use Import Presets…")));
+        // only a file Import Presets… takes is sent there; any other is not a preset either
+        let why = if crate::pick::is_preset_path(other) {
+            crate::i18n::tr("not a profile, use Import Presets…")
+        } else {
+            crate::i18n::tr("not a profile")
+        };
+        news.problems.push(format!("{name}: {why}"));
     }
     let profiles = if profile_paths.is_empty() { Value::Null } else { import_luts(app, &profile_paths, &mut news) };
     // a zip or folder is taken as it comes: one without a single profile in it is most likely presets
