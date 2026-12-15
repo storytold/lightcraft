@@ -1024,7 +1024,7 @@ fn navigate(
     let hovered_before = pointer.filter(|p| canvas_rect.contains(*p)).and_then(|p| pin_at(&before, local(p)));
     // (the open hover card takes the wheel and the double-click)
     let on_card = pointer.is_some_and(|p| on_open_card(map_ui, carrying, p));
-    if canvas_response.hovered() && !on_card {
+    if crate::panels::wheel_hovered(ui.ctx(), canvas_response) && !on_card {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         let delta_zoom = if canvas_response.double_clicked() && hovered_before.is_none() {
             1.0
