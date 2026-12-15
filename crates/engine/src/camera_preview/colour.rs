@@ -91,7 +91,7 @@ fn starting_colour_for(
     );
     if look.is_none() && dng_tone_eligible(raw, &t) {
         let look = fit_dng_tone(raw, bytes, &t, embedded);
-        return (xy, t, look);
+        return (xy, t, look.map(smoothed_look));
     }
     (xy, t, look)
 }
