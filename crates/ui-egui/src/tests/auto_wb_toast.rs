@@ -160,3 +160,43 @@ fn a_kept_profile_and_a_kept_auto_white_balance_are_both_toasted() {
     let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
     assert!(toast.contains("kept its own profile") && toast.contains("Auto white balance kept on 1 photo"), "both notices: {toast}");
 }
+
+/// A command that says some photos kept their own profile, run while an earlier command's Auto white balance warning
+/// still shows, keeps that warning in the toast, as every other toast does. Before, the kept-profile toast replaced it.
+#[test]
+fn a_kept_profile_toast_keeps_a_live_auto_white_balance_warning() {
+    let mut s = unreadable_with_preset();
+    let mut p2 = Photo::new(
+        PhotoId(2),
+        Source::File { path: "/lightcraft-no-such-dir/IMG_002.jpg".into() },
+        "IMG_002.jpg",
+        "JPEG",
+        600,
+        400,
+        "2026-01-01T00:00:00",
+    );
+    p2.meta.camera = "Testmaker Synthetic X2".into();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p2) }).unwrap();
+    s.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
+        id: "lut:toast-later-s1".into(),
+        name: "Toast Later S1".into(),
+        group: "Toast Later".into(),
+        file: String::new(),
+        look: Some(lightcraft_engine::cmd::lut_profiles::LookInfo { camera_model: "Synthetic S1".into(), ..Default::default() }),
+    });
+    let mut preset = s.presets.iter().find(|p| p.id == "user.convert").unwrap().clone();
+    (preset.id, preset.name) = ("user.later-s1".into(), "Later S1".into());
+    preset.settings = json!({"profile": {"id": "lut:toast-later-s1", "amount": 80}, "light": {"exposure": 0.2}});
+    s.presets.push(preset);
+    let mut h = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1200.0, 800.0], 1.0);
+    h.step();
+    h.app.set_simulated_clock(Some(100.0));
+    h.app.run("develop.merge", json!({"settings": {"negative": {"enabled": true}}})).unwrap();
+    assert!(h.app.ui.kept_wb_toast.is_some(), "the warning shows");
+    h.app.set_simulated_clock(Some(101.0));
+    let r = h.app.run("preset.apply", json!({"id": "user.later-s1", "ids": [2]})).unwrap();
+    assert_eq!(r["keptOwnProfile"], 1, "{r}");
+    assert!(r.get("autoWbKept").is_none(), "this command keeps no Auto white balance: {r}");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("kept its own profile") && toast.contains("Auto white balance kept on 1 photo"), "both notices: {toast}");
+}

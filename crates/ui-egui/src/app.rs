@@ -424,8 +424,10 @@ impl LightcraftApp {
         // profile is made for another camera, so they kept their own. Said, not passed over as a full success
         let kept_profile = r.as_ref().ok().and_then(|v| kept_own_profile_text(kept_own_profile_count(v)));
         if let Some(text) = &kept_profile {
-            let now = self.tick_now();
-            self.ui.toast = Some((text.clone(), now + TOAST_SECONDS, None));
+            // (an earlier command's warning that a photo's pixels couldn't be read stays while it shows, as with any
+            // other toast)
+            let until = self.tick_now() + TOAST_SECONDS;
+            self.set_toast_before_warning(text.clone(), until, true);
         }
         // photos whose Auto white balance stayed as it was, their pixels not loading: said, not only logged (after the
         // kept profiles when the same command kept both: one toast with both notices, neither replacing the other)

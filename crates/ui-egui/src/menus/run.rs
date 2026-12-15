@@ -2655,6 +2655,18 @@ struct ImportNews {
     parts: Vec<String>,
     /// `name: reason` for each file that couldn't be imported
     problems: Vec<String>,
+    /// The profile half's `not imported` rows (among `problems`): the preset half reading the same zip or folder
+    /// reports them again, and they are said once.
+    refused: Vec<String>,
+}
+
+/// `name: reason` for each row of a `skipped` list (`profile.import`'s, `preset.import`'s `lookProfilesSkipped`) whose
+/// file wasn't imported (`[file, "not imported: …"]`; a file another one replaced, `replaced by …`, was).
+fn refused_files(skipped: &Value) -> impl Iterator<Item = String> + '_ {
+    skipped.as_array().into_iter().flatten().filter_map(|f| {
+        let reason = f.get(1).and_then(Value::as_str).filter(|r| r.starts_with("not imported"))?;
+        Some(format!("{}: {reason}", f.get(0).and_then(Value::as_str).unwrap_or_default()))
+    })
 }
 
 /// `name: reason` for each `[name, reason]` of a `failed` list.
@@ -2744,6 +2756,9 @@ fn import_luts(app: &mut LightcraftApp, lut_paths: &[&String], news: &mut Import
         Ok(v) => {
             profile_news(v["imported"].as_array().map_or(&[], Vec::as_slice), news);
             news.problems.extend(failed_files(&v));
+            // a file left out (`not imported`) is not imported: said with the failures, never passed over
+            news.refused = refused_files(&v["skipped"]).collect();
+            news.problems.extend(news.refused.iter().cloned());
             v
         }
         Err(e) => {
@@ -2808,6 +2823,15 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], announ
         let looks = v["lookProfiles"].as_array().map_or(&[][..], Vec::as_slice);
         let fresh: Vec<Value> = looks.iter().filter(|r| !r["id"].as_str().is_some_and(|id| announced.contains(&id))).cloned().collect();
         profile_news(&fresh, news);
+        // its profile files left out, but those the profile half already said (one row each per half)
+        for refused in refused_files(&v["lookProfilesSkipped"]) {
+            match news.refused.iter().position(|r| *r == refused) {
+                Some(i) => {
+                    news.refused.swap_remove(i);
+                }
+                None => news.problems.push(refused),
+            }
+        }
         let profile_news = !news.parts.is_empty() || !news.problems.is_empty();
         news.parts.extend(presets_sentence(v, profile_news));
         if v["imported"].as_array().is_some_and(|i| !i.is_empty()) {
