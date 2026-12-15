@@ -189,6 +189,11 @@ scrolling pans in both axes and respects the operating system's scrolling direct
 These gestures work in Detail (including editing tools and full-screen preview), Compare and Reference
 views, and only apply over their image areas. Panning stops at the image edges.
 
+`view.compositionGrid` toggles the rule-of-thirds guides in single-photo Detail and Survey.
+Pass `{"on": true}` or `{"on": false}` to set the switch explicitly. The result reports `on`.
+The guides follow the displayed photo and stay off in Crop. They last for the current session
+and leave the photo, edit history and exports unchanged.
+
 The camera's focus point ([focus-points.md](focus-points.md)) is `meta.focus` in `photo.inspect`: `{rect: {x0, y0,
 x1, y1}, mode?, area?, tracking?}`, normalized to the upright photo (absent when the file records none).
 `view.focusPoint {on?}` shows it over the photo (no params toggles; replies `{on}`), and `view.zoomToFocus {on?}`

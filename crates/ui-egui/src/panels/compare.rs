@@ -357,6 +357,8 @@ fn photo_tile(
     if photo.flag == Flag::Reject {
         p.rect_filled(display, 0.0, Color32::from_black_alpha(110));
     }
+    let grid = app.ui.view == ViewMode::Survey && app.ui.composition_grid;
+    super::detail::composition_grid(&p, &t, grid.then_some(display));
     if app.ui.settings.focus_point {
         super::detail::draw_focus_point(&p, display, &photo, &format!("compare:focusPoint:{}", id.0));
     }
