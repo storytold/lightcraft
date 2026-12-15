@@ -42,7 +42,7 @@ saved in a preset and undone, and previews and exports convert with the same num
    - **Highlight Tint**, **Shadow Tint** and **Mid-tone Tint**: a Hue (0 … 360°, 0 red, 120 green, 240
      blue) and an Amount (0 … 100) that is added to the film preset's own toning (Amount 0 adds none). The
      hue is turned into the film model's red, green and blue offsets: the hue's pure colour minus its
-     channel mean, scaled so that full Amount moves the strongest channel by 50. Highlight and Shadow
+     channel mean, scaled so that full Amount moves the strongest channel by up to 50. Highlight and Shadow
      Tint also have a Reach (0 … 100, default 30): how far down from white, and up from black, the toning
      reaches.
    - **Highlight Roll-off** and **Shadow Roll-off** (0 … 100): how softly the curve ends in white and in black. Raised, the

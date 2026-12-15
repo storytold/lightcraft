@@ -116,7 +116,7 @@ pub const SEPARATION_PER_STEP: f32 = 0.04;
 /// The film model's red, green and blue balance offsets (each -50..50, positive is more of that
 /// channel) for a toning of `hue` degrees (0 red, 120 green, 240 blue) and `amount` (0..100).
 /// The offsets are the hue's pure colour minus its channel mean, scaled so that full amount moves
-/// the dominant channel by 50: they sum to zero, so toning shifts colour and leaves brightness
+/// the dominant channel by up to 50: they sum to zero, so toning shifts colour and leaves brightness
 /// alone. Amount 0 returns zeros.
 pub fn tint_offsets(hue: f32, amount: f32) -> [f32; 3] {
     let h = if hue.is_finite() { hue.rem_euclid(360.0) / 60.0 } else { 0.0 };
