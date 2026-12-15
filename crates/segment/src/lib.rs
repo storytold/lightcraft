@@ -14,8 +14,9 @@
 //! [`Sam3::load_accelerated`]); when that can't be built or fails on a photo, the candle backbone
 //! takes over ([`Sam3::backbone_fallback`] says why; not while the app is closing: [`BackboneAccel::closing`]).
 //! The accelerator can also run the text detector's DETR encoder (else, or once it fails, candle does:
-//! [`Sam3::detr_fallback`]). The weights are not part of LightCraft: they are the `facebook/sam3` checkpoint
-//! (SAM License), read from a directory the user downloads them to.
+//! [`Sam3::detr_fallback`]). On an NVIDIA GPU the whole model can also run in `lightcraft-sam3-worker`
+//! built with the `cuda` feature. The weights are not part of LightCraft: they are the `facebook/sam3`
+//! checkpoint (SAM License), read from a directory the user downloads them to.
 //!
 //! Ported from the Hugging Face `transformers` implementation (Apache-2.0); see `NOTICE`.
 //! This crate is therefore licensed under the Apache License 2.0 only (not the MIT option of
