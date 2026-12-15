@@ -1983,16 +1983,22 @@ impl Session {
         self.develop_op_with(id, settings, label, false)
     }
 
-    /// [`Self::develop_op`], or `None` when the settings it would set (the camera rule and the masks' frames applied)
-    /// are the photo's own already: an edit that carries settings to photos (Paste, Paste from Previous, Sync, a
-    /// preset) changes nothing on such a photo, so it gets no History entry, and an edit that changes no photo makes no
-    /// undo step (which would clear the redo history). A photo that kept its own profile is still counted
-    /// (`keptOwnProfile`).
-    pub fn develop_op_if_changed(&self, id: PhotoId, settings: DevelopSettings, label: &str) -> Option<Op> {
+    /// [`Self::develop_op`] for an edit that carries settings to photos (Paste, Paste from Previous, Sync, a preset), or
+    /// `None` when the camera rule made the carry a no-op: the photo kept its own profile (the carried one is made for
+    /// another camera, [`presets::fit_profile`] / [`Session::carried_onto`], counted for `keptOwnProfile`) and so the
+    /// settings it would set are its own already. Such a photo gets no History entry, and an edit that changes no photo
+    /// so makes no undo step (which would clear the redo history). A carry the camera rule didn't touch is recorded as
+    /// asked, even when it sets the photo's own settings again (a repeat paste is a History entry and an undo step).
+    pub fn develop_op_carried(&self, id: PhotoId, settings: DevelopSettings, label: &str) -> Option<Op> {
         self.develop_op_with(id, settings, label, true)
     }
 
-    fn develop_op_with(&self, id: PhotoId, settings: DevelopSettings, label: &str, only_a_change: bool) -> Option<Op> {
+    /// Whether photo `id` kept its own profile in the running command ([`Self::note_kept_own_profile`]).
+    fn kept_own_profile_now(&self, id: PhotoId) -> bool {
+        self.kept_own_profile.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&id)
+    }
+
+    fn develop_op_with(&self, id: PhotoId, settings: DevelopSettings, label: &str, carried: bool) -> Option<Op> {
         let photo = self.catalog.photo(id)?;
         let mut settings = settings;
         if presets::fit_profile(&self.lut_profiles, presets::photo_camera(&photo.meta), &photo.develop.profile, &mut settings) {
@@ -2042,7 +2048,8 @@ impl Session {
                 }
             }
         }
-        if only_a_change && self.catalog.photo(id).is_some_and(|p| *p.develop == settings) {
+        // (only the camera rule makes a carry a no-op: a carry of the photo's own settings without it is recorded)
+        if carried && self.kept_own_profile_now(id) && self.catalog.photo(id).is_some_and(|p| *p.develop == settings) {
             return None;
         }
         let settings = Arc::new(settings);

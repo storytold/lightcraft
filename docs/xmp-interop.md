@@ -493,8 +493,9 @@ naming the camera: the caller asked for exactly that profile there, and success 
 carries settings onto photos — Auto Sync, Sync Settings, Paste, Paste from Previous, `preset.apply`, importing with a
 preset or a default preset, and reading a sidecar — carries it only to photos from that camera: the others keep their
 own profile and Amount (also when the edit carried only the Amount; the raw's own local tone mapping switch is not the
-profile's and is carried) and take the rest of the edit, in the same undo step (a photo the edit then changes nothing on
-gets no History entry, and an edit that changes no photo makes no undo step), since refusing would hold back the rest of the edit from every photo. The decision is
+profile's and is carried) and take the rest of the edit, in the same undo step (a photo that keeping its own profile leaves
+as it was gets no History entry, and an edit that so changes no photo makes no undo step; a carry no camera rule touched
+is recorded as asked, a repeat paste of the photo's own settings included), since refusing would hold back the rest of the edit from every photo. The decision is
 whether the carried profile fits the photo, made in one place for all of them; the command's result (and the import's
 report, a catalog import's too) counts those photos as `keptOwnProfile` and the app says so, in one wording: in a toast,
 the file import's summary, or the catalog import's result window. A photo from another camera that names
