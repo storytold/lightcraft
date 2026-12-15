@@ -163,6 +163,25 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn auto_import_folders_round_trip_the_choices_when_copying_is_switched_back_on() {
+    let mut f = Fixture::new(true, true);
+    assert!(!f.has("combo:settingsAutoOrganize"));
+    f.click(COPY, true);
+    f.click("combo:settingsAutoOrganize", true);
+    f.click("button:settingsAutoOrganize-yearMonth", true);
+    f.click("combo:settingsAutoMissingDate", true);
+    f.click("button:settingsAutoMissingDate-zero", true);
+    f.click(COPY, true);
+    assert!(!f.has("label:settingsAutoExample"));
+    f.click(COPY, true);
+    assert!(f.has("label:settingsAutoExample"));
+    let d = &f.app.session.import_defaults;
+    assert_eq!(d.auto_organize.as_deref(), Some("yearMonth"));
+    assert_eq!(d.auto_missing_date, lightcraft_engine::import::MissingDate::Zero);
+    f.saved_matches_model();
+}
+
+#[test]
 fn auto_import_copy_pointer_and_space_commit_true_once_to_the_fake_library() {
     for keyboard in [false, true] {
         let mut f = Fixture::new(true, true);

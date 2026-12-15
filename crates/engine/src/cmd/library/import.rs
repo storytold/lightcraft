@@ -23,6 +23,26 @@ pub struct ImportRequest {
     pub album_name: Option<String>,
 }
 
+/// Validate layouts before a manual transfer or a change to the watched folder's settings.
+pub(super) fn organization(cmd: &str, p: &Value) -> Result<crate::import::Organize> {
+    let Some(value) = p.get("organize").filter(|v| !v.is_null()) else { return Ok(Default::default()) };
+    let organize = value
+        .as_str()
+        .and_then(crate::import::Organize::parse)
+        .ok_or_else(|| bad(cmd, "organize must be date, month, yearMonth, flat or a folder template like {date:%Y}/{date:%Y%m%d}"))?;
+    if let crate::import::Organize::Template(t) = &organize
+        && let Some(e) = crate::rename::folder_template_error(t)
+    {
+        return Err(bad(cmd, e));
+    }
+    Ok(organize)
+}
+
+pub(super) fn missing_date(cmd: &str, p: &Value) -> Result<crate::import::MissingDate> {
+    let Some(value) = p.get("missingDate") else { return Ok(Default::default()) };
+    serde_json::from_value(value.clone()).map_err(|_| bad(cmd, "missingDate must be file, unknown or zero"))
+}
+
 /// Parse and check `library.import`'s params (the app's import task runs the import itself, on a
 /// worker thread, with the same options).
 pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
@@ -43,17 +63,7 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
     {
         return Err(bad("library.import", "album must be a regular album"));
     }
-    let organize = match str_param(p, "organize") {
-        Some(o) => crate::import::Organize::parse(o).ok_or_else(|| {
-            bad("library.import", format!("unknown organize `{o}` (date|month|flat, or a folder template like {{date:%Y}}/{{date:%Y%m%d}})"))
-        })?,
-        None => Default::default(),
-    };
-    if let crate::import::Organize::Template(t) = &organize
-        && let Some(e) = crate::rename::folder_template_error(t)
-    {
-        return Err(bad("library.import", e));
-    }
+    let organize = organization("library.import", p)?;
     let rename = str_param(p, "rename");
     let event = str_param(p, "event").unwrap_or_default().trim();
     if mode != crate::import::ImportMode::Add
@@ -100,6 +110,7 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
         keywords,
         destination: str_param(p, "destination").map(str::to_string),
         organize,
+        missing_date: missing_date("library.import", p)?,
         event: event.to_string(),
         rename: rename.map(str::to_string),
         rename_start,

@@ -251,6 +251,9 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
         if let Some(o) = d.organize_param()? {
             params["organize"] = json!(o);
         }
+        if d.organize != "flat" && d.missing_date != lightcraft_engine::import::MissingDate::File {
+            params["missingDate"] = json!(d.missing_date);
+        }
         if !d.rename.trim().is_empty() {
             params["rename"] = json!(d.rename.trim());
             params["renameStart"] = json!(1);

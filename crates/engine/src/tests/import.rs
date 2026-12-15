@@ -1780,6 +1780,46 @@ fn import_event_is_literal_in_folder_and_file_names_and_lasts_one_import() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[test]
+fn auto_import_folders_keep_the_layout_and_separate_files_without_a_capture_date() {
+    let root = temp_dir("auto-layout");
+    let lib = root.join("Library");
+    let watch = root.join("Watch");
+    let originals = lib.join("Originals");
+    let meta = lightcraft_meta::Metadata { capture_time: lightcraft_meta::DateTime::parse_iso("2025-11-07T12:34:56"), ..Default::default() };
+    let xmp = lightcraft_meta::write_xmp(&meta, None);
+    write_png_with_metadata(&watch.join("dated.png"), 1, None, Some(&xmp));
+    write_png(&watch.join("undated.png"), 2);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.autoImport", &json!({"folder":watch, "copy":true, "organize":"yearMonth", "missingDate":"unknown"})).unwrap();
+    // A bad template must not turn copying off or replace the previous layout.
+    for template in ["../{date}", "{event}"] {
+        assert!(s.execute("library.autoImport", &json!({"copy":false, "organize":template})).is_err());
+    }
+    s.close_library().unwrap();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.autoImportScan", &json!({})).unwrap();
+    let report = s.execute("library.autoImportScan", &json!({})).unwrap();
+    assert_eq!(ids(&report, "imported"), 2, "{report}");
+    assert!(originals.join("2025-11/dated.png").is_file());
+    assert!(originals.join("Unknown Date/undated.png").is_file());
+    let folders = s.execute("library.folders", &json!({})).unwrap().to_string();
+    assert!(folders.contains("2025-11") && folders.contains("Unknown Date"), "{folders}");
+
+    // The app takes the worker route. A sidecar's capture time still outranks the fallback.
+    s.execute("library.autoImport", &json!({"organize":"Trips/{date:%Y-%m}", "missingDate":"zero"})).unwrap();
+    write_png(&watch.join("arrival.png"), 3);
+    std::fs::write(watch.join("arrival.xmp"), xmp).unwrap();
+    s.execute("library.autoImportScan", &json!({})).unwrap();
+    let ready = s.execute("library.autoImportScan", &json!({"start":false})).unwrap();
+    let report = s.execute("library.import", &ready["import"]).unwrap();
+    assert_eq!(ids(&report, "imported"), 1, "{report}");
+    assert!(originals.join("Trips/2025-11/arrival.png").is_file());
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// Auto import: files in the watched folder are added once their size held between two scans,
 /// into the named album; non-photos are tried once; the selection stays put.
 #[test]

@@ -565,6 +565,7 @@ impl ImportJob {
             if info.captured.is_none() {
                 info.captured = sidecar.as_ref().and_then(|sc| sc.captured.clone());
             }
+            let has_capture = info.captured.is_some();
             // no date in the file or its sidecar: the file's own date, as Lightroom does
             if info.captured.is_none() {
                 info.captured = info.file_modified.clone();
@@ -614,7 +615,7 @@ impl ImportJob {
                     } else {
                         None
                     };
-                    let folders = opts.organize.folders_with_event(&q, &opts.event);
+                    let folders = opts.organize.import_folders(&q, &opts.event, has_capture, opts.missing_date);
                     let dir = folders.iter().fold(root.to_path_buf(), |d, f| d.join(f));
                     let backup = self.backup_root.clone().map(|b| (root.to_path_buf(), b));
                     // the name this file gets depends on what a pending transfer of a like-named file

@@ -386,14 +386,7 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
             }
         });
         field(ui, "Folders", |ui| {
-            let opts = [
-                ("date", "By day (YYYY/YYYY-MM-DD)"),
-                ("month", "By month (YYYY/YYYY-MM)"),
-                ("flat", "Into one folder"),
-                ("custom", "Custom template…"),
-            ];
-            let key = if d.organize.is_empty() { "date".to_string() } else { d.organize.clone() };
-            if let Some(key) = controls::select(ui, "importOrganize", "Organize into", &key, &opts, true) {
+            if let Some(key) = super::organize_picker(ui, "importOrganize", &d.organize) {
                 d.organize = key;
                 if d.organize == "custom" && d.folder_template.trim().is_empty() {
                     d.folder_template = DEFAULT_FOLDER_TEMPLATE.into();
@@ -426,6 +419,13 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
                 .small(),
             );
         }
+        if d.organize != "flat" {
+            field(ui, "No capture date", |ui| {
+                if let Some(key) = super::missing_date_picker(ui, "importMissingDate", d.missing_date) {
+                    d.missing_date = key;
+                }
+            });
+        }
         if !d.move_files {
             field(ui, "Raw files", |ui| {
                 controls::check(ui, "check:importDng", "Copy as DNG", &mut d.dng);
@@ -455,11 +455,14 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
                 let r = ui.label(egui::RichText::new(crate::i18n::tr_format!("Backup: {example}", example = b)).color(t.text_dim));
                 register(ui, "label:importBackupExample", r.rect);
             }
-            ui.label(
-                egui::RichText::new(crate::i18n::tr("Folders and {date} use the capture time; a photo without one uses today's date."))
-                    .color(t.text_dim)
-                    .small(),
-            );
+            let note = if d.organize == "flat" || d.missing_date == lightcraft_engine::import::MissingDate::File {
+                crate::i18n::tr("Dates use the capture time, then the file date, then the import date. A sidecar can change the date at import.")
+            } else {
+                crate::i18n::tr(
+                    "Import also checks sidecars for a capture date. Without one, photos go in the chosen folder and names use the file or import date.",
+                )
+            };
+            ui.label(egui::RichText::new(note).color(t.text_dim).small());
         }
     }
     if d.options_skip_browsed() {
@@ -854,13 +857,15 @@ fn example_under(app: &LightcraftApp, d: &ImportDialog, root: String) -> Option<
     );
     q.captured = c.captured.clone();
     // the probe's metadata, so {camera}, {title}… preview as they will import
-    if let Some(info) = app.session.import_probes.get(&c.path) {
+    let probe = app.session.import_probes.get(&c.path);
+    let has_capture = probe.map_or(c.captured.is_some(), |info| info.captured.is_some());
+    if let Some(info) = probe {
         q.meta = info.meta.clone();
     }
     let name = if d.rename.trim().is_empty() { c.name.clone() } else { lightcraft_engine::import::file_name(d.rename.trim(), &q, 1, event) };
     let sep = std::path::MAIN_SEPARATOR_STR;
     let mut parts = vec![root];
-    parts.extend(organize.folders_with_event(&q, event));
+    parts.extend(organize.import_folders(&q, event, has_capture, d.missing_date));
     parts.push(name);
     Some(parts.join(sep))
 }
