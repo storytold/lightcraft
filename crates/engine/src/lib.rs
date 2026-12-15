@@ -165,6 +165,26 @@ pub(crate) struct BeforeStep {
     oldest: Option<UndoEntry>,
 }
 
+/// The Lens Blur fields an edit supplied (a paste, sync, Auto Sync or preset), which stay in the frame they came in
+/// when the edit also changes the photo's orientation. The default keeps none: all the photo's own Lens Blur
+/// geometry turns with it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LensBlurKeep {
+    pub(crate) area: bool,
+    pub(crate) shape: bool,
+    pub(crate) focus_strokes: bool,
+    pub(crate) blur_strokes: bool,
+}
+
+impl LensBlurKeep {
+    /// The fields the partial settings `partial` names under `lens_blur`.
+    pub(crate) fn of_partial(partial: &Value) -> Self {
+        let lens_blur = partial.get("lens_blur");
+        let has = |key: &str| lens_blur.is_some_and(|l| l.get(key).is_some());
+        Self { area: has("area"), shape: has("shape"), focus_strokes: has("focus_strokes"), blur_strokes: has("blur_strokes") }
+    }
+}
+
 /// One step a command has just committed ([`Session::committed_step`]), to take back if the command then fails.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CommittedStep {
@@ -1971,7 +1991,8 @@ impl Session {
                     sync_same::synced_wb(&ainfo, &old, new, &self.source_info(x), &d, own_auto.get(&x).copied(), &mut synced);
                 }
                 let synced = self.fit_constrained_crop(x, synced);
-                (synced != *d).then(|| self.develop_op(x, synced, label)).flatten()
+                let keep = LensBlurKeep::of_partial(&delta);
+                (synced != *d).then(|| self.develop_op_with_lens_blur(x, synced, label, keep)).flatten()
             })
             .collect()
     }
@@ -1996,6 +2017,14 @@ impl Session {
 
     /// The op that sets a photo's develop settings and appends a History entry (for batches).
     pub fn develop_op(&self, id: PhotoId, settings: DevelopSettings, label: &str) -> Option<Op> {
+        self.develop_op_with_lens_blur(id, settings, label, LensBlurKeep::default())
+    }
+
+    /// [`Session::develop_op`] for an edit that may bring Lens Blur geometry in (a paste, sync,
+    /// Auto Sync or preset). `keep` names the Lens Blur fields the edit supplied: those stay in the
+    /// frame they came in, while the others (kept from the photo's own settings) turn with an
+    /// orientation change like the photo does.
+    pub(crate) fn develop_op_with_lens_blur(&self, id: PhotoId, settings: DevelopSettings, label: &str, keep: LensBlurKeep) -> Option<Op> {
         self.catalog.photo(id)?;
         let mut settings = settings;
         self.pin_denoiser(id, &mut settings);
@@ -2004,7 +2033,8 @@ impl Session {
         // the photo, not them); masks it brought in (paste, sync, a preset, a history step, a
         // sidecar), under the settings they came with, where they render now. Kept masks also
         // turn with an orientation change the edit makes (a sync or paste of the Crop group), and
-        // so do kept heal spots and red-eye corrections, which are in the same oriented frame.
+        // so do kept heal spots, red-eye corrections and Lens Blur geometry, which are in the same
+        // oriented frame.
         let before = match &self.interaction {
             Some(i) if i.photo == id => Some(i.original.clone()),
             _ => self.develop_of(id),
@@ -2023,17 +2053,52 @@ impl Session {
                 }
             }
         }
-        // Spots and red eyes turn from the photo's current settings, not `before`: an open
-        // interaction's original is stale once an edit is committed mid-drag (Rotate Right then
-        // Left would then be Normal to Normal), and `rotate()` reads `develop_of` too.
+        // Spots, red eyes and the Lens Blur area and strokes turn from the photo's current
+        // settings, not `before`: an open interaction's original is stale once an edit is
+        // committed mid-drag (Rotate Right then Left would then be Normal to Normal), and
+        // `rotate()` reads `develop_of` too.
         if let Some(now) = self.develop_of(id)
             && let Some(t) = orientation_change(now.orientation, settings.orientation)
         {
             let kept_spot = |s: &lightcraft_develop::Spot| now.spots.contains(s);
             let kept_eye = |e: &lightcraft_develop::RedEye| now.red_eye.contains(e);
-            if (settings.spots.iter().any(kept_spot) || settings.red_eye.iter().any(kept_eye))
+            // a kept Wide or Tall shape that was never moved has no area to swap: its preset oval
+            // turns with the photo by becoming the other one
+            if !keep.shape
+                && settings.lens_blur.shape == now.lens_blur.shape
+                && settings.lens_blur.area.is_none()
+                && now.lens_blur.area.is_none()
+                && !t.to_parts().1.is_multiple_of(2)
+            {
+                settings.lens_blur.shape = match settings.lens_blur.shape {
+                    lightcraft_develop::FocusShape::Wide => lightcraft_develop::FocusShape::Tall,
+                    lightcraft_develop::FocusShape::Tall => lightcraft_develop::FocusShape::Wide,
+                    other => other,
+                };
+            }
+            let turn_area = !keep.area && settings.lens_blur.area == now.lens_blur.area && settings.lens_blur.area.is_some();
+            let turn_focus = !keep.focus_strokes && settings.lens_blur.focus_strokes.iter().any(|s| now.lens_blur.focus_strokes.contains(s));
+            let turn_blur = !keep.blur_strokes && settings.lens_blur.blur_strokes.iter().any(|s| now.lens_blur.blur_strokes.contains(s));
+            if (turn_area || turn_focus || turn_blur || settings.spots.iter().any(kept_spot) || settings.red_eye.iter().any(kept_eye))
                 && let (Some(old), Some(new)) = (self.mask_frame(id, &now), self.mask_frame(id, &settings))
             {
+                if turn_area && let Some(area) = &mut settings.lens_blur.area {
+                    lightcraft_pipeline::mask_space::turn_focus_area(area, t, &old, &new);
+                }
+                if turn_focus {
+                    for stroke in &mut settings.lens_blur.focus_strokes {
+                        if now.lens_blur.focus_strokes.contains(stroke) {
+                            lightcraft_pipeline::mask_space::turn_lens_blur_stroke(stroke, t, &old, &new);
+                        }
+                    }
+                }
+                if turn_blur {
+                    for stroke in &mut settings.lens_blur.blur_strokes {
+                        if now.lens_blur.blur_strokes.contains(stroke) {
+                            lightcraft_pipeline::mask_space::turn_lens_blur_stroke(stroke, t, &old, &new);
+                        }
+                    }
+                }
                 for spot in settings.spots.iter_mut().filter(|s| kept_spot(s)) {
                     lightcraft_pipeline::mask_space::turn_spot(spot, t, &old, &new);
                 }
