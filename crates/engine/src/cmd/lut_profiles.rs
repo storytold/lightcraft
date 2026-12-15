@@ -192,10 +192,19 @@ impl LutProfile {
 
     /// Read its colour table again from the library's copy of its file (a library opening). Its
     /// state follows what is found (saved lists from before tables were read said "not supported"
-    /// of every table). Without a copy (no library on disk) its state is left as it is, and there
-    /// is no table to register.
+    /// of every table). Without a copy (a library not stored on disk keeps none) there is no table
+    /// to register, and its state says so: a table the file holds (once read as supported) can't
+    /// be read now, never "supported" while the profile renders without it.
     fn reload_table(&mut self) -> Option<lightcraft_pipeline::color_table::ColorTable> {
-        if self.look.as_ref().is_none_or(|l| l.color_table == ColorTable::None) || self.file.is_empty() {
+        if self.look.as_ref().is_none_or(|l| l.color_table == ColorTable::None) {
+            return None;
+        }
+        if self.file.is_empty() {
+            if let Some(look) = self.look.as_mut().filter(|l| matches!(l.color_table, ColorTable::Supported | ColorTable::Unreadable)) {
+                look.color_table = ColorTable::Unreadable;
+                look.table_error = "this library isn't stored on disk and keeps no copy of the profile's file: import it again".into();
+                look.curve_assumed = false;
+            }
             return None;
         }
         let read = lightcraft_catalog::safe_file::read_regular(Path::new(&self.file), crate::look_profiles::MAX_XMP_BYTES)

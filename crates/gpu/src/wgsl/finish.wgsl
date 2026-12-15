@@ -631,20 +631,23 @@ fn lut_apply(c: vec3<f32>) -> vec3<f32> {
     return mix(mix(c00, c10, fr.y), mix(c01, c11, fr.y), fr.z);
 }
 
-// (`color_table::hdr_axis`) a colour table's bake past SDR white has the SDR bake's grid up to SDR white (at
-// `LUT_KNEE`, `color_table::hdr_knee`) and one sized to its reach above it, over `hi`: where `c` lies on the even
-// axis `lut_apply` samples.
-fn lut_hdr_axis(c: vec3<f32>, hi: vec3<f32>) -> vec3<f32> {
+// (`color_table::hdr_axis`) a colour table's bake past SDR white or below 0 has the SDR bake's grid from 0 (at
+// `LUT_KNEE0`) to SDR white (at `LUT_KNEE`, `color_table::hdr_knees`) and ones sized to its reach below and above
+// them, over `lo`-`hi`: where `c` lies on the even axis `lut_apply` samples.
+fn lut_hdr_axis(c: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> vec3<f32> {
     let n = pu(F_LUT_N);
     let last = f32(max(n, 2u) - 1u);
-    let knee = f32(pu(F_LUT_KNEE));
+    let k0 = f32(pu(F_LUT_KNEE0));
+    let k1 = f32(pu(F_LUT_KNEE));
     var out = c;
     for (var k = 0u; k < 3u; k++) {
-        var at = clamp(c[k], 0.0, 1.0) * knee;
-        if (c[k] > 1.0 && hi[k] > 1.0) {
-            at = knee + (c[k] - 1.0) / (hi[k] - 1.0) * (last - knee);
+        var at = k0 + clamp(c[k], 0.0, 1.0) * (k1 - k0);
+        if (c[k] < 0.0 && lo[k] < 0.0) {
+            at = (max(c[k], lo[k]) - lo[k]) / -lo[k] * k0;
+        } else if (c[k] > 1.0 && hi[k] > 1.0) {
+            at = k1 + (min(c[k], hi[k]) - 1.0) / (hi[k] - 1.0) * (last - k1);
         }
-        out[k] = at / last * hi[k];
+        out[k] = lo[k] + at / last * (hi[k] - lo[k]);
     }
     return out;
 }
@@ -1025,12 +1028,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (pu(F_LUT) != 0u) {
         let clips = hdr && pu(F_LUT_CLIP) != 0u;
         // (`lut_hdr` in finish.rs) a colour table that clips to its space is baked over that space
-        // past SDR white: the colour is held to the bake's domain, never to SDR white first
+        // past SDR white and below 0: the colour is held to the bake's domain, never to the output's 0-1 first
         let lo = select(vec3<f32>(0.0), vec3<f32>(pf(F_LUT_MIN), pf(F_LUT_MIN + 1u), pf(F_LUT_MIN + 2u)), clips);
         let hi = select(vec3<f32>(1.0), max(vec3<f32>(pf(F_LUT_MAX), pf(F_LUT_MAX + 1u), pf(F_LUT_MAX + 2u)), lo), clips);
         let lc = clamp(e, lo, hi);
-        let two = clips && any(hi > vec3<f32>(1.0));
-        let m = lut_apply(select(lc, lut_hdr_axis(lc, hi), two));
+        let two = clips && (any(hi > vec3<f32>(1.0)) || any(lo < vec3<f32>(0.0)));
+        let m = lut_apply(select(lc, lut_hdr_axis(lc, lo, hi), two));
         if (hdr) {
             // the LUT sees SDR values; the part above SDR white is carried over, except through a
             // colour table that clips to its space (its result is all there is)

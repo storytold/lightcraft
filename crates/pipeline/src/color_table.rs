@@ -190,6 +190,9 @@ pub struct ColorTable {
     /// A 128-bit digest of `text` (stable across runs): what [`Self::fingerprint`] is made from. The in-memory
     /// cache is keyed by the text itself, never by a digest, so two tables can't share an entry.
     content: u128,
+    /// The cache its values and bakes are kept in ([`TableCache`]): the process's one shared cache. (Not part of what
+    /// the table is: two tables of the same text are equal whatever cache they use.)
+    cache: TableCache,
 }
 
 impl ColorTable {
@@ -218,7 +221,7 @@ impl ColorTable {
 
     /// Whether its values are in the shared cache now (decoded by a render, and not pushed out since).
     pub fn is_decoded(&self) -> bool {
-        matches!(cache_peek(&CacheKey::Table(self.text.clone())), Some(Cached::Table(_)))
+        matches!(self.cache.peek(&CacheKey::Table(self.text.clone())), Some(Cached::Table(_)))
     }
 
     /// Why its values couldn't be decoded when a render first needed them (`None`: they could, or no render has
@@ -246,7 +249,7 @@ impl ColorTable {
     /// ([`Self::decode_error`] says why; the render goes on without the table).
     pub fn lut(&self) -> Option<Arc<Lut3d>> {
         let key = CacheKey::Table(self.text.clone());
-        if let Some(Cached::Table(l)) = cache_get(&key) {
+        if let Some(Cached::Table(l)) = self.cache.get(&key) {
             return Some(l);
         }
         if self.decode_error().is_some() {
@@ -256,7 +259,7 @@ impl ColorTable {
         match decode::decode_values(&self.text) {
             Ok(lut) => {
                 let lut = Arc::new(lut);
-                cache_put(key, Cached::Table(lut.clone()));
+                self.cache.put(key, Cached::Table(lut.clone()));
                 Some(lut)
             }
             Err(e) => {
@@ -305,19 +308,19 @@ impl ColorTable {
     /// longer decodes.
     pub fn bake(&self, to_out: &[[f32; 3]; 3], k: f64, top: f32) -> Option<Arc<Lut3d>> {
         let m = to_out.map(|r| r.map(f32::to_bits));
-        let dom = self.domain(to_out, top);
-        let m = (m, dom.map(f32::to_bits));
+        let (lo, dom) = (self.domain_below(to_out, top), self.domain(to_out, top));
+        let m = (m, lo.map(f32::to_bits), dom.map(f32::to_bits));
         let key = CacheKey::Baked(self.text.clone(), m, k.to_bits());
-        if let Some(Cached::Baked(l)) = cache_get(&key) {
+        if let Some(Cached::Baked(l)) = self.cache.get(&key) {
             return Some(l);
         }
         let ends_key = CacheKey::Ends(self.text.clone(), m);
-        let ends = if let Some(Cached::Ends(e)) = cache_get(&ends_key) {
+        let ends = if let Some(Cached::Ends(e)) = self.cache.get(&ends_key) {
             e
         } else {
             let lut = self.lut()?;
-            let e = Arc::new(self.grid_ends(&lut, to_out, dom));
-            cache_put(ends_key, Cached::Ends(e.clone()));
+            let e = Arc::new(self.grid_ends(&lut, to_out, lo, dom));
+            self.cache.put(ends_key, Cached::Ends(e.clone()));
             e
         };
         #[cfg(test)]
@@ -327,8 +330,8 @@ impl ColorTable {
         data.par_chunks_mut(batch::BATCH)
             .zip(ends.pairs.par_chunks(batch::BATCH))
             .for_each(|(out, pairs)| batch::bake_batch(pairs, out, k, clip, transfer, &back));
-        let lut = Arc::new(Lut3d { size: n, data, domain_min: [0.0; 3], domain_max: dom, title: None });
-        cache_put(key, Cached::Baked(lut.clone()));
+        let lut = Arc::new(Lut3d { size: n, data, domain_min: lo, domain_max: dom, title: None });
+        self.cache.put(key, Cached::Baked(lut.clone()));
         Some(lut)
     }
 
@@ -336,8 +339,8 @@ impl ColorTable {
     /// [`batch`]), not cached: what checks compare the bake with.
     #[cfg(test)]
     pub(crate) fn bake_per_point(&self, to_out: &[[f32; 3]; 3], k: f64, top: f32) -> Option<Lut3d> {
-        let dom = self.domain(to_out, top);
-        let ends = self.grid_ends(&*self.lut()?, to_out, dom);
+        let (lo, dom) = (self.domain_below(to_out, top), self.domain(to_out, top));
+        let ends = self.grid_ends(&*self.lut()?, to_out, lo, dom);
         let data = ends
             .pairs
             .iter()
@@ -353,7 +356,7 @@ impl ColorTable {
                 })
             })
             .collect();
-        Some(Lut3d { size: ends.n, data, domain_min: [0.0; 3], domain_max: dom, title: None })
+        Some(Lut3d { size: ends.n, data, domain_min: lo, domain_max: dom, title: None })
     }
 
     /// The encoded output values a bake covers, per channel (from 0): SDR white (1) when `top` is 1
@@ -375,9 +378,31 @@ impl ColorTable {
         })
     }
 
-    /// For every point of the output grid (over `dom`, see [`Self::domain`]): what the Amount
-    /// blends between, in the table's encoding, and the matrix back to linear output RGB.
-    fn grid_ends(&self, lut: &Lut3d, to_out: &[[f32; 3]; 3], dom: [f32; 3]) -> GridEnds {
+    /// The encoded output values a bake covers below 0, per channel (0 or less): 0 when `top` is 1 or less (an SDR
+    /// render, or a profile made for SDR only) or the table extends its space, else as far down as a colour of the
+    /// table's own space reaches in that channel of the output (the least of each row of the matrix from the table's
+    /// linear RGB to the output's, over the table's cube: a colour of a wider space than the output's has negative
+    /// output components), at least `-top`. With [`Self::domain`] it is everything the table's space holds in the
+    /// output: an HDR colour inside it reaches the table as it is, never clamped in the output space first.
+    pub fn domain_below(&self, to_out: &[[f32; 3]; 3], top: f32) -> [f32; 3] {
+        if top.is_nan() || top <= 1.0 || self.gamut != Gamut::Clip {
+            return [0.0; 3];
+        }
+        let to_out = Mat3(to_out.map(|r| r.map(f64::from)));
+        let back = to_out.mul(&self.primaries.space().to_space(&REC2020));
+        let white = self.transfer.decode(1.0);
+        std::array::from_fn(|i| {
+            let reach = back.0[i].iter().map(|v| v.min(0.0)).sum::<f64>() * white;
+            let reach = if reach.is_finite() { reach.max(-f64::from(top)) } else { 0.0 };
+            // (a reach too small to matter keeps the grid as it was: no segment below 0)
+            let e = srgb_enc(reach) as f32;
+            if e < -1e-4 { e } else { 0.0 }
+        })
+    }
+
+    /// For every point of the output grid (over `lo`–`dom`, see [`Self::domain_below`] and [`Self::domain`]): what
+    /// the Amount blends between, in the table's encoding, and the matrix back to linear output RGB.
+    fn grid_ends(&self, lut: &Lut3d, to_out: &[[f32; 3]; 3], lo: [f32; 3], dom: [f32; 3]) -> GridEnds {
         let to_out = Mat3(to_out.map(|r| r.map(f64::from)));
         let out_to_2020 = to_out.inverse().unwrap_or(Mat3::IDENTITY);
         let space = self.primaries.space();
@@ -385,17 +410,18 @@ impl ColorTable {
         let back = to_out.mul(&space.to_space(&REC2020));
         // at least the table's own resolution, and never coarser than a usual .cube LUT
         let lower = self.size.clamp(LOWER_MIN + 1, LOWER_MAX + 1) - 1;
-        // past SDR white ([`hdr_grid`]): the same points up to SDR white as an SDR bake, so a colour in SDR range
-        // renders the same in an HDR render as in an SDR one, and above it as many cells as the bake's reach past SDR
-        // white needs ([`hdr_cells_above`])
-        let two = hdr_grid(&dom);
-        let n = if two { lower + hdr_cells_above(lower, &dom) + 1 } else { lower + 1 };
-        let knee = if two { lower } else { n - 1 };
+        // past SDR white or below 0 ([`hdr_grid`]): the same points from 0 to SDR white as an SDR bake, so a colour in
+        // SDR range renders the same in an HDR render as in an SDR one, and beyond them as many cells as the bake's
+        // reach past SDR white and below 0 needs ([`hdr_cells_above`], [`hdr_cells_below`])
+        let two = hdr_grid(&lo, &dom);
+        let (below, above) = if two { (hdr_cells_below(lower, &lo, &dom), hdr_cells_above(lower, &dom)) } else { (0, 0) };
+        let n = below + lower + above + 1;
+        let knees = (below, below + lower);
         let pairs = (0..n * n * n)
             .into_par_iter()
             .map(|i| {
                 let e = [i % n, i / n % n, i / (n * n)];
-                let e: [f64; 3] = std::array::from_fn(|c| grid_value(e[c], n, knee, dom[c], two));
+                let e: [f64; 3] = std::array::from_fn(|c| grid_value(e[c], n, knees, (lo[c], dom[c])));
                 let t = into.apply(e.map(srgb_dec)).map(|x| self.transfer.encode(x));
                 self.ends(lut, t)
             })
@@ -404,64 +430,106 @@ impl ColorTable {
     }
 }
 
-/// Whether a bake over `dom` ([`ColorTable::domain`]) reaches past SDR white: then its grid has two segments per
-/// axis, the SDR bake's points up to SDR white and coarser ones above it ([`grid_value`], [`hdr_axis`]).
-pub(crate) fn hdr_grid(dom: &[f32; 3]) -> bool {
-    dom.iter().any(|d| *d > 1.0)
+/// Whether a bake over `lo`–`dom` ([`ColorTable::domain_below`], [`ColorTable::domain`]) reaches past SDR white or
+/// below 0: then its grid has up to three segments per axis, the SDR bake's points from 0 to SDR white and coarser ones
+/// below and above them ([`grid_value`], [`hdr_axis`]).
+pub(crate) fn hdr_grid(lo: &[f32; 3], dom: &[f32; 3]) -> bool {
+    dom.iter().any(|d| *d > 1.0) || lo.iter().any(|d| *d < 0.0)
 }
 
 /// The fewest and most cells of a bake's grid per axis up to SDR white ([`ColorTable::grid_ends`]: the table's own
 /// resolution, never coarser than a usual `.cube` LUT, never finer than 64 cells).
 const LOWER_MIN: usize = 32;
 const LOWER_MAX: usize = 64;
-/// The fewest cells of a two-segment grid above SDR white.
+/// The fewest cells of a segment above SDR white or below 0.
 const ABOVE_MIN: usize = 2;
 
-/// How many cells per axis a two-segment grid ([`hdr_grid`]) whose SDR segment has `lower` cells has above SDR white,
-/// for a bake over `dom` ([`ColorTable::domain`]): as many as the farthest reach past SDR white takes at the SDR
-/// segment's spacing, at least [`ABOVE_MIN`], at most half of `lower` (a reach past 1.5 is spaced more coarsely).
-/// A bake's cost grows with the cube of its points, and a table's space usually reaches little past the output's SDR
-/// white (a Rec. 2020 table in sRGB about a quarter of SDR white in red, less in green and blue).
-pub(crate) fn hdr_cells_above(lower: usize, dom: &[f32; 3]) -> usize {
-    let reach = dom.iter().fold(0f32, |m, d| m.max(d - 1.0));
-    let cells = (f64::from(reach.max(0.0)) * lower as f64).ceil();
+/// How many cells a segment of a grid whose SDR segment has `lower` cells has for a reach of `reach` past its end: as
+/// many as the reach takes at the SDR segment's spacing, at least [`ABOVE_MIN`], at most half of `lower` (a longer
+/// reach is spaced more coarsely); none without a reach.
+fn cells_for(lower: usize, reach: f32) -> usize {
+    if reach.is_nan() || reach <= 0.0 {
+        return 0;
+    }
+    let cells = (f64::from(reach) * lower as f64).ceil();
     let most = lower.div_ceil(2).max(ABOVE_MIN);
     if cells.is_finite() { (cells as usize).clamp(ABOVE_MIN, most) } else { most }
 }
 
-/// How many of a bake's `n - 1` cells per axis lie below SDR white, for a bake over `dom`: the SDR segment of a
-/// two-segment grid ([`ColorTable::grid_ends`] makes `n - 1 = lower + hdr_cells_above(lower, dom)`, which grows with
-/// `lower`, and this gives `lower` back), else all of them. The CPU render ([`crate::finish::lut_hdr`]) and the GPU
-/// one (`LUT_KNEE`) place a colour on the grid with it.
-pub fn hdr_knee(n: usize, dom: &[f32; 3]) -> usize {
+/// How many cells per axis a grid ([`hdr_grid`]) whose SDR segment has `lower` cells has above SDR white, for a bake
+/// up to `dom` ([`ColorTable::domain`]): as many as the farthest reach past SDR white takes ([`cells_for`]), none when
+/// it doesn't reach past it. A bake's cost grows with the cube of its points, and a table's space usually reaches
+/// little past the output's SDR white (a Rec. 2020 table in sRGB about a quarter of SDR white in red, less in green
+/// and blue).
+pub(crate) fn hdr_cells_above(lower: usize, dom: &[f32; 3]) -> usize {
+    cells_for(lower, dom.iter().fold(0f32, |m, d| m.max(d - 1.0)))
+}
+
+/// How many cells per axis a grid ([`hdr_grid`]) whose SDR segment has `lower` cells has below 0, for a bake over
+/// `lo`–`dom` ([`ColorTable::domain_below`], [`ColorTable::domain`]): as many as the farthest reach below 0 takes
+/// ([`cells_for`]), none when it doesn't reach below it (a table in the output's own space or a narrower one). The
+/// segments past both ends share the cells one past SDR white may have (half of `lower`, each at least
+/// [`ABOVE_MIN`]), so the largest grid stays about the size it is without this segment (99 points: its grid ends
+/// about 47 MB, within [`CACHE_BUDGET`]). The total, `lower` with both segments, grows with `lower`, which
+/// [`hdr_knees`] relies on.
+pub(crate) fn hdr_cells_below(lower: usize, lo: &[f32; 3], dom: &[f32; 3]) -> usize {
+    let wanted = cells_for(lower, lo.iter().fold(0f32, |m, d| m.max(-d)));
+    if wanted == 0 {
+        return 0;
+    }
+    let left = lower.div_ceil(2).max(ABOVE_MIN).saturating_sub(hdr_cells_above(lower, dom));
+    wanted.min(left.max(ABOVE_MIN))
+}
+
+/// Where a bake's grid of `n` points per axis over `lo`–`dom` reaches 0 and SDR white (the indices of those points):
+/// `(0, n - 1)` within SDR range, else the ends of the SDR segment of the grid [`ColorTable::grid_ends`] makes
+/// (`n - 1 = below + lower + above`, which grows with `lower`: this finds `lower` back). The CPU render
+/// ([`crate::finish::lut_hdr`]) and the GPU one (`LUT_KNEE0`, `LUT_KNEE`) place a colour on the grid with them.
+pub fn hdr_knees(n: usize, lo: &[f32; 3], dom: &[f32; 3]) -> (usize, usize) {
     let cells = n.saturating_sub(1);
-    if !hdr_grid(dom) {
-        return cells;
+    if !hdr_grid(lo, dom) {
+        return (0, cells);
     }
-    (LOWER_MIN..=LOWER_MAX).find(|lower| lower.saturating_add(hdr_cells_above(*lower, dom)) == cells).unwrap_or(cells)
+    (LOWER_MIN..=LOWER_MAX)
+        .find_map(|lower| {
+            let below = hdr_cells_below(lower, lo, dom);
+            (below.saturating_add(lower).saturating_add(hdr_cells_above(lower, dom)) == cells).then_some((below, below + lower))
+        })
+        .unwrap_or((0, cells))
 }
 
-/// The encoded value grid point `j` of `n` (per axis) stands for in a bake over `dom`: evenly spaced over 0–`dom`
-/// when the bake stays within SDR white, else (`two`, [`hdr_grid`]) evenly up to SDR white at `knee` ([`hdr_knee`])
-/// and evenly from there to `dom` (an axis whose `dom` is SDR white repeats it above the knee).
-fn grid_value(j: usize, n: usize, knee: usize, dom: f32, two: bool) -> f64 {
-    let (j, last, dom) = (j as f64, n.saturating_sub(1).max(1) as f64, f64::from(dom));
-    if !two {
-        return j / last * dom;
+/// The encoded value grid point `j` of `n` (per axis) stands for in a bake over `lo`–`dom` (`span`) whose grid reaches 0
+/// and SDR white at `knees` ([`hdr_knees`]): evenly spaced from `lo` to 0, from 0 to SDR white and from SDR white to
+/// `dom`. Within SDR range (`knees` = `(0, n - 1)`, `span` = 0–1) that is the even grid over 0–1; an axis whose `lo` is 0
+/// or whose `dom` is SDR white repeats it in the segment it doesn't reach.
+fn grid_value(j: usize, n: usize, knees: (usize, usize), span: (f32, f32)) -> f64 {
+    let (j, last) = (j as f64, n.saturating_sub(1).max(1) as f64);
+    let (k0, k1) = (knees.0 as f64, knees.1 as f64);
+    let (lo, dom) = (f64::from(span.0), f64::from(span.1));
+    if j < k0 {
+        lo - lo * j / k0.max(1.0)
+    } else if j <= k1 {
+        (j - k0) / (k1 - k0).max(1.0)
+    } else {
+        1.0 + (j - k1) / (last - k1).max(1.0) * (dom - 1.0)
     }
-    let knee = knee as f64;
-    if j <= knee { j / knee.max(1.0) } else { 1.0 + (j - knee) / (last - knee).max(1.0) * (dom - 1.0) }
 }
 
-/// Where encoded value `c` (0–`dom`) lies on the even axis a LUT of `n` points over 0–`dom` is sampled on, for a bake
-/// with two segments ([`hdr_grid`]) meeting at `knee` ([`hdr_knee`]): the point of [`grid_value`]'s grid it falls on,
-/// as the even grid places it. The render takes a colour there before the LUT looks it up (on the CPU here, on the
-/// GPU in `finish.wgsl`).
-pub(crate) fn hdr_axis(c: f32, n: u32, knee: u32, dom: f32) -> f32 {
+/// Where encoded value `c` (`lo`–`dom`) lies on the even axis a LUT of `n` points over `lo`–`dom` is sampled on, for a
+/// bake whose grid reaches 0 and SDR white at `knees` ([`hdr_knees`]): the point of [`grid_value`]'s grid it falls on,
+/// as the even grid places it. The render takes a colour there before the LUT looks it up (on the CPU here, on the GPU
+/// in `finish.wgsl`).
+pub(crate) fn hdr_axis(c: f32, n: u32, knees: (u32, u32), lo: f32, dom: f32) -> f32 {
     let last = n.saturating_sub(1).max(1) as f32;
-    let knee = knee as f32;
-    let at = if c <= 1.0 || dom <= 1.0 { c.clamp(0.0, 1.0) * knee } else { knee + (c - 1.0) / (dom - 1.0) * (last - knee) };
-    at / last * dom
+    let (k0, k1) = (knees.0 as f32, knees.1 as f32);
+    let at = if c < 0.0 && lo < 0.0 {
+        (c.max(lo) - lo) / -lo * k0
+    } else if c <= 1.0 || dom <= 1.0 {
+        k0 + c.clamp(0.0, 1.0) * (k1 - k0)
+    } else {
+        k1 + (c.min(dom) - 1.0) / (dom - 1.0) * (last - k1)
+    };
+    lo + at / last * (dom - lo)
 }
 
 struct GridEnds {
@@ -472,7 +540,7 @@ struct GridEnds {
 
 /// Most bytes the shared cache of decoded tables and their bakes holds (a decoded 64-point table
 /// is about 3 MB, a 65-point grid's ends about 13 MB and a baked LUT about 3 MB; an HDR bake's
-/// grid, [`hdr_grid`], at most 97 points: about 44 MB and 11 MB).
+/// grid, [`hdr_grid`], at most 99 points: about 47 MB and 12 MB).
 pub const CACHE_BUDGET: usize = 96 << 20;
 
 /// What the cache holds an entry for: keyed by the table's whole text (shared, compared by content on lookup, at
@@ -481,10 +549,11 @@ pub const CACHE_BUDGET: usize = 96 << 20;
 enum CacheKey {
     /// A table's decoded values.
     Table(Arc<str>),
-    /// A table's grid ends for an output matrix and the grid's domain ([`ColorTable::domain`]).
-    Ends(Arc<str>, ([[u32; 3]; 3], [u32; 3])),
+    /// A table's grid ends for an output matrix and the grid's domain ([`ColorTable::domain_below`],
+    /// [`ColorTable::domain`]).
+    Ends(Arc<str>, ([[u32; 3]; 3], [u32; 3], [u32; 3])),
     /// A baked LUT for an output matrix, the grid's domain and an Amount.
-    Baked(Arc<str>, ([[u32; 3]; 3], [u32; 3]), u64),
+    Baked(Arc<str>, ([[u32; 3]; 3], [u32; 3], [u32; 3]), u64),
 }
 
 impl CacheKey {
@@ -529,7 +598,46 @@ struct Cache {
     tick: u64,
 }
 
-static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
+/// A cache of decoded tables and their bakes ([`Cache`], bounded by [`CACHE_BUDGET`]), shared by every table that
+/// holds it. Tables use the process's one cache; under `cfg(test)` each test thread's tables use one of that thread's
+/// own, so what a test finds cached (or pushed out) never depends on what other tests, running at the same time, put
+/// in it. A table's clones, and the threads they are used on, share its cache.
+#[derive(Clone)]
+struct TableCache(Arc<Mutex<Cache>>);
+
+impl PartialEq for TableCache {
+    /// (not part of what a table is)
+    fn eq(&self, _: &TableCache) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for TableCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TableCache")
+    }
+}
+
+#[cfg(not(test))]
+static CACHE: LazyLock<TableCache> = LazyLock::new(|| TableCache(Arc::default()));
+
+/// The cache a table read now uses ([`TableCache`]): the process's one.
+#[cfg(not(test))]
+fn default_cache() -> TableCache {
+    CACHE.clone()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// This test thread's cache ([`TableCache`]).
+    static THREAD_CACHE: TableCache = TableCache(Arc::default());
+}
+
+/// The cache a table read now uses ([`TableCache`]): this test thread's own.
+#[cfg(test)]
+fn default_cache() -> TableCache {
+    THREAD_CACHE.with(TableCache::clone)
+}
 
 /// Tables whose values didn't decode when a render first needed them, and why (kept apart from the cache, so a
 /// failure is remembered, and said, once: never pushed out and decoded again for every render). At most
@@ -537,54 +645,65 @@ static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
 static FAILED: LazyLock<Mutex<Vec<(Arc<str>, Arc<str>)>>> = LazyLock::new(Default::default);
 const MAX_FAILED: usize = 64;
 
-fn cache_get(key: &CacheKey) -> Option<Cached> {
-    let mut c = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    c.tick = c.tick.wrapping_add(1);
-    let tick = c.tick;
-    let e = c.entries.iter_mut().find(|e| e.0 == *key)?;
-    e.2 = tick;
-    Some(e.1.clone())
+impl TableCache {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Cache> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn get(&self, key: &CacheKey) -> Option<Cached> {
+        let mut c = self.lock();
+        c.tick = c.tick.wrapping_add(1);
+        let tick = c.tick;
+        let e = c.entries.iter_mut().find(|e| e.0 == *key)?;
+        e.2 = tick;
+        Some(e.1.clone())
+    }
+
+    /// [`Self::get`] without counting as a use.
+    fn peek(&self, key: &CacheKey) -> Option<Cached> {
+        let c = self.lock();
+        c.entries.iter().find(|e| e.0 == *key).map(|e| e.1.clone())
+    }
+
+    fn put(&self, key: CacheKey, value: Cached) {
+        let size = entry_bytes(&key, &value);
+        // (more than the whole budget: used once, not kept)
+        if size > CACHE_BUDGET {
+            return;
+        }
+        let mut c = self.lock();
+        c.tick = c.tick.wrapping_add(1);
+        let tick = c.tick;
+        if let Some(i) = c.entries.iter().position(|e| e.0 == key) {
+            let old = c.entries.swap_remove(i);
+            c.bytes = c.bytes.saturating_sub(entry_bytes(&old.0, &old.1));
+        }
+        while c.bytes.saturating_add(size) > CACHE_BUDGET {
+            let Some(i) = c.entries.iter().enumerate().min_by_key(|(_, e)| e.2).map(|(i, _)| i) else { break };
+            let old = c.entries.swap_remove(i);
+            c.bytes = c.bytes.saturating_sub(entry_bytes(&old.0, &old.1));
+        }
+        c.entries.push((key, value, tick));
+        c.bytes = c.bytes.saturating_add(size);
+    }
+
+    fn usage(&self) -> (usize, usize) {
+        let c = self.lock();
+        (c.bytes, c.entries.len())
+    }
 }
 
-/// [`cache_get`] without counting as a use.
-fn cache_peek(key: &CacheKey) -> Option<Cached> {
-    let c = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    c.entries.iter().find(|e| e.0 == *key).map(|e| e.1.clone())
-}
-
-fn cache_put(key: CacheKey, value: Cached) {
-    let size = entry_bytes(&key, &value);
-    // (more than the whole budget: used once, not kept)
-    if size > CACHE_BUDGET {
-        return;
-    }
-    let mut c = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    c.tick = c.tick.wrapping_add(1);
-    let tick = c.tick;
-    if let Some(i) = c.entries.iter().position(|e| e.0 == key) {
-        let old = c.entries.swap_remove(i);
-        c.bytes = c.bytes.saturating_sub(entry_bytes(&old.0, &old.1));
-    }
-    while c.bytes.saturating_add(size) > CACHE_BUDGET {
-        let Some(i) = c.entries.iter().enumerate().min_by_key(|(_, e)| e.2).map(|(i, _)| i) else { break };
-        let old = c.entries.swap_remove(i);
-        c.bytes = c.bytes.saturating_sub(entry_bytes(&old.0, &old.1));
-    }
-    c.entries.push((key, value, tick));
-    c.bytes = c.bytes.saturating_add(size);
-}
-
-/// What the shared cache holds now: (bytes, entries).
+/// What the shared cache holds now: (bytes, entries). (Under `cfg(test)`: this test thread's cache.)
 pub fn cache_usage() -> (usize, usize) {
-    let c = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    (c.bytes, c.entries.len())
+    default_cache().usage()
 }
 
 /// What the shared cache keeps alive now, counted afresh from its entries (not from its own tally): each entry's
-/// value and key text.
+/// value and key text. (This test thread's cache.)
 #[cfg(test)]
 pub(crate) fn cache_retained() -> usize {
-    let c = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    let c = default_cache();
+    let c = c.lock();
     c.entries.iter().map(|(k, v, _)| entry_bytes(k, v)).sum()
 }
 
@@ -603,7 +722,7 @@ impl ColorTable {
         let content = h.finish();
         #[cfg(test)]
         let content = computing::digest(content);
-        ColorTable { text: Arc::from(text), size, primaries, transfer, gamut, amount, content }
+        ColorTable { text: Arc::from(text), size, primaries, transfer, gamut, amount, content, cache: default_cache() }
     }
 }
 

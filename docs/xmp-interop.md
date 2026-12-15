@@ -406,8 +406,9 @@ table's input and result to 0–1 of its space; *extend* looks up the clamped co
 over unchanged (also when rendering in HDR: a *clip* table clips only what falls outside its own space — a colour
 above SDR white of the output that its space still holds, such as an sRGB red of 1.2 through a Rec.2020 table, keeps
 its headroom, the table being resampled over as much of the output encoding as its space reaches, up to the render's
-peak, on an SDR render's grid up to SDR white and a coarser one above it, so a colour in SDR range comes out the same
-in an HDR render as in an SDR one — while an *extend* table carries the part above SDR white over; a profile marked `SupportsHighDynamicRange="False"` never
+peak and below 0 (a colour of a wider space than the output's, such as a saturated Rec.2020 colour in sRGB, has
+negative output components, and reaches the table as it is), on an SDR render's grid from 0 to SDR white and coarser
+ones beyond it, so a colour in SDR range comes out the same in an HDR render as in an SDR one — while an *extend* table carries the part above SDR white over; a profile marked `SupportsHighDynamicRange="False"` never
 clips the headroom, whatever its table's rule). The import row says `colorTable: "supported"` — with
 `curveAssumed: true` and the note "its colour table applies with an assumed tone curve (Rec. 2020's)" for a
 Rec.2020-curve table; a table that can't be used (damaged, or with a value not listed above) leaves the profile with
@@ -420,7 +421,9 @@ in the preferences: it is read again from the library's copy of the file when th
 tables were read, which say `notSupported` of every table, pick them up that way). A copy that can't be read then (an
 offline volume, permissions) gives `colorTable: "unreadable"` — not `notSupported`: nothing is judged about the
 table — with the note "its colour table can't be read now: <reason>", and a notice once when the library opens; the
-profile renders without its table, and a later open that can read the copy decodes it again.
+profile renders without its table, and a later open that can read the copy decodes it again. A library that isn't
+stored on disk (browser storage) keeps no copy at all: once reopened, its profiles with a table say `unreadable`, with
+the reason that the library keeps no copy of the file, and are imported again to use the table.
 
 Tables are kept small in memory: a profile keeps only its table's text and facts. Reading a table (an import, a library
 opening) checks its layout — stated length, header, grid size, the data ending where the grid says, the facts after it

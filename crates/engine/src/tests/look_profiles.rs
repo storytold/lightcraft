@@ -498,9 +498,13 @@ fn a_profiles_colour_table_renders() {
         let img = s.render_now(photo, 48, 32).unwrap().image;
         img.data.iter().map(|px| px[0].max(px[1]).max(px[2]) - px[0].min(px[1]).min(px[2])).max().unwrap_or(0)
     };
-    assert!(spread(&mut s, 0.0) > 20, "a colourful photo");
+    let none = spread(&mut s, 0.0);
+    assert!(none > 20, "a colourful photo");
     assert!(spread(&mut s, 100.0) <= 2, "grey through the table");
-    assert!(spread(&mut s, 50.0) > 5, "half of it");
+    // half of it: well away from both ends (a render that skipped the table at a part Amount would be the colourful
+    // photo, one that applied it whole would be grey)
+    let half = spread(&mut s, 50.0);
+    assert!(half >= none / 4 && half <= none * 3 / 4, "half of it: {half} of {none}");
     // SupportsAmount="False": the table applies fully whatever the Amount
     let fixed =
         look_xmp("Grey", Some("Tables"), "B0B0", "", Some(&bw_table())).replace(r#"crs:SupportsAmount="True""#, r#"crs:SupportsAmount="False""#);
@@ -2308,4 +2312,34 @@ fn a_folder_scan_is_stale_once_the_profiles_change() {
     assert!(s.take_folder_changes(&path).is_none(), "a profile came since the scan");
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// A library that isn't stored on disk (browser storage, memory) keeps no copy of a profile's file, so a reopened
+/// library has the profile's settings but not its colour table: the profile says its table can't be read (and why),
+/// never that it is supported while it renders without it. Before, the saved state "supported" stood after the reopen.
+#[test]
+fn a_library_without_disk_storage_never_claims_a_table_it_lost() {
+    let src = temp_dir("memtable");
+    let f = write(&src, "mb1.xmp", &mb1("memtable"));
+    let (catalog, files) = (lightcraft_catalog::MemStore::new(), lightcraft_catalog::MemStore::new());
+    let stores = || crate::library::LibraryStores {
+        dir: "memory-tables".into(),
+        catalog: Box::new(catalog.clone()),
+        files: Box::new(files.clone()),
+        on_disk: false,
+    };
+    let mut s = Session::new();
+    s.open_library_in(stores(), false).unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [f]})).unwrap();
+    assert_eq!(r["imported"][0]["colorTable"], "supported", "{r}");
+    let id = the_profile(&s).id;
+    assert!(s.media.imported_profiles.table(&id).is_some(), "this session renders with it");
+    s.close_library().unwrap();
+    let mut s = Session::new();
+    s.open_library_in(stores(), false).unwrap();
+    let p = the_profile(&s);
+    assert!(s.media.imported_profiles.table(&p.id).is_none(), "the reopened library has no copy to read it from");
+    assert_ne!(p.table_state(), Some(crate::cmd::lut_profiles::ColorTable::Supported), "not said to be supported");
+    assert!(p.table_note().is_some_and(|n| n.contains("keeps no copy")), "{:?}", p.table_note());
+    let _ = std::fs::remove_dir_all(&src);
 }

@@ -1711,7 +1711,7 @@ fn hdr_float_render_matches() {
         with_lut.profiles.set(id, lightcraft_pipeline::imported::Registration { table: Some(table), ..Default::default() });
     }
     // (name, edit, whether samples leave SDR)
-    let cases: [(&str, Edit, bool); 10] = [
+    let cases: [(&str, Edit, bool); 11] = [
         ("HDR vignette out", |s| s.vignette.amount = -40.0, true),
         ("HDR vignette lighten", |s| s.vignette.amount = 40.0, true),
         ("HDR saturated", saturated, true),
@@ -1753,6 +1753,16 @@ fn hdr_float_render_matches() {
         (
             "HDR colour table that clips to a wider space",
             |s| {
+                s.profile.id = "lut:gpu-test-hdr-clip-2020".into();
+                s.profile.amount = 100.0;
+            },
+            true,
+        ),
+        // saturated colours of that space have negative sRGB components: the bake reaches below 0 for them too
+        (
+            "HDR saturated colour table that clips to a wider space",
+            |s| {
+                saturated(s);
                 s.profile.id = "lut:gpu-test-hdr-clip-2020".into();
                 s.profile.amount = 100.0;
             },

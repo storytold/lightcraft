@@ -312,6 +312,26 @@ fn the_table_cache_stays_within_its_budget() {
     assert_eq!(again.data, first.data, "to the same values");
 }
 
+/// What a test finds in the table cache never depends on other tests running at the same time: another test (on its
+/// own thread) that fills the cache past its budget pushes none of this test's tables out. Before, every test shared
+/// the process's one cache, and the cache tests' checks of what is decoded could fail with two test threads.
+#[test]
+fn another_tests_cache_use_never_pushes_this_tests_tables_out() {
+    let mine = color_table::decode(&table(17, swap_rg, SRGB_TAIL)).unwrap();
+    assert!(mine.lut().is_some() && mine.is_decoded());
+    std::thread::spawn(|| {
+        for i in 0..12 {
+            let t = color_table::decode(&table(48, |c| [c[1], c[0], c[2] * (0.4 + f64::from(i) * 0.03)], SRGB_TAIL)).unwrap();
+            for k in [0.3, 0.6, 1.0] {
+                assert!(t.bake(&[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], k, 1.0).is_some());
+            }
+        }
+    })
+    .join()
+    .unwrap();
+    assert!(mine.is_decoded(), "this test's table is still decoded");
+}
+
 /// A profile made for SDR only (`crs:SupportsHighDynamicRange="False"`) never clips an HDR
 /// render's headroom away, even through a table that clips to its space: the table shapes the
 /// range up to SDR white and the part above is carried over.
@@ -526,16 +546,63 @@ fn bake_timing() {
     }
 }
 
-/// Where a bake's grid reaches SDR white, as the render works it out ([`color_table::hdr_knee`]).
-fn knee(l: &crate::lut::Lut3d) -> u32 {
-    color_table::hdr_knee(l.size, &l.domain_max) as u32
+/// In HDR a table that clips to its space is applied to every colour that space holds as it is, never clamped in the
+/// output space first: a colour of a wider space than the output's has negative output components (a saturated Rec.
+/// 2020 colour in sRGB), and the bake reaches as far below 0 as the table's space does
+/// ([`color_table::ColorTable::domain_below`]). The render's LUT step matches the table evaluated directly for such
+/// colours, above SDR white or not. Before, the bake started at 0 and the colour's negative components were clamped
+/// to 0 before the table saw them.
+#[test]
+fn an_hdr_colour_with_negative_output_components_inside_a_clipping_tables_space_is_not_clamped() {
+    let cases: [(OutputSpace, (u32, u32), fn([f64; 3]) -> [f64; 3]); 3] = [
+        (OutputSpace::Srgb, (4, 1), |c| c),
+        (OutputSpace::Srgb, (4, 4), |c| [c[0] * 0.9, c[1], c[2] * 0.95]),
+        (OutputSpace::DisplayP3, (2, 2), |c| [c[0], c[1] * 0.92, c[2]]),
+    ];
+    let peak = 8.0f32;
+    for (space, (primaries, transfer), f) in cases {
+        let t = color_table::decode(&table(33, f, (primaries, transfer, 0, 0.0, 2.0))).unwrap();
+        let to_out = space.from_working();
+        let out = Mat3(to_out.map(|r| r.map(f64::from)));
+        let into_table = REC2020.to_space(&t.primaries.space()).mul(&out.inverse().unwrap());
+        let back = out.mul(&t.primaries.space().to_space(&REC2020));
+        let lut = t.bake(&to_out, 1.0, peak).unwrap();
+        assert!(lut.domain_min.iter().any(|v| *v < 0.0), "{space:?}: the bake reaches below 0: {:?}", lut.domain_min);
+        let direct = |e: [f64; 3]| {
+            let te = into_table.apply(dec(e)).map(|v| t.transfer.encode(v));
+            let r = t.apply_encoded(te, 1.0).map(|v| t.transfer.decode(v));
+            enc(back.apply(r))
+        };
+        let mut checked = 0;
+        for i in 0..4000u32 {
+            let h = |s: u32| f64::from((i.wrapping_mul(2_654_435_761).wrapping_add(s.wrapping_mul(40_503))) % 10_007) / 10_006.0;
+            // a colour well inside the table's space (its encoding), as the output has it
+            let te = [h(1), h(2), h(3)].map(|v| 0.05 + 0.9 * v);
+            let e = enc(back.apply(te.map(|v| t.transfer.decode(v))));
+            if !e.iter().any(|v| *v < -0.05) {
+                continue;
+            }
+            checked += 1;
+            let got = crate::finish::lut_hdr(&lut, 1.0, e.map(|v| v as f32), true, knee(&lut)).map(f64::from);
+            let want = direct(e);
+            assert!(close(got, want, 0.02), "{space:?} table {primaries}/{transfer}, {e:?}: {got:?}, directly {want:?}");
+        }
+        assert!(checked > 100, "{space:?}: {checked} colours with negative output components");
+    }
+}
+
+/// Where a bake's grid reaches 0 and SDR white, as the render works it out ([`color_table::hdr_knees`]).
+fn knee(l: &crate::lut::Lut3d) -> (u32, u32) {
+    let (k0, k1) = color_table::hdr_knees(l.size, &l.domain_min, &l.domain_max);
+    (k0 as u32, k1 as u32)
 }
 
 /// An HDR bake's grid above SDR white is sized to how far the table's space reaches past it, at the SDR grid's
 /// spacing ([`color_table::hdr_cells_above`]): a colour above SDR white renders as close to the table evaluated directly
-/// as a colour in SDR range does on the SDR grid (within `ABOVE_TOLERANCE`, encoded), and the grid has fewer points
-/// than one with half as many cells again above SDR white as below it (as bakes were before: a Rec. 2020 table in sRGB
-/// reaches a quarter of SDR white past it, and those 32 cells spaced it twice as finely as the SDR grid).
+/// as a colour in SDR range does on the SDR grid (within `ABOVE_TOLERANCE`, encoded), and the grid has no more points
+/// than one with half as many cells again beyond the SDR range as within it (as bakes were before: a Rec. 2020 table
+/// in sRGB reaches a quarter of SDR white past it, and those 32 cells spaced it twice as finely as the SDR grid; the
+/// cells below 0, for the colours of the table's space the output has negative components for, share them).
 #[test]
 fn colours_above_white_render_as_closely_as_colours_below() {
     const ABOVE_TOLERANCE: f64 = 0.01;
@@ -557,7 +624,7 @@ fn colours_above_white_render_as_closely_as_colours_below() {
             let sdr = t.bake(&to_out, k, 1.0).unwrap();
             let hdr = t.bake(&to_out, k, 8.0).unwrap();
             let lower = size.clamp(33, 65) - 1;
-            assert!(hdr.size < lower + lower.div_ceil(2) + 1, "{size} {space:?}: {} points", hdr.size);
+            assert!(hdr.size <= lower + lower.div_ceil(2) + 1, "{size} {space:?}: {} points", hdr.size);
             let dom = hdr.domain_max;
             let (mut below, mut above) = (0f64, 0f64);
             for i in 0..6000u32 {
@@ -574,4 +641,30 @@ fn colours_above_white_render_as_closely_as_colours_below() {
             assert!(above < ABOVE_TOLERANCE.max(below * 2.0), "{size} {space:?} Amount {k}: above SDR white {above}, below {below}");
         }
     }
+}
+
+/// A curve's input samples and a colour probe stop before the profile's LUT step, so they never decode or bake the
+/// profile's colour table: no bake is computed for them, and the table isn't decoded. Before, both baked it (a decode
+/// and a bake of a whole grid on a first use) for nothing.
+#[test]
+fn curve_samples_and_colour_probes_never_bake_the_table() {
+    let id = "lut:test-table-no-bake-for-samples";
+    // (a table of this test's own, in this test thread's cache)
+    let text = table(17, |c| [c[0] * 0.87, c[1], c[2] * 0.93 + 0.01], (4, 1, 0, 0.0, 2.0));
+    with_table(id, &text, || {
+        let mut s = DevelopSettings::default();
+        s.profile.id = id.into();
+        s.profile.amount = 70.0;
+        let before = color_table::computing::count();
+        let r = crate::curve_input::render(&source(), &info(), &s, &RenderRequest::fit(16, 8), None, crate::curve_input::CurveInput::Master);
+        assert!(r.is_ok());
+        let probe = crate::colorops::sample(&source(), &info(), &s, lightcraft_geom::Point::new(0.5, 0.5), crate::colorops::ColorInput::Mixer);
+        assert!(probe.is_ok());
+        assert_eq!(color_table::computing::count() - before, 0, "no bake for the samples");
+        let table = info().profiles.table(id).unwrap();
+        assert!(!table.is_decoded(), "nor a decode");
+        // a render does bake it
+        let _ = crate::render(&source(), &info(), &s, &RenderRequest::fit(16, 8));
+        assert_eq!(color_table::computing::count() - before, 1);
+    });
 }

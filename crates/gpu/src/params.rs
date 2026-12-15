@@ -102,7 +102,8 @@ const FIELDS: &[(&str, usize)] = &[
     ("LUT_N", 1),
     ("LUT_AMT", 1),
     ("LUT_CLIP", 1),
-    // where a colour table's grid reaches SDR white (`color_table::hdr_knee`)
+    // where a colour table's grid reaches 0 and SDR white (`color_table::hdr_knees`)
+    ("LUT_KNEE0", 1),
     ("LUT_KNEE", 1),
     ("LUT_MIN", 3),
     ("LUT_MAX", 3),
@@ -453,7 +454,9 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
         p.u("LUT_N", l.size as u32);
         p.f("LUT_AMT", *amount);
         p.b("LUT_CLIP", fp.lut_clips());
-        p.u("LUT_KNEE", lightcraft_pipeline::color_table::hdr_knee(l.size, &l.domain_max) as u32);
+        let (k0, k1) = lightcraft_pipeline::color_table::hdr_knees(l.size, &l.domain_min, &l.domain_max);
+        p.u("LUT_KNEE0", k0 as u32);
+        p.u("LUT_KNEE", k1 as u32);
         p.fs("LUT_MIN", &l.domain_min);
         p.fs("LUT_MAX", &l.domain_max);
     }
