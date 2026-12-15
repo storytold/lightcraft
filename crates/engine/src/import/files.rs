@@ -16,7 +16,7 @@ pub const EXTENSIONS: &[&str] = &[
     "srw", "psd", "psb", "jxl", "gif", "bmp",
     // Decoded when built with the codecs' `heif` feature; otherwise the import reports them as
     // failed with the reason ("HEIC/HEIF support isn't included in this build").
-    "heic", "heif", // AVIF decoding is available in native builds with the codecs' `avif` feature.
+    "heic", "heif", "hif", // AVIF decoding is available in native builds with the codecs' `avif` feature.
     "avif", "iiq", "crw", "mrw", "x3f", "kdc", "mos", "erf", "3fr", "fff", "mef",
 ];
 
@@ -36,7 +36,7 @@ fn is_xmp_sidecar(path: &Path) -> bool {
 /// such as CR3, NRW, RAF, ORF, RW2, RWL, RAW, PEF and SRW from the picker.
 ///
 /// The picker only offers files this build can actually import: `.avif` has no
-/// AV1 decoder in any build, and `.heic`/`.heif` decode only when the codecs'
+/// AV1 decoder in any build, and `.heic`/`.heif`/`.hif` decode only when the codecs'
 /// `heif` feature is enabled ([`lightcraft_codecs::Format::Heif::can_decode`]).
 /// [`EXTENSIONS`] itself stays complete — files on disk are still recognised,
 /// and import reports them as failed, saying why.
@@ -47,7 +47,7 @@ pub fn accept_list() -> String {
         // Skip extensions a web user could pick but this build could not import.
         let pickable = match ext {
             "avif" => false,
-            "heic" | "heif" => heif_decodable,
+            "heic" | "heif" | "hif" => heif_decodable,
             _ => true,
         };
         if !pickable {
@@ -630,7 +630,7 @@ mod prepared_tests {
             .copied()
             .filter(|ext| match *ext {
                 "avif" => false,
-                "heic" | "heif" => heif_decodable,
+                "heic" | "heif" | "hif" => heif_decodable,
                 _ => true,
             })
             .collect()
@@ -654,14 +654,14 @@ mod prepared_tests {
         assert!(!list.contains(".AVIF"), "{list}");
     }
 
-    /// `.heic`/`.heif` follow the codecs' `heif` feature: listed (in both cases)
+    /// `.heic`/`.heif`/`.hif` follow the codecs' `heif` feature: listed (in both cases)
     /// only when this build can decode them; otherwise hidden, so a web user
     /// cannot pick a file that would fail to import.
     #[test]
     fn accept_list_offers_heic_heif_only_when_decodable() {
         let list = accept_list();
         let listed = lightcraft_codecs::Format::Heif.can_decode();
-        for ext in ["heic", "heif"] {
+        for ext in ["heic", "heif", "hif"] {
             assert_eq!(list.contains(&format!(".{ext}")), listed, "lowercase .{ext}");
             assert_eq!(list.contains(&format!(".{}", ext.to_uppercase())), listed, "uppercase .{ext}");
         }

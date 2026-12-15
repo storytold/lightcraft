@@ -4220,12 +4220,22 @@ fn a_file_gone_since_the_import_review_is_not_imported() {
 /// a JPEG. In a build without the codecs' `heif` feature it is reported as failed, saying why.
 #[test]
 fn heic_imports_as_a_normal_photo_or_says_why_not() {
+    check_heif_import("IMG_0001.HEIC");
+}
+
+/// Cameras also use .HIF for HEIF photos. Folder discovery must pick them up too.
+#[test]
+fn hif_imports_as_a_normal_photo_or_says_why_not() {
+    check_heif_import("IMG_0001.HIF");
+}
+
+fn check_heif_import(filename: &str) {
     use craft_heif::testdata::{Prop, Spec, build};
-    let src = temp_dir("heic");
+    let src = temp_dir(filename);
     let photo = |x: u32, y: u32| [((x * 7 + y * 13) % 200 + 30) as u16, 110, 150];
     let p3 = lightcraft_codecs::icc::write_named(lightcraft_codecs::NamedSpace::DisplayP3);
     let bytes = build(&Spec { props: vec![Prop::Icc(p3), Prop::Irot(1)], thumbnail: Some(&photo), ..Spec::new(96, 64, &photo) });
-    std::fs::write(src.join("IMG_0001.HEIC"), &bytes).unwrap();
+    std::fs::write(src.join(filename), &bytes).unwrap();
     let mut s = Session::new().with_fs();
     let r = s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
     if !lightcraft_codecs::Format::Heif.can_decode() {

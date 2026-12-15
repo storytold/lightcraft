@@ -219,6 +219,9 @@ miniz_oxide = { opt-level = 3 }
 
 # Keep the complete egui family and native event bridge on reviewed fork commits.
 [patch.crates-io]
+# craft-heif pins 0.1.4; this upstream commit fixes HEVC 4:2:2/4:4:4 decoding
+# while retaining that version until craft-heif updates its dependency.
+heic-rs = { git = "https://github.com/tbraun96/heic-rs", rev = "cd09f765b30d5dba243808a28ce4ba0740376c2f" }
 ecolor = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
 emath = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
 epaint = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
