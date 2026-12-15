@@ -239,11 +239,14 @@ fn hostile_entries_are_left_out_and_the_file_kept_aside() {
     eprintln!("3001 locations counted in {} ms", r["countMs"]);
     assert!(r["countMs"].as_f64().unwrap() < 2000.0, "{}", r["countMs"]);
     drop(s);
-    // the good ones were written back: opening again finds nothing to set aside or warn about
+    // the good ones were written back: opening again finds nothing to set aside, and only says the
+    // list is still marked incomplete (Keep This List clears it)
     let mut s = Session::new().with_fs();
     s.open_library(&dir, true).unwrap();
     assert_eq!(listed(&mut s).len(), 3001);
-    assert!(s.take_library_warnings().iter().all(|w| !w.contains("locations.json")));
+    let w = s.take_library_warnings();
+    assert!(w.iter().all(|w| !w.contains("aren't valid")), "{w:?}");
+    assert!(w.iter().any(|w| w.contains("Keep This List")), "{w:?}");
     assert_eq!(corrupt_copies(&dir).len(), 1, "no second copy");
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
@@ -257,6 +260,9 @@ fn a_locations_file_that_cant_be_read_is_never_overwritten() {
     let mut s = Session::new().with_fs();
     s.open_library(&dir, false).unwrap();
     assert!(listed(&mut s).is_empty());
+    // nothing was lost (the read error says what happened): no advice to Keep This List, which can't save
+    let w = s.take_library_warnings();
+    assert!(w.iter().all(|w| !w.contains("Keep This List")), "{w:?}");
     // a change is refused before anything changes (it could never be saved), and says why
     let e = s.execute("map.location.add", &json!({"name": "Home", "lat": 1.0, "lon": 1.0})).unwrap_err();
     assert!(e.to_string().contains("reopen the library"), "{e}");

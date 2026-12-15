@@ -8,7 +8,7 @@ mod settings;
 mod view;
 
 pub use dialog::{Dialog, NameEdit, SyncCounts, default_preset_groups};
-pub use map::MapUi;
+pub use map::{MapUi, RECENT_TRACKS};
 pub use settings::{
     AppSettings, AppearanceMode, DarkTheme, EditFile, EditFormat, EditSpace, GridBadges, HOT_PIXEL_LIMIT_DEFAULT, HOT_PIXEL_LIMITS, KeywordChips,
     LOUPE_EDGE_CEILING, LOUPE_EDGE_STEP, LaunchLibrary, LightTheme, LightroomImport, MIN_TEXTURE_SIDE, PHOTOCRAFT, PREVIEW_LIMITS, RECENT_LIBRARIES,
